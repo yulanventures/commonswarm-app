@@ -1,0 +1,1135 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import {
+  BRAIN_SLUG_SEPARATORS,
+  FILE_CONTENT_WARNING,
+  SHELL_OPEN_SOURCE_ATTRIBUTION,
+  brainLinkSegments,
+  shellRegistryLockName,
+  shellSlotLockName,
+  type EnvironmentCapabilities,
+  type EnvironmentTransportPort,
+  type ExclusiveLockPort,
+  type GoTrueAuthPort,
+  type PinnedAccountContext,
+  type ShellSessionTokens,
+  type SubscriptionHandle,
+  type TransportCommandRequest,
+  type TransportReadRequest,
+} from "../packages/contracts/src/index.ts";
+import {
+  ShellAuthError,
+  createInProcessLockPort,
+  createMemoryKeyValueStorage,
+} from "../packages/runtime/src/index.ts";
+import {
+  MOBILE_BUNDLE_ID,
+  MOBILE_CLAIMED_HTTPS_CALLBACK_URL,
+  MOBILE_CUSTOM_CALLBACK_URL,
+  MOBILE_CUSTOM_SCHEME,
+  MOBILE_KEYCHAIN_ACCESSIBILITY,
+  MobileAuthSecurityError,
+  MobileDeepLinkSecurityError,
+  MobileHost,
+  MobilePrefsStore,
+  MobilePushSecurityError,
+  MobileSecureCredentialStore,
+  MobileStorageSecurityError,
+  classifyMobileFilePreview,
+  createExpoLinkingPort,
+  createExpoSecureStorePort,
+  createExpoWebBrowserPort,
+  encodeSecureStoreKey,
+  parseMobileDeepLink,
+  parseOpaqueWakePayload,
+  resolveExpoPublicConfig,
+  validateMobileAuthorizeUrl,
+  type ExpoSecureStoreModuleLike,
+  type MobileAuthSessionResult,
+  type MobileDeepLinkOutcome,
+  type MobileSecureStoreOptions,
+  type MobileSecureStorePort,
+  type MobileWebBrowserPort,
+} from "../apps/mobile/src/index.ts";
+import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
+
+const SHELL_ROOT = resolve(import.meta.dirname, "..");
+
+function fakeJwt(payload: Record<string, unknown>): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${header}.${body}.sig`;
+}
+
+const ANON_KEY = fakeJwt({ role: "anon", ref: "commonswarm" });
+const API_URL = "https://api.commonswarm.com";
+
+function createFakeSecureStore(options: {
+  available?: boolean;
+  asyncAvailable?: boolean;
+} = {}): MobileSecureStorePort & {
+  available: boolean;
+  asyncAvailable: boolean;
+  seenOptions: MobileSecureStoreOptions[];
+  rawEntries: Map<string, string>;
+} {
+  const rawEntries = new Map<string, string>();
+  const seenOptions: MobileSecureStoreOptions[] = [];
+  const state = {
+    available: options.available ?? true,
+    asyncAvailable: options.asyncAvailable ?? (options.available ?? true),
+    seenOptions,
+    rawEntries,
+    isAvailable(): boolean {
+      return state.available;
+    },
+    async isAvailableAsync(): Promise<boolean> {
+      return state.available && state.asyncAvailable;
+    },
+    getItem(key: string, opts: MobileSecureStoreOptions): string | null {
+      seenOptions.push(opts);
+      assert.equal(opts.keychainAccessible, MOBILE_KEYCHAIN_ACCESSIBILITY);
+      assert.match(key, /^[A-Za-z0-9._-]+$/);
+      return rawEntries.has(key) ? rawEntries.get(key)! : null;
+    },
+    setItem(key: string, value: string, opts: MobileSecureStoreOptions): void {
+      seenOptions.push(opts);
+      assert.equal(opts.keychainAccessible, MOBILE_KEYCHAIN_ACCESSIBILITY);
+      assert.match(key, /^[A-Za-z0-9._-]+$/);
+      rawEntries.set(key, value);
+    },
+    deleteItem(key: string, opts: MobileSecureStoreOptions): void {
+      seenOptions.push(opts);
+      assert.equal(opts.keychainAccessible, MOBILE_KEYCHAIN_ACCESSIBILITY);
+      assert.match(key, /^[A-Za-z0-9._-]+$/);
+      rawEntries.delete(key);
+    },
+  };
+  return state;
+}
+
+function createTestGoTrue(): GoTrueAuthPort {
+  let seq = 0;
+  return {
+    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
+      const u = new URL("/auth/v1/authorize", API_URL);
+      u.searchParams.set("provider", provider);
+      u.searchParams.set("redirect_to", redirectTo);
+      u.searchParams.set("code_challenge", codeChallenge);
+      u.searchParams.set("code_challenge_method", "S256");
+      u.searchParams.set("state", state);
+      return u.toString();
+    },
+    async exchangePkceCode({ code }) {
+      seq += 1;
+      const isCharlie = code.startsWith("charlie");
+      const isBob = code.startsWith("bob");
+      const userId = isCharlie
+        ? "00000000-0000-4000-8000-000000000003"
+        : isBob
+          ? "00000000-0000-4000-8000-000000000002"
+          : "00000000-0000-4000-8000-000000000001";
+      const email = isCharlie ? "charlie@example.test" : isBob ? "bob@example.test" : "alice@example.test";
+      const displayName = isCharlie ? "Charlie" : isBob ? "Bob" : "Alice";
+      const tokens: ShellSessionTokens = {
+        accessToken: fakeJwt({ sub: userId, session_id: `mob-sess-${seq}` }),
+        refreshToken: `mob-refresh-secret-${seq}`,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        user: { id: userId, email, displayName },
+      };
+      return tokens;
+    },
+    async verifyUser(accessToken) {
+      const payload = JSON.parse(Buffer.from(accessToken.split(".")[1]!, "base64url").toString("utf8")) as { sub: string };
+      return {
+        id: payload.sub,
+        email: payload.sub.endsWith("3")
+          ? "charlie@example.test"
+          : payload.sub.endsWith("2")
+            ? "bob@example.test"
+            : "alice@example.test",
+        displayName: payload.sub.endsWith("3") ? "Charlie" : payload.sub.endsWith("2") ? "Bob" : "Alice",
+      };
+    },
+    async refreshSession(refreshToken) {
+      return {
+        accessToken: fakeJwt({ sub: "00000000-0000-4000-8000-000000000001", session_id: "mob-refreshed" }),
+        refreshToken: `${refreshToken}-next`,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        user: { id: "00000000-0000-4000-8000-000000000001", email: "alice@example.test", displayName: "Alice" },
+      };
+    },
+    async signOutLocal() {
+      return { revoked: true };
+    },
+  };
+}
+
+class SpyMobileTransport implements EnvironmentTransportPort {
+  readRequests: TransportReadRequest[] = [];
+  commandRequests: TransportCommandRequest[] = [];
+  onDisconnectHook: ((reason: string) => Promise<void> | void) | null = null;
+  todosPayload: Record<string, unknown>[] = [];
+
+  getCapabilities(): EnvironmentCapabilities {
+    return {
+      supportsCloudWorkspaces: true,
+      supportsRealtimeSignals: true,
+      supportsLocalWorktrees: false,
+      supportsInlineDiffs: false,
+      supportsTerminal: false,
+      supportsAcpProviders: false,
+    };
+  }
+
+  async connect(): Promise<void> {}
+  async disconnect(reason = "manual"): Promise<void> {
+    if (this.onDisconnectHook) {
+      await this.onDisconnectHook(reason);
+    }
+  }
+
+  async read<T = Record<string, unknown>>(_pinned: PinnedAccountContext, req: TransportReadRequest): Promise<T> {
+    this.readRequests.push(req);
+    if (req.resource === "channels") {
+      return { channels: [{ id: "ch-general", name: "general", is_general: true }] } as T;
+    }
+    if (req.resource === "household" && req.payload?.tool === "todo_list") {
+      return { todos: this.todosPayload } as T;
+    }
+    if (req.resource === "files") {
+      return {
+        files: [{ id: "f-1", name: "diagram.svg", mime_type: "image/svg+xml", size_bytes: 120 }],
+      } as T;
+    }
+    return { items: [] } as T;
+  }
+
+  async command<T = Record<string, unknown>>(_pinned: PinnedAccountContext, req: TransportCommandRequest): Promise<T> {
+    this.commandRequests.push(req);
+    return { status: "committed", version: 2 } as T;
+  }
+
+  async subscribeWorkspaceSignals(): Promise<SubscriptionHandle> {
+    return { unsubscribe() {} };
+  }
+}
+
+test("Milestone A3 SecureStore hardening: AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY enforced, unavailable keystore fails closed, zero plaintext prefs leakage", async () => {
+  // 1. Unavailable sync-only SecureStore fails closed immediately in constructor.
+  const syncUnavailable = createFakeSecureStore({ available: false });
+  assert.throws(
+    () =>
+      new MobileSecureCredentialStore({
+        isAvailable: () => syncUnavailable.isAvailable(),
+        getItem: (k, o) => syncUnavailable.getItem(k, o),
+        setItem: (k, v, o) => syncUnavailable.setItem(k, v, o),
+        deleteItem: (k, o) => syncUnavailable.deleteItem(k, o),
+      }),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_unavailable",
+  );
+
+  // 2. Async keystore unavailability fails closed during verifyAvailability() and locks out subsequent access.
+  const asyncUnavailable = createFakeSecureStore({ available: true, asyncAvailable: false });
+  const asyncStore = new MobileSecureCredentialStore(asyncUnavailable);
+  await assert.rejects(
+    () => asyncStore.verifyAvailability(),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_unavailable",
+  );
+  assert.throws(
+    () => asyncStore.setItem("commonswarm:shell:v1:slot:abc:1", "secret"),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_unavailable",
+  );
+  assert.equal(asyncUnavailable.rawEntries.size, 0, "unavailable SecureStore must never persist tokens");
+
+  // 3. Available SecureStore encodes keys bijectively, passes AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY, and fails closed on mid-session degradation.
+  const k1 = encodeSecureStoreKey("commonswarm:shell:v1:slot:orig:login-1");
+  const k2 = encodeSecureStoreKey("commonswarm:shell:v1:slot:orig:login-2");
+  assert.notEqual(k1, k2);
+  assert.match(k1, /^[A-Za-z0-9._-]+$/);
+
+  const healthy = createFakeSecureStore({ available: true });
+  const credStore = new MobileSecureCredentialStore(healthy);
+  await credStore.verifyAvailability();
+  credStore.setItem("commonswarm:shell:v1:slot:orig:login-1", JSON.stringify({ refreshToken: "mob-rt-1" }));
+  assert.match(credStore.getItem("commonswarm:shell:v1:slot:orig:login-1") ?? "", /mob-rt-1/);
+  assert.ok(healthy.seenOptions.length >= 2);
+  assert.ok(healthy.seenOptions.every((o) => o.keychainAccessible === MOBILE_KEYCHAIN_ACCESSIBILITY));
+
+  // Mid-session degradation fails closed immediately.
+  healthy.available = false;
+  assert.throws(
+    () => credStore.getItem("commonswarm:shell:v1:slot:orig:login-1"),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_unavailable",
+  );
+  assert.throws(
+    () => credStore.setItem("commonswarm:shell:v1:slot:orig:login-2", "x"),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_unavailable",
+  );
+
+  // 4. Separate MobilePrefsStore rejects non-allowlisted / credential keys.
+  const prefs = new MobilePrefsStore(createMemoryKeyValueStorage());
+  assert.deepEqual(prefs.write({ theme: "dark", lastSurface: "todos" }), { theme: "dark", lastSurface: "todos" });
+  assert.throws(
+    () => prefs.write({ refreshToken: "never" }),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "forbidden_pref_key",
+  );
+  assert.throws(
+    () => prefs.write({ access_token: "never" }),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "forbidden_pref_key",
+  );
+});
+
+test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed HTTPS Universal Links preferred, negative OAuth & deep-link attacks rejected", async (t) => {
+  const secureStore = createFakeSecureStore();
+  let lastAuthorizeUrl = "";
+  let nextBrowserResult: MobileAuthSessionResult | null = null;
+  let memoryCachesCleared = 0;
+
+  const webBrowser: MobileWebBrowserPort = {
+    async openAuthSessionAsync(authorizeUrl, redirectUrl) {
+      lastAuthorizeUrl = authorizeUrl;
+      assert.equal(new URL(authorizeUrl).searchParams.get("redirect_to"), redirectUrl);
+      if (nextBrowserResult) {
+        const res = nextBrowserResult;
+        nextBrowserResult = null;
+        return res;
+      }
+      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      return { type: "success", url: `${redirectUrl}?code=alice-ok&state=${encodeURIComponent(state)}` };
+    },
+  };
+
+  let nowMs = 1_700_000_000_000;
+  const host = new MobileHost({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    secureStore,
+    webBrowser,
+    goTrue: createTestGoTrue(),
+    transport: new SpyMobileTransport(),
+    clearMemoryCaches: () => {
+      memoryCachesCleared += 1;
+    },
+    now: () => nowMs,
+  });
+  t.after(() => host.destroy());
+
+  await host.initialize();
+
+  // 1. Claimed HTTPS Universal Link / App Link preferred over custom scheme.
+  const signedIn = await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
+  assert.equal(signedIn.status, "signed_in");
+  assert.equal(signedIn.callbackMode, "claimed-https");
+  if (signedIn.status === "signed_in") {
+    assert.equal(signedIn.account.email, "alice@example.test");
+  }
+  assert.equal(new URL(lastAuthorizeUrl).searchParams.get("redirect_to"), MOBILE_CLAIMED_HTTPS_CALLBACK_URL);
+  assert.ok(memoryCachesCleared >= 1);
+
+  // Replaying the exact callback URL MUST fail closed (attempt consumed).
+  const usedState = new URL(lastAuthorizeUrl).searchParams.get("state")!;
+  await assert.rejects(
+    () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=alice-ok&state=${usedState}`),
+    (err: unknown) => err instanceof ShellAuthError && err.code === "no_outstanding_attempt",
+  );
+
+  // 2. Cancelled AND dismissed OAuth sessions BOTH immediately clear the matching outstanding
+  //    attempt so late/replayed callbacks fail closed instead of staying consumable until expiry.
+  for (const abortOutcome of [{ type: "cancel" as const }, { type: "dismiss" as const }]) {
+    nextBrowserResult = abortOutcome;
+    const aborted = await host.signInWithOAuth({ provider: "google", purpose: "add-account" });
+    assert.equal(aborted.status, "cancelled");
+    const abortedState = new URL(lastAuthorizeUrl).searchParams.get("state")!;
+    await assert.rejects(
+      () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=bob-${abortOutcome.type}&state=${abortedState}`),
+      (err: unknown) => err instanceof ShellAuthError && err.code === "no_outstanding_attempt",
+      `browser ${abortOutcome.type} MUST clear the outstanding OAuth attempt`,
+    );
+  }
+
+  // 3. Wrong callback endpoint (custom scheme delivered when attempt bound to claimed HTTPS) MUST fail closed.
+  const { attempt: claimedAttempt } = host.accounts.beginOAuthSignIn({
+    provider: "github",
+    purpose: "add-account",
+    callbackUrl: MOBILE_CLAIMED_HTTPS_CALLBACK_URL,
+  });
+  await assert.rejects(
+    () => host.handleIncomingUrl(`${MOBILE_CUSTOM_CALLBACK_URL}?code=bob-wrong-ep&state=${claimedAttempt.state}`),
+    (err: unknown) => err instanceof ShellAuthError && err.code === "callback_endpoint_mismatch",
+  );
+  // Wrong state MUST fail closed.
+  await assert.rejects(
+    () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=bob-wrong-state&state=not-matching`),
+    (err: unknown) => err instanceof ShellAuthError && err.code === "state_mismatch",
+  );
+  // Expired attempt MUST fail closed.
+  nowMs += 11 * 60_000;
+  await assert.rejects(
+    () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=bob-expired&state=${claimedAttempt.state}`),
+    (err: unknown) => err instanceof ShellAuthError && err.code === "attempt_expired",
+  );
+
+  // 4. Fallback to custom scheme ONLY when supportsClaimedHttpsLinks === false.
+  const customHost = new MobileHost({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    secureStore: createFakeSecureStore(),
+    webBrowser,
+    supportsClaimedHttpsLinks: false,
+    goTrue: createTestGoTrue(),
+    transport: new SpyMobileTransport(),
+  });
+  t.after(() => customHost.destroy());
+  const customRes = await customHost.signInWithOAuth({ provider: "github", purpose: "signed-out" });
+  assert.equal(customRes.status, "signed_in");
+  assert.equal(customRes.callbackMode, "custom-scheme");
+  assert.equal(new URL(lastAuthorizeUrl).searchParams.get("redirect_to"), MOBILE_CUSTOM_CALLBACK_URL);
+
+  // Different custom scheme with identical pathname MUST NOT collide with commonswarm://auth/callback!
+  const { attempt: customSchemeAttempt } = customHost.accounts.beginOAuthSignIn({
+    provider: "github",
+    purpose: "add-account",
+    callbackUrl: MOBILE_CUSTOM_CALLBACK_URL,
+  });
+  await assert.rejects(
+    () =>
+      customHost.accounts.completeOAuthCallback({
+        rawCallbackUrl: `evilscheme://other/callback?code=bad&state=${customSchemeAttempt.state}`,
+      }),
+    (err: unknown) => err instanceof ShellAuthError && err.code === "unregistered_callback",
+  );
+
+  // 5. Authorize URL validator enforces HTTPS + configured apiUrl origin + S256 PKCE.
+  assert.throws(
+    () => validateMobileAuthorizeUrl("http://api.commonswarm.com/auth/v1/authorize?code_challenge=a&code_challenge_method=S256&state=b", host.config),
+    (err: unknown) => err instanceof MobileAuthSecurityError && err.code === "insecure_authorize_url",
+  );
+  assert.throws(
+    () => validateMobileAuthorizeUrl("https://evil.example/auth/v1/authorize?code_challenge=a&code_challenge_method=S256&state=b", host.config),
+    (err: unknown) => err instanceof MobileAuthSecurityError && err.code === "untrusted_authorize_origin",
+  );
+
+  // 6. Strict deep-link allowlist: /auth/callback, /invite, /app only; reject secret params, fragments, traversal, untrusted origins/schemes.
+  const okApp = parseMobileDeepLink("https://commonswarm.com/app?workspace=ws-1&surface=todos&utm_source=stripme");
+  assert.deepEqual(okApp, { route: "app", workspaceId: "ws-1", surface: "todos", transport: "claimed-https" });
+  const okInvite = parseMobileDeepLink("commonswarm://invite/inv-example-token");
+  assert.deepEqual(okInvite, { route: "invite", inviteToken: "inv-example-token", transport: "custom-scheme" });
+
+  const rejectedLinks: Array<[string, RegExp]> = [
+    ["https://evil.example/auth/callback?code=a&state=b", /untrusted_deep_link_origin/],
+    ["http://commonswarm.com/app?workspace=ws-1", /disallowed_scheme/],
+    ["javascript:alert(1)", /disallowed_scheme/],
+    ["file:///etc/passwd", /disallowed_scheme/],
+    ["https://user:pass@commonswarm.com/app", /embedded_credentials/],
+    ["https://commonswarm.com/settings/danger", /disallowed_route/],
+    ["commonswarm://exec/whoami", /disallowed_route/],
+    ["https://commonswarm.com/app/../auth/callback?code=a&state=b", /path_traversal/],
+    ["https://commonswarm.com/app/%2e%2e/auth/callback", /path_traversal/],
+    ["https://commonswarm.com/auth/callback#access_token=stolen", /forbidden_bearer_fragment/],
+    ["https://commonswarm.com/auth/callback#token_hash=stolen", /forbidden_bearer_fragment/],
+    ["https://commonswarm.com/auth/callback?token_hash=stolen", /forbidden_callback_param/],
+    ["https://commonswarm.com/auth/callback?code=a&state=b&type=recovery", /forbidden_callback_type/],
+    ["https://commonswarm.com/app?workspace=ws-1&access_token=leak", /forbidden_query_secret/],
+    ["https://commonswarm.com/app?workspace=ws-1&refresh_token=leak", /forbidden_query_secret/],
+    ["https://commonswarm.com/invite/inv-example-token#secret=1", /forbidden_fragment/],
+  ];
+  for (const [badUrl, expectedCode] of rejectedLinks) {
+    assert.throws(
+      () => parseMobileDeepLink(badUrl),
+      (err: unknown) => err instanceof MobileDeepLinkSecurityError && expectedCode.test(err.code),
+      `Expected deep link to fail closed: ${badUrl}`,
+    );
+  }
+});
+
+test("Milestone A3 untrusted file classification & opaque-wake push notification fencing", async (t) => {
+  // 1. Untrusted files (FILE_CONTENT_WARNING): raster/plain text allowed ONLY when bytes don't sniff as active markup; SVG/HTML/PDF/polyglots forced to OS share sheet.
+  const validPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const okPng = classifyMobileFilePreview({
+    name: "photo.png",
+    declaredMimeType: "image/png",
+    bytes: validPngBytes,
+    downloadUrl: "https://r2.commonswarm.com/signed/photo.png",
+  });
+  assert.equal(okPng.mode, "inline-raster");
+  assert.equal(okPng.warning, FILE_CONTENT_WARNING);
+
+  const okText = classifyMobileFilePreview({
+    name: "notes.md",
+    declaredMimeType: "text/markdown",
+    bytes: new TextEncoder().encode("# Meeting notes\n- Action item"),
+  });
+  assert.equal(okText.mode, "inline-text");
+  assert.equal(okText.warning, FILE_CONTENT_WARNING);
+
+  // SVG declared honestly -> OS share sheet with warning.
+  const svgDecision = classifyMobileFilePreview({
+    name: "diagram.svg",
+    declaredMimeType: "image/svg+xml",
+    bytes: new TextEncoder().encode("<svg onload='alert(1)'></svg>"),
+  });
+  assert.equal(svgDecision.mode, "os-share-sheet");
+  assert.equal(svgDecision.warning, FILE_CONTENT_WARNING);
+
+  // Polyglot HTML disguised as image/png -> forced to OS share sheet!
+  const spoofedPng = classifyMobileFilePreview({
+    name: "avatar.png",
+    declaredMimeType: "image/png",
+    bytes: new TextEncoder().encode("<!doctype html><script>alert(1)</script>"),
+  });
+  assert.equal(spoofedPng.mode, "os-share-sheet");
+  assert.equal(spoofedPng.warning, FILE_CONTENT_WARNING);
+
+  // HTML disguised as text/plain -> forced to OS share sheet!
+  const spoofedText = classifyMobileFilePreview({
+    name: "readme.txt",
+    declaredMimeType: "text/plain",
+    bytes: new TextEncoder().encode("<html><body>phish</body></html>"),
+  });
+  assert.equal(spoofedText.mode, "os-share-sheet");
+  assert.equal(spoofedText.warning, FILE_CONTENT_WARNING);
+
+  // Non-HTTPS download URL fails closed.
+  assert.throws(() =>
+    classifyMobileFilePreview({
+      name: "photo.png",
+      declaredMimeType: "image/png",
+      downloadUrl: "http://r2.commonswarm.com/signed/photo.png",
+    }),
+  );
+
+  // 2. Opaque push wake strips stray body/token fields and fetches ONLY under matching pinned workspace.
+  const strippedWake = parseOpaqueWakePayload({
+    kind: "workspace_wake",
+    workspaceId: "ws-active",
+    conversationId: "conv-1",
+    wakeId: "wake-99",
+    body: "SHOULD NEVER SURFACE FROM PUSH",
+    accessToken: "leaked",
+  });
+  assert.deepEqual(strippedWake, {
+    kind: "workspace_wake",
+    workspaceId: "ws-active",
+    conversationId: "conv-1",
+    wakeId: "wake-99",
+  });
+  assert.equal("body" in strippedWake, false);
+  assert.throws(
+    () => parseOpaqueWakePayload({ kind: "message_preview", workspaceId: "ws-active" }),
+    (err: unknown) => err instanceof MobilePushSecurityError && err.code === "unsupported_wake_kind",
+  );
+
+  const transport = new SpyMobileTransport();
+  const webBrowser: MobileWebBrowserPort = {
+    async openAuthSessionAsync(authorizeUrl, redirectUrl) {
+      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      return { type: "success", url: `${redirectUrl}?code=alice-push&state=${encodeURIComponent(state)}` };
+    },
+  };
+  const host = new MobileHost({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    secureStore: createFakeSecureStore(),
+    webBrowser,
+    goTrue: createTestGoTrue(),
+    transport,
+  });
+  t.after(() => host.destroy());
+
+  // Unauthenticated wake triggers ZERO reads.
+  const unauthWake = await host.handleOpaquePushWake({ workspaceId: "ws-active" });
+  assert.equal(unauthWake.fetched, false);
+  assert.equal(unauthWake.reason, "unauthenticated");
+  assert.equal(transport.readRequests.length, 0);
+
+  await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
+  await host.selectWorkspace("ws-active");
+  const readsAfterSelect = transport.readRequests.length;
+
+  // Non-active workspace wake triggers ZERO cross-workspace reads.
+  const otherWsWake = await host.handleOpaquePushWake({ workspaceId: "ws-other" });
+  assert.equal(otherWsWake.fetched, false);
+  assert.equal(otherWsWake.reason, "non_active_workspace");
+  assert.equal(transport.readRequests.length, readsAfterSelect);
+
+  // Matching active workspace wake triggers direct cloud fetch from api.commonswarm.com!
+  const activeWake = await host.handleOpaquePushWake({ workspaceId: "ws-active", wakeId: "w-1" });
+  assert.equal(activeWake.fetched, true);
+  assert.ok(transport.readRequests.length > readsAfterSelect);
+});
+
+test("Milestone A3 interleaving regression & Phase A parity (closing Swift F-06/F-05 gaps), Expo ATS/App Links manifest, and trademark hygiene", async (t) => {
+  const secureStore = createFakeSecureStore();
+  const transport = new SpyMobileTransport();
+  transport.todosPayload = [
+    {
+      todo_id: "todo-approval-1",
+      title: "Approve production deploy",
+      kind: "approval",
+      state: "open",
+      version: 3,
+      origin_placement: "group_dm",
+      decision_status: null,
+    },
+    {
+      todo_id: "todo-task-1",
+      title: "Draft quarterly notes",
+      kind: "task",
+      state: "open",
+      version: 4,
+      origin_placement: "dm",
+    },
+    {
+      todo_id: "todo-offer-1",
+      title: "Review vendor offer",
+      kind: "task",
+      state: "open",
+      version: 1,
+      origin_placement: "channel",
+      assigned_to: { kind: "human", user_id: "00000000-0000-4000-8000-000000000001" },
+      offer: {
+        status: "pending",
+        terms_summary: "Detailed scope requires full read",
+        has_prerequisites: true,
+        prerequisites: [{ label: "Security audit signed off", satisfied: false }],
+      },
+    },
+  ];
+
+  let cacheCleared = 0;
+  const baseLocks = createInProcessLockPort();
+  let onLockWaitHook: ((name: string) => Promise<void> | void) | null = null;
+  const instrumentedLocks: ExclusiveLockPort = {
+    async request<T>(name: string, fn: () => Promise<T>): Promise<T> {
+      if (onLockWaitHook) {
+        await onLockWaitHook(name);
+      }
+      return baseLocks.request(name, fn);
+    },
+  };
+
+  let nextCode = "alice-1";
+  const webBrowser: MobileWebBrowserPort = {
+    async openAuthSessionAsync(authorizeUrl, redirectUrl) {
+      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      return { type: "success", url: `${redirectUrl}?code=${nextCode}&state=${encodeURIComponent(state)}` };
+    },
+  };
+
+  const host = new MobileHost({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    secureStore,
+    webBrowser,
+    goTrue: createTestGoTrue(),
+    transport,
+    locks: instrumentedLocks,
+    clearImageAndHttpCaches: () => {
+      cacheCleared += 1;
+    },
+  });
+  t.after(() => host.destroy());
+
+  // Sign in Alice.
+  const aliceRes = await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
+  assert.equal(aliceRes.status, "signed_in");
+  assert.ok(aliceRes.status === "signed_in");
+  const alice = aliceRes.account;
+
+  // 1. selectWorkspace races with concurrent OAuth promotion of Bob during disconnect teardown.
+  const { attempt: bobAttempt } = host.accounts.beginOAuthSignIn({
+    provider: "github",
+    purpose: "add-account",
+    callbackUrl: MOBILE_CLAIMED_HTTPS_CALLBACK_URL,
+  });
+  let enteredWsDisconnect!: () => void;
+  const wsDisconnectEntered = new Promise<void>((resolve) => {
+    enteredWsDisconnect = resolve;
+  });
+  let releaseWsDisconnect!: () => void;
+  const wsDisconnectGate = new Promise<void>((resolve) => {
+    releaseWsDisconnect = resolve;
+  });
+  transport.onDisconnectHook = async (reason) => {
+    if (reason === "workspace_switch") {
+      enteredWsDisconnect();
+      await wsDisconnectGate;
+    }
+  };
+
+  const wsRace = host.selectWorkspace("ws-alice-stale");
+  await wsDisconnectEntered;
+
+  const bobDone = await host.handleIncomingUrl(
+    `${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=bob-2&state=${bobAttempt.state}`,
+  );
+  assert.equal(bobDone.route, "auth-callback");
+  assert.ok(bobDone.route === "auth-callback");
+  const bob = bobDone.account;
+  assert.equal(host.accounts.getActiveAccount()?.loginId, bob.loginId);
+
+  releaseWsDisconnect();
+  transport.onDisconnectHook = null;
+
+  await assert.rejects(
+    () => wsRace,
+    (err: unknown) => err instanceof ShellAuthError && err.code === "stale_context",
+  );
+  assert.equal(host.accounts.getActiveAccount()?.loginId, bob.loginId);
+  assert.equal(host.accounts.getActiveWorkspaceId(), null, "Alice's workspace must NEVER bleed into Bob's view");
+
+  // 2. switchAccount races with registry lock wait.
+  nextCode = "charlie-3";
+  const charlieRes = await host.signInWithOAuth({ provider: "google", purpose: "add-account" });
+  assert.equal(charlieRes.status, "signed_in");
+  assert.ok(charlieRes.status === "signed_in");
+  const charlie = charlieRes.account;
+
+  const expectedRegistryLock = shellRegistryLockName(host.accounts.originHash);
+  let enteredRegLock!: () => void;
+  const regLockEntered = new Promise<void>((resolve) => {
+    enteredRegLock = resolve;
+  });
+  let releaseRegLock!: () => void;
+  const regLockGate = new Promise<void>((resolve) => {
+    releaseRegLock = resolve;
+  });
+  let interceptedReg = false;
+  onLockWaitHook = async (name) => {
+    if (!interceptedReg && name === expectedRegistryLock) {
+      interceptedReg = true;
+      enteredRegLock();
+      await regLockGate;
+    }
+  };
+
+  const switchRace = host.switchAccount(alice.loginId);
+  await regLockEntered;
+  onLockWaitHook = null;
+  await host.accounts.switchAccount(bob.loginId);
+  releaseRegLock();
+
+  await assert.rejects(
+    () => switchRace,
+    (err: unknown) => err instanceof ShellAuthError && err.code === "stale_context",
+  );
+  assert.equal(host.accounts.getActiveAccount()?.loginId, bob.loginId);
+
+  // 3. signOut races with slot-lock wait (zero account removal, zero image/HTTP cache clear!).
+  const expectedBobSlotLock = shellSlotLockName(host.accounts.originHash, bob.loginId);
+  let enteredSlotLock!: () => void;
+  const slotLockEntered = new Promise<void>((resolve) => {
+    enteredSlotLock = resolve;
+  });
+  let releaseSlotLock!: () => void;
+  const slotLockGate = new Promise<void>((resolve) => {
+    releaseSlotLock = resolve;
+  });
+  let interceptedSlot = false;
+  onLockWaitHook = async (name) => {
+    if (!interceptedSlot && name === expectedBobSlotLock) {
+      interceptedSlot = true;
+      enteredSlotLock();
+      await slotLockGate;
+    }
+  };
+
+  const signOutRace = host.signOut(bob.loginId);
+  await slotLockEntered;
+  onLockWaitHook = null;
+  host.accounts.setActiveWorkspace("ws-bob-fresh");
+  releaseSlotLock();
+
+  await assert.rejects(
+    () => signOutRace,
+    (err: unknown) => err instanceof ShellAuthError && err.code === "stale_context",
+  );
+  assert.equal(cacheCleared, 0, "stale signOut refusal must not clear image/HTTP caches");
+  assert.equal(host.accounts.getAccounts().length, 3);
+  assert.equal(host.accounts.getActiveAccount()?.loginId, bob.loginId);
+
+  // 4. Phase A parity via shared WorkspaceController (explicitly closing legacy Swift F-06/F-05 gaps).
+  await host.switchAccount(alice.loginId);
+  await host.selectWorkspace("ws-home");
+  const state = host.controller.getState();
+  assert.equal(state.todos.length, 3);
+  const approvalTodo = state.todos.find((x) => x.todoId === "todo-approval-1")!;
+  assert.equal(approvalTodo.kind, "approval");
+  assert.equal(approvalTodo.placement, "group_dm");
+
+  // Approval todo decides explicitly via household_todo_decide with base_version (human decision path).
+  await host.controller.decideApproval(approvalTodo, "approve", "Verified checks");
+  const decideCmd = transport.commandRequests.find((c) => c.command.kind === "household_todo_decide");
+  assert.ok(decideCmd, "household_todo_decide command must be sent for approval todos");
+  assert.equal(decideCmd.command.decision, "approve");
+  assert.equal(decideCmd.command.base_version, 3);
+
+  // Starting a task todo always sends F-09 base_version via household_tool todo_start.
+  const taskTodo = state.todos.find((x) => x.todoId === "todo-task-1")!;
+  assert.equal(taskTodo.placement, "dm");
+  await host.controller.startTodo(taskTodo);
+  const startCmd = transport.commandRequests.find(
+    (c) => c.command.kind === "household_tool" && c.command.tool === "todo_start",
+  );
+  assert.ok(startCmd, "todo_start command must be sent");
+  assert.equal((startCmd.command.arguments as Record<string, unknown>).base_version, 4);
+
+  // Brain link parsing reuses canonical BRAIN_SLUG_SEPARATORS.
+  assert.ok(BRAIN_SLUG_SEPARATORS.length > 0);
+  const sampleTopic = `ops${BRAIN_SLUG_SEPARATORS[0]}runbook`;
+  const segs = brainLinkSegments(`See ${sampleTopic} now`, [sampleTopic]);
+  assert.ok(segs.some((s) => s.topic === sampleTopic));
+
+  // Sign-out-all wipes SecureStore accounts & clears image/HTTP caches.
+  await host.signOutAll();
+  assert.equal(cacheCleared, 1);
+  assert.equal(host.accounts.getAccounts().length, 0);
+
+  // 5. Expo app.json manifest enforces ATS/cleartext-free transport, Universal Links & App Links, and brand hygiene.
+  const appJson = JSON.parse(readFileSync(join(SHELL_ROOT, "apps/mobile/app.json"), "utf8")) as {
+    expo: {
+      scheme: string;
+      ios: { bundleIdentifier: string; associatedDomains: string[]; infoPlist: { NSAppTransportSecurity: { NSAllowsArbitraryLoads: boolean } } };
+      android: { package: string; usesCleartextTraffic: boolean; intentFilters: Array<{ autoVerify: boolean; data: Array<{ scheme: string; host: string; pathPrefix: string }> }> };
+    };
+  };
+  assert.equal(appJson.expo.scheme, MOBILE_CUSTOM_SCHEME);
+  assert.equal(appJson.expo.ios.bundleIdentifier, MOBILE_BUNDLE_ID);
+  assert.deepEqual(appJson.expo.ios.associatedDomains, ["applinks:commonswarm.com"]);
+  assert.equal(appJson.expo.ios.infoPlist.NSAppTransportSecurity.NSAllowsArbitraryLoads, false);
+  assert.equal(appJson.expo.android.package, MOBILE_BUNDLE_ID);
+  assert.equal(appJson.expo.android.usesCleartextTraffic, false);
+  assert.equal(appJson.expo.android.intentFilters[0]!.autoVerify, true);
+  assert.deepEqual(
+    appJson.expo.android.intentFilters[0]!.data.map((d) => d.pathPrefix),
+    ["/auth/callback", "/invite", "/app"],
+  );
+
+  // 6. Plain-text attribution + full shell/ trademark hygiene check.
+  assert.match(SHELL_OPEN_SOURCE_ATTRIBUTION.statement, /not affiliated with/i);
+  const hygiene = checkShellTrademarkHygiene(SHELL_ROOT);
+  assert.equal(hygiene.ok, true, `Hygiene violations: ${JSON.stringify(hygiene.violations)}`);
+  assert.ok(charlie.loginId.length > 0);
+});
+
+test("Milestone A3 production Expo wiring: registered index.ts entry, expo-secure-store/WebBrowser/Linking native adapters, dismiss clearing, and async delete flush", async (t) => {
+  // 1. Verify production entry point & native SDK bindings in source tree.
+  const pkgJson = JSON.parse(readFileSync(join(SHELL_ROOT, "apps/mobile/package.json"), "utf8")) as {
+    main: string;
+    dependencies: Record<string, string>;
+  };
+  assert.equal(pkgJson.main, "index.ts");
+  assert.ok(pkgJson.dependencies["expo"]);
+  assert.ok(pkgJson.dependencies["expo-secure-store"]);
+  assert.ok(pkgJson.dependencies["expo-web-browser"]);
+  assert.ok(pkgJson.dependencies["expo-linking"]);
+  assert.ok(pkgJson.dependencies["expo-constants"]);
+
+  const entrySrc = readFileSync(join(SHELL_ROOT, "apps/mobile/index.ts"), "utf8");
+  assert.match(entrySrc, /registerRootComponent\s*\(\s*MobileApp\s*\)/);
+
+  const nativeAdaptersSrc = readFileSync(join(SHELL_ROOT, "apps/mobile/src/native-adapters.ts"), "utf8");
+  assert.match(nativeAdaptersSrc, /from\s+"expo-secure-store"/);
+  assert.match(nativeAdaptersSrc, /from\s+"expo-web-browser"/);
+  assert.match(nativeAdaptersSrc, /from\s+"expo-linking"/);
+  assert.match(nativeAdaptersSrc, /from\s+"expo-constants"/);
+
+  const appSrc = readFileSync(join(SHELL_ROOT, "apps/mobile/src/App.tsx"), "utf8");
+  assert.match(appSrc, /createProductionMobileHost/);
+  assert.match(appSrc, /attachLinkingListener/);
+
+  // 2. Exercise createExpoSecureStorePort against real expo-secure-store numeric accessibility constant & async deleteItemAsync.
+  const ACCESS_CONSTANT = 2; // numeric expo-secure-store AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY
+  const nativeMap = new Map<string, string>();
+  const seenAccessibility: number[] = [];
+  let deletedAsyncCount = 0;
+  let availableFlag = true;
+  const mockExpoSecureStore: ExpoSecureStoreModuleLike = {
+    AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: ACCESS_CONSTANT,
+    async isAvailableAsync() {
+      return availableFlag;
+    },
+    getItem(key, opts) {
+      seenAccessibility.push(opts?.keychainAccessible ?? -1);
+      return nativeMap.has(key) ? nativeMap.get(key)! : null;
+    },
+    setItem(key, value, opts) {
+      seenAccessibility.push(opts?.keychainAccessible ?? -1);
+      nativeMap.set(key, value);
+    },
+    async deleteItemAsync(key, opts) {
+      seenAccessibility.push(opts?.keychainAccessible ?? -1);
+      await Promise.resolve();
+      nativeMap.delete(key);
+      deletedAsyncCount += 1;
+    },
+  };
+
+  const expoSecurePort = createExpoSecureStorePort(mockExpoSecureStore);
+  // Before isAvailableAsync() runs, SecureStore MUST fail closed.
+  assert.equal(expoSecurePort.isAvailable(), false);
+  const preVerifyCreds = new MobileSecureCredentialStore(expoSecurePort);
+  assert.throws(
+    () => preVerifyCreds.getItem("commonswarm:shell:v1:accounts:test"),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_unavailable",
+  );
+
+  // 3. Exercise createExpoWebBrowserPort + createExpoLinkingPort + resolveExpoPublicConfig end-to-end inside MobileHost.
+  const cfg = resolveExpoPublicConfig(
+    { expoConfig: { extra: { apiUrl: API_URL, mcpOrigin: "https://mcp.commonswarm.com" } } },
+    { EXPO_PUBLIC_SUPABASE_ANON_KEY: ANON_KEY },
+  );
+  assert.equal(cfg.apiUrl, API_URL);
+  assert.throws(
+    () =>
+      resolveExpoPublicConfig(
+        { expoConfig: { extra: { apiUrl: API_URL } } },
+        { EXPO_PUBLIC_SUPABASE_ANON_KEY: fakeJwt({ role: "service_role", ref: "commonswarm" }) },
+      ),
+    /service_role/i,
+  );
+
+  let nextBrowserType: "success" | "dismiss" = "success";
+  let lastOpenedAuthorize = "";
+  const expoWebBrowserPort = createExpoWebBrowserPort({
+    async openAuthSessionAsync(url, redirectUrl) {
+      lastOpenedAuthorize = url;
+      const state = new URL(url).searchParams.get("state")!;
+      if (nextBrowserType === "dismiss") {
+        return { type: "dismiss" };
+      }
+      return { type: "success", url: `${redirectUrl}?code=alice-expo&state=${encodeURIComponent(state)}` };
+    },
+  });
+
+  let urlListener: ((ev: { url: string }) => void) | null = null;
+  let initialCleared = false;
+  let removedListener = false;
+  const expoLinkingPort = createExpoLinkingPort({
+    async getInitialURL() {
+      return "https://commonswarm.com/app?workspace=ws-init&surface=todos";
+    },
+    addEventListener(_type, handler) {
+      urlListener = handler;
+      return {
+        remove() {
+          removedListener = true;
+          urlListener = null;
+        },
+      };
+    },
+    clearInitialURL() {
+      initialCleared = true;
+    },
+    async openURL() {
+      return true;
+    },
+  });
+
+  // External openURL refuses cleartext http:// and javascript:.
+  await assert.rejects(() => expoLinkingPort.openURL!("http://commonswarm.com/docs"));
+  await assert.rejects(() => expoLinkingPort.openURL!("javascript:alert(1)"));
+
+  const host = new MobileHost({
+    config: cfg,
+    secureStore: expoSecurePort,
+    webBrowser: expoWebBrowserPort,
+    goTrue: createTestGoTrue(),
+    transport: new SpyMobileTransport(),
+  });
+  t.after(() => host.destroy());
+
+  await host.initialize();
+  assert.equal(expoSecurePort.isAvailable(), true);
+
+  const handledOutcomes: MobileDeepLinkOutcome[] = [];
+  const rejectedUrls: string[] = [];
+  const detach = await host.attachLinkingListener(expoLinkingPort, {
+    onHandled: (o) => handledOutcomes.push(o),
+    onRejected: (_err, raw) => rejectedUrls.push(raw),
+  });
+  assert.equal(initialCleared, true, "initial deep link URL must be cleared immediately after dispatch");
+  assert.deepEqual(handledOutcomes, [{ route: "app", workspaceId: "ws-init", surface: "todos" }]);
+
+  // Live untrusted deep link arriving via expo-linking is rejected cleanly.
+  urlListener!({ url: "https://evil.example/auth/callback?code=evil&state=x" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(rejectedUrls, ["https://evil.example/auth/callback?code=evil&state=x"]);
+
+  // Full OAuth sign-in via expo-web-browser persists encrypted slot using numeric AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY.
+  const signInRes = await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
+  assert.equal(signInRes.status, "signed_in");
+  assert.ok(nativeMap.size >= 2);
+  assert.ok(seenAccessibility.length > 0 && seenAccessibility.every((v) => v === ACCESS_CONSTANT));
+
+  // Browser `dismiss` clears the matching outstanding attempt immediately.
+  nextBrowserType = "dismiss";
+  const dismissed = await host.signInWithOAuth({ provider: "google", purpose: "add-account" });
+  assert.equal(dismissed.status, "cancelled");
+  const dismissedState = new URL(lastOpenedAuthorize).searchParams.get("state")!;
+  await assert.rejects(
+    () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=bob-dismiss&state=${dismissedState}`),
+    (err: unknown) => err instanceof ShellAuthError && err.code === "no_outstanding_attempt",
+  );
+
+  // Sign-out awaits expo-secure-store deleteItemAsync via flushPendingDeletes() before resolving!
+  await host.signOut();
+  assert.ok(deletedAsyncCount >= 1, "signOut must flush native deleteItemAsync before resolving");
+  assert.equal(host.accounts.getAccounts().length, 0);
+
+  // Unavailable keystore during initialize fails closed cleanly.
+  availableFlag = false;
+  const unavailableHost = new MobileHost({
+    config: cfg,
+    secureStore: createExpoSecureStorePort(mockExpoSecureStore),
+    webBrowser: expoWebBrowserPort,
+    goTrue: createTestGoTrue(),
+    transport: new SpyMobileTransport(),
+  });
+  t.after(() => unavailableHost.destroy());
+  await assert.rejects(
+    () => unavailableHost.initialize(),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_unavailable",
+  );
+
+  detach();
+  assert.equal(removedListener, true);
+});
+
+test("Milestone A3 native delete failure regression: rejected deleteItemAsync while remote logout is pending is observed immediately, retained until flush reports/retries, and never silently succeeds", async (t) => {
+  const ACCESS_CONSTANT = 2;
+  const nativeMap = new Map<string, string>();
+  let failDeletes = true;
+  let deleteAttempts = 0;
+
+  let deleteFailedFirstTime!: () => void;
+  const firstDeleteRejected = new Promise<void>((resolve) => {
+    deleteFailedFirstTime = resolve;
+  });
+
+  const failingSecureStore: ExpoSecureStoreModuleLike = {
+    AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: ACCESS_CONSTANT,
+    async isAvailableAsync() {
+      return true;
+    },
+    getItem(key) {
+      return nativeMap.has(key) ? nativeMap.get(key)! : null;
+    },
+    setItem(key, value) {
+      nativeMap.set(key, value);
+    },
+    async deleteItemAsync(key) {
+      deleteAttempts += 1;
+      if (failDeletes) {
+        if (deleteAttempts === 1) {
+          queueMicrotask(() => deleteFailedFirstTime());
+        }
+        throw new Error("OS keychain locked during delete");
+      }
+      nativeMap.delete(key);
+    },
+  };
+
+  let releaseRemoteLogout!: () => void;
+  const remoteLogoutGate = new Promise<void>((resolve) => {
+    releaseRemoteLogout = resolve;
+  });
+  let remoteLogoutStarted!: () => void;
+  const remoteLogoutEntered = new Promise<void>((resolve) => {
+    remoteLogoutStarted = resolve;
+  });
+
+  const baseGoTrue = createTestGoTrue();
+  const slowLogoutGoTrue: GoTrueAuthPort = {
+    ...baseGoTrue,
+    async signOutLocal() {
+      remoteLogoutStarted();
+      await remoteLogoutGate;
+      return { revoked: true };
+    },
+  };
+
+  const unhandledRejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+
+  const webBrowser = createExpoWebBrowserPort({
+    async openAuthSessionAsync(url, redirectUrl) {
+      const state = new URL(url).searchParams.get("state")!;
+      return { type: "success", url: `${redirectUrl}?code=alice-del&state=${encodeURIComponent(state)}` };
+    },
+  });
+
+  let cacheCleared = 0;
+  const host = new MobileHost({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    secureStore: createExpoSecureStorePort(failingSecureStore),
+    webBrowser,
+    goTrue: slowLogoutGoTrue,
+    transport: new SpyMobileTransport(),
+    clearImageAndHttpCaches: () => {
+      cacheCleared += 1;
+    },
+  });
+  t.after(() => host.destroy());
+
+  await host.initialize();
+  await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
+  assert.ok(nativeMap.size >= 2);
+
+  // Start signOut: deleteItemAsync rejects IMMEDIATELY while remote signOutLocal is still pending!
+  const signOutPromise = host.signOut();
+  await Promise.all([remoteLogoutEntered, firstDeleteRejected]);
+  // Give the microtask/macrotask queue a full turn to catch any unhandled rejection while logout is pending.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(unhandledRejections.length, 0, "native deleteItemAsync failure while remote logout is pending must NEVER cause an unhandled rejection");
+
+  // Release remote logout: flushPendingDeletes retries once, still fails, retains the failure, and throws!
+  releaseRemoteLogout();
+  await assert.rejects(
+    () => signOutPromise,
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_delete_failed",
+  );
+  assert.equal(cacheCleared, 0, "failed secure deletion must not report clean sign-out completion");
+  assert.equal(deleteAttempts, 2, "initial failed delete + one flush retry");
+
+  // Calling flushPendingDeletes again while still failing MUST still fail (failure retained!).
+  await assert.rejects(
+    () => host.credentials.flushPendingDeletes(),
+    (err: unknown) => err instanceof MobileStorageSecurityError && err.code === "secure_store_delete_failed",
+  );
+  assert.equal(deleteAttempts, 3);
+
+  // Once OS keystore recovers, flushPendingDeletes retries the retained deletion and succeeds cleanly!
+  failDeletes = false;
+  await host.credentials.flushPendingDeletes();
+  assert.equal(deleteAttempts, 4);
+  // Subsequent flush is now a clean no-op (zero retained failures).
+  await host.credentials.flushPendingDeletes();
+  assert.equal(deleteAttempts, 4);
+  assert.equal(unhandledRejections.length, 0);
+});
+
+test("Phase C mobile store config: eas.json has development/preview/production profiles, HTTPS-only URLs, and zero embedded secrets", () => {
+  const raw = readFileSync(join(SHELL_ROOT, "apps/mobile/eas.json"), "utf8");
+  const eas = JSON.parse(raw) as {
+    cli: { version: string; appVersionSource: string };
+    build: Record<string, { env?: Record<string, string>; autoIncrement?: boolean; android?: { buildType?: string } }>;
+    submit: { production: { ios: Record<string, unknown>; android: { track: string } } };
+  };
+  assert.equal(eas.cli.appVersionSource, "remote");
+  for (const profile of ["development", "preview", "production"]) {
+    const p = eas.build[profile];
+    assert.ok(p, `eas.json missing build.${profile}`);
+    assert.equal(p.env?.EXPO_PUBLIC_SUPABASE_URL, "https://api.commonswarm.com");
+    assert.equal(p.env?.EXPO_PUBLIC_MCP_ORIGIN, "https://mcp.commonswarm.com");
+    assert.equal(p.env?.EXPO_PUBLIC_SUPABASE_ANON_KEY, undefined, "anon key stays injected at build time, not hardcoded");
+  }
+  assert.equal(eas.build.production.autoIncrement, true);
+  assert.equal(eas.build.production.android?.buildType, "app-bundle");
+  assert.equal(eas.submit.production.android.track, "internal");
+  assert.deepEqual(eas.submit.production.ios, {}, "eas.json must never hardcode Apple IDs, Team IDs, or ASC app IDs");
+  assert.doesNotMatch(raw, /serviceAccountKeyPath|appleId|ascAppId|appleTeamId|service_role|BEGIN PRIVATE KEY/i);
+});

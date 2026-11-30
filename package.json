@@ -1,0 +1,50 @@
+{
+  "name": "commonswarm",
+  "version": "0.1.112",
+  "description": "Open-source shared workspace for people and AI agents — web, desktop, mobile, CLI, MCP, and self-hostable backend.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yulanventures/commonswarm-app.git"
+  },
+  "homepage": "https://commonswarm.com",
+  "bin": {
+    "cswarm": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "prebuild": "rm -rf dist",
+    "postbuild": "chmod 755 dist/cli.js",
+    "build:command-core": "esbuild src/protocol/index.ts --bundle --format=esm --platform=neutral --target=es2022 --external:node:crypto --banner:js='// GENERATED from src/protocol/index.ts; do not hand-edit.' --outfile=supabase/functions/_shared/protocol.js",
+    "shell:test": "npm --prefix shell test",
+    "shell:build:web": "pnpm --prefix shell --filter @commonswarm/shell-web run build",
+    "shell:typecheck:desktop": "pnpm --prefix shell --filter @commonswarm/shell-desktop run typecheck",
+    "shell:typecheck:mobile": "pnpm --prefix shell --filter @commonswarm/shell-mobile run typecheck",
+    "shell:check:hygiene": "npm --prefix shell run check:hygiene",
+    "shell:check:upstream": "npm --prefix shell run check:upstream",
+    "oauth:test": "npm --prefix services/mcp-auth test",
+    "db:start": "supabase start",
+    "db:stop": "supabase stop",
+    "db:reset": "supabase db reset --local",
+    "db:migrate": "supabase migration up --local"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@supabase/supabase-js": "^2.110.8",
+    "@types/node": "^25.5.0",
+    "postgres": "^3.4.9",
+    "typescript": "^6.0.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.1",
+    "tsx": "^4.21.0"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@commonswarm/shell-desktop",
+  "version": "0.1.0",
+  "description": "CommonSwarm Desktop shell",
+  "author": "CommonSwarm",
+  "private": true,
+  "type": "module",
+  "main": "dist/electron-entry.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "package:unsigned": "node scripts/package-unsigned.mjs",
+    "package:signed:mac": "node scripts/package-signed.mjs",
+    "check:packaging": "node scripts/package-unsigned.mjs"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}

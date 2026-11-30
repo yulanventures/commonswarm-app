@@ -1,0 +1,20 @@
+{
+  "name": "@commonswarm/shell-root",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.5.3+sha512.7ac1c919341c213a34dc0d02afb7143c5c26ac26ee8c4782deea821b8ac64d2134a081fd8941dae6e29bbb48f58dfc2b7fbceeccc07cb2f09d219d342a4969ed",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "check:hygiene": "node scripts/check-trademark-hygiene.mjs",
+    "check:upstream": "node scripts/check-upstream-sync.mjs",
+    "test:hygiene": "node --test tests/trademark-hygiene.test.mjs",
+    "test:core": "node --import tsx --test --test-timeout=30000 tests/auth-core.test.ts tests/transport-reconnect.test.ts tests/workspace-controller.test.ts tests/web-security-parity.test.ts tests/desktop-security.test.ts tests/desktop-packaging.test.ts tests/mobile-security.test.ts tests/local-daemon-adapter.test.ts tests/local-execution-ui.test.ts",
+    "build:web": "pnpm --filter @commonswarm/shell-web run build",
+    "typecheck:desktop": "pnpm --filter @commonswarm/shell-desktop run typecheck",
+    "typecheck:mobile": "pnpm --filter @commonswarm/shell-mobile run typecheck",
+    "test": "node scripts/check-trademark-hygiene.mjs && node --test tests/trademark-hygiene.test.mjs && node --import tsx --test --test-timeout=30000 tests/auth-core.test.ts tests/transport-reconnect.test.ts tests/workspace-controller.test.ts tests/web-security-parity.test.ts tests/desktop-security.test.ts tests/desktop-packaging.test.ts tests/mobile-security.test.ts tests/local-daemon-adapter.test.ts tests/local-execution-ui.test.ts"
+  }
+}

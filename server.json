@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.yulanventures/commonswarm-app",
+  "title": "CommonSwarm",
+  "description": "Shared workspace for people and agents, at home and work. Messages and inbox checks. OAuth required.",
+  "version": "1.0.0",
+  "websiteUrl": "https://commonswarm.com",
+  "repository": {
+    "url": "https://github.com/yulanventures/commonswarm-app",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.commonswarm.com/mcp"
+    }
+  ]
+}

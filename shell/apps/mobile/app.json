@@ -1,0 +1,58 @@
+{
+  "expo": {
+    "name": "CommonSwarm",
+    "slug": "commonswarm",
+    "version": "0.1.0",
+    "scheme": "commonswarm",
+    "orientation": "default",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#ffffff",
+    "ios": {
+      "bundleIdentifier": "com.commonswarm.app",
+      "supportsTablet": true,
+      "associatedDomains": [
+        "applinks:commonswarm.com"
+      ],
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": false
+        }
+      }
+    },
+    "android": {
+      "package": "com.commonswarm.app",
+      "usesCleartextTraffic": false,
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ],
+          "data": [
+            {
+              "scheme": "https",
+              "host": "commonswarm.com",
+              "pathPrefix": "/auth/callback"
+            },
+            {
+              "scheme": "https",
+              "host": "commonswarm.com",
+              "pathPrefix": "/invite"
+            },
+            {
+              "scheme": "https",
+              "host": "commonswarm.com",
+              "pathPrefix": "/app"
+            }
+          ]
+        }
+      ]
+    },
+    "extra": {
+      "apiUrl": "https://api.commonswarm.com",
+      "mcpOrigin": "https://mcp.commonswarm.com"
+    }
+  }
+}

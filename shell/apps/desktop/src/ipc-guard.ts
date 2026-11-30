@@ -1,0 +1,336 @@
+/**
+ * Main-process IPC validation, trusted sender/frame enforcement, authoritative
+ * state comparison, and secret-free error sanitization — security review Criteria #1 & #2.
+ */
+import type { PinnedAccountContext, ShellAuthProvider, ShellSignInPurpose } from "../../../packages/contracts/src/index.ts";
+import type { ShellAccountManager } from "../../../packages/runtime/src/index.ts";
+
+export interface IpcFrameLike {
+  readonly url: string;
+}
+
+export interface IpcEventLike {
+  readonly senderFrame: IpcFrameLike | null | undefined;
+}
+
+export interface DesktopAuthoritativeClaim {
+  readonly loginId: string;
+  readonly workspaceId: string | null;
+  readonly viewGeneration: number;
+}
+
+export interface SanitizedIpcError {
+  readonly code: string;
+  readonly message: string;
+}
+
+export class DesktopIpcSecurityError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "DesktopIpcSecurityError";
+    this.code = code;
+  }
+}
+
+const MAX_IPC_PAYLOAD_BYTES = 256 * 1024;
+const UUID_OR_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const RESOURCE_RE = /^[a-z0-9_]{1,64}$/;
+const JWT_LIKE_RE = /\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const SECRET_KV_RE = /\b(refresh_token|access_token|provider_token|provider_refresh_token|apikey|authorization|code_verifier)\s*[:=]\s*["']?[^\s"',}]+["']?/gi;
+const FORBIDDEN_CREDENTIAL_KEYS = new Set([
+  "accessToken",
+  "access_token",
+  "refreshToken",
+  "refresh_token",
+  "providerToken",
+  "provider_token",
+  "providerRefreshToken",
+  "provider_refresh_token",
+  "authorization",
+  "pkceVerifier",
+  "code_verifier",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function originOfUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "app:") {
+      return `app://${parsed.host}`;
+    }
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * security review Criterion #2:
+ * Every IPC handler MUST validate that `event.senderFrame` is strictly the main window's
+ * top-level `mainFrame` AND its URL matches an exact trusted app origin.
+ */
+export function assertTrustedIpcSender(
+  event: IpcEventLike,
+  mainFrame: IpcFrameLike | null,
+  trustedOrigins: ReadonlySet<string>,
+): void {
+  if (!mainFrame || !event || !event.senderFrame) {
+    throw new DesktopIpcSecurityError("untrusted_sender", "IPC request refused: missing main frame.");
+  }
+  if (event.senderFrame !== mainFrame) {
+    throw new DesktopIpcSecurityError("untrusted_frame", "IPC request refused: sender is not the top-level mainFrame.");
+  }
+  const frameOrigin = originOfUrl(event.senderFrame.url);
+  if (!frameOrigin || !trustedOrigins.has(frameOrigin)) {
+    throw new DesktopIpcSecurityError("untrusted_origin", "IPC request refused: frame origin is not trusted.");
+  }
+}
+
+/**
+ * Reject any IPC request object that attempts to carry tokens/secrets or exceeds size limits,
+ * and verify exact allowed top-level keys.
+ */
+export function assertStrictPayloadObject(
+  raw: unknown,
+  allowedKeys: ReadonlySet<string>,
+  label: string,
+): Record<string, unknown> {
+  if (!isPlainRecord(raw)) {
+    throw new DesktopIpcSecurityError("invalid_payload", `${label} payload must be a JSON object.`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      throw new DesktopIpcSecurityError("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`);
+    }
+    if (!allowedKeys.has(key)) {
+      throw new DesktopIpcSecurityError("unknown_field", `Unexpected field in ${label} payload: ${key}.`);
+    }
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    throw new DesktopIpcSecurityError("invalid_payload", `${label} payload is not serializable.`);
+  }
+  if (Buffer.byteLength(serialized, "utf8") > MAX_IPC_PAYLOAD_BYTES) {
+    throw new DesktopIpcSecurityError("payload_too_large", `${label} payload exceeds maximum IPC byte budget.`);
+  }
+  assertNoNestedCredentialKeys(raw);
+  return raw;
+}
+
+function assertNoNestedCredentialKeys(value: unknown, depth = 0): void {
+  if (depth > 16 || value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoNestedCredentialKeys(item, depth + 1);
+    return;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_CREDENTIAL_KEYS.has(k)) {
+      throw new DesktopIpcSecurityError("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${k}).`);
+    }
+    assertNoNestedCredentialKeys(v, depth + 1);
+  }
+}
+
+export function parseAuthoritativeClaim(raw: unknown): DesktopAuthoritativeClaim {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["loginId", "workspaceId", "viewGeneration"]),
+    "context",
+  );
+  if (typeof obj.loginId !== "string" || !UUID_OR_ID_RE.test(obj.loginId)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "context.loginId must be a valid login identifier.");
+  }
+  if (obj.workspaceId !== null && (typeof obj.workspaceId !== "string" || !UUID_OR_ID_RE.test(obj.workspaceId))) {
+    throw new DesktopIpcSecurityError("invalid_payload", "context.workspaceId must be a valid workspace identifier or null.");
+  }
+  if (typeof obj.viewGeneration !== "number" || !Number.isSafeInteger(obj.viewGeneration) || obj.viewGeneration < 0) {
+    throw new DesktopIpcSecurityError("invalid_payload", "context.viewGeneration must be a non-negative integer.");
+  }
+  return {
+    loginId: obj.loginId,
+    workspaceId: obj.workspaceId,
+    viewGeneration: obj.viewGeneration,
+  };
+}
+
+/**
+ * security review Criterion #2:
+ * Compare renderer-supplied `(loginId, workspaceId, viewGeneration)` against main-owned
+ * authoritative state in `ShellAccountManager` BEFORE executing any privileged or network call.
+ */
+export function assertAuthoritativeState(
+  accounts: ShellAccountManager,
+  claim: DesktopAuthoritativeClaim,
+  expectedWorkspaceId?: string | null,
+): PinnedAccountContext {
+  const pinned = accounts.pinContext();
+  if (!pinned) {
+    throw new DesktopIpcSecurityError("unauthenticated", "No active signed-in account in main process.");
+  }
+  if (
+    pinned.loginId !== claim.loginId ||
+    pinned.workspaceId !== claim.workspaceId ||
+    pinned.viewGeneration !== claim.viewGeneration
+  ) {
+    throw new DesktopIpcSecurityError(
+      "stale_context",
+      "Renderer context (loginId, workspaceId, viewGeneration) does not match main-owned authoritative state.",
+    );
+  }
+  if (expectedWorkspaceId !== undefined && !pinned.isCurrent(expectedWorkspaceId)) {
+    throw new DesktopIpcSecurityError("stale_context", "Target workspace does not match main-owned active workspace.");
+  }
+  return pinned;
+}
+
+/**
+ * Re-verify a previously pinned context after an async teardown or lock wait.
+ * Prevents TOCTOU races where an OAuth promotion, account switch, or sign-out
+ * interleaved during `connection.disconnect()` or lock acquisition.
+ */
+export function assertPinnedContextCurrent(
+  pinned: PinnedAccountContext,
+  expectedWorkspaceId: string | null = pinned.workspaceId,
+): void {
+  if (!pinned.isCurrent(expectedWorkspaceId)) {
+    throw new DesktopIpcSecurityError(
+      "stale_context",
+      "Account or view context changed while operation was in flight.",
+    );
+  }
+}
+
+export function parseBeginOAuthPayload(raw: unknown): {
+  provider: ShellAuthProvider;
+  purpose: ShellSignInPurpose;
+} {
+  const obj = assertStrictPayloadObject(raw, new Set(["provider", "purpose"]), "beginOAuth");
+  if (obj.provider !== "github" && obj.provider !== "google") {
+    throw new DesktopIpcSecurityError("invalid_payload", "provider must be github or google.");
+  }
+  if (obj.purpose !== "signed-out" && obj.purpose !== "add-account" && obj.purpose !== "invite") {
+    throw new DesktopIpcSecurityError("invalid_payload", "purpose must be signed-out, add-account, or invite.");
+  }
+  return { provider: obj.provider, purpose: obj.purpose };
+}
+
+export function parseReadPayload(raw: unknown): {
+  context: DesktopAuthoritativeClaim;
+  resource: string;
+  workspaceId?: string;
+  payload?: Readonly<Record<string, unknown>>;
+} {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["context", "resource", "workspaceId", "payload"]),
+    "transport:read",
+  );
+  const context = parseAuthoritativeClaim(obj.context);
+  if (typeof obj.resource !== "string" || !RESOURCE_RE.test(obj.resource)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "resource must be a valid identifier.");
+  }
+  let workspaceId: string | undefined;
+  if (obj.workspaceId !== undefined) {
+    if (typeof obj.workspaceId !== "string" || !UUID_OR_ID_RE.test(obj.workspaceId)) {
+      throw new DesktopIpcSecurityError("invalid_payload", "workspaceId must be a valid identifier.");
+    }
+    workspaceId = obj.workspaceId;
+  }
+  let payload: Readonly<Record<string, unknown>> | undefined;
+  if (obj.payload !== undefined) {
+    if (!isPlainRecord(obj.payload)) {
+      throw new DesktopIpcSecurityError("invalid_payload", "payload must be a plain object.");
+    }
+    payload = obj.payload;
+  }
+  return { context, resource: obj.resource, ...(workspaceId ? { workspaceId } : {}), ...(payload ? { payload } : {}) };
+}
+
+export function parseCommandPayload(raw: unknown): {
+  context: DesktopAuthoritativeClaim;
+  commandId: string;
+  workspaceId: string;
+  scope?: "workspace" | "account";
+  command: Readonly<Record<string, unknown>>;
+} {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["context", "commandId", "workspaceId", "scope", "command"]),
+    "transport:command",
+  );
+  const context = parseAuthoritativeClaim(obj.context);
+  if (typeof obj.commandId !== "string" || !UUID_OR_ID_RE.test(obj.commandId)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "commandId must be a valid identifier.");
+  }
+  if (typeof obj.workspaceId !== "string" || !UUID_OR_ID_RE.test(obj.workspaceId)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "workspaceId must be a valid identifier.");
+  }
+  let scope: "workspace" | "account" | undefined;
+  if (obj.scope !== undefined) {
+    if (obj.scope !== "workspace" && obj.scope !== "account") {
+      throw new DesktopIpcSecurityError("invalid_payload", "scope must be workspace or account.");
+    }
+    scope = obj.scope;
+  }
+  if (!isPlainRecord(obj.command) || typeof obj.command.kind !== "string" || obj.command.kind.length === 0) {
+    throw new DesktopIpcSecurityError("invalid_payload", "command must be an object with a non-empty kind.");
+  }
+  return {
+    context,
+    commandId: obj.commandId,
+    workspaceId: obj.workspaceId,
+    ...(scope ? { scope } : {}),
+    command: obj.command,
+  };
+}
+
+/**
+ * security review Criterion #1:
+ * Scrub any credential/JWT/Bearer/refresh_token artifacts from BOTH IPC response objects
+ * and IPC error payloads before crossing back into the renderer process.
+ */
+export function sanitizeIpcError(error: unknown): SanitizedIpcError {
+  const code =
+    error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : error instanceof Error && error.name === "CloudAuthExpiredError"
+        ? "auth_expired"
+        : "ipc_error";
+  const rawMessage = error instanceof Error ? error.message : typeof error === "string" ? error : "Operation failed.";
+  const redacted = rawMessage
+    .replace(JWT_LIKE_RE, "[redacted-jwt]")
+    .replace(BEARER_RE, "Bearer [redacted]")
+    .replace(SECRET_KV_RE, "$1=[redacted]")
+    .slice(0, 300);
+  return Object.freeze({ code, message: redacted });
+}
+
+export function stripSecretsFromIpcResponse<T>(value: T, depth = 0): T {
+  if (depth > 20 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return value
+      .replace(JWT_LIKE_RE, "[redacted-jwt]")
+      .replace(BEARER_RE, "Bearer [redacted]") as unknown as T;
+  }
+  if (typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSecretsFromIpcResponse(item, depth + 1)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_CREDENTIAL_KEYS.has(k)) continue;
+    out[k] = stripSecretsFromIpcResponse(v, depth + 1);
+  }
+  return out as T;
+}
