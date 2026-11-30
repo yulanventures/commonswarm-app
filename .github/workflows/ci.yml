@@ -37,6 +37,8 @@ jobs:
           npm run shell:typecheck:mobile
 
       - name: Test OAuth server
+        env:
+          CI: ""
         run: |
           npm --prefix services/mcp-auth ci
           npm run oauth:test

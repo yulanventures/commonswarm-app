@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import { chmod, lstat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -27,9 +29,11 @@ async function allocateLoopbackPort() {
 }
 
 async function fixture(t) {
-  const { stdout } = await exec("mktemp", ["-d", "/private/tmp/cswarm-test-secret.XXXXXX"]);
+  const tempRoot = realpathSync(tmpdir()).replace(/\/+$/u, "");
+  const { stdout } = await exec("mktemp", ["-d", `${tempRoot}/cswarm-test-secret.XXXXXX`]);
   const directory = stdout.trim();
-  assert.match(directory, /^\/private\/tmp\/cswarm-test-secret\.[A-Za-z0-9]+$/u);
+  assert.ok(directory.startsWith(`${tempRoot}/cswarm-test-secret.`));
+  assert.match(directory.slice(tempRoot.length), /^\/cswarm-test-secret\.[A-Za-z0-9]+$/u);
   await chmod(directory, 0o700);
   t.after(async () => {
     assert.equal(resolve(directory), directory);
