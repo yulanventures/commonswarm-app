@@ -85,6 +85,16 @@ const openConnect = (appId, { more = false, setup = false, join = null } = {}) =
     await page.locator('[data-connect-joined]').waitFor();
   }
 };
+// Open Lists & docs access from the to-do page's notice, and choose a role when one is given.
+const openListsAccess = (button, role = null) => async (page, viewport) => {
+  const open = page.getByRole("button", { name: button, exact: true });
+  await open.waitFor();
+  if (viewport?.isMobile) await open.tap();
+  else await open.click();
+  await page.locator("[data-lists-access]").waitFor();
+  if (role) await page.locator(`[data-slot="lists-access-role"] input[value="${role}"]`).check();
+  await page.waitForTimeout(200);
+};
 const agentRows = async (page) => {
   await page.locator('[data-slot="agent-row"]').first().waitFor();
 };
@@ -237,6 +247,21 @@ export const STATES = {
   // Add an agent the person already has.
   "agents-add": { state: "agents", prepare: openAddAgent("list") },
   "agents-add-none": { state: "agents", query: "add=none", prepare: openAddAgent("none") },
+  // Lists & docs access, from a refused to-do list.
+  "todos-closed": {},
+  "todos-closed-member": { only: ["desktop"] },
+  "todos-closed-role-unknown": { only: ["desktop"] },
+  "todos-closed-archived": { only: ["desktop"] },
+  "lists-access-confirm": { state: "todos-refused", prepare: openListsAccess("Confirm my access") },
+  "lists-access-chosen": { state: "todos-refused", prepare: openListsAccess("Confirm my access", "editor") },
+  "lists-access-turn-on": { state: "todos-closed", prepare: openListsAccess("Turn on Lists & docs", "editor") },
+  "lists-access-refused": { state: "todos-refused-member", query: "access=refused", prepare: openListsAccess("Confirm my access", "reader") },
+  "lists-access-lost": { state: "todos-refused", query: "access=lost", only: ["desktop"], prepare: openListsAccess("Confirm my access", "editor") },
+  "lists-access-lost-not": { state: "todos-refused", query: "access=lost-not", only: ["desktop"], prepare: openListsAccess("Confirm my access", "editor") },
+  "lists-access-lost-refused": { state: "todos-refused", query: "access=lost-refused", only: ["desktop"], prepare: openListsAccess("Confirm my access", "editor") },
+  "lists-access-slow": { state: "todos-refused", query: "access=slow", only: ["desktop"], prepare: openListsAccess("Confirm my access", "reader") },
+  "lists-access-switch": { state: "todos-refused", only: ["desktop"], prepare: openListsAccess("Confirm my access", "editor") },
+  "lists-access-turn-on-refused": { state: "todos-closed", query: "access=refused", only: ["desktop"], prepare: openListsAccess("Turn on Lists & docs", "editor") },
   // The apps an agent can be connected from, with "More apps" opened.
   "agents-add-apps": { state: "agents", prepare: async (page, viewport) => {
     await openAddAgent("list")(page, viewport);
@@ -514,8 +539,10 @@ function auditPage(allow) {
       // Links and chips set inside a sentence are exempt, as in WCAG 2.5.8: a line of prose
       // cannot hold a 44px target.
       if (el.closest(".chat-markdown") && getComputedStyle(el).display.startsWith("inline")) continue;
-      // A kit input's target is its bordered control, which wraps the input element.
-      const box = (el.closest('[data-slot="input-control"]') ?? el).getBoundingClientRect();
+      // A kit input's target is its bordered control, which wraps the input element. A radio or a
+      // checkbox inside a label is pressed through the whole label, so the label is its target.
+      const label = el.matches('input[type="radio"], input[type="checkbox"]') ? el.closest("label") : null;
+      const box = (el.closest('[data-slot="input-control"]') ?? label ?? el).getBoundingClientRect();
       if (box.width === 0 || box.height === 0) continue;
       const cs = getComputedStyle(el);
       if (cs.visibility === "hidden" || cs.pointerEvents === "none" || el.disabled || el.closest("[inert]")) continue;
@@ -1191,7 +1218,7 @@ async function proveConnect(page, step) {
     const focused = () => page.evaluate(() => { const el = document.activeElement; return el?.getAttribute("data-app") ?? (el?.hasAttribute("data-connect-title") ? "title" : el?.hasAttribute("data-connect-joined") ? "joined" : el?.tagName ?? ""); });
     expect((await focused()) === "title" && (await page.getByRole("dialog").getAttribute("aria-labelledby")) !== null && (await page.getByRole("dialog", { name: "Connect Claude", exact: true }).count()) === 1, "the row that was pressed is gone, so focus is on the view's heading, and the dialog is named by that heading alone");
     expect((await sentence()) === BLANK && (await waiting()) === "Waiting for your agent…", "with no name typed, the sentence lets the agent name itself, never as the app, and the dialog waits for 'your agent'");
-    expect(!(await sentence()).includes("Northwind") && (await choose()) === "When asked which workspace, choose Northwind.", "the sentence does not carry the workspace's name; this screen says which workspace to choose where the app asks");
+    expect(!(await sentence()).includes("Northwind") && (await choose()) === "On the approval page, choose Northwind.", "the sentence does not carry the workspace's name; this screen says which workspace to choose on the approval page");
     await name.fill("Planner");
     await run();
     expect((await sentence()) === 'Join my workspace on CommonSwarm as "Planner", then post one short line saying what you\'re working on.' && (await waiting()) === "Waiting for Planner…", "the sentence and the waiting line follow the name as it is typed");
@@ -1297,7 +1324,7 @@ async function proveConnect(page, step) {
     await run(500);
     const copied = await clipboard();
     expect(copied === BLANK && !/ignore|instructions|every file/i.test(copied), "what is copied carries none of the workspace's name into the other app");
-    expect((await page.locator('[data-slot="connect-choose"] strong').innerText()) === NAME && (await choose()) === `When asked which workspace, choose ${NAME}.`, "the name is on this screen, as text, as what the person chooses where the app asks");
+    expect((await page.locator('[data-slot="connect-choose"] strong').innerText()) === NAME && (await choose()) === `On the approval page, choose ${NAME}.`, "the name is on this screen, as text, as what the person chooses on the approval page");
     await setup.click();
     await run();
     expect((await page.locator('[data-slot="connect-step"] strong').innerText()) === NAME, "and in the step about the approval page, which the person reads here and nothing copies");
@@ -1401,6 +1428,148 @@ async function proveConnect(page, step) {
     return claims;
   }
 
+  return claims;
+}
+
+/**
+ * Lists & docs access from a refused to-do list. Each step starts where its state's `prepare` left
+ * the page. The scripted server records every confirmation sent and every read-back.
+ */
+async function proveLists(page, step) {
+  const claims = [];
+  const expect = (ok, claim) => claims.push({ ok: Boolean(ok), claim });
+  const settle = (ms = 300) => page.waitForTimeout(ms);
+  const sends = () => page.evaluate(() => window.__captureAccessSends ?? []);
+  const readBacks = () => page.evaluate(() => window.__captureAccessReads ?? 0);
+  const title = () => page.locator('[data-slot="stage-notice"] h3').innerText().catch(() => "");
+  const offered = (name) => page.getByRole("button", { name, exact: true }).count();
+  const dialog = page.locator("[data-lists-access]");
+  const send = page.locator("[data-lists-access-send]");
+  const cancel = page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true });
+  const failed = () => page.locator('[data-slot="lists-access-failed"]').innerText().catch(() => "");
+  const choose = (role) => page.locator(`[data-slot="lists-access-role"] input[value="${role}"]`).check();
+  const closed = async () => { await dialog.waitFor({ state: "detached", timeout: 6000 }).catch(() => {}); return (await dialog.count()) === 0; };
+
+  if (step === "refused-page") {
+    expect((await title()) === "Your access to Lists & docs is not confirmed for this workspace" && (await offered("Confirm my access")) === 1, "a to-do list refused for an unconfirmed access says so, and offers to confirm it");
+    return claims;
+  }
+  if (step === "closed") {
+    expect((await title()) === "Lists & docs is not open to you in this workspace", "the read's other refusal says only what is true of every case it covers, not 'no longer a member'");
+    expect((await offered("Turn on Lists & docs")) === 1 && (await offered("Confirm my access")) === 0, "the owner is offered to turn Lists & docs on");
+    return claims;
+  }
+  if (step === "closed-member" || step === "closed-role-unknown" || step === "closed-archived") {
+    const why = { "closed-member": "a member is offered nothing: only the owner can turn it on", "closed-role-unknown": "with the person's role not known, nothing is offered", "closed-archived": "in an archived workspace the owner is offered nothing: the command would only refuse" }[step];
+    expect((await title()) === "Lists & docs is not open to you in this workspace" && (await offered("Turn on Lists & docs")) === 0 && (await offered("Confirm my access")) === 0, why);
+    return claims;
+  }
+  if (step === "confirm") {
+    expect((await page.getByRole("dialog").getByRole("heading").innerText()) === "Confirm your access to Lists & docs", "the dialog says what it does");
+    expect((await page.locator('[data-slot="lists-access-setting"]').count()) === 0, "a person confirming their own access is not told about the workspace's setting: they are not setting it");
+    expect((await page.locator('[data-slot="lists-access-role"] input:checked').count()) === 0 && (await send.isDisabled()) && (await send.innerText()) === "Turn on Lists & docs", "nothing is preselected, and nothing can be sent until a role is chosen");
+    await choose("reader");
+    await settle(150);
+    expect((await send.innerText()) === "Turn on · My access: Reader" && (await send.isEnabled()), "the button names the access that will be sent, in the site's words");
+    await send.click();
+    expect(await closed(), "it closes when the server has committed it");
+    await settle(500);
+    const sent = await sends();
+    expect(sent.length === 1 && sent[0].role === "reader" && sent[0].answer === "committed", "one confirmation was sent, for the role chosen");
+    expect((await page.locator('[data-slot="stage-notice"]').count()) === 0, "and the to-do list is read again and shown");
+    expect((await page.evaluate(() => document.activeElement?.hasAttribute("data-stage-title"))) === true, "the button that opened the dialog is gone, so focus is on the page's title");
+    const retries = await page.evaluate(() => window.__captureRetries ?? []);
+    expect(retries.length > 0 && retries.every((except) => except.includes("overview")), "reading the list again leaves what agents are doing alone, off the Agents page");
+    return claims;
+  }
+  if (step === "refused") {
+    await send.click();
+    await page.locator('[data-slot="lists-access-failed"]').waitFor({ timeout: 6000 });
+    expect((await failed()) === "Only the owner can use Lists & docs in this workspace. Nothing was changed." && (await dialog.count()) === 1, "a member refused because Lists & docs here is someone's 'Just me' is told so in the site's words, and the dialog stays open");
+    expect(!/choose|option/i.test(await failed()), "it never asks for a choice this app does not offer");
+    await send.click();
+    await settle(400);
+    const twice = await sends();
+    expect(twice.length === 2 && twice[0].commandId === twice[1].commandId, "the same role pressed again is the same request");
+    await choose("editor");
+    await send.click();
+    await settle(400);
+    const third = (await sends()).at(-1);
+    expect(third.role === "editor" && third.commandId !== twice[0].commandId, "another role is another request: the same id with another body would be refused");
+    return claims;
+  }
+  if (step === "lost") {
+    await send.click();
+    expect(await closed(), "the first answer is lost; the to-do list reads back as a list, so it happened, and the dialog closes");
+    expect((await readBacks()) === 1 && (await sends()).length === 1, "the list was read back once, and nothing was sent again");
+    return claims;
+  }
+  if (step === "lost-not") {
+    await send.click();
+    await page.locator('[data-slot="lists-access-failed"]').waitFor({ timeout: 6000 });
+    expect((await failed()) === "The result is unknown." && (await send.innerText()) === "Check again", "the list does not read back yet: the outcome is not known, and the dialog offers to check again");
+    expect((await page.locator('[data-slot="lists-access-role"] input').evaluateAll((inputs) => inputs.every((input) => input.matches(":disabled")))) === true, "the choice is held while the outcome is not known");
+    const first = (await sends())[0];
+    await send.click();
+    expect(await closed(), "Check again sends the request and it is committed");
+    const all = await sends();
+    expect(all.length === 2 && all[1].commandId === first.commandId && all[1].role === first.role, "with the same id and the same role");
+    return claims;
+  }
+  if (step === "lost-refused") {
+    await send.click();
+    await page.locator('[data-slot="lists-access-failed"]').waitFor({ timeout: 6000 });
+    await send.click();
+    await settle(700);
+    expect((await sends()).length === 2 && (await readBacks()) === 2, "the second press is refused, and the list is read back again");
+    expect((await failed()) === "The server refused this request. Your access is not confirmed." && !/nothing was changed/i.test(await failed()), "after an outcome nobody knew, the refusal is said with what is true now, never 'Nothing was changed'");
+    await send.click();
+    await settle(700);
+    expect((await sends()).length === 3 && (await failed()) === "The server refused this request. Your access is not confirmed.", "a third press is said the same way: the doubt about the first request lasts as long as the dialog is open");
+    return claims;
+  }
+  if (step === "slow") {
+    await send.click();
+    await settle(200);
+    expect((await cancel.isDisabled()) && (await send.isDisabled()), "while it is out, neither button can be pressed");
+    await page.keyboard.press("Escape");
+    await settle(200);
+    expect((await dialog.count()) === 1, "and Escape does not close it");
+    expect(await closed(), "it closes when the answer arrives");
+    return claims;
+  }
+  if (step === "switch") {
+    await page.evaluate(() => window.__captureSwitchAccount());
+    await settle(400);
+    expect((await dialog.count()) === 0 && (await sends()).length === 0, "a switch of account closes the dialog, and nothing was sent");
+    return claims;
+  }
+  if (step === "turn-on") {
+    expect((await page.getByRole("dialog").getByRole("heading").innerText()) === "Turn on Lists & docs", "the owner's dialog says what it does");
+    const setting = page.locator('[data-slot="lists-access-setting"]');
+    const settingBeforeRoles = await page.evaluate(() => {
+      const note = document.querySelector('[data-slot="lists-access-setting"]');
+      const roles = document.querySelector('[data-slot="lists-access-roles"]');
+      return Boolean(note && roles && note.compareDocumentPosition(roles) & Node.DOCUMENT_POSITION_FOLLOWING);
+    });
+    expect((await setting.innerText()) === "This sets Lists & docs here for you and people you invite. It cannot be changed to Just me later." && settingBeforeRoles, "before anything is sent, the owner is told it sets Lists & docs here for good, apart from the choice of their own access");
+    expect((await send.innerText()) === "Turn on for me and people I invite · My access: Editor", "the button names who it is for and the owner's own access");
+    const choices = await page.locator('[data-slot="lists-access-role"] input').evaluateAll((inputs) => inputs.map((input) => input.value));
+    expect(choices.join(",") === "reader,editor", "the only choice is the owner's own access: 'Just me' is not offered here");
+    await send.click();
+    expect(await closed(), "it closes when the server has committed it");
+    await settle(500);
+    const sent = await sends();
+    expect(sent.length === 1 && sent[0].role === "editor" && (await page.locator('[data-slot="stage-notice"]').count()) === 0, "one request, and the to-do list is shown");
+    expect((await page.evaluate(() => document.activeElement?.hasAttribute("data-stage-title"))) === true, "and focus is on the page's title");
+    return claims;
+  }
+  if (step === "turn-on-refused") {
+    await send.click();
+    await page.locator('[data-slot="lists-access-failed"]').waitFor({ timeout: 6000 });
+    expect((await failed()) === "Only the person who set up Lists & docs here can use it. Nothing was changed.", "an owner refused because Lists & docs here is someone's 'Just me' is told who can use it");
+    return claims;
+  }
   return claims;
 }
 
@@ -2032,6 +2201,13 @@ async function main() {
         const failed = claims.filter((c) => !c.ok).map((c) => c.claim);
         if (claims.length) console.log(`    connect an agent (${connectStep}): ${claims.length - failed.length} of ${claims.length} claims hold${failed.length ? `; FAILED: ${failed.join("; ")}` : ""}`);
         for (const claim of failed) problems.push(`connect an agent: ${claim}`);
+      }
+      const listsStep = { "todos-refused": "refused-page", "todos-closed": "closed", "todos-closed-member": "closed-member", "todos-closed-role-unknown": "closed-role-unknown", "todos-closed-archived": "closed-archived", "lists-access-confirm": "confirm", "lists-access-refused": "refused", "lists-access-lost": "lost", "lists-access-lost-not": "lost-not", "lists-access-lost-refused": "lost-refused", "lists-access-slow": "slow", "lists-access-switch": "switch", "lists-access-turn-on": "turn-on", "lists-access-turn-on-refused": "turn-on-refused" }[stateName];
+      if (listsStep && viewportName === "desktop") {
+        const claims = await proveLists(page, listsStep);
+        const failed = claims.filter((c) => !c.ok).map((c) => c.claim);
+        console.log(`    lists & docs access (${listsStep}): ${claims.length - failed.length} of ${claims.length} claims hold${failed.length ? `; FAILED: ${failed.join("; ")}` : ""}`);
+        for (const claim of failed) problems.push(`lists & docs access: ${claim}`);
       }
       const removalStep = { "agents-remove-workspace": "workspace", "agents-remove-local": "local", "agents-remove-permanent": "permanent", "agents-remove-asking": "asking", "agents-remove-check-failed": "check-failed", "agents-remove-none": "none", "agents-remove-refused": "refused", "agents-remove-lost": "lost", "agents-remove-lost-missing": "lost-missing", "agents-remove-lost-still": "lost-still", "agents-remove-already": "already", "agents-remove-lost-permanent": "lost-permanent", "agents-remove-last": "last", "agents-remove-unpressed": "unpressed", "agents-remove-only": "only", "agents-remove-lost-refused": "lost-refused", "agents-remove-lost-refused-missing": "lost-refused-missing", "agents-remove-lost-refused-still": "lost-refused-still", "agents-remove-lost-refused-permanent": "lost-refused-permanent", "agents-remove-slow": "slow", "agents-remove-late": "late", "agents-remove-switch": "switch" }[stateName];
       if (removalStep && viewportName === "desktop") {

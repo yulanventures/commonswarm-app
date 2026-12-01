@@ -37,6 +37,8 @@ export interface WorkspaceSummary {
   readonly role: "owner" | "admin" | "member";
   /** The organization the workspace belongs to. Null when the server did not say. */
   readonly orgId: string | null;
+  /** When the workspace was archived, as the server said; null when it is not. Absent where a list does not carry it. */
+  readonly archivedAt?: string | null;
 }
 
 export interface WorkspaceSignalEvent {

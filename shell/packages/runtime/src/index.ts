@@ -7,3 +7,4 @@ export * from "./overview.ts";
 export * from "./agent-removal.ts";
 export * from "./agent-add.ts";
 export * from "./agent-connect.ts";
+export * from "./lists-access.ts";

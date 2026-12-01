@@ -519,9 +519,10 @@ Bot, which use a key, are not offered here until then.
 3a. **The sentence to paste does not carry the workspace's name.** A model in another app reads
    that sentence, and a workspace is named by its owners and admins: inside the sentence the
    name would reach the model as words in an instruction, and quotation marks do not keep it
-   from being read as one. The person chooses the workspace where that choice is theirs: on
-   the approval page when the app signs in, or in their own words when the agent asks. This
-   screen says which one, under the sentence, and nothing copies that line.
+   from being read as one. The person chooses the workspace on the approval page when the
+   app signs in: an agent that names no workspace joins the connection's Home workspace, and no
+   tool lets a model look a workspace up by name, so the app never asks. This screen says which
+   one to choose there, under the sentence, and nothing copies that line.
 4. **A sentence that is not true of this app is not shown.** The desktop sign-in note points to
    "Terminal agent under More apps" on the site; here it says only that sign-in from desktop
    apps may not work yet.
@@ -566,8 +567,8 @@ the right of the title the app's status when it is not Ready, said once ("Not te
   field, in the needs-you ink.
 - The sentence to paste, on the sunk surface, with Copy on its right. It follows the name as
   it is typed. An address or a command is in the mono face; a sentence is not.
-- Under it, one line in the secondary ink: "When asked which workspace, choose {Workspace}.",
-  the name in the strong ink.
+- Under it, one line in the secondary ink: "On the approval page, choose {Workspace}.", the
+  name in the strong ink.
 - "Open {App}" as a quiet link with its destination host beside it, where the catalog has one.
 - "Set up {App}", closed by default: the numbered steps. A step may carry the connector
   address, a command, a sentence to say, or a link, each with its own Copy or open control.
@@ -594,6 +595,13 @@ instructions; the generic start prompt; keys and invites.
 - **The name match is the best a client can make.** With the name left blank, any new connected
   agent of the person's in this workspace is taken for this attempt; exact matching needs the
   server to echo the attempt.
+- **An app already connected to another workspace puts a new agent there.** The join sentence
+  names no workspace, and given none the claim uses the connection's Home workspace; the
+  approval page, where Home is chosen, does not come up again for a connected app. The waiting
+  line's hint ("Check that you allowed {Workspace} on the approval page") is what the person
+  sees. Naming the workspace in the sentence did not change this before either: no tool lets a
+  model look a workspace up by name. Letting an existing connection add a workspace, or a tool
+  that lists the connection's workspaces, is a server change.
 - **A step's sentence about approving Lists & docs** is the catalog's and is true of the agent;
   the new app cannot give that approval yet (its own part, next).
 - **The order of the notes under an app's steps** is put together here and on the site
@@ -669,3 +677,115 @@ What the checks found on the way:
 - **A proof that passed two times in three.** The watch reads every five seconds, and where in
   those five seconds a scripted wait began was not fixed. The proofs now run the clock until
   the next read has happened, and "nothing is read" is always a count before and after.
+
+## Part 5: Lists & docs access
+
+### What was wrong
+
+The to-do page reads its list through the Lists & docs read path. When that read was refused it
+showed a title and nothing to do, and one title was wrong in the case people hit most:
+`workspace_access_refused` said "You are no longer a member of this workspace". A person's read
+also gets that code when Lists & docs has not been turned on yet, or is kept by someone as
+"Just me". And `content_consent_required` said the access was not confirmed without a way to
+confirm it.
+
+### What the server does (read, not assumed)
+
+- **A person's to-do read** (`todo_list` with the human seat) answers `content_consent_required`
+  when Lists & docs is set up and the person has not confirmed their own access, and
+  `workspace_access_refused` in every other case it refuses: no Lists & docs yet (the access
+  loader finds no boundary), the workspace archived, the person removed, or Lists & docs kept as
+  "Just me" by someone else. No read tells those apart. `owner_confirmation_required` never
+  reaches a person's read.
+- **One command**, `household_permissions {kind, purpose, content_role}`, general envelope,
+  answers HTTP 200 with `{status: "committed", …}` or `{status: "refused", reason}`. The
+  transport passes a 200 through, so a refusal arrives as a body, not an error. The first call in
+  a workspace, by its owner, turns Lists & docs on with that purpose; after that each person
+  confirms their own role, and any other purpose is refused (`workspace_boundary_mismatch`).
+- **Same id, same body** returns the stored answer of a committed request; same id, another body
+  is `request_id_reused`; refusals are not stored.
+
+### Rules
+
+1. **The words are the site's.** `site/src/lib/household-access.ts` moved to
+   `src/protocol/household-access.ts`; the site re-exports it.
+2. **The page says only what the read's reason is true of.** `workspace_access_refused` is
+   "Lists & docs is not open to you in this workspace".
+3. **What is offered:** confirm one's own access for `content_consent_required`; turn Lists &
+   docs on for `workspace_access_refused` only when the members list shows the person is the
+   owner. Role not known: nothing.
+4. **One command for both, always "Me and people I invite".** "Just me" is permanent and stops
+   invitations; the lead and the security check decided (2026-12-01) that this app does not offer
+   it. The site still does.
+5. **Nothing is preselected.** The one choice is the person's own access, Reader or Editor; the
+   button names what will be sent, in the site's words.
+6. **Bound question** (`beginListsAccess`), like add and remove: one pinned context; one request id
+   per role for the opening.
+7. **Proof after a lost answer:** the to-do list read back as an actual list means the person can
+   read Lists & docs here now (not which role a lost request set). An answer without a list is a
+   failed read, on the page and here, never "no to-dos". Otherwise the outcome stays unknown, the choice is held, and Check again sends the same
+   request. Once an outcome of the opening was not known, "Nothing was changed" is not said again;
+   a later refusal is said with what the read-back shows (`settleListsAccess`).
+7a. **The owner is told the setting is for good**, before anything is sent and apart from their
+   own access: "This sets Lists & docs here for you and people you invite. It cannot be changed to
+   Just me later." Someone only confirming their own access is not told it: they set nothing.
+8. **A refusal for "Just me" never asks for a choice this app lacks.** A member is told only the
+   owner can use it (the site's words); an owner is told only the person who set it up can.
+
+### Layout, in words
+
+The to-do page's notice keeps its place: the title, and under it one button when something can be
+done ("Confirm my access" or "Turn on Lists & docs").
+
+The dialog: the title ("Confirm your access to Lists & docs" or "Turn on Lists & docs"); "Your
+access" over two rows of the same height, each a radio, the role and what it allows under it in
+the quiet ink, the whole row the target; the chosen row tinted in the accent. Under them, when
+there is one, the refusal or "The result is unknown." in the needs-you ink. Footer: Cancel, then
+the button, which wraps when its label is long.
+
+### Critique log
+
+Captures at 1440x900, 1280x800 and 390x844 on a production-mode build under the shipped CSP.
+
+Pass 1, five things a default component page also has, checked one by one:
+
+1. **A page title that guessed.** "You are no longer a member" for a refusal that is more often
+   "not turned on". The title is true of every case.
+2. **A notice with nothing to do** for an access that can be confirmed. It has its one action.
+3. **A preselected choice.** None: the button cannot be pressed until a role is chosen.
+4. **A button label that ran past its edges** on a phone (the owner's). It wraps.
+5. **Radio dots counted as 16px touch targets** by the audit, though the whole row is pressed.
+   The audit now counts a labelled radio's label as its target, as it counts a kit input's
+   control.
+
+Pass 2:
+
+1. **The Turn on dialog's title changed on the way out**, to the other offer's. It holds what it
+   was opened for while it closes.
+
+Pass 3: the list is empty.
+
+What the checks found on the way:
+
+- **The read cannot tell "not turned on" from the other refusals.** Read on the server before the
+  titles were written; the owner's title is as neutral as the member's, and the command's answer
+  says which case it was.
+- **The one request id per opening would have been refused** if the person changed the role after
+  a refusal (same id, another body). It is one id per role, and the choice is held while an
+  outcome is not known.
+- **The proof was a second read of its own.** The read-back used other arguments than the page's
+  read and a stricter answer check, neither proven against the server. It is the page's own read
+  now, so "confirmed" means exactly that the page will show a list.
+- **Focus went nowhere after a confirmation.** The button that opened the dialog goes with the
+  notice. Focus goes to the page's title once the list shows and the dialog has finished closing
+  (the to-do view's own title is hidden in this layout, and a modal holds focus until it closes).
+- **"Turn on" in an archived workspace** would only be refused, with a sentence about membership.
+  It is not offered there; the workspace list carries when a workspace was archived.
+- **Reading the list again after a confirmation** retried every failed list, the overview too, off
+  the Agents page. It leaves the overview out.
+- **A missing list read as an empty one.** Found by the security check: the page's to-do read
+  turned an answer without a list into "no to-dos", so a malformed answer could settle a lost
+  confirmation. Only a list is a list now, on the page too.
+- **The owner was not told the setting is permanent.** Found by the security check; rule 7a.
+- **Refusals are not stored.** Read in the command: refusals return before the step that stores an
+  answer, so the same id can be sent again with another role after one.

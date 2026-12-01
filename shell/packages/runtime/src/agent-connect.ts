@@ -10,6 +10,7 @@ import {
   AGENT_HOST_STATUS_LABELS,
   DESKTOP_SIGN_IN_LEAD,
   TURN_ONLY_NOTE,
+  WORKSPACE_CHOICE_LEAD,
   connectorHosts,
   hostSayName,
   joinPrompt,
@@ -67,16 +68,16 @@ export function hostRowStatus(host: Pick<AgentHostEntry, "status">): string | nu
  * It does not carry the workspace's name, and this function is not given it. The sentence is
  * read by a model in another app, and a workspace is named by its owners and admins: put inside
  * the sentence, that name would reach the model as words in an instruction, and quotation marks
- * do not keep it from being read as one. The person chooses the workspace where the choice is
- * theirs to make: on the approval page when the app signs in, or in their own words when the
- * agent asks. This screen says which one to choose (`WORKSPACE_CHOICE_LEAD`).
+ * do not keep it from being read as one. The person chooses the workspace on the approval page
+ * when the app signs in (an agent that names none joins the connection's Home workspace). This
+ * screen says which one to choose there (`WORKSPACE_CHOICE_LEAD`).
  */
 export function hostJoinSentence(host: Pick<AgentHostEntry, "id" | "name">, name: string): string {
-  return joinPrompt({ workspace: "", app: hostSayName(host), name });
+  return joinPrompt({ app: hostSayName(host), name });
 }
 
-/** Said under the sentence, before the workspace's name, which this screen shows and nothing copies. */
-export const WORKSPACE_CHOICE_LEAD = "When asked which workspace, choose";
+/** Said under the sentence, before the workspace's name, which this screen shows and nothing copies. The catalog's words. */
+export { WORKSPACE_CHOICE_LEAD };
 
 /** Said in place of the waiting line while the watch's reads are failing: it is not "nobody joined". */
 export const JOIN_CHECK_FAILING = "Cannot check for it right now.";

@@ -74,6 +74,8 @@ import {
 import { accountAgentFromRow, addableAccountAgents, isLiveInWorkspace, type AccountAgent } from "../../../../src/protocol/account-agents.ts";
 import { addAgentCommand } from "./agent-add.ts";
 import { joinAttemptMatch } from "../../../../src/protocol/agent-join-match.ts";
+import type { HouseholdContentRole } from "../../../../src/protocol/household-object-policy.ts";
+import { listsAccessAnswer, listsAccessCommand } from "./lists-access.ts";
 import { removalCommand, removalScopeFrom, type AgentRemovalScope } from "./agent-removal.ts";
 import { workspaceOverviewFrom, type WorkspaceOverview } from "./overview.ts";
 
@@ -98,6 +100,28 @@ export interface AgentAddQuestion {
    * be read.
    */
   membership(principalId: string): Promise<"member" | "not_member" | "unknown">;
+}
+
+/**
+ * One opening of "confirm my access to Lists & docs" (`beginListsAccess`), bound to the context it
+ * was opened in. Nothing is read or sent once the account, the view or the workspace has changed.
+ */
+export interface ListsAccessQuestion {
+  /** Still the account, the view and the workspace it was opened in. */
+  isCurrent(): boolean;
+  /**
+   * Confirm the person's own access with this role. One request id per role for this opening, so
+   * sending the same role again is the same request. Resolves when the server committed it; throws
+   * `HouseholdRefusedError` with the server's reason when it refused; throws anything else when the
+   * answer could not be read.
+   */
+  confirm(role: HouseholdContentRole): Promise<void>;
+  /**
+   * Read the to-do list back, as the page reads it. `confirmed` when the page would show a list
+   * (the person can read Lists & docs here now), `not_confirmed` when it is refused. Rejects when
+   * it cannot be read.
+   */
+  readBack(): Promise<"confirmed" | "not_confirmed">;
 }
 
 /**
@@ -449,7 +473,7 @@ function workspacesFrom(res: Record<string, unknown>): WorkspaceSummary[] {
       const workspaceId = asString(r.workspace_id ?? r.id);
       if (!workspaceId) return null;
       const role = r.role === "owner" || r.role === "admin" ? r.role : "member";
-      return { workspaceId, name: asString(r.name, "Workspace"), role, orgId: asNullableString(r.org_id) };
+      return { workspaceId, name: asString(r.name, "Workspace"), role, orgId: asNullableString(r.org_id), archivedAt: asNullableString(r.archived_at) };
     })
     .filter((w): w is WorkspaceSummary => w !== null);
 }
@@ -785,7 +809,11 @@ export class WorkspaceController {
         signal,
       );
       if (res.status === "refused") throw new HouseholdRefusedError(asString(res.reason, "refused"));
-      return { todos: asArray(res.todos ?? res.items).map(normalizeTodoItem).filter((x): x is TodoItem => x !== null), todosRefusal: null };
+      // Only a list is a list. An answer without one is a failed read, never "no to-dos": the page
+      // would otherwise say there is nothing, and a confirmation would take it as proof.
+      const rows = res.todos ?? res.items;
+      if (!Array.isArray(rows)) throw new Error("The to-do list did not answer with a list.");
+      return { todos: rows.map(normalizeTodoItem).filter((x): x is TodoItem => x !== null), todosRefusal: null };
     }
     if (list === "overview") {
       // One function answers for every workspace the person is in; this takes the open one. An
@@ -1145,6 +1173,42 @@ export class WorkspaceController {
     this.patch({
       roster: this.state.roster.map((a) => (a.principalId === principalId ? { ...a, name: name.trim() } : a)),
     });
+  }
+
+  /**
+   * Confirm one's own access to Lists & docs in the open workspace.
+   *
+   * Bound, as add and remove are, to the pinned context taken here: the command and the read-back
+   * both carry it, so after a change of account, view or workspace nothing is sent or read.
+   */
+  beginListsAccess(): ListsAccessQuestion {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId) throw new StaleContextError("No open workspace.");
+    const pinned = this.requirePinned(workspaceId);
+    const commandIds = new Map<HouseholdContentRole, string>();
+    return {
+      isCurrent: () => pinned.isCurrent(workspaceId),
+      confirm: async (role) => {
+        const commandId = commandIds.get(role) ?? this.generateId();
+        commandIds.set(role, commandId);
+        const res = await this.connection.command<Record<string, unknown>>(pinned, { commandId, workspaceId, command: listsAccessCommand(role) });
+        const answer = listsAccessAnswer(res);
+        if (!answer.committed) throw new HouseholdRefusedError(answer.reason);
+      },
+      readBack: async () => {
+        // The page's own to-do read, with the same arguments, so "confirmed" means exactly that
+        // the page will show a list: an actual list, which shows the person can read Lists & docs
+        // here now. It does not show which role a lost request set. A refusal is "not yet";
+        // anything else, an answer without a list included, is thrown.
+        try {
+          await this.readList("todos", pinned, workspaceId);
+          return "confirmed";
+        } catch (error) {
+          if (error instanceof HouseholdRefusedError) return "not_confirmed";
+          throw error;
+        }
+      },
+    };
   }
 
   /**

@@ -122,7 +122,8 @@ export function AppShell({ state, actions, invitationCount, headerActions, aside
             className="flex h-header shrink-0 items-center gap-2 border-hairline border-b px-3 md:px-pad-header"
           >
             <SidebarTrigger className="-ml-1 text-ink-secondary md:hidden" aria-label="Open navigation" />
-            <h2 className="flex min-w-0 items-center gap-1.5 font-semibold text-ink text-lg tracking-tight md:text-sm">
+            {/* Focusable from code, so a page can move focus here when the control that had it is gone. */}
+            <h2 tabIndex={-1} data-stage-title="" className="flex min-w-0 items-center gap-1.5 font-semibold text-ink text-lg tracking-tight md:text-sm">
               {place.glyph}
               <span className="truncate">{place.title}</span>
             </h2>

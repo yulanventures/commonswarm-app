@@ -23,6 +23,15 @@
  * `claim_seat`. It is not a step: setup ends once the connector is on, and every screen shows the
  * sentence once, on its own.
  *
+ * NOTHING ANYONE ELSE NAMED. A model in the other app reads that sentence as an instruction. It
+ * holds fixed words and, at most, the name the person typed for their own agent just now. It never
+ * holds a workspace's name or an agent's name: owners and admins set those, and quotation marks do
+ * not keep such text from being read as an instruction. Which workspace, or which agent, is said on
+ * our own screen, beside the sentence and never inside what is copied (WORKSPACE_CHOICE_LEAD,
+ * AGENT_CHOICE_LEAD). The workspace is chosen on the approval page when the app signs in: an agent
+ * that joins without naming one is placed in the connection's Home workspace, and no tool lets a
+ * model look a workspace up by name. The agent, when reconnecting, is chosen when the model asks.
+ *
  * No imports beyond this folder, and nothing that needs Node: browsers load this module.
  */
 
@@ -101,28 +110,39 @@ export interface AgentHostEntry {
 }
 
 /*
- * The sentences a person pastes into the app (panel consensus, 2026-11-16). A session names itself
+ * The sentences a person pastes into the app (panel consensus, 2026-11-16; the workspace's and the
+ * agent's names taken out on 2026-12-01, see NOTHING ANYONE ELSE NAMED). A session names itself
  * when the person leaves the name blank, and is told not to take the app's name: two chats told
  * "as Claude" would otherwise become one agent. Nothing defaults the name to the app name.
  */
-const workspacePhrase = (workspace: string): string => {
-  const name = workspace.trim();
-  return name ? `my "${name}" workspace` : "my workspace";
-};
-
-/** The join sentence. `app` is the app's own name, or null where there is no one name to avoid. */
-export function joinPrompt(input: { workspace: string; app: string | null; name?: string }): string {
-  const place = workspacePhrase(input.workspace);
+/**
+ * The join sentence. `app` is the catalog's name for the app, or null where there is no one name
+ * to avoid; `name` is what the person typed for their own agent, if anything. It takes nothing
+ * else, so no workspace's name can reach it (see NOTHING ANYONE ELSE NAMED above).
+ */
+export function joinPrompt(input: { app: string | null; name?: string }): string {
   const name = input.name?.trim() ?? "";
-  if (name) return `Join ${place} on CommonSwarm as "${name}", then post one short line saying what you're working on.`;
+  if (name) return `Join my workspace on CommonSwarm as "${name}", then post one short line saying what you're working on.`;
   const notApp = input.app?.trim() ? `, not just "${input.app.trim()}"` : "";
-  return `Join ${place} on CommonSwarm. Pick a short name for your role in this session${notApp}, then post one short line saying what you're working on.`;
+  return `Join my workspace on CommonSwarm. Pick a short name for your role in this session${notApp}, then post one short line saying what you're working on.`;
 }
 
-/** The sentence that brings back an agent that already exists, without making a new one. */
-export function reconnectPrompt(input: { workspace: string; name: string }): string {
-  return `Reconnect to ${workspacePhrase(input.workspace)} on CommonSwarm as "${input.name.trim()}". Reuse that agent; don't make a new one.`;
-}
+/**
+ * The sentence that brings back an agent that already exists, without making a new one. The same
+ * for every agent: the model lists the agents the connection already has and asks the person which
+ * one, and the screen it was copied from says which (AGENT_CHOICE_LEAD).
+ */
+export const RECONNECT_PROMPT = "Reconnect to my workspace on CommonSwarm as one of the agents I already have. Ask me which one; don't make a new one.";
+
+/**
+ * Said beside a join sentence, before the workspace's name, which the screen shows and nothing
+ * copies. The approval page is where that choice is made: its Home workspace is where the agent
+ * joins.
+ */
+export const WORKSPACE_CHOICE_LEAD = "On the approval page, choose";
+
+/** Said beside the reconnect sentence, before the agent's name, which the screen shows and nothing copies. */
+export const AGENT_CHOICE_LEAD = "When asked which agent, choose";
 
 /** The app name a join sentence warns against; "Another app" has none. */
 export function hostSayName(host: Pick<AgentHostEntry, "id" | "name">): string | null {

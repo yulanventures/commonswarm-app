@@ -1,0 +1,100 @@
+/* The workspace's setting, said before the person's own access in the owner's dialog. */
+[data-slot="lists-access-setting"] {
+  margin: 0 0 14px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+}
+
+/* Lists & docs access: the person's own access, one of two, nothing preselected. */
+[data-slot="lists-access-roles"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+[data-slot="lists-access-roles"] > legend {
+  margin-bottom: 4px;
+  padding: 0;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+}
+
+/* One choice: the radio, the role, and what it allows under it. The whole row is the target. */
+[data-slot="lists-access-role"] {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: var(--cs-spacing-row-lg);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
+[data-slot="lists-access-role"][data-checked] {
+  border-color: var(--cs-color-accent-border);
+  background: var(--cs-color-accent-tint);
+}
+
+[data-slot="lists-access-roles"]:disabled [data-slot="lists-access-role"] {
+  cursor: default;
+  opacity: 0.6;
+}
+
+[data-slot="lists-access-role"] > input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--cs-color-accent);
+}
+
+[data-slot="lists-access-role-text"] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+[data-slot="lists-access-role-label"] {
+  color: var(--cs-color-ink-strong);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+}
+
+[data-slot="lists-access-role-detail"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="lists-access-failed"] {
+  margin: 12px 0 0;
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-sm);
+}
+
+@media (pointer: coarse) {
+  [data-slot="lists-access-role"] {
+    min-height: var(--cs-spacing-touch);
+  }
+}
+
+/* The page's title takes focus after a confirmation; it is not a control, and shows no ring. */
+[data-stage-title]:focus {
+  outline: none;
+}
+
+/* The button names what will be sent, in the site's words, which can be long for an owner. It
+   wraps instead of running past its edges. */
+[data-lists-access-send] {
+  height: auto;
+  min-height: var(--cs-spacing-btn-md);
+  padding-block: 6px;
+  white-space: normal;
+  text-align: center;
+}

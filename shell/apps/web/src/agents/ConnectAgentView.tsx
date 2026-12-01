@@ -272,7 +272,7 @@ export function ConnectAgentView({ host, workspaceName, email, agentNames, opens
               <Copyable value={sentence} label="Copy the sentence" onBlocked={onBlocked}>
                 <p data-slot="connect-sentence">{sentence}</p>
               </Copyable>
-              {/* Which workspace is the person's to choose, where the app asks. Shown here, never copied. */}
+              {/* Which workspace to choose on the approval page. Shown here, never copied. */}
               <p data-slot="connect-choose">
                 {WORKSPACE_CHOICE_LEAD} <strong>{workspaceName?.trim() || "the one open here"}</strong>.
               </p>

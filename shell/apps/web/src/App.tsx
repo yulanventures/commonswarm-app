@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
-import { sectionKeepsOverviewLive, type WorkspaceControllerState, type WorkspaceListName } from "../../../packages/runtime/src/index.ts";
+import { listsAccessOffer, listsRefusalTitle, sectionKeepsOverviewLive, type WorkspaceControllerState, type WorkspaceListName } from "../../../packages/runtime/src/index.ts";
 import { resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
 import { ChatView } from "./chat/ChatView.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
@@ -10,23 +10,13 @@ import { LocalExecutionPane, hasAnyLocalExecutionCapability } from "./components
 import { AddAgentDialog } from "./agents/AddAgentDialog.tsx";
 import { AgentsView } from "./agents/AgentsView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
+import { ListsAccessDialog } from "./components/ListsAccessDialog.tsx";
 import { TodosView } from "./components/TodosView.tsx";
 import { Button, KitProvider } from "./kit/index.ts";
 import type { ShellActions } from "./shell/actions.ts";
 import { AppShell } from "./shell/AppShell.tsx";
 import { AuthScreen, StageNotice, SystemNotice } from "./shell/AuthScreen.tsx";
 
-/**
- * Why there are no to-dos to show, by the server's reason code. Setting any of this right
- * (confirming one's own access, the owner turning it on) is not in this app yet, so the page
- * says what is so and offers nothing it cannot do.
- */
-function todosRefusalTitle(reason: string): string {
-  if (reason === "owner_confirmation_required") return "The owner has not turned on Lists & docs for this workspace";
-  if (reason === "content_consent_required") return "Your access to Lists & docs is not confirmed for this workspace";
-  if (reason === "workspace_access_refused") return "You are no longer a member of this workspace";
-  return "To-dos are not available in this workspace";
-}
 
 /** How often the open channel or direct message is checked for new messages. */
 const FEED_POLL_MS = 5000;
@@ -114,6 +104,29 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
   const place = `${contextKey}:${state.section}`;
   if (stay.current.place !== place) stay.current = { place, n: stay.current.n + 1 };
   const [addAgentAt, setAddAgentAt] = useState<number | null>(null);
+  /** Lists & docs access, opened during this stay: what was offered and whether the person was the owner then. */
+  const [listsAccessAt, setListsAccessAt] = useState<{ readonly n: number; readonly offer: "confirm" | "turn-on"; readonly owner: boolean } | null>(null);
+  // The person's role here, from the members list. Not known until that list has been read.
+  const viewerRole = state.failedReads.includes("members") ? undefined : state.members.find((member) => member.userId === state.activeAccount?.userId && member.revokedAt === null)?.role;
+  const openWorkspace = state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId);
+  const listsOffer = listsAccessOffer(state.todosRefusal, viewerRole === undefined ? null : viewerRole === "owner", Boolean(openWorkspace?.archivedAt));
+  /**
+   * After Lists & docs access is confirmed, focus goes to the page's title: the notice whose
+   * button opened the dialog is gone. It is placed once both have happened, the list shown and the
+   * dialog fully closed (until then the dialog keeps focus inside it).
+   */
+  const focusTodos = useRef({ wanted: false, dialogClosed: false });
+  const todosShown = state.section === "todos" && !state.failedReads.includes("todos");
+  const placeTodosFocus = useCallback(() => {
+    const want = focusTodos.current;
+    const title = document.querySelector<HTMLElement>("[data-stage-title]");
+    if (!want.wanted || !want.dialogClosed || !title) return;
+    focusTodos.current = { wanted: false, dialogClosed: false };
+    title.focus();
+  }, []);
+  useEffect(() => {
+    if (todosShown) placeTodosFocus();
+  }, [todosShown, placeTodosFocus]);
 
   // The Agents page shows what agents are doing now, so it is read when it is opened and when
   // the tab comes back, without waiting for the timer below.
@@ -277,7 +290,21 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
         {state.section === "todos" && didNotLoad("todos") ? (
           // The server refusing is an answer, so the page says what it is. Anything else is an
           // outage, and the page offers to try again.
-          state.todosRefusal ? <StageNotice title={todosRefusalTitle(state.todosRefusal)} /> : <StageNotice title="To-dos did not load" action={retryLoad} />
+          state.todosRefusal ? (
+            <StageNotice
+              title={listsRefusalTitle(state.todosRefusal)}
+              action={
+                listsOffer
+                  ? {
+                      label: listsOffer === "turn-on" ? "Turn on Lists & docs" : "Confirm my access",
+                      onSelect: () => setListsAccessAt({ n: stay.current.n, offer: listsOffer, owner: viewerRole === "owner" }),
+                    }
+                  : undefined
+              }
+            />
+          ) : (
+            <StageNotice title="To-dos did not load" action={retryLoad} />
+          )
         ) : null}
         {state.section === "todos" && !didNotLoad("todos") ? (
           <TodosView
@@ -343,6 +370,24 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
 
       {/* Open only during the stay it was opened in. A change of account, workspace or section
           closes it for good, and closed it keeps nothing. */}
+      {/* Open only during the stay it was opened in, like Add agent. */}
+      <ListsAccessDialog
+        open={listsAccessAt !== null && listsAccessAt.n === stay.current.n && state.section === "todos"}
+        offer={listsAccessAt?.offer ?? "confirm"}
+        owner={listsAccessAt?.owner ?? false}
+        onClose={() => setListsAccessAt(null)}
+        onBegin={() => runtime.controller.beginListsAccess()}
+        onClosedConfirmed={() => {
+          focusTodos.current = { ...focusTodos.current, dialogClosed: true };
+          placeTodosFocus();
+        }}
+        onConfirmed={() => {
+          focusTodos.current = { wanted: true, dialogClosed: false };
+          // The to-do list is read again. What agents are doing is read only on the Agents page.
+          return runtime.controller.retryFailedReads({ except: ["overview"] });
+        }}
+      />
+
       <AddAgentDialog
         open={addAgentAt === stay.current.n && state.section === "roster"}
         onClose={() => setAddAgentAt(null)}

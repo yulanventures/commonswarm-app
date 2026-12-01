@@ -62,16 +62,16 @@ test("a status is said only when it is not Ready, and a host waiting on its make
 test("the sentence to paste is the catalog's, and never carries the workspace's name", () => {
   const claude = AGENT_HOST_CATALOG.find((host) => host.id === "claude")!;
   const other = AGENT_HOST_CATALOG.find((host) => host.id === "other-app")!;
-  assert.equal(hostJoinSentence(claude, ""), joinPrompt({ workspace: "", app: "Claude" }));
-  assert.equal(hostJoinSentence(claude, " Planner "), joinPrompt({ workspace: "", app: "Claude", name: "Planner" }));
-  assert.equal(hostJoinSentence(other, ""), joinPrompt({ workspace: "", app: null }), "another app has no name of its own to avoid");
+  assert.equal(hostJoinSentence(claude, ""), joinPrompt({ app: "Claude" }));
+  assert.equal(hostJoinSentence(claude, " Planner "), joinPrompt({ app: "Claude", name: "Planner" }));
+  assert.equal(hostJoinSentence(other, ""), joinPrompt({ app: null }), "another app has no name of its own to avoid");
   assert.equal(hostJoinSentence(claude, ""), 'Join my workspace on CommonSwarm. Pick a short name for your role in this session, not just "Claude", then post one short line saying what you\'re working on.');
   assert.equal(hostJoinSentence(claude, "Planner"), 'Join my workspace on CommonSwarm as "Planner", then post one short line saying what you\'re working on.');
   // A model in another app reads this sentence, and a workspace is named by its owners and
   // admins. The function is not given the workspace at all, so nothing they type can reach it.
   assert.equal(hostJoinSentence.length, 2, "a host and the name the person typed: no workspace");
-  // The workspace is said on this app's own screen instead, as what to choose where the app asks.
-  assert.equal(WORKSPACE_CHOICE_LEAD, "When asked which workspace, choose");
+  // The workspace is said on this app's own screen instead, as what to choose on the approval page.
+  assert.equal(WORKSPACE_CHOICE_LEAD, "On the approval page, choose");
   assert.equal(JOIN_CHECK_FAILING, "Cannot check for it right now.");
 });
 

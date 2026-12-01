@@ -22,6 +22,8 @@ import {
   type AccountAgent,
   type AgentAddQuestion,
   type AgentConnectQuestion,
+  HouseholdRefusedError,
+  type ListsAccessQuestion,
   type AgentRemovalQuestion,
   type AgentRemovalScope,
   type WorkspaceControllerState,
@@ -67,6 +69,9 @@ declare global {
     __capturePeopleReads?: number;
     /** Every add the app sent: the agent, the request id and what the scripted server answered. */
     __captureAdds?: Array<{ readonly principalId: string; readonly commandId: string; readonly answer: string }>;
+    /** Every Lists & docs confirmation sent, with its request id and how it was answered, and the read-backs. */
+    __captureAccessSends?: Array<{ readonly commandId: string; readonly role: string; readonly answer: string }>;
+    __captureAccessReads?: number;
     /** How many watches for a join have begun, and how many times one has read the agents. */
     __captureConnectBegins?: number;
     __captureConnectReads?: number;
@@ -208,6 +213,15 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
     };
     /** The server's agents for this workspace: the page's list, and those that have joined since it was read. */
     const serverAgents = () => [...stateRef.current.roster, ...arrived.filter((agent) => !stateRef.current.roster.some((seat) => seat.principalId === agent.principalId))];
+    // Lists & docs access. `?access=refused`: the server refuses (Lists & docs here is someone's
+    // "Just me"). `lost`: the first answer is lost and it had happened. `lost-not`: the first answer
+    // is lost and it had not. `lost-refused`: the first answer is lost (not happened), and the second
+    // press is refused. `slow`: two seconds.
+    const accessMode = new URLSearchParams(window.location.search).get("access");
+    const accessSends: NonNullable<Window["__captureAccessSends"]> = [];
+    window.__captureAccessSends = accessSends;
+    let accessOnServer = false;
+    let accessReads = 0;
     let loseRename = new URLSearchParams(window.location.search).get("rename") === "lost";
     let lostRename: (() => void) | null = null;
     const base = inertRuntime(initial);
@@ -300,6 +314,54 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
             stillOpenedContext();
             if (connectMode === "readfail" && connectReads <= 2) throw new CloudTransportError(503, "http_503", "Cloud read failed (http_503).");
             return joinAttemptMatch(mine(), { ownerUserId: opened.user, known, name });
+          },
+        };
+      },
+      // As the controller does: bound to the account and workspace open when it is opened; one
+      // request id per role for this opening.
+      beginListsAccess: (): ListsAccessQuestion => {
+        const opened = { login: stateRef.current.activeAccount?.loginId ?? null, workspace: stateRef.current.activeWorkspaceId };
+        const isCurrent = () => (stateRef.current.activeAccount?.loginId ?? null) === opened.login && stateRef.current.activeWorkspaceId === opened.workspace;
+        const stillOpenedContext = () => {
+          if (!isCurrent()) throw Object.assign(new Error("The account or the workspace changed since this was opened."), { name: "StaleContextError" });
+        };
+        const ids = new Map<string, string>();
+        return {
+          isCurrent,
+          confirm: async (role) => {
+            stillOpenedContext();
+            const commandId = ids.get(role) ?? `00000000-0000-4000-8000-${String((commandIds += 1)).padStart(12, "0")}`;
+            ids.set(role, commandId);
+            const first = accessSends.length === 0;
+            const sent = (answer: string) => accessSends.push({ commandId, role, answer });
+            await later(null, accessMode === "slow" ? 2000 : 90);
+            stillOpenedContext();
+            if (accessMode === "refused") {
+              sent("refused");
+              throw new HouseholdRefusedError("workspace_boundary_mismatch");
+            }
+            if (accessMode === "lost" && first) {
+              accessOnServer = true;
+              sent("lost");
+              throw new TypeError("Failed to fetch");
+            }
+            if ((accessMode === "lost-not" || accessMode === "lost-refused") && first) {
+              sent("lost, not confirmed");
+              throw new TypeError("Failed to fetch");
+            }
+            if (accessMode === "lost-refused") {
+              sent("refused");
+              throw new HouseholdRefusedError("human_confirmation_required");
+            }
+            accessOnServer = true;
+            sent("committed");
+          },
+          readBack: async () => {
+            stillOpenedContext();
+            accessReads += 1;
+            window.__captureAccessReads = accessReads;
+            await later(null, 90);
+            return accessOnServer ? "confirmed" : "not_confirmed";
           },
         };
       },
@@ -511,8 +573,11 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
       },
       retryFailedReads: async (options: { except?: string[] } = {}) => {
         (window.__captureRetries ??= []).push(options.except ?? []);
-        if (options.except?.includes("overview")) return;
+        // As the controller does: every failed list but the ones left out is read again.
         await later(null, 90);
+        // Lists & docs access confirmed on the server: the to-do list now reads.
+        if (accessOnServer) setState((current) => (current.failedReads.includes("todos") ? { ...current, todos: SEED_STATE.todos, todosRefusal: null, failedReads: current.failedReads.filter((list) => list !== "todos") } : current));
+        if (options.except?.includes("overview")) return;
         setState((current) => (current.failedReads.includes("overview") ? { ...current, overview: SEED_OVERVIEW, failedReads: current.failedReads.filter((list) => list !== "overview") } : current));
       },
       openWorkspace: async (workspaceId: string) => {
@@ -616,6 +681,12 @@ const STATES: Record<string, () => ReactNode> = {
   "files-failed": () => shell({ section: "files", files: [], failedReads: ["files"] }),
   // The server refused the to-do list and said why.
   "todos-refused": () => shell({ section: "todos", todos: [], failedReads: ["todos"], todosRefusal: "content_consent_required" }),
+  // Refused for every other reason the read has: the owner is offered to turn Lists & docs on; a member is not.
+  "todos-closed": () => shell({ section: "todos", todos: [], failedReads: ["todos"], todosRefusal: "workspace_access_refused" }),
+  "todos-closed-archived": () => shell({ section: "todos", todos: [], failedReads: ["todos"], todosRefusal: "workspace_access_refused", workspaces: SEED_STATE.workspaces.map((workspace) => (workspace.workspaceId === SEED_STATE.activeWorkspaceId ? { ...workspace, archivedAt: "2026-11-30T09:00:00Z" } : workspace)) }),
+  "todos-refused-member": () => shell({ section: "todos", todos: [], failedReads: ["todos"], todosRefusal: "content_consent_required", members: SEED_STATE.members.map((member) => (member.userId === "u-maya" ? { ...member, role: "member" as const } : member)) }),
+  "todos-closed-member": () => shell({ section: "todos", todos: [], failedReads: ["todos"], todosRefusal: "workspace_access_refused", members: SEED_STATE.members.map((member) => (member.userId === "u-maya" ? { ...member, role: "member" as const } : member)) }),
+  "todos-closed-role-unknown": () => shell({ section: "todos", todos: [], failedReads: ["todos", "members"], todosRefusal: "workspace_access_refused" }),
   "todos-failed": () => shell({ section: "todos", todos: [], failedReads: ["todos"], todosRefusal: null }),
   invitations: () => shell({ section: "invitations" }),
   settings: () => shell({ section: "settings" }),

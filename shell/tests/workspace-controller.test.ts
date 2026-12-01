@@ -1341,6 +1341,81 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     transport.readResponder = reader;
   }
 
+  // 6m. Confirming one's own access to Lists & docs: one bound question, one request id per role,
+  // a refusal is the server's reason, an answer nobody can read is not one, and the to-do list
+  // read back is the proof.
+  {
+    const reader = transport.readResponder;
+    const commands = transport.commandResponder;
+    let commandAnswer: Record<string, unknown> | Error = { status: "committed", content_role: "editor", consent_receipt_id: "r", connection_confirmed: false, expires_at: null };
+    transport.commandResponder = async (req, pinned) => {
+      if ((req.command as { kind?: string }).kind !== "household_permissions") return commands(req, pinned);
+      if (commandAnswer instanceof Error) throw commandAnswer;
+      return commandAnswer;
+    };
+    let todoAnswer: Record<string, unknown> | Error = { status: "refused", reason: "content_consent_required" };
+    transport.readResponder = async (req, pinned) => {
+      if (req.resource !== "household") return reader(req, pinned);
+      if (todoAnswer instanceof Error) throw todoAnswer;
+      return todoAnswer;
+    };
+
+    const asked = controller.beginListsAccess();
+    assert.equal(asked.isCurrent(), true);
+    await asked.confirm("editor");
+    const first = transport.commandLog.at(-1)!;
+    assert.deepEqual(first, { commandId: first.commandId, workspaceId: wsId, command: { kind: "household_permissions", purpose: "shared", content_role: "editor" } });
+    await asked.confirm("editor");
+    assert.equal(transport.commandLog.at(-1)!.commandId, first.commandId, "the same role again is the same request");
+    await asked.confirm("reader");
+    assert.notEqual(transport.commandLog.at(-1)!.commandId, first.commandId, "another role is another request (the same id with another body is refused)");
+    await controller.beginListsAccess().confirm("editor");
+    assert.notEqual(transport.commandLog.at(-1)!.commandId, first.commandId, "a new opening is a new request");
+
+    // The server refuses with HTTP 200 and a reason: thrown as that reason.
+    commandAnswer = { status: "refused", reason: "owner_confirmation_required" };
+    await assert.rejects(asked.confirm("editor"), (error: Error & { reason?: string }) => error.name === "HouseholdRefusedError" && error.reason === "owner_confirmation_required");
+    // An answer that is neither: not read as either.
+    commandAnswer = { status: "accepted" };
+    await assert.rejects(asked.confirm("editor"), TypeError);
+    commandAnswer = new TypeError("Failed to fetch");
+    await assert.rejects(asked.confirm("editor"), /Failed to fetch/);
+
+    // The read-back: a list is the proof; a refusal is "not yet"; a failed or malformed read throws.
+    todoAnswer = { status: "refused", reason: "content_consent_required" };
+    assert.equal(await asked.readBack(), "not_confirmed");
+    todoAnswer = { todos: [], next_offset: null };
+    assert.equal(await asked.readBack(), "confirmed", "an empty list is a list: the person can read Lists & docs here");
+    // An answer without a list is not proof, and not "no to-dos".
+    for (const answer of [{}, { todos: null }, { todos: "x" }, { items: {} }, { status: "ok" }]) {
+      todoAnswer = answer;
+      await assert.rejects(asked.readBack(), /did not answer with a list/, JSON.stringify(answer));
+    }
+    todoAnswer = { items: [] };
+    assert.equal(await asked.readBack(), "confirmed", "the page also takes items");
+    todoAnswer = { todos: [], next_offset: null };
+    assert.equal(transport.readLog.at(-1)!.resource, "household");
+    // The read-back is the page's own read, with the page's arguments.
+    const pageRead = transport.readLog.at(-1)!;
+    assert.deepEqual(pageRead.payload, { tool: "todo_list", arguments: { seat: "seat_0000000000000000000000", scope: "all", offset: 0, limit: 50 } }, "the same request the page makes");
+    todoAnswer = new Error("that read failed");
+    await assert.rejects(asked.readBack(), /that read failed/);
+
+    // Bound to the view it was opened in: leave the workspace and come back, and it sends and
+    // reads nothing.
+    commandAnswer = { status: "committed", content_role: "editor", consent_receipt_id: "r", connection_confirmed: false, expires_at: null };
+    todoAnswer = { todos: [] };
+    await controller.selectWorkspace("10000000-0000-4000-8000-0000000000ee");
+    await controller.selectWorkspace(wsId);
+    assert.equal(asked.isCurrent(), false);
+    const [reads, sent] = [transport.readLog.length, transport.commandLog.length];
+    await assert.rejects(asked.confirm("editor"), (error: Error) => error.name === "StaleContextError");
+    await assert.rejects(asked.readBack(), (error: Error) => error.name === "StaleContextError");
+    assert.deepEqual([transport.readLog.length, transport.commandLog.length], [reads, sent], "no command and no read");
+    transport.readResponder = reader;
+    transport.commandResponder = commands;
+  }
+
   // 7. AuthRecoveryRequired preserved on auth_expired
   transport.onAuthExpiredHandler?.("jwt_expired");
   assert.equal(controller.getState().authRecoveryRequired, true);
@@ -1396,6 +1471,8 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     // The same for "add an agent": opened by Alice, then Bob is the active account in the same
     // workspace. Alice's opening reads no directory and adds nothing as Bob.
     const asAlice = controller.beginAgentAdd();
+    // And for confirming Lists & docs access: opened by Alice.
+    const accessAsAlice = controller.beginListsAccess();
     // And for a watch for an agent connecting from its app: begun by Alice, it has read who was here.
     const watchAsAlice = controller.beginAgentConnect();
     await watchAsAlice.begin();
@@ -1416,6 +1493,11 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     await assert.rejects(watchAsAlice.joined(""), (error: Error) => error.name === "StaleContextError");
     await assert.rejects(watchAsAlice.begin(), (error: Error) => error.name === "StaleContextError");
     assert.equal(transport.readLog.length, addReads, "no read as Bob for a watch Alice began");
+    // Alice's Lists & docs confirmation sends and reads nothing as Bob, in the same workspace.
+    assert.equal(accessAsAlice.isCurrent(), false);
+    await assert.rejects(accessAsAlice.confirm("editor"), (error: Error) => error.name === "StaleContextError");
+    await assert.rejects(accessAsAlice.readBack(), (error: Error) => error.name === "StaleContextError");
+    assert.deepEqual([transport.readLog.length, transport.commandLog.length], [addReads, addSent], "no confirmation and no read as Bob for one Alice opened");
     transport.readResponder = reader;
   }
 
