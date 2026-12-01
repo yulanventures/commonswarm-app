@@ -1,13 +1,18 @@
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv, transformWithOxc, type Plugin } from "vite";
+import { upstreamOverlayPlugin } from "./vite/upstream-overlay.ts";
 import {
   buildShellHttpSecurityHeaders,
   validatePublicShellConfig,
 } from "../../packages/contracts/src/security.ts";
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
+const shellRoot = resolve(import.meta.dirname, "../..");
+/** Screenshot harness entry. Built only when SHELL_CAPTURE=1; release builds never set it. */
+const captureBuild = process.env.SHELL_CAPTURE === "1";
 const sharedSiteLibModules = new Set([
   resolve(repoRoot, "site/src/lib/brain-links.ts"),
   resolve(repoRoot, "site/src/lib/todo-offer-terms.ts"),
@@ -199,7 +204,13 @@ function sharedSiteLibPlugin(): Plugin {
 
 export default defineConfig(({ command, mode }) => ({
   base: resolveBasePath(),
-  plugins: [sharedSiteLibPlugin(), commonSwarmWebHtmlPlugin(command, mode), react()],
+  plugins: [
+    upstreamOverlayPlugin(shellRoot),
+    sharedSiteLibPlugin(),
+    commonSwarmWebHtmlPlugin(command, mode),
+    tailwindcss(),
+    react(),
+  ],
   envPrefix: ["PUBLIC_", "VITE_PUBLIC_"],
   resolve: {
     preserveSymlinks: false,
@@ -220,7 +231,12 @@ export default defineConfig(({ command, mode }) => ({
   build: {
     target: "es2022",
     sourcemap: false,
-    outDir: "dist",
+    outDir: captureBuild ? "dist-capture" : "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      input: captureBuild
+        ? { index: resolve(import.meta.dirname, "index.html"), capture: resolve(import.meta.dirname, "capture.html") }
+        : { index: resolve(import.meta.dirname, "index.html") },
+    },
   },
 }));

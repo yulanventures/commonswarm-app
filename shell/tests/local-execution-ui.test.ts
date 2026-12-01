@@ -133,8 +133,9 @@ test("Phase B2 end-to-end local + cloud thread execution over live LocalDaemonSe
     executor: async ({ provider, prompt }) => ({ summary: `${provider}:ok:${prompt}` }),
     cloudDelegate: {
       async read(_ctx, req) {
-        if (req.resource === "channels") {
-          return { channels: [{ id: "ch-b2", name: "engineering", is_general: true }] };
+        if (req.resource === "conversations") {
+          // The server's row shape: a channel is a conversation whose id is the channel's id.
+          return { conversations: [{ conversation_id: "10000000-0000-4000-8000-0000000000b2", kind: "public_channel", channel_id: "10000000-0000-4000-8000-0000000000b2", slug: "engineering", archived_at: null, joined: true, members: [], unread_count: 0 }] };
         }
         if (req.resource === "household" && req.payload?.tool === "todo_list") {
           return { todos: [{ todo_id: "todo-b2", title: "Ship B2", kind: "task", state: "open", version: 1 }] };

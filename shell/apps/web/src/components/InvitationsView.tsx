@@ -5,15 +5,12 @@ export interface InvitationsViewProps {
   readonly invitations: readonly HumanInvitationRecord[];
   readonly activeWorkspaceId: string | null;
   readonly authRecoveryRequired: boolean;
-  readonly onAccept: (invitation: HumanInvitationRecord) => Promise<void>;
-  readonly onRevoke: (invitation: HumanInvitationRecord) => Promise<void>;
-  readonly onInviteMember: (email: string, role: "admin" | "member") => Promise<void>;
+  readonly onInviteMember: (email: string) => Promise<void>;
   readonly onReauthenticate: () => void;
 }
 
 export function InvitationsView(props: InvitationsViewProps) {
   const [email, setEmail] = useState("");
-  const [role, setRole] = useState<"admin" | "member">("member");
 
   return (
     <div className="cs-stage">
@@ -37,7 +34,7 @@ export function InvitationsView(props: InvitationsViewProps) {
             onSubmit={(e) => {
               e.preventDefault();
               if (!email.trim()) return;
-              void props.onInviteMember(email.trim(), role).then(() => setEmail(""));
+              void props.onInviteMember(email.trim()).then(() => setEmail(""));
             }}
           >
             <div className="cs-row">
@@ -49,15 +46,6 @@ export function InvitationsView(props: InvitationsViewProps) {
                 onChange={(e) => setEmail(e.target.value)}
                 required
               />
-              <select
-                aria-label="Role"
-                className="cs-select cs-w-130"
-                value={role}
-                onChange={(e) => setRole(e.target.value as "admin" | "member")}
-              >
-                <option value="member">Member</option>
-                <option value="admin">Admin</option>
-              </select>
               <button type="submit" className="cs-btn-primary">
                 Invite
               </button>
@@ -67,33 +55,12 @@ export function InvitationsView(props: InvitationsViewProps) {
 
         {props.invitations.map((inv) => (
           <article key={inv.invitationId} className="cs-card">
-            <div className="cs-row">
-              <strong>{inv.workspaceName}</strong>
-              <span className="cs-badge">{inv.status}</span>
-            </div>
-            <div className="cs-meta">
-              {inv.role}
-              {inv.inviterName ? ` · ${inv.inviterName}` : ""}
-              {inv.email ? ` · ${inv.email}` : ""}
-            </div>
-            {inv.status === "pending" && !props.authRecoveryRequired ? (
-              <div className="cs-topbar-actions">
-                <button
-                  type="button"
-                  className="cs-btn-primary"
-                  onClick={() => void props.onAccept(inv)}
-                >
-                  Accept
-                </button>
-                <button
-                  type="button"
-                  className="cs-btn-danger"
-                  onClick={() => void props.onRevoke(inv)}
-                >
-                  Decline
-                </button>
-              </div>
-            ) : null}
+            {/* The read lists invitations to this person that are still open: a workspace and who
+                invited them. Accepting one is a review with consent, which this app does not have
+                yet, so nothing here offers it. */}
+            <strong>{inv.workspaceName}</strong>
+            {inv.inviterName ? <div className="cs-meta">From {inv.inviterName}</div> : null}
+            <div className="cs-meta">Reviewing an invitation is not in this app yet.</div>
           </article>
         ))}
       </div>

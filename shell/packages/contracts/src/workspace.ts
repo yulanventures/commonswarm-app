@@ -17,7 +17,10 @@ export type ShellWorkspaceSection =
   | "settings";
 
 export interface ChannelRecord {
+  /** Equal to `conversationId`: a channel is a conversation, and #general has no other id. */
   readonly channelId: string;
+  /** The conversation to read history from and post into. */
+  readonly conversationId: string;
   readonly name: string;
   readonly slug: string;
   readonly isGeneral: boolean;
@@ -53,6 +56,15 @@ export interface SignalRecord {
   readonly createdAt: string;
   readonly replyCount: number;
   readonly attachmentFileIds: readonly string[];
+  /** Who the message mentions, as the server stored it. Absent when the read did not ask. */
+  readonly mentions?: readonly SignalMention[];
+}
+
+export interface SignalMention {
+  readonly kind: "user" | "agent";
+  readonly id: string;
+  /** `author` for a tag the sender wrote; the server adds others (`lead`, `thread`). */
+  readonly source: string;
 }
 
 export interface SignalPage {

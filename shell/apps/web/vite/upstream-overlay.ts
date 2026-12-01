@@ -1,0 +1,111 @@
+/**
+ * Resolves imports for the byte-identical upstream mirror (`upstream/src`).
+ *
+ * Mirrored files import each other through `~/…` and relative paths. Each lookup tries
+ * CommonSwarm's shim root first and the mirror second, so a module the shell implements
+ * itself replaces the upstream one without editing any mirrored file. TypeScript applies
+ * the same rule through `paths` and `rootDirs` in tsconfig.json.
+ *
+ * `brandRewrites` in UPSTREAM_MIRROR.json lists upstream runtime strings that carry the
+ * upstream name (storage and event keys). They are replaced at build time; a rewrite whose
+ * text is gone from the mirrored file fails the build so it cannot go stale silently.
+ *
+ * `outputCssRewrites` replaces the `url(...)` value of a named custom property in the built CSS.
+ * The mirrored stylesheet is inlined by the CSS toolchain, so this runs on the final asset.
+ */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import type { Plugin } from "vite";
+
+interface MirrorManifest {
+  readonly roots: ReadonlyArray<{ readonly upstream: string; readonly local: string; readonly shims: string }>;
+  readonly moduleShims: Readonly<Record<string, { readonly local: string }>>;
+  readonly brandRewrites?: Readonly<Record<string, ReadonlyArray<{ readonly from: string; readonly to: string }>>>;
+  readonly outputCssRewrites?: ReadonlyArray<{ readonly property: string; readonly to: string }>;
+}
+
+const EXTENSIONS = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"];
+
+function probe(base: string): string | null {
+  for (const ext of EXTENSIONS) {
+    const candidate = base + ext;
+    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+  }
+  return null;
+}
+
+export function upstreamOverlayPlugin(shellRoot: string): Plugin {
+  const manifest = JSON.parse(readFileSync(join(shellRoot, "UPSTREAM_MIRROR.json"), "utf8")) as MirrorManifest;
+  const root = manifest.roots[0]!;
+  if (
+    manifest.roots.length !== 1 ||
+    root.upstream !== "apps/web/src/" ||
+    root.local !== "apps/web/upstream/src/" ||
+    root.shims !== "apps/web/src/upstream-shims/"
+  ) {
+    throw new Error("UPSTREAM_MIRROR.json roots must be the one fixed mirror mapping.");
+  }
+  const mirrorRoot = resolve(shellRoot, root.local);
+  const shimRoot = resolve(shellRoot, root.shims);
+  const moduleShims = new Map(
+    Object.entries(manifest.moduleShims).map(([specifier, shim]) => [specifier, resolve(shellRoot, shim.local)]),
+  );
+  const rewrites = new Map(
+    Object.entries(manifest.brandRewrites ?? {}).map(([upstreamPath, list]) => [
+      resolve(mirrorRoot, upstreamPath.slice(root.upstream.length)),
+      list,
+    ]),
+  );
+  const inside = (file: string, dir: string) => file.startsWith(dir + sep);
+
+  return {
+    name: "commonswarm-upstream-overlay",
+    enforce: "pre",
+    resolveId(source, importer) {
+      const moduleShim = moduleShims.get(source);
+      if (moduleShim) return moduleShim;
+
+      let overlayPath: string | null = null;
+      if (source.startsWith("~/")) {
+        overlayPath = source.slice(2);
+      } else if (source.startsWith(".") && importer) {
+        const from = importer.split("?")[0]!;
+        const owner = [mirrorRoot, shimRoot].find((dir) => inside(from, dir));
+        if (owner) {
+          const rel = relative(owner, resolve(dirname(from), source));
+          if (!rel.startsWith("..")) overlayPath = rel;
+        }
+      }
+      if (overlayPath === null) return null;
+      return probe(join(shimRoot, overlayPath)) ?? probe(join(mirrorRoot, overlayPath));
+    },
+    transform(code, id) {
+      const list = rewrites.get(id.split("?")[0]!);
+      if (!list) return null;
+      let out = code;
+      for (const { from, to } of list) {
+        if (!out.includes(from)) {
+          throw new Error(`Stale brand rewrite for ${relative(shellRoot, id)}: "${from}" is no longer in the mirrored file.`);
+        }
+        out = out.replaceAll(from, to);
+      }
+      return { code: out, map: null };
+    },
+    generateBundle(_options, bundle) {
+      for (const { property, to } of manifest.outputCssRewrites ?? []) {
+        const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pattern = new RegExp(`(${escaped}:\\s*)url\\((?:"[^"]*"|'[^']*'|[^)]*)\\)`, "g");
+        let replaced = 0;
+        for (const asset of Object.values(bundle)) {
+          if (asset.type !== "asset" || !asset.fileName.endsWith(".css")) continue;
+          const css = typeof asset.source === "string" ? asset.source : Buffer.from(asset.source).toString("utf8");
+          asset.source = css.replace(pattern, (_match, head: string) => {
+            replaced += 1;
+            return `${head}${to}`;
+          });
+        }
+        if (replaced === 0) throw new Error(`Stale output CSS rewrite: no url() value found for ${property}.`);
+      }
+    },
+  };
+}

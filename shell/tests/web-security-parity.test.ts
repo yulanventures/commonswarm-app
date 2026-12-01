@@ -63,15 +63,28 @@ test("Milestone A1 web security parity: strict CSP, zero unsafe HTML/inline styl
     ...walkSourceFiles(join(SHELL_ROOT, "packages")),
   ];
   assert.ok(browserFiles.length > 10, "expected browser source files to scan");
-  for (const file of browserFiles) {
+  // The mirrored upstream UI files ship in the same bundle, so the injection rules cover them too.
+  const mirroredFiles = walkSourceFiles(join(SHELL_ROOT, "apps/web/upstream/src"));
+  assert.ok(mirroredFiles.length > 10, "expected mirrored upstream files to scan");
+  for (const file of [...browserFiles, ...mirroredFiles]) {
     const rel = relative(SHELL_ROOT, file);
     const text = readFileSync(file, "utf8");
     assert.doesNotMatch(text, /dangerouslySetInnerHTML/, `${rel} must never use dangerouslySetInnerHTML`);
     assert.doesNotMatch(text, /\.innerHTML\b/, `${rel} must never assign innerHTML`);
     assert.doesNotMatch(text, /from\s+["']node:/, `${rel} must not import node:* modules in browser code`);
-    assert.doesNotMatch(text, /\bstyle=\{\{/, `${rel} must avoid inline JSX style attributes under strict CSP`);
     assert.doesNotMatch(text, /supabase\.from\(/, `${rel} must not issue raw PostgREST queries from UI`);
   }
+  // CommonSwarm's own components style through classes and tokens, never ad-hoc inline styles.
+  // (React applies `style` through the CSS object model, which `style-src 'self'` permits; the
+  // mirrored primitives rely on that for positioning, and `scripts/capture-screens.mjs` fails on
+  // any CSP violation in a real browser.)
+  for (const file of browserFiles) {
+    const rel = relative(SHELL_ROOT, file);
+    assert.doesNotMatch(readFileSync(file, "utf8"), /\bstyle=\{\{/, `${rel} must not use inline JSX style literals`);
+  }
+  // The primitives library must not inject <style> elements under `style-src 'self'`.
+  const kitProvider = readFileSync(join(SHELL_ROOT, "apps/web/src/kit/provider.tsx"), "utf8");
+  assert.match(kitProvider, /<CSPProvider disableStyleElements>/);
 
   // 5. bootstrap.ts preserves versioned storage/lock fail-closed wiring and embedded-frame block
   const bootstrap = readFileSync(join(SHELL_ROOT, "apps/web/src/bootstrap.ts"), "utf8");

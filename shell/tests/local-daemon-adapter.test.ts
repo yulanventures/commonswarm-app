@@ -99,8 +99,9 @@ test("Phase B1 LocalDaemonAdapter: slots into Phase A ShellConnectionManager & W
     executor: async ({ prompt }) => ({ summary: `executed:${prompt}` }),
     cloudDelegate: {
       async read(_ctx, req) {
-        if (req.resource === "channels") {
-          return { channels: [{ id: "ch-1", name: "general", is_general: true }] };
+        if (req.resource === "conversations") {
+          // The server's row shape for #general: its own conversation id and no channel id.
+          return { conversations: [{ conversation_id: "10000000-0000-4000-8000-0000000000c1", kind: "general", channel_id: null, slug: "general", archived_at: null, joined: true, members: [], unread_count: 0 }] };
         }
         if (req.resource === "household" && req.payload?.tool === "todo_list") {
           return { todos: [{ todo_id: "t-1", title: "Ship B1", kind: "task", state: "open", version: 2 }] };

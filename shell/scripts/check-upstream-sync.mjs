@@ -52,7 +52,7 @@ export function classifyUpstreamFiles(files = []) {
   };
 }
 
-export function summarizeUpstreamComparison(pin, comparison) {
+export function summarizeUpstreamComparison(pin, comparison, mirror = null) {
   const commits = Array.isArray(comparison?.commits)
     ? comparison.commits.map((c) => ({
         sha: String(c?.sha ?? "").slice(0, 12),
@@ -61,7 +61,12 @@ export function summarizeUpstreamComparison(pin, comparison) {
       }))
     : [];
   const { candidateFiles, strippedFiles } = classifyUpstreamFiles(comparison?.files ?? []);
+  const changed = new Set((comparison?.files ?? []).map((f) => (typeof f === "string" ? f : String(f?.filename ?? ""))));
+  const mirroredChanged = Object.keys(mirror?.mirrored ?? {}).filter((path) => changed.has(path)).sort();
+  const shimmedChanged = Object.keys(mirror?.shimmed ?? {}).filter((path) => changed.has(path)).sort();
   return {
+    mirroredChanged,
+    shimmedChanged,
     upstreamRepository: pin.upstreamRepository,
     pinnedCommit: pin.pinnedCommit,
     aheadBy: Number(comparison?.ahead_by ?? commits.length),
@@ -71,6 +76,14 @@ export function summarizeUpstreamComparison(pin, comparison) {
     candidateFiles,
     strippedFiles,
   };
+}
+
+function loadMirrorManifestIfPresent(shellRoot) {
+  try {
+    return JSON.parse(readFileSync(join(shellRoot, "UPSTREAM_MIRROR.json"), "utf8"));
+  } catch {
+    return null;
+  }
 }
 
 export async function runUpstreamSyncCheck(options = {}) {
@@ -99,7 +112,7 @@ export async function runUpstreamSyncCheck(options = {}) {
   const body = await res.json();
   return {
     hygiene: { ok: true, scannedFiles: hygiene.scannedFiles },
-    report: summarizeUpstreamComparison(pin, body),
+    report: summarizeUpstreamComparison(pin, body, loadMirrorManifestIfPresent(shellRoot)),
   };
 }
 
@@ -116,6 +129,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(
       `Files: ${report.candidateFiles.length} safe candidate(s), ${report.strippedFiles.length} touching stripped surfaces (must NOT import).`,
     );
+    console.log(
+      `Mirror: ${report.mirroredChanged.length} mirrored file(s) changed upstream (re-sync), ${report.shimmedChanged.length} shimmed file(s) changed (review the shim).`,
+    );
+    for (const p of report.mirroredChanged) console.log(`  ~ ${p}`);
+    for (const p of report.shimmedChanged) console.log(`  ! ${p}`);
     for (const c of report.commits.slice(0, 20)) {
       console.log(`  - ${c.sha} ${c.subject}`);
     }

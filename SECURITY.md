@@ -15,9 +15,3 @@ Please:
 ## Scope
 
 **In scope:** the `shell/` Web/Desktop/Mobile clients, the `cswarm` CLI and local daemon under `src/`, the edge functions under `supabase/functions/`, the database schema and RLS policies under `supabase/migrations/`, and the OAuth server under `services/mcp-auth/`.
-
-**Design properties (intentional):**
-- Workspace members can read workspace signals and shared knowledge; private direct messages are filtered per recipient in read views.
-- Signals, coordination events, and audit records are append-only via database triggers.
-- Invitation and agent tokens are stored only as SHA-256 digests; plaintext is shown once at creation time.
-- File bytes and declared content types are treated as untrusted input across all clients.

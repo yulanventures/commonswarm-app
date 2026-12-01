@@ -1,0 +1,13 @@
+/*
+ * Stylesheet order is the fork boundary in CSS form:
+ *   1. upstream theme architecture and Tailwind, mirrored byte for byte
+ *   2. style.md tokens, generated
+ *   3. the override layer that assigns every upstream variable from those tokens
+ *   4. rebuilt views (chat)
+ *   5. views not yet rebuilt on the kit
+ */
+@import "../../upstream/src/index.css";
+@import "../../../../packages/ui/src/tokens.css";
+@import "./theme.css";
+@import "./chat.css";
+@import "./legacy.css";

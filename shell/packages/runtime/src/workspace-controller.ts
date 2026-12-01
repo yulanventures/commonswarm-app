@@ -51,6 +51,32 @@ import {
 import type { ShellAccountManager } from "./account-manager.ts";
 import { StaleContextError, type ShellConnectionManager } from "./connection-manager.ts";
 
+import {
+  channelSlugFrom,
+  ChatSendRefusedError,
+  conversationsRequest,
+  historyRequest,
+  inServerOrder,
+  laterCursor,
+  markReadCommand,
+  mentionsForBody,
+  mergeSignals,
+  newerCursorOf,
+  olderCursorOf,
+  parseOlderCursor,
+  postSignalCommand,
+  signalFromRow,
+  splitConversations,
+  withReplyCounts,
+  workspaceMentionTargets,
+  type HistoryCursor,
+  type PostPlace,
+} from "./chat-wire.ts";
+
+/** The lists a workspace loads beside its channels. */
+export const WORKSPACE_LISTS = ["members", "roster", "todos", "files"] as const;
+export type WorkspaceListName = (typeof WORKSPACE_LISTS)[number];
+
 export interface WorkspaceControllerState {
   readonly activeAccount: ShellAccountRecord | null;
   readonly accounts: readonly ShellAccountRecord[];
@@ -79,6 +105,8 @@ export interface WorkspaceControllerState {
   readonly roster: readonly AgentSeatRecord[];
   readonly members: readonly WorkspaceMemberRecord[];
   readonly h0Credentials: readonly H0LinkJoinCredential[];
+  /** Lists whose read failed when the workspace loaded. An empty list here is not "none". */
+  readonly failedReads: readonly WorkspaceListName[];
 
   // Todos & Waiting-on-You
   readonly todos: readonly TodoItem[];
@@ -97,6 +125,11 @@ export interface WorkspaceControllerOptions {
   readonly connection: ShellConnectionManager;
   readonly generateId?: () => string;
 }
+
+/** A person's household tool calls carry this fixed seat; the server refuses any other value. */
+const HOUSEHOLD_HUMAN_SEAT = "seat_0000000000000000000000";
+/** Seven days, the lifetime the site gives an invitation. */
+const INVITE_TTL_MS = 604_800_000;
 
 const VALID_PLACEMENTS = new Set<TodoPlacement>(["workspace", "general", "channel", "dm", "group_dm"]);
 const VALID_STATES = new Set<TodoState>(["open", "doing", "done", "dropped"]);
@@ -234,66 +267,6 @@ export function normalizeTodoItem(raw: unknown): TodoItem | null {
   };
 }
 
-function normalizeChannel(raw: unknown): ChannelRecord | null {
-  const r = asRecord(raw);
-  const channelId = asString(r.channel_id ?? r.id);
-  if (!channelId) return null;
-  const name = asString(r.name, "general");
-  return {
-    channelId,
-    name,
-    slug: asString(r.slug, name.toLowerCase().replace(/[^a-z0-9-]+/g, "-")),
-    isGeneral: r.is_general === true || name.toLowerCase() === "general",
-    isPrivate: r.is_private === true || r.visibility === "private",
-    unreadCount: asNumber(r.unread_count, 0),
-    archivedAt: asNullableString(r.archived_at),
-  };
-}
-
-function normalizeConversation(raw: unknown): ConversationRecord | null {
-  const r = asRecord(raw);
-  const conversationId = asString(r.conversation_id ?? r.id);
-  if (!conversationId) return null;
-  const kind = r.kind === "group_dm" ? "group_dm" : "dm";
-  const participants = asArray(r.participants).map((p) => {
-    const rec = asRecord(p);
-    return asString(rec.display_name ?? rec.name, "Member");
-  });
-  return {
-    conversationId,
-    kind,
-    title: asString(r.title, participants.join(", ") || "Direct Message"),
-    participantNames: participants,
-    unreadCount: asNumber(r.unread_count, 0),
-    lastActivityAt: asNullableString(r.last_activity_at ?? r.updated_at),
-  };
-}
-
-function normalizeSignal(raw: unknown, workspaceId: string): SignalRecord | null {
-  const r = asRecord(raw);
-  const id = asString(r.id ?? r.signal_id);
-  if (!id) return null;
-  const authorKind = r.from_kind === "agent" || r.from_principal ? "agent" : "user";
-  const authorId = asString(r.from_principal ?? r.from_user ?? asRecord(r.author).id, "unknown");
-  const displayName = asString(
-    r.from_display_name ?? r.from_name ?? asRecord(r.author).displayName ?? asRecord(r.author).name,
-    authorKind === "agent" ? "Agent" : "Member",
-  );
-  return {
-    id,
-    workspaceId: asString(r.workspace_id, workspaceId),
-    channelId: asNullableString(r.channel_id),
-    conversationId: asNullableString(r.conversation_id),
-    parentSignalId: asNullableString(r.parent_signal_id),
-    kind: asString(r.kind, "note"),
-    body: asString(r.body),
-    author: { kind: authorKind, id: authorId, displayName },
-    createdAt: asString(r.created_at),
-    replyCount: asNumber(r.reply_count, 0),
-    attachmentFileIds: asArray(r.attachment_file_ids).filter((x): x is string => typeof x === "string"),
-  };
-}
-
 function normalizeBrainTopic(raw: unknown): BrainTopicSummary | null {
   const r = asRecord(raw);
   const topic = asString(r.topic ?? r.slug ?? r.key);
@@ -311,7 +284,7 @@ function normalizeAgentSeat(raw: unknown): AgentSeatRecord | null {
   const r = asRecord(raw);
   const principalId = asString(r.principal_id ?? r.id);
   if (!principalId) return null;
-  const rawStatus = asString(r.status ?? asRecord(r.work_status).work, "idle");
+  const rawStatus = asNullableString(r.revoked_at) !== null ? "revoked" : asString(r.status ?? asRecord(r.work_status).work, "idle");
   const status: AgentSeatRecord["status"] =
     rawStatus === "working" || rawStatus === "idle" || rawStatus === "disconnected" || rawStatus === "paused" || rawStatus === "revoked"
       ? rawStatus
@@ -360,7 +333,8 @@ function safeHttpsDownloadUrl(raw: unknown): string | null {
 function normalizeFile(raw: unknown): WorkspaceFileRecord | null {
   const r = asRecord(raw);
   const fileId = asString(r.file_id ?? r.id);
-  if (!fileId) return null;
+  // The view keeps a removed file's row until it is purged; a removed file is not listed.
+  if (!fileId || asNullableString(r.tombstoned_at) !== null) return null;
   return {
     fileId,
     name: asString(r.name ?? r.filename, "file"),
@@ -368,7 +342,7 @@ function normalizeFile(raw: unknown): WorkspaceFileRecord | null {
     sizeBytes: asNumber(r.size_bytes, 0),
     sha256: asNullableString(r.sha256),
     uploadedBy: asNullableString(r.uploaded_by_name ?? r.uploaded_by),
-    uploadedAt: asNullableString(r.created_at ?? r.uploaded_at),
+    uploadedAt: asNullableString(r.committed_at ?? r.created_at ?? r.uploaded_at),
     downloadUrl: safeHttpsDownloadUrl(r.download_url ?? r.signed_url),
     contentWarning: FILE_CONTENT_WARNING,
   };
@@ -386,7 +360,7 @@ function normalizeInvitation(raw: unknown): HumanInvitationRecord | null {
     invitationId,
     workspaceId: asString(r.workspace_id),
     workspaceName: asString(r.workspace_name, "Workspace"),
-    inviterName: asNullableString(r.inviter_name),
+    inviterName: asNullableString(r.inviter_display_name),
     role: r.role === "admin" ? "admin" : "member",
     email: asNullableString(r.email),
     status,
@@ -439,6 +413,7 @@ export class WorkspaceController {
       roster: [],
       members: [],
       h0Credentials: [],
+      failedReads: [],
       todos: [],
       activeTodoDetail: null,
       activeTodoComments: [],
@@ -505,6 +480,7 @@ export class WorkspaceController {
         this.activeAbort = null;
       }
       void this.connection.disconnect("context_changed");
+      this.newerCursor = null;
       this.patch({
         activeAccount,
         accounts: this.accounts.getAccounts(),
@@ -523,6 +499,7 @@ export class WorkspaceController {
         roster: [],
         members: [],
         h0Credentials: [],
+        failedReads: [],
         todos: [],
         activeTodoDetail: null,
         activeTodoComments: [],
@@ -567,6 +544,16 @@ export class WorkspaceController {
   }
 
   /**
+   * A failure of work the person did not ask for (a timed re-read, a read marker). An expired
+   * session still has to be shown; anything else is left for the next attempt, so a moment
+   * offline does not put an error over a page that is otherwise fine.
+   */
+  private handleBackgroundError(error: unknown, pinned: PinnedAccountContext, workspaceId?: string | null): void {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "CloudAuthExpiredError" || name === "ShellAuthError") this.handleError(error, pinned, workspaceId);
+  }
+
+  /**
    * Load account-scoped workspaces and pending human invitations.
    */
   async loadAccountOverview(): Promise<void> {
@@ -606,25 +593,30 @@ export class WorkspaceController {
     const signal = this.abortPending();
     this.patch({ loading: true, error: null });
 
+    // A list that fails to load is recorded, so its section says it did not load. Turning the
+    // failure into an empty list would tell the person there is nothing there. An expired
+    // session is not a list failing: it goes to the catch below like any other.
+    const failed: WorkspaceListName[] = [];
+    const orRecord = (list: WorkspaceListName) => (error: unknown): Partial<WorkspaceControllerState> => {
+      const name = error instanceof Error ? error.name : "";
+      if (name === "CloudAuthExpiredError" || name === "ShellAuthError" || error instanceof StaleContextError) throw error;
+      failed.push(list);
+      return { [list]: [] };
+    };
     try {
-      const [chRes, convRes, memRes, rosterRes, brainRes, todosRes, filesRes] = await Promise.all([
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "channels", workspaceId }, signal),
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "conversations", workspaceId }, signal).catch((): Record<string, unknown> => ({ conversations: [] })),
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "members", workspaceId }, signal).catch((): Record<string, unknown> => ({ members: [] })),
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId }, signal).catch((): Record<string, unknown> => ({ agents: [] })),
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "memory_search", workspaceId, payload: { query: "", limit: 50 } }, signal).catch((): Record<string, unknown> => ({ items: [] })),
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "household", workspaceId, payload: { tool: "todo_list", arguments: { scope: "all", offset: 0, limit: 50 } } }, signal).catch((): Record<string, unknown> => ({ todos: [] })),
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "files", workspaceId }, signal).catch((): Record<string, unknown> => ({ files: [] })),
+      const [convRes, lists] = await Promise.all([
+        // Channels, #general, direct messages and groups all come from this one read. A failure
+        // here is the workspace failing to load, so it is not turned into an empty list.
+        this.connection.read<Record<string, unknown>>(pinned, { resource: "conversations", workspaceId, payload: conversationsRequest() }, signal),
+        Promise.all(WORKSPACE_LISTS.map((list) => this.readList(list, pinned, workspaceId, signal).catch(orRecord(list)))),
       ]);
       if (!pinned.isCurrent(workspaceId)) return;
 
-      const channels = asArray(chRes.channels ?? chRes.items).map(normalizeChannel).filter((x): x is ChannelRecord => x !== null);
-      const conversations = asArray(convRes.conversations ?? convRes.items).map(normalizeConversation).filter((x): x is ConversationRecord => x !== null);
-      const members = asArray(memRes.members ?? memRes.items).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null);
-      const roster = asArray(rosterRes.agents ?? rosterRes.roster ?? rosterRes.items).map(normalizeAgentSeat).filter((x): x is AgentSeatRecord => x !== null);
-      const brainTopics = asArray(brainRes.items ?? brainRes.topics ?? brainRes.results).map(normalizeBrainTopic).filter((x): x is BrainTopicSummary => x !== null);
-      const todos = asArray(todosRes.todos ?? todosRes.items).map(normalizeTodoItem).filter((x): x is TodoItem => x !== null);
-      const files = asArray(filesRes.files ?? filesRes.items).map(normalizeFile).filter((x): x is WorkspaceFileRecord => x !== null);
+      const { channels, conversations } = splitConversations(asArray(convRes.conversations), pinned.userId);
+      // The Brain reads this used (`memory_search`, `memory_get`) are open to agents only. For a
+      // person the read edge answers 401, which the connection treats as an expired session, so
+      // they are not sent. The Brain section says it is not available until it reads another way.
+      const brainTopics: BrainTopicSummary[] = [];
 
       const defaultChannel = channels.find((c) => c.isGeneral) ?? channels[0] ?? null;
       const activeFeed: ActiveFeedTarget | null = defaultChannel
@@ -636,11 +628,9 @@ export class WorkspaceController {
       this.patch({
         channels,
         conversations,
-        members,
-        roster,
         brainTopics,
-        todos,
-        files,
+        ...Object.assign({}, ...lists),
+        failedReads: failed,
         activeFeed,
         loading: false,
       });
@@ -657,191 +647,312 @@ export class WorkspaceController {
     }
   }
 
+  /** One of the lists a workspace loads beside its channels, read and mapped. */
+  private async readList(
+    list: WorkspaceListName,
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<Partial<WorkspaceControllerState>> {
+    if (list === "members") {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "members", workspaceId }, signal);
+      return { members: asArray(res.members ?? res.items).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null) };
+    }
+    if (list === "roster") {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId }, signal);
+      const everyAgent = asArray(res.agents ?? res.roster ?? res.items).map(normalizeAgentSeat).filter((x): x is AgentSeatRecord => x !== null);
+      // A revoked agent is off the roster, but its old messages still carry its name.
+      if (pinned.isCurrent(workspaceId)) this.agentNames = new Map(everyAgent.map((agent) => [agent.principalId, agent.name]));
+      return { roster: everyAgent.filter((agent) => agent.status !== "revoked") };
+    }
+    if (list === "todos") {
+      const res = await this.connection.read<Record<string, unknown>>(
+        pinned,
+        { resource: "household", workspaceId, payload: { tool: "todo_list", arguments: { seat: HOUSEHOLD_HUMAN_SEAT, scope: "all", offset: 0, limit: 50 } } },
+        signal,
+      );
+      return { todos: asArray(res.todos ?? res.items).map(normalizeTodoItem).filter((x): x is TodoItem => x !== null) };
+    }
+    const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "files", workspaceId }, signal);
+    return { files: asArray(res.files ?? res.items).map(normalizeFile).filter((x): x is WorkspaceFileRecord => x !== null) };
+  }
+
+  /**
+   * Read again the lists that failed when the workspace loaded. The open place, its messages
+   * and any open thread are left as they are: only the lists that failed are touched.
+   */
+  async retryFailedReads(): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    const failed = this.state.failedReads;
+    if (!workspaceId || failed.length === 0 || this.state.authRecoveryRequired) return;
+    const pinned = this.requirePinned(workspaceId);
+    const results = await Promise.all(
+      failed.map(async (list) => {
+        try {
+          return { list, patch: await this.readList(list, pinned, workspaceId) };
+        } catch (error) {
+          this.handleBackgroundError(error, pinned, workspaceId);
+          return null;
+        }
+      }),
+    );
+    if (!pinned.isCurrent(workspaceId)) return;
+    const loaded = results.filter((r): r is { list: WorkspaceListName; patch: Partial<WorkspaceControllerState> } => r !== null);
+    if (loaded.length === 0) return;
+    this.patch({
+      ...Object.assign({}, ...loaded.map((r) => r.patch)),
+      failedReads: this.state.failedReads.filter((list) => !loaded.some((r) => r.list === list)),
+    });
+  }
+
+  /**
+   * A realtime event says only that something was posted. The message itself is read from
+   * history, so what appears is the real row and never a placeholder.
+   */
   private handleRealtimeSignal(pinned: PinnedAccountContext, workspaceId: string, event: WorkspaceSignalEvent): void {
     if (!pinned.isCurrent(workspaceId) || event.workspaceId !== workspaceId) return;
     if (this.state.signals.some((s) => s.id === event.id)) return;
+    const place = this.activePlace();
+    if (!place) return;
+    if (event.conversationId !== null && event.conversationId !== place.conversationId) return;
+    void this.readNewerSignals(pinned, workspaceId, place);
+  }
+
+  /** The active channel or direct message as a place to read from and post to. */
+  private activePlace(): PostPlace | null {
     const feed = this.state.activeFeed;
-    const matchesActiveFeed =
-      (feed?.kind === "channel" && (event.conversationId === null || event.conversationId === feed.channelId)) ||
-      (feed?.kind === "conversation" && event.conversationId === feed.conversationId);
-    if (!matchesActiveFeed) return;
-    const appended: SignalRecord = {
-      id: event.id,
-      workspaceId: event.workspaceId,
-      channelId: feed?.kind === "channel" ? feed.channelId : null,
-      conversationId: feed?.kind === "conversation" ? feed.conversationId : null,
-      parentSignalId: event.threadRootId,
-      kind: event.kind,
-      body: "",
-      author: { kind: "user", id: "live", displayName: "Live update" },
-      createdAt: event.createdAt,
-      replyCount: 0,
-      attachmentFileIds: [],
-    };
-    this.patch({ signals: [...this.state.signals, appended] });
+    if (!feed) return null;
+    return feed.kind === "channel"
+      ? { kind: "channel", conversationId: feed.channelId }
+      : { kind: "conversation", conversationId: feed.conversationId };
+  }
+
+  /** One timed re-read of the open place at a time. */
+  private feedRefreshInFlight = false;
+  /** The newest row the server has paged for the open place; newer rows are asked for from here. */
+  private newerCursor: HistoryCursor | null = null;
+  /** The newest position already reported as read: workspace, place and message. */
+  private lastReadPosition: string | null = null;
+  private agentNames = new Map<string, string>();
+
+  /** A person's or an agent's name from what is loaded; history rows carry only ids. */
+  private nameOf = (kind: "user" | "agent", id: string): string => {
+    if (kind === "agent") return this.agentNames.get(id) ?? "Agent";
+    return this.state.members.find((member) => member.userId === id)?.displayName ?? "Member";
+  };
+
+  /** Read messages newer than the last one shown in the open place. Safe to call on a timer. */
+  async refreshActiveFeed(): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    const place = this.activePlace();
+    if (!workspaceId || !place || this.state.section !== "channels") return;
+    if (this.state.authRecoveryRequired || this.feedRefreshInFlight) return;
+    this.feedRefreshInFlight = true;
+    try {
+      await this.readNewerSignals(this.requirePinned(workspaceId), workspaceId, place);
+    } finally {
+      this.feedRefreshInFlight = false;
+    }
+  }
+
+  /**
+   * Tell the server the person has read the open place through the newest message the server
+   * has paged for it. The caller decides when that is true (the tab is visible and the reader
+   * is at the newest message); this sends each position once.
+   */
+  async markActiveRead(): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    const place = this.activePlace();
+    const newest = this.newerCursor;
+    if (!workspaceId || !place || !newest || this.state.section !== "channels" || this.state.authRecoveryRequired) return;
+    const position = `${workspaceId}:${place.conversationId}:${newest.id}`;
+    if (this.lastReadPosition === position) return;
+    this.lastReadPosition = position;
+    const pinned = this.requirePinned(workspaceId);
+    try {
+      await this.connection.command<Record<string, unknown>>(pinned, {
+        commandId: this.generateId(),
+        workspaceId,
+        command: markReadCommand(place.conversationId, newest.id),
+      });
+      if (!pinned.isCurrent(workspaceId)) return;
+      if (place.kind === "channel") {
+        this.patch({ channels: this.state.channels.map((c) => (c.conversationId === place.conversationId ? { ...c, unreadCount: 0 } : c)) });
+      } else {
+        this.patch({ conversations: this.state.conversations.map((c) => (c.conversationId === place.conversationId ? { ...c, unreadCount: 0 } : c)) });
+      }
+    } catch (error) {
+      // Not sent, so the same position may be tried again when the person next looks.
+      if (this.lastReadPosition === position) this.lastReadPosition = null;
+      this.handleBackgroundError(error, pinned, workspaceId);
+    }
+  }
+
+  /** Read the channel and direct-message lists again, for unread counts and new places. */
+  async refreshConversations(): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId || this.state.authRecoveryRequired) return;
+    const pinned = this.requirePinned(workspaceId);
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "conversations", workspaceId, payload: conversationsRequest() });
+      if (!pinned.isCurrent(workspaceId)) return;
+      this.patch(splitConversations(asArray(res.conversations), pinned.userId));
+    } catch (error) {
+      this.handleBackgroundError(error, pinned, workspaceId);
+    }
+  }
+
+  /**
+   * Read the rows after the newest one the server has paged for this place. The position comes
+   * from the server's pages and never from the list on screen: this person's own message can be
+   * on screen ahead of one that landed a moment before it, and asking from there would step
+   * over that one for good.
+   */
+  private async readNewerSignals(pinned: PinnedAccountContext, workspaceId: string, place: PostPlace): Promise<void> {
+    const after = this.newerCursor;
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, {
+        resource: "conversation_history",
+        workspaceId,
+        payload: historyRequest(place.conversationId, after ? { after } : {}),
+      });
+      if (!pinned.isCurrent(workspaceId) || this.activePlace()?.conversationId !== place.conversationId) return;
+      const incoming = asArray(res.messages)
+        .map((row) => signalFromRow(row, { workspaceId, place, nameOf: this.nameOf }))
+        .filter((s): s is SignalRecord => s !== null);
+      // An empty page has no position, so the one held stands.
+      this.newerCursor = laterCursor(this.newerCursor, newerCursorOf(res));
+      if (incoming.length === 0) return;
+      this.patch({
+        // The server's copy comes first, so it replaces a row shown from an accepted reply: the
+        // stored mentions are on the server's copy.
+        signals: withReplyCounts(inServerOrder(mergeSignals(incoming, this.state.signals))),
+        // Asked with no position, this was the newest page, so it also says whether older ones exist.
+        ...(after ? {} : { signalsNextCursor: olderCursorOf(res) }),
+      });
+    } catch (error) {
+      this.handleBackgroundError(error, pinned, workspaceId);
+    }
   }
 
   // --- Channels, DMs & Threads ---
 
+  /**
+   * Open a channel or a direct message, or load the page before `cursor`.
+   * Both read `conversation_history`: a channel is a conversation, and its id is the channel's.
+   */
   async selectFeed(target: ActiveFeedTarget, cursor?: string | null): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId) return;
     const pinned = this.requirePinned(workspaceId);
+    const place: PostPlace =
+      target.kind === "channel"
+        ? { kind: "channel", conversationId: target.channelId }
+        : { kind: "conversation", conversationId: target.conversationId };
+    const before = parseOlderCursor(cursor);
+    if (!before) this.newerCursor = null;
     this.patch({
       activeFeed: target,
-      ...(cursor ? {} : { signals: [], signalsNextCursor: null, activeThreadRootId: null }),
+      ...(before ? {} : { signals: [], signalsNextCursor: null, activeThreadRootId: null }),
       error: null,
     });
     try {
-      const res =
-        target.kind === "channel"
-          ? await this.connection.read<Record<string, unknown>>(pinned, {
-              resource: "channel_messages",
-              workspaceId,
-              payload: { channel_id: target.channelId, ...(cursor ? { cursor } : {}), limit: 50 },
-            })
-          : await this.connection.read<Record<string, unknown>>(pinned, {
-              resource: "conversation_history",
-              workspaceId,
-              payload: { conversation_id: target.conversationId, ...(cursor ? { cursor } : {}), limit: 50 },
-            });
-      if (!pinned.isCurrent(workspaceId)) return;
-      const incoming = asArray(res.messages ?? res.signals ?? res.items)
-        .map((row) => normalizeSignal(row, workspaceId))
+      const res = await this.connection.read<Record<string, unknown>>(pinned, {
+        resource: "conversation_history",
+        workspaceId,
+        payload: historyRequest(place.conversationId, before ? { before } : {}),
+      });
+      if (!pinned.isCurrent(workspaceId) || this.activePlace()?.conversationId !== place.conversationId) return;
+      const page = asArray(res.messages)
+        .map((row) => signalFromRow(row, { workspaceId, place, nameOf: this.nameOf }))
         .filter((s): s is SignalRecord => s !== null);
-      const nextCursor = asNullableString(res.next_cursor ?? res.cursor);
-      const combined = cursor ? [...incoming, ...this.state.signals] : incoming;
-      this.patch({ signals: combined, signalsNextCursor: nextCursor });
+      // A page is oldest first, so an older page goes on top.
+      const signals = withReplyCounts(before ? inServerOrder(mergeSignals(page, this.state.signals)) : page);
+      if (!before) this.newerCursor = laterCursor(this.newerCursor, newerCursorOf(res));
+      this.patch({ signals, signalsNextCursor: olderCursorOf(res) });
     } catch (error) {
       this.handleError(error, pinned, workspaceId);
     }
   }
 
-  async postSignal(input: { body: string; parentSignalId?: string | null; kind?: "note" | "ask" | "answer" }): Promise<SignalRecord | null> {
+  /**
+   * Post to the active channel or direct message, or reply in a thread there.
+   *
+   * Resolves true once the server has accepted the message, whatever happens next: if the reply
+   * cannot be read as a message, or the person has moved to another place, the message is still
+   * posted and must not be offered for sending again. Resolves false only when nothing was sent.
+   * Rejects when the server refuses or cannot be reached, so the caller keeps the text.
+   */
+  async postSignal(input: { body: string; parentSignalId?: string | null; kind?: "note" | "ask" }): Promise<boolean> {
     const workspaceId = this.state.activeWorkspaceId;
-    const feed = this.state.activeFeed;
+    const place = this.activePlace();
     const body = input.body.trim();
-    if (!workspaceId || !feed || !body) return null;
+    if (!workspaceId || !place || !body) return false;
     const pinned = this.requirePinned(workspaceId);
-    const commandId = this.generateId();
-    const res = await this.connection.command<Record<string, unknown>>(pinned, {
-      commandId,
-      workspaceId,
-      command: {
-        kind: "post_signal",
-        signal_kind: input.kind ?? "note",
-        body,
-        ...(feed.kind === "channel" ? { channel_id: feed.channelId } : { conversation_id: feed.conversationId }),
-        ...(input.parentSignalId ? { parent_signal_id: input.parentSignalId } : {}),
-      },
-    });
-    if (!pinned.isCurrent(workspaceId)) return null;
-    const created = normalizeSignal(res.signal ?? res.value ?? {
-      id: asString(res.signal_id, commandId),
-      workspace_id: workspaceId,
-      channel_id: feed.kind === "channel" ? feed.channelId : null,
-      conversation_id: feed.kind === "conversation" ? feed.conversationId : null,
-      parent_signal_id: input.parentSignalId ?? null,
-      kind: input.kind ?? "note",
-      body,
-      from_kind: "user",
-      from_user: pinned.userId,
-      from_display_name: this.state.activeAccount?.label ?? "You",
-      created_at: new Date().toISOString(),
-    }, workspaceId);
-    if (created) {
-      this.patch({ signals: [...this.state.signals, created] });
+    // Who the body names, read against the people and agents loaded. Only a channel carries a
+    // list. When the body may name someone and that cannot be read, nothing is sent.
+    let mentions: Awaited<ReturnType<typeof mentionsForBody>> = { ok: true, mentions: [] };
+    if (place.kind === "channel") {
+      const namesLoaded = !this.state.failedReads.includes("members") && !this.state.failedReads.includes("roster");
+      mentions = mentionsForBody(body, namesLoaded ? workspaceMentionTargets(this.state.members, this.state.roster) : null);
+      if (!mentions.ok) throw new ChatSendRefusedError(mentions.reason);
     }
-    return created;
+    const res = await this.connection.command<Record<string, unknown>>(pinned, {
+      commandId: this.generateId(),
+      workspaceId,
+      command: postSignalCommand({
+        body,
+        place,
+        ...(input.kind ? { signalKind: input.kind } : {}),
+        threadRootId: input.parentSignalId ?? null,
+        ...(place.kind === "channel" ? { mentions: mentions.mentions } : {}),
+      }),
+    });
+    if (!pinned.isCurrent(workspaceId) || this.activePlace()?.conversationId !== place.conversationId) return true;
+    // The message is shown by reading what is newer, so it takes its place in the server's order
+    // behind anything that landed just before it. If that read does not bring it (it failed, or
+    // there is more than a page of newer rows), the accepted row is shown anyway.
+    await this.readNewerSignals(pinned, workspaceId, place);
+    if (!pinned.isCurrent(workspaceId) || this.activePlace()?.conversationId !== place.conversationId) return true;
+    const created = signalFromRow(res.signal, { workspaceId, place, nameOf: this.nameOf });
+    if (created && !this.state.signals.some((s) => s.id === created.id)) {
+      this.patch({ signals: withReplyCounts(inServerOrder(mergeSignals(this.state.signals, [created]))) });
+    }
+    return true;
   }
 
   async createChannel(input: { name: string; isPrivate?: boolean }): Promise<ChannelRecord | null> {
     const workspaceId = this.state.activeWorkspaceId;
-    const name = input.name.trim();
-    if (!workspaceId || !name) return null;
+    const slug = channelSlugFrom(input.name);
+    if (!workspaceId || !slug) return null;
     const pinned = this.requirePinned(workspaceId);
-    const res = await this.connection.command<Record<string, unknown>>(pinned, {
+    await this.connection.command<Record<string, unknown>>(pinned, {
       commandId: this.generateId(),
       workspaceId,
       command: {
         kind: "channel_create",
-        name,
+        slug,
         ...(input.isPrivate ? { visibility: "private" } : {}),
       },
     });
     if (!pinned.isCurrent(workspaceId)) return null;
-    const created = normalizeChannel(res.channel ?? res.value);
-    if (created) {
-      this.patch({ channels: [...this.state.channels, created] });
-    }
-    return created;
+    const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "conversations", workspaceId, payload: conversationsRequest() });
+    if (!pinned.isCurrent(workspaceId)) return null;
+    const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
+    this.patch({ channels, conversations });
+    return channels.find((channel) => channel.slug === slug) ?? null;
   }
 
   // --- Company Brain / Wiki ---
 
-  async openBrainTopic(topic: string): Promise<BrainPageDetail | null> {
-    const workspaceId = this.state.activeWorkspaceId;
-    if (!workspaceId || !topic.trim()) return null;
-    const pinned = this.requirePinned(workspaceId);
-    try {
-      // Fresh read on every click — matches brain-links.ts invariant (never open a deleted topic).
-      const res = await this.connection.read<Record<string, unknown>>(pinned, {
-        resource: "memory_get",
-        workspaceId,
-        payload: { topic: topic.trim() },
-      });
-      if (!pinned.isCurrent(workspaceId)) return null;
-      const item = asRecord(res.item ?? res.page ?? res);
-      if (!asString(item.topic, "") && !asString(item.body, "")) {
-        this.patch({ activeBrainPage: null });
-        return null;
-      }
-      const page: BrainPageDetail = {
-        topic: asString(item.topic, topic.trim()),
-        title: asString(item.title, topic.trim()),
-        body: asString(item.body ?? item.content, ""),
-        updatedAt: asNullableString(item.updated_at),
-        updatedBy: asNullableString(item.updated_by_name ?? item.updated_by),
-        backlinks: asArray(item.backlinks).filter((x): x is string => typeof x === "string"),
-      };
-      this.patch({ activeBrainPage: page, section: "brain" });
-      return page;
-    } catch (error) {
-      this.handleError(error, pinned, workspaceId);
-      return null;
-    }
+  /** Not available to people yet (see the note where the workspace loads). Makes no request. */
+  async openBrainTopic(_topic: string): Promise<BrainPageDetail | null> {
+    return null;
   }
 
-  async saveBrainTopic(input: { topic: string; title: string; body: string }): Promise<BrainPageDetail | null> {
-    const workspaceId = this.state.activeWorkspaceId;
-    const topic = input.topic.trim();
-    if (!workspaceId || !topic) return null;
-    const pinned = this.requirePinned(workspaceId);
-    await this.connection.command(pinned, {
-      commandId: this.generateId(),
-      workspaceId,
-      command: {
-        kind: "memory_save",
-        topic,
-        title: input.title.trim() || topic,
-        body: input.body,
-      },
-    });
-    if (!pinned.isCurrent(workspaceId)) return null;
-    const saved: BrainPageDetail = {
-      topic,
-      title: input.title.trim() || topic,
-      body: input.body,
-      updatedAt: new Date().toISOString(),
-      updatedBy: this.state.activeAccount?.label ?? "You",
-      backlinks: this.state.activeBrainPage?.topic === topic ? this.state.activeBrainPage.backlinks : [],
-    };
-    const nextTopics = [
-      ...this.state.brainTopics.filter((t) => t.topic !== topic),
-      { topic, title: saved.title, updatedAt: saved.updatedAt, updatedBy: saved.updatedBy, excerpt: saved.body.slice(0, 140) },
-    ];
-    this.patch({ activeBrainPage: saved, brainTopics: nextTopics });
-    return saved;
+  /** Not available to people yet. Rejects without a request, so nothing looks saved. */
+  async saveBrainTopic(_input: { topic: string; title: string; body: string }): Promise<BrainPageDetail | null> {
+    throw new Error("Brain is not available in this app yet.");
   }
 
   // --- Agent Roster, Seats & H0 Link-Join (F-05 Pinned Guard) ---
@@ -876,27 +987,6 @@ export class WorkspaceController {
     });
   }
 
-  async mintH0LinkJoin(label: string): Promise<H0LinkJoinCredential | null> {
-    const workspaceId = this.state.activeWorkspaceId;
-    if (!workspaceId || !label.trim()) return null;
-    const pinned = this.requirePinned(workspaceId);
-    const res = await this.connection.command<Record<string, unknown>>(pinned, {
-      commandId: this.generateId(),
-      workspaceId,
-      command: { kind: "mint_agent_join_credential", label: label.trim() },
-    });
-    if (!pinned.isCurrent(workspaceId)) return null;
-    const cred: H0LinkJoinCredential = {
-      credentialId: asString(res.credential_id ?? res.id, this.generateId()),
-      label: label.trim(),
-      joinUrl: asString(res.join_url ?? res.url),
-      expiresAt: asString(res.expires_at),
-      revokedAt: null,
-    };
-    this.patch({ h0Credentials: [cred, ...this.state.h0Credentials] });
-    return cred;
-  }
-
   async revokeH0LinkJoin(credentialId: string): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId) return;
@@ -904,7 +994,7 @@ export class WorkspaceController {
     await this.connection.command(pinned, {
       commandId: this.generateId(),
       workspaceId,
-      command: { kind: "revoke_agent_join_credential", credential_id: credentialId },
+      command: { kind: "revoke_agent_join_credential", join_credential_id: credentialId },
     });
     if (!pinned.isCurrent(workspaceId)) return;
     const revokedAt = new Date().toISOString();
@@ -935,7 +1025,7 @@ export class WorkspaceController {
     const res = await this.connection.read<Record<string, unknown>>(pinned, {
       resource: "household",
       workspaceId,
-      payload: { tool: "todo_read", arguments: { todo_id: todoId } },
+      payload: { tool: "todo_read", arguments: { seat: HOUSEHOLD_HUMAN_SEAT, todo_id: todoId } },
     });
     if (!pinned.isCurrent(workspaceId)) return null;
     const detail = normalizeTodoItem(res.todo);
@@ -1015,7 +1105,7 @@ export class WorkspaceController {
       command: {
         kind: "household_tool",
         tool: "todo_create",
-        arguments: {
+        arguments: { seat: HOUSEHOLD_HUMAN_SEAT,
           request_id: requestId,
           title: input.title,
           ...(input.notes !== undefined ? { notes: input.notes } : {}),
@@ -1046,7 +1136,7 @@ export class WorkspaceController {
       command: {
         kind: "household_tool",
         tool: "todo_start",
-        arguments: {
+        arguments: { seat: HOUSEHOLD_HUMAN_SEAT,
           request_id: requestId,
           todo_id: todo.todoId,
           base_version: todo.version,
@@ -1068,7 +1158,7 @@ export class WorkspaceController {
       command: {
         kind: "household_tool",
         tool: "todo_set_state",
-        arguments: {
+        arguments: { seat: HOUSEHOLD_HUMAN_SEAT,
           request_id: requestId,
           todo_id: todo.todoId,
           base_version: todo.version,
@@ -1148,51 +1238,21 @@ export class WorkspaceController {
     const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "files", workspaceId });
     if (!pinned.isCurrent(workspaceId)) return;
     const files = asArray(res.files ?? res.items).map(normalizeFile).filter((x): x is WorkspaceFileRecord => x !== null);
-    this.patch({ files });
+    this.patch({ files, failedReads: this.state.failedReads.filter((list) => list !== "files") });
   }
 
   // --- Human Invitations ---
 
-  async inviteMember(email: string, role: "admin" | "member"): Promise<void> {
+  /** Every invitation is for a member; the server takes no role. */
+  async inviteMember(email: string): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId || !email.trim()) return;
     const pinned = this.requirePinned(workspaceId);
     await this.connection.command(pinned, {
       commandId: this.generateId(),
       workspaceId,
-      command: { kind: "invite_member", email: email.trim(), role },
-    });
-  }
-
-  async acceptInvitation(invitation: HumanInvitationRecord): Promise<void> {
-    const pinned = this.requirePinned();
-    await this.connection.command(pinned, {
-      commandId: this.generateId(),
-      workspaceId: invitation.workspaceId,
-      scope: "account",
-      command: { kind: "accept_invitation", invitation_id: invitation.invitationId },
-    });
-    if (!pinned.isCurrent()) return;
-    this.patch({
-      invitations: this.state.invitations.map((i) =>
-        i.invitationId === invitation.invitationId ? { ...i, status: "accepted" } : i,
-      ),
-    });
-  }
-
-  async revokeInvitation(invitation: HumanInvitationRecord): Promise<void> {
-    const pinned = this.requirePinned();
-    await this.connection.command(pinned, {
-      commandId: this.generateId(),
-      workspaceId: invitation.workspaceId,
-      scope: "account",
-      command: { kind: "revoke_invitation", invitation_id: invitation.invitationId },
-    });
-    if (!pinned.isCurrent()) return;
-    this.patch({
-      invitations: this.state.invitations.map((i) =>
-        i.invitationId === invitation.invitationId ? { ...i, status: "revoked" } : i,
-      ),
+      // The server takes an email and a lifetime; the role is not a key, and every invite is for a member.
+      command: { kind: "invite_member", email: email.trim(), ttl_ms: INVITE_TTL_MS },
     });
   }
 

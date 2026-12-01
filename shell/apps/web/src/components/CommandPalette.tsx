@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ActiveFeedTarget,
   BrainTopicSummary,
@@ -30,9 +30,25 @@ interface PaletteEntry {
 
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (props.open) {
+      previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setActiveIndex(0);
+      return;
+    }
+    const prior = previousFocusRef.current;
+    previousFocusRef.current = null;
+    if (prior && prior.isConnected) {
+      prior.focus();
+    }
+  }, [props.open]);
+
   const entries = useMemo<PaletteEntry[]>(() => {
     const list: PaletteEntry[] = [
-      { key: "sec-todos", label: "Waiting & To-dos", group: "Section", run: () => props.onSelectSection("todos") },
+      { key: "sec-todos", label: "Waiting on you", group: "Section", run: () => props.onSelectSection("todos") },
       { key: "sec-brain", label: "Brain", group: "Section", run: () => props.onSelectSection("brain") },
       { key: "sec-roster", label: "Agents", group: "Section", run: () => props.onSelectSection("roster") },
       { key: "sec-files", label: "Files", group: "Section", run: () => props.onSelectSection("files") },
@@ -77,7 +93,19 @@ export function CommandPalette(props: CommandPaletteProps) {
     return list.filter((e) => e.label.toLowerCase().includes(q) || e.group.toLowerCase().includes(q));
   }, [props, query]);
 
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
   if (!props.open) return null;
+
+  const clampedIndex = entries.length > 0 ? Math.min(activeIndex, entries.length - 1) : -1;
+
+  const closePalette = () => {
+    setQuery("");
+    setActiveIndex(0);
+    props.onClose();
+  };
 
   return (
     <div
@@ -86,7 +114,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       aria-modal="true"
       aria-label="Command palette"
       onClick={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
+        if (e.target === e.currentTarget) closePalette();
       }}
     >
       <div className="cs-palette">
@@ -95,29 +123,44 @@ export function CommandPalette(props: CommandPaletteProps) {
             autoFocus
             type="search"
             className="cs-input"
+            aria-label="Jump to channel, brain topic, or to-do"
             placeholder="Jump to channel, brain topic, or to-do…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") props.onClose();
-              if (e.key === "Enter" && entries[0]) {
-                entries[0].run();
-                setQuery("");
-                props.onClose();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                closePalette();
+              } else if (e.key === "ArrowDown" && entries.length > 0) {
+                e.preventDefault();
+                setActiveIndex((prev) => (prev + 1) % entries.length);
+              } else if (e.key === "ArrowUp" && entries.length > 0) {
+                e.preventDefault();
+                setActiveIndex((prev) => (prev - 1 + entries.length) % entries.length);
+              } else if (e.key === "Enter" && clampedIndex >= 0 && entries[clampedIndex]) {
+                e.preventDefault();
+                entries[clampedIndex].run();
+                closePalette();
               }
             }}
           />
+          <span className="cs-sr-only" aria-live="polite">
+            {entries.length === 1 ? "1 result" : `${entries.length} results`}
+          </span>
         </div>
-        <div className="cs-palette-list">
-          {entries.map((entry) => (
+        <div className="cs-palette-list" role="listbox" aria-label="Results">
+          {entries.map((entry, index) => (
             <button
               key={entry.key}
               type="button"
+              role="option"
+              aria-selected={index === clampedIndex}
+              data-active={index === clampedIndex}
               className="cs-rail-item"
+              onMouseEnter={() => setActiveIndex(index)}
               onClick={() => {
                 entry.run();
-                setQuery("");
-                props.onClose();
+                closePalette();
               }}
             >
               <span>{entry.label}</span>

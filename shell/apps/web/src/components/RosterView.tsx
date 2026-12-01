@@ -2,22 +2,16 @@ import { useState } from "react";
 import type {
   AgentSeatRecord,
   EnvironmentCapabilities,
-  H0LinkJoinCredential,
 } from "../../../../packages/contracts/src/index.ts";
 
 export interface RosterViewProps {
   readonly roster: readonly AgentSeatRecord[];
-  readonly h0Credentials: readonly H0LinkJoinCredential[];
-  readonly h0LinkJoinEnabled?: boolean;
   readonly capabilities: EnvironmentCapabilities;
   readonly onRenameAgent: (principalId: string, name: string) => Promise<void>;
   readonly onRevokeAgent: (principalId: string) => Promise<void>;
-  readonly onMintH0Join: (label: string) => Promise<void>;
-  readonly onRevokeH0Join: (credentialId: string) => Promise<void>;
 }
 
 export function RosterView(props: RosterViewProps) {
-  const [joinLabel, setJoinLabel] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
 
@@ -109,52 +103,6 @@ export function RosterView(props: RosterViewProps) {
         </div>
       </div>
 
-      {props.h0LinkJoinEnabled !== false ? (
-        <aside className="cs-inspector" aria-label="Agent join links">
-          <strong>Link join</strong>
-          <form
-            className="cs-card"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!joinLabel.trim()) return;
-              void props.onMintH0Join(joinLabel).then(() => setJoinLabel(""));
-            }}
-          >
-            <input
-              className="cs-input"
-              placeholder="Seat label"
-              value={joinLabel}
-              onChange={(e) => setJoinLabel(e.target.value)}
-            />
-            <button type="submit" className="cs-btn-primary">
-              Mint link
-            </button>
-          </form>
-
-          {props.h0Credentials.map((cred) => (
-            <div key={cred.credentialId} className="cs-card">
-              <div className="cs-row">
-                <strong>{cred.label}</strong>
-                <span className="cs-badge">{cred.revokedAt ? "Revoked" : "Active"}</span>
-              </div>
-              {cred.joinUrl && !cred.revokedAt ? (
-                <code className="cs-mono cs-break-all">
-                  {cred.joinUrl}
-                </code>
-              ) : null}
-              {!cred.revokedAt ? (
-                <button
-                  type="button"
-                  className="cs-btn-danger"
-                  onClick={() => void props.onRevokeH0Join(cred.credentialId)}
-                >
-                  Revoke
-                </button>
-              ) : null}
-            </div>
-          ))}
-        </aside>
-      ) : null}
     </div>
   );
 }

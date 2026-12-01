@@ -3,6 +3,7 @@
  * api.commonswarm.com (/functions/v1/read, /functions/v1/command, and Realtime subscriptions).
  */
 import {
+  getOwnValue,
   validatePublicShellConfig,
   type EnvironmentCapabilities,
   type EnvironmentTransportPort,
@@ -59,7 +60,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const SWARM_READ_WORKSPACE_VIEWS: Readonly<Record<string, { table: string; responseKey: string }>> = Object.freeze({
   channels: { table: "channels", responseKey: "channels" },
-  members: { table: "memberships", responseKey: "members" },
+  // `memberships` has no names; `member_profiles` is the view with display names, live members only.
+  members: { table: "member_profiles", responseKey: "members" },
   roster: { table: "agent_principals", responseKey: "agents" },
   files: { table: "files", responseKey: "files" },
 });
@@ -177,7 +179,7 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       }
       return viewResult as T;
     }
-    const swarmView = request.workspaceId ? SWARM_READ_WORKSPACE_VIEWS[request.resource] : undefined;
+    const swarmView = request.workspaceId ? getOwnValue(SWARM_READ_WORKSPACE_VIEWS, request.resource) : undefined;
     if (swarmView) {
       const viewResult = await this.readSwarmView(
         pinned,
@@ -271,6 +273,13 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       const code = typeof body?.error === "string" ? body.error : `http_${response.status}`;
       const message = typeof body?.message === "string" ? body.message : `Cloud command failed (${code}).`;
       throw new CloudTransportError(response.status, code, message);
+    }
+    // The server answers a command it will not apply with HTTP 200 and `status: "rejected"`.
+    // That is a failure: nothing changed, and the caller must not act as if it had.
+    if (body?.status === "rejected") {
+      const code = typeof body.error === "string" ? body.error : typeof body.reason === "string" ? body.reason : "rejected";
+      const message = typeof body.message === "string" ? body.message : `The server rejected the command (${code}).`;
+      throw new CloudTransportError(409, code, message);
     }
     return (body ?? {}) as T;
   }

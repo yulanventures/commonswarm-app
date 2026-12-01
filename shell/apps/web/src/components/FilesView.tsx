@@ -1,4 +1,8 @@
-import { FILE_CONTENT_WARNING, type WorkspaceFileRecord } from "../../../../packages/contracts/src/index.ts";
+import {
+  FILE_CONTENT_WARNING,
+  truncateMiddleGraphemes,
+  type WorkspaceFileRecord,
+} from "../../../../packages/contracts/src/index.ts";
 
 export interface FilesViewProps {
   readonly files: readonly WorkspaceFileRecord[];
@@ -38,33 +42,18 @@ export function FilesView({ files, onRefresh }: FilesViewProps) {
               <th>Declared type</th>
               <th>Size</th>
               <th>Uploaded</th>
-              <th>Download</th>
             </tr>
           </thead>
           <tbody>
             {files.map((file) => (
               <tr key={file.fileId}>
                 <td>
-                  <strong>{file.name}</strong>
+                  <strong title={file.name}>{truncateMiddleGraphemes(file.name, 44)}</strong>
                   {file.sha256 ? <div className="cs-mono cs-meta">{file.sha256.slice(0, 12)}</div> : null}
                 </td>
                 <td className="cs-mono">{file.contentType}</td>
                 <td className="cs-mono">{formatBytes(file.sizeBytes)}</td>
                 <td className="cs-meta">{file.uploadedAt ?? "—"}</td>
-                <td>
-                  {file.downloadUrl ? (
-                    <a
-                      className="cs-btn"
-                      href={file.downloadUrl}
-                      download={file.name}
-                      rel="noopener noreferrer"
-                    >
-                      Download
-                    </a>
-                  ) : (
-                    <span className="cs-meta">—</span>
-                  )}
-                </td>
               </tr>
             ))}
           </tbody>

@@ -1,0 +1,463 @@
+/*
+ * Channels, direct messages and threads.
+ *
+ * Message typography restates upstream's `.chat-markdown` rules on style.md tokens. Layout that
+ * never changes is in class names on the components; this file holds what depends on state
+ * (hover, focus, touch) and the composer surface variables upstream reads.
+ */
+
+/* ---- Message rows --------------------------------------------------------------------------- */
+
+/* A row ends at the reading measure, so its hover fill and actions stay beside the text. */
+[data-slot="message"] {
+  max-width: calc(36px + 12px + var(--cs-spacing-message-max) + 24px);
+  padding-top: 8px;
+  padding-bottom: 3px;
+}
+
+/* A continuation hugs the message above it: one run reads as one block. */
+[data-slot="message"][data-compact] {
+  padding-top: 0;
+  padding-bottom: 3px;
+}
+
+[data-slot="message"]:hover,
+[data-slot="message"]:focus-within {
+  background: var(--cs-color-raised);
+}
+
+[data-slot="thread-panel"] [data-slot="message"]:hover,
+[data-slot="thread-panel"] [data-slot="message"]:focus-within {
+  background: var(--cs-color-elevated);
+}
+
+/* One small raised group at the row's top-right corner, on hover and keyboard focus. */
+[data-slot="message-actions"] {
+  position: absolute;
+  top: -12px;
+  right: 12px;
+  display: flex;
+  gap: 1px;
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-popover);
+  padding: 2px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-slot="message"]:hover > [data-slot="message-actions"],
+[data-slot="message"]:focus-within > [data-slot="message-actions"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+[data-slot="message-action-hover"] {
+  display: contents;
+}
+
+/* Touch has no hover: the reply action stays, quiet, in the same corner; copy is long-press. */
+@media (hover: none) {
+  [data-slot="message-actions"] {
+    top: 2px;
+    right: 2px;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  [data-slot="message"][data-compact] > [data-slot="message-actions"],
+  [data-slot="message-action-hover"] {
+    display: none;
+  }
+}
+
+[data-slot="thread-line"] {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 4px 0 0 -8px;
+  border-radius: var(--cs-radius-sm);
+  padding: 3px 8px;
+  color: var(--cs-color-accent-ink);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+[data-slot="thread-line"]:hover {
+  background: var(--cs-color-subtle);
+}
+
+[data-slot="thread-line-meta"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 400;
+}
+
+/* A mention is the same words with a mark on them: not a control, so no pointer and no focus.
+   Amber is kept for the reader's own name, so it can be found by eye in a long channel. */
+[data-slot="mention"] {
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-subtle);
+  padding: 0 4px;
+  color: var(--cs-color-ink);
+  font-weight: 550;
+}
+
+[data-slot="mention"][data-viewer] {
+  background: var(--cs-color-accent-tint);
+  color: var(--cs-color-accent-ink);
+}
+
+[data-slot="brain-link"] {
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-accent-surface);
+  box-shadow: inset 0 0 0 1px var(--cs-color-accent-border);
+  padding: 0 4px;
+  color: var(--cs-color-accent-ink);
+  font: inherit;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+[data-slot="brain-link"][data-code] {
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="brain-link"]:hover {
+  text-decoration: underline;
+}
+
+/* Day divider: upstream draws its rules at 70% of the border colour; the hairline token is exact. */
+[data-slot="day-divider"] span[aria-hidden="true"] {
+  background: var(--cs-color-hairline);
+}
+
+/* ---- Message typography (upstream `.chat-markdown`, on tokens) -------------------------------- */
+
+.chat-markdown {
+  color: var(--cs-color-ink-prose);
+  font-size: var(--cs-text-base);
+  line-height: var(--cs-text-base--line-height);
+  overflow-wrap: anywhere;
+}
+
+.chat-markdown > :first-child {
+  margin-top: 0;
+}
+
+.chat-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.chat-markdown :is(p, ul, ol, blockquote, .chat-markdown-table-container, .chat-markdown-codeblock) {
+  margin: 0 0 8px;
+}
+
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 10px 0 4px;
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-lg);
+  line-height: var(--cs-text-lg--line-height);
+  font-weight: 650;
+  letter-spacing: var(--cs-tracking-tight);
+}
+
+.chat-markdown :is(h3, h4, h5, h6) {
+  font-size: var(--cs-text-base);
+  line-height: var(--cs-text-base--line-height);
+}
+
+.chat-markdown :is(strong, b) {
+  color: var(--cs-color-ink);
+  font-weight: 650;
+}
+
+.chat-markdown :is(ul, ol) {
+  padding-left: 22px;
+}
+
+.chat-markdown ul {
+  list-style: disc;
+}
+
+.chat-markdown ol {
+  list-style: decimal;
+}
+
+.chat-markdown li {
+  margin: 2px 0;
+}
+
+.chat-markdown li::marker {
+  color: var(--cs-color-ink-muted);
+}
+
+.chat-markdown li:has(> input[type="checkbox"]) {
+  list-style: none;
+  margin-left: -20px;
+}
+
+.chat-markdown input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0 8px 0 0;
+  vertical-align: -2px;
+  accent-color: var(--cs-color-accent);
+}
+
+.chat-markdown a {
+  color: var(--cs-color-link);
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 3px;
+  transition: text-decoration-color var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+.chat-markdown a:hover {
+  color: var(--cs-color-link-hover);
+  text-decoration-color: currentColor;
+}
+
+.chat-markdown blockquote {
+  border-left: 2px solid var(--cs-color-border-strong);
+  padding-left: 12px;
+  color: var(--cs-color-ink-secondary);
+}
+
+.chat-markdown hr {
+  margin: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+.chat-markdown :not(pre) > code {
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-elevated);
+  padding: 1px 5px;
+  color: var(--cs-color-ink-body);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-sm);
+}
+
+.chat-markdown .chat-markdown-codeblock {
+  overflow: hidden;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-md);
+  background: var(--cs-color-elevated);
+}
+
+.chat-markdown .chat-markdown-codeblock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 32px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+  background: transparent;
+  padding: 0 3px 0 12px;
+  color: var(--cs-color-ink-muted);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-badge);
+  line-height: var(--cs-text-badge--line-height);
+}
+
+.chat-markdown .chat-markdown-codeblock pre {
+  margin: 0;
+  overflow-x: auto;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 12px;
+  color: var(--cs-color-ink-body);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+}
+
+.chat-markdown .chat-markdown-codeblock pre code {
+  font: inherit;
+  white-space: pre;
+}
+
+.chat-markdown .chat-markdown-table-container {
+  overflow-x: auto;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-md);
+}
+
+.chat-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+}
+
+/* Cells wrap, so a table fits a narrow column (the thread rail) before it has to scroll. The
+   container still scrolls sideways for a table too wide to wrap. */
+.chat-markdown :is(th, td) {
+  border: 0;
+  border-bottom: 1px solid var(--cs-color-hairline);
+  padding: 7px 12px;
+  text-align: left;
+  vertical-align: top;
+}
+
+[data-slot="message"][data-dense] .chat-markdown :is(th, td) {
+  padding-inline: 8px;
+}
+
+.chat-markdown th {
+  background: var(--cs-color-raised);
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  font-weight: 550;
+}
+
+.chat-markdown tr:last-child > td {
+  border-bottom: 0;
+}
+
+/* ---- Composer (upstream surface, flat) -------------------------------------------------------- */
+
+[data-slot="composer-shell"] {
+  --chat-composer-glass-surface: var(--cs-color-elevated);
+  --chat-composer-outline: var(--cs-color-border);
+  --chat-composer-highlight: transparent;
+  margin-inline: 0;
+}
+
+[data-slot="composer-shell"]::before {
+  display: none;
+}
+
+[data-slot="composer-host"],
+[data-chat-composer-main-surface] {
+  border-radius: var(--cs-radius-composer);
+  box-shadow: none;
+}
+
+[data-slot="composer-host"] {
+  background: var(--cs-color-elevated);
+}
+
+[data-slot="composer-host"]::after {
+  border-color: var(--cs-color-border);
+  box-shadow: none;
+  transition: border-color var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+/* The surface is the focus signal for the field inside it. */
+[data-slot="composer-host"]:has([data-slot="composer-input"]:focus-visible)::after {
+  border-color: var(--cs-color-accent-border);
+}
+
+[data-slot="composer-input"] {
+  width: 100%;
+  min-height: 44px;
+  max-height: 240px;
+  field-sizing: content;
+  resize: none;
+  border: 0;
+  background: transparent;
+  padding: 12px 14px 6px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-base);
+  line-height: var(--cs-text-base--line-height);
+}
+
+[data-slot="composer-input"]::placeholder {
+  color: var(--cs-color-ink-muted);
+}
+
+[data-slot="composer-input"]:focus-visible {
+  outline: none;
+}
+
+/* ---- Mention list ----------------------------------------------------------------------------- */
+
+[data-slot="mention-menu"] {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  width: min(300px, 100%);
+  margin: 0;
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-surface);
+  background: var(--cs-color-popover);
+  box-shadow: var(--cs-shadow-popover);
+  padding: 4px;
+  list-style: none;
+}
+
+[data-slot="mention-menu"] > li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--cs-spacing-row-md);
+  border-radius: var(--cs-radius-sm);
+  padding: 0 8px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  cursor: pointer;
+}
+
+[data-slot="mention-menu"] > li[data-active] {
+  background: var(--cs-color-menu-active);
+  color: var(--cs-color-ink);
+}
+
+[data-slot="mention-kind"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-badge);
+}
+
+/* ---- Thread ----------------------------------------------------------------------------------- */
+
+[data-slot="thread-panel"] {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: var(--cs-spacing-details);
+  min-height: 0;
+  border-left: 1px solid var(--cs-color-hairline);
+  background: var(--cs-color-raised);
+}
+
+@media (max-width: 899px) {
+  [data-slot="thread-panel"] {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    width: auto;
+    border-left: 0;
+    background: var(--cs-color-ground);
+  }
+}
+
+/* ---- Touch ------------------------------------------------------------------------------------ */
+
+@media (pointer: coarse) {
+  [data-composer-hint] {
+    display: none;
+  }
+
+  [data-slot="mention-menu"] > li {
+    min-height: var(--cs-spacing-touch);
+  }
+
+  [data-slot="thread-line"] {
+    min-height: var(--cs-spacing-touch);
+    align-items: center;
+  }
+
+  [data-slot="composer-input"] {
+    font-size: var(--cs-text-lg);
+  }
+}

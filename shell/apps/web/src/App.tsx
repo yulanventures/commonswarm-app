@@ -1,20 +1,22 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
-import { resolveWebOAuthCallbackUrl, type WebShellBootstrapResult } from "./bootstrap.ts";
-import { AuthGate } from "./components/AuthGate.tsx";
-import { BrainView } from "./components/BrainView.tsx";
-import { ChatView } from "./components/ChatView.tsx";
+import type { WorkspaceControllerState, WorkspaceListName } from "../../../packages/runtime/src/index.ts";
+import { resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
+import { ChatView } from "./chat/ChatView.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { FilesView } from "./components/FilesView.tsx";
 import { InvitationsView } from "./components/InvitationsView.tsx";
-import {
-  LocalExecutionPane,
-  hasAnyLocalExecutionCapability,
-} from "./components/LocalExecutionPane.tsx";
-import { NavRail } from "./components/NavRail.tsx";
+import { LocalExecutionPane, hasAnyLocalExecutionCapability } from "./components/LocalExecutionPane.tsx";
 import { RosterView } from "./components/RosterView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { TodosView } from "./components/TodosView.tsx";
+import { KitProvider } from "./kit/index.ts";
+import type { ShellActions } from "./shell/actions.ts";
+import { AppShell } from "./shell/AppShell.tsx";
+import { AuthScreen, StageNotice, SystemNotice } from "./shell/AuthScreen.tsx";
+
+/** How often the open channel or direct message is checked for new messages. */
+const FEED_POLL_MS = 5000;
 
 export interface AppProps {
   readonly bootstrap: WebShellBootstrapResult;
@@ -22,26 +24,7 @@ export interface AppProps {
 
 export function App({ bootstrap }: AppProps) {
   const runtime = bootstrap.status === "ready" ? bootstrap.runtime : null;
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   const [authError, setAuthError] = useState<string | null>(runtime?.authCallbackError ?? null);
-
-  useEffect(() => {
-    const root = document.documentElement;
-    if (theme === "system") root.removeAttribute("data-theme");
-    else root.setAttribute("data-theme", theme);
-  }, [theme]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen((open) => !open);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
 
   const state = useSyncExternalStore(
     (onStoreChange) => (runtime ? runtime.controller.subscribe(onStoreChange) : () => {}),
@@ -49,29 +32,10 @@ export function App({ bootstrap }: AppProps) {
   );
 
   if (bootstrap.status === "blocked_frame") {
-    return (
-      <main className="cs-auth-gate">
-        <section className="cs-auth-card" role="alert">
-          <strong className="cs-topbar-title">CommonSwarm</strong>
-          <div className="cs-banner cs-banner-error">
-            <span>Framing is blocked. Open CommonSwarm directly in a top-level browser tab.</span>
-          </div>
-        </section>
-      </main>
-    );
+    return <SystemNotice message="Framing is blocked. Open CommonSwarm directly in a top-level browser tab." />;
   }
-
   if (!runtime || !state) {
-    return (
-      <main className="cs-auth-gate">
-        <section className="cs-auth-card">
-          <strong className="cs-topbar-title">CommonSwarm</strong>
-          <div className="cs-banner cs-banner-warn">
-            <span>Missing PUBLIC_SUPABASE_URL or PUBLIC_SUPABASE_ANON_KEY.</span>
-          </div>
-        </section>
-      </main>
-    );
+    return <SystemNotice message="Missing PUBLIC_SUPABASE_URL or PUBLIC_SUPABASE_ANON_KEY." />;
   }
 
   function startOAuth(provider: ShellAuthProvider) {
@@ -89,49 +53,101 @@ export function App({ bootstrap }: AppProps) {
     }
   }
 
-  if (!state.activeAccount) {
-    return <AuthGate error={authError} onSignIn={startOAuth} />;
-  }
+  return (
+    <KitProvider>
+      {state.activeAccount ? (
+        <SignedInApp runtime={runtime} state={state} onReauthenticate={() => startOAuth("github")} />
+      ) : (
+        <AuthScreen error={authError} onSignIn={startOAuth} />
+      )}
+    </KitProvider>
+  );
+}
 
-  const pendingTodosCount = state.todos.filter((t) => t.state === "open" && (t.kind === "approval" || t.offer !== null)).length;
-  const pendingInvitesCount = state.invitations.filter((i) => i.status === "pending").length;
+export interface SignedInAppProps {
+  readonly runtime: WebShellRuntime;
+  readonly state: WorkspaceControllerState;
+  readonly onReauthenticate: () => void;
+}
+
+/** The signed-in shell. Exported so the capture harness can mount it on seeded state. */
+export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppProps) {
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // The web transport has no realtime channel yet, so the open place is read again on a timer
+  // while the tab is visible, and the lists a little less often for unread counts.
+  useEffect(() => {
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      ticks += 1;
+      void runtime.controller.refreshActiveFeed();
+      if (ticks % 6 === 0) {
+        void runtime.controller.refreshConversations();
+        // A list that failed at load (names included) is tried again here, so it heals by itself.
+        void runtime.controller.retryFailedReads();
+      }
+    }, FEED_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [runtime]);
+
+  const actions = useMemo<ShellActions>(
+    () => ({
+      selectWorkspace: (workspaceId) => void runtime.controller.selectWorkspace(workspaceId),
+      selectSection: (section) => runtime.controller.setSection(section),
+      selectFeed: (target) => void runtime.controller.selectFeed(target),
+      switchAccount: (loginId) => void runtime.accounts.switchAccount(loginId),
+      signOut: () => {
+        const active = runtime.accounts.getActiveAccount();
+        if (active) void runtime.accounts.signOut(active.loginId);
+      },
+      openPalette: () => setPaletteOpen(true),
+      createChannel: async (name) => {
+        await runtime.controller.createChannel({ name });
+      },
+    }),
+    [runtime],
+  );
+
+  // A list that failed to load says so, with one way to try again. An empty list would say "none".
+  const retryLoad = {
+    label: "Try again",
+    onSelect: () => void runtime.controller.retryFailedReads(),
+  };
+  const didNotLoad = (list: WorkspaceListName) => state.failedReads.includes(list);
+
   const localExecution = runtime.localExecution ?? null;
   const showLocalExecutionPane = Boolean(
-    localExecution &&
-      state.activeWorkspaceId &&
-      hasAnyLocalExecutionCapability(localExecution.getCapabilities()),
+    localExecution && state.activeWorkspaceId && hasAnyLocalExecutionCapability(localExecution.getCapabilities()),
   );
 
   return (
-    <div className={showLocalExecutionPane ? "cs-shell cs-shell-local" : "cs-shell"}>
-      <NavRail
-        accounts={state.accounts}
-        activeAccount={state.activeAccount}
-        workspaces={state.workspaces}
-        activeWorkspaceId={state.activeWorkspaceId}
-        section={state.section}
-        channels={state.channels}
-        conversations={state.conversations}
-        activeFeed={state.activeFeed}
-        pendingTodosCount={pendingTodosCount}
-        pendingInvitesCount={pendingInvitesCount}
-        onSelectWorkspace={(wsId) => void runtime.controller.selectWorkspace(wsId)}
-        onSelectSection={(sec) => runtime.controller.setSection(sec)}
-        onSelectFeed={(target) => void runtime.controller.selectFeed(target)}
-        onSwitchAccount={(loginId) => void runtime.accounts.switchAccount(loginId)}
-        onSignOutActive={() => {
-          if (state.activeAccount) void runtime.accounts.signOut(state.activeAccount.loginId);
-        }}
-        onOpenPalette={() => setPaletteOpen(true)}
-      />
-
-      <main className="cs-stage">
-        {state.error ? (
-          <div className="cs-banner cs-banner-error" role="alert">
-            <span>{state.error}</span>
-          </div>
-        ) : null}
-
+    <>
+      <AppShell
+        state={state}
+        actions={actions}
+        aside={
+          showLocalExecutionPane && localExecution && state.activeWorkspaceId ? (
+            <LocalExecutionPane
+              workspaceId={state.activeWorkspaceId}
+              activeThreadId={state.activeThreadRootId}
+              localExecution={localExecution}
+              pinContext={() => runtime.accounts.pinContext()}
+            />
+          ) : null
+        }
+      >
         {state.section === "channels" ? (
           <ChatView
             activeFeed={state.activeFeed}
@@ -141,51 +157,45 @@ export function App({ bootstrap }: AppProps) {
             nextCursor={state.signalsNextCursor}
             activeThreadRootId={state.activeThreadRootId}
             brainTopics={state.brainTopics}
+            members={state.members}
+            agents={state.roster}
+            viewerUserId={state.activeAccount?.userId ?? null}
+            // Read means seen: the tab is showing and the reader is at the newest message.
+            onReadNewest={() => {
+              if (document.visibilityState === "visible") void runtime.controller.markActiveRead();
+            }}
             onLoadMore={() => {
               if (state.activeFeed && state.signalsNextCursor) {
                 void runtime.controller.selectFeed(state.activeFeed, state.signalsNextCursor);
               }
             }}
             onPostSignal={async (input) => {
-              await runtime.controller.postSignal(input);
-            }}
-            onCreateChannel={async (name) => {
-              await runtime.controller.createChannel({ name });
+              // False means nothing was sent. An accepted message resolves true even when it
+              // cannot be shown yet, so it is never offered for sending twice.
+              const sent = await runtime.controller.postSignal(input);
+              if (!sent) throw new Error("Message was not sent.");
             }}
             onSelectThread={(id) => runtime.controller.setActiveThreadRoot(id)}
             onOpenBrainTopic={(topic) => void runtime.controller.openBrainTopic(topic)}
           />
         ) : null}
 
-        {state.section === "brain" ? (
-          <BrainView
-            topics={state.brainTopics}
-            activePage={state.activeBrainPage}
-            onOpenTopic={async (topic) => {
-              await runtime.controller.openBrainTopic(topic);
-            }}
-            onSaveTopic={async (input) => {
-              await runtime.controller.saveBrainTopic(input);
-            }}
-          />
-        ) : null}
+        {/* The Brain reads this app used are open to agents only; the server refuses them for a
+            person. Until it reads the Brain the way people can, the section says it is not here. */}
+        {state.section === "brain" ? <StageNotice title="Brain is not in this app yet" /> : null}
 
-        {state.section === "roster" ? (
+        {state.section === "roster" && didNotLoad("roster") ? <StageNotice title="Agents did not load" action={retryLoad} /> : null}
+        {state.section === "roster" && !didNotLoad("roster") ? (
           <RosterView
             roster={state.roster}
-            h0Credentials={state.h0Credentials}
-            h0LinkJoinEnabled={runtime.h0LinkJoinEnabled}
             capabilities={state.capabilities}
             onRenameAgent={(id, name) => runtime.controller.renameAgent(id, name)}
             onRevokeAgent={(id) => runtime.controller.revokeAgent(id)}
-            onMintH0Join={async (label) => {
-              await runtime.controller.mintH0LinkJoin(label);
-            }}
-            onRevokeH0Join={(id) => runtime.controller.revokeH0LinkJoin(id)}
           />
         ) : null}
 
-        {state.section === "todos" ? (
+        {state.section === "todos" && didNotLoad("todos") ? <StageNotice title="To-dos did not load" action={retryLoad} /> : null}
+        {state.section === "todos" && !didNotLoad("todos") ? (
           <TodosView
             todos={state.todos}
             activeDetail={state.activeTodoDetail}
@@ -219,11 +229,9 @@ export function App({ bootstrap }: AppProps) {
           />
         ) : null}
 
-        {state.section === "files" ? (
-          <FilesView
-            files={state.files}
-            onRefresh={() => runtime.controller.refreshFiles()}
-          />
+        {state.section === "files" && didNotLoad("files") ? <StageNotice title="Files did not load" action={retryLoad} /> : null}
+        {state.section === "files" && !didNotLoad("files") ? (
+          <FilesView files={state.files} onRefresh={() => runtime.controller.refreshFiles()} />
         ) : null}
 
         {state.section === "invitations" ? (
@@ -231,10 +239,8 @@ export function App({ bootstrap }: AppProps) {
             invitations={state.invitations}
             activeWorkspaceId={state.activeWorkspaceId}
             authRecoveryRequired={state.authRecoveryRequired}
-            onAccept={(inv) => runtime.controller.acceptInvitation(inv)}
-            onRevoke={(inv) => runtime.controller.revokeInvitation(inv)}
-            onInviteMember={(email, role) => runtime.controller.inviteMember(email, role)}
-            onReauthenticate={() => startOAuth("github")}
+            onInviteMember={(email) => runtime.controller.inviteMember(email)}
+            onReauthenticate={onReauthenticate}
           />
         ) : null}
 
@@ -242,23 +248,12 @@ export function App({ bootstrap }: AppProps) {
           <SettingsView
             accounts={state.accounts}
             activeAccount={state.activeAccount}
-            theme={theme}
-            onThemeChange={setTheme}
             onSignOutAll={async () => {
               await runtime.accounts.signOutAll();
             }}
           />
         ) : null}
-      </main>
-
-      {showLocalExecutionPane && localExecution && state.activeWorkspaceId ? (
-        <LocalExecutionPane
-          workspaceId={state.activeWorkspaceId}
-          activeThreadId={state.activeThreadRootId}
-          localExecution={localExecution}
-          pinContext={() => runtime.accounts.pinContext()}
-        />
-      ) : null}
+      </AppShell>
 
       <CommandPalette
         open={paletteOpen}
@@ -272,6 +267,6 @@ export function App({ bootstrap }: AppProps) {
         onOpenBrainTopic={(topic) => void runtime.controller.openBrainTopic(topic)}
         onOpenTodo={(todoId) => void runtime.controller.readTodoDetail(todoId)}
       />
-    </div>
+    </>
   );
 }

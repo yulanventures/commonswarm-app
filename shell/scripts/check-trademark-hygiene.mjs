@@ -3,6 +3,7 @@
  * CI-enforced MIT / TRADEMARK.md, zero-Clerk, zero-relay, and zero-service-role hygiene guard
  * for the isolated `shell/` workspace (shell architecture specification §2.2 & §3).
  */
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,12 +11,13 @@ import { fileURLToPath } from "node:url";
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHELL_ROOT = resolve(SCRIPT_DIR, "..");
 
-const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".expo", ".turbo", "coverage"]);
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "dist-capture", "build", ".expo", ".turbo", "coverage"]);
 
 /** Narrow allowlist for factual provenance/license notices and this guard script itself. */
 const ALLOWLISTED_FILES = new Set([
   "THIRD_PARTY_NOTICES.md",
   "UPSTREAM_PIN.json",
+  "UPSTREAM_MIRROR.json",
   "scripts/check-trademark-hygiene.mjs",
   "tests/trademark-hygiene.test.mjs",
 ]);
@@ -43,6 +45,57 @@ const FORBIDDEN_PATTERNS = [
   { name: "managedRelay symbol", re: /\bmanagedRelay\w*\b/ },
   { name: "t3ConnectState symbol", re: /\bt3ConnectState\b/ },
 ];
+
+/**
+ * Provenance documents may name the upstream project and its repository in plain text, and
+ * nothing else from the list above. A fork has to be able to say what it is a fork of.
+ */
+const PROVENANCE_NAME_RULES = new Set(["T3 Code brand", "t3code identifier"]);
+export function isProvenanceDocument(rel) {
+  return rel === "style.md" || (rel.startsWith("docs/") && rel.endsWith(".md"));
+}
+
+/**
+ * Byte-identical upstream files keep upstream's own comments and import specifiers, so the
+ * project name, repository slug and package scope are expected there. Everything else stays
+ * forbidden, and what reaches users is checked again in the built output.
+ */
+const MIRROR_SOURCE_RULES = new Set(["T3 Code brand", "t3code identifier", "@t3tools scope"]);
+
+/**
+ * The one mirror root. It is fixed here and never read from the manifest, so a manifest edit
+ * cannot move or widen the exemption.
+ */
+export const MIRROR_LOCAL_ROOT = "apps/web/upstream/src/";
+export const MIRROR_UPSTREAM_ROOT = "apps/web/src/";
+
+function gitBlobSha(bytes) {
+  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+}
+
+/** Upstream path to recorded blob id for every declared mirror file, or an empty map. */
+function loadDeclaredMirrorBlobs(shellRoot) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(shellRoot, "UPSTREAM_MIRROR.json"), "utf8"));
+    const mirrored = manifest?.mirrored;
+    if (mirrored === null || typeof mirrored !== "object" || Array.isArray(mirrored)) return new Map();
+    return new Map(Object.entries(mirrored).filter(([, blob]) => typeof blob === "string" && /^[0-9a-f]{40}$/.test(blob)));
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * A file earns the mirror exemption only if it sits under the fixed root, is declared in the
+ * manifest, and its bytes hash to the recorded upstream blob. An edited or undeclared file under
+ * the root is scanned with the full rule set.
+ */
+function isVerifiedMirrorFile(rel, bytes, declaredBlobs) {
+  if (!rel.startsWith(MIRROR_LOCAL_ROOT)) return false;
+  const upstreamPath = MIRROR_UPSTREAM_ROOT + rel.slice(MIRROR_LOCAL_ROOT.length);
+  const recorded = declaredBlobs.get(upstreamPath);
+  return recorded !== undefined && recorded === gitBlobSha(bytes);
+}
 
 /** Patterns forbidden EVEN inside the attribution file (no logos, domains, Clerk, or schemes). */
 const ATTRIBUTION_FORBIDDEN_PATTERNS = [
@@ -111,6 +164,7 @@ function isLikelyText(buf) {
 export function checkShellTrademarkHygiene(rootDir = DEFAULT_SHELL_ROOT) {
   const absRoot = resolve(rootDir);
   const files = walkFiles(absRoot);
+  const declaredMirrorBlobs = loadDeclaredMirrorBlobs(absRoot);
   const violations = [];
   let sawAttribution = false;
   let sawNotices = false;
@@ -176,8 +230,14 @@ export function checkShellTrademarkHygiene(rootDir = DEFAULT_SHELL_ROOT) {
       continue;
     }
 
+    const permitted = isVerifiedMirrorFile(rel, raw, declaredMirrorBlobs)
+      ? MIRROR_SOURCE_RULES
+      : isProvenanceDocument(rel)
+        ? PROVENANCE_NAME_RULES
+        : null;
     for (let i = 0; i < lines.length; i += 1) {
       for (const rule of FORBIDDEN_PATTERNS) {
+        if (permitted?.has(rule.name)) continue;
         if (rule.re.test(lines[i])) {
           violations.push({ file: rel, rule: rule.name, line: i + 1 });
         }
@@ -190,6 +250,67 @@ export function checkShellTrademarkHygiene(rootDir = DEFAULT_SHELL_ROOT) {
   if (!sawAttribution) violations.push({ file: ATTRIBUTION_FILE, rule: "missing required attribution constant" });
 
   return { ok: violations.length === 0, scannedFiles: files.length, violations };
+}
+
+/**
+ * Audit a built web bundle: the files users actually download.
+ *
+ * The only upstream names allowed in built output are the exact attribution strings shown in
+ * Settings. Anything else means a mirrored file leaked an upstream runtime string that needs a
+ * `brandRewrites` entry in UPSTREAM_MIRROR.json.
+ *
+ * @param {string} distDir
+ * @param {readonly string[]} allowedStrings exact attribution strings to ignore
+ * @returns {{ ok: boolean; scannedFiles: number; violations: Array<{ file: string; rule: string; index?: number; credential?: boolean }> }}
+ */
+export function checkBuiltOutputHygiene(distDir, allowedStrings = []) {
+  const absDist = resolve(distDir);
+  const violations = [];
+  let scannedFiles = 0;
+  const builtNames = new Set(walkFiles(absDist).map((file) => file.split(/[\\/]/).pop()));
+  for (const fullPath of walkFiles(absDist)) {
+    const raw = readFileSync(fullPath);
+    if (!isLikelyText(raw)) continue;
+    scannedFiles += 1;
+    const rawText = raw.toString("utf8");
+    const rel = relative(absDist, fullPath).replaceAll("\\", "/");
+
+    // No finding ever carries text from the scanned file. A file that trips a brand rule can
+    // also hold a credential, so quoting any match could print secret bytes into a build log.
+    // Findings carry the file, the rule and, for locating a brand match, its string index in the
+    // text after attribution strings were removed. It is not a position in the file's bytes.
+
+    // Credentials first, on the untouched text, including the decoded-JWT check.
+    if (hasServiceRoleJwt(rawText)) {
+      violations.push({ file: rel, rule: "embedded service_role JWT", credential: true });
+    }
+    for (const rule of SERVICE_ROLE_PATTERNS) {
+      if (rule.re.test(rawText)) violations.push({ file: rel, rule: rule.name, credential: true });
+    }
+
+    let text = rawText;
+    for (const allowed of allowedStrings) text = text.split(allowed).join("");
+    for (const rule of FORBIDDEN_PATTERNS) {
+      const match = rule.re.exec(text);
+      if (match) violations.push({ file: rel, rule: rule.name, index: match.index });
+    }
+    if (rel.endsWith(".css")) {
+      // Same walk as the release validator: every url() must be inline data or a built file.
+      // A url() nested inside a data URI reads as a missing asset there and refuses the release.
+      for (const match of text.matchAll(/url\(\s*["']?([^"')\s]+)["']?\s*\)/gi)) {
+        const ref = match[1].trim();
+        if (/^(?:data:|blob:|#)/i.test(ref)) continue;
+        const name = ref.split(/[?#]/)[0].split("/").pop();
+        if (!builtNames.has(name)) {
+          violations.push({ file: rel, rule: "CSS url() with no matching built file", index: match.index });
+        }
+      }
+    }
+    if (rel.endsWith(".html") && /capture/i.test(rel)) {
+      violations.push({ file: rel, rule: "capture harness in a release build" });
+    }
+  }
+  return { ok: violations.length === 0, scannedFiles, violations };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

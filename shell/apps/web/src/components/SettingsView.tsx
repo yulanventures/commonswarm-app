@@ -7,12 +7,10 @@ import {
 export interface SettingsViewProps {
   readonly accounts: readonly ShellAccountRecord[];
   readonly activeAccount: ShellAccountRecord | null;
-  readonly theme: "system" | "light" | "dark";
-  readonly onThemeChange: (theme: "system" | "light" | "dark") => void;
   readonly onSignOutAll: () => Promise<void>;
 }
 
-export function SettingsView({ accounts, activeAccount, theme, onThemeChange, onSignOutAll }: SettingsViewProps) {
+export function SettingsView({ accounts, activeAccount, onSignOutAll }: SettingsViewProps) {
   return (
     <div className="cs-stage">
       <header className="cs-topbar">
@@ -20,23 +18,7 @@ export function SettingsView({ accounts, activeAccount, theme, onThemeChange, on
       </header>
 
       <div className="cs-pane">
-        <section className="cs-card">
-          <div className="cs-row">
-            <strong>Appearance</strong>
-            <select
-              aria-label="Theme"
-              className="cs-select cs-w-150"
-              value={theme}
-              onChange={(e) => onThemeChange(e.target.value as "system" | "light" | "dark")}
-            >
-              <option value="system">System</option>
-              <option value="light">Light</option>
-              <option value="dark">Dark</option>
-            </select>
-          </div>
-        </section>
-
-        <section className="cs-card">
+        <section className="cs-card" aria-label="Signed-in accounts">
           <div className="cs-row">
             <strong>Signed-in accounts ({accounts.length})</strong>
             <button type="button" className="cs-btn-danger" onClick={() => void onSignOutAll()}>
