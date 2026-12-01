@@ -119,9 +119,25 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
     workspaceId: string | undefined,
     accessToken: string,
     signal?: AbortSignal,
+    /** One agent's row only, by id: for a read that must not depend on how many rows there are. */
+    principalId?: string,
+    /** One person's agents only: for a watch on what that person connects. */
+    ownerUserId?: string,
   ): Promise<Record<string, unknown>> {
     const endpoint = new URL(`/rest/v1/${table}`, this.config.apiUrl);
     endpoint.searchParams.set("select", "*");
+    if (principalId !== undefined) {
+      if (!UUID_RE.test(principalId)) {
+        throw new CloudTransportError(400, "invalid_request", "An agent id must be a valid UUID.");
+      }
+      endpoint.searchParams.set("principal_id", `eq.${principalId.toLowerCase()}`);
+    }
+    if (ownerUserId !== undefined) {
+      if (!UUID_RE.test(ownerUserId)) {
+        throw new CloudTransportError(400, "invalid_request", "An owner id must be a valid UUID.");
+      }
+      endpoint.searchParams.set("owner_user_id", `eq.${ownerUserId.toLowerCase()}`);
+    }
     if (workspaceId !== undefined) {
       if (!UUID_RE.test(workspaceId)) {
         throw new CloudTransportError(400, "invalid_workspace_id", "Workspace ID must be a valid UUID.");
@@ -157,7 +173,12 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       const message = typeof obj?.message === "string" ? obj.message : `Cloud read failed (${code}).`;
       throw new CloudTransportError(response.status, code, message);
     }
-    return { [responseKey]: Array.isArray(body) ? body : [] };
+    // A view answers with a list. Anything else (a gateway's error page, an empty body) is a read
+    // that failed: read as an empty list it would tell the person there is nothing there.
+    if (!Array.isArray(body)) {
+      throw new CloudTransportError(502, "malformed_response", `The ${table} read did not answer with a list.`);
+    }
+    return { [responseKey]: body };
   }
 
   /**
@@ -237,6 +258,15 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       }
       return viewResult as T;
     }
+    // The person's own agents, wherever they are: the account directory. Not scoped to a
+    // workspace; the view itself returns only the caller's agents.
+    if (request.resource === "account_agents" && !request.workspaceId) {
+      const viewResult = await this.readSwarmView(pinned, "account_agents", "agents", undefined, accessToken, signal);
+      if (!pinned.isCurrent(request.workspaceId)) {
+        throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after read.");
+      }
+      return viewResult as T;
+    }
     // The home overview is a database function, called as the site calls it: every workspace
     // the person is in, with its people, their agents' live state and what needs the person.
     if (request.resource === "home_overview") {
@@ -281,6 +311,11 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
         request.workspaceId,
         accessToken,
         signal,
+        // The roster can be asked for one agent's row: the view has more rows than a person
+        // may ever be shown, and a read that must settle an outcome cannot depend on the cap.
+        request.resource === "roster" && typeof request.payload?.principalId === "string" ? request.payload.principalId : undefined,
+        // And for one person's agents: what a watch for a newly connected agent reads.
+        request.resource === "roster" && typeof request.payload?.ownerUserId === "string" ? request.payload.ownerUserId : undefined,
       );
       if (!pinned.isCurrent(request.workspaceId)) {
         throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after read.");

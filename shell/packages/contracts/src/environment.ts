@@ -35,6 +35,8 @@ export interface WorkspaceSummary {
   readonly workspaceId: string;
   readonly name: string;
   readonly role: "owner" | "admin" | "member";
+  /** The organization the workspace belongs to. Null when the server did not say. */
+  readonly orgId: string | null;
 }
 
 export interface WorkspaceSignalEvent {

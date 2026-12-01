@@ -8,8 +8,9 @@ import {
   groupAgentsByOwner,
   mayManageAgent,
   removalCopy,
-  removalRefusal,
+  removalNeedsRoster,
   renameRefusal,
+  settleRemoval,
   type AgentRemovalQuestion,
   type AgentRemovalScope,
   type AgentStatus,
@@ -71,8 +72,15 @@ interface RemovalQuestion {
   readonly scope: "asking" | "failed" | "none" | AgentRemovalScope;
   readonly busy: boolean;
   readonly failed: string | null;
-  /** The last answer could not be read: the roster settles it. */
+  /** The last answer could not be read, and nothing has settled it yet. */
   readonly unknown: boolean;
+  /**
+   * A press of this question once ended with an outcome nobody knows. It stays so for the
+   * question's whole life: nothing read later tells what that request did, only what is true now.
+   */
+  readonly doubted: boolean;
+  /** The button that removes has been pressed at least once. */
+  readonly pressed: boolean;
 }
 
 /**
@@ -224,7 +232,7 @@ export function AgentsView(props: AgentsViewProps) {
   const ask = (bound: AgentRemovalQuestion, workspaceName: string | null, agent: AgentSeatRecord) => {
     openings.current += 1;
     const opening = openings.current;
-    setQuestion({ opening, bound, workspaceName, agent, scope: "asking", busy: false, failed: null, unknown: false });
+    setQuestion((was) => ({ opening, bound, workspaceName, agent, scope: "asking", busy: false, failed: null, unknown: false, pressed: was?.bound === bound ? was.pressed : false, doubted: was?.bound === bound ? was.doubted : false }));
     const answered = (scope: RemovalQuestion["scope"]) => setQuestion((current) => (current && current.opening === opening ? { ...current, scope } : current));
     bound.readScope().then(
       (scope) => answered(scope ?? "none"),
@@ -239,7 +247,7 @@ export function AgentsView(props: AgentsViewProps) {
     if (!asked || asked.busy || (asked.scope !== "workspace" && asked.scope !== "permanent")) return;
     const scope = asked.scope;
     const mine = (current: RemovalQuestion | null): current is RemovalQuestion => current !== null && current.opening === asked.opening;
-    setQuestion({ ...asked, busy: true, failed: null, unknown: false });
+    setQuestion({ ...asked, busy: true, failed: null, unknown: false, pressed: true });
     try {
       await asked.bound.remove(scope);
       // Its row is about to go, so focus returns to the page.
@@ -250,19 +258,28 @@ export function AgentsView(props: AgentsViewProps) {
       // The question refuses by itself once its account or workspace is no longer the open one
       // (it sent nothing). That is the question being over, not a removal that failed.
       if (!asked.bound.isCurrent()) return setQuestion((current) => (mine(current) ? null : current));
-      const refusal = removalRefusal(error);
-      setQuestion((current) => (mine(current) ? { ...current, busy: false, failed: refusal.message, unknown: !refusal.decided } : current));
-      if (!refusal.decided) void onReload().catch(() => {});
+      // Whether the roster can settle it, and what is said after, is one rule (`settleRemoval`):
+      // from this workspace, the agent's own row marked removed means it is out; a permanent
+      // removal closes on the server's own answer and on nothing else; and once an outcome of
+      // this question was not known, no later refusal is said as "nothing changed".
+      const seen = removalNeedsRoster(scope, error, asked.doubted) ? await asked.bound.outcome().catch(() => "unknown" as const) : null;
+      if (!asked.bound.isCurrent()) return setQuestion((current) => (mine(current) ? null : current));
+      const settled = settleRemoval(scope, error, asked.doubted, seen);
+      if (settled.removed) {
+        returnFocus.current = pageRef.current;
+        setQuestion((current) => (mine(current) ? null : current));
+        return void onReload().catch(() => {});
+      }
+      setQuestion((current) => (mine(current) ? { ...current, busy: false, failed: settled.message, unknown: settled.unknown, doubted: current.doubted || settled.unknown } : current));
     }
   };
 
-  // An answer nobody could read is settled by the roster: an agent that is gone from it was
-  // removed. The same holds when someone else removes it while the question is open.
+  // A question nobody has pressed claims nothing, so it goes when its agent leaves the list
+  // (someone else removed it). One that has been pressed stays until it is answered or closed:
+  // an agent missing from the list is not an answer.
   const stillListed = question ? roster.some((agent) => agent.principalId === question.agent.principalId) : true;
   useEffect(() => {
-    if (!question || question.busy || stillListed) return;
-    returnFocus.current = pageRef.current;
-    setQuestion(null);
+    if (question && !question.pressed && !question.busy && !stillListed) setQuestion(null);
   }, [question, stillListed]);
 
   const [, setTick] = useState(0);
@@ -272,63 +289,77 @@ export function AgentsView(props: AgentsViewProps) {
   }, []);
   // One clock reading for the page, so every row counts from the same moment.
   const now = Date.now();
-  if (roster.length === 0) return <StageNotice title="No agents here yet" />;
+  const removal = (
+    <RemovalDialog
+      question={question}
+      returnFocus={returnFocus}
+      onClose={closeQuestion}
+      onCheckAgain={() => question && ask(question.bound, question.workspaceName, question.agent)}
+      onRemove={() => void remove()}
+    />
+  );
+  // The question is drawn whether or not there are rows left, at the same place in the tree: it
+  // must not vanish with the last row and come back, still open, when an agent is next added.
+  if (roster.length === 0) {
+    return (
+      <>
+        <StageNotice title="No agents here yet" />
+        {removal}
+      </>
+    );
+  }
   return (
-    <div ref={pageRef} tabIndex={-1} data-slot="agents" className="flex min-h-0 flex-1 flex-col overflow-y-auto outline-none">
-      <div className="flex w-full max-w-waiting-max flex-col gap-5 px-3 pt-4 pb-6 md:px-pad-header">
-        {statusFailed ? (
-          <p role="status" data-slot="agents-notice">
-            Live status did not load
-            <Button tone="secondary" size="sm" onClick={onRetryStatus}>
-              Try again
-            </Button>
-          </p>
-        ) : null}
-        {groupAgentsByOwner(roster, members, viewerUserId).map((group) => {
-          // An agent whose owner is not among the people is said to be so. When the people did
-          // not load, nothing is said about owners at all.
-          const owner = group.owner?.displayName ?? (members === null ? null : "Owner unavailable");
-          return (
-            <section key={group.owner?.userId ?? "unresolved"} data-slot="agent-group" aria-label={group.owner ? `${owner}'s agents` : (owner ?? "Agents")}>
-              {owner ? (
-                <h3 data-slot="agent-owner">
-                  {group.owner ? <Avatar id={group.owner.userId} name={owner} size="xs" /> : null}
-                  <span data-slot="agent-owner-name">{owner}</span>
-                  {group.owner?.isViewer ? <span data-slot="agent-owner-you">You</span> : null}
-                </h3>
-              ) : null}
-              <ul data-slot="agent-rows">
-                {group.agents.map((agent) => {
-                  const live = agentLive(overview, agent.principalId);
-                  return (
-                    <AgentRow
-                      key={agent.principalId}
-                      agent={agent}
-                      status={overview ? agentStatus(live, now) : null}
-                      doing={agentDoingTitle(live)}
-                      mayManage={mayManageAgent(agent, members ?? [], viewerUserId)}
-                      onRename={(name) => onRenameAgent(agent.principalId, name)}
-                      onReload={onReload}
-                      onAskRemove={(opener) => {
-                        returnFocus.current = opener;
-                        ask(props.onBeginRemoval(agent.principalId), props.workspaceName, agent);
-                      }}
-                    />
-                  );
-                })}
-              </ul>
-            </section>
-          );
-        })}
+    <>
+      <div ref={pageRef} tabIndex={-1} data-slot="agents" className="flex min-h-0 flex-1 flex-col overflow-y-auto outline-none">
+        <div className="flex w-full max-w-waiting-max flex-col gap-5 px-3 pt-4 pb-6 md:px-pad-header">
+          {statusFailed ? (
+            <p role="status" data-slot="agents-notice">
+              Live status did not load
+              <Button tone="secondary" size="sm" onClick={onRetryStatus}>
+                Try again
+              </Button>
+            </p>
+          ) : null}
+          {groupAgentsByOwner(roster, members, viewerUserId).map((group) => {
+            // An agent whose owner is not among the people is said to be so. When the people did
+            // not load, nothing is said about owners at all.
+            const owner = group.owner?.displayName ?? (members === null ? null : "Owner unavailable");
+            return (
+              <section key={group.owner?.userId ?? "unresolved"} data-slot="agent-group" aria-label={group.owner ? `${owner}'s agents` : (owner ?? "Agents")}>
+                {owner ? (
+                  <h3 data-slot="agent-owner">
+                    {group.owner ? <Avatar id={group.owner.userId} name={owner} size="xs" /> : null}
+                    <span data-slot="agent-owner-name">{owner}</span>
+                    {group.owner?.isViewer ? <span data-slot="agent-owner-you">You</span> : null}
+                  </h3>
+                ) : null}
+                <ul data-slot="agent-rows">
+                  {group.agents.map((agent) => {
+                    const live = agentLive(overview, agent.principalId);
+                    return (
+                      <AgentRow
+                        key={agent.principalId}
+                        agent={agent}
+                        status={overview ? agentStatus(live, now) : null}
+                        doing={agentDoingTitle(live)}
+                        mayManage={mayManageAgent(agent, members ?? [], viewerUserId)}
+                        onRename={(name) => onRenameAgent(agent.principalId, name)}
+                        onReload={onReload}
+                        onAskRemove={(opener) => {
+                          returnFocus.current = opener;
+                          ask(props.onBeginRemoval(agent.principalId), props.workspaceName, agent);
+                        }}
+                      />
+                    );
+                  })}
+                </ul>
+              </section>
+            );
+          })}
+        </div>
       </div>
-      <RemovalDialog
-        question={question}
-        returnFocus={returnFocus}
-        onClose={closeQuestion}
-        onCheckAgain={() => question && ask(question.bound, question.workspaceName, question.agent)}
-        onRemove={() => void remove()}
-      />
-    </div>
+      {removal}
+    </>
   );
 }
 

@@ -211,8 +211,30 @@ under the plain name. So this app has its own sentences, and says only what is t
    read fails, there is nothing to press that removes. Only a failed read offers the read again.
 4. **An answer belongs to one agent and one opening.** A late answer never words another
    question.
-5. **One request id per opened question.** After an answer nobody could read, the same question
-   sends the same id, and the roster is read again: an agent that is gone from it was removed.
+5. **One request id per opened question, and an unknown outcome is settled only by proof.**
+   After an answer nobody could read:
+   - **from this workspace only**: the roster is asked for that one agent's row, by id, so the
+     answer does not depend on how many rows the workspace has. Only its row there, marked
+     removed, means it was removed. No row proves nothing;
+   - **everywhere, for good**: the roster proves nothing either way. Its row is marked removed
+     just the same when someone took the agent out of this workspace only. That question closes
+     on the server's own answer and on nothing else.
+   Otherwise the question says the removal could not be confirmed and offers to check again,
+   which sends the same request under the same id; the server answers a request it has already
+   answered with the same answer.
+   **Once an outcome is not known, "nothing changed" is not said again for that question.** A
+   refusal of a later press speaks for that request only, and nothing read later tells what the
+   first one did: it may have removed the agent, and someone may have added it back. What can
+   be said is what is true now. From this workspace, the agent's row is asked for again: marked
+   removed, the question closes; live, it says "The server refused this request. The agent is
+   in this workspace now."; no row, the outcome is still not known. For a permanent removal
+   there is no such read, so only "already removed here" is said, and any other refusal leaves
+   the outcome not known.
+5a. **A permanent removal refused as "already removed" did nothing, and is said as that**: "The
+   server says this agent is already removed here. It did not confirm ending it everywhere."
+5b. **A question that has been pressed stays until it is answered or closed.** Its agent leaving
+   the list is not an answer, and the list going empty does not take the question with it. A
+   question nobody has pressed claims nothing, and goes with its row.
 6. **A removal that is out cannot be walked away from.** Escape and Cancel do nothing until it
    answers, and the palette shortcut does not open over an open question (that holds for every
    dialog in the app, not only this one).
@@ -295,6 +317,28 @@ Pass 1, against the spec:
    check of that context before each request; a change that removed it altered nothing,
    because the connection already refuses a context that is no longer current, so the
    duplicate went.
+10. **A row missing from the list was taken for a removal** after a lost answer. The list is
+    cut at the server's row cap, so a live agent can be missing from it. The question now asks
+    the roster for that one agent's row, by id, and counts only "there, marked removed".
+11. **A permanent removal could close without having happened.** If someone else took the
+    agent out of this workspace only, the permanent command is refused as already removed, and
+    the first follow-up would still have closed the question on the roster's "removed". The
+    roster cannot tell a workspace-only removal from an agent ended everywhere, so a permanent
+    question closes on the server's accepted answer and on nothing else.
+12. **A pressed question vanished with the last row** and would have come back, still open,
+    when an agent was next added. It is drawn whether or not there are rows.
+13. **"Nothing changed" could be said without knowing.** After an answer nobody could read,
+    a second press that the server refused showed its refusal with "Nothing changed", though
+    the first request may have removed the agent. The rule for what is said after a request
+    that did not come back accepted is now one function (`settleRemoval`), tested cell by cell,
+    and the page only asks it.
+14. **A live row was taken as proof that nothing changed.** Found by the security check: the
+    first fix for item 13 let a refusal say "Nothing changed" again once the agent's row was
+    seen live. A live row proves only that the agent is in the workspace now; the first request
+    may have removed it and someone may have added it back. The question now says the request
+    was refused and that the agent is in the workspace now, and the doubt about the first
+    request lasts as long as the question does.
+
 
 Pass 2, five things a default component page also has, checked one by one:
 
@@ -307,3 +351,321 @@ Pass 2, five things a default component page also has, checked one by one:
 5. A toast after it is done. None: the row is gone, which is the news.
 
 Nothing left on the list.
+
+## Part 3: adding an agent you already have
+
+### What was wrong
+
+Nothing in this app put an agent into a workspace. After part 2, an agent taken out of a
+workspace could not be brought back from here.
+
+There are several ways an agent comes to be in a workspace. This part builds one: adding an
+agent the person already has. It needs no secret on screen. Connecting a new agent (a key, an
+invite, a connector app) comes after.
+
+### What the server does (read, not assumed)
+
+- **The command** is `add_agent_to_workspace` with the agent's id, sent by a person. The
+  agent's owner may add it, and so may an owner or admin of the workspace.
+- **Which agents it takes.** A local agent: not turn-only, not removed, its owner a member
+  here, and a place in a workspace of the same organization (a live one, or this workspace's own
+  earlier one). A hosted agent: its owner a member here, a place in the same organization, and a
+  live connection to its app.
+- **A refusal is a bare 403**, whatever the reason.
+- **What an add gives back is membership.** A hosted agent takes a new seat the next time it
+  connects; the seat it had does not come back. The agent's approval to use the workspace's
+  Lists & docs, which a removal ends, is not restored. For a local agent, a removal also ends
+  its session in the workspace and an add re-enables a session only for a managed agent; what a
+  local agent has to do before it works here again was not read.
+- **A repeat under a new request id writes a second event.** One agent has one request id for
+  as long as the dialog is open.
+- **The list** is the account directory (`account_agents`): the person's own agents, each with
+  the workspaces it is in. Someone else's agent is never in it, though an owner or admin could
+  add one.
+
+### Rules
+
+1. **What is offered** is what the repository's shared filter says could be added
+   (`src/protocol/account-agents.ts`, the one the site uses): the person's own agents that are
+   not removed, not already here, and have a place in this workspace's organization.
+2. **An offer is not a promise.** The server asks for more than a browser can see. A refusal is
+   said as the server's refusal.
+3. **"None" is said only when it is known.** If the directory cannot be read, or the workspace's
+   organization is not known, the dialog says the agents did not load. Before the answer it
+   says nothing.
+4. **Bound to the account and workspace it was opened in**, like a removal question: one pinned
+   context for the list and for every add. The dialog is open only during the stay on the page
+   it was opened in: a change of account, workspace or section closes it, and coming back does
+   not bring it back.
+5. **An add that is out cannot be walked away from.** Done and Escape wait for it.
+6. **The row says "Added" and nothing more.** What an add does not restore is not papered over.
+7. **A lost answer is not called a failure, and not called a success either.** The directory is
+   asked whether the agent is now in this workspace, live. Only that means it was added. That
+   it is no longer offered proves nothing: an agent removed for good is not offered, and
+   neither is one whose row was not returned. Otherwise the outcome stays unknown, the row says
+   so, and Add is offered again under the same request id.
+7a. **Once an outcome is not known, "nothing changed" is not said again for that agent** while
+   the dialog is open. A refusal of a later press speaks for that request only, and nothing
+   read later tells what the first one did: it may have added the agent, and someone may have
+   taken it out since. The directory is asked again and the row says what is true now: in this
+   workspace, live, it says Added; shown out of it (the agent itself removed, or its place here
+   marked removed), "The server refused this request. The agent is not in this workspace now.";
+   with no row, or no entry for this workspace, the outcome is still not known. An entry that
+   is missing is absence: the directory lists an agent's places only in workspaces the reader
+   is a member of. The same rule as a removal's (part 2, rule 5), as one function
+   (`settleAdd`).
+
+### Layout, in words
+
+**On the Agents page**, at the right of the page header: "Add agent", a secondary button at the
+small size. It is there whenever the workspace's lists have loaded, including when there are no
+agents yet.
+
+**The dialog**, the upstream one. Top to bottom:
+
+1. The title: "Add an agent".
+2. The list, one row per agent at the large row height with a hairline between rows: a 20px
+   tile avatar, the name in the body ink at weight 550, how it connects in the muted ink
+   ("Connected app" or "Terminal"), and at the right the Add button (secondary, small). Once
+   added, "Added" in the muted ink stands where the button was. A refusal is one line under the
+   row in the needs-you ink, and the button is offered again.
+3. With nothing to offer, one line in the muted ink: "None of your agents can be added here."
+   When the list did not load, in the needs-you ink: "Your agents did not load", with Try again.
+4. The footer: Done (quiet).
+
+The body keeps room for three rows from the start, so the list arriving does not move the
+dialog.
+
+### Critique log
+
+Captures at 1440x900, 1280x800 and 390x844: the list, nothing to offer, a list that did not
+load, an add the server refused, and a workspace with no agents yet. Four more states are
+claims only: a lost answer, an add that takes a while, a switch of account with the dialog
+open, and a late answer to an earlier opening.
+
+Pass 1, against the spec:
+
+1. **The dialog would not have been there for an empty workspace.** The first plan put it
+   inside the list, which is not drawn when there are no agents, the main case for adding one.
+   It is opened from the page header and lives beside the page.
+2. **"None of your agents can be added here" could be said without knowing.** A view that did
+   not answer with a list was read as an empty list (for every list in the app, not only this
+   one), and a workspace whose organization is not known cannot be filtered at all. Both are a
+   failure to know now, and say "Your agents did not load".
+3. **The dialog could come back by itself.** It remembered the account and workspace it was
+   opened for, so switching away and back to them reopened it unasked. It now remembers the
+   stay it was opened in, which ends with any change of account, workspace or section. (A key
+   that remounted it per account had changed nothing when removed, and would not have covered
+   the return trip either; it went.)
+4. **The row said only what happened.** "Added", with no claim about what comes back: an add
+   restores membership, not a hosted agent's old seat and not the agent's Lists & docs
+   approval.
+5. **A lost answer could be called a success that never happened.** After an answer nobody
+   could read, the first build took "no longer offered" as proof of the add. Found by the
+   security check: an agent removed for good, or one whose row the directory did not return, is
+   no longer offered either. Only the directory showing the agent in this workspace, live,
+   counts now.
+6. **"Nothing changed" could be said without knowing.** After an answer nobody could read, a
+   second press that the server refused showed "The server refused to add this agent. Nothing
+   changed.", though the first request may have added the agent. Found while fixing the same
+   thing for a removal (part 2, items 13 and 14); fixed the same way (rule 7a).
+
+Pass 2, five things a default component page also has, checked one by one:
+
+1. A select to pick one agent, then a primary button. Each agent is a row with its own Add.
+2. A search field over a short list. None.
+3. A paragraph under the title saying what the dialog is for. None; the title and the rows say
+   it.
+4. A two-line list item with a secondary line of small print. One line: the name and how it
+   connects.
+5. A toast when it is done. The row says Added, and the agent is on the page behind.
+
+Nothing left on the list.
+
+## Part 4: connecting a new agent through an app
+
+### What was wrong
+
+The new app could add an agent the person already has (part 3) and nothing else. A person whose
+agent lives in Claude, Gemini, Grok or another app that adds connectors by address had to go
+back to the old app to connect it. This part gives the instructions and the links. It shows no
+secret and sends no command: the agent joins from its own app, after the person signs in there.
+
+Connecting by key or by invite (a secret shown once) is the next part. Terminal agent and Grok
+Bot, which use a key, are not offered here until then.
+
+### What the server and the site do (read, not assumed)
+
+- **One catalog.** The site's hosts, steps and sentences live in one list. It moves to
+  `src/protocol/agent-hosts.ts` so both clients read the same one; the site adds its own fields
+  (the mark, the evidence for a status, the instructions target) by host id.
+- **One address.** Every connector route uses the hosted connector's address, the constant the
+  server enforces as the sign-in resource.
+- **The agent joins by itself.** After the person adds the connector in the app and signs in,
+  they paste one sentence into the app; the agent claims a seat and appears in the workspace's
+  agents with the transport `hosted_mcp`, owned by the person.
+- **The site notices the join** by reading the workspace's agents every five seconds while the
+  panel is open and the tab is visible, for at most fifteen minutes, and taking the first agent
+  that is the person's own, hosted, not there when the watch began, and named as typed if a
+  name was typed (`joinAttemptMatch`, which moves to `src/protocol` with the catalog).
+
+### Rules
+
+1. **The catalog is the site's own.** No host, step, status or sentence is typed again.
+2. **Only connector routes are offered.** A host whose status is null (it uses a key) is left
+   out; a host that is waiting on its maker's review is listed with that status, and its view
+   says what the catalog says, with no name, no sentence and no watch.
+3. **Nothing is sent from here.** The dialog copies text, opens links and reads the agents.
+3a. **The sentence to paste does not carry the workspace's name.** A model in another app reads
+   that sentence, and a workspace is named by its owners and admins: inside the sentence the
+   name would reach the model as words in an instruction, and quotation marks do not keep it
+   from being read as one. The person chooses the workspace where that choice is theirs: on
+   the approval page when the app signs in, or in their own words when the agent asks. This
+   screen says which one, under the sentence, and nothing copies that line.
+4. **A sentence that is not true of this app is not shown.** The desktop sign-in note points to
+   "Terminal agent under More apps" on the site; here it says only that sign-in from desktop
+   apps may not work yet.
+5. **"Copied" is said after the clipboard took it**, never before. When the clipboard refuses,
+   the text is selected and the dialog says how to copy it, in the site's own words.
+6. **A link that this shell cannot open is not offered as a link.** The desktop shell opens
+   `https` links only; an app link (Cursor's) is shown there as text to copy.
+7. **Noticing the join is a bound question**, like add and remove: one pinned context, taken
+   when an app is chosen. The agents that are there at that moment are read fresh through the
+   question, the person's own only, and remembered. If that read fails the dialog is not
+   watching and says so; it never treats "could not read" as "none were there".
+8. **Only a new live row is a join.** The person's own, hosted, live now, not live when the
+   watch began, and named as typed when a name was typed. An agent that was removed and comes
+   back live counts; a row that is marked removed never does.
+9. **The watch reads only while it can matter**: the app view is open, the tab is visible, the
+   page is still Agents, nothing has matched yet, and fifteen minutes have not passed. It stops
+   on close, on going back to the list, on a change of account, workspace or section, and on a
+   match. After fifteen minutes it says it stopped and can be started again; it then goes on
+   from what was here when it first began, so an agent that joined meanwhile is found.
+10. **A read of the watch that fails is not "nobody joined".** While its reads fail the line
+    says "Cannot check for it right now."; the next round asks again, and a read that answers
+    puts the waiting line back.
+11. **After a join the dialog says who joined and where**, as its one statement, and the page
+    lists the agent and reads what it is doing.
+
+### Layout, in words
+
+The door is the same: Add agent on the Agents page.
+
+**First view.** Title "Add an agent". The person's own agents that could be added, as rows, as
+in part 3. Under them, after a gap and a rule, the apps, as rows of the same height in the same
+name column: the app's name; beside it its maker in the quiet ink, or, for an app that cannot
+be connected yet, that ("Waiting for OpenAI"); and at the right edge a small mark that the row
+opens. An agent row ends in Add, which acts; an app row ends in the mark, which opens. The first
+rows are the catalog's primary chat apps; the rest follow under a quiet "More apps" line that
+opens them in place. With none of the person's own agents to offer, only the apps are there: no
+sentence stands in for the missing rows.
+
+**App view.** The same dialog, same width. A back button, the title "Connect {App}", and at
+the right of the title the app's status when it is not Ready, said once ("Not tested yet").
+- The name field: "Name (optional)". A name another agent here already has says so under the
+  field, in the needs-you ink.
+- The sentence to paste, on the sunk surface, with Copy on its right. It follows the name as
+  it is typed. An address or a command is in the mono face; a sentence is not.
+- Under it, one line in the secondary ink: "When asked which workspace, choose {Workspace}.",
+  the name in the strong ink.
+- "Open {App}" as a quiet link with its destination host beside it, where the catalog has one.
+- "Set up {App}", closed by default: the numbered steps. A step may carry the connector
+  address, a command, a sentence to say, or a link, each with its own Copy or open control.
+  Under the steps, the catalog's notes for the app, one per line. A single step is a statement
+  and carries no number.
+- The waiting line at the foot: a quiet pulse and "Waiting for {name or 'your agent'}…". After
+  two minutes the site's hint is added. If the first read failed: "Could not watch for it"
+  with Try again. After fifteen minutes: "Stopped watching" with Watch again.
+- Footer: Done.
+
+**Joined.** The dialog becomes one statement: the title is "{Name} joined {Workspace}.", with
+Done and Add another under it and nothing else. Done closes; the agent is in the list behind.
+
+Phone: the same, full width; rows keep a 44px target; the sentence wraps.
+
+### Not in this part
+
+Remembering the last app used; a mark on apps already connected from this browser; Rename in
+the joined view (it is on the agent's row); allowing Lists & docs (its own part); agent
+instructions; the generic start prompt; keys and invites.
+
+### Known limits
+
+- **The name match is the best a client can make.** With the name left blank, any new connected
+  agent of the person's in this workspace is taken for this attempt; exact matching needs the
+  server to echo the attempt.
+- **A step's sentence about approving Lists & docs** is the catalog's and is true of the agent;
+  the new app cannot give that approval yet (its own part, next).
+- **The order of the notes under an app's steps** is put together here and on the site
+  separately, from the same sentences.
+- **Remembering the last app, and a mark on apps already connected from this browser**, are on
+  the site and not here.
+
+### Critique log
+
+Captures at 1440x900, 1280x800 and 390x844 on a production-mode build under the shipped CSP.
+
+Pass 1, five things a default component page also has, checked one by one:
+
+1. **A status on every row.** "Not tested yet" ran down the right edge seven times. A row now
+   says a status only when the app cannot be connected yet; "Not tested yet" is said once, on
+   the app's own view, beside its name.
+2. **Rows that looked like text.** Nothing said an app row could be pressed, or how it differed
+   from an agent row. An agent row ends in Add; an app row ends in a mark that it opens; a gap
+   and a rule part the two groups. No heading was added.
+3. **A numbered list with no numbers.** The reset took them. The steps are numbered again, in
+   the quiet ink.
+4. **The joined view kept the form's title and a back arrow** over one sentence in an almost
+   empty box. The sentence is the title now, and the back arrow is gone: Add another does that.
+5. **A new agent's row said "Status unavailable"** until the half-minute timer came round. What
+   it is doing is read once when it is listed, while the Agents page is still the open one.
+
+Pass 2:
+
+1. **Two name columns.** App names started at the dialog's edge and agent names after their
+   avatar. An app's name starts where an agent's does.
+2. **A full form gap under the name field**, where the field already keeps a row for its note.
+   What follows stands closer.
+3. **"OpenAI Waiting for OpenAI".** On a phone the maker and the status ran together. A row
+   says one or the other.
+4. **A lone statement numbered "1."** on the app that has nothing to set up. One step alone
+   carries no number.
+5. **Links and rows too short for a finger** on a phone (the audit: 36px rows, 19px links).
+   They are the touch height on touch screens.
+
+Pass 3:
+
+1. **A long app name broke into three lines on a phone**, squeezed by its status at the right.
+   There the status stands under the name.
+2. **The dialog was named "Back to the list Connect Claude Not tested yet"** to a screen reader:
+   the way back and the status were inside the title. They stand beside it now, and the title
+   alone names the dialog.
+3. **Focus was left on a control that had gone** at each change of view. It goes to the view's
+   heading when an app opens and when the agent has joined, and back to the app's own row at
+   the list.
+
+Pass 4: the list is empty. Kept on purpose: the notes under an app's steps are several lines of
+quiet text; they are the catalog's facts about the app and sit inside "Set up {App}", which is
+closed until asked for.
+
+What the checks found on the way:
+
+- **The catalog could not move as it was.** Its evidence for each status names private design
+  documents, which the public export refuses, and shared code is exported whole. The hosts,
+  steps and sentences moved; the evidence, the marks and the instructions target stay on the
+  site, by host id, and a host added to the catalog without a site row does not compile.
+- **The sentence carried the workspace's name into another app.** Found by the security check:
+  the site's sentence says `Join my "{Workspace}" workspace`, and the first build copied it as
+  it is. The new app's sentence says "my workspace" and is not given the name at all (rule 3a).
+  The site still copies the name; that is its own change to make.
+- **The catalog built a link when it loaded, with globals a runtime might lack.** The
+  controller loads the match, and the match lived with the catalog, so every shell loaded it.
+  The match is in its own import-free file, and the link is encoded with no global at all.
+- **Our own attribute had replaced a kit component's.** Five places passed `data-slot` to a
+  kit component, which sets its own. They carry other attributes now.
+- **The clipboard is not there on the capture page**, which is not a secure context. The states
+  that prove copying use a stand-in that takes the text after 300ms of the page's clock, so
+  "Copied" said too early fails.
+- **A proof that passed two times in three.** The watch reads every five seconds, and where in
+  those five seconds a scripted wait began was not fixed. The proofs now run the clock until
+  the next read has happened, and "nothing is read" is always a count before and after.

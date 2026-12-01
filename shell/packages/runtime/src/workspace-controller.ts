@@ -71,10 +71,57 @@ import {
   type HistoryCursor,
   type PostPlace,
 } from "./chat-wire.ts";
+import { accountAgentFromRow, addableAccountAgents, isLiveInWorkspace, type AccountAgent } from "../../../../src/protocol/account-agents.ts";
+import { addAgentCommand } from "./agent-add.ts";
+import { joinAttemptMatch } from "../../../../src/protocol/agent-join-match.ts";
 import { removalCommand, removalScopeFrom, type AgentRemovalScope } from "./agent-removal.ts";
 import { workspaceOverviewFrom, type WorkspaceOverview } from "./overview.ts";
 
 /** The lists a workspace loads beside its channels. */
+/** One opening of "add an agent", bound to the context it was opened in (`beginAgentAdd`). */
+export interface AgentAddQuestion {
+  /** Still the account, the view and the workspace it was opened in. */
+  isCurrent(): boolean;
+  /**
+   * The person's own agents that could be added to this workspace. Rejects when that cannot be
+   * known (the read failed, or the workspace's organization is not known): never an empty list
+   * in its place.
+   */
+  list(): Promise<readonly AccountAgent[]>;
+  /** Add one. For one agent, the same opening sends the same request id every time. */
+  add(principalId: string): Promise<void>;
+  /**
+   * Whether the directory shows this agent as a live member of this workspace now. `not_member`
+   * only when a row shows it out (the agent itself removed, or its place here marked removed);
+   * `unknown` when there is no row or no entry for this workspace. Used after an add whose
+   * answer nobody could read: only `member` means it is here. Rejects when the directory cannot
+   * be read.
+   */
+  membership(principalId: string): Promise<"member" | "not_member" | "unknown">;
+}
+
+/**
+ * One watch for an agent the person is connecting from its own app (`beginAgentConnect`), bound
+ * to the context it was opened in. Nothing is sent: the agent joins by itself, and this reads
+ * the person's own agents in the workspace to notice it.
+ */
+export interface AgentConnectQuestion {
+  /** Still the account, the view and the workspace it was opened in. */
+  isCurrent(): boolean;
+  /**
+   * Read the person's own agents here and remember the ones that are live now. A join is an
+   * agent that is not among them. Rejects when they cannot be read: then nothing is being
+   * watched, and `joined` rejects too. A failed read is never "none were here".
+   */
+  begin(): Promise<void>;
+  /**
+   * The agent that has joined since `begin`: the person's own, connected through an app, live
+   * now and not live then, and named as typed when a name was typed. Null when there is none
+   * yet. Rejects when the read fails, or when `begin` has not succeeded.
+   */
+  joined(name: string): Promise<AgentSeatRecord | null>;
+}
+
 /** One opened removal question, bound to the context it was opened in (`beginAgentRemoval`). */
 export interface AgentRemovalQuestion {
   readonly principalId: string;
@@ -84,6 +131,15 @@ export interface AgentRemovalQuestion {
   readScope(): Promise<AgentRemovalScope | null>;
   /** Remove, by the scope that was read out. The same question sends the same request id every time. */
   remove(scope: AgentRemovalScope): Promise<void>;
+  /**
+   * What the roster shows for this agent now, asked for by its id: `removed` when its row is
+   * there and marked removed, `still_here` when its row is there and live, `unknown` when there
+   * is no row. Used after a removal from this workspace whose answer nobody could read: only
+   * `removed` means it happened. No row proves nothing. It is not proof of a permanent removal
+   * either way (the row is marked removed just the same after a workspace-only removal).
+   * Rejects when the roster cannot be read.
+   */
+  outcome(): Promise<"removed" | "still_here" | "unknown">;
 }
 
 export const WORKSPACE_LISTS = ["members", "roster", "todos", "files", "overview"] as const;
@@ -393,7 +449,7 @@ function workspacesFrom(res: Record<string, unknown>): WorkspaceSummary[] {
       const workspaceId = asString(r.workspace_id ?? r.id);
       if (!workspaceId) return null;
       const role = r.role === "owner" || r.role === "admin" ? r.role : "member";
-      return { workspaceId, name: asString(r.name, "Workspace"), role };
+      return { workspaceId, name: asString(r.name, "Workspace"), role, orgId: asNullableString(r.org_id) };
     })
     .filter((w): w is WorkspaceSummary => w !== null);
 }
@@ -1092,6 +1148,92 @@ export class WorkspaceController {
   }
 
   /**
+   * Watch for an agent the person connects from its own app, in the open workspace.
+   *
+   * Bound, as add and remove are, to the pinned context taken here. The person's own agents are
+   * read fresh through that pin, filtered by owner on the server so a row cap cannot hide the
+   * new one, and never taken from the page's list: what was "there before" is the proof of what
+   * is new, so it has to be a read this watch made itself.
+   */
+  beginAgentConnect(): AgentConnectQuestion {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId) throw new StaleContextError("No open workspace.");
+    const pinned = this.requirePinned(workspaceId);
+    const ownerUserId = pinned.userId;
+    /** The person's own agents that are live in this workspace now. Not a list is a failed read. */
+    const readMine = async (): Promise<AgentSeatRecord[]> => {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId, payload: { ownerUserId } });
+      if (!Array.isArray(res.agents)) throw new Error("The roster did not answer with a list.");
+      return res.agents
+        .map(normalizeAgentSeat)
+        .filter((row): row is NonNullable<ReturnType<typeof normalizeAgentSeat>> => row !== null && !row.removed)
+        .map((row) => row.seat);
+    };
+    let known: ReadonlySet<string> | null = null;
+    return {
+      isCurrent: () => pinned.isCurrent(workspaceId),
+      begin: async () => {
+        known = null;
+        known = new Set((await readMine()).map((agent) => agent.principalId));
+      },
+      joined: async (name) => {
+        if (known === null) throw new Error("This watch has not read the agents that were here when it began.");
+        return joinAttemptMatch(await readMine(), { ownerUserId, known, name });
+      },
+    };
+  }
+
+  /**
+   * Open "add an agent" for the open workspace.
+   *
+   * Bound, as a removal question is, to the pinned context taken here: the account, the view
+   * and the workspace. The list is read and every add is sent with that one pin, so after a
+   * switch of account or workspace nothing is read and nothing is sent. Each agent has one
+   * request id for the life of this opening: the server writes a second event for a repeated
+   * add under a new id.
+   */
+  beginAgentAdd(): AgentAddQuestion {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId) throw new StaleContextError("No open workspace.");
+    const pinned = this.requirePinned(workspaceId);
+    const commandIds = new Map<string, string>();
+    /** The person's own agents, read with this opening's pin. Not a list is a failed read. */
+    const readDirectory = async (): Promise<AccountAgent[]> => {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "account_agents" });
+      if (!Array.isArray(res.agents)) throw new Error("The account directory did not answer with a list.");
+      return res.agents.map(accountAgentFromRow).filter((agent): agent is AccountAgent => agent !== null);
+    };
+    return {
+      isCurrent: () => pinned.isCurrent(workspaceId),
+      membership: async (principalId) => {
+        const row = (await readDirectory()).find((agent) => agent.id.toLowerCase() === principalId.toLowerCase());
+        // No row is not "not a member": the answer may simply not hold it.
+        if (!row) return "unknown";
+        if (isLiveInWorkspace(row, workspaceId)) return "member";
+        // "Not here" is an answer only when a row shows it: the agent itself removed, or its
+        // place in this workspace marked removed. No entry for this workspace proves nothing:
+        // the view lists an agent's places only in workspaces the reader is a member of.
+        const shownOut = row.revokedAt !== null || row.workspaces.some((place) => place.id === workspaceId && place.revokedAt !== null);
+        return shownOut ? "not_member" : "unknown";
+      },
+      list: async () => {
+        // The filter needs the workspace's organization, which comes with the workspace list.
+        // It is looked up at each read, so a list that arrives later lets a retry succeed.
+        // Without it nothing can be filtered. That is not "none can be added".
+        const orgId = this.state.workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.orgId ?? null;
+        if (!orgId) throw new Error("This workspace's organization is not known, so its addable agents cannot be worked out.");
+        // In name order: the view itself has none that a person would read.
+        return addableAccountAgents(await readDirectory(), workspaceId, orgId).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id));
+      },
+      add: async (principalId) => {
+        const commandId = commandIds.get(principalId) ?? this.generateId();
+        commandIds.set(principalId, commandId);
+        await this.connection.command(pinned, { commandId, workspaceId, command: addAgentCommand(principalId) });
+      },
+    };
+  }
+
+  /**
    * Open a removal question for an agent of the open workspace.
    *
    * The question is bound, from this moment, to the signed-in account, the view and the
@@ -1125,6 +1267,15 @@ export class WorkspaceController {
         if (!pinned.isCurrent(workspaceId)) return;
         // Its old messages keep its name; it is off the roster.
         this.patch({ roster: this.state.roster.filter((agent) => agent.principalId !== principalId) });
+      },
+      outcome: async () => {
+        // This one agent's row, asked for by id, so the answer does not depend on how many rows
+        // the workspace has.
+        const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId, payload: { principalId } });
+        const rows = res.agents;
+        if (!Array.isArray(rows)) throw new Error("The roster did not answer with a list.");
+        const row = rows.map(normalizeAgentSeat).find((agent) => agent?.seat.principalId.toLowerCase() === principalId.toLowerCase());
+        return row ? (row.removed ? "removed" : "still_here") : "unknown";
       },
     };
   }

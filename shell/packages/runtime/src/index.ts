@@ -5,3 +5,5 @@ export * from "./chat-wire.ts";
 export * from "./invitation-review.ts";
 export * from "./overview.ts";
 export * from "./agent-removal.ts";
+export * from "./agent-add.ts";
+export * from "./agent-connect.ts";

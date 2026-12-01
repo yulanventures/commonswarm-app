@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { CloudAuthExpiredError, CloudTransportAdapter, CloudTransportError } from "../packages/cloud-transport/src/index.ts";
-import { removalCommand, removalCopy, removalRefusal, removalScopeFrom } from "../packages/runtime/src/agent-removal.ts";
+import { REMOVAL_REFUSED_STILL_HERE, REMOVAL_UNCONFIRMED, removalCommand, removalCopy, removalNeedsRoster, removalRefusal, removalScopeFrom, settleRemoval } from "../packages/runtime/src/agent-removal.ts";
 
 const WS = "10000000-0000-4000-8000-000000000001";
 const AGENT = "20000000-0000-4000-8000-000000000001";
@@ -62,9 +62,98 @@ test("a refusal is said as the server's; an answer nobody could read is not call
   assert.equal(removalRefusal(new CloudTransportError(429, "rate_limited", "x")).decided, true);
   assert.equal(removalRefusal(new CloudTransportError(426, "upgrade_required", "x")).decided, true);
   assert.equal(removalRefusal(new CloudTransportError(400, "invalid_request", "x")).decided, true);
-  // Lost, a server fault, or "already removed": the roster answers, not this function.
-  for (const unknown of [new TypeError("Failed to fetch"), new CloudTransportError(502, "http_502", "x"), new CloudTransportError(409, "principal_revoked", "x", "agent principal is already revoked"), new CloudTransportError(409, "command_id_conflict", "x"), null]) {
+  // The permanent command, refused because the agent is already removed in this workspace: this
+  // request did nothing, and the sentence does not say the agent was ended everywhere (someone
+  // may have taken it out of this workspace only).
+  for (const code of ["principal_revoked", "principal_not_found"]) {
+    assert.deepEqual(removalRefusal(new CloudTransportError(409, code, "x", "agent principal is already revoked")), {
+      decided: true,
+      message: "The server says this agent is already removed here. It did not confirm ending it everywhere.",
+    });
+  }
+  // Lost, or a server fault: nobody knows.
+  for (const unknown of [new TypeError("Failed to fetch"), new CloudTransportError(502, "http_502", "x"), new CloudTransportError(409, "command_id_conflict", "x"), null]) {
     assert.deepEqual(removalRefusal(unknown), { decided: false, message: "The removal could not be confirmed." });
+  }
+});
+
+test("after a request that did not come back accepted: what closes the question, what is said, and what stays unknown", () => {
+  const lost = new TypeError("Failed to fetch");
+  const refused = new CloudTransportError(403, "forbidden", "x");
+  const already = new CloudTransportError(409, "principal_revoked", "x", "agent principal is already revoked");
+  const NOTHING = "The server refused to remove this agent. Nothing changed.";
+  const ALREADY = "The server says this agent is already removed here. It did not confirm ending it everywhere.";
+  const unknown = { removed: false, message: REMOVAL_UNCONFIRMED, unknown: true };
+  const said = (message: string) => ({ removed: false, message, unknown: false });
+
+  // When the roster is asked: only for a removal from this workspace, and only when something
+  // is not known, this answer or an earlier one.
+  assert.equal(removalNeedsRoster("workspace", lost, false), true);
+  assert.equal(removalNeedsRoster("workspace", refused, false), false, "a first refusal is the server's answer");
+  assert.equal(removalNeedsRoster("workspace", refused, true), true, "a refusal after an unknown outcome is checked");
+  for (const error of [lost, refused, already]) for (const after of [false, true]) assert.equal(removalNeedsRoster("permanent", error, after), false, "never for a permanent removal");
+
+  // From this workspace, first press.
+  assert.deepEqual(settleRemoval("workspace", lost, false, "removed"), { removed: true });
+  assert.deepEqual(settleRemoval("workspace", lost, false, "still_here"), unknown);
+  assert.deepEqual(settleRemoval("workspace", lost, false, "unknown"), unknown, "no row is not a removal");
+  assert.deepEqual(settleRemoval("workspace", refused, false, null), said(NOTHING));
+
+  // From this workspace, after an outcome nobody knows: a refusal speaks for its own request
+  // only. A live row says the agent is here now, not that nothing changed: the earlier request
+  // may have removed it and someone may have added it back. So "nothing changed" is never said.
+  assert.deepEqual(settleRemoval("workspace", refused, true, "removed"), { removed: true }, "it is out of the workspace now");
+  assert.deepEqual(settleRemoval("workspace", refused, true, "still_here"), said(REMOVAL_REFUSED_STILL_HERE));
+  assert.equal(REMOVAL_REFUSED_STILL_HERE, "The server refused this request. The agent is in this workspace now.");
+  for (const error of [refused, new CloudTransportError(400, "invalid_request", "x"), new CloudAuthExpiredError(), new CloudTransportError(429, "rate_limited", "x")]) {
+    for (const seen of ["removed", "still_here", "unknown", null] as const) {
+      const settled = settleRemoval("workspace", error, true, seen);
+      if (!settled.removed) assert.doesNotMatch(settled.message, /nothing (changed|was removed)/i, `${seen}: ${settled.message}`);
+    }
+  }
+  assert.deepEqual(settleRemoval("workspace", refused, true, "unknown"), unknown, "no row proves neither");
+  assert.deepEqual(settleRemoval("workspace", lost, true, "still_here"), unknown);
+  assert.deepEqual(settleRemoval("workspace", lost, true, "removed"), { removed: true });
+
+  // Everywhere, for good: the roster proves nothing, whatever it shows.
+  for (const seen of ["removed", "still_here", "unknown", null] as const) {
+    assert.deepEqual(settleRemoval("permanent", lost, false, seen), unknown);
+    assert.deepEqual(settleRemoval("permanent", refused, false, seen), said(NOTHING));
+    assert.deepEqual(settleRemoval("permanent", already, false, seen), said(ALREADY));
+    // After an outcome nobody knows, only "already removed here" is said: it claims nothing
+    // about the earlier request. "Nothing changed" is never said.
+    assert.deepEqual(settleRemoval("permanent", refused, true, seen), unknown);
+    assert.deepEqual(settleRemoval("permanent", already, true, seen), said(ALREADY));
+    assert.deepEqual(settleRemoval("permanent", lost, true, seen), unknown);
+  }
+});
+
+test("the reducer's refusal, as the command edge sends it, reaches the dialog as a decided answer", async () => {
+  // The reducer's own reasons and sentences for this command, read from its source, so this
+  // test is fed what the server would send and not a body written to suit it.
+  const reducer = readFileSync(new URL("../../src/protocol/workspace-commands.ts", import.meta.url), "utf8");
+  const start = reducer.indexOf("case 'revoke_agent_principal': {");
+  const rule = reducer.slice(start, reducer.indexOf("case 'rename_agent': {", start));
+  assert.ok(start > 0 && rule.length > 0);
+  const refusals = [...rule.matchAll(/domain\(ctx, cmd\.kind, '([a-z_]+)', '([^']+)'\)/g)].map((m) => ({ reason: m[1]!, detail: m[2]! }));
+  assert.deepEqual(refusals.map((r) => r.reason), ["principal_not_found", "principal_revoked", "principal_not_owned"]);
+
+  const already = "The server says this agent is already removed here. It did not confirm ending it everywhere.";
+  const expected: Record<string, string> = { principal_not_found: already, principal_revoked: already, principal_not_owned: "The server refused to remove this agent. Nothing changed." };
+  for (const { reason, detail } of refusals) {
+    // A refused workspace command is answered with HTTP 200 and this body.
+    const transport = new CloudTransportAdapter({
+      config,
+      getAccessToken: async () => "person-token",
+      fetcher: (async () => Response.json({ status: "rejected", ok: false, reason, detail, class: "domain", event_ids: [], min_client_version: "0.1.0" })) as typeof fetch,
+    });
+    const thrown: unknown = await transport.command(pinned, { commandId: "command-0001", workspaceId: WS, command: removalCommand("permanent", AGENT) }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    assert.ok(thrown instanceof CloudTransportError, `${reason} is thrown, not returned`);
+    assert.equal(thrown.code, reason);
+    assert.deepEqual(removalRefusal(thrown), { decided: true, message: expected[reason] }, reason);
   }
 });
 
@@ -112,3 +201,27 @@ test("the scope read: the server's function by name, its two arguments by the na
   await assert.rejects(transport.read(pinned, { resource: "agent_removal_scope", workspaceId: WS, payload: {} }), (error: { code?: string }) => error.code === "invalid_request");
   assert.equal(seen.length, sentBefore);
 });
+
+test("the roster can be asked for one agent's row, so the answer does not depend on how many rows there are", async () => {
+  const seen: URL[] = [];
+  const transport = new CloudTransportAdapter({
+    config,
+    getAccessToken: async () => "person-token",
+    fetcher: (async (input: RequestInfo | URL) => {
+      seen.push(new URL(String(input)));
+      return Response.json([{ principal_id: AGENT, workspace_id: WS, name: "A", revoked_at: "2026-11-30T00:00:00Z" }]);
+    }) as typeof fetch,
+  });
+  const one = await transport.read<{ agents: unknown[] }>(pinned, { resource: "roster", workspaceId: WS, payload: { principalId: AGENT.toUpperCase() } });
+  assert.equal(one.agents.length, 1);
+  assert.equal(seen[0]!.pathname, "/rest/v1/agent_principals");
+  assert.equal(seen[0]!.searchParams.get("workspace_id"), `eq.${WS}`);
+  assert.equal(seen[0]!.searchParams.get("principal_id"), `eq.${AGENT}`, "by id, lower case");
+  // The whole roster, as before, when no agent is named.
+  await transport.read(pinned, { resource: "roster", workspaceId: WS });
+  assert.equal(seen[1]!.searchParams.has("principal_id"), false);
+  // Not sent for something that is not an id.
+  await assert.rejects(transport.read(pinned, { resource: "roster", workspaceId: WS, payload: { principalId: "a-builder" } }), (error: { code?: string }) => error.code === "invalid_request");
+  assert.equal(seen.length, 2);
+});
+

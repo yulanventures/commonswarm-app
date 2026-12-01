@@ -207,7 +207,357 @@
   font-size: var(--cs-text-sm);
 }
 
+/* Add an agent: the person's own agents that can be added here, one a row. */
+[data-slot="add-agent-body"] {
+  /* Room for three rows from the start, so the list arriving does not move the dialog. */
+  min-height: calc(3 * var(--cs-spacing-row-lg));
+}
+
+[data-slot="add-agent-rows"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-slot="add-agent-row"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--cs-spacing-row-lg);
+  border-bottom: 1px solid var(--cs-color-hairline);
+  padding: 4px 0;
+}
+
+[data-slot="add-agent-row"]:last-child {
+  border-bottom: 0;
+}
+
+[data-slot="add-agent-name"] {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="add-agent-kind"] {
+  flex: 1;
+  min-width: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="add-agent-done"],
+[data-slot="add-agent-note"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="add-agent-note"] {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+}
+
+[data-slot="add-agent-note"][data-failed],
+[data-slot="add-agent-failed"] {
+  color: var(--cs-color-needs-you-ink);
+}
+
+/* Why an add did not happen, on its own line under the row, in full. */
+[data-slot="add-agent-failed"] {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--cs-text-xs);
+}
+
+/* The apps an agent can be connected from: rows of the same height as the person's own agents. */
+[data-slot="add-agent-apps"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The person's own agents are added with a button; an app is opened. A gap and a rule part the two. */
+[data-slot="add-agent-rows"] + [data-slot="add-agent-apps"] {
+  margin-top: 12px;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="add-agent-opens"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--cs-color-ink-muted);
+}
+
+[data-slot="add-agent-app"] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--cs-spacing-row-lg);
+  border: 0;
+  border-bottom: 1px solid var(--cs-color-hairline);
+  border-radius: 0;
+  background: transparent;
+  padding: 4px 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* An app has no avatar. Its name starts where an agent's does, so the list has one name column:
+   the avatar's width (18px) and the row's gap. */
+[data-slot="add-agent-app"] > [data-slot="add-agent-name"] {
+  margin-left: 28px;
+}
+
+[data-slot="add-agent-app"]:hover:not(:disabled) [data-slot="add-agent-name"] {
+  color: var(--cs-color-ink-strong);
+}
+
+[data-slot="add-agent-app"]:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+[data-slot="add-agent-status"] {
+  flex: 1;
+  min-width: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+/* "More apps" and "Set up {App}": a quiet line that opens what is under it, in place. */
+[data-opens] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--cs-spacing-row-lg);
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  color: var(--cs-color-ink-secondary);
+  font: inherit;
+  font-size: var(--cs-text-sm);
+  text-align: left;
+}
+
+[data-opens]::before {
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  content: "";
+  transform: rotate(-45deg);
+  transition: transform var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+[data-opens][data-panel-open]::before {
+  transform: rotate(45deg);
+}
+
+/* One app: the title carries the way back. */
+[data-slot="connect-head"] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+}
+
+/* A heading takes focus when its view opens, so a reader starts there. It is not a control,
+   and shows no ring. */
+[data-connect-title]:focus,
+[data-connect-joined]:focus {
+  outline: none;
+}
+
+/* The app's status, said once, in the quiet ink. */
+[data-slot="connect-status"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 400;
+  letter-spacing: var(--cs-tracking-normal);
+  white-space: nowrap;
+}
+
+[data-slot="connect-body"] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: calc(3 * var(--cs-spacing-row-lg));
+}
+
+/* The name field keeps a row for its note. What follows stands closer than a full gap under it. */
+[data-slot="connect-body"] > [data-slot="field"] {
+  margin-bottom: -8px;
+}
+
+/* Something to copy: the text on the sunk surface, its button beside it. */
+[data-slot="connect-copyable"] {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+[data-slot="connect-value"] {
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-subtle);
+  padding: 8px 10px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+  overflow-wrap: anywhere;
+}
+
+[data-slot="connect-value"] p,
+[data-slot="connect-value"] pre {
+  margin: 0;
+}
+
+[data-slot="connect-value"] code,
+[data-slot="connect-value"] pre {
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  white-space: pre-wrap;
+}
+
+/* Which workspace to choose where the app asks: on this screen only. */
+[data-slot="connect-choose"] {
+  margin: 0;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="connect-choose"] strong {
+  color: var(--cs-color-ink-strong);
+  font-weight: 550;
+}
+
+[data-slot="connect-open"] {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="connect-link"] {
+  color: var(--cs-color-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+[data-slot="connect-link"]:hover {
+  color: var(--cs-color-link-hover);
+}
+
+[data-slot="connect-destination"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="connect-steps"] {
+  margin: 0;
+  padding: 4px 0 4px 20px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  list-style: decimal;
+}
+
+[data-slot="connect-step"]::marker {
+  color: var(--cs-color-ink-muted);
+}
+
+/* One step alone is a statement, not a sequence: it carries no number. */
+[data-slot="connect-steps"]:has(> [data-slot="connect-step"]:only-child) {
+  padding-left: 0;
+  list-style: none;
+}
+
+[data-slot="connect-step"] + [data-slot="connect-step"] {
+  margin-top: 10px;
+}
+
+/* A list item, so its number shows; what is under its sentence stands 6px below it. */
+[data-slot="connect-step"] > * + * {
+  margin-top: 6px;
+}
+
+[data-slot="connect-step"] > p {
+  margin: 0;
+}
+
+[data-slot="connect-step"] strong {
+  color: var(--cs-color-ink-strong);
+  font-weight: 550;
+}
+
+[data-slot="connect-notes"] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 4px 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  list-style: none;
+}
+
+[data-slot="connect-blocked"],
+[data-slot="connect-waiting"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-sm);
+}
+
+/* The line keeps its place while the first read is out, so its arrival moves nothing. */
+[data-slot="connect-waiting"] {
+  min-height: var(--cs-spacing-btn-sm);
+}
+
+[data-slot="connect-waiting"][data-failed] {
+  color: var(--cs-color-needs-you-ink);
+}
+
+[data-slot="connect-pulse"] {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--cs-radius-full);
+  background: var(--cs-color-working);
+  animation: connect-pulse 1.6s var(--cs-ease-quiet) infinite;
+}
+
+@keyframes connect-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+
 @media (max-width: 899px) {
+  /* On a narrow screen the status stands under the app's name, so a long name keeps the line. */
+  [data-slot="connect-head"] {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  [data-slot="connect-status"] {
+    grid-column: 2;
+  }
+
   /* Up to three lines: who, with Rename at the right; its state under the name; then the to-do. */
   [data-slot="agent-row"] {
     flex-wrap: wrap;
@@ -256,6 +606,22 @@
 }
 
 @media (pointer: coarse) {
+  /* A row or a link that is pressed is as tall as a finger needs. */
+  [data-slot="add-agent-app"],
+  [data-opens] {
+    min-height: var(--cs-spacing-touch);
+  }
+
+  [data-slot="connect-link"] {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--cs-spacing-touch);
+  }
+
+  [data-slot="connect-open"] {
+    align-items: center;
+  }
+
   [data-slot="agent-row"] {
     min-height: var(--cs-spacing-touch);
   }

@@ -45,6 +45,7 @@ export {
   MenuTrigger,
 } from "~/components/ui/menu";
 export { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "~/components/ui/tooltip";
+export { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 export { Kbd, KbdGroup } from "~/components/ui/kbd";
 export {
   Sidebar,

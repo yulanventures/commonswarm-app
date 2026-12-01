@@ -129,7 +129,9 @@ from the server's home overview (`packages/runtime/src/overview.ts`), which is n
 list and is never used as one. The words on a row are the repository's shared status function,
 `classifySeatStatus` (`src/protocol/seat-status.ts`), fed the way the site feeds it; the work
 class is the server's. The roster record has no state fields, so nothing can read a made-up one.
-`docs/slices/slice-3.md` has the rules.
+The apps an agent can be connected from, their steps and their sentences are the repository's one
+catalog (`src/protocol/agent-hosts.ts`), which the site shows too; the site adds its own fields
+by host id. `docs/slices/slice-3.md` has the rules.
 
 Before adding a read or a command, find its validator in `supabase/functions` and what the site
 client sends for it, write the body as a pure function, and add it to the contract test. A

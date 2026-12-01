@@ -7,10 +7,11 @@ import { CommandPalette } from "./components/CommandPalette.tsx";
 import { FilesView } from "./components/FilesView.tsx";
 import { InvitationsView } from "./invitations/InvitationsView.tsx";
 import { LocalExecutionPane, hasAnyLocalExecutionCapability } from "./components/LocalExecutionPane.tsx";
+import { AddAgentDialog } from "./agents/AddAgentDialog.tsx";
 import { AgentsView } from "./agents/AgentsView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { TodosView } from "./components/TodosView.tsx";
-import { KitProvider } from "./kit/index.ts";
+import { Button, KitProvider } from "./kit/index.ts";
 import type { ShellActions } from "./shell/actions.ts";
 import { AppShell } from "./shell/AppShell.tsx";
 import { AuthScreen, StageNotice, SystemNotice } from "./shell/AuthScreen.tsx";
@@ -103,6 +104,17 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
   const sectionRef = useRef(state.section);
   sectionRef.current = state.section;
 
+  // The signed-in account and the open workspace, as one key. Anything a person can leave open
+  // on a page (a question, a half-typed name) belongs to one such pair and to no other.
+  const contextKey = `${state.activeAccount?.loginId ?? ""}:${state.activeWorkspaceId ?? ""}`;
+  // Each stay on a page, counted: it moves on with every change of account, workspace or
+  // section. "Add an agent" remembers the stay it was opened in, so leaving and coming back,
+  // even to the same account and workspace, does not bring it back by itself.
+  const stay = useRef({ place: "", n: 0 });
+  const place = `${contextKey}:${state.section}`;
+  if (stay.current.place !== place) stay.current = { place, n: stay.current.n + 1 };
+  const [addAgentAt, setAddAgentAt] = useState<number | null>(null);
+
   // The Agents page shows what agents are doing now, so it is read when it is opened and when
   // the tab comes back, without waiting for the timer below.
   useEffect(() => {
@@ -184,6 +196,14 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
         state={state}
         actions={actions}
         invitationCount={invitationCount}
+        headerActions={
+          // Offered once the workspace's lists have been read, with or without agents in it.
+          state.section === "roster" && state.listsLoaded && state.activeWorkspaceId ? (
+            <Button tone="secondary" size="sm" data-add-agent-open="" onClick={() => setAddAgentAt(stay.current.n)}>
+              Add agent
+            </Button>
+          ) : undefined
+        }
         aside={
           showLocalExecutionPane && localExecution && state.activeWorkspaceId ? (
             <LocalExecutionPane
@@ -240,7 +260,7 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
           <AgentsView
             // One page per signed-in account and workspace. A rename half typed or a removal
             // question left open does not carry over to another account or another workspace.
-            key={`${state.activeAccount?.loginId ?? ""}:${state.activeWorkspaceId ?? ""}`}
+            key={contextKey}
             roster={state.roster}
             members={didNotLoad("members") ? null : state.members}
             overview={state.overview}
@@ -320,6 +340,27 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
           />
         ) : null}
       </AppShell>
+
+      {/* Open only during the stay it was opened in. A change of account, workspace or section
+          closes it for good, and closed it keeps nothing. */}
+      <AddAgentDialog
+        open={addAgentAt === stay.current.n && state.section === "roster"}
+        onClose={() => setAddAgentAt(null)}
+        onBegin={() => runtime.controller.beginAgentAdd()}
+        // The new agent is listed, and then said what it is doing: without that second read
+        // its row would say "Status unavailable" until the timer came round.
+        onAdded={() =>
+          runtime.controller.refreshPeople().then(() => {
+            if (sectionKeepsOverviewLive(sectionRef.current)) void runtime.controller.refreshOverview();
+          })
+        }
+        onBeginConnect={() => runtime.controller.beginAgentConnect()}
+        workspaceName={state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null}
+        email={state.activeAccount?.email ?? null}
+        agentNames={state.roster.map((agent) => agent.name)}
+        // The desktop shell opens https addresses only; an app link is shown there as text to copy.
+        opensAppLinks={!("commonswarmDesktop" in window)}
+      />
 
       <CommandPalette
         open={paletteOpen}

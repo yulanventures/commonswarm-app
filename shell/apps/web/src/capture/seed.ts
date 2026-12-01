@@ -164,9 +164,9 @@ export const SEED_STATE: WorkspaceControllerState = {
   ],
   activeWorkspaceId: WS,
   workspaces: [
-    { workspaceId: WS, name: "Northwind", role: "owner" },
-    { workspaceId: "ws-harbor", name: "Harbor Labs", role: "member" },
-    { workspaceId: "ws-field", name: "Field Ops", role: "admin" },
+    { workspaceId: WS, name: "Northwind", role: "owner", orgId: "org-northwind" },
+    { workspaceId: "ws-harbor", name: "Harbor Labs", role: "member", orgId: "org-harbor" },
+    { workspaceId: "ws-field", name: "Field Ops", role: "admin", orgId: "org-northwind" },
   ],
   section: "channels",
   connectionStatus: "connected",
