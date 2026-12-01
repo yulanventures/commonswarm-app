@@ -10,4 +10,6 @@
 @import "../../../../packages/ui/src/tokens.css";
 @import "./theme.css";
 @import "./chat.css";
+@import "./invitations.css";
+@import "./agents.css";
 @import "./legacy.css";

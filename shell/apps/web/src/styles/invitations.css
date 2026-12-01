@@ -1,0 +1,157 @@
+/*
+ * Invitations: the list and the review. Every value is a token from style.md.
+ */
+
+[data-slot="invitation-actions"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---- The review ------------------------------------------------------------------------------ */
+
+[data-invitation-review] [data-slot="facet"] {
+  margin: 0 0 4px;
+  padding: 0;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  font-weight: 600;
+}
+
+[data-slot="audience-person"]:not(:last-child)::after {
+  content: ", ";
+}
+
+[data-slot="access"] {
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+[data-slot="access-choices"] {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+/* The whole card is the target: the real input lies over all of it, unseen, and a mark beside
+   the words shows the choice. Nothing is chosen until the person chooses. */
+[data-slot="access-choice"],
+[data-slot="consent"] {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+[data-slot="access-choice"] {
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-card);
+  padding: 10px 12px;
+}
+
+[data-slot="access-choice"] input,
+[data-slot="consent"] input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+[data-slot="choice-mark"] {
+  box-sizing: border-box;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border: 1.5px solid var(--cs-color-border-strong);
+  background: var(--cs-color-ground);
+}
+
+[data-slot="choice-mark"][data-shape="round"] {
+  border-radius: var(--cs-radius-full);
+}
+
+[data-slot="choice-mark"][data-shape="square"] {
+  position: relative;
+  border-radius: var(--cs-radius-tag);
+}
+
+/* Chosen: the round mark becomes a ring around a dot, the square one fills and takes a tick. */
+input:checked + [data-slot="choice-mark"][data-shape="round"] {
+  border: 5px solid var(--cs-color-accent);
+}
+
+input:checked + [data-slot="choice-mark"][data-shape="square"] {
+  border-color: var(--cs-color-accent);
+  background: var(--cs-color-accent);
+}
+
+input:checked + [data-slot="choice-mark"][data-shape="square"]::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 4px;
+  width: 4px;
+  height: 8px;
+  border: solid var(--cs-color-ground);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+[data-slot="access-choice"]:hover {
+  border-color: var(--cs-color-border-strong);
+}
+
+[data-slot="access-choice"][data-selected] {
+  border-color: var(--cs-color-accent-border);
+  background: var(--cs-color-accent-tint);
+}
+
+[data-slot="access-choice"]:focus-within,
+[data-slot="consent"]:has(input:focus-visible) {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+  border-radius: var(--cs-radius-card);
+}
+
+[data-slot="access"]:disabled [data-slot="access-choice"],
+[data-slot="consent"]:has(input:disabled) {
+  cursor: default;
+}
+
+@media (max-width: 899px) {
+  [data-slot="invitation-actions"] {
+    width: 100%;
+  }
+
+  [data-slot="invitation-actions"] > * {
+    flex: 1;
+  }
+
+  [data-slot="access-choices"] {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (pointer: coarse) {
+  [data-slot="invitation-actions"] > *,
+  [data-slot="access-choice"],
+  [data-slot="consent"] {
+    min-height: var(--cs-spacing-touch);
+  }
+
+  [data-slot="consent"] {
+    align-items: center;
+  }
+
+  [data-slot="consent"] [data-slot="choice-mark"] {
+    margin-top: 0;
+  }
+}

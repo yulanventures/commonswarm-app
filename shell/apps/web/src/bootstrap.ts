@@ -26,8 +26,14 @@ import {
   ShellAccountManager,
   ShellConnectionManager,
   WorkspaceController,
+  accountInvitationApi,
+  createInvitationReviewHost,
   scrubAuthCallbackUrl,
+  type InvitationReviewHost,
 } from "../../../packages/runtime/src/index.ts";
+
+/** The version this client reports, the same one its transport sends with every command. */
+const SHELL_CLIENT_VERSION = "0.1.0";
 
 export interface WebShellBootstrapOptions {
   /** Optional pre-configured Phase B local execution port (e.g. Desktop IPC or test adapter). */
@@ -48,6 +54,8 @@ export interface WebShellRuntime {
   readonly localExecution: LocalExecutionPort | null;
   readonly authCallbackError: string | null;
   readonly h0LinkJoinEnabled: boolean;
+  /** Invitations to whoever is signed in, and the review that joining one requires. */
+  readonly invitations: InvitationReviewHost;
 }
 
 export type WebShellBootstrapResult =
@@ -227,6 +235,29 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
   const connection = new ShellConnectionManager({ transport });
   const controller = new WorkspaceController({ accounts, connection });
 
+  // Invitations have their own client: the edge takes a different envelope for them, and each
+  // request must be tied to one account. A different account gets a different client.
+  const invitations = createInvitationReviewHost({
+    activeAccount: () => {
+      const active = accounts.getActiveAccount();
+      return active ? { userId: active.userId, loginId: active.loginId } : null;
+    },
+    onAccountsChange: (listener) => accounts.onChange(listener),
+    apiFor: (account) =>
+      accountInvitationApi({
+        apiUrl: config.apiUrl,
+        anonKey: config.anonKey,
+        clientVersion: SHELL_CLIENT_VERSION,
+        account,
+        session: {
+          pin: () => accounts.pinContext(),
+          getAccessToken: (pinned) => accounts.getValidAccessToken(pinned),
+          onSessionExpired: () => controller.noteSessionExpired(),
+        },
+        uuid: () => globalThis.crypto.randomUUID(),
+      }),
+  });
+
   if (accounts.getActiveAccount()) {
     const pinned = accounts.pinContext();
     if (localDaemonAdapter && pinned) {
@@ -237,6 +268,6 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   return {
     status: "ready",
-    runtime: { config, accounts, connection, controller, localExecution, authCallbackError, h0LinkJoinEnabled },
+    runtime: { config, accounts, connection, controller, localExecution, authCallbackError, h0LinkJoinEnabled, invitations },
   };
 }

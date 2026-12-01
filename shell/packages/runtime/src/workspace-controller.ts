@@ -29,7 +29,6 @@ import {
   type ConversationRecord,
   type EnvironmentCapabilities,
   type H0LinkJoinCredential,
-  type HumanInvitationRecord,
   type InlineOfferTermsResult,
   type PinnedAccountContext,
   type ShellAccountRecord,
@@ -72,9 +71,22 @@ import {
   type HistoryCursor,
   type PostPlace,
 } from "./chat-wire.ts";
+import { removalCommand, removalScopeFrom, type AgentRemovalScope } from "./agent-removal.ts";
+import { workspaceOverviewFrom, type WorkspaceOverview } from "./overview.ts";
 
 /** The lists a workspace loads beside its channels. */
-export const WORKSPACE_LISTS = ["members", "roster", "todos", "files"] as const;
+/** One opened removal question, bound to the context it was opened in (`beginAgentRemoval`). */
+export interface AgentRemovalQuestion {
+  readonly principalId: string;
+  /** Still the account, the view and the workspace it was opened in. */
+  isCurrent(): boolean;
+  /** Ask the server what removing this agent would do. */
+  readScope(): Promise<AgentRemovalScope | null>;
+  /** Remove, by the scope that was read out. The same question sends the same request id every time. */
+  remove(scope: AgentRemovalScope): Promise<void>;
+}
+
+export const WORKSPACE_LISTS = ["members", "roster", "todos", "files", "overview"] as const;
 export type WorkspaceListName = (typeof WORKSPACE_LISTS)[number];
 
 export interface WorkspaceControllerState {
@@ -87,6 +99,13 @@ export interface WorkspaceControllerState {
   readonly authRecoveryRequired: boolean;
   readonly capabilities: EnvironmentCapabilities;
   readonly loading: boolean;
+  /**
+   * The lists below have been read for the open workspace. False from the moment the account or
+   * the workspace changes (the lists are emptied then) until that workspace's load has answered.
+   * A page asks this before it says a list is empty: an empty list that has not been read is
+   * not "none".
+   */
+  readonly listsLoaded: boolean;
   readonly error: string | null;
 
   // Channels, DMs & Threads
@@ -105,8 +124,19 @@ export interface WorkspaceControllerState {
   readonly roster: readonly AgentSeatRecord[];
   readonly members: readonly WorkspaceMemberRecord[];
   readonly h0Credentials: readonly H0LinkJoinCredential[];
+  /**
+   * What the server's home overview says each agent of the open workspace is doing. Null until
+   * it has loaded, and when its read failed: the roster above is still the list of agents.
+   */
+  readonly overview: WorkspaceOverview | null;
   /** Lists whose read failed when the workspace loaded. An empty list here is not "none". */
   readonly failedReads: readonly WorkspaceListName[];
+  /**
+   * Why the server refused the to-do list, when it did: its reason code, for example
+   * `content_consent_required`. Null when the list loaded or failed some other way. A refusal is
+   * an answer, not an outage: the page says what it is instead of offering to try again.
+   */
+  readonly todosRefusal: string | null;
 
   // Todos & Waiting-on-You
   readonly todos: readonly TodoItem[];
@@ -117,7 +147,6 @@ export interface WorkspaceControllerState {
   readonly files: readonly WorkspaceFileRecord[];
 
   // Human Invitations
-  readonly invitations: readonly HumanInvitationRecord[];
 }
 
 export interface WorkspaceControllerOptions {
@@ -280,24 +309,20 @@ function normalizeBrainTopic(raw: unknown): BrainTopicSummary | null {
   };
 }
 
-function normalizeAgentSeat(raw: unknown): AgentSeatRecord | null {
+/** One roster row, and whether the agent was removed. A removed agent is kept only for its name. */
+function normalizeAgentSeat(raw: unknown): { readonly seat: AgentSeatRecord; readonly removed: boolean } | null {
   const r = asRecord(raw);
   const principalId = asString(r.principal_id ?? r.id);
   if (!principalId) return null;
-  const rawStatus = asNullableString(r.revoked_at) !== null ? "revoked" : asString(r.status ?? asRecord(r.work_status).work, "idle");
-  const status: AgentSeatRecord["status"] =
-    rawStatus === "working" || rawStatus === "idle" || rawStatus === "disconnected" || rawStatus === "paused" || rawStatus === "revoked"
-      ? rawStatus
-      : "idle";
   return {
-    principalId,
-    name: asString(r.name, "Agent"),
-    ownerUserId: asString(r.owner_user_id),
-    transport: r.transport === "hosted_mcp" ? "hosted_mcp" : "local",
-    status,
-    model: asNullableString(r.model ?? r.declared_model),
-    lastActivityAt: asNullableString(r.last_activity_at),
-    doingTitle: asNullableString(r.doing_title ?? asRecord(r.doing).title),
+    seat: {
+      principalId,
+      name: asString(r.name, "Agent"),
+      ownerUserId: asString(r.owner_user_id),
+      transport: r.transport === "hosted_mcp" ? "hosted_mcp" : "local",
+      model: asNullableString(r.model ?? r.declared_model),
+    },
+    removed: asNullableString(r.revoked_at) !== null,
   };
 }
 
@@ -348,25 +373,29 @@ function normalizeFile(raw: unknown): WorkspaceFileRecord | null {
   };
 }
 
-function normalizeInvitation(raw: unknown): HumanInvitationRecord | null {
-  const r = asRecord(raw);
-  const invitationId = asString(r.invitation_id ?? r.id);
-  if (!invitationId) return null;
-  const status =
-    r.status === "accepted" || r.status === "revoked" || r.status === "expired"
-      ? r.status
-      : "pending";
-  return {
-    invitationId,
-    workspaceId: asString(r.workspace_id),
-    workspaceName: asString(r.workspace_name, "Workspace"),
-    inviterName: asNullableString(r.inviter_display_name),
-    role: r.role === "admin" ? "admin" : "member",
-    email: asNullableString(r.email),
-    status,
-    createdAt: asString(r.created_at),
-    expiresAt: asNullableString(r.expires_at),
-  };
+/**
+ * The household surface (to-dos, lists and docs) answers a read it will not serve with HTTP 200
+ * and `status: "refused"` plus a reason. That is not a list with nothing in it.
+ */
+export class HouseholdRefusedError extends Error {
+  override readonly name = "HouseholdRefusedError";
+  readonly reason: string;
+  constructor(reason: string) {
+    super(`The server refused this read (${reason}).`);
+    this.reason = reason;
+  }
+}
+
+function workspacesFrom(res: Record<string, unknown>): WorkspaceSummary[] {
+  return asArray(res.workspaces ?? res.items)
+    .map((w): WorkspaceSummary | null => {
+      const r = asRecord(w);
+      const workspaceId = asString(r.workspace_id ?? r.id);
+      if (!workspaceId) return null;
+      const role = r.role === "owner" || r.role === "admin" ? r.role : "member";
+      return { workspaceId, name: asString(r.name, "Workspace"), role };
+    })
+    .filter((w): w is WorkspaceSummary => w !== null);
 }
 
 export class WorkspaceController {
@@ -403,6 +432,7 @@ export class WorkspaceController {
       loading: false,
       error: null,
       channels: [],
+      listsLoaded: false,
       conversations: [],
       activeFeed: null,
       signals: [],
@@ -413,12 +443,13 @@ export class WorkspaceController {
       roster: [],
       members: [],
       h0Credentials: [],
+      overview: null,
       failedReads: [],
+      todosRefusal: null,
       todos: [],
       activeTodoDetail: null,
       activeTodoComments: [],
       files: [],
-      invitations: [],
     };
 
     this.unsubAccounts = this.accounts.onChange(() => this.handleAccountManagerChange());
@@ -485,10 +516,11 @@ export class WorkspaceController {
         activeAccount,
         accounts: this.accounts.getAccounts(),
         activeWorkspaceId: workspaceId,
-        ...(loginChanged ? { workspaces: [], invitations: [], authRecoveryRequired: false } : {}),
+        ...(loginChanged ? { workspaces: [], authRecoveryRequired: false } : {}),
         loading: false,
         error: null,
         channels: [],
+        listsLoaded: false,
         conversations: [],
         activeFeed: null,
         signals: [],
@@ -499,7 +531,9 @@ export class WorkspaceController {
         roster: [],
         members: [],
         h0Credentials: [],
+        overview: null,
         failedReads: [],
+        todosRefusal: null,
         todos: [],
         activeTodoDetail: null,
         activeTodoComments: [],
@@ -544,6 +578,14 @@ export class WorkspaceController {
   }
 
   /**
+   * A request made outside the connection (the invitation review has its own client) found the
+   * session expired. The app shows the same sign-in-again state as for any other request.
+   */
+  noteSessionExpired(): void {
+    if (!this.state.authRecoveryRequired) this.patch({ authRecoveryRequired: true });
+  }
+
+  /**
    * A failure of work the person did not ask for (a timed re-read, a read marker). An expired
    * session still has to be shown; anything else is left for the next attempt, so a moment
    * offline does not put an error over a page that is otherwise fine.
@@ -554,34 +596,45 @@ export class WorkspaceController {
   }
 
   /**
-   * Load account-scoped workspaces and pending human invitations.
+   * Load the workspaces this account is in. Invitations waiting for this person are not read
+   * here: the invitation review (`invitation-review.ts`) owns that list, and says so when its
+   * read fails instead of showing none.
    */
   async loadAccountOverview(): Promise<void> {
     const pinned = this.requirePinned();
     const signal = this.abortPending();
     this.patch({ loading: true, error: null });
     try {
-      const [wsRes, invRes] = await Promise.all([
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" }, signal),
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "human_invitations" }, signal).catch((): Record<string, unknown> => ({ invitations: [] })),
-      ]);
+      const wsRes = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" }, signal);
       if (!pinned.isCurrent()) return;
-      const workspaces = asArray(wsRes.workspaces ?? wsRes.items)
-        .map((w): WorkspaceSummary | null => {
-          const r = asRecord(w);
-          const workspaceId = asString(r.workspace_id ?? r.id);
-          if (!workspaceId) return null;
-          const role = r.role === "owner" || r.role === "admin" ? r.role : "member";
-          return { workspaceId, name: asString(r.name, "Workspace"), role };
-        })
-        .filter((w): w is WorkspaceSummary => w !== null);
-      const invitations = asArray(invRes.invitations ?? invRes.items)
-        .map(normalizeInvitation)
-        .filter((i): i is HumanInvitationRecord => i !== null);
-      this.patch({ workspaces, invitations, loading: false, authRecoveryRequired: false });
+      this.patch({ workspaces: workspacesFrom(wsRes), loading: false, authRecoveryRequired: false });
     } catch (error) {
       this.handleError(error, pinned);
     }
+  }
+
+  /**
+   * Read the list of workspaces again, and nothing else. For when the person has just joined
+   * one: the open workspace, the open place and any request in flight are left as they are, so
+   * the page that reported the join stays where it is.
+   */
+  async refreshWorkspaces(): Promise<void> {
+    const login = this.state.activeAccount?.loginId ?? null;
+    if (!login || this.state.authRecoveryRequired) return;
+    const pinned = this.requirePinned();
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" });
+      if (this.state.activeAccount?.loginId !== login) return;
+      this.patch({ workspaces: workspacesFrom(res) });
+    } catch (error) {
+      this.handleBackgroundError(error, pinned, this.state.activeWorkspaceId);
+    }
+  }
+
+  /** Go to a workspace's channels: used after joining one from the Invitations page. */
+  async openWorkspace(workspaceId: string): Promise<void> {
+    this.setSection("channels");
+    await this.selectWorkspace(workspaceId);
   }
 
   /**
@@ -601,6 +654,9 @@ export class WorkspaceController {
       const name = error instanceof Error ? error.name : "";
       if (name === "CloudAuthExpiredError" || name === "ShellAuthError" || error instanceof StaleContextError) throw error;
       failed.push(list);
+      // A refusal is kept with its reason; any other failure of that list clears an old one.
+      if (list === "todos") return { todos: [], todosRefusal: error instanceof HouseholdRefusedError ? error.reason : null };
+      if (list === "overview") return { overview: null };
       return { [list]: [] };
     };
     try {
@@ -633,6 +689,7 @@ export class WorkspaceController {
         failedReads: failed,
         activeFeed,
         loading: false,
+        listsLoaded: true,
       });
 
       await this.connection.connectWorkspace(pinned, workspaceId, (event: WorkspaceSignalEvent) => {
@@ -660,10 +717,10 @@ export class WorkspaceController {
     }
     if (list === "roster") {
       const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId }, signal);
-      const everyAgent = asArray(res.agents ?? res.roster ?? res.items).map(normalizeAgentSeat).filter((x): x is AgentSeatRecord => x !== null);
-      // A revoked agent is off the roster, but its old messages still carry its name.
-      if (pinned.isCurrent(workspaceId)) this.agentNames = new Map(everyAgent.map((agent) => [agent.principalId, agent.name]));
-      return { roster: everyAgent.filter((agent) => agent.status !== "revoked") };
+      const everyAgent = asArray(res.agents ?? res.roster ?? res.items).map(normalizeAgentSeat).filter((x) => x !== null);
+      // A removed agent is off the roster, but its old messages still carry its name.
+      if (pinned.isCurrent(workspaceId)) this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
+      return { roster: everyAgent.filter((agent) => !agent.removed).map((agent) => agent.seat) };
     }
     if (list === "todos") {
       const res = await this.connection.read<Record<string, unknown>>(
@@ -671,19 +728,73 @@ export class WorkspaceController {
         { resource: "household", workspaceId, payload: { tool: "todo_list", arguments: { seat: HOUSEHOLD_HUMAN_SEAT, scope: "all", offset: 0, limit: 50 } } },
         signal,
       );
-      return { todos: asArray(res.todos ?? res.items).map(normalizeTodoItem).filter((x): x is TodoItem => x !== null) };
+      if (res.status === "refused") throw new HouseholdRefusedError(asString(res.reason, "refused"));
+      return { todos: asArray(res.todos ?? res.items).map(normalizeTodoItem).filter((x): x is TodoItem => x !== null), todosRefusal: null };
+    }
+    if (list === "overview") {
+      // One function answers for every workspace the person is in; this takes the open one. An
+      // answer that is malformed, or does not hold this workspace, is a failed read.
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "home_overview" }, signal);
+      const overview = workspaceOverviewFrom(res, workspaceId);
+      if (!overview) throw new Error("The home overview did not describe this workspace.");
+      return { overview };
     }
     const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "files", workspaceId }, signal);
     return { files: asArray(res.files ?? res.items).map(normalizeFile).filter((x): x is WorkspaceFileRecord => x !== null) };
   }
 
   /**
+   * Read the people and the agents again. Someone who joins while the app is open can then be
+   * named: a tag is read against the people and the agents, and a name that is not in them goes
+   * out as plain words. A failure says nothing and leaves what was shown as it was.
+   *
+   * What the agents are doing is a separate, heavier read (`refreshOverview`).
+   */
+  async refreshPeople(): Promise<void> {
+    await this.refreshLists(["members", "roster"]);
+  }
+
+  /**
+   * Read again what the agents are doing. The server works this out for every workspace the
+   * person is in, not only the open one, so it is asked only by the page that shows it
+   * (`sectionKeepsOverviewLive`). A failure keeps the facts that were shown.
+   */
+  async refreshOverview(): Promise<void> {
+    await this.refreshLists(["overview"]);
+  }
+
+  private async refreshLists(lists: readonly WorkspaceListName[]): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId || this.state.authRecoveryRequired) return;
+    const pinned = this.requirePinned(workspaceId);
+    const results = await Promise.all(
+      lists.map(async (list) => {
+        try {
+          return { list, patch: await this.readList(list, pinned, workspaceId) };
+        } catch (error) {
+          this.handleBackgroundError(error, pinned, workspaceId);
+          return null;
+        }
+      }),
+    );
+    if (!pinned.isCurrent(workspaceId)) return;
+    const loaded = results.filter((r): r is { list: WorkspaceListName; patch: Partial<WorkspaceControllerState> } => r !== null);
+    if (loaded.length === 0) return;
+    this.patch({
+      ...Object.assign({}, ...loaded.map((r) => r.patch)),
+      failedReads: this.state.failedReads.filter((list) => !loaded.some((r) => r.list === list)),
+    });
+  }
+
+  /**
    * Read again the lists that failed when the workspace loaded. The open place, its messages
    * and any open thread are left as they are: only the lists that failed are touched.
    */
-  async retryFailedReads(): Promise<void> {
+  async retryFailedReads(options: { readonly except?: readonly WorkspaceListName[] } = {}): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
-    const failed = this.state.failedReads;
+    // `except`: lists the caller does not want asked for now (the timer leaves the heavy
+    // overview alone unless its page is open).
+    const failed = this.state.failedReads.filter((list) => !options.except?.includes(list));
     if (!workspaceId || failed.length === 0 || this.state.authRecoveryRequired) return;
     const pinned = this.requirePinned(workspaceId);
     const results = await Promise.all(
@@ -691,6 +802,10 @@ export class WorkspaceController {
         try {
           return { list, patch: await this.readList(list, pinned, workspaceId) };
         } catch (error) {
+          // Refused again: the reason may have changed, and it is not an outage.
+          if (error instanceof HouseholdRefusedError && list === "todos" && pinned.isCurrent(workspaceId) && this.state.todosRefusal !== error.reason) {
+            this.patch({ todosRefusal: error.reason });
+          }
           this.handleBackgroundError(error, pinned, workspaceId);
           return null;
         }
@@ -957,6 +1072,10 @@ export class WorkspaceController {
 
   // --- Agent Roster, Seats & H0 Link-Join (F-05 Pinned Guard) ---
 
+  /**
+   * Rename an agent. The server judges it (the agent's owner, or an owner or admin of the
+   * workspace; a name no other agent uses) and a refusal is thrown with the server's reason.
+   */
   async renameAgent(principalId: string, name: string): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId || !name.trim()) return;
@@ -972,19 +1091,42 @@ export class WorkspaceController {
     });
   }
 
-  async revokeAgent(principalId: string): Promise<void> {
+  /**
+   * Open a removal question for an agent of the open workspace.
+   *
+   * The question is bound, from this moment, to the signed-in account, the view and the
+   * workspace it was opened in: one pinned context, taken here and passed to everything the
+   * question does. The connection refuses a pin that is no longer current before anything is
+   * sent, and discards an answer that arrives after. So if the person switches account, signs
+   * out, or opens another workspace (even to come back), the question can ask nothing and send
+   * nothing. It is never re-pinned to whoever is active when the button is pressed.
+   *
+   * It also has one request id for its whole life, so pressing again after a lost answer is the
+   * same request, not a second removal.
+   */
+  beginAgentRemoval(principalId: string): AgentRemovalQuestion {
     const workspaceId = this.state.activeWorkspaceId;
-    if (!workspaceId) return;
+    if (!workspaceId) throw new StaleContextError("No open workspace.");
     const pinned = this.requirePinned(workspaceId);
-    await this.connection.command(pinned, {
-      commandId: this.generateId(),
-      workspaceId,
-      command: { kind: "revoke_agent_principal", principal_id: principalId },
-    });
-    if (!pinned.isCurrent(workspaceId)) return;
-    this.patch({
-      roster: this.state.roster.map((a) => (a.principalId === principalId ? { ...a, status: "revoked" } : a)),
-    });
+    const commandId = this.generateId();
+    return {
+      principalId,
+      isCurrent: () => pinned.isCurrent(workspaceId),
+      // What removing would do: out of this workspace only, or ended everywhere for good. Null
+      // means this person may not remove it. A read that fails is thrown, never read as null.
+      readScope: async () => {
+        const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "agent_removal_scope", workspaceId, payload: { principalId } });
+        return removalScopeFrom(res.scope);
+      },
+      // The command is the one for the scope (`removalCommand`), so what is sent cannot do more
+      // than what was read out. A refusal is thrown as the server gave it.
+      remove: async (scope) => {
+        await this.connection.command(pinned, { commandId, workspaceId, command: removalCommand(scope, principalId) });
+        if (!pinned.isCurrent(workspaceId)) return;
+        // Its old messages keep its name; it is off the roster.
+        this.patch({ roster: this.state.roster.filter((agent) => agent.principalId !== principalId) });
+      },
+    };
   }
 
   async revokeH0LinkJoin(credentialId: string): Promise<void> {

@@ -117,6 +117,20 @@ thread reply, because the server adds the agents already in the thread. A send t
 who it means (a shared name, a ninth mention, people not loaded) is not sent. A chip is drawn
 only for a stored row the sender wrote. Spec and rules: `docs/slices/mentions.md`.
 
+**Invitations.** Reviewing and accepting an invitation addressed to the signed-in person runs
+the repository's shared controller over the shared client (`src/cloud/human-invite-controller.ts`,
+`human-invitation-transport.ts`), the same two the site uses. The app binds the client to one
+account and draws the view (`packages/runtime/src/invitation-review.ts`). The edge takes a
+different envelope for this kind (no workspace, no stream), so it does not go through the
+general transport. The content of the consent is fixed: `docs/slices/invitations.md`.
+
+**Agents.** Who is in a workspace comes from the roster read; what each agent is doing comes
+from the server's home overview (`packages/runtime/src/overview.ts`), which is not a complete
+list and is never used as one. The words on a row are the repository's shared status function,
+`classifySeatStatus` (`src/protocol/seat-status.ts`), fed the way the site feeds it; the work
+class is the server's. The roster record has no state fields, so nothing can read a made-up one.
+`docs/slices/slice-3.md` has the rules.
+
 Before adding a read or a command, find its validator in `supabase/functions` and what the site
 client sends for it, write the body as a pure function, and add it to the contract test. A
 transport double that accepts anything proves nothing about the wire.

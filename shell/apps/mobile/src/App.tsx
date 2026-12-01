@@ -263,7 +263,7 @@ export function MobileApp(props: MobileAppProps = {}): React.ReactElement {
               <View style={styles.list}>
                 {(workspaceState?.roster ?? []).map((agent) => (
                   <Text key={agent.principalId} style={{ color: palette.ink }}>
-                    {agent.name} ({agent.status})
+                    {agent.name}
                   </Text>
                 ))}
               </View>
@@ -319,11 +319,9 @@ export function MobileApp(props: MobileAppProps = {}): React.ReactElement {
 
             {surface === "invitations" ? (
               <View style={styles.list}>
-                {(workspaceState?.invitations ?? []).map((inv) => (
-                  <Text key={inv.invitationId} style={{ color: palette.ink }}>
-                    {inv.workspaceName} ({inv.role})
-                  </Text>
-                ))}
+                {/* Joining a workspace is a review with consent. That review is in the web app;
+                    this screen never listed enough to decide on, so it points there instead. */}
+                <Text style={{ color: palette.ink }}>Review invitations in the web app.</Text>
               </View>
             ) : null}
           </View>

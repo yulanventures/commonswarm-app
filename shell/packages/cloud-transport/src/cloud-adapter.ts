@@ -27,12 +27,15 @@ export class CloudAuthExpiredError extends Error {
 export class CloudTransportError extends Error {
   readonly status: number;
   readonly code: string;
+  /** The server's own sentence for why it refused a command. Null when it sent none: never this client's words. */
+  readonly detail: string | null;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, detail: string | null = null) {
     super(message);
     this.name = "CloudTransportError";
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -157,6 +160,61 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
     return { [responseKey]: Array.isArray(body) ? body : [] };
   }
 
+  /**
+   * A `swarm_read` function, called as the site calls it: its arguments by name in the body,
+   * the read schema in the profile headers. The answer is whatever JSON the function returns;
+   * the caller says what shape it takes for an answer.
+   */
+  private async callSwarmReadFunction(
+    pinned: PinnedAccountContext,
+    name: string,
+    args: Readonly<Record<string, string>>,
+    accessToken: string,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const endpoint = new URL(`/rest/v1/rpc/${name}`, this.config.apiUrl);
+    const response = await this.fetcher(endpoint, {
+      method: "POST",
+      ...(signal ? { signal } : {}),
+      headers: {
+        apikey: this.config.anonKey,
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        // The function lives in the read schema; PostgREST picks the schema from these.
+        "content-profile": "swarm_read",
+        "accept-profile": "swarm_read",
+      },
+      body: JSON.stringify(args),
+    });
+    if (!pinned.isCurrent()) {
+      throw new CloudTransportError(409, "stale_context", "Account context changed during read.");
+    }
+    // A body that is not JSON is not the same as the JSON `null` some functions answer with.
+    const parsed = await response.text().then((text) => {
+      try {
+        return { ok: true as const, value: JSON.parse(text) as unknown };
+      } catch {
+        return { ok: false as const, value: null };
+      }
+    });
+    const body = parsed.value;
+    if (response.status === 401) {
+      const message = body && typeof body === "object" && typeof (body as Record<string, unknown>).message === "string"
+        ? String((body as Record<string, unknown>).message)
+        : "Read rejected with 401 Unauthorized.";
+      throw new CloudAuthExpiredError(message);
+    }
+    if (!response.ok) {
+      const obj = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+      const code = typeof obj?.code === "string" ? obj.code : `http_${response.status}`;
+      throw new CloudTransportError(response.status, code, typeof obj?.message === "string" ? obj.message : `Cloud read failed (${code}).`);
+    }
+    if (!parsed.ok) {
+      throw new CloudTransportError(502, "malformed_response", `The ${name} read did not answer with JSON.`);
+    }
+    return body;
+  }
+
   async read<T = Record<string, unknown>>(
     pinned: PinnedAccountContext,
     request: TransportReadRequest,
@@ -178,6 +236,41 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
         throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after read.");
       }
       return viewResult as T;
+    }
+    // The home overview is a database function, called as the site calls it: every workspace
+    // the person is in, with its people, their agents' live state and what needs the person.
+    if (request.resource === "home_overview") {
+      const overview = await this.callSwarmReadFunction(pinned, "home_overview", {}, accessToken, signal);
+      if (!pinned.isCurrent(request.workspaceId)) {
+        throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after read.");
+      }
+      // The function answers null to a caller it does not take for a signed-in person.
+      if (!overview || typeof overview !== "object" || Array.isArray(overview)) {
+        throw new CloudTransportError(502, "malformed_response", "The home_overview read did not answer with an object.");
+      }
+      return overview as T;
+    }
+    // What removing an agent from this workspace would do: only here, or everywhere for good.
+    // The function answers the bare word, or null when this person may not remove this agent.
+    if (request.resource === "agent_removal_scope") {
+      const principalId = request.payload?.principalId;
+      if (!request.workspaceId || !UUID_RE.test(request.workspaceId) || typeof principalId !== "string" || !UUID_RE.test(principalId)) {
+        throw new CloudTransportError(400, "invalid_request", "A removal scope read needs a workspace and an agent.");
+      }
+      const answer = await this.callSwarmReadFunction(
+        pinned,
+        "agent_removal_scope",
+        { p_workspace_id: request.workspaceId.toLowerCase(), p_principal_id: principalId.toLowerCase() },
+        accessToken,
+        signal,
+      );
+      if (!pinned.isCurrent(request.workspaceId)) {
+        throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after read.");
+      }
+      if (answer !== null && answer !== "workspace" && answer !== "permanent") {
+        throw new CloudTransportError(502, "malformed_response", "The agent_removal_scope read did not answer with a scope.");
+      }
+      return { scope: answer } as T;
     }
     const swarmView = request.workspaceId ? getOwnValue(SWARM_READ_WORKSPACE_VIEWS, request.resource) : undefined;
     if (swarmView) {
@@ -271,15 +364,19 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
     }
     if (!response.ok) {
       const code = typeof body?.error === "string" ? body.error : `http_${response.status}`;
-      const message = typeof body?.message === "string" ? body.message : `Cloud command failed (${code}).`;
-      throw new CloudTransportError(response.status, code, message);
+      // The edge puts its validator's sentence in `message` (for a rename: the rule for a name).
+      // `detail` is only ever text the server sent, so a caller can show it as the server's.
+      const said = typeof body?.message === "string" ? body.message : null;
+      throw new CloudTransportError(response.status, code, said ?? `Cloud command failed (${code}).`, said);
     }
     // The server answers a command it will not apply with HTTP 200 and `status: "rejected"`.
     // That is a failure: nothing changed, and the caller must not act as if it had.
     if (body?.status === "rejected") {
       const code = typeof body.error === "string" ? body.error : typeof body.reason === "string" ? body.reason : "rejected";
       const message = typeof body.message === "string" ? body.message : `The server rejected the command (${code}).`;
-      throw new CloudTransportError(409, code, message);
+      // A reducer's refusal carries its sentence in `detail` (for a rename: the name is in use).
+      const said = typeof body.detail === "string" ? body.detail : typeof body.message === "string" ? body.message : null;
+      throw new CloudTransportError(409, code, message, said);
     }
     return (body ?? {}) as T;
   }

@@ -1,6 +1,6 @@
 import { HashIcon, LockIcon } from "lucide-react";
 import { useState, type CSSProperties, type ReactNode } from "react";
-import type { WorkspaceControllerState } from "../../../../packages/runtime/src/index.ts";
+import { sectionKeepsOverviewLive, workingAgentCount, type WorkspaceControllerState } from "../../../../packages/runtime/src/index.ts";
 import {
   Sidebar,
   SidebarInset,
@@ -18,6 +18,8 @@ import { WorkspaceRail } from "./WorkspaceRail.tsx";
 export interface AppShellProps {
   readonly state: WorkspaceControllerState;
   readonly actions: ShellActions;
+  /** Invitations waiting for the signed-in person. */
+  readonly invitationCount: number;
   /** Controls at the right end of the stage header. */
   readonly headerActions?: ReactNode;
   /** A second pane to the right of the stage, for local execution. */
@@ -61,7 +63,7 @@ function placeTitle(state: WorkspaceControllerState): { readonly glyph: ReactNod
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, headerActions, aside, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, headerActions, aside, children }: AppShellProps) {
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
     const stored = readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_RESIZE);
@@ -72,7 +74,6 @@ export function AppShell({ state, actions, headerActions, aside, children }: App
 
   const workspace = state.workspaces.find((w) => w.workspaceId === state.activeWorkspaceId) ?? null;
   const waitingCount = state.todos.filter((t) => t.state === "open" && (t.kind === "approval" || t.offer !== null)).length;
-  const invitationCount = state.invitations.filter((i) => i.status === "pending").length;
   const place = placeTitle(state);
 
   return (
@@ -105,7 +106,9 @@ export function AppShell({ state, actions, headerActions, aside, children }: App
               activeFeed={state.activeFeed}
               waitingCount={waitingCount}
               invitationCount={invitationCount}
-              workingAgentCount={state.roster.filter((agent) => agent.status === "working").length}
+              // A count is shown only where it is kept fresh. Elsewhere the overview was read
+              // when the workspace loaded and may be long out of date, so no number is shown.
+              workingAgentCount={sectionKeepsOverviewLive(state.section) ? workingAgentCount(state.roster, state.overview) : 0}
               connectionStatus={state.connectionStatus}
               actions={actions}
             />

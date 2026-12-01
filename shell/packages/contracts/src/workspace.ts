@@ -89,15 +89,17 @@ export interface BrainPageDetail {
   readonly backlinks: readonly string[];
 }
 
+/**
+ * An agent of a workspace, as the roster read returns it: who it is and whose. The roster has no
+ * state, activity or "doing" columns; what an agent is doing comes from the home overview
+ * (`packages/runtime/src/overview.ts`), never from here.
+ */
 export interface AgentSeatRecord {
   readonly principalId: string;
   readonly name: string;
   readonly ownerUserId: string;
   readonly transport: "local" | "hosted_mcp";
-  readonly status: "working" | "idle" | "disconnected" | "paused" | "revoked";
   readonly model: string | null;
-  readonly lastActivityAt: string | null;
-  readonly doingTitle: string | null;
 }
 
 export interface WorkspaceMemberRecord {
@@ -196,18 +198,6 @@ export interface WorkspaceFileRecord {
   readonly downloadUrl: string | null;
   /** Always populated with FILE_CONTENT_WARNING so untrusted bytes are explicitly flagged. */
   readonly contentWarning: string;
-}
-
-export interface HumanInvitationRecord {
-  readonly invitationId: string;
-  readonly workspaceId: string;
-  readonly workspaceName: string;
-  readonly inviterName: string | null;
-  readonly role: "admin" | "member";
-  readonly email: string | null;
-  readonly status: "pending" | "accepted" | "revoked" | "expired";
-  readonly createdAt: string;
-  readonly expiresAt: string | null;
 }
 
 export type ActiveFeedTarget =

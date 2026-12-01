@@ -24,6 +24,11 @@ import {
   createInProcessLockPort,
   createMemoryKeyValueStorage,
   type WorkspaceControllerState,
+  agentDoingTitle,
+  agentLive,
+  removalRefusal,
+  renameRefusal,
+  workingAgentCount,
 } from "../packages/runtime/src/index.ts";
 
 function fakeJwt(payload: Record<string, unknown>): string {
@@ -163,6 +168,7 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
   const chGeneral = "20000000-0000-4000-8000-000000000001";
   const dmConv = "30000000-0000-4000-8000-000000000001";
   const agentId = "40000000-0000-4000-8000-000000000001";
+  const removedAgentId = "40000000-0000-4000-8000-0000000000dd";
   const todoTask = "50000000-0000-4000-8000-000000000001";
   const todoApproval = "50000000-0000-4000-8000-000000000002";
   const todoAfterOffer = "50000000-0000-4000-8000-000000000003";
@@ -258,7 +264,25 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
       return { members: [{ user_id: "00000000-0000-4000-8000-000000000001", display_name: "Alice", role: "owner", revoked_at: null }] };
     }
     if (req.resource === "roster") {
-      return { agents: [{ principal_id: agentId, name: "Builder", owner_user_id: "00000000-0000-4000-8000-000000000001", transport: "local", status: "working", model: "claude", doing_title: "Ship A1" }] };
+      // The roster view's own columns, for a live agent and for one that was removed.
+      return { agents: [
+        { principal_id: agentId, workspace_id: wsId, name: "Builder", owner_user_id: "00000000-0000-4000-8000-000000000001", transport: "local", turn_only: false, model: "claude", revoked_at: null },
+        { principal_id: removedAgentId, workspace_id: wsId, name: "Old Hand", owner_user_id: "00000000-0000-4000-8000-000000000001", transport: "local", turn_only: false, model: null, revoked_at: "2026-11-01T09:00:00Z" },
+      ] };
+    }
+    if (req.resource === "home_overview") {
+      // The home overview: every workspace the person is in, this one among them.
+      return {
+        viewer_user_id: "00000000-0000-4000-8000-000000000001",
+        generated_at: "2026-11-30T10:00:00Z",
+        workspaces: [{
+          workspace_id: wsId, name: "Acme", role: "owner", last_seen_at: null, new_messages: 0, content: null,
+          people: [{ user_id: "00000000-0000-4000-8000-000000000001", display_name: "Alice", role: "owner", is_viewer: true, agents: [
+            { principal_id: agentId, name: "Builder", queue: null, status: { work: "working", facts: { transport: "local", turn_only: false, connection: "live", last_activity_at: "2026-11-30T09:59:00Z", messages_waiting_since: null, messages_waiting_count: 0, doing: { todo_id: "50000000-0000-4000-8000-000000000001", title: "Ship A1", since: "2026-11-30T09:40:00Z" }, working_on: null } } },
+          ] }],
+          needs_you: { asks: [], assigned: [], waiting: [] },
+        }],
+      };
     }
     if (req.resource === "memory_search") {
       return { items: [{ topic: "release-checklist", title: "Release Checklist", updated_at: "2026-11-30T09:00:00Z" }, { topic: "roadmap", title: "Roadmap", updated_at: "2026-11-30T09:00:00Z" }] };
@@ -363,11 +387,10 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
   const connection = new ShellConnectionManager({ transport });
   const controller = new WorkspaceController({ accounts, connection });
 
-  // 1. Account overview: workspaces and the invitations waiting for this person
+  // 1. Account overview: the workspaces this account is in. Invitations are read by the review, not here.
   await controller.loadAccountOverview();
   assert.equal(controller.getState().workspaces.length, 1);
-  assert.equal(controller.getState().invitations.length, 1);
-  assert.equal(controller.getState().invitations[0]!.status, "pending");
+  assert.equal(transport.readLog.some((r) => r.resource === "human_invitations"), false);
 
   // 2. Hydrate workspace across all surfaces
   await controller.selectWorkspace(wsId);
@@ -723,7 +746,7 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     // Two entries share a name: an agent called Alice beside the person.
     transport.readResponder = async (req, pinned) =>
       req.resource === "roster"
-        ? { agents: [{ principal_id: agentId, name: "Builder", owner_user_id: viewerId, transport: "local", status: "idle" }, { principal_id: "00000000-0000-4000-8000-0000000000b9", name: "alice", owner_user_id: viewerId, transport: "local", status: "idle" }] }
+        ? { agents: [{ principal_id: agentId, name: "Builder", owner_user_id: viewerId, transport: "local" }, { principal_id: "00000000-0000-4000-8000-0000000000b9", name: "alice", owner_user_id: viewerId, transport: "local" }] }
         : reader(req, pinned);
     await controller.selectWorkspace(wsId);
     const shared = await refusal("@Alice can you look?");
@@ -748,6 +771,350 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     transport.readResponder = reader;
     await controller.selectWorkspace(wsId);
     assert.deepEqual(controller.getState().failedReads, []);
+
+    // Someone joins while the app is open. Until the people are read again their name is plain
+    // words; after the slow tick's read they can be named.
+    const newcomer = "00000000-0000-4000-8000-0000000000c7";
+    transport.readResponder = async (req, pinned) =>
+      req.resource === "members"
+        ? { members: [{ user_id: viewerId, display_name: "Alice", role: "owner", revoked_at: null }, { user_id: newcomer, display_name: "Noor", role: "member", revoked_at: null }] }
+        : reader(req, pinned);
+    assert.equal(await controller.postSignal({ body: "@Noor welcome" }), true);
+    assert.deepEqual(transport.commandLog.at(-1)!.command.mentions, [], "not known yet, so not named");
+    const feedBefore = controller.getState().activeFeed;
+    await controller.refreshPeople();
+    assert.deepEqual(controller.getState().activeFeed, feedBefore, "the open place is left alone");
+    assert.equal(await controller.postSignal({ body: "@Noor welcome" }), true);
+    assert.deepEqual(transport.commandLog.at(-1)!.command.mentions, [{ kind: "user", id: newcomer }]);
+    // A read that fails leaves the people as they were, and says nothing.
+    transport.readResponder = async (req, pinned) => {
+      if (req.resource === "members" || req.resource === "roster") throw new Error("offline for a moment");
+      return reader(req, pinned);
+    };
+    await controller.refreshPeople();
+    assert.equal(controller.getState().error, null);
+    assert.equal(controller.getState().members.length, 2);
+    transport.readResponder = reader;
+    await controller.selectWorkspace(wsId);
+  }
+
+  // 6f. After joining a workspace elsewhere in the app: its list is read again and nothing else
+  // moves; then the person can be taken to it.
+  {
+    const reader = transport.readResponder;
+    const joinedWs = "10000000-0000-4000-8000-0000000000ff";
+    await controller.selectFeed({ kind: "conversation", conversationId: dmConv });
+    controller.setActiveThreadRoot("sig-1");
+    controller.setSection("invitations");
+    const before = controller.getState();
+    transport.readResponder = async (req, pinned) =>
+      req.resource === "workspaces"
+        ? { workspaces: [{ workspace_id: wsId, name: "Acme", role: "owner" }, { workspace_id: joinedWs, name: "Pinecrest", role: "member" }] }
+        : reader(req, pinned);
+    const readsBefore = transport.readLog.length;
+    await controller.refreshWorkspaces();
+    const after = controller.getState();
+    assert.deepEqual(after.workspaces.map((w) => w.workspaceId), [wsId, joinedWs]);
+    assert.deepEqual(transport.readLog.slice(readsBefore).map((r) => r.resource), ["workspaces"], "one read, of the workspaces");
+    assert.equal(after.activeWorkspaceId, before.activeWorkspaceId);
+    assert.deepEqual(after.activeFeed, before.activeFeed, "the open place is not reset");
+    assert.equal(after.activeThreadRootId, "sig-1");
+    assert.equal(after.signals, before.signals);
+    assert.equal(after.section, "invitations", "the page that reported the join stays");
+    assert.equal(after.loading, before.loading);
+
+    // A read that fails says nothing and leaves the list as it was.
+    transport.readResponder = async (req, pinned) => {
+      if (req.resource === "workspaces") throw new Error("offline for a moment");
+      return reader(req, pinned);
+    };
+    await controller.refreshWorkspaces();
+    assert.equal(controller.getState().error, null);
+    assert.equal(controller.getState().workspaces.length, 2);
+
+    // Open: the workspace's channels, not its Invitations page.
+    transport.readResponder = reader;
+    await controller.openWorkspace(joinedWs);
+    assert.equal(controller.getState().activeWorkspaceId, joinedWs);
+    assert.equal(controller.getState().section, "channels");
+    await controller.selectWorkspace(wsId);
+  }
+
+  // 6g. The server refuses the to-do list and says why. That is not an empty list, and not an outage.
+  {
+    const reader = transport.readResponder;
+    const todosAnswer = (answer: Record<string, unknown> | Error) => {
+      transport.readResponder = async (req, pinned) => {
+        if (req.resource === "household" && req.payload?.tool === "todo_list") {
+          if (answer instanceof Error) throw answer;
+          return answer;
+        }
+        return reader(req, pinned);
+      };
+    };
+    // The shape the household surface answers with: HTTP 200, a status and a reason.
+    todosAnswer({ status: "refused", reason: "content_consent_required" });
+    await controller.selectWorkspace(wsId);
+    let st = controller.getState();
+    assert.deepEqual(st.todos, []);
+    assert.deepEqual(st.failedReads, ["todos"], "a refused list is not shown as none");
+    assert.equal(st.todosRefusal, "content_consent_required");
+    assert.equal(st.error, null);
+
+    // The reason changes while the person waits: the page follows it, quietly.
+    todosAnswer({ status: "refused", reason: "owner_confirmation_required" });
+    await controller.retryFailedReads();
+    assert.equal(controller.getState().todosRefusal, "owner_confirmation_required");
+    assert.deepEqual(controller.getState().failedReads, ["todos"]);
+
+    // Access is given: the next retry loads the list and the refusal is gone.
+    transport.readResponder = reader;
+    await controller.retryFailedReads();
+    st = controller.getState();
+    assert.equal(st.todosRefusal, null);
+    assert.deepEqual(st.failedReads, []);
+    assert.ok(st.todos.length > 0);
+
+    // An outage is still an outage, with no reason attached.
+    todosAnswer(new Error("that read failed"));
+    await controller.selectWorkspace(wsId);
+    assert.deepEqual(controller.getState().failedReads, ["todos"]);
+    assert.equal(controller.getState().todosRefusal, null);
+    transport.readResponder = reader;
+    await controller.selectWorkspace(wsId);
+    assert.deepEqual(controller.getState().failedReads, []);
+  }
+
+  // 6h. Agents: the roster says who is here, the overview says what each is doing, and a rename
+  // is the server's to judge.
+  {
+    const reader = transport.readResponder;
+    let st = controller.getState();
+    // The roster carries no state of its own, and a removed agent is not on it.
+    assert.deepEqual(st.roster, [{ principalId: agentId, name: "Builder", ownerUserId: viewerId, transport: "local", model: "claude" }]);
+    assert.equal(agentLive(st.overview, agentId)?.work, "working");
+    assert.equal(agentDoingTitle(agentLive(st.overview, agentId)), "Ship A1");
+    assert.equal(workingAgentCount(st.roster, st.overview), 1);
+    assert.ok(transport.readLog.some((r) => r.resource === "home_overview" && r.workspaceId === undefined), "the overview is one read for the account, not per workspace");
+
+    const overviewAnswer = (answer: Record<string, unknown> | Error | null) => {
+      transport.readResponder = async (req, pinned) => {
+        if (req.resource !== "home_overview") return reader(req, pinned);
+        if (answer instanceof Error) throw answer;
+        return answer as Record<string, unknown>;
+      };
+    };
+
+    // The live read fails: the agents are still listed, and what they are doing is not known.
+    overviewAnswer(new Error("that read failed"));
+    await controller.selectWorkspace(wsId);
+    st = controller.getState();
+    assert.deepEqual(st.failedReads, ["overview"]);
+    assert.equal(st.overview, null);
+    assert.equal(st.roster.length, 1, "who is here did load");
+    assert.equal(st.error, null);
+
+    // An answer that does not hold this workspace is a failed read, not a workspace with no agents.
+    const elsewhere = await reader({ resource: "home_overview" } as TransportReadRequest, null as unknown as PinnedAccountContext);
+    overviewAnswer({ ...elsewhere, workspaces: [] });
+    await controller.retryFailedReads();
+    assert.deepEqual(controller.getState().failedReads, ["overview"]);
+    assert.equal(controller.getState().overview, null);
+    // So is the null the function answers to a caller it does not take for a signed-in person.
+    overviewAnswer(null);
+    await controller.retryFailedReads();
+    assert.deepEqual(controller.getState().failedReads, ["overview"]);
+
+    // It heals at the next read.
+    transport.readResponder = reader;
+    await controller.retryFailedReads();
+    assert.deepEqual(controller.getState().failedReads, []);
+    assert.equal(agentLive(controller.getState().overview, agentId)?.work, "working");
+
+    // The timed read follows the server: the agent stops working.
+    const idle = structuredClone(elsewhere) as { workspaces: Array<{ people: Array<{ agents: Array<{ status: { work: string } }> }> }> };
+    idle.workspaces[0]!.people[0]!.agents[0]!.status.work = "idle";
+    overviewAnswer(idle as unknown as Record<string, unknown>);
+    // The people refresh, which runs on every page for mentions, does not ask for the overview:
+    // the server works it out for every workspace the person is in.
+    let readsBefore = transport.readLog.length;
+    await controller.refreshPeople();
+    assert.deepEqual(transport.readLog.slice(readsBefore).map((r) => r.resource).sort(), ["members", "roster"]);
+    assert.equal(agentLive(controller.getState().overview, agentId)?.work, "working", "so the overview is as it was");
+    // The overview's own read asks for it, and nothing else.
+    readsBefore = transport.readLog.length;
+    await controller.refreshOverview();
+    assert.deepEqual(transport.readLog.slice(readsBefore).map((r) => r.resource), ["home_overview"]);
+    assert.equal(agentLive(controller.getState().overview, agentId)?.work, "idle");
+    assert.equal(workingAgentCount(controller.getState().roster, controller.getState().overview), 0);
+    // A timed read that fails keeps what was shown.
+    overviewAnswer(new Error("offline for a moment"));
+    await controller.refreshOverview();
+    assert.equal(agentLive(controller.getState().overview, agentId)?.work, "idle");
+    assert.deepEqual(controller.getState().failedReads, []);
+    assert.equal(controller.getState().error, null);
+
+    // It failed when the workspace loaded. Off its page the timer's retry leaves it alone; on
+    // its page the overview's own read heals it.
+    await controller.selectWorkspace(wsId);
+    assert.deepEqual(controller.getState().failedReads, ["overview"]);
+    transport.readResponder = reader;
+    readsBefore = transport.readLog.length;
+    await controller.retryFailedReads({ except: ["overview"] });
+    assert.deepEqual(transport.readLog.slice(readsBefore), [], "nothing is asked for");
+    assert.deepEqual(controller.getState().failedReads, ["overview"]);
+    await controller.refreshOverview();
+    assert.deepEqual(controller.getState().failedReads, []);
+    assert.equal(agentLive(controller.getState().overview, agentId)?.work, "working");
+
+    // Rename: one command with the three keys the edge takes, the name trimmed.
+    const commands = transport.commandResponder;
+    await controller.renameAgent(agentId, "  Foreman  ");
+    assert.deepEqual(transport.commandLog.at(-1)!.command, { kind: "rename_agent", principal_id: agentId, name: "Foreman" });
+    assert.equal(controller.getState().roster[0]!.name, "Foreman");
+    // A refusal is thrown as the transport threw it, and the name on the row does not change.
+    const refused = Object.assign(new Error("rejected"), { name: "CloudTransportError", status: 409, code: "principal_name_taken", detail: "Another agent in this workspace already uses that name, ignoring case. Choose another." });
+    transport.commandResponder = async () => {
+      throw refused;
+    };
+    await assert.rejects(controller.renameAgent(agentId, "Old Hand"), (error: unknown) => error === refused);
+    assert.equal(controller.getState().roster[0]!.name, "Foreman");
+    assert.deepEqual(renameRefusal(refused), { decided: true, message: refused.detail });
+    transport.commandResponder = commands;
+    // Nothing so far has removed an agent: a rename never does.
+    assert.equal(transport.commandLog.some((c) => /revoke_agent_principal|remove_agent_from_workspace/.test(String(c.command.kind))), false);
+  }
+
+  // 6i. "The lists have been read for the open workspace" is a fact of its own. A page asks it
+  // before it says a list is empty, so it must be false until that workspace's load answers,
+  // true after, and untouched by the reads that run on a timer.
+  {
+    const reader = transport.readResponder;
+    const otherWs = "10000000-0000-4000-8000-0000000000ee";
+    assert.equal(controller.getState().listsLoaded, true, "the open workspace has loaded");
+
+    // Open another workspace, with its first read held back.
+    let release: () => void = () => {};
+    const held = new Promise<void>((done) => { release = done; });
+    transport.readResponder = async (req, pinned) => {
+      if (req.resource === "conversations") await held;
+      return reader(req, pinned);
+    };
+    const opening = controller.selectWorkspace(otherWs);
+    let st = controller.getState();
+    assert.equal(st.activeWorkspaceId, otherWs);
+    assert.equal(st.listsLoaded, false, "from the moment the workspace changes");
+    assert.deepEqual(st.roster, [], "its roster is empty because nobody has asked, not because it has no agents");
+    release();
+    await opening;
+    assert.equal(controller.getState().listsLoaded, true, "once its load has answered");
+
+    // A load that fails outright leaves it false, with the error said: the page shows nothing
+    // and claims nothing.
+    transport.readResponder = async (req, pinned) => {
+      if (req.resource === "conversations") throw new Error("the workspace did not load");
+      return reader(req, pinned);
+    };
+    await controller.selectWorkspace(wsId);
+    st = controller.getState();
+    assert.equal(st.listsLoaded, false);
+    assert.equal(st.loading, false, "and the load is over");
+    assert.match(String(st.error), /did not load/);
+
+    // The next load that answers sets it, and the timed reads leave it alone.
+    transport.readResponder = reader;
+    await controller.selectWorkspace(wsId);
+    assert.equal(controller.getState().listsLoaded, true);
+    assert.equal(controller.getState().loading, false);
+    for (const timed of [() => controller.refreshPeople(), () => controller.refreshOverview(), () => controller.refreshActiveFeed(), () => controller.refreshConversations(), () => controller.retryFailedReads(), () => controller.refreshWorkspaces()]) {
+      const before = controller.getState();
+      const running = timed();
+      assert.equal(controller.getState().loading, before.loading, "a timed read does not start a load");
+      await running;
+      assert.equal(controller.getState().listsLoaded, true);
+      assert.equal(controller.getState().loading, false);
+    }
+  }
+
+  // 6j. Removing an agent: the server is asked what it would do, and the command sent is the
+  // one for that answer.
+  {
+    const reader = transport.readResponder;
+    const commands = transport.commandResponder;
+    const scopeAnswer = (answer: Record<string, unknown> | Error) => {
+      transport.readResponder = async (req, pinned) => {
+        if (req.resource !== "agent_removal_scope") return reader(req, pinned);
+        if (answer instanceof Error) throw answer;
+        return answer;
+      };
+    };
+
+    scopeAnswer({ scope: "workspace" });
+    const asked = controller.beginAgentRemoval(agentId);
+    assert.equal(asked.isCurrent(), true);
+    assert.equal(await asked.readScope(), "workspace");
+    assert.deepEqual(transport.readLog.at(-1), { resource: "agent_removal_scope", workspaceId: wsId, payload: { principalId: agentId } });
+    scopeAnswer({ scope: "permanent" });
+    assert.equal(await asked.readScope(), "permanent");
+    // Null is the server's "may not". A read that fails, or answers something else, is thrown.
+    scopeAnswer({ scope: null });
+    assert.equal(await asked.readScope(), null);
+    scopeAnswer(new Error("that read failed"));
+    await assert.rejects(asked.readScope(), /that read failed/);
+    scopeAnswer({ scope: "everywhere" });
+    await assert.rejects(asked.readScope(), TypeError);
+    scopeAnswer({});
+    await assert.rejects(asked.readScope(), TypeError);
+    transport.readResponder = reader;
+
+    // Out of this workspace only: the command that can do nothing more.
+    await asked.remove("workspace");
+    const first = transport.commandLog.at(-1)!;
+    assert.deepEqual(first, { commandId: first.commandId, workspaceId: wsId, command: { kind: "remove_agent_from_workspace", principal_id: agentId } });
+    assert.deepEqual(controller.getState().roster, [], "it is off the roster at once");
+
+    // Everywhere, for good: only when that was the scope. A new question has a new request id.
+    await controller.refreshPeople();
+    assert.equal(controller.getState().roster.length, 1);
+    await controller.beginAgentRemoval(agentId).remove("permanent");
+    const second = transport.commandLog.at(-1)!;
+    assert.deepEqual(second.command, { kind: "revoke_agent_principal", principal_id: agentId });
+    assert.notEqual(second.commandId, first.commandId);
+
+    // A refusal is thrown as the transport threw it, and the roster is as it was.
+    await controller.refreshPeople();
+    const refused = Object.assign(new Error("refused"), { name: "CloudTransportError", status: 403, code: "forbidden" });
+    transport.commandResponder = async () => {
+      throw refused;
+    };
+    const third = controller.beginAgentRemoval(agentId);
+    await assert.rejects(third.remove("workspace"), (error: unknown) => error === refused);
+    assert.equal(controller.getState().roster.length, 1);
+    assert.deepEqual(removalRefusal(refused), { decided: true, message: "The server refused to remove this agent. Nothing changed." });
+    // The same question pressed again is the same request: one id for its whole life.
+    transport.commandResponder = commands;
+    await third.remove("workspace");
+    const [refusedSend, pressedAgain] = transport.commandLog.slice(-2);
+    assert.equal(refusedSend!.commandId, pressedAgain!.commandId);
+    assert.notEqual(pressedAgain!.commandId, second.commandId);
+    await controller.refreshPeople();
+
+    // The question belongs to the view it was opened in. The person opens another workspace and
+    // comes back before answering: the same account, the same workspace id, and still nothing
+    // is asked and nothing is sent.
+    const elsewhere = "10000000-0000-4000-8000-0000000000ee";
+    const left = controller.beginAgentRemoval(agentId);
+    await controller.selectWorkspace(elsewhere);
+    assert.equal(left.isCurrent(), false);
+    await controller.selectWorkspace(wsId);
+    assert.equal(controller.getState().activeWorkspaceId, wsId);
+    assert.equal(left.isCurrent(), false, "coming back does not revive it");
+    const readsBefore = transport.readLog.length;
+    const commandsBefore = transport.commandLog.length;
+    await assert.rejects(left.readScope(), (error: Error) => error.name === "StaleContextError");
+    await assert.rejects(left.remove("permanent"), (error: Error) => error.name === "StaleContextError");
+    assert.equal(transport.readLog.length, readsBefore, "no scope read");
+    assert.equal(transport.commandLog.length, commandsBefore, "no removal");
   }
 
   // 7. AuthRecoveryRequired preserved on auth_expired
@@ -770,6 +1137,39 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
   assert.deepEqual(controller.getState().todos, []);
   assert.deepEqual(controller.getState().h0Credentials, []);
   assert.equal(controller.getState().authRecoveryRequired, false);
+
+  // 9. A removal question is bound to the account that opened it. Bob opens one in a workspace;
+  // then Alice is the active account, in the same workspace. The question Bob opened asks
+  // nothing and sends nothing: it is never re-pinned to whoever is active when it is answered.
+  {
+    const reader = transport.readResponder;
+    transport.readResponder = async (req, pinned) => (req.resource === "agent_removal_scope" ? { scope: "permanent" } : reader(req, pinned));
+    await controller.loadAccountOverview();
+    await controller.selectWorkspace(wsId);
+    assert.equal(controller.getState().activeAccount?.loginId, bobAccount.loginId);
+    const asBob = controller.beginAgentRemoval(agentId);
+    assert.equal(await asBob.readScope(), "permanent", "in the context it was opened in, it works");
+
+    const alice = accounts.getAccounts().find((account) => account.email === "alice@example.test")!;
+    await accounts.switchAccount(alice.loginId);
+    await controller.loadAccountOverview();
+    await controller.selectWorkspace(wsId);
+    assert.equal(controller.getState().activeAccount?.loginId, alice.loginId);
+    assert.equal(controller.getState().activeWorkspaceId, wsId, "the same workspace, as another account");
+    assert.equal(asBob.isCurrent(), false);
+
+    const [reads, sent] = [transport.readLog.length, transport.commandLog.length];
+    await assert.rejects(asBob.readScope(), (error: Error) => error.name === "StaleContextError");
+    await assert.rejects(asBob.remove("permanent"), (error: Error) => error.name === "StaleContextError");
+    await assert.rejects(asBob.remove("workspace"), (error: Error) => error.name === "StaleContextError");
+    assert.equal(transport.readLog.length, reads, "no scope read as Alice for a question Bob opened");
+    assert.equal(transport.commandLog.length, sent, "no removal as Alice for a question Bob opened");
+
+    // A question Alice opens herself is hers, and does send.
+    await controller.beginAgentRemoval(agentId).remove("workspace");
+    assert.deepEqual(transport.commandLog.at(-1)!.command, { kind: "remove_agent_from_workspace", principal_id: agentId });
+    transport.readResponder = reader;
+  }
 
   controller.destroy();
   accounts.destroy();

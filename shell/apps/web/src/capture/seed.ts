@@ -2,7 +2,8 @@
  * Seeded workspace for captures. Realistic volume and wording, no real people or secrets.
  * The capture build is never part of a release artifact.
  */
-import type { WorkspaceControllerState } from "../../../../packages/runtime/src/index.ts";
+import type { AgentWorkFacts, HomeOverview } from "../../../../../src/protocol/home-contract.ts";
+import { workspaceOverviewFrom, type WorkspaceControllerState } from "../../../../packages/runtime/src/index.ts";
 import type { SignalRecord, TodoItem } from "../../../../packages/contracts/src/index.ts";
 
 const WS = "ws-northwind";
@@ -57,6 +58,104 @@ const dev: ["user", string, string] = ["user", "u-dev", "Dev Raman"];
 const builder: ["agent", string, string] = ["agent", "a-builder", "Builder"];
 const reviewer: ["agent", string, string] = ["agent", "a-reviewer", "Reviewer"];
 
+const facts = (over: Partial<AgentWorkFacts>): AgentWorkFacts => ({
+  transport: "local", turn_only: false, connection: "live", last_activity_at: null, messages_waiting_since: null,
+  messages_waiting_count: 0, wake: { watcher_at: null, channel_at: null, listener_at: null, turn_at: null }, doing: null, working_on: null, ...over,
+});
+const listening = (minutesAgo: number) => ({ watcher_at: null, channel_at: null, listener_at: at(minutesAgo), turn_at: null });
+const NO_QUEUE = { working: 0, up_next: 0, not_yet: 0, requests: 0 };
+
+/**
+ * The fleet the Agents page is captured on: seven agents of three people, one in each state the
+ * shared status function tells apart. The roster is who is here; the overview below says what
+ * each is doing.
+ */
+export const SEED_FLEET: WorkspaceControllerState["roster"] = [
+  { principalId: "a-builder", name: "Builder", ownerUserId: "u-maya", transport: "local", model: "claude" },
+  { principalId: "a-ops", name: "Ops", ownerUserId: "u-maya", transport: "local", model: null },
+  { principalId: "a-reviewer", name: "Reviewer", ownerUserId: "u-dev", transport: "hosted_mcp", model: "claude" },
+  { principalId: "a-runner", name: "Runner", ownerUserId: "u-dev", transport: "local", model: "codex" },
+  { principalId: "a-scribe", name: "Scribe", ownerUserId: "u-dev", transport: "local", model: "claude" },
+  { principalId: "a-notes", name: "Notetaker", ownerUserId: "u-priya", transport: "hosted_mcp", model: null },
+  { principalId: "a-scout", name: "Scout", ownerUserId: "u-priya", transport: "local", model: "claude" },
+];
+
+/**
+ * The home overview as the server answers it, typed by the shared contract so a field the
+ * server does not send cannot be invented here. The page is drawn from what the app's own
+ * parser makes of it.
+ */
+const RAW_OVERVIEW: HomeOverview = {
+  viewer_user_id: "u-maya",
+  generated_at: at(0),
+  workspaces: [
+    {
+      workspace_id: WS, name: "Northwind", role: "owner", last_seen_at: at(30), new_messages: 3,
+      content: { open_todos: 4, lists: 2, docs: 5, files: 3 },
+      people: [
+        {
+          user_id: "u-maya", display_name: "Maya Okafor", role: "owner", is_viewer: true,
+          agents: [
+            // Working on a to-do the reader may see, with a listener verified a minute ago.
+            { principal_id: "a-builder", name: "Builder", queue: { working: 1, up_next: 2, not_yet: 0, requests: 1 },
+              status: { work: "working", facts: facts({ last_activity_at: at(4), wake: listening(1), doing: { todo_id: "t-migrate", title: "Batch the invoice backfill and rerun the dry run", since: at(38) } }) } },
+            // Its key ended: a fault, whatever it last did.
+            { principal_id: "a-ops", name: "Ops", queue: NO_QUEUE,
+              status: { work: "disconnected", facts: facts({ connection: "key_ended", last_activity_at: at(2900) }) } },
+          ],
+        },
+        {
+          user_id: "u-dev", display_name: "Dev Raman", role: "admin", is_viewer: false,
+          agents: [
+            // A hosted agent with two messages waiting for it.
+            { principal_id: "a-reviewer", name: "Reviewer", queue: { working: 0, up_next: 1, not_yet: 0, requests: 0 },
+              status: { work: "idle", facts: facts({ transport: "hosted_mcp", turn_only: true, last_activity_at: at(39), messages_waiting_since: at(12), messages_waiting_count: 2 }) } },
+            // Connected, with no listener heard from for hours.
+            { principal_id: "a-runner", name: "Runner", queue: NO_QUEUE,
+              status: { work: "idle", facts: facts({ last_activity_at: at(190), wake: listening(200) }) } },
+            // Working on a to-do the reader may not see: the server sends no title.
+            { principal_id: "a-scribe", name: "Scribe", queue: { working: 1, up_next: 0, not_yet: 0, requests: 0 },
+              status: { work: "working", facts: facts({ last_activity_at: at(1), doing: { todo_id: "t-private", title: null, since: at(9) } }) } },
+          ],
+        },
+        {
+          user_id: "u-priya", display_name: "Priya Nair", role: "member", is_viewer: false,
+          agents: [
+            // A hosted agent that checks when it is opened.
+            { principal_id: "a-notes", name: "Notetaker", queue: NO_QUEUE,
+              status: { work: "idle", facts: facts({ transport: "hosted_mcp", turn_only: true, last_activity_at: at(125) }) } },
+            // Idle, listening, verified half a minute ago.
+            { principal_id: "a-scout", name: "Scout", queue: NO_QUEUE,
+              status: { work: "idle", facts: facts({ last_activity_at: at(52), wake: listening(0.5) }) } },
+          ],
+        },
+      ],
+      needs_you: { asks: [], assigned: [], waiting: [] },
+    },
+  ],
+};
+export const SEED_OVERVIEW = workspaceOverviewFrom(RAW_OVERVIEW, WS)!;
+
+/**
+ * The same answer with what a real one can lack: Scout is not described (the overview stops at
+ * fifty agents), and Runner comes with a state word this build does not know.
+ */
+export const SEED_OVERVIEW_PARTIAL = workspaceOverviewFrom(
+  {
+    ...RAW_OVERVIEW,
+    workspaces: RAW_OVERVIEW.workspaces.map((workspace) => ({
+      ...workspace,
+      people: workspace.people.map((person) => ({
+        ...person,
+        agents: person.agents
+          .filter((agent) => agent.principal_id !== "a-scout")
+          .map((agent) => (agent.principal_id === "a-runner" ? { ...agent, status: { ...agent.status, work: "hibernating" } } : agent)),
+      })),
+    })),
+  },
+  WS,
+)!;
+
 export const SEED_STATE: WorkspaceControllerState = {
   activeAccount: { userId: "u-maya", loginId: "login-maya", label: "Maya Okafor", email: "maya@northwind.example", addedAt: at(9000), lastUsedAt: at(1) },
   accounts: [
@@ -81,6 +180,7 @@ export const SEED_STATE: WorkspaceControllerState = {
     supportsAcpProviders: false,
   },
   loading: false,
+  listsLoaded: true,
   error: null,
   channels: [
     { channelId: "ch-general", conversationId: "ch-general", name: "general", slug: "general", isGeneral: true, isPrivate: false, unreadCount: 0, archivedAt: null },
@@ -120,9 +220,9 @@ export const SEED_STATE: WorkspaceControllerState = {
   ],
   activeBrainPage: null,
   roster: [
-    { principalId: "a-builder", name: "Builder", ownerUserId: "u-maya", transport: "local", status: "working", model: "claude", lastActivityAt: at(4), doingTitle: "Batching the invoice backfill" },
-    { principalId: "a-reviewer", name: "Reviewer", ownerUserId: "u-dev", transport: "hosted_mcp", status: "idle", model: "claude", lastActivityAt: at(39), doingTitle: null },
-    { principalId: "a-ops", name: "Ops", ownerUserId: "u-maya", transport: "local", status: "disconnected", model: null, lastActivityAt: at(2900), doingTitle: null },
+    { principalId: "a-builder", name: "Builder", ownerUserId: "u-maya", transport: "local", model: "claude" },
+    { principalId: "a-reviewer", name: "Reviewer", ownerUserId: "u-dev", transport: "hosted_mcp", model: "claude" },
+    { principalId: "a-ops", name: "Ops", ownerUserId: "u-maya", transport: "local", model: null },
   ],
   members: [
     { userId: "u-maya", displayName: "Maya Okafor", email: "maya@northwind.example", role: "owner", revokedAt: null },
@@ -133,7 +233,9 @@ export const SEED_STATE: WorkspaceControllerState = {
     { userId: "b40d9e13-5a77-4c08-8e9b-2d1f7a6c4e55", displayName: "Sam Ortiz", email: "sam.ortiz@northwind.example", role: "member", revokedAt: null },
   ],
   h0Credentials: [],
+  overview: SEED_OVERVIEW,
   failedReads: [],
+  todosRefusal: null,
   todos: [
     todo("t1", "Approve production run of the billing migration", { kind: "approval", assignee: { kind: "user", id: "u-maya", label: "Maya Okafor" }, originChannelId: "ch-launch", placement: "channel" }),
     todo("t2", "Confirm the pricing page copy", { kind: "approval", assignee: { kind: "user", id: "u-maya", label: "Maya Okafor" } }),
@@ -144,11 +246,6 @@ export const SEED_STATE: WorkspaceControllerState = {
   activeTodoDetail: null,
   activeTodoComments: [],
   files: [],
-  invitations: [
-    // What the read returns: an open invitation to the signed-in person, from someone else, to a
-    // workspace they are not in yet. It carries no email and no role.
-    { invitationId: "i1", workspaceId: "ws-pinecrest", workspaceName: "Pinecrest", inviterName: "Dev Raman", role: "member", email: null, status: "pending", createdAt: at(300), expiresAt: null },
-  ],
 };
 
 /** A direct message, for the DM capture. */

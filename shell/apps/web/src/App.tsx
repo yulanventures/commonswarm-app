@@ -1,19 +1,31 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
-import type { WorkspaceControllerState, WorkspaceListName } from "../../../packages/runtime/src/index.ts";
+import { sectionKeepsOverviewLive, type WorkspaceControllerState, type WorkspaceListName } from "../../../packages/runtime/src/index.ts";
 import { resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
 import { ChatView } from "./chat/ChatView.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { FilesView } from "./components/FilesView.tsx";
-import { InvitationsView } from "./components/InvitationsView.tsx";
+import { InvitationsView } from "./invitations/InvitationsView.tsx";
 import { LocalExecutionPane, hasAnyLocalExecutionCapability } from "./components/LocalExecutionPane.tsx";
-import { RosterView } from "./components/RosterView.tsx";
+import { AgentsView } from "./agents/AgentsView.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { TodosView } from "./components/TodosView.tsx";
 import { KitProvider } from "./kit/index.ts";
 import type { ShellActions } from "./shell/actions.ts";
 import { AppShell } from "./shell/AppShell.tsx";
 import { AuthScreen, StageNotice, SystemNotice } from "./shell/AuthScreen.tsx";
+
+/**
+ * Why there are no to-dos to show, by the server's reason code. Setting any of this right
+ * (confirming one's own access, the owner turning it on) is not in this app yet, so the page
+ * says what is so and offers nothing it cannot do.
+ */
+function todosRefusalTitle(reason: string): string {
+  if (reason === "owner_confirmation_required") return "The owner has not turned on Lists & docs for this workspace";
+  if (reason === "content_consent_required") return "Your access to Lists & docs is not confirmed for this workspace";
+  if (reason === "workspace_access_refused") return "You are no longer a member of this workspace";
+  return "To-dos are not available in this workspace";
+}
 
 /** How often the open channel or direct message is checked for new messages. */
 const FEED_POLL_MS = 5000;
@@ -78,12 +90,32 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setPaletteOpen((open) => !open);
+        // A question that is open is answered first. The palette does not open over another
+        // dialog: from there it would be a way to leave a request that is still out.
+        const questionOpen = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].some((dialog) => dialog.getClientRects().length > 0);
+        setPaletteOpen((open) => (open ? false : !questionOpen));
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const sectionRef = useRef(state.section);
+  sectionRef.current = state.section;
+
+  // The Agents page shows what agents are doing now, so it is read when it is opened and when
+  // the tab comes back, without waiting for the timer below.
+  useEffect(() => {
+    if (!sectionKeepsOverviewLive(state.section)) return;
+    const read = () => {
+      if (document.visibilityState !== "visible") return;
+      void runtime.controller.refreshPeople();
+      void runtime.controller.refreshOverview();
+    };
+    read();
+    document.addEventListener("visibilitychange", read);
+    return () => document.removeEventListener("visibilitychange", read);
+  }, [runtime, state.section]);
 
   // The web transport has no realtime channel yet, so the open place is read again on a timer
   // while the tab is visible, and the lists a little less often for unread counts.
@@ -95,8 +127,18 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
       void runtime.controller.refreshActiveFeed();
       if (ticks % 6 === 0) {
         void runtime.controller.refreshConversations();
-        // A list that failed at load (names included) is tried again here, so it heals by itself.
-        void runtime.controller.retryFailedReads();
+        // People and agents are read again, so someone who just joined can be mentioned; and a
+        // list that failed at load is tried again here, so it heals by itself.
+        // What the agents are doing is a heavier read, asked for only while its page is open.
+        // The page is asked about now, at the moment of the request, and never again later.
+        if (sectionKeepsOverviewLive(sectionRef.current)) void runtime.controller.refreshOverview();
+        // The retry of lists that failed never asks for the overview: it runs after the people
+        // have been read, by which time the person may have left the Agents page or hidden the
+        // tab. A failed overview heals through its own read above.
+        void runtime.controller.refreshPeople().then(() => runtime.controller.retryFailedReads({ except: ["overview"] }));
+        // The invitations waiting, for the navigation's count. Not while their page is open:
+        // reading the list again would close a review in progress.
+        if (sectionRef.current !== "invitations") void runtime.invitations.load();
       }
     }, FEED_POLL_MS);
     return () => window.clearInterval(timer);
@@ -127,6 +169,10 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
   };
   const didNotLoad = (list: WorkspaceListName) => state.failedReads.includes(list);
 
+  // Invitations to the signed-in person. Their count is the navigation's badge.
+  const invitationCount = useSyncExternalStore(runtime.invitations.subscribe, () => runtime.invitations.getView().invitations.length);
+  const refreshWorkspaces = useCallback(() => void runtime.controller.refreshWorkspaces(), [runtime]);
+
   const localExecution = runtime.localExecution ?? null;
   const showLocalExecutionPane = Boolean(
     localExecution && state.activeWorkspaceId && hasAnyLocalExecutionCapability(localExecution.getCapabilities()),
@@ -137,6 +183,7 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
       <AppShell
         state={state}
         actions={actions}
+        invitationCount={invitationCount}
         aside={
           showLocalExecutionPane && localExecution && state.activeWorkspaceId ? (
             <LocalExecutionPane
@@ -184,17 +231,34 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
             person. Until it reads the Brain the way people can, the section says it is not here. */}
         {state.section === "brain" ? <StageNotice title="Brain is not in this app yet" /> : null}
 
-        {state.section === "roster" && didNotLoad("roster") ? <StageNotice title="Agents did not load" action={retryLoad} /> : null}
-        {state.section === "roster" && !didNotLoad("roster") ? (
-          <RosterView
+        {/* Who is here is the roster; what each is doing is the overview. A roster that did not
+            load is said; an overview that did not load leaves the rows saying so one by one. */}
+        {state.section === "roster" && state.listsLoaded && didNotLoad("roster") ? <StageNotice title="Agents did not load" action={retryLoad} /> : null}
+        {/* Until the open workspace's lists have been read, its roster is empty because nobody
+            has asked yet. "No agents here yet" would be a claim, so the page shows nothing. */}
+        {state.section === "roster" && state.listsLoaded && !didNotLoad("roster") ? (
+          <AgentsView
+            // One page per signed-in account and workspace. A rename half typed or a removal
+            // question left open does not carry over to another account or another workspace.
+            key={`${state.activeAccount?.loginId ?? ""}:${state.activeWorkspaceId ?? ""}`}
             roster={state.roster}
-            capabilities={state.capabilities}
+            members={didNotLoad("members") ? null : state.members}
+            overview={state.overview}
+            viewerUserId={state.activeAccount?.userId ?? null}
+            statusFailed={didNotLoad("overview")}
+            onRetryStatus={retryLoad.onSelect}
             onRenameAgent={(id, name) => runtime.controller.renameAgent(id, name)}
-            onRevokeAgent={(id) => runtime.controller.revokeAgent(id)}
+            onReload={() => runtime.controller.refreshPeople()}
+            workspaceName={state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null}
+            onBeginRemoval={(id) => runtime.controller.beginAgentRemoval(id)}
           />
         ) : null}
 
-        {state.section === "todos" && didNotLoad("todos") ? <StageNotice title="To-dos did not load" action={retryLoad} /> : null}
+        {state.section === "todos" && didNotLoad("todos") ? (
+          // The server refusing is an answer, so the page says what it is. Anything else is an
+          // outage, and the page offers to try again.
+          state.todosRefusal ? <StageNotice title={todosRefusalTitle(state.todosRefusal)} /> : <StageNotice title="To-dos did not load" action={retryLoad} />
+        ) : null}
         {state.section === "todos" && !didNotLoad("todos") ? (
           <TodosView
             todos={state.todos}
@@ -236,11 +300,13 @@ export function SignedInApp({ runtime, state, onReauthenticate }: SignedInAppPro
 
         {state.section === "invitations" ? (
           <InvitationsView
-            invitations={state.invitations}
-            activeWorkspaceId={state.activeWorkspaceId}
-            authRecoveryRequired={state.authRecoveryRequired}
+            // What the page remembers (an open review, a join just made) belongs to one account.
+            key={state.activeAccount?.loginId ?? "signed-out"}
+            review={runtime.invitations}
+            canInvite={state.activeWorkspaceId !== null}
             onInviteMember={(email) => runtime.controller.inviteMember(email)}
-            onReauthenticate={onReauthenticate}
+            onJoined={refreshWorkspaces}
+            onOpenWorkspace={(workspaceId) => void runtime.controller.openWorkspace(workspaceId)}
           />
         ) : null}
 
