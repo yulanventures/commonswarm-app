@@ -558,8 +558,8 @@ export function Composer({
           data-sending={sending ? "" : undefined}
           aria-busy={sending || undefined}
         >
+          {sending ? <div data-slot="composer-progress-bar" aria-hidden="true" /> : null}
           <ComposerSurface.Main className="relative flex flex-col overflow-hidden">
-            {sending ? <div data-slot="composer-progress-bar" aria-hidden="true" /> : null}
             {stagedImages.length > 0 ? (
               <div data-slot="composer-media-row">
                 {stagedImages.map((item) => (
@@ -802,6 +802,7 @@ export function Composer({
                   tone="primary"
                   size="sm"
                   iconOnly
+                  data-composer-send=""
                   aria-label={sending ? (progress ?? "Sending…") : "Send"}
                   data-sending={sending ? "" : undefined}
                   disabled={!canSend}

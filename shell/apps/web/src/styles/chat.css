@@ -680,9 +680,15 @@
   border-color: var(--cs-color-accent);
 }
 
-/* Sending / attachment-upload busy feedback: slim accent shimmer bar + dimmed draft & staged tiles. */
+/* Sending / attachment-upload busy feedback: smooth perimeter border trace + dimmed draft & staged tiles. */
+@property --cs-composer-trace-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
 [data-slot="composer-host"][data-sending]::after {
-  border-color: var(--cs-color-accent-border);
+  border-color: color-mix(in srgb, var(--cs-color-accent-border) 65%, var(--cs-color-border));
 }
 
 [data-slot="composer-host"][data-sending] [data-slot="composer-input"] {
@@ -697,41 +703,81 @@
 
 [data-slot="composer-progress-bar"] {
   position: absolute;
-  inset-block-start: 0;
-  inset-inline: 0;
-  height: 2px;
-  overflow: hidden;
-  background: var(--cs-color-accent-surface);
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--cs-composer-trace-angle),
+    transparent 0deg,
+    transparent 220deg,
+    color-mix(in srgb, var(--cs-color-accent) 28%, transparent) 268deg,
+    var(--cs-color-accent) 338deg,
+    color-mix(in srgb, var(--cs-color-accent) 18%, transparent) 356deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
   pointer-events: none;
-  z-index: 2;
+  z-index: 25;
+  animation: cs-composer-border-trace 1.35s linear infinite;
 }
 
-[data-slot="composer-progress-bar"]::after {
-  content: "";
-  position: absolute;
-  inset-block: 0;
-  inset-inline-start: 0;
-  width: 38%;
-  background: var(--cs-color-accent);
-  border-radius: 9999px;
-  animation: cs-composer-progress-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-
-@keyframes cs-composer-progress-slide {
+@keyframes cs-composer-border-trace {
   0% {
-    transform: translateX(-110%);
+    --cs-composer-trace-angle: 0deg;
   }
   100% {
-    transform: translateX(310%);
+    --cs-composer-trace-angle: 360deg;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  [data-slot="composer-progress-bar"]::after {
-    width: 100%;
-    opacity: 0.65;
+  [data-slot="composer-progress-bar"] {
+    background: var(--cs-color-accent-border);
     animation: none;
   }
+}
+
+/* Minimalist flat Send button with exact concentric curvature inside the 18px composer corner (7px inset -> 11px). */
+[data-slot="composer-bar"] [data-composer-send] {
+  border: 1px solid transparent;
+  border-radius: calc(var(--cs-radius-composer) - 7px);
+  background: var(--cs-color-accent);
+  color: var(--cs-color-on-accent);
+  box-shadow: none;
+}
+
+[data-slot="composer-bar"] [data-composer-send]::before {
+  display: none;
+}
+
+[data-slot="composer-bar"] [data-composer-send]:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--cs-color-accent-hover);
+  box-shadow: none;
+  transform: none;
+}
+
+[data-slot="composer-bar"] [data-composer-send]:active:not(:disabled) {
+  border-color: transparent;
+  background: var(--cs-color-accent-pressed);
+  box-shadow: none;
+  transform: scale(0.96);
+}
+
+[data-slot="composer-bar"] [data-composer-send]:disabled {
+  border-color: transparent;
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-muted);
+  box-shadow: none;
+  transform: none;
+  opacity: 0.5;
 }
 
 /* ---- Composer attachments (upstream strip geometry on style.md tokens) ------------------------ */

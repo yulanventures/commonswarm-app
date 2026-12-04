@@ -701,6 +701,41 @@ button[data-slot="agent-chip"]:focus-visible {
   margin-left: auto;
 }
 
+[data-slot="agent-composer-actions"] [data-agent-send] {
+  border: 1px solid transparent;
+  border-radius: calc(var(--cs-radius-composer) - 8px);
+  background: var(--cs-color-accent);
+  color: var(--cs-color-on-accent);
+  box-shadow: none;
+}
+
+[data-slot="agent-composer-actions"] [data-agent-send]::before {
+  display: none;
+}
+
+[data-slot="agent-composer-actions"] [data-agent-send]:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--cs-color-accent-hover);
+  box-shadow: none;
+  transform: none;
+}
+
+[data-slot="agent-composer-actions"] [data-agent-send]:active:not(:disabled) {
+  border-color: transparent;
+  background: var(--cs-color-accent-pressed);
+  box-shadow: none;
+  transform: scale(0.96);
+}
+
+[data-slot="agent-composer-actions"] [data-agent-send]:disabled {
+  border-color: transparent;
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-muted);
+  box-shadow: none;
+  transform: none;
+  opacity: 0.5;
+}
+
 [data-slot="agent-composer-status"] {
   margin: 0;
   color: var(--cs-color-ink-muted);

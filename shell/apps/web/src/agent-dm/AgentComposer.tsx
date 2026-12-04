@@ -550,7 +550,12 @@ export function AgentComposer({
         onDragOver={onDragOver}
         onDrop={onDrop}
       >
-        <ComposerSurface.Host data-drag-over={dragOver ? "" : undefined}>
+        <ComposerSurface.Host
+          data-drag-over={dragOver ? "" : undefined}
+          data-sending={sending ? "" : undefined}
+          aria-busy={sending || undefined}
+        >
+          {sending ? <div data-slot="composer-progress-bar" aria-hidden="true" /> : null}
           <ComposerSurface.Main className="flex flex-col">
             {stagedImages.length > 0 ? (
             <div data-slot="agent-staged-images">
