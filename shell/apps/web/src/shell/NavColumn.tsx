@@ -12,12 +12,17 @@ import {
 import { useState } from "react";
 import type {
   ActiveFeedTarget,
+  AgentSeatRecord,
   ChannelRecord,
   ConnectionStatus,
   ConversationRecord,
   ShellWorkspaceSection,
 } from "../../../../packages/contracts/src/index.ts";
-import type { AgentStatusIndicator } from "../../../../packages/runtime/src/index.ts";
+import {
+  resolveSidebarDirectMessages,
+  type AgentStatusIndicator,
+  type SidebarDirectMessageItem,
+} from "../../../../packages/runtime/src/index.ts";
 import {
   AgentStatusInline,
   Avatar,
@@ -41,7 +46,9 @@ export interface NavColumnProps {
   readonly section: ShellWorkspaceSection;
   readonly channels: readonly ChannelRecord[];
   readonly conversations: readonly ConversationRecord[];
+  readonly roster?: readonly AgentSeatRecord[];
   readonly activeFeed: ActiveFeedTarget | null;
+  readonly directAgentId?: string | null;
   readonly waitingCount: number;
   readonly invitationCount: number;
   /** Agents working right now, shown live on the Agents row. */
@@ -50,6 +57,8 @@ export interface NavColumnProps {
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
   /** Returns a click handler jumping to an agent's active live thread, or null to open the DM directly. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
+  /** Opens (or creates) a direct conversation/thread with any active workspace agent. */
+  readonly onOpenDirectAgent?: (principalId: string) => void;
   readonly connectionStatus: ConnectionStatus;
   readonly actions: ShellActions;
 }
@@ -67,8 +76,23 @@ const DESTINATIONS: ReadonlyArray<{
 ];
 
 export function NavColumn(props: NavColumnProps) {
-  const { workspaceName, section, channels, conversations, activeFeed, waitingCount, invitationCount, workingAgentCount, agentStatusFor, agentStatusActionFor, connectionStatus, actions } =
-    props;
+  const {
+    workspaceName,
+    section,
+    channels,
+    conversations,
+    roster = [],
+    activeFeed,
+    directAgentId = null,
+    waitingCount,
+    invitationCount,
+    workingAgentCount,
+    agentStatusFor,
+    agentStatusActionFor,
+    onOpenDirectAgent,
+    connectionStatus,
+    actions,
+  } = props;
   const { isMobile, setOpenMobile } = useSidebar();
   const [creatingChannel, setCreatingChannel] = useState(false);
 
@@ -79,6 +103,75 @@ export function NavColumn(props: NavColumnProps) {
   };
   const reconnecting = connectionStatus === "reconnecting" || connectionStatus === "connecting";
   const offline = connectionStatus === "disconnected" || connectionStatus === "error" || connectionStatus === "auth_expired";
+
+  const dmGroups = resolveSidebarDirectMessages({
+    roster,
+    conversations,
+    activeFeed,
+    ...(agentStatusFor ? { agentStatusFor } : {}),
+  });
+  const showDmSubgroups = dmGroups.unread.length > 0 && dmGroups.other.length > 0;
+  const normalizedDirectAgentId = directAgentId?.toLowerCase() ?? null;
+
+  const renderDmRow = (item: SidebarDirectMessageItem) => {
+    const matchesConversation =
+      section === "channels" &&
+      !normalizedDirectAgentId &&
+      activeFeed?.kind === "conversation" &&
+      item.conversationId !== null &&
+      activeFeed.conversationId === item.conversationId;
+    const matchesDirectAgent =
+      section === "channels" &&
+      normalizedDirectAgentId !== null &&
+      item.principalId !== null &&
+      item.principalId.toLowerCase() === normalizedDirectAgentId;
+    const active = matchesConversation || matchesDirectAgent;
+    const liveThreadAction =
+      item.principalId && item.status?.inlineLabel
+        ? (agentStatusActionFor?.(item.principalId) ?? null)
+        : null;
+
+    return (
+      <NavRow
+        key={item.key}
+        active={active}
+        unread={item.unreadCount > 0}
+        leading={
+          <Avatar
+            id={item.principalId ?? item.conversationId ?? item.key}
+            name={item.title}
+            size="xs"
+            shape={item.principalId ? "tile" : "round"}
+            status={item.status}
+            cutout="sidebar"
+          />
+        }
+        trailing={
+          item.unreadCount > 0 ? (
+            <CountBadge count={item.unreadCount} label={`${item.unreadCount} unread`} />
+          ) : item.status?.inlineLabel ? (
+            <AgentStatusInline status={item.status} />
+          ) : null
+        }
+        onClick={go(() => {
+          if (liveThreadAction) {
+            liveThreadAction();
+            return;
+          }
+          if (item.principalId && onOpenDirectAgent) {
+            onOpenDirectAgent(item.principalId);
+            return;
+          }
+          if (item.conversationId) {
+            actions.selectSection("channels");
+            actions.selectFeed({ kind: "conversation", conversationId: item.conversationId });
+          }
+        })}
+      >
+        {item.title}
+      </NavRow>
+    );
+  };
 
   return (
     <div data-slot="nav-column" className="flex min-w-0 flex-1 flex-col">
@@ -143,52 +236,25 @@ export function NavColumn(props: NavColumnProps) {
             })}
           </NavSection>
 
-          {conversations.length > 0 ? (
+          {dmGroups.total > 0 ? (
             <NavSection title="Direct messages">
-              {conversations.map((conversation) => {
-                const active =
-                  section === "channels" &&
-                  activeFeed?.kind === "conversation" &&
-                  activeFeed.conversationId === conversation.conversationId;
-                const peerAgentId = conversation.peerAgentId ?? null;
-                const agentStatus = peerAgentId ? (agentStatusFor?.(peerAgentId) ?? null) : null;
-                const liveThreadAction =
-                  peerAgentId && agentStatus?.inlineLabel ? (agentStatusActionFor?.(peerAgentId) ?? null) : null;
-                return (
-                  <NavRow
-                    key={conversation.conversationId}
-                    active={active}
-                    unread={conversation.unreadCount > 0}
-                    leading={
-                      <Avatar
-                        id={peerAgentId ?? conversation.conversationId}
-                        name={conversation.title}
-                        size="xs"
-                        shape={peerAgentId ? "tile" : "round"}
-                        status={agentStatus}
-                        cutout="sidebar"
-                      />
-                    }
-                    trailing={
-                      conversation.unreadCount > 0 ? (
-                        <CountBadge count={conversation.unreadCount} label={`${conversation.unreadCount} unread`} />
-                      ) : agentStatus?.inlineLabel ? (
-                        <AgentStatusInline status={agentStatus} />
-                      ) : null
-                    }
-                    onClick={go(() => {
-                      if (liveThreadAction) {
-                        liveThreadAction();
-                        return;
-                      }
-                      actions.selectSection("channels");
-                      actions.selectFeed({ kind: "conversation", conversationId: conversation.conversationId });
-                    })}
-                  >
-                    {conversation.title}
-                  </NavRow>
-                );
-              })}
+              {showDmSubgroups ? (
+                <>
+                  <div data-slot="nav-subgroup-title" className="px-2 pt-1 pb-0.5 font-medium text-2xs text-ink-muted">
+                    Unread
+                  </div>
+                  {dmGroups.unread.map(renderDmRow)}
+                  <div data-slot="nav-subgroup-title" className="px-2 pt-2.5 pb-0.5 font-medium text-2xs text-ink-muted">
+                    All
+                  </div>
+                  {dmGroups.other.map(renderDmRow)}
+                </>
+              ) : (
+                <>
+                  {dmGroups.unread.map(renderDmRow)}
+                  {dmGroups.other.map(renderDmRow)}
+                </>
+              )}
             </NavSection>
           ) : null}
         </NavList>

@@ -16,5 +16,6 @@ export * from "./waiting.ts";
 export * from "./workspace-files.ts";
 export * from "./brain.ts";
 export * from "./channel-access.ts";
+export * from "./sidebar-direct-messages.ts";
 export * from "./command-palette.ts";
 export * from "./view-state.ts";

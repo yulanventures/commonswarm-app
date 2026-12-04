@@ -41,12 +41,12 @@ const TONE: Record<ButtonTone, { readonly variant: NonNullable<UpstreamProps["va
   },
 };
 
-/** style.md button heights: 28 / 32 / 36 / 42. Pill radius per APP-UI-SPEC; dashed utility uses 12px radius. */
+/** style.md button heights: 28 / 32 / 36 / 42. Calm 8px control radius. */
 const SIZE: Record<ButtonSize, string> = {
-  xs: "h-btn-xs gap-1.5 rounded-pill px-3 text-xs sm:h-btn-xs sm:text-xs",
-  sm: "h-btn-sm gap-1.5 rounded-pill px-3.5 text-row sm:h-btn-sm sm:text-row",
-  md: "h-btn-md gap-2 rounded-pill px-4 text-sm sm:h-btn-md sm:text-sm",
-  lg: "h-btn-lg gap-2.5 rounded-pill px-5 text-sm sm:h-btn-lg sm:text-sm",
+  xs: "h-btn-xs gap-1.5 rounded-control px-2.5 text-xs sm:h-btn-xs sm:text-xs",
+  sm: "h-btn-sm gap-1.5 rounded-control px-3 text-row sm:h-btn-sm sm:text-row",
+  md: "h-btn-md gap-2 rounded-control px-3.5 text-sm sm:h-btn-md sm:text-sm",
+  lg: "h-btn-lg gap-2.5 rounded-control px-4 text-sm sm:h-btn-lg sm:text-sm",
 };
 
 const ICON_SIZE: Record<ButtonSize, string> = {

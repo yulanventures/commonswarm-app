@@ -896,12 +896,22 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
           kind: "conversation",
           conversationId: existingDm.conversationId,
         });
-      } else {
+        return;
+      }
+      const hasOwnerBinding = registrySnapshot.bindings.some(
+        (b) => b.principalId.toLowerCase() === normalized,
+      );
+      if (hasOwnerBinding) {
         setScopedDirectAgentId(principalId);
         runtime.controller.setSection("channels");
+        return;
       }
+      setScopedDirectAgentId(null);
+      setScopedChannelPaneTab(null);
+      runtime.controller.setSection("channels");
+      void runtime.controller.openAgentDirectMessage(principalId);
     },
-    [runtime, state.conversations, setScopedDirectAgentId, setScopedChannelPaneTab],
+    [runtime, state.conversations, registrySnapshot.bindings, setScopedDirectAgentId, setScopedChannelPaneTab],
   );
 
   const getHostShellStore = useCallback(
@@ -1333,6 +1343,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
         liveOverview={liveOverview}
         agentStatusFor={agentStatusFor}
         agentStatusActionFor={agentStatusActionFor}
+        onOpenDirectAgent={openOwnerAgentDm}
         channelLead={activeChannel && <ChannelLeadControl key={contextKey + activeChannel.channelId} channel={activeChannel}
           controller={runtime.controller} state={state} viewerRole={viewerRole} />}
         headerActions={

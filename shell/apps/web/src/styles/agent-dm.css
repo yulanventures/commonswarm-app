@@ -1364,14 +1364,10 @@ a[data-slot="agent-pr-chip"]:focus-visible {
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border: var(--app-border-subtle);
-  border-radius: var(--app-r-xl);
-  background: var(--yv-surface);
-  box-shadow: var(--app-shadow-card);
-}
-
-:root[data-theme="light"] [data-slot="agent-details-card"] {
-  border-color: transparent;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+  box-shadow: none;
 }
 
 [data-slot="agent-details-head"] {

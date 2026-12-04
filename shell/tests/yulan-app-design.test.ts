@@ -131,30 +131,33 @@ test("yulan-palette.css and yulan-tokens-style.css preserve canonical v2 tokens 
   assert.match(indexHtml, /<html lang="en">/);
 });
 
-test("APP-UI-SPEC surface alignment across theme.css, waiting.css, Button kit, and SettingsView", () => {
+test("Calm modern-minimalist surface alignment across theme.css, waiting.css, Button kit, and SettingsView", () => {
   const themeCss = readFileSync(join(SHELL_ROOT, "apps/web/src/styles/theme.css"), "utf8");
   const waitingCss = readFileSync(join(SHELL_ROOT, "apps/web/src/styles/waiting.css"), "utf8");
   const buttonTsx = readFileSync(join(SHELL_ROOT, "apps/web/src/kit/button.tsx"), "utf8");
   const settingsTsx = readFileSync(join(SHELL_ROOT, "apps/web/src/settings/SettingsView.tsx"), "utf8");
 
-  // First-class light mode mapping + dark-default re-lit surfaces.
+  // First-class light mode mapping + dark-default surfaces.
   assert.match(themeCss, /:root\[data-theme="light"\]/);
-  // Primary pill is machined obsidian gradient (NOT bright lime fill).
-  assert.match(themeCss, /\[data-slot="button"\]\[data-tone="primary"\][\s\S]*background:\s*var\(--app-obsidian-fill\)/);
-  // Secondary pill is porcelain raised.
-  assert.match(themeCss, /\[data-slot="button"\]\[data-tone="secondary"\][\s\S]*background:\s*var\(--app-porcelain-fill\)/);
-  // Dashed utility button is 36px r=12 rounded rect.
-  assert.match(themeCss, /\[data-slot="button"\]\[data-tone="dashed"\][\s\S]*border:\s*var\(--app-border-dashed\)/);
-  assert.match(themeCss, /\[data-slot="button"\]\[data-tone="dashed"\][\s\S]*border-radius:\s*var\(--app-r-md\)/);
-  // Ceramic 28px cards + lime attention halo on approval cards.
-  assert.match(themeCss, /\[data-slot="card"\][\s\S]*border-radius:\s*var\(--app-r-2xl\)/);
-  assert.match(themeCss, /\[data-slot="card"\]\[data-tone="approval"\][\s\S]*box-shadow:\s*var\(--app-halo-ring\)/);
-  // Lime attention pills for Waiting on you / needs-you badges.
+  // Primary and secondary buttons use calm flat surfaces (zero obsidian/porcelain 3D bevels).
+  assert.match(themeCss, /\[data-slot="button"\]\[data-tone="primary"\][\s\S]*box-shadow:\s*none/);
+  assert.match(themeCss, /\[data-slot="button"\]\[data-tone="secondary"\][\s\S]*box-shadow:\s*none/);
+  assert.doesNotMatch(themeCss, /var\(--app-obsidian-fill\)/);
+  assert.doesNotMatch(themeCss, /var\(--app-porcelain-fill\)/);
+  // Dashed utility button uses calm 8px control radius.
+  assert.match(themeCss, /\[data-slot="button"\]\[data-tone="dashed"\][\s\S]*border-radius:\s*var\(--cs-radius-control\)/);
+  // Calm 12px flat bordered cards (no 28px ceramic bevels or dot-matrix/hatch textures).
+  assert.match(themeCss, /\[data-slot="card"\][\s\S]*border-radius:\s*var\(--cs-radius-card\)/);
+  assert.match(themeCss, /\[data-slot="card"\][\s\S]*box-shadow:\s*none/);
+  assert.doesNotMatch(themeCss, /repeating-linear-gradient/);
+  assert.doesNotMatch(waitingCss, /radial-gradient/);
+  // Lime attention pills for Waiting on you / needs-you badges remain preserved.
   assert.match(themeCss, /\[data-slot="count-badge"\]\[data-tone="needs-you"\][\s\S]*background:\s*var\(--app-lime-pill-fill\)/);
-  // Waiting tabs use recessed segmented track + raised porcelain thumb; waiting-card approval uses halo ring.
-  assert.match(waitingCss, /\[data-slot="waiting-tabs"\][\s\S]*box-shadow:\s*var\(--app-shadow-inset\)/);
-  assert.match(waitingCss, /\[data-slot="waiting-card"\]\[data-approval\][\s\S]*box-shadow:\s*var\(--app-halo-ring\)/);
-  // Button supports dashed tone + optional embedded keycap; SettingsView exposes Dark | Light segmented control.
+  // Waiting tabs and cards use calm flat borders without heavy inset/halo drop shadows.
+  assert.match(waitingCss, /\[data-slot="waiting-tabs"\][\s\S]*box-shadow:\s*none/);
+  assert.match(waitingCss, /\[data-slot="waiting-card"\][\s\S]*border-radius:\s*var\(--cs-radius-card\)/);
+  // Button uses calm control radius + dashed tone + optional embedded keycap; SettingsView exposes Dark | Light.
+  assert.match(buttonTsx, /rounded-control/);
   assert.match(buttonTsx, /"dashed"/);
   assert.match(buttonTsx, /data-slot="keycap"/);
   assert.match(settingsTsx, /data-settings-theme=""/);

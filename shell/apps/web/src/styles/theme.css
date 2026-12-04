@@ -440,7 +440,7 @@ pre,
   }
 }
 
-/* ---- 5. Mirrored primitives: unified APP-UI-SPEC tactile materials -------------------------- */
+/* ---- 5. Mirrored primitives: calm flat modern-minimalist controls -------------------------- */
 
 [data-slot="button"]::before,
 [data-slot="dialog-action"]::before,
@@ -456,75 +456,71 @@ pre,
   letter-spacing: var(--app-track-btn);
   font-variant-numeric: tabular-nums;
   transition:
-    transform var(--app-dur-instant) var(--app-ease-out),
-    box-shadow var(--app-dur-fast) var(--app-ease-out),
-    background-color var(--app-dur-fast) var(--app-ease-out),
-    border-color var(--app-dur-fast) var(--app-ease-out),
-    color var(--app-dur-fast) var(--app-ease-out);
+    background-color var(--cs-duration-fast) var(--cs-ease-quiet),
+    border-color var(--cs-duration-fast) var(--cs-ease-quiet),
+    color var(--cs-duration-fast) var(--cs-ease-quiet),
+    opacity var(--cs-duration-fast) var(--cs-ease-quiet);
 }
 
-/* Primary: machined obsidian gradient pill with top specular rim (APP-UI-SPEC A.2). */
+/* Primary: flat high-contrast button, zero 3D bevel or lift. */
 [data-slot="button"][data-tone="primary"],
 [data-slot="dialog-action"][data-tone="primary"] {
-  border-color: transparent;
-  background: var(--app-obsidian-fill);
-  color: var(--app-obsidian-ink);
-  box-shadow: var(--app-shadow-obsidian);
+  border: 1px solid transparent;
+  background: var(--cs-color-ink);
+  color: var(--cs-color-ground);
+  box-shadow: none;
 }
 
 [data-slot="button"][data-tone="primary"]:hover:not(:disabled),
 [data-slot="dialog-action"][data-tone="primary"]:hover:not(:disabled) {
-  transform: translateY(-1px);
-  box-shadow: var(--app-shadow-obsidian-hover);
+  opacity: 0.88;
 }
 
 [data-slot="button"][data-tone="primary"]:active:not(:disabled),
 [data-slot="dialog-action"][data-tone="primary"]:active:not(:disabled) {
-  transform: scale(var(--app-press-scale)) translateY(0.5px);
-  box-shadow: var(--app-shadow-press);
+  opacity: 0.78;
 }
 
-/* Secondary: porcelain raised ceramic pill (APP-UI-SPEC A.2). */
+/* Secondary: flat subtle surface with quiet hairline border. */
 [data-slot="button"][data-tone="secondary"] {
-  border: var(--app-border-control);
-  background: var(--app-porcelain-fill);
-  color: var(--yv-ink);
-  box-shadow: var(--app-shadow-raised);
+  border: 1px solid var(--cs-color-border);
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink);
+  box-shadow: none;
 }
 
 [data-slot="button"][data-tone="secondary"]:hover:not(:disabled) {
-  transform: translateY(-1px);
   border-color: var(--cs-color-border-strong);
-  background: var(--app-porcelain-fill);
-  color: var(--yv-ink);
+  background: var(--cs-color-active);
+  color: var(--cs-color-ink);
 }
 
 [data-slot="button"][data-tone="secondary"]:active:not(:disabled) {
-  transform: scale(var(--app-press-scale)) translateY(0.5px);
-  box-shadow: var(--app-shadow-press);
+  background: var(--cs-color-active);
 }
 
-/* Tertiary / utility: 36px fine dashed rounded-rect (`r=12`, NOT full pill; APP-UI-SPEC A.2). */
+/* Tertiary / utility: flat dashed rounded-rect (8px radius). */
 [data-slot="button"][data-tone="dashed"] {
-  height: var(--app-btn-h-sm);
-  border: var(--app-border-dashed);
-  border-radius: var(--app-r-md);
+  height: var(--cs-spacing-btn-md);
+  border: 1px dashed var(--cs-color-border-strong);
+  border-radius: var(--cs-radius-control);
   background: transparent;
-  color: var(--yv-ink-secondary);
+  color: var(--cs-color-ink-secondary);
   box-shadow: none;
 }
 
 [data-slot="button"][data-tone="dashed"]:hover:not(:disabled) {
   border-style: solid;
-  border-color: color-mix(in srgb, var(--yv-ink) 12%, transparent);
-  background: var(--yv-surface-raised);
-  color: var(--yv-ink);
+  border-color: var(--cs-color-border-strong);
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink);
 }
 
 [data-slot="button"]:focus-visible,
 [data-slot="dialog-action"]:focus-visible {
-  outline: none;
-  box-shadow: var(--app-halo-focus);
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 
 /* Inactive controls get quiet flat surfaces without elevation shadows. */
@@ -549,15 +545,15 @@ pre,
   opacity: 0.45;
 }
 
-/* Text fields: Level 0 recessed well (`--yv-well` + inset shadow), single focus halo. */
+/* Text fields: flat hairline-bordered input, crisp focus border. */
 [data-slot="input-control"] {
-  background: var(--yv-well);
+  background: var(--cs-color-raised);
   border-color: var(--cs-color-border);
-  border-radius: var(--app-r-md);
-  box-shadow: var(--app-shadow-inset);
+  border-radius: var(--cs-radius-control);
+  box-shadow: none;
   transition:
-    border-color var(--app-dur-fast) var(--app-ease-out),
-    box-shadow var(--app-dur-fast) var(--app-ease-out);
+    border-color var(--cs-duration-fast) var(--cs-ease-quiet),
+    background-color var(--cs-duration-fast) var(--cs-ease-quiet);
 }
 
 [data-slot="input-control"]:hover {
@@ -565,26 +561,46 @@ pre,
 }
 
 [data-slot="input-control"]:has(:focus-visible) {
-  border-color: var(--cs-color-border-strong);
+  border-color: var(--cs-color-accent);
   outline: none;
-  box-shadow: var(--app-halo-focus);
+  box-shadow: none;
 }
 
-/* Ceramic cards: 28px radius, Level 2 top catchlight + layered shadow (APP-UI-SPEC A.4/A.5). */
+/* Calm 12px flat bordered cards (no 28px ceramic bevels or layered shadows). */
 [data-slot="card"] {
-  border-radius: var(--app-r-2xl);
-  background: var(--yv-surface);
-  box-shadow: var(--app-shadow-card);
-}
-
-:root[data-theme="light"] [data-slot="card"] {
-  border-color: transparent;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+  box-shadow: none;
 }
 
 [data-slot="card"][data-tone="approval"] {
-  border-color: transparent;
-  background: var(--yv-surface);
-  box-shadow: var(--app-halo-ring), var(--app-shadow-card);
+  border-color: var(--cs-color-approval-border);
+  background: var(--cs-color-raised);
+  box-shadow: none;
+}
+
+/* Flat segmented controls (Settings Dark | Light switcher). */
+.app-seg {
+  padding: 3px;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-subtle);
+  box-shadow: none;
+}
+
+.app-seg__item {
+  border: 1px solid transparent;
+  border-radius: calc(var(--cs-radius-control) - 2px);
+  box-shadow: none;
+}
+
+.app-seg__item[aria-selected="true"],
+.app-seg__item[aria-pressed="true"] {
+  border-color: var(--cs-color-border);
+  background: var(--cs-color-raised);
+  color: var(--cs-color-ink);
+  box-shadow: none;
 }
 
 /* Attention count badges & Waiting-on-you pills: electric acid lime, static (<=3% lime budget). */
@@ -599,26 +615,10 @@ pre,
   background: var(--app-lime-pill-ink);
 }
 
-/* Queued / inactive cards and rows receive 45-degree semantic hatch texture only. */
+/* Queued / inactive cards and rows: quiet flat muted fill (zero diagonal hatch texture). */
 [data-queued="true"] {
-  background-color: var(--yv-well);
-  background-image: repeating-linear-gradient(
-    -45deg,
-    color-mix(in srgb, var(--yv-ink) 5%, transparent) 0px,
-    color-mix(in srgb, var(--yv-ink) 5%, transparent) 1px,
-    transparent 1px,
-    transparent 6px
-  );
-}
-
-:root:not([data-theme="light"]) [data-queued="true"] {
-  background-image: repeating-linear-gradient(
-    -45deg,
-    color-mix(in srgb, var(--yv-ink) 6%, transparent) 0px,
-    color-mix(in srgb, var(--yv-ink) 6%, transparent) 1px,
-    transparent 1px,
-    transparent 6px
-  );
+  background-color: var(--cs-color-subtle);
+  background-image: none;
 }
 
 /* An invalid field says so on its own edge, before the reader reaches the message under it. */

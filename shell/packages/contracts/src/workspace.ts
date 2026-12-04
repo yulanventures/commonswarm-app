@@ -61,6 +61,8 @@ export interface ConversationRecord {
   readonly participantNames: readonly string[];
   /** For a 1:1 direct message with an agent, that agent's principal id (used for tile avatar & live status). */
   readonly peerAgentId?: string | null;
+  /** For a group DM collapsed to a single remaining active agent participant, that agent's authoritative principal id. */
+  readonly soleActiveAgentId?: string | null;
   readonly unreadCount: number;
   /** Server read cursor (`swarm.conversation_reads`), used for honest unread boundaries. */
   readonly readThroughAt?: string | null;

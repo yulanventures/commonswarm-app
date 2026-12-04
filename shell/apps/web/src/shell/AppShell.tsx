@@ -38,6 +38,8 @@ export interface AppShellProps {
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
   /** Returns a click handler jumping straight to an agent's active live thread, or null. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
+  /** Opens (or creates) a direct conversation/thread with any active workspace agent. */
+  readonly onOpenDirectAgent?: (principalId: string) => void;
   /** Controls at the right end of the stage header. */
   readonly channelLead?: ReactNode;
   readonly headerActions?: ReactNode;
@@ -104,7 +106,7 @@ function placeTitle(
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentStatusActionFor, channelLead, headerActions, aside, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentStatusActionFor, onOpenDirectAgent, channelLead, headerActions, aside, children }: AppShellProps) {
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
     const stored = readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_RESIZE);
@@ -159,13 +161,16 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               section={state.section}
               channels={state.channels}
               conversations={state.conversations}
+              roster={state.roster}
               activeFeed={state.activeFeed}
+              directAgentId={directAgent?.principalId ?? null}
               waitingCount={waitingCount}
               invitationCount={invitationCount}
               // A count is shown only while overview or Stage 2 live beacons are fresh.
               workingAgentCount={liveWorkingAgents}
               {...(agentStatusFor ? { agentStatusFor } : {})}
               {...(agentStatusActionFor ? { agentStatusActionFor } : {})}
+              {...(onOpenDirectAgent ? { onOpenDirectAgent } : {})}
               connectionStatus={state.connectionStatus}
               actions={actions}
             />

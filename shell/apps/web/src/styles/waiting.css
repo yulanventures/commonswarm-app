@@ -48,61 +48,63 @@
   align-items: center;
   align-self: flex-start;
   gap: 2px;
-  padding: 4px;
-  border: 0;
-  border-radius: var(--app-r-lg);
-  background: var(--yv-well);
-  box-shadow: var(--app-shadow-inset);
+  padding: 3px;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-subtle);
+  box-shadow: none;
 }
 
 [data-slot="waiting-tab"] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: var(--app-seg-thumb-h);
-  padding: 0 14px;
-  border: 0;
-  border-radius: var(--app-r-sm);
+  height: var(--cs-spacing-btn-sm);
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--cs-radius-control) - 2px);
   background: transparent;
-  color: var(--yv-ink-secondary);
-  font-size: var(--app-text-btn);
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-sm);
   font-weight: 500;
   cursor: pointer;
   transition:
-    background-color var(--app-dur-base) var(--app-ease-out),
-    color var(--app-dur-fast) var(--app-ease-out),
-    box-shadow var(--app-dur-base) var(--app-ease-out);
+    background-color var(--cs-duration-fast) var(--cs-ease-quiet),
+    border-color var(--cs-duration-fast) var(--cs-ease-quiet),
+    color var(--cs-duration-fast) var(--cs-ease-quiet);
 }
 
 [data-slot="waiting-tab"]:hover {
-  color: var(--yv-ink);
+  color: var(--cs-color-ink);
 }
 
 [data-slot="waiting-tab"][aria-selected="true"] {
-  background: var(--yv-surface-raised);
-  color: var(--yv-ink);
+  border-color: var(--cs-color-border);
+  background: var(--cs-color-raised);
+  color: var(--cs-color-ink);
   font-weight: 600;
-  box-shadow: var(--app-shadow-raised);
+  box-shadow: none;
 }
 
 [data-slot="waiting-tab"]:focus-visible {
-  outline: none;
-  box-shadow: var(--app-halo-focus);
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 
 [data-slot="waiting-tab-count"] {
-  color: var(--yv-ink-tertiary);
+  color: var(--cs-color-ink-muted);
   font-family: var(--app-font-mono);
   font-feature-settings: "zero" 1;
-  font-size: var(--app-text-mono-meta);
+  font-size: var(--cs-text-xs);
   font-variant-numeric: tabular-nums;
 }
 
 [data-slot="waiting-tab"][aria-selected="true"] [data-slot="waiting-tab-count"] {
-  color: var(--yv-ink);
+  color: var(--cs-color-ink);
 }
 
-/* Diagnostic load-failure strip: 10px semantic dot-matrix texture (APP-UI-SPEC A.6). */
+/* Load-failure strip: calm flat bordered notice (zero dot-matrix texture). */
 [data-slot="waiting-notice"] {
   display: flex;
   align-items: center;
@@ -110,16 +112,11 @@
   gap: 12px;
   margin: 0;
   padding: 12px 16px;
-  border: var(--app-border-control);
-  border-radius: var(--app-r-xl);
-  background-color: var(--yv-surface);
-  background-image: radial-gradient(
-    circle,
-    color-mix(in srgb, var(--yv-ink) 8%, transparent) 0.85px,
-    transparent 1px
-  );
-  background-size: 10px 10px;
-  color: var(--yv-ink-secondary);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-card);
+  background-color: var(--cs-color-raised);
+  background-image: none;
+  color: var(--cs-color-ink-secondary);
   font-size: var(--cs-text-sm);
 }
 
@@ -149,26 +146,22 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Queue cards: ceramic Level 2 surface; approval/attention items carry the lime halo ring. */
+/* Queue cards: calm 12px flat bordered surfaces; approval items carry a crisp accent border. */
 [data-slot="waiting-card"] {
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: var(--app-space-4) var(--app-space-5);
-  border: var(--app-border-subtle);
-  border-radius: var(--app-r-queue);
-  background: var(--yv-surface);
-  box-shadow: var(--app-shadow-card);
-}
-
-:root[data-theme="light"] [data-slot="waiting-card"] {
-  border-color: transparent;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+  box-shadow: none;
 }
 
 [data-slot="waiting-card"][data-approval] {
-  border-color: transparent;
-  background: var(--yv-surface);
-  box-shadow: var(--app-halo-ring), var(--app-shadow-card);
+  border-color: var(--cs-color-approval-border);
+  background: var(--cs-color-raised);
+  box-shadow: none;
 }
 
 [data-slot="waiting-card-head"] {

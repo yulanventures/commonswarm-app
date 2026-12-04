@@ -337,14 +337,17 @@ export function splitConversations(
         .filter((member) => textOrNull(member.left_at) === null)
         .filter((member) => !(member.kind === "user" && member.id === viewerUserId));
       const others = otherMembers.map((member) => text(member.name, member.kind === "agent" ? "Agent" : "Member"));
-      const solePeer = kind === "dm" && otherMembers.length === 1 ? otherMembers[0] : null;
-      const peerAgentId = solePeer && solePeer.kind === "agent" ? textOrNull(solePeer.id) : null;
+      const solePeer = otherMembers.length === 1 ? otherMembers[0] : null;
+      const soleAgentId = solePeer && solePeer.kind === "agent" ? textOrNull(solePeer.id) : null;
+      const peerAgentId = kind === "dm" ? soleAgentId : null;
+      const soleActiveAgentId = kind === "group_dm" ? soleAgentId : null;
       conversations.push({
         conversationId,
         kind,
         title: others.join(", ") || "You",
         participantNames: others,
         ...(peerAgentId ? { peerAgentId } : {}),
+        ...(soleActiveAgentId ? { soleActiveAgentId } : {}),
         unreadCount: count(row.unread_count),
         readThroughAt: textOrNull(row.read_through_at),
         readThroughId: textOrNull(row.read_through_id),
