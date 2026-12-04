@@ -1,0 +1,1250 @@
+/**
+ * Main-process zero-sudo local host onboarding for CommonSwarm Desktop (v0.3.0 PR C).
+ *
+ * Security invariants:
+ * - Every mutating operation (`setupEmbeddedLocalHost`, `pairLocalHostControlKey`,
+ *   `launchNativeLocalAgent`) requires main-process-owned user confirmation
+ *   (`confirmAction`), bound to the exact operation, signed-in account, and verified
+ *   device/key/launch target — NEVER a renderer-supplied boolean.
+ * - Account-generation fencing (`assertCurrent()`) is re-checked before and after EVERY
+ *   `await` (including immediately after confirmation) so an account switch, workspace
+ *   change, or sign-out immediately aborts any in-flight enrollment, pairing, or binding.
+ * - Direct local pairing runs strictly against a verified local `owner.sock`, pinning the
+ *   exact `(owner_user_id, device_id, device_generation, identity_pubkey_ed25519)` tuple
+ *   against BOTH cloud `my_host_devices` AND the verified local endpoint (re-checked
+ *   after confirmation), and verifying that the P-256 `OwnerControlKey` is active in
+ *   cloud `my_owner_control_keys` before calling `approve_control_key` with the
+ *   main-process-only `ownerAuthToken`.
+ * - Native agent launch records a private `0600` resumable operation journal keyed by
+ *   `operationId` with stable idempotent `command_id` / `binding_id` values so retrying
+ *   after a partial cloud or local bind failure never creates a duplicate agent seat.
+ * - Remote hosts always retain full two-way SAS verification in Settings.
+ * - Local provider CLI detection checks executable bits via `fs.accessSync(..., X_OK)`
+ *   only and NEVER executes or spawns arbitrary user binaries.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, hostname } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
+import { generateHostDeviceIdentity } from "../../../../src/host/broker/crypto.js";
+import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
+import type { LocalBindingRecord, TrustedControlKeyRecord } from "../../../../src/host/broker/policy.js";
+import {
+  deriveHostIdentityFingerprints,
+  deriveP256ControlKeyFingerprints,
+} from "../../../../src/host/cli/fingerprints.js";
+import {
+  type BrokerOwnerStatusResult,
+  getBrokerOwnerStatus,
+} from "../../../../src/host/cli/owner-ipc.js";
+import {
+  ensureHostStateDir,
+  ensureInitialHostPolicyFile,
+  readHostEnrollmentFile,
+  readHostIdentityFile,
+  writeHostEnrollmentFile,
+  writeHostIdentityFile,
+} from "../../../../src/host/cli/state.js";
+import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
+
+export interface DetectedLocalProvider {
+  readonly id: string;
+  readonly label: string;
+  readonly engineProvider: string;
+  readonly installed: boolean;
+}
+
+export interface LocalProviderCatalogEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly engineProvider: string;
+  readonly binaries: readonly string[];
+}
+
+export const LOCAL_PROVIDER_CATALOG: readonly LocalProviderCatalogEntry[] = Object.freeze([
+  Object.freeze({ id: "codex", label: "Codex", engineProvider: "codex", binaries: ["codex"] }),
+  Object.freeze({ id: "claude", label: "Claude Code", engineProvider: "claudeAgent", binaries: ["claude"] }),
+  Object.freeze({ id: "gemini", label: "Gemini CLI", engineProvider: "gemini", binaries: ["gemini"] }),
+  Object.freeze({ id: "cursor", label: "Cursor", engineProvider: "cursor", binaries: ["cursor-agent", "cursor"] }),
+  Object.freeze({ id: "opencode", label: "OpenCode", engineProvider: "opencode", binaries: ["opencode"] }),
+  Object.freeze({ id: "antigravity", label: "Antigravity", engineProvider: "antigravity", binaries: ["agy"] }),
+  Object.freeze({ id: "hermes", label: "Hermes", engineProvider: "hermes", binaries: ["hermes"] }),
+  Object.freeze({ id: "openclaw", label: "OpenClaw", engineProvider: "openclaw", binaries: ["openclaw"] }),
+]);
+
+export const ALLOWED_NATIVE_AGENT_PROVIDERS: ReadonlySet<string> = Object.freeze(
+  new Set(LOCAL_PROVIDER_CATALOG.map((entry) => entry.engineProvider)),
+);
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class LocalHostOnboardingError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "LocalHostOnboardingError";
+    this.code = code;
+  }
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    accessSync(candidate, fsConstants.X_OK);
+    const st = lstatSync(candidate);
+    if (st.isFile()) return true;
+    if (st.isSymbolicLink()) {
+      const target = realpathSync(candidate);
+      return lstatSync(target).isFile();
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Inspect standard executable directories for supported local agent CLIs without
+ * ever executing any discovered binary or exposing host filesystem paths to the renderer.
+ */
+export function detectInstalledLocalProviders(options: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly userHome?: string;
+  readonly isExecutableFn?: (candidatePath: string) => boolean;
+} = {}): readonly DetectedLocalProvider[] {
+  const env = options.env ?? process.env;
+  const home = options.userHome ?? homedir();
+  const checkExec = options.isExecutableFn ?? isExecutableFile;
+  const searchDirs = new Set<string>();
+
+  const pathEnv = env.PATH ?? "";
+  for (const rawDir of pathEnv.split(delimiter)) {
+    const dir = rawDir.trim();
+    if (dir.length > 0 && isAbsolute(dir)) {
+      searchDirs.add(dir);
+    }
+  }
+  for (const fallback of [
+    join(home, ".local", "bin"),
+    join(home, ".npm-global", "bin"),
+    join(home, ".bun", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ]) {
+    if (isAbsolute(fallback)) {
+      searchDirs.add(fallback);
+    }
+  }
+
+  const dirs = [...searchDirs];
+  return Object.freeze(
+    LOCAL_PROVIDER_CATALOG.map((entry) => {
+      const installed = entry.binaries.some((bin) =>
+        dirs.some((dir) => checkExec(join(dir, bin))),
+      );
+      return Object.freeze({
+        id: entry.id,
+        label: entry.label,
+        engineProvider: entry.engineProvider,
+        installed,
+      });
+    }),
+  );
+}
+
+export interface OnboardingCommandPort {
+  command(input: {
+    readonly commandId: string;
+    readonly workspaceId: string;
+    readonly scope?: "workspace" | "account";
+    readonly command: Readonly<Record<string, unknown>>;
+  }): Promise<Record<string, unknown>>;
+  read(input: {
+    readonly resource: string;
+    readonly workspaceId?: string;
+    readonly payload?: Readonly<Record<string, unknown>>;
+  }): Promise<Record<string, unknown>>;
+}
+
+export interface BrokerOwnerIpcPort {
+  getStatus(socketPath: string): Promise<BrokerOwnerStatusResult>;
+  approveControlKey(
+    socketPath: string,
+    ownerAuthToken: string | null,
+    key: Omit<TrustedControlKeyRecord, "approved_at" | "revoked_at">,
+  ): Promise<TrustedControlKeyRecord>;
+  addOrUpdateBinding(
+    socketPath: string,
+    ownerAuthToken: string | null,
+    binding: LocalBindingRecord,
+  ): Promise<LocalBindingRecord>;
+}
+
+async function callAuthenticatedOwnerSocket<TResult>(
+  socketPath: string,
+  ownerAuthToken: string | null,
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs = 5_000,
+): Promise<TResult> {
+  const client = new BrokerIpcClient(
+    socketPath,
+    ownerAuthToken
+      ? { authField: "owner_auth_token", authToken: ownerAuthToken }
+      : undefined,
+  );
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const work = (async () => {
+      await client.connect();
+      return await client.call<TResult>(method, params);
+    })();
+    const timeout = new Promise<never>((_, rejectTimeout) => {
+      timer = setTimeout(() => {
+        client.close();
+        rejectTimeout(new LocalHostOnboardingError("broker_timeout", `Local broker ${method} timed out.`));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    client.close();
+  }
+}
+
+export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({
+  getStatus: (socketPath: string) => getBrokerOwnerStatus(socketPath, 5_000),
+  approveControlKey: (
+    socketPath: string,
+    ownerAuthToken: string | null,
+    key: Omit<TrustedControlKeyRecord, "revoked_at" | "approved_at">,
+  ) =>
+    callAuthenticatedOwnerSocket<TrustedControlKeyRecord>(
+      socketPath,
+      ownerAuthToken,
+      "approve_control_key",
+      { key },
+    ),
+  addOrUpdateBinding: (
+    socketPath: string,
+    ownerAuthToken: string | null,
+    binding: LocalBindingRecord,
+  ) =>
+    callAuthenticatedOwnerSocket<LocalBindingRecord>(
+      socketPath,
+      ownerAuthToken,
+      "add_local_binding",
+      { binding },
+    ),
+});
+
+function deriveDefaultRelayUrl(apiUrl: string): string {
+  const parsed = new URL(apiUrl);
+  const proto = parsed.protocol === "http:" ? "ws:" : "wss:";
+  const host = parsed.hostname.startsWith("api.")
+    ? `relay.${parsed.hostname.slice(4)}`
+    : parsed.hostname;
+  const port = parsed.port ? `:${parsed.port}` : "";
+  return `${proto}//${host}${port}/relay/v1`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+export type LocalHostConfirmationRequest =
+  | {
+      readonly kind: "setup_local_host";
+      readonly userId: string;
+      readonly label: string;
+      readonly apiUrl: string;
+    }
+  | {
+      readonly kind: "pair_local_host";
+      readonly userId: string;
+      readonly deviceId: string;
+      readonly deviceGeneration: number;
+      readonly hostSasFingerprint: string;
+      readonly keyId: string;
+      readonly keyFingerprintSha256: string;
+      readonly keyLabel: string;
+    }
+  | {
+      readonly kind: "launch_native_agent";
+      readonly userId: string;
+      readonly workspaceId: string;
+      readonly name: string;
+      readonly provider: string;
+      readonly cwd: string;
+      readonly deviceId: string;
+    };
+
+export type ConfirmLocalHostActionFn = (request: LocalHostConfirmationRequest) => Promise<boolean>;
+
+export interface FormattedConfirmationDialog {
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+  readonly confirmButtonLabel: string;
+}
+
+export function formatLocalHostConfirmationDialog(
+  request: LocalHostConfirmationRequest,
+): FormattedConfirmationDialog {
+  switch (request.kind) {
+    case "setup_local_host":
+      return Object.freeze({
+        title: "Set up this Mac",
+        message: `Enroll "${request.label}" as a CommonSwarm local host?`,
+        detail: [
+          `Account: ${request.userId}`,
+          `Host label: ${request.label}`,
+          `Cloud: ${request.apiUrl}`,
+        ].join("\n"),
+        confirmButtonLabel: "Set up this Mac",
+      });
+    case "pair_local_host":
+      return Object.freeze({
+        title: "Approve Desktop control key",
+        message: `Pair "${request.keyLabel}" with this Mac's local host?`,
+        detail: [
+          `Account: ${request.userId}`,
+          `Device: ${request.deviceId} (gen ${request.deviceGeneration})`,
+          `Host SAS: ${request.hostSasFingerprint}`,
+          `Control key: ${request.keyId}`,
+          `Key SHA-256: ${request.keyFingerprintSha256}`,
+        ].join("\n"),
+        confirmButtonLabel: "Approve key",
+      });
+    case "launch_native_agent":
+      return Object.freeze({
+        title: "Launch local agent",
+        message: `Create and bind "${request.name}" (${request.provider}) on this Mac?`,
+        detail: [
+          `Account: ${request.userId}`,
+          `Workspace: ${request.workspaceId}`,
+          `Device: ${request.deviceId}`,
+          `CLI: ${request.provider}`,
+          `Folder: ${request.cwd}`,
+        ].join("\n"),
+        confirmButtonLabel: "Create & Launch",
+      });
+  }
+}
+
+export interface PendingNativeAgentLaunchRecord {
+  readonly operation_id: string;
+  readonly user_id: string;
+  readonly workspace_id: string;
+  readonly name: string;
+  readonly provider: string;
+  readonly cwd: string;
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly seat_command_id: string;
+  readonly bind_command_id: string;
+  readonly binding_id: string;
+  readonly principal_id: string | null;
+  readonly binding_epoch: number | null;
+  readonly cloud_bound: boolean;
+  readonly created_at_ms: number;
+}
+
+const PENDING_LAUNCH_JOURNAL_FILENAME = "pending-native-launches.json";
+const PENDING_LAUNCH_TTL_MS = 24 * 60 * 60 * 1000;
+const PENDING_LAUNCH_MAX_ENTRIES = 32;
+const activeNativeLaunchOperations = new Set<string>();
+
+function assertPendingLaunchTargetMatches(
+  existing: PendingNativeAgentLaunchRecord,
+  expected: {
+    readonly userId: string;
+    readonly workspaceId: string;
+    readonly name: string;
+    readonly provider: string;
+    readonly cwd: string;
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+  },
+): void {
+  if (
+    existing.user_id.toLowerCase() !== expected.userId ||
+    existing.workspace_id.toLowerCase() !== expected.workspaceId ||
+    existing.name !== expected.name ||
+    existing.provider !== expected.provider ||
+    existing.cwd !== expected.cwd ||
+    existing.device_id.toLowerCase() !== expected.deviceId ||
+    existing.device_generation !== expected.deviceGeneration
+  ) {
+    throw new LocalHostOnboardingError(
+      "operation_mismatch",
+      "Retry operationId does not match the previously started agent launch target.",
+    );
+  }
+}
+
+function loadOrInitializePendingLaunchRecord(
+  journalDir: string | undefined,
+  params: {
+    readonly operationId: string;
+    readonly userId: string;
+    readonly workspaceId: string;
+    readonly name: string;
+    readonly provider: string;
+    readonly cwd: string;
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+    readonly nowMs: number;
+  },
+): PendingNativeAgentLaunchRecord {
+  const existing = journalDir
+    ? readPendingLaunchJournal(journalDir, params.nowMs).find(
+        (entry) => entry.operation_id.toLowerCase() === params.operationId,
+      ) ?? null
+    : null;
+  if (existing) {
+    assertPendingLaunchTargetMatches(existing, params);
+    return existing;
+  }
+  const fresh: PendingNativeAgentLaunchRecord = {
+    operation_id: params.operationId,
+    user_id: params.userId,
+    workspace_id: params.workspaceId,
+    name: params.name,
+    provider: params.provider,
+    cwd: params.cwd,
+    device_id: params.deviceId,
+    device_generation: params.deviceGeneration,
+    seat_command_id: randomUUID(),
+    bind_command_id: randomUUID(),
+    binding_id: randomUUID(),
+    principal_id: null,
+    binding_epoch: null,
+    cloud_bound: false,
+    created_at_ms: params.nowMs,
+  };
+  if (journalDir) {
+    upsertPendingLaunchRecord(journalDir, fresh, params.nowMs);
+  }
+  return fresh;
+}
+
+function pendingLaunchJournalPath(stateDir: string): string {
+  return join(stateDir, PENDING_LAUNCH_JOURNAL_FILENAME);
+}
+
+function readPendingLaunchJournal(stateDir: string, nowMs: number): PendingNativeAgentLaunchRecord[] {
+  const filePath = pendingLaunchJournalPath(stateDir);
+  if (!existsSync(filePath)) return [];
+  const st = lstatSync(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new LocalHostOnboardingError(
+      "unsafe_journal_path",
+      "Pending launch journal path must be a regular non-symlink file.",
+    );
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const cutoff = nowMs - PENDING_LAUNCH_TTL_MS;
+    const valid: PendingNativeAgentLaunchRecord[] = [];
+    for (const item of parsed) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      if (
+        typeof rec.operation_id === "string" &&
+        UUID_RE.test(rec.operation_id) &&
+        typeof rec.user_id === "string" &&
+        typeof rec.workspace_id === "string" &&
+        typeof rec.name === "string" &&
+        typeof rec.provider === "string" &&
+        typeof rec.cwd === "string" &&
+        typeof rec.device_id === "string" &&
+        typeof rec.device_generation === "number" &&
+        typeof rec.seat_command_id === "string" &&
+        UUID_RE.test(rec.seat_command_id) &&
+        typeof rec.bind_command_id === "string" &&
+        UUID_RE.test(rec.bind_command_id) &&
+        typeof rec.binding_id === "string" &&
+        UUID_RE.test(rec.binding_id) &&
+        (rec.principal_id === null || (typeof rec.principal_id === "string" && UUID_RE.test(rec.principal_id))) &&
+        (rec.binding_epoch === null || typeof rec.binding_epoch === "number") &&
+        typeof rec.cloud_bound === "boolean" &&
+        typeof rec.created_at_ms === "number" &&
+        rec.created_at_ms >= cutoff
+      ) {
+        valid.push(rec as unknown as PendingNativeAgentLaunchRecord);
+      }
+    }
+    return valid.slice(-PENDING_LAUNCH_MAX_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+function writePendingLaunchJournal(
+  stateDir: string,
+  entries: readonly PendingNativeAgentLaunchRecord[],
+): void {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const filePath = pendingLaunchJournalPath(stateDir);
+  if (existsSync(filePath)) {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new LocalHostOnboardingError(
+        "unsafe_journal_path",
+        "Pending launch journal path must be a regular non-symlink file.",
+      );
+    }
+  }
+  const trimmed = entries.slice(-PENDING_LAUNCH_MAX_ENTRIES);
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(trimmed, null, 2), { encoding: "utf8", mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error on failed atomic rename.
+    }
+    throw err;
+  }
+}
+
+function upsertPendingLaunchRecord(
+  stateDir: string,
+  record: PendingNativeAgentLaunchRecord,
+  nowMs: number,
+): void {
+  const existing = readPendingLaunchJournal(stateDir, nowMs).filter(
+    (entry) => entry.operation_id.toLowerCase() !== record.operation_id.toLowerCase(),
+  );
+  existing.push(record);
+  writePendingLaunchJournal(stateDir, existing);
+}
+
+function removePendingLaunchRecord(stateDir: string, operationId: string, nowMs: number): void {
+  const existing = readPendingLaunchJournal(stateDir, nowMs).filter(
+    (entry) => entry.operation_id.toLowerCase() !== operationId.toLowerCase(),
+  );
+  writePendingLaunchJournal(stateDir, existing);
+}
+
+export interface SetupEmbeddedLocalHostOptions {
+  readonly confirmAction: ConfirmLocalHostActionFn;
+  readonly label?: string;
+  readonly userId: string;
+  readonly apiUrl: string;
+  readonly defaultRelayUrl?: string | null;
+  readonly embeddedHost: EmbeddedHostSupervisor;
+  readonly transport: OnboardingCommandPort;
+  readonly assertCurrent: () => void;
+  readonly brokerIpc?: BrokerOwnerIpcPort;
+  readonly nowMs?: () => number;
+}
+
+export interface SetupEmbeddedLocalHostResult {
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly label: string;
+  readonly ownerUserId: string;
+  readonly identityPubEd25519: string;
+  readonly identitySasFingerprint: string;
+  readonly secretBoxPubX25519: string;
+  readonly secretBoxPubSig: string;
+  readonly status: DesktopLocalHostStatus;
+}
+
+/**
+ * Enroll this Mac as a user-scoped Host Device, start the bundled engine + broker,
+ * and cross-verify cloud identity against the live local `owner.sock`.
+ */
+export async function setupEmbeddedLocalHost(
+  options: SetupEmbeddedLocalHostOptions,
+): Promise<SetupEmbeddedLocalHostResult> {
+  options.assertCurrent();
+
+  const initialStatus = options.embeddedHost.getStatus();
+  if (initialStatus.mode !== "embedded") {
+    throw new LocalHostOnboardingError(
+      "embedded_mode_required",
+      `Local setup is only available in embedded mode (current mode: ${initialStatus.mode}).`,
+    );
+  }
+
+  const paths = ensureHostStateDir(options.embeddedHost.stateDir);
+  const existingEnrollment = readHostEnrollmentFile(paths);
+  if (
+    existingEnrollment?.owner_user_id &&
+    existingEnrollment.owner_user_id.toLowerCase() !== options.userId.toLowerCase()
+  ) {
+    throw new LocalHostOnboardingError(
+      "account_mismatch",
+      "This Mac's local host is already enrolled under a different account.",
+    );
+  }
+  const label = (options.label?.trim() || existingEnrollment?.label || hostname() || "This Mac").slice(0, 80);
+
+  const confirmed = await options.confirmAction({
+    kind: "setup_local_host",
+    userId: options.userId.toLowerCase(),
+    label,
+    apiUrl: options.apiUrl,
+  });
+  options.assertCurrent();
+  if (confirmed !== true) {
+    throw new LocalHostOnboardingError(
+      "confirmation_required",
+      "Explicit user confirmation is required to set up this Mac.",
+    );
+  }
+
+  ensureInitialHostPolicyFile(paths);
+
+  let identity = readHostIdentityFile(paths);
+  if (!identity) {
+    identity = generateHostDeviceIdentity({ deviceGeneration: 1 });
+    writeHostIdentityFile(paths, identity);
+  }
+  const localFp = deriveHostIdentityFingerprints(identity.identityPubEd25519);
+
+  const cloudResponse = await options.transport.command({
+    commandId: randomUUID(),
+    workspaceId: "account",
+    scope: "account",
+    command: {
+      kind: "enroll_host_device",
+      device_id: identity.deviceId,
+      label,
+      device_generation: identity.deviceGeneration,
+      identity_pubkey_ed25519: identity.identityPubEd25519,
+      secret_box_pubkey_x25519: identity.secretBoxPubX25519,
+      secret_box_pubkey_sig: identity.secretBoxPubSig,
+      engine_version: initialStatus.appVersion,
+    },
+  });
+  options.assertCurrent();
+
+  const cloudDevice = asRecord(cloudResponse.device);
+  const cloudDeviceId = typeof cloudDevice?.device_id === "string" ? cloudDevice.device_id.toLowerCase() : "";
+  const cloudOwnerUserId = typeof cloudDevice?.owner_user_id === "string" ? cloudDevice.owner_user_id.toLowerCase() : "";
+  const cloudEd25519 =
+    typeof cloudDevice?.identity_pubkey_ed25519 === "string" ? cloudDevice.identity_pubkey_ed25519 : "";
+  const cloudGeneration =
+    typeof cloudDevice?.device_generation === "number" ? cloudDevice.device_generation : identity.deviceGeneration;
+  const cloudLabel = typeof cloudDevice?.label === "string" && cloudDevice.label.trim() ? cloudDevice.label.trim() : label;
+
+  if (cloudDeviceId !== identity.deviceId.toLowerCase()) {
+    throw new LocalHostOnboardingError("device_id_mismatch", "Cloud enrollment device ID does not match local host identity.");
+  }
+  if (cloudOwnerUserId !== options.userId.toLowerCase()) {
+    throw new LocalHostOnboardingError("account_mismatch", "Cloud enrollment owner does not match the active account.");
+  }
+  if (cloudEd25519 !== identity.identityPubEd25519) {
+    throw new LocalHostOnboardingError("identity_key_mismatch", "Cloud enrollment Ed25519 key does not match local host key.");
+  }
+
+  const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString();
+  const relayUrl =
+    existingEnrollment?.relay_url ??
+    options.defaultRelayUrl ??
+    deriveDefaultRelayUrl(options.apiUrl);
+
+  writeHostEnrollmentFile(paths, {
+    version: 1,
+    device_id: identity.deviceId,
+    device_generation: cloudGeneration,
+    owner_user_id: cloudOwnerUserId,
+    label: cloudLabel,
+    cloud_url: options.apiUrl,
+    relay_url: relayUrl,
+    engine_version: initialStatus.appVersion,
+    enrolled_at: existingEnrollment?.enrolled_at ?? nowIso,
+    updated_at: nowIso,
+  });
+
+  const startedStatus = await options.embeddedHost.start();
+  options.assertCurrent();
+
+  if (startedStatus.state !== "running") {
+    throw new LocalHostOnboardingError(
+      startedStatus.errorCode ?? "embedded_host_start_failed",
+      startedStatus.errorMessage ?? "Local host runtime did not reach running state.",
+    );
+  }
+
+  const verifiedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+  if (!verifiedSocket) {
+    throw new LocalHostOnboardingError("owner_socket_unverified", "Local host owner socket could not be verified after startup.");
+  }
+
+  const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
+  const brokerStatus = await brokerIpc.getStatus(verifiedSocket);
+  options.assertCurrent();
+
+  if (
+    brokerStatus.device_id.toLowerCase() !== identity.deviceId.toLowerCase() ||
+    brokerStatus.device_generation !== cloudGeneration ||
+    (brokerStatus.owner_user_id ?? "").toLowerCase() !== options.userId.toLowerCase() ||
+    brokerStatus.identity_pubkey_ed25519 !== identity.identityPubEd25519
+  ) {
+    throw new LocalHostOnboardingError(
+      "local_endpoint_identity_mismatch",
+      "Verified local owner socket identity does not match cloud host enrollment.",
+    );
+  }
+
+  return Object.freeze({
+    deviceId: identity.deviceId,
+    deviceGeneration: cloudGeneration,
+    label: cloudLabel,
+    ownerUserId: cloudOwnerUserId,
+    identityPubEd25519: identity.identityPubEd25519,
+    identitySasFingerprint: localFp.sasFingerprint,
+    secretBoxPubX25519: identity.secretBoxPubX25519,
+    secretBoxPubSig: identity.secretBoxPubSig,
+    status: startedStatus,
+  });
+}
+
+export interface PairLocalHostControlKeyOptions {
+  readonly confirmAction: ConfirmLocalHostActionFn;
+  readonly userId: string;
+  readonly expectedDeviceId: string;
+  readonly expectedDeviceGeneration: number;
+  readonly expectedIdentityPubEd25519: string;
+  readonly keyId: string;
+  readonly publicKeyP256: string;
+  readonly label: string;
+  readonly clientKind: "desktop";
+  readonly embeddedHost: EmbeddedHostSupervisor;
+  readonly transport: OnboardingCommandPort;
+  readonly assertCurrent: () => void;
+  readonly brokerIpc?: BrokerOwnerIpcPort;
+}
+
+export interface PairLocalHostControlKeyResult {
+  readonly paired: true;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly identityPubEd25519: string;
+  readonly identitySasFingerprint: string;
+  readonly approvedKeyId: string;
+}
+
+/**
+ * Direct same-machine local pairing for the verified local `owner.sock`.
+ * Requires main-process-owned user confirmation bound to the exact verified host
+ * identity and control key fingerprint, pins exact `(owner_user_id, device_id,
+ * device_generation, identity_pubkey_ed25519)` against BOTH cloud and local
+ * endpoints (re-verified after confirmation), verifies the P-256 control key in
+ * cloud `my_owner_control_keys`, and re-checks account generation across every
+ * `await`. Remote hosts retain two-way SAS.
+ */
+export async function pairLocalHostControlKey(
+  options: PairLocalHostControlKeyOptions,
+): Promise<PairLocalHostControlKeyResult> {
+  if (!UUID_RE.test(options.expectedDeviceId) || !UUID_RE.test(options.keyId)) {
+    throw new LocalHostOnboardingError("invalid_pairing_request", "Expected valid device and control key UUIDs.");
+  }
+  if (!Number.isSafeInteger(options.expectedDeviceGeneration) || options.expectedDeviceGeneration < 1) {
+    throw new LocalHostOnboardingError("invalid_pairing_request", "Expected positive integer device generation.");
+  }
+  if (!options.expectedIdentityPubEd25519.trim() || !options.publicKeyP256.trim()) {
+    throw new LocalHostOnboardingError("invalid_pairing_request", "Missing required Ed25519 or P-256 public key.");
+  }
+  options.assertCurrent();
+
+  const verifiedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+  if (!verifiedSocket) {
+    throw new LocalHostOnboardingError(
+      "local_host_unavailable",
+      "Verified local host owner socket is unavailable; refusing direct local pairing.",
+    );
+  }
+
+  const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
+  const brokerStatus = await brokerIpc.getStatus(verifiedSocket);
+  options.assertCurrent();
+
+  if ((brokerStatus.owner_user_id ?? "").toLowerCase() !== options.userId.toLowerCase()) {
+    throw new LocalHostOnboardingError(
+      "account_mismatch",
+      "Local host owner account does not match the active signed-in account.",
+    );
+  }
+  if (
+    brokerStatus.device_id.toLowerCase() !== options.expectedDeviceId.toLowerCase() ||
+    brokerStatus.device_generation !== options.expectedDeviceGeneration ||
+    brokerStatus.identity_pubkey_ed25519 !== options.expectedIdentityPubEd25519
+  ) {
+    throw new LocalHostOnboardingError(
+      "local_endpoint_identity_mismatch",
+      "Local host Ed25519 identity or generation does not match the confirmed host.",
+    );
+  }
+
+  // Verify the host device exists, is unrevoked, and matches exact (owner_user_id, device_id,
+  // device_generation, identity_pubkey_ed25519) in cloud `my_host_devices` as well as local `owner.sock`.
+  const devicesResponse = await options.transport.read({ resource: "my_host_devices" });
+  options.assertCurrent();
+
+  const rawDevices = Array.isArray(devicesResponse.devices) ? devicesResponse.devices : [];
+  const matchingCloudDevice = rawDevices
+    .map(asRecord)
+    .find(
+      (entry) =>
+        entry !== null &&
+        typeof entry.device_id === "string" &&
+        entry.device_id.toLowerCase() === options.expectedDeviceId.toLowerCase(),
+    );
+  if (!matchingCloudDevice) {
+    throw new LocalHostOnboardingError(
+      "cloud_host_not_found",
+      "Local host device is not registered in the active cloud account.",
+    );
+  }
+  if (matchingCloudDevice.revoked_at !== null && matchingCloudDevice.revoked_at !== undefined) {
+    throw new LocalHostOnboardingError(
+      "cloud_host_revoked",
+      "Refusing to pair a revoked host device.",
+    );
+  }
+  if (
+    typeof matchingCloudDevice.owner_user_id === "string" &&
+    matchingCloudDevice.owner_user_id.toLowerCase() !== options.userId.toLowerCase()
+  ) {
+    throw new LocalHostOnboardingError(
+      "account_mismatch",
+      "Cloud host device belongs to a different account.",
+    );
+  }
+  if (
+    matchingCloudDevice.device_generation !== options.expectedDeviceGeneration ||
+    matchingCloudDevice.identity_pubkey_ed25519 !== options.expectedIdentityPubEd25519
+  ) {
+    throw new LocalHostOnboardingError(
+      "cloud_host_identity_mismatch",
+      "Cloud host device identity or generation does not match local owner socket.",
+    );
+  }
+
+  // Verify the control key exists, is unrevoked, belongs to this user, and matches P-256 bytes in cloud!
+  const keysResponse = await options.transport.read({ resource: "my_owner_control_keys" });
+  options.assertCurrent();
+
+  const rawKeys = Array.isArray(keysResponse.keys)
+    ? keysResponse.keys
+    : Array.isArray(keysResponse.control_keys)
+      ? keysResponse.control_keys
+      : [];
+  const matchingCloudKey = rawKeys
+    .map(asRecord)
+    .find(
+      (row) =>
+        row !== null &&
+        typeof row.key_id === "string" &&
+        row.key_id.toLowerCase() === options.keyId.toLowerCase(),
+    );
+  if (!matchingCloudKey) {
+    throw new LocalHostOnboardingError(
+      "control_key_not_registered",
+      "Control key is not registered in the active cloud account.",
+    );
+  }
+  if (matchingCloudKey.revoked_at !== null && matchingCloudKey.revoked_at !== undefined) {
+    throw new LocalHostOnboardingError("control_key_revoked", "Refusing to approve a revoked control key.");
+  }
+  if (
+    typeof matchingCloudKey.user_id === "string" &&
+    matchingCloudKey.user_id.toLowerCase() !== options.userId.toLowerCase()
+  ) {
+    throw new LocalHostOnboardingError("account_mismatch", "Control key belongs to a different cloud account.");
+  }
+  let derivedClientKey;
+  let derivedCloudKey;
+  try {
+    derivedClientKey = deriveP256ControlKeyFingerprints(options.publicKeyP256);
+    derivedCloudKey = deriveP256ControlKeyFingerprints(
+      typeof matchingCloudKey.public_key_p256 === "string" ? matchingCloudKey.public_key_p256 : "",
+    );
+  } catch {
+    throw new LocalHostOnboardingError(
+      "control_key_invalid",
+      "Control key P-256 public key bytes are invalid.",
+    );
+  }
+  if (
+    derivedClientKey.canonicalPublicKey !== derivedCloudKey.canonicalPublicKey ||
+    derivedClientKey.fingerprintSha256 !== derivedCloudKey.fingerprintSha256
+  ) {
+    throw new LocalHostOnboardingError(
+      "control_key_mismatch",
+      "Cloud control key P-256 bytes do not match the client key.",
+    );
+  }
+  if (
+    typeof matchingCloudKey.fingerprint_sha256 === "string" &&
+    matchingCloudKey.fingerprint_sha256.trim().toLowerCase() !== derivedClientKey.fingerprintSha256
+  ) {
+    throw new LocalHostOnboardingError(
+      "control_key_fingerprint_mismatch",
+      "Cloud control key fingerprint does not match byte-derived P-256 fingerprint.",
+    );
+  }
+
+  const hostFp = deriveHostIdentityFingerprints(options.expectedIdentityPubEd25519);
+  const keyLabel = options.label.trim().slice(0, 80) || "CommonSwarm Desktop";
+
+  const confirmed = await options.confirmAction({
+    kind: "pair_local_host",
+    userId: options.userId.toLowerCase(),
+    deviceId: brokerStatus.device_id.toLowerCase(),
+    deviceGeneration: brokerStatus.device_generation,
+    hostSasFingerprint: hostFp.sasFingerprint,
+    keyId: options.keyId.toLowerCase(),
+    keyFingerprintSha256: derivedClientKey.fingerprintSha256,
+    keyLabel,
+  });
+  options.assertCurrent();
+  if (confirmed !== true) {
+    throw new LocalHostOnboardingError(
+      "confirmation_required",
+      "Explicit user confirmation is required to pair this Mac.",
+    );
+  }
+
+  // Re-verify the local owner socket path AND live broker identity after cloud + confirmation awaits.
+  const recheckedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+  if (!recheckedSocket || recheckedSocket !== verifiedSocket) {
+    throw new LocalHostOnboardingError(
+      "local_host_unavailable",
+      "Verified local host owner socket changed during pairing; refusing approval.",
+    );
+  }
+  const recheckedStatus = await brokerIpc.getStatus(recheckedSocket);
+  options.assertCurrent();
+  if (
+    (recheckedStatus.owner_user_id ?? "").toLowerCase() !== options.userId.toLowerCase() ||
+    recheckedStatus.device_id.toLowerCase() !== options.expectedDeviceId.toLowerCase() ||
+    recheckedStatus.device_generation !== options.expectedDeviceGeneration ||
+    recheckedStatus.identity_pubkey_ed25519 !== options.expectedIdentityPubEd25519
+  ) {
+    throw new LocalHostOnboardingError(
+      "local_endpoint_identity_mismatch",
+      "Local host identity changed before key approval; refusing approval.",
+    );
+  }
+
+  const ownerAuthToken = options.embeddedHost.getOwnerAuthToken();
+  await brokerIpc.approveControlKey(recheckedSocket, ownerAuthToken, {
+    key_id: options.keyId.toLowerCase(),
+    algorithm: "ecdsa-p256",
+    public_key: derivedClientKey.canonicalPublicKey,
+    fingerprint_sha256: derivedClientKey.fingerprintSha256,
+    label: keyLabel,
+  });
+  options.assertCurrent();
+
+  return Object.freeze({
+    paired: true,
+    deviceId: recheckedStatus.device_id.toLowerCase(),
+    deviceGeneration: recheckedStatus.device_generation,
+    identityPubEd25519: options.expectedIdentityPubEd25519,
+    identitySasFingerprint: hostFp.sasFingerprint,
+    approvedKeyId: options.keyId.toLowerCase(),
+  });
+}
+
+export interface LaunchNativeLocalAgentOptions {
+  readonly confirmAction: ConfirmLocalHostActionFn;
+  readonly operationId?: string;
+  readonly userId: string;
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly provider: string;
+  readonly cwd?: string;
+  readonly embeddedHost: EmbeddedHostSupervisor;
+  readonly transport: OnboardingCommandPort;
+  readonly assertCurrent: () => void;
+  readonly brokerIpc?: BrokerOwnerIpcPort;
+  readonly userHome?: string;
+  readonly nowMs?: () => number;
+}
+
+export interface LaunchNativeLocalAgentResult {
+  readonly operationId: string;
+  readonly principalId: string;
+  readonly name: string;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly provider: string;
+}
+
+/**
+ * Create a workspace agent seat and bind it directly to this Mac's verified local
+ * embedded/hardened Host Broker in one user-confirmed, resumable flow.
+ *
+ * Retry consistency: persists a private `0600` operation record keyed by `operationId`
+ * in `embeddedHost.stateDir` with stable `seat_command_id`, `bind_command_id`, and
+ * `binding_id`, recording `principal_id` and `cloud_bound` after each step so retrying
+ * after a partial cloud or local bind failure never creates a duplicate agent seat.
+ */
+export async function launchNativeLocalAgent(
+  options: LaunchNativeLocalAgentOptions,
+): Promise<LaunchNativeLocalAgentResult> {
+  if (!UUID_RE.test(options.workspaceId)) {
+    throw new LocalHostOnboardingError("invalid_workspace_id", "A valid active workspace is required.");
+  }
+  const operationId = (options.operationId ?? randomUUID()).toLowerCase();
+  if (!UUID_RE.test(operationId)) {
+    throw new LocalHostOnboardingError("invalid_operation_id", "Expected a valid UUID operationId.");
+  }
+  const name = options.name.trim();
+  if (name.length < 1 || name.length > 80) {
+    throw new LocalHostOnboardingError("invalid_agent_name", "Agent name must be 1 to 80 characters.");
+  }
+  if (!ALLOWED_NATIVE_AGENT_PROVIDERS.has(options.provider)) {
+    throw new LocalHostOnboardingError("invalid_provider", `Unsupported local provider: ${options.provider}`);
+  }
+
+  const rawCwd = options.cwd?.trim() || options.userHome || homedir();
+  if (!isAbsolute(rawCwd) || /[\x00-\x1f\x7f]/.test(rawCwd)) {
+    throw new LocalHostOnboardingError("invalid_cwd", "Workspace folder must be a clean absolute path.");
+  }
+  let resolvedCwd: string;
+  try {
+    const st = lstatSync(rawCwd);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new LocalHostOnboardingError("invalid_cwd", "Workspace folder must be a real non-symlink directory.");
+    }
+    resolvedCwd = realpathSync(rawCwd);
+  } catch (err) {
+    if (err instanceof LocalHostOnboardingError) throw err;
+    throw new LocalHostOnboardingError("invalid_cwd", "Workspace folder does not exist.");
+  }
+
+  options.assertCurrent();
+
+  const journalDir = options.embeddedHost.stateDir;
+  const opLockKey = `${journalDir ?? ""}:${operationId}`;
+  if (activeNativeLaunchOperations.has(opLockKey)) {
+    throw new LocalHostOnboardingError(
+      "operation_in_progress",
+      "An agent launch with this operationId is already in progress.",
+    );
+  }
+  activeNativeLaunchOperations.add(opLockKey);
+
+  try {
+    const verifiedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+    if (!verifiedSocket) {
+      throw new LocalHostOnboardingError("local_host_unavailable", "Local host is not running.");
+    }
+    const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
+    const brokerStatus = await brokerIpc.getStatus(verifiedSocket);
+    options.assertCurrent();
+
+    const normalizedUserId = options.userId.toLowerCase();
+    const normalizedWorkspaceId = options.workspaceId.toLowerCase();
+    const normalizedDeviceId = brokerStatus.device_id.toLowerCase();
+
+    if ((brokerStatus.owner_user_id ?? "").toLowerCase() !== normalizedUserId) {
+      throw new LocalHostOnboardingError(
+        "account_mismatch",
+        "Local host owner account does not match the active signed-in account.",
+      );
+    }
+
+    const nowMs = (options.nowMs ?? Date.now)();
+    const targetParams = {
+      operationId,
+      userId: normalizedUserId,
+      workspaceId: normalizedWorkspaceId,
+      name,
+      provider: options.provider,
+      cwd: resolvedCwd,
+      deviceId: normalizedDeviceId,
+      deviceGeneration: brokerStatus.device_generation,
+      nowMs,
+    };
+
+    // Fast pre-confirm check if a prior attempt already exists for a different target.
+    if (journalDir) {
+      const preExisting =
+        readPendingLaunchJournal(journalDir, nowMs).find(
+          (entry) => entry.operation_id.toLowerCase() === operationId,
+        ) ?? null;
+      if (preExisting) {
+        assertPendingLaunchTargetMatches(preExisting, targetParams);
+      }
+    }
+
+    const confirmed = await options.confirmAction({
+      kind: "launch_native_agent",
+      userId: normalizedUserId,
+      workspaceId: normalizedWorkspaceId,
+      name,
+      provider: options.provider,
+      cwd: resolvedCwd,
+      deviceId: normalizedDeviceId,
+    });
+    options.assertCurrent();
+    if (confirmed !== true) {
+      throw new LocalHostOnboardingError(
+        "confirmation_required",
+        "Explicit confirmation is required to create an agent.",
+      );
+    }
+
+    // Atomically load or initialize the durable record strictly AFTER confirmation while holding the operation lock.
+    let record = loadOrInitializePendingLaunchRecord(journalDir, {
+      ...targetParams,
+      nowMs: (options.nowMs ?? Date.now)(),
+    });
+
+    // 1. Create the agent principal seat inside the active workspace (or resume from journal / idempotent command_id).
+    let principalId = record.principal_id;
+    if (!principalId) {
+      const seatResponse = await options.transport.command({
+        commandId: record.seat_command_id,
+        workspaceId: options.workspaceId,
+        scope: "workspace",
+        command: {
+          kind: "create_agent_principal",
+          name,
+        },
+      });
+      options.assertCurrent();
+
+      const seatObj = asRecord(seatResponse.principal) ?? asRecord(seatResponse.agent) ?? seatResponse;
+      principalId =
+        (typeof seatObj?.principal_id === "string" && UUID_RE.test(seatObj.principal_id)
+          ? seatObj.principal_id
+          : typeof seatObj?.id === "string" && UUID_RE.test(seatObj.id)
+            ? seatObj.id
+            : ""
+        ).toLowerCase();
+      if (!principalId) {
+        throw new LocalHostOnboardingError("agent_create_failed", "Cloud did not return a valid agent principal_id.");
+      }
+      record = { ...record, principal_id: principalId };
+      if (journalDir) {
+        upsertPendingLaunchRecord(journalDir, record, (options.nowMs ?? Date.now)());
+      }
+    }
+
+    // 2. Register the cloud agent thread binding against this verified host device (or resume).
+    let confirmedBindingId = record.binding_id.toLowerCase();
+    let bindingEpoch = record.binding_epoch ?? 1;
+    if (!record.cloud_bound) {
+      const bindResponse = await options.transport.command({
+        commandId: record.bind_command_id,
+        workspaceId: "account",
+        scope: "account",
+        command: {
+          kind: "bind_agent_thread",
+          binding_id: record.binding_id,
+          principal_id: principalId,
+          primary_workspace_id: normalizedWorkspaceId,
+          device_id: normalizedDeviceId,
+          device_generation: brokerStatus.device_generation,
+          engine_env_id: "local",
+          engine_project_id: resolvedCwd,
+          wake_thread_mode: "new_thread",
+          inbound_policy: "owner_only",
+        },
+      });
+      options.assertCurrent();
+
+      const cloudBinding = asRecord(bindResponse.binding);
+      confirmedBindingId =
+        (typeof cloudBinding?.binding_id === "string" ? cloudBinding.binding_id : record.binding_id).toLowerCase();
+      bindingEpoch =
+        typeof cloudBinding?.binding_epoch === "number" && Number.isSafeInteger(cloudBinding.binding_epoch)
+          ? cloudBinding.binding_epoch
+          : 1;
+      record = {
+        ...record,
+        binding_id: confirmedBindingId,
+        binding_epoch: bindingEpoch,
+        cloud_bound: true,
+      };
+      if (journalDir) {
+        upsertPendingLaunchRecord(journalDir, record, (options.nowMs ?? Date.now)());
+      }
+    }
+
+    // 3. Re-verify owner.sock and broker identity after cloud + confirmation awaits, then commit local binding.
+    const recheckedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+    if (!recheckedSocket || recheckedSocket !== verifiedSocket) {
+      throw new LocalHostOnboardingError(
+        "local_host_unavailable",
+        "Verified local host owner socket changed during agent launch; refusing local bind.",
+      );
+    }
+    const recheckedStatus = await brokerIpc.getStatus(recheckedSocket);
+    options.assertCurrent();
+    if (
+      (recheckedStatus.owner_user_id ?? "").toLowerCase() !== normalizedUserId ||
+      recheckedStatus.device_id.toLowerCase() !== normalizedDeviceId ||
+      recheckedStatus.device_generation !== brokerStatus.device_generation
+    ) {
+      throw new LocalHostOnboardingError(
+        "local_endpoint_identity_mismatch",
+        "Local host identity changed before local agent bind; refusing local bind.",
+      );
+    }
+    const ownerAuthToken = options.embeddedHost.getOwnerAuthToken();
+    await brokerIpc.addOrUpdateBinding(recheckedSocket, ownerAuthToken, {
+      binding_id: confirmedBindingId,
+      binding_epoch: bindingEpoch,
+      workspace_id: normalizedWorkspaceId,
+      principal_id: principalId,
+      engine_env_id: "local",
+      engine_project_id: resolvedCwd,
+      engine_thread_id: null,
+      wake_thread_mode: "new_thread",
+      workspace_root: resolvedCwd,
+      provider: options.provider,
+      inbound_policy: "owner_only",
+    });
+    options.assertCurrent();
+
+    if (journalDir) {
+      removePendingLaunchRecord(journalDir, operationId, (options.nowMs ?? Date.now)());
+    }
+
+    return Object.freeze({
+      operationId,
+      principalId,
+      name,
+      bindingId: confirmedBindingId,
+      bindingEpoch,
+      deviceId: normalizedDeviceId,
+      deviceGeneration: brokerStatus.device_generation,
+      provider: options.provider,
+    });
+  } finally {
+    activeNativeLaunchOperations.delete(opLockKey);
+  }
+}

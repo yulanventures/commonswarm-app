@@ -14,6 +14,7 @@
  * Every IPC message is bounded to `<= 64 KiB` (`MAX_WS_FRAME_BYTES`) NDJSON.
  */
 import { spawnSync } from "node:child_process";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, unlinkSync } from "node:fs";
 import { type Server, type Socket, createConnection, createServer } from "node:net";
 import { type DmImageChunkInput, MAX_WS_FRAME_BYTES } from "../bridge/framing.js";
@@ -84,6 +85,25 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   ]),
 );
 
+export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
+  new Set([
+    "update_policy",
+    "approve_control_key",
+    "revoke_control_key_locally",
+    "add_local_binding",
+    "remove_local_binding",
+    "prepare_host_identity_rotation",
+    "commit_host_identity_rotation",
+  ]),
+);
+
+function constantTimeAuthTokenEqual(expected: string, candidate: unknown): boolean {
+  if (typeof candidate !== "string" || candidate.length === 0) return false;
+  const expectedDigest = createHash("sha256").update(expected, "utf8").digest();
+  const candidateDigest = createHash("sha256").update(candidate, "utf8").digest();
+  return timingSafeEqual(expectedDigest, candidateDigest);
+}
+
 export interface BrokerIpcServerOptions {
   readonly broker: HostBroker;
   readonly bridgeSocketPath: string;
@@ -96,6 +116,17 @@ export interface BrokerIpcServerOptions {
    * credentials cannot be verified.
    */
   readonly hardened?: boolean;
+  /**
+   * Optional per-boot protocol-level secret required on all `OWNER_PRIVILEGED_IPC_METHODS`
+   * over `owner.sock`. Used in same-UID embedded desktop mode so unrelated processes under
+   * the user's UID cannot mutate Broker policy, bindings, or approved control keys.
+   */
+  readonly ownerAuthToken?: string;
+  /**
+   * Optional per-boot protocol-level secret required on all `bridge.sock` requests before
+   * dispatching RPCs or subscribing the socket to outbound Broker events.
+   */
+  readonly bridgeAuthToken?: string;
   readonly peerUidVerifier?: PeerUidVerifier;
   readonly socketMode?: number;
 }
@@ -184,6 +215,8 @@ export class BrokerIpcServer {
   private readonly expectedBridgeUid: number | undefined;
   private readonly expectedOwnerUid: number | undefined;
   private readonly hardened: boolean;
+  private readonly ownerAuthToken: string | null;
+  private readonly bridgeAuthToken: string | null;
   private readonly peerUidVerifier: PeerUidVerifier;
   private readonly socketMode: number;
   private bridgeServer: Server | null = null;
@@ -229,12 +262,28 @@ export class BrokerIpcServer {
         400,
       );
     }
+    if (options.ownerAuthToken !== undefined && (typeof options.ownerAuthToken !== "string" || options.ownerAuthToken.length < 32)) {
+      throw new HostBrokerError(
+        "invalid_owner_auth_token",
+        "ownerAuthToken must be a high-entropy string of at least 32 characters.",
+        400,
+      );
+    }
+    if (options.bridgeAuthToken !== undefined && (typeof options.bridgeAuthToken !== "string" || options.bridgeAuthToken.length < 32)) {
+      throw new HostBrokerError(
+        "invalid_bridge_auth_token",
+        "bridgeAuthToken must be a high-entropy string of at least 32 characters.",
+        400,
+      );
+    }
     this.broker = options.broker;
     this.bridgeSocketPath = options.bridgeSocketPath;
     this.ownerSocketPath = options.ownerSocketPath;
     this.expectedBridgeUid = options.expectedBridgeUid;
     this.expectedOwnerUid = options.expectedOwnerUid;
     this.hardened = hardened;
+    this.ownerAuthToken = options.ownerAuthToken ?? null;
+    this.bridgeAuthToken = options.bridgeAuthToken ?? null;
     this.peerUidVerifier = options.peerUidVerifier ?? defaultPeerUidVerifier;
     this.socketMode = socketMode;
   }
@@ -306,7 +355,9 @@ export class BrokerIpcServer {
       this.activeSockets.add(socket);
       socket.on("close", () => this.activeSockets.delete(socket));
       if (role === "bridge") {
-        this.bridgeSockets.add(socket);
+        if (this.bridgeAuthToken === null) {
+          this.bridgeSockets.add(socket);
+        }
         socket.on("close", () => this.bridgeSockets.delete(socket));
       } else {
         socket.on("close", () => this.cleanupOwnerSessionSocket(socket));
@@ -388,6 +439,41 @@ export class BrokerIpcServer {
         },
       });
       return;
+    }
+
+    if (role === "bridge" && this.bridgeAuthToken !== null) {
+      if (!constantTimeAuthTokenEqual(this.bridgeAuthToken, params.bridge_auth_token)) {
+        this.writeResponse(socket, {
+          type: "response",
+          id: reqId,
+          ok: false,
+          error: {
+            code: "bridge_auth_required",
+            message: "Bridge IPC request requires valid protocol-level bridge authorization.",
+            httpStatus: 403,
+          },
+        });
+        return;
+      }
+      if (!socket.destroyed) {
+        this.bridgeSockets.add(socket);
+      }
+    }
+
+    if (role === "owner" && this.ownerAuthToken !== null && OWNER_PRIVILEGED_IPC_METHODS.has(method)) {
+      if (!constantTimeAuthTokenEqual(this.ownerAuthToken, params.owner_auth_token)) {
+        this.writeResponse(socket, {
+          type: "response",
+          id: reqId,
+          ok: false,
+          error: {
+            code: "owner_auth_required",
+            message: `Privileged owner IPC method "${method}" requires protocol-level owner authorization.`,
+            httpStatus: 403,
+          },
+        });
+        return;
+      }
     }
 
     try {
@@ -658,8 +744,15 @@ export class BrokerIpcServer {
   }
 }
 
+export interface BrokerIpcClientOptions {
+  readonly authField?: "owner_auth_token" | "bridge_auth_token";
+  readonly authToken?: string;
+}
+
 export class BrokerIpcClient {
   private readonly socketPath: string;
+  private readonly authField: "owner_auth_token" | "bridge_auth_token" | null;
+  private readonly authToken: string | null;
   private socket: Socket | null = null;
   private seq = 0;
   private buffer = "";
@@ -669,8 +762,10 @@ export class BrokerIpcClient {
   >();
   private readonly eventListeners = new Set<(event: BrokerOutboundEvent) => void>();
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, options: BrokerIpcClientOptions = {}) {
     this.socketPath = socketPath;
+    this.authField = options.authField ?? null;
+    this.authToken = options.authToken ?? null;
   }
 
   onEvent(listener: (event: BrokerOutboundEvent) => void): () => void {
@@ -751,7 +846,11 @@ export class BrokerIpcClient {
       throw new HostBrokerError("ipc_not_connected", "Broker IPC client is not connected.", 503);
     }
     const id = `req-${++this.seq}`;
-    const payload = `${JSON.stringify({ id, method, params })}\n`;
+    const wireParams =
+      this.authField && this.authToken && !(this.authField in params)
+        ? { ...params, [this.authField]: this.authToken }
+        : params;
+    const payload = `${JSON.stringify({ id, method, params: wireParams })}\n`;
     if (Buffer.byteLength(payload, "utf8") > MAX_WS_FRAME_BYTES) {
       throw new HostBrokerError("ipc_frame_too_large", "IPC request exceeds 64 KiB cap.", 413);
     }

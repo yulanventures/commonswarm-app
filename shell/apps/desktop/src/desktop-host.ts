@@ -51,6 +51,9 @@ import {
   parseBeginOAuthPayload,
   parseCommandPayload,
   parseCompleteManualCallbackPayload,
+  parseHostLaunchNativeAgentPayload,
+  parseHostPairLocalPayload,
+  parseHostSetupLocalPayload,
   parseReadPayload,
   parseSessionClosePayload,
   parseSessionOpenPayload,
@@ -78,6 +81,16 @@ import {
   type DesktopRemoteWebSocketFactory,
   type DesktopSessionEvent,
 } from "./session-transport.ts";
+import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
+import {
+  type BrokerOwnerIpcPort,
+  type ConfirmLocalHostActionFn,
+  type DetectedLocalProvider,
+  detectInstalledLocalProviders,
+  launchNativeLocalAgent,
+  pairLocalHostControlKey,
+  setupEmbeddedLocalHost,
+} from "./local-host-onboarding.ts";
 import { isAllowedExternalUrl } from "./window-security.ts";
 
 export interface DesktopAuthStateSnapshot {
@@ -118,6 +131,11 @@ export interface DesktopHostOptions {
   readonly onSessionEvent?: (event: DesktopSessionEvent) => void;
   readonly localBrokerSocketPath?: string | null;
   readonly localBrokerTrustedUid?: number | null;
+  readonly embeddedHost?: EmbeddedHostSupervisor | null;
+  readonly autoStartEmbeddedHost?: boolean;
+  readonly onboardingBrokerIpc?: BrokerOwnerIpcPort;
+  readonly detectLocalProvidersFn?: () => readonly DetectedLocalProvider[];
+  readonly confirmLocalHostAction?: ConfirmLocalHostActionFn;
   readonly remoteSessionWebSocketFactory?: DesktopRemoteWebSocketFactory;
   readonly useBearerAuthHeaderOnUpgrade?: boolean;
   readonly allowInsecureLoopbackRelayForTests?: boolean;
@@ -133,9 +151,14 @@ export class DesktopHost {
   readonly accounts: ShellAccountManager;
   readonly connection: ShellConnectionManager;
   readonly sessionTransport: DesktopSessionTransportManager;
+  readonly embeddedHost: EmbeddedHostSupervisor | null;
   readonly credentials: EncryptedDesktopCredentialStore;
   readonly prefs: DesktopPrefsStore;
 
+  private readonly autoStartEmbeddedHost: boolean;
+  private readonly onboardingBrokerIpc: BrokerOwnerIpcPort | undefined;
+  private readonly detectLocalProvidersFn: () => readonly DetectedLocalProvider[];
+  private readonly confirmLocalHostAction: ConfirmLocalHostActionFn;
   private readonly getMainFrame: () => IpcFrameLike | null;
   private readonly openExternal: (url: string) => Promise<void> | void;
   private readonly clearCachePartition: (() => Promise<void> | void) | null;
@@ -157,6 +180,12 @@ export class DesktopHost {
     this.onStateChanged = options.onStateChanged ?? null;
     this.claimedHttpsCallbackUrl = options.claimedHttpsCallbackUrl ?? null;
     this.allowLoopbackCallback = options.allowLoopbackCallback ?? true;
+    this.embeddedHost = options.embeddedHost ?? null;
+    this.autoStartEmbeddedHost = options.autoStartEmbeddedHost ?? true;
+    this.onboardingBrokerIpc = options.onboardingBrokerIpc;
+    this.detectLocalProvidersFn = options.detectLocalProvidersFn ?? (() => detectInstalledLocalProviders());
+    // Fail closed if no main-process confirmation dialog is wired.
+    this.confirmLocalHostAction = options.confirmLocalHostAction ?? (async () => false);
 
     // Fails closed immediately if safeStorage is unavailable or weak (e.g. Linux basic_text).
     this.credentials = new EncryptedDesktopCredentialStore({
@@ -202,6 +231,11 @@ export class DesktopHost {
       allowInsecureLoopbackForTests:
         options.allowInsecureLoopbackRelayForTests ?? Boolean(options.configOptions?.allowLoopbackHttp),
       localBrokerSocketPath: options.localBrokerSocketPath,
+      ...(this.embeddedHost && options.localBrokerSocketPath === undefined
+        ? {
+            localBrokerSocketPathResolver: () => this.embeddedHost?.getVerifiedOwnerSocketPath() ?? null,
+          }
+        : {}),
       localBrokerTrustedUid: options.localBrokerTrustedUid,
       remoteWebSocketFactory: options.remoteSessionWebSocketFactory,
       useBearerAuthHeaderOnUpgrade: options.useBearerAuthHeaderOnUpgrade,
@@ -215,7 +249,32 @@ export class DesktopHost {
 
   async initialize(): Promise<DesktopAuthStateSnapshot> {
     await this.accounts.restorePersistedAccount();
+    if (this.embeddedHost && this.autoStartEmbeddedHost) {
+      await this.embeddedHost.start();
+    }
     return this.getAuthStateSnapshot();
+  }
+
+  getLocalHostStatus(): DesktopLocalHostStatus {
+    if (this.embeddedHost) {
+      return this.embeddedHost.getStatus();
+    }
+    return Object.freeze({
+      mode: "external",
+      state: "idle",
+      engineBundled: false,
+      bundledEngineSha256: null,
+      appVersion: "0.0.0",
+      deviceId: null,
+      deviceGeneration: null,
+      ownerUserId: null,
+      engineReady: false,
+      brokerReady: false,
+      relayReady: false,
+      upgradeApplied: false,
+      errorCode: null,
+      errorMessage: null,
+    });
   }
 
   getAuthStateSnapshot(): DesktopAuthStateSnapshot {
@@ -532,6 +591,97 @@ export class DesktopHost {
           return { ok: true, data: { closed } };
         }
 
+        case DESKTOP_IPC_CHANNELS.HOST_GET_STATUS: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "host:getStatus");
+          }
+          return { ok: true, data: stripSecretsFromIpcResponse(this.getLocalHostStatus()) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "host:detectProviders");
+          }
+          return {
+            ok: true,
+            data: stripSecretsFromIpcResponse({ providers: this.detectLocalProvidersFn() }),
+          };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL: {
+          const req = parseHostSetupLocalPayload(rawPayload);
+          const pinned = assertAuthoritativeState(this.accounts, req.context);
+          if (!this.embeddedHost) {
+            throw new DesktopIpcSecurityError("local_host_unavailable", "Embedded host runtime is not configured.");
+          }
+          const result = await setupEmbeddedLocalHost({
+            confirmAction: this.confirmLocalHostAction,
+            ...(req.label ? { label: req.label } : {}),
+            userId: pinned.userId,
+            apiUrl: this.config.apiUrl,
+            embeddedHost: this.embeddedHost,
+            transport: {
+              command: (input) => this.connection.command(pinned, input),
+              read: (input) => this.connection.read(pinned, input),
+            },
+            assertCurrent: () => assertPinnedContextCurrent(pinned),
+            ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(result) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_PAIR_LOCAL: {
+          const req = parseHostPairLocalPayload(rawPayload);
+          const pinned = assertAuthoritativeState(this.accounts, req.context);
+          if (!this.embeddedHost) {
+            throw new DesktopIpcSecurityError("local_host_unavailable", "Local host runtime is not configured.");
+          }
+          const result = await pairLocalHostControlKey({
+            confirmAction: this.confirmLocalHostAction,
+            userId: pinned.userId,
+            expectedDeviceId: req.expectedDeviceId,
+            expectedDeviceGeneration: req.expectedDeviceGeneration,
+            expectedIdentityPubEd25519: req.expectedIdentityPubEd25519,
+            keyId: req.keyId,
+            publicKeyP256: req.publicKeyP256,
+            label: req.label,
+            clientKind: req.clientKind,
+            embeddedHost: this.embeddedHost,
+            transport: {
+              command: (input) => this.connection.command(pinned, input),
+              read: (input) => this.connection.read(pinned, input),
+            },
+            assertCurrent: () => assertPinnedContextCurrent(pinned),
+            ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(result) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT: {
+          const req = parseHostLaunchNativeAgentPayload(rawPayload);
+          const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
+          if (!this.embeddedHost) {
+            throw new DesktopIpcSecurityError("local_host_unavailable", "Local host runtime is not configured.");
+          }
+          const result = await launchNativeLocalAgent({
+            confirmAction: this.confirmLocalHostAction,
+            ...(req.operationId ? { operationId: req.operationId } : {}),
+            userId: pinned.userId,
+            workspaceId: req.workspaceId,
+            name: req.name,
+            provider: req.provider,
+            ...(req.cwd ? { cwd: req.cwd } : {}),
+            embeddedHost: this.embeddedHost,
+            transport: {
+              command: (input) => this.connection.command(pinned, input),
+              read: (input) => this.connection.read(pinned, input),
+            },
+            assertCurrent: () => assertPinnedContextCurrent(pinned, req.workspaceId),
+            ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(result) };
+        }
+
         case DESKTOP_IPC_CHANNELS.PREFS_GET: {
           const prefs: DesktopUiPrefs = this.prefs.read();
           return { ok: true, data: prefs };
@@ -566,6 +716,7 @@ export class DesktopHost {
     this.sessionTransport.closeAll("desktop_shutdown");
     await this.closeActiveLoopback();
     await this.connection.disconnect("desktop_shutdown");
+    await this.embeddedHost?.stop();
     this.accounts.destroy();
   }
 }

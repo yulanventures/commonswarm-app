@@ -18,6 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildElectronBuilderConfig } from "../electron-builder.config.mjs";
 import { buildDesktopMain } from "./build.mjs";
+import { stageBundledEngineArtifact } from "./stage-engine.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SHELL_ROOT = resolve(DESKTOP_ROOT, "../..");
@@ -190,6 +191,22 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
     await rm(webDistTarget, { recursive: true, force: true });
     await cp(webDistSource, webDistTarget, { recursive: true });
 
+    const engineDir =
+      options.engineDir ?? (typeof env.CS_DESKTOP_ENGINE_DIR === "string" ? env.CS_DESKTOP_ENGINE_DIR.trim() : "");
+    let stagedEngineDir = null;
+    if (engineDir) {
+      stagedEngineDir = join(options.outDir ?? join(desktopRoot, validated.config.directories.output), "staged-engine");
+      await stageBundledEngineArtifact({
+        engineDir: resolve(engineDir),
+        targetDir: stagedEngineDir,
+        ...(options.enginePinPath ? { enginePinPath: options.enginePinPath } : {}),
+      });
+    }
+
+    const effectiveSigningEnv = stagedEngineDir
+      ? { ...signingEnv, CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir }
+      : signingEnv;
+
     const ebBin = options.electronBuilderBin ?? env.ELECTRON_BUILDER_BIN ?? "electron-builder";
     const ebArgs = options.electronBuilderArgs ?? [
       "--config",
@@ -222,7 +239,7 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
         }
       });
 
-    await runBuilder(ebBin, ebArgs, signingEnv);
+    await runBuilder(ebBin, ebArgs, effectiveSigningEnv);
     return {
       mode: "signed-mac",
       notarizeMode: validated.notarizeMode,

@@ -250,6 +250,9 @@ export async function launchElectronDesktop(options: {
   readonly webDistDir?: string;
   readonly preloadPath?: string;
   readonly publicConfigPath?: string;
+  readonly workerEntryPath?: string;
+  readonly engineDir?: string | null;
+  readonly disableEmbeddedHost?: boolean;
   readonly configOptions?: ValidatePublicShellConfigOptions;
   readonly loadElectron?: () => Promise<DynamicElectronModule>;
 } = {}): Promise<void> {
@@ -326,6 +329,23 @@ export async function launchElectronDesktop(options: {
     createBrowserWindow: (opts) => new electronMod.BrowserWindow(opts),
   };
 
+  const sameDirWorker = resolve(here, "embedded-host-worker.js");
+  const distRootWorker = resolve(here, "..", "..", "..", "..", "embedded-host-worker.js");
+  const workerEntryPath =
+    options.workerEntryPath ??
+    (existsSync(sameDirWorker)
+      ? sameDirWorker
+      : existsSync(distRootWorker)
+        ? distRootWorker
+        : null);
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  const resolvedEngineDir =
+    options.engineDir !== undefined
+      ? options.engineDir
+      : resourcesPath
+        ? join(resourcesPath, "engine")
+        : null;
+
   await startDesktopApplication({
     electron: runtime,
     config: validatedConfig,
@@ -333,6 +353,16 @@ export async function launchElectronDesktop(options: {
     appUrl: `${DESKTOP_APP_ORIGIN}/index.html`,
     preloadPath,
     claimedHttpsCallbackUrl: env.CS_DESKTOP_CLAIMED_CALLBACK_URL?.trim() || null,
+    ...(options.disableEmbeddedHost
+      ? {}
+      : {
+          embeddedHostOptions: {
+            env,
+            engineDir: resolvedEngineDir,
+            workerEntryPath,
+            defaultRelayUrl: env.CS_DESKTOP_RELAY_URL?.trim() || null,
+          },
+        }),
   });
 }
 

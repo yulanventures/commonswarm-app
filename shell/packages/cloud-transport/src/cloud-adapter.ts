@@ -303,6 +303,19 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       }
       return viewResult as T;
     }
+    if (
+      (request.resource === "my_owner_control_keys" || request.resource === "my_host_devices") &&
+      !request.workspaceId
+    ) {
+      const directoryResult = await this.callSwarmReadFunction(pinned, request.resource, {}, accessToken, signal);
+      if (!pinned.isCurrent(request.workspaceId)) {
+        throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after read.");
+      }
+      if (!directoryResult || typeof directoryResult !== "object" || Array.isArray(directoryResult)) {
+        throw new CloudTransportError(502, "malformed_response", `The ${request.resource} read did not answer with an object.`);
+      }
+      return directoryResult as T;
+    }
     // The home overview is a database function, called as the site calls it: every workspace
     // the person is in, with its people, their agents' live state and what needs the person.
     if (request.resource === "home_overview") {
@@ -866,13 +879,21 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
           authorization: `Bearer ${accessToken}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({
-          command_id: request.commandId,
-          client_version: this.clientVersion,
-          workspace_id: request.workspaceId,
-          stream: { kind: "workspace" },
-          command: request.command,
-        }),
+        body: JSON.stringify(
+          request.scope === "account" && !UUID_RE.test(request.workspaceId)
+            ? {
+                command_id: request.commandId,
+                client_version: this.clientVersion,
+                command: request.command,
+              }
+            : {
+                command_id: request.commandId,
+                client_version: this.clientVersion,
+                workspace_id: request.workspaceId,
+                stream: { kind: "workspace" },
+                command: request.command,
+              },
+        ),
       });
 
       const body = await response.json().catch(() => null) as Record<string, unknown> | null;

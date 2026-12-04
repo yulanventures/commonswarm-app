@@ -14,6 +14,12 @@ import {
   type DesktopIpcChannel,
 } from "./constants.ts";
 import { DesktopHost, type DesktopHostOptions } from "./desktop-host.ts";
+import {
+  EmbeddedHostSupervisor,
+  type DesktopLocalHostStatus,
+  type EmbeddedHostSupervisorOptions,
+} from "./embedded-host.ts";
+import { formatLocalHostConfirmationDialog } from "./local-host-onboarding.ts";
 import type { IpcEventLike, IpcFrameLike } from "./ipc-guard.ts";
 import {
   createHardenedWebPreferences,
@@ -32,10 +38,11 @@ export interface ElectronAppRuntimeLike {
     setAsDefaultProtocolClient(scheme: string): boolean;
     requestSingleInstanceLock(): boolean;
     getPath(name: "userData"): string;
+    getVersion?(): string;
     quit(): void;
     on(event: "open-url", listener: (event: { preventDefault(): void }, url: string) => void): void;
     on(event: "second-instance", listener: (_event: unknown, argv: string[]) => void): void;
-    on(event: "before-quit", listener: () => void): void;
+    on(event: "before-quit", listener: (event?: { preventDefault?(): void }) => void): void;
   };
   ipcMain: {
     handle(channel: string, listener: (event: IpcEventLike, payload?: unknown) => Promise<unknown>): void;
@@ -45,6 +52,16 @@ export interface ElectronAppRuntimeLike {
   };
   dialog: {
     showSaveDialog(options: { title: string; defaultPath: string; message: string }): Promise<{ canceled: boolean; filePath?: string }>;
+    showMessageBox?(options: {
+      readonly type?: "none" | "info" | "error" | "question" | "warning";
+      readonly title?: string;
+      readonly message: string;
+      readonly detail?: string;
+      readonly buttons: string[];
+      readonly defaultId?: number;
+      readonly cancelId?: number;
+      readonly noLink?: boolean;
+    }): Promise<{ readonly response: number }>;
   };
   safeStorage: DesktopHostOptions["safeStorage"];
   session: SessionHeadersReceiverLike & {
@@ -73,6 +90,14 @@ export async function startDesktopApplication(options: {
   readonly appUrl?: string;
   readonly preloadPath: string;
   readonly claimedHttpsCallbackUrl?: string | null;
+  readonly embeddedHost?: EmbeddedHostSupervisor | null;
+  readonly embeddedHostOptions?: Omit<
+    EmbeddedHostSupervisorOptions,
+    "stateDir" | "apiUrl" | "anonKey" | "appVersion" | "onStatusChanged"
+  > & {
+    readonly stateDir?: string;
+    readonly appVersion?: string;
+  };
 }): Promise<{ host: DesktopHost }> {
   const { electron } = options;
   if (!electron.app.requestSingleInstanceLock()) {
@@ -89,14 +114,50 @@ export async function startDesktopApplication(options: {
   let mainFrame: IpcFrameLike | null = null;
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
+  let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
+
+  const userDataDir = electron.app.getPath("userData");
+  const embeddedHost =
+    options.embeddedHost !== undefined
+      ? options.embeddedHost
+      : options.embeddedHostOptions
+        ? new EmbeddedHostSupervisor({
+            ...options.embeddedHostOptions,
+            stateDir: options.embeddedHostOptions.stateDir ?? join(userDataDir, "host"),
+            appVersion: options.embeddedHostOptions.appVersion ?? electron.app.getVersion?.() ?? "0.0.0",
+            apiUrl: typeof options.config.apiUrl === "string" ? options.config.apiUrl : "https://api.commonswarm.com",
+            ...(typeof options.config.anonKey === "string" ? { anonKey: options.config.anonKey } : {}),
+            onStatusChanged: (status) => {
+              pushHostStatusToRenderer?.(status);
+            },
+          })
+        : null;
 
   const host = new DesktopHost({
     config: options.config,
     configOptions: options.configOptions,
     safeStorage: electron.safeStorage,
-    dataDir: join(electron.app.getPath("userData"), "commonswarm-shell-v1"),
+    dataDir: join(userDataDir, "commonswarm-shell-v1"),
     trustedOrigins: [appOrigin],
     claimedHttpsCallbackUrl: options.claimedHttpsCallbackUrl,
+    embeddedHost,
+    confirmLocalHostAction: async (request) => {
+      if (typeof electron.dialog.showMessageBox !== "function") {
+        return false;
+      }
+      const formatted = formatLocalHostConfirmationDialog(request);
+      const outcome = await electron.dialog.showMessageBox({
+        type: "question",
+        title: formatted.title,
+        message: formatted.message,
+        detail: formatted.detail,
+        buttons: ["Cancel", formatted.confirmButtonLabel],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      return outcome?.response === 1;
+    },
     getMainFrame: () => mainFrame,
     openExternal: (url) => electron.shell.openExternal(url),
     clearCachePartition: async () => {
@@ -158,8 +219,21 @@ export async function startDesktopApplication(options: {
     if (deepLink) handleDeepLink(deepLink);
   });
 
-  electron.app.on("before-quit", () => {
-    void host.destroy();
+  let shutdownStarted = false;
+  let shutdownCompleted = false;
+  electron.app.on("before-quit", (event) => {
+    if (shutdownCompleted) return;
+    if (event && typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    void host.destroy().finally(() => {
+      shutdownCompleted = true;
+      if (event && typeof event.preventDefault === "function") {
+        electron.app.quit();
+      }
+    });
   });
 
   await host.initialize();
@@ -182,6 +256,7 @@ export async function startDesktopApplication(options: {
     lastActiveLoginId = nextLoginId;
   };
   pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
+  pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
 
   installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
   await win.loadURL(appUrl);

@@ -472,6 +472,141 @@ export function parseSessionClosePayload(raw: unknown): {
   };
 }
 
+export interface ParsedHostSetupLocalPayload {
+  readonly context: DesktopAuthoritativeClaim;
+  readonly label?: string;
+}
+
+export function parseHostSetupLocalPayload(raw: unknown): ParsedHostSetupLocalPayload {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["context", "label"]),
+    "host:setupLocal",
+  );
+  const context = parseAuthoritativeClaim(obj.context);
+  let label: string | undefined;
+  if (obj.label !== undefined) {
+    if (typeof obj.label !== "string" || obj.label.trim().length === 0 || obj.label.trim().length > 80) {
+      throw new DesktopIpcSecurityError("invalid_payload", "host:setupLocal label must be 1 to 80 characters.");
+    }
+    label = obj.label.trim();
+  }
+  return { context, ...(label ? { label } : {}) };
+}
+
+export interface ParsedHostPairLocalPayload {
+  readonly context: DesktopAuthoritativeClaim;
+  readonly expectedDeviceId: string;
+  readonly expectedDeviceGeneration: number;
+  readonly expectedIdentityPubEd25519: string;
+  readonly keyId: string;
+  readonly publicKeyP256: string;
+  readonly label: string;
+  readonly clientKind: "desktop";
+}
+
+export function parseHostPairLocalPayload(raw: unknown): ParsedHostPairLocalPayload {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set([
+      "context",
+      "expectedDeviceId",
+      "expectedDeviceGeneration",
+      "expectedIdentityPubEd25519",
+      "keyId",
+      "publicKeyP256",
+      "label",
+      "clientKind",
+    ]),
+    "host:pairLocal",
+  );
+  const context = parseAuthoritativeClaim(obj.context);
+  if (typeof obj.expectedDeviceId !== "string" || obj.expectedDeviceId.trim().length < 8) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:pairLocal expectedDeviceId is required.");
+  }
+  if (
+    typeof obj.expectedDeviceGeneration !== "number" ||
+    !Number.isSafeInteger(obj.expectedDeviceGeneration) ||
+    obj.expectedDeviceGeneration < 1
+  ) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:pairLocal expectedDeviceGeneration must be >= 1.");
+  }
+  if (typeof obj.expectedIdentityPubEd25519 !== "string" || obj.expectedIdentityPubEd25519.trim().length < 16) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:pairLocal expectedIdentityPubEd25519 is required.");
+  }
+  if (typeof obj.keyId !== "string" || obj.keyId.trim().length < 8) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:pairLocal keyId is required.");
+  }
+  if (typeof obj.publicKeyP256 !== "string" || obj.publicKeyP256.trim().length < 16) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:pairLocal publicKeyP256 is required.");
+  }
+  if (typeof obj.label !== "string" || obj.label.trim().length === 0 || obj.label.trim().length > 80) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:pairLocal label must be 1 to 80 characters.");
+  }
+  if (obj.clientKind !== "desktop") {
+    throw new DesktopIpcSecurityError("invalid_payload", 'host:pairLocal clientKind must be "desktop".');
+  }
+  return {
+    context,
+    expectedDeviceId: obj.expectedDeviceId.trim(),
+    expectedDeviceGeneration: obj.expectedDeviceGeneration,
+    expectedIdentityPubEd25519: obj.expectedIdentityPubEd25519.trim(),
+    keyId: obj.keyId.trim(),
+    publicKeyP256: obj.publicKeyP256.trim(),
+    label: obj.label.trim(),
+    clientKind: "desktop",
+  };
+}
+
+export interface ParsedHostLaunchNativeAgentPayload {
+  readonly context: DesktopAuthoritativeClaim;
+  readonly operationId?: string;
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly provider: string;
+  readonly cwd?: string;
+}
+
+export function parseHostLaunchNativeAgentPayload(raw: unknown): ParsedHostLaunchNativeAgentPayload {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["context", "operationId", "workspaceId", "name", "provider", "cwd"]),
+    "host:launchNativeAgent",
+  );
+  const context = parseAuthoritativeClaim(obj.context);
+  let operationId: string | undefined;
+  if (obj.operationId !== undefined) {
+    if (typeof obj.operationId !== "string" || !UUID_OR_ID_RE.test(obj.operationId.trim())) {
+      throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent operationId must be a valid identifier.");
+    }
+    operationId = obj.operationId.trim();
+  }
+  if (typeof obj.workspaceId !== "string" || obj.workspaceId.trim().length < 8) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent workspaceId is required.");
+  }
+  if (typeof obj.name !== "string" || obj.name.trim().length === 0 || obj.name.trim().length > 80) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent name must be 1 to 80 characters.");
+  }
+  if (typeof obj.provider !== "string" || obj.provider.trim().length === 0 || obj.provider.trim().length > 40) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent provider is required.");
+  }
+  let cwd: string | undefined;
+  if (obj.cwd !== undefined) {
+    if (typeof obj.cwd !== "string" || obj.cwd.trim().length === 0 || obj.cwd.length > 512) {
+      throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent cwd must be a valid path.");
+    }
+    cwd = obj.cwd.trim();
+  }
+  return {
+    context,
+    ...(operationId ? { operationId } : {}),
+    workspaceId: obj.workspaceId.trim(),
+    name: obj.name.trim(),
+    provider: obj.provider.trim(),
+    ...(cwd ? { cwd } : {}),
+  };
+}
+
 /**
  * security review Criterion #1:
  * Scrub any credential/JWT/Bearer/refresh_token artifacts from BOTH IPC response objects

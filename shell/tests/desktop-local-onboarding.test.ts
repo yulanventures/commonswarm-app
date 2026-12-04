@@ -1,0 +1,926 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  DESKTOP_APP_ORIGIN,
+  DESKTOP_IPC_CHANNELS,
+} from "../apps/desktop/src/constants.ts";
+import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
+import type { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
+import {
+  LocalHostOnboardingError,
+  detectInstalledLocalProviders,
+  formatLocalHostConfirmationDialog,
+  launchNativeLocalAgent,
+  pairLocalHostControlKey,
+  setupEmbeddedLocalHost,
+  type BrokerOwnerIpcPort,
+  type LocalHostConfirmationRequest,
+  type OnboardingCommandPort,
+} from "../apps/desktop/src/local-host-onboarding.ts";
+import {
+  detectDesktopOnboardingBridge,
+  ensureDesktopLocalControlKey,
+  pinVerifiedLocalHostIdentity,
+  selectDefaultInstalledProvider,
+  shouldAutoOpenLocalHostOnboarding,
+} from "../apps/web/src/agents/desktop-onboarding.ts";
+import { CloudTransportAdapter } from "../packages/cloud-transport/src/index.ts";
+import { MemoryControlKeyStore, resolveControlKeyScope } from "../packages/session-client/src/index.ts";
+import { generateHostDeviceIdentity } from "../../src/host/broker/crypto.ts";
+import { deriveHostIdentityFingerprints } from "../../src/host/cli/fingerprints.ts";
+
+function makePrivateTempDir(prefix: string): string {
+  const base = existsSync("/private/tmp") ? "/private/tmp" : "/tmp";
+  return mkdtempSync(join(base, prefix));
+}
+
+const USER_ID = "11111111-1111-4111-8111-111111111111";
+const OTHER_USER_ID = "22222222-2222-4222-8222-222222222222";
+const WORKSPACE_ID = "33333333-3333-4333-8333-333333333333";
+
+test("detectInstalledLocalProviders checks executable availability without leaking filesystem paths", () => {
+  const providers = detectInstalledLocalProviders({
+    env: { PATH: "/opt/homebrew/bin:/usr/bin" },
+    userHome: "/home/demo-user",
+    isExecutableFn: (p) => p === "/opt/homebrew/bin/codex" || p === "/home/demo-user/.local/bin/claude",
+  });
+  const byId = new Map(providers.map((p) => [p.id, p]));
+  assert.equal(byId.get("codex")?.installed, true);
+  assert.equal(byId.get("claude")?.installed, true);
+  assert.equal(byId.get("gemini")?.installed, false);
+  assert.equal(selectDefaultInstalledProvider(providers), "codex");
+
+  const serialized = JSON.stringify(providers);
+  assert.equal(serialized.includes("/opt/homebrew"), false);
+  assert.equal(serialized.includes("/home/demo-user"), false);
+});
+
+test("setupEmbeddedLocalHost requires explicit confirmation, embedded mode, exact Ed25519/owner match, and account-generation fencing across awaits", async (t) => {
+  const root = makePrivateTempDir("cs-onb-setup-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const stateDir = join(root, "host-state");
+  let running = false;
+  let capturedDevice: Record<string, unknown> | null = null;
+  let ownerStatusOverride: Partial<{
+    device_id: string;
+    device_generation: number;
+    owner_user_id: string;
+    identity_pubkey_ed25519: string;
+  }> = {};
+
+  const fakeSupervisor = {
+    stateDir,
+    getStatus: () => ({
+      mode: "embedded" as const,
+      state: running ? ("running" as const) : ("needs_setup" as const),
+      engineBundled: true,
+      bundledEngineSha256: "a".repeat(64),
+      appVersion: "0.3.0",
+      deviceId: capturedDevice ? String(capturedDevice.device_id) : null,
+      deviceGeneration: 1,
+      ownerUserId: USER_ID,
+      engineReady: running,
+      brokerReady: running,
+      relayReady: running,
+      upgradeApplied: false,
+      errorCode: null,
+      errorMessage: null,
+    }),
+    start: async () => {
+      running = true;
+      return fakeSupervisor.getStatus();
+    },
+    getVerifiedOwnerSocketPath: () => (running ? join(stateDir, "owner.sock") : null),
+    getOwnerAuthToken: () => "owner-auth-token-" + "b".repeat(32),
+  } as unknown as EmbeddedHostSupervisor;
+
+  let currentGen = 1;
+  const makeAssertCurrent = (expectedGen: number) => () => {
+    if (currentGen !== expectedGen) {
+      throw new Error("stale_context");
+    }
+  };
+
+  let tamperCloudKey = false;
+  const transport: OnboardingCommandPort = {
+    command: async ({ command }) => {
+      assert.equal(command.kind, "enroll_host_device");
+      capturedDevice = {
+        device_id: command.device_id,
+        owner_user_id: USER_ID,
+        label: command.label,
+        device_generation: command.device_generation,
+        identity_pubkey_ed25519: tamperCloudKey
+          ? Buffer.alloc(32, 9).toString("base64")
+          : command.identity_pubkey_ed25519,
+      };
+      return { status: "accepted", ok: true, device: capturedDevice };
+    },
+    read: async () => ({}),
+  };
+
+  const brokerIpc: BrokerOwnerIpcPort = {
+    getStatus: async () => ({
+      device_id: ownerStatusOverride.device_id ?? String(capturedDevice!.device_id),
+      device_generation: ownerStatusOverride.device_generation ?? 1,
+      owner_user_id: ownerStatusOverride.owner_user_id ?? USER_ID,
+      identity_pubkey_ed25519:
+        ownerStatusOverride.identity_pubkey_ed25519 ?? String(capturedDevice!.identity_pubkey_ed25519),
+      identity_sas: "0000:0000",
+      policy: {} as never,
+      bindings: [],
+      trusted_control_keys: [],
+    }),
+    approveControlKey: async () => ({}) as never,
+    addOrUpdateBinding: async () => ({}) as never,
+  };
+
+  const confirmCalls: LocalHostConfirmationRequest[] = [];
+  const acceptConfirm = async (req: LocalHostConfirmationRequest) => {
+    confirmCalls.push(req);
+    return true;
+  };
+  const rejectConfirm = async (req: LocalHostConfirmationRequest) => {
+    confirmCalls.push(req);
+    return false;
+  };
+
+  // 1. Refuses when main-process confirmAction declines (before touching identity/cloud!).
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: rejectConfirm,
+        label: "Declined Mac",
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "confirmation_required",
+  );
+  assert.equal(capturedDevice, null);
+  assert.deepEqual(confirmCalls[0], {
+    kind: "setup_local_host",
+    userId: USER_ID,
+    label: "Declined Mac",
+    apiUrl: "https://api.commonswarm.com",
+  });
+
+  // 1b. Aborts if account changes DURING confirmAction wait!
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: async () => {
+          currentGen = 2;
+          return true;
+        },
+        label: "Race Mac",
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    /stale_context/,
+  );
+  assert.equal(capturedDevice, null);
+  currentGen = 1;
+
+  // 2. Refuses hardened mode.
+  const hardenedSupervisor = {
+    ...fakeSupervisor,
+    getStatus: () => ({ ...fakeSupervisor.getStatus(), mode: "hardened" as const }),
+  } as unknown as EmbeddedHostSupervisor;
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: acceptConfirm,
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: hardenedSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "embedded_mode_required",
+  );
+
+  // 3. Refuses tampered cloud Ed25519 key.
+  tamperCloudKey = true;
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: acceptConfirm,
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "identity_key_mismatch",
+  );
+  tamperCloudKey = false;
+
+  // 4. Aborts if account generation changes during enroll await!
+  const raceTransport: OnboardingCommandPort = {
+    command: async (input) => {
+      const res = await transport.command(input);
+      currentGen = 2; // Account switched mid-flight!
+      return res;
+    },
+    read: async () => ({}),
+  };
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: acceptConfirm,
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: fakeSupervisor,
+        transport: raceTransport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    /stale_context/,
+  );
+  assert.equal(running, false);
+
+  // 5. Refuses mismatched local owner.sock identity!
+  currentGen = 1;
+  ownerStatusOverride = { owner_user_id: OTHER_USER_ID };
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: acceptConfirm,
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "local_endpoint_identity_mismatch",
+  );
+
+  // 6. Honest flow succeeds and returns exact verified Ed25519 + SAS fingerprint.
+  running = false;
+  ownerStatusOverride = {};
+  const result = await setupEmbeddedLocalHost({
+    confirmAction: acceptConfirm,
+    label: "Studio Mac",
+    userId: USER_ID,
+    apiUrl: "https://api.commonswarm.com",
+    embeddedHost: fakeSupervisor,
+    transport,
+    assertCurrent: makeAssertCurrent(1),
+    brokerIpc,
+  });
+  assert.equal(result.label, "Studio Mac");
+  assert.equal(result.ownerUserId, USER_ID);
+  assert.equal(result.deviceGeneration, 1);
+  assert.match(result.identitySasFingerprint, /^[0-9a-f]{4}(:[0-9a-f]{4}){7}$/);
+
+  // 7. Refuses to overwrite an existing enrollment owned by a different cloud account!
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: acceptConfirm,
+        userId: OTHER_USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "account_mismatch",
+  );
+});
+
+test("pairLocalHostControlKey verifies exact cloud/local Ed25519/account identity, active cloud key, and account-generation fencing before approving on owner.sock", async () => {
+  const hostId = generateHostDeviceIdentity({ deviceGeneration: 2 });
+  const keyId = randomUUID();
+  const realKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const otherKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const publicKeyP256 = (realKey.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+  const otherPublicKeyP256 = (otherKey.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+  const ownerAuthToken = randomBytes(32).toString("hex");
+
+  let approvedCalls: Array<{ token: string | null; keyId: string }> = [];
+  let cloudDevices: Array<Record<string, unknown>> = [
+    {
+      device_id: hostId.deviceId,
+      device_generation: hostId.deviceGeneration,
+      owner_user_id: USER_ID,
+      identity_pubkey_ed25519: hostId.identityPubEd25519,
+      revoked_at: null,
+    },
+  ];
+  let cloudKeys: Array<Record<string, unknown>> = [
+    {
+      key_id: keyId,
+      user_id: USER_ID,
+      public_key_p256: publicKeyP256,
+      revoked_at: null,
+    },
+  ];
+  let brokerStatus = {
+    device_id: hostId.deviceId,
+    device_generation: hostId.deviceGeneration,
+    owner_user_id: USER_ID,
+    identity_pubkey_ed25519: hostId.identityPubEd25519,
+    identity_sas: "0000:0000",
+    policy: {} as never,
+    bindings: [],
+    trusted_control_keys: [],
+  };
+
+  const fakeSupervisor = {
+    getVerifiedOwnerSocketPath: () => "/tmp/verified-owner.sock",
+    getOwnerAuthToken: () => ownerAuthToken,
+  } as unknown as EmbeddedHostSupervisor;
+
+  let gen = 1;
+  const transport: OnboardingCommandPort = {
+    command: async () => ({}),
+    read: async ({ resource }) =>
+      resource === "my_host_devices" ? { devices: cloudDevices } : { keys: cloudKeys },
+  };
+  const brokerIpc: BrokerOwnerIpcPort = {
+    getStatus: async () => brokerStatus,
+    approveControlKey: async (_sock, token, key) => {
+      approvedCalls.push({ token, keyId: key.key_id });
+      return { ...key, approved_at: new Date().toISOString(), revoked_at: null };
+    },
+    addOrUpdateBinding: async () => ({}) as never,
+  };
+
+  const pairConfirmRequests: LocalHostConfirmationRequest[] = [];
+  const baseParams = {
+    confirmAction: async (req: LocalHostConfirmationRequest) => {
+      pairConfirmRequests.push(req);
+      return true;
+    },
+    userId: USER_ID,
+    expectedDeviceId: hostId.deviceId,
+    expectedDeviceGeneration: hostId.deviceGeneration,
+    expectedIdentityPubEd25519: hostId.identityPubEd25519,
+    keyId,
+    publicKeyP256,
+    label: "CommonSwarm Desktop",
+    clientKind: "desktop" as const,
+    embeddedHost: fakeSupervisor,
+    transport,
+    assertCurrent: () => {
+      if (gen !== 1) throw new Error("stale_context");
+    },
+    brokerIpc,
+  };
+
+  // 1. Wrong Ed25519 key on local endpoint -> refused, zero approve calls!
+  await assert.rejects(
+    () => pairLocalHostControlKey({ ...baseParams, expectedIdentityPubEd25519: Buffer.alloc(32, 3).toString("base64") }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "local_endpoint_identity_mismatch",
+  );
+  assert.equal(approvedCalls.length, 0);
+
+  // 2. Wrong owner account on local endpoint -> refused!
+  brokerStatus = { ...brokerStatus, owner_user_id: OTHER_USER_ID };
+  await assert.rejects(
+    () => pairLocalHostControlKey(baseParams),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "account_mismatch",
+  );
+  brokerStatus = { ...brokerStatus, owner_user_id: USER_ID };
+
+  // 3. Revoked or mismatched host device in cloud `my_host_devices` -> refused!
+  cloudDevices = [
+    {
+      device_id: hostId.deviceId,
+      device_generation: hostId.deviceGeneration,
+      owner_user_id: USER_ID,
+      identity_pubkey_ed25519: hostId.identityPubEd25519,
+      revoked_at: "2026-12-04T00:00:00Z",
+    },
+  ];
+  await assert.rejects(
+    () => pairLocalHostControlKey(baseParams),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "cloud_host_revoked",
+  );
+  cloudDevices = [
+    {
+      device_id: hostId.deviceId,
+      device_generation: hostId.deviceGeneration,
+      owner_user_id: USER_ID,
+      identity_pubkey_ed25519: hostId.identityPubEd25519,
+      revoked_at: null,
+    },
+  ];
+
+  // 4. Revoked or spoofed control key in cloud -> refused!
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: publicKeyP256, revoked_at: "2026-12-04T00:00:00Z" }];
+  await assert.rejects(
+    () => pairLocalHostControlKey(baseParams),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "control_key_revoked",
+  );
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: otherPublicKeyP256, revoked_at: null }];
+  await assert.rejects(
+    () => pairLocalHostControlKey(baseParams),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "control_key_mismatch",
+  );
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: "wrong-key-bytes", revoked_at: null }];
+  await assert.rejects(
+    () => pairLocalHostControlKey(baseParams),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "control_key_invalid",
+  );
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: publicKeyP256, revoked_at: null }];
+
+  // 5. Account switch mid-flight during cloud key read -> refused BEFORE approveControlKey!
+  const raceTransport: OnboardingCommandPort = {
+    command: async () => ({}),
+    read: async ({ resource }) => {
+      if (resource === "my_host_devices") return { devices: cloudDevices };
+      gen = 2;
+      return { keys: cloudKeys };
+    },
+  };
+  await assert.rejects(
+    () => pairLocalHostControlKey({ ...baseParams, transport: raceTransport }),
+    /stale_context/,
+  );
+  assert.equal(approvedCalls.length, 0);
+
+  // 6. Declined main-process confirmation -> zero approve calls!
+  gen = 1;
+  await assert.rejects(
+    () => pairLocalHostControlKey({ ...baseParams, confirmAction: async () => false }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "confirmation_required",
+  );
+  assert.equal(approvedCalls.length, 0);
+
+  // 7. Broker identity drift DURING confirmation dialog -> refused BEFORE approveControlKey!
+  await assert.rejects(
+    () =>
+      pairLocalHostControlKey({
+        ...baseParams,
+        confirmAction: async () => {
+          brokerStatus = { ...brokerStatus, device_generation: 99 };
+          return true;
+        },
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "local_endpoint_identity_mismatch",
+  );
+  assert.equal(approvedCalls.length, 0);
+  brokerStatus = { ...brokerStatus, device_generation: hostId.deviceGeneration };
+
+  // 8. Honest direct local pairing binds exact host SAS + P-256 SHA-256 in confirmAction and approves with ownerAuthToken!
+  gen = 1;
+  pairConfirmRequests.length = 0;
+  const paired = await pairLocalHostControlKey(baseParams);
+  assert.equal(paired.paired, true);
+  assert.equal(paired.approvedKeyId, keyId.toLowerCase());
+  assert.equal(pairConfirmRequests.length, 1);
+  assert.equal(pairConfirmRequests[0]?.kind, "pair_local_host");
+  if (pairConfirmRequests[0]?.kind === "pair_local_host") {
+    assert.equal(pairConfirmRequests[0].hostSasFingerprint, paired.identitySasFingerprint);
+    assert.equal(pairConfirmRequests[0].keyId, keyId.toLowerCase());
+    assert.match(pairConfirmRequests[0].keyFingerprintSha256, /^[0-9a-f]{64}$/);
+    const dlg = formatLocalHostConfirmationDialog(pairConfirmRequests[0]);
+    assert.equal(dlg.detail.includes(paired.identitySasFingerprint), true);
+    assert.equal(dlg.detail.includes(pairConfirmRequests[0].keyFingerprintSha256), true);
+  }
+  assert.deepEqual(approvedCalls, [{ token: ownerAuthToken, keyId: keyId.toLowerCase() }]);
+});
+
+test("launchNativeLocalAgent validates cwd/provider, enforces main-owned confirmation + account fencing, and resumes retries without duplicating seats", async (t) => {
+  const root = makePrivateTempDir("cs-onb-agent-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const stateDir = join(root, "host-state");
+  mkdirSync(stateDir, { recursive: true });
+  const projectDir = join(root, "project");
+  mkdirSync(projectDir, { recursive: true });
+  const symlinkDir = join(root, "sym-project");
+  symlinkSync(projectDir, symlinkDir);
+
+  const hostId = generateHostDeviceIdentity({ deviceGeneration: 1 });
+  const ownerAuthToken = randomBytes(32).toString("hex");
+  const createdPrincipalId = randomUUID();
+  const commandsSent: Array<{ commandId: string; command: Record<string, unknown> }> = [];
+  const localBindings: Array<{ token: string | null; principalId: string; bindingId: string; provider: string }> = [];
+
+  let failCloudBind = false;
+  let failLocalBind = false;
+
+  const fakeSupervisor = {
+    stateDir,
+    getVerifiedOwnerSocketPath: () => "/tmp/verified-owner.sock",
+    getOwnerAuthToken: () => ownerAuthToken,
+  } as unknown as EmbeddedHostSupervisor;
+
+  const transport: OnboardingCommandPort = {
+    command: async ({ commandId, command }) => {
+      commandsSent.push({ commandId, command: { ...command } });
+      if (command.kind === "create_agent_principal") {
+        return { status: "accepted", ok: true, principal: { principal_id: createdPrincipalId } };
+      }
+      if (command.kind === "bind_agent_thread") {
+        if (failCloudBind) {
+          throw new Error("transient_cloud_bind_failure");
+        }
+        return {
+          status: "accepted",
+          ok: true,
+          binding: { binding_id: command.binding_id, binding_epoch: 1 },
+        };
+      }
+      throw new Error(`Unexpected command ${String(command.kind)}`);
+    },
+    read: async () => ({}),
+  };
+
+  const brokerIpc: BrokerOwnerIpcPort = {
+    getStatus: async () => ({
+      device_id: hostId.deviceId,
+      device_generation: 1,
+      owner_user_id: USER_ID,
+      identity_pubkey_ed25519: hostId.identityPubEd25519,
+      identity_sas: "0000:0000",
+      policy: {} as never,
+      bindings: [],
+      trusted_control_keys: [],
+    }),
+    approveControlKey: async () => ({}) as never,
+    addOrUpdateBinding: async (_sock, token, binding) => {
+      if (failLocalBind) {
+        throw new Error("transient_local_bind_failure");
+      }
+      localBindings.push({
+        token,
+        principalId: binding.principal_id,
+        bindingId: binding.binding_id,
+        provider: binding.provider,
+      });
+      return binding;
+    },
+  };
+
+  const acceptConfirm = async () => true;
+
+  // Refuses symlink cwd and unsupported provider.
+  await assert.rejects(
+    () =>
+      launchNativeLocalAgent({
+        confirmAction: acceptConfirm,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "Builder",
+        provider: "codex",
+        cwd: symlinkDir,
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: () => undefined,
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "invalid_cwd",
+  );
+  await assert.rejects(
+    () =>
+      launchNativeLocalAgent({
+        confirmAction: acceptConfirm,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "Builder",
+        provider: "evil-shell",
+        cwd: projectDir,
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: () => undefined,
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "invalid_provider",
+  );
+
+  // Retry consistency: fail cloud bind on attempt 1, fail local bind on attempt 2, succeed on attempt 3.
+  // Must create EXACTLY ONE agent seat and reuse the exact same bindingId!
+  const operationId = randomUUID();
+  failCloudBind = true;
+  await assert.rejects(
+    () =>
+      launchNativeLocalAgent({
+        confirmAction: acceptConfirm,
+        operationId,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "Dogfood Builder",
+        provider: "codex",
+        cwd: projectDir,
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: () => undefined,
+        brokerIpc,
+      }),
+    /transient_cloud_bind_failure/,
+  );
+  assert.equal(commandsSent.filter((c) => c.command.kind === "create_agent_principal").length, 1);
+
+  // Reusing the same operationId for a different agent target must be refused!
+  await assert.rejects(
+    () =>
+      launchNativeLocalAgent({
+        confirmAction: acceptConfirm,
+        operationId,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "Different Name",
+        provider: "codex",
+        cwd: projectDir,
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: () => undefined,
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "operation_mismatch",
+  );
+
+  // Attempt 2: cloud bind succeeds, local bind fails -> STILL 0 new create_agent_principal calls!
+  failCloudBind = false;
+  failLocalBind = true;
+  await assert.rejects(
+    () =>
+      launchNativeLocalAgent({
+        confirmAction: acceptConfirm,
+        operationId,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "Dogfood Builder",
+        provider: "codex",
+        cwd: projectDir,
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: () => undefined,
+        brokerIpc,
+      }),
+    /transient_local_bind_failure/,
+  );
+  assert.equal(commandsSent.filter((c) => c.command.kind === "create_agent_principal").length, 1);
+  assert.equal(commandsSent.filter((c) => c.command.kind === "bind_agent_thread").length, 2);
+  const firstBindCmd = commandsSent.filter((c) => c.command.kind === "bind_agent_thread")[0]!;
+  const secondBindCmd = commandsSent.filter((c) => c.command.kind === "bind_agent_thread")[1]!;
+  assert.equal(firstBindCmd.commandId, secondBindCmd.commandId);
+  assert.equal(firstBindCmd.command.binding_id, secondBindCmd.command.binding_id);
+
+  // Attempt 3: resumes directly to local bind -> skips BOTH cloud steps, succeeds, and clears journal!
+  failLocalBind = false;
+  const launched = await launchNativeLocalAgent({
+    confirmAction: acceptConfirm,
+    operationId,
+    userId: USER_ID,
+    workspaceId: WORKSPACE_ID,
+    name: "Dogfood Builder",
+    provider: "codex",
+    cwd: projectDir,
+    embeddedHost: fakeSupervisor,
+    transport,
+    assertCurrent: () => undefined,
+    brokerIpc,
+  });
+  assert.equal(launched.operationId, operationId.toLowerCase());
+  assert.equal(launched.principalId, createdPrincipalId.toLowerCase());
+  assert.equal(launched.provider, "codex");
+  assert.equal(commandsSent.filter((c) => c.command.kind === "create_agent_principal").length, 1);
+  assert.equal(commandsSent.filter((c) => c.command.kind === "bind_agent_thread").length, 2);
+  assert.deepEqual(localBindings, [
+    {
+      token: ownerAuthToken,
+      principalId: createdPrincipalId.toLowerCase(),
+      bindingId: launched.bindingId,
+      provider: "codex",
+    },
+  ]);
+
+  // Concurrent same-operation regression: while Call A awaits confirmation, Call B for the same
+  // operationId MUST be rejected with operation_in_progress so two seats can never be created.
+  const concurrentOpId = randomUUID();
+  const seatCountBefore = commandsSent.filter((c) => c.command.kind === "create_agent_principal").length;
+  let releaseConfirm!: (approved: boolean) => void;
+  let confirmCalls = 0;
+  let confirmEntered!: () => void;
+  const confirmEnteredPromise = new Promise<void>((resolve) => {
+    confirmEntered = resolve;
+  });
+
+  const callA = launchNativeLocalAgent({
+    confirmAction: async () => {
+      confirmCalls += 1;
+      confirmEntered();
+      return await new Promise<boolean>((resolve) => {
+        releaseConfirm = resolve;
+      });
+    },
+    operationId: concurrentOpId,
+    userId: USER_ID,
+    workspaceId: WORKSPACE_ID,
+    name: "Concurrent Builder",
+    provider: "codex",
+    cwd: projectDir,
+    embeddedHost: fakeSupervisor,
+    transport,
+    assertCurrent: () => undefined,
+    brokerIpc,
+  });
+
+  await confirmEnteredPromise;
+
+  await assert.rejects(
+    () =>
+      launchNativeLocalAgent({
+        confirmAction: async () => {
+          confirmCalls += 1;
+          return true;
+        },
+        operationId: concurrentOpId,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "Concurrent Builder",
+        provider: "codex",
+        cwd: projectDir,
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: () => undefined,
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "operation_in_progress",
+  );
+
+  releaseConfirm(true);
+  const launchedConcurrent = await callA;
+  assert.equal(launchedConcurrent.operationId, concurrentOpId.toLowerCase());
+  assert.equal(confirmCalls, 1);
+  assert.equal(
+    commandsSent.filter((c) => c.command.kind === "create_agent_principal").length,
+    seatCountBefore + 1,
+  );
+});
+
+test("DesktopHost IPC onboarding channels enforce sender trust + main-owned confirmation and web onboarding helpers pin verified Ed25519 identity", async (t) => {
+  const root = makePrivateTempDir("cs-onb-ipc-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const mainFrame = { url: `${DESKTOP_APP_ORIGIN}/`, top: null as unknown };
+  mainFrame.top = mainFrame;
+
+  const host = new DesktopHost({
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s: string) => Buffer.from(s, "utf8"),
+      decryptString: (b: Buffer) => b.toString("utf8"),
+    },
+    dataDir: join(root, "desktop-data"),
+    platform: "darwin",
+    getMainFrame: () => mainFrame as never,
+    openExternal: () => undefined,
+    detectLocalProvidersFn: () => [
+      { id: "codex", label: "Codex", engineProvider: "codex", installed: true },
+    ],
+  });
+
+  // Untrusted origin refused on HOST_DETECT_PROVIDERS.
+  const evil = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS,
+    { senderFrame: { url: "https://evil.example/", top: mainFrame } } as never,
+    undefined,
+  );
+  assert.equal(evil.ok, false);
+
+  // Trusted frame succeeds on HOST_DETECT_PROVIDERS.
+  const okDetect = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS,
+    { senderFrame: mainFrame } as never,
+    undefined,
+  );
+  assert.equal(okDetect.ok, true);
+
+  // HOST_SETUP_LOCAL rejects renderer-supplied `confirmed` field (confirmation is main-process-owned only!).
+  const forgedConfirm = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL,
+    { senderFrame: mainFrame } as never,
+    { context: { loginId: "l1", workspaceId: null, viewGeneration: 0 }, confirmed: true },
+  );
+  assert.equal(forgedConfirm.ok, false);
+  if (!forgedConfirm.ok) {
+    assert.equal(forgedConfirm.error.code, "unknown_field");
+  }
+
+  // Web onboarding helpers: ensureDesktopLocalControlKey + pinVerifiedLocalHostIdentity + auto-open predicate.
+  const store = new MemoryControlKeyStore();
+  const pinnedCtx = {
+    loginId: "login-1",
+    userId: USER_ID,
+    workspaceId: WORKSPACE_ID,
+    viewGeneration: 1,
+    isCurrent: () => true,
+  };
+  let registeredCloud = false;
+  const keyMeta = await ensureDesktopLocalControlKey({
+    apiUrl: "https://api.commonswarm.com",
+    pinned: pinnedCtx,
+    controlKeyStore: store,
+    connection: {
+      command: async (_p, input) => {
+        assert.equal(input.command.kind, "register_owner_control_key");
+        registeredCloud = true;
+        return { ok: true };
+      },
+    },
+  });
+  assert.equal(registeredCloud, true);
+  assert.equal(keyMeta.clientKind, "desktop");
+
+  const hostIdentity = generateHostDeviceIdentity({ deviceGeneration: 1 });
+  const hostFp = deriveHostIdentityFingerprints(hostIdentity.identityPubEd25519);
+  const pinnedHost = await pinVerifiedLocalHostIdentity({
+    apiUrl: "https://api.commonswarm.com",
+    pinned: pinnedCtx,
+    controlKeyStore: store,
+    setup: {
+      deviceId: hostIdentity.deviceId,
+      deviceGeneration: 1,
+      label: "This Mac",
+      ownerUserId: USER_ID,
+      identityPubEd25519: hostIdentity.identityPubEd25519,
+      identitySasFingerprint: hostFp.sasFingerprint,
+      secretBoxPubX25519: hostIdentity.secretBoxPubX25519,
+      secretBoxPubSig: hostIdentity.secretBoxPubSig,
+      status: {} as never,
+    },
+    pair: {
+      paired: true,
+      deviceId: hostIdentity.deviceId,
+      deviceGeneration: 1,
+      identityPubEd25519: hostIdentity.identityPubEd25519,
+      identitySasFingerprint: hostFp.sasFingerprint,
+      approvedKeyId: keyMeta.keyId,
+    },
+  });
+  const storedPin = await store.getPinnedHost(
+    resolveControlKeyScope("https://api.commonswarm.com", USER_ID),
+    hostIdentity.deviceId,
+  );
+  assert.equal(storedPin?.identityPubEd25519, hostIdentity.identityPubEd25519);
+  assert.equal(storedPin?.identitySasFingerprint, pinnedHost.identitySasFingerprint);
+
+  assert.equal(
+    shouldAutoOpenLocalHostOnboarding(
+      { mode: "embedded", state: "needs_setup", engineBundled: true } as never,
+      false,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldAutoOpenLocalHostOnboarding(
+      { mode: "hardened", state: "needs_setup", engineBundled: true } as never,
+      false,
+    ),
+    false,
+  );
+  assert.equal(detectDesktopOnboardingBridge({}), null);
+
+  // CloudTransportAdapter routes host directory RPCs to /rest/v1/rpc/* with swarm_read profile
+  // and omits workspace_id/stream on account-scoped commands.
+  const seenRequests: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  const adapter = new CloudTransportAdapter({
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    getAccessToken: async () => "test-access-token",
+    fetcher: (async (url: URL | string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      seenRequests.push({ url: String(url), headers, body });
+      return new Response(JSON.stringify({ ok: true, status: "accepted", devices: [], keys: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch,
+  });
+  await adapter.read(pinnedCtx, { resource: "my_host_devices" });
+  await adapter.read(pinnedCtx, { resource: "my_owner_control_keys" });
+  await adapter.command(pinnedCtx, {
+    commandId: randomUUID(),
+    workspaceId: "account",
+    scope: "account",
+    command: { kind: "enroll_host_device" },
+  });
+  assert.equal(seenRequests[0]?.url, "https://api.commonswarm.com/rest/v1/rpc/my_host_devices");
+  assert.equal(seenRequests[0]?.headers["accept-profile"], "swarm_read");
+  assert.equal(seenRequests[1]?.url, "https://api.commonswarm.com/rest/v1/rpc/my_owner_control_keys");
+  assert.equal(seenRequests[2]?.url, "https://api.commonswarm.com/functions/v1/command");
+  assert.equal("workspace_id" in (seenRequests[2]?.body ?? {}), false);
+  assert.equal("stream" in (seenRequests[2]?.body ?? {}), false);
+});

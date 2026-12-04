@@ -24,6 +24,7 @@ const here = resolve(fileURLToPath(new URL(".", import.meta.url)));
 export const PACKAGED_WEB_DIST_DIR = resolve(here, "web-dist");
 export const PACKAGED_PRELOAD_PATH = resolve(here, "preload-entry.cjs");
 export const PACKAGED_PUBLIC_CONFIG_PATH = resolve(here, "public-config.json");
+export const PACKAGED_WORKER_PATH = resolve(here, "embedded-host-worker.js");
 
 const isElectronRuntime =
   typeof process !== "undefined" &&
@@ -56,6 +57,7 @@ export async function launchElectronDesktop(options = {}) {
     webDistDir: PACKAGED_WEB_DIST_DIR,
     preloadPath: PACKAGED_PRELOAD_PATH,
     publicConfigPath: PACKAGED_PUBLIC_CONFIG_PATH,
+    workerEntryPath: PACKAGED_WORKER_PATH,
     ...options,
   });
 }
@@ -70,6 +72,15 @@ if (isElectronRuntime) {
     process.exitCode = 1;
   });
 }
+`;
+
+const WORKER_WRAPPER = `import { runEmbeddedHostWorker } from "./src/host/cli/embedded-worker.js";
+
+runEmbeddedHostWorker().catch((err) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  process.stderr.write(\`CommonSwarm embedded host worker failed: \${msg}\\n\`);
+  process.exit(1);
+});
 `;
 
 const JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
@@ -146,6 +157,7 @@ export async function buildDesktopMain(options = {}) {
 
   await copyFile(join(desktopRoot, "src/preload-entry.cjs"), join(distDir, "preload-entry.cjs"));
   await writeFile(join(distDir, "electron-entry.js"), MAIN_WRAPPER, "utf8");
+  await writeFile(join(distDir, "embedded-host-worker.js"), WORKER_WRAPPER, "utf8");
   let publicConfigPath = null;
   if (bundledPublicConfig) {
     publicConfigPath = join(distDir, "public-config.json");
@@ -154,14 +166,16 @@ export async function buildDesktopMain(options = {}) {
 
   const mainStat = await stat(join(distDir, "electron-entry.js"));
   const preloadStat = await stat(join(distDir, "preload-entry.cjs"));
-  if (!mainStat.isFile() || !preloadStat.isFile()) {
-    throw new Error("Desktop build did not emit dist/electron-entry.js and dist/preload-entry.cjs.");
+  const workerStat = await stat(join(distDir, "embedded-host-worker.js"));
+  if (!mainStat.isFile() || !preloadStat.isFile() || !workerStat.isFile()) {
+    throw new Error("Desktop build did not emit dist/electron-entry.js, dist/preload-entry.cjs, and dist/embedded-host-worker.js.");
   }
 
   return {
     distDir,
     mainEntryPath: join(distDir, "electron-entry.js"),
     preloadPath: join(distDir, "preload-entry.cjs"),
+    workerEntryPath: join(distDir, "embedded-host-worker.js"),
     publicConfigPath,
   };
 }

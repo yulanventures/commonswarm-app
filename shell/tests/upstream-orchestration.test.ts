@@ -10,6 +10,15 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
 } from "../packages/upstream-orchestration/src/index.ts";
+import {
+  DESKTOP_READINESS_PROOF_PATH,
+  decodeDesktopBackendBootstrap,
+  deriveDesktopBootstrapToken,
+  deriveDesktopReadinessProof,
+  verifyDesktopBootstrapToken,
+  verifyDesktopReadinessProof,
+} from "../packages/upstream-orchestration/src/desktop.ts";
+import { msg, useGT } from "../apps/web/src/upstream-shims/_modules/gt-react.tsx";
 
 function makeBaseProjection(threadId = "thr-opt2-1"): OrchestrationV2ThreadProjection {
   return {
@@ -280,4 +289,52 @@ test("mirrored Effect Schema OrchestrationV2Command decodes native upstream comm
       createdAt: "2026-12-02T12:00:01.000Z",
     }),
   );
+});
+
+test("mirrored upstream desktop bootstrap contract, readiness proof, and rotating bootstrap token validate cleanly", async () => {
+  const valid = decodeDesktopBackendBootstrap({
+    mode: "desktop",
+    noBrowser: true,
+    port: 3774,
+    host: "127.0.0.1",
+    desktopBootstrapToken: "bootstrap-tok",
+    desktopBootstrapSecret: "bootstrap-secret",
+    desktopReadinessSecret: "readiness-secret",
+    tailscaleServeEnabled: false,
+    tailscaleServePort: 443,
+  });
+  assert.equal(valid.mode, "desktop");
+  assert.equal(valid.tailscaleServeEnabled, false);
+  assert.equal(valid.tailscaleServePort, 443);
+
+  assert.throws(() =>
+    decodeDesktopBackendBootstrap({
+      mode: "desktop",
+      noBrowser: true,
+      port: 3774,
+      host: "127.0.0.1",
+      desktopBootstrapToken: "bootstrap-tok",
+      tailscaleServeEnabled: false,
+      tailscaleServePort: 0,
+    }),
+  );
+
+  assert.equal(DESKTOP_READINESS_PROOF_PATH, "/.well-known/t3/desktop-readiness");
+  const proof = await deriveDesktopReadinessProof("readiness-secret", "challenge-123");
+  assert.equal(await verifyDesktopReadinessProof("readiness-secret", "challenge-123", proof), true);
+  assert.equal(await verifyDesktopReadinessProof("wrong-secret", "challenge-123", proof), false);
+
+  const nowMs = Date.UTC(2026, 11, 4, 16, 0, 0);
+  const token = await deriveDesktopBootstrapToken("bootstrap-secret", nowMs);
+  assert.equal(await verifyDesktopBootstrapToken("bootstrap-secret", token, nowMs), true);
+  assert.equal(await verifyDesktopBootstrapToken("wrong-secret", token, nowMs), false);
+});
+
+test("gt-react shim supports plain strings, tagged templates, and curried options", () => {
+  const gt = useGT();
+  assert.equal(gt("Hello {name}", { name: "world", $context: "greeting" }), "Hello world");
+  assert.equal(gt`Sidebar`, "Sidebar");
+  assert.equal(gt`Item ${42}`, "Item 42");
+  assert.equal(gt({ context: "button, closes the dialog" })`Close`, "Close");
+  assert.equal(msg({ context: "label" })`Save`, "Save");
 });

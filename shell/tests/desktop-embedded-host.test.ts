@@ -1,0 +1,774 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import {
+  DESKTOP_APP_ORIGIN,
+  DESKTOP_IPC_CHANNELS,
+} from "../apps/desktop/src/constants.ts";
+import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
+import {
+  EmbeddedHostSupervisor,
+  defaultReadBootId,
+  defaultReadProcessIdentity,
+  resolveDesktopHostMode,
+  verifyPersistedProcessMatches,
+} from "../apps/desktop/src/embedded-host.ts";
+import afterPack, { auditPackedDesktopBundle } from "../apps/desktop/scripts/after-pack.mjs";
+import { stageBundledEngineArtifact } from "../apps/desktop/scripts/stage-engine.mjs";
+import {
+  DESKTOP_READINESS_PROOF_PATH,
+  decodeDesktopBackendBootstrap,
+  deriveDesktopBootstrapToken as upstreamDeriveBootstrapToken,
+  deriveDesktopReadinessProof as upstreamDeriveReadinessProof,
+  verifyDesktopBootstrapToken as upstreamVerifyBootstrapToken,
+  verifyDesktopReadinessProof as upstreamVerifyReadinessProof,
+} from "../packages/upstream-orchestration/src/desktop.ts";
+import {
+  buildBundledEngineSpawnSpec,
+  deriveDesktopBootstrapToken,
+  deriveDesktopReadinessProof,
+} from "../../src/host/engine-adapter/embedded-launcher.ts";
+import {
+  generateHostDeviceIdentity,
+} from "../../src/host/broker/crypto.ts";
+import {
+  ensureHostStateDir,
+  resolveHostStatePaths,
+  writeHostEnrollmentFile,
+  writeHostIdentityFile,
+} from "../../src/host/cli/state.ts";
+
+function makePrivateTempDir(prefix: string): string {
+  const base = existsSync("/private/tmp") ? "/private/tmp" : "/tmp";
+  return mkdtempSync(join(base, prefix));
+}
+
+function sha256Hex(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function readEnginePin(): { pinnedCommit: string; upstreamRepository: string; upstreamLicense: string } {
+  const pinPath = resolve(import.meta.dirname, "../../deploy/host-engine/engine-pin.json");
+  return JSON.parse(readFileSync(pinPath, "utf8")) as {
+    pinnedCommit: string;
+    upstreamRepository: string;
+    upstreamLicense: string;
+  };
+}
+
+function writePinnedFakeEngineArtifact(
+  dir: string,
+  options: {
+    pinnedCommit?: string;
+    upstreamRepository?: string;
+    entryCode?: string;
+    includeSourceMap?: boolean;
+  } = {},
+): { entryPath: string; artifactSha256: string } {
+  const pin = readEnginePin();
+  const bundleDir = join(dir, "bundle");
+  mkdirSync(bundleDir, { recursive: true });
+  const entryCode = options.entryCode ?? "process.exit(0);\n";
+  const entryPath = join(bundleDir, "bin.mjs");
+  writeFileSync(entryPath, entryCode, "utf8");
+
+  const files: Record<string, string> = {
+    "bundle/bin.mjs": sha256Hex(entryCode),
+  };
+  if (options.includeSourceMap) {
+    const mapText = '{"version":3,"sources":[]}\n';
+    writeFileSync(join(bundleDir, "bin.mjs.map"), mapText, "utf8");
+    files["bundle/bin.mjs.map"] = sha256Hex(mapText);
+  }
+  const artifactSha256 = sha256Hex(JSON.stringify(files));
+  writeFileSync(
+    join(dir, "engine-artifact-manifest.json"),
+    `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        upstreamRepository: options.upstreamRepository ?? pin.upstreamRepository,
+        pinnedCommit: options.pinnedCommit ?? pin.pinnedCommit,
+        listenHost: "127.0.0.1",
+        listenPort: 3774,
+        artifactSha256,
+        files,
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  return { entryPath, artifactSha256 };
+}
+
+function seedEnrolledHostState(stateDir: string, ownerUserId = "11111111-1111-4111-8111-111111111111"): {
+  deviceId: string;
+  deviceGeneration: number;
+  policyPath: string;
+} {
+  ensureHostStateDir(stateDir);
+  const paths = resolveHostStatePaths(stateDir);
+  const identity = generateHostDeviceIdentity("22222222-2222-4222-8222-222222222222", 1);
+  writeHostIdentityFile(paths, identity);
+  writeHostEnrollmentFile(paths, {
+    schema_version: 1,
+    device_id: identity.deviceId,
+    device_generation: identity.deviceGeneration,
+    owner_user_id: ownerUserId,
+    label: "Test Mac",
+    api_url: "https://api.commonswarm.com",
+    relay_url: "wss://relay.commonswarm.com/relay/v1",
+    enrolled_at: "2026-12-04T16:00:00.000Z",
+    control_key_epoch: 1,
+  });
+  writeFileSync(paths.policyPath, '{"schema_version":1,"preserve_marker":"keep-me"}\n', { mode: 0o600 });
+  return { deviceId: identity.deviceId, deviceGeneration: identity.deviceGeneration, policyPath: paths.policyPath };
+}
+
+test("embedded launcher FD-3 bootstrap envelope and HMAC proofs match mirrored upstream contracts bit-for-bit", async (t) => {
+  const root = makePrivateTempDir("cs-desk-parity-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const entryPath = join(root, "bin.mjs");
+  writeFileSync(entryPath, "console.log('ok');\n", "utf8");
+  const readinessSecret = randomBytes(32).toString("hex");
+  const bootstrapSecret = randomBytes(32).toString("hex");
+  const nowMs = Date.UTC(2026, 11, 4, 16, 0, 0);
+
+  const spec = buildBundledEngineSpawnSpec({
+    nodeExecPath: process.execPath,
+    engineEntryPath: entryPath,
+    engineHome: join(root, "engine-home"),
+    port: 44123,
+    readinessSecret,
+    bootstrapSecret,
+    nowMs,
+    userHome: join(root, "home"),
+  });
+
+  // Exact upstream Effect Schema validation!
+  const decoded = decodeDesktopBackendBootstrap(JSON.parse(spec.bootstrapEnvelopeJson));
+  assert.equal(decoded.mode, "desktop");
+  assert.equal(decoded.noBrowser, true);
+  assert.equal(decoded.host, "127.0.0.1");
+  assert.equal(decoded.port, 44123);
+  assert.equal(decoded.tailscaleServeEnabled, false);
+  assert.equal(decoded.tailscaleServePort, 443);
+  assert.equal(decoded.desktopReadinessSecret, readinessSecret);
+  assert.equal(decoded.desktopBootstrapSecret, bootstrapSecret);
+
+  // Bit-for-bit HMAC parity with mirrored upstream shared helpers.
+  const localProof = deriveDesktopReadinessProof(readinessSecret, "nonce-xyz");
+  const upstreamProof = await upstreamDeriveReadinessProof(readinessSecret, "nonce-xyz");
+  assert.equal(localProof, upstreamProof);
+  assert.equal(await upstreamVerifyReadinessProof(readinessSecret, "nonce-xyz", localProof), true);
+
+  const localToken = deriveDesktopBootstrapToken(bootstrapSecret, nowMs);
+  const upstreamToken = await upstreamDeriveBootstrapToken(bootstrapSecret, nowMs);
+  assert.equal(localToken, upstreamToken);
+  assert.equal(await upstreamVerifyBootstrapToken(bootstrapSecret, localToken, nowMs), true);
+  assert.equal(decoded.desktopBootstrapToken, upstreamToken);
+});
+
+test("resolveDesktopHostMode fails closed on unverified explicit socket or detected hardened install and never downgrades to embedded", () => {
+  // 1. Explicit socket env failing verification -> external error, zero downgrade.
+  const badExternal = resolveDesktopHostMode({
+    env: { CS_HOST_OWNER_SOCKET: "/tmp/nonexistent-owner.sock" },
+    existsFn: () => false,
+    readInstalledBrokerUidFn: () => null,
+    resolveSecureSocketFn: () => null,
+  });
+  assert.equal(badExternal.mode, "external");
+  assert.equal(badExternal.verifiedSocketPath, null);
+  assert.equal(badExternal.errorCode, "external_socket_unverified");
+
+  // 2. Explicit socket env passing verification -> external verified.
+  const goodExternal = resolveDesktopHostMode({
+    env: { CS_HOST_OWNER_SOCKET: "/var/run/custom-owner.sock" },
+    existsFn: () => false,
+    readInstalledBrokerUidFn: () => null,
+    resolveSecureSocketFn: (p) => p,
+  });
+  assert.equal(goodExternal.mode, "external");
+  assert.equal(goodExternal.verifiedSocketPath, "/var/run/custom-owner.sock");
+  assert.equal(goodExternal.errorCode, null);
+
+  // 3. Hardened install detected (via PF stamp UID or /opt/commonswarm socket) failing verification -> hardened error, zero downgrade.
+  const badHardened = resolveDesktopHostMode({
+    env: {},
+    platform: "darwin",
+    existsFn: () => true,
+    readInstalledBrokerUidFn: () => 502,
+    resolveSecureSocketFn: () => null,
+  });
+  assert.equal(badHardened.mode, "hardened");
+  assert.equal(badHardened.verifiedSocketPath, null);
+  assert.equal(badHardened.errorCode, "hardened_host_unverified");
+
+  // 4. Hardened install detected via CS_HOST_BROKER_UID without socket -> hardened error, zero downgrade.
+  const badHardenedUidOnly = resolveDesktopHostMode({
+    env: { CS_HOST_BROKER_UID: "502" },
+    platform: "darwin",
+    existsFn: () => false,
+    readInstalledBrokerUidFn: () => null,
+    resolveSecureSocketFn: () => null,
+  });
+  assert.equal(badHardenedUidOnly.mode, "hardened");
+  assert.equal(badHardenedUidOnly.errorCode, "hardened_host_unverified");
+
+  // 5. Genuine absence of both explicit env and hardened install -> embedded.
+  const embedded = resolveDesktopHostMode({
+    env: {},
+    platform: "darwin",
+    existsFn: () => false,
+    readInstalledBrokerUidFn: () => null,
+    resolveSecureSocketFn: () => null,
+  });
+  assert.equal(embedded.mode, "embedded");
+  assert.equal(embedded.errorCode, null);
+});
+
+test("EmbeddedHostSupervisor enforces per-state-dir lock, upgrade replacement, orphan cleanup, separated broker/bridge workers, clean stop, and zero secret leak in status", async (t) => {
+  const root = makePrivateTempDir("cs-desk-sup-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const stateDir = join(root, "host-state");
+  const seeded = seedEnrolledHostState(stateDir);
+  const engineDir = join(root, "engine");
+  const brokerPayloadCapture = join(root, "broker-bootstrap.json");
+  const bridgePayloadCapture = join(root, "bridge-bootstrap.json");
+
+  // Real child fake engine that reads FD 3, serves readiness proof + /oauth/token on 127.0.0.1:<port>.
+  const fakeEngineCode = `import { readFileSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+const env = JSON.parse(readFileSync(3, "utf8"));
+const server = createServer((req, res) => {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  if (req.method === "GET" && url.pathname === ${JSON.stringify(DESKTOP_READINESS_PROOF_PATH)}) {
+    const ch = url.searchParams.get("challenge") ?? "";
+    const proof = createHmac("sha256", env.desktopReadinessSecret).update("t3-desktop-readiness:" + ch).digest("hex");
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end(proof);
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/oauth/token") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+      if (params.get("subject_token") !== env.desktopBootstrapToken) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        access_token: "eng_live_" + randomBytes(16).toString("hex"),
+        token_type: "Bearer",
+        issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        expires_in: 3600,
+        scope: "orchestration:read orchestration:operate",
+      }));
+    });
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(env.port, "127.0.0.1");
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+`;
+  const { artifactSha256 } = writePinnedFakeEngineArtifact(engineDir, { entryCode: fakeEngineCode });
+
+  // Fake separated worker script for --role broker and --role bridge.
+  const workerPath = join(root, "fake-worker.mjs");
+  writeFileSync(
+    workerPath,
+    `import { readFileSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+const role = process.argv[process.argv.indexOf("--role") + 1];
+const bootstrap = JSON.parse(readFileSync(0, "utf8"));
+if (role === "broker") {
+  writeFileSync(${JSON.stringify(brokerPayloadCapture)}, JSON.stringify(bootstrap));
+  const ownerSock = join(bootstrap.stateDir, "owner.sock");
+  const bridgeSock = join(bootstrap.stateDir, "bridge.sock");
+  try { rmSync(ownerSock, { force: true }); } catch {}
+  try { rmSync(bridgeSock, { force: true }); } catch {}
+  const srv = createServer();
+  srv.listen(ownerSock, () => {
+    chmodSync(ownerSock, 0o600);
+    process.stdout.write(JSON.stringify({ status: "running", role: "broker", pid: process.pid, ownerSocketPath: ownerSock, bridgeSocketPath: bridgeSock, brokerReady: true }) + "\\n");
+  });
+  process.on("SIGTERM", () => srv.close(() => process.exit(0)));
+} else if (role === "bridge") {
+  writeFileSync(${JSON.stringify(bridgePayloadCapture)}, JSON.stringify(bootstrap));
+  process.stdout.write(JSON.stringify({ status: "running", role: "bridge", pid: process.pid, relayReady: true }) + "\\n");
+  setInterval(() => {}, 10000);
+  process.on("SIGTERM", () => process.exit(0));
+}
+`,
+    "utf8",
+  );
+
+  // Plant a verified same-boot orphan child in `.managed-pids.json` (with exact bootId + startTime + commandHint)
+  // to prove verified orphan cleanup works while unverified/recycled PIDs are never signaled!
+  const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000); // cs-test-orphan-marker"], {
+    stdio: "ignore",
+  });
+  assert.ok(orphan.pid && orphan.pid > 1);
+  t.after(() => {
+    try {
+      process.kill(orphan.pid!, "SIGKILL");
+    } catch {
+      // already dead
+    }
+  });
+  const currentBootId = defaultReadBootId();
+  const orphanIdentity = defaultReadProcessIdentity(orphan.pid);
+  assert.ok(currentBootId && orphanIdentity);
+  writeFileSync(
+    join(stateDir, ".managed-pids.json"),
+    JSON.stringify({
+      version: 1,
+      supervisorPid: 999999,
+      instanceId: "dead-prev",
+      bootId: currentBootId,
+      children: [
+        {
+          role: "engine",
+          pid: orphan.pid,
+          startedAtMs: Date.now() - 10_000,
+          bootId: currentBootId,
+          processStartTime: orphanIdentity.startTime,
+          commandHint: "cs-test-orphan-marker",
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  // Seed prior runtime-version.json (0.2.0) to verify upgrade replacement preserves identity & policy!
+  writeFileSync(
+    join(stateDir, "runtime-version.json"),
+    JSON.stringify({
+      version: 1,
+      appVersion: "0.2.0",
+      engineSha256: "0".repeat(64),
+      pinnedCommit: "0".repeat(40),
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    }),
+    { mode: 0o600 },
+  );
+
+  const supervisor = new EmbeddedHostSupervisor({
+    stateDir,
+    appVersion: "0.3.0",
+    apiUrl: "https://api.commonswarm.com",
+    engineDir,
+    expectedEngineCommit: readEnginePin().pinnedCommit,
+    workerEntryPath: workerPath,
+    nodeExecPath: process.execPath,
+    runAsNode: false,
+    userHome: join(root, "fake-home"),
+    env: { PATH: process.env.PATH },
+    platform: "darwin",
+    existsFn: (p) => (p.startsWith("/opt/commonswarm") ? false : existsSync(p)),
+    readInstalledBrokerUidFn: () => null,
+    startupTimeoutMs: 10_000,
+  });
+
+  const status = await supervisor.start();
+  t.after(async () => {
+    await supervisor.stop();
+  });
+
+  assert.equal(status.mode, "embedded");
+  assert.equal(status.state, "running");
+  assert.equal(status.engineBundled, true);
+  assert.equal(status.bundledEngineSha256, artifactSha256);
+  assert.equal(status.deviceId, seeded.deviceId);
+  assert.equal(status.engineReady, true);
+  assert.equal(status.brokerReady, true);
+  assert.equal(status.relayReady, true);
+  assert.equal(status.upgradeApplied, true);
+
+  // Orphan process was cleaned up!
+  let orphanAlive = true;
+  try {
+    process.kill(orphan.pid, 0);
+  } catch {
+    orphanAlive = false;
+  }
+  assert.equal(orphanAlive, false);
+
+  // Upgrade preserved existing identity & policy!
+  const policyAfter = JSON.parse(readFileSync(seeded.policyPath, "utf8")) as Record<string, unknown>;
+  assert.equal(policyAfter.preserve_marker, "keep-me");
+  const versionAfter = JSON.parse(readFileSync(join(stateDir, "runtime-version.json"), "utf8")) as Record<string, unknown>;
+  assert.equal(versionAfter.appVersion, "0.3.0");
+  assert.equal(versionAfter.engineSha256, artifactSha256);
+
+  // Broker and Bridge separation: Bridge receives ZERO engineToken, ownerAuthToken, or stateDir!
+  const brokerBoot = JSON.parse(readFileSync(brokerPayloadCapture, "utf8")) as Record<string, unknown>;
+  const bridgeBoot = JSON.parse(readFileSync(bridgePayloadCapture, "utf8")) as Record<string, unknown>;
+  assert.equal(typeof brokerBoot.engineToken, "string");
+  assert.equal(typeof brokerBoot.ownerAuthToken, "string");
+  assert.equal(typeof brokerBoot.bridgeAuthToken, "string");
+  assert.equal(bridgeBoot.bridgeAuthToken, brokerBoot.bridgeAuthToken);
+  assert.equal("engineToken" in bridgeBoot, false);
+  assert.equal("ownerAuthToken" in bridgeBoot, false);
+  assert.equal("stateDir" in bridgeBoot, false);
+  assert.equal("engineHome" in bridgeBoot, false);
+
+  // Status snapshot contains zero secrets!
+  const statusJson = JSON.stringify(status);
+  assert.equal(statusJson.includes(String(brokerBoot.engineToken)), false);
+  assert.equal(statusJson.includes(String(brokerBoot.ownerAuthToken)), false);
+  assert.equal(statusJson.includes(String(brokerBoot.bridgeAuthToken)), false);
+
+  // Same-version concurrent second supervisor fails closed with host_lock_held!
+  const contending = new EmbeddedHostSupervisor({
+    stateDir,
+    appVersion: "0.3.0",
+    apiUrl: "https://api.commonswarm.com",
+    engineDir,
+    expectedEngineCommit: readEnginePin().pinnedCommit,
+    workerEntryPath: workerPath,
+    nodeExecPath: process.execPath,
+    runAsNode: false,
+    userHome: join(root, "fake-home"),
+    env: { PATH: process.env.PATH },
+    platform: "darwin",
+    existsFn: (p) => (p.startsWith("/opt/commonswarm") ? false : existsSync(p)),
+    readInstalledBrokerUidFn: () => null,
+    allowReplaceOlderVersion: false,
+    isPidAliveFn: () => true,
+  });
+  // Write a simulated live other-PID lock to test active-lock contention (same PID is ignored by lockAlive).
+  const activeLockPath = join(stateDir, ".supervisor.lock");
+  const prevLock = JSON.parse(readFileSync(activeLockPath, "utf8")) as Record<string, unknown>;
+  writeFileSync(activeLockPath, JSON.stringify({ ...prevLock, pid: process.pid + 9999 }), { mode: 0o600 });
+  const contendedStatus = await contending.start();
+  assert.equal(contendedStatus.state, "error");
+  assert.equal(contendedStatus.errorCode, "host_lock_held");
+  // Restore original lock so stop() releases it cleanly.
+  writeFileSync(activeLockPath, JSON.stringify(prevLock), { mode: 0o600 });
+
+  // Clean stop terminates children and removes lock + managed-pids.
+  const stopped = await supervisor.stop();
+  assert.equal(stopped.state, "stopped");
+  assert.equal(supervisor.getOwnerAuthToken(), null);
+  assert.equal(existsSync(activeLockPath), false);
+  assert.equal(existsSync(join(stateDir, ".managed-pids.json")), false);
+});
+
+test("DesktopHost HOST_GET_STATUS enforces sender trust and exposes zero secrets or signing access to renderer", async (t) => {
+  const root = makePrivateTempDir("cs-desk-ipc-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const mainFrame = { url: `${DESKTOP_APP_ORIGIN}/`, top: null as unknown };
+  mainFrame.top = mainFrame;
+
+  const fakeSupervisor = {
+    getStatus: () => ({
+      mode: "embedded" as const,
+      state: "needs_setup" as const,
+      engineBundled: true,
+      bundledEngineSha256: "a".repeat(64),
+      appVersion: "0.3.0",
+      deviceId: null,
+      deviceGeneration: null,
+      ownerUserId: null,
+      engineReady: false,
+      brokerReady: false,
+      relayReady: false,
+      upgradeApplied: false,
+      errorCode: null,
+      errorMessage: null,
+    }),
+    getVerifiedOwnerSocketPath: () => null,
+    getOwnerAuthToken: () => "super-secret-owner-token-must-never-leak",
+  } as unknown as EmbeddedHostSupervisor;
+
+  const host = new DesktopHost({
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s: string) => Buffer.from(s, "utf8"),
+      decryptString: (b: Buffer) => b.toString("utf8"),
+    },
+    dataDir: join(root, "desktop-data"),
+    platform: "darwin",
+    getMainFrame: () => mainFrame as never,
+    openExternal: () => undefined,
+    embeddedHost: fakeSupervisor,
+  });
+
+  // Untrusted origin is rejected.
+  const evilRes = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_GET_STATUS,
+    { senderFrame: { url: "https://evil.example/", top: mainFrame } } as never,
+    undefined,
+  );
+  assert.equal(evilRes.ok, false);
+
+  // Trusted top-level app:// frame receives sanitized status with zero secrets.
+  const okRes = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_GET_STATUS,
+    { senderFrame: mainFrame } as never,
+    undefined,
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(JSON.stringify(okRes).includes("super-secret-owner-token"), false);
+  if (okRes.ok) {
+    const data = okRes.data as Record<string, unknown>;
+    assert.equal(data.mode, "embedded");
+    assert.equal(data.state, "needs_setup");
+    assert.equal(data.engineBundled, true);
+  }
+});
+
+test("stageBundledEngineArtifact and after-pack audit extraResources/engine alongside ASAR and reject tampering, pin drift, maps, and unmanifested files", async (t) => {
+  const root = makePrivateTempDir("cs-desk-stage-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const srcEngine = join(root, "src-engine");
+  writePinnedFakeEngineArtifact(srcEngine, { includeSourceMap: true });
+
+  const appOutDir = join(root, "app-out");
+  const stagedEngine = join(appOutDir, "CommonSwarm.app", "Contents", "Resources", "engine");
+
+  const staged = await stageBundledEngineArtifact({
+    engineDir: srcEngine,
+    targetDir: stagedEngine,
+  });
+  assert.equal(staged.strippedSourceMaps, 1);
+  assert.equal(staged.shippedFileCount, 1);
+  assert.equal(existsSync(join(stagedEngine, "bundle", "bin.mjs.map")), false);
+
+  // Clean extraResources/engine passes afterPack audit!
+  const cleanAudit = await auditPackedDesktopBundle(appOutDir);
+  assert.equal(cleanAudit.ok, true);
+  assert.equal(cleanAudit.engineDirsAudited, 1);
+
+  // Default afterPack hook copies CS_DESKTOP_STAGED_ENGINE_DIR verbatim into macOS Contents/Resources/engine and audits it.
+  const hookAppOutDir = join(root, "hook-app-out");
+  mkdirSync(join(hookAppOutDir, "CommonSwarm.app", "Contents", "Resources"), { recursive: true });
+  const prevEnv = process.env.CS_DESKTOP_STAGED_ENGINE_DIR;
+  process.env.CS_DESKTOP_STAGED_ENGINE_DIR = stagedEngine;
+  try {
+    await afterPack({ appOutDir: hookAppOutDir });
+    assert.equal(
+      existsSync(join(hookAppOutDir, "CommonSwarm.app", "Contents", "Resources", "engine", "bundle", "bin.mjs")),
+      true,
+    );
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.CS_DESKTOP_STAGED_ENGINE_DIR;
+    } else {
+      process.env.CS_DESKTOP_STAGED_ENGINE_DIR = prevEnv;
+    }
+  }
+
+  // Tampering with bundle/bin.mjs inside extraResources/engine fails afterPack audit!
+  writeFileSync(join(stagedEngine, "bundle", "bin.mjs"), "console.log('tampered');\n", "utf8");
+  await assert.rejects(() => auditPackedDesktopBundle(appOutDir), /engine_digest_mismatch/);
+
+  // Re-stage clean, then inject an unmanifested file inside extraResources/engine -> fails!
+  await stageBundledEngineArtifact({ engineDir: srcEngine, targetDir: stagedEngine });
+  writeFileSync(join(stagedEngine, "bundle", "extra.js"), "console.log('smuggled');\n", "utf8");
+  await assert.rejects(() => auditPackedDesktopBundle(appOutDir), /engine_unmanifested_file/);
+
+  // Re-stage clean, then inject a service_role JWT inside extraResources/engine -> fails!
+  await stageBundledEngineArtifact({ engineDir: srcEngine, targetDir: stagedEngine });
+  const fakeServiceJwt =
+    "eyJhbGciOiJIUzI1NiJ9." +
+    Buffer.from(JSON.stringify({ role: "service_role" })).toString("base64url") +
+    ".signature";
+  writeFileSync(join(stagedEngine, "bundle", "bin.mjs"), `const x = "${fakeServiceJwt}";\n`, "utf8");
+  await assert.rejects(() => auditPackedDesktopBundle(appOutDir), /service_role_jwt/);
+
+  // Staging refuses non-pinned commit!
+  const wrongCommitEngine = join(root, "wrong-commit");
+  writePinnedFakeEngineArtifact(wrongCommitEngine, {
+    pinnedCommit: "1111111111111111111111111111111111111111",
+  });
+  await assert.rejects(
+    () => stageBundledEngineArtifact({ engineDir: wrongCommitEngine, targetDir: join(root, "out-bad") }),
+    /does not match pinned commit/,
+  );
+
+  // Staging refuses symlinked file inside engine artifact!
+  const symlinkEngine = join(root, "symlink-engine");
+  writePinnedFakeEngineArtifact(symlinkEngine);
+  const outsideFile = join(root, "outside.mjs");
+  writeFileSync(outsideFile, "process.exit(0);\n", "utf8");
+  rmSync(join(symlinkEngine, "bundle", "bin.mjs"));
+  symlinkSync(outsideFile, join(symlinkEngine, "bundle", "bin.mjs"));
+  await assert.rejects(
+    () => stageBundledEngineArtifact({ engineDir: symlinkEngine, targetDir: join(root, "out-sym") }),
+    /regular non-symlink file/,
+  );
+});
+
+test("orphan cleanup never signals unverifiable, post-reboot, or recycled PIDs before SIGTERM or SIGKILL", async (t) => {
+  const root = makePrivateTempDir("cs-desk-pid-reuse-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. Direct unit check of verifyPersistedProcessMatches.
+  const baseTarget = {
+    pid: 42424,
+    bootId: "darwin:1700000000",
+    processStartTime: "Thu Dec  4 10:00:00 2026",
+    commandHint: "--role broker",
+  };
+  assert.equal(
+    verifyPersistedProcessMatches(baseTarget, "darwin:1700000000", () => ({
+      pid: 42424,
+      startTime: "Thu Dec  4 10:00:00 2026",
+      command: "/Applications/CommonSwarm.app/Contents/MacOS/CommonSwarm worker.js --role broker",
+    })),
+    true,
+  );
+  // Post-reboot mismatch -> false!
+  assert.equal(
+    verifyPersistedProcessMatches(baseTarget, "darwin:1700099999", () => ({
+      pid: 42424,
+      startTime: "Thu Dec  4 10:00:00 2026",
+      command: "worker.js --role broker",
+    })),
+    false,
+  );
+  // PID reuse with different startTime -> false!
+  assert.equal(
+    verifyPersistedProcessMatches(baseTarget, "darwin:1700000000", () => ({
+      pid: 42424,
+      startTime: "Thu Dec  4 10:05:00 2026",
+      command: "worker.js --role broker",
+    })),
+    false,
+  );
+  // PID reuse with unrelated command -> false!
+  assert.equal(
+    verifyPersistedProcessMatches(baseTarget, "darwin:1700000000", () => ({
+      pid: 42424,
+      startTime: "Thu Dec  4 10:00:00 2026",
+      command: "/usr/bin/ssh-agent -l",
+    })),
+    false,
+  );
+  // Unverifiable (missing startTime / missing bootId / unreadable ps) -> false!
+  assert.equal(verifyPersistedProcessMatches({ pid: 42424 }, "darwin:1700000000", () => null), false);
+  assert.equal(verifyPersistedProcessMatches(baseTarget, null, () => null), false);
+
+  // 2. End-to-end supervisor startup: plant 4 stale records in .managed-pids.json:
+  //    - pid 50001: different bootId (post-reboot) -> must NEVER be signaled
+  //    - pid 50002: missing processStartTime/commandHint -> must NEVER be signaled
+  //    - pid 50003: recycled PID with unrelated command -> must NEVER be signaled
+  //    - pid 50004: matches before SIGTERM, then recycled to unrelated process before SIGKILL -> ONLY SIGTERM, NEVER SIGKILL!
+  const stateDir = join(root, "host-state");
+  seedEnrolledHostState(stateDir);
+  const engineDir = join(root, "engine");
+  writePinnedFakeEngineArtifact(engineDir);
+  writeFileSync(
+    join(stateDir, ".managed-pids.json"),
+    JSON.stringify({
+      version: 1,
+      supervisorPid: 999999,
+      instanceId: "old",
+      bootId: "darwin:1700000000",
+      children: [
+        {
+          role: "engine",
+          pid: 50001,
+          startedAtMs: 1,
+          bootId: "darwin:1699999999",
+          processStartTime: "Thu Dec  4 09:00:00 2026",
+          commandHint: "bin.mjs",
+        },
+        {
+          role: "broker",
+          pid: 50002,
+          startedAtMs: 1,
+        },
+        {
+          role: "bridge",
+          pid: 50003,
+          startedAtMs: 1,
+          bootId: "darwin:1700000000",
+          processStartTime: "Thu Dec  4 09:00:00 2026",
+          commandHint: "--role bridge",
+        },
+        {
+          role: "broker",
+          pid: 50004,
+          startedAtMs: 1,
+          bootId: "darwin:1700000000",
+          processStartTime: "Thu Dec  4 09:00:00 2026",
+          commandHint: "--role broker",
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+
+  const signalsSent: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+  let pid50004Termed = false;
+  const supervisor = new EmbeddedHostSupervisor({
+    stateDir,
+    appVersion: "0.3.0",
+    apiUrl: "https://api.commonswarm.com",
+    engineDir,
+    expectedEngineCommit: readEnginePin().pinnedCommit,
+    workerEntryPath: join(root, "missing-worker.mjs"),
+    nodeExecPath: process.execPath,
+    runAsNode: false,
+    userHome: join(root, "fake-home"),
+    env: { PATH: process.env.PATH },
+    platform: "darwin",
+    existsFn: (p) => (p.startsWith("/opt/commonswarm") ? false : existsSync(p)),
+    readInstalledBrokerUidFn: () => null,
+    shutdownGraceMs: 100,
+    startupTimeoutMs: 500,
+    readBootIdFn: () => "darwin:1700000000",
+    readProcessIdentityFn: (pid) => {
+      if (pid === 50001) return { pid, startTime: "Thu Dec  4 09:00:00 2026", command: "bin.mjs" };
+      if (pid === 50002) return { pid, startTime: "Thu Dec  4 09:00:00 2026", command: "/Applications/Notes.app" };
+      if (pid === 50003) return { pid, startTime: "Thu Dec  4 09:10:00 2026", command: "/usr/bin/unrelated" };
+      if (pid === 50004) {
+        return pid50004Termed
+          ? { pid, startTime: "Thu Dec  4 10:42:00 2026", command: "/Applications/Safari.app" }
+          : { pid, startTime: "Thu Dec  4 09:00:00 2026", command: "worker.js --role broker" };
+      }
+      return null;
+    },
+    killPidFn: (pid, signal) => {
+      signalsSent.push({ pid, signal });
+      if (pid === 50004 && signal === "SIGTERM") {
+        pid50004Termed = true;
+      }
+    },
+  });
+
+  // Startup will acquire the lock, run cleanupOrphanedPids, then fail later because fake engine exits 0.
+  await supervisor.start();
+  await supervisor.stop();
+
+  assert.deepEqual(signalsSent, [{ pid: 50004, signal: "SIGTERM" }]);
+});

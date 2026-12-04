@@ -160,6 +160,23 @@
   gap: 6px;
 }
 
+[data-slot="channel-access-section"] + [data-slot="channel-access-section"] {
+  margin-top: 14px;
+}
+
+[data-slot="channel-access-heading"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+[data-slot="channel-access-count"] {
+  color: var(--cs-color-ink-subtle);
+  font-size: var(--cs-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
 [data-slot="channel-access-rows"] {
   margin: 0;
   padding: 0;

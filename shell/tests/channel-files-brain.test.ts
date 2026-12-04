@@ -1717,3 +1717,33 @@ test("ChannelContextPane/App refresh files lazily on Brain/Files open and Compos
   assert.ok(agentDmCss.includes('[data-slot="agent-composer-actions"] [data-agent-send]'));
   assert.ok(agentDmCss.includes("border-radius: calc(var(--cs-radius-composer) - 8px)"));
 });
+
+test("resolveChannelAccessLists hides removed agent UUIDs and revoked humans while splitting In/Not in channel cleanly", async () => {
+  const { resolveChannelAccessLists } = await import("../packages/runtime/src/channel-access.ts");
+  const resolved = resolveChannelAccessLists({
+    channelMembers: [
+      { channelId: OPEN_CHANNEL_ID, kind: "agent", id: "054027f8-207d-4336-9476-1572c6511652", isManager: false },
+      { channelId: OPEN_CHANNEL_ID, kind: "agent", id: AGENT_BUILDER, isManager: false },
+      { channelId: OPEN_CHANNEL_ID, kind: "user", id: "deadbeef-0000-4000-8000-000000000000", isManager: false },
+      { channelId: OPEN_CHANNEL_ID, kind: "user", id: USER_OWNER, isManager: true },
+    ],
+    agents: [
+      { principalId: AGENT_BUILDER, name: "CommonSwarm Lead", ownerUserId: USER_OWNER, transport: "local", turnOnly: false } as never,
+      { principalId: AGENT_REVIEWER, name: "ChartingAlpha Lead", ownerUserId: USER_OWNER, transport: "local", turnOnly: false } as never,
+    ],
+    members: [
+      { userId: USER_OWNER, displayName: "Owner", role: "admin", revokedAt: null } as never,
+      { userId: "deadbeef-0000-4000-8000-000000000000", displayName: "Former", role: "member", revokedAt: "2026-12-01T00:00:00Z" } as never,
+    ],
+  });
+
+  assert.deepEqual(resolved.admittedAgents, [{ id: AGENT_BUILDER, name: "CommonSwarm Lead" }]);
+  assert.deepEqual(resolved.availableAgents.map((a) => a.principalId), [AGENT_REVIEWER]);
+  assert.deepEqual(resolved.admittedHumans, [{ id: USER_OWNER, name: "Owner", isManager: true }]);
+  assert.deepEqual(resolved.availableHumans, []);
+
+  const pane = readFileSync(new URL("../apps/web/src/chat/ChannelContextPane.tsx", import.meta.url), "utf8");
+  assert.ok(pane.includes("In #{channel.slug}"));
+  assert.ok(pane.includes("Not in #{channel.slug}"));
+  assert.ok(pane.includes("resolveChannelAccessLists"));
+});

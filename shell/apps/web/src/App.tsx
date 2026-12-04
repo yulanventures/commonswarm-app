@@ -47,6 +47,12 @@ import { InvitationsView } from "./invitations/InvitationsView.tsx";
 import { LocalExecutionPane, hasAnyLocalExecutionCapability } from "./components/LocalExecutionPane.tsx";
 import { AddAgentDialog } from "./agents/AddAgentDialog.tsx";
 import type { LocalAcpAgentKind } from "./agents/acp-onboarding.ts";
+import {
+  detectDesktopOnboardingBridge,
+  shouldAutoOpenLocalHostOnboarding,
+  type DesktopLocalHostStatusSnapshot,
+} from "./agents/desktop-onboarding.ts";
+import { LocalHostSetupDialog } from "./agents/LocalHostSetupDialog.tsx";
 import { AgentsView } from "./agents/AgentsView.tsx";
 import { SettingsView } from "./settings/SettingsView.tsx";
 import type { HostPairingControls } from "./settings/HostPairingSection.tsx";
@@ -238,6 +244,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   const [addAgentInitialAcpKind, setAddAgentInitialAcpKind] = useState<LocalAcpAgentKind | null>(null);
   const [beaconStore, setBeaconStore] = useState<WorkspaceStatusBeaconStore | null>(null);
   const [sessionRegistry, setSessionRegistry] = useState<OwnerSessionRegistry | null>(null);
+  const refreshHostDirectoryRef = useRef<(() => void) | null>(null);
   const initialLoginIdRef = useRef<string | null>(state.activeAccount?.loginId ?? null);
   const autoRestoredLoginRef = useRef<string | null>(null);
   const pendingWorkspaceRestoreRef = useRef<PendingWorkspaceOverlayRestore | null>(null);
@@ -512,6 +519,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
       });
     };
 
+    refreshHostDirectoryRef.current = refreshHostDirectory;
     refreshHostDirectory();
     const onVisibility = () => {
       if (document.visibilityState === "visible") refreshHostDirectory();
@@ -519,6 +527,9 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
+      if (refreshHostDirectoryRef.current === refreshHostDirectory) {
+        refreshHostDirectoryRef.current = null;
+      }
       document.removeEventListener("visibilitychange", onVisibility);
       unsubscribeAccount();
       abortController.abort();
@@ -544,6 +555,42 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   const place = `${contextKey}:${state.section}`;
   if (stay.current.place !== place) stay.current = { place, n: stay.current.n + 1 };
   const [addAgentAt, setAddAgentAt] = useState<number | null>(null);
+  const [localHostSetupOpen, setLocalHostSetupOpen] = useState(false);
+  const [localHostSetupDismissed, setLocalHostSetupDismissed] = useState(false);
+  const [localHostStatus, setLocalHostStatus] = useState<DesktopLocalHostStatusSnapshot | null>(null);
+  const desktopOnboardingBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
+
+  useEffect(() => {
+    if (!desktopOnboardingBridge) return;
+    let active = true;
+    void desktopOnboardingBridge.getLocalHostStatus().then((res) => {
+      if (active && res.ok) setLocalHostStatus(res.data);
+    });
+    const unsub = desktopOnboardingBridge.onLocalHostStatusChanged((next) => {
+      if (active) setLocalHostStatus(next);
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [desktopOnboardingBridge]);
+
+  useEffect(() => {
+    if (
+      desktopOnboardingBridge &&
+      state.activeAccount &&
+      state.activeWorkspaceId &&
+      shouldAutoOpenLocalHostOnboarding(localHostStatus, localHostSetupDismissed)
+    ) {
+      setLocalHostSetupOpen(true);
+    }
+  }, [
+    desktopOnboardingBridge,
+    state.activeAccount,
+    state.activeWorkspaceId,
+    localHostStatus,
+    localHostSetupDismissed,
+  ]);
   const fileUploadOpenerRef = useRef<(() => void) | null>(null);
   const brainNewPageOpenerRef = useRef<(() => void) | null>(null);
   const [fileUploading, setFileUploading] = useState(false);
@@ -1347,9 +1394,21 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
               ) : null}
             </div>
           ) : state.section === "roster" && state.listsLoaded && state.activeWorkspaceId ? (
-            <Button tone="secondary" size="sm" data-add-agent-open="" onClick={() => setAddAgentAt(stay.current.n)}>
-              Add agent
-            </Button>
+            <div data-slot="roster-header-actions">
+              {desktopOnboardingBridge && localHostStatus?.mode === "embedded" && localHostStatus.engineBundled ? (
+                <Button
+                  tone="primary"
+                  size="sm"
+                  data-local-host-setup-open=""
+                  onClick={() => setLocalHostSetupOpen(true)}
+                >
+                  {localHostStatus.state === "running" ? "New local agent" : "Set up this Mac"}
+                </Button>
+              ) : null}
+              <Button tone="secondary" size="sm" data-add-agent-open="" onClick={() => setAddAgentAt(stay.current.n)}>
+                Add agent
+              </Button>
+            </div>
           ) : state.section === "files" && state.listsLoaded && state.activeWorkspaceId && !didNotLoad("files") ? (
             <Button
               tone="secondary"
@@ -1689,6 +1748,36 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
           return runtime.controller.retryFailedReads({ except: ["overview"] });
         }}
       />
+
+      {desktopOnboardingBridge && runtime.config ? (
+        <LocalHostSetupDialog
+          open={localHostSetupOpen && Boolean(state.activeAccount) && Boolean(state.activeWorkspaceId)}
+          onClose={() => {
+            setLocalHostSetupOpen(false);
+            setLocalHostSetupDismissed(true);
+          }}
+          bridge={desktopOnboardingBridge}
+          status={localHostStatus}
+          apiUrl={runtime.config.apiUrl}
+          workspaceId={state.activeWorkspaceId}
+          pinActiveContext={() => runtime.accounts.pinContext()}
+          controlKeyStore={runtime.controlKeyStore ?? null}
+          connection={runtime.connection}
+          onRefreshDirectory={async () => {
+            await sessionRegistry?.refreshLocalSecurityState();
+            refreshHostDirectoryRef.current?.();
+            await runtime.controller.refreshPeople();
+          }}
+          onAgentLaunched={async () => {
+            await runtime.controller.refreshPeople();
+            await sessionRegistry?.refreshLocalSecurityState();
+            refreshHostDirectoryRef.current?.();
+            if (sectionKeepsOverviewLive(sectionRef.current)) {
+              void runtime.controller.refreshOverview();
+            }
+          }}
+        />
+      ) : null}
 
       <AddAgentDialog
         open={addAgentAt === stay.current.n && state.section === "roster"}

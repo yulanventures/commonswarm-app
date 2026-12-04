@@ -232,3 +232,78 @@ export function channelLeadOptions(
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((seat) => ({ ...seat, admitted: admittedIds.has(seat.principalId) }));
 }
+
+export interface AdmittedChannelAgent {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface AdmittedChannelHuman {
+  readonly id: string;
+  readonly name: string;
+  readonly isManager: boolean;
+}
+
+export interface ResolvedChannelAccessLists {
+  readonly admittedAgents: readonly AdmittedChannelAgent[];
+  readonly availableAgents: readonly AgentSeatRecord[];
+  readonly admittedHumans: readonly AdmittedChannelHuman[];
+  readonly availableHumans: readonly WorkspaceMemberRecord[];
+}
+
+/**
+ * Splits live workspace agents and people into admitted ("In #<channel>") and available
+ * ("Not in #<channel>") lists, omitting stale/removed agent or revoked-user rows whose
+ * IDs are no longer in the live roster so raw UUIDs never appear in the channel panel.
+ */
+export function resolveChannelAccessLists(input: {
+  readonly channelMembers: readonly ChannelMemberRecord[];
+  readonly agents: readonly AgentSeatRecord[];
+  readonly members: readonly WorkspaceMemberRecord[];
+}): ResolvedChannelAccessLists {
+  const { channelMembers, agents, members } = input;
+  const liveAgentsById = new Map(agents.map((a) => [a.principalId.toLowerCase(), a]));
+  const admittedAgentIds = new Set<string>();
+  const admittedAgents: AdmittedChannelAgent[] = [];
+
+  for (const entry of channelMembers) {
+    if (entry.kind !== "agent") continue;
+    const key = entry.id.toLowerCase();
+    if (admittedAgentIds.has(key)) continue;
+    admittedAgentIds.add(key);
+    const live = liveAgentsById.get(key);
+    if (live) {
+      admittedAgents.push({ id: live.principalId, name: live.name });
+    }
+  }
+  admittedAgents.sort((a, b) => a.name.localeCompare(b.name));
+
+  const availableAgents = agents
+    .filter((agent) => !admittedAgentIds.has(agent.principalId.toLowerCase()))
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const liveHumans = members
+    .filter((m) => m.revokedAt === null)
+    .slice()
+    .sort((a, b) => a.displayName.localeCompare(b.displayName));
+  const liveHumansById = new Map(liveHumans.map((m) => [m.userId.toLowerCase(), m]));
+  const admittedUserIds = new Set<string>();
+  const admittedHumans: AdmittedChannelHuman[] = [];
+
+  for (const entry of channelMembers) {
+    if (entry.kind !== "user") continue;
+    const key = entry.id.toLowerCase();
+    if (admittedUserIds.has(key)) continue;
+    admittedUserIds.add(key);
+    const live = liveHumansById.get(key);
+    if (live) {
+      admittedHumans.push({ id: live.userId, name: live.displayName, isManager: entry.isManager });
+    }
+  }
+  admittedHumans.sort((a, b) => a.name.localeCompare(b.name));
+
+  const availableHumans = liveHumans.filter((m) => !admittedUserIds.has(m.userId.toLowerCase()));
+
+  return { admittedAgents, availableAgents, admittedHumans, availableHumans };
+}

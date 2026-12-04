@@ -20,6 +20,7 @@ import { buildElectronBuilderConfig } from "../electron-builder.config.mjs";
 import { auditPackedDesktopBundle } from "./after-pack.mjs";
 import { packDirectoryToAsar } from "./asar-util.mjs";
 import { buildDesktopMain } from "./build.mjs";
+import { stageBundledEngineArtifact } from "./stage-engine.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SHELL_ROOT = resolve(DESKTOP_ROOT, "../..");
@@ -48,8 +49,26 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
   await rm(webDistTarget, { recursive: true, force: true });
   await cp(webDistSource, webDistTarget, { recursive: true });
 
-  // 3. Validate unsigned electron-builder config.
-  const config = buildElectronBuilderConfig({ ...process.env, CS_DESKTOP_SIGN: "0" });
+  // 3. Optionally verify & stage a pinned local engine artifact into extraResources/engine.
+  const engineDir =
+    options.engineDir ?? (typeof process.env.CS_DESKTOP_ENGINE_DIR === "string" ? process.env.CS_DESKTOP_ENGINE_DIR.trim() : "");
+  let stagedEngine = null;
+  let stagedEngineDir = null;
+  if (engineDir) {
+    stagedEngineDir = join(releaseOutDir, "staged-engine");
+    stagedEngine = await stageBundledEngineArtifact({
+      engineDir: resolve(engineDir),
+      targetDir: stagedEngineDir,
+      ...(options.enginePinPath ? { enginePinPath: options.enginePinPath } : {}),
+    });
+  }
+
+  // 4. Validate unsigned electron-builder config.
+  const config = buildElectronBuilderConfig({
+    ...process.env,
+    CS_DESKTOP_SIGN: "0",
+    ...(stagedEngineDir ? { CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir } : {}),
+  });
   if (config.mac.identity !== null || config.dmg.sign !== false || config.publish !== null) {
     throw new Error("Unsigned desktop packaging config violated unsigned/no-publish defaults.");
   }
@@ -79,19 +98,23 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
         ...process.env,
         CS_DESKTOP_SIGN: "0",
         CS_DESKTOP_NOTARIZE: "0",
+        ...(stagedEngineDir ? { CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir } : {}),
       },
     });
     return {
       mode: "electron-builder",
       config,
+      stagedEngine,
       outputDir: options.outDir ?? join(desktopRoot, config.directories.output),
     };
   }
 
   // 4b. Lightweight staging + ASAR verification (no 120 MB Electron binary download required).
-  await rm(releaseOutDir, { recursive: true, force: true });
   const appPayloadDir = join(releaseOutDir, "app-payload");
-  const packedResourcesDir = join(releaseOutDir, "packed/resources");
+  const packedDir = join(releaseOutDir, "packed");
+  const packedResourcesDir = join(packedDir, "resources");
+  await rm(appPayloadDir, { recursive: true, force: true });
+  await rm(packedDir, { recursive: true, force: true });
   await mkdir(appPayloadDir, { recursive: true });
   await mkdir(packedResourcesDir, { recursive: true });
 
@@ -101,15 +124,21 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
   const asarPath = join(packedResourcesDir, "app.asar");
   const asarStats = await packDirectoryToAsar(appPayloadDir, asarPath);
 
-  // 5. Run the real `afterPack` security audit on the assembled `packed/` directory (including `app.asar`).
-  const audit = await auditPackedDesktopBundle(join(releaseOutDir, "packed"));
+  if (stagedEngineDir) {
+    await cp(stagedEngineDir, join(packedResourcesDir, "engine"), { recursive: true });
+  }
+
+  // 5. Run the real `afterPack` security audit on the assembled `packed/` directory (including `app.asar` and `resources/engine`).
+  const audit = await auditPackedDesktopBundle(packedDir);
 
   return {
     mode: "stage-asar",
     config,
     mainEntryPath: join(appPayloadDir, pkgJson.main),
     preloadPath: join(appPayloadDir, "dist/preload-entry.cjs"),
+    workerEntryPath: join(appPayloadDir, "dist/embedded-host-worker.js"),
     webDistDir: join(appPayloadDir, "dist/web-dist"),
+    stagedEngine,
     asarPath,
     asarStats,
     audit,
@@ -124,12 +153,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const platformFlag = argv.includes("--linux") ? "--linux" : argv.includes("--mac") ? "--mac" : undefined;
   const evIdx = argv.indexOf("--electron-version");
   const electronVersion = evIdx >= 0 ? argv[evIdx + 1] : undefined;
+  const engIdx = argv.indexOf("--engine-dir");
+  const engineDir = engIdx >= 0 ? argv[engIdx + 1] : undefined;
 
   const result = await assembleUnsignedDesktopPackage({
     useElectronBuilder,
     dirOnly,
     platformFlag,
     electronVersion,
+    ...(engineDir ? { engineDir } : {}),
   });
   if (result.mode === "electron-builder") {
     console.log(`Built genuine unsigned Electron artifact via electron-builder in ${result.outputDir}`);

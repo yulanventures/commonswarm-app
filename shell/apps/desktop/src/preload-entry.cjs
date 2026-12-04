@@ -20,6 +20,11 @@ const CHANNELS = Object.freeze({
   SESSION_OPEN: "commonswarm:session:open",
   SESSION_SEND: "commonswarm:session:send",
   SESSION_CLOSE: "commonswarm:session:close",
+  HOST_GET_STATUS: "commonswarm:host:getStatus",
+  HOST_DETECT_PROVIDERS: "commonswarm:host:detectProviders",
+  HOST_SETUP_LOCAL: "commonswarm:host:setupLocal",
+  HOST_PAIR_LOCAL: "commonswarm:host:pairLocal",
+  HOST_LAUNCH_NATIVE_AGENT: "commonswarm:host:launchNativeAgent",
   PREFS_GET: "commonswarm:prefs:get",
   PREFS_SET: "commonswarm:prefs:set",
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
@@ -27,6 +32,7 @@ const CHANNELS = Object.freeze({
 
 const STATE_CHANGED_EVENT = "commonswarm:event:stateChanged";
 const SESSION_EVENT = "commonswarm:event:sessionEvent";
+const HOST_STATUS_CHANGED_EVENT = "commonswarm:event:hostStatusChanged";
 
 function buildBridge(ipcRenderer) {
   return Object.freeze({
@@ -51,6 +57,18 @@ function buildBridge(ipcRenderer) {
       ipcRenderer.on(SESSION_EVENT, wrapped);
       return () => ipcRenderer.removeListener(SESSION_EVENT, wrapped);
     },
+    getLocalHostStatus: () => ipcRenderer.invoke(CHANNELS.HOST_GET_STATUS),
+    onLocalHostStatusChanged: (listener) => {
+      const wrapped = (_event, data) => {
+        listener(data);
+      };
+      ipcRenderer.on(HOST_STATUS_CHANGED_EVENT, wrapped);
+      return () => ipcRenderer.removeListener(HOST_STATUS_CHANGED_EVENT, wrapped);
+    },
+    detectLocalProviders: () => ipcRenderer.invoke(CHANNELS.HOST_DETECT_PROVIDERS),
+    setupLocalHost: (input) => ipcRenderer.invoke(CHANNELS.HOST_SETUP_LOCAL, input),
+    pairLocalHost: (input) => ipcRenderer.invoke(CHANNELS.HOST_PAIR_LOCAL, input),
+    launchNativeAgent: (input) => ipcRenderer.invoke(CHANNELS.HOST_LAUNCH_NATIVE_AGENT, input),
     getPrefs: () => ipcRenderer.invoke(CHANNELS.PREFS_GET),
     setPrefs: (patch) => ipcRenderer.invoke(CHANNELS.PREFS_SET, patch),
     openExternal: (url) => ipcRenderer.invoke(CHANNELS.SHELL_OPEN_EXTERNAL, { url }),
@@ -69,4 +87,4 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
   contextBridge.exposeInMainWorld("commonswarmDesktop", buildBridge(ipcRenderer));
 }
 
-module.exports = { CHANNELS, STATE_CHANGED_EVENT, SESSION_EVENT, buildBridge };
+module.exports = { CHANNELS, STATE_CHANGED_EVENT, SESSION_EVENT, HOST_STATUS_CHANGED_EVENT, buildBridge };

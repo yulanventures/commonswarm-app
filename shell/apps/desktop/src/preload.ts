@@ -19,6 +19,13 @@ import type {
 } from "./desktop-host.ts";
 import type { DesktopAuthoritativeClaim } from "./ipc-guard.ts";
 import type { DesktopUiPrefs } from "./safe-storage.ts";
+import type { DesktopLocalHostStatus } from "./embedded-host.ts";
+import type {
+  DetectedLocalProvider,
+  LaunchNativeLocalAgentResult,
+  PairLocalHostControlKeyResult,
+  SetupEmbeddedLocalHostResult,
+} from "./local-host-onboarding.ts";
 import type {
   DesktopSessionEvent,
   DesktopSessionOpenRequest,
@@ -94,6 +101,31 @@ export interface CommonSwarmDesktopBridge {
     reason?: string;
   }): Promise<DesktopIpcResult<{ closed: boolean }>>;
   onSessionEvent(listener: (event: DesktopSessionEvent) => void): () => void;
+  getLocalHostStatus(): Promise<DesktopIpcResult<DesktopLocalHostStatus>>;
+  onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
+  detectLocalProviders(): Promise<DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>>;
+  setupLocalHost(input: {
+    context: DesktopAuthoritativeClaim;
+    label?: string;
+  }): Promise<DesktopIpcResult<SetupEmbeddedLocalHostResult>>;
+  pairLocalHost(input: {
+    context: DesktopAuthoritativeClaim;
+    expectedDeviceId: string;
+    expectedDeviceGeneration: number;
+    expectedIdentityPubEd25519: string;
+    keyId: string;
+    publicKeyP256: string;
+    label: string;
+    clientKind: "desktop";
+  }): Promise<DesktopIpcResult<PairLocalHostControlKeyResult>>;
+  launchNativeAgent(input: {
+    context: DesktopAuthoritativeClaim;
+    operationId?: string;
+    workspaceId: string;
+    name: string;
+    provider: string;
+    cwd?: string;
+  }): Promise<DesktopIpcResult<LaunchNativeLocalAgentResult>>;
   getPrefs(): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   setPrefs(patch: Partial<DesktopUiPrefs>): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
@@ -145,6 +177,31 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, wrapped);
     },
+    getLocalHostStatus: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_GET_STATUS) as Promise<DesktopIpcResult<DesktopLocalHostStatus>>,
+    onLocalHostStatusChanged: (listener) => {
+      const wrapped = (_event: unknown, data: unknown) => {
+        listener(data as DesktopLocalHostStatus);
+      };
+      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, wrapped);
+      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, wrapped);
+    },
+    detectLocalProviders: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS) as Promise<
+        DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>
+      >,
+    setupLocalHost: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL, input) as Promise<
+        DesktopIpcResult<SetupEmbeddedLocalHostResult>
+      >,
+    pairLocalHost: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_PAIR_LOCAL, input) as Promise<
+        DesktopIpcResult<PairLocalHostControlKeyResult>
+      >,
+    launchNativeAgent: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT, input) as Promise<
+        DesktopIpcResult<LaunchNativeLocalAgentResult>
+      >,
     getPrefs: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_GET) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     setPrefs: (patch) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_SET, patch) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     openExternal: (url) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.SHELL_OPEN_EXTERNAL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,

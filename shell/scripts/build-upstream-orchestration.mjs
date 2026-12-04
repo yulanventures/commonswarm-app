@@ -23,6 +23,7 @@ const CONTRACTS_BARREL_EXPORTS = Object.freeze([
   "./baseSchemas.ts",
   "./assistantCitations.ts",
   "./composerContext.ts",
+  "./desktopBootstrap.ts",
   "./auth.ts",
   "./environment.ts",
   "./providerInstance.ts",

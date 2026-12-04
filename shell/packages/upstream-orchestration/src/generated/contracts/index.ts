@@ -2,6 +2,7 @@
 export * from "./baseSchemas.ts";
 export * from "./assistantCitations.ts";
 export * from "./composerContext.ts";
+export * from "./desktopBootstrap.ts";
 export * from "./auth.ts";
 export * from "./environment.ts";
 export * from "./providerInstance.ts";

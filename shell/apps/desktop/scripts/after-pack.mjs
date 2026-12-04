@@ -9,9 +9,15 @@
  * - Any scannable text/JS/JSON/HTML/CSS/plist file exceeding `maxScanFileBytes` (fail closed!)
  * - Any embedded `service_role` JWT in unpacked OR ASAR-packed text/JS/JSON/HTML files
  */
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
-import { extname, join, relative, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { cp, lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseAsarBuffer } from "./asar-util.mjs";
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_ENGINE_PIN_PATH = resolve(SCRIPT_DIR, "../../../../deploy/host-engine/engine-pin.json");
+const ENGINE_MANIFEST_BASENAME = "engine-artifact-manifest.json";
 
 const FORBIDDEN_FILE_RE = /(?:^\.env(?:\.|$)|\.(?:p12|pfx|key|pem|mobileprovision|map)$)/i;
 const SCANNABLE_EXTS = new Set([".js", ".mjs", ".cjs", ".json", ".html", ".css", ".txt", ".plist"]);
@@ -83,12 +89,123 @@ function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations) {
   return scannedCount;
 }
 
+async function auditBundledEngineExtraResource(engineDir, canonicalAppRoot, enginePinPath, violations) {
+  const relEngineDir = relative(canonicalAppRoot, engineDir).replaceAll("\\", "/");
+  let pin;
+  try {
+    pin = JSON.parse(await readFile(enginePinPath, "utf8"));
+  } catch {
+    violations.push(`engine_pin_unreadable:${relEngineDir}`);
+    return;
+  }
+  if (
+    !pin ||
+    typeof pin !== "object" ||
+    pin.upstreamLicense !== "MIT" ||
+    typeof pin.pinnedCommit !== "string" ||
+    !/^[0-9a-f]{40}$/.test(pin.pinnedCommit) ||
+    typeof pin.upstreamRepository !== "string"
+  ) {
+    violations.push(`engine_pin_invalid:${relEngineDir}`);
+    return;
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(join(engineDir, ENGINE_MANIFEST_BASENAME), "utf8"));
+  } catch {
+    violations.push(`engine_manifest_invalid:${relEngineDir}`);
+    return;
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || manifest.schemaVersion !== 1) {
+    violations.push(`engine_manifest_schema:${relEngineDir}`);
+    return;
+  }
+  if (manifest.pinnedCommit !== pin.pinnedCommit) {
+    violations.push(`engine_commit_mismatch:${relEngineDir}`);
+  }
+  if (manifest.upstreamRepository !== pin.upstreamRepository) {
+    violations.push(`engine_repo_mismatch:${relEngineDir}`);
+  }
+  if (manifest.listenHost !== "127.0.0.1") {
+    violations.push(`engine_listen_host_invalid:${relEngineDir}`);
+  }
+  if (!manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)) {
+    violations.push(`engine_manifest_files_missing:${relEngineDir}`);
+    return;
+  }
+  if (typeof manifest.files["bundle/bin.mjs"] !== "string") {
+    violations.push(`engine_entry_missing:${relEngineDir}`);
+  }
+
+  const allowedRelPaths = new Set([ENGINE_MANIFEST_BASENAME]);
+  for (const [relPath, expectedSha] of Object.entries(manifest.files)) {
+    if (typeof expectedSha !== "string" || !/^[0-9a-f]{64}$/.test(expectedSha)) {
+      violations.push(`engine_bad_digest_entry:${relEngineDir}/${relPath}`);
+      continue;
+    }
+    if (relPath.startsWith("/") || relPath.includes("..") || relPath.includes("\\")) {
+      violations.push(`engine_unsafe_path:${relEngineDir}/${relPath}`);
+      continue;
+    }
+    const base = relPath.split("/").pop() ?? relPath;
+    if (FORBIDDEN_FILE_RE.test(base)) {
+      violations.push(`engine_forbidden_manifest_file:${relEngineDir}/${relPath}`);
+      continue;
+    }
+    const fullPath = resolve(engineDir, relPath);
+    if (!isInsideRoot(fullPath, engineDir)) {
+      violations.push(`engine_path_escape:${relEngineDir}/${relPath}`);
+      continue;
+    }
+    try {
+      const st = await lstat(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        violations.push(`engine_non_regular_file:${relEngineDir}/${relPath}`);
+        continue;
+      }
+      const actualSha = createHash("sha256").update(await readFile(fullPath)).digest("hex");
+      if (actualSha !== expectedSha) {
+        violations.push(`engine_digest_mismatch:${relEngineDir}/${relPath}`);
+        continue;
+      }
+      allowedRelPaths.add(relPath);
+    } catch {
+      violations.push(`engine_missing_file:${relEngineDir}/${relPath}`);
+    }
+  }
+
+  async function walkEngineDir(dir) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      const rel = relative(engineDir, fullPath).replaceAll("\\", "/");
+      const st = await lstat(fullPath);
+      if (st.isSymbolicLink()) {
+        violations.push(`engine_symlink_forbidden:${relEngineDir}/${rel}`);
+        continue;
+      }
+      if (st.isDirectory()) {
+        await walkEngineDir(fullPath);
+        continue;
+      }
+      if (!allowedRelPaths.has(rel)) {
+        violations.push(`engine_unmanifested_file:${relEngineDir}/${rel}`);
+      }
+    }
+  }
+  await walkEngineDir(engineDir);
+}
+
 export async function auditPackedDesktopBundle(appOutDir, options = {}) {
   const maxScanBytes = options.maxScanFileBytes ?? DEFAULT_MAX_SCAN_FILE_BYTES;
+  const enginePinPath = options.enginePinPath ?? DEFAULT_ENGINE_PIN_PATH;
   const canonicalRoot = await realpath(appOutDir);
   const violations = [];
   let asarArchivesAudited = 0;
+  let engineDirsAudited = 0;
   let scannedFiles = 0;
+  const discoveredEngineDirs = new Set();
 
   async function walk(currentDir) {
     const entries = await readdir(currentDir, { withFileTypes: true });
@@ -113,6 +230,10 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
       if (FORBIDDEN_FILE_RE.test(entry.name)) {
         violations.push(`forbidden_file:${relPath}`);
         continue;
+      }
+
+      if (st.isFile() && entry.name === ENGINE_MANIFEST_BASENAME) {
+        discoveredEngineDirs.add(dirname(fullPath));
       }
 
       const ext = extname(entry.name).toLowerCase();
@@ -150,15 +271,55 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
   }
 
   await walk(canonicalRoot);
+  for (const engineDir of discoveredEngineDirs) {
+    engineDirsAudited += 1;
+    await auditBundledEngineExtraResource(engineDir, canonicalRoot, enginePinPath, violations);
+  }
   if (violations.length > 0) {
     throw new Error(`Desktop afterPack security audit failed: ${violations.join(", ")}`);
   }
-  return { ok: true, root: canonicalRoot, asarArchivesAudited, scannedFiles };
+  return { ok: true, root: canonicalRoot, asarArchivesAudited, engineDirsAudited, scannedFiles };
+}
+
+async function resolvePackedResourcesDir(appOutDir) {
+  const entries = await readdir(appOutDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory() && entry.name.endsWith(".app")) {
+      const macResources = join(appOutDir, entry.name, "Contents", "Resources");
+      const st = await lstat(macResources).catch(() => null);
+      if (st && st.isDirectory() && !st.isSymbolicLink()) {
+        return macResources;
+      }
+    }
+  }
+  const directResources = join(appOutDir, "resources");
+  const st = await lstat(directResources).catch(() => null);
+  if (st && st.isDirectory() && !st.isSymbolicLink()) {
+    return directResources;
+  }
+  throw new Error(`Could not locate packed resources directory under ${appOutDir}.`);
 }
 
 export default async function afterPack(context) {
   if (!context || typeof context.appOutDir !== "string" || context.appOutDir.length === 0) {
     throw new Error("afterPack context.appOutDir is required.");
   }
-  await auditPackedDesktopBundle(context.appOutDir);
+  const stagedEngineDir =
+    typeof process.env.CS_DESKTOP_STAGED_ENGINE_DIR === "string"
+      ? process.env.CS_DESKTOP_STAGED_ENGINE_DIR.trim()
+      : "";
+  if (stagedEngineDir) {
+    const st = await lstat(stagedEngineDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`CS_DESKTOP_STAGED_ENGINE_DIR must be a real directory: ${stagedEngineDir}`);
+    }
+    const resourcesDir = await resolvePackedResourcesDir(context.appOutDir);
+    const targetEngineDir = join(resourcesDir, "engine");
+    await rm(targetEngineDir, { recursive: true, force: true });
+    await cp(stagedEngineDir, targetEngineDir, { recursive: true, dereference: false });
+  }
+  const result = await auditPackedDesktopBundle(context.appOutDir);
+  if (stagedEngineDir && result.engineDirsAudited < 1) {
+    throw new Error("Desktop afterPack expected bundled engine directory to be audited.");
+  }
 }

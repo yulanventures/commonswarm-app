@@ -640,13 +640,15 @@ export function defaultHardenedLoopbackIsolationVerifier(
  */
 export class ReconnectingBrokerBridgeTransport implements BrokerBridgeTransport {
   private readonly socketPath: string;
+  private readonly bridgeAuthToken: string | undefined;
   private client: BrokerIpcClient | null = null;
   private unsubClientEvent: (() => void) | null = null;
   private readonly listeners = new Set<(event: BrokerOutboundEvent) => void>();
   private closed = false;
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, options: { readonly bridgeAuthToken?: string } = {}) {
     this.socketPath = socketPath;
+    this.bridgeAuthToken = options.bridgeAuthToken;
   }
 
   async connect(): Promise<void> {
@@ -659,7 +661,12 @@ export class ReconnectingBrokerBridgeTransport implements BrokerBridgeTransport 
       throw new HostBrokerError("ipc_closed", "Bridge transport has been closed.", 503);
     }
     if (this.client) return this.client;
-    const next = new BrokerIpcClient(this.socketPath);
+    const next = new BrokerIpcClient(
+      this.socketPath,
+      this.bridgeAuthToken
+        ? { authField: "bridge_auth_token", authToken: this.bridgeAuthToken }
+        : {},
+    );
     await next.connect();
     this.unsubClientEvent = next.onEvent((event) => {
       for (const listener of this.listeners) {
@@ -1153,6 +1160,8 @@ export interface HostBrokerSupervisorOptions {
   readonly expectedBridgeUid?: number;
   readonly bridgeSocketPath?: string;
   readonly ownerSocketPath?: string;
+  readonly ownerAuthToken?: string;
+  readonly bridgeAuthToken?: string;
   readonly peerUidVerifier?: PeerUidVerifier;
   readonly verifyLoopbackIsolation?: HardenedLoopbackIsolationVerifier;
   readonly statusRefreshMs?: number;
@@ -1543,6 +1552,8 @@ export class HostBrokerSupervisor {
       hardened: this.hardened,
       expectedOwnerUid: this.expectedOwnerUid,
       expectedBridgeUid: this.expectedBridgeUid,
+      ...(this.options.ownerAuthToken ? { ownerAuthToken: this.options.ownerAuthToken } : {}),
+      ...(this.options.bridgeAuthToken ? { bridgeAuthToken: this.options.bridgeAuthToken } : {}),
       peerUidVerifier: this.options.peerUidVerifier ?? defaultPeerUidVerifier,
       socketMode: this.hardened ? 0o660 : 0o600,
     });
@@ -1682,6 +1693,7 @@ export class HostBrokerSupervisor {
 
 export interface HostBridgeRunnerOptions {
   readonly bridgeSocketPath: string;
+  readonly bridgeAuthToken?: string;
   readonly apiUrl: string;
   readonly anonKey?: string;
   readonly relayUrl: string;
@@ -1824,7 +1836,9 @@ export class HostBridgeRunner {
     this.startedAt = new Date(this.nowMs()).toISOString();
 
     try {
-      this.bridgeTransport = new ReconnectingBrokerBridgeTransport(this.bridgeSocketPath);
+      this.bridgeTransport = new ReconnectingBrokerBridgeTransport(this.bridgeSocketPath, {
+        ...(this.options.bridgeAuthToken ? { bridgeAuthToken: this.options.bridgeAuthToken } : {}),
+      });
       this.bridge = new RelayBridge({
         relayUrl: this.relayUrl,
         broker: this.bridgeTransport,

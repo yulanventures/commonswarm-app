@@ -932,3 +932,77 @@
   align-items: center;
   gap: 8px;
 }
+
+[data-slot="roster-header-actions"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-slot="local-host-setup-form"] {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+[data-slot="local-host-setup-field"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+[data-slot="local-host-setup-label"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 500;
+}
+
+[data-slot="local-host-setup-error"] {
+  margin: 0 0 12px;
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="local-host-setup-empty"] {
+  margin: 4px 0 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="local-provider-grid"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+[data-slot="local-provider-option"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: var(--cs-spacing-row-md);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-elevated);
+  padding: 6px 10px;
+  color: var(--cs-color-ink);
+  font-family: var(--cs-font-sans);
+  font-size: var(--cs-text-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+[data-slot="local-provider-option"][data-selected="true"] {
+  border-color: var(--cs-color-accent);
+  color: var(--cs-color-ink-strong);
+}
+
+[data-slot="local-provider-option"]:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+[data-slot="local-provider-option"]:focus-visible {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+}

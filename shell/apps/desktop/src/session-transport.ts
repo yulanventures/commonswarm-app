@@ -106,6 +106,7 @@ export interface DesktopSessionTransportOptions {
   readonly config: PublicShellConfig;
   readonly allowInsecureLoopbackForTests?: boolean;
   readonly localBrokerSocketPath?: string | null;
+  readonly localBrokerSocketPathResolver?: () => string | null;
   /**
    * Optional explicitly pinned non-root Host Broker service UID (e.g. `_cs_broker` UID on
    * hardened 3-UID macOS/Linux hosts). When omitted, reads `CS_HOST_BROKER_UID` /
@@ -757,6 +758,7 @@ export class DesktopSessionTransportManager {
   private readonly config: PublicShellConfig;
   private readonly allowInsecureLoopbackForTests: boolean;
   private readonly localBrokerSocketPath: string | null;
+  private readonly localBrokerSocketPathResolver: (() => string | null) | null;
   private readonly localBrokerTrustedUid: number | null | undefined;
   private readonly localBrokerConnectTimeoutMs: number;
   private readonly maxConcurrentSessions: number;
@@ -771,10 +773,13 @@ export class DesktopSessionTransportManager {
   constructor(options: DesktopSessionTransportOptions) {
     this.config = options.config;
     this.allowInsecureLoopbackForTests = options.allowInsecureLoopbackForTests === true;
+    this.localBrokerSocketPathResolver = options.localBrokerSocketPathResolver ?? null;
     this.localBrokerSocketPath =
       options.localBrokerSocketPath !== undefined
         ? options.localBrokerSocketPath
-        : defaultLocalBrokerSocketPath();
+        : options.localBrokerSocketPathResolver
+          ? null
+          : defaultLocalBrokerSocketPath();
     this.localBrokerTrustedUid = options.localBrokerTrustedUid;
     this.localBrokerConnectTimeoutMs = options.localBrokerConnectTimeoutMs ?? DEFAULT_LOCAL_BROKER_TIMEOUT_MS;
     this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_SESSIONS);
@@ -782,6 +787,13 @@ export class DesktopSessionTransportManager {
     this.useBearerAuthHeaderOnUpgrade = options.useBearerAuthHeaderOnUpgrade === true;
     this.onSessionEvent = options.onSessionEvent ?? null;
     this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  private getEffectiveLocalBrokerSocketPath(): string | null {
+    if (this.localBrokerSocketPathResolver) {
+      return this.localBrokerSocketPathResolver();
+    }
+    return this.localBrokerSocketPath;
   }
 
   getActiveSessionCount(): number {
@@ -841,7 +853,7 @@ export class DesktopSessionTransportManager {
         request.lane === "owner" &&
         request.deviceId &&
         UUID_RE.test(request.deviceId) &&
-        this.localBrokerSocketPath
+        this.getEffectiveLocalBrokerSocketPath()
       ) {
         const localSession = await this.tryOpenLocalBrokerSession(
           sessionId,
@@ -927,7 +939,7 @@ export class DesktopSessionTransportManager {
   }
 
   private async connectLocalBroker(): Promise<Socket | null> {
-    const socketPath = this.localBrokerSocketPath;
+    const socketPath = this.getEffectiveLocalBrokerSocketPath();
     const verifiedSocketPath = socketPath
       ? resolveSecureLocalBrokerSocketPath(socketPath, {
           ...(this.localBrokerTrustedUid !== undefined

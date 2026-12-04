@@ -102,7 +102,7 @@ export {
   type ResolvedDetailPaneConfig,
 } from "./detail-pane-width.ts";
 // Chat pieces mirrored from upstream.
-export { ComposerSurface } from "~/components/chat/ComposerSurface";
+export { ComposerSurface, composerMainSurfaceClassName } from "./composer-surface.tsx";
 export { TimelineSystemDivider } from "~/components/chat/TimelineSystemDivider";
 export { splitMarkdownBlocks } from "~/components/chat/markdownStreamBlocks";
 export { createUpwardScrollDetector } from "~/components/chat/timelineScrollTarget";

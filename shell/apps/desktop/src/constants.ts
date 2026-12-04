@@ -29,6 +29,11 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   SESSION_OPEN: "commonswarm:session:open",
   SESSION_SEND: "commonswarm:session:send",
   SESSION_CLOSE: "commonswarm:session:close",
+  HOST_GET_STATUS: "commonswarm:host:getStatus",
+  HOST_DETECT_PROVIDERS: "commonswarm:host:detectProviders",
+  HOST_SETUP_LOCAL: "commonswarm:host:setupLocal",
+  HOST_PAIR_LOCAL: "commonswarm:host:pairLocal",
+  HOST_LAUNCH_NATIVE_AGENT: "commonswarm:host:launchNativeAgent",
   PREFS_GET: "commonswarm:prefs:get",
   PREFS_SET: "commonswarm:prefs:set",
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
@@ -40,4 +45,5 @@ export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   STATE_CHANGED: "commonswarm:event:stateChanged",
   CONNECTION_STATUS: "commonswarm:event:connectionStatus",
   SESSION_EVENT: "commonswarm:event:sessionEvent",
+  HOST_STATUS_CHANGED: "commonswarm:event:hostStatusChanged",
 } as const);

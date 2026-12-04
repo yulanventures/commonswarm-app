@@ -1,0 +1,256 @@
+/**
+ * Browser-safe Desktop local-host onboarding bridge contract and helpers.
+ * Zero `node:*` imports; strictly guarded by Desktop preload IPC channels.
+ */
+import type { PinnedAccountContext } from "../../../../packages/contracts/src/index.ts";
+import {
+  computeKeyFingerprints,
+  decodeBase64Url,
+  generateOwnerControlKeyPair,
+  resolveControlKeyScope,
+  type ControlKeyStore,
+  type OwnerControlKeyMetadata,
+  type PinnedHostIdentity,
+} from "../../../../packages/session-client/src/index.ts";
+import type { DesktopAuthoritativeClaim } from "../desktop-bridge.ts";
+
+export interface DesktopLocalHostStatusSnapshot {
+  readonly mode: "embedded" | "hardened" | "external";
+  readonly state: "idle" | "starting" | "running" | "needs_setup" | "stopping" | "stopped" | "error";
+  readonly engineBundled: boolean;
+  readonly bundledEngineSha256: string | null;
+  readonly appVersion: string;
+  readonly deviceId: string | null;
+  readonly deviceGeneration: number | null;
+  readonly ownerUserId: string | null;
+  readonly engineReady: boolean;
+  readonly brokerReady: boolean;
+  readonly relayReady: boolean;
+  readonly upgradeApplied: boolean;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+}
+
+export interface DetectedLocalProviderInfo {
+  readonly id: string;
+  readonly label: string;
+  readonly engineProvider: string;
+  readonly installed: boolean;
+}
+
+export interface LocalHostSetupResult {
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly label: string;
+  readonly ownerUserId: string;
+  readonly identityPubEd25519: string;
+  readonly identitySasFingerprint: string;
+  readonly secretBoxPubX25519: string;
+  readonly secretBoxPubSig: string;
+  readonly status: DesktopLocalHostStatusSnapshot;
+}
+
+export interface LocalHostPairResult {
+  readonly paired: true;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly identityPubEd25519: string;
+  readonly identitySasFingerprint: string;
+  readonly approvedKeyId: string;
+}
+
+export interface LaunchNativeAgentResult {
+  readonly operationId: string;
+  readonly principalId: string;
+  readonly name: string;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly provider: string;
+}
+
+export type DesktopOnboardingIpcResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
+
+export interface DesktopOnboardingBridgeLike {
+  getLocalHostStatus(): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
+  onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatusSnapshot) => void): () => void;
+  detectLocalProviders(): Promise<
+    DesktopOnboardingIpcResult<{ readonly providers: readonly DetectedLocalProviderInfo[] }>
+  >;
+  setupLocalHost(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly label?: string;
+  }): Promise<DesktopOnboardingIpcResult<LocalHostSetupResult>>;
+  pairLocalHost(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly expectedDeviceId: string;
+    readonly expectedDeviceGeneration: number;
+    readonly expectedIdentityPubEd25519: string;
+    readonly keyId: string;
+    readonly publicKeyP256: string;
+    readonly label: string;
+    readonly clientKind: "desktop";
+  }): Promise<DesktopOnboardingIpcResult<LocalHostPairResult>>;
+  launchNativeAgent(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly operationId?: string;
+    readonly workspaceId: string;
+    readonly name: string;
+    readonly provider: string;
+    readonly cwd?: string;
+  }): Promise<DesktopOnboardingIpcResult<LaunchNativeAgentResult>>;
+}
+
+export function detectDesktopOnboardingBridge(
+  win: unknown = typeof window !== "undefined" ? window : undefined,
+): DesktopOnboardingBridgeLike | null {
+  if (!win || typeof win !== "object") return null;
+  const candidate = (win as Record<string, unknown>).commonswarmDesktop;
+  if (!candidate || typeof candidate !== "object") return null;
+  const b = candidate as Record<string, unknown>;
+  if (
+    typeof b.getLocalHostStatus !== "function" ||
+    typeof b.onLocalHostStatusChanged !== "function" ||
+    typeof b.detectLocalProviders !== "function" ||
+    typeof b.setupLocalHost !== "function" ||
+    typeof b.pairLocalHost !== "function" ||
+    typeof b.launchNativeAgent !== "function"
+  ) {
+    return null;
+  }
+  return candidate as DesktopOnboardingBridgeLike;
+}
+
+export function selectDefaultInstalledProvider(
+  providers: readonly DetectedLocalProviderInfo[],
+): string | null {
+  const installed = providers.find((p) => p.installed);
+  return installed ? installed.engineProvider : null;
+}
+
+export function shouldAutoOpenLocalHostOnboarding(
+  status: DesktopLocalHostStatusSnapshot | null,
+  dismissed: boolean,
+): boolean {
+  if (dismissed || !status) return false;
+  return status.mode === "embedded" && status.engineBundled && status.state === "needs_setup";
+}
+
+export interface DesktopOnboardingCommandPort {
+  command(
+    pinned: PinnedAccountContext,
+    input: {
+      readonly commandId: string;
+      readonly workspaceId: string;
+      readonly scope?: "workspace" | "account";
+      readonly command: Readonly<Record<string, unknown>>;
+    },
+  ): Promise<unknown>;
+}
+
+/**
+ * Ensures this Desktop client has a cloud-registered, non-extractable ECDSA P-256
+ * OwnerControlKey inside `controlKeyStore` (fenced on `pinned` across every await),
+ * without ever exposing access tokens to the renderer.
+ */
+export async function ensureDesktopLocalControlKey(params: {
+  readonly apiUrl: string;
+  readonly pinned: PinnedAccountContext;
+  readonly controlKeyStore: ControlKeyStore;
+  readonly connection: DesktopOnboardingCommandPort;
+  readonly label?: string;
+}): Promise<OwnerControlKeyMetadata> {
+  if (!params.pinned.isCurrent()) {
+    throw new Error("Account changed during setup.");
+  }
+  const scope = resolveControlKeyScope(params.apiUrl, params.pinned.userId);
+  const existing = await params.controlKeyStore.getControlKey(scope);
+  if (!params.pinned.isCurrent()) {
+    throw new Error("Account changed during setup.");
+  }
+  if (existing) {
+    return existing.metadata;
+  }
+
+  const label = (params.label?.trim() || "CommonSwarm Desktop").slice(0, 80);
+  const generated = await generateOwnerControlKeyPair(undefined, {
+    clientKind: "desktop",
+    label,
+  });
+  if (!params.pinned.isCurrent()) {
+    throw new Error("Account changed during setup.");
+  }
+
+  await params.connection.command(params.pinned, {
+    commandId: crypto.randomUUID(),
+    workspaceId: "account",
+    scope: "account",
+    command: {
+      kind: "register_owner_control_key",
+      key_id: generated.metadata.keyId,
+      client_kind: "desktop",
+      label,
+      public_key_p256: generated.metadata.publicKeyP256,
+      fingerprint_sha256: generated.metadata.fingerprintSha256,
+    },
+  });
+  if (!params.pinned.isCurrent()) {
+    throw new Error("Account changed during setup.");
+  }
+
+  await params.controlKeyStore.putControlKey(scope, generated);
+  return generated.metadata;
+}
+
+/**
+ * Pins the verified local host Ed25519 identity + attested X25519 secret-box key
+ * into `controlKeyStore` after main-process direct local pairing succeeds.
+ */
+export async function pinVerifiedLocalHostIdentity(params: {
+  readonly apiUrl: string;
+  readonly pinned: PinnedAccountContext;
+  readonly controlKeyStore: ControlKeyStore;
+  readonly setup: LocalHostSetupResult;
+  readonly pair: LocalHostPairResult;
+}): Promise<PinnedHostIdentity> {
+  if (!params.pinned.isCurrent()) {
+    throw new Error("Account changed during setup.");
+  }
+  if (
+    params.pair.deviceId.toLowerCase() !== params.setup.deviceId.toLowerCase() ||
+    params.pair.deviceGeneration !== params.setup.deviceGeneration ||
+    params.pair.identityPubEd25519 !== params.setup.identityPubEd25519
+  ) {
+    throw new Error("Paired host identity does not match local host setup.");
+  }
+  const ed25519Bytes = decodeBase64Url(params.setup.identityPubEd25519);
+  if (!ed25519Bytes || ed25519Bytes.byteLength !== 32) {
+    throw new Error("Invalid local host Ed25519 public key.");
+  }
+  const { fingerprintSha256, sasFingerprint } = await computeKeyFingerprints(ed25519Bytes);
+  if (
+    params.setup.identitySasFingerprint !== sasFingerprint ||
+    params.pair.identitySasFingerprint !== sasFingerprint
+  ) {
+    throw new Error("Local host SAS fingerprint does not match byte-derived Ed25519 key.");
+  }
+  if (!params.pinned.isCurrent()) {
+    throw new Error("Account changed during setup.");
+  }
+  const identity: PinnedHostIdentity = Object.freeze({
+    deviceId: params.setup.deviceId.toLowerCase(),
+    deviceGeneration: params.setup.deviceGeneration,
+    identityPubEd25519: params.setup.identityPubEd25519,
+    identityFingerprintSha256: fingerprintSha256,
+    identitySasFingerprint: sasFingerprint,
+    pinnedAt: new Date().toISOString(),
+    secretBoxPubX25519: params.setup.secretBoxPubX25519,
+    secretBoxPubSig: params.setup.secretBoxPubSig,
+  });
+  const scope = resolveControlKeyScope(params.apiUrl, params.pinned.userId);
+  await params.controlKeyStore.putPinnedHost(scope, identity);
+  return identity;
+}

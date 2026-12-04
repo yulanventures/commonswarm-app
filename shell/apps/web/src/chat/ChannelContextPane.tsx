@@ -42,6 +42,7 @@ import {
   canPreviewWorkspaceFile,
   canonicalBrainTopic,
   channelAccessPermissions,
+  resolveChannelAccessLists,
   fileActionErrorMessage,
   filesForChannelView,
   formatAttachmentBytes,
@@ -350,56 +351,9 @@ export function ChannelContextPane({
     [channel, canManage],
   );
 
-  const admittedAgentIds = useMemo(
-    () => new Set(channelMembers.filter((m) => m.kind === "agent").map((m) => m.id.toLowerCase())),
-    [channelMembers],
-  );
-
-  const admittedUserIds = useMemo(
-    () => new Set(channelMembers.filter((m) => m.kind === "user").map((m) => m.id.toLowerCase())),
-    [channelMembers],
-  );
-
-  const admittedAgents = useMemo(() => {
-    const byId = new Map(agents.map((a) => [a.principalId.toLowerCase(), a]));
-    return channelMembers
-      .filter((m) => m.kind === "agent")
-      .map((entry) => ({
-        id: entry.id,
-        name: byId.get(entry.id.toLowerCase())?.name ?? entry.id,
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [channelMembers, agents]);
-
-  const availableAgents = useMemo(
-    () =>
-      agents
-        .filter((agent) => !admittedAgentIds.has(agent.principalId.toLowerCase()))
-        .slice()
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [agents, admittedAgentIds],
-  );
-
-  const liveHumans = useMemo(
-    () => members.filter((m) => m.revokedAt === null).slice().sort((a, b) => a.displayName.localeCompare(b.displayName)),
-    [members],
-  );
-
-  const admittedHumans = useMemo(() => {
-    const byId = new Map(members.map((m) => [m.userId.toLowerCase(), m]));
-    return channelMembers
-      .filter((m) => m.kind === "user")
-      .map((entry) => ({
-        id: entry.id,
-        name: byId.get(entry.id.toLowerCase())?.displayName ?? entry.id,
-        isManager: entry.isManager,
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [channelMembers, members]);
-
-  const availableHumans = useMemo(
-    () => liveHumans.filter((member) => !admittedUserIds.has(member.userId.toLowerCase())),
-    [liveHumans, admittedUserIds],
+  const { admittedAgents, availableAgents, admittedHumans, availableHumans } = useMemo(
+    () => resolveChannelAccessLists({ channelMembers, agents, members }),
+    [channelMembers, agents, members],
   );
 
   const handleFilePicked = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -1175,10 +1129,13 @@ export function ChannelContextPane({
               <div data-slot="channel-pane-empty">Loading…</div>
             ) : (
               <>
-                <section data-slot="channel-access-section" aria-label="Admitted agents">
-                  <h4 data-slot="brain-section-heading">Agents</h4>
+                <section data-slot="channel-access-section" aria-label={`Agents in #${channel.slug}`}>
+                  <div data-slot="channel-access-heading">
+                    <h4 data-slot="brain-section-heading">In #{channel.slug}</h4>
+                    <span data-slot="channel-access-count">{admittedAgents.length}</span>
+                  </div>
                   {admittedAgents.length === 0 ? (
-                    <div data-slot="channel-pane-empty">No agents admitted</div>
+                    <div data-slot="channel-pane-empty">No agents in #{channel.slug}</div>
                   ) : (
                     <ul data-slot="channel-access-rows">
                       {admittedAgents.map((agent) => {
@@ -1194,6 +1151,7 @@ export function ChannelContextPane({
                                 tone="quiet"
                                 size="xs"
                                 disabled={busyAccessKeys.has(key)}
+                                aria-label={`Remove ${agent.name} from #${channel.slug}`}
                                 data-channel-agent-remove={agent.id}
                                 onClick={() =>
                                   void runAccessMutation(key, () =>
@@ -1209,8 +1167,14 @@ export function ChannelContextPane({
                       })}
                     </ul>
                   )}
+                </section>
 
-                  {accessPerms.canManageAgents && availableAgents.length > 0 ? (
+                {accessPerms.canManageAgents && availableAgents.length > 0 ? (
+                  <section data-slot="channel-access-section" aria-label={`Agents not in #${channel.slug}`}>
+                    <div data-slot="channel-access-heading">
+                      <h4 data-slot="brain-section-heading">Not in #{channel.slug}</h4>
+                      <span data-slot="channel-access-count">{availableAgents.length}</span>
+                    </div>
                     <ul data-slot="channel-access-rows" aria-label="Available agents">
                       {availableAgents.map((agent) => {
                         const key = `admit:agent:${agent.principalId}`;
@@ -1230,6 +1194,7 @@ export function ChannelContextPane({
                               tone="secondary"
                               size="xs"
                               disabled={busyAccessKeys.has(key)}
+                              aria-label={`Admit ${agent.name} to #${channel.slug}`}
                               data-channel-agent-admit={agent.principalId}
                               onClick={() =>
                                 void runAccessMutation(key, () =>
@@ -1245,81 +1210,94 @@ export function ChannelContextPane({
                         );
                       })}
                     </ul>
-                  ) : null}
-                </section>
+                  </section>
+                ) : null}
 
                 {channel.isPrivate ? (
-                  <section data-slot="channel-access-section" aria-label="Channel people">
-                    <h4 data-slot="brain-section-heading">People</h4>
-                    {admittedHumans.length === 0 ? (
-                      <div data-slot="channel-pane-empty">No members</div>
-                    ) : (
-                      <ul data-slot="channel-access-rows">
-                        {admittedHumans.map((person) => {
-                          const key = `remove:user:${person.id}`;
-                          return (
-                            <li
-                              key={person.id}
-                              data-slot="channel-access-row"
-                              data-member-kind="user"
-                              data-admitted=""
-                            >
-                              <div data-slot="channel-access-person">
-                                <Avatar id={person.id} name={person.name} size="sm" cutout="ground" />
-                                <span data-slot="channel-access-name">{person.name}</span>
-                              </div>
-                              {accessPerms.canManageHumans ? (
+                  <>
+                    <section data-slot="channel-access-section" aria-label={`People in #${channel.slug}`}>
+                      <div data-slot="channel-access-heading">
+                        <h4 data-slot="brain-section-heading">People in #{channel.slug}</h4>
+                        <span data-slot="channel-access-count">{admittedHumans.length}</span>
+                      </div>
+                      {admittedHumans.length === 0 ? (
+                        <div data-slot="channel-pane-empty">No people in #{channel.slug}</div>
+                      ) : (
+                        <ul data-slot="channel-access-rows">
+                          {admittedHumans.map((person) => {
+                            const key = `remove:user:${person.id}`;
+                            return (
+                              <li
+                                key={person.id}
+                                data-slot="channel-access-row"
+                                data-member-kind="user"
+                                data-admitted=""
+                              >
+                                <div data-slot="channel-access-person">
+                                  <Avatar id={person.id} name={person.name} size="sm" cutout="ground" />
+                                  <span data-slot="channel-access-name">{person.name}</span>
+                                </div>
+                                {accessPerms.canManageHumans ? (
+                                  <Button
+                                    tone="quiet"
+                                    size="xs"
+                                    disabled={busyAccessKeys.has(key)}
+                                    aria-label={`Remove ${person.name} from #${channel.slug}`}
+                                    data-channel-user-remove={person.id}
+                                    onClick={() =>
+                                      void runAccessMutation(key, () =>
+                                        onRemoveChannelMember(channel.channelId, { kind: "user", id: person.id }),
+                                      )
+                                    }
+                                  >
+                                    Remove
+                                  </Button>
+                                ) : null}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </section>
+
+                    {accessPerms.canManageHumans && availableHumans.length > 0 ? (
+                      <section data-slot="channel-access-section" aria-label={`People not in #${channel.slug}`}>
+                        <div data-slot="channel-access-heading">
+                          <h4 data-slot="brain-section-heading">People not in #{channel.slug}</h4>
+                          <span data-slot="channel-access-count">{availableHumans.length}</span>
+                        </div>
+                        <ul data-slot="channel-access-rows" aria-label="Available people">
+                          {availableHumans.map((person) => {
+                            const key = `admit:user:${person.userId}`;
+                            return (
+                              <li key={person.userId} data-slot="channel-access-row" data-member-kind="user">
+                                <div data-slot="channel-access-person">
+                                  <Avatar id={person.userId} name={person.displayName} size="sm" cutout="ground" />
+                                  <span data-slot="channel-access-name">{person.displayName}</span>
+                                </div>
                                 <Button
-                                  tone="quiet"
+                                  tone="secondary"
                                   size="xs"
                                   disabled={busyAccessKeys.has(key)}
-                                  data-channel-user-remove={person.id}
+                                  aria-label={`Add ${person.displayName} to #${channel.slug}`}
+                                  data-channel-user-admit={person.userId}
                                   onClick={() =>
                                     void runAccessMutation(key, () =>
-                                      onRemoveChannelMember(channel.channelId, { kind: "user", id: person.id }),
+                                      onAdmitChannelMembers(channel.channelId, [
+                                        { kind: "user", id: person.userId },
+                                      ]),
                                     )
                                   }
                                 >
-                                  Remove
+                                  Add
                                 </Button>
-                              ) : null}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-
-                    {accessPerms.canManageHumans && availableHumans.length > 0 ? (
-                      <ul data-slot="channel-access-rows" aria-label="Available people">
-                        {availableHumans.map((person) => {
-                          const key = `admit:user:${person.userId}`;
-                          return (
-                            <li key={person.userId} data-slot="channel-access-row" data-member-kind="user">
-                              <div data-slot="channel-access-person">
-                                <Avatar id={person.userId} name={person.displayName} size="sm" cutout="ground" />
-                                <span data-slot="channel-access-name">{person.displayName}</span>
-                              </div>
-                              <Button
-                                tone="secondary"
-                                size="xs"
-                                disabled={busyAccessKeys.has(key)}
-                                data-channel-user-admit={person.userId}
-                                onClick={() =>
-                                  void runAccessMutation(key, () =>
-                                    onAdmitChannelMembers(channel.channelId, [
-                                      { kind: "user", id: person.userId },
-                                    ]),
-                                  )
-                                }
-                              >
-                                Add
-                              </Button>
-                            </li>
-                          );
-                        })}
-                      </ul>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </section>
                     ) : null}
-                  </section>
+                  </>
                 ) : null}
               </>
             )}
