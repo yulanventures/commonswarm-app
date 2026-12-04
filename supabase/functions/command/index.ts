@@ -18385,8 +18385,9 @@ async function handleTransaction(
     }
     if (
       auth.agent !== null &&
-      // A seat admin action's authority is the grant re-decided under lock above, not the token's scopes.
+      // A seat admin or active Workspace Lead admin action's authority is re-decided under lock above, not the token's scopes.
       seatAdminContext === null &&
+      !(workspaceLeadAdminContext !== null && WORKSPACE_LEAD_ADMIN_COMMANDS.has(validation.command.kind)) &&
       !isRenewal &&
       !isAgentTokenRevoke &&
       !isModelDeclare &&
