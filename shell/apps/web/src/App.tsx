@@ -1,0 +1,1737 @@
+import { BookOpenIcon, CircleDotIcon, FileTextIcon, UsersIcon } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
+import {
+  EMPTY_SCOPED_WORKSPACE_OVERLAY,
+  buildPersistableWorkspaceView,
+  computeWaitingCount,
+  isOverviewFresh,
+  listsAccessOffer,
+  listsRefusalTitle,
+  readScopedWorkspaceOverlay,
+  resolveInitialWorkspaceId,
+  resolveNextCommittedOverlay,
+  sectionKeepsOverviewLive,
+  waitingForChannelView,
+  workspaceViewContextKey,
+  type PendingWorkspaceOverlayRestore,
+  type ScopedWorkspaceOverlay,
+  type WorkspaceControllerState,
+  type WorkspaceListName,
+} from "../../../packages/runtime/src/index.ts";
+import {
+  WorkspaceStatusBeaconStore,
+  type ApprovalDecision,
+  type HostThreadSummary,
+} from "../../../packages/session-client/src/index.ts";
+import {
+  AgentThreadView,
+  EMPTY_OWNER_HOST_DIRECTORY,
+  OwnerSessionRegistry,
+  fetchOwnerHostDirectoryResult,
+  mergeOwnerWaitingItems,
+  resolveAgentDmRoute,
+  resolveAgentLiveStatusTarget,
+  resolveAgentStatusForWorkspace,
+  resolveBindingForHostThread,
+  type OwnerSessionRegistrySnapshot,
+} from "./agent-dm/index.ts";
+import { resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
+import type { ChannelContextTab, ChannelWaitingPaneData } from "./chat/ChannelContextPane.tsx";
+import { ChatView } from "./chat/ChatView.tsx";
+import { pruneRememberedTimelineScroll } from "./chat/Timeline.tsx";
+import { BrainView, type BrainTopicOpenTarget } from "./components/BrainView.tsx";
+import { CommandPalette } from "./palette/CommandPalette.tsx";
+import { FilesView } from "./files/FilesView.tsx";
+import { InvitationsView } from "./invitations/InvitationsView.tsx";
+import { LocalExecutionPane, hasAnyLocalExecutionCapability } from "./components/LocalExecutionPane.tsx";
+import { AddAgentDialog } from "./agents/AddAgentDialog.tsx";
+import type { LocalAcpAgentKind } from "./agents/acp-onboarding.ts";
+import { AgentsView } from "./agents/AgentsView.tsx";
+import { SettingsView } from "./settings/SettingsView.tsx";
+import type { HostPairingControls } from "./settings/HostPairingSection.tsx";
+import { ListsAccessDialog } from "./components/ListsAccessDialog.tsx";
+import { WaitingView } from "./waiting/WaitingView.tsx";
+import { Button, KitProvider } from "./kit/index.ts";
+import { UpdateNotice } from "./shell/UpdateNotice.tsx";
+import type { ShellActions } from "./shell/actions.ts";
+import { ChannelLeadControl } from "./shell/ChannelLeadControl.tsx";
+import { AppShell } from "./shell/AppShell.tsx";
+import { AuthScreen, StageNotice, SystemNotice } from "./shell/AuthScreen.tsx";
+
+
+/** How often the open channel or direct message is checked for new messages. */
+const FEED_POLL_MS = 5000;
+
+const EMPTY_REGISTRY_SNAPSHOT: OwnerSessionRegistrySnapshot = Object.freeze({
+  devices: EMPTY_OWNER_HOST_DIRECTORY.devices,
+  bindings: EMPTY_OWNER_HOST_DIRECTORY.bindings,
+  hostFingerprints: EMPTY_OWNER_HOST_DIRECTORY.hostFingerprints,
+  pinnedHostFingerprints: Object.freeze({}),
+  localControlKey: null,
+  localControlKeyLoaded: false,
+  waitingItems: Object.freeze([]),
+  directoryStale: false,
+  directoryError: null,
+});
+
+const NOOP_SUBSCRIBE = () => () => {};
+const NULL_SNAPSHOT = () => null;
+const EMPTY_REGISTRY_GET = () => EMPTY_REGISTRY_SNAPSHOT;
+
+export interface AppProps {
+  readonly bootstrap: WebShellBootstrapResult;
+}
+
+export function App({ bootstrap }: AppProps) {
+  const runtime = bootstrap.status === "ready" ? bootstrap.runtime : null;
+  const [authError, setAuthError] = useState<string | null>(runtime?.authCallbackError ?? null);
+  const [desktopOAuthPending, setDesktopOAuthPending] = useState<{
+    readonly provider: ShellAuthProvider;
+    readonly callbackMode: string;
+  } | null>(null);
+
+  const subscribeController = useCallback(
+    (onStoreChange: () => void) => (runtime ? runtime.controller.subscribe(onStoreChange) : () => {}),
+    [runtime],
+  );
+  const getControllerState = useCallback(() => (runtime ? runtime.controller.getState() : null), [runtime]);
+  const state = useSyncExternalStore(subscribeController, getControllerState);
+
+  useEffect(() => {
+    pruneRememberedTimelineScroll(new Set((state?.accounts ?? []).map((account) => account.loginId)));
+  }, [state?.accounts]);
+
+  useEffect(() => {
+    if (state?.activeAccount) {
+      setDesktopOAuthPending(null);
+    }
+  }, [state?.activeAccount?.loginId]);
+
+  if (bootstrap.status === "blocked_frame") {
+    return <SystemNotice message="Framing is blocked. Open CommonSwarm directly in a top-level browser tab." />;
+  }
+  if (!runtime || !state) {
+    return <SystemNotice message="Missing PUBLIC_SUPABASE_URL or PUBLIC_SUPABASE_ANON_KEY." />;
+  }
+
+  function startOAuth(provider: ShellAuthProvider) {
+    setAuthError(null);
+    const purpose = state!.activeAccount ? "add-account" : "signed-out";
+    if (runtime!.desktopAuth) {
+      void runtime!.desktopAuth
+        .beginOAuthSignIn({ provider, purpose })
+        .then(({ callbackMode }) => {
+          setDesktopOAuthPending({ provider, callbackMode });
+        })
+        .catch((err) => {
+          setDesktopOAuthPending(null);
+          setAuthError(err instanceof Error ? err.message : String(err));
+        });
+      return;
+    }
+    try {
+      const callbackUrl = resolveWebOAuthCallbackUrl();
+      const { authorizeUrl } = runtime!.accounts.beginOAuthSignIn({
+        provider,
+        purpose,
+        callbackUrl,
+      });
+      window.location.assign(authorizeUrl);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function completeManualDesktopCallback(callbackUrl: string): Promise<void> {
+    if (!runtime!.desktopAuth) return;
+    setAuthError(null);
+    try {
+      await runtime!.desktopAuth.completeManualCallback(callbackUrl);
+      setDesktopOAuthPending(null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setAuthError(message);
+      throw err;
+    }
+  }
+
+  return (
+    <KitProvider>
+      {state.activeAccount ? (
+        <SignedInApp
+          runtime={runtime}
+          state={state}
+          onReauthenticate={() => startOAuth("github")}
+          onAddAccount={startOAuth}
+          onSignOutError={setAuthError}
+        />
+      ) : (
+        <AuthScreen
+          error={authError}
+          onSignIn={startOAuth}
+          desktopOAuthPending={desktopOAuthPending}
+          onSubmitManualCallback={runtime.desktopAuth ? completeManualDesktopCallback : undefined}
+        />
+      )}
+      <UpdateNotice />
+    </KitProvider>
+  );
+}
+
+export interface SignedInAppProps {
+  readonly runtime: WebShellRuntime;
+  readonly state: WorkspaceControllerState;
+  readonly onReauthenticate: () => void;
+  readonly onAddAccount?: (provider: ShellAuthProvider) => void;
+  readonly onSignOutError?: (error: string | null) => void;
+}
+
+/** The signed-in shell. Exported so the capture harness can mount it on seeded state. */
+export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, onSignOutError }: SignedInAppProps) {
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  // One shared clock tick (piggybacked onto FEED_POLL_MS) so live agent indicators stay truthful
+  // against the clock across channels, threads, sidebar DMs, and Waiting on you.
+  const [statusClockTick, setStatusClockTick] = useState(0);
+
+  useEffect(() => {
+    pruneRememberedTimelineScroll(new Set(state.accounts.map((account) => account.loginId)));
+  }, [state.accounts]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        // A question that is open is answered first. The palette does not open over another
+        // dialog: from there it would be a way to leave a request that is still out.
+        const questionOpen = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].some((dialog) => dialog.getClientRects().length > 0);
+        setPaletteOpen((open) => (open ? false : !questionOpen));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const sectionRef = useRef(state.section);
+  sectionRef.current = state.section;
+
+  // The signed-in account and the open workspace, as one key. Anything a person can leave open
+  // on a page (a question, a half-typed name) belongs to one such pair and to no other.
+  const activeContextKey = workspaceViewContextKey(
+    state.activeAccount?.loginId,
+    state.activeWorkspaceId,
+  );
+  const contextKey = activeContextKey ?? "";
+  const activeContextKeyRef = useRef<string | null>(activeContextKey);
+  activeContextKeyRef.current = activeContextKey;
+  const activeWorkspaceIdRef = useRef<string | null>(state.activeWorkspaceId);
+  activeWorkspaceIdRef.current = state.activeWorkspaceId;
+
+  const [overlayState, setOverlayState] = useState<ScopedWorkspaceOverlay>(
+    EMPTY_SCOPED_WORKSPACE_OVERLAY,
+  );
+  const scopedOverlay = readScopedWorkspaceOverlay(overlayState, activeContextKey);
+  const directAgentId = scopedOverlay.directAgentId;
+  const channelPaneTab = scopedOverlay.channelPaneTab;
+
+  const [addAgentInitialAcpKind, setAddAgentInitialAcpKind] = useState<LocalAcpAgentKind | null>(null);
+  const [beaconStore, setBeaconStore] = useState<WorkspaceStatusBeaconStore | null>(null);
+  const [sessionRegistry, setSessionRegistry] = useState<OwnerSessionRegistry | null>(null);
+  const initialLoginIdRef = useRef<string | null>(state.activeAccount?.loginId ?? null);
+  const autoRestoredLoginRef = useRef<string | null>(null);
+  const pendingWorkspaceRestoreRef = useRef<PendingWorkspaceOverlayRestore | null>(null);
+
+  const setScopedDirectAgentId = useCallback((nextAgentId: string | null) => {
+    const key = activeContextKeyRef.current;
+    pendingWorkspaceRestoreRef.current = null;
+    if (!key) {
+      setOverlayState(EMPTY_SCOPED_WORKSPACE_OVERLAY);
+      return;
+    }
+    setOverlayState((current) => ({
+      contextKey: key,
+      directAgentId: nextAgentId,
+      channelPaneTab: nextAgentId
+        ? null
+        : current.contextKey === key
+          ? current.channelPaneTab
+          : null,
+    }));
+  }, []);
+
+  const setScopedChannelPaneTab = useCallback(
+    (
+      next:
+        | ChannelContextTab
+        | null
+        | ((current: ChannelContextTab | null) => ChannelContextTab | null),
+    ) => {
+      const key = activeContextKeyRef.current;
+      pendingWorkspaceRestoreRef.current = null;
+      if (!key) {
+        setOverlayState(EMPTY_SCOPED_WORKSPACE_OVERLAY);
+        return;
+      }
+      setOverlayState((current) => {
+        const currentTab = current.contextKey === key ? current.channelPaneTab : null;
+        const resolvedTab = typeof next === "function" ? next(currentTab) : next;
+        return {
+          contextKey: key,
+          directAgentId: resolvedTab
+            ? null
+            : current.contextKey === key
+              ? current.directAgentId
+              : null,
+          channelPaneTab: resolvedTab,
+        };
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setPaletteOpen(false);
+    setAddAgentInitialAcpKind(null);
+  }, [activeContextKey]);
+
+  // Reload workspaces whenever the active account changes in-session (account switch or sign-out promotion).
+  useEffect(() => {
+    const loginId = state.activeAccount?.loginId ?? null;
+    if (!loginId || !runtime.lastView) return;
+    if (loginId === initialLoginIdRef.current) return;
+    initialLoginIdRef.current = loginId;
+    if (!state.activeWorkspaceId && !state.loading && state.workspaces.length === 0 && !state.authRecoveryRequired) {
+      void runtime.controller.loadAccountOverview();
+    }
+  }, [
+    runtime,
+    state.activeAccount?.loginId,
+    state.activeWorkspaceId,
+    state.loading,
+    state.workspaces.length,
+    state.authRecoveryRequired,
+  ]);
+
+  // Auto-open the signed-in account's last-used workspace & last-viewed UI on load/reload or account switch.
+  useEffect(() => {
+    const loginId = state.activeAccount?.loginId ?? null;
+    if (!loginId) {
+      autoRestoredLoginRef.current = null;
+      pendingWorkspaceRestoreRef.current = null;
+      return;
+    }
+    if (state.activeWorkspaceId || state.loading || state.workspaces.length === 0) return;
+    if (autoRestoredLoginRef.current === loginId) return;
+    autoRestoredLoginRef.current = loginId;
+
+    const remembered = runtime.lastView?.getAccountView(loginId) ?? null;
+    const targetWorkspaceId = resolveInitialWorkspaceId(
+      state.workspaces,
+      remembered?.lastWorkspaceId ?? null,
+    );
+    if (!targetWorkspaceId) return;
+
+    const wsView = runtime.lastView?.getWorkspaceView(loginId, targetWorkspaceId) ?? null;
+    pendingWorkspaceRestoreRef.current = wsView
+      ? {
+          contextKey: `${loginId}:${targetWorkspaceId}`,
+          directAgentId: wsView.section === "channels" ? wsView.directAgentId : null,
+          channelPaneTab: wsView.section === "channels" ? wsView.channelPaneTab : null,
+        }
+      : null;
+    void runtime.controller.selectWorkspace(targetWorkspaceId, {
+      preferredFeed: wsView?.activeFeed ?? null,
+      preferredSection: wsView?.section ?? null,
+    });
+  }, [
+    runtime,
+    state.activeAccount?.loginId,
+    state.activeWorkspaceId,
+    state.loading,
+    state.workspaces,
+  ]);
+
+  // Commit the destination context's restored or reset overlay once workspace lists hydrate.
+  // Because `overlayState` is keyed by `activeContextKey`, persistence stays gated off during
+  // this commit until the destination overlay has actually committed on the next render.
+  useEffect(() => {
+    const plan = resolveNextCommittedOverlay({
+      activeContextKey,
+      listsLoaded: state.listsLoaded,
+      currentOverlay: overlayState,
+      pendingRestore: pendingWorkspaceRestoreRef.current,
+      section: state.section,
+      activeFeed: state.activeFeed,
+      roster: state.roster,
+      channels: state.channels,
+    });
+    if (!plan) return;
+    if (plan.consumePendingRestore) {
+      pendingWorkspaceRestoreRef.current = null;
+    }
+    setOverlayState(plan.nextOverlay);
+  }, [
+    activeContextKey,
+    overlayState,
+    state.listsLoaded,
+    state.section,
+    state.roster,
+    state.activeFeed,
+    state.channels,
+  ]);
+
+  // Persist last-used workspace & last-viewed UI strictly per signed-in account,
+  // deferred until the destination context's overlay state has committed.
+  useEffect(() => {
+    if (!runtime.lastView) return;
+    const loginId = state.activeAccount?.loginId ?? null;
+    const workspaceId = state.activeWorkspaceId;
+    const patch = buildPersistableWorkspaceView({
+      loginId,
+      workspaceId,
+      listsLoaded: state.listsLoaded,
+      overlay: overlayState,
+      pendingRestoreContextKey: pendingWorkspaceRestoreRef.current?.contextKey ?? null,
+      section: state.section,
+      activeFeed: state.activeFeed,
+    });
+    if (!patch || !loginId || !workspaceId) return;
+    runtime.lastView.rememberWorkspaceView(loginId, workspaceId, patch);
+  }, [
+    runtime.lastView,
+    overlayState,
+    state.activeAccount?.loginId,
+    state.activeWorkspaceId,
+    state.listsLoaded,
+    state.section,
+    state.activeFeed,
+  ]);
+
+  useEffect(() => {
+    if (state.activeFeed?.kind !== "channel") {
+      setOverlayState((current) =>
+        activeContextKey &&
+        current.contextKey === activeContextKey &&
+        current.channelPaneTab !== null
+          ? { ...current, channelPaneTab: null }
+          : current,
+      );
+    }
+  }, [activeContextKey, state.activeFeed?.kind]);
+
+  // Stage 2 WorkspaceStatusBeaconStore + OwnerSessionRegistry lifecycle:
+  // strictly keyed and fenced by PinnedAccountContext and torn down immediately on workspace
+  // switch, account switch, or sign-out.
+  useEffect(() => {
+    const workspaceId = state.activeWorkspaceId;
+    const config = runtime.config;
+    if (!workspaceId || !config || !state.activeAccount || runtime.desktopAuth) {
+      setBeaconStore(null);
+      setSessionRegistry(null);
+      return;
+    }
+    const pinned = runtime.accounts.pinContext();
+    if (!pinned || !pinned.isCurrent(workspaceId)) {
+      setBeaconStore(null);
+      setSessionRegistry(null);
+      return;
+    }
+
+    const allowInsecureLoopbackForTests = Boolean((import.meta.env as Record<string, unknown>).DEV);
+    const getAccessToken = (ctx: typeof pinned) => runtime.accounts.getValidAccessToken(ctx);
+
+    const nextBeaconStore = new WorkspaceStatusBeaconStore({
+      apiUrl: config.apiUrl,
+      anonKey: config.anonKey,
+      workspaceId,
+      pinned,
+      getAccessToken,
+      ...(runtime.sessionWebSocketFactory ? { webSocketFactory: runtime.sessionWebSocketFactory } : {}),
+      allowInsecureLoopbackForTests,
+    });
+    const nextRegistry = new OwnerSessionRegistry({
+      apiUrl: config.apiUrl,
+      anonKey: config.anonKey,
+      workspaceId,
+      pinned,
+      getAccessToken,
+      ...(runtime.controlKeyStore ? { controlKeyStore: runtime.controlKeyStore } : {}),
+      ...(runtime.sessionWebSocketFactory ? { webSocketFactory: runtime.sessionWebSocketFactory } : {}),
+      allowInsecureLoopbackForTests,
+      autoConnectBindings: false,
+      autoConnectHostShells: true,
+    });
+
+    setBeaconStore(nextBeaconStore);
+    setSessionRegistry(nextRegistry);
+
+    const abortController = new AbortController();
+    const teardownOnStale = () => {
+      if (!pinned.isCurrent(workspaceId)) {
+        abortController.abort();
+        nextBeaconStore.dispose();
+        nextRegistry.dispose();
+      }
+    };
+    const unsubscribeAccount =
+      typeof runtime.accounts.onChange === "function"
+        ? runtime.accounts.onChange(teardownOnStale)
+        : () => {};
+
+    void nextBeaconStore.connect().catch(() => {
+      // Stage 1 home_overview fallback remains active whenever the relay is unreachable.
+    });
+
+    // Monotonic request sequence fences directory refreshes so an older in-flight response
+    // can NEVER overwrite a newer one or resurrect a removed binding.
+    let refreshSeq = 0;
+    let latestAppliedSeq = 0;
+
+    const refreshHostDirectory = () => {
+      if (!pinned.isCurrent(workspaceId) || abortController.signal.aborted) return;
+      const seq = ++refreshSeq;
+      void fetchOwnerHostDirectoryResult({
+        apiUrl: config.apiUrl,
+        anonKey: config.anonKey,
+        pinned,
+        expectedWorkspaceId: workspaceId,
+        getAccessToken: (ctx, signal) => runtime.accounts.getValidAccessToken(ctx, { signal }),
+        signal: abortController.signal,
+      }).then((result) => {
+        if (
+          seq !== refreshSeq ||
+          seq < latestAppliedSeq ||
+          !pinned.isCurrent(workspaceId) ||
+          abortController.signal.aborted
+        ) {
+          return;
+        }
+        latestAppliedSeq = seq;
+        nextRegistry.applyDirectoryResult(result, seq);
+      });
+    };
+
+    refreshHostDirectory();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshHostDirectory();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      unsubscribeAccount();
+      abortController.abort();
+      nextBeaconStore.dispose();
+      nextRegistry.dispose();
+      setBeaconStore((current) => (current === nextBeaconStore ? null : current));
+      setSessionRegistry((current) => (current === nextRegistry ? null : current));
+    };
+  }, [runtime, state.activeAccount?.loginId, state.activeAccount?.userId, state.activeWorkspaceId]);
+
+  const beaconSnapshot = useSyncExternalStore(
+    beaconStore ? beaconStore.subscribe : NOOP_SUBSCRIBE,
+    beaconStore ? beaconStore.getSnapshot : NULL_SNAPSHOT,
+  );
+  const registrySnapshot = useSyncExternalStore(
+    sessionRegistry ? sessionRegistry.subscribe : NOOP_SUBSCRIBE,
+    sessionRegistry ? sessionRegistry.getSnapshot : EMPTY_REGISTRY_GET,
+  );
+  // Each stay on a page, counted: it moves on with every change of account, workspace or
+  // section. "Add an agent" remembers the stay it was opened in, so leaving and coming back,
+  // even to the same account and workspace, does not bring it back by itself.
+  const stay = useRef({ place: "", n: 0 });
+  const place = `${contextKey}:${state.section}`;
+  if (stay.current.place !== place) stay.current = { place, n: stay.current.n + 1 };
+  const [addAgentAt, setAddAgentAt] = useState<number | null>(null);
+  const fileUploadOpenerRef = useRef<(() => void) | null>(null);
+  const brainNewPageOpenerRef = useRef<(() => void) | null>(null);
+  const [fileUploading, setFileUploading] = useState(false);
+  /** Lists & docs access, opened during this stay: what was offered and whether the person was the owner then. */
+  const [listsAccessAt, setListsAccessAt] = useState<{ readonly n: number; readonly offer: "confirm" | "turn-on"; readonly owner: boolean } | null>(null);
+  // The person's role here, from the members list. Not known until that list has been read.
+  const viewerRole = state.failedReads.includes("members") ? undefined : state.members.find((member) => member.userId === state.activeAccount?.userId && member.revokedAt === null)?.role;
+  const openWorkspace = state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId);
+  const listsOffer = listsAccessOffer(state.todosRefusal, viewerRole === undefined ? null : viewerRole === "owner", Boolean(openWorkspace?.archivedAt));
+  /**
+   * After Lists & docs access is confirmed, focus goes to the page's title: the notice whose
+   * button opened the dialog is gone. It is placed once both have happened, the list shown and the
+   * dialog fully closed (until then the dialog keeps focus inside it).
+   */
+  const focusTodos = useRef({ wanted: false, dialogClosed: false });
+  const todosShown = state.section === "todos" && !state.failedReads.includes("todos");
+  const placeTodosFocus = useCallback(() => {
+    const want = focusTodos.current;
+    const title = document.querySelector<HTMLElement>("[data-stage-title]");
+    if (!want.wanted || !want.dialogClosed || !title) return;
+    focusTodos.current = { wanted: false, dialogClosed: false };
+    title.focus();
+  }, []);
+  useEffect(() => {
+    if (todosShown) placeTodosFocus();
+  }, [todosShown, placeTodosFocus]);
+
+  // Sections showing live agent statuses read the overview when opened and when the tab comes
+  // back, without waiting for the timer below. Visibility return also ticks the freshness clock
+  // synchronously so aged-out overview data expires before the async refresh finishes.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      setStatusClockTick((n) => n + 1);
+      void runtime.controller.refreshConversations();
+      if (!sectionKeepsOverviewLive(sectionRef.current)) return;
+      void runtime.controller.refreshPeople();
+      void runtime.controller.refreshOverview();
+    };
+    if (sectionKeepsOverviewLive(state.section) && document.visibilityState === "visible") {
+      setStatusClockTick((n) => n + 1);
+      void runtime.controller.refreshPeople();
+      void runtime.controller.refreshOverview();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [runtime, state.section]);
+
+  // Waiting on you refreshes when opened and when returning to a visible tab.
+  useEffect(() => {
+    if (state.section !== "todos") return;
+    const read = () => {
+      if (document.visibilityState !== "visible") return;
+      void runtime.controller.refreshWaiting({ ifIdle: true });
+    };
+    read();
+    document.addEventListener("visibilitychange", read);
+    return () => document.removeEventListener("visibilitychange", read);
+  }, [runtime, state.section]);
+
+  // Structured Brain memories load lazily when the Brain section opens (keeps SWARM_BRAIN_MEMORY posture unchanged).
+  useEffect(() => {
+    if (state.section !== "brain" || !state.activeWorkspaceId || !state.listsLoaded) return;
+    void runtime.controller.refreshBrainMemories();
+  }, [runtime, state.section, state.activeWorkspaceId, state.listsLoaded]);
+
+  // Member-topic realtime wakes refresh conversations and the active place immediately; this timer
+  // stays on as a bounded reconcile fallback while the tab is visible.
+  useEffect(() => {
+    let ticks = 0;
+    let invitationsInFlight = false;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      ticks += 1;
+      setStatusClockTick((n) => n + 1);
+      void runtime.controller.refreshActiveFeed();
+      if (ticks % 6 === 0) {
+        void runtime.controller.refreshConversations();
+        void runtime.controller.refreshWaiting({ ifIdle: true });
+        // People and agents are read again, so someone who just joined can be mentioned; and a
+        // list that failed at load is tried again here, so it heals by itself.
+        // What the agents are doing is a heavier read, asked for only while its page is open.
+        // The page is asked about now, at the moment of the request, and never again later.
+        if (sectionKeepsOverviewLive(sectionRef.current)) void runtime.controller.refreshOverview({ ifIdle: true });
+        // The retry of lists that failed never asks for the overview: it runs after the people
+        // have been read, by which time the person may have left the Agents page or hidden the
+        // tab. A failed overview heals through its own read above.
+        void runtime.controller.refreshPeople({ ifIdle: true }).then(() => runtime.controller.retryFailedReads({ except: ["overview"], ifIdle: true }));
+        // The invitations waiting, for the navigation's count. Not while their page is open:
+        // reading the list again would close a review in progress.
+        if (sectionRef.current !== "invitations" && !invitationsInFlight && !runtime.invitations.getView().busy) {
+          invitationsInFlight = true;
+          void runtime.invitations.load().finally(() => {
+            invitationsInFlight = false;
+          });
+        }
+      }
+    }, FEED_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [runtime]);
+
+  const actions = useMemo<ShellActions>(
+    () => ({
+      selectWorkspace: (workspaceId) => {
+        if (activeWorkspaceIdRef.current?.toLowerCase() === workspaceId.toLowerCase()) {
+          setScopedDirectAgentId(null);
+        }
+        const loginId = runtime.accounts.getActiveAccount()?.loginId ?? null;
+        if (loginId) {
+          autoRestoredLoginRef.current = loginId;
+          runtime.lastView?.rememberWorkspace(loginId, workspaceId);
+        }
+        const wsView = loginId ? (runtime.lastView?.getWorkspaceView(loginId, workspaceId) ?? null) : null;
+        pendingWorkspaceRestoreRef.current =
+          loginId && wsView
+            ? {
+                contextKey: `${loginId}:${workspaceId}`,
+                directAgentId: wsView.section === "channels" ? wsView.directAgentId : null,
+                channelPaneTab: wsView.section === "channels" ? wsView.channelPaneTab : null,
+              }
+            : null;
+        void runtime.controller.selectWorkspace(workspaceId, {
+          preferredFeed: wsView?.activeFeed ?? null,
+          preferredSection: wsView?.section ?? null,
+        });
+      },
+      selectSection: (section) => {
+        pendingWorkspaceRestoreRef.current = null;
+        if (section !== "channels") setScopedDirectAgentId(null);
+        runtime.controller.setSection(section);
+      },
+      selectFeed: (target) => {
+        pendingWorkspaceRestoreRef.current = null;
+        setScopedDirectAgentId(null);
+        if (target.kind !== "channel") {
+          setScopedChannelPaneTab(null);
+        }
+        void runtime.controller.selectFeed(target);
+      },
+      switchAccount: (loginId) => {
+        pendingWorkspaceRestoreRef.current = null;
+        autoRestoredLoginRef.current = null;
+        void runtime.accounts.switchAccount(loginId);
+      },
+      signOut: () => {
+        pendingWorkspaceRestoreRef.current = null;
+        const active = runtime.accounts.getActiveAccount();
+        if (!active) return;
+        setSignOutError(null);
+        onSignOutError?.(null);
+        const runSignOut = runtime.signOutAccount
+          ? runtime.signOutAccount(active.loginId)
+          : runtime.accounts.signOut(active.loginId).then(() => undefined);
+        void runSignOut.catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : "Could not finish signing out cleanly.";
+          onSignOutError?.(message);
+          setSignOutError(message);
+        });
+      },
+      openPalette: () => setPaletteOpen(true),
+      createChannel: async (name) => {
+        await runtime.controller.createChannel({ name });
+      },
+    }),
+    [runtime, onSignOutError, setScopedDirectAgentId, setScopedChannelPaneTab],
+  );
+
+  // A list that failed to load says so, with one way to try again. An empty list would say "none".
+  const retryLoad = {
+    label: "Try again",
+    onSelect: () => void runtime.controller.retryFailedReads(),
+  };
+  const didNotLoad = (list: WorkspaceListName) => state.failedReads.includes(list);
+
+  // Invitations to the signed-in person. Their count is the navigation's badge.
+  const getInvitationCount = useCallback(() => runtime.invitations.getView().invitations.length, [runtime]);
+  const invitationCount = useSyncExternalStore(runtime.invitations.subscribe, getInvitationCount);
+  const refreshWorkspaces = useCallback(() => void runtime.controller.refreshWorkspaces(), [runtime]);
+  const readNewest = useCallback(() => {
+    if (document.visibilityState === "visible") void runtime.controller.markActiveRead();
+  }, [runtime]);
+  const loadAttachment = useCallback(
+    (
+      attachment: {
+        readonly fileId: string;
+        readonly versionN?: number | null;
+        readonly sizeBytes?: number;
+        readonly purpose?: "preview" | "download";
+        readonly forceFresh?: boolean;
+      },
+      signal?: AbortSignal,
+    ) => runtime.controller.loadAttachmentMedia(attachment, signal),
+    [runtime],
+  );
+  const uploadWorkspaceFile = useCallback(
+    (
+      file: File,
+      options?: { readonly channelId?: string | null; readonly onProgress?: (status: string) => void },
+    ) => runtime.controller.uploadWorkspaceFile(file, options),
+    [runtime],
+  );
+  const removeWorkspaceFile = useCallback(
+    (fileId: string) => runtime.controller.tombstoneWorkspaceFile(fileId),
+    [runtime],
+  );
+  const refreshFiles = useCallback(async () => {
+    await runtime.controller.refreshFiles();
+  }, [runtime]);
+  const refreshBrainMemories = useCallback(() => runtime.controller.refreshBrainMemories(), [runtime]);
+
+  // Refresh files (and Brain memories) lazily whenever navigating to top-level Brain or Files.
+  useEffect(() => {
+    if (!state.listsLoaded || !state.activeWorkspaceId) return;
+    if (state.section === "files") {
+      void refreshFiles().catch(() => {});
+    } else if (state.section === "brain") {
+      void refreshFiles().catch(() => {});
+      void refreshBrainMemories().catch(() => {});
+    }
+  }, [state.section, state.listsLoaded, state.activeWorkspaceId, refreshFiles, refreshBrainMemories]);
+  const loadChannelAccess = useCallback(
+    (channelId: string) => runtime.controller.loadChannelAccess(channelId),
+    [runtime],
+  );
+  const admitChannelMembers = useCallback(
+    (channelId: string, members: readonly { readonly kind: "user" | "agent"; readonly id: string }[]) =>
+      runtime.controller.admitChannelMembers(channelId, members),
+    [runtime],
+  );
+  const removeChannelMember = useCallback(
+    (channelId: string, member: { readonly kind: "user" | "agent"; readonly id: string }) =>
+      runtime.controller.removeChannelMember(channelId, member),
+    [runtime],
+  );
+  const closeBrainPage = useCallback(() => runtime.controller.closeBrainPage(), [runtime]);
+  const saveBrainTopic = useCallback(
+    (input: {
+      readonly fileId?: string | null;
+      readonly topic: string;
+      readonly title?: string;
+      readonly body: string;
+      readonly channelId?: string | null;
+      readonly ifVersion?: number | null;
+    }) => runtime.controller.saveBrainTopic(input),
+    [runtime],
+  );
+  const openBrainTopicFromOutsideChannel = useCallback(
+    (topic: string) => {
+      runtime.controller.setSection("brain");
+      void runtime.controller.openBrainTopic({ topic, channelId: null });
+    },
+    [runtime],
+  );
+  const toggleReaction = useCallback(
+    (signalId: string, emoji: string) => runtime.controller.toggleReaction(signalId, emoji),
+    [runtime],
+  );
+
+  // Live agent statuses combine Stage 2 live `AgentStatusBeacon` frames (<= 60s TTL) with Stage 1
+  // `home_overview` fallback whenever beacons are absent, stale, or unavailable.
+  const matchingOverview =
+    state.overview &&
+    state.activeWorkspaceId &&
+    state.overview.workspaceId.toLowerCase() === state.activeWorkspaceId.toLowerCase()
+      ? state.overview
+      : null;
+  const overviewFailed = didNotLoad("overview");
+  const statusNow = useMemo(
+    () => Date.now(),
+    [statusClockTick, state.section, matchingOverview, beaconSnapshot],
+  );
+  useEffect(() => {
+    beaconStore?.pruneStale(statusNow);
+  }, [beaconStore, statusNow]);
+  const liveOverview =
+    sectionKeepsOverviewLive(state.section) && !overviewFailed && isOverviewFresh(matchingOverview, statusNow)
+      ? matchingOverview
+      : null;
+  const agentStatusFor = useCallback(
+    (principalId: string) =>
+      resolveAgentStatusForWorkspace({
+        workspaceId: state.activeWorkspaceId,
+        liveOverview,
+        beaconStore,
+        principalId,
+        nowMs: statusNow,
+      }),
+    [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow],
+  );
+
+  const openOwnerAgentDm = useCallback(
+    (principalId: string) => {
+      pendingWorkspaceRestoreRef.current = null;
+      const normalized = principalId.toLowerCase();
+      const existingDm = state.conversations.find(
+        (conv) => conv.kind === "dm" && conv.peerAgentId?.toLowerCase() === normalized,
+      );
+      if (existingDm) {
+        setScopedDirectAgentId(null);
+        setScopedChannelPaneTab(null);
+        runtime.controller.setSection("channels");
+        void runtime.controller.selectFeed({
+          kind: "conversation",
+          conversationId: existingDm.conversationId,
+        });
+      } else {
+        setScopedDirectAgentId(principalId);
+        runtime.controller.setSection("channels");
+      }
+    },
+    [runtime, state.conversations, setScopedDirectAgentId, setScopedChannelPaneTab],
+  );
+
+  const getHostShellStore = useCallback(
+    (deviceId: string) => sessionRegistry?.getHostShellStore(deviceId) ?? null,
+    [sessionRegistry],
+  );
+  const acquireHostShell = useCallback(
+    (deviceId: string) => sessionRegistry?.acquireHostShell(deviceId) ?? null,
+    [sessionRegistry],
+  );
+  const releaseHostShell = useCallback(
+    (deviceId: string) => {
+      sessionRegistry?.releaseHostShell(deviceId);
+    },
+    [sessionRegistry],
+  );
+  const [pendingHostThreadTarget, setPendingHostThreadTarget] = useState<{
+    readonly contextKey: string;
+    readonly deviceId: string;
+    readonly threadId: string;
+  } | null>(null);
+
+  const openHostScheduleThread = useCallback(
+    (deviceId: string, threadId: string) => {
+      if (!sessionRegistry) return;
+      const store = sessionRegistry.acquireHostShell(deviceId);
+      if (store) {
+        void store.selectThread(threadId).catch(() => {});
+      }
+      setPendingHostThreadTarget({ contextKey, deviceId: deviceId.toLowerCase(), threadId });
+      const matchedBinding = resolveBindingForHostThread({
+        deviceId,
+        threadId,
+        bindings: registrySnapshot.bindings,
+        threads: store?.getSnapshot().threads ?? [],
+      });
+      if (matchedBinding) {
+        openOwnerAgentDm(matchedBinding.principalId);
+      }
+    },
+    [sessionRegistry, contextKey, registrySnapshot.bindings, openOwnerAgentDm],
+  );
+
+  const agentStatusActionFor = useCallback(
+    (principalId: string): (() => void) | null => {
+      const hostThreadsByDevice = new Map<string, readonly HostThreadSummary[]>();
+      if (sessionRegistry) {
+        for (const shell of sessionRegistry.getAllHostShellStores()) {
+          const snap = shell.getSnapshot();
+          hostThreadsByDevice.set(snap.device.deviceId.toLowerCase(), snap.threads);
+        }
+      }
+      const target = resolveAgentLiveStatusTarget({
+        principalId,
+        viewerUserId: state.activeAccount?.userId ?? null,
+        workspaceId: state.activeWorkspaceId,
+        roster: didNotLoad("roster") ? [] : state.roster,
+        conversations: state.conversations,
+        bindings: registrySnapshot.bindings,
+        hostThreadsByDevice,
+      });
+      if (!target) return null;
+      return () => {
+        if (target.kind === "host_thread") {
+          openHostScheduleThread(target.deviceId, target.threadId);
+        } else if (target.kind === "agent_dm") {
+          openOwnerAgentDm(target.principalId);
+        } else {
+          setScopedDirectAgentId(null);
+          setScopedChannelPaneTab(null);
+          runtime.controller.setSection("channels");
+          void runtime.controller.selectFeed({
+            kind: "conversation",
+            conversationId: target.conversationId,
+          });
+        }
+      };
+    },
+    [
+      sessionRegistry,
+      registrySnapshot,
+      state.activeAccount?.userId,
+      state.activeWorkspaceId,
+      state.roster,
+      state.conversations,
+      state.failedReads,
+      openHostScheduleThread,
+      openOwnerAgentDm,
+      runtime,
+      setScopedDirectAgentId,
+      setScopedChannelPaneTab,
+    ],
+  );
+
+  const ownerWaitingItems = useMemo(
+    () =>
+      mergeOwnerWaitingItems({
+        sources: sessionRegistry
+          ? [...sessionRegistry.getAllStores(), ...sessionRegistry.getAllHostShellStores()]
+          : [],
+        viewerUserId: state.activeAccount?.userId ?? null,
+        workspaceId: state.activeWorkspaceId,
+        roster: didNotLoad("roster") ? [] : state.roster,
+        devices: registrySnapshot.devices,
+        hostFingerprints: registrySnapshot.pinnedHostFingerprints,
+      }),
+    [
+      sessionRegistry,
+      registrySnapshot,
+      state.activeAccount?.userId,
+      state.activeWorkspaceId,
+      state.roster,
+      state.failedReads,
+    ],
+  );
+
+  const handleRespondOwnerApproval = useCallback(
+    async (bindingId: string, requestId: string, decision: ApprovalDecision) => {
+      if (!sessionRegistry) throw new Error("Agent session is unavailable.");
+      await sessionRegistry.respondApproval(bindingId, requestId, decision);
+    },
+    [sessionRegistry],
+  );
+
+  const handleRespondOwnerUserInput = useCallback(
+    async (bindingId: string, requestId: string, answers: Readonly<Record<string, unknown>>) => {
+      if (!sessionRegistry) throw new Error("Agent session is unavailable.");
+      await sessionRegistry.respondUserInput(bindingId, requestId, answers);
+    },
+    [sessionRegistry],
+  );
+
+  const handleRespondOwnerSecret = useCallback(
+    async (bindingId: string, requestId: string, values: Readonly<Record<string, string>>) => {
+      if (!sessionRegistry) throw new Error("Agent session is unavailable.");
+      await sessionRegistry.respondSecretRequest(bindingId, requestId, values);
+    },
+    [sessionRegistry],
+  );
+
+  const agentDmRoute = useMemo(
+    () =>
+      resolveAgentDmRoute({
+        activeFeed: state.activeFeed,
+        directAgentId,
+        conversations: state.conversations,
+        roster: state.roster,
+        viewerUserId: state.activeAccount?.userId ?? null,
+        workspaceId: state.activeWorkspaceId,
+        bindings: registrySnapshot.bindings,
+        devices: registrySnapshot.devices,
+      }),
+    [
+      state.activeFeed,
+      directAgentId,
+      state.conversations,
+      state.roster,
+      state.activeAccount?.userId,
+      state.activeWorkspaceId,
+      registrySnapshot.bindings,
+      registrySnapshot.devices,
+    ],
+  );
+
+  const activeOwnerBindingId =
+    agentDmRoute.kind === "owner_bound" ? agentDmRoute.binding.bindingId : null;
+  const activeOwnerDeviceId =
+    agentDmRoute.kind === "owner_bound" ? agentDmRoute.binding.deviceId : null;
+
+  useEffect(() => {
+    if (!sessionRegistry || !activeOwnerBindingId) return;
+    sessionRegistry.acquireActiveBinding(activeOwnerBindingId);
+    return () => {
+      sessionRegistry.releaseActiveBinding(activeOwnerBindingId);
+    };
+  }, [sessionRegistry, activeOwnerBindingId]);
+
+  useEffect(() => {
+    if (!sessionRegistry || !activeOwnerDeviceId) return;
+    sessionRegistry.acquireHostShell(activeOwnerDeviceId);
+    return () => {
+      sessionRegistry.releaseHostShell(activeOwnerDeviceId);
+    };
+  }, [sessionRegistry, activeOwnerDeviceId]);
+
+  const boundAgentStore =
+    agentDmRoute.kind === "owner_bound" && sessionRegistry
+      ? sessionRegistry.getStore(agentDmRoute.binding.bindingId)
+      : null;
+  const activeHostShellStore =
+    agentDmRoute.kind === "owner_bound" && sessionRegistry
+      ? sessionRegistry.getHostShellStore(agentDmRoute.binding.deviceId)
+      : null;
+
+  const directAgentHeader =
+    directAgentId && agentDmRoute.kind === "owner_bound"
+      ? { principalId: agentDmRoute.agent.principalId, name: agentDmRoute.agent.name }
+      : null;
+
+  // Outside a specific channel (DMs, Waiting, AgentThreadView), Brain links resolve Workspace base topics only.
+  const workspaceBaseBrainTopics = useMemo(
+    () => state.brainTopics.filter((topic) => topic.scope === "workspace" && topic.channelId === null),
+    [state.brainTopics],
+  );
+
+  const activeChannelFeed = state.activeFeed?.kind === "channel" ? state.activeFeed : null;
+  const activeChannel =
+    state.section === "channels" && !directAgentId && activeChannelFeed !== null
+      ? (state.channels.find((channel) => channel.channelId === activeChannelFeed.channelId) ?? null)
+      : null;
+
+  const activeChannelWaitingCount = useMemo(
+    () =>
+      activeChannel
+        ? waitingForChannelView(activeChannel, state.waitingAsks, state.waitingTodos).count
+        : 0,
+    [activeChannel, state.waitingAsks, state.waitingTodos],
+  );
+
+  const workspaceWaitingCount =
+    computeWaitingCount({
+      waitingAsksLoaded: state.waitingAsksLoaded,
+      waitingAsksTotal: state.waitingAsksTotal,
+      waitingAsksCount: state.waitingAsks.length,
+      waitingTodosLoaded: state.waitingTodosLoaded,
+      waitingTodosTotal: state.waitingTodosTotal,
+      waitingTodosCount: state.waitingTodos.length,
+      overview: liveOverview,
+      todos: state.todos,
+      viewerUserId: state.activeAccount?.userId ?? null,
+    }) + ownerWaitingItems.length;
+
+  const channelWaitingData = useMemo<ChannelWaitingPaneData>(
+    () => ({
+      waitingAsks: state.waitingAsks,
+      waitingAskChoices: state.waitingAskChoices,
+      waitingTodos: state.waitingTodos,
+      todos: state.todos,
+      waitingLoaded: state.waitingAsksLoaded || state.waitingTodosLoaded,
+      waitingFailed: state.waitingAsksFailed || state.waitingTodosFailed,
+      workspaceWaitingCount,
+      channels: state.channels,
+      conversations: state.conversations,
+      viewerRole: viewerRole ?? null,
+      agentStatusFor,
+      agentStatusActionFor,
+      onOpenFeed: (target) => {
+        setScopedDirectAgentId(null);
+        if (target.kind !== "channel") {
+          setScopedChannelPaneTab(null);
+        }
+        runtime.controller.setSection("channels");
+        void runtime.controller.selectFeed(target);
+      },
+      onOpenWaitingQueue: () => {
+        setScopedChannelPaneTab(null);
+        setScopedDirectAgentId(null);
+        runtime.controller.setSection("todos");
+      },
+      onOpenTodoDetail: async (todoId) => {
+        setScopedChannelPaneTab(null);
+        setScopedDirectAgentId(null);
+        runtime.controller.setSection("todos");
+        await runtime.controller.readTodoDetail(todoId);
+      },
+      onRetryWaiting: () => runtime.controller.refreshWaiting(),
+      onAnswerChoice: (signalId, multi, submission) =>
+        runtime.controller.answerChoice(signalId, multi, submission),
+      onAnswerPlainAsk: (signalId, bodyText) =>
+        runtime.controller.answerPlainAsk(signalId, bodyText),
+      onReadForAssignment: (todoId) => runtime.controller.readTodoDetail(todoId, false),
+      onAssignTodo: (todo, input) => runtime.controller.assignTodo(todo, input),
+      onDecideApprovalEntry: (entry, decision, note) =>
+        runtime.controller.decideApprovalEntry(entry, decision, note),
+      onAnswerOfferEntry: (entry, answer, fromDetail) =>
+        runtime.controller.answerOfferEntry(entry, answer, { fromDetail }),
+      onMarkWaitingTodoDone: (entry) => runtime.controller.markWaitingTodoDone(entry),
+    }),
+    [
+      state.waitingAsks,
+      state.waitingAskChoices,
+      state.waitingTodos,
+      state.todos,
+      state.waitingAsksLoaded,
+      state.waitingTodosLoaded,
+      state.waitingAsksFailed,
+      state.waitingTodosFailed,
+      workspaceWaitingCount,
+      state.channels,
+      state.conversations,
+      viewerRole,
+      agentStatusFor,
+      agentStatusActionFor,
+      runtime,
+      setScopedDirectAgentId,
+      setScopedChannelPaneTab,
+    ],
+  );
+
+  const toggleChannelPaneTab = useCallback(
+    (tab: ChannelContextTab) => {
+      setScopedChannelPaneTab((current) => {
+        if (current === tab) return null;
+        runtime.controller.setActiveThreadRoot(null);
+        return tab;
+      });
+    },
+    [runtime, setScopedChannelPaneTab],
+  );
+
+  const handleChatOpenBrainTopic = useCallback(
+    (target: BrainTopicOpenTarget) => {
+      if (state.activeFeed?.kind !== "channel") {
+        runtime.controller.setSection("brain");
+      }
+      return runtime.controller.openBrainTopic(target);
+    },
+    [runtime, state.activeFeed?.kind],
+  );
+
+  const chatView = (
+    <ChatView
+      key={contextKey}
+      activeFeed={state.activeFeed}
+      channels={state.channels}
+      conversations={state.conversations}
+      signals={state.signals}
+      nextCursor={state.signalsNextCursor}
+      activeThreadRootId={state.activeThreadRootId}
+      brainTopics={state.brainTopics}
+      activeBrainPage={state.activeBrainPage}
+      brainMemories={state.brainMemories}
+      files={didNotLoad("files") ? [] : state.files}
+      channelMembersByChannel={state.channelMembersByChannel}
+      channelMembersLoaded={state.channelMembersLoaded}
+      channelPaneTab={channelPaneTab}
+      onSelectChannelPaneTab={setScopedChannelPaneTab}
+      channelWaiting={channelWaitingData}
+      members={state.members}
+      agents={state.roster}
+      viewerUserId={state.activeAccount?.userId ?? null}
+      loginId={state.activeAccount?.loginId ?? null}
+      workspaceId={state.activeWorkspaceId}
+      draftStore={runtime.drafts}
+      // Read means seen: the tab is showing and the reader is at the newest message.
+      onReadNewest={readNewest}
+      onLoadMore={() => {
+        if (state.activeFeed && state.signalsNextCursor) {
+          void runtime.controller.selectFeed(state.activeFeed, state.signalsNextCursor);
+        }
+      }}
+      onPostSignal={async (input) => {
+        // False means nothing was sent. An accepted message resolves true even when it
+        // cannot be shown yet, so it is never offered for sending twice.
+        const sent = await runtime.controller.postSignal(input);
+        if (!sent) throw new Error("Message was not sent.");
+      }}
+      onLoadAttachment={loadAttachment}
+      onLoadFileBlob={loadAttachment}
+      onRefreshFiles={refreshFiles}
+      onUploadFile={uploadWorkspaceFile}
+      onRemoveFile={removeWorkspaceFile}
+      onToggleReaction={toggleReaction}
+      agentStatusFor={agentStatusFor}
+      agentStatusActionFor={agentStatusActionFor}
+      onSelectThread={(id) => runtime.controller.setActiveThreadRoot(id)}
+      onOpenBrainTopic={handleChatOpenBrainTopic}
+      onCloseBrainPage={closeBrainPage}
+      onSaveBrainTopic={saveBrainTopic}
+      onRefreshBrainMemories={refreshBrainMemories}
+      onLoadChannelAccess={loadChannelAccess}
+      onAdmitChannelMembers={admitChannelMembers}
+      onRemoveChannelMember={removeChannelMember}
+    />
+  );
+
+  const openHostPairing = useCallback(() => {
+    setScopedDirectAgentId(null);
+    runtime.controller.setSection("settings");
+  }, [runtime, setScopedDirectAgentId]);
+
+  const isDesktopShell = typeof window !== "undefined" && "commonswarmDesktop" in window;
+  const hasLocalControlKey = !registrySnapshot.localControlKeyLoaded || registrySnapshot.localControlKey !== null;
+
+  const hostPairingControls = useMemo<HostPairingControls | null>(() => {
+    if (!sessionRegistry) return null;
+    const clientKind = isDesktopShell ? "desktop" : "web";
+    return {
+      clientKind,
+      defaultLabel: isDesktopShell ? "CommonSwarm Desktop" : "Web browser",
+      localControlKey: registrySnapshot.localControlKey,
+      localControlKeyLoaded: registrySnapshot.localControlKeyLoaded,
+      devices: registrySnapshot.devices,
+      pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
+      onLoadCloudKeys: () => sessionRegistry.fetchCloudControlKeys(),
+      onEnrollControlKey: (opts) =>
+        sessionRegistry.enrollLocalControlKey({
+          clientKind,
+          label: opts.label,
+          ...(opts.rotate !== undefined ? { rotate: opts.rotate } : {}),
+          ...(opts.revokePrevious !== undefined ? { revokePrevious: opts.revokePrevious } : {}),
+        }),
+      onRevokeControlKey: (keyId) => sessionRegistry.revokeControlKey(keyId),
+      onPinHost: (deviceId, expectedSas) => sessionRegistry.pinHost(deviceId, expectedSas),
+      onUnpinHost: (deviceId) => sessionRegistry.unpinHost(deviceId),
+    };
+  }, [
+    sessionRegistry,
+    isDesktopShell,
+    registrySnapshot.localControlKey,
+    registrySnapshot.localControlKeyLoaded,
+    registrySnapshot.devices,
+    registrySnapshot.pinnedHostFingerprints,
+  ]);
+
+  const localExecution = runtime.localExecution ?? null;
+  const showLocalExecutionPane = Boolean(
+    localExecution && state.activeWorkspaceId && hasAnyLocalExecutionCapability(localExecution.getCapabilities()),
+  );
+
+  return (
+    <>
+      <AppShell
+        state={state}
+        actions={actions}
+        invitationCount={invitationCount}
+        extraWaitingCount={ownerWaitingItems.length}
+        directAgent={directAgentHeader}
+        liveOverview={liveOverview}
+        agentStatusFor={agentStatusFor}
+        agentStatusActionFor={agentStatusActionFor}
+        channelLead={activeChannel && <ChannelLeadControl key={contextKey + activeChannel.channelId} channel={activeChannel}
+          controller={runtime.controller} state={state} viewerRole={viewerRole} />}
+        headerActions={
+          // Offered once the workspace's lists have been read, with or without agents in it.
+          state.section === "channels" && activeChannel && state.activeWorkspaceId ? (
+            <div data-slot="channel-header-actions">
+              <Button
+                tone={channelPaneTab === "waiting" ? "secondary" : "quiet"}
+                size="xs"
+                aria-label={
+                  activeChannelWaitingCount > 0
+                    ? `Channel waiting, ${activeChannelWaitingCount}`
+                    : "Channel waiting"
+                }
+                aria-pressed={channelPaneTab === "waiting"}
+                data-channel-open-waiting=""
+                onClick={() => toggleChannelPaneTab("waiting")}
+              >
+                <CircleDotIcon className="size-3.5" aria-hidden="true" />
+                <span data-slot="channel-header-label">Waiting</span>
+                {activeChannelWaitingCount > 0 ? (
+                  <span data-slot="channel-waiting-count">{activeChannelWaitingCount}</span>
+                ) : null}
+              </Button>
+              <Button
+                tone={channelPaneTab === "files" ? "secondary" : "quiet"}
+                size="xs"
+                aria-label="Channel files"
+                aria-pressed={channelPaneTab === "files"}
+                data-channel-open-files=""
+                onClick={() => toggleChannelPaneTab("files")}
+              >
+                <FileTextIcon className="size-3.5" aria-hidden="true" />
+                <span data-slot="channel-header-label">Files</span>
+              </Button>
+              <Button
+                tone={channelPaneTab === "brain" ? "secondary" : "quiet"}
+                size="xs"
+                aria-label="Channel Brain"
+                aria-pressed={channelPaneTab === "brain"}
+                data-channel-open-brain=""
+                onClick={() => toggleChannelPaneTab("brain")}
+              >
+                <BookOpenIcon className="size-3.5" aria-hidden="true" />
+                <span data-slot="channel-header-label">Brain</span>
+              </Button>
+              {!activeChannel.isGeneral ? (
+                <Button
+                  tone={channelPaneTab === "access" ? "secondary" : "quiet"}
+                  size="xs"
+                  aria-label={activeChannel.isPrivate ? "Channel members" : "Channel agents"}
+                  aria-pressed={channelPaneTab === "access"}
+                  data-channel-open-access=""
+                  onClick={() => toggleChannelPaneTab("access")}
+                >
+                  <UsersIcon className="size-3.5" aria-hidden="true" />
+                  <span data-slot="channel-header-label">{activeChannel.isPrivate ? "Members" : "Agents"}</span>
+                </Button>
+              ) : null}
+            </div>
+          ) : state.section === "roster" && state.listsLoaded && state.activeWorkspaceId ? (
+            <Button tone="secondary" size="sm" data-add-agent-open="" onClick={() => setAddAgentAt(stay.current.n)}>
+              Add agent
+            </Button>
+          ) : state.section === "files" && state.listsLoaded && state.activeWorkspaceId && !didNotLoad("files") ? (
+            <Button
+              tone="secondary"
+              size="sm"
+              data-file-upload-open=""
+              disabled={fileUploading}
+              onClick={() => fileUploadOpenerRef.current?.()}
+            >
+              {fileUploading ? "Uploading…" : "Upload file"}
+            </Button>
+          ) : state.section === "brain" && state.listsLoaded && state.activeWorkspaceId && !didNotLoad("files") ? (
+            <Button
+              tone="secondary"
+              size="sm"
+              data-brain-new-open=""
+              onClick={() => brainNewPageOpenerRef.current?.()}
+            >
+              New page
+            </Button>
+          ) : undefined
+        }
+        aside={
+          showLocalExecutionPane && localExecution && state.activeWorkspaceId ? (
+            <LocalExecutionPane
+              workspaceId={state.activeWorkspaceId}
+              activeThreadId={state.activeThreadRootId}
+              localExecution={localExecution}
+              pinContext={() => runtime.accounts.pinContext()}
+            />
+          ) : null
+        }
+      >
+        {signOutError ? (
+          <p role="alert" data-slot="settings-error">
+            {signOutError}
+          </p>
+        ) : null}
+
+        {state.section === "channels" ? (
+          agentDmRoute.kind === "owner_bound" && boundAgentStore ? (
+            <AgentThreadView
+              key={`${contextKey}:${agentDmRoute.binding.bindingId}`}
+              store={boundAgentStore}
+              hostShellStore={activeHostShellStore}
+              agent={agentDmRoute.agent}
+              device={agentDmRoute.device}
+              hostSasFingerprint={
+                registrySnapshot.pinnedHostFingerprints[agentDmRoute.binding.deviceId.toLowerCase()] ?? null
+              }
+              hasLocalControlKey={hasLocalControlKey}
+              onOpenPairing={openHostPairing}
+              brainTopics={workspaceBaseBrainTopics}
+              onOpenBrainTopic={openBrainTopicFromOutsideChannel}
+              requestedHostThreadId={
+                pendingHostThreadTarget &&
+                pendingHostThreadTarget.contextKey === contextKey &&
+                pendingHostThreadTarget.deviceId === agentDmRoute.binding.deviceId.toLowerCase()
+                  ? pendingHostThreadTarget.threadId
+                  : null
+              }
+              onConsumeRequestedHostThread={() => setPendingHostThreadTarget(null)}
+              asyncFallback={chatView}
+            />
+          ) : (
+            chatView
+          )
+        ) : null}
+
+        {state.section === "brain" && state.listsLoaded && didNotLoad("files") ? (
+          <StageNotice title="Brain did not load" action={retryLoad} />
+        ) : null}
+        {state.section === "brain" && state.listsLoaded && !didNotLoad("files") ? (
+          <BrainView
+            key={contextKey}
+            topics={state.brainTopics}
+            activePage={state.activeBrainPage}
+            memories={state.brainMemories}
+            channels={state.channels}
+            members={didNotLoad("members") ? [] : state.members}
+            agents={didNotLoad("roster") ? [] : state.roster}
+            onRefresh={async () => {
+              await Promise.all([refreshFiles(), refreshBrainMemories()]);
+            }}
+            onOpenTopic={(target) => runtime.controller.openBrainTopic(target)}
+            onClosePage={closeBrainPage}
+            onSaveTopic={saveBrainTopic}
+            newPageOpenerRef={brainNewPageOpenerRef}
+          />
+        ) : null}
+
+        {/* Who is here is the roster; what each is doing is the overview. A roster that did not
+            load is said; an overview that did not load leaves the rows saying so one by one. */}
+        {state.section === "roster" && state.listsLoaded && didNotLoad("roster") ? <StageNotice title="Agents did not load" action={retryLoad} /> : null}
+        {/* Until the open workspace's lists have been read, its roster is empty because nobody
+            has asked yet. "No agents here yet" would be a claim, so the page shows nothing. */}
+        {state.section === "roster" && state.listsLoaded && !didNotLoad("roster") ? (
+          <AgentsView
+            // One page per signed-in account and workspace. A rename half typed or a removal
+            // question left open does not carry over to another account or another workspace.
+            key={contextKey}
+            roster={state.roster}
+            members={didNotLoad("members") ? null : state.members}
+            overview={liveOverview}
+            viewerUserId={state.activeAccount?.userId ?? null}
+            statusFailed={overviewFailed}
+            onRetryStatus={retryLoad.onSelect}
+            onRenameAgent={(id, name) => runtime.controller.renameAgent(id, name)}
+            onReload={() => runtime.controller.refreshPeople()}
+            workspaceName={state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null}
+            onBeginRemoval={(id) => runtime.controller.beginAgentRemoval(id)}
+            hostDevices={registrySnapshot.devices}
+            agentBindings={registrySnapshot.bindings}
+            hostFingerprints={registrySnapshot.hostFingerprints}
+            pinnedHostFingerprints={registrySnapshot.pinnedHostFingerprints}
+            hasLocalControlKey={hasLocalControlKey}
+            onOpenPairing={openHostPairing}
+            agentStatusFor={agentStatusFor}
+            agentStatusActionFor={agentStatusActionFor}
+            onOpenAgentDm={openOwnerAgentDm}
+            onAddAcpAgent={(kind) => {
+              setAddAgentInitialAcpKind(kind);
+              setAddAgentAt(stay.current.n);
+            }}
+            getHostShellStore={sessionRegistry ? getHostShellStore : undefined}
+            acquireHostShell={sessionRegistry ? acquireHostShell : undefined}
+            releaseHostShell={sessionRegistry ? releaseHostShell : undefined}
+            onOpenHostThread={sessionRegistry ? openHostScheduleThread : undefined}
+          />
+        ) : null}
+
+        {state.section === "todos" &&
+        didNotLoad("todos") &&
+        ownerWaitingItems.length === 0 &&
+        state.waitingAsks.length === 0 &&
+        !state.waitingAsksFailed ? (
+          // The server refusing is an answer, so the page says what it is. Anything else is an
+          // outage, and the page offers to try again. When no open questions sit above it, the
+          // refusal or failure stays the sole stage notice (preserving focus and capture behavior).
+          state.todosRefusal ? (
+            <StageNotice
+              title={listsRefusalTitle(state.todosRefusal)}
+              action={
+                listsOffer
+                  ? {
+                      label: listsOffer === "turn-on" ? "Turn on Lists & docs" : "Confirm my access",
+                      onSelect: () => setListsAccessAt({ n: stay.current.n, offer: listsOffer, owner: viewerRole === "owner" }),
+                    }
+                  : undefined
+              }
+            />
+          ) : (
+            <StageNotice title="To-dos did not load" action={retryLoad} />
+          )
+        ) : null}
+        {state.section === "todos" &&
+        (!didNotLoad("todos") || ownerWaitingItems.length > 0 || state.waitingAsks.length > 0 || state.waitingAsksFailed) ? (
+          <WaitingView
+            key={contextKey}
+            waitingAsks={state.waitingAsks}
+            waitingAsksTotal={state.waitingAsksTotal}
+            waitingAsksLoaded={state.waitingAsksLoaded}
+            waitingAsksFailed={state.waitingAsksFailed}
+            waitingAskChoices={state.waitingAskChoices}
+            waitingTodos={state.waitingTodos}
+            waitingTodosTotal={state.waitingTodosTotal}
+            waitingTodosLoaded={state.waitingTodosLoaded}
+            waitingTodosFailed={state.waitingTodosFailed}
+            todos={state.todos}
+            todosLoaded={state.listsLoaded}
+            todosFailed={didNotLoad("todos")}
+            listsNoticeTitle={didNotLoad("todos") && state.todosRefusal ? listsRefusalTitle(state.todosRefusal) : null}
+            listsNoticeAction={
+              didNotLoad("todos") && state.todosRefusal && listsOffer
+                ? {
+                    label: listsOffer === "turn-on" ? "Turn on Lists & docs" : "Confirm my access",
+                    onSelect: () => setListsAccessAt({ n: stay.current.n, offer: listsOffer, owner: viewerRole === "owner" }),
+                  }
+                : undefined
+            }
+            activeDetail={state.activeTodoDetail}
+            activeComments={state.activeTodoComments}
+            members={state.members}
+            agents={didNotLoad("roster") ? [] : state.roster}
+            channels={state.channels}
+            conversations={state.conversations}
+            brainTopics={workspaceBaseBrainTopics}
+            viewerUserId={state.activeAccount?.userId ?? null}
+            viewerRole={viewerRole ?? null}
+            agentStatusFor={agentStatusFor}
+            agentStatusActionFor={agentStatusActionFor}
+            ownerWaitingItems={ownerWaitingItems}
+            onRespondOwnerApproval={handleRespondOwnerApproval}
+            onRespondOwnerUserInput={handleRespondOwnerUserInput}
+            onRespondOwnerSecret={handleRespondOwnerSecret}
+            onOpenOwnerAgentDm={openOwnerAgentDm}
+            onOpenHostThread={sessionRegistry ? openHostScheduleThread : undefined}
+            onOpenPairing={openHostPairing}
+            onOpenFeed={(target) => {
+              setScopedDirectAgentId(null);
+              if (target.kind !== "channel") {
+                setScopedChannelPaneTab(null);
+              }
+              runtime.controller.setSection("channels");
+              void runtime.controller.selectFeed(target);
+            }}
+            onOpenBrainTopic={openBrainTopicFromOutsideChannel}
+            onRetryWaiting={() => runtime.controller.refreshWaiting()}
+            onRetryTodos={() => runtime.controller.retryFailedReads({ except: ["overview"] })}
+            onAnswerChoice={(signalId, multi, submission) =>
+              runtime.controller.answerChoice(signalId, multi, submission)
+            }
+            onAnswerPlainAsk={(signalId, bodyText) =>
+              runtime.controller.answerPlainAsk(signalId, bodyText)
+            }
+            onReadForAssignment={(todoId) => runtime.controller.readTodoDetail(todoId, false)}
+            onReadDetail={async (todoId) => {
+              await runtime.controller.readTodoDetail(todoId);
+            }}
+            onCloseDetail={() => runtime.controller.closeTodoDetail()}
+            onCreateTodo={(input) =>
+              runtime.controller.createTodo({
+                title: input.title,
+                ...(input.notes ? { notes: input.notes } : {}),
+                ...(input.kind ? { kind: input.kind } : {}),
+                ...(input.assignTo ? { assignTo: input.assignTo } : {}),
+                ...(input.placement ? { placement: input.placement } : {}),
+              })
+            }
+            onAssignTodo={(todo, input) => runtime.controller.assignTodo(todo, input)}
+            onStartTodo={(todo) => runtime.controller.startTodo(todo)}
+            onSetState={(todo, nextState) => runtime.controller.setTodoState(todo, nextState)}
+            onDecideApproval={(todo, decision, note) =>
+              runtime.controller.decideApproval(todo, decision, note)
+            }
+            onDecideApprovalEntry={(entry, decision, note) =>
+              runtime.controller.decideApprovalEntry(entry, decision, note)
+            }
+            onAnswerOffer={(todo, answer, fromDetail) =>
+              runtime.controller.answerOffer(todo, answer, { fromDetail })
+            }
+            onAnswerOfferEntry={(entry, answer, fromDetail) =>
+              runtime.controller.answerOfferEntry(entry, answer, { fromDetail })
+            }
+            onMarkWaitingTodoDone={(entry) => runtime.controller.markWaitingTodoDone(entry)}
+          />
+        ) : null}
+
+        {state.section === "files" && state.listsLoaded && didNotLoad("files") ? <StageNotice title="Files did not load" action={retryLoad} /> : null}
+        {state.section === "files" && state.listsLoaded && !didNotLoad("files") ? (
+          <FilesView
+            key={contextKey}
+            files={state.files}
+            channels={state.channels}
+            members={didNotLoad("members") ? [] : state.members}
+            agents={didNotLoad("roster") ? [] : state.roster}
+            onRefresh={refreshFiles}
+            onLoadFileBlob={loadAttachment}
+            onUploadFile={uploadWorkspaceFile}
+            onRemoveFile={removeWorkspaceFile}
+            uploadOpenerRef={fileUploadOpenerRef}
+            onUploadingChange={setFileUploading}
+          />
+        ) : null}
+
+        {state.section === "invitations" ? (
+          <InvitationsView
+            // What the page remembers (an open review, a join just made) belongs to one account.
+            key={state.activeAccount?.loginId ?? "signed-out"}
+            review={runtime.invitations}
+            canInvite={state.activeWorkspaceId !== null}
+            onInviteMember={(email) => runtime.controller.inviteMember(email)}
+            onJoined={refreshWorkspaces}
+            onOpenWorkspace={(workspaceId) => void runtime.controller.openWorkspace(workspaceId)}
+          />
+        ) : null}
+
+        {state.section === "settings" ? (
+          <SettingsView
+            key={state.activeAccount?.loginId ?? "signed-out"}
+            accounts={state.accounts}
+            activeAccount={state.activeAccount}
+            onSwitchAccount={async (loginId) => {
+              await runtime.accounts.switchAccount(loginId);
+            }}
+            onSignOutAccount={async (loginId) => {
+              setSignOutError(null);
+              onSignOutError?.(null);
+              try {
+                if (runtime.signOutAccount) {
+                  await runtime.signOutAccount(loginId);
+                } else {
+                  await runtime.accounts.signOut(loginId);
+                }
+              } catch (err) {
+                const message = err instanceof Error ? err.message : "Could not finish signing out cleanly.";
+                onSignOutError?.(message);
+                throw err;
+              }
+            }}
+            onSignOutAll={async () => {
+              setSignOutError(null);
+              onSignOutError?.(null);
+              try {
+                if (runtime.signOutAllAccounts) {
+                  await runtime.signOutAllAccounts();
+                } else {
+                  await runtime.accounts.signOutAll();
+                }
+              } catch (err) {
+                const message = err instanceof Error ? err.message : "Could not finish signing out cleanly.";
+                onSignOutError?.(message);
+                throw err;
+              }
+            }}
+            {...(onAddAccount ? { onAddAccount } : {})}
+            hostPairing={hostPairingControls}
+          />
+        ) : null}
+      </AppShell>
+
+      {/* Open only during the stay it was opened in. A change of account, workspace or section
+          closes it for good, and closed it keeps nothing. */}
+      {/* Open only during the stay it was opened in, like Add agent. */}
+      <ListsAccessDialog
+        open={listsAccessAt !== null && listsAccessAt.n === stay.current.n && state.section === "todos"}
+        offer={listsAccessAt?.offer ?? "confirm"}
+        owner={listsAccessAt?.owner ?? false}
+        onClose={() => setListsAccessAt(null)}
+        onBegin={() => runtime.controller.beginListsAccess()}
+        onClosedConfirmed={() => {
+          focusTodos.current = { ...focusTodos.current, dialogClosed: true };
+          placeTodosFocus();
+        }}
+        onConfirmed={() => {
+          focusTodos.current = { wanted: true, dialogClosed: false };
+          // The to-do list is read again. What agents are doing is read only on the Agents page.
+          return runtime.controller.retryFailedReads({ except: ["overview"] });
+        }}
+      />
+
+      <AddAgentDialog
+        open={addAgentAt === stay.current.n && state.section === "roster"}
+        onClose={() => {
+          setAddAgentAt(null);
+          setAddAgentInitialAcpKind(null);
+        }}
+        onBegin={() => runtime.controller.beginAgentAdd()}
+        // The new agent is listed, and then said what it is doing: without that second read
+        // its row would say "Status unavailable" until the timer came round.
+        onAdded={() =>
+          runtime.controller.refreshPeople().then(() => {
+            if (sectionKeepsOverviewLive(sectionRef.current)) void runtime.controller.refreshOverview();
+          })
+        }
+        onBeginConnect={() => runtime.controller.beginAgentConnect()}
+        workspaceId={state.activeWorkspaceId}
+        workspaceName={state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null}
+        email={state.activeAccount?.email ?? null}
+        agentNames={state.roster.map((agent) => agent.name)}
+        // The desktop shell opens https addresses only; an app link is shown there as text to copy.
+        opensAppLinks={!("commonswarmDesktop" in window)}
+        initialAcpKind={addAgentInitialAcpKind}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        workspaces={state.workspaces}
+        activeWorkspaceId={state.activeWorkspaceId}
+        section={state.section}
+        activeFeed={state.activeFeed}
+        channels={state.channels}
+        conversations={state.conversations}
+        roster={didNotLoad("roster") ? [] : state.roster}
+        files={didNotLoad("files") ? [] : state.files}
+        todos={didNotLoad("todos") ? [] : state.todos}
+        agentStatusFor={agentStatusFor}
+        onClose={() => setPaletteOpen(false)}
+        onSelectWorkspace={actions.selectWorkspace}
+        onSelectSection={actions.selectSection}
+        onSelectFeed={actions.selectFeed}
+        onOpenTodo={(todoId) => void runtime.controller.readTodoDetail(todoId)}
+      />
+    </>
+  );
+}

@@ -1,0 +1,787 @@
+/**
+ * Separated Unix Domain Socket IPC for Host Broker:
+ * - `bridge.sock` (`0660`, verified `peer_uid == bridge_uid`): exposes ONLY untrusted Bridge
+ *   operations (`get_signed_ticket_request`, `submit_producer_ticket`, `dispatch_owner_command`,
+ *   `dispatch_teammate_turn`, `upload_dm_image_chunk`) and streams Broker outbound events.
+ *   NEVER exposes policy mutation, key approval, local binding add/remove, or engine credentials.
+ * - `owner.sock` (`0660`, verified `peer_uid == owner_uid`): exposes local owner admin operations
+ *   (`update_policy`, `approve_control_key`, `revoke_control_key_locally`, `add_local_binding`,
+ *   `remove_local_binding`, `status`) plus narrow owner-session methods (`hello`,
+ *   `dispatch_owner_command`, `upload_dm_image_chunk`) for host-local Desktop sessions, while
+ *   strictly barring Bridge-only methods (`get_signed_ticket_request`, `submit_producer_ticket`,
+ *   `dispatch_teammate_turn`) and never pushing workspace-lane beacons.
+ *
+ * Every IPC message is bounded to `<= 64 KiB` (`MAX_WS_FRAME_BYTES`) NDJSON.
+ */
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, unlinkSync } from "node:fs";
+import { type Server, type Socket, createConnection, createServer } from "node:net";
+import { type DmImageChunkInput, MAX_WS_FRAME_BYTES } from "../bridge/framing.js";
+import { EngineAdapterError } from "../engine-adapter/client.js";
+import {
+  type BrokerOutboundEvent,
+  HostBroker,
+  HostBrokerError,
+  type TeammateTurnRequest,
+  type WakeTurnRequest,
+} from "./broker.js";
+import { BrokerCryptoError } from "./crypto.js";
+import { BrokerPolicyError, type HostPolicy, type LocalBindingRecord, type TrustedControlKeyRecord } from "./policy.js";
+
+export type BrokerIpcRole = "bridge" | "owner";
+
+export interface BrokerIpcRequest {
+  readonly id: string;
+  readonly method: string;
+  readonly params?: Record<string, unknown>;
+}
+
+export interface BrokerIpcResponse {
+  readonly type: "response";
+  readonly id: string;
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: { readonly code: string; readonly message: string; readonly httpStatus: number };
+}
+
+export interface BrokerIpcPushEvent {
+  readonly type: "event";
+  readonly event: BrokerOutboundEvent;
+}
+
+export type BrokerIpcWireMessage = BrokerIpcResponse | BrokerIpcPushEvent;
+
+export interface PeerUidVerifier {
+  (socket: Socket, expectedUid: number, role: BrokerIpcRole): boolean;
+}
+
+export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
+  new Set([
+    "get_signed_ticket_request",
+    "submit_producer_ticket",
+    "dispatch_owner_command",
+    "dispatch_teammate_turn",
+    "dispatch_wake_turn",
+    "reconcile_wake_turn",
+    "upload_dm_image_chunk",
+    "hello",
+  ]),
+);
+
+export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
+  new Set([
+    "status",
+    "update_policy",
+    "approve_control_key",
+    "revoke_control_key_locally",
+    "add_local_binding",
+    "remove_local_binding",
+    "prepare_host_identity_rotation",
+    "commit_host_identity_rotation",
+    "hello",
+    "dispatch_owner_command",
+    "upload_dm_image_chunk",
+  ]),
+);
+
+export interface BrokerIpcServerOptions {
+  readonly broker: HostBroker;
+  readonly bridgeSocketPath: string;
+  readonly ownerSocketPath: string;
+  readonly expectedBridgeUid?: number;
+  readonly expectedOwnerUid?: number;
+  /**
+   * When true (installed/production profile), requires distinct numeric UIDs for both
+   * `bridge.sock` and `owner.sock` and fails closed on every connection if OS peer
+   * credentials cannot be verified.
+   */
+  readonly hardened?: boolean;
+  readonly peerUidVerifier?: PeerUidVerifier;
+  readonly socketMode?: number;
+}
+
+export interface OsPeerUidOptions {
+  readonly pythonExecutable?: string;
+  readonly timeoutMs?: number;
+}
+
+const OS_PEERCRED_SCRIPT = [
+  "import os, socket, struct, sys",
+  "try:",
+  "    s = socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)",
+  "    if sys.platform == 'darwin':",
+  "        raw = s.getsockopt(0, 1, 76)",
+  "        ver, uid = struct.unpack_from('=II', raw, 0)",
+  "        if ver != 0:",
+  "            sys.exit(3)",
+  "        sys.stdout.write(str(uid))",
+  "    elif sys.platform.startswith('linux'):",
+  "        raw = s.getsockopt(socket.SOL_SOCKET, 17, 12)",
+  "        _pid, uid, _gid = struct.unpack('=iII', raw)",
+  "        sys.stdout.write(str(uid))",
+  "    else:",
+  "        sys.exit(2)",
+  "finally:",
+  "    # libuv clears O_NONBLOCK on inherited stdio fds before exec; restore it on the",
+  "    # shared open file description so large (>8 KiB) UDS writes never deadlock Broker.",
+  "    os.set_blocking(3, False)",
+].join("\n");
+
+/**
+ * Inspect the kernel-authenticated peer UID of an accepted Unix domain socket using
+ * OS `LOCAL_PEERCRED` (macOS) or `SO_PEERCRED` (Linux).
+ *
+ * Strictly fails closed (`null`) if the socket FD is missing, the platform is unsupported,
+ * or kernel peer credential lookup fails for any reason. Never falls back to `process.getuid()`.
+ */
+export function readOsPeerUid(socket: Socket, options: OsPeerUidOptions = {}): number | null {
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    return null;
+  }
+  const fd = (socket as unknown as { _handle?: { fd?: unknown } })._handle?.fd;
+  if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0) {
+    return null;
+  }
+  const pythonExecutable =
+    options.pythonExecutable ??
+    (process.platform === "darwin" && existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3");
+  const result = spawnSync(pythonExecutable, ["-I", "-c", OS_PEERCRED_SCRIPT], {
+    stdio: ["ignore", "pipe", "pipe", fd],
+    encoding: "utf8",
+    timeout: options.timeoutMs ?? 2_000,
+    env: { PATH: "/usr/bin:/bin" },
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  const trimmed = (result.stdout ?? "").trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const uid = Number(trimmed);
+  if (!Number.isSafeInteger(uid) || uid < 0) {
+    return null;
+  }
+  return uid;
+}
+
+export function createOsPeerUidVerifier(options: OsPeerUidOptions = {}): PeerUidVerifier {
+  return (socket: Socket, expectedUid: number): boolean => {
+    if (!Number.isSafeInteger(expectedUid) || expectedUid < 0) {
+      return false;
+    }
+    const peerUid = readOsPeerUid(socket, options);
+    return peerUid !== null && peerUid === expectedUid;
+  };
+}
+
+export const defaultPeerUidVerifier: PeerUidVerifier = createOsPeerUidVerifier();
+
+export class BrokerIpcServer {
+  private readonly broker: HostBroker;
+  private readonly bridgeSocketPath: string;
+  private readonly ownerSocketPath: string;
+  private readonly expectedBridgeUid: number | undefined;
+  private readonly expectedOwnerUid: number | undefined;
+  private readonly hardened: boolean;
+  private readonly peerUidVerifier: PeerUidVerifier;
+  private readonly socketMode: number;
+  private bridgeServer: Server | null = null;
+  private ownerServer: Server | null = null;
+  private readonly bridgeSockets = new Set<Socket>();
+  private readonly ownerSessionSockets = new Map<Socket, Map<string, string>>();
+  private readonly activeSockets = new Set<Socket>();
+  private unsubscribeOutbound: (() => void) | null = null;
+
+  constructor(options: BrokerIpcServerOptions) {
+    if (options.bridgeSocketPath === options.ownerSocketPath) {
+      throw new HostBrokerError("ipc_socket_collision", "bridge.sock and owner.sock must be distinct sockets.", 400);
+    }
+    const hardened = options.hardened === true;
+    if (hardened) {
+      if (
+        typeof options.expectedBridgeUid !== "number" ||
+        !Number.isSafeInteger(options.expectedBridgeUid) ||
+        options.expectedBridgeUid < 0 ||
+        typeof options.expectedOwnerUid !== "number" ||
+        !Number.isSafeInteger(options.expectedOwnerUid) ||
+        options.expectedOwnerUid < 0
+      ) {
+        throw new HostBrokerError(
+          "ipc_hardened_uid_required",
+          "Hardened Broker IPC requires non-negative integer expectedBridgeUid and expectedOwnerUid.",
+          400,
+        );
+      }
+      if (options.expectedBridgeUid === options.expectedOwnerUid) {
+        throw new HostBrokerError(
+          "ipc_uid_collision",
+          "Hardened Broker IPC requires distinct Bridge and Owner UIDs.",
+          400,
+        );
+      }
+    }
+    const socketMode = options.socketMode ?? 0o600;
+    if (hardened && (socketMode & 0o007) !== 0) {
+      throw new HostBrokerError(
+        "ipc_world_accessible_mode",
+        "Hardened Broker IPC sockets must never grant world permissions.",
+        400,
+      );
+    }
+    this.broker = options.broker;
+    this.bridgeSocketPath = options.bridgeSocketPath;
+    this.ownerSocketPath = options.ownerSocketPath;
+    this.expectedBridgeUid = options.expectedBridgeUid;
+    this.expectedOwnerUid = options.expectedOwnerUid;
+    this.hardened = hardened;
+    this.peerUidVerifier = options.peerUidVerifier ?? defaultPeerUidVerifier;
+    this.socketMode = socketMode;
+  }
+
+  async start(): Promise<void> {
+    this.bridgeServer = await this.listenUnixSocket(this.bridgeSocketPath, "bridge", this.expectedBridgeUid);
+    this.ownerServer = await this.listenUnixSocket(this.ownerSocketPath, "owner", this.expectedOwnerUid);
+    this.unsubscribeOutbound = this.broker.onOutbound((event) => {
+      const msg: BrokerIpcPushEvent = { type: "event", event };
+      const encoded = `${JSON.stringify(msg)}\n`;
+
+      const allowBridge =
+        event.lane === "control"
+          ? true
+          : event.lane === "workspace_status"
+            ? true
+            : event.frame.binding_id === "-"
+              ? this.broker.hasFreshProducerTicket()
+              : this.broker.isBindingCloudAuthorized(event.frame.binding_id);
+
+      if (allowBridge) {
+        for (const socket of this.bridgeSockets) {
+          if (!socket.destroyed) {
+            socket.write(encoded);
+          }
+        }
+      }
+
+      // Forward owner-lane events (and matching binding fence notifications) ONLY to
+      // authenticated owner.sock sockets subscribed to that binding_id. Never push workspace beacons.
+      if (event.lane === "owner") {
+        const targetBindingKey = event.frame.binding_id.toLowerCase();
+        for (const [socket, subscribedBindings] of this.ownerSessionSockets.entries()) {
+          if (!socket.destroyed && subscribedBindings.has(targetBindingKey)) {
+            socket.write(encoded);
+          }
+        }
+      } else if (event.lane === "control" && event.frame.type === "fence_binding") {
+        const fencedBindingKey = event.frame.binding_id.toLowerCase();
+        for (const [socket, subscribedBindings] of this.ownerSessionSockets.entries()) {
+          if (!socket.destroyed && subscribedBindings.has(fencedBindingKey)) {
+            socket.write(encoded);
+          }
+        }
+      }
+    });
+  }
+
+  private cleanupOwnerSessionSocket(socket: Socket): void {
+    const subs = this.ownerSessionSockets.get(socket);
+    if (!subs) return;
+    this.ownerSessionSockets.delete(socket);
+    for (const rawBindingId of subs.values()) {
+      this.broker.releaseLocalOwnerBinding(rawBindingId);
+    }
+  }
+
+  private async listenUnixSocket(socketPath: string, role: BrokerIpcRole, expectedUid?: number): Promise<Server> {
+    if (existsSync(socketPath)) {
+      unlinkSync(socketPath);
+    }
+    const server = createServer((socket) => {
+      if (this.hardened || expectedUid !== undefined) {
+        if (expectedUid === undefined || !this.peerUidVerifier(socket, expectedUid, role)) {
+          socket.destroy();
+          return;
+        }
+      }
+      this.activeSockets.add(socket);
+      socket.on("close", () => this.activeSockets.delete(socket));
+      if (role === "bridge") {
+        this.bridgeSockets.add(socket);
+        socket.on("close", () => this.bridgeSockets.delete(socket));
+      } else {
+        socket.on("close", () => this.cleanupOwnerSessionSocket(socket));
+      }
+      this.attachNdjsonHandler(socket, role);
+    });
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(socketPath, () => {
+        server.off("error", rejectListen);
+        if (process.platform !== "win32") {
+          chmodSync(socketPath, this.socketMode);
+        }
+        resolveListen();
+      });
+    });
+    return server;
+  }
+
+  private attachNdjsonHandler(socket: Socket, role: BrokerIpcRole): void {
+    let buffer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      if (Buffer.byteLength(buffer, "utf8") > MAX_WS_FRAME_BYTES * 2) {
+        socket.destroy();
+        return;
+      }
+      let newlineIdx = buffer.indexOf("\n");
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        newlineIdx = buffer.indexOf("\n");
+        if (line.trim().length === 0) continue;
+        if (Buffer.byteLength(line, "utf8") > MAX_WS_FRAME_BYTES) {
+          this.writeResponse(socket, {
+            type: "response",
+            id: "unknown",
+            ok: false,
+            error: { code: "ipc_frame_too_large", message: "IPC frame exceeds 64 KiB cap.", httpStatus: 413 },
+          });
+          socket.destroy();
+          return;
+        }
+        void this.dispatchLine(socket, role, line);
+      }
+    });
+  }
+
+  private async dispatchLine(socket: Socket, role: BrokerIpcRole, line: string): Promise<void> {
+    let req: BrokerIpcRequest;
+    try {
+      req = JSON.parse(line) as BrokerIpcRequest;
+    } catch {
+      this.writeResponse(socket, {
+        type: "response",
+        id: "unknown",
+        ok: false,
+        error: { code: "invalid_json", message: "Malformed IPC JSON.", httpStatus: 400 },
+      });
+      return;
+    }
+
+    const reqId = typeof req?.id === "string" ? req.id : "unknown";
+    const method = typeof req?.method === "string" ? req.method : "";
+    const params = req?.params && typeof req.params === "object" ? req.params : {};
+
+    const allowed = role === "bridge" ? BRIDGE_ALLOWED_IPC_METHODS : OWNER_ALLOWED_IPC_METHODS;
+    if (!allowed.has(method)) {
+      this.writeResponse(socket, {
+        type: "response",
+        id: reqId,
+        ok: false,
+        error: {
+          code: "ipc_method_forbidden",
+          message: `Method "${method}" is forbidden on ${role}.sock.`,
+          httpStatus: 403,
+        },
+      });
+      return;
+    }
+
+    try {
+      let result: unknown;
+      if (role === "bridge") {
+        switch (method) {
+          case "hello":
+            if (typeof params.binding_id === "string" && params.binding_id.length > 0) {
+              const bindingEpoch =
+                typeof params.binding_epoch === "number"
+                  ? params.binding_epoch
+                  : params.binding_id === "-"
+                    ? 0
+                    : 1;
+              const sinceSeq =
+                typeof params.since_seq === "number"
+                  ? params.since_seq
+                  : typeof params.last_engine_seq === "number"
+                    ? params.last_engine_seq
+                    : undefined;
+              const helloId =
+                typeof params.hello_id === "string" && params.hello_id.length > 0
+                  ? params.hello_id
+                  : typeof params.request_id === "string" && params.request_id.length > 0
+                    ? params.request_id
+                    : undefined;
+              const threadId =
+                typeof params.thread_id === "string" && params.thread_id.length > 0
+                  ? params.thread_id
+                  : undefined;
+              result = await this.broker.handleViewerHello({
+                binding_id: params.binding_id,
+                binding_epoch: bindingEpoch,
+                ...(sinceSeq !== undefined ? { since_seq: sinceSeq } : {}),
+                ...(typeof params.request_snapshot === "boolean"
+                  ? { request_snapshot: params.request_snapshot }
+                  : {}),
+                ...(helloId !== undefined ? { hello_id: helloId } : {}),
+                ...(threadId !== undefined ? { thread_id: threadId } : {}),
+              });
+            } else {
+              result = {
+                device_id: this.broker.identity.deviceId,
+                device_generation: this.broker.identity.deviceGeneration,
+                broker_time_ms: this.broker.getBrokerTimeMs(),
+                authorized_binding_ids: this.broker.getActiveAuthorizedBindingIds(),
+              };
+            }
+            break;
+          case "get_signed_ticket_request":
+            result = this.broker.createSignedHostTicketRequest(
+              typeof params.ttl_sec === "number" ? params.ttl_sec : 10,
+            );
+            break;
+          case "submit_producer_ticket":
+            result = await this.broker.acceptProducerTicket(String(params.ticket ?? ""));
+            break;
+          case "dispatch_owner_command":
+            result = await this.broker.handleRemoteOwnerCommand(params.envelope);
+            break;
+          case "dispatch_teammate_turn":
+            result = await this.broker.handleTeammateTurn(params.turn as TeammateTurnRequest);
+            break;
+          case "dispatch_wake_turn":
+            result = await this.broker.handleWakeTurn(params.wake as WakeTurnRequest);
+            break;
+          case "reconcile_wake_turn":
+            result = this.broker.reconcileWakeTurn({
+              binding_id: String(params.binding_id ?? ""),
+              wake_id: String(params.wake_id ?? ""),
+            });
+            break;
+          case "upload_dm_image_chunk":
+            result = await this.broker.handleDmImageChunk(params.chunk as DmImageChunkInput);
+            break;
+        }
+      } else {
+        switch (method) {
+          case "hello":
+            if (typeof params.binding_id === "string" && params.binding_id.length > 0) {
+              const bindingId = params.binding_id;
+              const bindingEpoch =
+                typeof params.binding_epoch === "number"
+                  ? params.binding_epoch
+                  : bindingId === "-"
+                    ? 0
+                    : 1;
+              const sinceSeq =
+                typeof params.since_seq === "number"
+                  ? params.since_seq
+                  : typeof params.last_engine_seq === "number"
+                    ? params.last_engine_seq
+                    : undefined;
+              const helloId =
+                typeof params.hello_id === "string" && params.hello_id.length > 0
+                  ? params.hello_id
+                  : typeof params.request_id === "string" && params.request_id.length > 0
+                    ? params.request_id
+                    : undefined;
+              const threadId =
+                typeof params.thread_id === "string" && params.thread_id.length > 0
+                  ? params.thread_id
+                  : undefined;
+              const canSubscribe =
+                bindingId === "-" ? bindingEpoch === 0 : this.broker.hasLocalActiveBinding(bindingId, bindingEpoch);
+              let addedSubscriptionKey: string | null = null;
+              if (canSubscribe) {
+                let subs = this.ownerSessionSockets.get(socket);
+                if (!subs) {
+                  subs = new Map<string, string>();
+                  this.ownerSessionSockets.set(socket, subs);
+                }
+                const key = bindingId.toLowerCase();
+                if (!subs.has(key)) {
+                  subs.set(key, bindingId);
+                  this.broker.retainLocalOwnerBinding(bindingId);
+                  addedSubscriptionKey = key;
+                }
+              }
+              try {
+                result = await this.broker.handleViewerHello(
+                  {
+                    binding_id: bindingId,
+                    binding_epoch: bindingEpoch,
+                    ...(sinceSeq !== undefined ? { since_seq: sinceSeq } : {}),
+                    ...(typeof params.request_snapshot === "boolean"
+                      ? { request_snapshot: params.request_snapshot }
+                      : {}),
+                    ...(helloId !== undefined ? { hello_id: helloId } : {}),
+                    ...(threadId !== undefined ? { thread_id: threadId } : {}),
+                  },
+                  { trustSource: "local_owner_ipc" },
+                );
+              } catch (err) {
+                if (addedSubscriptionKey !== null) {
+                  const subs = this.ownerSessionSockets.get(socket);
+                  if (subs) {
+                    const removed = subs.get(addedSubscriptionKey);
+                    subs.delete(addedSubscriptionKey);
+                    if (subs.size === 0) {
+                      this.ownerSessionSockets.delete(socket);
+                    }
+                    if (removed) {
+                      this.broker.releaseLocalOwnerBinding(removed);
+                    }
+                  }
+                }
+                throw err;
+              }
+            } else {
+              result = {
+                device_id: this.broker.identity.deviceId,
+                device_generation: this.broker.identity.deviceGeneration,
+                broker_time_ms: this.broker.getBrokerTimeMs(),
+                authorized_binding_ids: this.broker.getLocalActiveBindingIds(),
+              };
+            }
+            break;
+          case "dispatch_owner_command":
+            result = await this.broker.handleRemoteOwnerCommand(params.envelope, {
+              trustSource: "local_owner_ipc",
+            });
+            break;
+          case "upload_dm_image_chunk":
+            result = await this.broker.handleDmImageChunk(params.chunk as DmImageChunkInput, {
+              trustSource: "local_owner_ipc",
+            });
+            break;
+          case "status": {
+            const engineHealth = params.probe_engine === true ? await this.broker.probeEngineHealth() : undefined;
+            result = {
+              device_id: this.broker.identity.deviceId,
+              device_generation: this.broker.identity.deviceGeneration,
+              owner_user_id: this.broker.ownerUserId,
+              identity_pubkey_ed25519: this.broker.identity.identityPubEd25519,
+              identity_fingerprint_sha256: this.broker.identity.identityFingerprintSha256,
+              identity_sas: this.broker.identity.identitySasFingerprint,
+              ...(engineHealth !== undefined ? { engine: engineHealth } : {}),
+              policy: this.broker.getPolicy(),
+              bindings: this.broker.getLocalBindings(),
+              active_binding_ids: this.broker.getLocalActiveBindingIds(),
+              trusted_control_keys: this.broker.getTrustedControlKeys(),
+            };
+            break;
+          }
+          case "update_policy":
+            result = this.broker.updateLocalPolicy(params.policy as HostPolicy);
+            break;
+          case "approve_control_key":
+            result = this.broker.approveControlKey(params.key as Omit<TrustedControlKeyRecord, "approved_at" | "revoked_at">);
+            break;
+          case "revoke_control_key_locally":
+            result = { revoked: this.broker.revokeControlKeyLocally(String(params.key_id ?? "")) };
+            break;
+          case "add_local_binding":
+            result = await this.broker.addOrUpdateLocalBinding(params.binding as LocalBindingRecord);
+            break;
+          case "remove_local_binding":
+            result = await this.broker.removeLocalBindingWithReceipt(
+              String(params.binding_id ?? ""),
+              (params.reason as "local_unbind" | "policy_change" | "epoch_bump") ?? "local_unbind",
+              { force: params.force === true },
+            );
+            break;
+          case "prepare_host_identity_rotation":
+            result = this.broker.prepareHostIdentityRotation();
+            break;
+          case "commit_host_identity_rotation":
+            result = this.broker.commitHostIdentityRotation(
+              Number(params.device_generation),
+              typeof params.identity_fingerprint_sha256 === "string" ? params.identity_fingerprint_sha256 : "",
+            );
+            break;
+        }
+      }
+
+      this.writeResponse(socket, { type: "response", id: reqId, ok: true, result });
+    } catch (err) {
+      const typedErr =
+        err instanceof HostBrokerError ||
+        err instanceof EngineAdapterError ||
+        err instanceof BrokerPolicyError ||
+        err instanceof BrokerCryptoError
+          ? err
+          : null;
+      const code = typedErr ? typedErr.code : "broker_error";
+      const httpStatus = typedErr ? typedErr.httpStatus : 500;
+      const message = err instanceof Error ? err.message : String(err);
+      this.writeResponse(socket, {
+        type: "response",
+        id: reqId,
+        ok: false,
+        error: { code, message, httpStatus },
+      });
+    }
+  }
+
+  private writeResponse(socket: Socket, response: BrokerIpcResponse): void {
+    if (!socket.destroyed) {
+      socket.write(`${JSON.stringify(response)}\n`);
+    }
+  }
+
+  async close(): Promise<void> {
+    this.unsubscribeOutbound?.();
+    this.unsubscribeOutbound = null;
+    for (const sock of [...this.ownerSessionSockets.keys()]) {
+      this.cleanupOwnerSessionSocket(sock);
+    }
+    this.ownerSessionSockets.clear();
+    for (const sock of this.activeSockets) {
+      sock.destroy();
+    }
+    this.activeSockets.clear();
+    this.bridgeSockets.clear();
+    await Promise.all([
+      this.bridgeServer
+        ? new Promise<void>((r) => this.bridgeServer!.close(() => r()))
+        : Promise.resolve(),
+      this.ownerServer
+        ? new Promise<void>((r) => this.ownerServer!.close(() => r()))
+        : Promise.resolve(),
+    ]);
+    this.bridgeServer = null;
+    this.ownerServer = null;
+    if (existsSync(this.bridgeSocketPath)) unlinkSync(this.bridgeSocketPath);
+    if (existsSync(this.ownerSocketPath)) unlinkSync(this.ownerSocketPath);
+  }
+}
+
+export class BrokerIpcClient {
+  private readonly socketPath: string;
+  private socket: Socket | null = null;
+  private seq = 0;
+  private buffer = "";
+  private readonly pending = new Map<
+    string,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
+  private readonly eventListeners = new Set<(event: BrokerOutboundEvent) => void>();
+
+  constructor(socketPath: string) {
+    this.socketPath = socketPath;
+  }
+
+  onEvent(listener: (event: BrokerOutboundEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  async connect(): Promise<void> {
+    if (this.socket && !this.socket.destroyed) return;
+    await new Promise<void>((resolveConnect, rejectConnect) => {
+      const sock = createConnection(this.socketPath);
+      sock.setEncoding("utf8");
+      sock.once("error", rejectConnect);
+      sock.once("connect", () => {
+        sock.off("error", rejectConnect);
+        this.socket = sock;
+        this.buffer = "";
+        sock.on("data", (chunk: string) => {
+          if (this.socket !== sock) return;
+          this.onData(chunk);
+        });
+        const rejectAllPending = () => {
+          if (this.socket !== sock) return;
+          for (const entry of this.pending.values()) {
+            entry.reject(new HostBrokerError("ipc_closed", "Broker IPC connection closed.", 503));
+          }
+          this.pending.clear();
+          this.socket = null;
+        };
+        sock.on("error", rejectAllPending);
+        sock.on("close", rejectAllPending);
+        resolveConnect();
+      });
+    });
+  }
+
+  private onData(chunk: string): void {
+    this.buffer += chunk;
+    let idx = this.buffer.indexOf("\n");
+    while (idx !== -1) {
+      const line = this.buffer.slice(0, idx);
+      this.buffer = this.buffer.slice(idx + 1);
+      idx = this.buffer.indexOf("\n");
+      if (line.trim().length === 0) continue;
+      let msg: BrokerIpcWireMessage;
+      try {
+        msg = JSON.parse(line) as BrokerIpcWireMessage;
+      } catch {
+        continue;
+      }
+      if (msg.type === "event") {
+        for (const listener of this.eventListeners) {
+          listener(msg.event);
+        }
+      } else if (msg.type === "response") {
+        const waiter = this.pending.get(msg.id);
+        if (!waiter) continue;
+        this.pending.delete(msg.id);
+        if (msg.ok) {
+          waiter.resolve(msg.result);
+        } else {
+          waiter.reject(
+            new HostBrokerError(
+              msg.error?.code ?? "ipc_error",
+              msg.error?.message ?? "IPC request failed.",
+              msg.error?.httpStatus ?? 500,
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  async call<TResult = unknown>(method: string, params: Record<string, unknown> = {}): Promise<TResult> {
+    if (!this.socket || this.socket.destroyed) {
+      throw new HostBrokerError("ipc_not_connected", "Broker IPC client is not connected.", 503);
+    }
+    const id = `req-${++this.seq}`;
+    const payload = `${JSON.stringify({ id, method, params })}\n`;
+    if (Buffer.byteLength(payload, "utf8") > MAX_WS_FRAME_BYTES) {
+      throw new HostBrokerError("ipc_frame_too_large", "IPC request exceeds 64 KiB cap.", 413);
+    }
+    return new Promise<TResult>((resolveCall, rejectCall) => {
+      this.pending.set(id, {
+        resolve: (value) => resolveCall(value as TResult),
+        reject: rejectCall,
+      });
+      this.socket!.write(payload, (err) => {
+        if (err) {
+          const waiter = this.pending.get(id);
+          if (waiter) {
+            this.pending.delete(id);
+            waiter.reject(new HostBrokerError("ipc_closed", "Broker IPC connection closed.", 503));
+          }
+        }
+      });
+    });
+  }
+
+  close(): void {
+    const sock = this.socket;
+    this.socket = null;
+    this.buffer = "";
+    for (const entry of this.pending.values()) {
+      entry.reject(new HostBrokerError("ipc_closed", "Broker IPC connection closed.", 503));
+    }
+    this.pending.clear();
+    if (sock) {
+      sock.destroy();
+    }
+  }
+}

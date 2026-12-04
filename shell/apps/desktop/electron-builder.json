@@ -1,0 +1,33 @@
+{
+  "appId": "com.commonswarm.desktop",
+  "productName": "CommonSwarm",
+  "copyright": "Copyright (c) 2026 Yulan Ventures",
+  "directories": {
+    "output": "release"
+  },
+  "protocols": [
+    {
+      "name": "CommonSwarm",
+      "schemes": ["commonswarm"]
+    }
+  ],
+  "publish": [
+    {
+      "provider": "generic",
+      "url": "https://commonswarm.com/releases/desktop"
+    }
+  ],
+  "mac": {
+    "category": "public.app-category.productivity",
+    "hardenedRuntime": true,
+    "gatekeeperAssess": false,
+    "target": ["dmg", "zip"]
+  },
+  "win": {
+    "target": ["nsis"]
+  },
+  "linux": {
+    "category": "Network",
+    "target": ["AppImage", "deb"]
+  }
+}

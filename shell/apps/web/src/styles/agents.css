@@ -1,0 +1,934 @@
+/*
+ * The Agents page. Every value is a token from style.md.
+ */
+
+[data-slot="agent-owner"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  padding: 0 4px;
+}
+
+[data-slot="agent-owner-name"] {
+  color: var(--cs-color-ink-strong);
+  font-size: var(--cs-text-sm);
+  font-weight: 600;
+}
+
+[data-slot="agent-owner-you"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-sm);
+  font-weight: 400;
+}
+
+/* Multi-host enrolled device header on the Agents page. */
+[data-slot="host-device-group"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+[data-slot="host-device-head"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-md);
+  background: var(--cs-color-raised);
+}
+
+[data-slot="host-device-dot"] {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--cs-radius-full);
+  background: var(--cs-color-offline);
+}
+
+[data-slot="host-device-dot"][data-online="true"] {
+  background: var(--cs-color-working);
+}
+
+[data-slot="host-device-label"] {
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-sm);
+  font-weight: 600;
+}
+
+[data-slot="host-device-badge"] {
+  padding: 1px 6px;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-elevated);
+  color: var(--cs-color-ink-secondary);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-badge);
+}
+
+[data-slot="host-device-sas"] {
+  color: var(--cs-color-ink-muted);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-badge);
+}
+
+[data-slot="host-device-state"] {
+  margin-left: auto;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="host-device-state"][data-online="true"] {
+  color: var(--cs-color-working-ink);
+}
+
+[data-slot="host-device-empty"] {
+  margin: 0;
+  padding: 6px 4px;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="agent-open-dm"] {
+  flex-shrink: 0;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: var(--cs-radius-tag);
+  background: transparent;
+  color: var(--cs-color-ink-body);
+  font: inherit;
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+
+[data-slot="agent-open-dm"]:hover {
+  color: var(--cs-color-ink);
+  background: var(--cs-color-subtle);
+}
+
+[data-slot="agent-open-dm"]:focus-visible {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+}
+
+[data-slot="agent-rows"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* One line per agent: its mark, who, what it holds in Doing, its state. A hairline between rows, none after the last. */
+[data-slot="agent-row"] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--cs-spacing-row-lg);
+  border-bottom: 1px solid var(--cs-color-hairline);
+  padding: 0 4px;
+}
+
+[data-slot="agent-row"]:last-child {
+  border-bottom: 0;
+}
+
+/*
+ * The mark before a row. Its shape is the shared status function's, and says what is verified:
+ * a filled dot only for a listener heard from in the last three minutes, a ring for a state
+ * nobody verified, a diamond for a fault or for messages waiting. Colour follows: green for
+ * verified work, the needs-you orange where someone has to act.
+ */
+[data-slot="seat-indicator"] {
+  box-sizing: border-box;
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cs-color-ink-muted);
+}
+
+[data-slot="seat-indicator"][data-shape="dot"][data-status="working"] {
+  background: var(--cs-color-working);
+}
+
+[data-slot="seat-indicator"][data-shape="ring"] {
+  border: 1.5px solid var(--cs-color-offline);
+  background: transparent;
+}
+
+[data-slot="seat-indicator"][data-shape="ring"][data-status="working"] {
+  border-color: var(--cs-color-working);
+}
+
+[data-slot="seat-indicator"][data-shape="diamond"] {
+  width: 7px;
+  height: 7px;
+  margin: 0 0.5px;
+  border-radius: 1px;
+  background: var(--cs-color-offline);
+  transform: rotate(45deg);
+}
+
+[data-slot="agent-row"][data-attention] [data-slot="seat-indicator"],
+[data-slot="seat-indicator"][data-status="waiting"] {
+  background: var(--cs-color-needs-you);
+}
+
+[data-slot="agent-name"] {
+  flex-shrink: 0;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+}
+
+[data-slot="agent-doing"] {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="agent-status"] {
+  flex-shrink: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="agent-row"][data-attention] [data-slot="agent-status"],
+[data-slot="agent-row"][data-status="waiting"] [data-slot="agent-status"] {
+  color: var(--cs-color-needs-you-ink);
+}
+
+/*
+ * The actions button sits beside the name. It is there for the pointer that is on the row, for
+ * the keyboard and while its menu is open; its glyph is quiet.
+ */
+[data-agent-actions] {
+  margin-left: -6px;
+  color: var(--cs-color-ink-muted);
+  opacity: 0;
+}
+
+[data-agent-actions] svg {
+  width: 13px;
+  height: 13px;
+}
+
+[data-slot="agent-row"]:hover [data-agent-actions],
+[data-agent-actions]:focus-visible,
+[data-agent-actions][aria-expanded="true"] {
+  opacity: 1;
+}
+
+/* The removal question: what ends, in the body ink; what stays, quieter. One fact a line. */
+[data-slot="removal-facts"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="removal-facts"] [data-fact="stays"],
+[data-slot="removal-note"] {
+  color: var(--cs-color-ink-muted);
+}
+
+[data-slot="removal-note"] {
+  margin: 0;
+  font-size: var(--cs-text-sm);
+}
+
+/* A read that failed is a failure, and reads as one. */
+[data-agent-removal="failed"] [data-slot="removal-note"] {
+  color: var(--cs-color-needs-you-ink);
+}
+
+/* Room for the three facts from the start, so the answer arriving does not move the text. */
+[data-slot="removal-facts"],
+[data-slot="removal-note"] {
+  min-height: calc(3 * var(--cs-text-sm) * var(--cs-text-sm--line-height) + 12px);
+}
+
+[data-slot="removal-failed"] {
+  margin: 10px 0 0;
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="agent-rename"] {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+[data-slot="agent-rename"] > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The server's sentence for a refusal, on its own line under the field, in full. */
+[data-slot="agent-rename-failed"] {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+}
+
+/* One line, said once for the page, with the one thing to do about it. */
+[data-slot="agents-notice"] {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 0 4px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+}
+
+/* Add an agent: the person's own agents that can be added here, one a row. */
+[data-slot="add-agent-body"] {
+  /* Room for three rows from the start, so the list arriving does not move the dialog. */
+  min-height: calc(3 * var(--cs-spacing-row-lg));
+}
+
+[data-slot="add-agent-rows"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-slot="add-agent-row"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--cs-spacing-row-lg);
+  border-bottom: 1px solid var(--cs-color-hairline);
+  padding: 4px 0;
+}
+
+[data-slot="add-agent-row"]:last-child {
+  border-bottom: 0;
+}
+
+[data-slot="add-agent-name"] {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="add-agent-kind"] {
+  flex: 1;
+  min-width: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="add-agent-done"],
+[data-slot="add-agent-note"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="add-agent-note"] {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+}
+
+[data-slot="add-agent-note"][data-failed],
+[data-slot="add-agent-failed"] {
+  color: var(--cs-color-needs-you-ink);
+}
+
+/* Why an add did not happen, on its own line under the row, in full. */
+[data-slot="add-agent-failed"] {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--cs-text-xs);
+}
+
+/* The apps an agent can be connected from: rows of the same height as the person's own agents. */
+[data-slot="add-agent-apps"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The person's own agents are added with a button; an app is opened. A gap and a rule part the two. */
+[data-slot="add-agent-rows"] + [data-slot="add-agent-apps"] {
+  margin-top: 12px;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="add-agent-opens"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--cs-color-ink-muted);
+}
+
+[data-slot="add-agent-app"] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--cs-spacing-row-lg);
+  border: 0;
+  border-bottom: 1px solid var(--cs-color-hairline);
+  border-radius: 0;
+  background: transparent;
+  padding: 4px 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* An app has no avatar. Its name starts where an agent's does, so the list has one name column:
+   the avatar's width (18px) and the row's gap. */
+[data-slot="add-agent-app"] > [data-slot="add-agent-name"] {
+  margin-left: 28px;
+}
+
+[data-slot="add-agent-app"]:hover:not(:disabled) [data-slot="add-agent-name"] {
+  color: var(--cs-color-ink-strong);
+}
+
+[data-slot="add-agent-app"]:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+[data-slot="add-agent-status"] {
+  flex: 1;
+  min-width: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+/* "More apps" and "Set up {App}": a quiet line that opens what is under it, in place. */
+[data-opens] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--cs-spacing-row-lg);
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  color: var(--cs-color-ink-secondary);
+  font: inherit;
+  font-size: var(--cs-text-sm);
+  text-align: left;
+}
+
+[data-opens]::before {
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  content: "";
+  transform: rotate(-45deg);
+  transition: transform var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+[data-opens][data-panel-open]::before {
+  transform: rotate(45deg);
+}
+
+/* One app: the title carries the way back. */
+[data-slot="connect-head"] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+}
+
+/* A heading takes focus when its view opens, so a reader starts there. It is not a control,
+   and shows no ring. */
+[data-connect-title]:focus,
+[data-connect-joined]:focus {
+  outline: none;
+}
+
+/* The app's status, said once, in the quiet ink. */
+[data-slot="connect-status"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 400;
+  letter-spacing: var(--cs-tracking-normal);
+  white-space: nowrap;
+}
+
+[data-slot="connect-body"] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: calc(3 * var(--cs-spacing-row-lg));
+}
+
+/* The name field keeps a row for its note. What follows stands closer than a full gap under it. */
+[data-slot="connect-body"] > [data-slot="field"] {
+  margin-bottom: -8px;
+}
+
+/* Something to copy: the text on the sunk surface, its button beside it. */
+[data-slot="connect-copyable"] {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+[data-slot="connect-value"] {
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-subtle);
+  padding: 8px 10px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+  overflow-wrap: anywhere;
+}
+
+[data-slot="connect-value"] p,
+[data-slot="connect-value"] pre {
+  margin: 0;
+}
+
+[data-slot="connect-value"] code,
+[data-slot="connect-value"] pre {
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  white-space: pre-wrap;
+}
+
+/* Which workspace to choose where the app asks: on this screen only. */
+[data-slot="connect-choose"] {
+  margin: 0;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="connect-choose"] strong {
+  color: var(--cs-color-ink-strong);
+  font-weight: 550;
+}
+
+[data-slot="connect-open"] {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="connect-link"] {
+  color: var(--cs-color-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+[data-slot="connect-link"]:hover {
+  color: var(--cs-color-link-hover);
+}
+
+[data-slot="connect-destination"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="connect-steps"] {
+  margin: 0;
+  padding: 4px 0 4px 20px;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  list-style: decimal;
+}
+
+[data-slot="connect-step"]::marker {
+  color: var(--cs-color-ink-muted);
+}
+
+/* One step alone is a statement, not a sequence: it carries no number. */
+[data-slot="connect-steps"]:has(> [data-slot="connect-step"]:only-child) {
+  padding-left: 0;
+  list-style: none;
+}
+
+[data-slot="connect-step"] + [data-slot="connect-step"] {
+  margin-top: 10px;
+}
+
+/* A list item, so its number shows; what is under its sentence stands 6px below it. */
+[data-slot="connect-step"] > * + * {
+  margin-top: 6px;
+}
+
+[data-slot="connect-step"] > p {
+  margin: 0;
+}
+
+[data-slot="connect-step"] strong {
+  color: var(--cs-color-ink-strong);
+  font-weight: 550;
+}
+
+[data-slot="connect-notes"] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 4px 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  list-style: none;
+}
+
+[data-slot="connect-blocked"],
+[data-slot="connect-waiting"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-sm);
+}
+
+/* The line keeps its place while the first read is out, so its arrival moves nothing. */
+[data-slot="connect-waiting"] {
+  min-height: var(--cs-spacing-btn-sm);
+}
+
+[data-slot="connect-waiting"][data-failed] {
+  color: var(--cs-color-needs-you-ink);
+}
+
+[data-slot="connect-pulse"] {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--cs-radius-full);
+  background: var(--cs-color-working);
+  animation: connect-pulse 1.6s var(--cs-ease-quiet) infinite;
+}
+
+@keyframes connect-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+
+@media (max-width: 899px) {
+  /* On a narrow screen the status stands under the app's name, so a long name keeps the line. */
+  [data-slot="connect-head"] {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  [data-slot="connect-status"] {
+    grid-column: 2;
+  }
+
+  /* Up to three lines: who, with Rename at the right; its state under the name; then the to-do. */
+  [data-slot="agent-row"] {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    padding: 8px 4px;
+  }
+
+  [data-slot="agent-name"] {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  [data-agent-actions] {
+    margin-left: 0;
+  }
+
+  [data-slot="agent-status"],
+  button[data-slot="agent-status"][data-interactive],
+  [data-slot="agent-doing"] {
+    flex: none;
+    flex-basis: 100%;
+    padding-left: 46px;
+  }
+
+  [data-slot="agent-status"] {
+    order: 4;
+  }
+
+  [data-slot="agent-doing"] {
+    order: 5;
+  }
+
+  [data-slot="agent-status"]:empty,
+  [data-slot="agent-doing"]:empty {
+    display: none;
+  }
+}
+
+@media (min-width: 900px) {
+  /* With nothing in Doing, the room it would take still pushes the state to the right. */
+  [data-slot="agent-doing"]:empty {
+    display: block;
+  }
+}
+
+@media (pointer: coarse) {
+  /* A row or a link that is pressed is as tall as a finger needs. */
+  [data-slot="add-agent-app"],
+  [data-opens] {
+    min-height: var(--cs-spacing-touch);
+  }
+
+  [data-slot="connect-link"] {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--cs-spacing-touch);
+  }
+
+  [data-slot="connect-open"] {
+    align-items: center;
+  }
+
+  [data-slot="agent-row"] {
+    min-height: var(--cs-spacing-touch);
+  }
+
+  /* Always there for a finger, at touch size, without making the name's line that tall. */
+  [data-agent-actions] {
+    margin-block: -8px;
+    opacity: 1;
+  }
+}
+
+/* Host Schedules section inside AgentsView host device groups (100% style.md tokens). */
+[data-slot="host-schedules"] {
+  margin-top: 8px;
+  border-top: 1px solid var(--cs-color-hairline);
+  padding-top: 8px;
+}
+
+[data-slot="host-schedules-bar"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+[data-slot="host-schedules-toggle"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+[data-slot="host-schedules-toggle"]:hover {
+  color: var(--cs-color-ink);
+}
+
+[data-slot="host-schedules-toggle"]:focus-visible {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+  border-radius: var(--cs-radius-sm);
+}
+
+[data-slot="host-schedules-count"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--cs-radius-pill);
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-strong);
+  font-size: var(--cs-text-badge);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="host-schedules-actions"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="host-schedules-body"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+[data-slot="host-schedules-error"] {
+  margin: 0;
+  color: var(--cs-color-danger-ink);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="host-schedules-empty"] {
+  margin: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="host-schedule-rows"] {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-slot="host-schedule-row"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+  padding: 8px 0;
+}
+
+[data-slot="host-schedule-row"]:last-child {
+  border-bottom: 0;
+}
+
+[data-slot="host-schedule-main"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+[data-slot="host-schedule-title"] {
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+}
+
+[data-slot="host-schedule-cadence"] {
+  border-radius: var(--cs-radius-pill);
+  background: var(--cs-color-subtle);
+  padding: 2px 8px;
+  color: var(--cs-color-ink-secondary);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-badge);
+}
+
+[data-slot="host-schedule-status"] {
+  border-radius: var(--cs-radius-pill);
+  padding: 2px 8px;
+  font-size: var(--cs-text-badge);
+  font-weight: 550;
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-secondary);
+}
+
+[data-slot="host-schedule-status"][data-tone="working"] {
+  background: var(--cs-color-working-surface);
+  color: var(--cs-color-working-ink);
+}
+
+[data-slot="host-schedule-status"][data-tone="needs-you"] {
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+}
+
+[data-slot="host-schedule-meta"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="host-schedule-controls"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="host-schedule-form"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+  padding: 12px;
+}
+
+[data-slot="host-schedule-form-grid"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+[data-slot="host-schedule-select"] {
+  height: var(--cs-spacing-input);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-elevated);
+  padding: 0 10px;
+  color: var(--cs-color-ink-body);
+  font-family: var(--cs-font-sans);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="host-schedule-select"]:focus-visible,
+[data-slot="host-schedule-prompt"]:focus-visible {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+}
+
+[data-slot="host-schedule-prompt"] {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-elevated);
+  padding: 10px 12px;
+  color: var(--cs-color-ink-body);
+  font-family: var(--cs-font-sans);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="host-schedule-form-footer"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

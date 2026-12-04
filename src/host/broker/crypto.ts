@@ -1,0 +1,881 @@
+/**
+ * Cryptographic primitives for Host Broker & Client control/secret boundaries:
+ * - Host device Ed25519 identity + Ed25519-attested X25519 key (`commonswarm-device-x25519-v1`)
+ * - OwnerControlKey (`ECDSA P-256` IEEE P1363 64-byte canonical; optional locally-pinned `Ed25519`)
+ *   signing the exact 12-line newline-delimited canonical preimage (`commonswarm-owner-cmd-v1`)
+ * - Stateless `ES256` Relay Ticket verification against `RELAY_TICKET_VERIFY_JWKS`
+ * - Ephemeral-static E2EE Sealed-Box `request_secret` (`X25519 + HKDF-SHA256 + AES-256-GCM`)
+ *   with strict AAD binding and client-side Ed25519 attestation verification before sealing.
+ */
+import {
+  type KeyObject,
+  type webcrypto,
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  hkdfSync,
+  randomBytes,
+  randomUUID,
+  sign,
+  timingSafeEqual,
+  verify,
+} from "node:crypto";
+import { type OwnerCommandKind, isOwnerCommandKind } from "../engine-adapter/types.js";
+
+export type JsonWebKey = webcrypto.JsonWebKey;
+
+export const DEVICE_X25519_ATTESTATION_DOMAIN = "commonswarm-device-x25519-v1";
+export const OWNER_COMMAND_PREIMAGE_DOMAIN = "commonswarm-owner-cmd-v1";
+export const SECRET_BOX_DOMAIN = "commonswarm-secret-box-v1";
+export const HOST_TICKET_REQ_DOMAIN = "commonswarm-relay-host-auth-v1";
+export const RELAY_TICKET_ISSUER = "commonswarm-edge";
+export const RELAY_TICKET_AUDIENCE = "commonswarm-host-relay";
+export const MAX_OWNER_COMMAND_WINDOW_MS = 60_000;
+export const MAX_CLOCK_SKEW_FUTURE_MS = 10_000;
+export const MAX_HOST_TICKET_REQ_TTL_SEC = 15;
+export const MAX_HOST_TICKET_REQ_FUTURE_SKEW_SEC = 5;
+export const MAX_PRODUCER_TICKET_TTL_SEC = 60;
+export const MAX_VIEWER_TICKET_TTL_SEC = 60;
+
+export type ControlKeyAlgorithm = "ecdsa-p256" | "ed25519";
+
+export class BrokerCryptoError extends Error {
+  readonly code: string;
+  readonly httpStatus: number;
+
+  constructor(code: string, message: string, httpStatus = 403) {
+    super(message);
+    this.name = "BrokerCryptoError";
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+export function sha256Hex(data: string | Uint8Array): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+/**
+ * Compute full 64-hex SHA-256 fingerprint and 8-pair Short Authentication String (SAS)
+ * from raw public key bytes.
+ */
+export function computeKeyFingerprints(publicKeyBytes: Uint8Array): {
+  readonly fingerprintSha256: string;
+  readonly sasFingerprint: string;
+} {
+  const digest = createHash("sha256").update(publicKeyBytes).digest();
+  const fingerprintSha256 = digest.toString("hex");
+  const pairs: string[] = [];
+  for (let i = 0; i < 8; i += 1) {
+    pairs.push(digest.subarray(i * 2, i * 2 + 2).toString("hex"));
+  }
+  return {
+    fingerprintSha256,
+    sasFingerprint: pairs.join(":"),
+  };
+}
+
+/**
+ * Hash `(engine_env_id || ":" || engine_thread_id)` into a 64-hex SHA-256 digest
+ * matching Producer Ticket `bindings[].engine_thread_id_sha256`.
+ */
+export function computeEngineThreadIdSha256(engineEnvId: string, engineThreadId: string): string {
+  if (!engineEnvId || !engineThreadId) {
+    throw new BrokerCryptoError("invalid_binding_thread", "engineEnvId and engineThreadId are required.", 400);
+  }
+  return sha256Hex(`${engineEnvId}:${engineThreadId}`);
+}
+
+export function decodeRawEd25519PublicKey(base64UrlPub: string): KeyObject {
+  const bytes = Buffer.from(base64UrlPub, "base64url");
+  if (bytes.length !== 32 || bytes.toString("base64url") !== base64UrlPub) {
+    throw new BrokerCryptoError("invalid_ed25519_pubkey", "Ed25519 public key must be 32 raw bytes (base64url).", 400);
+  }
+  return createPublicKey({
+    key: { kty: "OKP", crv: "Ed25519", x: base64UrlPub },
+    format: "jwk",
+  });
+}
+
+export function decodeRawX25519PublicKey(base64UrlPub: string): KeyObject {
+  const bytes = Buffer.from(base64UrlPub, "base64url");
+  if (bytes.length !== 32 || bytes.toString("base64url") !== base64UrlPub) {
+    throw new BrokerCryptoError("invalid_x25519_pubkey", "X25519 public key must be 32 raw bytes (base64url).", 400);
+  }
+  return createPublicKey({
+    key: { kty: "OKP", crv: "X25519", x: base64UrlPub },
+    format: "jwk",
+  });
+}
+
+/**
+ * Decode an uncompressed SEC1 P-256 public key (65 bytes: 0x04 || X(32) || Y(32), base64url).
+ */
+export function decodeRawP256PublicKey(base64UrlPub: string): KeyObject {
+  const bytes = Buffer.from(base64UrlPub, "base64url");
+  if (bytes.length !== 65 || bytes[0] !== 0x04 || bytes.toString("base64url") !== base64UrlPub) {
+    throw new BrokerCryptoError(
+      "invalid_p256_pubkey",
+      "ECDSA P-256 public key must be an uncompressed 65-byte SEC1 point (base64url).",
+      400,
+    );
+  }
+  const x = bytes.subarray(1, 33).toString("base64url");
+  const y = bytes.subarray(33, 65).toString("base64url");
+  return createPublicKey({
+    key: { kty: "EC", crv: "P-256", x, y },
+    format: "jwk",
+  });
+}
+
+export function encodeRawP256PublicKey(publicKey: KeyObject): string {
+  const jwk = publicKey.export({ format: "jwk" }) as { x?: string; y?: string };
+  if (!jwk.x || !jwk.y) {
+    throw new BrokerCryptoError("invalid_p256_pubkey", "Failed to export P-256 public key coordinates.", 500);
+  }
+  const x = Buffer.from(jwk.x, "base64url");
+  const y = Buffer.from(jwk.y, "base64url");
+  if (x.length !== 32 || y.length !== 32) {
+    throw new BrokerCryptoError("invalid_p256_pubkey", "Invalid P-256 coordinate length.", 500);
+  }
+  return Buffer.concat([Buffer.from([0x04]), x, y]).toString("base64url");
+}
+
+export function buildX25519AttestationMessage(
+  deviceId: string,
+  deviceGeneration: number,
+  x25519PublicKeyBase64Url: string,
+): string {
+  return `${DEVICE_X25519_ATTESTATION_DOMAIN}\n${deviceId}\n${deviceGeneration}\n${x25519PublicKeyBase64Url}`;
+}
+
+export function verifyX25519Attestation(params: {
+  readonly identityPubEd25519: string;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly secretBoxPubX25519: string;
+  readonly secretBoxPubSig: string;
+}): boolean {
+  try {
+    const edPub = decodeRawEd25519PublicKey(params.identityPubEd25519);
+    // Also validate X25519 key shape up front.
+    decodeRawX25519PublicKey(params.secretBoxPubX25519);
+    const sigBytes = Buffer.from(params.secretBoxPubSig, "base64url");
+    if (sigBytes.length !== 64 || sigBytes.toString("base64url") !== params.secretBoxPubSig) {
+      return false;
+    }
+    const msg = buildX25519AttestationMessage(params.deviceId, params.deviceGeneration, params.secretBoxPubX25519);
+    return verify(null, Buffer.from(msg, "utf8"), edPub, sigBytes);
+  } catch {
+    return false;
+  }
+}
+
+export interface HostDeviceIdentity {
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly identityPubEd25519: string;
+  readonly identityPrivEd25519Jwk: JsonWebKey;
+  readonly secretBoxPubX25519: string;
+  readonly secretBoxPrivX25519Jwk: JsonWebKey;
+  readonly secretBoxPubSig: string;
+  readonly identityFingerprintSha256: string;
+  readonly identitySasFingerprint: string;
+}
+
+export function generateHostDeviceIdentity(options?: {
+  readonly deviceId?: string;
+  readonly deviceGeneration?: number;
+}): HostDeviceIdentity {
+  const deviceId = options?.deviceId ?? randomUUID();
+  const deviceGeneration = options?.deviceGeneration ?? 1;
+  if (!Number.isSafeInteger(deviceGeneration) || deviceGeneration < 1) {
+    throw new BrokerCryptoError("invalid_device_generation", "deviceGeneration must be >= 1.", 400);
+  }
+
+  const edPair = generateKeyPairSync("ed25519");
+  const edPubJwk = edPair.publicKey.export({ format: "jwk" }) as { x: string };
+  const edPrivJwk = edPair.privateKey.export({ format: "jwk" });
+
+  const xPair = generateKeyPairSync("x25519");
+  const xPubJwk = xPair.publicKey.export({ format: "jwk" }) as { x: string };
+  const xPrivJwk = xPair.privateKey.export({ format: "jwk" });
+
+  const attestationMsg = buildX25519AttestationMessage(deviceId, deviceGeneration, xPubJwk.x);
+  const sig = sign(null, Buffer.from(attestationMsg, "utf8"), edPair.privateKey).toString("base64url");
+  const { fingerprintSha256, sasFingerprint } = computeKeyFingerprints(Buffer.from(edPubJwk.x, "base64url"));
+
+  return {
+    deviceId,
+    deviceGeneration,
+    identityPubEd25519: edPubJwk.x,
+    identityPrivEd25519Jwk: edPrivJwk,
+    secretBoxPubX25519: xPubJwk.x,
+    secretBoxPrivX25519Jwk: xPrivJwk,
+    secretBoxPubSig: sig,
+    identityFingerprintSha256: fingerprintSha256,
+    identitySasFingerprint: sasFingerprint,
+  };
+}
+
+export interface SignedHostTicketRequest {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly nonce: string;
+  readonly iat: number;
+  readonly exp: number;
+  readonly signature: string;
+}
+
+export function buildHostTicketRequestPreimage(req: Omit<SignedHostTicketRequest, "signature">): string {
+  return `${HOST_TICKET_REQ_DOMAIN}\n${req.device_id}\n${req.device_generation}\n${req.nonce}\n${req.iat}\n${req.exp}`;
+}
+
+export function signHostTicketRequest(
+  identity: Pick<HostDeviceIdentity, "deviceId" | "deviceGeneration" | "identityPrivEd25519Jwk">,
+  nowSec = Math.floor(Date.now() / 1000),
+  ttlSec = 10,
+): SignedHostTicketRequest {
+  const clampedTtl = Math.min(Math.max(1, ttlSec), MAX_HOST_TICKET_REQ_TTL_SEC);
+  const body = {
+    device_id: identity.deviceId,
+    device_generation: identity.deviceGeneration,
+    nonce: randomBytes(16).toString("base64url"),
+    iat: nowSec,
+    exp: nowSec + clampedTtl,
+  };
+  const privKey = createPrivateKey({ key: identity.identityPrivEd25519Jwk, format: "jwk" });
+  const sig = sign(null, Buffer.from(buildHostTicketRequestPreimage(body), "utf8"), privKey).toString("base64url");
+  return { ...body, signature: sig };
+}
+
+export function verifyHostTicketRequest(
+  req: SignedHostTicketRequest,
+  identityPubEd25519: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  try {
+    if (req.exp <= req.iat || req.exp - req.iat > MAX_HOST_TICKET_REQ_TTL_SEC) return false;
+    if (nowSec > req.exp || req.iat > nowSec + MAX_HOST_TICKET_REQ_FUTURE_SKEW_SEC) return false;
+    const pubKey = decodeRawEd25519PublicKey(identityPubEd25519);
+    const sigBytes = Buffer.from(req.signature, "base64url");
+    if (sigBytes.length !== 64) return false;
+    return verify(null, Buffer.from(buildHostTicketRequestPreimage(req), "utf8"), pubKey, sigBytes);
+  } catch {
+    return false;
+  }
+}
+
+/* ---------------- OwnerControlKey (ECDSA P-256 canonical + optional locally-pinned Ed25519) ---------------- */
+
+export interface OwnerControlKeyPair {
+  readonly keyId: string;
+  readonly algorithm: ControlKeyAlgorithm;
+  readonly publicKey: string;
+  readonly privateKeyJwk: JsonWebKey;
+  readonly fingerprintSha256: string;
+  readonly sasFingerprint: string;
+}
+
+export function generateOwnerControlKeyP256(keyId: string = randomUUID()): OwnerControlKeyPair {
+  const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const publicKey = encodeRawP256PublicKey(pair.publicKey);
+  const { fingerprintSha256, sasFingerprint } = computeKeyFingerprints(Buffer.from(publicKey, "base64url"));
+  return {
+    keyId,
+    algorithm: "ecdsa-p256",
+    publicKey,
+    privateKeyJwk: pair.privateKey.export({ format: "jwk" }),
+    fingerprintSha256,
+    sasFingerprint,
+  };
+}
+
+export function generateOwnerControlKeyEd25519(keyId: string = randomUUID()): OwnerControlKeyPair {
+  const pair = generateKeyPairSync("ed25519");
+  const pubJwk = pair.publicKey.export({ format: "jwk" }) as { x: string };
+  const { fingerprintSha256, sasFingerprint } = computeKeyFingerprints(Buffer.from(pubJwk.x, "base64url"));
+  return {
+    keyId,
+    algorithm: "ed25519",
+    publicKey: pubJwk.x,
+    privateKeyJwk: pair.privateKey.export({ format: "jwk" }),
+    fingerprintSha256,
+    sasFingerprint,
+  };
+}
+
+export interface SignedOwnerCommandEnvelope {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly binding_id: string; // UUID or "-" for device-scoped commands
+  readonly binding_epoch: number; // >= 1 or 0 for device-scoped commands
+  readonly key_id: string;
+  readonly client_seq: number;
+  readonly command_id: string;
+  readonly command_kind: OwnerCommandKind;
+  readonly issued_at_ms: number;
+  readonly expires_at_ms: number;
+  readonly canonical_payload_utf8: string;
+  readonly signature: string;
+}
+
+export function buildOwnerCommandPreimage(envelope: Omit<SignedOwnerCommandEnvelope, "signature">): {
+  readonly preimage: string;
+  readonly commandDigest: string;
+} {
+  const commandDigest = sha256Hex(Buffer.from(envelope.canonical_payload_utf8, "utf8"));
+  const preimage = [
+    OWNER_COMMAND_PREIMAGE_DOMAIN,
+    envelope.device_id,
+    String(envelope.device_generation),
+    envelope.binding_id,
+    String(envelope.binding_epoch),
+    envelope.key_id,
+    String(envelope.client_seq),
+    envelope.command_id,
+    envelope.command_kind,
+    String(envelope.issued_at_ms),
+    String(envelope.expires_at_ms),
+    commandDigest,
+  ].join("\n");
+  return { preimage, commandDigest };
+}
+
+export function signOwnerCommand(
+  envelope: Omit<SignedOwnerCommandEnvelope, "signature">,
+  keyPair: Pick<OwnerControlKeyPair, "algorithm" | "privateKeyJwk">,
+): SignedOwnerCommandEnvelope {
+  if (!isOwnerCommandKind(envelope.command_kind)) {
+    throw new BrokerCryptoError("invalid_command_kind", `Unknown command_kind: ${String(envelope.command_kind)}`, 400);
+  }
+  const { preimage } = buildOwnerCommandPreimage(envelope);
+  const privKey = createPrivateKey({ key: keyPair.privateKeyJwk, format: "jwk" });
+  const sigBytes =
+    keyPair.algorithm === "ecdsa-p256"
+      ? sign("sha256", Buffer.from(preimage, "utf8"), { key: privKey, dsaEncoding: "ieee-p1363" })
+      : sign(null, Buffer.from(preimage, "utf8"), privKey);
+  return {
+    ...envelope,
+    signature: sigBytes.toString("base64url"),
+  };
+}
+
+export function verifyOwnerCommandSignature(
+  envelope: SignedOwnerCommandEnvelope,
+  trustedKey: { readonly algorithm: ControlKeyAlgorithm; readonly publicKey: string },
+): { readonly ok: boolean; readonly commandDigest: string } {
+  const { preimage, commandDigest } = buildOwnerCommandPreimage(envelope);
+  try {
+    if (typeof envelope.signature !== "string" || envelope.signature.length === 0) {
+      return { ok: false, commandDigest };
+    }
+    const sigBytes = Buffer.from(envelope.signature, "base64url");
+    if (sigBytes.length !== 64 || sigBytes.toString("base64url") !== envelope.signature) {
+      return { ok: false, commandDigest };
+    }
+    if (trustedKey.algorithm === "ecdsa-p256") {
+      const pubKey = decodeRawP256PublicKey(trustedKey.publicKey);
+      const ok = verify("sha256", Buffer.from(preimage, "utf8"), { key: pubKey, dsaEncoding: "ieee-p1363" }, sigBytes);
+      return { ok, commandDigest };
+    }
+    if (trustedKey.algorithm === "ed25519") {
+      const pubKey = decodeRawEd25519PublicKey(trustedKey.publicKey);
+      const ok = verify(null, Buffer.from(preimage, "utf8"), pubKey, sigBytes);
+      return { ok, commandDigest };
+    }
+    return { ok: false, commandDigest };
+  } catch {
+    return { ok: false, commandDigest };
+  }
+}
+
+/* ---------------- Stateless ES256 Relay Ticket Verification (JWKS) ---------------- */
+
+export interface RelayVerifyJwk extends JsonWebKey {
+  readonly kid: string;
+  readonly kty: "EC";
+  readonly crv: "P-256";
+  readonly x: string;
+  readonly y: string;
+  readonly alg?: "ES256";
+  readonly use?: "sig";
+}
+
+export interface RelayVerifyJwks {
+  readonly keys: readonly RelayVerifyJwk[];
+}
+
+export interface ProducerTicketBinding {
+  readonly binding_id: string;
+  readonly binding_epoch: number;
+  readonly workspace_id: string;
+  readonly principal_id: string;
+  readonly engine_thread_id_sha256: string;
+}
+
+export interface ProducerRelayTicketClaims {
+  readonly iss: typeof RELAY_TICKET_ISSUER;
+  readonly aud: typeof RELAY_TICKET_AUDIENCE;
+  readonly jti: string;
+  readonly role: "producer";
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly owner_user_id: string;
+  readonly owner_scope?: "device";
+  readonly control_key_epoch: number;
+  readonly active_control_key_ids: readonly string[];
+  readonly bindings: readonly ProducerTicketBinding[];
+  readonly iat: number;
+  readonly exp: number;
+}
+
+export interface RelayTicketSigningKey {
+  readonly kid: string;
+  readonly privateKeyJwk: JsonWebKey;
+  readonly publicJwk: RelayVerifyJwk;
+}
+
+export function generateRelayTicketSigningKey(kid = `relay-${randomUUID().slice(0, 8)}`): RelayTicketSigningKey {
+  const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const pub = pair.publicKey.export({ format: "jwk" }) as { x: string; y: string };
+  return {
+    kid,
+    privateKeyJwk: pair.privateKey.export({ format: "jwk" }),
+    publicJwk: {
+      kid,
+      kty: "EC",
+      crv: "P-256",
+      alg: "ES256",
+      use: "sig",
+      x: pub.x,
+      y: pub.y,
+    },
+  };
+}
+
+export function signRelayTicketJwt(claims: Record<string, unknown>, signingKey: RelayTicketSigningKey): string {
+  const headerB64 = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWT", kid: signingKey.kid }), "utf8").toString(
+    "base64url",
+  );
+  const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const privKey = createPrivateKey({ key: signingKey.privateKeyJwk, format: "jwk" });
+  const sig = sign("sha256", Buffer.from(signingInput, "utf8"), { key: privKey, dsaEncoding: "ieee-p1363" }).toString(
+    "base64url",
+  );
+  return `${signingInput}.${sig}`;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function parseProducerTicketBinding(raw: unknown): ProducerTicketBinding {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BrokerCryptoError("invalid_ticket_binding", "Producer ticket binding entry must be an object.", 401);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    !isNonEmptyString(obj.binding_id) ||
+    !isPositiveInt(obj.binding_epoch) ||
+    !isNonEmptyString(obj.workspace_id) ||
+    !isNonEmptyString(obj.principal_id) ||
+    typeof obj.engine_thread_id_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(obj.engine_thread_id_sha256)
+  ) {
+    throw new BrokerCryptoError(
+      "invalid_ticket_binding",
+      "Producer ticket binding entry must include valid binding_id, binding_epoch, workspace_id, principal_id, and 64-hex engine_thread_id_sha256.",
+      401,
+    );
+  }
+  return {
+    binding_id: obj.binding_id,
+    binding_epoch: obj.binding_epoch,
+    workspace_id: obj.workspace_id,
+    principal_id: obj.principal_id,
+    engine_thread_id_sha256: obj.engine_thread_id_sha256,
+  };
+}
+
+/**
+ * Validate a Relay JWKS document strictly (every JWK must be a cryptographically valid ES256 P-256
+ * public key with a non-empty `kid`). When `allowEmpty` is true (default), an authoritative empty
+ * `{ keys: [] }` document is accepted and revokes all previously cached keys.
+ */
+export function validateRelayVerifyJwks(
+  candidate: unknown,
+  options: { readonly allowEmpty?: boolean } = {},
+): RelayVerifyJwks {
+  const allowEmpty = options.allowEmpty !== false;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new BrokerCryptoError("invalid_jwks", "Relay JWKS must be a JSON object with a keys array.", 403);
+  }
+  const rawKeys = (candidate as { keys?: unknown }).keys;
+  if (!Array.isArray(rawKeys)) {
+    throw new BrokerCryptoError("invalid_jwks", "Relay JWKS must contain a keys array.", 403);
+  }
+  if (rawKeys.length === 0 && !allowEmpty) {
+    throw new BrokerCryptoError("empty_jwks", "Relay JWKS contains zero keys.", 403);
+  }
+  const validated: RelayVerifyJwk[] = [];
+  for (let i = 0; i < rawKeys.length; i += 1) {
+    const entry = rawKeys[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new BrokerCryptoError("invalid_jwks", `Relay JWKS entry ${i} must be an object.`, 403);
+    }
+    const obj = entry as Record<string, unknown>;
+    if (
+      !isNonEmptyString(obj.kid) ||
+      obj.kty !== "EC" ||
+      obj.crv !== "P-256" ||
+      !isNonEmptyString(obj.x) ||
+      !isNonEmptyString(obj.y) ||
+      (obj.alg !== undefined && obj.alg !== "ES256") ||
+      (obj.use !== undefined && obj.use !== "sig")
+    ) {
+      throw new BrokerCryptoError(
+        "invalid_jwks",
+        `Relay JWKS entry ${i} is not a valid ES256 P-256 public key.`,
+        403,
+      );
+    }
+    try {
+      const pub = createPublicKey({
+        key: { kty: "EC", crv: "P-256", x: obj.x, y: obj.y },
+        format: "jwk",
+      });
+      if (pub.type !== "public") {
+        throw new Error("not a public key");
+      }
+    } catch {
+      throw new BrokerCryptoError(
+        "invalid_jwks",
+        `Relay JWKS entry ${i} (kid=${obj.kid}) failed cryptographic P-256 key validation.`,
+        403,
+      );
+    }
+    validated.push({
+      kty: "EC",
+      crv: "P-256",
+      kid: obj.kid,
+      x: obj.x,
+      y: obj.y,
+      ...(obj.alg === "ES256" ? { alg: "ES256" } : {}),
+      ...(obj.use === "sig" ? { use: "sig" } : {}),
+    });
+  }
+  return { keys: validated };
+}
+
+/**
+ * Verify an ES256 Producer Relay Ticket JWT against pinned public JWKS.
+ */
+export function verifyProducerRelayTicketJwt(
+  token: string,
+  jwks: RelayVerifyJwks,
+  nowSec = Math.floor(Date.now() / 1000),
+): ProducerRelayTicketClaims {
+  if (typeof token !== "string") {
+    throw new BrokerCryptoError("invalid_ticket", "Producer ticket must be a compact JWT string.", 401);
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new BrokerCryptoError("invalid_ticket", "Malformed JWT structure.", 401);
+  }
+  const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
+  let header: { alg?: unknown; kid?: unknown };
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8")) as { alg?: unknown; kid?: unknown };
+    payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as Record<string, unknown>;
+  } catch {
+    throw new BrokerCryptoError("invalid_ticket", "Malformed JWT JSON.", 401);
+  }
+
+  if (header.alg !== "ES256" || !isNonEmptyString(header.kid)) {
+    throw new BrokerCryptoError("invalid_ticket_header", "Relay ticket must use ES256 with an explicit kid.", 401);
+  }
+  const jwk = jwks.keys.find((k) => k.kid === header.kid && k.kty === "EC" && k.crv === "P-256");
+  if (!jwk) {
+    throw new BrokerCryptoError("unknown_ticket_kid", `Unknown relay ticket signing key: ${header.kid}.`, 401);
+  }
+
+  const sigBytes = Buffer.from(sigB64, "base64url");
+  if (sigBytes.length !== 64 || sigBytes.toString("base64url") !== sigB64) {
+    throw new BrokerCryptoError("invalid_ticket_sig", "Malformed ES256 signature.", 401);
+  }
+
+  const pubKey = createPublicKey({ key: { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y }, format: "jwk" });
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sigOk = verify("sha256", Buffer.from(signingInput, "utf8"), { key: pubKey, dsaEncoding: "ieee-p1363" }, sigBytes);
+  if (!sigOk) {
+    throw new BrokerCryptoError("invalid_ticket_sig", "Relay ticket signature verification failed.", 401);
+  }
+
+  if (payload.iss !== RELAY_TICKET_ISSUER || payload.aud !== RELAY_TICKET_AUDIENCE) {
+    throw new BrokerCryptoError("invalid_ticket_claims", "Unexpected relay ticket issuer or audience.", 401);
+  }
+  if (payload.role !== "producer") {
+    throw new BrokerCryptoError("invalid_ticket_role", "Expected a producer relay ticket.", 401);
+  }
+  if (payload.owner_scope !== undefined && payload.owner_scope !== "device") {
+    throw new BrokerCryptoError("invalid_ticket_claims", "Producer ticket owner_scope must be 'device'.", 401);
+  }
+  const ownerScope = payload.owner_scope === "device" ? "device" : undefined;
+  const rawBindings =
+    ownerScope === "device" && payload.bindings === undefined ? [] : payload.bindings;
+  if (
+    !isNonEmptyString(payload.jti) ||
+    !isNonEmptyString(payload.device_id) ||
+    !isPositiveInt(payload.device_generation) ||
+    !isNonEmptyString(payload.owner_user_id) ||
+    !isPositiveInt(payload.control_key_epoch) ||
+    !Array.isArray(payload.active_control_key_ids) ||
+    !Array.isArray(rawBindings)
+  ) {
+    throw new BrokerCryptoError("invalid_ticket_claims", "Missing required producer ticket claims.", 401);
+  }
+
+  const iat = payload.iat;
+  const exp = payload.exp;
+  if (typeof iat !== "number" || typeof exp !== "number" || !Number.isFinite(iat) || !Number.isFinite(exp)) {
+    throw new BrokerCryptoError("invalid_ticket_time", "Producer ticket iat/exp must be numbers.", 401);
+  }
+  if (exp <= iat || exp - iat > MAX_PRODUCER_TICKET_TTL_SEC) {
+    throw new BrokerCryptoError("invalid_ticket_ttl", "Producer ticket TTL exceeds maximum 60s bound.", 401);
+  }
+  if (iat > nowSec + 10) {
+    throw new BrokerCryptoError("ticket_not_yet_valid", "Producer ticket iat is too far in the future.", 401);
+  }
+  if (nowSec >= exp) {
+    throw new BrokerCryptoError("producer_ticket_expired", "Producer relay ticket has expired.", 401);
+  }
+
+  const activeKeyIds: string[] = [];
+  for (const id of payload.active_control_key_ids) {
+    if (!isNonEmptyString(id)) {
+      throw new BrokerCryptoError("invalid_ticket_claims", "active_control_key_ids must contain non-empty strings.", 401);
+    }
+    activeKeyIds.push(id);
+  }
+
+  const bindings = rawBindings.map(parseProducerTicketBinding);
+
+  return {
+    iss: RELAY_TICKET_ISSUER,
+    aud: RELAY_TICKET_AUDIENCE,
+    jti: payload.jti,
+    role: "producer",
+    device_id: payload.device_id,
+    device_generation: payload.device_generation,
+    owner_user_id: payload.owner_user_id,
+    ...(ownerScope !== undefined ? { owner_scope: ownerScope } : {}),
+    control_key_epoch: payload.control_key_epoch,
+    active_control_key_ids: activeKeyIds,
+    bindings,
+    iat,
+    exp,
+  };
+}
+
+/* ---------------- E2EE Sealed-Box `request_secret` (X25519 + HKDF-SHA256 + AES-256-GCM) ---------------- */
+
+export interface SealedSecretBox {
+  readonly request_id: string;
+  readonly eph_pub: string; // 32-byte X25519 pubkey, base64url
+  readonly salt: string; // 32-byte random salt, base64url
+  readonly nonce: string; // 12-byte random GCM nonce, base64url
+  readonly ciphertext_with_tag: string; // ciphertext || 16-byte GCM tag, base64url
+}
+
+export interface SecretBoxAadParams {
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly requestId: string;
+  readonly keyId: string;
+}
+
+export function buildSecretBoxAad(params: SecretBoxAadParams): Buffer {
+  return Buffer.from(
+    [
+      SECRET_BOX_DOMAIN,
+      params.deviceId,
+      String(params.deviceGeneration),
+      params.bindingId,
+      String(params.bindingEpoch),
+      params.requestId,
+      params.keyId,
+    ].join("\n"),
+    "utf8",
+  );
+}
+
+/**
+ * Client-side sealing for `request_secret`.
+ * Verifies the host's X25519 public key against the client's locally pinned Ed25519 host identity
+ * BEFORE encrypting; fails closed on any attestation mismatch.
+ */
+export function sealSecretBox(params: {
+  readonly pinnedDeviceIdentityPubEd25519: string;
+  readonly brokerX25519Pub: string;
+  readonly x25519AttestationSig: string;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly requestId: string;
+  readonly keyId: string;
+  readonly values: Readonly<Record<string, string>>;
+}): SealedSecretBox {
+  const attested = verifyX25519Attestation({
+    identityPubEd25519: params.pinnedDeviceIdentityPubEd25519,
+    deviceId: params.deviceId,
+    deviceGeneration: params.deviceGeneration,
+    secretBoxPubX25519: params.brokerX25519Pub,
+    secretBoxPubSig: params.x25519AttestationSig,
+  });
+  if (!attested) {
+    throw new BrokerCryptoError(
+      "x25519_attestation_failed",
+      "Host X25519 secret-box public key failed Ed25519 attestation against pinned host identity.",
+      403,
+    );
+  }
+
+  const brokerPubKey = decodeRawX25519PublicKey(params.brokerX25519Pub);
+  const ephPair = generateKeyPairSync("x25519");
+  const ephPubJwk = ephPair.publicKey.export({ format: "jwk" }) as { x: string };
+
+  const sharedSecret = diffieHellman({ privateKey: ephPair.privateKey, publicKey: brokerPubKey });
+  const salt = randomBytes(32);
+  const nonce = randomBytes(12);
+  const aesKey = Buffer.from(hkdfSync("sha256", sharedSecret, salt, Buffer.from(SECRET_BOX_DOMAIN, "utf8"), 32));
+  const plaintext = Buffer.from(JSON.stringify({ request_id: params.requestId, values: params.values }), "utf8");
+  const aad = buildSecretBoxAad({
+    deviceId: params.deviceId,
+    deviceGeneration: params.deviceGeneration,
+    bindingId: params.bindingId,
+    bindingEpoch: params.bindingEpoch,
+    requestId: params.requestId,
+    keyId: params.keyId,
+  });
+
+  try {
+    const cipher = createCipheriv("aes-256-gcm", aesKey, nonce);
+    cipher.setAAD(aad);
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return {
+      request_id: params.requestId,
+      eph_pub: ephPubJwk.x,
+      salt: salt.toString("base64url"),
+      nonce: nonce.toString("base64url"),
+      ciphertext_with_tag: Buffer.concat([encrypted, tag]).toString("base64url"),
+    };
+  } finally {
+    sharedSecret.fill(0);
+    aesKey.fill(0);
+    plaintext.fill(0);
+  }
+}
+
+/**
+ * Host Broker unsealing for `request_secret`.
+ * Reconstructs exact AAD, decrypts with AES-256-GCM, checks `payload.request_id === requestId`,
+ * and zeroes shared secret / AES key / plaintext buffers before returning.
+ */
+export function unsealSecretBox(params: {
+  readonly brokerX25519PrivJwk: JsonWebKey;
+  readonly sealedBox: SealedSecretBox;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly requestId: string;
+  readonly keyId: string;
+}): { readonly request_id: string; readonly values: Record<string, string> } {
+  const { sealedBox } = params;
+  if (sealedBox.request_id !== params.requestId) {
+    throw new BrokerCryptoError("secret_request_id_mismatch", "Sealed box request_id does not match envelope.", 403);
+  }
+
+  const ephPubKey = decodeRawX25519PublicKey(sealedBox.eph_pub);
+  const salt = Buffer.from(sealedBox.salt, "base64url");
+  const nonce = Buffer.from(sealedBox.nonce, "base64url");
+  const combined = Buffer.from(sealedBox.ciphertext_with_tag, "base64url");
+  if (salt.length !== 32 || nonce.length !== 12 || combined.length < 17) {
+    throw new BrokerCryptoError("invalid_sealed_box", "Malformed sealed secret-box parameters.", 400);
+  }
+
+  const brokerPrivKey = createPrivateKey({ key: params.brokerX25519PrivJwk, format: "jwk" });
+  const sharedSecret = diffieHellman({ privateKey: brokerPrivKey, publicKey: ephPubKey });
+  const aesKey = Buffer.from(hkdfSync("sha256", sharedSecret, salt, Buffer.from(SECRET_BOX_DOMAIN, "utf8"), 32));
+  const ciphertext = combined.subarray(0, combined.length - 16);
+  const tag = combined.subarray(combined.length - 16);
+  const aad = buildSecretBoxAad({
+    deviceId: params.deviceId,
+    deviceGeneration: params.deviceGeneration,
+    bindingId: params.bindingId,
+    bindingEpoch: params.bindingEpoch,
+    requestId: params.requestId,
+    keyId: params.keyId,
+  });
+
+  let plaintext: Buffer | null = null;
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", aesKey, nonce);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const parsed = JSON.parse(plaintext.toString("utf8")) as {
+      request_id?: unknown;
+      values?: unknown;
+    };
+    if (
+      parsed.request_id !== params.requestId ||
+      !parsed.values ||
+      typeof parsed.values !== "object" ||
+      Array.isArray(parsed.values)
+    ) {
+      throw new BrokerCryptoError("secret_box_payload_invalid", "Decrypted secret-box payload is invalid.", 403);
+    }
+    const cleanValues: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.values as Record<string, unknown>)) {
+      if (typeof v !== "string") {
+        throw new BrokerCryptoError("secret_box_payload_invalid", "Secret values must be strings.", 403);
+      }
+      cleanValues[k] = v;
+    }
+    return { request_id: params.requestId, values: cleanValues };
+  } catch (err) {
+    if (err instanceof BrokerCryptoError) throw err;
+    throw new BrokerCryptoError(
+      "secret_box_decrypt_failed",
+      "Sealed secret-box failed authenticated decryption (AAD or ciphertext mismatch).",
+      403,
+    );
+  } finally {
+    sharedSecret.fill(0);
+    aesKey.fill(0);
+    if (plaintext) plaintext.fill(0);
+  }
+}
+
+export function constantTimeEqualHex(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}

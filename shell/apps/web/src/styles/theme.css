@@ -1,0 +1,1153 @@
+/*
+ * CommonSwarm token override layer.
+ *
+ * Loaded after the mirrored upstream stylesheet. It assigns every font, colour, radius, shadow,
+ * motion and spacing variable that upstream components read from the `--cs-*` tokens generated
+ * out of style.md, so no upstream or Tailwind default survives. Tokens are mapped by meaning,
+ * not by name: upstream `accent` is a hover fill and upstream `primary` is the call-to-action,
+ * so style.md's bright lime accent goes to `primary` and `ring`.
+ *
+ * Rules here are unlayered on purpose. Unlayered CSS beats every Tailwind layer, which is what
+ * lets a `data-slot` selector restate geometry that upstream hardcodes in class strings.
+ */
+
+/* ---- 1. Self-hosted fonts (font-src 'self') ------------------------------------------- */
+
+@font-face {
+  font-family: "Outfit";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("@fontsource-variable/outfit/files/outfit-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Outfit";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("@fontsource-variable/outfit/files/outfit-latin-ext-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2")
+    format("woff2-variations");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* ---- 2. Tailwind theme keys --------------------------------------------------------------- */
+
+@theme inline {
+  --font-sans: var(--cs-font-sans);
+  --font-mono: var(--cs-font-mono);
+
+  /* Type scale. Tailwind's names keep the role upstream uses them for:
+     text-sm is the control size (style.md md, 14px), text-base the phone body (style.md lg, 16px). */
+  --text-3xs: var(--cs-text-2xs);
+  --text-3xs--line-height: var(--cs-text-2xs--line-height);
+  --text-2xs: var(--cs-text-badge);
+  --text-2xs--line-height: var(--cs-text-badge--line-height);
+  --text-xs: var(--cs-text-xs);
+  --text-xs--line-height: var(--cs-text-xs--line-height);
+  --text-sm: var(--cs-text-md);
+  --text-sm--line-height: var(--cs-text-md--line-height);
+  --text-base: var(--cs-text-lg);
+  --text-base--line-height: var(--cs-text-lg--line-height);
+  --text-lg: var(--cs-text-phone-title);
+  --text-lg--line-height: var(--cs-text-phone-title--line-height);
+  --text-xl: var(--cs-text-dialog-title);
+  --text-xl--line-height: var(--cs-text-dialog-title--line-height);
+  /* style.md steps Tailwind has no name for. */
+  --text-row: var(--cs-text-sm);
+  --text-row--line-height: var(--cs-text-sm--line-height);
+  --text-body: var(--cs-text-base);
+  --text-body--line-height: var(--cs-text-base--line-height);
+
+  --tracking-tighter: var(--cs-tracking-tighter);
+  --tracking-tight: var(--cs-tracking-tight);
+  --tracking-normal: var(--cs-tracking-normal);
+  --tracking-label: var(--cs-tracking-label);
+
+  /* Radii. Tailwind's t-shirt sizes keep upstream's role; style.md roles also get their own key. */
+  --radius-sm: var(--cs-radius-tag);
+  --radius-md: var(--cs-radius-sm);
+  --radius-lg: var(--cs-radius-control);
+  --radius-xl: var(--cs-radius-card);
+  --radius-2xl: var(--cs-radius-modal);
+  --radius-3xl: var(--cs-radius-pill);
+  --radius-tag: var(--cs-radius-tag);
+  --radius-row: var(--cs-radius-sm);
+  --radius-control: var(--cs-radius-control);
+  --radius-panel: var(--cs-radius-md);
+  --radius-card: var(--cs-radius-card);
+  --radius-surface: var(--cs-radius-surface);
+  --radius-composer: var(--cs-radius-composer);
+  --radius-modal: var(--cs-radius-modal);
+  --radius-pill: var(--cs-radius-pill);
+
+  /* Shadows: style.md has two. Control-level shadows and inset highlights are removed. */
+  --shadow-2xs: 0 0 #0000;
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: 0 0 #0000;
+  --shadow-md: var(--cs-shadow-popover);
+  --shadow-lg: var(--cs-shadow-popover);
+  --shadow-xl: var(--cs-shadow-modal);
+  --shadow-2xl: var(--cs-shadow-modal);
+  --shadow-popover: var(--cs-shadow-popover);
+  --shadow-modal: var(--cs-shadow-modal);
+  --inset-shadow-2xs: 0 0 #0000;
+  --inset-shadow-xs: 0 0 #0000;
+  --inset-shadow-sm: 0 0 #0000;
+  --inset-shadow-control-highlight: 0 0 #0000;
+  --inset-shadow-control-pressed: 0 0 #0000;
+  --shadow-composer: 0 0 #0000;
+  --shadow-composer-dark: 0 0 #0000;
+
+  /* Motion. */
+  --ease-in: var(--cs-ease-quiet);
+  --ease-out: var(--cs-ease-quiet);
+  --ease-in-out: var(--cs-ease-quiet);
+  --ease-drawer: var(--cs-ease-quiet);
+  --ease-quiet: var(--cs-ease-quiet);
+  --default-transition-timing-function: var(--cs-ease-quiet);
+  --default-transition-duration: var(--cs-duration-fast);
+
+  /* Spacing grid and named geometry (w-rail, h-header, h-row-md, h-btn-md, max-w-dialog …). */
+  --spacing: var(--cs-spacing);
+  --spacing-rail: var(--cs-spacing-rail);
+  --spacing-nav: var(--cs-spacing-nav);
+  --spacing-sidebar: var(--cs-spacing-sidebar);
+  --spacing-details: var(--cs-spacing-details);
+  --spacing-header: var(--cs-spacing-header);
+  --spacing-phone-nav: var(--cs-spacing-phone-nav);
+  --spacing-dialog: var(--cs-spacing-dialog);
+  --spacing-message-max: var(--cs-spacing-message-max);
+  --spacing-waiting-max: var(--cs-spacing-waiting-max);
+  --spacing-touch: var(--cs-spacing-touch);
+  --spacing-row-sm: var(--cs-spacing-row-sm);
+  --spacing-row-md: var(--cs-spacing-row-md);
+  --spacing-row-lg: var(--cs-spacing-row-lg);
+  --spacing-row-xl: var(--cs-spacing-row-xl);
+  --spacing-btn-xs: var(--cs-spacing-btn-xs);
+  --spacing-btn-sm: var(--cs-spacing-btn-sm);
+  --spacing-btn-md: var(--cs-spacing-btn-md);
+  --spacing-btn-lg: var(--cs-spacing-btn-lg);
+  --spacing-input: var(--cs-spacing-input);
+  --spacing-pad-header: var(--cs-spacing-pad-header);
+  --spacing-pad-card-x: var(--cs-spacing-pad-card-x);
+  --spacing-pad-card-y: var(--cs-spacing-pad-card-y);
+  --spacing-pad-panel: var(--cs-spacing-pad-panel);
+  --spacing-pad-dialog-x: var(--cs-spacing-pad-dialog-x);
+  --spacing-pad-dialog-y: var(--cs-spacing-pad-dialog-y);
+
+  /* style.md colour roles for CommonSwarm's own layer. Bright lime is `brand` here because the
+     Tailwind key `accent` already belongs to upstream's hover fill. */
+  --color-backdrop: var(--cs-color-backdrop);
+  --color-ground: var(--cs-color-ground);
+  --color-raised: var(--cs-color-raised);
+  --color-elevated: var(--cs-color-elevated);
+  --color-subtle: var(--cs-color-subtle);
+  --color-active: var(--cs-color-active);
+  --color-menu-active: var(--cs-color-menu-active);
+  --color-hairline: var(--cs-color-hairline);
+  --color-card-border: var(--cs-color-card-border);
+  --color-control-border: var(--cs-color-border);
+  --color-border-strong: var(--cs-color-border-strong);
+  --color-offline: var(--cs-color-offline);
+  --color-ink: var(--cs-color-ink);
+  --color-ink-body: var(--cs-color-ink-body);
+  --color-ink-prose: var(--cs-color-ink-prose);
+  --color-ink-strong: var(--cs-color-ink-strong);
+  --color-ink-secondary: var(--cs-color-ink-secondary);
+  --color-ink-muted: var(--cs-color-ink-muted);
+  --color-link: var(--cs-color-link);
+  --color-link-hover: var(--cs-color-link-hover);
+  --color-brand: var(--cs-color-accent);
+  --color-brand-hover: var(--cs-color-accent-hover);
+  --color-brand-pressed: var(--cs-color-accent-pressed);
+  --color-on-brand: var(--cs-color-on-accent);
+  --color-brand-surface: var(--cs-color-accent-surface);
+  --color-brand-tint: var(--cs-color-accent-tint);
+  --color-brand-border: var(--cs-color-accent-border);
+  --color-brand-ink: var(--cs-color-accent-ink);
+  --color-sky: var(--cs-color-sky);
+  --color-sky-hover: var(--cs-color-sky-hover);
+  --color-sky-pressed: var(--cs-color-sky-pressed);
+  --color-on-sky: var(--cs-color-on-sky);
+  --color-sky-surface: var(--cs-color-sky-surface);
+  --color-sky-border: var(--cs-color-sky-border);
+  --color-sky-ink: var(--cs-color-sky-ink);
+  --color-working: var(--cs-color-working);
+  --color-working-surface: var(--cs-color-working-surface);
+  --color-working-ink: var(--cs-color-working-ink);
+  --color-needs-you: var(--cs-color-needs-you);
+  --color-on-needs-you: var(--cs-color-on-needs-you);
+  --color-needs-you-surface: var(--cs-color-needs-you-surface);
+  --color-needs-you-ink: var(--cs-color-needs-you-ink);
+  --color-approval-surface: var(--cs-color-approval-surface);
+  --color-approval-border: var(--cs-color-approval-border);
+  --color-danger: var(--cs-color-danger);
+  --color-danger-surface: var(--cs-color-danger-surface);
+  --color-danger-border: var(--cs-color-danger-border);
+  --color-danger-ink: var(--cs-color-danger-ink);
+}
+
+/* ---- 3. Upstream semantic variables, by meaning --------------------------------------------- */
+
+/* `:root:root` matches the specificity of upstream's own dark block and comes later, without
+   depending on the `dark` class, so the first paint is dark before any script has run. */
+:root:root,
+:root [data-app-sidebar] {
+  color-scheme: dark;
+
+  --radius: var(--cs-radius-control);
+  --control-radius: var(--cs-radius-control);
+
+  --background: var(--cs-color-ground);
+  --app-chrome-background: var(--cs-color-ground);
+  --foreground: var(--cs-color-ink-body);
+  --surface-raised: var(--cs-color-raised);
+  --card: var(--cs-color-raised);
+  --card-foreground: var(--cs-color-ink-body);
+  --popover: var(--cs-color-popover);
+  --popover-foreground: var(--cs-color-ink-body);
+  --primary: var(--cs-color-accent);
+  --primary-foreground: var(--cs-color-on-accent);
+  --secondary: var(--cs-color-subtle);
+  --secondary-foreground: var(--cs-color-ink-body);
+  --muted: var(--cs-color-subtle);
+  --muted-foreground: var(--cs-color-ink-muted);
+  --placeholder: var(--cs-color-ink-muted);
+  --secondary-label: var(--cs-color-ink-secondary);
+  --icon-muted: var(--cs-color-ink-muted);
+  --accent: var(--cs-color-subtle);
+  --accent-foreground: var(--cs-color-ink);
+  --border: var(--cs-color-hairline);
+  --input: var(--cs-color-border);
+  --ring: var(--cs-color-accent);
+
+  --toolbar-background: var(--cs-color-ground);
+  --toolbar-foreground: var(--cs-color-ink-body);
+  --toolbar-border: var(--cs-color-hairline);
+  --toolbar-control: var(--cs-color-subtle);
+  --toolbar-control-foreground: var(--cs-color-ink-body);
+  --toolbar-control-hover: var(--cs-color-active);
+
+  --message-surface: var(--cs-color-elevated);
+  --message-foreground: var(--cs-color-ink-prose);
+  --message-action: var(--cs-color-accent);
+  --message-action-foreground: var(--cs-color-on-accent);
+  --message-action-hover: var(--cs-color-accent-hover);
+  --code-background: var(--cs-color-elevated);
+  --code-foreground: var(--cs-color-ink-body);
+
+  --sidebar: var(--cs-color-sidebar);
+  --sidebar-foreground: var(--cs-color-ink-secondary);
+  --sidebar-muted-foreground: var(--cs-color-ink-muted);
+  --sidebar-control-surface: var(--cs-color-subtle);
+  --sidebar-row-hover: var(--cs-color-subtle);
+  --sidebar-row-active: var(--cs-color-active);
+  --sidebar-row-selected: var(--cs-color-active);
+  --sidebar-border: var(--cs-color-hairline);
+  --sidebar-stage-fade: var(--cs-color-sidebar);
+  --sidebar-icon-color: var(--cs-color-ink-muted);
+
+  --success: var(--cs-color-working);
+  --success-foreground: var(--cs-color-working-ink);
+  --warning: var(--cs-color-needs-you);
+  --warning-foreground: var(--cs-color-needs-you-ink);
+  --warning-surface: var(--cs-color-needs-you-surface);
+  --error: var(--cs-color-danger);
+  --error-foreground: var(--cs-color-danger-ink);
+  --error-surface: var(--cs-color-danger-surface);
+  --tool-error-icon: var(--cs-color-danger);
+  --destructive: var(--cs-color-danger);
+  --destructive-foreground: var(--cs-color-danger-ink);
+  --info: var(--cs-color-link);
+  --info-foreground: var(--cs-color-link);
+  --update: var(--cs-color-accent);
+  --update-foreground: var(--cs-color-accent-ink);
+
+  /* Flat surfaces: no glass, no grain, no tinted scrollbars. */
+  --glass-blur: 0px;
+  --glass-opacity: 100%;
+  --glass-saturation: 1;
+  --surface-grain: none;
+  --app-scrollbar-width: var(--cs-scrollbar-size);
+  --app-scrollbar-thumb: var(--cs-color-border);
+  --app-scrollbar-thumb-hover: var(--cs-color-border-strong);
+
+  /* Upstream derives these through a colour mix driven by a contrast preference the shell does
+     not expose. Assigning them directly keeps every computed colour an exact token. */
+  --appearance-contrast-base: 100%;
+  --appearance-contrast-boost: 0%;
+  --appearance-contrast-border-boost: 0%;
+  --contrast-foreground: var(--foreground);
+  --contrast-muted-foreground: var(--muted-foreground);
+  --contrast-placeholder: var(--placeholder);
+  --contrast-secondary-label: var(--secondary-label);
+  --contrast-icon-muted: var(--icon-muted);
+  --contrast-card-foreground: var(--card-foreground);
+  --contrast-popover-foreground: var(--popover-foreground);
+  --contrast-accent-foreground: var(--accent-foreground);
+  --contrast-secondary-foreground: var(--secondary-foreground);
+  --contrast-message-foreground: var(--message-foreground);
+  --contrast-sidebar-foreground: var(--sidebar-foreground);
+  --contrast-sidebar-muted-foreground: var(--sidebar-muted-foreground);
+  --contrast-sidebar-border: var(--sidebar-border);
+  --contrast-toolbar-foreground: var(--toolbar-foreground);
+  --contrast-toolbar-border: var(--toolbar-border);
+  --contrast-toolbar-control-foreground: var(--toolbar-control-foreground);
+  --contrast-input: var(--input);
+  --contrast-accent: var(--accent);
+  --contrast-border: var(--border);
+
+  --workspace-topbar-height: var(--cs-spacing-header);
+  --chat-content-max-width: var(--cs-spacing-message-max);
+}
+
+/* First-class Light Mode (`data-theme="light"`): remaps `--cs-color-*` onto the official Yulan v2
+   light palette (`--yv-*`) so every component, card, dialog, and surface switches cleanly without
+   inverting shadows or breaking WCAG contrast. */
+:root[data-theme="light"],
+:root[data-theme="light"] [data-app-sidebar] {
+  color-scheme: light;
+
+  --cs-color-backdrop: color-mix(in srgb, var(--yv-black) 42%, transparent);
+  --cs-color-sidebar: var(--yv-gray-50);
+  --cs-color-ground: var(--yv-bg);
+  --cs-color-raised: var(--yv-surface);
+  --cs-color-elevated: var(--yv-surface-raised);
+  --cs-color-popover: var(--yv-surface-raised);
+  --cs-color-subtle: var(--yv-well);
+  --cs-color-active: var(--yv-surface-raised);
+  --cs-color-menu-active: var(--yv-well);
+
+  --cs-color-hairline: color-mix(in srgb, var(--yv-ink) 8%, transparent);
+  --cs-color-card-border: color-mix(in srgb, var(--yv-ink) 8%, transparent);
+  --cs-color-border: color-mix(in srgb, var(--yv-ink) 12%, transparent);
+  --cs-color-border-strong: color-mix(in srgb, var(--yv-ink) 24%, transparent);
+  --cs-color-offline: var(--yv-gray-600);
+
+  --cs-color-ink: var(--yv-ink);
+  --cs-color-ink-body: var(--yv-ink);
+  --cs-color-ink-prose: var(--yv-ink);
+  --cs-color-ink-strong: var(--yv-ink);
+  --cs-color-ink-secondary: var(--yv-ink-secondary);
+  --cs-color-ink-muted: var(--yv-ink-tertiary);
+  --cs-color-link: var(--yv-link);
+  --cs-color-link-hover: var(--yv-sky-link);
+
+  --cs-color-accent-surface: var(--yv-lime-50);
+  --cs-color-accent-tint: var(--yv-lime-50);
+  --cs-color-accent-border: var(--yv-green-600);
+  --cs-color-accent-ink: var(--yv-green-700);
+  --cs-color-sky-surface: var(--yv-sky-50);
+  --cs-color-sky-border: var(--yv-sky-link);
+  --cs-color-sky-ink: var(--yv-sky-link);
+  --cs-color-working-surface: var(--yv-green-50);
+  --cs-color-working-ink: var(--yv-green-700);
+  --cs-color-needs-you-surface: var(--yv-earth-100);
+  --cs-color-needs-you-ink: var(--yv-earth-700);
+  --cs-color-approval-surface: var(--yv-surface-raised);
+  --cs-color-approval-border: var(--yv-gray-950);
+  --cs-color-danger-surface: color-mix(in srgb, var(--yv-danger) 10%, var(--yv-white));
+  --cs-color-danger-border: color-mix(in srgb, var(--yv-danger) 40%, transparent);
+  --cs-color-danger-ink: var(--yv-danger-ink);
+
+  --cs-shadow-popover: var(--app-shadow-raised);
+  --cs-shadow-modal: var(--app-shadow-window);
+}
+
+/* ---- 4. Document ---------------------------------------------------------------------------- */
+
+html,
+body {
+  background-color: var(--cs-color-ground);
+  background-image: none;
+  color: var(--cs-color-ink-body);
+  font-family: var(--cs-font-sans);
+  font-size: var(--cs-text-md);
+  line-height: var(--cs-text-md--line-height);
+  font-feature-settings: "calt";
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+code,
+kbd,
+samp,
+pre,
+.app-mono {
+  font-family: var(--app-font-mono);
+  font-feature-settings: "zero" 1;
+}
+
+/* Unified APP-UI-SPEC focus halo: lime ring + glow in dark, ink ring + lime glow in light. */
+:focus-visible {
+  outline: none;
+  box-shadow: var(--app-halo-focus);
+}
+
+/* Rows inside clipped scrollers keep an inset focus ring so it is never cut. */
+[data-slot="sidebar-content"] :focus-visible,
+[data-slot="menu-popup"] :focus-visible,
+[data-slot="command-list"] :focus-visible,
+[data-cs-ring="inset"]:focus-visible {
+  box-shadow: none;
+  outline: 2px solid var(--yv-ring);
+  outline-offset: -2px;
+}
+
+:root[data-theme="light"] [data-slot="sidebar-content"] :focus-visible,
+:root[data-theme="light"] [data-slot="menu-popup"] :focus-visible,
+:root[data-theme="light"] [data-slot="command-list"] :focus-visible,
+:root[data-theme="light"] [data-cs-ring="inset"]:focus-visible {
+  outline-color: var(--yv-gray-950);
+}
+
+::selection {
+  background: var(--cs-color-accent-border);
+  color: var(--cs-color-ink);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cs-color-border) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ---- 5. Mirrored primitives: unified APP-UI-SPEC tactile materials -------------------------- */
+
+[data-slot="button"]::before,
+[data-slot="dialog-action"]::before,
+[data-slot="input-control"]::before,
+[data-slot="select-trigger"]::before,
+[data-slot="textarea-control"]::before {
+  box-shadow: none;
+}
+
+[data-slot="button"],
+[data-slot="dialog-action"] {
+  font-weight: 500;
+  letter-spacing: var(--app-track-btn);
+  font-variant-numeric: tabular-nums;
+  transition:
+    transform var(--app-dur-instant) var(--app-ease-out),
+    box-shadow var(--app-dur-fast) var(--app-ease-out),
+    background-color var(--app-dur-fast) var(--app-ease-out),
+    border-color var(--app-dur-fast) var(--app-ease-out),
+    color var(--app-dur-fast) var(--app-ease-out);
+}
+
+/* Primary: machined obsidian gradient pill with top specular rim (APP-UI-SPEC A.2). */
+[data-slot="button"][data-tone="primary"],
+[data-slot="dialog-action"][data-tone="primary"] {
+  border-color: transparent;
+  background: var(--app-obsidian-fill);
+  color: var(--app-obsidian-ink);
+  box-shadow: var(--app-shadow-obsidian);
+}
+
+[data-slot="button"][data-tone="primary"]:hover:not(:disabled),
+[data-slot="dialog-action"][data-tone="primary"]:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: var(--app-shadow-obsidian-hover);
+}
+
+[data-slot="button"][data-tone="primary"]:active:not(:disabled),
+[data-slot="dialog-action"][data-tone="primary"]:active:not(:disabled) {
+  transform: scale(var(--app-press-scale)) translateY(0.5px);
+  box-shadow: var(--app-shadow-press);
+}
+
+/* Secondary: porcelain raised ceramic pill (APP-UI-SPEC A.2). */
+[data-slot="button"][data-tone="secondary"] {
+  border: var(--app-border-control);
+  background: var(--app-porcelain-fill);
+  color: var(--yv-ink);
+  box-shadow: var(--app-shadow-raised);
+}
+
+[data-slot="button"][data-tone="secondary"]:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--cs-color-border-strong);
+  background: var(--app-porcelain-fill);
+  color: var(--yv-ink);
+}
+
+[data-slot="button"][data-tone="secondary"]:active:not(:disabled) {
+  transform: scale(var(--app-press-scale)) translateY(0.5px);
+  box-shadow: var(--app-shadow-press);
+}
+
+/* Tertiary / utility: 36px fine dashed rounded-rect (`r=12`, NOT full pill; APP-UI-SPEC A.2). */
+[data-slot="button"][data-tone="dashed"] {
+  height: var(--app-btn-h-sm);
+  border: var(--app-border-dashed);
+  border-radius: var(--app-r-md);
+  background: transparent;
+  color: var(--yv-ink-secondary);
+  box-shadow: none;
+}
+
+[data-slot="button"][data-tone="dashed"]:hover:not(:disabled) {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--yv-ink) 12%, transparent);
+  background: var(--yv-surface-raised);
+  color: var(--yv-ink);
+}
+
+[data-slot="button"]:focus-visible,
+[data-slot="dialog-action"]:focus-visible {
+  outline: none;
+  box-shadow: var(--app-halo-focus);
+}
+
+/* Inactive controls get quiet flat surfaces without elevation shadows. */
+[data-slot="button"][data-tone="primary"]:disabled,
+[data-slot="button"][data-tone="sky"]:disabled,
+[data-slot="button"][data-tone="secondary"]:disabled,
+[data-slot="button"][data-tone="dashed"]:disabled,
+[data-slot="button"][data-tone="danger"]:disabled,
+[data-slot="dialog-action"]:disabled {
+  border-color: var(--cs-color-hairline);
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-muted);
+  box-shadow: none;
+  transform: none;
+  opacity: 0.45;
+}
+
+[data-slot="button"][data-tone="ghost"]:disabled,
+[data-slot="button"][data-tone="quiet"]:disabled {
+  color: var(--cs-color-offline);
+  box-shadow: none;
+  opacity: 0.45;
+}
+
+/* Text fields: Level 0 recessed well (`--yv-well` + inset shadow), single focus halo. */
+[data-slot="input-control"] {
+  background: var(--yv-well);
+  border-color: var(--cs-color-border);
+  border-radius: var(--app-r-md);
+  box-shadow: var(--app-shadow-inset);
+  transition:
+    border-color var(--app-dur-fast) var(--app-ease-out),
+    box-shadow var(--app-dur-fast) var(--app-ease-out);
+}
+
+[data-slot="input-control"]:hover {
+  border-color: var(--cs-color-border-strong);
+}
+
+[data-slot="input-control"]:has(:focus-visible) {
+  border-color: var(--cs-color-border-strong);
+  outline: none;
+  box-shadow: var(--app-halo-focus);
+}
+
+/* Ceramic cards: 28px radius, Level 2 top catchlight + layered shadow (APP-UI-SPEC A.4/A.5). */
+[data-slot="card"] {
+  border-radius: var(--app-r-2xl);
+  background: var(--yv-surface);
+  box-shadow: var(--app-shadow-card);
+}
+
+:root[data-theme="light"] [data-slot="card"] {
+  border-color: transparent;
+}
+
+[data-slot="card"][data-tone="approval"] {
+  border-color: transparent;
+  background: var(--yv-surface);
+  box-shadow: var(--app-halo-ring), var(--app-shadow-card);
+}
+
+/* Attention count badges & Waiting-on-you pills: electric acid lime, static (<=3% lime budget). */
+[data-slot="count-badge"][data-tone="needs-you"],
+[data-slot="status-pill"][data-tone="needs-you"] {
+  background: var(--app-lime-pill-fill);
+  color: var(--app-lime-pill-ink);
+  font-weight: 600;
+}
+
+[data-slot="status-pill"][data-tone="needs-you"] > [data-slot="status-dot"] {
+  background: var(--app-lime-pill-ink);
+}
+
+/* Queued / inactive cards and rows receive 45-degree semantic hatch texture only. */
+[data-queued="true"] {
+  background-color: var(--yv-well);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--yv-ink) 5%, transparent) 0px,
+    color-mix(in srgb, var(--yv-ink) 5%, transparent) 1px,
+    transparent 1px,
+    transparent 6px
+  );
+}
+
+:root:not([data-theme="light"]) [data-queued="true"] {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--yv-ink) 6%, transparent) 0px,
+    color-mix(in srgb, var(--yv-ink) 6%, transparent) 1px,
+    transparent 1px,
+    transparent 6px
+  );
+}
+
+/* An invalid field says so on its own edge, before the reader reaches the message under it. */
+[data-slot="input-control"]:has([aria-invalid="true"]) {
+  border-color: var(--cs-color-danger);
+}
+
+[data-slot="input-control"] [data-slot="input"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+[data-slot="input-control"][data-size="default"] [data-slot="input"],
+[data-slot="input-control"][data-size="lg"] [data-slot="input"] {
+  height: calc(var(--cs-spacing-input) - 2px);
+  line-height: calc(var(--cs-spacing-input) - 2px);
+  padding-inline: 13px;
+  font-size: var(--cs-text-md);
+}
+
+/* Floating surfaces: popover fill, control border, style.md radius and shadow. No blur. */
+[data-slot="menu-popup"],
+[data-slot="popover-popup"],
+[data-slot="select-popup"],
+[data-slot="combobox-popup"],
+[data-slot="autocomplete-popup"] {
+  background: var(--cs-color-popover);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-surface);
+  box-shadow: var(--cs-shadow-popover);
+  backdrop-filter: none;
+}
+
+[data-slot="popover-popup"]::before {
+  box-shadow: none;
+}
+
+[data-slot="menu-item"],
+[data-slot="menu-checkbox-item"],
+[data-slot="menu-radio-item"],
+[data-slot="menu-sub-trigger"],
+[data-slot="select-item"] {
+  min-height: var(--cs-spacing-row-md);
+  border-radius: var(--cs-radius-sm);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+}
+
+[data-slot="menu-item"][data-highlighted],
+[data-slot="menu-checkbox-item"][data-highlighted],
+[data-slot="menu-radio-item"][data-highlighted],
+[data-slot="menu-sub-trigger"][data-highlighted],
+[data-slot="select-item"][data-highlighted] {
+  background: var(--cs-color-menu-active);
+  color: var(--cs-color-ink);
+}
+
+[data-slot="menu-radio-item"][data-checked],
+[data-slot="menu-checkbox-item"][data-checked],
+[data-slot="select-item"][data-selected] {
+  background: var(--cs-color-active);
+  color: var(--cs-color-ink);
+}
+
+[data-slot="menu-label"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+  letter-spacing: var(--cs-tracking-label);
+}
+
+[data-slot="tooltip-popup"] {
+  background: var(--cs-color-popover);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-sm);
+  box-shadow: var(--cs-shadow-popover);
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+  backdrop-filter: none;
+}
+
+[data-slot="tooltip-popup"]::before {
+  box-shadow: none;
+}
+
+/* Dialogs and the command palette: style.md modal surface over the backdrop scrim. */
+[data-slot="dialog-backdrop"],
+[data-slot="alert-dialog-backdrop"],
+[data-slot="command-dialog-backdrop"],
+[data-slot="sheet-backdrop"] {
+  background: color-mix(in srgb, var(--cs-color-backdrop) calc(var(--cs-backdrop-opacity) * 100%), transparent);
+  backdrop-filter: none;
+}
+
+[data-slot="dialog-popup"],
+[data-slot="alert-dialog-popup"],
+[data-slot="command-dialog-popup"] {
+  background: var(--cs-color-popover);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-modal);
+  box-shadow: var(--cs-shadow-modal);
+  backdrop-filter: none;
+  transition-duration: var(--cs-duration-dialog);
+}
+
+[data-slot="dialog-popup"] {
+  max-width: var(--cs-spacing-dialog);
+}
+
+[data-slot="dialog-header"] {
+  padding: var(--cs-spacing-pad-dialog-y) var(--cs-spacing-pad-dialog-x) 0;
+  gap: 6px;
+}
+
+[data-slot="dialog-panel"] {
+  padding: 20px var(--cs-spacing-pad-dialog-x);
+}
+
+[data-slot="dialog-footer"] {
+  padding: 16px var(--cs-spacing-pad-dialog-x) var(--cs-spacing-pad-dialog-y);
+  border-top: 0;
+  background: transparent;
+}
+
+[data-slot="dialog-title"] {
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-dialog-title);
+  line-height: var(--cs-text-dialog-title--line-height);
+  font-weight: 650;
+  letter-spacing: var(--cs-tracking-tighter);
+}
+
+@media (max-width: 639px) {
+  [data-slot="dialog-popup"] {
+    border-radius: var(--cs-radius-modal) var(--cs-radius-modal) 0 0;
+  }
+}
+
+[data-slot="sheet-popup"],
+[data-slot="sidebar"][data-mobile="true"] {
+  background: var(--cs-color-sidebar);
+  border-color: var(--cs-color-hairline);
+  box-shadow: var(--cs-shadow-modal);
+}
+
+/* Keycaps: style.md badge type on a tag radius. */
+[data-slot="kbd"] {
+  height: 20px;
+  min-width: 20px;
+  border-radius: var(--cs-radius-tag);
+  border: 1px solid var(--cs-color-border);
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-secondary);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-badge);
+  line-height: var(--cs-text-badge--line-height);
+  box-shadow: none;
+}
+
+/* Sidebar primitive: hairline edge, sidebar fill, no grain. */
+[data-slot="sidebar"],
+[data-slot="sidebar-container"],
+[data-slot="sidebar-inner"] {
+  background-image: none;
+}
+
+[data-slot="sidebar-rail"]::after {
+  background: var(--cs-color-hairline);
+}
+
+/* ---- 6. CommonSwarm kit parts whose values depend on data, not class names ------------------ */
+
+/* Rules the primitives library would inject as a <style> element (blocked by style-src 'self'). */
+.base-ui-disable-scrollbar {
+  scrollbar-width: none;
+}
+
+.base-ui-disable-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* style.md semantic avatar palette. */
+[data-slot="avatar"][data-hue="purple"] {
+  background: var(--cs-avatar-purple-bg);
+  color: var(--cs-avatar-purple-ink);
+}
+
+[data-slot="avatar"][data-hue="green"] {
+  background: var(--cs-avatar-green-bg);
+  color: var(--cs-avatar-green-ink);
+}
+
+[data-slot="avatar"][data-hue="blue"] {
+  background: var(--cs-avatar-blue-bg);
+  color: var(--cs-avatar-blue-ink);
+}
+
+[data-slot="avatar"][data-hue="amber"] {
+  background: var(--cs-avatar-amber-bg);
+  color: var(--cs-avatar-amber-ink);
+}
+
+[data-slot="avatar"][data-hue="slate-blue"] {
+  background: var(--cs-avatar-slate-blue-bg);
+  color: var(--cs-avatar-slate-blue-ink);
+}
+
+[data-slot="avatar"][data-hue="plum"] {
+  background: var(--cs-avatar-plum-bg);
+  color: var(--cs-avatar-plum-ink);
+}
+
+[data-slot="presence"] {
+  box-sizing: border-box;
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--cs-color-sidebar);
+  border-radius: var(--cs-radius-full);
+  background: var(--cs-color-offline);
+}
+
+[data-slot="avatar"][data-size="xs"] > [data-slot="presence"] {
+  width: 8px;
+  height: 8px;
+  border-width: 1.5px;
+}
+
+[data-slot="presence"][data-cutout="ground"] {
+  border-color: var(--cs-color-ground);
+}
+
+[data-slot="presence"][data-cutout="raised"] {
+  border-color: var(--cs-color-raised);
+}
+
+[data-slot="presence"][data-status="working"],
+[data-slot="presence"][data-status="ready"] {
+  background: var(--cs-color-working);
+}
+
+[data-slot="presence"][data-status="needs-you"] {
+  background: var(--cs-color-needs-you);
+}
+
+[data-slot="presence"][data-shape="diamond"] {
+  width: 9px;
+  height: 9px;
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+
+[data-slot="avatar"][data-size="xs"] > [data-slot="presence"][data-shape="diamond"] {
+  width: 7px;
+  height: 7px;
+}
+
+[data-slot="presence"][data-shape="ring"] {
+  border-width: 2px;
+  border-color: var(--cs-color-offline);
+  background: var(--cs-color-sidebar);
+}
+
+[data-slot="avatar"][data-size="xs"] > [data-slot="presence"][data-shape="ring"] {
+  border-width: 1.5px;
+}
+
+[data-slot="presence"][data-shape="ring"][data-cutout="ground"] {
+  background: var(--cs-color-ground);
+}
+
+[data-slot="presence"][data-shape="ring"][data-cutout="raised"] {
+  background: var(--cs-color-raised);
+}
+
+[data-slot="presence"][data-shape="ring"][data-status="working"] {
+  border-color: var(--cs-color-working);
+}
+
+[data-slot="presence"][data-shape="ring"][data-status="needs-you"] {
+  border-color: var(--cs-color-needs-you);
+}
+
+[data-slot="agent-status-inline"] {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  align-self: center;
+  gap: 5px;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-badge);
+  font-weight: 500;
+  line-height: 1;
+  cursor: default;
+}
+
+button[data-slot="agent-status-inline"][data-interactive] {
+  appearance: none;
+  margin: -2px -5px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--cs-radius-full);
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button[data-slot="agent-status-inline"][data-interactive]:hover {
+  background: var(--cs-color-subtle);
+  border-color: var(--cs-color-border);
+}
+
+button[data-slot="agent-status"][data-interactive] {
+  appearance: none;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--cs-radius-full);
+  background: transparent;
+  color: var(--cs-color-ink-muted);
+  font-family: inherit;
+  font-size: var(--cs-text-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button[data-slot="agent-status"][data-interactive]:hover {
+  background: var(--cs-color-subtle);
+  border-color: var(--cs-color-border);
+}
+
+button[data-slot="agent-status"][data-interactive]:focus-visible {
+  outline: none;
+  box-shadow: var(--app-halo-focus);
+}
+
+[data-slot="agent-status-inline"]:focus-visible {
+  outline: none;
+  box-shadow: var(--app-halo-focus);
+  border-radius: var(--cs-radius-tag);
+}
+
+[data-slot="agent-status-inline"][data-tone="working"] {
+  color: var(--cs-color-working-ink);
+}
+
+[data-slot="agent-status-inline"][data-tone="needs-you"] {
+  color: var(--cs-color-needs-you-ink);
+}
+
+[data-slot="agent-status-inline"][data-tone="ready"] {
+  color: var(--cs-color-ink-secondary);
+}
+
+[data-slot="agent-status-mark"] {
+  box-sizing: border-box;
+  display: inline-block;
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--cs-radius-full);
+  background: var(--cs-color-offline);
+}
+
+[data-slot="agent-status-mark"][data-tone="working"],
+[data-slot="agent-status-mark"][data-tone="ready"] {
+  background: var(--cs-color-working);
+}
+
+[data-slot="agent-status-mark"][data-tone="needs-you"] {
+  background: var(--cs-color-needs-you);
+}
+
+[data-slot="agent-status-mark"][data-shape="ring"] {
+  border: 1.5px solid var(--cs-color-offline);
+  background: transparent;
+}
+
+[data-slot="agent-status-mark"][data-shape="ring"][data-tone="working"] {
+  border-color: var(--cs-color-working);
+}
+
+[data-slot="agent-status-mark"][data-shape="ring"][data-tone="needs-you"] {
+  border-color: var(--cs-color-needs-you);
+}
+
+[data-slot="agent-status-mark"][data-shape="diamond"] {
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+
+@keyframes cs-status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.45;
+  }
+}
+
+[data-slot="presence"][data-pulse],
+[data-slot="agent-status-mark"][data-pulse] {
+  animation: cs-status-pulse 2s var(--cs-ease-quiet) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="presence"][data-pulse],
+  [data-slot="agent-status-mark"][data-pulse] {
+    animation: none;
+  }
+}
+
+[data-slot="status-dot"] {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--cs-radius-full);
+  background: var(--cs-color-offline);
+}
+
+[data-slot="status-dot"][data-tone="working"] {
+  background: var(--cs-color-working);
+}
+
+[data-slot="status-dot"][data-tone="needs-you"] {
+  background: var(--cs-color-needs-you);
+}
+
+[data-slot="status-dot"][data-tone="brand"] {
+  background: var(--cs-color-accent);
+}
+
+/* One selection marker per navigation list, moved by NavList. */
+[data-slot="nav-glide"] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  border-radius: var(--cs-radius-sm);
+  background: var(--cs-color-active);
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-slot="nav-list"][data-glide="ready"] > [data-slot="nav-glide"] {
+  transition:
+    transform var(--cs-duration-fast) var(--cs-ease-quiet),
+    height var(--cs-duration-fast) var(--cs-ease-quiet),
+    width var(--cs-duration-fast) var(--cs-ease-quiet),
+    opacity var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+/* Until the marker is measured, the active row paints its own fill. */
+[data-slot="nav-list"][data-glide="pending"] [data-nav-row][data-active="true"] {
+  background: var(--cs-color-active);
+}
+
+/* Active workspace: bright lime bar on the rail's left edge. */
+[data-slot="workspace-marker"] {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--cs-color-accent);
+  opacity: 0;
+  transform: scaleY(0.4);
+  transition:
+    opacity var(--cs-duration-fast) var(--cs-ease-quiet),
+    transform var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+[data-slot="workspace-tile"][data-active="true"] > [data-slot="workspace-marker"] {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+/* Active phone tab: bright lime bar on the top edge of the bar. */
+[data-slot="phone-tab-marker"] {
+  position: absolute;
+  top: -1px;
+  left: 50%;
+  width: 28px;
+  height: 2px;
+  margin-left: -14px;
+  border-radius: 0 0 2px 2px;
+  background: var(--cs-color-accent);
+  opacity: 0;
+  transition: opacity var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+[data-slot="phone-tabs"] [data-active="true"] > [data-slot="phone-tab-marker"] {
+  opacity: 1;
+}
+
+/* ---- 7. Touch: style.md's 44px floor wherever the pointer is coarse ---------------------------- */
+
+@media (pointer: coarse) {
+  [data-slot="input-control"][data-size="default"] [data-slot="input"],
+  [data-slot="input-control"][data-size="lg"] [data-slot="input"] {
+    height: calc(var(--cs-spacing-touch) - 2px);
+    line-height: calc(var(--cs-spacing-touch) - 2px);
+    font-size: var(--cs-text-lg);
+  }
+
+  [data-slot="menu-item"],
+  [data-slot="menu-checkbox-item"],
+  [data-slot="menu-radio-item"],
+  [data-slot="menu-sub-trigger"],
+  [data-slot="select-item"] {
+    min-height: var(--cs-spacing-touch);
+    font-size: var(--cs-text-md);
+  }
+
+  [data-slot="workspace-tile"] {
+    min-height: var(--cs-spacing-touch);
+    align-items: center;
+  }
+
+  [data-slot="workspace-marker"] {
+    top: 8px;
+    bottom: 8px;
+  }
+}

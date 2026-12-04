@@ -1,0 +1,387 @@
+/*
+ * Merged Brain view (Wiki pages + optional structured memories) on style.md tokens.
+ */
+
+[data-slot="brain"] {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+[data-slot="brain-list-pane"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+[data-slot="brain-inner"] {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  max-width: var(--cs-spacing-waiting-max);
+  padding: 16px 12px 32px;
+}
+
+@media (min-width: 768px) {
+  [data-slot="brain-inner"] {
+    padding: 16px var(--cs-spacing-pad-header) 32px;
+  }
+}
+
+[data-slot="brain-toolbar"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+[data-slot="brain-filter"] {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+@media (pointer: fine) {
+  [data-slot="brain-filter"] [data-slot="input-control"][data-size="default"] [data-slot="input"] {
+    height: calc(var(--cs-spacing-btn-sm) - 2px);
+    line-height: calc(var(--cs-spacing-btn-sm) - 2px);
+    padding-inline: 10px;
+    font-size: var(--cs-text-sm);
+  }
+}
+
+[data-slot="brain-toolbar-meta"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 10px;
+}
+
+[data-slot="brain-count"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="brain-error"] {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--cs-color-approval-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="brain-no-matches"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 4px;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="brain-rows"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="brain-row-item"] {
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="brain-row"] {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--cs-spacing-row-xl);
+  padding: 10px 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+[data-slot="brain-row"]:hover {
+  background: var(--cs-color-subtle);
+}
+
+[data-slot="brain-row"][data-active] {
+  background: var(--cs-color-active);
+}
+
+[data-slot="brain-row"]:focus-visible {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: -2px;
+}
+
+[data-slot="brain-row-glyph"] {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--cs-color-ink-muted);
+}
+
+[data-slot="brain-row-body"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+[data-slot="brain-row-head"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+[data-slot="brain-row-title"] {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  line-height: var(--cs-text-sm--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="brain-row-meta"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="brain-row-slug"] {
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  color: var(--cs-color-ink-secondary);
+}
+
+/* Structured memories section (rendered strictly when backend returns memories). */
+[data-slot="brain-memories"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+[data-slot="brain-section-heading"] {
+  margin: 0;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 600;
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="brain-memory-rows"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="brain-memory-row"] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 6px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="brain-memory-head"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="brain-memory-subject"] {
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  line-height: var(--cs-text-sm--line-height);
+}
+
+[data-slot="brain-memory-kind"] {
+  padding: 0 5px;
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-raised);
+  color: var(--cs-color-ink-muted);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-badge);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="brain-memory-statement"] {
+  margin: 0;
+  color: var(--cs-color-ink-prose);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+}
+
+/* Right-hand inspector pane (page reader & editor). */
+[data-slot="brain-page"],
+[data-slot="brain-editor"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+[data-slot="brain-pane-header"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="brain-pane-title-group"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+[data-slot="brain-pane-title"] {
+  margin: 0;
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-base);
+  font-weight: 600;
+  line-height: var(--cs-text-base--line-height);
+  overflow-wrap: anywhere;
+}
+
+[data-slot="brain-pane-badges"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="brain-archived-badge"] {
+  padding: 0 6px;
+  border: 1px solid var(--cs-color-approval-border);
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-badge);
+  line-height: var(--cs-text-xs--line-height);
+  font-weight: 500;
+}
+
+[data-slot="brain-pane-actions"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="brain-page-meta"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="brain-page-body"] {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+[data-slot="brain-editor-fields"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+[data-slot="brain-editor-scope-static"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-slot="brain-scope-select"] {
+  height: var(--cs-spacing-btn-md);
+  padding: 0 10px;
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-elevated);
+  color: var(--cs-color-ink);
+  font-family: var(--cs-font-sans);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+}
+
+[data-slot="brain-scope-select"]:focus-visible {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+}
+
+[data-slot="brain-textarea"] {
+  flex: 1;
+  min-height: 220px;
+  padding: 10px 12px;
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-elevated);
+  color: var(--cs-color-ink-body);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-base--line-height);
+  resize: vertical;
+}
+
+[data-slot="brain-textarea"]:focus-visible {
+  outline: 2px solid var(--cs-color-accent);
+  outline-offset: 2px;
+}
+
+[data-slot="brain-editor-actions"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (pointer: coarse) {
+  [data-slot="brain-filter"] [data-slot="input-control"][data-size="default"] [data-slot="input"] {
+    height: calc(var(--cs-spacing-touch) - 2px);
+    line-height: calc(var(--cs-spacing-touch) - 2px);
+  }
+}

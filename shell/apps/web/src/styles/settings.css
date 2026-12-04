@@ -1,0 +1,336 @@
+/*
+ * Settings view. Every colour, radius, font size, family and spacing value
+ * comes from style.md tokens.
+ */
+
+[data-slot="settings"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+[data-slot="settings-inner"] {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  width: 100%;
+  max-width: var(--cs-spacing-waiting-max);
+  padding: 16px 12px 32px;
+}
+
+@media (min-width: 768px) {
+  [data-slot="settings-inner"] {
+    padding: 16px var(--cs-spacing-pad-header) 32px;
+  }
+}
+
+[data-slot="settings-section"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+[data-slot="settings-section-head"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px;
+}
+
+[data-slot="settings-heading"] {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  color: var(--cs-color-ink-strong);
+  font-size: var(--cs-text-sm);
+  font-weight: 600;
+  line-height: var(--cs-text-sm--line-height);
+}
+
+[data-slot="settings-count"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="settings-error"] {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--cs-color-approval-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-sm);
+}
+
+[data-slot="account-rows"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="account-row"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  min-height: var(--cs-spacing-row-xl);
+  padding: 10px 6px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="account-row"][data-confirming] {
+  background: var(--cs-color-raised);
+}
+
+[data-slot="account-main"] {
+  display: flex;
+  flex: 1 1 220px;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+[data-slot="account-body"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+[data-slot="account-head"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+[data-slot="account-label"] {
+  overflow: hidden;
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  line-height: var(--cs-text-sm--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="account-active"] {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border: 1px solid var(--cs-color-accent-border);
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-accent-surface);
+  color: var(--cs-color-accent-ink);
+  font-size: var(--cs-text-badge);
+  font-weight: 550;
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="account-meta"] {
+  overflow: hidden;
+  color: var(--cs-color-ink-muted);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="account-actions"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="settings-confirm"] {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--cs-color-approval-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-needs-you-surface);
+}
+
+[data-slot="settings-confirm-text"] {
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+  font-weight: 500;
+}
+
+[data-slot="settings-confirm-actions"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="settings-add-account"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+[data-slot="settings-notice-card"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: var(--cs-spacing-pad-card-y) var(--cs-spacing-pad-card-x);
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+}
+
+[data-slot="settings-notice-body"] {
+  margin: 0;
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+  line-height: var(--cs-text-sm--line-height);
+}
+
+[data-slot="settings-notice-meta"] {
+  margin: 0;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="settings-notice-mono"] {
+  margin: 0;
+  color: var(--cs-color-ink-muted);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="pairing-card"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: var(--cs-spacing-pad-card-y) var(--cs-spacing-pad-card-x);
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+}
+
+[data-slot="pairing-card-head"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+[data-slot="pairing-badge"] {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-tag);
+  background: var(--cs-color-elevated);
+  color: var(--cs-color-ink-secondary);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-badge);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="pairing-meta-row"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-slot="pairing-field-label"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 500;
+}
+
+[data-slot="pairing-code"] {
+  color: var(--cs-color-ink);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  word-break: break-all;
+}
+
+[data-slot="pairing-cmd-row"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-ground);
+}
+
+[data-slot="pairing-cmd"] {
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--cs-color-ink-body);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  word-break: break-all;
+}
+
+[data-slot="pairing-enroll-form"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-slot="pairing-enroll-input"] {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+[data-slot="pairing-pin-confirm"] {
+  display: flex;
+  flex-basis: 100%;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-ground);
+}
+
+[data-slot="pairing-pin-controls"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  [data-slot="account-row"] {
+    padding: 12px 4px;
+  }
+
+  [data-slot="account-actions"] {
+    width: 100%;
+    padding-left: 38px;
+  }
+
+  [data-slot="account-actions"] > [data-tone="quiet"]:first-child {
+    margin-left: -10px;
+  }
+}

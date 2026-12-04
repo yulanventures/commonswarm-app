@@ -1,0 +1,1220 @@
+/**
+ * Core HTTP, cryptographic, and authorization contract for `supabase/functions/relay-auth`.
+ *
+ * Pure Web Standard implementation (zero Deno-only globals or external packages) so
+ * both the Deno edge runtime and Node security-witness suites exercise the exact same
+ * handler, ES256/Ed25519 verification, JWKS projection, and fail-closed gates.
+ */
+import { presentsAdminCredential } from "../_shared/admin-credential-boundary.ts";
+import { readBoundedJson } from "../_shared/bounded-json.ts";
+import {
+  commandAllowedOrigins,
+  withCommandCors,
+} from "../command/cors.ts";
+
+export const RELAY_TICKET_ISSUER = "commonswarm-edge";
+export const RELAY_TICKET_AUDIENCE = "commonswarm-host-relay";
+export const RELAY_TICKET_TTL_SECONDS = 60;
+export const HOST_AUTH_MAX_TTL_SECONDS = 15;
+export const HOST_AUTH_MAX_STRETCH_SECONDS = 75;
+export const HOST_AUTH_MAX_FUTURE_IAT_SKEW_SECONDS = 5;
+export const HOST_AUTH_PREIMAGE_PREFIX = "commonswarm-relay-host-auth-v1";
+export const RELAY_AUTH_MAX_BODY_BYTES = 16 * 1024;
+export const JWKS_CACHE_CONTROL = "public, max-age=300";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const AGENT_TOKEN_RE = /^swm_agt_[A-Za-z0-9_-]{43}$/;
+const BEARER_RE = /^Bearer +([^\s]+)$/i;
+const KID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const ED25519_PUBKEY_B64U_RE = /^[A-Za-z0-9_-]{43}$/;
+const ED25519_SIG_B64U_RE = /^[A-Za-z0-9_-]{86}$/;
+const HOST_NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+export interface PublicEcJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+  kid: string;
+  use: "sig";
+  alg: "ES256";
+}
+
+export interface RelayJwks {
+  keys: PublicEcJwk[];
+}
+
+export interface ProducerTicketBinding {
+  binding_id: string;
+  binding_epoch: number;
+  workspace_id: string;
+  principal_id: string;
+  engine_thread_id_sha256: string;
+}
+
+export interface ProducerRelayTicketClaims {
+  iss: typeof RELAY_TICKET_ISSUER;
+  aud: typeof RELAY_TICKET_AUDIENCE;
+  jti: string;
+  role: "producer";
+  device_id: string;
+  device_generation: number;
+  owner_user_id: string;
+  owner_scope?: "device";
+  control_key_epoch: number;
+  active_control_key_ids: string[];
+  bindings: ProducerTicketBinding[];
+  iat: number;
+  exp: number;
+}
+
+export interface OwnerViewerRelayTicketClaims {
+  iss: typeof RELAY_TICKET_ISSUER;
+  aud: typeof RELAY_TICKET_AUDIENCE;
+  jti: string;
+  sub: string;
+  role: "viewer";
+  lane: "owner";
+  device_id: string;
+  device_generation: number;
+  binding_id: string;
+  binding_epoch: number;
+  control_key_epoch: number;
+  iat: number;
+  exp: number;
+}
+
+export interface WorkspaceStatusViewerRelayTicketClaims {
+  iss: typeof RELAY_TICKET_ISSUER;
+  aud: typeof RELAY_TICKET_AUDIENCE;
+  jti: string;
+  sub: string;
+  role: "viewer";
+  lane: "workspace_status";
+  workspace_id: string;
+  iat: number;
+  exp: number;
+}
+
+export type RelayTicketClaims =
+  | ProducerRelayTicketClaims
+  | OwnerViewerRelayTicketClaims
+  | WorkspaceStatusViewerRelayTicketClaims;
+
+export interface LoadedRelaySigningKeys {
+  kid: string;
+  signingKey: CryptoKey;
+  publicJwk: PublicEcJwk;
+  jwks: RelayJwks;
+}
+
+export type RelayKeyLoadResult =
+  | { ok: true; keys: LoadedRelaySigningKeys }
+  | { ok: false; reason: string };
+
+export type GoTrueUserVerificationResult =
+  | { ok: true; userId: string; sessionId: string }
+  | { ok: false; reason: "unauthenticated" | "unavailable" };
+
+export type OwnerTicketContextResult =
+  | { status: "unauthenticated" }
+  | { status: "not_found" }
+  | { status: "forbidden" }
+  | {
+    status: "ok";
+    owner_user_id: string;
+    device_id: string;
+    device_generation: number;
+    binding_id: string;
+    binding_epoch: number;
+    control_key_epoch: number;
+    workspace_id?: string;
+    principal_id?: string;
+    inbound_policy?: "owner_only" | "workspace_untrusted";
+  };
+
+export type WorkspaceStatusContextResult =
+  | { status: "unauthenticated" }
+  | { status: "forbidden" }
+  | {
+    status: "ok";
+    actor_id: string;
+    actor_kind: "user" | "agent";
+    workspace_id: string;
+  };
+
+export interface HostProducerContext {
+  device_id: string;
+  device_generation: number;
+  owner_user_id: string;
+  identity_pubkey_ed25519: string;
+  control_key_epoch: number;
+  active_control_key_ids: string[];
+  bindings: ProducerTicketBinding[];
+}
+
+export interface RelayAuthStore {
+  getOwnerTicketContext(
+    callerUserId: string,
+    sessionId: string,
+    target: { bindingId: string | null; deviceId: string | null },
+  ): Promise<OwnerTicketContextResult | null>;
+  getWorkspaceStatusContext(
+    workspaceId: string,
+    auth:
+      | { kind: "user"; userId: string; sessionId: string }
+      | { kind: "agent"; tokenHash: Uint8Array },
+  ): Promise<WorkspaceStatusContextResult | null>;
+  getHostProducerContext(
+    deviceId: string,
+    deviceGeneration: number,
+  ): Promise<HostProducerContext | null>;
+}
+
+export interface RelayAuthHandlerDeps {
+  getEnv(name: string): string | undefined;
+  verifyGoTrueUser(accessToken: string): Promise<GoTrueUserVerificationResult>;
+  store: RelayAuthStore;
+  nowMs?: () => number;
+  randomUuid?: () => string;
+}
+
+export function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+}
+
+export function decodeBase64Url(value: string): Uint8Array<ArrayBuffer> | null {
+  if (value.length === 0 || !BASE64URL_RE.test(value)) return null;
+  if (value.length % 4 === 1) return null;
+  const padded = value.replaceAll("-", "+").replaceAll("_", "/") +
+    "=".repeat((4 - (value.length % 4)) % 4);
+  try {
+    const binary = atob(padded);
+    const buffer = new ArrayBuffer(binary.length);
+    const out = new Uint8Array(buffer);
+    for (let i = 0; i < binary.length; i += 1) {
+      out[i] = binary.charCodeAt(i);
+    }
+    // Reject non-canonical trailing bits so two base64url strings never alias.
+    if (encodeBase64Url(out) !== value) return null;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function utf8Bytes(value: string): Uint8Array<ArrayBuffer> {
+  const encoded = textEncoder.encode(value);
+  const buffer = new ArrayBuffer(encoded.byteLength);
+  const out = new Uint8Array(buffer);
+  out.set(encoded);
+  return out;
+}
+
+export async function sha256Bytes(value: string): Promise<Uint8Array<ArrayBuffer>> {
+  const digest = await crypto.subtle.digest("SHA-256", utf8Bytes(value));
+  return new Uint8Array(digest);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function hasExactKeys(record: Record<string, unknown>, allowed: readonly string[]): boolean {
+  const keys = Object.keys(record);
+  if (keys.length !== allowed.length) return false;
+  for (const key of allowed) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) return false;
+  }
+  return true;
+}
+
+function parsePublicEcJwk(raw: unknown, allowPrivate: boolean): {
+  publicJwk: PublicEcJwk;
+  privateD?: string;
+} | null {
+  if (!isPlainRecord(raw)) return null;
+  if (raw.kty !== "EC" || raw.crv !== "P-256") return null;
+  if (raw.alg !== undefined && raw.alg !== "ES256") return null;
+  if (raw.use !== undefined && raw.use !== "sig") return null;
+  if (typeof raw.kid !== "string" || !KID_RE.test(raw.kid)) return null;
+  if (typeof raw.x !== "string" || typeof raw.y !== "string") return null;
+
+  const xBytes = decodeBase64Url(raw.x);
+  const yBytes = decodeBase64Url(raw.y);
+  if (xBytes === null || xBytes.byteLength !== 32) return null;
+  if (yBytes === null || yBytes.byteLength !== 32) return null;
+
+  if (!allowPrivate && Object.prototype.hasOwnProperty.call(raw, "d")) {
+    return null;
+  }
+
+  let privateD: string | undefined;
+  if (allowPrivate) {
+    if (typeof raw.d !== "string") return null;
+    const dBytes = decodeBase64Url(raw.d);
+    if (dBytes === null || dBytes.byteLength !== 32) return null;
+    privateD = raw.d;
+  }
+
+  const publicJwk: PublicEcJwk = {
+    kty: "EC",
+    crv: "P-256",
+    x: raw.x,
+    y: raw.y,
+    kid: raw.kid,
+    use: "sig",
+    alg: "ES256",
+  };
+  return privateD === undefined ? { publicJwk } : { publicJwk, privateD };
+}
+
+export async function loadRelaySigningKeys(config: {
+  signingJwkRaw: string | undefined;
+  fallbackSigningJwkRaw?: string | undefined;
+  verifyJwksRaw?: string | undefined;
+}): Promise<RelayKeyLoadResult> {
+  const rawSigning = (config.signingJwkRaw ?? "").trim() ||
+    (config.fallbackSigningJwkRaw ?? "").trim();
+  if (!rawSigning) {
+    return { ok: false, reason: "missing_signing_key" };
+  }
+
+  let parsedSigning: unknown;
+  try {
+    parsedSigning = JSON.parse(rawSigning);
+  } catch {
+    return { ok: false, reason: "malformed_signing_key_json" };
+  }
+
+  const validated = parsePublicEcJwk(parsedSigning, true);
+  if (validated === null || validated.privateD === undefined) {
+    return { ok: false, reason: "invalid_signing_jwk" };
+  }
+
+  const privateImport: JsonWebKey = {
+    kty: "EC",
+    crv: "P-256",
+    x: validated.publicJwk.x,
+    y: validated.publicJwk.y,
+    d: validated.privateD,
+    ext: false,
+    key_ops: ["sign"],
+  };
+  const publicImport: JsonWebKey = {
+    kty: "EC",
+    crv: "P-256",
+    x: validated.publicJwk.x,
+    y: validated.publicJwk.y,
+    ext: true,
+    key_ops: ["verify"],
+  };
+
+  let signingKey: CryptoKey;
+  let verifyKey: CryptoKey;
+  try {
+    signingKey = await crypto.subtle.importKey(
+      "jwk",
+      privateImport,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["sign"],
+    );
+    verifyKey = await crypto.subtle.importKey(
+      "jwk",
+      publicImport,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    // Self-check that public (x, y) truly corresponds to private scalar d.
+    const probe = utf8Bytes("commonswarm-relay-auth-key-self-check");
+    const sig = await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      signingKey,
+      probe,
+    );
+    if (sig.byteLength !== 64) {
+      return { ok: false, reason: "invalid_signing_jwk_signature_size" };
+    }
+    const verified = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      verifyKey,
+      sig,
+      probe,
+    );
+    if (!verified) {
+      return { ok: false, reason: "mismatched_signing_keypair" };
+    }
+  } catch {
+    return { ok: false, reason: "invalid_signing_jwk_crypto" };
+  }
+
+  const jwksByKid = new Map<string, PublicEcJwk>([
+    [validated.publicJwk.kid, validated.publicJwk],
+  ]);
+
+  const rawVerify = (config.verifyJwksRaw ?? "").trim();
+  if (rawVerify.length > 0) {
+    let parsedVerify: unknown;
+    try {
+      parsedVerify = JSON.parse(rawVerify);
+    } catch {
+      return { ok: false, reason: "malformed_verify_jwks_json" };
+    }
+    if (!isPlainRecord(parsedVerify) || !Array.isArray(parsedVerify.keys)) {
+      return { ok: false, reason: "invalid_verify_jwks_shape" };
+    }
+    if (parsedVerify.keys.length === 0 || parsedVerify.keys.length > 16) {
+      return { ok: false, reason: "invalid_verify_jwks_count" };
+    }
+    for (const entry of parsedVerify.keys) {
+      const parsedEntry = parsePublicEcJwk(entry, false);
+      if (parsedEntry === null) {
+        return { ok: false, reason: "invalid_verify_jwk_entry" };
+      }
+      const existing = jwksByKid.get(parsedEntry.publicJwk.kid);
+      if (existing !== undefined) {
+        if (existing.x !== parsedEntry.publicJwk.x || existing.y !== parsedEntry.publicJwk.y) {
+          return { ok: false, reason: "conflicting_verify_jwk_kid" };
+        }
+        continue;
+      }
+      try {
+        await crypto.subtle.importKey(
+          "jwk",
+          {
+            kty: "EC",
+            crv: "P-256",
+            x: parsedEntry.publicJwk.x,
+            y: parsedEntry.publicJwk.y,
+            ext: true,
+            key_ops: ["verify"],
+          },
+          { name: "ECDSA", namedCurve: "P-256" },
+          false,
+          ["verify"],
+        );
+      } catch {
+        return { ok: false, reason: "invalid_verify_jwk_crypto" };
+      }
+      jwksByKid.set(parsedEntry.publicJwk.kid, parsedEntry.publicJwk);
+    }
+  }
+
+  return {
+    ok: true,
+    keys: {
+      kid: validated.publicJwk.kid,
+      signingKey,
+      publicJwk: validated.publicJwk,
+      jwks: { keys: [...jwksByKid.values()] },
+    },
+  };
+}
+
+export async function signRelayTicket(
+  claims: RelayTicketClaims,
+  signing: { kid: string; signingKey: CryptoKey },
+): Promise<string> {
+  const header = { alg: "ES256", typ: "JWT", kid: signing.kid };
+  const headerPart = encodeBase64Url(utf8Bytes(JSON.stringify(header)));
+  const payloadPart = encodeBase64Url(utf8Bytes(JSON.stringify(claims)));
+  const signingInput = `${headerPart}.${payloadPart}`;
+  const signature = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    signing.signingKey,
+    utf8Bytes(signingInput),
+  );
+  const sigBytes = new Uint8Array(signature);
+  if (sigBytes.byteLength !== 64) {
+    throw new Error("unexpected ES256 signature length");
+  }
+  return `${signingInput}.${encodeBase64Url(sigBytes)}`;
+}
+
+export type VerifyRelayTicketResult =
+  | { ok: true; kid: string; claims: RelayTicketClaims }
+  | { ok: false; reason: string };
+
+export async function verifyRelayTicket(
+  ticket: string,
+  jwks: RelayJwks,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<VerifyRelayTicketResult> {
+  const parts = ticket.split(".");
+  if (parts.length !== 3) return { ok: false, reason: "malformed_jwt" };
+  const [headerPart, payloadPart, sigPart] = parts as [string, string, string];
+  const headerBytes = decodeBase64Url(headerPart);
+  const payloadBytes = decodeBase64Url(payloadPart);
+  const sigBytes = decodeBase64Url(sigPart);
+  if (headerBytes === null || payloadBytes === null || sigBytes === null) {
+    return { ok: false, reason: "malformed_base64url" };
+  }
+  if (sigBytes.byteLength !== 64) {
+    return { ok: false, reason: "invalid_signature_length" };
+  }
+
+  let header: unknown;
+  let payload: unknown;
+  try {
+    header = JSON.parse(textDecoder.decode(headerBytes));
+    payload = JSON.parse(textDecoder.decode(payloadBytes));
+  } catch {
+    return { ok: false, reason: "malformed_json" };
+  }
+
+  if (
+    !isPlainRecord(header) ||
+    header.alg !== "ES256" ||
+    header.typ !== "JWT" ||
+    typeof header.kid !== "string" ||
+    !KID_RE.test(header.kid)
+  ) {
+    return { ok: false, reason: "invalid_header" };
+  }
+
+  const matchedJwk = jwks.keys.find((key) => key.kid === header.kid);
+  if (!matchedJwk) {
+    return { ok: false, reason: "unknown_kid" };
+  }
+
+  let verified = false;
+  try {
+    const publicKey = await crypto.subtle.importKey(
+      "jwk",
+      {
+        kty: "EC",
+        crv: "P-256",
+        x: matchedJwk.x,
+        y: matchedJwk.y,
+        ext: true,
+        key_ops: ["verify"],
+      },
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    verified = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      publicKey,
+      sigBytes,
+      utf8Bytes(`${headerPart}.${payloadPart}`),
+    );
+  } catch {
+    return { ok: false, reason: "signature_verification_error" };
+  }
+
+  if (!verified) {
+    return { ok: false, reason: "invalid_signature" };
+  }
+
+  if (!isPlainRecord(payload)) {
+    return { ok: false, reason: "invalid_claims" };
+  }
+  if (payload.iss !== RELAY_TICKET_ISSUER || payload.aud !== RELAY_TICKET_AUDIENCE) {
+    return { ok: false, reason: "invalid_issuer_or_audience" };
+  }
+  if (typeof payload.jti !== "string" || !UUID_RE.test(payload.jti)) {
+    return { ok: false, reason: "invalid_jti" };
+  }
+  if (!isPositiveSafeInt(payload.iat) || !isPositiveSafeInt(payload.exp)) {
+    return { ok: false, reason: "invalid_timestamps" };
+  }
+  if (payload.exp <= payload.iat || payload.exp - payload.iat > RELAY_TICKET_TTL_SECONDS) {
+    return { ok: false, reason: "invalid_ttl" };
+  }
+  if (nowSec >= payload.exp) {
+    return { ok: false, reason: "ticket_expired" };
+  }
+  if (payload.iat > nowSec + HOST_AUTH_MAX_FUTURE_IAT_SKEW_SECONDS) {
+    return { ok: false, reason: "ticket_not_yet_valid" };
+  }
+
+  if (payload.role === "producer") {
+    if (
+      payload.owner_scope !== undefined &&
+      payload.owner_scope !== "device"
+    ) {
+      return { ok: false, reason: "invalid_producer_claims" };
+    }
+    const rawBindings =
+      payload.owner_scope === "device" && payload.bindings === undefined
+        ? []
+        : payload.bindings;
+    if (
+      typeof payload.device_id !== "string" ||
+      !UUID_RE.test(payload.device_id) ||
+      !isPositiveSafeInt(payload.device_generation) ||
+      typeof payload.owner_user_id !== "string" ||
+      !UUID_RE.test(payload.owner_user_id) ||
+      !isPositiveSafeInt(payload.control_key_epoch) ||
+      !Array.isArray(payload.active_control_key_ids) ||
+      !Array.isArray(rawBindings)
+    ) {
+      return { ok: false, reason: "invalid_producer_claims" };
+    }
+    const bindings = validateProducerBindings(rawBindings);
+    if (bindings === null) {
+      return { ok: false, reason: "invalid_producer_bindings" };
+    }
+    return {
+      ok: true,
+      kid: header.kid,
+      claims: {
+        ...(payload as unknown as ProducerRelayTicketClaims),
+        bindings,
+      },
+    };
+  }
+
+  if (payload.role === "viewer" && payload.lane === "owner") {
+    if (
+      typeof payload.sub !== "string" ||
+      !UUID_RE.test(payload.sub) ||
+      typeof payload.device_id !== "string" ||
+      !UUID_RE.test(payload.device_id) ||
+      !isPositiveSafeInt(payload.device_generation) ||
+      !isPositiveSafeInt(payload.control_key_epoch) ||
+      typeof payload.binding_id !== "string" ||
+      (payload.binding_id !== "-" && !UUID_RE.test(payload.binding_id)) ||
+      !isNonNegativeSafeInt(payload.binding_epoch) ||
+      (payload.binding_id === "-" ? payload.binding_epoch !== 0 : payload.binding_epoch < 1)
+    ) {
+      return { ok: false, reason: "invalid_owner_viewer_claims" };
+    }
+    return {
+      ok: true,
+      kid: header.kid,
+      claims: payload as unknown as OwnerViewerRelayTicketClaims,
+    };
+  }
+
+  if (payload.role === "viewer" && payload.lane === "workspace_status") {
+    if (
+      typeof payload.sub !== "string" ||
+      !UUID_RE.test(payload.sub) ||
+      typeof payload.workspace_id !== "string" ||
+      !UUID_RE.test(payload.workspace_id)
+    ) {
+      return { ok: false, reason: "invalid_workspace_viewer_claims" };
+    }
+    return {
+      ok: true,
+      kid: header.kid,
+      claims: payload as unknown as WorkspaceStatusViewerRelayTicketClaims,
+    };
+  }
+
+  return { ok: false, reason: "unsupported_role_or_lane" };
+}
+
+export function buildHostAuthPreimage(params: {
+  device_id: string;
+  device_generation: number;
+  nonce: string;
+  iat: number;
+  exp: number;
+}): string {
+  return [
+    HOST_AUTH_PREIMAGE_PREFIX,
+    params.device_id,
+    String(params.device_generation),
+    params.nonce,
+    String(params.iat),
+    String(params.exp),
+  ].join("\n");
+}
+
+export async function verifyHostAuthSignature(params: {
+  publicKeyBase64Url: string;
+  preimage: string;
+  signatureBase64Url: string;
+}): Promise<boolean> {
+  if (!ED25519_PUBKEY_B64U_RE.test(params.publicKeyBase64Url)) return false;
+  if (!ED25519_SIG_B64U_RE.test(params.signatureBase64Url)) return false;
+  const pubBytes = decodeBase64Url(params.publicKeyBase64Url);
+  const sigBytes = decodeBase64Url(params.signatureBase64Url);
+  if (pubBytes === null || pubBytes.byteLength !== 32) return false;
+  if (sigBytes === null || sigBytes.byteLength !== 64) return false;
+
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      pubBytes,
+      "Ed25519",
+      false,
+      ["verify"],
+    );
+    return await crypto.subtle.verify("Ed25519", key, sigBytes, utf8Bytes(params.preimage));
+  } catch {
+    return false;
+  }
+}
+
+export function validateProducerBindings(raw: unknown): ProducerTicketBinding[] | null {
+  if (!Array.isArray(raw)) return null;
+  const result: ProducerTicketBinding[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) return null;
+    if (
+      !hasExactKeys(item, [
+        "binding_id",
+        "binding_epoch",
+        "workspace_id",
+        "principal_id",
+        "engine_thread_id_sha256",
+      ])
+    ) {
+      return null;
+    }
+    if (
+      typeof item.binding_id !== "string" ||
+      !UUID_RE.test(item.binding_id) ||
+      !isPositiveSafeInt(item.binding_epoch) ||
+      typeof item.workspace_id !== "string" ||
+      !UUID_RE.test(item.workspace_id) ||
+      typeof item.principal_id !== "string" ||
+      !UUID_RE.test(item.principal_id) ||
+      typeof item.engine_thread_id_sha256 !== "string" ||
+      !SHA256_HEX_RE.test(item.engine_thread_id_sha256)
+    ) {
+      return null;
+    }
+    result.push({
+      binding_id: item.binding_id.toLowerCase(),
+      binding_epoch: item.binding_epoch,
+      workspace_id: item.workspace_id.toLowerCase(),
+      principal_id: item.principal_id.toLowerCase(),
+      engine_thread_id_sha256: item.engine_thread_id_sha256,
+    });
+  }
+  return result;
+}
+
+function bearerToken(request: Request): string | null {
+  const header = request.headers.get("authorization");
+  if (header === null) return null;
+  const match = BEARER_RE.exec(header);
+  return match?.[1] ?? null;
+}
+
+/** Denial-only JWT payload check: reject tokens carrying agent_principal_id on owner lane. */
+function jwtClaimsContainAgentPrincipal(token: string): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3 || token.length > 16 * 1024) return false;
+  const payloadBytes = decodeBase64Url(parts[1]!);
+  if (payloadBytes === null) return false;
+  try {
+    const claims = JSON.parse(textDecoder.decode(payloadBytes));
+    return isPlainRecord(claims) &&
+      Object.prototype.hasOwnProperty.call(claims, "agent_principal_id");
+  } catch {
+    return false;
+  }
+}
+
+function normalizeRelayAuthPath(pathname: string): string {
+  if (pathname === "/relay-auth" || pathname === "/relay-auth/") return "/";
+  if (pathname.startsWith("/relay-auth/")) return pathname.slice("/relay-auth".length);
+  return pathname;
+}
+
+function jsonNoStore(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+function relayPreflight(): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "authorization, content-type, apikey",
+      "access-control-max-age": "600",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+class BoundedNonceReplayCache {
+  private readonly seen = new Map<string, number>();
+  private readonly maxEntries = 4096;
+  private readonly ttlMs = 90_000;
+
+  /** Returns true if fresh and recorded; false if already seen within TTL. */
+  admit(key: string, nowMs: number): boolean {
+    for (const [entryKey, expiresAt] of this.seen) {
+      if (expiresAt <= nowMs) {
+        this.seen.delete(entryKey);
+      } else {
+        break;
+      }
+    }
+    const existing = this.seen.get(key);
+    if (existing !== undefined && existing > nowMs) {
+      return false;
+    }
+    if (this.seen.size >= this.maxEntries) {
+      const oldest = this.seen.keys().next().value;
+      if (oldest !== undefined) this.seen.delete(oldest);
+    }
+    this.seen.set(key, nowMs + this.ttlMs);
+    return true;
+  }
+}
+
+export function createRelayAuthHandler(
+  deps: RelayAuthHandlerDeps,
+): (request: Request) => Promise<Response> {
+  const nowMs = deps.nowMs ?? (() => Date.now());
+  const randomUuid = deps.randomUuid ?? (() => crypto.randomUUID());
+  const nonceCache = new BoundedNonceReplayCache();
+
+  let cachedKeySignature: string | null = null;
+  let cachedKeyPromise: Promise<RelayKeyLoadResult> | null = null;
+
+  function resolveKeys(): Promise<RelayKeyLoadResult> {
+    const signingJwkRaw = deps.getEnv("RELAY_TICKET_SIGNING_JWK");
+    const fallbackSigningJwkRaw = deps.getEnv("RELAY_AUTH_SIGNING_PRIVATE_JWK");
+    const verifyJwksRaw = deps.getEnv("RELAY_TICKET_VERIFY_JWKS");
+    const signature = JSON.stringify([
+      signingJwkRaw ?? "",
+      fallbackSigningJwkRaw ?? "",
+      verifyJwksRaw ?? "",
+    ]);
+    if (cachedKeySignature !== signature || cachedKeyPromise === null) {
+      cachedKeySignature = signature;
+      cachedKeyPromise = loadRelaySigningKeys({
+        signingJwkRaw,
+        fallbackSigningJwkRaw,
+        verifyJwksRaw,
+      });
+    }
+    return cachedKeyPromise;
+  }
+
+  async function handleInner(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const subpath = normalizeRelayAuthPath(url.pathname);
+
+    if (request.method === "OPTIONS") {
+      return relayPreflight();
+    }
+
+    // Never accept query strings on any relay-auth route (blocks token-in-URL leaks).
+    if (url.search.length > 0) {
+      return jsonNoStore(400, { error: "query_string_not_allowed" });
+    }
+
+    // 1. Public JWKS endpoint (/.well-known/jwks.json and /jwks).
+    if (subpath === "/.well-known/jwks.json" || subpath === "/jwks") {
+      if (request.method !== "GET") {
+        return jsonNoStore(405, { error: "method_not_allowed" });
+      }
+      const keyResult = await resolveKeys();
+      if (!keyResult.ok) {
+        return jsonNoStore(503, { error: "relay_auth_unconfigured" });
+      }
+      return new Response(JSON.stringify(keyResult.keys.jwks), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": JWKS_CACHE_CONTROL,
+        },
+      });
+    }
+
+    // Reject admin credentials across all ticket-minting routes.
+    if (presentsAdminCredential(request)) {
+      return jsonNoStore(401, { error: "unauthenticated" });
+    }
+
+    // 2. Host Producer Ticket Mint (POST /host).
+    if (subpath === "/host") {
+      if (request.method !== "POST") {
+        return jsonNoStore(405, { error: "method_not_allowed" });
+      }
+      const keyResult = await resolveKeys();
+      if (!keyResult.ok) {
+        return jsonNoStore(503, { error: "relay_auth_unconfigured" });
+      }
+      const parsedBody = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return jsonNoStore(413, { error: "payload_too_large" });
+      }
+      const body = parsedBody.value;
+      if (
+        !isPlainRecord(body) ||
+        !hasExactKeys(body, [
+          "device_id",
+          "device_generation",
+          "nonce",
+          "iat",
+          "exp",
+          "signature",
+        ])
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      if (
+        typeof body.device_id !== "string" ||
+        !UUID_RE.test(body.device_id) ||
+        !isPositiveSafeInt(body.device_generation) ||
+        typeof body.nonce !== "string" ||
+        !HOST_NONCE_RE.test(body.nonce) ||
+        !isPositiveSafeInt(body.iat) ||
+        !isPositiveSafeInt(body.exp) ||
+        typeof body.signature !== "string" ||
+        !ED25519_SIG_B64U_RE.test(body.signature)
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+
+      const currentMs = nowMs();
+      const nowSec = Math.floor(currentMs / 1000);
+      if (
+        body.exp <= body.iat ||
+        body.exp - body.iat > HOST_AUTH_MAX_TTL_SECONDS ||
+        body.exp > nowSec + HOST_AUTH_MAX_TTL_SECONDS ||
+        body.iat > nowSec + HOST_AUTH_MAX_FUTURE_IAT_SKEW_SECONDS ||
+        nowSec > body.exp
+      ) {
+        return jsonNoStore(401, { error: "request_expired" });
+      }
+
+      const ticketExp = Math.min(
+        nowSec + RELAY_TICKET_TTL_SECONDS,
+        body.iat + HOST_AUTH_MAX_STRETCH_SECONDS,
+      );
+      if (ticketExp <= nowSec) {
+        return jsonNoStore(401, { error: "request_expired" });
+      }
+
+      const normalizedDeviceId = body.device_id.toLowerCase();
+      let ctx: HostProducerContext | null;
+      try {
+        ctx = await deps.store.getHostProducerContext(
+          normalizedDeviceId,
+          body.device_generation,
+        );
+      } catch {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+
+      if (ctx === null) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const preimage = buildHostAuthPreimage({
+        device_id: body.device_id,
+        device_generation: body.device_generation,
+        nonce: body.nonce,
+        iat: body.iat,
+        exp: body.exp,
+      });
+      const sigOk = await verifyHostAuthSignature({
+        publicKeyBase64Url: ctx.identity_pubkey_ed25519,
+        preimage,
+        signatureBase64Url: body.signature,
+      });
+      if (!sigOk) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const nonceKey = `${normalizedDeviceId}:${body.device_generation}:${body.nonce}`;
+      if (!nonceCache.admit(nonceKey, currentMs)) {
+        return jsonNoStore(401, { error: "nonce_replayed" });
+      }
+
+      const bindings = validateProducerBindings(ctx.bindings);
+      if (
+        bindings === null ||
+        !UUID_RE.test(ctx.device_id) ||
+        !UUID_RE.test(ctx.owner_user_id) ||
+        !isPositiveSafeInt(ctx.device_generation) ||
+        !isPositiveSafeInt(ctx.control_key_epoch) ||
+        !Array.isArray(ctx.active_control_key_ids) ||
+        !ctx.active_control_key_ids.every(
+          (id) => typeof id === "string" && UUID_RE.test(id),
+        )
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+
+      const activeKeyIds = ctx.active_control_key_ids.map((id) => id.toLowerCase());
+      const claims: ProducerRelayTicketClaims = {
+        iss: RELAY_TICKET_ISSUER,
+        aud: RELAY_TICKET_AUDIENCE,
+        jti: randomUuid(),
+        role: "producer",
+        device_id: ctx.device_id.toLowerCase(),
+        device_generation: ctx.device_generation,
+        owner_user_id: ctx.owner_user_id.toLowerCase(),
+        owner_scope: "device",
+        control_key_epoch: ctx.control_key_epoch,
+        active_control_key_ids: activeKeyIds,
+        bindings,
+        iat: nowSec,
+        exp: ticketExp,
+      };
+
+      const ticket = await signRelayTicket(claims, keyResult.keys);
+      return jsonNoStore(200, {
+        ticket,
+        role: "producer",
+        device_id: claims.device_id,
+        device_generation: claims.device_generation,
+        owner_user_id: claims.owner_user_id,
+        control_key_epoch: claims.control_key_epoch,
+        active_control_key_ids: claims.active_control_key_ids,
+        bindings: claims.bindings,
+        expires_at: new Date(ticketExp * 1000).toISOString(),
+        ttl_seconds: ticketExp - nowSec,
+      });
+    }
+
+    // 3. Viewer / Consumer Ticket Mint (POST /).
+    if (subpath === "/") {
+      if (request.method !== "POST") {
+        return jsonNoStore(405, { error: "method_not_allowed" });
+      }
+      const keyResult = await resolveKeys();
+      if (!keyResult.ok) {
+        return jsonNoStore(503, { error: "relay_auth_unconfigured" });
+      }
+
+      const token = bearerToken(request);
+      if (token === null) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const parsedBody = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return jsonNoStore(413, { error: "payload_too_large" });
+      }
+      const body = parsedBody.value;
+      if (!isPlainRecord(body) || typeof body.lane !== "string") {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+
+      const nowSec = Math.floor(nowMs() / 1000);
+      const expSec = nowSec + RELAY_TICKET_TTL_SECONDS;
+
+      if (body.lane === "owner") {
+        const hasBinding = hasExactKeys(body, ["lane", "binding_id"]);
+        const hasDevice = hasExactKeys(body, ["lane", "device_id"]);
+        if (!hasBinding && !hasDevice) {
+          return jsonNoStore(400, { error: "invalid_request" });
+        }
+
+        const bindingId = hasBinding && typeof body.binding_id === "string" && UUID_RE.test(body.binding_id)
+          ? body.binding_id.toLowerCase()
+          : null;
+        const deviceId = hasDevice && typeof body.device_id === "string" && UUID_RE.test(body.device_id)
+          ? body.device_id.toLowerCase()
+          : null;
+        if (bindingId === null && deviceId === null) {
+          return jsonNoStore(400, { error: "invalid_request" });
+        }
+
+        // Agent and hosted-MCP credentials are never admitted to the Owner lane.
+        if (token.startsWith("swm_agt_") || jwtClaimsContainAgentPrincipal(token)) {
+          return jsonNoStore(403, { error: "forbidden" });
+        }
+        if (token.startsWith("swm_")) {
+          return jsonNoStore(401, { error: "unauthenticated" });
+        }
+
+        let authResult: GoTrueUserVerificationResult;
+        try {
+          authResult = await deps.verifyGoTrueUser(token);
+        } catch {
+          return jsonNoStore(503, { error: "auth_unavailable" });
+        }
+        if (!authResult.ok) {
+          return authResult.reason === "unavailable"
+            ? jsonNoStore(503, { error: "auth_unavailable" })
+            : jsonNoStore(401, { error: "unauthenticated" });
+        }
+        if (!UUID_RE.test(authResult.userId) || !UUID_RE.test(authResult.sessionId)) {
+          return jsonNoStore(401, { error: "unauthenticated" });
+        }
+        const callerUserId = authResult.userId.toLowerCase();
+        const callerSessionId = authResult.sessionId.toLowerCase();
+
+        let ctx: OwnerTicketContextResult | null;
+        try {
+          ctx = await deps.store.getOwnerTicketContext(callerUserId, callerSessionId, {
+            bindingId,
+            deviceId,
+          });
+        } catch {
+          return jsonNoStore(503, { error: "temporarily_unavailable" });
+        }
+
+        if (ctx === null || ctx.status === "not_found") {
+          return jsonNoStore(404, { error: "not_found" });
+        }
+        if (ctx.status === "unauthenticated") {
+          return jsonNoStore(401, { error: "unauthenticated" });
+        }
+        if (ctx.status === "forbidden") {
+          return jsonNoStore(403, { error: "forbidden" });
+        }
+
+        // Defense-in-depth owner agreement check even after SQL check.
+        if (
+          ctx.owner_user_id.toLowerCase() !== callerUserId ||
+          !UUID_RE.test(ctx.device_id) ||
+          !isPositiveSafeInt(ctx.device_generation) ||
+          !isPositiveSafeInt(ctx.control_key_epoch) ||
+          (ctx.binding_id !== "-" && !UUID_RE.test(ctx.binding_id)) ||
+          !isNonNegativeSafeInt(ctx.binding_epoch)
+        ) {
+          return jsonNoStore(403, { error: "forbidden" });
+        }
+
+        const claims: OwnerViewerRelayTicketClaims = {
+          iss: RELAY_TICKET_ISSUER,
+          aud: RELAY_TICKET_AUDIENCE,
+          jti: randomUuid(),
+          sub: callerUserId,
+          role: "viewer",
+          lane: "owner",
+          device_id: ctx.device_id.toLowerCase(),
+          device_generation: ctx.device_generation,
+          binding_id: ctx.binding_id === "-" ? "-" : ctx.binding_id.toLowerCase(),
+          binding_epoch: ctx.binding_epoch,
+          control_key_epoch: ctx.control_key_epoch,
+          iat: nowSec,
+          exp: expSec,
+        };
+
+        const ticket = await signRelayTicket(claims, keyResult.keys);
+        return jsonNoStore(200, {
+          ticket,
+          role: "viewer",
+          lane: "owner",
+          device_id: claims.device_id,
+          device_generation: claims.device_generation,
+          binding_id: claims.binding_id,
+          binding_epoch: claims.binding_epoch,
+          control_key_epoch: claims.control_key_epoch,
+          expires_at: new Date(expSec * 1000).toISOString(),
+          ttl_seconds: RELAY_TICKET_TTL_SECONDS,
+        });
+      }
+
+      if (body.lane === "workspace_status") {
+        if (
+          !hasExactKeys(body, ["lane", "workspace_id"]) ||
+          typeof body.workspace_id !== "string" ||
+          !UUID_RE.test(body.workspace_id)
+        ) {
+          return jsonNoStore(400, { error: "invalid_request" });
+        }
+        const workspaceId = body.workspace_id.toLowerCase();
+
+        let auth:
+          | { kind: "user"; userId: string; sessionId: string }
+          | { kind: "agent"; tokenHash: Uint8Array };
+        if (AGENT_TOKEN_RE.test(token)) {
+          auth = { kind: "agent", tokenHash: await sha256Bytes(token) };
+        } else if (token.startsWith("swm_")) {
+          return jsonNoStore(401, { error: "unauthenticated" });
+        } else {
+          let authResult: GoTrueUserVerificationResult;
+          try {
+            authResult = await deps.verifyGoTrueUser(token);
+          } catch {
+            return jsonNoStore(503, { error: "auth_unavailable" });
+          }
+          if (!authResult.ok) {
+            return authResult.reason === "unavailable"
+              ? jsonNoStore(503, { error: "auth_unavailable" })
+              : jsonNoStore(401, { error: "unauthenticated" });
+          }
+          if (!UUID_RE.test(authResult.userId) || !UUID_RE.test(authResult.sessionId)) {
+            return jsonNoStore(401, { error: "unauthenticated" });
+          }
+          auth = {
+            kind: "user",
+            userId: authResult.userId.toLowerCase(),
+            sessionId: authResult.sessionId.toLowerCase(),
+          };
+        }
+
+        let ctx: WorkspaceStatusContextResult | null;
+        try {
+          ctx = await deps.store.getWorkspaceStatusContext(workspaceId, auth);
+        } catch {
+          return jsonNoStore(503, { error: "temporarily_unavailable" });
+        }
+
+        if (ctx === null || ctx.status === "unauthenticated") {
+          return jsonNoStore(401, { error: "unauthenticated" });
+        }
+        if (ctx.status === "forbidden" || !UUID_RE.test(ctx.actor_id)) {
+          return jsonNoStore(403, { error: "forbidden" });
+        }
+
+        const claims: WorkspaceStatusViewerRelayTicketClaims = {
+          iss: RELAY_TICKET_ISSUER,
+          aud: RELAY_TICKET_AUDIENCE,
+          jti: randomUuid(),
+          sub: ctx.actor_id.toLowerCase(),
+          role: "viewer",
+          lane: "workspace_status",
+          workspace_id: workspaceId,
+          iat: nowSec,
+          exp: expSec,
+        };
+
+        const ticket = await signRelayTicket(claims, keyResult.keys);
+        return jsonNoStore(200, {
+          ticket,
+          role: "viewer",
+          lane: "workspace_status",
+          workspace_id: workspaceId,
+          expires_at: new Date(expSec * 1000).toISOString(),
+          ttl_seconds: RELAY_TICKET_TTL_SECONDS,
+        });
+      }
+
+      return jsonNoStore(400, { error: "invalid_request" });
+    }
+
+    return jsonNoStore(404, { error: "not_found" });
+  }
+
+  return async (request: Request): Promise<Response> => {
+    const allowedOrigins = commandAllowedOrigins(deps.getEnv("SWARM_COMMAND_ALLOWED_ORIGINS"));
+    const environment = deps.getEnv("SWARM_ENV");
+    const response = await handleInner(request);
+    return withCommandCors(request, response, allowedOrigins, environment);
+  };
+}

@@ -1,0 +1,43 @@
+/**
+ * Constants and strict IPC channel allowlist for CommonSwarm Desktop (Milestone A2).
+ * Zero arbitrary exec IPC; zero upstream identifiers or domains.
+ */
+
+export const DESKTOP_APP_ID = "com.commonswarm.desktop";
+export const DESKTOP_CUSTOM_SCHEME = "commonswarm";
+export const DESKTOP_CUSTOM_CALLBACK_URL = `${DESKTOP_CUSTOM_SCHEME}://auth/callback`;
+export const DESKTOP_CLAIMED_HTTPS_CALLBACK_URL = "https://commonswarm.com/auth/desktop/callback";
+export const DESKTOP_RELEASES_URL = "https://commonswarm.com/releases/desktop";
+export const DESKTOP_APP_ORIGIN = "app://commonswarm";
+
+/**
+ * Exhaustive allowlist of IPC channels exposed between sandboxed preload and main process.
+ * Refresh tokens and access tokens NEVER cross any channel in either direction.
+ */
+export const DESKTOP_IPC_CHANNELS = Object.freeze({
+  AUTH_GET_STATE: "commonswarm:auth:getState",
+  AUTH_BEGIN_OAUTH: "commonswarm:auth:beginOAuth",
+  AUTH_COMPLETE_MANUAL_CALLBACK: "commonswarm:auth:completeManualCallback",
+  AUTH_SWITCH_ACCOUNT: "commonswarm:auth:switchAccount",
+  AUTH_SIGN_OUT: "commonswarm:auth:signOut",
+  AUTH_SIGN_OUT_ALL: "commonswarm:auth:signOutAll",
+  WORKSPACE_SET_ACTIVE: "commonswarm:workspace:setActive",
+  TRANSPORT_CAPABILITIES: "commonswarm:transport:capabilities",
+  TRANSPORT_READ: "commonswarm:transport:read",
+  TRANSPORT_COMMAND: "commonswarm:transport:command",
+  SESSION_DISCOVER_LOCAL: "commonswarm:session:discover-local",
+  SESSION_OPEN: "commonswarm:session:open",
+  SESSION_SEND: "commonswarm:session:send",
+  SESSION_CLOSE: "commonswarm:session:close",
+  PREFS_GET: "commonswarm:prefs:get",
+  PREFS_SET: "commonswarm:prefs:set",
+  SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
+} as const);
+
+export type DesktopIpcChannel = (typeof DESKTOP_IPC_CHANNELS)[keyof typeof DESKTOP_IPC_CHANNELS];
+
+export const DESKTOP_EVENT_CHANNELS = Object.freeze({
+  STATE_CHANGED: "commonswarm:event:stateChanged",
+  CONNECTION_STATUS: "commonswarm:event:connectionStatus",
+  SESSION_EVENT: "commonswarm:event:sessionEvent",
+} as const);

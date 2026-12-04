@@ -1,0 +1,574 @@
+/* Yulan unified design — APP surface non-colour tokens & component recipes.
+ * Canonical source: infrastructure/design/yulan-unified-design/tokens-style.css
+ * Load yulan-palette.css (--yv-*) FIRST. Every colour resolves to a --yv-* variable.
+ */
+
+:root {
+  --u-type-floor: 11px;
+  --u-type-floor-deco: 10px;
+  --u-touch-min: 36px;
+  --u-reduced-motion-dur: 0ms;
+}
+
+:root,
+[data-theme="light"],
+.dark,
+[data-theme="dark"] {
+  /* === Layout Dimensions (1440 x 1312 reference proportions) === */
+  --app-win-w: 1440px;
+  --app-win-h: 1312px;
+  --app-titlebar-h: 44px;
+  --app-bezel-lip: 12px;
+  --app-bezel-slope: 16px;
+  --app-canvas-inset: 28px;
+  --app-rail-w: 74px;
+  --app-rail-nav-h: 448px;
+  --app-rail-strip-h: 674px;
+  --app-sidebar-w: 266px;
+  --app-sidebar-moat: 40px;
+  --app-main-w: 964px;
+  --app-card-pad: 24px;
+  --app-card-gap-y: 24px;
+  --app-card-gap-x: 16px;
+  --app-hero-h: 520px;
+  --app-hero-kpi-w: 212px;
+  --app-bottom-row-h: 500px;
+
+  /* === Component Heights & Pitches === */
+  --app-btn-h-lg: 44px;
+  --app-btn-h-md: 40px;
+  --app-btn-h-sm: 36px;
+  --app-seg-h: 44px;
+  --app-seg-thumb-h: 36px;
+  --app-icon-btn-size: 42px;
+  --app-pill-status-h: 28px;
+  --app-pill-id-h: 24px;
+  --app-pill-now-h: 20px;
+  --app-badge-count-size: 24px;
+  --app-kbd-h: 22px;
+  --app-kbd-h-sm: 18px;
+  --app-tile-row-size: 36px;
+  --app-tile-logo-size: 42px;
+  --app-tile-rail-active: 48px;
+  --app-row-pitch-table: 64px;
+  --app-row-pitch-rail: 52px;
+  --app-row-pitch-nav: 44px;
+  --app-row-pitch-kpi: 44px;
+  --app-row-pitch-tree: 36px;
+  --app-tree-indent: 28px;
+  --app-queue-active-h: 152px;
+  --app-queue-collapsed-h: 100px;
+  --app-alert-strip-h: 64px;
+  --app-barcode-bar-w: 4px;
+  --app-barcode-bar-h: 18px;
+  --app-barcode-bar-gap: 3px;
+
+  /* === Spacing Scale (4px base) === */
+  --app-space-0-5: 2px;
+  --app-space-1: 4px;
+  --app-space-1-5: 6px;
+  --app-space-2: 8px;
+  --app-space-3: 12px;
+  --app-space-4: 16px;
+  --app-space-5: 20px;
+  --app-space-6: 24px;
+  --app-space-7: 28px;
+  --app-space-8: 32px;
+  --app-space-10: 40px;
+
+  /* === Corner Radii (Concentric System) === */
+  --app-r-2xs: 2px;
+  --app-r-xs: 6px;
+  --app-r-sm: 10px;
+  --app-r-md: 12px;
+  --app-r-lg: 14px;
+  --app-r-xl: 16px;
+  --app-r-queue: 18px;
+  --app-r-2xl: 28px;
+  --app-r-sidebar: 32px;
+  --app-r-win: 40px;
+  --app-r-pill: 9999px;
+
+  /* === Borders, Hairlines & Textures === */
+  --app-border-w: 1px;
+  --app-border-w-focus: 2px;
+  --app-dash-len: 3px;
+  --app-dash-gap: 2px;
+  --app-focus-offset: 3px;
+  --app-border-subtle: 1px solid color-mix(in srgb, var(--yv-ink) 8%, transparent);
+  --app-border-control: 1px solid color-mix(in srgb, var(--yv-ink) 12%, transparent);
+  --app-border-dashed: 1px dashed color-mix(in srgb, var(--yv-ink) 24%, transparent);
+  --app-border-dotted: 1px dotted color-mix(in srgb, var(--yv-ink) 16%, transparent);
+  --app-dotgrid-pitch: 10px;
+  --app-hatch-pitch: 6px;
+  --app-hatch-pitch-dense: 4px;
+
+  /* === Iconography === */
+  --app-icon-stroke: 1.5px;
+  --app-icon-stroke-xs: 1.25px;
+  --app-icon-xs: 10px;
+  --app-icon-sm: 14px;
+  --app-icon-md: 16px;
+  --app-icon-lg: 18px;
+  --app-icon-xl: 24px;
+
+  /* === Elevation & Shadows (Levels 0-5, Light Mode) === */
+  --app-shadow-inset:
+    inset 0 2px 5px color-mix(in srgb, var(--yv-black) 10%, transparent),
+    inset 0 1px 1px color-mix(in srgb, var(--yv-black) 6%, transparent),
+    0 1px 0 color-mix(in srgb, var(--yv-white) 75%, transparent);
+  --app-shadow-flat: none;
+  --app-shadow-card:
+    inset 0 1px 0 color-mix(in srgb, var(--yv-white) 95%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--yv-black) 5%, transparent),
+    0 2px 4px -1px color-mix(in srgb, var(--yv-black) 7%, transparent),
+    0 12px 24px -6px color-mix(in srgb, var(--yv-black) 11%, transparent);
+  --app-shadow-raised:
+    inset 0 1px 0 var(--yv-white),
+    0 2px 4px color-mix(in srgb, var(--yv-black) 6%, transparent),
+    0 8px 18px -4px color-mix(in srgb, var(--yv-black) 12%, transparent);
+  --app-shadow-floating-dark:
+    inset 0 1px 0 color-mix(in srgb, var(--yv-white) 18%, transparent),
+    0 6px 14px -3px color-mix(in srgb, var(--yv-black) 26%, transparent);
+  --app-shadow-window:
+    inset 0 1.5px 0 color-mix(in srgb, var(--yv-white) 90%, transparent),
+    0 8px 20px -4px color-mix(in srgb, var(--yv-black) 18%, transparent),
+    0 32px 72px -16px color-mix(in srgb, var(--yv-black) 32%, transparent);
+  --app-shadow-press:
+    0 2px 5px color-mix(in srgb, var(--yv-black) 14%, transparent);
+  --app-shadow-focus-card: var(--app-halo-ring);
+  --app-shadow-glow-highlight:
+    0 0 10px 1px color-mix(in srgb, var(--yv-highlight) 55%, transparent);
+
+  /* === Typography === */
+  --app-font-sans: "Outfit", "Urbanist", "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --app-font-mono: "JetBrains Mono", "Geist Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --app-text-display-xl: 108px;
+  --app-lh-display-xl: 104px;
+  --app-track-display-xl: -0.03em;
+
+  --app-text-h1: 40px;
+  --app-lh-h1: 46px;
+  --app-track-h1: -0.025em;
+
+  --app-text-h2: 17px;
+  --app-lh-h2: 24px;
+  --app-track-h2: -0.015em;
+
+  --app-text-row: 14.5px;
+  --app-lh-row: 20px;
+  --app-track-row: -0.01em;
+
+  --app-text-body: 14px;
+  --app-lh-body: 21px;
+
+  --app-text-btn: 14px;
+  --app-lh-btn: 16px;
+  --app-track-btn: -0.005em;
+
+  --app-text-meta: 12.5px;
+  --app-lh-meta: 18px;
+
+  --app-text-pill: 12.5px;
+  --app-lh-pill: 16px;
+
+  --app-text-mono-val: 14px;
+  --app-lh-mono-val: 18px;
+
+  --app-text-mono-meta: 12px;
+  --app-lh-mono-meta: 16px;
+
+  --app-text-mono-label: 11px;
+  --app-lh-mono-label: 14px;
+  --app-track-mono-label: 0.09em;
+
+  --app-text-kbd: 11px;
+  --app-lh-kbd: 12px;
+
+  --app-text-axis: 10.5px;
+  --app-lh-axis: 12px;
+  --app-track-axis: 0.04em;
+
+  --app-text-rail: 10px;
+  --app-lh-rail: 12px;
+  --app-track-rail: 0.14em;
+
+  /* === Motion === */
+  --app-dur-instant: 100ms;
+  --app-dur-fast: 150ms;
+  --app-dur-base: 220ms;
+  --app-dur-slow: 380ms;
+  --app-dur-reflow: 580ms;
+  --app-dur-chart: 600ms;
+  --app-dur-kpi: 900ms;
+  --app-dur-pulse: 2000ms;
+  --app-stagger-micro: 20ms;
+  --app-stagger-list: 75ms;
+  --app-press-scale: 0.95;
+
+  --app-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --app-ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --app-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --app-ease-inout: cubic-bezier(0.45, 0, 0.2, 1);
+
+  /* === Pill Materials & Attention Halo (Light Mode) === */
+  --app-obsidian-fill: linear-gradient(180deg, var(--yv-gray-800) 0%, var(--yv-gray-900) 46%, var(--yv-gray-950) 100%);
+  --app-obsidian-ink: var(--yv-text-on-dark);
+  --app-obsidian-rim: inset 0 1px 0 color-mix(in srgb, var(--yv-white) 20%, transparent);
+  --app-obsidian-base: inset 0 -1px 0 color-mix(in srgb, var(--yv-black) 60%, transparent);
+  --app-shadow-obsidian:
+    var(--app-obsidian-rim), var(--app-obsidian-base),
+    0 2px 4px color-mix(in srgb, var(--yv-black) 14%, transparent),
+    0 6px 14px -3px color-mix(in srgb, var(--yv-black) 28%, transparent);
+  --app-shadow-obsidian-hover:
+    var(--app-obsidian-rim), var(--app-obsidian-base),
+    0 3px 6px color-mix(in srgb, var(--yv-black) 16%, transparent),
+    0 10px 20px -4px color-mix(in srgb, var(--yv-black) 32%, transparent);
+  --app-keycap-fill: color-mix(in srgb, var(--yv-white) 12%, transparent);
+  --app-keycap-border: 1px solid color-mix(in srgb, var(--yv-white) 16%, transparent);
+  --app-keycap-ink: var(--yv-gray-100);
+  --app-porcelain-fill: var(--yv-surface-raised);
+  --app-lime-pill-fill: var(--yv-lime-400);
+  --app-lime-pill-ink: var(--yv-lime-ink);
+  --app-halo-ring:
+    0 0 0 2px var(--yv-gray-950),
+    0 0 12px 2px color-mix(in srgb, var(--yv-highlight) 65%, transparent);
+  --app-halo-focus:
+    0 0 0 2px var(--yv-surface),
+    0 0 0 4px var(--yv-gray-950),
+    0 0 14px 3px color-mix(in srgb, var(--yv-highlight) 45%, transparent);
+  --app-grip-ink: color-mix(in srgb, var(--yv-ink) 38%, transparent);
+  --app-tick-w: 10px;
+  --app-tick-h: 2.5px;
+  --app-tick-pitch: 6px;
+  --app-tick-count: 24;
+}
+
+:root:not([data-theme="light"]),
+.dark,
+[data-theme="dark"] {
+  --app-border-subtle: 1px solid var(--yv-line);
+  --app-border-control: 1px solid color-mix(in srgb, var(--yv-ink) 14%, transparent);
+  --app-border-dashed: 1px dashed color-mix(in srgb, var(--yv-ink) 26%, transparent);
+  --app-border-dotted: 1px dotted color-mix(in srgb, var(--yv-ink) 18%, transparent);
+
+  --app-shadow-inset:
+    inset 0 2px 6px color-mix(in srgb, var(--yv-black) 55%, transparent),
+    0 1px 0 color-mix(in srgb, var(--yv-white) 5%, transparent);
+  --app-shadow-card:
+    inset 0 1px 0 color-mix(in srgb, var(--yv-white) 6%, transparent),
+    0 12px 28px -6px color-mix(in srgb, var(--yv-black) 55%, transparent);
+  --app-shadow-raised:
+    inset 0 1px 0 color-mix(in srgb, var(--yv-white) 9%, transparent),
+    0 10px 24px -4px color-mix(in srgb, var(--yv-black) 65%, transparent);
+  --app-shadow-window:
+    inset 0 1px 0 color-mix(in srgb, var(--yv-white) 8%, transparent),
+    0 32px 80px -16px color-mix(in srgb, var(--yv-black) 80%, transparent);
+
+  --app-obsidian-fill: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--yv-gray-800) 100%, var(--yv-white) 6%) 0%,
+    var(--yv-gray-900) 46%,
+    var(--yv-gray-950) 100%
+  );
+  --app-obsidian-rim:
+    inset 0 1px 0 color-mix(in srgb, var(--yv-white) 22%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--yv-white) 12%, transparent);
+  --app-shadow-obsidian:
+    var(--app-obsidian-rim), var(--app-obsidian-base),
+    0 8px 20px -4px color-mix(in srgb, var(--yv-black) 70%, transparent);
+  --app-shadow-obsidian-hover:
+    var(--app-obsidian-rim), var(--app-obsidian-base),
+    0 12px 26px -4px color-mix(in srgb, var(--yv-black) 78%, transparent);
+  --app-grip-ink: color-mix(in srgb, var(--yv-ink) 45%, transparent);
+  --app-halo-focus:
+    0 0 0 2px var(--yv-surface),
+    0 0 0 4px var(--yv-ring),
+    0 0 14px 3px color-mix(in srgb, var(--yv-highlight) 45%, transparent);
+  --app-halo-ring:
+    0 0 0 2px var(--yv-lime-400),
+    0 0 12px 2px color-mix(in srgb, var(--yv-highlight) 45%, transparent);
+}
+
+/* ---- Semantic Textures (dot-matrix = diagnostic/empty, 45deg hatch = queued/inactive) ---- */
+
+.app-texture-dotgrid {
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--yv-ink) 9%, transparent) 0.85px,
+    transparent 1px
+  );
+  background-size: 10px 10px;
+}
+
+.dark .app-texture-dotgrid,
+[data-theme="dark"] .app-texture-dotgrid {
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--yv-ink) 8%, transparent) 0.85px,
+    transparent 1px
+  );
+}
+
+.app-texture-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--yv-ink) 5%, transparent) 0px,
+    color-mix(in srgb, var(--yv-ink) 5%, transparent) 1px,
+    transparent 1px,
+    transparent 6px
+  );
+}
+
+.dark .app-texture-hatch,
+[data-theme="dark"] .app-texture-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--yv-ink) 6%, transparent) 0px,
+    color-mix(in srgb, var(--yv-ink) 6%, transparent) 1px,
+    transparent 1px,
+    transparent 6px
+  );
+}
+
+.app-texture-hatch-dense {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--yv-ink) 12%, transparent) 0px,
+    color-mix(in srgb, var(--yv-ink) 12%, transparent) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+/* ---- Canonical App Component Primitives ---- */
+
+.app-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--app-btn-h-md);
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--app-r-pill);
+  cursor: pointer;
+  font: 500 14px/16px var(--app-font-sans);
+  letter-spacing: -0.005em;
+  font-variant-numeric: tabular-nums;
+  transition:
+    transform var(--app-dur-instant) var(--app-ease-out),
+    box-shadow var(--app-dur-fast) var(--app-ease-out),
+    background var(--app-dur-fast);
+}
+
+.app-btn--lg {
+  height: var(--app-btn-h-lg);
+}
+
+.app-btn--primary {
+  background: var(--app-obsidian-fill);
+  color: var(--app-obsidian-ink);
+  box-shadow: var(--app-shadow-obsidian);
+}
+
+.app-btn--primary:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--app-shadow-obsidian-hover);
+}
+
+.app-btn--secondary {
+  background: var(--app-porcelain-fill);
+  color: var(--yv-ink);
+  border: var(--app-border-control);
+  box-shadow: var(--app-shadow-raised);
+}
+
+.app-btn--secondary:hover {
+  transform: translateY(-1px);
+}
+
+.app-btn:active {
+  transform: scale(var(--app-press-scale)) translateY(0.5px);
+  box-shadow: var(--app-shadow-press);
+}
+
+.app-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--app-halo-focus);
+}
+
+.app-btn[disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+.app-btn--tertiary {
+  height: var(--app-btn-h-sm);
+  padding: 0 16px;
+  border-radius: var(--app-r-md);
+  background: transparent;
+  border: var(--app-border-dashed);
+  color: var(--yv-ink-secondary);
+  box-shadow: none;
+}
+
+.app-btn--tertiary:hover {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--yv-ink) 12%, transparent);
+  background: var(--yv-surface-raised);
+  color: var(--yv-ink);
+}
+
+.app-keycap {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: var(--app-kbd-h);
+  padding: 0 6px;
+  border-radius: var(--app-r-xs);
+  font: 500 11px/12px var(--app-font-mono);
+  font-feature-settings: "zero" 1;
+  letter-spacing: 0.02em;
+  background: var(--app-keycap-fill);
+  border: var(--app-keycap-border);
+  color: var(--app-keycap-ink);
+}
+
+.app-btn--secondary .app-keycap,
+[data-slot="button"][data-tone="secondary"] .app-keycap {
+  background: var(--yv-surface);
+  border: var(--app-border-control);
+  color: var(--yv-ink-secondary);
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--yv-black) 14%, transparent);
+}
+
+.app-pill-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--app-pill-status-h);
+  padding: 0 12px;
+  border-radius: var(--app-r-pill);
+  background: var(--app-lime-pill-fill);
+  color: var(--app-lime-pill-ink);
+  font: 600 12.5px/16px var(--app-font-sans);
+}
+
+.app-card {
+  border-radius: var(--app-r-2xl);
+  padding: var(--app-card-pad);
+  background: var(--yv-surface);
+  box-shadow: var(--app-shadow-card);
+}
+
+.app-card--attention {
+  box-shadow: var(--app-halo-ring), var(--app-shadow-card);
+}
+
+.app-seg {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  height: var(--app-seg-h);
+  border-radius: var(--app-r-lg);
+  background: var(--yv-well);
+  box-shadow: var(--app-shadow-inset);
+}
+
+.app-seg > button {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  height: var(--app-seg-thumb-h);
+  padding: 0 14px;
+  border-radius: var(--app-r-sm);
+  font: 400 14px/16px var(--app-font-sans);
+  color: var(--yv-ink-secondary);
+  transition:
+    background-color var(--app-dur-base) var(--app-ease-out),
+    color var(--app-dur-fast) var(--app-ease-out),
+    box-shadow var(--app-dur-base) var(--app-ease-out);
+}
+
+.app-seg > button:hover {
+  color: var(--yv-ink);
+}
+
+.app-seg > button:focus-visible {
+  box-shadow: var(--app-halo-focus);
+}
+
+.app-seg > [aria-pressed="true"],
+.app-seg > [aria-selected="true"] {
+  background: var(--yv-surface-raised);
+  box-shadow: var(--app-shadow-raised);
+  color: var(--yv-ink);
+  font-weight: 600;
+}
+
+.app-grip {
+  width: 14px;
+  height: 20px;
+  background-image: radial-gradient(circle, var(--app-grip-ink) 1.25px, transparent 1.5px);
+  background-size: 6px 6px;
+  background-position: 1px 1px;
+}
+
+.app-tickgauge {
+  display: grid;
+  gap: calc(var(--app-tick-pitch) - var(--app-tick-h));
+}
+
+.app-tickgauge > i {
+  display: block;
+  width: var(--app-tick-w);
+  height: var(--app-tick-h);
+  border-radius: 2px;
+  background: var(--yv-gray-800);
+}
+
+.app-tickgauge > i.is-fail {
+  background: var(--yv-danger);
+}
+
+.app-tickgauge > i.is-future {
+  background: var(--yv-gray-300);
+}
+
+.app-well {
+  border-radius: var(--app-r-lg);
+  background: var(--yv-well);
+  box-shadow: var(--app-shadow-inset);
+}
+
+/* ---- Surface Scoping ---- */
+
+[data-surface="app"] {
+  font-family: var(--app-font-sans);
+  font-variant-numeric: tabular-nums;
+  background: var(--yv-bg);
+  color: var(--yv-ink);
+}
+
+[data-surface="app"] :is(code, kbd, samp, .app-mono) {
+  font-family: var(--app-font-mono);
+  font-feature-settings: "zero" 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-btn,
+  .app-seg * {
+    transition: none !important;
+  }
+  .app-btn:hover,
+  .app-btn:active {
+    transform: none;
+  }
+}

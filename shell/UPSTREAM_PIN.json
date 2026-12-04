@@ -1,0 +1,24 @@
+{
+  "upstreamRepository": "pingdotgg/t3code",
+  "pinnedCommit": "18757dfdb244070f4037953cb08f0350fe5d31ec",
+  "pinnedDate": "2026-11-30",
+  "upstreamLicense": "MIT",
+  "copyrightHolder": "T3 Tools Inc.",
+  "affiliationNotice": "CommonSwarm is an independent product and is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
+  "strippedSurfaces": [
+    "@clerk/*",
+    "T3 Connect cloud relay",
+    "T3 Tools trademarks, wordmarks, icons, and domains",
+    "upstream apps/server and SaaS connectors"
+  ],
+  "packageScope": "@commonswarm/*",
+  "appIdentifiers": {
+    "web": "com.commonswarm.app",
+    "desktop": "com.commonswarm.desktop",
+    "mobile": "com.commonswarm.mobile",
+    "urlSchemes": [
+      "commonswarm",
+      "commonswarm-dev"
+    ]
+  }
+}

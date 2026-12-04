@@ -1,0 +1,395 @@
+/*
+ * Views not yet rebuilt on the kit (brain, local execution). Their class names are unchanged;
+ * every value here is a style.md token. Each rule is deleted when its view moves to the kit.
+ *
+ * Bare element rules are scoped to `.cs-legacy` and skip anything carrying `data-slot`,
+ * so they never reach a kit or upstream primitive.
+ */
+
+.cs-legacy :where(button:not([data-slot])) {
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: var(--cs-radius-sm);
+  padding: 0 12px;
+  min-height: var(--cs-spacing-btn-sm);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  color: var(--cs-color-ink-secondary);
+  transition:
+    background-color var(--cs-duration-fast) var(--cs-ease-quiet),
+    border-color var(--cs-duration-fast) var(--cs-ease-quiet),
+    color var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+.cs-legacy :where(button:not([data-slot])):hover {
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink);
+}
+
+.cs-legacy :where(strong) {
+  color: var(--cs-color-ink);
+  font-weight: 650;
+  letter-spacing: var(--cs-tracking-tight);
+}
+
+.cs-btn {
+  border-color: var(--cs-color-border) !important;
+  background: var(--cs-color-subtle) !important;
+  color: var(--cs-color-ink-body) !important;
+}
+
+.cs-btn:hover {
+  border-color: var(--cs-color-border-strong) !important;
+  background: var(--cs-color-active) !important;
+}
+
+.cs-btn-primary {
+  border-color: var(--cs-color-accent) !important;
+  background: var(--cs-color-accent) !important;
+  color: var(--cs-color-on-accent) !important;
+}
+
+.cs-btn-primary:hover:not(:disabled) {
+  border-color: var(--cs-color-accent-ink) !important;
+  background: var(--cs-color-accent-ink) !important;
+}
+
+.cs-btn-primary:disabled {
+  border-color: var(--cs-color-hairline) !important;
+  background: var(--cs-color-subtle) !important;
+  color: var(--cs-color-ink-muted) !important;
+  cursor: not-allowed;
+}
+
+.cs-btn-danger {
+  border-color: var(--cs-color-approval-border) !important;
+  background: var(--cs-color-needs-you-surface) !important;
+  color: var(--cs-color-needs-you-ink) !important;
+}
+
+.cs-btn-danger:hover {
+  border-color: var(--cs-color-needs-you) !important;
+}
+
+.cs-input,
+.cs-textarea,
+.cs-select {
+  width: 100%;
+  min-height: var(--cs-spacing-btn-md);
+  border: 1px solid var(--cs-color-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-elevated);
+  color: var(--cs-color-ink-body);
+  padding: 7px 12px;
+  font-size: var(--cs-text-md);
+  line-height: var(--cs-text-md--line-height);
+  transition: border-color var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+.cs-input:hover,
+.cs-textarea:hover,
+.cs-select:hover {
+  border-color: var(--cs-color-border-strong);
+}
+
+.cs-input::placeholder,
+.cs-textarea::placeholder {
+  color: var(--cs-color-ink-muted);
+}
+
+.cs-textarea {
+  resize: none;
+  min-height: 72px;
+}
+
+.cs-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.cs-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--cs-radius-pill);
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-strong);
+  font-size: var(--cs-text-badge);
+  font-weight: 600;
+}
+
+.cs-stage {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The stage header names the place, so a legacy title bar only stays when it holds actions. */
+.cs-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 10px var(--cs-spacing-pad-header);
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+.cs-topbar:not(:has(.cs-topbar-actions)),
+.cs-topbar-title {
+  display: none;
+}
+
+.cs-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cs-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px var(--cs-spacing-pad-header);
+  border-bottom: 1px solid var(--cs-color-hairline);
+  background: var(--cs-color-raised);
+  color: var(--cs-color-ink-body);
+  font-size: var(--cs-text-sm);
+}
+
+.cs-banner-warn,
+.cs-banner-error {
+  border-bottom-color: var(--cs-color-approval-border);
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+}
+
+.cs-split {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.cs-split-single {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.cs-pane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px var(--cs-spacing-pad-header);
+}
+
+.cs-inspector {
+  gap: 6px;
+  overflow-y: auto;
+  padding: var(--cs-spacing-pad-panel);
+}
+
+.cs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+  padding: var(--cs-spacing-pad-card-y) var(--cs-spacing-pad-card-x);
+}
+
+.cs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cs-meta {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+.cs-mono {
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+}
+
+.cs-brain-link {
+  display: inline;
+  min-height: 0 !important;
+  padding: 0 4px !important;
+  border: 0 !important;
+  border-radius: var(--cs-radius-tag) !important;
+  background: var(--cs-color-accent-tint) !important;
+  color: var(--cs-color-accent-ink) !important;
+  font-size: inherit !important;
+  font-weight: 550;
+}
+
+.cs-brain-link:hover {
+  text-decoration: underline;
+}
+
+.cs-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cs-break-all {
+  word-break: break-all;
+}
+
+.cs-w-130 {
+  width: 130px;
+}
+
+.cs-w-150 {
+  width: 150px;
+}
+
+.cs-w-160 {
+  width: 160px;
+}
+
+/* Local execution pane geometry & resize handle come from kit DetailPane (`detail-pane.css`). */
+.cs-local-pane {
+  overflow: hidden;
+}
+
+.cs-local-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.cs-local-section,
+.cs-local-form,
+.cs-local-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cs-diff-hunk {
+  overflow-x: auto;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-md);
+  background: var(--cs-color-elevated);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+}
+
+.cs-diff-header {
+  background: var(--cs-color-subtle);
+  color: var(--cs-color-ink-muted);
+  padding: 4px 8px;
+}
+
+.cs-diff-line {
+  padding: 1px 8px;
+  white-space: pre;
+}
+
+.cs-diff-add {
+  background: var(--cs-color-working-surface);
+  color: var(--cs-color-working-ink);
+}
+
+.cs-diff-remove {
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+}
+
+.cs-terminal-out {
+  min-height: 160px;
+  max-height: 360px;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid var(--cs-color-card-border);
+  border-radius: var(--cs-radius-md);
+  background: var(--cs-color-elevated);
+  padding: 8px;
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 899px) {
+  .cs-split {
+    flex-direction: column;
+  }
+
+  .cs-pane {
+    padding-inline: 16px;
+  }
+}
+
+/* List rows in views not yet rebuilt (brain topics, palette results). */
+.cs-rail-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border-radius: var(--cs-radius-sm);
+  padding: 0 10px;
+  color: var(--cs-color-ink-secondary);
+  text-align: left;
+}
+
+.cs-rail-item[data-active="true"] {
+  background: var(--cs-color-active);
+  color: var(--cs-color-ink);
+}
+
+.cs-rail-label {
+  padding: 4px 10px;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  letter-spacing: var(--cs-tracking-label);
+}
+
+.cs-rail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* style.md's 44px floor on touch for the old controls too. */
+@media (pointer: coarse) {
+  .cs-legacy :where(button:not([data-slot])),
+  .cs-input,
+  .cs-select,
+  .cs-textarea {
+    min-height: var(--cs-spacing-touch);
+  }
+
+  .cs-brain-link {
+    min-height: 0 !important;
+  }
+}

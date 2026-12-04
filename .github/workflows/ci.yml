@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack
+        run: |
+          corepack enable
+          corepack prepare pnpm@11.5.3 --activate
+
+      - name: Install & build CLI
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install & test shell workspace
+        run: |
+          (cd shell && pnpm install --frozen-lockfile)
+          npm run shell:test
+          npm run shell:build:web
+          npm run shell:typecheck:desktop
+          npm run shell:typecheck:mobile
+
+      - name: Test OAuth server
+        env:
+          CI: ""
+        run: |
+          npm --prefix services/mcp-auth ci
+          npm run oauth:test

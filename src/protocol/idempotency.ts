@@ -1,0 +1,112 @@
+// Command idempotency (§2.1): keyed (principal, command_id) with a canonical
+// request hash and the stored original response. A retry returns the original
+// result BEFORE any state evaluation; key reuse with a DIFFERENT hash → 409.
+// Records are retained ≥30 days in production (Kimi #17) — modeled here as a
+// plain Map the caller owns. This module is pure; the caller appends the
+// returned events to the stream on a FRESH decision only.
+
+import { createHash } from 'node:crypto';
+import { Actor, RejectionReason, EventEnvelope } from './events.js';
+import { Command, Decision, DecideCtx, decide } from './commands.js';
+
+/** Stable stringify: object keys sorted recursively, so equal requests hash equal. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(sortValue(value));
+}
+function sortValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(sortValue);
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      out[k] = sortValue((v as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return v;
+}
+
+/**
+ * Stable idempotency identity. Ownership comparisons intentionally use the
+ * bare canonical principal, but ledger keys must distinguish principal kinds:
+ * a user and an agent are separate authenticated principals even if their ids
+ * happen to contain the same text.
+ */
+function idempotencyPrincipal(actor: Actor): string {
+  if (actor.agent_principal !== null) return `agent:${actor.agent_principal}`;
+  if (actor.user !== null) return `user:${actor.user}`;
+  throw new Error('actor has neither agent_principal nor user');
+}
+
+/** Canonical request hash over (namespaced principal, command). */
+export function requestHash(actor: Actor, cmd: Command): string {
+  const principal = idempotencyPrincipal(actor);
+  return createHash('sha256').update(canonicalJson({ principal, cmd })).digest('hex');
+}
+
+/** The stored outcome of a committed command — enough to replay verbatim. */
+export interface StoredResponse {
+  ok: boolean;
+  reason?: RejectionReason;
+  detail?: string;
+  class?: 'authz' | 'domain';
+  /** Event ids emitted on the fresh commit (for provenance; not re-appended on replay). */
+  event_ids: string[];
+}
+
+export interface IdemEntry {
+  hash: string;
+  response: StoredResponse;
+}
+
+export type IdemLedger = Map<string, IdemEntry>;
+
+export function idemKey(actor: Actor, command_id: string): string {
+  return `${idempotencyPrincipal(actor)}\0${command_id}`;
+}
+
+export type ApplyOutcome =
+  | { status: 'fresh'; decision: Decision; response: StoredResponse; events: EventEnvelope[] }
+  | { status: 'replayed'; response: StoredResponse }
+  | { status: 'conflict'; detail: string };  // 409: same key, different request hash
+
+function toStored(decision: Decision): StoredResponse {
+  if (decision.ok) {
+    return { ok: true, event_ids: decision.events.map((e) => e.event_id) };
+  }
+  return {
+    ok: false,
+    reason: decision.reason,
+    detail: decision.detail,
+    class: decision.class,
+    event_ids: decision.events.map((e) => e.event_id),
+  };
+}
+
+/**
+ * Apply a command with idempotency. On a fresh, committable outcome the caller
+ * MUST append `events` and store the ledger entry in one transaction. Authz
+ * failures are audit-only: they are returned fresh but deliberately not
+ * ledgered, so a later membership grant can make a retry eligible.
+ * On replay or conflict, NOTHING is appended.
+ */
+export function applyCommand(
+  ledger: IdemLedger,
+  state: Parameters<typeof decide>[0],
+  cmd: Command,
+  ctx: DecideCtx,
+): ApplyOutcome {
+  const key = idemKey(ctx.actor, ctx.command_id);
+  const hash = requestHash(ctx.actor, cmd);
+  const existing = ledger.get(key);
+  if (existing) {
+    // Retry path — evaluated BEFORE any state/precondition logic (§2.1).
+    if (existing.hash === hash) return { status: 'replayed', response: existing.response };
+    return { status: 'conflict', detail: 'command_id reused with a different request (409)' };
+  }
+  const decision = decide(state, cmd, ctx);
+  const response = toStored(decision);
+  if (decision.ok || decision.class === 'domain') {
+    ledger.set(key, { hash, response });
+  }
+  return { status: 'fresh', decision, response, events: decision.events };
+}

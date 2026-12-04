@@ -1,0 +1,247 @@
+{
+  "upstreamRepository": "pingdotgg/t3code",
+  "pinnedCommit": "18757dfdb244070f4037953cb08f0350fe5d31ec",
+  "roots": [
+    {
+      "upstream": "apps/web/src/",
+      "local": "apps/web/upstream/src/",
+      "shims": "apps/web/src/upstream-shims/"
+    },
+    {
+      "upstream": "packages/contracts/src/",
+      "local": "packages/upstream-orchestration/upstream/contracts/",
+      "shims": "packages/upstream-orchestration/src/shims/contracts/"
+    },
+    {
+      "upstream": "packages/client-runtime/src/",
+      "local": "packages/upstream-orchestration/upstream/client-runtime/",
+      "shims": "packages/upstream-orchestration/src/shims/client-runtime/"
+    },
+    {
+      "upstream": "packages/shared/src/",
+      "local": "packages/upstream-orchestration/upstream/shared/",
+      "shims": "packages/upstream-orchestration/src/shims/shared/"
+    }
+  ],
+  "mirrored": {
+    "apps/web/src/components/chat/ComposerSurface.tsx": "e9064f708a21ad23ecadfe668ef91130623e1c46",
+    "apps/web/src/components/chat/markdownFragments.ts": "1ed7da16ebf96ca93f9fe04c50e1c8585a310ec1",
+    "apps/web/src/components/chat/markdownHast.logic.ts": "84cce71928a10531d458ac30384acd13cfc7bb9c",
+    "apps/web/src/components/chat/markdownStreamBlocks.ts": "36decaa301838285bcc730ffba81d3be22f7d6a6",
+    "apps/web/src/components/chat/timelineScrollTarget.ts": "5a44125ab1deb87e1c65894bfdac5fab5f8d3ed5",
+    "apps/web/src/components/chat/TimelineSystemDivider.tsx": "d9d2801780e60bc92ad3df5a5bf2fa5528f1e8ef",
+    "apps/web/src/components/ui/alert-dialog.tsx": "08ee194889f20ed435673964d3ae02d4a61aa9f9",
+    "apps/web/src/components/ui/alert.tsx": "791dcf0ad0236d9abce6719ddc3719631cfaf273",
+    "apps/web/src/components/ui/autocomplete.tsx": "5d0f26d983c8dc95d7d6798e006ebb6cba7d5cd7",
+    "apps/web/src/components/ui/badge.tsx": "ab8f3bbe27174cc711bec52c9599be998ed90fb4",
+    "apps/web/src/components/ui/button.tsx": "6e2ea80b8b21c0c6a03f2d876c49643636bc4d86",
+    "apps/web/src/components/ui/checkbox.tsx": "7c822ae01b1f0ff2877a07df7ab344d192ce9a76",
+    "apps/web/src/components/ui/closing-positioner.tsx": "2adb81bec36b701aa65cddd7b1033f66e5b90567",
+    "apps/web/src/components/ui/collapsible.tsx": "762416976c23f4fca8ad32f3015fac35e00302fa",
+    "apps/web/src/components/ui/combobox.tsx": "85da9b7bdaa50d685da441e3eeb71698092909c2",
+    "apps/web/src/components/ui/command.tsx": "9913c2ddd7eb4c6af66c89dd0b28b21cae78542a",
+    "apps/web/src/components/ui/dialog-styles.ts": "f2eeae928e995987680b7f8fe7c266a8b3b01a0f",
+    "apps/web/src/components/ui/dialog.tsx": "775f0444bd84c65c56fe8e8f06a8c464e9f49389",
+    "apps/web/src/components/ui/empty.tsx": "eeb982948d8cd553e047adb4d4828ed1d7b54347",
+    "apps/web/src/components/ui/group.tsx": "c6548131214c4d2c2fddd419a05fb32601cdbf3e",
+    "apps/web/src/components/ui/input-group.tsx": "274e5b539b8dd7bf9122b295152b2981b0d74484",
+    "apps/web/src/components/ui/input.tsx": "3c8f4fa96fb5da58cd593e8d0928305c2ba55a89",
+    "apps/web/src/components/ui/kbd.tsx": "166f1b1854e5e4100b3506f2453bf0edf32880e8",
+    "apps/web/src/components/ui/label.tsx": "b83f4523d6a063c86e8c1385fe675cd435bcb13d",
+    "apps/web/src/components/ui/menu.tsx": "9dbd4270b783fd73da4db08dd41d067e173b0b00",
+    "apps/web/src/components/ui/open-popups.tsx": "f7763c39cd6da375c2533cc6bb92fc45551cdde8",
+    "apps/web/src/components/ui/popover.tsx": "86938fadb2bd3a866ced097816bb8fa81a731a42",
+    "apps/web/src/components/ui/scroll-area.tsx": "b391f8bc274fba9307ed21853f70d58af05cd150",
+    "apps/web/src/components/ui/select.tsx": "ebb29746f10d49df73ac65e181056bf033a98a40",
+    "apps/web/src/components/ui/separator.tsx": "b74ce987beba843a8478344092b4cb3a2e06b056",
+    "apps/web/src/components/ui/shared-tooltip.tsx": "f916f846ffb9318f34bef9910582a0c1072d405b",
+    "apps/web/src/components/ui/sheet.tsx": "432c96bedb0c1ccc1eeef828f8906adb3e7d86c3",
+    "apps/web/src/components/ui/sidebar.tsx": "07bb85bd15a28b022d88fc097f0bd6478ba2c15a",
+    "apps/web/src/components/ui/sidebarState.ts": "fcdfed10521893c334ce4198e986616bf36f02f5",
+    "apps/web/src/components/ui/skeleton.tsx": "fa2bb9b11658ae2aa23c3655eb1842bf3a76867a",
+    "apps/web/src/components/ui/spinner.tsx": "e685fa1ad1b9b3ba749a23d34e97b62e4d6960ad",
+    "apps/web/src/components/ui/switch.tsx": "98958e2685579f0aa9e10f1d828a1e152b130fc0",
+    "apps/web/src/components/ui/textarea.tsx": "116d0d663fb825a6be14dac6c7995a3c6e06d79f",
+    "apps/web/src/components/ui/toggle-group.tsx": "5ed6b8cc345bf3995290c71e30237795ace5e2d2",
+    "apps/web/src/components/ui/toggle.tsx": "ede98686b2d1976b4b699ffee357e7d3eb31d1bd",
+    "apps/web/src/components/ui/tooltip.tsx": "68ee6fa98c2aa9119bbf124c1f14ccfd65b3fb05",
+    "apps/web/src/env.ts": "be2a563d736bd66ee515922b2b5dbbe3cc3abad9",
+    "apps/web/src/hooks/useLocalStorage.ts": "6d3834286c7485a7998b44504f8a57fe79aef707",
+    "apps/web/src/hooks/useMediaQuery.ts": "f3df1b3a4b1ded1637d315d98d43347f777f3a32",
+    "apps/web/src/hooks/useResizeDrag.ts": "a0f7c1ccbe5365fc20ceffb6c45950a90b920bd7",
+    "apps/web/src/index.css": "5f80057be572e85ff6e7be4a55903fcd5d71a7e5",
+    "apps/web/src/lib/accessibilityAnnouncements.ts": "2357c4a2413bac648c6c593f4bd4cbe58aa6d113",
+    "apps/web/src/lib/visibleAnimation.ts": "02ad11d2ec7aa7c3a8d9c0281ef33625d7cb2c13",
+    "apps/web/src/lib/windowControlsOverlay.ts": "9b2e90e6a754f7c335086c36f3c709ffb7911700",
+    "packages/client-runtime/src/state/orchestrationV2Projection.ts": "96d35a999b5e94a15104f80ccd23b4169ed7d99f",
+    "packages/client-runtime/src/state/shellReducer.ts": "2ef7dea533f3cafa276b0992ff6c489591a61d0b",
+    "packages/contracts/src/agentFeedback.ts": "0840c8a4f89945cd16e2db48d55c1d2dd13ba2cb",
+    "packages/contracts/src/agentTools.ts": "542b65195c06d5a153d8c45eefd340d56c4c2591",
+    "packages/contracts/src/assistantCitations.ts": "96572a4bfa6560db216f5c6b9b6d9c44e1bfe03e",
+    "packages/contracts/src/auth.ts": "f995c27fb6a94bcc3fa1b2e9ce9d432006ade0a1",
+    "packages/contracts/src/baseSchemas.ts": "be27f15c58753e2d3354fff537bd932f6215a6ed",
+    "packages/contracts/src/chatAttachment.ts": "bc3e103d74aab0308841173e94dc448289655bbb",
+    "packages/contracts/src/checkpointDiff.ts": "84a4dad91615e0f7141a11bfeff301b2ee960e75",
+    "packages/contracts/src/composerContext.ts": "2389c407a7d0fbcfd743bdb9a1a4c01dfbd13353",
+    "packages/contracts/src/environment.ts": "0023f4090edffac895a0cbf55f7fb68310553444",
+    "packages/contracts/src/guestShare.ts": "715a837daeae3163c2abb5a6d28ba6a29d07afae",
+    "packages/contracts/src/issue.ts": "69d4d37ad2f464873bacd2ec96d531d9d5a97d3c",
+    "packages/contracts/src/model.ts": "dc4a99feb3df76e3df4a30278995f291f8758a66",
+    "packages/contracts/src/modelSelection.ts": "de133ea59a1e26a9d82978cafca349c2b75c64c7",
+    "packages/contracts/src/orchestrationProject.ts": "e060c7da8059e05df33e7a0e82adb72dabf94aba",
+    "packages/contracts/src/orchestrationV2.ts": "9cfd95370382260827845b337847d74ff76e9cb0",
+    "packages/contracts/src/orchestrationV2IdTable.ts": "3d4205be76ac596b71fc4d8ed33bdee18ea928c2",
+    "packages/contracts/src/project.ts": "b677e7e3b2c3793d6aa5b9e9030a5665b7a4eb7b",
+    "packages/contracts/src/providerInstance.ts": "7c23f04fa98846b0d376fb5dd463cc7ef0ce695c",
+    "packages/contracts/src/providerPolicy.ts": "5b4f92c2d7f830d094b7fe61517ba1e8c798e313",
+    "packages/contracts/src/providerRuntime.ts": "4769bfd7955c7e6fad74f9927916a48347ce97bc",
+    "packages/contracts/src/pullRequest.ts": "fcb6ddeed8b6bfc73ea64c18a5774ce1f0b77ed9",
+    "packages/contracts/src/scheduledTask.ts": "ba1f21c19c25af57c094d8e3fc764783e1fa1ddd",
+    "packages/contracts/src/secretRequest.ts": "699f85992d8ab9a0f586b6d05aeb8869c3b5de5e",
+    "packages/contracts/src/sourceControl.ts": "da8634c6d371f52d68eaa1a489f416f89ac189d7",
+    "packages/contracts/src/threadPullRequest.ts": "18d08232dc4fd55820948f7195732497b473f16c",
+    "packages/contracts/src/threadSearch.ts": "42c87ebb610cd33e73cd6abac041bba8c4e26622",
+    "packages/contracts/src/threadTags.ts": "ec6d8285c1aed8ff7e741e59d982765f1a6bcce8",
+    "packages/contracts/src/threadTitle.ts": "08f66bfb663ed61022dcdd6a99251c66fa78243c",
+    "packages/contracts/src/vcs.ts": "4d388ad8befa6295157fdf5bab01517dae52ee1f",
+    "packages/shared/src/orchestrationV2DedupedBodies.ts": "701ae1e8305565487d21cb1b5392e89486c98bc5",
+    "packages/shared/src/orchestrationV2Timeline.ts": "25806667c030f080bf705a9a75aeca37eeb7b0f8"
+  },
+  "shimmed": {
+    "apps/web/src/hooks/useSettings.ts": {
+      "upstreamBlob": "9cb27b4cc261114b79e7cc8453a3bdc9430b1bff",
+      "why": "Upstream client settings sync through the upstream server; the shell supplies the one value mirrored components read."
+    },
+    "apps/web/src/i18n/messages.ts": {
+      "upstreamBlob": "db08ab4941ceb5233386c8afd29ecaea7b374bc2",
+      "why": "Upstream resolver looks messages up in its translation cache; the shell ships English source strings."
+    },
+    "apps/web/src/lib/utils.ts": {
+      "upstreamBlob": "2202c44765303cb71f76c1ecbcef1d6ef5ed8dbd",
+      "why": "Upstream utils pull in the upstream contracts, i18n and draft store; the mirror only needs cn and platform checks."
+    },
+    "packages/client-runtime/src/threadPullRequests.ts": {
+      "upstreamBlob": "a87f5342fcb5635018db7285e58a2820d1140ada",
+      "why": "Upstream threadPullRequests binds source-control registries; CommonSwarm provides a pure Hermes-safe applyThreadPullRequestLinkUpdate shim."
+    },
+    "packages/contracts/src/secretReference.ts": {
+      "upstreamBlob": "4e03f8a6756881fe235fdfdeaaba728b4477d1e4",
+      "why": "Identical schema without the upstream vendor-name example comment flagged by OSS export hygiene."
+    }
+  },
+  "moduleShims": {
+    "gt-react": {
+      "local": "apps/web/src/upstream-shims/_modules/gt-react.tsx",
+      "why": "Upstream translation runtime fetches from a hosted service; CommonSwarm ships English strings in place."
+    }
+  },
+  "brandRewrites": {
+    "apps/web/src/hooks/useLocalStorage.ts": [
+      {
+        "from": "t3code:local_storage_change",
+        "to": "commonswarm:local_storage_change"
+      }
+    ],
+    "packages/contracts/src/agentTools.ts": [
+      {
+        "from": "is reserved for T3 Code.",
+        "to": "is reserved for CommonSwarm."
+      }
+    ],
+    "packages/contracts/src/auth.ts": [
+      {
+        "from": "\"t3code-peer-link\"",
+        "to": "\"commonswarm-peer-link\""
+      }
+    ],
+    "packages/contracts/src/guestShare.ts": [
+      {
+        "from": "Guest links need a running T3 Connect tunnel.",
+        "to": "Guest links require an active remote host tunnel."
+      }
+    ],
+    "packages/contracts/src/orchestrationV2.ts": [
+      {
+        "from": "[T3 Code: the agent in T3 thread ",
+        "to": "[CommonSwarm: the agent in thread "
+      },
+      {
+        "from": "[T3 Code: scheduled task ",
+        "to": "[CommonSwarm: scheduled task "
+      },
+      {
+        "from": "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]",
+        "to": "[CommonSwarm: this message came through host orchestration tools, not from the user typing in this chat.]"
+      }
+    ],
+    "packages/contracts/src/pullRequest.ts": [
+      {
+        "from": "No project in T3 Code is on ",
+        "to": "No project in CommonSwarm is on "
+      },
+      {
+        "from": " is not a project in T3 Code.",
+        "to": " is not a project in CommonSwarm."
+      }
+    ]
+  },
+  "orchestrationImportRewrites": {
+    "packages/client-runtime/src/state/orchestrationV2Projection.ts": [
+      {
+        "from": "\"../threadPullRequests.ts\"",
+        "to": "\"../../../shims/client-runtime/threadPullRequests.ts\""
+      },
+      {
+        "from": "\"@t3tools/contracts\"",
+        "to": "\"../../contracts/index.ts\""
+      },
+      {
+        "from": "\"@t3tools/shared/orchestrationV2DedupedBodies\"",
+        "to": "\"../../shared/orchestrationV2DedupedBodies.ts\""
+      },
+      {
+        "from": "\"@t3tools/shared/orchestrationV2Timeline\"",
+        "to": "\"../../shared/orchestrationV2Timeline.ts\""
+      }
+    ],
+    "packages/client-runtime/src/state/shellReducer.ts": [
+      {
+        "from": "\"@t3tools/contracts\"",
+        "to": "\"../../contracts/index.ts\""
+      }
+    ],
+    "packages/shared/src/orchestrationV2DedupedBodies.ts": [
+      {
+        "from": "\"@t3tools/contracts\"",
+        "to": "\"../contracts/index.ts\""
+      }
+    ],
+    "packages/shared/src/orchestrationV2Timeline.ts": [
+      {
+        "from": "\"@t3tools/contracts\"",
+        "to": "\"../contracts/index.ts\""
+      }
+    ]
+  },
+  "orchestrationCommentRewrites": [
+    {
+      "from": "T3 Connect",
+      "to": "remote host tunnel"
+    },
+    {
+      "from": "T3 Code",
+      "to": "CommonSwarm"
+    },
+    {
+      "from": "@t3tools/shared/",
+      "to": "shared/"
+    }
+  ],
+  "outputCssRewrites": [
+    {
+      "property": "--surface-grain",
+      "to": "none",
+      "why": "Upstream's grain texture is an SVG data URI with a nested url(). style.md has no texture, and the release validator reads the nested reference as a missing asset."
+    }
+  ]
+}

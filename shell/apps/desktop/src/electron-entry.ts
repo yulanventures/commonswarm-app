@@ -1,0 +1,346 @@
+/**
+ * Production Electron main-process entrypoint for CommonSwarm Desktop (Phase C packaging).
+ *
+ * Serves bundled static Web shell assets (`web-dist/`) strictly over the privileged
+ * `app://commonswarm` custom protocol (never `file://`), enforcing realpath confinement,
+ * HTTP security headers (`buildShellHttpSecurityHeaders`), and public-anon-key validation
+ * before calling `startDesktopApplication()`.
+ */
+import { existsSync } from "node:fs";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { extname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  buildShellHttpSecurityHeaders,
+  validatePublicShellConfig,
+  type PublicShellConfig,
+  type ValidatePublicShellConfigOptions,
+} from "../../../packages/contracts/src/index.ts";
+import { DESKTOP_APP_ORIGIN } from "./constants.ts";
+import { startDesktopApplication, type ElectronAppRuntimeLike } from "./main.ts";
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+export interface AppProtocolAssetResult {
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: Buffer;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function injectPublicConfigMeta(html: string, config: PublicShellConfig): string {
+  const tags: string[] = [];
+  if (!html.includes('name="commonswarm:url"')) {
+    tags.push(`<meta name="commonswarm:url" content="${escapeHtmlAttr(config.apiUrl)}" />`);
+  }
+  if (!html.includes('name="commonswarm:anon-key"')) {
+    tags.push(`<meta name="commonswarm:anon-key" content="${escapeHtmlAttr(config.anonKey)}" />`);
+  }
+  if (config.mcpOrigin && !html.includes('name="commonswarm:mcp-origin"')) {
+    tags.push(`<meta name="commonswarm:mcp-origin" content="${escapeHtmlAttr(config.mcpOrigin)}" />`);
+  }
+  if (tags.length === 0) return html;
+  const block = `    ${tags.join("\n    ")}\n`;
+  const closeHeadIdx = html.indexOf("</head>");
+  if (closeHeadIdx >= 0) {
+    return `${html.slice(0, closeHeadIdx)}${block}${html.slice(closeHeadIdx)}`;
+  }
+  return `${block}${html}`;
+}
+
+function isConfinedInside(candidate: string, root: string): boolean {
+  return candidate === root || candidate.startsWith(`${root}${sep}`);
+}
+
+/**
+ * Pure, testable static asset resolver for `app://commonswarm/*` protocol requests.
+ * Rejects non-GET/HEAD methods, foreign hosts, path traversal (`../`), and symlinks escaping `webDistDir`.
+ */
+export async function resolveAppProtocolAsset(input: {
+  readonly method: string;
+  readonly url: string;
+  readonly webDistDir: string;
+  readonly config: PublicShellConfig;
+}): Promise<AppProtocolAssetResult> {
+  const securityHeaders = buildShellHttpSecurityHeaders(input.config);
+  const method = input.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    return {
+      status: 405,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Method Not Allowed", "utf8"),
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(input.url);
+  } catch {
+    return {
+      status: 400,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Bad Request", "utf8"),
+    };
+  }
+
+  const expected = new URL(DESKTOP_APP_ORIGIN);
+  if (parsed.protocol !== expected.protocol || parsed.host !== expected.host) {
+    return {
+      status: 403,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Forbidden", "utf8"),
+    };
+  }
+
+  // Reject raw dot-segment traversal before WHATWG URL normalization hides `..` / `%2e%2e`.
+  const rawAfterOrigin = input.url.slice(DESKTOP_APP_ORIGIN.length).split(/[?#]/, 1)[0] ?? "";
+  if (/(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(rawAfterOrigin)) {
+    return {
+      status: 403,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Forbidden", "utf8"),
+    };
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {
+    return {
+      status: 400,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Bad Request", "utf8"),
+    };
+  }
+
+  if (decodedPath.includes("\0") || decodedPath.includes("\\")) {
+    return {
+      status: 400,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Bad Request", "utf8"),
+    };
+  }
+  const segments = decodedPath.split("/").filter((s) => s.length > 0);
+  if (segments.some((s) => s === "." || s === "..")) {
+    return {
+      status: 403,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Forbidden", "utf8"),
+    };
+  }
+
+  const canonicalRoot = await realpath(input.webDistDir);
+  const relPath = segments.join(sep);
+  let targetPath: string | null = null;
+
+  const tryFile = async (candidate: string): Promise<string | null> => {
+    if (!isConfinedInside(candidate, canonicalRoot)) return null;
+    const st = await lstat(candidate).catch(() => null);
+    if (!st) return null;
+    const resolved = await realpath(candidate).catch(() => null);
+    if (!resolved || !isConfinedInside(resolved, canonicalRoot)) return null;
+    const resolvedStat = await lstat(resolved).catch(() => null);
+    return resolvedStat && resolvedStat.isFile() ? resolved : null;
+  };
+
+  if (relPath.length > 0) {
+    targetPath = await tryFile(resolve(canonicalRoot, relPath));
+  }
+  if (!targetPath && !extname(decodedPath)) {
+    targetPath = await tryFile(join(canonicalRoot, "index.html"));
+  }
+
+  if (!targetPath) {
+    return {
+      status: 404,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      body: Buffer.from("Not Found", "utf8"),
+    };
+  }
+
+  const rawBody = method === "HEAD" ? Buffer.alloc(0) : await readFile(targetPath);
+  const isIndexHtml = targetPath.endsWith("index.html");
+  const body =
+    method === "GET" && isIndexHtml
+      ? Buffer.from(injectPublicConfigMeta(rawBody.toString("utf8"), input.config), "utf8")
+      : rawBody;
+  const contentType = CONTENT_TYPES[extname(targetPath).toLowerCase()] ?? "application/octet-stream";
+  return {
+    status: 200,
+    headers: {
+      ...securityHeaders,
+      "Content-Type": contentType,
+      "Cache-Control": isIndexHtml ? "no-store" : "public, max-age=31536000, immutable",
+    },
+    body,
+  };
+}
+
+interface DynamicElectronModule {
+  app: ElectronAppRuntimeLike["app"] & {
+    whenReady(): Promise<void>;
+  };
+  BrowserWindow: new (options: {
+    width: number;
+    height: number;
+    webPreferences: unknown;
+  }) => ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]>;
+  ipcMain: ElectronAppRuntimeLike["ipcMain"];
+  safeStorage: ElectronAppRuntimeLike["safeStorage"];
+  session: {
+    defaultSession: ElectronAppRuntimeLike["session"];
+  };
+  shell: ElectronAppRuntimeLike["shell"];
+  dialog: ElectronAppRuntimeLike["dialog"];
+  protocol: {
+    registerSchemesAsPrivileged(
+      schemes: Array<{
+        scheme: string;
+        privileges: { standard: boolean; secure: boolean; supportFetchAPI: boolean; corsEnabled: boolean };
+      }>,
+    ): void;
+    handle(
+      scheme: string,
+      handler: (request: { method: string; url: string }) => Promise<Response>,
+    ): void;
+  };
+}
+
+async function readBundledPublicConfig(
+  candidatePaths: readonly string[],
+): Promise<{ readonly apiUrl?: unknown; readonly anonKey?: unknown; readonly mcpOrigin?: unknown } | null> {
+  for (const candidate of candidatePaths) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const parsed = JSON.parse(await readFile(candidate, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        return {
+          apiUrl: rec.apiUrl,
+          anonKey: rec.anonKey,
+          mcpOrigin: rec.mcpOrigin,
+        };
+      }
+    } catch {
+      // Fall through to fail-closed validatePublicShellConfig if corrupt.
+    }
+  }
+  return null;
+}
+
+export async function launchElectronDesktop(options: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly webDistDir?: string;
+  readonly preloadPath?: string;
+  readonly publicConfigPath?: string;
+  readonly configOptions?: ValidatePublicShellConfigOptions;
+  readonly loadElectron?: () => Promise<DynamicElectronModule>;
+} = {}): Promise<void> {
+  const env = options.env ?? process.env;
+  const here = resolve(fileURLToPath(new URL(".", import.meta.url)));
+  const bundledConfig = await readBundledPublicConfig(
+    options.publicConfigPath
+      ? [options.publicConfigPath]
+      : [resolve(here, "public-config.json"), resolve(here, "..", "public-config.json")],
+  );
+  const validatedConfig = validatePublicShellConfig(
+    {
+      apiUrl: env.PUBLIC_SUPABASE_URL ?? bundledConfig?.apiUrl ?? "https://api.commonswarm.com",
+      anonKey: env.PUBLIC_SUPABASE_ANON_KEY ?? bundledConfig?.anonKey,
+      mcpOrigin: env.PUBLIC_MCP_ORIGIN ?? bundledConfig?.mcpOrigin ?? "https://mcp.commonswarm.com",
+    },
+    options.configOptions,
+  );
+
+  const loadElectron =
+    options.loadElectron ??
+    (async () => {
+      const specifier = "electron";
+      const mod = (await import(specifier)) as unknown as { default?: DynamicElectronModule } & DynamicElectronModule;
+      return (mod.default && typeof mod.default === "object" ? mod.default : mod) as DynamicElectronModule;
+    });
+  const electronMod = await loadElectron();
+
+  if (typeof electronMod.protocol?.registerSchemesAsPrivileged === "function") {
+    try {
+      electronMod.protocol.registerSchemesAsPrivileged([
+        {
+          scheme: "app",
+          privileges: {
+            standard: true,
+            secure: true,
+            supportFetchAPI: true,
+            corsEnabled: true,
+          },
+        },
+      ]);
+    } catch {
+      // If scheme was already registered synchronously by the wrapper before dynamic import, continue.
+    }
+  }
+
+  await electronMod.app.whenReady();
+
+  const sameDirWebDist = resolve(here, "web-dist");
+  const webDistDir = options.webDistDir ?? (existsSync(sameDirWebDist) ? sameDirWebDist : resolve(here, "..", "web-dist"));
+  const sameDirPreload = resolve(here, "preload-entry.cjs");
+  const preloadPath = options.preloadPath ?? (existsSync(sameDirPreload) ? sameDirPreload : resolve(here, "..", "src", "preload-entry.cjs"));
+
+  electronMod.protocol.handle("app", async (request) => {
+    const asset = await resolveAppProtocolAsset({
+      method: request.method,
+      url: request.url,
+      webDistDir,
+      config: validatedConfig,
+    });
+    return new Response(new Uint8Array(asset.body), {
+      status: asset.status,
+      headers: asset.headers,
+    });
+  });
+
+  const runtime: ElectronAppRuntimeLike = {
+    app: electronMod.app,
+    ipcMain: electronMod.ipcMain,
+    shell: electronMod.shell,
+    dialog: electronMod.dialog,
+    safeStorage: electronMod.safeStorage,
+    session: electronMod.session.defaultSession,
+    createBrowserWindow: (opts) => new electronMod.BrowserWindow(opts),
+  };
+
+  await startDesktopApplication({
+    electron: runtime,
+    config: validatedConfig,
+    configOptions: options.configOptions,
+    appUrl: `${DESKTOP_APP_ORIGIN}/index.html`,
+    preloadPath,
+    claimedHttpsCallbackUrl: env.CS_DESKTOP_CLAIMED_CALLBACK_URL?.trim() || null,
+  });
+}
+
+if (
+  typeof process !== "undefined" &&
+  process.env.CS_DESKTOP_NO_AUTO_LAUNCH !== "1" &&
+  ((Boolean(process.versions?.electron) && !process.env.CS_DESKTOP_LOADED_VIA_WRAPPER) ||
+    (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)))
+) {
+  void launchElectronDesktop();
+}

@@ -1,0 +1,366 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  SHELL_OPEN_SOURCE_ATTRIBUTION,
+  type ShellAccountRecord,
+  type ShellAuthProvider,
+} from "../../../../packages/contracts/src/index.ts";
+import { Avatar, Button } from "../kit/index.ts";
+import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
+import { useAppTheme } from "../theme/appearance.ts";
+import { HostPairingSection, type HostPairingControls } from "./HostPairingSection.tsx";
+
+export interface SettingsViewProps {
+  readonly accounts: readonly ShellAccountRecord[];
+  readonly activeAccount: ShellAccountRecord | null;
+  readonly onSwitchAccount?: (loginId: string) => Promise<void>;
+  readonly onSignOutAccount?: (loginId: string) => Promise<void>;
+  readonly onSignOutAll: () => Promise<void>;
+  readonly onAddAccount?: (provider: ShellAuthProvider) => void;
+  /** Owner control-key enrollment and host Ed25519 SAS pinning controls. */
+  readonly hostPairing?: HostPairingControls | null;
+}
+
+type SignOutConfirm =
+  | { readonly kind: "account"; readonly loginId: string; readonly label: string }
+  | { readonly kind: "all" };
+
+/**
+ * Settings surface built on style.md tokens and kit primitives.
+ * Manages signed-in accounts (switch, add, and calm inline-confirmed sign-out)
+ * and renders upstream open source notices.
+ */
+export function SettingsView({
+  accounts,
+  activeAccount,
+  onSwitchAccount,
+  onSignOutAccount,
+  onSignOutAll,
+  onAddAccount,
+  hostPairing = null,
+}: SettingsViewProps) {
+  const [confirm, setConfirm] = useState<SignOutConfirm | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const keepButtonRef = useRef<HTMLButtonElement>(null);
+  const signOutAllTriggerRef = useRef<HTMLButtonElement>(null);
+  const accountSignOutRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  // Drop confirmation if the targeted account leaves the list.
+  useEffect(() => {
+    if (confirm?.kind === "account" && !accounts.some((account) => account.loginId === confirm.loginId)) {
+      setConfirm(null);
+    }
+    if (confirm?.kind === "all" && accounts.length <= 1) {
+      setConfirm(null);
+    }
+  }, [confirm, accounts]);
+
+  // Move focus to the safe "Keep" choice when a sign-out confirmation opens.
+  useEffect(() => {
+    if (confirm) {
+      keepButtonRef.current?.focus();
+    }
+  }, [confirm]);
+
+  const cancelConfirm = (target: SignOutConfirm) => {
+    if (busyKey !== null) return;
+    setConfirm(null);
+    requestAnimationFrame(() => {
+      if (target.kind === "all") signOutAllTriggerRef.current?.focus();
+      else accountSignOutRefs.current.get(target.loginId)?.focus();
+    });
+  };
+
+  const handleSwitch = async (loginId: string) => {
+    if (!onSwitchAccount || busyKey !== null) return;
+    setBusyKey(`switch:${loginId}`);
+    setError(null);
+    try {
+      await onSwitchAccount(loginId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not switch account.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSignOutOne = async (loginId: string) => {
+    if (!onSignOutAccount || busyKey !== null) return;
+    setBusyKey(`signout:${loginId}`);
+    setError(null);
+    try {
+      await onSignOutAccount(loginId);
+      setConfirm(null);
+    } catch (err) {
+      setConfirm(null);
+      setError(err instanceof Error ? err.message : "Could not sign out.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSignOutAll = async () => {
+    if (busyKey !== null) return;
+    setBusyKey("signout:all");
+    setError(null);
+    try {
+      await onSignOutAll();
+      setConfirm(null);
+    } catch (err) {
+      setConfirm(null);
+      setError(err instanceof Error ? err.message : "Could not sign out all accounts.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const [theme, setTheme] = useAppTheme();
+  const busy = busyKey !== null;
+
+  return (
+    <div data-slot="settings" className="outline-none">
+      <div data-slot="settings-inner">
+        <section data-slot="settings-section" aria-label="Appearance">
+          <div data-slot="settings-section-head">
+            <h3 data-slot="settings-heading">Appearance</h3>
+            <div className="app-seg" role="group" aria-label="Theme" data-settings-theme="">
+              <button
+                type="button"
+                aria-pressed={theme === "dark"}
+                data-theme-choice="dark"
+                onClick={() => setTheme("dark")}
+              >
+                Dark
+              </button>
+              <button
+                type="button"
+                aria-pressed={theme === "light"}
+                data-theme-choice="light"
+                onClick={() => setTheme("light")}
+              >
+                Light
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section data-slot="settings-section" aria-label="Accounts">
+          <div data-slot="settings-section-head">
+            <h3 data-slot="settings-heading">
+              Accounts
+              <span data-slot="settings-count">{accounts.length}</span>
+            </h3>
+            {accounts.length > 1 ? (
+              <Button
+                ref={signOutAllTriggerRef}
+                tone="secondary"
+                size="xs"
+                disabled={busy}
+                aria-expanded={confirm?.kind === "all"}
+                data-settings-signout-all=""
+                onClick={() => {
+                  setError(null);
+                  setConfirm((current) => (current?.kind === "all" ? null : { kind: "all" }));
+                }}
+              >
+                Sign out all
+              </Button>
+            ) : null}
+          </div>
+
+          {error ? (
+            <p role="alert" data-slot="settings-error">
+              {error}
+            </p>
+          ) : null}
+
+          {confirm?.kind === "all" ? (
+            <div
+              data-slot="settings-confirm"
+              role="group"
+              aria-label="Confirm signing out all accounts"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  cancelConfirm(confirm);
+                }
+              }}
+            >
+              <span data-slot="settings-confirm-text">
+                Sign out all {accounts.length} accounts? Saved drafts for every account will be cleared.
+              </span>
+              <div data-slot="settings-confirm-actions">
+                <Button
+                  ref={keepButtonRef}
+                  tone="secondary"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => cancelConfirm(confirm)}
+                >
+                  Keep
+                </Button>
+                <Button
+                  tone="danger"
+                  size="xs"
+                  disabled={busy}
+                  data-settings-confirm-signout-all=""
+                  onClick={() => void handleSignOutAll()}
+                >
+                  {busyKey === "signout:all" ? "Signing out…" : "Sign out all"}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          <ul data-slot="account-rows" aria-label="Signed-in accounts">
+            {accounts.map((account) => {
+              const isActive = account.loginId === activeAccount?.loginId;
+              const isConfirming = confirm?.kind === "account" && confirm.loginId === account.loginId;
+              const secondary = account.email ?? account.userId.slice(0, 8);
+              const canSignOut = Boolean(onSignOutAccount) || accounts.length === 1;
+
+              return (
+                <li
+                  key={account.loginId}
+                  data-slot="account-row"
+                  data-login-id={account.loginId}
+                  data-confirming={isConfirming ? "" : undefined}
+                >
+                  <div data-slot="account-main">
+                    <Avatar id={account.userId} name={account.label} size="sm" />
+                    <div data-slot="account-body">
+                      <div data-slot="account-head">
+                        <span data-slot="account-label">{account.label}</span>
+                        {isActive ? <span data-slot="account-active">Active</span> : null}
+                      </div>
+                      <span data-slot="account-meta">{secondary}</span>
+                    </div>
+                  </div>
+
+                  <div data-slot="account-actions">
+                    {!isActive && onSwitchAccount ? (
+                      <Button
+                        tone="secondary"
+                        size="xs"
+                        disabled={busy}
+                        data-account-switch=""
+                        onClick={() => void handleSwitch(account.loginId)}
+                      >
+                        {busyKey === `switch:${account.loginId}` ? "Switching…" : "Switch"}
+                      </Button>
+                    ) : null}
+                    {canSignOut ? (
+                      <Button
+                        ref={(node) => {
+                          if (node) accountSignOutRefs.current.set(account.loginId, node);
+                          else accountSignOutRefs.current.delete(account.loginId);
+                        }}
+                        tone="quiet"
+                        size="xs"
+                        disabled={busy}
+                        aria-label={`Sign out ${account.label}`}
+                        aria-expanded={isConfirming}
+                        data-account-signout=""
+                        onClick={() => {
+                          setError(null);
+                          setConfirm((current) =>
+                            current?.kind === "account" && current.loginId === account.loginId
+                              ? null
+                              : { kind: "account", loginId: account.loginId, label: account.label },
+                          );
+                        }}
+                      >
+                        Sign out
+                      </Button>
+                    ) : null}
+                  </div>
+
+                  {isConfirming ? (
+                    <div
+                      data-slot="settings-confirm"
+                      role="group"
+                      aria-label={`Confirm signing out ${account.label}`}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          cancelConfirm(confirm);
+                        }
+                      }}
+                    >
+                      <span data-slot="settings-confirm-text">
+                        Sign out {account.label}? Saved drafts for this account will be cleared.
+                      </span>
+                      <div data-slot="settings-confirm-actions">
+                        <Button
+                          ref={keepButtonRef}
+                          tone="secondary"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => cancelConfirm(confirm)}
+                        >
+                          Keep
+                        </Button>
+                        <Button
+                          tone="danger"
+                          size="xs"
+                          disabled={busy}
+                          data-account-confirm-signout=""
+                          onClick={() =>
+                            void (onSignOutAccount ? handleSignOutOne(account.loginId) : handleSignOutAll())
+                          }
+                        >
+                          {busyKey === `signout:${account.loginId}` || busyKey === "signout:all"
+                            ? "Signing out…"
+                            : "Sign out"}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+
+          {onAddAccount ? (
+            <div data-slot="settings-add-account">
+              <Button
+                tone="secondary"
+                size="sm"
+                disabled={busy}
+                onClick={() => onAddAccount("github")}
+              >
+                <GitHubMark />
+                Add GitHub account
+              </Button>
+              <Button
+                tone="secondary"
+                size="sm"
+                disabled={busy}
+                onClick={() => onAddAccount("google")}
+              >
+                <GoogleMark />
+                Add Google account
+              </Button>
+            </div>
+          ) : null}
+        </section>
+
+        {hostPairing ? <HostPairingSection pairing={hostPairing} /> : null}
+
+        <section data-slot="settings-section" aria-label="Open source notices">
+          <div data-slot="settings-section-head">
+            <h3 data-slot="settings-heading">Open Source Notices</h3>
+          </div>
+          <div data-slot="settings-notice-card">
+            <p data-slot="settings-notice-body">{SHELL_OPEN_SOURCE_ATTRIBUTION.statement}</p>
+            <p data-slot="settings-notice-meta">{SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamCopyright}</p>
+            <p data-slot="settings-notice-mono">
+              {SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamLicense} ·{" "}
+              {SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamPinnedCommit.slice(0, 12)}
+            </p>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

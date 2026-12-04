@@ -1,0 +1,23 @@
+# Staging Caddy site block for isolated Milestone A1 Web shell (`shell/apps/web/dist`).
+# Served on a dedicated staging origin separate from live `commonswarm.com/app` until cutover.
+# Enforces `frame-ancestors 'none'` and `X-Frame-Options: DENY` via HTTP response headers.
+
+app.commonswarm.example {
+  root * /var/www/commonswarm
+
+  header {
+    Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data: https://api.commonswarm.com/storage/v1/object/sign/; connect-src 'self' https://api.commonswarm.com wss://api.commonswarm.com https://mcp.commonswarm.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'"
+    X-Frame-Options "DENY"
+    X-Content-Type-Options "nosniff"
+    Referrer-Policy "no-referrer"
+    Strict-Transport-Security "max-age=63072000; includeSubDomains"
+  }
+
+  @html {
+    path / /index.html
+  }
+  header @html Cache-Control "no-store"
+
+  try_files {path} /index.html
+  file_server
+}

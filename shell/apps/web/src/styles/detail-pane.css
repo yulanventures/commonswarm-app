@@ -1,0 +1,91 @@
+/*
+ * Shared style.md-aligned right-hand 3rd-column detail/inspector pane.
+ *
+ * Desktop (>= 900px): resizable flex rail whose left hairline drags smoothly and clamps against
+ * the center stage's minimum width so the middle column never crushes or overflows horizontally.
+ * Narrow viewports (< 900px): drag handle hides and presentation follows `data-mobile-mode`.
+ */
+
+[data-detail-pane] {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: var(--cs-detail-pane-width, var(--cs-detail-pane-default, var(--cs-spacing-details)));
+  max-width: max(
+    var(--cs-detail-pane-min, var(--cs-spacing-details)),
+    calc(100% - var(--cs-detail-pane-sibling-min, 360px))
+  );
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--cs-color-hairline);
+  background: var(--cs-color-raised);
+}
+
+[data-detail-pane][data-resizing] {
+  user-select: none;
+}
+
+/* 16px invisible pointer target straddling the left hairline; 2px visual rule appears on hover, drag, or focus. */
+[data-detail-pane-resize] {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -8px;
+  z-index: 2;
+  width: 16px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+[data-detail-pane-resize]::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 7px;
+  width: 2px;
+  background: transparent;
+  transition: background-color var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+[data-detail-pane-resize]:hover::after,
+[data-detail-pane][data-resizing] > [data-detail-pane-resize]::after {
+  background: var(--cs-color-border-strong);
+}
+
+[data-detail-pane-resize]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+[data-detail-pane-resize]:focus-visible::after {
+  background: var(--cs-color-accent);
+}
+
+@media (max-width: 899px) {
+  [data-detail-pane][data-mobile-mode="overlay"] {
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    width: auto;
+    max-width: none;
+    border-left: 0;
+  }
+
+  [data-detail-pane][data-mobile-mode="hide"] {
+    display: none;
+  }
+
+  [data-detail-pane][data-mobile-mode="stack"] {
+    width: auto;
+    max-width: none;
+    border-top: 1px solid var(--cs-color-hairline);
+    border-left: 0;
+  }
+
+  [data-detail-pane-resize] {
+    display: none;
+  }
+}

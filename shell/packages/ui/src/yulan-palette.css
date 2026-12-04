@@ -1,0 +1,168 @@
+/* Yulan Ventures official v2 palette (--yv-*).
+ * Canonical source: infrastructure/design/yulan-brand-palette/tokens.css
+ * No colours outside this file are added by the unified app style layer.
+ */
+
+:root {
+
+  /* Bright lime (attention / focus halo / Waiting on you / NOW dot) */
+  --yv-lime-50: #eef6d8;
+  --yv-lime-100: #e5ff80;
+  --yv-lime-400: #d6f25c;
+  --yv-lime-500: #c5e239;
+  --yv-lime: var(--yv-lime-400);
+  --yv-lime-hover: var(--yv-lime-100);
+  --yv-lime-pressed: var(--yv-lime-500);
+  --yv-lime-ink: #151b0a;
+
+  /* Bright sky */
+  --yv-sky-50: #f0f5ff;
+  --yv-sky-100: #e3ebfd;
+  --yv-sky-200: #9ec4ff;
+  --yv-sky-400: #8ab2ff;
+  --yv-sky-500: #78a0fa;
+  --yv-sky: var(--yv-sky-400);
+  --yv-sky-hover: var(--yv-sky-200);
+  --yv-sky-pressed: var(--yv-sky-500);
+  --yv-sky-ink: #10182a;
+  --yv-sky-link: #3d517f;
+
+  /* Olive / natural green */
+  --yv-green-50: #eef5df;
+  --yv-green-100: #dfeac6;
+  --yv-green-200: #cad9a6;
+  --yv-green-300: #aec17f;
+  --yv-green-400: #94a958;
+  --yv-green-500: #80963a;
+  --yv-green-600: #687e1f;
+  --yv-green-700: #55691c;
+  --yv-green-800: #3b4a17;
+  --yv-green-900: #151b0a;
+  --yv-green-950: #0f1408;
+
+  /* Cool metal greys */
+  --yv-white: #ffffff;
+  --yv-gray-50: #fafbfd;
+  --yv-gray-100: #dfe3e9;
+  --yv-gray-200: #d6dae0;
+  --yv-gray-300: #c5ccd6;
+  --yv-gray-400: #b4bbc4;
+  --yv-gray-500: #a6adb8;
+  --yv-gray-600: #777e88;
+  --yv-gray-700: #555c67;
+  --yv-gray-800: #343944;
+  --yv-gray-900: #252932;
+  --yv-gray-950: #0b0c0f;
+
+  --yv-panel: #111317;
+  --yv-panel-2: #101217;
+  --yv-line: #292c31;
+  --yv-muted: #969ba5;
+  --yv-text-on-dark: #f0f0ed;
+  --yv-off-white: var(--yv-gray-50);
+  --yv-black: var(--yv-gray-950);
+  --yv-off-black: var(--yv-gray-900);
+  --yv-ink: var(--yv-gray-950);
+
+  /* Earth */
+  --yv-earth-50: #f9f4ec;
+  --yv-earth-100: #f1e8db;
+  --yv-earth-200: #e3d5c2;
+  --yv-earth-300: #cebaa2;
+  --yv-earth-400: #b59d81;
+  --yv-earth-500: #8e755a;
+  --yv-earth-600: #6b533b;
+  --yv-earth-700: #503b28;
+  --yv-earth-800: #382719;
+  --yv-earth-900: #24170d;
+  --yv-earth-950: #160d06;
+  --yv-paper: var(--yv-earth-50);
+  --yv-tan: var(--yv-earth-200);
+  --yv-walnut: var(--yv-earth-700);
+  --yv-espresso: var(--yv-earth-900);
+
+  /* Muted supporting accents */
+  --yv-accent-muted-lime-tint: #d9e4ce;
+  --yv-accent-muted-lime: #c6cfb5;
+  --yv-accent-muted-lime-soft: #c3d985;
+  --yv-accent-muted-lime-shade: #7c8b6b;
+  --yv-accent-muted-sky-tint: #dee8fd;
+  --yv-accent-muted-sky: #8aa2d5;
+  --yv-accent-muted-sky-shade: #5d719b;
+  --yv-accent-muted-olive-tint: var(--yv-green-200);
+  --yv-accent-muted-olive: var(--yv-green-500);
+  --yv-accent-muted-olive-shade: var(--yv-green-600);
+  --yv-accent-muted-earth-tint: var(--yv-earth-200);
+  --yv-accent-muted-earth: var(--yv-earth-400);
+  --yv-accent-muted-earth-shade: var(--yv-earth-600);
+
+  /* Status */
+  --yv-danger: #d9483f;
+  --yv-danger-ink: #9c1b19;
+
+  /* Semantic defaults (dark-first for CommonSwarm /app; first paint is dark before JS runs) */
+  color-scheme: dark;
+  --yv-bg: var(--yv-gray-950);
+  --yv-surface: var(--yv-panel);
+  --yv-surface-raised: #14171c;
+  --yv-well: var(--yv-panel-2);
+  --yv-stage: var(--yv-gray-950);
+  --yv-ink: var(--yv-text-on-dark);
+  --yv-ink-secondary: var(--yv-gray-300);
+  --yv-ink-tertiary: var(--yv-muted);
+  --yv-btn-primary: var(--yv-lime-400);
+  --yv-btn-primary-hover: var(--yv-lime-hover);
+  --yv-btn-primary-pressed: var(--yv-lime-pressed);
+  --yv-btn-primary-ink: var(--yv-lime-ink);
+  --yv-btn-secondary: var(--yv-sky-400);
+  --yv-btn-secondary-hover: var(--yv-sky-hover);
+  --yv-btn-secondary-pressed: var(--yv-sky-pressed);
+  --yv-btn-secondary-ink: var(--yv-sky-ink);
+  --yv-highlight: var(--yv-lime-400);
+  --yv-highlight-alt: var(--yv-sky-400);
+  --yv-accent: var(--yv-lime-400);
+  --yv-accent-hover: var(--yv-lime-hover);
+  --yv-accent-pressed: var(--yv-lime-pressed);
+  --yv-accent-ink: var(--yv-lime-ink);
+  --yv-link: var(--yv-accent-muted-sky);
+  --yv-success: var(--yv-green-500);
+  --yv-success-text: var(--yv-accent-muted-lime-soft);
+  --yv-on-success: var(--yv-lime-ink);
+  --yv-on-primary: var(--yv-btn-primary-ink);
+  --yv-on-secondary: var(--yv-btn-secondary-ink);
+  --yv-ring: var(--yv-lime-400);
+  --yv-paper: var(--yv-earth-900);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --yv-bg: var(--yv-gray-50);
+  --yv-surface: var(--yv-gray-50);
+  --yv-surface-raised: var(--yv-white);
+  --yv-well: var(--yv-gray-100);
+  --yv-stage: var(--yv-gray-50);
+  --yv-ink: var(--yv-gray-950);
+  --yv-ink-secondary: #4a505b;
+  --yv-ink-tertiary: var(--yv-gray-700);
+  --yv-link: var(--yv-sky-link);
+  --yv-success-text: var(--yv-green-700);
+  --yv-paper: var(--yv-earth-50);
+}
+
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --yv-bg: var(--yv-gray-950);
+  --yv-surface: var(--yv-panel);
+  --yv-surface-raised: #14171c;
+  --yv-well: var(--yv-panel-2);
+  --yv-stage: var(--yv-gray-950);
+  --yv-ink: var(--yv-text-on-dark);
+  --yv-ink-secondary: var(--yv-gray-300);
+  --yv-ink-tertiary: var(--yv-muted);
+  --yv-link: var(--yv-accent-muted-sky);
+  --yv-success-text: var(--yv-accent-muted-lime-soft);
+  --yv-paper: var(--yv-earth-900);
+}

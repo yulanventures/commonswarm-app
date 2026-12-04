@@ -1,0 +1,210 @@
+/**
+ * Deno Edge Function entrypoint for `relay-auth`: mints short-lived (60s) ES256
+ * Relay Tickets for Owner/Workspace viewers and Ed25519-authenticated Host
+ * Producers, and serves public ES256 JWKS for stateless verification by host-relay
+ * and Host Broker.
+ *
+ * Security invariants:
+ * - Connects to Postgres solely under `SET LOCAL ROLE swarm_read` with narrow
+ *   SECURITY DEFINER RPCs; zero write privileges and zero service-role key.
+ * - Verifies human sessions live against GoTrue (`GET ${SUPABASE_URL}/auth/v1/user`).
+ * - Boots cleanly even when signing keys are not yet provisioned; fails closed
+ *   (503, Cache-Control: no-store) on every request when signing keys are missing
+ *   or malformed.
+ */
+import { createClient } from "npm:@supabase/supabase-js@2.110.8";
+import postgres from "npm:postgres@3.4.9";
+import { withDatabaseTls } from "../_shared/database-options.ts";
+import {
+  createRelayAuthHandler,
+  type GoTrueUserVerificationResult,
+  type HostProducerContext,
+  type OwnerTicketContextResult,
+  type RelayAuthStore,
+  type WorkspaceStatusContextResult,
+} from "./core.ts";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const databaseUrl =
+  Deno.env.get("SWARM_DATABASE_URL") ?? Deno.env.get("SUPABASE_DB_URL");
+const supabaseUrl = Deno.env.get("SUPABASE_URL");
+const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY");
+
+if (!databaseUrl || !supabaseUrl || !supabaseAnonKey) {
+  throw new Error(
+    "relay-auth function requires SWARM_DATABASE_URL/SUPABASE_DB_URL, SUPABASE_URL, and SUPABASE_ANON_KEY",
+  );
+}
+
+const authClient = createClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false,
+  },
+});
+
+const db = postgres(
+  databaseUrl,
+  withDatabaseTls(
+    {
+      max: 2,
+      prepare: false,
+      idle_timeout: 3,
+      connect_timeout: 10,
+    },
+    Deno.env.get("SWARM_DATABASE_TLS_CA_B64"),
+  ),
+);
+
+type Sql = postgres.TransactionSql<Record<string, unknown>>;
+
+async function setRelayReadTransaction(
+  tx: Sql,
+  claims?: { sub: string; role: "authenticated"; session_id: string },
+): Promise<void> {
+  if (claims !== undefined) {
+    await tx`
+      SELECT
+        set_config('role', 'swarm_read', true),
+        set_config('search_path', 'swarm_read, swarm, pg_catalog', true),
+        set_config('lock_timeout', '5s', true),
+        set_config('request.jwt.claims', ${JSON.stringify(claims)}, true)
+    `;
+    return;
+  }
+  await tx`
+    SELECT
+      set_config('role', 'swarm_read', true),
+      set_config('search_path', 'swarm_read, swarm, pg_catalog', true),
+      set_config('lock_timeout', '5s', true)
+  `;
+}
+
+function isUpstreamAuthUnavailable(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status === "number") {
+    return status >= 500 || status === 0;
+  }
+  const name = (err as { name?: unknown }).name;
+  return name === "AuthRetryableFetchError" || name === "AbortError" || name === "TypeError";
+}
+
+async function verifyGoTrueUserLive(
+  accessToken: string,
+): Promise<GoTrueUserVerificationResult> {
+  try {
+    const [
+      { data, error },
+      { data: claimsData, error: claimsError },
+    ] = await Promise.all([
+      authClient.auth.getUser(accessToken),
+      authClient.auth.getClaims(accessToken),
+    ]);
+    if (error || claimsError) {
+      if (isUpstreamAuthUnavailable(error) || isUpstreamAuthUnavailable(claimsError)) {
+        return { ok: false, reason: "unavailable" };
+      }
+      return { ok: false, reason: "unauthenticated" };
+    }
+    if (!data?.user || !claimsData?.claims) {
+      return { ok: false, reason: "unauthenticated" };
+    }
+    const userId = typeof data.user.id === "string" && UUID_RE.test(data.user.id)
+      ? data.user.id.toLowerCase()
+      : null;
+    const claimsSub = typeof claimsData.claims.sub === "string" && UUID_RE.test(claimsData.claims.sub)
+      ? claimsData.claims.sub.toLowerCase()
+      : null;
+    const sessionId = typeof claimsData.claims.session_id === "string" &&
+        UUID_RE.test(claimsData.claims.session_id)
+      ? claimsData.claims.session_id.toLowerCase()
+      : null;
+    if (userId === null || claimsSub === null || claimsSub !== userId || sessionId === null) {
+      return { ok: false, reason: "unauthenticated" };
+    }
+    return { ok: true, userId, sessionId };
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+}
+
+const store: RelayAuthStore = {
+  async getOwnerTicketContext(callerUserId, sessionId, target) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx, {
+        sub: callerUserId,
+        role: "authenticated",
+        session_id: sessionId,
+      });
+      const rows = await tx<{ ctx: OwnerTicketContextResult | null }[]>`
+        SELECT swarm_read.relay_owner_ticket_context(
+          ${target.bindingId}::uuid,
+          ${target.deviceId}::uuid
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async getWorkspaceStatusContext(workspaceId, auth) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      if (auth.kind === "user") {
+        await setRelayReadTransaction(tx, {
+          sub: auth.userId,
+          role: "authenticated",
+          session_id: auth.sessionId,
+        });
+        const rows = await tx<{ ctx: WorkspaceStatusContextResult | null }[]>`
+          SELECT swarm_read.relay_workspace_status_context(
+            ${workspaceId}::uuid,
+            NULL::bytea
+          ) AS ctx
+        `;
+        return rows[0]?.ctx ?? null;
+      }
+
+      await setRelayReadTransaction(tx);
+      const rows = await tx<{ ctx: WorkspaceStatusContextResult | null }[]>`
+        SELECT swarm_read.relay_workspace_status_context(
+          ${workspaceId}::uuid,
+          ${auth.tokenHash}::bytea
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async getHostProducerContext(deviceId, deviceGeneration) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const rows = await tx<{ ctx: HostProducerContext | null }[]>`
+        SELECT swarm_read.relay_host_producer_context(
+          ${deviceId}::uuid,
+          ${deviceGeneration}::bigint
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+};
+
+const handler = createRelayAuthHandler({
+  getEnv: (name) => Deno.env.get(name),
+  verifyGoTrueUser: verifyGoTrueUserLive,
+  store,
+});
+
+Deno.serve((request) =>
+  handler(request).catch(() =>
+    new Response(JSON.stringify({ error: "internal_error" }), {
+      status: 500,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    })
+  )
+);

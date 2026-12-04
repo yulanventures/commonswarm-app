@@ -1,0 +1,209 @@
+import { HashIcon, LockIcon } from "lucide-react";
+import { useState, type CSSProperties, type ReactNode } from "react";
+import {
+  computeWaitingCount,
+  workingAgentCount,
+  type AgentStatusIndicator,
+  type WorkspaceControllerState,
+  type WorkspaceOverview,
+} from "../../../../packages/runtime/src/index.ts";
+import {
+  AgentStatusInline,
+  Avatar,
+  Sidebar,
+  SidebarInset,
+  SidebarProvider,
+  SidebarRail,
+  SidebarTrigger,
+  TooltipProvider,
+  readStoredWidth,
+} from "../kit/index.ts";
+import { SECTION_TITLES, type ShellActions } from "./actions.ts";
+import { NavColumn } from "./NavColumn.tsx";
+import { PhoneTabBar } from "./PhoneTabBar.tsx";
+import { WorkspaceRail } from "./WorkspaceRail.tsx";
+
+export interface AppShellProps {
+  readonly state: WorkspaceControllerState;
+  readonly actions: ShellActions;
+  /** Invitations waiting for the signed-in person. */
+  readonly invitationCount: number;
+  /** Live owner engine requests mirrored into Waiting on you. */
+  readonly extraWaitingCount?: number;
+  /** Bound owner agent opened directly from AgentsView without an existing cloud DM row. */
+  readonly directAgent?: { readonly principalId: string; readonly name: string } | null;
+  /** Fresh, workspace-matched overview for live sections, or null when stale/off-section/failed. */
+  readonly liveOverview?: WorkspaceOverview | null;
+  /** Live agent status resolver for sidebar DM rows and DM stage header. */
+  readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
+  /** Returns a click handler jumping straight to an agent's active live thread, or null. */
+  readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
+  /** Controls at the right end of the stage header. */
+  readonly channelLead?: ReactNode;
+  readonly headerActions?: ReactNode;
+  /** A second pane to the right of the stage, for local execution. */
+  readonly aside?: ReactNode;
+  readonly children: ReactNode;
+}
+
+/**
+ * style.md sidebar width (rail plus navigation column). The upstream sidebar reads its width from
+ * this custom property on its wrapper and rewrites it there while the user drags the resize handle,
+ * so it has to start as an element style. (Never pass `data-slot` to an upstream primitive: the
+ * primitives find each other by it, and overriding it on this wrapper silently disabled resizing.) React applies it through the CSS object model, which
+ * `style-src 'self'` permits.
+ */
+const SHELL_GEOMETRY = {
+  "--sidebar-width": "var(--cs-spacing-sidebar)",
+  "--panel-animation-duration": "var(--cs-duration-dialog)",
+} as CSSProperties;
+
+const SIDEBAR_WIDTH_KEY = "commonswarm:shell:v1:sidebar-width";
+const SIDEBAR_RESIZE = { minWidth: 296, maxWidth: 480, storageKey: SIDEBAR_WIDTH_KEY } as const;
+const SIDEBAR_OPEN_KEY = "commonswarm:shell:v1:sidebar-open";
+
+function placeTitle(
+  state: WorkspaceControllerState,
+  agentStatusFor?: (principalId: string) => AgentStatusIndicator | null,
+  directAgent?: { readonly principalId: string; readonly name: string } | null,
+): { readonly glyph: ReactNode; readonly title: string; readonly agentStatus: AgentStatusIndicator | null } {
+  if (state.section !== "channels") return { glyph: null, title: SECTION_TITLES[state.section], agentStatus: null };
+  if (directAgent) {
+    const status = agentStatusFor?.(directAgent.principalId) ?? null;
+    return {
+      glyph: (
+        <Avatar id={directAgent.principalId} name={directAgent.name} size="sm" shape="tile" status={status} cutout="ground" />
+      ),
+      title: directAgent.name,
+      agentStatus: status,
+    };
+  }
+  const feed = state.activeFeed;
+  if (feed?.kind === "channel") {
+    const channel = state.channels.find((c) => c.channelId === feed.channelId);
+    const Glyph = channel?.isPrivate ? LockIcon : HashIcon;
+    return { glyph: <Glyph className="size-4 text-ink-muted" aria-hidden="true" />, title: channel?.name ?? "channel", agentStatus: null };
+  }
+  if (feed?.kind === "conversation") {
+    const conversation = state.conversations.find((c) => c.conversationId === feed.conversationId);
+    const peerAgentId = conversation?.peerAgentId ?? null;
+    const status = peerAgentId ? (agentStatusFor?.(peerAgentId) ?? null) : null;
+    return {
+      glyph: peerAgentId ? (
+        <Avatar id={peerAgentId} name={conversation?.title ?? "Agent"} size="sm" shape="tile" status={status} cutout="ground" />
+      ) : null,
+      title: conversation?.title ?? "Direct message",
+      agentStatus: status,
+    };
+  }
+  return { glyph: null, title: SECTION_TITLES.channels, agentStatus: null };
+}
+
+/**
+ * App frame: workspace rail and navigation column inside one upstream sidebar, then the stage.
+ * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
+ * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
+ */
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentStatusActionFor, channelLead, headerActions, aside, children }: AppShellProps) {
+  // Restore the width the person last dragged to; the upstream sidebar only writes it.
+  const [geometry] = useState<CSSProperties>(() => {
+    const stored = readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_RESIZE);
+    return stored === null ? SHELL_GEOMETRY : ({ ...SHELL_GEOMETRY, "--sidebar-width": `${stored}px` } as CSSProperties);
+  });
+  const account = state.activeAccount;
+  if (!account) return null;
+
+  const workspace = state.workspaces.find((w) => w.workspaceId === state.activeWorkspaceId) ?? null;
+  const waitingCount =
+    extraWaitingCount +
+    computeWaitingCount({
+      waitingAsksLoaded: state.waitingAsksLoaded,
+      waitingAsksTotal: state.waitingAsksTotal,
+      waitingAsksCount: state.waitingAsks.length,
+      waitingTodosLoaded: state.waitingTodosLoaded,
+      waitingTodosTotal: state.waitingTodosTotal,
+      waitingTodosCount: state.waitingTodos.length,
+      overview: state.overview,
+      todos: state.todos,
+      viewerUserId: account.userId,
+    });
+  const liveWorkingAgents = agentStatusFor
+    ? state.roster.filter((agent) => agentStatusFor(agent.principalId)?.kind === "working").length
+    : workingAgentCount(state.roster, liveOverview);
+  const place = placeTitle(state, agentStatusFor, directAgent);
+
+  return (
+    <TooltipProvider>
+      <SidebarProvider
+        storageKey={SIDEBAR_OPEN_KEY}
+        data-app-shell=""
+        data-panel-animations="true"
+        className="h-svh min-h-0"
+        style={geometry}
+      >
+        <Sidebar
+          aria-label="Navigation"
+          collapsible="offcanvas"
+          resizable={SIDEBAR_RESIZE}
+        >
+          <div className="flex min-h-0 flex-1">
+            <WorkspaceRail
+              workspaces={state.workspaces}
+              activeWorkspaceId={state.activeWorkspaceId}
+              accounts={state.accounts}
+              activeAccount={account}
+              actions={actions}
+            />
+            <NavColumn
+              workspaceName={workspace?.name ?? "CommonSwarm"}
+              section={state.section}
+              channels={state.channels}
+              conversations={state.conversations}
+              activeFeed={state.activeFeed}
+              waitingCount={waitingCount}
+              invitationCount={invitationCount}
+              // A count is shown only while overview or Stage 2 live beacons are fresh.
+              workingAgentCount={liveWorkingAgents}
+              {...(agentStatusFor ? { agentStatusFor } : {})}
+              {...(agentStatusActionFor ? { agentStatusActionFor } : {})}
+              connectionStatus={state.connectionStatus}
+              actions={actions}
+            />
+          </div>
+          <SidebarRail />
+        </Sidebar>
+
+        <SidebarInset className="h-svh min-h-0">
+          <header
+            data-slot="stage-header"
+            className="flex h-header shrink-0 items-center gap-2 border-hairline border-b px-3 md:px-pad-header"
+          >
+            <SidebarTrigger className="-ml-1 text-ink-secondary md:hidden" aria-label="Open navigation" />
+            {/* Focusable from code, so a page can move focus here when the control that had it is gone. */}
+            <h2 tabIndex={-1} data-stage-title="" className="flex min-w-0 items-center gap-2 font-semibold text-ink text-lg tracking-tight md:text-sm">
+              {place.glyph}
+              <span className="truncate">{place.title}</span>
+              <AgentStatusInline status={place.agentStatus} />
+            </h2>
+            {channelLead}
+            {headerActions ? <div className="ml-auto flex items-center gap-1.5">{headerActions}</div> : null}
+          </header>
+
+          <div className="relative flex min-h-0 min-w-0 flex-1">
+            <div data-slot="stage-body" className="cs-legacy flex min-h-0 min-w-0 flex-1 flex-col">
+              {state.error ? (
+                <div role="alert" data-slot="stage-alert" className="border-approval-border border-b bg-needs-you-surface px-pad-header py-2 text-needs-you-ink text-row">
+                  {state.error}
+                </div>
+              ) : null}
+              {children}
+            </div>
+            {aside}
+          </div>
+
+          <PhoneTabBar section={state.section} waitingCount={waitingCount} onSelect={actions.selectSection} />
+        </SidebarInset>
+      </SidebarProvider>
+    </TooltipProvider>
+  );
+}

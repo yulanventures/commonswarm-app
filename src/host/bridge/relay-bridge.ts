@@ -1,0 +1,1256 @@
+/**
+ * Untrusted network-facing Host Bridge (`cswarm-bridge`).
+ *
+ * Security invariants:
+ * - Zero engine access, zero `device_ed25519` private key, zero `broker_x25519` private key,
+ *   and zero filesystem access to `T3CODE_HOME` or Broker's `0700` state dir.
+ * - Connects outbound WSS to `wss://.../relay/v1` (strictly no query strings, no cookies,
+ *   no browser Origin), authenticates natively via the bounded `Authorization: Bearer <ticket>`
+ *   HTTP upgrade header (supporting 12+ active bindings & multiple control keys within the 16 KiB
+ *   upgrade cap), waits for `auth_ok` before transitioning to `connected` and draining queues,
+ *   and renews 60-second ES256 Producer Relay Tickets every ~45 seconds via `{ type: "reauth", ticket }`.
+ * - Enforces `<= 64 KiB` frame ceiling, `<= 48 KiB` base64 chunking, `<= 4` unacked chunk
+ *   sliding window deduplicated by `(stream_id, chunk_index)` across multiple viewers, and
+ *   `256 KiB` bounded per-connection send queue.
+ * - Independently validates Workspace-lane `AgentStatusBeacon` frames (exact 6 keys, 5-value enum)
+ *   before egress (defense-in-depth triple validation).
+ * - Forwards E2EE `secretRequest.respond` envelopes completely opaque between Relay and Broker,
+ *   always preserving the signed `command_id` on every `CommandAck` (success or rejection).
+ */
+import { randomUUID } from "node:crypto";
+import type { BrokerOutboundEvent, ViewerHelloResult } from "../broker/broker.js";
+import type { SignedHostTicketRequest } from "../broker/crypto.js";
+import { BrokerIpcClient } from "../broker/ipc.js";
+import type { ChatAttachmentRef } from "../engine-adapter/types.js";
+import {
+  BoundedSendQueue,
+  type DmImageChunkInput,
+  FramingLimitError,
+  MAX_AUTH_HEADER_BYTES,
+  MAX_WS_FRAME_BYTES,
+  UNAUTH_HANDSHAKE_DEADLINE_MS,
+  assertWsFrameWithinLimit,
+  encodeChunkedFrames,
+  validateWorkspaceBeaconFrame,
+} from "./framing.js";
+
+export const RELAY_PROTOCOL_VERSION = "cs-relay-v1" as const;
+export const DEFAULT_REAUTH_INTERVAL_MS = 45_000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
+export const DEFAULT_RECONNECT_BASE_MS = 500;
+export const DEFAULT_RECONNECT_MAX_MS = 30_000;
+
+export type BridgeConnectionState =
+  | "stopped"
+  | "disconnected"
+  | "connecting"
+  | "authenticating"
+  | "connected"
+  | "reconnecting";
+
+export interface BridgeStatus {
+  readonly state: BridgeConnectionState;
+  readonly relayUrl: string;
+  readonly reconnectAttempts: number;
+  readonly lastConnectedAt: string | null;
+  readonly lastError: string | null;
+  readonly queuedBytes: number;
+  readonly unackedChunks: number;
+  readonly ticketExpiresAtSec: number | null;
+  readonly droppedInvalidBeacons: number;
+}
+
+/** Minimal WebSocket surface satisfied by Node's native WebSocket and deterministic test doubles. */
+export interface RelayWebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: "open", listener: () => void): void;
+  addEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void;
+  addEventListener(type: "close", listener: (event: { readonly code?: number; readonly reason?: string }) => void): void;
+  addEventListener(type: "error", listener: (event: unknown) => void): void;
+}
+
+export interface RelayWebSocketConnectOptions {
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export type RelayWebSocketFactory = (
+  url: string,
+  options?: RelayWebSocketConnectOptions,
+) => RelayWebSocketLike;
+
+export type ProducerTicketFetcher = (signedRequest: SignedHostTicketRequest) => Promise<string>;
+
+export interface BrokerBridgeTransport {
+  connect(): Promise<void>;
+  close(): void;
+  onEvent(listener: (event: BrokerOutboundEvent) => void): () => void;
+  call<TResult = unknown>(method: string, params?: Record<string, unknown>): Promise<TResult>;
+}
+
+export interface RelayBridgeOptions {
+  readonly relayUrl: string;
+  readonly broker: BrokerBridgeTransport | string;
+  readonly fetchProducerTicket: ProducerTicketFetcher;
+  readonly webSocketFactory?: RelayWebSocketFactory;
+  readonly allowInsecureLocalhostWsForTests?: boolean;
+  readonly authTimeoutMs?: number;
+  readonly reauthIntervalMs?: number;
+  readonly reconnectBaseMs?: number;
+  readonly reconnectMaxMs?: number;
+  readonly maxQueueBytes?: number;
+  readonly maxUnackedChunks?: number;
+  readonly nowMs?: () => number;
+  readonly random?: () => number;
+  /** Test-only hook for P7(f) witness simulating a compromised Bridge dropping fence frames. */
+  readonly dropFenceFramesForTest?: boolean;
+}
+
+export function assertSafeRelayUrl(rawUrl: string, allowInsecureLocalhostWs = false): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new FramingLimitError("invalid_relay_url", `Malformed relay URL: ${rawUrl}`, 1008);
+  }
+  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+  if (parsed.protocol !== "wss:" && !(allowInsecureLocalhostWs && parsed.protocol === "ws:" && isLoopback)) {
+    throw new FramingLimitError(
+      "insecure_relay_url",
+      `Relay URL must use wss:// (got ${parsed.protocol}//${parsed.hostname}).`,
+      1008,
+    );
+  }
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    throw new FramingLimitError(
+      "relay_url_query_forbidden",
+      "Relay URL must not carry query strings or fragments.",
+      1008,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new FramingLimitError("relay_url_credentials_forbidden", "Relay URL must not carry embedded credentials.", 1008);
+  }
+  if (parsed.pathname !== "/relay/v1" && !parsed.pathname.startsWith("/relay/v1/")) {
+    throw new FramingLimitError(
+      "invalid_relay_path",
+      `Relay URL path must target /relay/v1 (got ${parsed.pathname}).`,
+      1008,
+    );
+  }
+  return parsed;
+}
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  baseMs = DEFAULT_RECONNECT_BASE_MS,
+  maxMs = DEFAULT_RECONNECT_MAX_MS,
+  random: () => number = Math.random,
+): number {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt - 1)));
+  const jitter = 0.5 + random() * 0.5;
+  return Math.max(10, Math.round(exp * jitter));
+}
+
+function defaultWebSocketFactory(
+  url: string,
+  options?: RelayWebSocketConnectOptions,
+): RelayWebSocketLike {
+  const WebSocketCtor = WebSocket as unknown as new (
+    url: string,
+    init?: { readonly headers?: Readonly<Record<string, string>> },
+  ) => RelayWebSocketLike;
+  return options?.headers ? new WebSocketCtor(url, { headers: options.headers }) : new WebSocketCtor(url);
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function hasForbiddenJsonKeys(obj: Record<string, unknown>): boolean {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (FORBIDDEN_JSON_KEYS.has(key)) return true;
+  }
+  return false;
+}
+
+function parseDmImageChunkPayload(params: {
+  readonly rawPayload: string;
+  readonly outerStreamId: string;
+  readonly outerBindingId: string;
+  readonly outerBindingEpoch: number;
+  readonly outerChunkIndex: number;
+  readonly outerChunkTotal: number;
+}): { readonly ok: true; readonly chunk: DmImageChunkInput } | { readonly ok: false; readonly code: string; readonly message: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(params.rawPayload);
+  } catch {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "Malformed dm_image_chunk JSON payload." };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk payload must be a JSON object." };
+  }
+  const inner = parsed as Record<string, unknown>;
+  if (hasForbiddenJsonKeys(inner)) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk payload contains forbidden keys." };
+  }
+  if (inner.type !== "dm_image_chunk") {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "Expected inner type 'dm_image_chunk'." };
+  }
+  if (typeof inner.upload_id !== "string" || inner.upload_id.length === 0 || inner.upload_id !== params.outerStreamId) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk upload_id is missing or mismatches stream_id." };
+  }
+  if (inner.stream_id !== undefined && inner.stream_id !== params.outerStreamId) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk stream_id mismatches outer stream_id." };
+  }
+  if (
+    typeof inner.binding_id !== "string" ||
+    inner.binding_id.toLowerCase() !== params.outerBindingId.toLowerCase()
+  ) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk binding_id mismatches outer frame." };
+  }
+  if (
+    typeof inner.binding_epoch !== "number" ||
+    !Number.isSafeInteger(inner.binding_epoch) ||
+    inner.binding_epoch !== params.outerBindingEpoch
+  ) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk binding_epoch mismatches outer frame." };
+  }
+  if (
+    typeof inner.chunk_index !== "number" ||
+    !Number.isSafeInteger(inner.chunk_index) ||
+    inner.chunk_index !== params.outerChunkIndex
+  ) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk chunk_index mismatches outer frame." };
+  }
+  if (
+    typeof inner.total_chunks !== "number" ||
+    !Number.isSafeInteger(inner.total_chunks) ||
+    inner.total_chunks !== params.outerChunkTotal
+  ) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk total_chunks mismatches outer frame." };
+  }
+  if (
+    typeof inner.total_bytes !== "number" ||
+    !Number.isSafeInteger(inner.total_bytes) ||
+    inner.total_bytes <= 0
+  ) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk total_bytes must be a positive integer." };
+  }
+  if (typeof inner.total_sha256 !== "string" || !SHA256_HEX_RE.test(inner.total_sha256)) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk total_sha256 must be 64 lowercase hex chars." };
+  }
+  if (
+    typeof inner.payload_b64 !== "string" ||
+    inner.payload_b64.length === 0 ||
+    !STRICT_BASE64_RE.test(inner.payload_b64)
+  ) {
+    return { ok: false, code: "invalid_dm_image_chunk", message: "dm_image_chunk payload_b64 must be non-empty valid base64." };
+  }
+
+  return {
+    ok: true,
+    chunk: {
+      type: "chunk_frame",
+      chunk_id: params.outerStreamId,
+      binding_id: params.outerBindingId,
+      binding_epoch: params.outerBindingEpoch,
+      payload_kind: "dm_image_upload",
+      chunk_index: params.outerChunkIndex,
+      total_chunks: params.outerChunkTotal,
+      total_bytes: inner.total_bytes,
+      total_sha256: inner.total_sha256,
+      data_base64: inner.payload_b64,
+    },
+  };
+}
+
+interface PendingOutboundChunk {
+  readonly frame: string;
+  readonly chunkKey: string;
+}
+
+export class RelayBridge {
+  private readonly relayUrl: string;
+  private readonly broker: BrokerBridgeTransport;
+  private readonly fetchProducerTicket: ProducerTicketFetcher;
+  private readonly webSocketFactory: RelayWebSocketFactory;
+  private readonly authTimeoutMs: number;
+  private readonly reauthIntervalMs: number;
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
+  private readonly nowMs: () => number;
+  private readonly random: () => number;
+  private readonly dropFenceFramesForTest: boolean;
+  private readonly sendQueue: BoundedSendQueue;
+  private readonly pendingChunks: PendingOutboundChunk[] = [];
+  private readonly maxPendingChunks = 320; // > 10 MiB at 36 KiB raw per chunk
+
+  private state: BridgeConnectionState = "stopped";
+  private ws: RelayWebSocketLike | null = null;
+  private unsubBroker: (() => void) | null = null;
+  private authTimer: ReturnType<typeof setTimeout> | null = null;
+  private reauthTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingAuthResolve: (() => void) | null = null;
+  private reconnectAttempts = 0;
+  private lastConnectedAt: string | null = null;
+  private lastError: string | null = null;
+  private ticketExpiresAtSec: number | null = null;
+  private deviceId: string | null = null;
+  private deviceGeneration = 1;
+  private droppedInvalidBeacons = 0;
+  private stopped = true;
+
+  constructor(options: RelayBridgeOptions) {
+    this.relayUrl = assertSafeRelayUrl(options.relayUrl, options.allowInsecureLocalhostWsForTests === true).toString();
+    this.broker = typeof options.broker === "string" ? new BrokerIpcClient(options.broker) : options.broker;
+    this.fetchProducerTicket = options.fetchProducerTicket;
+    this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
+    this.authTimeoutMs = options.authTimeoutMs ?? UNAUTH_HANDSHAKE_DEADLINE_MS;
+    this.reauthIntervalMs = options.reauthIntervalMs ?? DEFAULT_REAUTH_INTERVAL_MS;
+    this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
+    this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.random = options.random ?? Math.random;
+    this.dropFenceFramesForTest = options.dropFenceFramesForTest === true;
+    this.sendQueue = new BoundedSendQueue({
+      maxQueueBytes: options.maxQueueBytes,
+      maxUnackedChunks: options.maxUnackedChunks,
+    });
+  }
+
+  getStatus(): BridgeStatus {
+    return {
+      state: this.state,
+      relayUrl: this.relayUrl,
+      reconnectAttempts: this.reconnectAttempts,
+      lastConnectedAt: this.lastConnectedAt,
+      lastError: this.lastError,
+      queuedBytes: this.sendQueue.queuedBytes,
+      unackedChunks: this.sendQueue.unackedChunks,
+      ticketExpiresAtSec: this.ticketExpiresAtSec,
+      droppedInvalidBeacons: this.droppedInvalidBeacons,
+    };
+  }
+
+  async start(): Promise<void> {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.state = "connecting";
+    await this.broker.connect();
+    this.unsubBroker = this.broker.onEvent((event) => {
+      this.handleBrokerOutboundEvent(event);
+    });
+    await this.connectOnce();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.state = "stopped";
+    this.clearTimers();
+    this.pendingAuthResolve?.();
+    this.pendingAuthResolve = null;
+    this.unsubBroker?.();
+    this.unsubBroker = null;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      if (ws.readyState === 0 || ws.readyState === 1 || ws.readyState === 2) {
+        await new Promise<void>((resolveClose) => {
+          let finished = false;
+          const finish = () => {
+            if (!finished) {
+              finished = true;
+              clearTimeout(timer);
+              resolveClose();
+            }
+          };
+          const timer = setTimeout(finish, 250);
+          timer.unref?.();
+          try {
+            ws.addEventListener("close", finish);
+            ws.close(1000, "bridge_stopped");
+          } catch {
+            finish();
+          }
+        });
+      }
+    }
+    this.sendQueue.clear();
+    this.pendingChunks.length = 0;
+    this.broker.close();
+  }
+
+  private clearTimers(): void {
+    if (this.authTimer) {
+      clearTimeout(this.authTimer);
+      this.authTimer = null;
+    }
+    if (this.reauthTimer) {
+      clearTimeout(this.reauthTimer);
+      this.reauthTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private async fetchAndInstallProducerTicket(): Promise<string> {
+    const signedRequest = await this.broker.call<SignedHostTicketRequest>("get_signed_ticket_request", {
+      ttl_sec: 10,
+    });
+    this.deviceId = signedRequest.device_id;
+    this.deviceGeneration = signedRequest.device_generation;
+    const ticket = await this.fetchProducerTicket(signedRequest);
+    const verified = await this.broker.call<{ readonly expiresAtSec: number }>("submit_producer_ticket", {
+      ticket,
+    });
+    this.ticketExpiresAtSec = verified.expiresAtSec;
+    return ticket;
+  }
+
+  private async connectOnce(): Promise<void> {
+    if (this.stopped) return;
+    this.state = "connecting";
+    let ticket: string;
+    try {
+      ticket = await this.fetchAndInstallProducerTicket();
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.scheduleReconnect();
+      return;
+    }
+
+    const authHeader = `Bearer ${ticket}`;
+    if (Buffer.byteLength(authHeader, "utf8") > MAX_AUTH_HEADER_BYTES) {
+      this.lastError = `Producer Authorization header exceeds ${MAX_AUTH_HEADER_BYTES}-byte ceiling.`;
+      this.scheduleReconnect();
+      return;
+    }
+
+    const ws = this.webSocketFactory(this.relayUrl, {
+      headers: {
+        Authorization: authHeader,
+      },
+    });
+    this.ws = ws;
+
+    await new Promise<void>((resolveConn) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          if (this.authTimer) {
+            clearTimeout(this.authTimer);
+            this.authTimer = null;
+          }
+          if (this.pendingAuthResolve === done) {
+            this.pendingAuthResolve = null;
+          }
+          resolveConn();
+        }
+      };
+
+      this.pendingAuthResolve = done;
+
+      ws.addEventListener("open", () => {
+        if (this.stopped || this.ws !== ws) {
+          ws.close(1000);
+          done();
+          return;
+        }
+        // Native Authorization: Bearer upgrade is verified during HTTP handshake;
+        // wait for `auth_ok` from host-relay before transitioning to `connected` and draining queues.
+        this.state = "authenticating";
+        if (this.authTimeoutMs > 0) {
+          this.authTimer = setTimeout(() => {
+            if (this.ws === ws && this.state === "authenticating") {
+              this.lastError = "Relay auth_ok handshake timed out.";
+              try {
+                ws.close(4401, "auth_timeout");
+              } catch {
+                // ignore
+              }
+              done();
+            }
+          }, this.authTimeoutMs);
+          this.authTimer.unref?.();
+        }
+      });
+
+      ws.addEventListener("message", (event) => {
+        if (this.ws !== ws) return;
+        void this.handleRelayMessage(event.data, ws);
+      });
+
+      ws.addEventListener("close", (event) => {
+        if (this.ws === ws) {
+          this.ws = null;
+          this.clearTimers();
+          this.sendQueue.clear();
+          this.pendingChunks.length = 0;
+          if (!this.stopped) {
+            this.lastError = `Relay closed (${event.code ?? 1006}${event.reason ? `: ${event.reason}` : ""})`;
+            this.state = "disconnected";
+            this.scheduleReconnect();
+          }
+        }
+        done();
+      });
+
+      ws.addEventListener("error", () => {
+        this.lastError = "Relay WebSocket transport error.";
+        done();
+      });
+    });
+  }
+
+  private scheduleReauth(): void {
+    if (this.reauthTimer) clearTimeout(this.reauthTimer);
+    if (this.stopped || this.reauthIntervalMs <= 0) return;
+    this.reauthTimer = setTimeout(() => {
+      void this.renewTicket();
+    }, this.reauthIntervalMs);
+    this.reauthTimer.unref?.();
+  }
+
+  /** Manually or periodically renew the Producer Relay Ticket (`{ type: "reauth", ticket }`). */
+  async renewTicket(): Promise<boolean> {
+    if (this.stopped || !this.ws || this.state !== "connected") return false;
+    try {
+      const ticket = await this.fetchAndInstallProducerTicket();
+      const reauthFrame = JSON.stringify({ type: "reauth", ticket });
+      assertWsFrameWithinLimit(reauthFrame);
+      this.ws.send(reauthFrame);
+      this.scheduleReauth();
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.ws?.close(4401, "reauth_failed");
+      return false;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped) return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectAttempts += 1;
+    this.state = "reconnecting";
+    const delayMs = computeReconnectDelayMs(
+      this.reconnectAttempts,
+      this.reconnectBaseMs,
+      this.reconnectMaxMs,
+      this.random,
+    );
+    this.reconnectTimer = setTimeout(() => {
+      void this.connectOnce();
+    }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
+
+  /**
+   * Forward an outbound Broker event to `host-relay` while enforcing:
+   * - Workspace-lane closed-schema triple validation (drops any frame with extra keys or invalid state)
+   * - Hard `<= 64 KiB` WS frame cap (auto-chunks oversize Owner-lane snapshots into `<= 48 KiB` chunks)
+   * - Bounded `256 KiB` send queue and `<= 4` unacked chunks sliding window keyed by `(stream_id, chunk_index)`
+   */
+  handleBrokerOutboundEvent(event: BrokerOutboundEvent): void {
+    if (event.lane === "control") {
+      if (this.dropFenceFramesForTest) {
+        return;
+      }
+      // Exact cs-relay-v1 flat `fence_binding` schema accepted by `services/host-relay`.
+      const serialized = JSON.stringify({
+        type: "fence_binding",
+        binding_id: event.frame.binding_id,
+        binding_epoch: event.frame.binding_epoch,
+        reason: event.frame.reason,
+      });
+      this.enqueueAndDrain(serialized, false);
+      return;
+    }
+
+    if (event.lane === "workspace_status") {
+      const validated = validateWorkspaceBeaconFrame(event.frame);
+      if (!validated) {
+        this.droppedInvalidBeacons += 1;
+        return;
+      }
+      // Exact 6-key flat `agent_status_beacon` accepted by `services/host-relay`.
+      const serialized = JSON.stringify(validated);
+      this.enqueueAndDrain(serialized, false);
+      return;
+    }
+
+    const deviceId = this.deviceId ?? "00000000-0000-0000-0000-000000000000";
+
+    if (event.frame.type === "hello_ack") {
+      const helloId =
+        typeof event.frame.hello_id === "string" && event.frame.hello_id.length > 0
+          ? event.frame.hello_id
+          : undefined;
+      const helloAckWire = JSON.stringify({
+        type: "hello_ack",
+        lane: "owner",
+        device_id: deviceId,
+        device_generation: this.deviceGeneration,
+        binding_id: event.frame.binding_id,
+        binding_epoch: event.frame.binding_epoch,
+        ...(helloId !== undefined ? { hello_id: helloId, request_id: helloId } : {}),
+        payload: {
+          binding_id: event.frame.binding_id,
+          binding_epoch: event.frame.binding_epoch,
+          engine_seq: event.frame.engine_seq,
+          broker_time_ms: event.frame.broker_time_ms,
+          timestamp: event.frame.timestamp,
+          ...(helloId !== undefined ? { hello_id: helloId, request_id: helloId } : {}),
+        },
+      });
+      this.enqueueAndDrain(helloAckWire, false);
+      return;
+    }
+
+    // Owner lane: exact `cs-relay-v1` envelope (`ThreadSnapshot` | `ThreadDelta` | `PendingRequestResolved`)
+    // if <= 64 KiB, else split into `<= 48 KiB` base64 `ChunkFrame` packets.
+    const isNativeSnapshot =
+      event.frame.type === "orchestration_v2_schedules_snapshot" ||
+      ((event.frame.type === "orchestration_v2_shell_item" ||
+        event.frame.type === "orchestration_v2_thread_item") &&
+        event.frame.item.kind === "snapshot");
+    const wireType =
+      event.frame.type === "pending_request_resolved"
+        ? "PendingRequestResolved"
+        : isNativeSnapshot
+          ? "ThreadSnapshot"
+          : "ThreadDelta";
+    const direct = JSON.stringify({
+      type: wireType,
+      lane: "owner",
+      device_id: deviceId,
+      device_generation: this.deviceGeneration,
+      binding_id: event.frame.binding_id,
+      binding_epoch: event.frame.binding_epoch,
+      payload: event.frame,
+    });
+    if (Buffer.byteLength(direct, "utf8") <= MAX_WS_FRAME_BYTES) {
+      this.enqueueAndDrain(direct, false);
+      return;
+    }
+
+    this.enqueueChunkedOwnerPayload({
+      deviceId,
+      deviceGeneration: this.deviceGeneration,
+      bindingId: event.frame.binding_id,
+      bindingEpoch: event.frame.binding_epoch,
+      payloadKind: isNativeSnapshot ? "thread_snapshot" : "owner_envelope",
+      innerJson: JSON.stringify(event.frame),
+    });
+  }
+
+  private enqueueChunkedOwnerPayload(params: {
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly payloadKind: "thread_snapshot" | "owner_envelope";
+    readonly innerJson: string;
+  }): void {
+    const streamId = randomUUID();
+    const chunks = encodeChunkedFrames({
+      chunkId: streamId,
+      bindingId: params.bindingId,
+      bindingEpoch: params.bindingEpoch,
+      payloadKind: params.payloadKind,
+      data: params.innerJson,
+    });
+    for (const chunk of chunks) {
+      const serialized = JSON.stringify({
+        type: "ChunkFrame",
+        lane: "owner",
+        device_id: params.deviceId,
+        device_generation: params.deviceGeneration,
+        binding_id: params.bindingId,
+        binding_epoch: params.bindingEpoch,
+        stream_id: chunk.chunk_id,
+        chunk_index: chunk.chunk_index,
+        chunk_total: chunk.total_chunks,
+        encoding: "base64",
+        payload: chunk.data_base64,
+      });
+      assertWsFrameWithinLimit(serialized);
+      if (this.pendingChunks.length >= this.maxPendingChunks) {
+        this.lastError = "Pending chunk stream ceiling exceeded.";
+        this.ws?.close(1008, "backpressure_chunk_stream_full");
+        return;
+      }
+      this.pendingChunks.push({
+        frame: serialized,
+        chunkKey: `${chunk.chunk_id}:${chunk.chunk_index}`,
+      });
+    }
+    this.pumpPendingChunks();
+  }
+
+  private pumpPendingChunks(): void {
+    while (this.pendingChunks.length > 0 && this.sendQueue.unackedChunks < this.sendQueue.maxUnackedChunks) {
+      const next = this.pendingChunks[0]!;
+      const nextBytes = Buffer.byteLength(next.frame, "utf8");
+      if (this.sendQueue.queuedBytes + nextBytes > this.sendQueue.maxQueueBytes) {
+        break;
+      }
+      this.pendingChunks.shift();
+      this.enqueueAndDrain(next.frame, true, next.chunkKey);
+    }
+  }
+
+  private enqueueAndDrain(frame: string, isChunk: boolean, chunkKey?: string): void {
+    try {
+      this.sendQueue.enqueue(frame, isChunk, chunkKey);
+      this.drainSendQueue();
+    } catch (err) {
+      if (err instanceof FramingLimitError) {
+        this.lastError = err.message;
+        this.ws?.close(err.wsCloseCode, err.code);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  private drainSendQueue(): void {
+    if (!this.ws || this.state !== "connected" || this.ws.readyState !== 1) return;
+    while (this.sendQueue.canSendNext()) {
+      const next = this.sendQueue.dequeueNext();
+      if (!next) break;
+      assertWsFrameWithinLimit(next);
+      this.ws.send(next);
+    }
+  }
+
+  private async handleDmImageChunkUpload(params: {
+    readonly chunk: DmImageChunkInput;
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+    readonly requestId?: string;
+  }): Promise<void> {
+    const { chunk, deviceId, deviceGeneration } = params;
+    const streamId = chunk?.chunk_id ?? "";
+    const reqId = params.requestId ?? (streamId || undefined);
+    try {
+      const result = await this.broker.call<{
+        readonly complete: boolean;
+        readonly verifiedMime?: string;
+        readonly attachment?: ChatAttachmentRef;
+      }>("upload_dm_image_chunk", { chunk });
+      this.enqueueAndDrain(
+        JSON.stringify({
+          type: "ChunkAck",
+          lane: "owner",
+          device_id: deviceId,
+          device_generation: deviceGeneration,
+          binding_id: chunk?.binding_id ?? "-",
+          binding_epoch: chunk?.binding_epoch ?? 0,
+          payload: {
+            ...(reqId !== undefined ? { request_id: reqId } : {}),
+            stream_id: streamId,
+            chunk_index: chunk?.chunk_index,
+            complete: result.complete,
+            ...(result.attachment !== undefined ? { attachment: result.attachment } : {}),
+          },
+        }),
+        false,
+      );
+    } catch (err) {
+      const code = (err as { code?: string }).code ?? "upload_rejected";
+      const httpStatus = (err as { httpStatus?: number }).httpStatus ?? 403;
+      this.emitUploadRejectedAck({
+        deviceId,
+        deviceGeneration,
+        bindingId: chunk?.binding_id ?? "-",
+        bindingEpoch: chunk?.binding_epoch ?? 0,
+        streamId,
+        requestId: reqId,
+        code,
+        httpStatus,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private emitUploadRejectedAck(params: {
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly streamId: string;
+    readonly requestId?: string;
+    readonly code: string;
+    readonly httpStatus: number;
+    readonly message: string;
+  }): void {
+    const { deviceId, deviceGeneration, bindingId, bindingEpoch, streamId, code, httpStatus, message } = params;
+    const reqId = params.requestId ?? (streamId || undefined);
+    this.enqueueAndDrain(
+      JSON.stringify({
+        type: "CommandAck",
+        lane: "owner",
+        device_id: deviceId,
+        device_generation: deviceGeneration,
+        binding_id: bindingId,
+        binding_epoch: bindingEpoch,
+        payload: {
+          ...(streamId ? { command_id: streamId, upload_id: streamId, stream_id: streamId } : {}),
+          ...(reqId !== undefined ? { request_id: reqId } : {}),
+          ok: false,
+          error: { code, httpStatus, message },
+        },
+      }),
+      false,
+    );
+  }
+
+  private async handleRelayMessage(rawData: unknown, sourceWs: RelayWebSocketLike): Promise<void> {
+    const text =
+      typeof rawData === "string"
+        ? rawData
+        : rawData instanceof Uint8Array
+          ? Buffer.from(rawData).toString("utf8")
+          : rawData instanceof ArrayBuffer
+            ? Buffer.from(rawData).toString("utf8")
+            : String(rawData ?? "");
+
+    try {
+      assertWsFrameWithinLimit(text);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : "Frame exceeded 64 KiB.";
+      this.ws?.close(1009, "frame_too_large");
+      return;
+    }
+
+    let msg: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      msg = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "auth_ok": {
+        if (this.ws === sourceWs && (this.state === "authenticating" || this.state === "connecting")) {
+          if (this.authTimer) {
+            clearTimeout(this.authTimer);
+            this.authTimer = null;
+          }
+          this.state = "connected";
+          this.reconnectAttempts = 0;
+          this.lastConnectedAt = new Date(this.nowMs()).toISOString();
+          this.lastError = null;
+          this.scheduleReauth();
+          this.pumpPendingChunks();
+          this.drainSendQueue();
+          this.pendingAuthResolve?.();
+        }
+        return;
+      }
+      case "reauth_ok":
+      case "pong":
+      case "fence_ack": {
+        return;
+      }
+      case "ping": {
+        this.enqueueAndDrain(JSON.stringify({ type: "pong" }), false);
+        return;
+      }
+      case "hello": {
+        const bindingId = typeof msg.binding_id === "string" ? msg.binding_id : "";
+        const bindingEpoch =
+          typeof msg.binding_epoch === "number"
+            ? msg.binding_epoch
+            : bindingId === "-"
+              ? 0
+              : 1;
+        if (!bindingId) return;
+        const payloadObj =
+          msg.payload && typeof msg.payload === "object" && !Array.isArray(msg.payload)
+            ? (msg.payload as Record<string, unknown>)
+            : null;
+        const sinceSeq =
+          typeof payloadObj?.since_seq === "number"
+            ? payloadObj.since_seq
+            : typeof payloadObj?.last_engine_seq === "number"
+              ? payloadObj.last_engine_seq
+              : typeof msg.seq === "number"
+                ? msg.seq
+                : undefined;
+        const requestSnapshot = payloadObj?.request_snapshot === true;
+        const helloId =
+          typeof msg.hello_id === "string" && msg.hello_id.length > 0
+            ? msg.hello_id
+            : typeof payloadObj?.hello_id === "string" && payloadObj.hello_id.length > 0
+              ? payloadObj.hello_id
+              : typeof msg.request_id === "string" && msg.request_id.length > 0
+                ? msg.request_id
+                : typeof payloadObj?.request_id === "string" && payloadObj.request_id.length > 0
+                  ? payloadObj.request_id
+                  : undefined;
+        const threadId =
+          typeof payloadObj?.thread_id === "string" && payloadObj.thread_id.length > 0
+            ? payloadObj.thread_id
+            : undefined;
+        const deviceId =
+          typeof msg.device_id === "string"
+            ? msg.device_id
+            : this.deviceId ?? "00000000-0000-0000-0000-000000000000";
+        const deviceGeneration =
+          typeof msg.device_generation === "number" ? msg.device_generation : this.deviceGeneration;
+        try {
+          const res = await this.broker.call<ViewerHelloResult>("hello", {
+            binding_id: bindingId,
+            binding_epoch: bindingEpoch,
+            ...(sinceSeq !== undefined ? { since_seq: sinceSeq } : {}),
+            ...(requestSnapshot ? { request_snapshot: true } : {}),
+            ...(helloId !== undefined ? { hello_id: helloId } : {}),
+            ...(threadId !== undefined ? { thread_id: threadId } : {}),
+          });
+          if (!res.hello_ack_emitted) {
+            const ackHelloId = res.hello_id ?? helloId;
+            this.enqueueAndDrain(
+              JSON.stringify({
+                type: "hello_ack",
+                lane: "owner",
+                device_id: deviceId,
+                device_generation: deviceGeneration,
+                binding_id: res.binding_id,
+                binding_epoch: res.binding_epoch,
+                ...(ackHelloId !== undefined ? { hello_id: ackHelloId, request_id: ackHelloId } : {}),
+                payload: {
+                  binding_id: res.binding_id,
+                  binding_epoch: res.binding_epoch,
+                  engine_seq: res.engine_seq,
+                  broker_time_ms: res.broker_time_ms,
+                  timestamp: res.timestamp,
+                  ...(ackHelloId !== undefined ? { hello_id: ackHelloId, request_id: ackHelloId } : {}),
+                },
+              }),
+              false,
+            );
+          }
+        } catch {
+          // Unauthorized or stale-epoch hello is rejected silently without leaking host state.
+        }
+        return;
+      }
+      case "ChunkAck":
+      case "chunk_ack": {
+        const payloadObj =
+          msg.payload && typeof msg.payload === "object" && !Array.isArray(msg.payload)
+            ? (msg.payload as Record<string, unknown>)
+            : null;
+        const streamId =
+          typeof payloadObj?.stream_id === "string"
+            ? payloadObj.stream_id
+            : typeof msg.stream_id === "string"
+              ? msg.stream_id
+              : "";
+        const chunkIndex =
+          typeof payloadObj?.chunk_index === "number"
+            ? payloadObj.chunk_index
+            : typeof msg.chunk_index === "number"
+              ? msg.chunk_index
+              : -1;
+        if (!streamId || !Number.isSafeInteger(chunkIndex) || chunkIndex < 0) {
+          return;
+        }
+        const chunkKey = `${streamId}:${chunkIndex}`;
+        const released = this.sendQueue.ackChunk(chunkKey);
+        if (released) {
+          this.pumpPendingChunks();
+          this.drainSendQueue();
+        }
+        return;
+      }
+      case "OwnerCommand":
+      case "owner_command": {
+        const isWireEnvelope = msg.type === "OwnerCommand";
+        const payloadObj =
+          isWireEnvelope && msg.payload && typeof msg.payload === "object" && !Array.isArray(msg.payload)
+            ? (msg.payload as Record<string, unknown>)
+            : null;
+        const envelope = isWireEnvelope
+          ? (payloadObj && "envelope" in payloadObj ? payloadObj.envelope : msg.payload)
+          : msg.envelope;
+        const envelopeObj =
+          envelope && typeof envelope === "object" && !Array.isArray(envelope)
+            ? (envelope as Record<string, unknown>)
+            : null;
+        // ALWAYS preserve the exact signed `command_id` for correlation — never invent a random ID!
+        const signedCommandId =
+          typeof envelopeObj?.command_id === "string" && envelopeObj.command_id.length > 0
+            ? envelopeObj.command_id
+            : typeof payloadObj?.command_id === "string" && payloadObj.command_id.length > 0
+              ? payloadObj.command_id
+              : typeof msg.command_id === "string" && msg.command_id.length > 0
+                ? msg.command_id
+                : undefined;
+        const reqId =
+          signedCommandId ??
+          (typeof msg.request_id === "string" && msg.request_id.length > 0
+            ? msg.request_id
+            : typeof payloadObj?.request_id === "string" && payloadObj.request_id.length > 0
+              ? payloadObj.request_id
+              : undefined);
+        const replyBindingId =
+          typeof msg.binding_id === "string"
+            ? msg.binding_id
+            : typeof envelopeObj?.binding_id === "string"
+              ? envelopeObj.binding_id
+              : "-";
+        const replyBindingEpoch =
+          typeof msg.binding_epoch === "number"
+            ? msg.binding_epoch
+            : typeof envelopeObj?.binding_epoch === "number"
+              ? envelopeObj.binding_epoch
+              : replyBindingId === "-"
+                ? 0
+                : 1;
+        const deviceId =
+          typeof msg.device_id === "string"
+            ? msg.device_id
+            : this.deviceId ?? "00000000-0000-0000-0000-000000000000";
+        const deviceGeneration = typeof msg.device_generation === "number" ? msg.device_generation : this.deviceGeneration;
+        try {
+          // Forward completely opaque to Host Broker (Bridge never decrypts secretRequest.respond).
+          const ack = await this.broker.call<Record<string, unknown>>("dispatch_owner_command", {
+            envelope,
+          });
+          const resolvedCommandId =
+            signedCommandId ??
+            (typeof ack?.command_id === "string" && ack.command_id.length > 0 ? ack.command_id : undefined);
+          const commandAckEnvelope = {
+            type: "CommandAck",
+            lane: "owner",
+            device_id: deviceId,
+            device_generation: deviceGeneration,
+            binding_id: replyBindingId,
+            binding_epoch: replyBindingEpoch,
+            payload: {
+              ...(resolvedCommandId !== undefined ? { command_id: resolvedCommandId } : {}),
+              ...(reqId !== undefined ? { request_id: reqId } : resolvedCommandId !== undefined ? { request_id: resolvedCommandId } : {}),
+              ok: true,
+              ack,
+            },
+          };
+          const serializedAck = JSON.stringify(commandAckEnvelope);
+          if (Buffer.byteLength(serializedAck, "utf8") <= MAX_WS_FRAME_BYTES) {
+            this.enqueueAndDrain(serializedAck, false);
+          } else {
+            this.enqueueChunkedOwnerPayload({
+              deviceId,
+              deviceGeneration,
+              bindingId: replyBindingId,
+              bindingEpoch: replyBindingEpoch,
+              payloadKind: "owner_envelope",
+              innerJson: serializedAck,
+            });
+          }
+        } catch (err) {
+          const code = (err as { code?: string }).code ?? "broker_rejected";
+          const httpStatus = (err as { httpStatus?: number }).httpStatus ?? 403;
+          this.enqueueAndDrain(
+            JSON.stringify({
+              type: "CommandAck",
+              lane: "owner",
+              device_id: deviceId,
+              device_generation: deviceGeneration,
+              binding_id: replyBindingId,
+              binding_epoch: replyBindingEpoch,
+              payload: {
+                ...(signedCommandId !== undefined ? { command_id: signedCommandId } : {}),
+                ...(reqId !== undefined ? { request_id: reqId } : {}),
+                ok: false,
+                error: { code, httpStatus, message: err instanceof Error ? err.message : String(err) },
+              },
+            }),
+            false,
+          );
+        }
+        return;
+      }
+      case "teammate_turn": {
+        const turnObj =
+          msg.turn && typeof msg.turn === "object" && !Array.isArray(msg.turn)
+            ? (msg.turn as Record<string, unknown>)
+            : null;
+        const commandId = typeof turnObj?.command_id === "string" ? turnObj.command_id : undefined;
+        const reqId = typeof msg.request_id === "string" ? msg.request_id : commandId;
+        try {
+          const ack = await this.broker.call<Record<string, unknown>>("dispatch_teammate_turn", {
+            turn: msg.turn,
+          });
+          this.enqueueAndDrain(
+            JSON.stringify({
+              type: "command_ack",
+              ...(commandId !== undefined ? { command_id: commandId } : {}),
+              ...(reqId !== undefined ? { request_id: reqId } : {}),
+              ok: true,
+              ack,
+            }),
+            false,
+          );
+        } catch (err) {
+          const code = (err as { code?: string }).code ?? "broker_rejected";
+          const httpStatus = (err as { httpStatus?: number }).httpStatus ?? 403;
+          this.enqueueAndDrain(
+            JSON.stringify({
+              type: "command_ack",
+              ...(commandId !== undefined ? { command_id: commandId } : {}),
+              ...(reqId !== undefined ? { request_id: reqId } : {}),
+              ok: false,
+              error: { code, httpStatus, message: err instanceof Error ? err.message : String(err) },
+            }),
+            false,
+          );
+        }
+        return;
+      }
+      case "ChunkFrame": {
+        const rawKind = typeof msg.kind === "string" ? msg.kind : typeof msg.payload_kind === "string" ? msg.payload_kind : undefined;
+        if (rawKind !== undefined && rawKind !== "dm_image" && rawKind !== "dm_image_upload") {
+          return;
+        }
+        const streamId = typeof msg.stream_id === "string" ? msg.stream_id : "";
+        const chunkIndex = typeof msg.chunk_index === "number" ? msg.chunk_index : -1;
+        const chunkTotal = typeof msg.chunk_total === "number" ? msg.chunk_total : -1;
+        const bindingId = typeof msg.binding_id === "string" ? msg.binding_id : "";
+        const bindingEpoch = typeof msg.binding_epoch === "number" ? msg.binding_epoch : 0;
+        const encoding = typeof msg.encoding === "string" ? msg.encoding : undefined;
+        const payloadData = typeof msg.payload === "string" ? msg.payload : null;
+        const deviceId =
+          typeof msg.device_id === "string"
+            ? msg.device_id
+            : this.deviceId ?? "00000000-0000-0000-0000-000000000000";
+        const deviceGeneration =
+          typeof msg.device_generation === "number" ? msg.device_generation : this.deviceGeneration;
+        if (!streamId || !bindingId) {
+          return;
+        }
+        if (
+          !Number.isSafeInteger(chunkIndex) ||
+          chunkIndex < 0 ||
+          !Number.isSafeInteger(chunkTotal) ||
+          chunkTotal < 1 ||
+          chunkIndex >= chunkTotal ||
+          payloadData === null
+        ) {
+          this.emitUploadRejectedAck({
+            deviceId,
+            deviceGeneration,
+            bindingId,
+            bindingEpoch,
+            streamId,
+            requestId: streamId,
+            code: "invalid_dm_image_chunk",
+            httpStatus: 400,
+            message: "Invalid outer ChunkFrame indices or payload.",
+          });
+          return;
+        }
+
+        const isWrappedDmImageChunk =
+          encoding === "dm_image_chunk" ||
+          (encoding !== "base64" && payloadData.trimStart().startsWith("{"));
+
+        let chunk: DmImageChunkInput;
+        if (isWrappedDmImageChunk) {
+          const parsed = parseDmImageChunkPayload({
+            rawPayload: payloadData,
+            outerStreamId: streamId,
+            outerBindingId: bindingId,
+            outerBindingEpoch: bindingEpoch,
+            outerChunkIndex: chunkIndex,
+            outerChunkTotal: chunkTotal,
+          });
+          if (!parsed.ok) {
+            this.emitUploadRejectedAck({
+              deviceId,
+              deviceGeneration,
+              bindingId,
+              bindingEpoch,
+              streamId,
+              requestId: streamId,
+              code: parsed.code,
+              httpStatus: 400,
+              message: parsed.message,
+            });
+            return;
+          }
+          chunk = parsed.chunk;
+        } else if (encoding !== undefined && encoding !== "base64") {
+          this.emitUploadRejectedAck({
+            deviceId,
+            deviceGeneration,
+            bindingId,
+            bindingEpoch,
+            streamId,
+            requestId: streamId,
+            code: "invalid_dm_image_chunk",
+            httpStatus: 400,
+            message: `Unsupported ChunkFrame encoding: ${encoding}`,
+          });
+          return;
+        } else {
+          // Backwards-compatible raw base64 ChunkFrame (optional top-level total_bytes/total_sha256).
+          chunk = {
+            type: "ChunkFrame",
+            chunk_id: streamId,
+            binding_id: bindingId,
+            binding_epoch: bindingEpoch,
+            payload_kind: "dm_image",
+            chunk_index: chunkIndex,
+            total_chunks: chunkTotal,
+            ...(typeof msg.total_bytes === "number" ? { total_bytes: msg.total_bytes } : {}),
+            ...(typeof msg.total_sha256 === "string" ? { total_sha256: msg.total_sha256 } : {}),
+            data_base64: payloadData,
+          };
+        }
+
+        await this.handleDmImageChunkUpload({
+          chunk,
+          deviceId,
+          deviceGeneration,
+          requestId: streamId,
+        });
+        return;
+      }
+      case "dm_image_chunk": {
+        const chunk = msg.chunk as DmImageChunkInput;
+        const deviceId =
+          typeof msg.device_id === "string"
+            ? msg.device_id
+            : this.deviceId ?? "00000000-0000-0000-0000-000000000000";
+        const deviceGeneration =
+          typeof msg.device_generation === "number" ? msg.device_generation : this.deviceGeneration;
+        const reqId =
+          typeof msg.request_id === "string" && msg.request_id.length > 0
+            ? msg.request_id
+            : chunk?.chunk_id;
+        await this.handleDmImageChunkUpload({
+          chunk,
+          deviceId,
+          deviceGeneration,
+          requestId: reqId,
+        });
+        return;
+      }
+      default:
+        // Ignore unrecognized control frames rather than crashing or escalating.
+        return;
+    }
+  }
+}
