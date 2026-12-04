@@ -184,9 +184,15 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
       await buildWeb(compileEnv);
     }
 
+    const requirePublicConfig = options.requirePublicConfig ?? true;
     const buildMain =
       options.buildMain ?? ((opts) => buildDesktopMain(opts));
-    const built = await buildMain({ desktopRoot, env: compileEnv });
+    const built = await buildMain({ desktopRoot, env: compileEnv, requirePublicConfig });
+    if (requirePublicConfig && !built.publicConfigPath) {
+      throw new Error(
+        "Signed CommonSwarm Desktop builds require dist/public-config.json (set PUBLIC_SUPABASE_ANON_KEY with role=anon).",
+      );
+    }
     const webDistTarget = join(built.distDir, "web-dist");
     await rm(webDistTarget, { recursive: true, force: true });
     await cp(webDistSource, webDistTarget, { recursive: true });
@@ -203,9 +209,11 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
       });
     }
 
-    const effectiveSigningEnv = stagedEngineDir
-      ? { ...signingEnv, CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir }
-      : signingEnv;
+    const effectiveSigningEnv = {
+      ...signingEnv,
+      ...(requirePublicConfig ? { CS_DESKTOP_REQUIRE_PUBLIC_CONFIG: "1" } : {}),
+      ...(stagedEngineDir ? { CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir } : {}),
+    };
 
     const ebBin = options.electronBuilderBin ?? env.ELECTRON_BUILDER_BIN ?? "electron-builder";
     const ebArgs = options.electronBuilderArgs ?? [

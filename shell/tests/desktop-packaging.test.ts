@@ -10,6 +10,11 @@ import {
   FORBIDDEN_PACK_GLOBS,
 } from "../apps/desktop/electron-builder.config.mjs";
 import { auditPackedDesktopBundle } from "../apps/desktop/scripts/after-pack.mjs";
+import {
+  adhocSignAndVerifyMacAppBundle,
+  parseCodesignDisplayOutput,
+  planMacAdhocSignTargets,
+} from "../apps/desktop/scripts/adhoc-sign.mjs";
 import { buildAsarBufferFromFiles } from "../apps/desktop/scripts/asar-util.mjs";
 import { resolveNotarizeConfig, runNotarizeHook } from "../apps/desktop/scripts/notarize.mjs";
 import {
@@ -685,9 +690,10 @@ test("Phase C signed macOS release preflight fails closed on missing signing/not
       await mkdir(webDist, { recursive: true });
       await writeFile(join(webDist, "index.html"), "<!doctype html><div id='root'></div>");
     },
-    buildMain: async (opts: { env: Record<string, string> }) => {
+    buildMain: async (opts: { env: Record<string, string>; requirePublicConfig?: boolean }) => {
       seenMainEnv = opts.env;
-      return { distDir: mainDist };
+      assert.equal(opts.requirePublicConfig, true);
+      return { distDir: mainDist, publicConfigPath: join(mainDist, "public-config.json") };
     },
     electronBuilderBin: process.execPath,
     electronBuilderArgs: ["-e", sentinelScript, "0"],
@@ -714,7 +720,7 @@ test("Phase C signed macOS release preflight fails closed on missing signing/not
         platform: "darwin",
         webDistSource: webDist,
         env: fullEnv,
-        buildMain: async () => ({ distDir: mainDist }),
+        buildMain: async () => ({ distDir: mainDist, publicConfigPath: join(mainDist, "public-config.json") }),
         electronBuilderBin: process.execPath,
         electronBuilderArgs: ["-e", sentinelScript, "1"],
         stdout: { write: (chunk: string) => { capturedOutFail.push(chunk); return true; } },
@@ -1008,4 +1014,212 @@ test("Phase C desktop bundled public-config.json rejects service_role at build t
     await rm(join(DESKTOP_ROOT, "dist"), { recursive: true, force: true });
     await rm(join(DESKTOP_ROOT, "build"), { recursive: true, force: true });
   }
+});
+
+test("Packaged Electron builds fail closed when PUBLIC_SUPABASE_ANON_KEY / dist/public-config.json is missing", async (t) => {
+  const { buildDesktopMain } = await import("../apps/desktop/scripts/build.mjs");
+  const root = await mkdtemp(join(tmpdir(), "cs-desktop-req-pubcfg-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await assert.rejects(
+    () =>
+      buildDesktopMain({
+        desktopRoot: DESKTOP_ROOT,
+        requirePublicConfig: true,
+        env: { PATH: process.env.PATH ?? "" },
+      }),
+    /require PUBLIC_SUPABASE_ANON_KEY \(role: anon\)/,
+  );
+
+  await assert.rejects(
+    () =>
+      assembleUnsignedDesktopPackage({
+        desktopRoot: DESKTOP_ROOT,
+        webDistSource: join(root, "web"),
+        outDir: join(root, "out"),
+        useElectronBuilder: true,
+        env: { PATH: process.env.PATH ?? "" },
+      }),
+    /require PUBLIC_SUPABASE_ANON_KEY \(role: anon\)/,
+  );
+
+  // afterPack audit with requirePublicConfig=true rejects ASAR lacking dist/public-config.json,
+  // even when a sibling decoy .asar contains a valid dist/public-config.json!
+  const decoyDir = join(root, "decoy");
+  await mkdir(join(decoyDir, "resources"), { recursive: true });
+  await writeFile(
+    join(decoyDir, "resources", "app.asar"),
+    buildAsarBufferFromFiles({
+      "package.json": JSON.stringify({ name: "commonswarm", main: "dist/electron-entry.js" }),
+      "dist/electron-entry.js": "export {};\n",
+    }),
+  );
+  await writeFile(
+    join(decoyDir, "resources", "decoy.asar"),
+    buildAsarBufferFromFiles({
+      "dist/public-config.json": JSON.stringify({
+        apiUrl: "https://api.commonswarm.com",
+        anonKey: ANON_KEY,
+        mcpOrigin: "https://mcp.commonswarm.com",
+      }),
+    }),
+  );
+  await assert.rejects(
+    () => auditPackedDesktopBundle(decoyDir, { requirePublicConfig: true }),
+    /missing_public_config_in_asar:dist\/public-config\.json/,
+  );
+
+  // afterPack audit reuses build.mjs validator: rejects credential-bearing apiUrl/mcpOrigin,
+  // missing mcpOrigin, and malformed compact JWS shapes even when payload role is anon.
+  const anonPayloadPart = ANON_KEY.split(".")[1];
+  for (const [label, badConfig] of [
+    [
+      "credential-bearing apiUrl",
+      { apiUrl: "https://user:pass@api.commonswarm.com", anonKey: ANON_KEY, mcpOrigin: "https://mcp.commonswarm.com" },
+    ],
+    [
+      "credential-bearing mcpOrigin",
+      { apiUrl: "https://api.commonswarm.com", anonKey: ANON_KEY, mcpOrigin: "https://user:pass@mcp.commonswarm.com" },
+    ],
+    [
+      "missing mcpOrigin",
+      { apiUrl: "https://api.commonswarm.com", anonKey: ANON_KEY },
+    ],
+    [
+      "malformed compact JWS",
+      {
+        apiUrl: "https://api.commonswarm.com",
+        anonKey: `bad header!.${anonPayloadPart}.sig`,
+        mcpOrigin: "https://mcp.commonswarm.com",
+      },
+    ],
+  ] as const) {
+    const badCfgDir = join(root, `bad-cfg-${label.replaceAll(/[^a-z0-9]+/gi, "-")}`);
+    await mkdir(join(badCfgDir, "resources"), { recursive: true });
+    await writeFile(
+      join(badCfgDir, "resources", "app.asar"),
+      buildAsarBufferFromFiles({
+        "package.json": JSON.stringify({ name: "commonswarm", main: "dist/electron-entry.js" }),
+        "dist/electron-entry.js": "export {};\n",
+        "dist/public-config.json": JSON.stringify(badConfig),
+      }),
+    );
+    await assert.rejects(
+      () => auditPackedDesktopBundle(badCfgDir, { requirePublicConfig: true }),
+      /invalid_public_config:resources\/app\.asar!dist\/public-config\.json/,
+      `expected afterPack audit to reject ${label}`,
+    );
+  }
+
+  // afterPack audit with requirePublicConfig=true passes when valid role=anon public-config.json is in runtime app.asar
+  const validDir = join(root, "valid");
+  await mkdir(join(validDir, "resources"), { recursive: true });
+  await writeFile(
+    join(validDir, "resources", "app.asar"),
+    buildAsarBufferFromFiles({
+      "package.json": JSON.stringify({ name: "commonswarm", main: "dist/electron-entry.js" }),
+      "dist/electron-entry.js": "export {};\n",
+      "dist/public-config.json": JSON.stringify({
+        apiUrl: "https://api.commonswarm.com",
+        anonKey: ANON_KEY,
+        mcpOrigin: "https://mcp.commonswarm.com",
+      }),
+    }),
+  );
+  const ok = await auditPackedDesktopBundle(validDir, { requirePublicConfig: true });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.runtimeAppAsarPublicConfigValid, true);
+});
+
+test("macOS ad-hoc signing plans Frameworks-only inside-out targets, excludes Resources/engine, rejects symlink escapes, and enforces bound Info.plist", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cs-desktop-adhoc-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. parseCodesignDisplayOutput accepts valid ad-hoc signature and rejects unbound/unsealed/wrong-id signatures
+  const validDisplay = [
+    "Executable=/tmp/CommonSwarm.app/Contents/MacOS/CommonSwarm",
+    "Identifier=com.commonswarm.desktop",
+    "Format=app bundle with Mach-O thin (arm64)",
+    "Signature=adhoc",
+    "Info.plist entries=31",
+    "Sealed Resources version=2 rules=13 files=11",
+  ].join("\n");
+  assert.deepEqual(parseCodesignDisplayOutput(validDisplay), {
+    identifier: "com.commonswarm.desktop",
+    signature: "adhoc",
+    infoPlistEntries: 31,
+    sealedResourcesFiles: 11,
+  });
+
+  assert.throws(
+    () => parseCodesignDisplayOutput(validDisplay.replace("Identifier=com.commonswarm.desktop", "Identifier=Electron")),
+    /expected Identifier=com\.commonswarm\.desktop/,
+  );
+  assert.throws(
+    () => parseCodesignDisplayOutput(validDisplay.replace("Info.plist entries=31", "Info.plist=not bound")),
+    /Info\.plist is not bound/,
+  );
+  assert.throws(
+    () => parseCodesignDisplayOutput(validDisplay.replace("Sealed Resources version=2 rules=13 files=11", "Sealed Resources=none")),
+    /Sealed Resources are missing/,
+  );
+
+  // 2. planMacAdhocSignTargets orders nested Mach-Os deepest-first -> frameworks -> helper apps -> outer .app
+  //    and NEVER includes Mach-O files under Contents/Resources/engine/**
+  const macho64Header = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00, 0x00, 0x00]);
+  const appDir = join(root, "CommonSwarm.app");
+  const fwVersionsA = join(appDir, "Contents", "Frameworks", "Electron Framework.framework", "Versions", "A");
+  const fwHelpers = join(fwVersionsA, "Helpers");
+  const helperApp = join(appDir, "Contents", "Frameworks", "CommonSwarm Helper.app");
+  const engineBinDir = join(appDir, "Contents", "Resources", "engine", "node_modules", "native");
+  await mkdir(fwHelpers, { recursive: true });
+  await mkdir(join(helperApp, "Contents", "MacOS"), { recursive: true });
+  await mkdir(engineBinDir, { recursive: true });
+
+  const helperBin = join(fwHelpers, "app_shim_loader");
+  const fwMainBin = join(fwVersionsA, "Electron Framework");
+  const helperAppBin = join(helperApp, "Contents", "MacOS", "CommonSwarm Helper");
+  const engineMachO = join(engineBinDir, "addon.node");
+  await writeFile(helperBin, macho64Header);
+  await writeFile(fwMainBin, macho64Header);
+  await writeFile(helperAppBin, macho64Header);
+  await writeFile(engineMachO, macho64Header);
+
+  const plan = await planMacAdhocSignTargets(appDir);
+  const canonicalHelperBin = join(plan.canonicalAppRoot, "Contents", "Frameworks", "Electron Framework.framework", "Versions", "A", "Helpers", "app_shim_loader");
+  const canonicalFwMainBin = join(plan.canonicalAppRoot, "Contents", "Frameworks", "Electron Framework.framework", "Versions", "A", "Electron Framework");
+  const canonicalFw = join(plan.canonicalAppRoot, "Contents", "Frameworks", "Electron Framework.framework");
+  const canonicalHelperApp = join(plan.canonicalAppRoot, "Contents", "Frameworks", "CommonSwarm Helper.app");
+  assert.ok(plan.orderedTargets.indexOf(canonicalHelperBin) >= 0);
+  assert.ok(plan.orderedTargets.indexOf(canonicalHelperBin) < plan.orderedTargets.indexOf(canonicalFwMainBin));
+  assert.ok(plan.orderedTargets.indexOf(canonicalFwMainBin) < plan.orderedTargets.indexOf(canonicalFw));
+  assert.ok(plan.orderedTargets.indexOf(canonicalFw) < plan.orderedTargets.indexOf(canonicalHelperApp));
+  assert.equal(plan.orderedTargets.at(-1), plan.canonicalAppRoot);
+  assert.equal(
+    plan.orderedTargets.some((target) => target.includes("Contents/Resources/engine")),
+    false,
+    "ad-hoc signing must never mutate Mach-O binaries inside Contents/Resources/engine",
+  );
+
+  // 3. adhocSignAndVerifyMacAppBundle invokes codesign inside-out, verifies --deep --strict, and parses -dv
+  const seenCalls: string[][] = [];
+  const signed = await adhocSignAndVerifyMacAppBundle(appDir, {
+    expectedAppId: "com.commonswarm.desktop",
+    execCodesign: (args: string[]) => {
+      seenCalls.push(args);
+      if (args[0] === "-dv") return { stdout: "", stderr: validDisplay };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(signed.ok, true);
+  assert.equal(signed.identifier, "com.commonswarm.desktop");
+  assert.equal(signed.infoPlistEntries, 31);
+  assert.equal(seenCalls.some((c) => c.includes("--deep") && c.includes("--sign")), false, "must not pass --deep to codesign --sign");
+  assert.ok(seenCalls.some((c) => c[0] === "--verify" && c.includes("--deep") && c.includes("--strict")));
+
+  // 4. Symlink escaping Contents/Frameworks fails closed
+  const outside = join(root, "outside.dylib");
+  await writeFile(outside, macho64Header);
+  await symlink(outside, join(fwHelpers, "escape.dylib"));
+  await assert.rejects(() => planMacAdhocSignTargets(appDir), /symlink escape/);
 });

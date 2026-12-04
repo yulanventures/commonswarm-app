@@ -42,7 +42,19 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
   }
 
   // 2. Compile desktop main entry (`dist/electron-entry.js`) and preload (`dist/preload-entry.cjs`).
-  const built = await buildDesktopMain({ desktopRoot, ...(options.env ? { env: options.env } : {}) });
+  // Real Electron packaging (`--electron-builder`) MUST fail closed unless a validated role=anon
+  // `dist/public-config.json` is bundled into `app.asar` so the packaged app cannot crash on boot.
+  const requirePublicConfig = options.requirePublicConfig ?? Boolean(options.useElectronBuilder);
+  const built = await buildDesktopMain({
+    desktopRoot,
+    requirePublicConfig,
+    ...(options.env ? { env: options.env } : {}),
+  });
+  if (requirePublicConfig && !built.publicConfigPath) {
+    throw new Error(
+      "Packaged CommonSwarm Desktop builds require dist/public-config.json (set PUBLIC_SUPABASE_ANON_KEY with role=anon).",
+    );
+  }
 
   // Copy built renderer bundle cleanly into `shell/apps/desktop/dist/web-dist/`.
   const webDistTarget = join(built.distDir, "web-dist");
@@ -98,6 +110,7 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
         ...process.env,
         CS_DESKTOP_SIGN: "0",
         CS_DESKTOP_NOTARIZE: "0",
+        ...(requirePublicConfig ? { CS_DESKTOP_REQUIRE_PUBLIC_CONFIG: "1" } : {}),
         ...(stagedEngineDir ? { CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir } : {}),
       },
     });
@@ -129,7 +142,7 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
   }
 
   // 5. Run the real `afterPack` security audit on the assembled `packed/` directory (including `app.asar` and `resources/engine`).
-  const audit = await auditPackedDesktopBundle(packedDir);
+  const audit = await auditPackedDesktopBundle(packedDir, { requirePublicConfig });
 
   return {
     mode: "stage-asar",
@@ -149,6 +162,7 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2);
   const useElectronBuilder = argv.includes("--electron-builder");
+  const requirePublicConfig = argv.includes("--require-public-config") || useElectronBuilder;
   const dirOnly = argv.includes("--dir");
   const platformFlag = argv.includes("--linux") ? "--linux" : argv.includes("--mac") ? "--mac" : undefined;
   const evIdx = argv.indexOf("--electron-version");
@@ -158,6 +172,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 
   const result = await assembleUnsignedDesktopPackage({
     useElectronBuilder,
+    requirePublicConfig,
     dirOnly,
     platformFlag,
     electronVersion,

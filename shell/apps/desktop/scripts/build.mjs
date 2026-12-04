@@ -107,11 +107,12 @@ function parseValidatedHttpsOrigin(label, raw) {
   return parsed.origin;
 }
 
-function resolveValidatedPublicConfigForBundle(env = process.env) {
-  const anonKey = (env.PUBLIC_SUPABASE_ANON_KEY ?? env.VITE_PUBLIC_SUPABASE_ANON_KEY ?? "").trim();
-  if (!anonKey) return null;
-
-  if (!JWT_RE.test(anonKey)) {
+export function validateBundledPublicConfigObject(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Bundled public-config.json must be a JSON object.");
+  }
+  const anonKey = typeof raw.anonKey === "string" ? raw.anonKey.trim() : "";
+  if (!anonKey || !JWT_RE.test(anonKey)) {
     throw new Error("PUBLIC_SUPABASE_ANON_KEY must be a valid public JWT.");
   }
   const parts = anonKey.split(".");
@@ -131,20 +132,38 @@ function resolveValidatedPublicConfigForBundle(env = process.env) {
   if (payload.role !== "anon") {
     throw new Error("Refusing to bundle a non-anon JWT into CommonSwarm Desktop.");
   }
+  if (typeof raw.apiUrl !== "string" || typeof raw.mcpOrigin !== "string") {
+    throw new Error("Bundled public-config.json requires string apiUrl and mcpOrigin.");
+  }
+  const apiUrl = parseValidatedHttpsOrigin("PUBLIC_SUPABASE_URL", raw.apiUrl.trim());
+  const mcpOrigin = parseValidatedHttpsOrigin("PUBLIC_MCP_ORIGIN", raw.mcpOrigin.trim());
+  return { apiUrl, anonKey, mcpOrigin };
+}
+
+function resolveValidatedPublicConfigForBundle(env = process.env) {
+  const anonKey = (env.PUBLIC_SUPABASE_ANON_KEY ?? env.VITE_PUBLIC_SUPABASE_ANON_KEY ?? "").trim();
+  if (!anonKey) return null;
 
   const rawApiUrl = (env.PUBLIC_SUPABASE_URL ?? env.VITE_PUBLIC_SUPABASE_URL ?? "https://api.commonswarm.com").trim();
   const rawMcpOrigin = (env.PUBLIC_MCP_ORIGIN ?? env.VITE_PUBLIC_MCP_ORIGIN ?? "https://mcp.commonswarm.com").trim();
-  const apiUrl = parseValidatedHttpsOrigin("PUBLIC_SUPABASE_URL", rawApiUrl);
-  const mcpOrigin = parseValidatedHttpsOrigin("PUBLIC_MCP_ORIGIN", rawMcpOrigin);
-
-  return { apiUrl, anonKey, mcpOrigin };
+  return validateBundledPublicConfigObject({
+    apiUrl: rawApiUrl,
+    anonKey,
+    mcpOrigin: rawMcpOrigin,
+  });
 }
 
 export async function buildDesktopMain(options = {}) {
   const desktopRoot = options.desktopRoot ?? DESKTOP_ROOT;
   const distDir = join(desktopRoot, "dist");
   const buildEnv = options.env ?? process.env;
+  const requirePublicConfig = options.requirePublicConfig === true;
   const bundledPublicConfig = resolveValidatedPublicConfigForBundle(buildEnv);
+  if (requirePublicConfig && !bundledPublicConfig) {
+    throw new Error(
+      "Packaged CommonSwarm Desktop builds require PUBLIC_SUPABASE_ANON_KEY (role: anon) so dist/public-config.json is bundled into app.asar.",
+    );
+  }
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
 
@@ -169,6 +188,12 @@ export async function buildDesktopMain(options = {}) {
   const workerStat = await stat(join(distDir, "embedded-host-worker.js"));
   if (!mainStat.isFile() || !preloadStat.isFile() || !workerStat.isFile()) {
     throw new Error("Desktop build did not emit dist/electron-entry.js, dist/preload-entry.cjs, and dist/embedded-host-worker.js.");
+  }
+  if (requirePublicConfig) {
+    const publicConfigStat = publicConfigPath ? await stat(publicConfigPath).catch(() => null) : null;
+    if (!publicConfigStat || !publicConfigStat.isFile()) {
+      throw new Error("Desktop build did not emit required dist/public-config.json.");
+    }
   }
 
   return {

@@ -13,7 +13,9 @@ import { createHash } from "node:crypto";
 import { cp, lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { adhocSignAndVerifyMacAppBundle } from "./adhoc-sign.mjs";
 import { parseAsarBuffer } from "./asar-util.mjs";
+import { validateBundledPublicConfigObject } from "./build.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ENGINE_PIN_PATH = resolve(SCRIPT_DIR, "../../../../deploy/host-engine/engine-pin.json");
@@ -50,6 +52,15 @@ function hasServiceRoleJwt(content) {
   return false;
 }
 
+function isValidBundledPublicConfig(text) {
+  try {
+    validateBundledPublicConfigObject(JSON.parse(text));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations) {
   let parsed;
   try {
@@ -57,10 +68,11 @@ function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     violations.push(`corrupt_asar:${asarRelPath}(${msg})`);
-    return 0;
+    return { scannedCount: 0, validPublicConfig: false };
   }
 
   let scannedCount = 0;
+  let validPublicConfig = false;
   for (const entry of parsed.entries) {
     if (entry.kind === "link") continue;
 
@@ -84,9 +96,16 @@ function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations) {
       if (hasServiceRoleJwt(text)) {
         violations.push(`asar_service_role_jwt:${asarRelPath}!${entry.path}`);
       }
+      if (entry.path === "dist/public-config.json") {
+        if (isValidBundledPublicConfig(text)) {
+          validPublicConfig = true;
+        } else {
+          violations.push(`invalid_public_config:${asarRelPath}!${entry.path}`);
+        }
+      }
     }
   }
-  return scannedCount;
+  return { scannedCount, validPublicConfig };
 }
 
 async function auditBundledEngineExtraResource(engineDir, canonicalAppRoot, enginePinPath, violations) {
@@ -200,12 +219,24 @@ async function auditBundledEngineExtraResource(engineDir, canonicalAppRoot, engi
 export async function auditPackedDesktopBundle(appOutDir, options = {}) {
   const maxScanBytes = options.maxScanFileBytes ?? DEFAULT_MAX_SCAN_FILE_BYTES;
   const enginePinPath = options.enginePinPath ?? DEFAULT_ENGINE_PIN_PATH;
+  const requirePublicConfig = options.requirePublicConfig === true;
   const canonicalRoot = await realpath(appOutDir);
   const violations = [];
   let asarArchivesAudited = 0;
   let engineDirsAudited = 0;
   let scannedFiles = 0;
+  let runtimeAppAsarPublicConfigValid = false;
   const discoveredEngineDirs = new Set();
+
+  let expectedRuntimeAppAsarPath = null;
+  if (requirePublicConfig) {
+    try {
+      const resourcesDir = await resolvePackedResourcesDir(canonicalRoot);
+      expectedRuntimeAppAsarPath = join(resourcesDir, "app.asar");
+    } catch {
+      violations.push("missing_runtime_resources_dir");
+    }
+  }
 
   async function walk(currentDir) {
     const entries = await readdir(currentDir, { withFileTypes: true });
@@ -246,7 +277,15 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
           violations.push(`corrupt_asar:${relPath}(unreadable)`);
           continue;
         }
-        scannedFiles += auditAsarEntries(relPath, rawAsar, maxScanBytes, violations);
+        const asarResult = auditAsarEntries(relPath, rawAsar, maxScanBytes, violations);
+        scannedFiles += asarResult.scannedCount;
+        if (
+          asarResult.validPublicConfig &&
+          expectedRuntimeAppAsarPath !== null &&
+          fullPath === expectedRuntimeAppAsarPath
+        ) {
+          runtimeAppAsarPublicConfigValid = true;
+        }
         continue;
       }
 
@@ -275,10 +314,38 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
     engineDirsAudited += 1;
     await auditBundledEngineExtraResource(engineDir, canonicalRoot, enginePinPath, violations);
   }
+  if (requirePublicConfig && !runtimeAppAsarPublicConfigValid) {
+    violations.push("missing_public_config_in_asar:dist/public-config.json");
+  }
   if (violations.length > 0) {
     throw new Error(`Desktop afterPack security audit failed: ${violations.join(", ")}`);
   }
-  return { ok: true, root: canonicalRoot, asarArchivesAudited, engineDirsAudited, scannedFiles };
+  return {
+    ok: true,
+    root: canonicalRoot,
+    asarArchivesAudited,
+    engineDirsAudited,
+    scannedFiles,
+    runtimeAppAsarPublicConfigValid,
+  };
+}
+
+async function resolvePackedMacAppBundle(appOutDir) {
+  const entries = await readdir(appOutDir, { withFileTypes: true });
+  const appBundles = [];
+  for (const entry of entries) {
+    if (entry.name.endsWith(".app")) {
+      const candidate = join(appOutDir, entry.name);
+      const st = await lstat(candidate).catch(() => null);
+      if (st && st.isDirectory() && !st.isSymbolicLink()) {
+        appBundles.push(candidate);
+      }
+    }
+  }
+  if (appBundles.length !== 1) {
+    throw new Error(`Expected exactly one .app bundle under ${appOutDir} (found ${appBundles.length}).`);
+  }
+  return appBundles[0];
 }
 
 async function resolvePackedResourcesDir(appOutDir) {
@@ -318,7 +385,21 @@ export default async function afterPack(context) {
     await rm(targetEngineDir, { recursive: true, force: true });
     await cp(stagedEngineDir, targetEngineDir, { recursive: true, dereference: false });
   }
-  const result = await auditPackedDesktopBundle(context.appOutDir);
+  // Unsigned macOS builds (`CS_DESKTOP_SIGN !== "1"`) must re-seal the bundle with an inside-out
+  // ad-hoc signature so Info.plist and Sealed Resources are bound (preventing macOS Gatekeeper
+  // from reporting `"is damaged and can't be opened"`). Runs BEFORE `auditPackedDesktopBundle`
+  // so the audit proves `Contents/Resources/engine/**` digests were never mutated.
+  if (
+    context.electronPlatformName === "darwin" &&
+    process.env.CS_DESKTOP_SIGN !== "1" &&
+    process.platform === "darwin"
+  ) {
+    const appBundleDir = await resolvePackedMacAppBundle(context.appOutDir);
+    const expectedAppId = context?.packager?.appInfo?.id || "com.commonswarm.desktop";
+    await adhocSignAndVerifyMacAppBundle(appBundleDir, { expectedAppId });
+  }
+  const requirePublicConfig = process.env.CS_DESKTOP_REQUIRE_PUBLIC_CONFIG === "1";
+  const result = await auditPackedDesktopBundle(context.appOutDir, { requirePublicConfig });
   if (stagedEngineDir && result.engineDirsAudited < 1) {
     throw new Error("Desktop afterPack expected bundled engine directory to be audited.");
   }
