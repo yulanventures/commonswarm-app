@@ -200,6 +200,7 @@ export type HostThreadForkSourcePoint =
   | { readonly type: "checkpoint"; readonly checkpointId: string };
 
 export interface LaunchHostThreadOptions {
+  readonly commandId?: string;
   readonly projectId: string;
   readonly cwd?: string;
   readonly title?: string;
@@ -215,6 +216,29 @@ export interface LaunchHostThreadOptions {
   readonly modelOptions?: readonly ModelOptionSelection[] | Readonly<Record<string, unknown>>;
   readonly prompt?: string;
   readonly autoSelect?: boolean;
+}
+
+export interface LaunchHostThreadResult {
+  readonly threadId: string | null;
+  readonly launchAuthToken: string | null;
+  readonly launchAuthExpiresAt: string | null;
+  readonly cwd: string | null;
+  readonly ack: CommandAckResult;
+}
+
+export interface BindLaunchedHostThreadOptions {
+  readonly commandId?: string;
+  readonly launchAuthToken: string;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly workspaceId: string;
+  readonly principalId: string;
+  readonly engineEnvId?: string;
+  readonly engineProjectId?: string;
+  readonly engineThreadId: string;
+  readonly provider?: string;
+  readonly workspaceRoot?: string;
+  readonly inboundPolicy?: "owner_only";
 }
 
 export interface ForkHostThreadOptions {
@@ -1895,10 +1919,7 @@ export class HostDeviceShellStore {
     });
   }
 
-  async launchThread(opts: LaunchHostThreadOptions): Promise<{
-    readonly threadId: string | null;
-    readonly ack: CommandAckResult;
-  }> {
+  async launchThread(opts: LaunchHostThreadOptions): Promise<LaunchHostThreadResult> {
     const matchedProject = this.state.projects.find((p) => p.projectId === opts.projectId) ?? null;
     const resolvedCwd =
       typeof opts.cwd === "string" && opts.cwd.trim().length > 0
@@ -2003,18 +2024,34 @@ export class HostDeviceShellStore {
       : undefined;
 
     const expectedSelectionGen = this.selectionGeneration;
-    const ack = await this.sendSignedDeviceCommand("thread.launch", {
-      project_id: opts.projectId,
-      ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
-      workspace_strategy: workspaceStrategy,
-      ...(opts.title ? { title: opts.title } : {}),
-      ...(opts.runtimeMode ? { runtime_mode: opts.runtimeMode } : {}),
-      ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-      ...(resolvedModel ? { model: resolvedModel } : {}),
-      ...(encodedOptions ? { options: encodedOptions } : {}),
-      ...(opts.prompt ? { prompt: opts.prompt } : {}),
-    });
+    const ack = await this.sendSignedDeviceCommand(
+      "thread.launch",
+      {
+        project_id: opts.projectId,
+        ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
+        workspace_strategy: workspaceStrategy,
+        ...(opts.title ? { title: opts.title } : {}),
+        ...(opts.runtimeMode ? { runtime_mode: opts.runtimeMode } : {}),
+        ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(encodedOptions ? { options: encodedOptions } : {}),
+        ...(opts.prompt ? { prompt: opts.prompt } : {}),
+      },
+      { ...(opts.commandId ? { commandId: opts.commandId } : {}) },
+    );
     const createdThreadId = extractCreatedThreadIdFromAck(ack.ack);
+    const launchAuthToken =
+      typeof ack.ack.launch_auth_token === "string" && ack.ack.launch_auth_token.trim().length > 0
+        ? ack.ack.launch_auth_token.trim()
+        : null;
+    const launchAuthExpiresAt =
+      typeof ack.ack.launch_auth_expires_at === "string" && ack.ack.launch_auth_expires_at.trim().length > 0
+        ? ack.ack.launch_auth_expires_at.trim()
+        : null;
+    const ackCwd =
+      typeof ack.ack.cwd === "string" && ack.ack.cwd.trim().length > 0
+        ? ack.ack.cwd.trim()
+        : (resolvedCwd ?? null);
     if (
       createdThreadId &&
       opts.autoSelect !== false &&
@@ -2024,7 +2061,54 @@ export class HostDeviceShellStore {
     ) {
       await this.selectThread(createdThreadId);
     }
-    return { threadId: createdThreadId, ack };
+    return {
+      threadId: createdThreadId,
+      launchAuthToken,
+      launchAuthExpiresAt,
+      cwd: ackCwd,
+      ack,
+    };
+  }
+
+  /**
+   * Bind a newly launched host thread to a live cloud workspace agent seat via device-scoped
+   * owner-signed `binding.bind`. HostBroker independently verifies the short-lived single-use
+   * `launch_auth_token`, authoritative Engine metadata, and live signed Producer Ticket tuple
+   * before committing the local `owner_only` binding.
+   */
+  async bindLaunchedThread(opts: BindLaunchedHostThreadOptions): Promise<CommandAckResult> {
+    const cleanToken = opts.launchAuthToken.trim();
+    const cleanBindingId = opts.bindingId.trim().toLowerCase();
+    const cleanWorkspaceId = opts.workspaceId.trim().toLowerCase();
+    const cleanPrincipalId = opts.principalId.trim().toLowerCase();
+    const cleanThreadId = opts.engineThreadId.trim();
+    if (!cleanToken || !cleanBindingId || !cleanWorkspaceId || !cleanPrincipalId || !cleanThreadId) {
+      throw new SessionClientError(
+        "invalid_request",
+        "launchAuthToken, bindingId, workspaceId, principalId, and engineThreadId are required for binding.bind.",
+        400,
+      );
+    }
+    if (!Number.isSafeInteger(opts.bindingEpoch) || opts.bindingEpoch < 1) {
+      throw new SessionClientError("invalid_request", "bindingEpoch must be a positive safe integer.", 400);
+    }
+    return this.sendSignedDeviceCommand(
+      "binding.bind",
+      {
+        launch_auth_token: cleanToken,
+        binding_id: cleanBindingId,
+        binding_epoch: opts.bindingEpoch,
+        workspace_id: cleanWorkspaceId,
+        principal_id: cleanPrincipalId,
+        engine_env_id: opts.engineEnvId?.trim() || "local",
+        engine_thread_id: cleanThreadId,
+        ...(opts.engineProjectId?.trim() ? { engine_project_id: opts.engineProjectId.trim() } : {}),
+        ...(opts.provider?.trim() ? { provider: opts.provider.trim() } : {}),
+        ...(opts.workspaceRoot?.trim() ? { workspace_root: opts.workspaceRoot.trim() } : {}),
+        inbound_policy: opts.inboundPolicy ?? "owner_only",
+      },
+      { ...(opts.commandId ? { commandId: opts.commandId } : {}) },
+    );
   }
 
   async forkThread(opts?: ForkHostThreadOptions): Promise<{

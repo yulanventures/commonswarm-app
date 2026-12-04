@@ -20,10 +20,22 @@ import {
   type WorkspaceListName,
 } from "../../../packages/runtime/src/index.ts";
 import {
+  MemoryRemoteAgentLaunchStorage,
   WorkspaceStatusBeaconStore,
+  cleanupAbandonedRemoteAgentLaunch,
+  createBrowserRemoteAgentLaunchStorage,
+  executeOrResumeRemoteAgentLaunch,
+  listRemoteAgentLaunchRecords,
   type ApprovalDecision,
+  type HostDeviceShellStore,
+  type HostDeviceShellStoreState,
   type HostThreadSummary,
+  type RemoteAgentLaunchRecord,
 } from "../../../packages/session-client/src/index.ts";
+import {
+  LaunchHostThreadDialog,
+  type LaunchAndBindAgentSubmitInput,
+} from "./agent-dm/LaunchHostThreadDialog.tsx";
 import {
   AgentThreadView,
   EMPTY_OWNER_HOST_DIRECTORY,
@@ -559,21 +571,81 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   const [localHostSetupDismissed, setLocalHostSetupDismissed] = useState(false);
   const [localHostStatus, setLocalHostStatus] = useState<DesktopLocalHostStatusSnapshot | null>(null);
   const desktopOnboardingBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
+  const remoteLaunchStorage = useMemo(
+    () =>
+      (runtime.accounts.sharedPersistenceAvailable ? createBrowserRemoteAgentLaunchStorage() : null) ??
+      new MemoryRemoteAgentLaunchStorage(),
+    [runtime.accounts.sharedPersistenceAvailable],
+  );
+  const [launchJournalVersion, setLaunchJournalVersion] = useState(0);
+  const [launchDialogState, setLaunchDialogState] = useState<{
+    readonly open: boolean;
+    readonly deviceId: string | null;
+    readonly defaultBindAsAgent: boolean;
+  }>({ open: false, deviceId: null, defaultBindAsAgent: true });
+  const [launchDialogStore, setLaunchDialogStore] = useState<HostDeviceShellStore | null>(null);
+
+  // Close the unified launch dialog whenever account or workspace switches.
+  useEffect(() => {
+    setLaunchDialogState({ open: false, deviceId: null, defaultBindAsAgent: true });
+  }, [contextKey]);
+
+  const refreshLocalHostStatus = useCallback(async () => {
+    if (!desktopOnboardingBridge) return;
+    const pinned = runtime.accounts.pinContext();
+    const res = pinned
+      ? await desktopOnboardingBridge.getLocalHostStatus({
+          context: {
+            loginId: pinned.loginId,
+            workspaceId: pinned.workspaceId,
+            viewGeneration: pinned.viewGeneration,
+          },
+        })
+      : await desktopOnboardingBridge.getLocalHostStatus();
+    if (!res.ok) return;
+    if (pinned && !pinned.isCurrent()) return;
+    setLocalHostStatus(res.data);
+  }, [desktopOnboardingBridge, runtime.accounts]);
 
   useEffect(() => {
     if (!desktopOnboardingBridge) return;
     let active = true;
-    void desktopOnboardingBridge.getLocalHostStatus().then((res) => {
-      if (active && res.ok) setLocalHostStatus(res.data);
-    });
     const unsub = desktopOnboardingBridge.onLocalHostStatusChanged((next) => {
-      if (active) setLocalHostStatus(next);
+      if (!active) return;
+      // Preserve base lifecycle immediately while clearing unfenced pairing metadata until
+      // the account-fenced query confirms ownership for the current account generation.
+      setLocalHostStatus(next);
+      if (next.state === "running") {
+        void refreshLocalHostStatus();
+      }
     });
     return () => {
       active = false;
       unsub();
     };
-  }, [desktopOnboardingBridge]);
+  }, [desktopOnboardingBridge, refreshLocalHostStatus]);
+
+  useEffect(() => {
+    if (!desktopOnboardingBridge) return;
+    // Clear previous account's pairing metadata synchronously on account change before re-querying.
+    setLocalHostStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            identityPubEd25519: null,
+            identitySasFingerprint: null,
+            approvedControlKeyIds: [],
+          }
+        : prev,
+    );
+    void refreshLocalHostStatus();
+  }, [
+    desktopOnboardingBridge,
+    refreshLocalHostStatus,
+    state.activeAccount?.loginId,
+    state.activeAccount?.userId,
+    state.section,
+  ]);
 
   useEffect(() => {
     if (
@@ -927,6 +999,208 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
       sessionRegistry?.releaseHostShell(deviceId);
     },
     [sessionRegistry],
+  );
+
+  // Acquire & connect the selected host device shell store while the unified launch dialog is open.
+  const launchDialogTargetDevice = useMemo(() => {
+    if (!launchDialogState.open) return null;
+    const requested = launchDialogState.deviceId?.toLowerCase() ?? "";
+    return (
+      registrySnapshot.devices.find((d) => d.deviceId.toLowerCase() === requested) ??
+      registrySnapshot.devices[0] ??
+      null
+    );
+  }, [launchDialogState.open, launchDialogState.deviceId, registrySnapshot.devices]);
+
+  useEffect(() => {
+    if (!launchDialogState.open || !launchDialogTargetDevice || !sessionRegistry) {
+      setLaunchDialogStore(null);
+      return;
+    }
+    const devId = launchDialogTargetDevice.deviceId;
+    const acquired = sessionRegistry.acquireHostShell(devId);
+    setLaunchDialogStore(acquired);
+    if (acquired && acquired.getRelayClient().getState() === "idle") {
+      void acquired.connect().catch(() => {});
+    }
+    return () => {
+      sessionRegistry.releaseHostShell(devId);
+    };
+  }, [launchDialogState.open, launchDialogTargetDevice?.deviceId, sessionRegistry]);
+
+  const launchDialogShellState = useSyncExternalStore(
+    launchDialogStore ? launchDialogStore.subscribe : NOOP_SUBSCRIBE,
+    launchDialogStore ? launchDialogStore.getSnapshot : (NULL_SNAPSHOT as () => HostDeviceShellStoreState | null),
+  );
+
+  const pendingLaunchesByDevice = useMemo(() => {
+    const userId = state.activeAccount?.userId ?? null;
+    const workspaceId = state.activeWorkspaceId ?? null;
+    const counts: Record<string, number> = {};
+    if (!userId || !workspaceId) return counts;
+    for (const dev of registrySnapshot.devices) {
+      const list = listRemoteAgentLaunchRecords(
+        remoteLaunchStorage,
+        { originHash: runtime.accounts.originHash, userId, deviceId: dev.deviceId },
+        { workspaceId },
+      );
+      if (list.length > 0) {
+        counts[dev.deviceId.toLowerCase()] = list.length;
+      }
+    }
+    return counts;
+  }, [
+    launchJournalVersion,
+    remoteLaunchStorage,
+    runtime.accounts.originHash,
+    state.activeAccount?.userId,
+    state.activeWorkspaceId,
+    registrySnapshot.devices,
+  ]);
+
+  const launchDialogPendingLaunches = useMemo((): readonly RemoteAgentLaunchRecord[] => {
+    const userId = state.activeAccount?.userId ?? null;
+    const workspaceId = state.activeWorkspaceId ?? null;
+    const devId = launchDialogTargetDevice?.deviceId ?? null;
+    if (!launchDialogState.open || !userId || !workspaceId || !devId) return [];
+    return listRemoteAgentLaunchRecords(
+      remoteLaunchStorage,
+      { originHash: runtime.accounts.originHash, userId, deviceId: devId },
+      { workspaceId },
+    );
+  }, [
+    launchDialogState.open,
+    launchJournalVersion,
+    remoteLaunchStorage,
+    runtime.accounts.originHash,
+    state.activeAccount?.userId,
+    state.activeWorkspaceId,
+    launchDialogTargetDevice?.deviceId,
+  ]);
+
+  const handleLaunchAndBindAgent = useCallback(
+    async (input: LaunchAndBindAgentSubmitInput) => {
+      const pinned = runtime.accounts.pinContext();
+      const workspaceId = state.activeWorkspaceId;
+      const targetDevice = launchDialogTargetDevice;
+      const store = launchDialogStore;
+      if (!pinned || !workspaceId || !pinned.isCurrent(workspaceId) || !targetDevice || !store) {
+        throw new Error("Select an online host and workspace first.");
+      }
+      try {
+        const result = await executeOrResumeRemoteAgentLaunch({
+          storage: remoteLaunchStorage,
+          originHash: runtime.accounts.originHash,
+          pinned,
+          workspaceId,
+          deviceId: targetDevice.deviceId,
+          deviceGeneration: targetDevice.deviceGeneration,
+          hostPort: store,
+          commandPort: runtime.connection,
+          agentName: input.agentName,
+          projectId: input.projectId,
+          cwd: input.cwd,
+          workspaceStrategy: input.workspaceStrategy,
+          title: input.title,
+          prompt: input.prompt,
+          provider: input.provider,
+          model: input.model,
+          runtimeMode: input.runtimeMode,
+        });
+        setLaunchJournalVersion((v) => v + 1);
+        await runtime.controller.refreshPeople();
+        refreshHostDirectoryRef.current?.();
+        if (sectionKeepsOverviewLive(sectionRef.current)) {
+          void runtime.controller.refreshOverview();
+        }
+        openOwnerAgentDm(result.principalId);
+      } catch (err) {
+        setLaunchJournalVersion((v) => v + 1);
+        throw err;
+      }
+    },
+    [
+      runtime.accounts,
+      runtime.connection,
+      runtime.controller,
+      state.activeWorkspaceId,
+      launchDialogTargetDevice,
+      launchDialogStore,
+      remoteLaunchStorage,
+      openOwnerAgentDm,
+    ],
+  );
+
+  const handleResumePendingLaunch = useCallback(
+    async (record: RemoteAgentLaunchRecord) => {
+      const pinned = runtime.accounts.pinContext();
+      const workspaceId = state.activeWorkspaceId;
+      const targetDevice = launchDialogTargetDevice;
+      const store = launchDialogStore;
+      if (!pinned || !workspaceId || !pinned.isCurrent(workspaceId) || !targetDevice || !store) {
+        throw new Error("Select an online host and workspace first.");
+      }
+      try {
+        const result = await executeOrResumeRemoteAgentLaunch({
+          storage: remoteLaunchStorage,
+          originHash: runtime.accounts.originHash,
+          pinned,
+          workspaceId,
+          deviceId: targetDevice.deviceId,
+          deviceGeneration: targetDevice.deviceGeneration,
+          hostPort: store,
+          commandPort: runtime.connection,
+          resumeOperationId: record.operationId,
+        });
+        setLaunchJournalVersion((v) => v + 1);
+        await runtime.controller.refreshPeople();
+        refreshHostDirectoryRef.current?.();
+        if (sectionKeepsOverviewLive(sectionRef.current)) {
+          void runtime.controller.refreshOverview();
+        }
+        openOwnerAgentDm(result.principalId);
+      } catch (err) {
+        setLaunchJournalVersion((v) => v + 1);
+        throw err;
+      }
+    },
+    [
+      runtime.accounts,
+      runtime.connection,
+      runtime.controller,
+      state.activeWorkspaceId,
+      launchDialogTargetDevice,
+      launchDialogStore,
+      remoteLaunchStorage,
+      openOwnerAgentDm,
+    ],
+  );
+
+  const handleCleanupPendingLaunch = useCallback(
+    async (record: RemoteAgentLaunchRecord) => {
+      const pinned = runtime.accounts.pinContext();
+      const workspaceId = state.activeWorkspaceId;
+      if (!pinned || !workspaceId || !pinned.isCurrent(workspaceId)) {
+        throw new Error("Sign in and select a workspace first.");
+      }
+      try {
+        await cleanupAbandonedRemoteAgentLaunch({
+          storage: remoteLaunchStorage,
+          originHash: runtime.accounts.originHash,
+          pinned,
+          workspaceId,
+          deviceId: record.deviceId,
+          operationId: record.operationId,
+          commandPort: runtime.connection,
+        });
+        setLaunchJournalVersion((v) => v + 1);
+        refreshHostDirectoryRef.current?.();
+      } catch (err) {
+        setLaunchJournalVersion((v) => v + 1);
+        throw err;
+      }
+    },
+    [runtime.accounts, runtime.connection, state.activeWorkspaceId, remoteLaunchStorage],
   );
   const [pendingHostThreadTarget, setPendingHostThreadTarget] = useState<{
     readonly contextKey: string;
@@ -1299,6 +1573,64 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   const hostPairingControls = useMemo<HostPairingControls | null>(() => {
     if (!sessionRegistry) return null;
     const clientKind = isDesktopShell ? "desktop" : "web";
+    const activeUserId = state.activeAccount?.userId?.toLowerCase() ?? null;
+    const localHostReady =
+      desktopOnboardingBridge !== null &&
+      activeUserId !== null &&
+      localHostStatus !== null &&
+      localHostStatus.state === "running" &&
+      localHostStatus.ownerUserId?.toLowerCase() === activeUserId &&
+      typeof localHostStatus.deviceId === "string" &&
+      localHostStatus.deviceId.length > 0 &&
+      typeof localHostStatus.deviceGeneration === "number" &&
+      localHostStatus.deviceGeneration >= 1 &&
+      typeof localHostStatus.identityPubEd25519 === "string" &&
+      localHostStatus.identityPubEd25519.length > 0 &&
+      typeof localHostStatus.identitySasFingerprint === "string" &&
+      localHostStatus.identitySasFingerprint.length > 0;
+    const localHostPairing = localHostReady
+      ? {
+          deviceId: localHostStatus.deviceId!,
+          deviceGeneration: localHostStatus.deviceGeneration!,
+          identityPubEd25519: localHostStatus.identityPubEd25519!,
+          identitySasFingerprint: localHostStatus.identitySasFingerprint!,
+          approvedControlKeyIds: localHostStatus.approvedControlKeyIds ?? [],
+          onApproveKeyOnLocalHost: async (key: {
+            readonly keyId: string;
+            readonly publicKeyP256: string;
+            readonly label: string;
+            readonly clientKind: "web" | "desktop" | "mobile" | "cli";
+          }) => {
+            const pinned = runtime.accounts.pinContext();
+            if (!pinned) {
+              throw new Error("Sign in first.");
+            }
+            const res = await desktopOnboardingBridge!.pairLocalHost({
+              context: {
+                loginId: pinned.loginId,
+                workspaceId: pinned.workspaceId,
+                viewGeneration: pinned.viewGeneration,
+              },
+              expectedDeviceId: localHostStatus.deviceId!,
+              expectedDeviceGeneration: localHostStatus.deviceGeneration!,
+              expectedIdentityPubEd25519: localHostStatus.identityPubEd25519!,
+              keyId: key.keyId,
+              publicKeyP256: key.publicKeyP256,
+              label: key.label,
+              clientKind: key.clientKind,
+            });
+            if (!pinned.isCurrent()) {
+              throw new Error("Account changed during key approval.");
+            }
+            if (!res.ok) {
+              throw new Error(res.error.message);
+            }
+            await refreshLocalHostStatus();
+            await sessionRegistry.refreshLocalSecurityState();
+          },
+        }
+      : null;
+
     return {
       clientKind,
       defaultLabel: isDesktopShell ? "CommonSwarm Desktop" : "Web browser",
@@ -1306,6 +1638,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
       localControlKeyLoaded: registrySnapshot.localControlKeyLoaded,
       devices: registrySnapshot.devices,
       pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
+      localHostPairing,
       onLoadCloudKeys: () => sessionRegistry.fetchCloudControlKeys(),
       onEnrollControlKey: (opts) =>
         sessionRegistry.enrollLocalControlKey({
@@ -1321,6 +1654,11 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   }, [
     sessionRegistry,
     isDesktopShell,
+    desktopOnboardingBridge,
+    localHostStatus,
+    state.activeAccount?.userId,
+    runtime.accounts,
+    refreshLocalHostStatus,
     registrySnapshot.localControlKey,
     registrySnapshot.localControlKeyLoaded,
     registrySnapshot.devices,
@@ -1547,6 +1885,14 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
             acquireHostShell={sessionRegistry ? acquireHostShell : undefined}
             releaseHostShell={sessionRegistry ? releaseHostShell : undefined}
             onOpenHostThread={sessionRegistry ? openHostScheduleThread : undefined}
+            onLaunchAgentOnHost={
+              sessionRegistry
+                ? (deviceId) => {
+                    setLaunchDialogState({ open: true, deviceId, defaultBindAsAgent: true });
+                  }
+                : undefined
+            }
+            pendingLaunchesByDevice={pendingLaunchesByDevice}
           />
         ) : null}
 
@@ -1768,9 +2114,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
             setLocalHostSetupDismissed(true);
           }}
           bridge={desktopOnboardingBridge}
-          status={localHostStatus}
           apiUrl={runtime.config.apiUrl}
-          workspaceId={state.activeWorkspaceId}
           pinActiveContext={() => runtime.accounts.pinContext()}
           controlKeyStore={runtime.controlKeyStore ?? null}
           connection={runtime.connection}
@@ -1779,12 +2123,35 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
             refreshHostDirectoryRef.current?.();
             await runtime.controller.refreshPeople();
           }}
-          onAgentLaunched={async () => {
-            await runtime.controller.refreshPeople();
-            await sessionRegistry?.refreshLocalSecurityState();
-            refreshHostDirectoryRef.current?.();
-            if (sectionKeepsOverviewLive(sectionRef.current)) {
-              void runtime.controller.refreshOverview();
+          onSetupComplete={(deviceId) => {
+            setLaunchDialogState({ open: true, deviceId, defaultBindAsAgent: true });
+          }}
+        />
+      ) : null}
+
+      {sessionRegistry ? (
+        <LaunchHostThreadDialog
+          open={launchDialogState.open && Boolean(state.activeAccount) && Boolean(state.activeWorkspaceId)}
+          onOpenChange={(next) => {
+            if (!next) {
+              setLaunchDialogState((prev) => ({ ...prev, open: false }));
+            }
+          }}
+          hostShellStore={launchDialogStore}
+          hostShellState={launchDialogShellState}
+          device={launchDialogTargetDevice}
+          devices={registrySnapshot.devices}
+          onSelectDeviceId={(nextDeviceId) => {
+            setLaunchDialogState((prev) => ({ ...prev, deviceId: nextDeviceId }));
+          }}
+          defaultBindAsAgent={launchDialogState.defaultBindAsAgent}
+          onLaunchAndBindAgent={handleLaunchAndBindAgent}
+          pendingLaunches={launchDialogPendingLaunches}
+          onResumePendingLaunch={handleResumePendingLaunch}
+          onCleanupPendingLaunch={handleCleanupPendingLaunch}
+          onLaunched={(threadId) => {
+            if (launchDialogTargetDevice) {
+              openHostScheduleThread(launchDialogTargetDevice.deviceId, threadId);
             }
           }}
         />

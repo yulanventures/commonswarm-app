@@ -1249,6 +1249,53 @@ a[data-slot="agent-pr-chip"]:focus-visible {
   font-size: var(--cs-text-badge);
 }
 
+[data-slot="host-launch-pending"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--cs-color-border-subtle);
+  border-radius: var(--cs-radius-sm);
+  background: var(--cs-color-surface-subtle);
+}
+
+[data-slot="host-launch-pending-row"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+[data-slot="host-launch-pending-info"] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+[data-slot="host-launch-pending-name"] {
+  color: var(--cs-color-ink-primary);
+  font-size: var(--cs-text-xs);
+  font-weight: 500;
+}
+
+[data-slot="host-launch-pending-stage"] {
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-badge);
+}
+
+[data-slot="host-launch-pending-err"] {
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-badge);
+}
+
+[data-slot="host-launch-pending-actions"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* ---- Right Panel Tabs, Thread Details, Plan, Checkpoints & Activity ---- */
 
 [data-slot="agent-inspector-tabs"] {

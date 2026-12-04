@@ -5,8 +5,11 @@ import { bindSessionProof } from "./session-proof.js";
 import { sessionProofOf } from "./session-context.js";
 import { AgentSetupError, assertPrivateLocation, openProfileCredential, profileTarget, profileWorkspaceSession, readAgentProfile,
   refusePendingConnectProfile, selectAgentWorkspace } from "./agent-profile.js";
-import { assertWorkspaceName, CommandHttpError, CommandTransportError, newCommandId, ThinCommandClient, type CommandHttpResponse, type SeatAdminCommand,
-  type SeatAdminCreateSeatCommand } from "./command-client.js";
+import { assertInvitationToken, assertWorkspaceName, CommandHttpError, CommandTransportError, newCommandId, ThinCommandClient, type CommandHttpResponse, type SeatAdminCommand,
+  type SeatAdminCreateSeatCommand, type WorkspaceLeadAdminCommand } from "./command-client.js";
+import { encodeInviteLink, type InviteLinkPayload } from "./invite-link.js";
+import { INVITATION_MAX_TTL_MS } from "../protocol/workspace-commands.js";
+import { CHANNEL_PURPOSE_MAX, channelSlugProblem, normalizeChannelSlug } from "./channels.js";
 import { AGENT_CREDENTIAL_MESSAGE_D088 } from "./agent-credential-input.js";
 import type { AgentConnectionEnvelope } from "./agent-onboarding-contract.js";
 import { checkedHostSessionId } from "./agent-receive.js";
@@ -147,7 +150,7 @@ export function seatAdminRequestId(value: string | undefined): string {
 
 /** Sends once and, after a transport failure, once more with the same command id and payload. */
 export async function sendSeatAdminCommand(input: { target: CloudTarget; token: string; fetcher: typeof fetch; workspaceId: string;
-  command: SeatAdminCommand | SeatAdminCreateSeatCommand; commandId: string; signal?: AbortSignal }): Promise<CommandHttpResponse> {
+  command: SeatAdminCommand | SeatAdminCreateSeatCommand | WorkspaceLeadAdminCommand; commandId: string; signal?: AbortSignal }): Promise<CommandHttpResponse> {
   const client = new ThinCommandClient(input.target, input.fetcher);
   const request = { workspaceId: input.workspaceId, command: input.command, credential: input.token, commandId: input.commandId, signal: input.signal };
   for (let attempt = 1; ; attempt += 1) {
@@ -285,4 +288,284 @@ export async function createSeatAdminSeat(input: { target: CloudTarget; token: s
   // The profile's credential store now holds the token; the connection file is a second copy.
   await deleteSecureJsonFile(file).catch(() => undefined);
   return { ...created, profile_path: destination.profilePath };
+}
+
+/* ---- Workspace Lead admin parity builders (derived strictly from #893 WORKSPACE_LEAD_ADMIN_COMMANDS) ---- */
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
+export const CHANNEL_REORDER_MAX = 200;
+
+export function workspaceLeadEmail(value: string | undefined): string {
+  const email = (value ?? "").trim().toLowerCase();
+  if (email.length === 0 || email.length > 320 || !SIMPLE_EMAIL_RE.test(email) || CONTROL.test(email)) {
+    throw new Error("A valid email address is required.");
+  }
+  return email;
+}
+
+export function workspaceLeadInviteTtlMs(value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value < 1 || value > INVITATION_MAX_TTL_MS) {
+    throw new Error(`ttl_ms must be an integer between 1 and ${INVITATION_MAX_TTL_MS}.`);
+  }
+  return value;
+}
+
+/** Workspace Lead operates at Admin ceiling: only member <-> admin transitions are allowed; never owner. */
+export function changeRoleAdminCommand(userId: string | undefined, role: string | undefined): Extract<WorkspaceLeadAdminCommand, { kind: "change_role" }> {
+  const normalizedRole = (role ?? "").trim().toLowerCase();
+  if (normalizedRole !== "member" && normalizedRole !== "admin") {
+    throw new Error("Role must be member or admin.");
+  }
+  return { kind: "change_role", user_id: uuidArgument(userId, "user ID"), role: normalizedRole };
+}
+
+export function channelPolicyAdminCommand(policy: string | undefined): Extract<WorkspaceLeadAdminCommand, { kind: "workspace_channel_policy_set" }> {
+  const normalized = (policy ?? "").trim().toLowerCase();
+  if (normalized !== "members" && normalized !== "admins") {
+    throw new Error("Channel creation policy must be members or admins.");
+  }
+  return { kind: "workspace_channel_policy_set", channel_creation_policy: normalized };
+}
+
+export function channelReorderAdminCommand(channelIds: readonly string[]): Extract<WorkspaceLeadAdminCommand, { kind: "channel_reorder" }> {
+  if (!Array.isArray(channelIds) || channelIds.length === 0 || channelIds.length > CHANNEL_REORDER_MAX) {
+    throw new Error(`Provide between 1 and ${CHANNEL_REORDER_MAX} channel IDs.`);
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of channelIds) {
+    const id = uuidArgument(raw, "channel ID");
+    if (seen.has(id)) throw new Error(`Duplicate channel ID: ${id}.`);
+    seen.add(id);
+    normalized.push(id);
+  }
+  return { kind: "channel_reorder", channel_ids: normalized };
+}
+
+export function channelCreateAdminCommand(input: { slug?: string; purpose?: string; visibility?: string }): Extract<WorkspaceLeadAdminCommand, { kind: "channel_create" }> {
+  const rawSlug = input.slug ?? "";
+  const slugProblem = channelSlugProblem(rawSlug);
+  if (slugProblem !== null) throw new Error(slugProblem);
+  let purpose: string | undefined;
+  if (input.purpose !== undefined) {
+    purpose = input.purpose.trim();
+    if (purpose.length === 0) throw new Error("Channel purpose cannot be empty.");
+    if (purpose.length > CHANNEL_PURPOSE_MAX) throw new Error(`Channel purpose may be at most ${CHANNEL_PURPOSE_MAX} characters.`);
+  }
+  let visibility: "open" | "private" | undefined;
+  if (input.visibility !== undefined) {
+    if (input.visibility !== "open" && input.visibility !== "private") {
+      throw new Error("Channel visibility must be open or private.");
+    }
+    visibility = input.visibility;
+  }
+  return {
+    kind: "channel_create",
+    slug: normalizeChannelSlug(rawSlug),
+    ...(purpose === undefined ? {} : { purpose }),
+    ...(visibility === undefined ? {} : { visibility }),
+  };
+}
+
+export function channelUpdateAdminCommand(input: { channelId?: string; slug?: string; purpose?: string; clearPurpose?: boolean }): Extract<WorkspaceLeadAdminCommand, { kind: "channel_update" }> {
+  const channelId = uuidArgument(input.channelId, "channel ID");
+  if (input.purpose !== undefined && input.clearPurpose === true) {
+    throw new Error("Pass purpose or clear_purpose, not both.");
+  }
+  if (input.slug === undefined && input.purpose === undefined && input.clearPurpose !== true) {
+    throw new Error("Provide at least one of slug, purpose, or clear_purpose.");
+  }
+  let slug: string | undefined;
+  if (input.slug !== undefined) {
+    const problem = channelSlugProblem(input.slug);
+    if (problem !== null) throw new Error(problem);
+    slug = normalizeChannelSlug(input.slug);
+  }
+  let purpose: string | null | undefined;
+  if (input.clearPurpose === true) {
+    purpose = null;
+  } else if (input.purpose !== undefined) {
+    const trimmed = input.purpose.trim();
+    if (trimmed.length === 0) throw new Error("Channel purpose cannot be empty; use clear_purpose to remove it.");
+    if (trimmed.length > CHANNEL_PURPOSE_MAX) throw new Error(`Channel purpose may be at most ${CHANNEL_PURPOSE_MAX} characters.`);
+    purpose = trimmed;
+  }
+  return {
+    kind: "channel_update",
+    channel_id: channelId,
+    ...(slug === undefined ? {} : { slug }),
+    ...(purpose === undefined ? {} : { purpose }),
+  };
+}
+
+export function channelArchiveAdminCommand(channelId: string | undefined, unarchive = false): Extract<WorkspaceLeadAdminCommand, { kind: "channel_archive" | "channel_unarchive" }> {
+  return { kind: unarchive ? "channel_unarchive" : "channel_archive", channel_id: uuidArgument(channelId, "channel ID") };
+}
+
+export function channelLeadAdminCommand(input: { channelId?: string; leadMode?: string; principalId?: string }): Extract<WorkspaceLeadAdminCommand, { kind: "set_channel_lead" }> {
+  const channelId = uuidArgument(input.channelId, "channel ID");
+  if (input.leadMode === "workspace" || input.leadMode === "none") {
+    if (input.principalId !== undefined) throw new Error("principal_id is only allowed when lead_mode is agent.");
+    return { kind: "set_channel_lead", channel_id: channelId, lead_mode: input.leadMode };
+  }
+  if (input.leadMode === "agent") {
+    return { kind: "set_channel_lead", channel_id: channelId, lead_mode: "agent", principal_id: uuidArgument(input.principalId, "agent principal ID") };
+  }
+  throw new Error("lead_mode must be workspace, none, or agent.");
+}
+
+export function channelMemberAdminCommand(
+  action: "add" | "remove",
+  input: { channelId?: string; memberKind?: string; memberId?: string },
+): Extract<WorkspaceLeadAdminCommand, { kind: "channel_member_add" | "channel_member_remove" }> {
+  const channelId = uuidArgument(input.channelId, "channel ID");
+  if (input.memberKind !== "user" && input.memberKind !== "agent") {
+    throw new Error("member_kind must be user or agent.");
+  }
+  const member = {
+    kind: input.memberKind,
+    id: uuidArgument(input.memberId, input.memberKind === "agent" ? "agent principal ID" : "user ID"),
+  } as const;
+  return action === "add"
+    ? { kind: "channel_member_add", channel_id: channelId, members: [member] }
+    : { kind: "channel_member_remove", channel_id: channelId, member };
+}
+
+export function workspaceLeadAdminConfirmation(command: WorkspaceLeadAdminCommand): string {
+  switch (command.kind) {
+    case "rename_workspace":
+    case "set_workspace_lead":
+    case "add_agent_to_workspace":
+    case "remove_agent_from_workspace":
+    case "remove_member":
+    case "revoke_invitation":
+      return seatAdminConfirmation(command);
+    case "invite_member":
+      return `Invitation created for ${command.email}.`;
+    case "change_role":
+      return `Member ${command.user_id} role set to ${command.role}.`;
+    case "workspace_channel_policy_set":
+      return `Workspace channel creation policy set to ${command.channel_creation_policy}.`;
+    case "channel_reorder":
+      return `Reordered ${command.channel_ids.length} channels.`;
+    case "channel_create":
+      return `Channel #${command.slug} created.`;
+    case "channel_update":
+      return `Channel ${command.channel_id} updated.`;
+    case "channel_archive":
+      return `Channel ${command.channel_id} archived.`;
+    case "channel_unarchive":
+      return `Channel ${command.channel_id} unarchived.`;
+    case "set_channel_lead":
+      return command.lead_mode === "agent"
+        ? `Channel ${command.channel_id} lead set to ${command.principal_id}.`
+        : `Channel ${command.channel_id} lead set to ${command.lead_mode}.`;
+    case "channel_member_add":
+      return `Added ${command.members[0]!.kind} ${command.members[0]!.id} to channel ${command.channel_id}.`;
+    case "channel_member_remove":
+      return `Removed ${command.member.kind} ${command.member.id} from channel ${command.channel_id}.`;
+  }
+}
+
+export async function prepareInviteDestination(outInviteFile: string | undefined): Promise<string> {
+  if (outInviteFile === undefined || outInviteFile.trim().length === 0) {
+    throw new AgentSetupError("invite_destination_required", "--out-invite-file is required so the one-time invitation secret is written only to a private 0600 file.");
+  }
+  const path = await assertPrivateLocation(outInviteFile);
+  await refuseExisting(path);
+  return path;
+}
+
+export interface CreatedAdminInvitation {
+  invitation_id: string;
+  workspace_id: string;
+  email: string;
+  invite_file: string;
+}
+
+/**
+ * Issues a workspace member invitation as an active Workspace Lead and writes its one-time
+ * invitation capability link ONLY to a new private 0600 file on disk (never returned to stdout/MCP).
+ */
+export async function inviteMemberAsAdmin(input: {
+  target: CloudTarget;
+  token: string;
+  fetcher: typeof fetch;
+  workspaceId: string;
+  email: string;
+  ttlMs?: number;
+  commandId: string;
+  destinationFile: string;
+  signal?: AbortSignal;
+  writeFile?: (path: string, serialized: string) => Promise<void>;
+}): Promise<CreatedAdminInvitation> {
+  const email = workspaceLeadEmail(input.email);
+  const ttlMs = workspaceLeadInviteTtlMs(input.ttlMs);
+  const command: Extract<WorkspaceLeadAdminCommand, { kind: "invite_member" }> = {
+    kind: "invite_member",
+    email,
+    ...(ttlMs === undefined ? {} : { ttl_ms: ttlMs }),
+  };
+  const answer = await sendSeatAdminCommand({
+    target: input.target,
+    token: input.token,
+    fetcher: input.fetcher,
+    workspaceId: input.workspaceId,
+    command,
+    commandId: input.commandId,
+    signal: input.signal,
+  }) as unknown as Record<string, unknown>;
+  const field = (key: string) => typeof answer[key] === "string" ? answer[key] as string : "";
+  const invitationId = field("invitation_id").toLowerCase();
+  const responseWorkspaceId = field("workspace_id").toLowerCase();
+  const invitationToken = field("invitation_token");
+  const workspaceName = field("workspace_name");
+  const inviterDisplayName = field("inviter_display_name");
+  if (!UUID.test(invitationId) || responseWorkspaceId !== input.workspaceId.toLowerCase()) {
+    throw new Error("The server's answer did not describe a new invitation.");
+  }
+  if (!invitationToken) {
+    throw new Error(`Invitation ${invitationId} was accepted on a prior attempt, but its one-time secret is fresh-response-only; revoke it or issue a new invitation with a fresh --request-id.`);
+  }
+  assertInvitationToken(invitationToken);
+  if (!workspaceName || !inviterDisplayName) {
+    throw new Error("The invitation was created without its fresh display labels.");
+  }
+  const linkPayload: InviteLinkPayload = {
+    v: 1,
+    url: input.target.url,
+    anon_key: input.target.anonKey,
+    workspace_id: responseWorkspaceId,
+    invitation_token: invitationToken,
+    workspace_name: workspaceName,
+    inviter_display_name: inviterDisplayName,
+    ...(typeof answer.inviter_user_id === "string" && UUID.test(answer.inviter_user_id)
+      ? { inviter_user_id: answer.inviter_user_id.toLowerCase() }
+      : {}),
+  };
+  const inviteLink = encodeInviteLink(linkPayload);
+  const envelope = {
+    version: 1,
+    invitation_id: invitationId,
+    workspace_id: responseWorkspaceId,
+    email,
+    invite_link: inviteLink,
+  };
+  try {
+    await (input.writeFile ?? ((path: string, serialized: string) => writeSecureJsonFileExclusive(path, serialized)))(
+      input.destinationFile,
+      JSON.stringify(envelope),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    const detail = typeof code === "string" && code.length > 0 ? ` (${code})` : "";
+    throw new Error(`Invitation ${invitationId} was created, but its invite file could not be saved${detail}. Revoke invitation ${invitationId} if it should not remain open.`);
+  }
+  return {
+    invitation_id: invitationId,
+    workspace_id: responseWorkspaceId,
+    email,
+    invite_file: input.destinationFile,
+  };
 }

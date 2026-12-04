@@ -1153,6 +1153,7 @@ export interface HostBrokerSupervisorOptions {
   readonly ownerUserId?: string;
   readonly relayTicketVerifyJwks?: RelayVerifyJwks;
   readonly jwksFile?: string;
+  readonly requestProducerTicketRefresh?: () => Promise<void>;
   readonly fetcher?: typeof fetch;
   readonly hardened?: boolean;
   readonly expectedBrokerUid?: number;
@@ -1543,6 +1544,9 @@ export class HostBrokerSupervisor {
         : {}),
       identity,
       nowMs: this.nowMs,
+      ...(this.options.requestProducerTicketRefresh
+        ? { requestProducerTicketRefresh: this.options.requestProducerTicketRefresh }
+        : {}),
     });
 
     const ipcServer = new BrokerIpcServer({
@@ -2006,6 +2010,10 @@ export class HostBridgeRunner {
     }
   }
 
+  async refreshProducerTicketNow(): Promise<void> {
+    await this.bridge?.refreshProducerTicketNow();
+  }
+
   async stop(): Promise<void> {
     if (this.statusTimer) {
       clearInterval(this.statusTimer);
@@ -2045,6 +2053,7 @@ export interface HostRuntimeSupervisorOptions {
   readonly ownerUserId?: string;
   readonly relayTicketVerifyJwks?: RelayVerifyJwks;
   readonly jwksFile?: string;
+  readonly requestProducerTicketRefresh?: () => Promise<void>;
   readonly fetcher?: typeof fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
   readonly allowInsecureLocalhostWsForTests?: boolean;
@@ -2094,6 +2103,7 @@ export class HostRuntimeSupervisor {
       ...options,
       hardened: false,
       statusRefreshMs: 0,
+      requestProducerTicketRefresh: () => this.bridgeRunner.refreshProducerTicketNow(),
     });
     this.paths = this.brokerSupervisor.paths;
     this.bridgeRunner = new HostBridgeRunner({

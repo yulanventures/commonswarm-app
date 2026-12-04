@@ -479,7 +479,7 @@ test("pairLocalHostControlKey verifies exact cloud/local Ed25519/account identit
   assert.equal(approvedCalls.length, 0);
   brokerStatus = { ...brokerStatus, device_generation: hostId.deviceGeneration };
 
-  // 8. Honest direct local pairing binds exact host SAS + P-256 SHA-256 in confirmAction and approves with ownerAuthToken!
+  // 8. Honest direct local pairing binds exact host SAS + client SAS + P-256 SHA-256 in confirmAction and approves with ownerAuthToken!
   gen = 1;
   pairConfirmRequests.length = 0;
   const paired = await pairLocalHostControlKey(baseParams);
@@ -491,11 +491,119 @@ test("pairLocalHostControlKey verifies exact cloud/local Ed25519/account identit
     assert.equal(pairConfirmRequests[0].hostSasFingerprint, paired.identitySasFingerprint);
     assert.equal(pairConfirmRequests[0].keyId, keyId.toLowerCase());
     assert.match(pairConfirmRequests[0].keyFingerprintSha256, /^[0-9a-f]{64}$/);
+    assert.match(pairConfirmRequests[0].clientSasFingerprint, /^[0-9a-f]{4}(?::[0-9a-f]{4}){7}$/);
+    // Cloud key omitted client_kind -> dialog MUST label it as "(claimed)".
+    assert.equal(pairConfirmRequests[0].clientKindAuthoritative, false);
     const dlg = formatLocalHostConfirmationDialog(pairConfirmRequests[0]);
     assert.equal(dlg.detail.includes(paired.identitySasFingerprint), true);
+    assert.equal(dlg.detail.includes(pairConfirmRequests[0].clientSasFingerprint), true);
     assert.equal(dlg.detail.includes(pairConfirmRequests[0].keyFingerprintSha256), true);
+    assert.equal(dlg.detail.includes("desktop (claimed)"), true);
+    assert.equal(dlg.detail.includes("Compare the Client SAS"), true);
   }
   assert.deepEqual(approvedCalls, [{ token: ownerAuthToken, keyId: keyId.toLowerCase() }]);
+
+  // 9. Remote "web" client key with authoritative cloud `client_kind` -> dialog labels authoritative kind (not claimed) and approves!
+  approvedCalls = [];
+  pairConfirmRequests.length = 0;
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: publicKeyP256, client_kind: "web", revoked_at: null }];
+  // Conflicting clientKind vs authoritative cloud client_kind -> refused!
+  await assert.rejects(
+    () => pairLocalHostControlKey({ ...baseParams, clientKind: "desktop" }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "control_key_client_kind_mismatch",
+  );
+  assert.equal(approvedCalls.length, 0);
+
+  const webPaired = await pairLocalHostControlKey({
+    ...baseParams,
+    label: "Laptop Chrome",
+    clientKind: "web",
+  });
+  assert.equal(webPaired.paired, true);
+  assert.equal(pairConfirmRequests.length, 1);
+  if (pairConfirmRequests[0]?.kind === "pair_local_host") {
+    assert.equal(pairConfirmRequests[0].clientKind, "web");
+    assert.equal(pairConfirmRequests[0].clientKindAuthoritative, true);
+    const dlg = formatLocalHostConfirmationDialog(pairConfirmRequests[0]);
+    assert.equal(dlg.message.includes("(web)"), true);
+    assert.equal(dlg.detail.includes("claimed"), false);
+    assert.equal(dlg.detail.includes(`Client SAS: ${pairConfirmRequests[0].clientSasFingerprint}`), true);
+    assert.equal(dlg.detail.includes(`Host SAS: ${webPaired.identitySasFingerprint}`), true);
+  }
+  assert.deepEqual(approvedCalls, [{ token: ownerAuthToken, keyId: keyId.toLowerCase() }]);
+
+  // 10. Post-dialog revocation regression: key active pre-dialog, revoked DURING confirmation dialog -> refused, ZERO approve calls!
+  approvedCalls = [];
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: publicKeyP256, client_kind: "web", revoked_at: null }];
+  await assert.rejects(
+    () =>
+      pairLocalHostControlKey({
+        ...baseParams,
+        clientKind: "web",
+        confirmAction: async () => {
+          cloudKeys = [
+            {
+              key_id: keyId,
+              user_id: USER_ID,
+              public_key_p256: publicKeyP256,
+              client_kind: "web",
+              revoked_at: "2026-12-04T20:55:00Z",
+            },
+          ];
+          return true;
+        },
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "control_key_revoked",
+  );
+  assert.equal(approvedCalls.length, 0);
+
+  // 11. Post-dialog key byte mutation regression: cloud key bytes swap during dialog -> refused, ZERO approve calls!
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: publicKeyP256, client_kind: "web", revoked_at: null }];
+  await assert.rejects(
+    () =>
+      pairLocalHostControlKey({
+        ...baseParams,
+        clientKind: "web",
+        confirmAction: async () => {
+          cloudKeys = [
+            {
+              key_id: keyId,
+              user_id: USER_ID,
+              public_key_p256: otherPublicKeyP256,
+              client_kind: "web",
+              revoked_at: null,
+            },
+          ];
+          return true;
+        },
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "control_key_mismatch",
+  );
+  assert.equal(approvedCalls.length, 0);
+
+  // 12. Post-dialog cloud host revocation regression -> refused, ZERO approve calls!
+  cloudKeys = [{ key_id: keyId, user_id: USER_ID, public_key_p256: publicKeyP256, client_kind: "web", revoked_at: null }];
+  await assert.rejects(
+    () =>
+      pairLocalHostControlKey({
+        ...baseParams,
+        clientKind: "web",
+        confirmAction: async () => {
+          cloudDevices = [
+            {
+              device_id: hostId.deviceId,
+              device_generation: hostId.deviceGeneration,
+              owner_user_id: USER_ID,
+              identity_pubkey_ed25519: hostId.identityPubEd25519,
+              revoked_at: "2026-12-04T20:56:00Z",
+            },
+          ];
+          return true;
+        },
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "cloud_host_revoked",
+  );
+  assert.equal(approvedCalls.length, 0);
 });
 
 test("launchNativeLocalAgent validates cwd/provider, enforces main-owned confirmation + account fencing, and resumes retries without duplicating seats", async (t) => {
@@ -923,4 +1031,199 @@ test("DesktopHost IPC onboarding channels enforce sender trust + main-owned conf
   assert.equal(seenRequests[2]?.url, "https://api.commonswarm.com/functions/v1/command");
   assert.equal("workspace_id" in (seenRequests[2]?.body ?? {}), false);
   assert.equal("stream" in (seenRequests[2]?.body ?? {}), false);
+});
+
+test("DesktopHost host:getStatus fences Host SAS and approvedControlKeyIds strictly to current account generation and owner match", async (t) => {
+  const root = makePrivateTempDir("cs-onb-status-fence-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const mainFrame = { url: `${DESKTOP_APP_ORIGIN}/`, top: null as unknown };
+  mainFrame.top = mainFrame;
+
+  const hostIdentity = generateHostDeviceIdentity({ deviceGeneration: 3 });
+  const expectedHostSas = deriveHostIdentityFingerprints(hostIdentity.identityPubEd25519).sasFingerprint;
+  const activeKeyId = randomUUID().toUpperCase();
+  const revokedKeyId = randomUUID();
+  let brokerOwnerUserId = USER_ID;
+  let onBeforeBrokerStatus: (() => Promise<void> | void) | null = null;
+
+  const fakeEmbeddedHost = {
+    getStatus: () =>
+      Object.freeze({
+        mode: "embedded" as const,
+        state: "running" as const,
+        engineBundled: true,
+        bundledEngineSha256: "a".repeat(64),
+        appVersion: "0.3.1",
+        deviceId: hostIdentity.deviceId,
+        deviceGeneration: hostIdentity.deviceGeneration,
+        ownerUserId: brokerOwnerUserId,
+        engineReady: true,
+        brokerReady: true,
+        relayReady: true,
+        upgradeApplied: false,
+        errorCode: null,
+        errorMessage: null,
+        identityPubEd25519: null,
+        identitySasFingerprint: null,
+        approvedControlKeyIds: Object.freeze([]),
+      }),
+    getVerifiedOwnerSocketPath: () => "/tmp/verified-status-owner.sock",
+    getOwnerAuthToken: () => "token",
+    onStatusChanged: () => () => {},
+    stop: async () => {},
+  } as unknown as EmbeddedHostSupervisor;
+
+  const fakeBrokerIpc: BrokerOwnerIpcPort = {
+    getStatus: async () => {
+      await onBeforeBrokerStatus?.();
+      return {
+        device_id: hostIdentity.deviceId,
+        device_generation: hostIdentity.deviceGeneration,
+        owner_user_id: brokerOwnerUserId,
+        identity_pubkey_ed25519: hostIdentity.identityPubEd25519,
+        identity_sas: expectedHostSas,
+        policy: {} as never,
+        bindings: [],
+        trusted_control_keys: [
+          {
+            key_id: activeKeyId,
+            algorithm: "ecdsa-p256",
+            public_key: "pub",
+            fingerprint_sha256: "b".repeat(64),
+            label: "Laptop Chrome",
+            approved_at: "2026-12-04T00:00:00Z",
+            revoked_at: null,
+          },
+          {
+            key_id: revokedKeyId,
+            algorithm: "ecdsa-p256",
+            public_key: "pub2",
+            fingerprint_sha256: "c".repeat(64),
+            label: "Old Phone",
+            approved_at: "2026-12-01T00:00:00Z",
+            revoked_at: "2026-12-02T00:00:00Z",
+          },
+        ],
+      };
+    },
+    approveControlKey: async () => ({}) as never,
+    addOrUpdateBinding: async () => ({}) as never,
+  };
+
+  const host = new DesktopHost({
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s: string) => Buffer.from(s, "utf8"),
+      decryptString: (b: Buffer) => b.toString("utf8"),
+    },
+    dataDir: join(root, "desktop-data"),
+    platform: "darwin",
+    getMainFrame: () => mainFrame as never,
+    openExternal: () => undefined,
+    embeddedHost: fakeEmbeddedHost,
+    onboardingBrokerIpc: fakeBrokerIpc,
+  });
+
+  // 1. Unfenced zero-arg HOST_GET_STATUS NEVER discloses identitySasFingerprint or approvedControlKeyIds.
+  const unfenced = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_GET_STATUS,
+    { senderFrame: mainFrame } as never,
+    undefined,
+  );
+  assert.equal(unfenced.ok, true);
+  if (unfenced.ok) {
+    const data = unfenced.data as {
+      identitySasFingerprint?: string | null;
+      approvedControlKeyIds?: readonly string[];
+    };
+    assert.equal(data.identitySasFingerprint, null);
+    assert.deepEqual(data.approvedControlKeyIds, []);
+  }
+
+  // Sign in an active account on the DesktopHost account manager.
+  await host.accounts.commitSignedInSession({
+    accessToken: "tok-1",
+    refreshToken: "ref-1",
+    expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+    user: {
+      id: USER_ID,
+      email: "owner@example.com",
+      label: "Owner",
+    },
+  });
+  const snap1 = host.getAuthStateSnapshot();
+  assert.ok(snap1.activeAccount);
+  const validClaim = {
+    loginId: snap1.activeAccount.loginId,
+    workspaceId: snap1.activeWorkspaceId,
+    viewGeneration: snap1.viewGeneration,
+  };
+
+  // 2. Current matching account claim receives verified Host SAS and ONLY unrevoked lowercase key IDs.
+  const fencedOk = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_GET_STATUS,
+    { senderFrame: mainFrame } as never,
+    { context: validClaim },
+  );
+  assert.equal(fencedOk.ok, true);
+  if (fencedOk.ok) {
+    const data = fencedOk.data as {
+      identityPubEd25519?: string | null;
+      identitySasFingerprint?: string | null;
+      approvedControlKeyIds?: readonly string[];
+    };
+    assert.equal(data.identityPubEd25519, hostIdentity.identityPubEd25519);
+    assert.equal(data.identitySasFingerprint, expectedHostSas);
+    assert.deepEqual(data.approvedControlKeyIds, [activeKeyId.toLowerCase()]);
+  }
+
+  // 3. Stale viewGeneration -> rejected!
+  const staleRes = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_GET_STATUS,
+    { senderFrame: mainFrame } as never,
+    { context: { ...validClaim, viewGeneration: validClaim.viewGeneration + 99 } },
+  );
+  assert.equal(staleRes.ok, false);
+
+  // 4. Different host owner_user_id -> fails closed with null SAS and empty approvedControlKeyIds!
+  brokerOwnerUserId = OTHER_USER_ID;
+  const wrongOwnerRes = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_GET_STATUS,
+    { senderFrame: mainFrame } as never,
+    { context: validClaim },
+  );
+  assert.equal(wrongOwnerRes.ok, true);
+  if (wrongOwnerRes.ok) {
+    const data = wrongOwnerRes.data as {
+      identitySasFingerprint?: string | null;
+      approvedControlKeyIds?: readonly string[];
+    };
+    assert.equal(data.identitySasFingerprint, null);
+    assert.deepEqual(data.approvedControlKeyIds, []);
+  }
+  brokerOwnerUserId = USER_ID;
+
+  // 5. Account switch DURING async owner.sock getStatus await -> fails closed, zero disclosure!
+  onBeforeBrokerStatus = async () => {
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-2",
+      refreshToken: "ref-2",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: {
+        id: OTHER_USER_ID,
+        email: "other@example.com",
+        label: "Other",
+      },
+    });
+  };
+  const raceRes = await host.handleIpc(
+    DESKTOP_IPC_CHANNELS.HOST_GET_STATUS,
+    { senderFrame: mainFrame } as never,
+    { context: validClaim },
+  );
+  assert.equal(raceRes.ok, false);
+
+  await host.destroy();
 });

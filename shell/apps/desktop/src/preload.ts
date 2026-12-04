@@ -101,7 +101,9 @@ export interface CommonSwarmDesktopBridge {
     reason?: string;
   }): Promise<DesktopIpcResult<{ closed: boolean }>>;
   onSessionEvent(listener: (event: DesktopSessionEvent) => void): () => void;
-  getLocalHostStatus(): Promise<DesktopIpcResult<DesktopLocalHostStatus>>;
+  getLocalHostStatus(input?: {
+    readonly context?: DesktopAuthoritativeClaim;
+  }): Promise<DesktopIpcResult<DesktopLocalHostStatus>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
   detectLocalProviders(): Promise<DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>>;
   setupLocalHost(input: {
@@ -116,7 +118,7 @@ export interface CommonSwarmDesktopBridge {
     keyId: string;
     publicKeyP256: string;
     label: string;
-    clientKind: "desktop";
+    clientKind: "web" | "desktop" | "mobile" | "cli";
   }): Promise<DesktopIpcResult<PairLocalHostControlKeyResult>>;
   launchNativeAgent(input: {
     context: DesktopAuthoritativeClaim;
@@ -177,8 +179,8 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, wrapped);
     },
-    getLocalHostStatus: () =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_GET_STATUS) as Promise<DesktopIpcResult<DesktopLocalHostStatus>>,
+    getLocalHostStatus: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_GET_STATUS, input) as Promise<DesktopIpcResult<DesktopLocalHostStatus>>,
     onLocalHostStatusChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {
         listener(data as DesktopLocalHostStatus);

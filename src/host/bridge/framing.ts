@@ -285,6 +285,11 @@ export class ChunkReassembler {
   }
 }
 
+export interface DelegatedQueueMeta {
+  readonly sessionId: string;
+  readonly verifiedUntilMs: number;
+}
+
 /**
  * Bounded per-connection send queue enforcing the `256 KiB` queue ceiling and `<= 4` unacked
  * chunk sliding window keyed by `(stream_id, chunk_index)` so duplicate ACKs across multiple
@@ -297,6 +302,7 @@ export class BoundedSendQueue {
     readonly bytes: number;
     readonly isChunk: boolean;
     readonly chunkKey?: string;
+    readonly delegated?: DelegatedQueueMeta;
   }> = [];
   private queuedBytesCount = 0;
   private readonly inFlightChunkKeys = new Set<string>();
@@ -325,7 +331,7 @@ export class BoundedSendQueue {
     return this.inFlightChunkKeys.has(chunkKey);
   }
 
-  enqueue(frame: string, isChunk = false, chunkKey?: string): void {
+  enqueue(frame: string, isChunk = false, chunkKey?: string, delegated?: DelegatedQueueMeta): void {
     const bytes = assertWsFrameWithinLimit(frame);
     if (this.queuedBytesCount + bytes > this.maxQueueBytes) {
       throw new FramingLimitError(
@@ -339,8 +345,25 @@ export class BoundedSendQueue {
       bytes,
       isChunk,
       ...(chunkKey !== undefined ? { chunkKey } : {}),
+      ...(delegated !== undefined ? { delegated } : {}),
     });
     this.queuedBytesCount += bytes;
+  }
+
+  /**
+   * Purge all queued delegated entries matching `predicate` and reclaim their queued byte budget.
+   */
+  purgeDelegated(predicate: (meta: DelegatedQueueMeta) => boolean): number {
+    let removed = 0;
+    for (let i = this.items.length - 1; i >= 0; i -= 1) {
+      const item = this.items[i]!;
+      if (item.delegated !== undefined && predicate(item.delegated)) {
+        this.items.splice(i, 1);
+        this.queuedBytesCount -= item.bytes;
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   canSendNext(): boolean {
@@ -351,17 +374,36 @@ export class BoundedSendQueue {
   }
 
   dequeueNext(): string | null {
-    if (!this.canSendNext()) return null;
-    const item = this.items.shift()!;
-    this.queuedBytesCount -= item.bytes;
-    if (item.isChunk) {
-      if (item.chunkKey !== undefined) {
-        this.inFlightChunkKeys.add(item.chunkKey);
-      } else {
-        this.unkeyedInFlightChunks += 1;
+    return this.dequeueNextChecked();
+  }
+
+  /**
+   * Dequeue the next sendable frame, dropping any queued delegated entries that fail
+   * `allowDelegated` right before final transmit without consuming chunk window slots.
+   */
+  dequeueNextChecked(allowDelegated?: (meta: DelegatedQueueMeta) => boolean): string | null {
+    while (this.items.length > 0) {
+      const head = this.items[0]!;
+      if (head.delegated !== undefined && allowDelegated && !allowDelegated(head.delegated)) {
+        this.items.shift();
+        this.queuedBytesCount -= head.bytes;
+        continue;
       }
+      if (head.isChunk && this.unackedChunks >= this.maxUnackedChunks) {
+        return null;
+      }
+      const item = this.items.shift()!;
+      this.queuedBytesCount -= item.bytes;
+      if (item.isChunk) {
+        if (item.chunkKey !== undefined) {
+          this.inFlightChunkKeys.add(item.chunkKey);
+        } else {
+          this.unkeyedInFlightChunks += 1;
+        }
+      }
+      return item.frame;
     }
-    return item.frame;
+    return null;
   }
 
   /**

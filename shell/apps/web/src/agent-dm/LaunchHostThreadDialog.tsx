@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   RUNTIME_MODES,
+  describeRemoteAgentLaunchStage,
   type HostDeviceDescriptor,
   type HostDeviceShellStore,
   type HostDeviceShellStoreState,
+  type HostLaunchWorkspaceStrategy,
   type HostVcsRef,
   type ModelSelection,
+  type RemoteAgentLaunchRecord,
   type RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
 import {
@@ -20,15 +23,39 @@ import {
 } from "../kit/index.ts";
 import { buildProviderSwitcherCatalog, sanitizeDisplayText } from "./model.ts";
 
+export interface LaunchAndBindAgentSubmitInput {
+  readonly agentName: string;
+  readonly projectId: string;
+  readonly cwd: string | null;
+  readonly workspaceStrategy: HostLaunchWorkspaceStrategy;
+  readonly title: string | null;
+  readonly prompt: string | null;
+  readonly provider: string | null;
+  readonly model: string | null;
+  readonly runtimeMode: RuntimeMode;
+}
+
 export interface LaunchHostThreadDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly hostShellStore: HostDeviceShellStore;
+  readonly hostShellStore: HostDeviceShellStore | null;
   readonly hostShellState: HostDeviceShellStoreState | null;
   readonly device: HostDeviceDescriptor | null;
+  /** Optional list of paired hosts for device-targeted launch. */
+  readonly devices?: readonly HostDeviceDescriptor[];
+  /** Called when the user picks a different target host device. */
+  readonly onSelectDeviceId?: (deviceId: string) => void;
   readonly defaultProjectId?: string | null;
   readonly defaultModelSelection?: ModelSelection | null;
   readonly onLaunched: (threadId: string) => void | Promise<void>;
+  /** When true, pre-selects binding the launched thread as a workspace agent. */
+  readonly defaultBindAsAgent?: boolean;
+  /** Workspace agent launch handler using the resumable journal + `binding.bind`. */
+  readonly onLaunchAndBindAgent?: (input: LaunchAndBindAgentSubmitInput) => Promise<void>;
+  /** Persisted incomplete remote agent launches for this account, workspace, and device. */
+  readonly pendingLaunches?: readonly RemoteAgentLaunchRecord[];
+  readonly onResumePendingLaunch?: (record: RemoteAgentLaunchRecord) => Promise<void>;
+  readonly onCleanupPendingLaunch?: (record: RemoteAgentLaunchRecord) => Promise<void>;
 }
 
 export function LaunchHostThreadDialog({
@@ -37,9 +64,16 @@ export function LaunchHostThreadDialog({
   hostShellStore,
   hostShellState,
   device,
+  devices,
+  onSelectDeviceId,
   defaultProjectId = null,
   defaultModelSelection = null,
   onLaunched,
+  defaultBindAsAgent = false,
+  onLaunchAndBindAgent,
+  pendingLaunches = [],
+  onResumePendingLaunch,
+  onCleanupPendingLaunch,
 }: LaunchHostThreadDialogProps) {
   const projects = hostShellState?.projects ?? [];
   const catalog = useMemo(
@@ -55,6 +89,9 @@ export function LaunchHostThreadDialog({
     [defaultModelSelection, hostShellState?.modelSelection, hostShellState?.threads, hostShellState?.projects, device],
   );
 
+  const canBindAsAgent = Boolean(onLaunchAndBindAgent);
+  const [bindAsAgent, setBindAsAgent] = useState(Boolean(defaultBindAsAgent && onLaunchAndBindAgent));
+  const [agentName, setAgentName] = useState("");
   const [projectId, setProjectId] = useState("");
   const [strategy, setStrategy] = useState<"root" | "worktree">("root");
   const [branch, setBranch] = useState("");
@@ -69,6 +106,7 @@ export function LaunchHostThreadDialog({
   const [refs, setRefs] = useState<readonly HostVcsRef[]>([]);
   const [loadingRefs, setLoadingRefs] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [pendingActionOpId, setPendingActionOpId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const openGenRef = useRef(0);
@@ -90,15 +128,37 @@ export function LaunchHostThreadDialog({
     };
   }, []);
 
+  // Reset form defaults when dialog opens or target device changes.
   useEffect(() => {
     openGenRef.current += 1;
     if (!open) return;
-    const initialProjectId =
-      (defaultProjectId && projects.some((p) => p.projectId === defaultProjectId) ? defaultProjectId : null) ??
-      projects[0]?.projectId ??
-      "";
-    const initialProject = projects.find((p) => p.projectId === initialProjectId) ?? null;
-    const projectDefaultSel = initialProject?.defaultModelSelection ?? null;
+    setBindAsAgent(Boolean(defaultBindAsAgent && onLaunchAndBindAgent));
+    setAgentName("");
+    setStrategy("root");
+    setBranch("");
+    setStartFromOrigin(true);
+    setTitle("");
+    setPrompt("");
+    setPendingActionOpId(null);
+    setError(null);
+  }, [open, device?.deviceId, defaultBindAsAgent, onLaunchAndBindAgent]);
+
+  // Synchronize project/provider/model defaults as the selected host's projects hydrate.
+  useEffect(() => {
+    if (!open) return;
+    const validCurrent = projectId && projects.some((p) => p.projectId === projectId);
+    const nextProjectId = validCurrent
+      ? projectId
+      : (defaultProjectId && projects.some((p) => p.projectId === defaultProjectId) ? defaultProjectId : null) ??
+        projects[0]?.projectId ??
+        "";
+    const nextProject = projects.find((p) => p.projectId === nextProjectId) ?? null;
+    if (nextProjectId !== projectId) {
+      setProjectId(nextProjectId);
+      setBaseRef(nextProject?.defaultBranch ?? "");
+      setSelectedRepoPaths(defaultRepoPathsForProject(nextProject));
+    }
+    const projectDefaultSel = nextProject?.defaultModelSelection ?? null;
     const fallbackProvider =
       projectDefaultSel?.provider ||
       catalog.activeProvider ||
@@ -109,19 +169,15 @@ export function LaunchHostThreadDialog({
       projectDefaultSel?.model ||
       catalog.activeModel ||
       (fallbackProvider ? (catalog.modelsByProvider[fallbackProvider]?.[0] ?? "") : "");
-    setProjectId(initialProjectId);
-    setStrategy("root");
-    setBranch("");
-    setBaseRef(initialProject?.defaultBranch ?? "");
-    setStartFromOrigin(true);
-    setSelectedRepoPaths(defaultRepoPathsForProject(initialProject));
-    setTitle("");
-    setPrompt("");
-    setProvider(fallbackProvider);
-    setModel(fallbackModel);
-    setRuntimeMode(catalog.activeRuntimeMode ?? "approval-required");
-    setError(null);
-  }, [open, defaultProjectId, projects, catalog, hostShellState?.threads]);
+    setProvider((prev) => (prev && catalog.providers.includes(prev) ? prev : fallbackProvider));
+    setModel((prev) => {
+      const activeProv = provider && catalog.providers.includes(provider) ? provider : fallbackProvider;
+      const modelsForProv = activeProv ? (catalog.modelsByProvider[activeProv] ?? []) : [];
+      if (prev && modelsForProv.includes(prev)) return prev;
+      return fallbackModel;
+    });
+    setRuntimeMode((prev) => prev || catalog.activeRuntimeMode || "approval-required");
+  }, [open, defaultProjectId, projects, catalog, hostShellState?.threads, projectId, provider]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.projectId === projectId) ?? null,
@@ -130,7 +186,7 @@ export function LaunchHostThreadDialog({
   const trackedFolders = selectedProject?.trackedFolders ?? [];
 
   useEffect(() => {
-    if (!open || strategy !== "worktree") return;
+    if (!open || strategy !== "worktree" || !hostShellStore) return;
     const cwd = selectedProject?.workspaceRoot?.trim() ?? "";
     if (!cwd || !hostShellState?.hostOnline) {
       setRefs([]);
@@ -170,21 +226,24 @@ export function LaunchHostThreadDialog({
 
   const providerModels = provider ? (catalog.modelsByProvider[provider] ?? []) : [];
   const runtimeChoices = catalog.runtimeModes.length > 0 ? catalog.runtimeModes : RUNTIME_MODES;
+  const busy = submitting || pendingActionOpId !== null;
   const canSubmit =
+    Boolean(hostShellStore) &&
     Boolean(projectId) &&
     Boolean(hostShellState?.hostOnline) &&
-    !submitting &&
+    !busy &&
+    (!bindAsAgent || agentName.trim().length > 0) &&
     (strategy === "root" || (branch.trim().length > 0 && baseRef.trim().length > 0));
 
   async function handleSubmit() {
-    if (!canSubmit) return;
+    if (!canSubmit || !hostShellStore) return;
     const capturedOpenGen = openGenRef.current;
     const capturedStore = hostShellStore;
     const capturedHostSelectionGen = hostShellStore.getSelectionGeneration();
     setSubmitting(true);
     setError(null);
     try {
-      const workspaceStrategy =
+      const workspaceStrategy: HostLaunchWorkspaceStrategy =
         strategy === "worktree"
           ? {
               type: "worktree" as const,
@@ -196,6 +255,30 @@ export function LaunchHostThreadDialog({
                 : {}),
             }
           : { type: "root" as const };
+
+      if (bindAsAgent && onLaunchAndBindAgent) {
+        await onLaunchAndBindAgent({
+          agentName: agentName.trim(),
+          projectId,
+          cwd: selectedProject?.workspaceRoot?.trim() || null,
+          workspaceStrategy,
+          title: title.trim() || null,
+          prompt: prompt.trim() || null,
+          provider: provider.trim() || null,
+          model: model.trim() || null,
+          runtimeMode,
+        });
+        if (
+          !mountedRef.current ||
+          storeRef.current !== capturedStore ||
+          openGenRef.current !== capturedOpenGen
+        ) {
+          return;
+        }
+        onOpenChange(false);
+        return;
+      }
+
       const res = await hostShellStore.launchThread({
         projectId,
         ...(selectedProject?.workspaceRoot ? { cwd: selectedProject.workspaceRoot } : {}),
@@ -227,7 +310,7 @@ export function LaunchHostThreadDialog({
         storeRef.current === capturedStore &&
         openGenRef.current === capturedOpenGen
       ) {
-        setError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not start thread.");
+        setError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not start.");
       }
     } finally {
       if (mountedRef.current) {
@@ -236,11 +319,52 @@ export function LaunchHostThreadDialog({
     }
   }
 
+  async function handleResumePending(record: RemoteAgentLaunchRecord) {
+    if (busy || !onResumePendingLaunch) return;
+    const capturedOpenGen = openGenRef.current;
+    setPendingActionOpId(record.operationId);
+    setError(null);
+    try {
+      await onResumePendingLaunch(record);
+      if (!mountedRef.current || openGenRef.current !== capturedOpenGen) return;
+      onOpenChange(false);
+    } catch (err) {
+      if (mountedRef.current && openGenRef.current === capturedOpenGen) {
+        setError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not resume.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPendingActionOpId(null);
+      }
+    }
+  }
+
+  async function handleCleanupPending(record: RemoteAgentLaunchRecord) {
+    if (busy || !onCleanupPendingLaunch) return;
+    const capturedOpenGen = openGenRef.current;
+    setPendingActionOpId(record.operationId);
+    setError(null);
+    try {
+      await onCleanupPendingLaunch(record);
+    } catch (err) {
+      if (mountedRef.current && openGenRef.current === capturedOpenGen) {
+        setError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not clean up.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPendingActionOpId(null);
+      }
+    }
+  }
+
+  const showDeviceSelect = Boolean(devices && devices.length > 0 && onSelectDeviceId);
+  const dialogHeading = bindAsAgent ? "New agent" : "New thread";
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogPopup aria-label="New host thread">
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onOpenChange(false); else if (next) onOpenChange(true); }}>
+      <DialogPopup aria-label={dialogHeading}>
         <DialogHeader>
-          <DialogTitle>New thread</DialogTitle>
+          <DialogTitle>{dialogHeading}</DialogTitle>
         </DialogHeader>
         <DialogPanel>
           <form
@@ -251,13 +375,111 @@ export function LaunchHostThreadDialog({
               void handleSubmit();
             }}
           >
+            {pendingLaunches.length > 0 ? (
+              <div data-slot="host-launch-pending" role="status">
+                {pendingLaunches.map((rec) => {
+                  const isActing = pendingActionOpId === rec.operationId;
+                  return (
+                    <div
+                      key={rec.operationId}
+                      data-slot="host-launch-pending-row"
+                      data-pending-launch={rec.operationId}
+                      data-cloud-bound={rec.cloudBound ? "true" : "false"}
+                    >
+                      <div data-slot="host-launch-pending-info">
+                        <span data-slot="host-launch-pending-name">
+                          {sanitizeDisplayText(rec.agentName)}
+                        </span>
+                        <span data-slot="host-launch-pending-stage">
+                          {describeRemoteAgentLaunchStage(rec)}
+                        </span>
+                        {rec.lastError ? (
+                          <span data-slot="host-launch-pending-err">
+                            {sanitizeDisplayText(rec.lastError)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div data-slot="host-launch-pending-actions">
+                        {onResumePendingLaunch ? (
+                          <Button
+                            tone="secondary"
+                            size="xs"
+                            type="button"
+                            disabled={busy || !hostShellState?.hostOnline}
+                            data-pending-launch-resume={rec.operationId}
+                            onClick={() => void handleResumePending(rec)}
+                          >
+                            {isActing ? "Resuming…" : "Resume"}
+                          </Button>
+                        ) : null}
+                        {onCleanupPendingLaunch ? (
+                          <Button
+                            tone="quiet"
+                            size="xs"
+                            type="button"
+                            disabled={busy}
+                            data-pending-launch-cleanup={rec.operationId}
+                            onClick={() => void handleCleanupPending(rec)}
+                          >
+                            Clean up
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {showDeviceSelect ? (
+              <select
+                aria-label="Device"
+                data-slot="host-schedule-select"
+                data-launch-device=""
+                value={device?.deviceId ?? ""}
+                disabled={busy}
+                onChange={(event) => onSelectDeviceId?.(event.currentTarget.value)}
+              >
+                {devices!.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {sanitizeDisplayText(d.label)}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+
+            {canBindAsAgent ? (
+              <label data-slot="host-launch-checkbox">
+                <input
+                  type="checkbox"
+                  data-launch-bind-agent=""
+                  checked={bindAsAgent}
+                  disabled={busy}
+                  onChange={(event) => setBindAsAgent(event.currentTarget.checked)}
+                />
+                <span>Add as workspace agent</span>
+              </label>
+            ) : null}
+
+            {bindAsAgent ? (
+              <Input
+                aria-label="Agent name"
+                placeholder="Agent name"
+                maxLength={80}
+                data-launch-agent-name=""
+                value={agentName}
+                disabled={busy}
+                onChange={(event) => setAgentName(event.currentTarget.value)}
+              />
+            ) : null}
+
             <div data-slot="host-schedule-form-grid">
               <select
                 aria-label="Project"
                 data-slot="host-schedule-select"
                 data-launch-project=""
                 value={projectId}
-                disabled={submitting || projects.length === 0}
+                disabled={busy || projects.length === 0}
                 onChange={(event) => {
                   const nextId = event.currentTarget.value;
                   setProjectId(nextId);
@@ -266,6 +488,11 @@ export function LaunchHostThreadDialog({
                   setSelectedRepoPaths(defaultRepoPathsForProject(nextProj));
                 }}
               >
+                {projects.length === 0 ? (
+                  <option value="">
+                    {hostShellState?.hostOnline ? "No projects" : "Connecting…"}
+                  </option>
+                ) : null}
                 {projects.map((p) => (
                   <option key={p.projectId} value={p.projectId}>
                     {sanitizeDisplayText(p.title)}
@@ -278,7 +505,7 @@ export function LaunchHostThreadDialog({
                 data-slot="host-schedule-select"
                 data-launch-strategy=""
                 value={strategy}
-                disabled={submitting}
+                disabled={busy}
                 onChange={(event) => setStrategy(event.currentTarget.value === "worktree" ? "worktree" : "root")}
               >
                 <option value="root">Project root</option>
@@ -293,7 +520,7 @@ export function LaunchHostThreadDialog({
                   placeholder="Branch (e.g. feat/my-task)"
                   data-launch-branch=""
                   value={branch}
-                  disabled={submitting}
+                  disabled={busy}
                   onChange={(event) => setBranch(event.currentTarget.value)}
                 />
                 {refs.length > 0 ? (
@@ -302,7 +529,7 @@ export function LaunchHostThreadDialog({
                     data-slot="host-schedule-select"
                     data-launch-base-ref=""
                     value={baseRef}
-                    disabled={submitting}
+                    disabled={busy}
                     onChange={(event) => setBaseRef(event.currentTarget.value)}
                   >
                     <option value="" disabled>
@@ -320,7 +547,7 @@ export function LaunchHostThreadDialog({
                     placeholder={loadingRefs ? "Loading refs…" : "Base ref (required, e.g. origin/main)"}
                     data-launch-base-ref=""
                     value={baseRef}
-                    disabled={submitting}
+                    disabled={busy}
                     onChange={(event) => setBaseRef(event.currentTarget.value)}
                   />
                 )}
@@ -332,7 +559,7 @@ export function LaunchHostThreadDialog({
                 <input
                   type="checkbox"
                   checked={startFromOrigin}
-                  disabled={submitting}
+                  disabled={busy}
                   onChange={(event) => setStartFromOrigin(event.currentTarget.checked)}
                 />
                 <span>Fetch and start from origin</span>
@@ -350,7 +577,7 @@ export function LaunchHostThreadDialog({
                         type="checkbox"
                         data-launch-repo-path={folder.path}
                         checked={checked}
-                        disabled={submitting}
+                        disabled={busy}
                         onChange={(event) => {
                           const isChecked = event.currentTarget.checked;
                           setSelectedRepoPaths((prev) =>
@@ -375,7 +602,7 @@ export function LaunchHostThreadDialog({
                   aria-label="Provider"
                   data-slot="host-schedule-select"
                   value={provider}
-                  disabled={submitting}
+                  disabled={busy}
                   onChange={(event) => {
                     const nextProv = event.currentTarget.value;
                     setProvider(nextProv);
@@ -395,7 +622,7 @@ export function LaunchHostThreadDialog({
                   aria-label="Model"
                   data-slot="host-schedule-select"
                   value={model}
-                  disabled={submitting}
+                  disabled={busy}
                   onChange={(event) => setModel(event.currentTarget.value)}
                 >
                   {providerModels.map((m) => (
@@ -410,7 +637,7 @@ export function LaunchHostThreadDialog({
                 aria-label="Runtime mode"
                 data-slot="host-schedule-select"
                 value={runtimeMode}
-                disabled={submitting}
+                disabled={busy}
                 onChange={(event) => setRuntimeMode(event.currentTarget.value as RuntimeMode)}
               >
                 {runtimeChoices.map((mode) => (
@@ -421,13 +648,15 @@ export function LaunchHostThreadDialog({
               </select>
             </div>
 
-            <Input
-              aria-label="Thread title"
-              placeholder="Title (optional)"
-              value={title}
-              disabled={submitting}
-              onChange={(event) => setTitle(event.currentTarget.value)}
-            />
+            {!bindAsAgent ? (
+              <Input
+                aria-label="Thread title"
+                placeholder="Title (optional)"
+                value={title}
+                disabled={busy}
+                onChange={(event) => setTitle(event.currentTarget.value)}
+              />
+            ) : null}
 
             <textarea
               aria-label="Initial prompt"
@@ -435,7 +664,7 @@ export function LaunchHostThreadDialog({
               rows={3}
               placeholder="Prompt (optional)"
               value={prompt}
-              disabled={submitting}
+              disabled={busy}
               onChange={(event) => setPrompt(event.currentTarget.value)}
             />
 
@@ -447,7 +676,7 @@ export function LaunchHostThreadDialog({
           </form>
         </DialogPanel>
         <DialogFooter>
-          <Button tone="quiet" size="sm" type="button" disabled={submitting} onClick={() => onOpenChange(false)}>
+          <Button tone="quiet" size="sm" type="button" disabled={busy} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
           <Button
@@ -458,7 +687,7 @@ export function LaunchHostThreadDialog({
             disabled={!canSubmit}
             data-launch-submit=""
           >
-            {submitting ? "Starting…" : "Start thread"}
+            {submitting ? "Starting…" : bindAsAgent ? "Start agent" : "Start thread"}
           </Button>
         </DialogFooter>
       </DialogPopup>

@@ -13173,6 +13173,7 @@ export const ADMIN_STATUS_ACCEPTED_FLAGS = ["profile", "host-session-id", "works
 export const ADMIN_AGENT_ACCEPTED_FLAGS = [...ADMIN_STATUS_ACCEPTED_FLAGS, "request-id"] as const;
 export const ADMIN_REMOVE_MEMBER_ACCEPTED_FLAGS = [...ADMIN_AGENT_ACCEPTED_FLAGS, "confirm"] as const;
 export const ADMIN_CREATE_SEAT_ACCEPTED_FLAGS = [...ADMIN_AGENT_ACCEPTED_FLAGS, "out-connection-file", "setup-profile", "seat-host-session-id"] as const;
+export const ADMIN_INVITE_MEMBER_ACCEPTED_FLAGS = [...ADMIN_AGENT_ACCEPTED_FLAGS, "out-invite-file", "ttl-ms"] as const;
 const SEAT_ADMIN_HELP: Readonly<Record<string, readonly [string, string]>> = {
   "rename-workspace": ["<name>", "Rename the workspace."],
   "set-lead": ["<agent-principal-id|none>", "Set or clear the workspace lead."],
@@ -13497,6 +13498,10 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
     status: commandEntry({ ...noTool("stdio MCP lists admin_status itself when the agent's own read says admin access is on"), handler: traced("runSeatAdmin", runSeatAdminStatus), description: "Show this agent's admin access.", mutates: false, flags: ADMIN_STATUS_ACCEPTED_FLAGS, transports: STDIO_ONLY, ...NATIVE_PROFILE, visible: true, help: ["cswarm admin status --profile <absolute-path> [--workspace-id <uuid>] [--json]"] }),
     ...Object.fromEntries(Object.entries(SEAT_ADMIN_HELP).map(([verb, [operand, description]]) => [verb, commandEntry({ ...noTool("stdio MCP lists the admin tools itself when the agent's own read says admin access is on"), handler: traced("runSeatAdmin", runSeatAdminCommand), description, mutates: true, flags: verb === "remove-member" ? ADMIN_REMOVE_MEMBER_ACCEPTED_FLAGS : ADMIN_AGENT_ACCEPTED_FLAGS, transports: STDIO_ONLY, ...NATIVE_PROFILE, visible: true, help: [`cswarm admin ${verb} ${operand} --profile <absolute-path> [--workspace-id <uuid>] [--request-id <id>] [--json]`] })])),
     "create-seat": commandEntry({ ...noTool("the new seat's credential goes only to a private file on this host; never a model tool"), handler: traced("runSeatAdmin", runSeatAdminCreateSeat), description: "Create an agent seat you own and save its connection.", mutates: true, flags: ADMIN_CREATE_SEAT_ACCEPTED_FLAGS, transports: STDIO_ONLY, ...NATIVE_PROFILE, visible: true, help: ["cswarm admin create-seat <name> --profile <absolute-path> [--workspace-id <uuid>] (--out-connection-file <path> | --setup-profile <path> --seat-host-session-id <id|manual>) [--host-session-id <id>] [--request-id <id>] [--json]"] }),
+    "invite-member": commandEntry({ ...noTool("the one-time invitation link goes only to a private file on this host; never a model tool"), handler: traced("runSeatAdmin", runSeatAdminInviteMember), description: "Invite a person to this workspace and save the one-time invite link to a private file.", mutates: true, flags: ADMIN_INVITE_MEMBER_ACCEPTED_FLAGS, transports: STDIO_ONLY, ...NATIVE_PROFILE, visible: true, help: ["cswarm admin invite-member <email> --out-invite-file <path> --profile <absolute-path> [--ttl-ms <ms>] [--workspace-id <uuid>] [--host-session-id <id>] [--request-id <id>] [--json]"] }),
+    "change-role": commandEntry({ ...noTool("stdio MCP lists workspace lead admin tools dynamically when active"), handler: traced("runSeatAdmin", runSeatAdminChangeRole), description: "Change a non-owner member's role between member and admin.", mutates: true, flags: ADMIN_AGENT_ACCEPTED_FLAGS, transports: STDIO_ONLY, ...NATIVE_PROFILE, visible: true, help: ["cswarm admin change-role <user-id> <member|admin> --profile <absolute-path> [--workspace-id <uuid>] [--host-session-id <id>] [--request-id <id>] [--json]"] }),
+    "channel-policy": commandEntry({ ...noTool("stdio MCP lists workspace lead admin tools dynamically when active"), handler: traced("runSeatAdmin", runSeatAdminChannelPolicy), description: "Set who may create channels in this workspace (members or admins).", mutates: true, flags: ADMIN_AGENT_ACCEPTED_FLAGS, transports: STDIO_ONLY, ...NATIVE_PROFILE, visible: true, help: ["cswarm admin channel-policy <members|admins> --profile <absolute-path> [--workspace-id <uuid>] [--host-session-id <id>] [--request-id <id>] [--json]"] }),
+    "channel-reorder": commandEntry({ ...noTool("stdio MCP lists workspace lead admin tools dynamically when active"), handler: traced("runSeatAdmin", runSeatAdminChannelReorder), description: "Reorder workspace channels by ordered channel IDs.", mutates: true, flags: ADMIN_AGENT_ACCEPTED_FLAGS, transports: STDIO_ONLY, ...NATIVE_PROFILE, visible: true, help: ["cswarm admin channel-reorder <channel-id>... --profile <absolute-path> [--workspace-id <uuid>] [--host-session-id <id>] [--request-id <id>] [--json]"] }),
   }, args => args.positionals[1], (_args, names) => new UsageError(`cswarm admin takes ${formatOrList(names)}`), {
     refusalPolicy: { flags: ADMIN_READ_ACCEPTED_FLAGS, ...REFUSE_PROFILE },
     profileListOrder: 19,
@@ -14068,6 +14073,10 @@ export const HANDLER_HELP_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "admin.status": ADMIN_STATUS_ACCEPTED_FLAGS,
   ...Object.fromEntries(Object.keys(SEAT_ADMIN_HELP).map(verb => [`admin.${verb}`, verb === "remove-member" ? ADMIN_REMOVE_MEMBER_ACCEPTED_FLAGS : ADMIN_AGENT_ACCEPTED_FLAGS])),
   "admin.create-seat": ADMIN_CREATE_SEAT_ACCEPTED_FLAGS,
+  "admin.invite-member": ADMIN_INVITE_MEMBER_ACCEPTED_FLAGS,
+  "admin.change-role": ADMIN_AGENT_ACCEPTED_FLAGS,
+  "admin.channel-policy": ADMIN_AGENT_ACCEPTED_FLAGS,
+  "admin.channel-reorder": ADMIN_AGENT_ACCEPTED_FLAGS,
   "profile.ls": RUN_PROFILE_LS_1_ACCEPTED_FLAGS,
   "mcp.serve": MCP_SERVE_ACCEPTED_FLAGS,
   "mcp.code": RUN_MCP_CODE_1_ACCEPTED_FLAGS,
@@ -14837,6 +14846,81 @@ async function runSeatAdminCreateSeat(args: Arguments): Promise<void> {
     printJson(refusal);
     process.exitCode = 1;
   }
+}
+
+async function runSeatAdminInviteMember(args: Arguments): Promise<void> {
+  args.assertAcceptedFlags(ADMIN_INVITE_MEMBER_ACCEPTED_FLAGS);
+  const seatAdmin = await import("./cloud/seat-admin.js");
+  const session = await seatAdmin.openSeatAdminProfile(args.required("profile"), args.optional("host-session-id"), args.optional("workspace-id"));
+  args.assertShape(ADMIN_INVITE_MEMBER_ACCEPTED_FLAGS, 3);
+  const email = seatAdmin.workspaceLeadEmail(args.positionals[2]);
+  const rawTtl = args.optional("ttl-ms");
+  const ttlMs = rawTtl === undefined ? undefined : seatAdmin.workspaceLeadInviteTtlMs(Number(rawTtl));
+  const destinationFile = await seatAdmin.prepareInviteDestination(args.optional("out-invite-file"));
+  const requestId = seatAdmin.seatAdminRequestId(args.optional("request-id"));
+  const workspace = session.profile.workspace_id;
+  const { target: cloud, token, fetcher } = await session.open();
+  try {
+    const created = await seatAdmin.inviteMemberAsAdmin({
+      target: cloud,
+      token,
+      fetcher,
+      workspaceId: workspace,
+      email,
+      ...(ttlMs === undefined ? {} : { ttlMs }),
+      commandId: requestId,
+      destinationFile,
+    });
+    if (args.has("json")) printJson({ status: "accepted", ...created, request_id: requestId });
+    else process.stdout.write(`Invitation ${created.invitation_id} created for ${created.email}. Invite file: ${created.invite_file}\n`);
+  } catch (error) {
+    const refusal = seatAdminRefusal(error, seatAdmin);
+    if (refusal === null) throw error;
+    if (!args.has("json")) throw new Error(refusal.message);
+    printJson(refusal);
+    process.exitCode = 1;
+  }
+}
+
+async function runWorkspaceLeadAdminCommand(
+  args: Arguments,
+  buildCommand: (seatAdmin: typeof import("./cloud/seat-admin.js")) => import("./cloud/command-client.js").WorkspaceLeadAdminCommand,
+  expectedPositionals?: number,
+): Promise<void> {
+  args.assertAcceptedFlags(ADMIN_AGENT_ACCEPTED_FLAGS);
+  const seatAdmin = await import("./cloud/seat-admin.js");
+  const session = await seatAdmin.openSeatAdminProfile(args.required("profile"), args.optional("host-session-id"), args.optional("workspace-id"));
+  if (expectedPositionals !== undefined) args.assertShape(ADMIN_AGENT_ACCEPTED_FLAGS, expectedPositionals);
+  const command = buildCommand(seatAdmin);
+  const requestId = seatAdmin.seatAdminRequestId(args.optional("request-id"));
+  const workspace = session.profile.workspace_id;
+  const { target: cloud, token, fetcher } = await session.open();
+  try {
+    const response = await seatAdmin.sendSeatAdminCommand({ target: cloud, token, fetcher, workspaceId: workspace, command, commandId: requestId });
+    if (args.has("json")) printJson({ status: response.status, workspace_id: workspace, request_id: requestId, command, ...(response.event_ids !== undefined ? { event_ids: response.event_ids } : {}) });
+    else process.stdout.write(`${seatAdmin.workspaceLeadAdminConfirmation(command)}\n`);
+  } catch (error) {
+    const refusal = seatAdminRefusal(error, seatAdmin);
+    if (refusal === null) throw error;
+    if (!args.has("json")) throw new Error(refusal.message);
+    printJson(refusal);
+    process.exitCode = 1;
+  }
+}
+
+async function runSeatAdminChangeRole(args: Arguments): Promise<void> {
+  await runWorkspaceLeadAdminCommand(args, seatAdmin => seatAdmin.changeRoleAdminCommand(args.positionals[2], args.positionals[3]), 4);
+}
+
+async function runSeatAdminChannelPolicy(args: Arguments): Promise<void> {
+  await runWorkspaceLeadAdminCommand(args, seatAdmin => seatAdmin.channelPolicyAdminCommand(args.positionals[2]), 3);
+}
+
+async function runSeatAdminChannelReorder(args: Arguments): Promise<void> {
+  await runWorkspaceLeadAdminCommand(args, seatAdmin => {
+    if (args.positionals.length < 3) throw new UsageError("cswarm admin channel-reorder needs one or more channel IDs");
+    return seatAdmin.channelReorderAdminCommand(args.positionals.slice(2));
+  });
 }
 
 /** The server's message when it sent one, else its code; an unknown outcome names the request id to repeat. */

@@ -75,7 +75,7 @@ import { ASK_PARENT_CONTEXT_SENTENCE, defaultAskParent } from "../cloud/ask-chai
 
 import { validateHouseholdToolArguments, HouseholdToolInputError } from "../protocol/household-tool-registry.js";
 import { HOUSEHOLD_MCP_TOOLS, createHouseholdMcpTools } from "./household-tools.js";
-import { SEAT_ADMIN_MCP_TOOLS, isSeatAdminTool, seatAdminMcpCommand } from "./seat-admin-tools.js";
+import { isAnyAdminTool, mergeAdminMcpTools, seatAdminMcpCommand } from "./seat-admin-tools.js";
 import { readSeatAdminSelf, SeatAdminOutcomeUnknown, SeatAdminRejected, sendSeatAdminCommand } from "../cloud/seat-admin.js";
 import { readSystemAlerts, resolveSystemAlertCommand } from "../cloud/system-alerts.js";
 import { HouseholdObjectClient } from "../cloud/household-objects.js";
@@ -209,19 +209,29 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
   };
   const server = new Server({ name: "cswarm", version: "1.0.0" }, { capabilities: { tools: {} },
     instructions: STDIO_MCP_INSTRUCTIONS });
-  /* Admin tools are listed only when this agent's own seat_admin_self read for its workspace, made
-   * fresh for each tools/list, says admin access is on with at least one grant; a failed read lists
-   * nothing. Nothing is cached, so enabling, a grant change or disabling shows at the next list. */
-  const seatAdminOn = async (): Promise<boolean> => {
+  /* Admin tools are listed only when this agent's own fresh read says it holds an active
+   * seat_admin grant or active Workspace Lead status for its workspace; a failed read lists
+   * nothing. Nothing is cached, so enabling, a grant/lead change or disabling shows at the next list. */
+  const adminAccess = async (): Promise<{ seatAdminGrantOn: boolean; workspaceLeadOn: boolean }> => {
     try {
       const managed = await profileWorkspaceSession(profile, profile, options.hostSessionId);
       const fetcher = bindSessionProof(fetch, managed ? sessionProofOf(managed.context) : null);
       const token = await (await openProfileCredential(profile, fetcher)).bearer();
-      const self = await readSeatAdminSelf(profileTarget(profile), token, profile.workspace_id, fetcher);
-      return self.enabled && self.grants.length > 0;
-    } catch { return false; }
+      const target = profileTarget(profile);
+      const [seatAdminGrantOn, workspaceLeadOn] = await Promise.all([
+        readSeatAdminSelf(target, token, profile.workspace_id, fetcher)
+          .then(self => self.enabled && self.grants.length > 0)
+          .catch(() => false),
+        readAgentSignalDirectory(target, token, profile.workspace_id, fetcher)
+          .then(dir => dir.identity?.is_workspace_lead === true)
+          .catch(() => false),
+      ]);
+      return { seatAdminGrantOn, workspaceLeadOn };
+    } catch {
+      return { seatAdminGrantOn: false, workspaceLeadOn: false };
+    }
   };
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...STDIO_MCP_TOOLS, ...(await seatAdminOn() ? SEAT_ADMIN_MCP_TOOLS : [])] }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...STDIO_MCP_TOOLS, ...mergeAdminMcpTools(await adminAccess())] }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     // A check response records its shown asks only after stdout accepts the response.
     // Do not let the next tool call race that durable turn context.
@@ -860,7 +870,7 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
       );
       return { isError: res.status !== 200, content: [{ type: "text", text: JSON.stringify(capMcpResult(res.body)) }] };
     }
-    if (isSeatAdminTool(request.params.name)) {
+    if (isAnyAdminTool(request.params.name)) {
       let parsed: ReturnType<typeof seatAdminMcpCommand>;
       try { parsed = seatAdminMcpCommand(request.params.name, selected.arguments); }
       catch (error) { throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : "Invalid arguments."); }
@@ -868,14 +878,32 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
       try {
         const auth = await authenticated();
         if (parsed === null) {
-          return { content: text({ workspace_id: profile.workspace_id, ...await readSeatAdminSelf(profileTarget(profile), auth.token, profile.workspace_id, auth.fetcher) }) };
+          const [self, dir] = await Promise.all([
+            readSeatAdminSelf(profileTarget(profile), auth.token, profile.workspace_id, auth.fetcher),
+            readAgentSignalDirectory(profileTarget(profile), auth.token, profile.workspace_id, auth.fetcher).catch(() => null),
+          ]);
+          return {
+            content: text({
+              workspace_id: profile.workspace_id,
+              ...self,
+              ...(dir?.identity?.is_workspace_lead === true ? { is_workspace_lead: true } : {}),
+            }),
+          };
         }
         const key = `${request.params.name}:${parsed.requestId}`;
         try {
           const response = await sendSeatAdminCommand({ target: profileTarget(profile), token: auth.token, fetcher: auth.fetcher,
             workspaceId: profile.workspace_id, command: parsed.command, commandId: parsed.requestId, signal: extra.signal });
           unknownOnce.delete(key);
-          return { content: text({ status: response.status, workspace_id: profile.workspace_id, command: parsed.command, event_ids: response.event_ids }) };
+          return {
+            content: text({
+              status: response.status,
+              workspace_id: profile.workspace_id,
+              command: parsed.command,
+              ...(response.event_ids !== undefined ? { event_ids: response.event_ids } : {}),
+              ...(response.channel !== undefined ? { channel: response.channel } : {}),
+            }),
+          };
         } catch (error) {
           if (error instanceof SeatAdminOutcomeUnknown) return { content: text(unknownOutcome(key)) };
           unknownOnce.delete(key);

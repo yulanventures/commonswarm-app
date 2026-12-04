@@ -494,6 +494,29 @@ export function parseHostSetupLocalPayload(raw: unknown): ParsedHostSetupLocalPa
   return { context, ...(label ? { label } : {}) };
 }
 
+export type ParsedHostPairClientKind = "web" | "desktop" | "mobile" | "cli";
+
+const HOST_PAIR_CLIENT_KINDS: ReadonlySet<string> = Object.freeze(
+  new Set<ParsedHostPairClientKind>(["web", "desktop", "mobile", "cli"]),
+);
+
+export interface ParsedHostGetStatusPayload {
+  readonly context?: DesktopAuthoritativeClaim;
+}
+
+export function parseHostGetStatusPayload(raw: unknown): ParsedHostGetStatusPayload {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  const obj = assertStrictPayloadObject(raw, new Set(["context"]), "host:getStatus");
+  if (obj.context === undefined) {
+    return {};
+  }
+  return {
+    context: parseAuthoritativeClaim(obj.context),
+  };
+}
+
 export interface ParsedHostPairLocalPayload {
   readonly context: DesktopAuthoritativeClaim;
   readonly expectedDeviceId: string;
@@ -502,7 +525,7 @@ export interface ParsedHostPairLocalPayload {
   readonly keyId: string;
   readonly publicKeyP256: string;
   readonly label: string;
-  readonly clientKind: "desktop";
+  readonly clientKind: ParsedHostPairClientKind;
 }
 
 export function parseHostPairLocalPayload(raw: unknown): ParsedHostPairLocalPayload {
@@ -543,8 +566,11 @@ export function parseHostPairLocalPayload(raw: unknown): ParsedHostPairLocalPayl
   if (typeof obj.label !== "string" || obj.label.trim().length === 0 || obj.label.trim().length > 80) {
     throw new DesktopIpcSecurityError("invalid_payload", "host:pairLocal label must be 1 to 80 characters.");
   }
-  if (obj.clientKind !== "desktop") {
-    throw new DesktopIpcSecurityError("invalid_payload", 'host:pairLocal clientKind must be "desktop".');
+  if (typeof obj.clientKind !== "string" || !HOST_PAIR_CLIENT_KINDS.has(obj.clientKind)) {
+    throw new DesktopIpcSecurityError(
+      "invalid_payload",
+      'host:pairLocal clientKind must be one of "web", "desktop", "mobile", or "cli".',
+    );
   }
   return {
     context,
@@ -554,7 +580,7 @@ export function parseHostPairLocalPayload(raw: unknown): ParsedHostPairLocalPayl
     keyId: obj.keyId.trim(),
     publicKeyP256: obj.publicKeyP256.trim(),
     label: obj.label.trim(),
-    clientKind: "desktop",
+    clientKind: obj.clientKind as ParsedHostPairClientKind,
   };
 }
 

@@ -30,8 +30,10 @@ export type JsonWebKey = webcrypto.JsonWebKey;
 
 export const DEVICE_X25519_ATTESTATION_DOMAIN = "commonswarm-device-x25519-v1";
 export const OWNER_COMMAND_PREIMAGE_DOMAIN = "commonswarm-owner-cmd-v1";
+export const DELEGATED_LEAD_COMMAND_PREIMAGE_DOMAIN = "commonswarm-delegated-lead-cmd-v1";
 export const SECRET_BOX_DOMAIN = "commonswarm-secret-box-v1";
 export const HOST_TICKET_REQ_DOMAIN = "commonswarm-relay-host-auth-v1";
+export const HOST_GRANT_STATUS_REQ_DOMAIN = "commonswarm-relay-host-grant-status-v1";
 export const RELAY_TICKET_ISSUER = "commonswarm-edge";
 export const RELAY_TICKET_AUDIENCE = "commonswarm-host-relay";
 export const MAX_OWNER_COMMAND_WINDOW_MS = 60_000;
@@ -267,6 +269,182 @@ export function verifyHostTicketRequest(
     return verify(null, Buffer.from(buildHostTicketRequestPreimage(req), "utf8"), pubKey, sigBytes);
   } catch {
     return false;
+  }
+}
+
+export interface SignedHostGrantStatusRequest {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly grant_id: string;
+  readonly nonce: string;
+  readonly iat: number;
+  readonly exp: number;
+  readonly signature: string;
+}
+
+export function buildHostGrantStatusRequestPreimage(
+  req: Omit<SignedHostGrantStatusRequest, "signature">,
+): string {
+  return [
+    HOST_GRANT_STATUS_REQ_DOMAIN,
+    req.device_id,
+    String(req.device_generation),
+    req.grant_id,
+    req.nonce,
+    String(req.iat),
+    String(req.exp),
+  ].join("\n");
+}
+
+export function signHostGrantStatusRequest(
+  identity: Pick<HostDeviceIdentity, "deviceId" | "deviceGeneration" | "identityPrivEd25519Jwk">,
+  grantId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  ttlSec = 10,
+): SignedHostGrantStatusRequest {
+  const clampedTtl = Math.min(Math.max(1, ttlSec), MAX_HOST_TICKET_REQ_TTL_SEC);
+  const body = {
+    device_id: identity.deviceId,
+    device_generation: identity.deviceGeneration,
+    grant_id: grantId.toLowerCase(),
+    nonce: randomBytes(16).toString("base64url"),
+    iat: nowSec,
+    exp: nowSec + clampedTtl,
+  };
+  const privKey = createPrivateKey({ key: identity.identityPrivEd25519Jwk, format: "jwk" });
+  const sig = sign(null, Buffer.from(buildHostGrantStatusRequestPreimage(body), "utf8"), privKey).toString(
+    "base64url",
+  );
+  return { ...body, signature: sig };
+}
+
+/* ---------------- Delegated Lead Control Key & Canonical Signed Envelopes ---------------- */
+
+export const DELEGATED_LEAD_CAPABILITIES = [
+  "host_status_read",
+  "thread_launch",
+  "thread_send",
+  "thread_interrupt",
+  "thread_list",
+  "thread_read",
+  "binding_create",
+  "binding_move",
+  "binding_unbind",
+] as const;
+
+export type DelegatedLeadCapability = (typeof DELEGATED_LEAD_CAPABILITIES)[number];
+
+const DELEGATED_LEAD_CAPABILITY_SET: ReadonlySet<string> = new Set(DELEGATED_LEAD_CAPABILITIES);
+
+export function isDelegatedLeadCapability(value: unknown): value is DelegatedLeadCapability {
+  return typeof value === "string" && DELEGATED_LEAD_CAPABILITY_SET.has(value);
+}
+
+export const DELEGATED_LEAD_RUNTIME_MODES = [
+  "approval-required",
+  "auto-accept-edits",
+  "auto",
+] as const;
+
+export type DelegatedLeadRuntimeMode = (typeof DELEGATED_LEAD_RUNTIME_MODES)[number];
+
+export function isDelegatedLeadRuntimeMode(value: unknown): value is DelegatedLeadRuntimeMode {
+  return value === "approval-required" || value === "auto-accept-edits" || value === "auto";
+}
+
+export interface SignedDelegatedLeadCommandEnvelope {
+  readonly grant_id: string;
+  readonly grant_epoch: number;
+  readonly key_id: string;
+  readonly lead_principal_id: string;
+  readonly workspace_id: string;
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly session_id: string;
+  readonly destination: string;
+  readonly command_id: string;
+  readonly command_kind: DelegatedLeadCapability;
+  readonly client_seq: number;
+  readonly issued_at_ms: number;
+  readonly expires_at_ms: number;
+  readonly canonical_payload_utf8: string;
+  readonly signature: string;
+}
+
+export function buildDelegatedLeadCommandPreimage(
+  envelope: Omit<SignedDelegatedLeadCommandEnvelope, "signature">,
+): { readonly preimage: string; readonly commandDigest: string } {
+  const commandDigest = sha256Hex(Buffer.from(envelope.canonical_payload_utf8, "utf8"));
+  const preimage = [
+    DELEGATED_LEAD_COMMAND_PREIMAGE_DOMAIN,
+    envelope.grant_id,
+    String(envelope.grant_epoch),
+    envelope.key_id,
+    envelope.lead_principal_id,
+    envelope.workspace_id,
+    envelope.device_id,
+    String(envelope.device_generation),
+    envelope.session_id,
+    envelope.destination,
+    envelope.command_id,
+    envelope.command_kind,
+    String(envelope.client_seq),
+    String(envelope.issued_at_ms),
+    String(envelope.expires_at_ms),
+    commandDigest,
+  ].join("\n");
+  return { preimage, commandDigest };
+}
+
+export function signDelegatedLeadCommand(
+  envelope: Omit<SignedDelegatedLeadCommandEnvelope, "signature">,
+  keyPair: Pick<OwnerControlKeyPair, "algorithm" | "privateKeyJwk">,
+): SignedDelegatedLeadCommandEnvelope {
+  if (!isDelegatedLeadCapability(envelope.command_kind)) {
+    throw new BrokerCryptoError(
+      "invalid_delegated_command_kind",
+      `Unsupported delegated command_kind: ${String(envelope.command_kind)}`,
+      400,
+    );
+  }
+  const { preimage } = buildDelegatedLeadCommandPreimage(envelope);
+  const privKey = createPrivateKey({ key: keyPair.privateKeyJwk, format: "jwk" });
+  const sigBytes =
+    keyPair.algorithm === "ecdsa-p256"
+      ? sign("sha256", Buffer.from(preimage, "utf8"), { key: privKey, dsaEncoding: "ieee-p1363" })
+      : sign(null, Buffer.from(preimage, "utf8"), privKey);
+  return {
+    ...envelope,
+    signature: sigBytes.toString("base64url"),
+  };
+}
+
+export function verifyDelegatedLeadCommandSignature(
+  envelope: SignedDelegatedLeadCommandEnvelope,
+  trustedKey: { readonly algorithm: ControlKeyAlgorithm; readonly publicKey: string },
+): { readonly ok: boolean; readonly commandDigest: string } {
+  const { preimage, commandDigest } = buildDelegatedLeadCommandPreimage(envelope);
+  try {
+    if (typeof envelope.signature !== "string" || envelope.signature.length === 0) {
+      return { ok: false, commandDigest };
+    }
+    const sigBytes = Buffer.from(envelope.signature, "base64url");
+    if (sigBytes.length !== 64 || sigBytes.toString("base64url") !== envelope.signature) {
+      return { ok: false, commandDigest };
+    }
+    if (trustedKey.algorithm === "ecdsa-p256") {
+      const pubKey = decodeRawP256PublicKey(trustedKey.publicKey);
+      const ok = verify("sha256", Buffer.from(preimage, "utf8"), { key: pubKey, dsaEncoding: "ieee-p1363" }, sigBytes);
+      return { ok, commandDigest };
+    }
+    if (trustedKey.algorithm === "ed25519") {
+      const pubKey = decodeRawEd25519PublicKey(trustedKey.publicKey);
+      const ok = verify(null, Buffer.from(preimage, "utf8"), pubKey, sigBytes);
+      return { ok, commandDigest };
+    }
+    return { ok: false, commandDigest };
+  } catch {
+    return { ok: false, commandDigest };
   }
 }
 

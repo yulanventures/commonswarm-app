@@ -19,8 +19,33 @@ export const HOST_AUTH_MAX_TTL_SECONDS = 15;
 export const HOST_AUTH_MAX_STRETCH_SECONDS = 75;
 export const HOST_AUTH_MAX_FUTURE_IAT_SKEW_SECONDS = 5;
 export const HOST_AUTH_PREIMAGE_PREFIX = "commonswarm-relay-host-auth-v1";
+export const HOST_GRANT_STATUS_PREIMAGE_PREFIX =
+  "commonswarm-relay-host-grant-status-v1";
+export const DELEGATED_LEAD_RELAY_ENABLED_ENV =
+  "SWARM_DELEGATED_LEAD_RELAY_ENABLED";
 export const RELAY_AUTH_MAX_BODY_BYTES = 16 * 1024;
 export const JWKS_CACHE_CONTROL = "public, max-age=300";
+
+const DELEGATED_LEAD_CAPABILITIES: ReadonlySet<string> = new Set([
+  "host_status_read",
+  "thread_launch",
+  "thread_send",
+  "thread_interrupt",
+  "thread_list",
+  "thread_read",
+  "binding_create",
+  "binding_move",
+  "binding_unbind",
+]);
+const DELEGATED_LEAD_RUNTIME_MODES: ReadonlySet<string> = new Set([
+  "approval-required",
+  "auto-accept-edits",
+  "auto",
+]);
+const PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MANDATORY_OWNER_ONLY_PROVIDER_RE = /^(openclaw|hermes)($|[-_])/;
+const ROOT_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const ROOT_DOT_SEGMENT_RE = /(^|\/)(\.|\.\.)(\/|$)/;
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -102,10 +127,45 @@ export interface WorkspaceStatusViewerRelayTicketClaims {
   exp: number;
 }
 
+export type DelegatedLeadRuntimeMode =
+  | "approval-required"
+  | "auto-accept-edits"
+  | "auto";
+
+export interface DelegatedLeadGrantSnapshot {
+  grant_id: string;
+  grant_epoch: number;
+  workspace_id: string;
+  grantor_user_id: string;
+  lead_principal_id: string;
+  device_id: string;
+  device_generation: number;
+  delegated_key_id: string;
+  delegated_key_fingerprint_sha256: string;
+  capabilities: string[];
+  allowed_providers: string[];
+  max_runtime_mode: DelegatedLeadRuntimeMode;
+  allowed_workspace_roots: string[];
+  grant_expires_at: string;
+}
+
+export interface DelegatedLeadViewerRelayTicketClaims extends DelegatedLeadGrantSnapshot {
+  iss: typeof RELAY_TICKET_ISSUER;
+  aud: typeof RELAY_TICKET_AUDIENCE;
+  jti: string;
+  sub: string;
+  role: "viewer";
+  lane: "delegated_lead";
+  control_key_epoch: number;
+  iat: number;
+  exp: number;
+}
+
 export type RelayTicketClaims =
   | ProducerRelayTicketClaims
   | OwnerViewerRelayTicketClaims
-  | WorkspaceStatusViewerRelayTicketClaims;
+  | WorkspaceStatusViewerRelayTicketClaims
+  | DelegatedLeadViewerRelayTicketClaims;
 
 export interface LoadedRelaySigningKeys {
   kid: string;
@@ -159,6 +219,34 @@ export interface HostProducerContext {
   bindings: ProducerTicketBinding[];
 }
 
+export type DelegatedLeadTicketContextResult =
+  | { status: "unauthenticated" }
+  | { status: "forbidden" }
+  | ({
+    status: "ok";
+    control_key_epoch: number;
+  } & DelegatedLeadGrantSnapshot);
+
+export type HostDelegatedGrantStatusResult =
+  | {
+    device_id: string;
+    device_generation: number;
+    owner_user_id: string;
+    identity_pubkey_ed25519: string;
+    control_key_epoch: number;
+    active: false;
+    reason: string;
+  }
+  | {
+    device_id: string;
+    device_generation: number;
+    owner_user_id: string;
+    identity_pubkey_ed25519: string;
+    control_key_epoch: number;
+    active: true;
+    grant: DelegatedLeadGrantSnapshot;
+  };
+
 export interface RelayAuthStore {
   getOwnerTicketContext(
     callerUserId: string,
@@ -175,6 +263,16 @@ export interface RelayAuthStore {
     deviceId: string,
     deviceGeneration: number,
   ): Promise<HostProducerContext | null>;
+  getDelegatedLeadTicketContext?(
+    grantId: string,
+    deviceId: string,
+    tokenHash: Uint8Array,
+  ): Promise<DelegatedLeadTicketContextResult | null>;
+  getHostDelegatedGrantStatus?(
+    deviceId: string,
+    deviceGeneration: number,
+    grantId: string,
+  ): Promise<HostDelegatedGrantStatusResult | null>;
 }
 
 export interface RelayAuthHandlerDeps {
@@ -624,7 +722,163 @@ export async function verifyRelayTicket(
     };
   }
 
+  if (payload.role === "viewer" && payload.lane === "delegated_lead") {
+    const grant = validateDelegatedLeadGrantSnapshot(payload);
+    if (
+      grant === null ||
+      typeof payload.sub !== "string" ||
+      !UUID_RE.test(payload.sub) ||
+      payload.sub.toLowerCase() !== grant.lead_principal_id ||
+      !isPositiveSafeInt(payload.control_key_epoch)
+    ) {
+      return { ok: false, reason: "invalid_delegated_lead_viewer_claims" };
+    }
+    return {
+      ok: true,
+      kid: header.kid,
+      claims: {
+        iss: RELAY_TICKET_ISSUER,
+        aud: RELAY_TICKET_AUDIENCE,
+        jti: payload.jti,
+        sub: payload.sub.toLowerCase(),
+        role: "viewer",
+        lane: "delegated_lead",
+        control_key_epoch: payload.control_key_epoch,
+        ...grant,
+        iat: payload.iat,
+        exp: payload.exp,
+      },
+    };
+  }
+
   return { ok: false, reason: "unsupported_role_or_lane" };
+}
+
+export function validateDelegatedLeadGrantSnapshot(
+  raw: unknown,
+): DelegatedLeadGrantSnapshot | null {
+  if (!isPlainRecord(raw)) return null;
+  if (
+    typeof raw.grant_id !== "string" ||
+    !UUID_RE.test(raw.grant_id) ||
+    !isPositiveSafeInt(raw.grant_epoch) ||
+    typeof raw.workspace_id !== "string" ||
+    !UUID_RE.test(raw.workspace_id) ||
+    typeof raw.grantor_user_id !== "string" ||
+    !UUID_RE.test(raw.grantor_user_id) ||
+    typeof raw.lead_principal_id !== "string" ||
+    !UUID_RE.test(raw.lead_principal_id) ||
+    typeof raw.device_id !== "string" ||
+    !UUID_RE.test(raw.device_id) ||
+    !isPositiveSafeInt(raw.device_generation) ||
+    typeof raw.delegated_key_id !== "string" ||
+    !UUID_RE.test(raw.delegated_key_id) ||
+    typeof raw.delegated_key_fingerprint_sha256 !== "string" ||
+    !SHA256_HEX_RE.test(raw.delegated_key_fingerprint_sha256) ||
+    typeof raw.max_runtime_mode !== "string" ||
+    !DELEGATED_LEAD_RUNTIME_MODES.has(raw.max_runtime_mode) ||
+    typeof raw.grant_expires_at !== "string" ||
+    !Number.isFinite(Date.parse(raw.grant_expires_at))
+  ) {
+    return null;
+  }
+
+  if (
+    !Array.isArray(raw.capabilities) ||
+    raw.capabilities.length < 1 ||
+    raw.capabilities.length > DELEGATED_LEAD_CAPABILITIES.size
+  ) {
+    return null;
+  }
+  const capsSeen = new Set<string>();
+  for (const item of raw.capabilities) {
+    if (typeof item !== "string" || !DELEGATED_LEAD_CAPABILITIES.has(item) || capsSeen.has(item)) {
+      return null;
+    }
+    capsSeen.add(item);
+  }
+
+  if (
+    !Array.isArray(raw.allowed_providers) ||
+    raw.allowed_providers.length < 1 ||
+    raw.allowed_providers.length > 16
+  ) {
+    return null;
+  }
+  const provSeen = new Set<string>();
+  const providers: string[] = [];
+  for (const item of raw.allowed_providers) {
+    if (typeof item !== "string" || !PROVIDER_RE.test(item)) return null;
+    const lower = item.toLowerCase();
+    if (MANDATORY_OWNER_ONLY_PROVIDER_RE.test(lower) || provSeen.has(lower)) {
+      return null;
+    }
+    provSeen.add(lower);
+    providers.push(item);
+  }
+
+  if (
+    !Array.isArray(raw.allowed_workspace_roots) ||
+    raw.allowed_workspace_roots.length < 1 ||
+    raw.allowed_workspace_roots.length > 16
+  ) {
+    return null;
+  }
+  const rootSeen = new Set<string>();
+  const roots: string[] = [];
+  for (const item of raw.allowed_workspace_roots) {
+    if (
+      typeof item !== "string" ||
+      item.length < 2 ||
+      item.length > 512 ||
+      !item.startsWith("/") ||
+      item.endsWith("/") ||
+      item.includes("//") ||
+      ROOT_CONTROL_RE.test(item) ||
+      ROOT_DOT_SEGMENT_RE.test(item) ||
+      rootSeen.has(item)
+    ) {
+      return null;
+    }
+    rootSeen.add(item);
+    roots.push(item);
+  }
+
+  return {
+    grant_id: raw.grant_id.toLowerCase(),
+    grant_epoch: raw.grant_epoch,
+    workspace_id: raw.workspace_id.toLowerCase(),
+    grantor_user_id: raw.grantor_user_id.toLowerCase(),
+    lead_principal_id: raw.lead_principal_id.toLowerCase(),
+    device_id: raw.device_id.toLowerCase(),
+    device_generation: raw.device_generation,
+    delegated_key_id: raw.delegated_key_id.toLowerCase(),
+    delegated_key_fingerprint_sha256: raw.delegated_key_fingerprint_sha256.toLowerCase(),
+    capabilities: [...capsSeen].sort(),
+    allowed_providers: providers.sort(),
+    max_runtime_mode: raw.max_runtime_mode as DelegatedLeadRuntimeMode,
+    allowed_workspace_roots: roots.sort(),
+    grant_expires_at: raw.grant_expires_at,
+  };
+}
+
+export function buildHostGrantStatusPreimage(params: {
+  device_id: string;
+  device_generation: number;
+  grant_id: string;
+  nonce: string;
+  iat: number;
+  exp: number;
+}): string {
+  return [
+    HOST_GRANT_STATUS_PREIMAGE_PREFIX,
+    params.device_id,
+    String(params.device_generation),
+    params.grant_id,
+    params.nonce,
+    String(params.iat),
+    String(params.exp),
+  ].join("\n");
 }
 
 export function buildHostAuthPreimage(params: {
@@ -997,6 +1251,146 @@ export function createRelayAuthHandler(
       });
     }
 
+    // 2b. Live Host Broker Delegated Grant Status Check (POST /host/grant-status, dark by default).
+    if (subpath === "/host/grant-status") {
+      if (request.method !== "POST") {
+        return jsonNoStore(405, { error: "method_not_allowed" });
+      }
+      if (deps.getEnv(DELEGATED_LEAD_RELAY_ENABLED_ENV) !== "1") {
+        return jsonNoStore(403, { error: "delegated_lead_disabled" });
+      }
+      const keyResult = await resolveKeys();
+      if (!keyResult.ok) {
+        return jsonNoStore(503, { error: "relay_auth_unconfigured" });
+      }
+      if (typeof deps.store.getHostDelegatedGrantStatus !== "function") {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      const parsedBody = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return jsonNoStore(413, { error: "payload_too_large" });
+      }
+      const body = parsedBody.value;
+      if (
+        !isPlainRecord(body) ||
+        !hasExactKeys(body, [
+          "device_id",
+          "device_generation",
+          "grant_id",
+          "nonce",
+          "iat",
+          "exp",
+          "signature",
+        ])
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      if (
+        typeof body.device_id !== "string" ||
+        !UUID_RE.test(body.device_id) ||
+        !isPositiveSafeInt(body.device_generation) ||
+        typeof body.grant_id !== "string" ||
+        !UUID_RE.test(body.grant_id) ||
+        typeof body.nonce !== "string" ||
+        !HOST_NONCE_RE.test(body.nonce) ||
+        !isPositiveSafeInt(body.iat) ||
+        !isPositiveSafeInt(body.exp) ||
+        typeof body.signature !== "string" ||
+        !ED25519_SIG_B64U_RE.test(body.signature)
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+
+      const currentMs = nowMs();
+      const nowSec = Math.floor(currentMs / 1000);
+      if (
+        body.exp <= body.iat ||
+        body.exp - body.iat > HOST_AUTH_MAX_TTL_SECONDS ||
+        body.exp > nowSec + HOST_AUTH_MAX_TTL_SECONDS ||
+        body.iat > nowSec + HOST_AUTH_MAX_FUTURE_IAT_SKEW_SECONDS ||
+        nowSec > body.exp
+      ) {
+        return jsonNoStore(401, { error: "request_expired" });
+      }
+
+      const normalizedDeviceId = body.device_id.toLowerCase();
+      const normalizedGrantId = body.grant_id.toLowerCase();
+      let ctx: HostDelegatedGrantStatusResult | null;
+      try {
+        ctx = await deps.store.getHostDelegatedGrantStatus(
+          normalizedDeviceId,
+          body.device_generation,
+          normalizedGrantId,
+        );
+      } catch {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      if (ctx === null) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const preimage = buildHostGrantStatusPreimage({
+        device_id: body.device_id,
+        device_generation: body.device_generation,
+        grant_id: body.grant_id,
+        nonce: body.nonce,
+        iat: body.iat,
+        exp: body.exp,
+      });
+      const sigOk = await verifyHostAuthSignature({
+        publicKeyBase64Url: ctx.identity_pubkey_ed25519,
+        preimage,
+        signatureBase64Url: body.signature,
+      });
+      if (!sigOk) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const nonceKey = `grant-status:${normalizedDeviceId}:${body.device_generation}:${body.nonce}`;
+      if (!nonceCache.admit(nonceKey, currentMs)) {
+        return jsonNoStore(401, { error: "nonce_replayed" });
+      }
+
+      if (
+        !UUID_RE.test(ctx.device_id) ||
+        !isPositiveSafeInt(ctx.device_generation) ||
+        !isPositiveSafeInt(ctx.control_key_epoch)
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+
+      const checkedAt = new Date(currentMs).toISOString();
+      if (!ctx.active) {
+        return jsonNoStore(200, {
+          active: false,
+          reason: typeof ctx.reason === "string" && ctx.reason.length > 0 ? ctx.reason : "inactive",
+          device_id: ctx.device_id.toLowerCase(),
+          device_generation: ctx.device_generation,
+          control_key_epoch: ctx.control_key_epoch,
+          checked_at: checkedAt,
+        });
+      }
+
+      const grant = validateDelegatedLeadGrantSnapshot(ctx.grant);
+      if (
+        grant === null ||
+        grant.grant_id !== normalizedGrantId ||
+        grant.device_id !== normalizedDeviceId ||
+        grant.device_generation !== body.device_generation
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+
+      return jsonNoStore(200, {
+        active: true,
+        device_id: ctx.device_id.toLowerCase(),
+        device_generation: ctx.device_generation,
+        control_key_epoch: ctx.control_key_epoch,
+        checked_at: checkedAt,
+        grant,
+      });
+    }
+
     // 3. Viewer / Consumer Ticket Mint (POST /).
     if (subpath === "/") {
       if (request.method !== "POST") {
@@ -1202,6 +1596,103 @@ export function createRelayAuthHandler(
           workspace_id: workspaceId,
           expires_at: new Date(expSec * 1000).toISOString(),
           ttl_seconds: RELAY_TICKET_TTL_SECONDS,
+        });
+      }
+
+      if (body.lane === "delegated_lead") {
+        if (deps.getEnv(DELEGATED_LEAD_RELAY_ENABLED_ENV) !== "1") {
+          return jsonNoStore(403, { error: "delegated_lead_disabled" });
+        }
+        if (typeof deps.store.getDelegatedLeadTicketContext !== "function") {
+          return jsonNoStore(503, { error: "temporarily_unavailable" });
+        }
+        if (
+          !hasExactKeys(body, ["lane", "grant_id", "device_id"]) ||
+          typeof body.grant_id !== "string" ||
+          !UUID_RE.test(body.grant_id) ||
+          typeof body.device_id !== "string" ||
+          !UUID_RE.test(body.device_id)
+        ) {
+          return jsonNoStore(400, { error: "invalid_request" });
+        }
+
+        // Only live local agent credentials may mint delegated_lead viewer tickets.
+        if (!AGENT_TOKEN_RE.test(token)) {
+          return token.startsWith("swm_")
+            ? jsonNoStore(401, { error: "unauthenticated" })
+            : jsonNoStore(403, { error: "forbidden" });
+        }
+
+        const grantId = body.grant_id.toLowerCase();
+        const deviceId = body.device_id.toLowerCase();
+        let ctx: DelegatedLeadTicketContextResult | null;
+        try {
+          ctx = await deps.store.getDelegatedLeadTicketContext(
+            grantId,
+            deviceId,
+            await sha256Bytes(token),
+          );
+        } catch {
+          return jsonNoStore(503, { error: "temporarily_unavailable" });
+        }
+
+        if (ctx === null || ctx.status === "unauthenticated") {
+          return jsonNoStore(401, { error: "unauthenticated" });
+        }
+        if (ctx.status === "forbidden") {
+          return jsonNoStore(403, { error: "forbidden" });
+        }
+
+        const grant = validateDelegatedLeadGrantSnapshot(ctx);
+        if (
+          grant === null ||
+          !isPositiveSafeInt(ctx.control_key_epoch) ||
+          grant.grant_id !== grantId ||
+          grant.device_id !== deviceId
+        ) {
+          return jsonNoStore(503, { error: "temporarily_unavailable" });
+        }
+
+        const grantExpSec = Math.floor(Date.parse(grant.grant_expires_at) / 1000);
+        const boundedExpSec = Math.min(expSec, grantExpSec);
+        if (boundedExpSec <= nowSec) {
+          return jsonNoStore(403, { error: "forbidden" });
+        }
+
+        const claims: DelegatedLeadViewerRelayTicketClaims = {
+          iss: RELAY_TICKET_ISSUER,
+          aud: RELAY_TICKET_AUDIENCE,
+          jti: randomUuid(),
+          sub: grant.lead_principal_id,
+          role: "viewer",
+          lane: "delegated_lead",
+          control_key_epoch: ctx.control_key_epoch,
+          ...grant,
+          iat: nowSec,
+          exp: boundedExpSec,
+        };
+
+        const ticket = await signRelayTicket(claims, keyResult.keys);
+        return jsonNoStore(200, {
+          ticket,
+          role: "viewer",
+          lane: "delegated_lead",
+          grant_id: claims.grant_id,
+          grant_epoch: claims.grant_epoch,
+          workspace_id: claims.workspace_id,
+          lead_principal_id: claims.lead_principal_id,
+          device_id: claims.device_id,
+          device_generation: claims.device_generation,
+          control_key_epoch: claims.control_key_epoch,
+          delegated_key_id: claims.delegated_key_id,
+          delegated_key_fingerprint_sha256: claims.delegated_key_fingerprint_sha256,
+          capabilities: claims.capabilities,
+          allowed_providers: claims.allowed_providers,
+          max_runtime_mode: claims.max_runtime_mode,
+          allowed_workspace_roots: claims.allowed_workspace_roots,
+          grant_expires_at: claims.grant_expires_at,
+          expires_at: new Date(boundedExpSec * 1000).toISOString(),
+          ttl_seconds: boundedExpSec - nowSec,
         });
       }
 

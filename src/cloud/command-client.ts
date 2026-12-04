@@ -215,12 +215,32 @@ export type SeatAdminCommand =
   | { kind: "remove_member"; user_id: string }
   | { kind: "revoke_invitation"; invitation_id: string }
   | { kind: "rename_organization"; display_name: string };
+/**
+ * Workspace-scoped admin commands derived strictly from `#893`'s shipped
+ * `WORKSPACE_LEAD_ADMIN_COMMANDS` allowlist (excluding global cross-workspace
+ * principal mutations, workspace archiving, credential recovery, and human
+ * Lists & docs consent commands).
+ */
+export type WorkspaceLeadAdminCommand =
+  | Exclude<SeatAdminCommand, { kind: "rename_organization" }>
+  | { kind: "invite_member"; email: string; ttl_ms?: number }
+  | { kind: "change_role"; user_id: string; role: "member" | "admin" }
+  | { kind: "workspace_channel_policy_set"; channel_creation_policy: "members" | "admins" }
+  | { kind: "channel_reorder"; channel_ids: string[] }
+  | { kind: "channel_create"; slug: string; purpose?: string; visibility?: "open" | "private" }
+  | { kind: "channel_update"; channel_id: string; slug?: string; purpose?: string | null }
+  | { kind: "channel_archive"; channel_id: string }
+  | { kind: "channel_unarchive"; channel_id: string }
+  | { kind: "set_channel_lead"; channel_id: string; lead_mode: "workspace" | "none" }
+  | { kind: "set_channel_lead"; channel_id: string; lead_mode: "agent"; principal_id: string }
+  | { kind: "channel_member_add"; channel_id: string; members: Array<{ kind: "user" | "agent"; id: string }> }
+  | { kind: "channel_member_remove"; channel_id: string; member: { kind: "user" | "agent"; id: string } };
 /** Creates a seat its grantor owns; the answer carries that seat's first credential once. Not an MCP tool. */
 export type SeatAdminCreateSeatCommand = { kind: "create_agent_seat"; name: string };
 
 export interface SeatAdminCommandRequest {
   workspaceId: string;
-  command: SeatAdminCommand | SeatAdminCreateSeatCommand;
+  command: SeatAdminCommand | SeatAdminCreateSeatCommand | WorkspaceLeadAdminCommand;
   credential: string;
   commandId: string;
   signal?: AbortSignal;
@@ -1664,7 +1684,7 @@ export class ThinCommandClient {
   }
 
   private async sendWithReason(request: {
-    workspaceId: string; command: SeatAdminCommand | SeatAdminCreateSeatCommand | ReactionCommand | ResolveSystemAlertCommand; credential: string; commandId: string; signal?: AbortSignal;
+    workspaceId: string; command: SeatAdminCommand | SeatAdminCreateSeatCommand | WorkspaceLeadAdminCommand | ReactionCommand | ResolveSystemAlertCommand; credential: string; commandId: string; signal?: AbortSignal;
   }): Promise<{ httpStatus: number; response: CommandHttpResponse }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30_000);

@@ -65,6 +65,11 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "dispatch_wake_turn",
     "reconcile_wake_turn",
     "upload_dm_image_chunk",
+    "open_delegated_lead_session",
+    "close_delegated_lead_session",
+    "subscribe_delegated_lead_thread",
+    "dispatch_delegated_lead_command",
+    "revalidate_delegated_lead_sessions",
     "hello",
   ]),
 );
@@ -75,6 +80,8 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "update_policy",
     "approve_control_key",
     "revoke_control_key_locally",
+    "approve_delegated_lead_key",
+    "revoke_delegated_lead_key_locally",
     "add_local_binding",
     "remove_local_binding",
     "prepare_host_identity_rotation",
@@ -90,6 +97,8 @@ export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "update_policy",
     "approve_control_key",
     "revoke_control_key_locally",
+    "approve_delegated_lead_key",
+    "revoke_delegated_lead_key_locally",
     "add_local_binding",
     "remove_local_binding",
     "prepare_host_identity_rotation",
@@ -300,9 +309,16 @@ export class BrokerIpcServer {
           ? true
           : event.lane === "workspace_status"
             ? true
-            : event.frame.binding_id === "-"
-              ? this.broker.hasFreshProducerTicket()
-              : this.broker.isBindingCloudAuthorized(event.frame.binding_id);
+            : event.lane === "delegated_lead"
+              ? this.broker.isDelegatedSessionAuthorityFresh(event.frame.session_id, {
+                  grantId: event.frame.grant_id,
+                  grantEpoch: event.frame.grant_epoch,
+                  workspaceId: event.frame.workspace_id,
+                  leadPrincipalId: event.frame.lead_principal_id,
+                })
+              : event.frame.binding_id === "-"
+                ? this.broker.hasFreshProducerTicket()
+                : this.broker.isBindingCloudAuthorized(event.frame.binding_id);
 
       if (allowBridge) {
         for (const socket of this.bridgeSockets) {
@@ -549,6 +565,36 @@ export class BrokerIpcServer {
           case "upload_dm_image_chunk":
             result = await this.broker.handleDmImageChunk(params.chunk as DmImageChunkInput);
             break;
+          case "open_delegated_lead_session":
+            result = await this.broker.openDelegatedLeadSession({
+              session_id: String(params.session_id ?? ""),
+              grant_id: String(params.grant_id ?? ""),
+              key_id: String(params.key_id ?? ""),
+              lead_principal_id: String(params.lead_principal_id ?? ""),
+              workspace_id: String(params.workspace_id ?? ""),
+            });
+            break;
+          case "close_delegated_lead_session":
+            result = { closed: await this.broker.closeDelegatedLeadSession(String(params.session_id ?? "")) };
+            break;
+          case "subscribe_delegated_lead_thread":
+            result = await this.broker.subscribeDelegatedLeadThread({
+              session_id: String(params.session_id ?? ""),
+              ...(typeof params.binding_id === "string" && params.binding_id.length > 0
+                ? { binding_id: params.binding_id }
+                : {}),
+              ...(typeof params.thread_id === "string" && params.thread_id.length > 0
+                ? { thread_id: params.thread_id }
+                : {}),
+              ...(typeof params.after_sequence === "number" ? { after_sequence: params.after_sequence } : {}),
+            });
+            break;
+          case "dispatch_delegated_lead_command":
+            result = await this.broker.handleDelegatedLeadCommand(params.envelope);
+            break;
+          case "revalidate_delegated_lead_sessions":
+            result = await this.broker.revalidateActiveDelegatedSessions();
+            break;
         }
       } else {
         switch (method) {
@@ -656,6 +702,8 @@ export class BrokerIpcServer {
               bindings: this.broker.getLocalBindings(),
               active_binding_ids: this.broker.getLocalActiveBindingIds(),
               trusted_control_keys: this.broker.getTrustedControlKeys(),
+              delegated_lead_keys: this.broker.getDelegatedLeadKeys(),
+              active_delegated_session_ids: this.broker.getActiveDelegatedSessionIds(),
             };
             break;
           }
@@ -667,6 +715,12 @@ export class BrokerIpcServer {
             break;
           case "revoke_control_key_locally":
             result = { revoked: this.broker.revokeControlKeyLocally(String(params.key_id ?? "")) };
+            break;
+          case "approve_delegated_lead_key":
+            result = this.broker.approveDelegatedLeadKey(params.key);
+            break;
+          case "revoke_delegated_lead_key_locally":
+            result = { revoked: this.broker.revokeDelegatedLeadKeyLocally(String(params.key_id ?? "")) };
             break;
           case "add_local_binding":
             result = await this.broker.addOrUpdateLocalBinding(params.binding as LocalBindingRecord);

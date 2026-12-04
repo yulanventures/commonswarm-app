@@ -89,6 +89,10 @@ export interface AgentsViewProps {
   readonly releaseHostShell?: (deviceId: string) => void;
   /** Jumps directly to a scheduled task's bound host thread. */
   readonly onOpenHostThread?: (deviceId: string, threadId: string) => void;
+  /** Opens the unified host launch dialog targeting `deviceId` to launch & bind a new agent. */
+  readonly onLaunchAgentOnHost?: (deviceId: string) => void;
+  /** Count of pending/incomplete remote agent launches per lowercase deviceId. */
+  readonly pendingLaunchesByDevice?: Readonly<Record<string, number>>;
 }
 
 /**
@@ -301,6 +305,8 @@ export function AgentsView(props: AgentsViewProps) {
     acquireHostShell,
     releaseHostShell,
     onOpenHostThread,
+    onLaunchAgentOnHost,
+    pendingLaunchesByDevice,
   } = props;
   const [question, setQuestion] = useState<RemovalQuestion | null>(null);
   const openings = useRef(0);
@@ -384,7 +390,7 @@ export function AgentsView(props: AgentsViewProps) {
   );
   // The question is drawn whether or not there are rows left, at the same place in the tree: it
   // must not vanish with the last row and come back, still open, when an agent is next added.
-  if (roster.length === 0) {
+  if (roster.length === 0 && hostDevices.length === 0) {
     return (
       <>
         <StageNotice title="No agents here yet" />
@@ -482,6 +488,20 @@ export function AgentsView(props: AgentsViewProps) {
                           onClick={onOpenPairing}
                         >
                           {!hasLocalControlKey ? "Pair" : "Pin SAS"}
+                        </Button>
+                      ) : null}
+                      {hasLocalControlKey && onLaunchAgentOnHost ? (
+                        <Button
+                          tone="secondary"
+                          size="xs"
+                          type="button"
+                          disabled={!online && !(pendingLaunchesByDevice?.[device.deviceId.toLowerCase()] ?? 0)}
+                          data-host-new-agent={device.deviceId.toLowerCase()}
+                          onClick={() => onLaunchAgentOnHost(device.deviceId)}
+                        >
+                          {(pendingLaunchesByDevice?.[device.deviceId.toLowerCase()] ?? 0) > 0
+                            ? `Pending (${pendingLaunchesByDevice![device.deviceId.toLowerCase()]})`
+                            : "New agent"}
                         </Button>
                       ) : null}
                       {onAddAcpAgent ? (

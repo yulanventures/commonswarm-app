@@ -29,6 +29,9 @@ export interface DesktopLocalHostStatusSnapshot {
   readonly upgradeApplied: boolean;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
+  readonly identityPubEd25519?: string | null;
+  readonly identitySasFingerprint?: string | null;
+  readonly approvedControlKeyIds?: readonly string[];
 }
 
 export interface DetectedLocalProviderInfo {
@@ -75,7 +78,9 @@ export type DesktopOnboardingIpcResult<T> =
   | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
 
 export interface DesktopOnboardingBridgeLike {
-  getLocalHostStatus(): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
+  getLocalHostStatus(input?: {
+    readonly context?: DesktopAuthoritativeClaim;
+  }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatusSnapshot) => void): () => void;
   detectLocalProviders(): Promise<
     DesktopOnboardingIpcResult<{ readonly providers: readonly DetectedLocalProviderInfo[] }>
@@ -92,7 +97,7 @@ export interface DesktopOnboardingBridgeLike {
     readonly keyId: string;
     readonly publicKeyP256: string;
     readonly label: string;
-    readonly clientKind: "desktop";
+    readonly clientKind: "web" | "desktop" | "mobile" | "cli";
   }): Promise<DesktopOnboardingIpcResult<LocalHostPairResult>>;
   launchNativeAgent(input: {
     readonly context: DesktopAuthoritativeClaim;

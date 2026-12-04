@@ -481,5 +481,22 @@
   ["swarm_read","FUNCTION","swarm_read.relay_host_producer_context(uuid,bigint)","EXECUTE",false],
   ["swarm_read","FUNCTION","swarm_read.my_host_devices()","EXECUTE",false],
   ["swarm_read","FUNCTION","swarm_read.my_owner_control_keys()","EXECUTE",false],
-  ["swarm_read","FUNCTION","swarm_read.my_agent_thread_bindings()","EXECUTE",false]
+  ["swarm_read","FUNCTION","swarm_read.my_agent_thread_bindings()","EXECUTE",false],
+  ["swarm_command","TABLE","swarm.lead_host_orchestration_grants","INSERT",false],
+  ["swarm_command","TABLE","swarm.lead_host_orchestration_grants","SELECT",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.allowed_providers","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.allowed_workspace_roots","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.capabilities","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.device_generation","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.expires_at","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.grant_epoch","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.max_runtime_mode","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.revoked_at","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.revoked_reason","UPDATE",false],
+  ["swarm_command","COLUMN","swarm.lead_host_orchestration_grants.updated_at","UPDATE",false],
+  ["swarm_command","TABLE","swarm.lead_host_orchestration_audit","INSERT",false],
+  ["swarm_command","TABLE","swarm.lead_host_orchestration_audit","SELECT",false],
+  ["swarm_read","FUNCTION","swarm_read.my_lead_host_orchestration_grants()","EXECUTE",false],
+  ["swarm_read","FUNCTION","swarm_read.relay_delegated_lead_ticket_context(uuid,uuid,bytea)","EXECUTE",false],
+  ["swarm_read","FUNCTION","swarm_read.relay_host_delegated_grant_status(uuid,bigint,uuid)","EXECUTE",false]
 ]

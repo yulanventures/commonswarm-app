@@ -17,7 +17,9 @@ import postgres from "npm:postgres@3.4.9";
 import { withDatabaseTls } from "../_shared/database-options.ts";
 import {
   createRelayAuthHandler,
+  type DelegatedLeadTicketContextResult,
   type GoTrueUserVerificationResult,
+  type HostDelegatedGrantStatusResult,
   type HostProducerContext,
   type OwnerTicketContextResult,
   type RelayAuthStore,
@@ -184,6 +186,34 @@ const store: RelayAuthStore = {
         SELECT swarm_read.relay_host_producer_context(
           ${deviceId}::uuid,
           ${deviceGeneration}::bigint
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async getDelegatedLeadTicketContext(grantId, deviceId, tokenHash) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const rows = await tx<{ ctx: DelegatedLeadTicketContextResult | null }[]>`
+        SELECT swarm_read.relay_delegated_lead_ticket_context(
+          ${grantId}::uuid,
+          ${deviceId}::uuid,
+          ${tokenHash}::bytea
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async getHostDelegatedGrantStatus(deviceId, deviceGeneration, grantId) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const rows = await tx<{ ctx: HostDelegatedGrantStatusResult | null }[]>`
+        SELECT swarm_read.relay_host_delegated_grant_status(
+          ${deviceId}::uuid,
+          ${deviceGeneration}::bigint,
+          ${grantId}::uuid
         ) AS ctx
       `;
       return rows[0]?.ctx ?? null;

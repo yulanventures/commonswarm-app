@@ -19,6 +19,7 @@
  * - Immediately cuts off locally removed bindings even if a compromised Bridge drops the
  *   outbound `fence_binding` frame.
  */
+import { randomBytes, randomUUID } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -63,6 +64,7 @@ import {
 } from "../engine-adapter/types.js";
 import {
   BrokerCryptoError,
+  type DelegatedLeadCapability,
   type HostDeviceIdentity,
   MAX_CLOCK_SKEW_FUTURE_MS,
   MAX_OWNER_COMMAND_WINDOW_MS,
@@ -70,21 +72,46 @@ import {
   type ProducerTicketBinding,
   type RelayVerifyJwks,
   type SealedSecretBox,
+  type SignedDelegatedLeadCommandEnvelope,
   type SignedHostTicketRequest,
   type SignedOwnerCommandEnvelope,
+  computeEngineThreadIdSha256,
   generateHostDeviceIdentity,
+  isDelegatedLeadCapability,
+  signHostGrantStatusRequest,
   signHostTicketRequest,
   unsealSecretBox,
   validateRelayVerifyJwks,
+  verifyDelegatedLeadCommandSignature,
   verifyOwnerCommandSignature,
   verifyProducerRelayTicketJwt,
 } from "./crypto.js";
+import {
+  DELEGATED_SESSION_DEFAULT_LEASE_MS,
+  DELEGATED_SESSION_MAX_LEASE_MS,
+  DELEGATED_SESSION_MIN_LEASE_MS,
+  type DelegatedLeadAuditEntry,
+  type DelegatedLeadOutboundFrame,
+  type DelegatedLeadSessionState,
+  type FenceDelegatedGrantEvent,
+  type LiveDelegatedGrantSnapshot,
+  type LiveDelegatedGrantStatusChecker,
+  OWNER_ONLY_FORBIDDEN_DELEGATED_ACTIONS,
+  appendDelegatedLeadAuditLine,
+  authorizeDelegatedProvider,
+  authorizeDelegatedWorkspaceRoot,
+  clampDelegatedRuntimeMode,
+  computeDelegatedGrantAuthorityDigest,
+  formatDelegatedTurnLabel,
+  validateLiveDelegatedGrantStatus,
+} from "./delegated-lead.js";
 import {
   BrokerPolicyError,
   type HostPolicy,
   type LocalBindingRecord,
   type LocalBindingWakeThreadMode,
   type TrustedControlKeyRecord,
+  type TrustedDelegatedLeadKeyRecord,
   VERIFIED_UNTRUSTED_PROVIDERS,
   computeLocalBindingThreadSha256,
   createDefaultHostPolicy,
@@ -96,15 +123,20 @@ import {
   resolveLocalBindingWakeThreadMode,
   validateHostPolicy,
   validateLocalBindingRecord,
+  validateTrustedDelegatedLeadKeyInput,
   writePrivateBrokerJsonSync,
 } from "./policy.js";
 import {
   BrokerReplayStore,
+  MAX_PENDING_LAUNCH_AUTHORIZATIONS,
   type StoredCommandRecord,
   type StoredWakeDispatchRecord,
 } from "./replay-store.js";
 
 const MAX_UPLOADED_ATTACHMENTS_PER_SCOPE = 64;
+const LAUNCH_AUTH_TTL_MS = 10 * 60_000;
+const UUID_STRICT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LAUNCH_TOKEN_HEX_RE = /^[0-9a-f]{64}$/i;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const SERVER_ONLY_THREAD_CREATE_FIELDS = [
   "linkOrigin",
@@ -235,10 +267,13 @@ export interface FenceBindingEvent {
   readonly fenced_at: string;
 }
 
+export type { DelegatedLeadOutboundFrame } from "./delegated-lead.js";
+
 export type BrokerOutboundEvent =
   | { readonly lane: "owner"; readonly frame: BrokerOwnerFrame }
+  | { readonly lane: "delegated_lead"; readonly frame: DelegatedLeadOutboundFrame }
   | { readonly lane: "workspace_status"; readonly frame: AgentStatusBeacon }
-  | { readonly lane: "control"; readonly frame: FenceBindingEvent };
+  | { readonly lane: "control"; readonly frame: FenceBindingEvent | FenceDelegatedGrantEvent };
 
 interface PendingUploadMeta {
   readonly uploadId: string;
@@ -337,6 +372,40 @@ export interface HostBrokerOptions {
   readonly verifiedUntrustedProviders?: ReadonlySet<string>;
   readonly nowMs?: () => number;
   readonly onOutboundEvent?: (event: BrokerOutboundEvent) => void;
+  /**
+   * Live cloud grant status checker (wired to `relay-auth` `POST /host/grant-status`
+   * using this host's Ed25519 identity signature). Required for any delegated lead
+   * session or action; absence or failure fails closed immediately.
+   */
+  readonly liveDelegatedGrantStatusChecker?: LiveDelegatedGrantStatusChecker;
+  readonly onDelegatedAudit?: (entry: DelegatedLeadAuditEntry) => void;
+  /**
+   * Bounded live-authority lease for established delegated sessions (`1_000..30_000 ms`,
+   * default `15_000 ms`). Outbound delegated delivery is fenced once expired even when no
+   * Producer Ticket refresh or command arrives.
+   */
+  readonly delegatedSessionLeaseMs?: number;
+  /**
+   * Optional background live-revalidation interval (`ms`) for active delegated sessions,
+   * independent of Producer Ticket refresh (default `Math.floor(leaseMs / 2)`).
+   */
+  readonly delegatedRevalidationIntervalMs?: number;
+  /**
+   * Optional in-process trigger to ask RelayBridge to fetch and submit a fresh Ed25519-signed
+   * Producer Ticket (used when `binding.bind` arrives over `local_owner_ipc` without traversing
+   * RelayBridge first). Broker itself still verifies the ticket signature and claims fail-closed.
+   */
+  readonly requestProducerTicketRefresh?: () => Promise<void>;
+  /**
+   * Optional persistence writer override for `bindings.json` (defaults to `writePrivateBrokerJsonSync`).
+   * Used by fault-injection tests to verify fail-closed persistence and zero in-memory publication on write error.
+   */
+  readonly persistBindingsFile?: (bindingsPath: string, bindings: readonly LocalBindingRecord[]) => void;
+  /**
+   * Optional test-only fault hook invoked right after `bindings.json` is durably persisted and
+   * BEFORE the atomic SQLite launch-auth consume + command-receipt commit transaction runs.
+   */
+  readonly onAfterBindingFilePersistBeforeReceiptForTest?: () => void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -512,7 +581,26 @@ export class HostBroker {
 
   private policy: HostPolicy;
   private readonly localBindings = new Map<string, LocalBindingRecord>();
+  /**
+   * Quarantined `bindings.json` rows that were staged by `binding.bind` prior to a crash before
+   * atomic SQLite receipt commit. Never published into live `localBindings`/`runtimeStates` or
+   * authorized by Producer Tickets until exact-command recovery finalizes them, yet preserved on
+   * disk across unrelated `bindings.json` writes.
+   */
+  private readonly stagedUnfinalizedBindings = new Map<string, LocalBindingRecord>();
   private readonly trustedControlKeys = new Map<string, TrustedControlKeyRecord>();
+  private readonly delegatedLeadKeys = new Map<string, TrustedDelegatedLeadKeyRecord>();
+  private readonly delegatedGrantHighWaterEpoch = new Map<string, number>();
+  private readonly activeDelegatedSessions = new Map<string, DelegatedLeadSessionState>();
+  private readonly liveDelegatedGrantStatusChecker: LiveDelegatedGrantStatusChecker | null;
+  private readonly requestProducerTicketRefresh: (() => Promise<void>) | null;
+  private readonly persistBindingsFileFn: (bindingsPath: string, bindings: readonly LocalBindingRecord[]) => void;
+  private readonly onAfterBindingFilePersistBeforeReceiptForTest: (() => void) | null;
+  private readonly onDelegatedAudit: ((entry: DelegatedLeadAuditEntry) => void) | null;
+  private readonly delegatedSessionLeaseMs: number;
+  private readonly delegatedRevalidationIntervalMs: number;
+  private delegatedRevalidationTimer: ReturnType<typeof setInterval> | null = null;
+  private delegatedRevalidationInFlight = false;
   private readonly runtimeStates = new Map<string, ThreadSecurityState>();
   private readonly deviceThreadStates = new Map<string, ThreadSecurityState>();
   private readonly devicePendingUploads = new Map<string, PendingUploadMeta>();
@@ -536,6 +624,7 @@ export class HostBroker {
     lastRawTasksById: null,
   };
   private scheduleMutationChain: Promise<unknown> = Promise.resolve();
+  private bindingMutationChain: Promise<unknown> = Promise.resolve();
   private currentProducerTicket: ProducerRelayTicketClaims | null = null;
   private currentTicketAuthorizedBindings = new Map<string, ProducerTicketBinding>();
 
@@ -553,6 +642,22 @@ export class HostBroker {
     this.relayTicketVerifyJwks = options.relayTicketVerifyJwks;
     this.reloadRelayVerifyJwks = options.reloadRelayVerifyJwks ?? null;
     this.nowMs = options.nowMs ?? (() => Date.now());
+    this.liveDelegatedGrantStatusChecker = options.liveDelegatedGrantStatusChecker ?? null;
+    this.requestProducerTicketRefresh = options.requestProducerTicketRefresh ?? null;
+    this.persistBindingsFileFn = options.persistBindingsFile ?? writePrivateBrokerJsonSync;
+    this.onAfterBindingFilePersistBeforeReceiptForTest = options.onAfterBindingFilePersistBeforeReceiptForTest ?? null;
+    this.onDelegatedAudit = options.onDelegatedAudit ?? null;
+    const rawLeaseMs = options.delegatedSessionLeaseMs ?? DELEGATED_SESSION_DEFAULT_LEASE_MS;
+    this.delegatedSessionLeaseMs = Math.min(
+      DELEGATED_SESSION_MAX_LEASE_MS,
+      Math.max(DELEGATED_SESSION_MIN_LEASE_MS, Math.floor(Number.isFinite(rawLeaseMs) ? rawLeaseMs : DELEGATED_SESSION_DEFAULT_LEASE_MS)),
+    );
+    const defaultIntervalMs = Math.max(25, Math.floor(this.delegatedSessionLeaseMs / 2));
+    const rawIntervalMs = options.delegatedRevalidationIntervalMs ?? defaultIntervalMs;
+    this.delegatedRevalidationIntervalMs = Math.max(
+      25,
+      Math.min(this.delegatedSessionLeaseMs, Math.floor(Number.isFinite(rawIntervalMs) ? rawIntervalMs : defaultIntervalMs)),
+    );
     if (options.onOutboundEvent) {
       this.outboundListeners.add(options.onOutboundEvent);
     }
@@ -601,10 +706,16 @@ export class HostBroker {
     });
 
     const bindingsPath = join(this.stateDir, "bindings.json");
+    const unfinalizedReservedIds = this.replayStore.listUnfinalizedReservedBindingIds();
     const persistedBindings = readPrivateBrokerJsonSync<LocalBindingRecord[]>(bindingsPath);
     if (Array.isArray(persistedBindings)) {
       for (const b of persistedBindings) {
         const normalized = validateLocalBindingRecord(b);
+        if (unfinalizedReservedIds.has(normalized.binding_id.toLowerCase())) {
+          // Quarantine unfinalized staged binding out of live maps until exact-command recovery.
+          this.stagedUnfinalizedBindings.set(normalized.binding_id, normalized);
+          continue;
+        }
         this.localBindings.set(normalized.binding_id, normalized);
         const state = makeFreshThreadSecurityState();
         if (this.replayStore.isBindingFenced(normalized.binding_id)) {
@@ -621,6 +732,21 @@ export class HostBroker {
         this.trustedControlKeys.set(k.key_id, k);
       }
     }
+
+    const delegatedKeysPath = join(this.stateDir, "delegated_lead_keys.json");
+    const persistedDelegatedKeys = readPrivateBrokerJsonSync<TrustedDelegatedLeadKeyRecord[]>(delegatedKeysPath);
+    if (Array.isArray(persistedDelegatedKeys)) {
+      for (const rawKey of persistedDelegatedKeys) {
+        const validated = validateTrustedDelegatedLeadKeyInput(rawKey);
+        if (!this.trustedControlKeys.has(validated.key_id)) {
+          this.delegatedLeadKeys.set(validated.key_id, {
+            ...validated,
+            approved_at: typeof rawKey.approved_at === "string" ? rawKey.approved_at : new Date(this.nowMs()).toISOString(),
+            revoked_at: rawKey.revoked_at ?? null,
+          });
+        }
+      }
+    }
   }
 
   onOutbound(listener: (event: BrokerOutboundEvent) => void): () => void {
@@ -631,6 +757,24 @@ export class HostBroker {
   }
 
   private emitOutbound(event: BrokerOutboundEvent): void {
+    if (event.lane === "delegated_lead") {
+      const expected = {
+        grantId: event.frame.grant_id,
+        grantEpoch: event.frame.grant_epoch,
+        workspaceId: event.frame.workspace_id,
+        leadPrincipalId: event.frame.lead_principal_id,
+      };
+      const session = this.activeDelegatedSessions.get(event.frame.session_id);
+      const deadlineValid =
+        Number.isFinite(event.frame.verified_until_ms) && this.nowMs() < event.frame.verified_until_ms;
+      if (!session || !deadlineValid || !this.isDelegatedSessionAuthorityFresh(event.frame.session_id, expected)) {
+        if (session) {
+          const reason = this.getDelegatedSessionInvalidReason(session, expected);
+          void this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+        }
+        return;
+      }
+    }
     for (const listener of this.outboundListeners) {
       listener(event);
     }
@@ -646,6 +790,14 @@ export class HostBroker {
 
   getTrustedControlKeys(): readonly TrustedControlKeyRecord[] {
     return [...this.trustedControlKeys.values()];
+  }
+
+  getDelegatedLeadKeys(): readonly TrustedDelegatedLeadKeyRecord[] {
+    return [...this.delegatedLeadKeys.values()];
+  }
+
+  getActiveDelegatedSessionIds(): readonly string[] {
+    return [...this.activeDelegatedSessions.keys()];
   }
 
   getActiveAuthorizedBindingIds(): readonly string[] {
@@ -800,18 +952,93 @@ export class HostBroker {
     this.engineAdapter.setPolicyGates({
       allowRemoteProviderManage: this.policy.allow_remote_provider_manage,
     });
+    if (this.policy.allow_delegated_lead_orchestration !== true) {
+      void this.terminateAllDelegatedSessions("policy_disabled");
+    } else if (this.activeDelegatedSessions.size > 0) {
+      void this.revalidateActiveDelegatedSessions();
+    }
     return this.policy;
   }
 
   approveControlKey(record: Omit<TrustedControlKeyRecord, "approved_at" | "revoked_at">): TrustedControlKeyRecord {
+    const normalizedId = record.key_id.toLowerCase();
+    if (this.delegatedLeadKeys.has(normalizedId)) {
+      throw new HostBrokerError(
+        "control_key_role_collision",
+        `Key "${record.key_id}" is already enrolled as a delegated_lead key and cannot be promoted to OwnerControlKey.`,
+        409,
+      );
+    }
     const entry: TrustedControlKeyRecord = {
       ...record,
+      key_role: "owner",
       approved_at: new Date(this.nowMs()).toISOString(),
       revoked_at: null,
     };
     this.trustedControlKeys.set(entry.key_id, entry);
     this.persistTrustedControlKeys();
     return entry;
+  }
+
+  /** Host-local delegated lead key enrollment: ONLY via authenticated local `owner.sock` IPC. */
+  approveDelegatedLeadKey(rawRecord: unknown): TrustedDelegatedLeadKeyRecord {
+    const validated = validateTrustedDelegatedLeadKeyInput(rawRecord);
+    for (const ownerKeyId of this.trustedControlKeys.keys()) {
+      if (ownerKeyId.toLowerCase() === validated.key_id) {
+        throw new HostBrokerError(
+          "delegated_key_role_collision",
+          `Key "${validated.key_id}" is already enrolled as an OwnerControlKey and cannot share a key_id with delegated_lead.`,
+          409,
+        );
+      }
+    }
+    const entry: TrustedDelegatedLeadKeyRecord = {
+      ...validated,
+      approved_at: new Date(this.nowMs()).toISOString(),
+      revoked_at: null,
+    };
+    this.delegatedLeadKeys.set(entry.key_id, entry);
+    this.persistDelegatedLeadKeys();
+    this.recordDelegatedAudit({
+      grant_id: entry.grant_id,
+      grant_epoch: null,
+      key_id: entry.key_id,
+      lead_principal_id: entry.lead_principal_id,
+      workspace_id: entry.workspace_id,
+      session_id: "-",
+      action: "approve_delegated_lead_key",
+      target: `device:${this.identity.deviceId}`,
+      decision: "allow",
+      reason: "local_owner_ipc_approved",
+    });
+    return entry;
+  }
+
+  /** Host-local delegated key revocation: takes effect immediately offline and tears down sessions. */
+  revokeDelegatedLeadKeyLocally(keyId: string): boolean {
+    const normalized = typeof keyId === "string" ? keyId.trim().toLowerCase() : "";
+    const existing = this.delegatedLeadKeys.get(normalized);
+    if (!existing) return false;
+    this.delegatedLeadKeys.delete(normalized);
+    this.persistDelegatedLeadKeys();
+    void this.terminateDelegatedSessionsForKey(normalized, "local_key_revoked");
+    this.recordDelegatedAudit({
+      grant_id: existing.grant_id,
+      grant_epoch: null,
+      key_id: existing.key_id,
+      lead_principal_id: existing.lead_principal_id,
+      workspace_id: existing.workspace_id,
+      session_id: "-",
+      action: "revoke_delegated_lead_key_locally",
+      target: `device:${this.identity.deviceId}`,
+      decision: "allow",
+      reason: "local_owner_ipc_revoked",
+    });
+    return true;
+  }
+
+  private persistDelegatedLeadKeys(): void {
+    writePrivateBrokerJsonSync(join(this.stateDir, "delegated_lead_keys.json"), [...this.delegatedLeadKeys.values()]);
   }
 
   /** Host-local key revocation: takes effect immediately even offline. */
@@ -1074,6 +1301,12 @@ export class HostBroker {
       }
     }
 
+    // Persist bindings.json FIRST before mutating any in-memory maps so a disk/permission write
+    // failure NEVER publishes an unpersisted binding in memory, while preserving any quarantined
+    // staged bindings across unrelated writes.
+    this.writeBindingsListOrThrow(this.buildPersistedBindingsList(normalized));
+
+    this.stagedUnfinalizedBindings.delete(normalized.binding_id);
     this.localBindings.set(normalized.binding_id, { ...normalized });
     this.replayStore.clearBindingFenced(normalized.binding_id);
     if (needsReset) {
@@ -1084,7 +1317,6 @@ export class HostBroker {
         state.sessionStateUnknown = true;
       }
     }
-    this.persistLocalBindings();
     return normalized;
   }
 
@@ -1388,8 +1620,39 @@ export class HostBroker {
     return receipt.removed;
   }
 
+  private writeBindingsListOrThrow(bindings: readonly LocalBindingRecord[]): void {
+    try {
+      this.persistBindingsFileFn(join(this.stateDir, "bindings.json"), bindings);
+    } catch (err) {
+      if (err instanceof HostBrokerError) {
+        throw err;
+      }
+      throw new HostBrokerError(
+        "binding_persist_failed",
+        `Failed to persist local bindings.json: ${err instanceof Error ? err.message : String(err)}`,
+        503,
+      );
+    }
+  }
+
+  private buildPersistedBindingsList(extraOrUpdated?: LocalBindingRecord): LocalBindingRecord[] {
+    const byId = new Map<string, LocalBindingRecord>();
+    for (const [id, rec] of this.localBindings.entries()) {
+      byId.set(id, rec);
+    }
+    for (const [id, rec] of this.stagedUnfinalizedBindings.entries()) {
+      if (!byId.has(id)) {
+        byId.set(id, rec);
+      }
+    }
+    if (extraOrUpdated) {
+      byId.set(extraOrUpdated.binding_id, { ...extraOrUpdated });
+    }
+    return [...byId.values()];
+  }
+
   private persistLocalBindings(): void {
-    writePrivateBrokerJsonSync(join(this.stateDir, "bindings.json"), [...this.localBindings.values()]);
+    this.writeBindingsListOrThrow(this.buildPersistedBindingsList());
   }
 
   private persistTrustedControlKeys(): void {
@@ -1499,6 +1762,11 @@ export class HostBroker {
     // Start seat-binding thread subscriptions for dual-authorized seats.
     for (const bindingId of nextAuthorized.keys()) {
       this.ensureBindingSubscribedAsync(bindingId);
+    }
+
+    // Re-check established delegated lead sessions whenever Producer Tickets refresh or epochs advance.
+    if (this.activeDelegatedSessions.size > 0) {
+      void this.revalidateActiveDelegatedSessions();
     }
 
     return {
@@ -1860,6 +2128,15 @@ export class HostBroker {
   private runSerializedScheduleOp<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.scheduleMutationChain.then(fn, fn);
     this.scheduleMutationChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private runSerializedBindingOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.bindingMutationChain.then(fn, fn);
+    this.bindingMutationChain = run.then(
       () => undefined,
       () => undefined,
     );
@@ -3305,109 +3582,121 @@ export class HostBroker {
       throw new HostBrokerError("invalid_command_payload", "canonical_payload_utf8 must be a safe JSON object.", 400);
     }
 
-    const replay = this.replayStore.checkAndReserveCommand({
-      keyId: envelope.key_id,
-      deviceGeneration: envelope.device_generation,
-      bindingId: envelope.binding_id,
-      bindingEpoch: envelope.binding_epoch,
-      commandId: envelope.command_id,
-      commandKind: envelope.command_kind,
-      clientSeq: envelope.client_seq,
-      commandDigest: sigCheck.commandDigest,
-      nowMs,
-    });
-    if (replay.kind === "idempotent_hit") {
-      return replay.cachedAck;
-    }
-    if (replay.kind === "idempotent_ambiguous") {
-      throw new HostBrokerError(
-        "command_outcome_unknown",
-        `Command "${envelope.command_id}" previously ended with an ambiguous Engine outcome (${replay.cachedError.code}); fenced to prevent duplicate execution.`,
-        409,
-      );
-    }
-    if (replay.kind === "idempotent_failed") {
-      throw new HostBrokerError(
-        replay.cachedError.code,
-        replay.cachedError.message,
-        replay.cachedError.httpStatus,
-      );
-    }
-    if (replay.kind === "in_flight") {
-      throw new HostBrokerError(
-        "command_in_flight",
-        `Command "${replay.commandId}" is already executing on the host.`,
-        409,
-      );
-    }
-    if (replay.kind === "replay_detected") {
-      throw new HostBrokerError("replay_detected", replay.reason, 403);
-    }
+    const runReservedExecution = async (): Promise<Record<string, unknown>> => {
+      const replay = this.replayStore.checkAndReserveCommand({
+        keyId: envelope.key_id,
+        deviceGeneration: envelope.device_generation,
+        bindingId: envelope.binding_id,
+        bindingEpoch: envelope.binding_epoch,
+        commandId: envelope.command_id,
+        commandKind: envelope.command_kind,
+        clientSeq: envelope.client_seq,
+        commandDigest: sigCheck.commandDigest,
+        nowMs: this.nowMs(),
+      });
+      if (replay.kind === "idempotent_hit") {
+        return replay.cachedAck;
+      }
+      if (replay.kind === "idempotent_ambiguous") {
+        throw new HostBrokerError(
+          "command_outcome_unknown",
+          `Command "${envelope.command_id}" previously ended with an ambiguous Engine outcome (${replay.cachedError.code}); fenced to prevent duplicate execution.`,
+          409,
+        );
+      }
+      if (replay.kind === "idempotent_failed") {
+        throw new HostBrokerError(
+          replay.cachedError.code,
+          replay.cachedError.message,
+          replay.cachedError.httpStatus,
+        );
+      }
+      if (replay.kind === "in_flight") {
+        throw new HostBrokerError(
+          "command_in_flight",
+          `Command "${replay.commandId}" is already executing on the host.`,
+          409,
+        );
+      }
+      if (replay.kind === "replay_detected") {
+        throw new HostBrokerError("replay_detected", replay.reason, 403);
+      }
 
-    let ack: Record<string, unknown>;
-    try {
-      ack = await this.executeVerifiedOwnerCommand(envelope, payload, bindingContext);
-    } catch (err) {
-      const code =
-        err instanceof HostBrokerError
-          ? err.code
-          : err instanceof EngineAdapterError
+      let ack: Record<string, unknown>;
+      try {
+        ack = await this.executeVerifiedOwnerCommand(envelope, payload, bindingContext);
+      } catch (err) {
+        const code =
+          err instanceof HostBrokerError
             ? err.code
-            : "engine_dispatch_failed";
-      const httpStatus =
-        err instanceof HostBrokerError
-          ? err.httpStatus
-          : err instanceof EngineAdapterError
+            : err instanceof EngineAdapterError
+              ? err.code
+              : "engine_dispatch_failed";
+        const httpStatus =
+          err instanceof HostBrokerError
             ? err.httpStatus
-            : 502;
-      const message = err instanceof Error ? err.message : String(err);
+            : err instanceof EngineAdapterError
+              ? err.httpStatus
+              : 502;
+        const message = err instanceof Error ? err.message : String(err);
 
-      const definitelyUnapplied =
-        err instanceof HostBrokerError ||
-        (err instanceof EngineAdapterError && err.outcome === "definite_rejected");
+        const definitelyUnapplied =
+          err instanceof HostBrokerError ||
+          (err instanceof EngineAdapterError && err.outcome === "definite_rejected");
 
-      if (!definitelyUnapplied) {
-        this.replayStore.recordCommandAmbiguous({
+        if (!definitelyUnapplied) {
+          this.replayStore.recordCommandAmbiguous({
+            keyId: envelope.key_id,
+            deviceGeneration: envelope.device_generation,
+            commandId: envelope.command_id,
+            error: {
+              ok: false,
+              status: "ambiguous",
+              command_id: envelope.command_id,
+              code,
+              message,
+              httpStatus,
+              retryable: false,
+              ambiguous: true,
+            },
+          });
+        } else {
+          const retryable =
+            (err instanceof EngineAdapterError || err instanceof HostBrokerError) && err.httpStatus >= 500;
+          this.replayStore.recordCommandFailure({
+            keyId: envelope.key_id,
+            deviceGeneration: envelope.device_generation,
+            commandId: envelope.command_id,
+            error: {
+              ok: false,
+              status: "failed",
+              command_id: envelope.command_id,
+              code,
+              message,
+              httpStatus,
+              retryable,
+            },
+          });
+        }
+        throw err;
+      }
+      // `binding.bind` atomically records completion alongside single-use launch-auth consumption
+      // inside `completeBindingBindAtomically`; avoid a redundant second write on that path.
+      if (envelope.command_kind !== "binding.bind") {
+        this.replayStore.recordCommandCompleted({
           keyId: envelope.key_id,
           deviceGeneration: envelope.device_generation,
           commandId: envelope.command_id,
-          error: {
-            ok: false,
-            status: "ambiguous",
-            command_id: envelope.command_id,
-            code,
-            message,
-            httpStatus,
-            retryable: false,
-            ambiguous: true,
-          },
-        });
-      } else {
-        const retryable = err instanceof EngineAdapterError && err.httpStatus >= 500;
-        this.replayStore.recordCommandFailure({
-          keyId: envelope.key_id,
-          deviceGeneration: envelope.device_generation,
-          commandId: envelope.command_id,
-          error: {
-            ok: false,
-            status: "failed",
-            command_id: envelope.command_id,
-            code,
-            message,
-            httpStatus,
-            retryable,
-          },
+          ack,
         });
       }
-      throw err;
+      return ack;
+    };
+
+    if (envelope.command_kind === "binding.bind") {
+      return this.runSerializedBindingOp(runReservedExecution);
     }
-    this.replayStore.recordCommandCompleted({
-      keyId: envelope.key_id,
-      deviceGeneration: envelope.device_generation,
-      commandId: envelope.command_id,
-      ack,
-    });
-    return ack;
+    return runReservedExecution();
   }
 
   private assertDeviceScopedEnvelope(
@@ -4522,6 +4811,14 @@ export class HostBroker {
           }
         }
 
+        if (this.replayStore.countUnresolvedLaunchReservations() >= MAX_PENDING_LAUNCH_AUTHORIZATIONS) {
+          throw new HostBrokerError(
+            "launch_auth_capacity_exceeded",
+            "Host has reached the maximum number of unresolved bind reservations; recover or clean up pending binds before launching new threads.",
+            503,
+          );
+        }
+
         const engineResult = await this.engineAdapter.launchThread({
           commandId: envelope.command_id,
           cwd: canonicalCwd,
@@ -4537,7 +4834,507 @@ export class HostBroker {
           ...(workspaceStrategy !== undefined ? { workspaceStrategy } : {}),
           runtimeMode: effectiveMode,
         });
-        return { ok: true, command_id: envelope.command_id, cwd: canonicalCwd, effective_runtime_mode: effectiveMode, engine: engineResult };
+        const engineRec = asRecord(engineResult);
+        const engineThreadRec = asRecord(engineRec?.thread);
+        const launchedThreadId =
+          typeof engineRec?.threadId === "string" && engineRec.threadId.trim().length > 0
+            ? engineRec.threadId.trim()
+            : typeof engineRec?.thread_id === "string" && engineRec.thread_id.trim().length > 0
+              ? engineRec.thread_id.trim()
+              : typeof engineThreadRec?.id === "string" && engineThreadRec.id.trim().length > 0
+                ? engineThreadRec.id.trim()
+                : typeof engineRec?.id === "string" && engineRec.id.trim().length > 0
+                  ? engineRec.id.trim()
+                  : null;
+        let launchAuthToken: string | undefined;
+        let launchAuthExpiresAt: string | undefined;
+        if (launchedThreadId) {
+          const createdAtMs = this.nowMs();
+          const expiresAtMs = createdAtMs + LAUNCH_AUTH_TTL_MS;
+          launchAuthToken = randomBytes(32).toString("hex");
+          launchAuthExpiresAt = new Date(expiresAtMs).toISOString();
+          const verifiedRepoPaths =
+            workspaceStrategy?.type === "worktree" && workspaceStrategy.repositories
+              ? workspaceStrategy.repositories.map((r) => r.path)
+              : [];
+          try {
+            this.replayStore.recordLaunchAuthorization({
+              launchToken: launchAuthToken,
+              threadId: launchedThreadId,
+              ownerKeyId: envelope.key_id,
+              deviceGeneration: this.identity.deviceGeneration,
+              launchCommandId: envelope.command_id,
+              projectId,
+              provider,
+              canonicalCwd,
+              workspaceStrategyType: workspaceStrategy?.type ?? "root",
+              verifiedRepoPaths,
+              createdAtMs,
+              expiresAtMs,
+            });
+          } catch (err) {
+            if (err instanceof Error && err.message === "launch_auth_capacity_exceeded") {
+              throw new HostBrokerError(
+                "launch_auth_capacity_exceeded",
+                "Host has reached the maximum number of unresolved bind reservations; recover or clean up pending binds before launching new threads.",
+                503,
+              );
+            }
+            throw err;
+          }
+        }
+        return {
+          ok: true,
+          command_id: envelope.command_id,
+          ...(launchedThreadId ? { thread_id: launchedThreadId } : {}),
+          cwd: canonicalCwd,
+          effective_runtime_mode: effectiveMode,
+          ...(launchAuthToken ? { launch_auth_token: launchAuthToken, launch_auth_expires_at: launchAuthExpiresAt } : {}),
+          engine: engineResult,
+        };
+      }
+
+      case "binding.bind": {
+        this.assertDeviceScopedEnvelope(envelope, bindingContext, "binding.bind");
+        if (!this.policy.allow_remote_launch) {
+          throw new HostBrokerError("remote_launch_denied", "Remote binding.bind is disabled by host policy.json.", 403);
+        }
+
+        const launchAuthToken =
+          typeof payload.launch_auth_token === "string" ? payload.launch_auth_token.trim().toLowerCase() : "";
+        const bindingId = typeof payload.binding_id === "string" ? payload.binding_id.trim().toLowerCase() : "";
+        const bindingEpoch = typeof payload.binding_epoch === "number" ? payload.binding_epoch : NaN;
+        const workspaceId = typeof payload.workspace_id === "string" ? payload.workspace_id.trim().toLowerCase() : "";
+        const principalId = typeof payload.principal_id === "string" ? payload.principal_id.trim().toLowerCase() : "";
+        const engineThreadId =
+          typeof payload.engine_thread_id === "string" ? payload.engine_thread_id.trim() : "";
+        const engineEnvId =
+          typeof payload.engine_env_id === "string" && payload.engine_env_id.trim().length > 0
+            ? payload.engine_env_id.trim()
+            : "local";
+        const inboundPolicy = payload.inbound_policy === undefined ? "owner_only" : payload.inbound_policy;
+
+        if (!LAUNCH_TOKEN_HEX_RE.test(launchAuthToken)) {
+          throw new HostBrokerError("launch_auth_invalid_or_expired", "binding.bind requires a valid launch_auth_token.", 403);
+        }
+        if (!UUID_STRICT_RE.test(bindingId) || !UUID_STRICT_RE.test(workspaceId) || !UUID_STRICT_RE.test(principalId)) {
+          throw new HostBrokerError("invalid_binding", "binding_id, workspace_id, and principal_id must be valid UUIDs.", 400);
+        }
+        if (!Number.isSafeInteger(bindingEpoch) || bindingEpoch < 1) {
+          throw new HostBrokerError("invalid_binding", "binding_epoch must be a positive integer.", 400);
+        }
+        if (!engineThreadId || /[\x00-\x1f\x7f]/.test(engineThreadId) || /[\x00-\x1f\x7f]/.test(engineEnvId)) {
+          throw new HostBrokerError("invalid_binding", "engine_thread_id and engine_env_id must be clean non-empty strings.", 400);
+        }
+        if (inboundPolicy !== "owner_only") {
+          throw new HostBrokerError(
+            "inbound_policy_forbidden",
+            'Remote binding.bind only permits inbound_policy="owner_only".',
+            403,
+          );
+        }
+
+        // 1. Validate host-recorded short-lived single-use launch authorization (bound to same owner key & device generation).
+        const preAuth = this.replayStore.getLaunchAuthorization(launchAuthToken, this.nowMs(), {
+          allowExpiredForReservedCommandId: envelope.command_id,
+        });
+        if (!preAuth) {
+          throw new HostBrokerError("launch_auth_invalid_or_expired", "Host launch authorization is missing or expired.", 403);
+        }
+        if (preAuth.consumedByCommandId !== null && preAuth.consumedByCommandId !== envelope.command_id) {
+          throw new HostBrokerError("launch_auth_already_used", "Host launch authorization has already been consumed.", 409);
+        }
+        if (preAuth.reservedByCommandId !== null && preAuth.reservedByCommandId !== envelope.command_id) {
+          throw new HostBrokerError(
+            "launch_auth_already_used",
+            "Host launch authorization is already reserved by another binding.bind command.",
+            409,
+          );
+        }
+        if (preAuth.threadId !== engineThreadId) {
+          throw new HostBrokerError("launch_auth_thread_mismatch", "Launch authorization does not match engine_thread_id.", 403);
+        }
+        if (preAuth.ownerKeyId !== envelope.key_id) {
+          throw new HostBrokerError("launch_auth_key_mismatch", "Launch authorization is tied to a different OwnerControlKey.", 403);
+        }
+        if (preAuth.deviceGeneration !== this.identity.deviceGeneration) {
+          throw new HostBrokerError("launch_auth_device_mismatch", "Launch authorization is tied to a different device_generation.", 403);
+        }
+
+        // 2. Derive authoritative project, provider, and canonical roots (including worktree/repositories) from Engine state.
+        let projectionRaw: unknown;
+        try {
+          projectionRaw = await this.engineAdapter.getThreadProjection(engineThreadId);
+        } catch {
+          throw new HostBrokerError("engine_metadata_missing", `Could not verify Engine thread "${engineThreadId}".`, 403);
+        }
+        const projectionObj = asRecord(projectionRaw);
+        const projThread = asRecord(projectionObj?.thread) ?? projectionObj;
+        if (!projThread) {
+          throw new HostBrokerError("engine_metadata_missing", "Engine thread projection is missing.", 403);
+        }
+        const projThreadId =
+          typeof projThread.id === "string"
+            ? projThread.id.trim()
+            : typeof projThread.threadId === "string"
+              ? projThread.threadId.trim()
+              : "";
+        if (projThreadId && projThreadId !== engineThreadId) {
+          throw new HostBrokerError("engine_metadata_conflict", "Engine thread projection ID conflicts with target thread.", 409);
+        }
+
+        await this.ensureLiveShellSnapshotForSchedulePolicy();
+        const shellSnapshot = this.shellState.lastShellSnapshot!;
+        const shellThreads = Array.isArray(shellSnapshot.threads) ? shellSnapshot.threads : [];
+        const shellThread =
+          shellThreads
+            .map((t) => asRecord(t))
+            .find((t) => t && typeof t.id === "string" && t.id === engineThreadId) ?? null;
+
+        const projProjectId =
+          typeof projThread.projectId === "string" && projThread.projectId.trim().length > 0
+            ? projThread.projectId.trim()
+            : typeof projThread.project_id === "string" && projThread.project_id.trim().length > 0
+              ? projThread.project_id.trim()
+              : "";
+        const shellThreadProjectId =
+          shellThread && typeof shellThread.projectId === "string" && shellThread.projectId.trim().length > 0
+            ? shellThread.projectId.trim()
+            : "";
+        if (projProjectId && shellThreadProjectId && projProjectId !== shellThreadProjectId) {
+          throw new HostBrokerError("engine_metadata_conflict", "Engine projection and shell snapshot disagree on projectId.", 409);
+        }
+        const authoritativeProjectId = projProjectId || shellThreadProjectId;
+        if (!authoritativeProjectId) {
+          throw new HostBrokerError("engine_metadata_missing", "Authoritative Engine projectId is missing for thread.", 403);
+        }
+        if (preAuth.projectId && preAuth.projectId !== authoritativeProjectId) {
+          throw new HostBrokerError("engine_metadata_conflict", "Authoritative Engine projectId conflicts with launch authorization.", 409);
+        }
+        if (
+          typeof payload.engine_project_id === "string" &&
+          payload.engine_project_id.trim().length > 0 &&
+          payload.engine_project_id.trim() !== authoritativeProjectId
+        ) {
+          throw new HostBrokerError("engine_metadata_conflict", "Requested engine_project_id conflicts with authoritative Engine projectId.", 409);
+        }
+
+        const projModelSel = asRecord(projThread.modelSelection);
+        const shellModelSel = asRecord(shellThread?.modelSelection);
+        const projProvider =
+          (projModelSel && typeof projModelSel.provider === "string" ? projModelSel.provider.trim() : "") ||
+          (typeof projThread.provider === "string" ? projThread.provider.trim() : "");
+        const shellProvider =
+          (shellModelSel && typeof shellModelSel.provider === "string" ? shellModelSel.provider.trim() : "") ||
+          (shellThread && typeof shellThread.provider === "string" ? shellThread.provider.trim() : "");
+        if (projProvider && shellProvider && projProvider !== shellProvider) {
+          throw new HostBrokerError("engine_metadata_conflict", "Engine projection and shell snapshot disagree on provider.", 409);
+        }
+        const authoritativeProvider = projProvider || shellProvider;
+        if (!authoritativeProvider) {
+          throw new HostBrokerError("engine_metadata_missing", "Authoritative Engine provider is missing for thread.", 403);
+        }
+        if (authoritativeProvider !== preAuth.provider) {
+          throw new HostBrokerError("engine_metadata_conflict", "Authoritative Engine provider conflicts with launch authorization.", 409);
+        }
+        if (
+          typeof payload.provider === "string" &&
+          payload.provider.trim().length > 0 &&
+          payload.provider.trim() !== authoritativeProvider
+        ) {
+          throw new HostBrokerError("engine_metadata_conflict", "Requested provider conflicts with authoritative Engine provider.", 409);
+        }
+
+        const shellProjects = Array.isArray(shellSnapshot.projects) ? shellSnapshot.projects : [];
+        const shellProject =
+          shellProjects
+            .map((p) => asRecord(p))
+            .find((p) => p && typeof p.id === "string" && p.id === authoritativeProjectId) ?? null;
+        const projectRootRaw =
+          shellProject && typeof shellProject.workspaceRoot === "string" ? shellProject.workspaceRoot.trim() : "";
+        if (!projectRootRaw) {
+          throw new HostBrokerError(
+            "engine_metadata_missing",
+            `Authoritative Engine workspaceRoot is missing for project "${authoritativeProjectId}".`,
+            403,
+          );
+        }
+        const canonicalProjectRoot = this.resolveWorkspacePathOrThrow(projectRootRaw);
+
+        const projWorktreeRaw =
+          (typeof projThread.worktreePath === "string" && projThread.worktreePath.trim().length > 0
+            ? projThread.worktreePath.trim()
+            : "") ||
+          (typeof projThread.cwd === "string" && projThread.cwd.trim().length > 0 ? projThread.cwd.trim() : "");
+        const shellWorktreeRaw =
+          (shellThread && typeof shellThread.worktreePath === "string" && shellThread.worktreePath.trim().length > 0
+            ? shellThread.worktreePath.trim()
+            : "") ||
+          (shellThread && typeof shellThread.cwd === "string" && shellThread.cwd.trim().length > 0
+            ? shellThread.cwd.trim()
+            : "");
+        if (projWorktreeRaw && shellWorktreeRaw) {
+          const canonA = this.resolveWorkspacePathOrThrow(projWorktreeRaw);
+          const canonB = this.resolveWorkspacePathOrThrow(shellWorktreeRaw);
+          if (canonA !== canonB) {
+            throw new HostBrokerError("engine_metadata_conflict", "Engine projection and shell snapshot disagree on worktree path.", 409);
+          }
+        }
+        const threadRootRaw = projWorktreeRaw || shellWorktreeRaw;
+        if (
+          (preAuth.workspaceStrategyType === "worktree" || preAuth.workspaceStrategyType === "existing_worktree") &&
+          !threadRootRaw
+        ) {
+          throw new HostBrokerError("engine_metadata_missing", "Authoritative Engine worktreePath is missing for worktree thread.", 403);
+        }
+        const canonicalThreadRoot = threadRootRaw ? this.resolveWorkspacePathOrThrow(threadRootRaw) : null;
+        const canonicalWorkspaceRoot = canonicalThreadRoot ?? canonicalProjectRoot;
+
+        // Re-verify all repository / tracked folder paths associated with the project and worktree launch.
+        const pathsToConfine = new Set<string>([canonicalProjectRoot, canonicalWorkspaceRoot]);
+        for (const p of preAuth.verifiedRepoPaths) {
+          pathsToConfine.add(this.resolveWorkspacePathOrThrow(p));
+        }
+        const rawProjRepos = Array.isArray(projThread.repositories) ? projThread.repositories : [];
+        for (const repo of rawProjRepos) {
+          const rec = asRecord(repo);
+          const repoPath =
+            typeof repo === "string"
+              ? repo.trim()
+              : rec && typeof rec.path === "string"
+                ? rec.path.trim()
+                : rec && typeof rec.worktreePath === "string"
+                  ? rec.worktreePath.trim()
+                  : "";
+          if (repoPath) {
+            pathsToConfine.add(this.resolveWorkspacePathOrThrow(repoPath));
+          }
+        }
+        const rawTracked = Array.isArray(shellProject?.trackedFolders) ? shellProject.trackedFolders : [];
+        for (const folder of rawTracked) {
+          const rec = asRecord(folder);
+          const folderPath = rec && typeof rec.path === "string" ? rec.path.trim() : "";
+          if (folderPath) {
+            pathsToConfine.add(this.resolveWorkspacePathOrThrow(folderPath));
+          }
+        }
+        if (typeof payload.workspace_root === "string" && payload.workspace_root.trim().length > 0) {
+          const requestedRoot = this.resolveWorkspacePathOrThrow(payload.workspace_root.trim());
+          if (requestedRoot !== canonicalWorkspaceRoot && requestedRoot !== canonicalProjectRoot) {
+            throw new HostBrokerError("engine_metadata_conflict", "Requested workspace_root conflicts with authoritative Engine root.", 409);
+          }
+        }
+
+        // 3. Verify exact live cloud binding tuple and intended seat owner against fresh signed Producer Ticket.
+        const expectedThreadSha = computeEngineThreadIdSha256(engineEnvId, engineThreadId);
+        const matchesLiveBinding = (ticket: ProducerRelayTicketClaims | null): ProducerTicketBinding | undefined =>
+          ticket?.bindings.find(
+            (tb) =>
+              tb.binding_id.toLowerCase() === bindingId &&
+              tb.binding_epoch === bindingEpoch &&
+              tb.workspace_id.toLowerCase() === workspaceId &&
+              tb.principal_id.toLowerCase() === principalId &&
+              tb.engine_thread_id_sha256.toLowerCase() === expectedThreadSha.toLowerCase(),
+          );
+        if (
+          this.requestProducerTicketRefresh &&
+          (!this.currentProducerTicket ||
+            !this.isProducerTicketFresh() ||
+            !matchesLiveBinding(this.currentProducerTicket))
+        ) {
+          await this.requestProducerTicketRefresh().catch(() => undefined);
+        }
+        const liveTicket = this.currentProducerTicket;
+        if (!liveTicket || !this.isProducerTicketFresh()) {
+          throw new HostBrokerError(
+            "live_cloud_binding_unverified",
+            "A fresh signed cloud Producer Ticket is required to verify the live cloud binding before local commit.",
+            503,
+          );
+        }
+        if (liveTicket.owner_user_id !== this.ownerUserId) {
+          throw new HostBrokerError("ticket_owner_mismatch", "Live Producer Ticket owner does not match host owner.", 403);
+        }
+        if (
+          liveTicket.device_id !== this.identity.deviceId ||
+          liveTicket.device_generation !== this.identity.deviceGeneration
+        ) {
+          throw new HostBrokerError("ticket_device_mismatch", "Live Producer Ticket device identity does not match host.", 403);
+        }
+        if (!liveTicket.active_control_key_ids.includes(envelope.key_id)) {
+          throw new HostBrokerError(
+            "control_key_revoked",
+            "Signing OwnerControlKey is no longer active in the live cloud Producer Ticket.",
+            403,
+          );
+        }
+        const matchingTicketBinding = matchesLiveBinding(liveTicket);
+        if (!matchingTicketBinding) {
+          throw new HostBrokerError(
+            "cloud_binding_not_verified",
+            "Live cloud binding tuple (binding_id, binding_epoch, workspace_id, principal_id, engine_thread_id_sha256) is not verified for this host owner.",
+            403,
+          );
+        }
+
+        // 4. Post-async recheck of current policy, key, device fences, and binding/thread uniqueness before atomic commit.
+        if (!this.policy.allow_remote_launch) {
+          throw new HostBrokerError("remote_launch_denied", "Remote binding.bind was disabled by host policy.json.", 403);
+        }
+        if (!this.policy.allowed_providers.includes(authoritativeProvider)) {
+          throw new HostBrokerError("provider_not_allowed", `Provider "${authoritativeProvider}" is not in allowed_providers.`, 403);
+        }
+        for (const p of pathsToConfine) {
+          this.resolveWorkspacePathOrThrow(p);
+        }
+        const currentKey = this.trustedControlKeys.get(envelope.key_id);
+        if (!currentKey || currentKey.revoked_at) {
+          throw new HostBrokerError("untrusted_control_key", "Signing OwnerControlKey was revoked before local commit.", 403);
+        }
+        if (
+          this.identity.deviceId !== envelope.device_id ||
+          this.identity.deviceGeneration !== envelope.device_generation
+        ) {
+          throw new HostBrokerError("device_generation_mismatch", "Host device generation changed before local commit.", 403);
+        }
+        // Build validated fixed-thread binding candidate.
+        // Note: In CommonSwarm's 2-value closed `wake_thread_mode` enum (`"inbox" | "new_thread"`),
+        // `"inbox"` IS the exact fixed-thread mode pinning a seat to one non-null `engine_thread_id`
+        // verified via 5-field Producer Ticket `engine_thread_id_sha256`, whereas `"new_thread"`
+        // requires `engine_thread_id = null` and spawns a new thread per wake.
+        const candidateBinding = validateLocalBindingRecord({
+          binding_id: bindingId,
+          binding_epoch: bindingEpoch,
+          workspace_id: workspaceId,
+          principal_id: principalId,
+          engine_env_id: engineEnvId,
+          engine_project_id: authoritativeProjectId,
+          engine_thread_id: engineThreadId,
+          wake_thread_mode: "inbox",
+          workspace_root: canonicalWorkspaceRoot,
+          provider: authoritativeProvider,
+          inbound_policy: "owner_only",
+        });
+
+        const existingLiveById = this.localBindings.get(bindingId);
+        const existingStagedById = this.stagedUnfinalizedBindings.get(bindingId);
+        const matchesCandidate = (existing: LocalBindingRecord): boolean =>
+          existing.binding_id === candidateBinding.binding_id &&
+          existing.binding_epoch === candidateBinding.binding_epoch &&
+          existing.workspace_id === candidateBinding.workspace_id &&
+          existing.principal_id === candidateBinding.principal_id &&
+          existing.engine_env_id === candidateBinding.engine_env_id &&
+          existing.engine_project_id === candidateBinding.engine_project_id &&
+          existing.engine_thread_id === candidateBinding.engine_thread_id &&
+          resolveLocalBindingWakeThreadMode(existing) === resolveLocalBindingWakeThreadMode(candidateBinding) &&
+          (existing.workspace_root ?? null) === (candidateBinding.workspace_root ?? null) &&
+          existing.provider === candidateBinding.provider &&
+          existing.inbound_policy === candidateBinding.inbound_policy;
+
+        // Exact-command recovery when a prior crash happened AFTER `bindings.json` rename but
+        // BEFORE the atomic SQLite launch-auth consume + command-receipt commit transaction.
+        // The staged row was quarantined in `stagedUnfinalizedBindings` on boot (never live).
+        const isExactPostPersistRecovery =
+          existingLiveById === undefined &&
+          existingStagedById !== undefined &&
+          matchesCandidate(existingStagedById) &&
+          preAuth.reservedByCommandId === envelope.command_id &&
+          preAuth.reservedBindingId === bindingId &&
+          (preAuth.consumedByCommandId === null || preAuth.consumedByCommandId === envelope.command_id);
+
+        if (!isExactPostPersistRecovery) {
+          if (existingLiveById || existingStagedById) {
+            throw new HostBrokerError("binding_already_exists", `Binding "${bindingId}" already exists on this host.`, 409);
+          }
+          for (const existing of [...this.localBindings.values(), ...this.stagedUnfinalizedBindings.values()]) {
+            if (existing.engine_thread_id === engineThreadId) {
+              throw new HostBrokerError(
+                "thread_already_bound",
+                `Engine thread "${engineThreadId}" is already bound to binding "${existing.binding_id}".`,
+                409,
+              );
+            }
+          }
+
+          // 5a. Reserve the single-use launch authorization for this exact command_id + bindingId BEFORE
+          // writing `bindings.json`. If persistence fails, the reservation is released cleanly without
+          // burning the launch auth or mutating in-memory `localBindings`.
+          const reserved = this.replayStore.reserveLaunchAuthorizationForBind({
+            launchToken: launchAuthToken,
+            threadId: engineThreadId,
+            ownerKeyId: envelope.key_id,
+            deviceGeneration: this.identity.deviceGeneration,
+            commandId: envelope.command_id,
+            bindingId,
+            nowMs: this.nowMs(),
+          });
+          if (!reserved.ok) {
+            throw new HostBrokerError(reserved.code, reserved.reason, reserved.httpStatus);
+          }
+
+          // 5b. Durably persist `bindings.json` BEFORE publishing in-memory state or burning launch auth.
+          try {
+            this.writeBindingsListOrThrow(this.buildPersistedBindingsList(candidateBinding));
+          } catch (persistErr) {
+            try {
+              this.replayStore.releaseLaunchAuthorizationReservation(launchAuthToken, envelope.command_id);
+            } catch {
+              // Reservation stays scoped to this exact command_id; same-command retry still recovers.
+            }
+            throw persistErr;
+          }
+
+          // Keep the newly written row quarantined in `stagedUnfinalizedBindings` until SQLite commits.
+          this.stagedUnfinalizedBindings.set(bindingId, { ...candidateBinding });
+
+          if (this.onAfterBindingFilePersistBeforeReceiptForTest) {
+            this.onAfterBindingFilePersistBeforeReceiptForTest();
+          }
+        }
+
+        const ack: Record<string, unknown> = {
+          ok: true,
+          command_id: envelope.command_id,
+          binding: candidateBinding,
+        };
+
+        // 5c. Atomically consume launch auth + commit completed command receipt + clear fence tombstone
+        // in one SQLite transaction. Any I/O error surfaces as retryable 503 while `bindings.json`
+        // and `reserved_by_command_id` keep the row quarantined for exact-command recovery.
+        let finalized: ReturnType<BrokerReplayStore["completeBindingBindAtomically"]>;
+        try {
+          finalized = this.replayStore.completeBindingBindAtomically({
+            launchToken: launchAuthToken,
+            threadId: engineThreadId,
+            ownerKeyId: envelope.key_id,
+            deviceGeneration: this.identity.deviceGeneration,
+            commandId: envelope.command_id,
+            bindingId,
+            ack,
+            nowMs: this.nowMs(),
+            allowExpiredReservedRecovery: isExactPostPersistRecovery,
+          });
+        } catch (sqlErr) {
+          throw new HostBrokerError(
+            "binding_receipt_commit_failed",
+            `Failed to commit binding.bind completion receipt: ${sqlErr instanceof Error ? sqlErr.message : String(sqlErr)}`,
+            503,
+          );
+        }
+        if (!finalized.ok) {
+          throw new HostBrokerError(finalized.code, finalized.reason, finalized.httpStatus);
+        }
+
+        // 5d. Promote out of quarantine into live maps strictly AFTER both `bindings.json` and SQLite commit.
+        this.stagedUnfinalizedBindings.delete(bindingId);
+        this.localBindings.set(bindingId, { ...candidateBinding });
+        if (!this.runtimeStates.has(bindingId)) {
+          this.runtimeStates.set(bindingId, makeFreshThreadSecurityState());
+        }
+        this.currentTicketAuthorizedBindings.set(bindingId, matchingTicketBinding);
+        this.ensureBindingSubscribedAsync(bindingId);
+
+        return ack;
       }
 
       case "worktree.create": {
@@ -5823,6 +6620,1389 @@ export class HostBroker {
     this.devicePendingUploads.clear();
     this.hostRedactor.clear();
     this.localOwnerSubscribers.clear();
+    this.stopDelegatedRevalidationTimer();
+    void this.terminateAllDelegatedSessions("broker_shutdown");
     this.replayStore.close();
+  }
+
+  /* ---------------- Delegated Lead Host Orchestration Enforcement (PR 3 of 3) ---------------- */
+
+  private ensureDelegatedRevalidationTimer(): void {
+    if (this.delegatedRevalidationTimer !== null || this.activeDelegatedSessions.size === 0) return;
+    this.delegatedRevalidationTimer = setInterval(() => {
+      if (this.activeDelegatedSessions.size === 0) {
+        this.stopDelegatedRevalidationTimer();
+        return;
+      }
+      // Always evict lease-expired / locally-revoked sessions immediately, even if an earlier
+      // live status HTTP request is still held/in-flight.
+      void this.evictExpiredDelegatedSessions().catch(() => {});
+      if (this.delegatedRevalidationInFlight || this.activeDelegatedSessions.size === 0) return;
+      this.delegatedRevalidationInFlight = true;
+      void this.revalidateActiveDelegatedSessions()
+        .catch(() => {})
+        .finally(() => {
+          this.delegatedRevalidationInFlight = false;
+          if (this.activeDelegatedSessions.size === 0) {
+            this.stopDelegatedRevalidationTimer();
+          }
+        });
+    }, this.delegatedRevalidationIntervalMs);
+    this.delegatedRevalidationTimer.unref?.();
+  }
+
+  private stopDelegatedRevalidationTimer(): void {
+    if (this.delegatedRevalidationTimer !== null) {
+      clearInterval(this.delegatedRevalidationTimer);
+      this.delegatedRevalidationTimer = null;
+    }
+  }
+
+  private computeDelegatedSessionLeaseUntil(grantExpiresAtMs: number, verifiedAtMs: number = this.nowMs()): number {
+    return Math.min(verifiedAtMs + this.delegatedSessionLeaseMs, grantExpiresAtMs);
+  }
+
+  private sessionMatchesLiveGrantAuthority(
+    session: DelegatedLeadSessionState,
+    liveGrant: LiveDelegatedGrantSnapshot,
+  ): boolean {
+    return (
+      liveGrant.grant_epoch === session.grant_epoch &&
+      computeDelegatedGrantAuthorityDigest(liveGrant) === session.authority_digest
+    );
+  }
+
+  private getDelegatedSessionInvalidReason(
+    session: DelegatedLeadSessionState,
+    expected?: {
+      readonly grantId?: string;
+      readonly grantEpoch?: number;
+      readonly workspaceId?: string;
+      readonly leadPrincipalId?: string;
+    },
+  ): string {
+    if (this.policy.allow_delegated_lead_orchestration !== true) return "policy_disabled";
+    const localKey = this.delegatedLeadKeys.get(session.key_id);
+    if (!localKey || localKey.revoked_at) return "local_key_revoked";
+    if (
+      expected &&
+      ((expected.grantId !== undefined && session.grant_id !== expected.grantId.toLowerCase()) ||
+        (expected.grantEpoch !== undefined && session.grant_epoch !== expected.grantEpoch) ||
+        (expected.workspaceId !== undefined && session.workspace_id !== expected.workspaceId.toLowerCase()) ||
+        (expected.leadPrincipalId !== undefined && session.lead_principal_id !== expected.leadPrincipalId.toLowerCase()))
+    ) {
+      return "grant_authority_changed";
+    }
+    if (this.nowMs() >= session.grant_expires_at_ms) return "grant_expired";
+    return "live_authority_expired";
+  }
+
+  /**
+   * Synchronously check all established delegated sessions against bounded local+live lease
+   * expiry and tear down any expired sessions immediately (even while a cloud status request is held).
+   */
+  async evictExpiredDelegatedSessions(): Promise<readonly string[]> {
+    const evicted: string[] = [];
+    for (const session of [...this.activeDelegatedSessions.values()]) {
+      if (this.activeDelegatedSessions.get(session.session_id) !== session) continue;
+      if (!this.isDelegatedSessionAuthorityFresh(session.session_id)) {
+        const reason = this.getDelegatedSessionInvalidReason(session);
+        await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+        evicted.push(session.session_id);
+      }
+    }
+    return evicted;
+  }
+
+  private recordDelegatedAudit(params: {
+    readonly correlation_id?: string;
+    readonly grant_id: string;
+    readonly grant_epoch: number | null;
+    readonly key_id: string;
+    readonly lead_principal_id: string;
+    readonly workspace_id: string;
+    readonly session_id: string;
+    readonly action: string;
+    readonly target: string;
+    readonly decision: "allow" | "deny";
+    readonly reason: string;
+  }): string {
+    const correlationId = params.correlation_id ?? randomUUID();
+    const entry: DelegatedLeadAuditEntry = {
+      timestamp: new Date(this.nowMs()).toISOString(),
+      correlation_id: correlationId,
+      grant_id: params.grant_id,
+      grant_epoch: params.grant_epoch,
+      key_id: params.key_id,
+      lead_principal_id: params.lead_principal_id,
+      workspace_id: params.workspace_id,
+      owner_user_id: this.ownerUserId,
+      device_id: this.identity.deviceId,
+      device_generation: this.identity.deviceGeneration,
+      session_id: params.session_id,
+      action: params.action,
+      target: params.target,
+      decision: params.decision,
+      reason: params.reason,
+    };
+    appendDelegatedLeadAuditLine(this.stateDir, entry);
+    this.onDelegatedAudit?.(entry);
+    return correlationId;
+  }
+
+  private async teardownDelegatedSession(session: DelegatedLeadSessionState, reason: string): Promise<void> {
+    this.activeDelegatedSessions.delete(session.session_id);
+    if (this.activeDelegatedSessions.size === 0) {
+      this.stopDelegatedRevalidationTimer();
+    }
+    const handles = [...session.subscriptions.values()];
+    session.subscriptions.clear();
+    for (const unsub of handles) {
+      try {
+        await Promise.resolve(unsub());
+      } catch {
+        // Best-effort teardown.
+      }
+    }
+    try {
+      session.onTerminate?.(reason);
+    } catch {
+      // Ignore callback error during forced teardown.
+    }
+    this.recordDelegatedAudit({
+      grant_id: session.grant_id,
+      grant_epoch: session.grant_epoch,
+      key_id: session.key_id,
+      lead_principal_id: session.lead_principal_id,
+      workspace_id: session.workspace_id,
+      session_id: session.session_id,
+      action: "session_terminated",
+      target: `session:${session.session_id}`,
+      decision: "deny",
+      reason,
+    });
+  }
+
+  async terminateDelegatedSessionsForGrant(grantId: string, reason: string): Promise<readonly string[]> {
+    const normalized = grantId.toLowerCase();
+    const matching = [...this.activeDelegatedSessions.values()].filter((s) => s.grant_id === normalized);
+    if (matching.length === 0) return [];
+    const sessionIds = matching.map((s) => s.session_id);
+    for (const session of matching) {
+      await this.teardownDelegatedSession(session, reason);
+    }
+    this.emitOutbound({
+      lane: "control",
+      frame: {
+        type: "fence_delegated_grant",
+        device_id: this.identity.deviceId,
+        device_generation: this.identity.deviceGeneration,
+        grant_id: normalized,
+        session_ids: sessionIds,
+        reason,
+        fenced_at: new Date(this.nowMs()).toISOString(),
+      },
+    });
+    return sessionIds;
+  }
+
+  private async terminateDelegatedSessionsForKey(keyId: string, reason: string): Promise<void> {
+    const normalized = keyId.toLowerCase();
+    const grants = new Set<string>();
+    const matching = [...this.activeDelegatedSessions.values()].filter((s) => s.key_id === normalized);
+    for (const session of matching) {
+      grants.add(session.grant_id);
+      await this.teardownDelegatedSession(session, reason);
+    }
+    for (const grantId of grants) {
+      this.emitOutbound({
+        lane: "control",
+        frame: {
+          type: "fence_delegated_grant",
+          device_id: this.identity.deviceId,
+          device_generation: this.identity.deviceGeneration,
+          grant_id: grantId,
+          session_ids: matching.filter((s) => s.grant_id === grantId).map((s) => s.session_id),
+          reason,
+          fenced_at: new Date(this.nowMs()).toISOString(),
+        },
+      });
+    }
+  }
+
+  private async terminateAllDelegatedSessions(reason: string): Promise<void> {
+    const grantIds = new Set([...this.activeDelegatedSessions.values()].map((s) => s.grant_id));
+    for (const grantId of grantIds) {
+      await this.terminateDelegatedSessionsForGrant(grantId, reason);
+    }
+  }
+
+  /**
+   * Perform live revocation & authority check against `relay-auth` `POST /host/grant-status`.
+   * Strictly fails closed when live status is unavailable or returns inactive, and
+   * immediately terminates established sessions for that grant.
+   */
+  private async verifyLiveDelegatedGrantAuthority(params: {
+    readonly localKey: TrustedDelegatedLeadKeyRecord;
+    readonly expectedGrantEpoch?: number;
+  }): Promise<LiveDelegatedGrantSnapshot> {
+    const { localKey } = params;
+    if (this.policy.allow_delegated_lead_orchestration !== true) {
+      await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "policy_disabled");
+      throw new HostBrokerError(
+        "delegated_lead_disabled_locally",
+        "Host policy.json has allow_delegated_lead_orchestration disabled.",
+        403,
+      );
+    }
+    if (!this.liveDelegatedGrantStatusChecker) {
+      await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "live_status_unavailable");
+      throw new HostBrokerError(
+        "live_grant_status_unavailable",
+        "Live delegated grant status verifier is not configured; failing closed.",
+        503,
+      );
+    }
+    const nowSec = Math.floor(this.nowMs() / 1000);
+    const signedReq = signHostGrantStatusRequest(this.identity, localKey.grant_id, nowSec, 10);
+    let rawStatus: unknown;
+    try {
+      rawStatus = await this.liveDelegatedGrantStatusChecker(signedReq);
+    } catch {
+      await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "live_status_unavailable");
+      throw new HostBrokerError(
+        "live_grant_status_unavailable",
+        "Could not verify live delegated grant status; failing closed.",
+        503,
+      );
+    }
+
+    const parsed = validateLiveDelegatedGrantStatus(rawStatus, {
+      deviceId: this.identity.deviceId,
+      deviceGeneration: this.identity.deviceGeneration,
+      grantId: localKey.grant_id,
+    });
+    if (parsed === null) {
+      await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "live_status_malformed");
+      throw new HostBrokerError(
+        "live_grant_status_unavailable",
+        "Live delegated grant status response was malformed; failing closed.",
+        503,
+      );
+    }
+    if (!parsed.active) {
+      await this.terminateDelegatedSessionsForGrant(localKey.grant_id, parsed.reason);
+      throw new HostBrokerError(
+        "delegated_grant_revoked",
+        `Delegated lead grant is no longer active (${parsed.reason}).`,
+        403,
+      );
+    }
+
+    const liveGrant = parsed.grant;
+    if (
+      liveGrant.grantor_user_id !== this.ownerUserId.toLowerCase() ||
+      liveGrant.workspace_id !== localKey.workspace_id ||
+      liveGrant.lead_principal_id !== localKey.lead_principal_id ||
+      liveGrant.delegated_key_id !== localKey.key_id ||
+      liveGrant.delegated_key_fingerprint_sha256 !== localKey.fingerprint_sha256 ||
+      Date.parse(liveGrant.grant_expires_at) <= this.nowMs()
+    ) {
+      await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "grant_binding_mismatch");
+      throw new HostBrokerError(
+        "delegated_grant_revoked",
+        "Live delegated grant identity, key fingerprint, or expiry no longer matches local enrollment.",
+        403,
+      );
+    }
+
+    const prevEpoch = this.delegatedGrantHighWaterEpoch.get(liveGrant.grant_id) ?? 0;
+    if (liveGrant.grant_epoch < prevEpoch) {
+      await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "grant_epoch_rollback");
+      throw new HostBrokerError("grant_epoch_rollback", "Delegated grant_epoch rolled back.", 403);
+    }
+    this.delegatedGrantHighWaterEpoch.set(liveGrant.grant_id, liveGrant.grant_epoch);
+
+    if (params.expectedGrantEpoch !== undefined && params.expectedGrantEpoch < liveGrant.grant_epoch) {
+      throw new HostBrokerError(
+        "grant_epoch_stale",
+        `Envelope grant_epoch (${params.expectedGrantEpoch}) is older than live grant_epoch (${liveGrant.grant_epoch}).`,
+        409,
+      );
+    }
+    return liveGrant;
+  }
+
+  /**
+   * Establish a delegated lead session after verifying local opt-in, local delegated key
+   * enrollment, and live cloud grant status.
+   */
+  async openDelegatedLeadSession(params: {
+    readonly session_id: string;
+    readonly grant_id: string;
+    readonly key_id: string;
+    readonly lead_principal_id: string;
+    readonly workspace_id: string;
+    readonly onTerminate?: (reason: string) => void;
+  }): Promise<{
+    readonly session_id: string;
+    readonly grant_epoch: number;
+    readonly verified_at: string;
+    readonly verified_until: string;
+  }> {
+    const sessionId = typeof params.session_id === "string" ? params.session_id.trim() : "";
+    const grantId = typeof params.grant_id === "string" ? params.grant_id.toLowerCase() : "";
+    const keyId = typeof params.key_id === "string" ? params.key_id.toLowerCase() : "";
+    const leadPrincipalId = typeof params.lead_principal_id === "string" ? params.lead_principal_id.toLowerCase() : "";
+    const workspaceId = typeof params.workspace_id === "string" ? params.workspace_id.toLowerCase() : "";
+
+    if (!sessionId || sessionId.length > 128 || /[\u0000-\u001f\u007f]/.test(sessionId)) {
+      throw new HostBrokerError("invalid_delegated_session", "session_id must be 1..128 clean characters.", 400);
+    }
+    const localKey = this.delegatedLeadKeys.get(keyId);
+    if (
+      !localKey ||
+      localKey.revoked_at ||
+      localKey.grant_id !== grantId ||
+      localKey.lead_principal_id !== leadPrincipalId ||
+      localKey.workspace_id !== workspaceId
+    ) {
+      this.recordDelegatedAudit({
+        grant_id: grantId || "-",
+        grant_epoch: null,
+        key_id: keyId || "-",
+        lead_principal_id: leadPrincipalId || "-",
+        workspace_id: workspaceId || "-",
+        session_id: sessionId,
+        action: "open_delegated_session",
+        target: `session:${sessionId}`,
+        decision: "deny",
+        reason: "untrusted_delegated_key",
+      });
+      throw new HostBrokerError("untrusted_delegated_key", "Delegated lead key is not locally approved for this grant.", 403);
+    }
+
+    const checkStartedAtMs = this.nowMs();
+    let liveGrant: LiveDelegatedGrantSnapshot;
+    try {
+      liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+    } catch (err) {
+      this.recordDelegatedAudit({
+        grant_id: grantId,
+        grant_epoch: null,
+        key_id: keyId,
+        lead_principal_id: leadPrincipalId,
+        workspace_id: workspaceId,
+        session_id: sessionId,
+        action: "open_delegated_session",
+        target: `session:${sessionId}`,
+        decision: "deny",
+        reason: err instanceof HostBrokerError ? err.code : "live_status_error",
+      });
+      throw err;
+    }
+
+    const nowMs = this.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const grantExpiresAtMs = Date.parse(liveGrant.grant_expires_at);
+    const verifiedUntilMs = this.computeDelegatedSessionLeaseUntil(grantExpiresAtMs, checkStartedAtMs);
+    if (verifiedUntilMs <= nowMs) {
+      throw new HostBrokerError(
+        nowMs >= grantExpiresAtMs ? "delegated_grant_revoked" : "live_authority_expired",
+        "Delegated lead grant authority has expired.",
+        403,
+      );
+    }
+    const existing = this.activeDelegatedSessions.get(sessionId);
+    if (existing) {
+      await this.teardownDelegatedSession(existing, "session_replaced");
+    }
+    this.activeDelegatedSessions.set(sessionId, {
+      session_id: sessionId,
+      grant_id: grantId,
+      grant_epoch: liveGrant.grant_epoch,
+      authority_digest: computeDelegatedGrantAuthorityDigest(liveGrant),
+      grant_expires_at_ms: grantExpiresAtMs,
+      key_id: keyId,
+      lead_principal_id: leadPrincipalId,
+      workspace_id: workspaceId,
+      opened_at: nowIso,
+      last_verified_at: nowIso,
+      verified_until_ms: verifiedUntilMs,
+      subscriptions: new Map(),
+      ...(params.onTerminate ? { onTerminate: params.onTerminate } : {}),
+    });
+    this.ensureDelegatedRevalidationTimer();
+    this.recordDelegatedAudit({
+      grant_id: grantId,
+      grant_epoch: liveGrant.grant_epoch,
+      key_id: keyId,
+      lead_principal_id: leadPrincipalId,
+      workspace_id: workspaceId,
+      session_id: sessionId,
+      action: "open_delegated_session",
+      target: `session:${sessionId}`,
+      decision: "allow",
+      reason: "session_opened",
+    });
+    return {
+      session_id: sessionId,
+      grant_epoch: liveGrant.grant_epoch,
+      verified_at: nowIso,
+      verified_until: new Date(verifiedUntilMs).toISOString(),
+    };
+  }
+
+  /**
+   * Check whether an established delegated session currently holds an unexpired local+live
+   * authority lease (independent of Producer Ticket refresh), optionally verifying exact
+   * session ownership fields (`grantId`, `grantEpoch`, `workspaceId`, `leadPrincipalId`).
+   */
+  isDelegatedSessionAuthorityFresh(
+    sessionId: string,
+    expected?: {
+      readonly grantId?: string;
+      readonly grantEpoch?: number;
+      readonly workspaceId?: string;
+      readonly leadPrincipalId?: string;
+    },
+  ): boolean {
+    const session = this.activeDelegatedSessions.get(sessionId);
+    if (!session) return false;
+    if (
+      expected &&
+      ((expected.grantId !== undefined && session.grant_id !== expected.grantId.toLowerCase()) ||
+        (expected.grantEpoch !== undefined && session.grant_epoch !== expected.grantEpoch) ||
+        (expected.workspaceId !== undefined && session.workspace_id !== expected.workspaceId.toLowerCase()) ||
+        (expected.leadPrincipalId !== undefined && session.lead_principal_id !== expected.leadPrincipalId.toLowerCase()))
+    ) {
+      return false;
+    }
+    if (this.policy.allow_delegated_lead_orchestration !== true) return false;
+    const localKey = this.delegatedLeadKeys.get(session.key_id);
+    if (!localKey || localKey.revoked_at) return false;
+    const nowMs = this.nowMs();
+    return nowMs < session.verified_until_ms && nowMs < session.grant_expires_at_ms;
+  }
+
+  /**
+   * Gate every outbound frame emitted to a delegated subscriber against bounded live authority.
+   * If the session's live-authority lease has expired (or local policy/key revoked or ownership
+   * mismatched), refuses delivery immediately, tears down the session and subscriptions, and
+   * emits `fence_delegated_grant`.
+   */
+  async deliverDelegatedSessionFrame(
+    sessionId: string,
+    deliver: () => void | Promise<void>,
+    expected?: {
+      readonly grantId?: string;
+      readonly grantEpoch?: number;
+      readonly workspaceId?: string;
+      readonly leadPrincipalId?: string;
+    },
+  ): Promise<boolean> {
+    const session = this.activeDelegatedSessions.get(sessionId);
+    if (!session) return false;
+    if (!this.isDelegatedSessionAuthorityFresh(sessionId, expected)) {
+      const reason = this.getDelegatedSessionInvalidReason(session, expected);
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+      return false;
+    }
+    await Promise.resolve(deliver());
+    return true;
+  }
+
+  /**
+   * Subscribe an established delegated session to an authorized Engine thread stream.
+   * Every outbound Engine item is redacted, tagged with full session ownership
+   * (`lane: "delegated_lead"`, `session_id`, `grant_id`, `grant_epoch`, `workspace_id`,
+   * `lead_principal_id`), and gated through `deliverDelegatedSessionFrame` -> `emitOutbound`.
+   */
+  async subscribeDelegatedLeadThread(params: {
+    readonly session_id: string;
+    readonly binding_id?: string;
+    readonly thread_id?: string;
+    readonly after_sequence?: number;
+  }): Promise<{
+    readonly ok: true;
+    readonly session_id: string;
+    readonly grant_id: string;
+    readonly grant_epoch: number;
+    readonly binding_id: string;
+    readonly thread_id: string;
+    readonly subscription_key: string;
+    readonly verified_until: string;
+  }> {
+    const sessionId = typeof params.session_id === "string" ? params.session_id.trim() : "";
+    const session = this.activeDelegatedSessions.get(sessionId);
+    if (!session) {
+      throw new HostBrokerError("delegated_session_not_found", "Delegated session is not active.", 403);
+    }
+    if (this.policy.allow_delegated_lead_orchestration !== true) {
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, "policy_disabled");
+      throw new HostBrokerError("delegated_lead_disabled_locally", "Host policy.json disables delegated lead orchestration.", 403);
+    }
+    const localKey = this.delegatedLeadKeys.get(session.key_id);
+    if (!localKey || localKey.revoked_at) {
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, "local_key_revoked");
+      throw new HostBrokerError("untrusted_delegated_key", "Delegated lead key is no longer active.", 403);
+    }
+
+    const checkStartedAtMs = this.nowMs();
+    const liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+    if (this.activeDelegatedSessions.get(sessionId) !== session) {
+      throw new HostBrokerError("delegated_session_fenced", "Delegated session was fenced during live check.", 409);
+    }
+    if (!this.sessionMatchesLiveGrantAuthority(session, liveGrant)) {
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+      throw new HostBrokerError(
+        "delegated_session_fenced",
+        "Delegated grant authority changed; open a fresh session under the updated grant.",
+        409,
+      );
+    }
+    const nowMs = this.nowMs();
+    const nextLeaseUntil = this.computeDelegatedSessionLeaseUntil(session.grant_expires_at_ms, checkStartedAtMs);
+    if (nextLeaseUntil <= nowMs) {
+      const reason = nowMs >= session.grant_expires_at_ms ? "grant_expired" : "live_authority_expired";
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+      throw new HostBrokerError(reason, "Delegated session live authority lease expired.", 403);
+    }
+    if (!localKey.max_capabilities.includes("thread_read") || !liveGrant.capabilities.includes("thread_read")) {
+      throw new HostBrokerError(
+        "delegated_capability_denied",
+        'Capability "thread_read" is required to subscribe to a delegated thread stream.',
+        403,
+      );
+    }
+
+    const target = this.findAuthorizedDelegatedBinding({
+      bindingId: params.binding_id,
+      engineThreadId: params.thread_id,
+      localKey,
+      liveGrant,
+    });
+    if (!target.engine_thread_id) {
+      throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
+    }
+
+    session.last_verified_at = new Date(nowMs).toISOString();
+    session.verified_until_ms = nextLeaseUntil;
+
+    const targetBindingId = target.binding_id;
+    const targetBindingEpoch = target.binding_epoch;
+    const targetThreadId = target.engine_thread_id;
+    const subscriptionKey = `thread:${targetBindingId}:${targetThreadId}`;
+    const expectedOwnership = {
+      grantId: session.grant_id,
+      grantEpoch: session.grant_epoch,
+      workspaceId: session.workspace_id,
+      leadPrincipalId: session.lead_principal_id,
+    };
+
+    const unsubscribe = await this.engineAdapter.subscribeThread(
+      targetThreadId,
+      {
+        onItem: (rawItem) => {
+          if (this.activeDelegatedSessions.get(sessionId) !== session) return;
+          const liveBinding = this.localBindings.get(targetBindingId);
+          if (
+            !liveBinding ||
+            liveBinding.binding_epoch !== targetBindingEpoch ||
+            liveBinding.engine_thread_id !== targetThreadId ||
+            liveBinding.workspace_id.toLowerCase() !== session.workspace_id
+          ) {
+            const unsub = session.subscriptions.get(subscriptionKey);
+            session.subscriptions.delete(subscriptionKey);
+            if (unsub) {
+              void Promise.resolve(unsub()).catch(() => {});
+            }
+            return;
+          }
+          const sanitized = this.hostRedactor.redactValue(rawItem);
+          const itemObj =
+            sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)
+              ? (sanitized as Record<string, unknown>)
+              : { value: sanitized };
+          const frame: DelegatedLeadOutboundFrame = {
+            type: "delegated_thread_item",
+            session_id: session.session_id,
+            grant_id: session.grant_id,
+            grant_epoch: session.grant_epoch,
+            workspace_id: session.workspace_id,
+            lead_principal_id: session.lead_principal_id,
+            binding_id: targetBindingId,
+            binding_epoch: targetBindingEpoch,
+            thread_id: targetThreadId,
+            item: itemObj,
+            emitted_at: new Date(this.nowMs()).toISOString(),
+            verified_until_ms: Math.min(session.verified_until_ms, session.grant_expires_at_ms),
+          };
+          void this.deliverDelegatedSessionFrame(
+            session.session_id,
+            () => {
+              this.emitOutbound({ lane: "delegated_lead", frame });
+            },
+            expectedOwnership,
+          );
+        },
+        onError: () => {
+          session.subscriptions.delete(subscriptionKey);
+        },
+        onEnd: () => {
+          session.subscriptions.delete(subscriptionKey);
+        },
+      },
+      params.after_sequence !== undefined ? { afterSequence: params.after_sequence } : undefined,
+    );
+
+    if (
+      this.activeDelegatedSessions.get(sessionId) !== session ||
+      !this.isDelegatedSessionAuthorityFresh(sessionId, expectedOwnership)
+    ) {
+      await Promise.resolve(unsubscribe()).catch(() => {});
+      throw new HostBrokerError("delegated_session_fenced", "Delegated session lost live authority during subscribe.", 409);
+    }
+
+    const prev = session.subscriptions.get(subscriptionKey);
+    if (prev) {
+      await Promise.resolve(prev()).catch(() => {});
+    }
+    session.subscriptions.set(subscriptionKey, unsubscribe);
+    this.recordDelegatedAudit({
+      grant_id: session.grant_id,
+      grant_epoch: session.grant_epoch,
+      key_id: session.key_id,
+      lead_principal_id: session.lead_principal_id,
+      workspace_id: session.workspace_id,
+      session_id: session.session_id,
+      action: "thread_subscribe",
+      target: `${targetBindingId}:${targetThreadId}`,
+      decision: "allow",
+      reason: "authorized",
+    });
+    return {
+      ok: true,
+      session_id: session.session_id,
+      grant_id: session.grant_id,
+      grant_epoch: session.grant_epoch,
+      binding_id: targetBindingId,
+      thread_id: targetThreadId,
+      subscription_key: subscriptionKey,
+      verified_until: new Date(session.verified_until_ms).toISOString(),
+    };
+  }
+
+  /**
+   * Register a long-lived subscription handle under an established delegated session so any
+   * loss of authority immediately unsubscribes it.
+   */
+  async subscribeDelegatedLeadSession(
+    sessionId: string,
+    subscriptionKey: string,
+    unsubscribe: () => void | Promise<void>,
+  ): Promise<void> {
+    const session = this.activeDelegatedSessions.get(sessionId);
+    if (!session) {
+      throw new HostBrokerError("delegated_session_not_found", "Delegated session is not active.", 403);
+    }
+    const localKey = this.delegatedLeadKeys.get(session.key_id);
+    if (!localKey || localKey.revoked_at) {
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, "local_key_revoked");
+      throw new HostBrokerError("untrusted_delegated_key", "Delegated lead key is no longer active.", 403);
+    }
+    const checkStartedAtMs = this.nowMs();
+    const liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+    if (this.activeDelegatedSessions.get(sessionId) !== session) {
+      throw new HostBrokerError("delegated_session_fenced", "Delegated session was fenced during live check.", 409);
+    }
+    if (!this.sessionMatchesLiveGrantAuthority(session, liveGrant)) {
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+      throw new HostBrokerError(
+        "delegated_session_fenced",
+        "Delegated grant authority changed; open a fresh session under the updated grant.",
+        409,
+      );
+    }
+    const nowMs = this.nowMs();
+    const nextLeaseUntil = this.computeDelegatedSessionLeaseUntil(session.grant_expires_at_ms, checkStartedAtMs);
+    if (nextLeaseUntil <= nowMs) {
+      const reason = nowMs >= session.grant_expires_at_ms ? "grant_expired" : "live_authority_expired";
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+      throw new HostBrokerError(reason, "Delegated session live authority lease expired.", 403);
+    }
+    session.last_verified_at = new Date(nowMs).toISOString();
+    session.verified_until_ms = nextLeaseUntil;
+    const prev = session.subscriptions.get(subscriptionKey);
+    if (prev) {
+      await Promise.resolve(prev()).catch(() => {});
+    }
+    session.subscriptions.set(subscriptionKey, unsubscribe);
+  }
+
+  async closeDelegatedLeadSession(sessionId: string): Promise<boolean> {
+    const session = this.activeDelegatedSessions.get(sessionId);
+    if (!session) return false;
+    await this.teardownDelegatedSession(session, "session_closed");
+    return true;
+  }
+
+  /**
+   * Re-check live authority for ALL established delegated sessions & long-lived subscriptions.
+   * Any revoked, narrowed/epoch-changed, locally-disabled, expired, or unreachable session is
+   * fenced and terminated immediately; changed authority is never silently adopted.
+   */
+  async revalidateActiveDelegatedSessions(): Promise<{
+    readonly kept: readonly string[];
+    readonly terminated: readonly string[];
+  }> {
+    const kept: string[] = [];
+    const terminated: string[] = [];
+    const sessions = [...this.activeDelegatedSessions.values()];
+    for (const session of sessions) {
+      if (this.activeDelegatedSessions.get(session.session_id) !== session) continue;
+      const localKey = this.delegatedLeadKeys.get(session.key_id);
+      if (!localKey || localKey.revoked_at) {
+        await this.terminateDelegatedSessionsForGrant(session.grant_id, "local_key_revoked");
+        terminated.push(session.session_id);
+        continue;
+      }
+      const checkStartedAtMs = this.nowMs();
+      try {
+        const liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+        // Never resurrect or mutate a session that was already evicted/fenced while the status
+        // request was held in flight.
+        if (this.activeDelegatedSessions.get(session.session_id) !== session) {
+          terminated.push(session.session_id);
+          continue;
+        }
+        if (!this.sessionMatchesLiveGrantAuthority(session, liveGrant)) {
+          await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+          terminated.push(session.session_id);
+          continue;
+        }
+        const nowMs = this.nowMs();
+        const nextLeaseUntil = this.computeDelegatedSessionLeaseUntil(session.grant_expires_at_ms, checkStartedAtMs);
+        if (nextLeaseUntil <= nowMs) {
+          const reason = nowMs >= session.grant_expires_at_ms ? "grant_expired" : "live_authority_expired";
+          await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+          terminated.push(session.session_id);
+          continue;
+        }
+        session.last_verified_at = new Date(nowMs).toISOString();
+        session.verified_until_ms = nextLeaseUntil;
+        kept.push(session.session_id);
+      } catch {
+        if (this.activeDelegatedSessions.get(session.session_id) === session) {
+          await this.terminateDelegatedSessionsForGrant(session.grant_id, "live_authority_lost");
+        }
+        terminated.push(session.session_id);
+      }
+    }
+    return { kept, terminated };
+  }
+
+  private findAuthorizedDelegatedBinding(params: {
+    readonly bindingId?: string;
+    readonly engineThreadId?: string;
+    readonly localKey: TrustedDelegatedLeadKeyRecord;
+    readonly liveGrant: LiveDelegatedGrantSnapshot;
+  }): LocalBindingRecord {
+    let found: LocalBindingRecord | null = null;
+    if (params.bindingId) {
+      found = this.localBindings.get(params.bindingId) ?? null;
+    } else if (params.engineThreadId) {
+      for (const b of this.localBindings.values()) {
+        if (b.engine_thread_id === params.engineThreadId) {
+          found = b;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      throw new HostBrokerError("delegated_resource_not_found", "Target binding or thread is not owned on this host.", 404);
+    }
+    if (found.workspace_id.toLowerCase() !== params.liveGrant.workspace_id) {
+      throw new HostBrokerError(
+        "delegated_workspace_scope_violation",
+        "Target resource belongs to a different workspace than the delegated grant.",
+        403,
+      );
+    }
+    authorizeDelegatedProvider({
+      provider: found.provider,
+      devicePolicy: this.policy,
+      localKey: params.localKey,
+      liveGrant: params.liveGrant,
+    });
+    if (!found.workspace_root) {
+      throw new HostBrokerError(
+        "delegated_root_missing",
+        "Target binding does not declare a canonical workspace_root and cannot be accessed via delegation.",
+        403,
+      );
+    }
+    authorizeDelegatedWorkspaceRoot({
+      candidatePath: found.workspace_root,
+      devicePolicy: this.policy,
+      localKey: params.localKey,
+      liveGrant: params.liveGrant,
+      seatPolicy: getEffectiveSeatPolicy(this.policy, found.principal_id),
+    });
+    return found;
+  }
+
+  /**
+   * Sole authoritative Host Broker dispatch gate for signed Delegated Lead Orchestration commands.
+   */
+  async handleDelegatedLeadCommand(rawEnvelope: unknown): Promise<Record<string, unknown>> {
+    if (!rawEnvelope || typeof rawEnvelope !== "object" || Array.isArray(rawEnvelope)) {
+      throw new HostBrokerError("invalid_delegated_envelope", "Signed delegated command envelope is required.", 400);
+    }
+    const raw = rawEnvelope as Record<string, unknown>;
+    const rawKind = typeof raw.command_kind === "string" ? raw.command_kind : "unknown";
+    const grantId = typeof raw.grant_id === "string" ? raw.grant_id.toLowerCase() : "-";
+    const keyId = typeof raw.key_id === "string" ? raw.key_id.toLowerCase() : "-";
+    const leadPrincipalId = typeof raw.lead_principal_id === "string" ? raw.lead_principal_id.toLowerCase() : "-";
+    const workspaceId = typeof raw.workspace_id === "string" ? raw.workspace_id.toLowerCase() : "-";
+    const sessionId = typeof raw.session_id === "string" ? raw.session_id : "-";
+    const destination = typeof raw.destination === "string" ? raw.destination : "-";
+    const correlationId = randomUUID();
+
+    const deny: (code: string, message: string, httpStatus?: number, grantEpoch?: number | null) => never = (
+      code,
+      message,
+      httpStatus = 403,
+      grantEpoch = null,
+    ) => {
+      this.recordDelegatedAudit({
+        correlation_id: correlationId,
+        grant_id: grantId,
+        grant_epoch: grantEpoch,
+        key_id: keyId,
+        lead_principal_id: leadPrincipalId,
+        workspace_id: workspaceId,
+        session_id: sessionId,
+        action: rawKind,
+        target: destination,
+        decision: "deny",
+        reason: code,
+      });
+      throw new HostBrokerError(code, message, httpStatus);
+    };
+
+    if (this.policy.allow_delegated_lead_orchestration !== true) {
+      deny("delegated_lead_disabled_locally", "Host policy.json disables delegated lead orchestration.", 403);
+    }
+    if (OWNER_ONLY_FORBIDDEN_DELEGATED_ACTIONS.has(rawKind) || !isDelegatedLeadCapability(rawKind)) {
+      deny("delegated_action_forbidden", `Action "${rawKind}" is restricted to host owner lane only.`, 403);
+    }
+
+    const envelope = rawEnvelope as SignedDelegatedLeadCommandEnvelope;
+    if (
+      typeof envelope.signature !== "string" ||
+      envelope.signature.length === 0 ||
+      typeof envelope.command_id !== "string" ||
+      envelope.command_id.length === 0 ||
+      typeof envelope.canonical_payload_utf8 !== "string" ||
+      typeof envelope.destination !== "string" ||
+      envelope.destination.length === 0 ||
+      typeof envelope.session_id !== "string" ||
+      envelope.session_id.length === 0 ||
+      !Number.isSafeInteger(envelope.grant_epoch) ||
+      envelope.grant_epoch < 1 ||
+      !Number.isSafeInteger(envelope.client_seq) ||
+      envelope.client_seq < 1
+    ) {
+      deny("invalid_delegated_envelope", "Delegated command envelope is missing required signed fields.", 400);
+    }
+
+    if (
+      envelope.device_id !== this.identity.deviceId ||
+      envelope.device_generation !== this.identity.deviceGeneration
+    ) {
+      deny("device_generation_mismatch", "Delegated envelope device_id or device_generation does not match host.", 403);
+    }
+
+    const nowMs = this.nowMs();
+    if (
+      !Number.isFinite(envelope.issued_at_ms) ||
+      !Number.isFinite(envelope.expires_at_ms) ||
+      envelope.expires_at_ms <= envelope.issued_at_ms ||
+      envelope.expires_at_ms - envelope.issued_at_ms > MAX_OWNER_COMMAND_WINDOW_MS
+    ) {
+      deny("invalid_command_window", "Delegated command validity window must be > 0 and <= 60,000 ms.", 403);
+    }
+    if (envelope.issued_at_ms > nowMs + MAX_CLOCK_SKEW_FUTURE_MS) {
+      deny("command_future_dated", "Delegated command issued_at_ms exceeds maximum future skew.", 403);
+    }
+    if (nowMs > envelope.expires_at_ms) {
+      deny("command_expired", "Delegated command expires_at_ms has passed.", 403);
+    }
+
+    // Strict key role separation: ONLY keys enrolled in `delegated_lead_keys.json` (never OwnerControlKeys!).
+    const localKey = this.delegatedLeadKeys.get(keyId);
+    if (
+      !localKey ||
+      localKey.revoked_at ||
+      localKey.grant_id !== grantId ||
+      localKey.lead_principal_id !== leadPrincipalId ||
+      localKey.workspace_id !== workspaceId
+    ) {
+      deny("untrusted_delegated_key", "Delegated lead key is not locally approved for this grant/workspace/lead.", 403);
+    }
+
+    // Established session binding check.
+    const session = this.activeDelegatedSessions.get(sessionId);
+    if (
+      !session ||
+      session.grant_id !== grantId ||
+      session.key_id !== keyId ||
+      session.lead_principal_id !== leadPrincipalId ||
+      session.workspace_id !== workspaceId
+    ) {
+      deny("delegated_session_not_active", "Delegated lead session is not established or mismatched.", 403);
+    }
+
+    // Verify canonical cryptographic signature.
+    const sigCheck = verifyDelegatedLeadCommandSignature(envelope, {
+      algorithm: localKey.algorithm,
+      publicKey: localKey.public_key,
+    });
+    if (!sigCheck.ok) {
+      deny("invalid_delegated_signature", "Delegated lead canonical envelope signature verification failed.", 403);
+    }
+
+    // Live revocation & authority check (fails closed on outage or revocation and tears down sessions!).
+    const checkStartedAtMs = this.nowMs();
+    let liveGrant: LiveDelegatedGrantSnapshot;
+    try {
+      liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+        localKey,
+        expectedGrantEpoch: envelope.grant_epoch,
+      });
+    } catch (err) {
+      const brokerErr = err instanceof HostBrokerError ? err : new HostBrokerError("live_grant_status_unavailable", "Live check failed.", 503);
+      if (brokerErr.code === "grant_epoch_stale") {
+        await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+      }
+      deny(brokerErr.code, brokerErr.message, brokerErr.httpStatus);
+    }
+    if (this.activeDelegatedSessions.get(sessionId) !== session) {
+      deny("delegated_session_fenced", "Delegated session was fenced during live authority check.", 409, liveGrant.grant_epoch);
+    }
+    if (
+      envelope.grant_epoch !== session.grant_epoch ||
+      !this.sessionMatchesLiveGrantAuthority(session, liveGrant)
+    ) {
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+      deny(
+        "delegated_session_fenced",
+        "Delegated grant authority changed; open a fresh session under the updated grant.",
+        409,
+        liveGrant.grant_epoch,
+      );
+    }
+    const nowAfterCheckMs = this.nowMs();
+    const nextLeaseUntil = this.computeDelegatedSessionLeaseUntil(session.grant_expires_at_ms, checkStartedAtMs);
+    if (nextLeaseUntil <= nowAfterCheckMs) {
+      const reason = nowAfterCheckMs >= session.grant_expires_at_ms ? "grant_expired" : "live_authority_expired";
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+      deny(reason, "Delegated session live authority lease expired.", 403, liveGrant.grant_epoch);
+    }
+    session.last_verified_at = new Date(nowAfterCheckMs).toISOString();
+    session.verified_until_ms = nextLeaseUntil;
+
+    // Check capability intersection (local delegated key ∩ live cloud grant).
+    const action: DelegatedLeadCapability = envelope.command_kind;
+    if (!localKey.max_capabilities.includes(action) || !liveGrant.capabilities.includes(action)) {
+      deny("delegated_capability_denied", `Capability "${action}" is not permitted by local key and live grant.`, 403, liveGrant.grant_epoch);
+    }
+
+    // Parse safe JSON payload.
+    let payload: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(envelope.canonical_payload_utf8) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || hasForbiddenKeysDeep(parsed)) {
+        throw new Error("invalid");
+      }
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      deny("invalid_command_payload", "canonical_payload_utf8 must be a safe JSON object.", 400, liveGrant.grant_epoch);
+    }
+
+    // Replay protection scoped to `(delegated:grant:key:session, device_generation, destination, grant_epoch)`.
+    const replayKeyId = `delegated:${grantId}:${keyId}:${sessionId}`;
+    const replay = this.replayStore.checkAndReserveCommand({
+      keyId: replayKeyId,
+      deviceGeneration: envelope.device_generation,
+      bindingId: envelope.destination,
+      bindingEpoch: liveGrant.grant_epoch,
+      commandId: envelope.command_id,
+      commandKind: action,
+      clientSeq: envelope.client_seq,
+      commandDigest: sigCheck.commandDigest,
+      nowMs,
+    });
+    if (replay.kind === "idempotent_hit") {
+      return replay.cachedAck;
+    }
+    if (replay.kind === "idempotent_ambiguous") {
+      deny("command_outcome_unknown", `Command "${envelope.command_id}" previously ended ambiguously.`, 409, liveGrant.grant_epoch);
+    }
+    if (replay.kind === "idempotent_failed") {
+      deny(replay.cachedError.code, replay.cachedError.message, replay.cachedError.httpStatus, liveGrant.grant_epoch);
+    }
+    if (replay.kind === "in_flight") {
+      deny("command_in_flight", `Command "${envelope.command_id}" is already executing.`, 409, liveGrant.grant_epoch);
+    }
+
+    const completeError: (err: unknown) => never = (err) => {
+      const typed =
+        err instanceof HostBrokerError || err instanceof BrokerPolicyError || err instanceof EngineAdapterError
+          ? err
+          : new HostBrokerError("delegated_command_failed", err instanceof Error ? err.message : "Failed", 500);
+      this.replayStore.recordCommandFailure({
+        keyId: replayKeyId,
+        deviceGeneration: envelope.device_generation,
+        commandId: envelope.command_id,
+        error: {
+          ok: false,
+          command_id: envelope.command_id,
+          status: "failed",
+          code: typed.code,
+          message: typed.message,
+          httpStatus: typed.httpStatus,
+          retryable: false,
+          ambiguous: false,
+        },
+      });
+      deny(typed.code, typed.message, typed.httpStatus, liveGrant.grant_epoch);
+    };
+
+    let result: Record<string, unknown>;
+    try {
+      switch (action) {
+        case "host_status_read": {
+          const bindings = [...this.localBindings.values()]
+            .filter((b) => {
+              if (b.workspace_id.toLowerCase() !== liveGrant.workspace_id) return false;
+              try {
+                authorizeDelegatedProvider({ provider: b.provider, devicePolicy: this.policy, localKey, liveGrant });
+                if (!b.workspace_root) return false;
+                authorizeDelegatedWorkspaceRoot({
+                  candidatePath: b.workspace_root,
+                  devicePolicy: this.policy,
+                  localKey,
+                  liveGrant,
+                });
+                return true;
+              } catch {
+                return false;
+              }
+            })
+            .map((b) => ({
+              binding_id: b.binding_id,
+              binding_epoch: b.binding_epoch,
+              workspace_id: b.workspace_id,
+              principal_id: b.principal_id,
+              provider: b.provider,
+              engine_thread_id: b.engine_thread_id,
+              workspace_root: b.workspace_root,
+            }));
+          result = {
+            ok: true,
+            correlation_id: correlationId,
+            device_id: this.identity.deviceId,
+            device_generation: this.identity.deviceGeneration,
+            workspace_id: liveGrant.workspace_id,
+            grant_id: liveGrant.grant_id,
+            grant_epoch: liveGrant.grant_epoch,
+            bindings,
+          };
+          break;
+        }
+        case "thread_list": {
+          const threads = [...this.localBindings.values()]
+            .filter((b) => {
+              if (b.workspace_id.toLowerCase() !== liveGrant.workspace_id || !b.engine_thread_id) return false;
+              try {
+                authorizeDelegatedProvider({ provider: b.provider, devicePolicy: this.policy, localKey, liveGrant });
+                if (!b.workspace_root) return false;
+                authorizeDelegatedWorkspaceRoot({
+                  candidatePath: b.workspace_root,
+                  devicePolicy: this.policy,
+                  localKey,
+                  liveGrant,
+                });
+                return true;
+              } catch {
+                return false;
+              }
+            })
+            .map((b) => ({
+              binding_id: b.binding_id,
+              principal_id: b.principal_id,
+              provider: b.provider,
+              engine_thread_id: b.engine_thread_id,
+              workspace_root: b.workspace_root,
+            }));
+          result = { ok: true, correlation_id: correlationId, workspace_id: liveGrant.workspace_id, threads };
+          break;
+        }
+        case "thread_read": {
+          const target = this.findAuthorizedDelegatedBinding({
+            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+            engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+            localKey,
+            liveGrant,
+          });
+          if (!target.engine_thread_id) {
+            throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
+          }
+          const projection = await this.engineAdapter.getThreadProjection(target.engine_thread_id);
+          const sanitized = this.hostRedactor.redactValue(projection) as Record<string, unknown>;
+          result = {
+            ok: true,
+            correlation_id: correlationId,
+            binding_id: target.binding_id,
+            thread_id: target.engine_thread_id,
+            projection: sanitized,
+          };
+          break;
+        }
+        case "thread_launch": {
+          if (!this.policy.allow_remote_launch) {
+            throw new HostBrokerError("remote_launch_disabled", "Host policy.json has allow_remote_launch disabled.", 403);
+          }
+          const provider = authorizeDelegatedProvider({
+            provider: String(payload.provider ?? ""),
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+          });
+          const canonicalCwd = authorizeDelegatedWorkspaceRoot({
+            candidatePath: String(payload.cwd ?? ""),
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+          });
+          const effectiveMode = clampDelegatedRuntimeMode({
+            requestedMode: payload.runtime_mode,
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+          });
+          const turnLabel = formatDelegatedTurnLabel({
+            grant_id: liveGrant.grant_id,
+            grant_epoch: liveGrant.grant_epoch,
+            key_id: localKey.key_id,
+            lead_principal_id: liveGrant.lead_principal_id,
+            workspace_id: liveGrant.workspace_id,
+            correlation_id: correlationId,
+          });
+          const rawPrompt = typeof payload.prompt === "string" && payload.prompt.trim().length > 0 ? payload.prompt : undefined;
+          const launched = await this.engineAdapter.launchThread({
+            commandId: envelope.command_id,
+            cwd: canonicalCwd,
+            provider,
+            ...(typeof payload.model === "string" && payload.model.length > 0 ? { model: payload.model } : {}),
+            ...(typeof payload.title === "string" && payload.title.length > 0 ? { title: payload.title } : {}),
+            runtimeMode: effectiveMode,
+            ...(rawPrompt !== undefined ? { prompt: `${turnLabel}\n${rawPrompt}` } : {}),
+          });
+          result = {
+            ok: true,
+            correlation_id: correlationId,
+            effective_runtime_mode: effectiveMode,
+            canonical_cwd: canonicalCwd,
+            provider,
+            provenance_label: turnLabel,
+            engine: launched,
+          };
+          break;
+        }
+        case "thread_send": {
+          const target = this.findAuthorizedDelegatedBinding({
+            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+            engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+            localKey,
+            liveGrant,
+          });
+          if (!target.engine_thread_id) {
+            throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
+          }
+          const rawText = typeof payload.text === "string" ? payload.text : "";
+          if (rawText.trim().length === 0 || rawText.includes("\x00")) {
+            throw new HostBrokerError("invalid_turn_text", "Non-empty clean text is required for thread_send.", 400);
+          }
+          const effectiveMode = clampDelegatedRuntimeMode({
+            requestedMode: payload.runtime_mode,
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+            seatPolicy: getEffectiveSeatPolicy(this.policy, target.principal_id),
+          });
+          const turnLabel = formatDelegatedTurnLabel({
+            grant_id: liveGrant.grant_id,
+            grant_epoch: liveGrant.grant_epoch,
+            key_id: localKey.key_id,
+            lead_principal_id: liveGrant.lead_principal_id,
+            workspace_id: liveGrant.workspace_id,
+            correlation_id: correlationId,
+          });
+          const engineResult = await this.engineAdapter.dispatchTurn({
+            engineThreadId: target.engine_thread_id,
+            commandId: envelope.command_id,
+            kind: "turn.start",
+            text: `${turnLabel}\n${rawText}`,
+            runtimeMode: effectiveMode,
+            allowAcceptAlways: false,
+            provenance: "teammate",
+            approvalRecipientUserId: this.ownerUserId,
+            senderPrincipalId: liveGrant.lead_principal_id,
+          });
+          result = {
+            ok: true,
+            correlation_id: correlationId,
+            binding_id: target.binding_id,
+            thread_id: target.engine_thread_id,
+            effective_runtime_mode: effectiveMode,
+            provenance_label: turnLabel,
+            engine: engineResult,
+          };
+          break;
+        }
+        case "thread_interrupt": {
+          const target = this.findAuthorizedDelegatedBinding({
+            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+            engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+            localKey,
+            liveGrant,
+          });
+          if (!target.engine_thread_id) {
+            throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
+          }
+          const stopResult = await this.engineAdapter.forceStopThread(target.engine_thread_id);
+          result = {
+            ok: true,
+            correlation_id: correlationId,
+            binding_id: target.binding_id,
+            thread_id: target.engine_thread_id,
+            engine: stopResult,
+          };
+          break;
+        }
+        case "binding_create": {
+          const candidate = validateLocalBindingRecord(payload.binding as LocalBindingRecord);
+          if (candidate.workspace_id.toLowerCase() !== liveGrant.workspace_id) {
+            throw new HostBrokerError(
+              "delegated_workspace_scope_violation",
+              "binding_create must stay within the delegated grant workspace_id.",
+              403,
+            );
+          }
+          if (candidate.inbound_policy !== "owner_only") {
+            throw new HostBrokerError(
+              "delegated_policy_change_forbidden",
+              'Delegated binding_create may only create "owner_only" bindings; inbound_policy changes stay on the host owner lane.',
+              403,
+            );
+          }
+          if (this.localBindings.has(candidate.binding_id)) {
+            throw new HostBrokerError("binding_already_exists", "Binding already exists; use binding_move.", 409);
+          }
+          authorizeDelegatedProvider({ provider: candidate.provider, devicePolicy: this.policy, localKey, liveGrant });
+          if (!candidate.workspace_root) {
+            throw new HostBrokerError("delegated_root_missing", "binding_create requires a canonical workspace_root.", 400);
+          }
+          const canonicalRoot = authorizeDelegatedWorkspaceRoot({
+            candidatePath: candidate.workspace_root,
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+          });
+          const saved = await this.addOrUpdateLocalBinding({ ...candidate, workspace_root: canonicalRoot });
+          result = { ok: true, correlation_id: correlationId, binding: saved };
+          break;
+        }
+        case "binding_move": {
+          const existing = this.findAuthorizedDelegatedBinding({
+            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+            localKey,
+            liveGrant,
+          });
+          const rawUpdates =
+            payload.updates && typeof payload.updates === "object" && !Array.isArray(payload.updates)
+              ? (payload.updates as Record<string, unknown>)
+              : {};
+          if (rawUpdates.inbound_policy !== undefined && rawUpdates.inbound_policy !== existing.inbound_policy) {
+            throw new HostBrokerError(
+              "delegated_policy_change_forbidden",
+              "Delegated binding_move cannot change inbound_policy; policy changes stay on the host owner lane.",
+              403,
+            );
+          }
+          const next = validateLocalBindingRecord({
+            ...existing,
+            ...rawUpdates,
+            binding_id: existing.binding_id,
+            workspace_id: existing.workspace_id,
+            principal_id: existing.principal_id,
+            inbound_policy: existing.inbound_policy,
+          } as LocalBindingRecord);
+          authorizeDelegatedProvider({ provider: next.provider, devicePolicy: this.policy, localKey, liveGrant });
+          if (!next.workspace_root) {
+            throw new HostBrokerError("delegated_root_missing", "binding_move requires a canonical workspace_root.", 400);
+          }
+          const canonicalRoot = authorizeDelegatedWorkspaceRoot({
+            candidatePath: next.workspace_root,
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+          });
+          const saved = await this.addOrUpdateLocalBinding({
+            ...next,
+            workspace_root: canonicalRoot,
+            binding_epoch: existing.binding_epoch + 1,
+          });
+          result = { ok: true, correlation_id: correlationId, binding: saved };
+          break;
+        }
+        case "binding_unbind": {
+          const existing = this.findAuthorizedDelegatedBinding({
+            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+            localKey,
+            liveGrant,
+          });
+          const receipt = await this.removeLocalBindingWithReceipt(existing.binding_id, "local_unbind");
+          result = { ok: true, correlation_id: correlationId, receipt };
+          break;
+        }
+      }
+    } catch (err) {
+      completeError(err);
+    }
+
+    this.replayStore.recordCommandCompleted({
+      keyId: replayKeyId,
+      deviceGeneration: envelope.device_generation,
+      commandId: envelope.command_id,
+      ack: result!,
+    });
+    this.recordDelegatedAudit({
+      correlation_id: correlationId,
+      grant_id: liveGrant.grant_id,
+      grant_epoch: liveGrant.grant_epoch,
+      key_id: localKey.key_id,
+      lead_principal_id: liveGrant.lead_principal_id,
+      workspace_id: liveGrant.workspace_id,
+      session_id: sessionId,
+      action,
+      target: destination,
+      decision: "allow",
+      reason: "authorized",
+    });
+    return result!;
   }
 }

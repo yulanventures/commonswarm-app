@@ -17,6 +17,15 @@ import {
 import { isHostDeviceOnline, sanitizeDisplayText } from "../agent-dm/model.ts";
 import { Button, Input, StatusPill } from "../kit/index.ts";
 
+export interface LocalHostPairingControls {
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly identityPubEd25519: string;
+  readonly identitySasFingerprint: string;
+  readonly approvedControlKeyIds: readonly string[];
+  readonly onApproveKeyOnLocalHost: (key: CloudOwnerControlKeyDescriptor) => Promise<void>;
+}
+
 export interface HostPairingControls {
   readonly clientKind: OwnerControlKeyClientKind;
   readonly defaultLabel: string;
@@ -24,6 +33,7 @@ export interface HostPairingControls {
   readonly localControlKeyLoaded: boolean;
   readonly devices: readonly HostDeviceDescriptor[];
   readonly pinnedHostFingerprints: Readonly<Record<string, string>>;
+  readonly localHostPairing?: LocalHostPairingControls | null;
   readonly onLoadCloudKeys: () => Promise<OwnerControlKeysFetchResult>;
   readonly onEnrollControlKey: (opts: {
     readonly label: string;
@@ -46,6 +56,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
     localControlKeyLoaded,
     devices,
     pinnedHostFingerprints,
+    localHostPairing = null,
     onLoadCloudKeys,
     onEnrollControlKey,
     onRevokeControlKey,
@@ -151,11 +162,25 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
     }
   };
 
+  const handleApproveOnLocalHost = async (key: CloudOwnerControlKeyDescriptor) => {
+    if (busyKey !== null || !localHostPairing) return;
+    setBusyKey(`approve:${key.keyId}`);
+    setError(null);
+    try {
+      await localHostPairing.onApproveKeyOnLocalHost(key);
+      await reloadCloudKeys();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not approve control key on this Mac.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleConfirmPinHost = async (deviceId: string) => {
     if (busyKey !== null) return;
     const expectedSas = pinSasInput.trim();
     if (!expectedSas) {
-      setError("Enter the host SAS from cswarm host status.");
+      setError("Enter the Host SAS shown on your Host Mac.");
       return;
     }
     setBusyKey(`pin:${deviceId}`);
@@ -203,6 +228,10 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
   }
 
   const activeCloudKeys = cloudKeys.filter((k) => !k.revokedAt);
+  const localApprovedKeySet = new Set(
+    (localHostPairing?.approvedControlKeyIds ?? []).map((id) => id.toLowerCase()),
+  );
+  const localHostDeviceIdLower = localHostPairing?.deviceId.toLowerCase() ?? null;
   const nowMs = Date.now();
 
   return (
@@ -291,51 +320,103 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
               </div>
 
               <div data-slot="pairing-meta-row">
-                <span data-slot="pairing-field-label">Client control-key SAS</span>
+                <span data-slot="pairing-field-label">Client SAS</span>
                 <code data-slot="pairing-code" data-pairing-client-sas="">
                   {localControlKey.sasFingerprint}
                 </code>
+                <Button
+                  tone="quiet"
+                  size="xs"
+                  type="button"
+                  disabled={busy}
+                  data-pairing-copy-sas=""
+                  onClick={() => void handleCopyPairCommand("local-client-sas", localControlKey.sasFingerprint)}
+                >
+                  {copiedKeyId === "local-client-sas" ? (
+                    <>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3.5" aria-hidden="true" />
+                      Copy
+                    </>
+                  )}
+                </Button>
+                {localHostPairing && localApprovedKeySet.has(localControlKey.keyId.toLowerCase()) ? (
+                  <StatusPill tone="working">Approved on this Mac</StatusPill>
+                ) : null}
               </div>
 
-              {localPairCommand ? (
-                <p>Run the matching command on the host. Confirm the command’s client SAS matches the client control-key SAS above. Use the installed command on hardened macOS, or if your npm CLI lacks host pairing.</p>
-              ) : null}
-              {localPairCommand ? (
-                <div data-slot="pairing-cmd-row">
-                  <code data-slot="pairing-cmd" data-pairing-command="">
-                    {localPairCommand}
-                  </code>
+              {localHostPairing &&
+              localCloudMatch &&
+              !localApprovedKeySet.has(localControlKey.keyId.toLowerCase()) ? (
+                <div data-slot="pairing-meta-row">
                   <Button
                     tone="secondary"
                     size="xs"
                     type="button"
                     disabled={busy}
-                    data-pairing-copy=""
-                    onClick={() => void handleCopyPairCommand(localControlKey.keyId, localPairCommand!)}
+                    data-pairing-approve-local={localControlKey.keyId}
+                    onClick={() => void handleApproveOnLocalHost(localCloudMatch)}
                   >
-                    {copiedKeyId === localControlKey.keyId ? (
-                      <>
-                        <CheckIcon className="size-3.5" aria-hidden="true" />
-                        Copied
-                      </>
-                    ) : (
-                      <>
-                        <CopyIcon className="size-3.5" aria-hidden="true" />
-                        Copy
-                      </>
-                    )}
+                    {busyKey === `approve:${localControlKey.keyId}` ? "Approving…" : "Approve on this Mac"}
                   </Button>
                 </div>
               ) : null}
 
-              {hardenedPairCommand ? (
-                <div data-slot="pairing-cmd-row">
-                  <code data-slot="pairing-cmd">{hardenedPairCommand}</code>
-                  <Button tone="secondary" size="xs" type="button" disabled={busy}
-                    onClick={() => void handleCopyPairCommand("hardened", hardenedPairCommand!)}>
-                    {copiedKeyId === "hardened" ? "Copied" : "Copy"}
-                  </Button>
-                </div>
+              {!localHostPairing ? (
+                <p data-slot="pairing-guide">
+                  On your Host Mac, open Settings -&gt; Control keys -&gt; Approve on this Mac and verify the Client SAS matches, then confirm the Host SAS below to pin it.
+                </p>
+              ) : null}
+
+              {localPairCommand ? (
+                <details data-slot="pairing-cli-disclosure">
+                  <summary data-slot="pairing-cli-summary">Pairing a headless host?</summary>
+                  <div data-slot="pairing-cli-body">
+                    <div data-slot="pairing-cmd-row">
+                      <code data-slot="pairing-cmd" data-pairing-command="">
+                        {localPairCommand}
+                      </code>
+                      <Button
+                        tone="secondary"
+                        size="xs"
+                        type="button"
+                        disabled={busy}
+                        data-pairing-copy=""
+                        onClick={() => void handleCopyPairCommand(localControlKey.keyId, localPairCommand!)}
+                      >
+                        {copiedKeyId === localControlKey.keyId ? (
+                          <>
+                            <CheckIcon className="size-3.5" aria-hidden="true" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <CopyIcon className="size-3.5" aria-hidden="true" />
+                            Copy
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                    {hardenedPairCommand ? (
+                      <div data-slot="pairing-cmd-row">
+                        <code data-slot="pairing-cmd">{hardenedPairCommand}</code>
+                        <Button
+                          tone="secondary"
+                          size="xs"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleCopyPairCommand("hardened", hardenedPairCommand!)}
+                        >
+                          {copiedKeyId === "hardened" ? "Copied" : "Copy"}
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                </details>
               ) : null}
 
               {confirmAction?.kind === "rotate" ? (
@@ -438,6 +519,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
               .filter((k) => k.keyId.toLowerCase() !== localKeyIdLower)
               .map((key) => {
                 const isConfirming = confirmAction?.kind === "revoke" && confirmAction.keyId === key.keyId;
+                const isApprovedLocally = localApprovedKeySet.has(key.keyId.toLowerCase());
                 return (
                   <li
                     key={key.keyId}
@@ -451,11 +533,26 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                         <div data-slot="account-head">
                           <span data-slot="account-label">{sanitizeDisplayText(key.label)}</span>
                           <span data-slot="pairing-badge">{key.clientKind}</span>
+                          {localHostPairing && isApprovedLocally ? (
+                            <StatusPill tone="working">Approved on this Mac</StatusPill>
+                          ) : null}
                         </div>
                         <span data-slot="account-meta">{key.sasFingerprint}</span>
                       </div>
                     </div>
                     <div data-slot="account-actions">
+                      {localHostPairing && !isApprovedLocally ? (
+                        <Button
+                          tone="secondary"
+                          size="xs"
+                          type="button"
+                          disabled={busy}
+                          data-pairing-approve-local={key.keyId}
+                          onClick={() => void handleApproveOnLocalHost(key)}
+                        >
+                          {busyKey === `approve:${key.keyId}` ? "Approving…" : "Approve on this Mac"}
+                        </Button>
+                      ) : null}
                       <Button
                         tone="quiet"
                         size="xs"
@@ -526,6 +623,8 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
             {devices.map((device) => {
               const idLower = device.deviceId.toLowerCase();
               const pinnedSas = pinnedHostFingerprints[idLower] ?? null;
+              const isLocalHost = localHostDeviceIdLower !== null && idLower === localHostDeviceIdLower;
+              const localHostSas = isLocalHost ? localHostPairing?.identitySasFingerprint ?? null : null;
               const online = isHostDeviceOnline(device, nowMs);
               const isPinning = pinningDeviceId === idLower;
 
@@ -546,6 +645,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                     <div data-slot="account-body">
                       <div data-slot="account-head">
                         <span data-slot="account-label">{sanitizeDisplayText(device.label)}</span>
+                        {isLocalHost ? <StatusPill tone="working">This Mac</StatusPill> : null}
                         <StatusPill tone={online ? "working" : "idle"}>
                           {online ? "Online" : "Offline"}
                         </StatusPill>
@@ -554,12 +654,34 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                         ) : null}
                       </div>
                       <span data-slot="account-meta" data-host-sas={idLower}>
-                        {pinnedSas ?? device.deviceId}
+                        {localHostSas ?? pinnedSas ?? device.deviceId}
                       </span>
                     </div>
                   </div>
 
                   <div data-slot="account-actions">
+                    {localHostSas ? (
+                      <Button
+                        tone="quiet"
+                        size="xs"
+                        type="button"
+                        disabled={busy}
+                        data-host-copy-sas={idLower}
+                        onClick={() => void handleCopyPairCommand(`host-sas:${idLower}`, localHostSas)}
+                      >
+                        {copiedKeyId === `host-sas:${idLower}` ? (
+                          <>
+                            <CheckIcon className="size-3.5" aria-hidden="true" />
+                            Copied SAS
+                          </>
+                        ) : (
+                          <>
+                            <CopyIcon className="size-3.5" aria-hidden="true" />
+                            Copy Host SAS
+                          </>
+                        )}
+                      </Button>
+                    ) : null}
                     {pinnedSas ? (
                       <Button
                         tone="quiet"
@@ -597,12 +719,14 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                         void handleConfirmPinHost(idLower);
                       }}
                     >
-                      <p>Enter the host identity SAS printed as Host SAS by the pairing command, or read it directly on the host with <code>cswarm host status</code>. On hardened macOS run <code>{HARDENED_HOST_STATUS_COMMAND}</code>.</p>
+                      <p data-slot="pairing-guide">
+                        Enter the Host SAS shown on your Host Mac in Settings -&gt; Hosts (or from <code>cswarm host status</code> / <code>{HARDENED_HOST_STATUS_COMMAND}</code> on a headless host).
+                      </p>
                       <div data-slot="pairing-pin-controls">
                         <div data-slot="pairing-enroll-input">
                           <Input
-                            aria-label="Host SAS from cswarm host status"
-                            placeholder="Enter host identity SAS"
+                            aria-label="Host SAS"
+                            placeholder="Enter Host SAS"
                             required
                             value={pinSasInput}
                             disabled={busy}

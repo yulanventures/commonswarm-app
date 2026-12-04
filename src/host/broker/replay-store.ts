@@ -27,6 +27,7 @@ import { constantTimeEqualHex } from "./crypto.js";
 import { ensureBrokerStateDir } from "./policy.js";
 
 export const IDEMPOTENCY_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const MAX_PENDING_LAUNCH_AUTHORIZATIONS = 256;
 
 export type CommandDispatchStatus = "pending" | "completed" | "failed" | "ambiguous";
 
@@ -104,6 +105,58 @@ interface AcceptedCommandRow {
   readonly ack_json: string;
 }
 
+export interface StoredLaunchAuthorization {
+  readonly launchToken: string;
+  readonly threadId: string;
+  readonly ownerKeyId: string;
+  readonly deviceGeneration: number;
+  readonly launchCommandId: string;
+  readonly projectId: string;
+  readonly provider: string;
+  readonly canonicalCwd: string;
+  readonly workspaceStrategyType: "root" | "existing_worktree" | "worktree";
+  readonly verifiedRepoPaths: readonly string[];
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+  readonly reservedByCommandId: string | null;
+  readonly reservedBindingId: string | null;
+  readonly consumedByCommandId: string | null;
+  readonly consumedAtMs: number | null;
+}
+
+export type ConsumeLaunchAuthorizationResult =
+  | { readonly ok: true; readonly record: StoredLaunchAuthorization }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "launch_auth_invalid_or_expired"
+        | "launch_auth_already_used"
+        | "launch_auth_thread_mismatch"
+        | "launch_auth_key_mismatch"
+        | "launch_auth_device_mismatch";
+      readonly reason: string;
+      readonly httpStatus: number;
+    };
+
+interface LaunchAuthorizationRow {
+  readonly launch_token: string;
+  readonly thread_id: string;
+  readonly owner_key_id: string;
+  readonly device_generation: number;
+  readonly launch_command_id: string;
+  readonly project_id: string;
+  readonly provider: string;
+  readonly canonical_cwd: string;
+  readonly workspace_strategy_type: string;
+  readonly verified_repo_paths_json: string;
+  readonly created_at_ms: number;
+  readonly expires_at_ms: number;
+  readonly reserved_by_command_id: string | null;
+  readonly reserved_binding_id: string | null;
+  readonly consumed_by_command_id: string | null;
+  readonly consumed_at_ms: number | null;
+}
+
 export class BrokerReplayStore {
   private readonly db: DatabaseSync;
   private closed = false;
@@ -164,9 +217,29 @@ export class BrokerReplayStore {
         reason TEXT NOT NULL,
         fenced_at_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS pending_launch_authorizations (
+        launch_token TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL UNIQUE,
+        owner_key_id TEXT NOT NULL,
+        device_generation INTEGER NOT NULL,
+        launch_command_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        canonical_cwd TEXT NOT NULL,
+        workspace_strategy_type TEXT NOT NULL,
+        verified_repo_paths_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        reserved_by_command_id TEXT,
+        reserved_binding_id TEXT,
+        consumed_by_command_id TEXT,
+        consumed_at_ms INTEGER
+      );
     `);
     this.migrateAcceptedCommandsColumns();
+    this.migrateLaunchAuthorizationColumns();
     this.recoverOrphanedInFlightWakes();
+    this.recoverOrphanedPendingBindingBinds();
     if (process.platform !== "win32" && existsSync(dbPath)) {
       chmodSync(dbPath, 0o600);
     }
@@ -195,6 +268,78 @@ export class BrokerReplayStore {
           message: "Host Broker restarted while wake dispatch was in flight.",
         }),
       );
+  }
+
+  private migrateLaunchAuthorizationColumns(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(pending_launch_authorizations)")
+      .all() as Array<{ name?: string }>;
+    const existing = new Set(columns.map((c) => c.name));
+    if (!existing.has("reserved_by_command_id")) {
+      this.db.exec("ALTER TABLE pending_launch_authorizations ADD COLUMN reserved_by_command_id TEXT");
+    }
+    if (!existing.has("reserved_binding_id")) {
+      this.db.exec("ALTER TABLE pending_launch_authorizations ADD COLUMN reserved_binding_id TEXT");
+    }
+  }
+
+  /**
+   * Return the set of binding IDs that were reserved for `binding.bind` prior to `bindings.json`
+   * persistence but have NOT yet completed their atomic SQLite receipt commit. On boot, HostBroker
+   * quarantines these staged rows out of live `localBindings`/`runtimeStates` until exact-command
+   * recovery finalizes them.
+   */
+  listUnfinalizedReservedBindingIds(): ReadonlySet<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT reserved_binding_id
+           FROM pending_launch_authorizations
+          WHERE reserved_by_command_id IS NOT NULL
+            AND reserved_binding_id IS NOT NULL
+            AND consumed_by_command_id IS NULL`,
+      )
+      .all() as Array<{ reserved_binding_id?: string | null }>;
+    const out = new Set<string>();
+    for (const row of rows) {
+      if (typeof row.reserved_binding_id === "string" && row.reserved_binding_id.length > 0) {
+        out.add(row.reserved_binding_id.toLowerCase());
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Any `binding.bind` row left in `pending` from a crashed Broker process can no longer finish
+   * in that process. Transition it to a retryable `failed` record on boot so the exact same
+   * `(key_id, device_generation, command_id, payload_digest)` can safely recover across both
+   * `bindings.json` and SQLite crash boundaries without changing payload or duplicating bindings.
+   */
+  private recoverOrphanedPendingBindingBinds(): void {
+    const rows = this.db
+      .prepare(
+        `SELECT key_id, device_generation, command_id
+           FROM accepted_commands
+          WHERE command_kind = 'binding.bind' AND status = 'pending'`,
+      )
+      .all() as Array<{ key_id: string; device_generation: number; command_id: string }>;
+    if (rows.length === 0) return;
+    const stmt = this.db.prepare(
+      `UPDATE accepted_commands
+          SET status = 'failed', ack_json = ?
+        WHERE key_id = ? AND device_generation = ? AND command_id = ? AND status = 'pending'`,
+    );
+    for (const row of rows) {
+      const err: RecordedCommandError = {
+        ok: false,
+        status: "failed",
+        command_id: row.command_id,
+        code: "broker_restarted_in_flight",
+        message: "Host Broker restarted while binding.bind was in flight; retry with the same command_id to recover.",
+        httpStatus: 503,
+        retryable: true,
+      };
+      stmt.run(JSON.stringify(err), row.key_id, row.device_generation, row.command_id);
+    }
   }
 
   private migrateAcceptedCommandsColumns(): void {
@@ -270,9 +415,24 @@ export class BrokerReplayStore {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      // Purge expired idempotency rows older than 24 hours.
+      // Purge expired idempotency rows older than 24 hours, EXCEPT unresolved `binding.bind`
+      // reservations so their original payload digest remains pinned across prolonged downtime.
       const cutoff = nowMs - IDEMPOTENCY_WINDOW_MS;
-      this.db.prepare("DELETE FROM accepted_commands WHERE accepted_at_ms < ?").run(cutoff);
+      this.db
+        .prepare(
+          `DELETE FROM accepted_commands
+            WHERE accepted_at_ms < ?
+              AND NOT (
+                command_kind = 'binding.bind'
+                AND command_id IN (
+                  SELECT reserved_by_command_id
+                    FROM pending_launch_authorizations
+                   WHERE reserved_by_command_id IS NOT NULL
+                     AND consumed_by_command_id IS NULL
+                )
+              )`,
+        )
+        .run(cutoff);
 
       const seqRow = this.db
         .prepare("SELECT max_seen_seq FROM command_seq_state WHERE key_id = ? AND device_generation = ?")
@@ -770,6 +930,450 @@ export class BrokerReplayStore {
   clearUntrustedTurnsForBinding(bindingId: string): void {
     if (!bindingId) return;
     this.db.prepare("DELETE FROM untrusted_turn_provenance WHERE binding_id = ?").run(bindingId);
+  }
+
+  private mapLaunchAuthorizationRow(row: LaunchAuthorizationRow): StoredLaunchAuthorization {
+    let repos: string[] = [];
+    try {
+      const parsed = JSON.parse(row.verified_repo_paths_json) as unknown;
+      if (Array.isArray(parsed)) {
+        repos = parsed.filter((item): item is string => typeof item === "string" && item.length > 0);
+      }
+    } catch {
+      repos = [];
+    }
+    const strategyType =
+      row.workspace_strategy_type === "worktree" || row.workspace_strategy_type === "existing_worktree"
+        ? row.workspace_strategy_type
+        : "root";
+    return {
+      launchToken: row.launch_token,
+      threadId: row.thread_id,
+      ownerKeyId: row.owner_key_id,
+      deviceGeneration: row.device_generation,
+      launchCommandId: row.launch_command_id,
+      projectId: row.project_id,
+      provider: row.provider,
+      canonicalCwd: row.canonical_cwd,
+      workspaceStrategyType: strategyType,
+      verifiedRepoPaths: repos,
+      createdAtMs: row.created_at_ms,
+      expiresAtMs: row.expires_at_ms,
+      reservedByCommandId: row.reserved_by_command_id ?? null,
+      reservedBindingId: row.reserved_binding_id ?? null,
+      consumedByCommandId: row.consumed_by_command_id,
+      consumedAtMs: row.consumed_at_ms,
+    };
+  }
+
+  countUnresolvedLaunchReservations(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+           FROM pending_launch_authorizations
+          WHERE reserved_by_command_id IS NOT NULL
+            AND consumed_by_command_id IS NULL`,
+      )
+      .get() as { cnt?: number } | undefined;
+    return typeof row?.cnt === "number" ? row.cnt : 0;
+  }
+
+  /**
+   * Persist a short-lived, single-use launch authorization bound to a specific newly-launched
+   * Engine thread, owner control key, and host device generation.
+   *
+   * Security invariant: unresolved bind reservations (`reserved_by_command_id IS NOT NULL AND
+   * consumed_by_command_id IS NULL`) act as durable quarantine markers for staged `bindings.json`
+   * rows and are NEVER evicted by age or by the 256-row cap. If unresolved reservations alone
+   * saturate the 256-row cap, refuses new authorizations fail-closed rather than dropping a marker.
+   */
+  recordLaunchAuthorization(
+    record: Omit<
+      StoredLaunchAuthorization,
+      "reservedByCommandId" | "reservedBindingId" | "consumedByCommandId" | "consumedAtMs"
+    >,
+  ): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Prune ONLY expired unreserved authorizations and completed (consumed) rows older than 24h.
+      // Unresolved reservations (`reserved_by_command_id IS NOT NULL AND consumed_by_command_id IS NULL`)
+      // MUST NEVER be age-pruned while their staged `bindings.json` entry may exist on disk.
+      this.db
+        .prepare(
+          `DELETE FROM pending_launch_authorizations
+            WHERE consumed_by_command_id IS NULL
+              AND reserved_by_command_id IS NULL
+              AND expires_at_ms < ?`,
+        )
+        .run(record.createdAtMs);
+      this.db
+        .prepare(
+          "DELETE FROM pending_launch_authorizations WHERE consumed_by_command_id IS NOT NULL AND consumed_at_ms < ?",
+        )
+        .run(record.createdAtMs - IDEMPOTENCY_WINDOW_MS);
+
+      const unresolvedRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+             FROM pending_launch_authorizations
+            WHERE reserved_by_command_id IS NOT NULL
+              AND consumed_by_command_id IS NULL`,
+        )
+        .get() as { cnt?: number } | undefined;
+      const unresolvedCount = typeof unresolvedRow?.cnt === "number" ? unresolvedRow.cnt : 0;
+      if (unresolvedCount >= MAX_PENDING_LAUNCH_AUTHORIZATIONS) {
+        throw new Error("launch_auth_capacity_exceeded");
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO pending_launch_authorizations (
+             launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
+             project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+             created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`,
+        )
+        .run(
+          record.launchToken,
+          record.threadId,
+          record.ownerKeyId,
+          record.deviceGeneration,
+          record.launchCommandId,
+          record.projectId,
+          record.provider,
+          record.canonicalCwd,
+          record.workspaceStrategyType,
+          JSON.stringify(record.verifiedRepoPaths),
+          record.createdAtMs,
+          record.expiresAtMs,
+        );
+
+      // Keep total rows bounded to MAX_PENDING_LAUNCH_AUTHORIZATIONS (256) by evicting ONLY
+      // non-unresolved rows (`NOT (reserved_by_command_id IS NOT NULL AND consumed_by_command_id IS NULL)`).
+      const allowedEvictableRows = Math.max(1, MAX_PENDING_LAUNCH_AUTHORIZATIONS - unresolvedCount);
+      this.db
+        .prepare(
+          `DELETE FROM pending_launch_authorizations
+            WHERE NOT (reserved_by_command_id IS NOT NULL AND consumed_by_command_id IS NULL)
+              AND launch_token NOT IN (
+                SELECT launch_token
+                  FROM pending_launch_authorizations
+                 WHERE NOT (reserved_by_command_id IS NOT NULL AND consumed_by_command_id IS NULL)
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?
+              )`,
+        )
+        .run(allowedEvictableRows);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  getLaunchAuthorization(
+    launchToken: string,
+    nowMs: number,
+    options?: { readonly allowExpiredForReservedCommandId?: string },
+  ): StoredLaunchAuthorization | null {
+    if (!launchToken) return null;
+    const row = this.db
+      .prepare(
+        `SELECT launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
+                project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+                created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
+           FROM pending_launch_authorizations
+          WHERE launch_token = ?`,
+      )
+      .get(launchToken) as LaunchAuthorizationRow | undefined;
+    if (!row) return null;
+    const isReservedRecovery =
+      Boolean(options?.allowExpiredForReservedCommandId) &&
+      row.reserved_by_command_id === options?.allowExpiredForReservedCommandId;
+    if (row.consumed_by_command_id === null && !isReservedRecovery && nowMs > row.expires_at_ms) {
+      return null;
+    }
+    return this.mapLaunchAuthorizationRow(row);
+  }
+
+  /**
+   * Atomically reserve a host-recorded launch authorization for a specific `binding.bind`
+   * `command_id` BEFORE writing `bindings.json`. Re-entering with the exact same `command_id`
+   * succeeds idempotently so interrupted writes can recover cleanly without allowing any other
+   * `command_id` to hijack the launch authorization.
+   */
+  reserveLaunchAuthorizationForBind(params: {
+    readonly launchToken: string;
+    readonly threadId: string;
+    readonly ownerKeyId: string;
+    readonly deviceGeneration: number;
+    readonly commandId: string;
+    readonly bindingId: string;
+    readonly nowMs: number;
+  }): ConsumeLaunchAuthorizationResult {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
+                  project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+                  created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
+             FROM pending_launch_authorizations
+            WHERE launch_token = ?`,
+        )
+        .get(params.launchToken) as LaunchAuthorizationRow | undefined;
+
+      if (!row) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_invalid_or_expired",
+          reason: "Host launch authorization is missing or expired.",
+          httpStatus: 403,
+        };
+      }
+      if (row.consumed_by_command_id !== null) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_already_used",
+          reason: "Host launch authorization has already been consumed.",
+          httpStatus: 409,
+        };
+      }
+      if (row.reserved_by_command_id !== null && row.reserved_by_command_id !== params.commandId) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_already_used",
+          reason: "Host launch authorization is already reserved by another binding.bind command.",
+          httpStatus: 409,
+        };
+      }
+      if (params.nowMs > row.expires_at_ms) {
+        if (row.reserved_by_command_id === null) {
+          this.db.prepare("DELETE FROM pending_launch_authorizations WHERE launch_token = ?").run(params.launchToken);
+        }
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_invalid_or_expired",
+          reason: "Host launch authorization has expired.",
+          httpStatus: 403,
+        };
+      }
+      if (row.thread_id !== params.threadId) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_thread_mismatch",
+          reason: "Host launch authorization does not match target engine_thread_id.",
+          httpStatus: 403,
+        };
+      }
+      if (row.owner_key_id !== params.ownerKeyId) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_key_mismatch",
+          reason: "Host launch authorization is bound to a different OwnerControlKey.",
+          httpStatus: 403,
+        };
+      }
+      if (row.device_generation !== params.deviceGeneration) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_device_mismatch",
+          reason: "Host launch authorization is bound to a different host device_generation.",
+          httpStatus: 403,
+        };
+      }
+
+      const normalizedBindingId = params.bindingId.toLowerCase();
+      if (row.reserved_by_command_id !== params.commandId || row.reserved_binding_id !== normalizedBindingId) {
+        this.db
+          .prepare(
+            `UPDATE pending_launch_authorizations
+                SET reserved_by_command_id = ?, reserved_binding_id = ?
+              WHERE launch_token = ?
+                AND (reserved_by_command_id IS NULL OR reserved_by_command_id = ?)
+                AND consumed_by_command_id IS NULL`,
+          )
+          .run(params.commandId, normalizedBindingId, params.launchToken, params.commandId);
+      }
+      this.db.exec("COMMIT");
+
+      return {
+        ok: true,
+        record: this.mapLaunchAuthorizationRow({
+          ...row,
+          reserved_by_command_id: params.commandId,
+          reserved_binding_id: normalizedBindingId,
+        }),
+      };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * Release a launch-authorization reservation when `bindings.json` persistence definitively failed
+   * before atomic rename, keeping the launch authorization reusable for exact-command retry.
+   */
+  releaseLaunchAuthorizationReservation(launchToken: string, commandId: string): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `UPDATE pending_launch_authorizations
+              SET reserved_by_command_id = NULL, reserved_binding_id = NULL
+            WHERE launch_token = ?
+              AND reserved_by_command_id = ?
+              AND consumed_by_command_id IS NULL`,
+        )
+        .run(launchToken, commandId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * Atomically finalize a durably persisted `binding.bind` in a single SQLite transaction:
+   * marks `pending_launch_authorizations` consumed, marks `accepted_commands` completed with the
+   * exact ack receipt, and clears any stale `fenced_bindings` tombstone for `bindingId`.
+   */
+  completeBindingBindAtomically(params: {
+    readonly launchToken: string;
+    readonly threadId: string;
+    readonly ownerKeyId: string;
+    readonly deviceGeneration: number;
+    readonly commandId: string;
+    readonly bindingId: string;
+    readonly ack: Record<string, unknown>;
+    readonly nowMs: number;
+    readonly allowExpiredReservedRecovery?: boolean;
+  }): ConsumeLaunchAuthorizationResult {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
+                  project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+                  created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
+             FROM pending_launch_authorizations
+            WHERE launch_token = ?`,
+        )
+        .get(params.launchToken) as LaunchAuthorizationRow | undefined;
+
+      if (!row) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_invalid_or_expired",
+          reason: "Host launch authorization is missing or expired.",
+          httpStatus: 403,
+        };
+      }
+      if (row.consumed_by_command_id !== null && row.consumed_by_command_id !== params.commandId) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_already_used",
+          reason: "Host launch authorization has already been consumed.",
+          httpStatus: 409,
+        };
+      }
+      if (row.reserved_by_command_id !== null && row.reserved_by_command_id !== params.commandId) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_already_used",
+          reason: "Host launch authorization is reserved by a different command.",
+          httpStatus: 409,
+        };
+      }
+      const isReservedRecovery =
+        params.allowExpiredReservedRecovery === true && row.reserved_by_command_id === params.commandId;
+      if (!isReservedRecovery && row.consumed_by_command_id === null && params.nowMs > row.expires_at_ms) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_invalid_or_expired",
+          reason: "Host launch authorization has expired.",
+          httpStatus: 403,
+        };
+      }
+      if (row.thread_id !== params.threadId) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_thread_mismatch",
+          reason: "Host launch authorization does not match target engine_thread_id.",
+          httpStatus: 403,
+        };
+      }
+      if (row.owner_key_id !== params.ownerKeyId) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_key_mismatch",
+          reason: "Host launch authorization is bound to a different OwnerControlKey.",
+          httpStatus: 403,
+        };
+      }
+      if (row.device_generation !== params.deviceGeneration) {
+        this.db.exec("COMMIT");
+        return {
+          ok: false,
+          code: "launch_auth_device_mismatch",
+          reason: "Host launch authorization is bound to a different host device_generation.",
+          httpStatus: 403,
+        };
+      }
+
+      const normalizedBindingId = params.bindingId.toLowerCase();
+      this.db
+        .prepare(
+          `UPDATE pending_launch_authorizations
+              SET reserved_by_command_id = ?,
+                  reserved_binding_id = ?,
+                  consumed_by_command_id = ?,
+                  consumed_at_ms = COALESCE(consumed_at_ms, ?)
+            WHERE launch_token = ?
+              AND (consumed_by_command_id IS NULL OR consumed_by_command_id = ?)`,
+        )
+        .run(params.commandId, normalizedBindingId, params.commandId, params.nowMs, params.launchToken, params.commandId);
+
+      this.db
+        .prepare(
+          `UPDATE accepted_commands
+              SET status = 'completed', ack_json = ?
+            WHERE key_id = ? AND device_generation = ? AND command_id = ?`,
+        )
+        .run(JSON.stringify(params.ack), params.ownerKeyId, params.deviceGeneration, params.commandId);
+
+      this.db.prepare("DELETE FROM fenced_bindings WHERE binding_id = ?").run(normalizedBindingId);
+
+      this.db.exec("COMMIT");
+
+      return {
+        ok: true,
+        record: this.mapLaunchAuthorizationRow({
+          ...row,
+          reserved_by_command_id: params.commandId,
+          reserved_binding_id: normalizedBindingId,
+          consumed_by_command_id: params.commandId,
+          consumed_at_ms: row.consumed_at_ms ?? params.nowMs,
+        }),
+      };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   close(): void {

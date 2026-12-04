@@ -21,7 +21,17 @@ import {
   isInboundPolicy,
   isRuntimeMode,
 } from "../engine-adapter/types.js";
-import { type ControlKeyAlgorithm, computeEngineThreadIdSha256 } from "./crypto.js";
+import {
+  type ControlKeyAlgorithm,
+  type DelegatedLeadCapability,
+  type DelegatedLeadRuntimeMode,
+  computeEngineThreadIdSha256,
+  computeKeyFingerprints,
+  decodeRawEd25519PublicKey,
+  decodeRawP256PublicKey,
+  isDelegatedLeadCapability,
+  isDelegatedLeadRuntimeMode,
+} from "./crypto.js";
 
 export const DEFAULT_MAX_DM_IMAGE_BYTES = 10_485_760; // 10 MiB
 
@@ -74,6 +84,7 @@ export interface HostPolicy {
   readonly allow_remote_launch: boolean;
   readonly allow_remote_provider_manage: boolean;
   readonly allow_remote_terminal: boolean;
+  readonly allow_delegated_lead_orchestration?: boolean;
   readonly max_dm_image_bytes: number;
   readonly seat_policies: Readonly<Record<string, SeatPolicy>>;
 }
@@ -140,12 +151,200 @@ export function validateLocalBindingRecord(binding: LocalBindingRecord): LocalBi
 
 export interface TrustedControlKeyRecord {
   readonly key_id: string;
+  readonly key_role?: "owner";
   readonly algorithm: ControlKeyAlgorithm;
   readonly public_key: string;
   readonly fingerprint_sha256: string;
   readonly label: string;
   readonly approved_at: string;
   readonly revoked_at?: string | null;
+}
+
+export interface TrustedDelegatedLeadKeyRecord {
+  readonly key_id: string;
+  readonly key_role: "delegated_lead";
+  readonly grant_id: string;
+  readonly workspace_id: string;
+  readonly lead_principal_id: string;
+  readonly algorithm: ControlKeyAlgorithm;
+  readonly public_key: string;
+  readonly fingerprint_sha256: string;
+  readonly label: string;
+  readonly max_capabilities: readonly DelegatedLeadCapability[];
+  readonly allowed_providers: readonly string[];
+  readonly max_runtime_mode: DelegatedLeadRuntimeMode;
+  readonly allowed_workspace_roots: readonly string[];
+  readonly approved_at: string;
+  readonly revoked_at?: string | null;
+}
+
+const DELEGATED_KEY_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const DELEGATED_KEY_PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const DELEGATED_KEY_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+export function validateTrustedDelegatedLeadKeyInput(
+  raw: unknown,
+): Omit<TrustedDelegatedLeadKeyRecord, "approved_at" | "revoked_at"> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BrokerPolicyError("invalid_delegated_key", "Delegated lead key record must be an object.", 400);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.key_role !== "delegated_lead") {
+    throw new BrokerPolicyError(
+      "invalid_delegated_key_role",
+      'Delegated lead keys must declare key_role="delegated_lead".',
+      400,
+    );
+  }
+  const uuidField = (field: string): string => {
+    const value = obj[field];
+    if (typeof value !== "string" || !DELEGATED_KEY_UUID_RE.test(value)) {
+      throw new BrokerPolicyError("invalid_delegated_key", `${field} must be a valid UUID.`, 400);
+    }
+    return value.toLowerCase();
+  };
+  const key_id = uuidField("key_id");
+  const grant_id = uuidField("grant_id");
+  const workspace_id = uuidField("workspace_id");
+  const lead_principal_id = uuidField("lead_principal_id");
+
+  const algorithm = obj.algorithm;
+  if (algorithm !== "ecdsa-p256" && algorithm !== "ed25519") {
+    throw new BrokerPolicyError("invalid_delegated_key", "algorithm must be ecdsa-p256 or ed25519.", 400);
+  }
+  const public_key = obj.public_key;
+  if (typeof public_key !== "string" || public_key.length === 0) {
+    throw new BrokerPolicyError("invalid_delegated_key", "public_key is required.", 400);
+  }
+  // Cryptographically validate key material and derive canonical SHA-256 fingerprint.
+  try {
+    if (algorithm === "ecdsa-p256") {
+      decodeRawP256PublicKey(public_key);
+    } else {
+      decodeRawEd25519PublicKey(public_key);
+    }
+  } catch {
+    throw new BrokerPolicyError("invalid_delegated_key", "public_key is malformed for the declared algorithm.", 400);
+  }
+  const computedFingerprint = computeKeyFingerprints(Buffer.from(public_key, "base64url")).fingerprintSha256;
+  if (
+    typeof obj.fingerprint_sha256 !== "string" ||
+    obj.fingerprint_sha256.toLowerCase() !== computedFingerprint
+  ) {
+    throw new BrokerPolicyError(
+      "delegated_key_fingerprint_mismatch",
+      "fingerprint_sha256 does not match the decoded public_key bytes.",
+      400,
+    );
+  }
+
+  const label = typeof obj.label === "string" ? obj.label.trim() : "";
+  if (label.length < 1 || label.length > 120 || DELEGATED_KEY_CONTROL_RE.test(label)) {
+    throw new BrokerPolicyError("invalid_delegated_key", "label must be 1..120 clean characters.", 400);
+  }
+
+  if (
+    !Array.isArray(obj.max_capabilities) ||
+    obj.max_capabilities.length < 1 ||
+    obj.max_capabilities.length > 9
+  ) {
+    throw new BrokerPolicyError("invalid_delegated_key", "max_capabilities must be a non-empty allowlist.", 400);
+  }
+  const caps = new Set<DelegatedLeadCapability>();
+  for (const item of obj.max_capabilities) {
+    if (!isDelegatedLeadCapability(item)) {
+      throw new BrokerPolicyError(
+        "forbidden_delegated_capability",
+        `Capability "${String(item)}" is not permitted on delegated lead keys.`,
+        403,
+      );
+    }
+    caps.add(item);
+  }
+
+  if (
+    !Array.isArray(obj.allowed_providers) ||
+    obj.allowed_providers.length < 1 ||
+    obj.allowed_providers.length > 16
+  ) {
+    throw new BrokerPolicyError("invalid_delegated_key", "allowed_providers must be a non-empty array.", 400);
+  }
+  const providersSeen = new Set<string>();
+  const providers: string[] = [];
+  for (const item of obj.allowed_providers) {
+    if (typeof item !== "string" || !DELEGATED_KEY_PROVIDER_RE.test(item)) {
+      throw new BrokerPolicyError("invalid_delegated_key", "allowed_providers contains an invalid provider.", 400);
+    }
+    if (isProviderMandatoryOwnerOnly(item)) {
+      throw new BrokerPolicyError(
+        "mandatory_owner_only_provider_forbidden",
+        `Mandatory owner-only provider "${item}" is forbidden on delegated lead keys.`,
+        403,
+      );
+    }
+    const lower = item.toLowerCase();
+    if (!providersSeen.has(lower)) {
+      providersSeen.add(lower);
+      providers.push(item);
+    }
+  }
+
+  if (!isDelegatedLeadRuntimeMode(obj.max_runtime_mode)) {
+    throw new BrokerPolicyError(
+      "forbidden_delegated_runtime_mode",
+      'max_runtime_mode must be "approval-required", "auto-accept-edits", or "auto" (never "full-access").',
+      403,
+    );
+  }
+
+  if (
+    !Array.isArray(obj.allowed_workspace_roots) ||
+    obj.allowed_workspace_roots.length < 1 ||
+    obj.allowed_workspace_roots.length > 16
+  ) {
+    throw new BrokerPolicyError("invalid_delegated_key", "allowed_workspace_roots must be a non-empty array.", 400);
+  }
+  const rootsSeen = new Set<string>();
+  const roots: string[] = [];
+  for (const item of obj.allowed_workspace_roots) {
+    if (
+      typeof item !== "string" ||
+      item.length < 2 ||
+      item.length > 512 ||
+      !isAbsolute(item) ||
+      item.endsWith("/") ||
+      item.includes("//") ||
+      DELEGATED_KEY_CONTROL_RE.test(item) ||
+      /(^|\/)(\.|\.\.)(\/|$)/.test(item)
+    ) {
+      throw new BrokerPolicyError(
+        "invalid_delegated_key",
+        "allowed_workspace_roots must contain canonical non-root absolute paths.",
+        400,
+      );
+    }
+    if (!rootsSeen.has(item)) {
+      rootsSeen.add(item);
+      roots.push(item);
+    }
+  }
+
+  return {
+    key_id,
+    key_role: "delegated_lead",
+    grant_id,
+    workspace_id,
+    lead_principal_id,
+    algorithm,
+    public_key,
+    fingerprint_sha256: computedFingerprint,
+    label,
+    max_capabilities: [...caps].sort(),
+    allowed_providers: providers.sort(),
+    max_runtime_mode: obj.max_runtime_mode,
+    allowed_workspace_roots: roots.sort(),
+  };
 }
 
 export function createDefaultHostPolicy(): HostPolicy {
@@ -158,6 +357,7 @@ export function createDefaultHostPolicy(): HostPolicy {
     allow_remote_launch: false,
     allow_remote_provider_manage: false,
     allow_remote_terminal: false,
+    allow_delegated_lead_orchestration: false,
     max_dm_image_bytes: DEFAULT_MAX_DM_IMAGE_BYTES,
     seat_policies: {},
   };
@@ -221,6 +421,7 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     allow_remote_provider_manage: obj.allow_remote_provider_manage === true,
     // Interactive PTY terminal remains unconditionally disabled in Phase 0-3.
     allow_remote_terminal: false,
+    allow_delegated_lead_orchestration: obj.allow_delegated_lead_orchestration === true,
     max_dm_image_bytes: maxDmImageBytes,
     seat_policies: seatPolicies,
   };
@@ -332,6 +533,55 @@ export function resolveAllowedWorkspacePath(params: {
     }
   }
 
+  return canonicalTarget;
+}
+
+/**
+ * Canonicalize `candidatePath` via `realpathSync` and verify strict containment inside
+ * EVERY provided root set (e.g. device policy ∩ local delegated key ∩ live cloud grant).
+ */
+export function resolveIntersectionWorkspacePath(params: {
+  readonly candidatePath: string;
+  readonly rootSets: readonly (readonly string[])[];
+}): string {
+  const { candidatePath, rootSets } = params;
+  if (typeof candidatePath !== "string" || !isAbsolute(candidatePath) || /[\x00-\x1f\x7f]/.test(candidatePath)) {
+    throw new BrokerPolicyError("workspace_path_denied", "Workspace path must be a clean absolute path.", 403);
+  }
+  if (rootSets.length === 0) {
+    throw new BrokerPolicyError("no_allowed_workspace_roots", "At least one workspace root ceiling is required.", 403);
+  }
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = realpathSync(candidatePath);
+  } catch {
+    throw new BrokerPolicyError("workspace_path_not_found", "Target workspace path does not exist.", 403);
+  }
+  const targetStat = lstatSync(canonicalTarget);
+  if (!targetStat.isDirectory()) {
+    throw new BrokerPolicyError("workspace_path_not_directory", "Target workspace path must be a directory.", 403);
+  }
+
+  for (const roots of rootSets) {
+    if (roots.length === 0) {
+      throw new BrokerPolicyError("no_allowed_workspace_roots", "Effective allowed_workspace_roots is empty.", 403);
+    }
+    const canonicalRoots: string[] = [];
+    for (const root of roots) {
+      try {
+        canonicalRoots.push(realpathSync(root));
+      } catch {
+        // Ignore missing root rather than widening access.
+      }
+    }
+    if (canonicalRoots.length === 0 || !canonicalRoots.some((root) => isConfinedInside(canonicalTarget, root))) {
+      throw new BrokerPolicyError(
+        "workspace_path_outside_roots",
+        "Target workspace path escapes effective delegated allowed_workspace_roots.",
+        403,
+      );
+    }
+  }
   return canonicalTarget;
 }
 

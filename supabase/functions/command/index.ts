@@ -3,6 +3,10 @@ import {
   handleHostControlPlaneCommand,
   isHostControlPlaneCommandKind,
 } from "./host-control-plane.ts";
+import {
+  handleLeadHostGrantCommand,
+  isLeadHostGrantCommandKind,
+} from "./lead-host-grants.ts";
 import { CommandTimer, slowCommandLine } from "./slow-command-log.ts";
 import { humanInvitationTransaction } from './household-invitations.ts';
 import { parseHouseholdAttachment, HouseholdAttachmentError } from "./household-attachments.ts";
@@ -17380,8 +17384,8 @@ async function handleTransaction(
         workspaceLeadOwnerUserId = leadRow.owner_user_id;
       }
     }
-    if (agentTokenHash && (HUMAN_ONLY_COMMANDS.has(kind as never) || isHostControlPlaneCommandKind(kind))) {
-      if (isHostControlPlaneCommandKind(kind)) return { status: 403, body: { error: 'forbidden' } };
+    if (agentTokenHash && (HUMAN_ONLY_COMMANDS.has(kind as never) || isHostControlPlaneCommandKind(kind) || isLeadHostGrantCommandKind(kind))) {
+      if (isHostControlPlaneCommandKind(kind) || isLeadHostGrantCommandKind(kind)) return { status: 403, body: { error: 'forbidden' } };
       if (kind !== 'change_role' && !seatAdminAgent && !workspaceLeadAdminCandidate) {
         return { status: 403, body: { error: 'forbidden' } };
       }
@@ -17555,7 +17559,7 @@ async function handleTransaction(
     const args=record(rawLocal?.arguments) ?? rawLocal;
     const consent=record(rawLocal?.connection);
     const principalTargets=new Set<string>();
-    if (kind !== "clear_retired_seat_asks" && !isHostControlPlaneCommandKind(kind)) {
+    if (kind !== "clear_retired_seat_asks" && !isHostControlPlaneCommandKind(kind) && !isLeadHostGrantCommandKind(kind)) {
       for (const value of [rawLocal?.principal_id,args?.principal_id,consent?.principal_id,
         record(args?.assignee)?.kind==='agent' ? record(args?.assignee)?.id:null,
         record(args?.to)?.kind==='agent' ? record(args?.to)?.id:null,
@@ -17632,6 +17636,10 @@ async function handleTransaction(
       // never upgrades KEY SHARE -> NO KEY UPDATE after workspace FOR UPDATE is held.
       humanActorUserMode = "noKeyUpdate";
     }
+    const hasStagedSignalAttachments =
+      kind === "post_signal" &&
+      Array.isArray(rawLocal?.staged_attachments) &&
+      rawLocal.staged_attachments.length > 0;
     if (resumeFamily && hostedSeat===null) {
       if (verifiedHuman && !resumeAdmissionRefusal) {
         try {
@@ -17653,7 +17661,7 @@ async function handleTransaction(
       if (!localState.localPlan) {
         localState.localPlan=await planLocalOperation(tx,{
           ...(agentTokenHash ? {hash:agentTokenHash}:{}),workspace:localWorkspace,actor:verifiedHuman?.userId,
-          streamIds:localStreams.map(r=>r.stream_id),workspaceMode:verifiedHuman?'update':'share'});
+          streamIds:localStreams.map(r=>r.stream_id),workspaceMode:verifiedHuman || hasStagedSignalAttachments ? 'update' : 'share'});
         if (localState.localPlan) await lockLocalAuthPlan(tx,localState.localPlan);
       }
     } else {
@@ -17662,7 +17670,10 @@ async function handleTransaction(
         ...(humanActorUserMode ? { actorUserMode: humanActorUserMode } : {}),
         household,householdQueue:rawLocal?.tool==='todo_queue',...(todoId ? {todo:todoId}:{}),
         streamIds: isNonStreamWorkspaceKind ? [] : localStreams.map(r=>r.stream_id),
-        workspaceMode: household || revocation || localExpiry
+        // post_signal with staged_attachments promotes file rows under swarm.workspaces FOR UPDATE
+        // (file-artifacts.ts promoteStagedAttachments); take FOR UPDATE upfront before streams FOR UPDATE
+        // so concurrent post_signal calls never hit a SHARE -> UPDATE lock-upgrade deadlock (40P01).
+        workspaceMode: household || revocation || localExpiry || hasStagedSignalAttachments
           || (verifiedHuman && kind !== SIGNALS_SEEN_KIND && kind !== "post_signal" && kind !== "ask_choice" && kind !== "answer_choice" && kind !== "clear_retired_seat_asks")
           || seatAdminAgent || workspaceLeadAdminCandidate
           || (WORKSPACE_COMMAND_KINDS as readonly string[]).includes(kind) && !isOperationalWorkspaceKind ? 'update':'share',
@@ -17836,6 +17847,18 @@ async function handleTransaction(
 
     if (isHostControlPlaneCommandKind(kind)) {
       return await handleHostControlPlaneCommand({
+        tx,
+        body,
+        auth,
+        ignoredIdentity,
+        insertAudit: async (audit) => {
+          await insertAudit(tx, { ...audit, auth });
+        },
+      });
+    }
+
+    if (isLeadHostGrantCommandKind(kind)) {
+      return await handleLeadHostGrantCommand({
         tx,
         body,
         auth,

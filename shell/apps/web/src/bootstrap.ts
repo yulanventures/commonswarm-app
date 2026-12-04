@@ -36,7 +36,13 @@ import {
   type DraftStoragePort,
   type InvitationReviewHost,
 } from "../../../packages/runtime/src/index.ts";
-import type { ControlKeyStore, RelayWebSocketFactory } from "../../../packages/session-client/src/index.ts";
+import {
+  clearAllRemoteAgentLaunchJournals,
+  clearRemoteAgentLaunchJournalForAccount,
+  createBrowserRemoteAgentLaunchStorage,
+  type ControlKeyStore,
+  type RelayWebSocketFactory,
+} from "../../../packages/session-client/src/index.ts";
 import {
   createDesktopSessionWebSocketFactory,
   detectDesktopSessionBridge,
@@ -334,11 +340,17 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
   }
 
   const controlKeyStore = controlKeyLifecycle.controlKeyStore;
+  const launchJournalStorage = accounts.sharedPersistenceAvailable ? createBrowserRemoteAgentLaunchStorage() : null;
   const signOutAccount = async (loginId: string): Promise<void> => {
+    const targetAccount = accounts.getAccounts().find((a) => a.loginId === loginId) ?? null;
     await controlKeyLifecycle.signOutAccount(loginId);
+    if (targetAccount) {
+      clearRemoteAgentLaunchJournalForAccount(launchJournalStorage, accounts.originHash, targetAccount.userId);
+    }
   };
   const signOutAllAccounts = async (): Promise<void> => {
     await controlKeyLifecycle.signOutAllAccounts();
+    clearAllRemoteAgentLaunchJournals(launchJournalStorage);
   };
 
   let realtime: SupabaseMemberRealtimeClient | undefined;

@@ -96,6 +96,10 @@ export interface DesktopLocalHostStatus {
   readonly upgradeApplied: boolean;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
+  /** Account-fenced read-only pairing fields populated strictly on authenticated `host:getStatus` calls. */
+  readonly identityPubEd25519?: string | null;
+  readonly identitySasFingerprint?: string | null;
+  readonly approvedControlKeyIds?: readonly string[];
 }
 
 export interface ResolvedDesktopHostMode {
@@ -667,6 +671,9 @@ export class EmbeddedHostSupervisor {
       upgradeApplied: this.upgradeApplied,
       errorCode: this.errorCode,
       errorMessage: this.errorMessage,
+      identityPubEd25519: null,
+      identitySasFingerprint: null,
+      approvedControlKeyIds: Object.freeze([]),
     });
   }
 

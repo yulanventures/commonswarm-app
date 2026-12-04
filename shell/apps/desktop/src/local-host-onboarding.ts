@@ -40,7 +40,12 @@ import { homedir, hostname } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { generateHostDeviceIdentity } from "../../../../src/host/broker/crypto.js";
 import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
-import type { LocalBindingRecord, TrustedControlKeyRecord } from "../../../../src/host/broker/policy.js";
+import {
+  type LocalBindingRecord,
+  type TrustedControlKeyRecord,
+  type TrustedDelegatedLeadKeyRecord,
+  validateTrustedDelegatedLeadKeyInput,
+} from "../../../../src/host/broker/policy.js";
 import {
   deriveHostIdentityFingerprints,
   deriveP256ControlKeyFingerprints,
@@ -185,6 +190,16 @@ export interface BrokerOwnerIpcPort {
     ownerAuthToken: string | null,
     key: Omit<TrustedControlKeyRecord, "approved_at" | "revoked_at">,
   ): Promise<TrustedControlKeyRecord>;
+  approveDelegatedLeadKey?(
+    socketPath: string,
+    ownerAuthToken: string | null,
+    key: Omit<TrustedDelegatedLeadKeyRecord, "approved_at" | "revoked_at">,
+  ): Promise<TrustedDelegatedLeadKeyRecord>;
+  revokeDelegatedLeadKeyLocally?(
+    socketPath: string,
+    ownerAuthToken: string | null,
+    keyId: string,
+  ): Promise<{ readonly revoked: boolean }>;
   addOrUpdateBinding(
     socketPath: string,
     ownerAuthToken: string | null,
@@ -238,6 +253,28 @@ export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({
       "approve_control_key",
       { key },
     ),
+  approveDelegatedLeadKey: (
+    socketPath: string,
+    ownerAuthToken: string | null,
+    key: Omit<TrustedDelegatedLeadKeyRecord, "approved_at" | "revoked_at">,
+  ) =>
+    callAuthenticatedOwnerSocket<TrustedDelegatedLeadKeyRecord>(
+      socketPath,
+      ownerAuthToken,
+      "approve_delegated_lead_key",
+      { key },
+    ),
+  revokeDelegatedLeadKeyLocally: (
+    socketPath: string,
+    ownerAuthToken: string | null,
+    keyId: string,
+  ) =>
+    callAuthenticatedOwnerSocket<{ readonly revoked: boolean }>(
+      socketPath,
+      ownerAuthToken,
+      "revoke_delegated_lead_key_locally",
+      { key_id: keyId },
+    ),
   addOrUpdateBinding: (
     socketPath: string,
     ownerAuthToken: string | null,
@@ -267,6 +304,12 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+export type PairableClientKind = "web" | "desktop" | "mobile" | "cli";
+
+export const PAIRABLE_CLIENT_KINDS: ReadonlySet<string> = Object.freeze(
+  new Set<PairableClientKind>(["web", "desktop", "mobile", "cli"]),
+);
+
 export type LocalHostConfirmationRequest =
   | {
       readonly kind: "setup_local_host";
@@ -282,7 +325,10 @@ export type LocalHostConfirmationRequest =
       readonly hostSasFingerprint: string;
       readonly keyId: string;
       readonly keyFingerprintSha256: string;
+      readonly clientSasFingerprint: string;
       readonly keyLabel: string;
+      readonly clientKind: PairableClientKind;
+      readonly clientKindAuthoritative: boolean;
     }
   | {
       readonly kind: "launch_native_agent";
@@ -292,6 +338,23 @@ export type LocalHostConfirmationRequest =
       readonly provider: string;
       readonly cwd: string;
       readonly deviceId: string;
+    }
+  | {
+      readonly kind: "enroll_delegated_lead_key";
+      readonly userId: string;
+      readonly workspaceId: string;
+      readonly leadPrincipalId: string;
+      readonly grantId: string;
+      readonly deviceId: string;
+      readonly deviceGeneration: number;
+      readonly hostSasFingerprint: string;
+      readonly keyId: string;
+      readonly keyFingerprintSha256: string;
+      readonly keyLabel: string;
+      readonly capabilities: readonly string[];
+      readonly allowedProviders: readonly string[];
+      readonly maxRuntimeMode: string;
+      readonly allowedWorkspaceRoots: readonly string[];
     };
 
 export type ConfirmLocalHostActionFn = (request: LocalHostConfirmationRequest) => Promise<boolean>;
@@ -318,19 +381,29 @@ export function formatLocalHostConfirmationDialog(
         ].join("\n"),
         confirmButtonLabel: "Set up this Mac",
       });
-    case "pair_local_host":
+    case "pair_local_host": {
+      const clientKindText = request.clientKindAuthoritative
+        ? request.clientKind
+        : `${request.clientKind} (claimed)`;
       return Object.freeze({
-        title: "Approve Desktop control key",
-        message: `Pair "${request.keyLabel}" with this Mac's local host?`,
+        title: "Approve control key",
+        message: `Approve "${request.keyLabel}" (${clientKindText}) for this Mac?`,
         detail: [
-          `Account: ${request.userId}`,
-          `Device: ${request.deviceId} (gen ${request.deviceGeneration})`,
+          "Compare the Client SAS below against the SAS shown on the requesting client before approving. A cloud key label alone is not enough.",
+          "",
+          `Client SAS: ${request.clientSasFingerprint}`,
           `Host SAS: ${request.hostSasFingerprint}`,
+          `Client type: ${clientKindText}`,
           `Control key: ${request.keyId}`,
           `Key SHA-256: ${request.keyFingerprintSha256}`,
+          `Device: ${request.deviceId} (gen ${request.deviceGeneration})`,
+          `Account: ${request.userId}`,
+          "",
+          "After approving, confirm the Host SAS above on the requesting client to pin this Mac.",
         ].join("\n"),
-        confirmButtonLabel: "Approve key",
+        confirmButtonLabel: "Approve on this Mac",
       });
+    }
     case "launch_native_agent":
       return Object.freeze({
         title: "Launch local agent",
@@ -343,6 +416,26 @@ export function formatLocalHostConfirmationDialog(
           `Folder: ${request.cwd}`,
         ].join("\n"),
         confirmButtonLabel: "Create & Launch",
+      });
+    case "enroll_delegated_lead_key":
+      return Object.freeze({
+        title: "Approve delegated lead key",
+        message: `Enroll delegated lead key "${request.keyLabel}" on this Mac?`,
+        detail: [
+          `Account: ${request.userId}`,
+          `Workspace: ${request.workspaceId}`,
+          `Workspace Lead: ${request.leadPrincipalId}`,
+          `Grant: ${request.grantId}`,
+          `Device: ${request.deviceId} (gen ${request.deviceGeneration})`,
+          `Host SAS: ${request.hostSasFingerprint}`,
+          `Delegated key: ${request.keyId}`,
+          `Key SHA-256: ${request.keyFingerprintSha256}`,
+          `Capabilities: ${request.capabilities.join(", ")}`,
+          `Providers: ${request.allowedProviders.join(", ")}`,
+          `Max runtime mode: ${request.maxRuntimeMode}`,
+          `Workspace roots: ${request.allowedWorkspaceRoots.join(", ")}`,
+        ].join("\n"),
+        confirmButtonLabel: "Approve delegated key",
       });
   }
 }
@@ -733,7 +826,7 @@ export interface PairLocalHostControlKeyOptions {
   readonly keyId: string;
   readonly publicKeyP256: string;
   readonly label: string;
-  readonly clientKind: "desktop";
+  readonly clientKind: PairableClientKind;
   readonly embeddedHost: EmbeddedHostSupervisor;
   readonly transport: OnboardingCommandPort;
   readonly assertCurrent: () => void;
@@ -749,60 +842,28 @@ export interface PairLocalHostControlKeyResult {
   readonly approvedKeyId: string;
 }
 
-/**
- * Direct same-machine local pairing for the verified local `owner.sock`.
- * Requires main-process-owned user confirmation bound to the exact verified host
- * identity and control key fingerprint, pins exact `(owner_user_id, device_id,
- * device_generation, identity_pubkey_ed25519)` against BOTH cloud and local
- * endpoints (re-verified after confirmation), verifies the P-256 control key in
- * cloud `my_owner_control_keys`, and re-checks account generation across every
- * `await`. Remote hosts retain two-way SAS.
- */
-export async function pairLocalHostControlKey(
-  options: PairLocalHostControlKeyOptions,
-): Promise<PairLocalHostControlKeyResult> {
-  if (!UUID_RE.test(options.expectedDeviceId) || !UUID_RE.test(options.keyId)) {
-    throw new LocalHostOnboardingError("invalid_pairing_request", "Expected valid device and control key UUIDs.");
-  }
-  if (!Number.isSafeInteger(options.expectedDeviceGeneration) || options.expectedDeviceGeneration < 1) {
-    throw new LocalHostOnboardingError("invalid_pairing_request", "Expected positive integer device generation.");
-  }
-  if (!options.expectedIdentityPubEd25519.trim() || !options.publicKeyP256.trim()) {
-    throw new LocalHostOnboardingError("invalid_pairing_request", "Missing required Ed25519 or P-256 public key.");
-  }
-  options.assertCurrent();
+interface VerifiedCloudPairingState {
+  readonly derivedClientKey: ReturnType<typeof deriveP256ControlKeyFingerprints>;
+  readonly clientKind: PairableClientKind;
+  readonly clientKindAuthoritative: boolean;
+}
 
-  const verifiedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
-  if (!verifiedSocket) {
-    throw new LocalHostOnboardingError(
-      "local_host_unavailable",
-      "Verified local host owner socket is unavailable; refusing direct local pairing.",
-    );
-  }
-
-  const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
-  const brokerStatus = await brokerIpc.getStatus(verifiedSocket);
-  options.assertCurrent();
-
-  if ((brokerStatus.owner_user_id ?? "").toLowerCase() !== options.userId.toLowerCase()) {
-    throw new LocalHostOnboardingError(
-      "account_mismatch",
-      "Local host owner account does not match the active signed-in account.",
-    );
-  }
-  if (
-    brokerStatus.device_id.toLowerCase() !== options.expectedDeviceId.toLowerCase() ||
-    brokerStatus.device_generation !== options.expectedDeviceGeneration ||
-    brokerStatus.identity_pubkey_ed25519 !== options.expectedIdentityPubEd25519
-  ) {
-    throw new LocalHostOnboardingError(
-      "local_endpoint_identity_mismatch",
-      "Local host Ed25519 identity or generation does not match the confirmed host.",
-    );
-  }
-
+async function verifyCloudHostAndKeyForPairing(
+  options: Pick<
+    PairLocalHostControlKeyOptions,
+    | "userId"
+    | "expectedDeviceId"
+    | "expectedDeviceGeneration"
+    | "expectedIdentityPubEd25519"
+    | "keyId"
+    | "publicKeyP256"
+    | "clientKind"
+    | "transport"
+    | "assertCurrent"
+  >,
+): Promise<VerifiedCloudPairingState> {
   // Verify the host device exists, is unrevoked, and matches exact (owner_user_id, device_id,
-  // device_generation, identity_pubkey_ed25519) in cloud `my_host_devices` as well as local `owner.sock`.
+  // device_generation, identity_pubkey_ed25519) in cloud `my_host_devices`.
   const devicesResponse = await options.transport.read({ resource: "my_host_devices" });
   options.assertCurrent();
 
@@ -846,7 +907,7 @@ export async function pairLocalHostControlKey(
     );
   }
 
-  // Verify the control key exists, is unrevoked, belongs to this user, and matches P-256 bytes in cloud!
+  // Verify the control key exists, is unrevoked, belongs to this user, and matches P-256 bytes in cloud.
   const keysResponse = await options.transport.read({ resource: "my_owner_control_keys" });
   options.assertCurrent();
 
@@ -910,8 +971,87 @@ export async function pairLocalHostControlKey(
     );
   }
 
+  const rawCloudClientKind =
+    typeof matchingCloudKey.client_kind === "string" ? matchingCloudKey.client_kind.trim().toLowerCase() : "";
+  let clientKind: PairableClientKind = options.clientKind;
+  let clientKindAuthoritative = false;
+  if (PAIRABLE_CLIENT_KINDS.has(rawCloudClientKind)) {
+    const cloudKind = rawCloudClientKind as PairableClientKind;
+    if (cloudKind !== options.clientKind) {
+      throw new LocalHostOnboardingError(
+        "control_key_client_kind_mismatch",
+        "Requested client kind does not match the cloud-registered control key.",
+      );
+    }
+    clientKind = cloudKind;
+    clientKindAuthoritative = true;
+  }
+
+  return {
+    derivedClientKey,
+    clientKind,
+    clientKindAuthoritative,
+  };
+}
+
+/**
+ * Direct host-local control-key approval for the verified local `owner.sock`
+ * (supports approving both this Desktop client and the owner's remote clients).
+ * Requires main-process-owned user confirmation displaying BOTH byte-derived
+ * Client SAS and Host SAS, verifies exact `(owner_user_id, device_id,
+ * device_generation, identity_pubkey_ed25519)` and active cloud key bytes
+ * BOTH before and after confirmation, and re-checks account generation across
+ * every `await`. Requesting remote clients still verify Host SAS before pinning.
+ */
+export async function pairLocalHostControlKey(
+  options: PairLocalHostControlKeyOptions,
+): Promise<PairLocalHostControlKeyResult> {
+  if (!UUID_RE.test(options.expectedDeviceId) || !UUID_RE.test(options.keyId)) {
+    throw new LocalHostOnboardingError("invalid_pairing_request", "Expected valid device and control key UUIDs.");
+  }
+  if (!Number.isSafeInteger(options.expectedDeviceGeneration) || options.expectedDeviceGeneration < 1) {
+    throw new LocalHostOnboardingError("invalid_pairing_request", "Expected positive integer device generation.");
+  }
+  if (!options.expectedIdentityPubEd25519.trim() || !options.publicKeyP256.trim()) {
+    throw new LocalHostOnboardingError("invalid_pairing_request", "Missing required Ed25519 or P-256 public key.");
+  }
+  if (!PAIRABLE_CLIENT_KINDS.has(options.clientKind)) {
+    throw new LocalHostOnboardingError("invalid_pairing_request", "Unsupported clientKind for local host pairing.");
+  }
+  options.assertCurrent();
+
+  const verifiedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+  if (!verifiedSocket) {
+    throw new LocalHostOnboardingError(
+      "local_host_unavailable",
+      "Verified local host owner socket is unavailable; refusing direct local pairing.",
+    );
+  }
+
+  const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
+  const brokerStatus = await brokerIpc.getStatus(verifiedSocket);
+  options.assertCurrent();
+
+  if ((brokerStatus.owner_user_id ?? "").toLowerCase() !== options.userId.toLowerCase()) {
+    throw new LocalHostOnboardingError(
+      "account_mismatch",
+      "Local host owner account does not match the active signed-in account.",
+    );
+  }
+  if (
+    brokerStatus.device_id.toLowerCase() !== options.expectedDeviceId.toLowerCase() ||
+    brokerStatus.device_generation !== options.expectedDeviceGeneration ||
+    brokerStatus.identity_pubkey_ed25519 !== options.expectedIdentityPubEd25519
+  ) {
+    throw new LocalHostOnboardingError(
+      "local_endpoint_identity_mismatch",
+      "Local host Ed25519 identity or generation does not match the confirmed host.",
+    );
+  }
+
+  const preCloud = await verifyCloudHostAndKeyForPairing(options);
   const hostFp = deriveHostIdentityFingerprints(options.expectedIdentityPubEd25519);
-  const keyLabel = options.label.trim().slice(0, 80) || "CommonSwarm Desktop";
+  const keyLabel = options.label.trim().slice(0, 80) || "CommonSwarm Client";
 
   const confirmed = await options.confirmAction({
     kind: "pair_local_host",
@@ -920,18 +1060,33 @@ export async function pairLocalHostControlKey(
     deviceGeneration: brokerStatus.device_generation,
     hostSasFingerprint: hostFp.sasFingerprint,
     keyId: options.keyId.toLowerCase(),
-    keyFingerprintSha256: derivedClientKey.fingerprintSha256,
+    keyFingerprintSha256: preCloud.derivedClientKey.fingerprintSha256,
+    clientSasFingerprint: preCloud.derivedClientKey.sasFingerprint,
     keyLabel,
+    clientKind: preCloud.clientKind,
+    clientKindAuthoritative: preCloud.clientKindAuthoritative,
   });
   options.assertCurrent();
   if (confirmed !== true) {
     throw new LocalHostOnboardingError(
       "confirmation_required",
-      "Explicit user confirmation is required to pair this Mac.",
+      "Explicit user confirmation is required to approve this control key.",
     );
   }
 
-  // Re-verify the local owner socket path AND live broker identity after cloud + confirmation awaits.
+  // Post-dialog re-verification: re-read active cloud host + control key state (catches post-dialog
+  // revocation or key mutation) AND re-verify local owner socket path + live broker identity.
+  const postCloud = await verifyCloudHostAndKeyForPairing(options);
+  if (
+    postCloud.derivedClientKey.canonicalPublicKey !== preCloud.derivedClientKey.canonicalPublicKey ||
+    postCloud.derivedClientKey.fingerprintSha256 !== preCloud.derivedClientKey.fingerprintSha256
+  ) {
+    throw new LocalHostOnboardingError(
+      "control_key_mismatch",
+      "Control key bytes changed during confirmation; refusing approval.",
+    );
+  }
+
   const recheckedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
   if (!recheckedSocket || recheckedSocket !== verifiedSocket) {
     throw new LocalHostOnboardingError(
@@ -957,8 +1112,8 @@ export async function pairLocalHostControlKey(
   await brokerIpc.approveControlKey(recheckedSocket, ownerAuthToken, {
     key_id: options.keyId.toLowerCase(),
     algorithm: "ecdsa-p256",
-    public_key: derivedClientKey.canonicalPublicKey,
-    fingerprint_sha256: derivedClientKey.fingerprintSha256,
+    public_key: postCloud.derivedClientKey.canonicalPublicKey,
+    fingerprint_sha256: postCloud.derivedClientKey.fingerprintSha256,
     label: keyLabel,
   });
   options.assertCurrent();
@@ -1247,4 +1402,96 @@ export async function launchNativeLocalAgent(
   } finally {
     activeNativeLaunchOperations.delete(opLockKey);
   }
+}
+
+export interface EnrollDelegatedLeadKeyOptions {
+  readonly userId: string;
+  readonly key: Omit<TrustedDelegatedLeadKeyRecord, "approved_at" | "revoked_at">;
+  readonly embeddedHost: Pick<EmbeddedHostSupervisor, "getVerifiedOwnerSocketPath" | "getOwnerAuthToken">;
+  readonly confirmAction: ConfirmLocalHostActionFn;
+  readonly assertCurrent: () => void;
+  readonly brokerIpc?: BrokerOwnerIpcPort;
+}
+
+/**
+ * Desktop-local delegated lead key enrollment:
+ * 1. Validates cryptographic key shape, SHA-256 fingerprint, capability allowlist, and ceilings.
+ * 2. Verifies the live local `owner.sock` Broker identity and owner account.
+ * 3. Requires explicit native OS confirmation (`enroll_delegated_lead_key`) showing full scope.
+ * 4. Re-verifies `owner.sock` and host identity after confirmation, then commits strictly over
+ *    authenticated local `owner.sock` IPC (`approve_delegated_lead_key`).
+ */
+export async function enrollDelegatedLeadKeyWithConfirmation(
+  options: EnrollDelegatedLeadKeyOptions,
+): Promise<TrustedDelegatedLeadKeyRecord> {
+  const normalizedUserId = options.userId.trim().toLowerCase();
+  const validated = validateTrustedDelegatedLeadKeyInput(options.key);
+  const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
+  if (typeof brokerIpc.approveDelegatedLeadKey !== "function") {
+    throw new LocalHostOnboardingError(
+      "delegated_key_ipc_unavailable",
+      "Local broker owner IPC port does not support delegated lead key enrollment.",
+    );
+  }
+
+  const verifiedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+  if (!verifiedSocket) {
+    throw new LocalHostOnboardingError(
+      "local_host_unavailable",
+      "Local host owner socket is unavailable; start this Mac's host before enrolling a delegated lead key.",
+    );
+  }
+  const initialStatus = await brokerIpc.getStatus(verifiedSocket);
+  options.assertCurrent();
+  if ((initialStatus.owner_user_id ?? "").toLowerCase() !== normalizedUserId) {
+    throw new LocalHostOnboardingError(
+      "local_endpoint_identity_mismatch",
+      "Local host belongs to a different account; refusing delegated lead key enrollment.",
+    );
+  }
+
+  const approved = await options.confirmAction({
+    kind: "enroll_delegated_lead_key",
+    userId: normalizedUserId,
+    workspaceId: validated.workspace_id,
+    leadPrincipalId: validated.lead_principal_id,
+    grantId: validated.grant_id,
+    deviceId: initialStatus.device_id,
+    deviceGeneration: initialStatus.device_generation,
+    hostSasFingerprint: initialStatus.identity_sas,
+    keyId: validated.key_id,
+    keyFingerprintSha256: validated.fingerprint_sha256,
+    keyLabel: validated.label,
+    capabilities: validated.max_capabilities,
+    allowedProviders: validated.allowed_providers,
+    maxRuntimeMode: validated.max_runtime_mode,
+    allowedWorkspaceRoots: validated.allowed_workspace_roots,
+  });
+  options.assertCurrent();
+  if (!approved) {
+    throw new LocalHostOnboardingError("user_cancelled", "Delegated lead key enrollment was cancelled.");
+  }
+
+  const recheckedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+  if (!recheckedSocket || recheckedSocket !== verifiedSocket) {
+    throw new LocalHostOnboardingError(
+      "local_host_unavailable",
+      "Verified local host owner socket changed during confirmation; refusing enrollment.",
+    );
+  }
+  const recheckedStatus = await brokerIpc.getStatus(recheckedSocket);
+  options.assertCurrent();
+  if (
+    (recheckedStatus.owner_user_id ?? "").toLowerCase() !== normalizedUserId ||
+    recheckedStatus.device_id.toLowerCase() !== initialStatus.device_id.toLowerCase() ||
+    recheckedStatus.device_generation !== initialStatus.device_generation
+  ) {
+    throw new LocalHostOnboardingError(
+      "local_endpoint_identity_mismatch",
+      "Local host identity changed during confirmation; refusing delegated lead key enrollment.",
+    );
+  }
+
+  const ownerAuthToken = options.embeddedHost.getOwnerAuthToken();
+  return await brokerIpc.approveDelegatedLeadKey(recheckedSocket, ownerAuthToken, validated);
 }

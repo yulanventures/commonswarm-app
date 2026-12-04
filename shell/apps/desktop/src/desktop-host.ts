@@ -51,6 +51,7 @@ import {
   parseBeginOAuthPayload,
   parseCommandPayload,
   parseCompleteManualCallbackPayload,
+  parseHostGetStatusPayload,
   parseHostLaunchNativeAgentPayload,
   parseHostPairLocalPayload,
   parseHostSetupLocalPayload,
@@ -60,6 +61,7 @@ import {
   parseSessionSendPayload,
   sanitizeIpcError,
   stripSecretsFromIpcResponse,
+  type DesktopAuthoritativeClaim,
   type IpcEventLike,
   type IpcFrameLike,
   type SanitizedIpcError,
@@ -81,11 +83,13 @@ import {
   type DesktopRemoteWebSocketFactory,
   type DesktopSessionEvent,
 } from "./session-transport.ts";
+import { deriveHostIdentityFingerprints } from "../../../../src/host/cli/fingerprints.js";
 import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
 import {
   type BrokerOwnerIpcPort,
   type ConfirmLocalHostActionFn,
   type DetectedLocalProvider,
+  defaultBrokerOwnerIpcPort,
   detectInstalledLocalProviders,
   launchNativeLocalAgent,
   pairLocalHostControlKey,
@@ -274,6 +278,68 @@ export class DesktopHost {
       upgradeApplied: false,
       errorCode: null,
       errorMessage: null,
+      identityPubEd25519: null,
+      identitySasFingerprint: null,
+      approvedControlKeyIds: Object.freeze([]),
+    });
+  }
+
+  /**
+   * Account-generation-fenced local host status query for `host:getStatus`.
+   * Only discloses local host identity SAS and approved control key IDs when the
+   * caller supplies a current authoritative account claim AND verified `owner.sock`
+   * confirms the running host belongs to that exact account before and after await.
+   */
+  async getAuthorizedLocalHostStatus(context?: DesktopAuthoritativeClaim): Promise<DesktopLocalHostStatus> {
+    const base = this.getLocalHostStatus();
+    if (!context) {
+      return base;
+    }
+    const pinned = assertAuthoritativeState(this.accounts, context);
+    if (!this.embeddedHost || base.state !== "running") {
+      return base;
+    }
+    const verifiedSocket = this.embeddedHost.getVerifiedOwnerSocketPath();
+    if (!verifiedSocket) {
+      return base;
+    }
+    const brokerIpc = this.onboardingBrokerIpc ?? defaultBrokerOwnerIpcPort;
+    let brokerStatus;
+    try {
+      brokerStatus = await brokerIpc.getStatus(verifiedSocket);
+    } catch {
+      assertPinnedContextCurrent(pinned);
+      return base;
+    }
+    assertPinnedContextCurrent(pinned);
+    if (this.embeddedHost.getVerifiedOwnerSocketPath() !== verifiedSocket) {
+      return base;
+    }
+    if ((brokerStatus.owner_user_id ?? "").toLowerCase() !== pinned.userId.toLowerCase()) {
+      return base;
+    }
+    if (typeof brokerStatus.identity_pubkey_ed25519 !== "string" || brokerStatus.identity_pubkey_ed25519.length === 0) {
+      return base;
+    }
+    let hostSas: string | null = null;
+    try {
+      hostSas = deriveHostIdentityFingerprints(brokerStatus.identity_pubkey_ed25519).sasFingerprint;
+    } catch {
+      return base;
+    }
+    const approvedControlKeyIds = Object.freeze(
+      (Array.isArray(brokerStatus.trusted_control_keys) ? brokerStatus.trusted_control_keys : [])
+        .filter((entry) => entry && typeof entry.key_id === "string" && !entry.revoked_at)
+        .map((entry) => entry.key_id.toLowerCase()),
+    );
+    return Object.freeze({
+      ...base,
+      deviceId: brokerStatus.device_id.toLowerCase(),
+      deviceGeneration: brokerStatus.device_generation,
+      ownerUserId: (brokerStatus.owner_user_id ?? pinned.userId).toLowerCase(),
+      identityPubEd25519: brokerStatus.identity_pubkey_ed25519,
+      identitySasFingerprint: hostSas,
+      approvedControlKeyIds,
     });
   }
 
@@ -592,10 +658,9 @@ export class DesktopHost {
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_GET_STATUS: {
-          if (rawPayload !== undefined) {
-            assertStrictPayloadObject(rawPayload, new Set(), "host:getStatus");
-          }
-          return { ok: true, data: stripSecretsFromIpcResponse(this.getLocalHostStatus()) };
+          const req = parseHostGetStatusPayload(rawPayload);
+          const status = await this.getAuthorizedLocalHostStatus(req.context);
+          return { ok: true, data: stripSecretsFromIpcResponse(status) };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS: {

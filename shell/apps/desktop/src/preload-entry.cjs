@@ -57,7 +57,7 @@ function buildBridge(ipcRenderer) {
       ipcRenderer.on(SESSION_EVENT, wrapped);
       return () => ipcRenderer.removeListener(SESSION_EVENT, wrapped);
     },
-    getLocalHostStatus: () => ipcRenderer.invoke(CHANNELS.HOST_GET_STATUS),
+    getLocalHostStatus: (input) => ipcRenderer.invoke(CHANNELS.HOST_GET_STATUS, input),
     onLocalHostStatusChanged: (listener) => {
       const wrapped = (_event, data) => {
         listener(data);

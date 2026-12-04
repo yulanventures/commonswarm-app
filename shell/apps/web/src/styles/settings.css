@@ -320,6 +320,37 @@
   gap: 8px;
 }
 
+[data-slot="pairing-guide"] {
+  margin: 0;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="pairing-cli-disclosure"] {
+  border-top: 1px solid var(--cs-color-hairline);
+  padding-top: 8px;
+}
+
+[data-slot="pairing-cli-summary"] {
+  cursor: pointer;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 500;
+  list-style: none;
+}
+
+[data-slot="pairing-cli-summary"]::-webkit-details-marker {
+  display: none;
+}
+
+[data-slot="pairing-cli-body"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
 @media (max-width: 640px) {
   [data-slot="account-row"] {
     padding: 12px 4px;

@@ -10,7 +10,12 @@ import {
   type RemoveLocalBindingReceipt,
 } from "../broker/broker.js";
 import { BrokerIpcClient } from "../broker/ipc.js";
-import type { HostPolicy, LocalBindingRecord, TrustedControlKeyRecord } from "../broker/policy.js";
+import type {
+  HostPolicy,
+  LocalBindingRecord,
+  TrustedControlKeyRecord,
+  TrustedDelegatedLeadKeyRecord,
+} from "../broker/policy.js";
 
 export interface BrokerOwnerStatusResult {
   readonly device_id: string;
@@ -27,6 +32,8 @@ export interface BrokerOwnerStatusResult {
   readonly bindings: readonly LocalBindingRecord[];
   readonly active_binding_ids?: readonly string[];
   readonly trusted_control_keys: readonly TrustedControlKeyRecord[];
+  readonly delegated_lead_keys?: readonly TrustedDelegatedLeadKeyRecord[];
+  readonly active_delegated_session_ids?: readonly string[];
 }
 
 export class BrokerOwnerUnavailableError extends Error {
@@ -127,6 +134,32 @@ export function revokeControlKeyViaBroker(
   return callBrokerOwnerSocket<{ readonly revoked: boolean }>(
     ownerSocketPath,
     "revoke_control_key_locally",
+    { key_id: keyId },
+    timeoutMs,
+  );
+}
+
+export function approveDelegatedLeadKeyViaBroker(
+  ownerSocketPath: string,
+  key: Omit<TrustedDelegatedLeadKeyRecord, "approved_at" | "revoked_at">,
+  timeoutMs = 5_000,
+): Promise<TrustedDelegatedLeadKeyRecord> {
+  return callBrokerOwnerSocket<TrustedDelegatedLeadKeyRecord>(
+    ownerSocketPath,
+    "approve_delegated_lead_key",
+    { key },
+    timeoutMs,
+  );
+}
+
+export function revokeDelegatedLeadKeyViaBroker(
+  ownerSocketPath: string,
+  keyId: string,
+  timeoutMs = 5_000,
+): Promise<{ readonly revoked: boolean }> {
+  return callBrokerOwnerSocket<{ readonly revoked: boolean }>(
+    ownerSocketPath,
+    "revoke_delegated_lead_key_locally",
     { key_id: keyId },
     timeoutMs,
   );

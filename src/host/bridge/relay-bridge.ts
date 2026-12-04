@@ -24,6 +24,7 @@ import { BrokerIpcClient } from "../broker/ipc.js";
 import type { ChatAttachmentRef } from "../engine-adapter/types.js";
 import {
   BoundedSendQueue,
+  type DelegatedQueueMeta,
   type DmImageChunkInput,
   FramingLimitError,
   MAX_AUTH_HEADER_BYTES,
@@ -270,6 +271,7 @@ function parseDmImageChunkPayload(params: {
 interface PendingOutboundChunk {
   readonly frame: string;
   readonly chunkKey: string;
+  readonly delegated?: DelegatedQueueMeta;
 }
 
 export class RelayBridge {
@@ -287,6 +289,8 @@ export class RelayBridge {
   private readonly sendQueue: BoundedSendQueue;
   private readonly pendingChunks: PendingOutboundChunk[] = [];
   private readonly maxPendingChunks = 320; // > 10 MiB at 36 KiB raw per chunk
+  private readonly fencedDelegatedSessionIds = new Set<string>();
+  private readonly maxFencedDelegatedSessions = 2048;
 
   private state: BridgeConnectionState = "stopped";
   private ws: RelayWebSocketLike | null = null;
@@ -518,6 +522,31 @@ export class RelayBridge {
     this.reauthTimer.unref?.();
   }
 
+  /** Public trigger for in-process callers (e.g., local-IPC `binding.bind`) to install a fresh signed Producer Ticket. */
+  async refreshProducerTicketNow(): Promise<void> {
+    await this.refreshProducerTicketBestEffort();
+  }
+
+  /**
+   * Fetch and install a fresh signed Producer Relay Ticket before dispatching a `binding.bind`
+   * command so `HostBroker` verifies the exact live cloud binding tuple and active control keys.
+   * Transient refresh errors do not drop the WS; `HostBroker` fails closed with structured 503/403.
+   */
+  private async refreshProducerTicketBestEffort(): Promise<void> {
+    if (this.stopped) return;
+    try {
+      const ticket = await this.fetchAndInstallProducerTicket();
+      if (this.ws && this.state === "connected" && this.ws.readyState === 1) {
+        const reauthFrame = JSON.stringify({ type: "reauth", ticket });
+        assertWsFrameWithinLimit(reauthFrame);
+        this.ws.send(reauthFrame);
+        this.scheduleReauth();
+      }
+    } catch {
+      // Let HostBroker enforce freshness & cloud-binding verification fail-closed.
+    }
+  }
+
   /** Manually or periodically renew the Producer Relay Ticket (`{ type: "reauth", ticket }`). */
   async renewTicket(): Promise<boolean> {
     if (this.stopped || !this.ws || this.state !== "connected") return false;
@@ -552,15 +581,67 @@ export class RelayBridge {
     this.reconnectTimer.unref?.();
   }
 
+  private isDelegatedMetaSendable(meta: DelegatedQueueMeta): boolean {
+    return (
+      !this.fencedDelegatedSessionIds.has(meta.sessionId) &&
+      Number.isFinite(meta.verifiedUntilMs) &&
+      this.nowMs() < meta.verifiedUntilMs
+    );
+  }
+
+  private purgeDelegatedQueues(predicate: (meta: DelegatedQueueMeta) => boolean): void {
+    for (let i = this.pendingChunks.length - 1; i >= 0; i -= 1) {
+      const entry = this.pendingChunks[i]!;
+      if (entry.delegated && predicate(entry.delegated)) {
+        this.pendingChunks.splice(i, 1);
+      }
+    }
+    this.sendQueue.purgeDelegated(predicate);
+  }
+
+  private recordFencedDelegatedSessionIds(sessionIds: readonly string[]): void {
+    const newlyFenced = new Set<string>();
+    for (const sid of sessionIds) {
+      if (typeof sid !== "string" || sid.length === 0) continue;
+      newlyFenced.add(sid);
+      if (this.fencedDelegatedSessionIds.has(sid)) {
+        this.fencedDelegatedSessionIds.delete(sid);
+      } else if (this.fencedDelegatedSessionIds.size >= this.maxFencedDelegatedSessions) {
+        const oldest = this.fencedDelegatedSessionIds.values().next().value;
+        if (oldest !== undefined) {
+          this.fencedDelegatedSessionIds.delete(oldest);
+        }
+      }
+      this.fencedDelegatedSessionIds.add(sid);
+    }
+    if (newlyFenced.size > 0) {
+      this.purgeDelegatedQueues((meta) => newlyFenced.has(meta.sessionId));
+    }
+  }
+
   /**
    * Forward an outbound Broker event to `host-relay` while enforcing:
    * - Workspace-lane closed-schema triple validation (drops any frame with extra keys or invalid state)
-   * - Hard `<= 64 KiB` WS frame cap (auto-chunks oversize Owner-lane snapshots into `<= 48 KiB` chunks)
+   * - Delegated-lead lane isolation preserving session/grant ownership and local fence cutoff
+   * - Hard `<= 64 KiB` WS frame cap (auto-chunks oversize Owner/Delegated snapshots into `<= 48 KiB` chunks)
    * - Bounded `256 KiB` send queue and `<= 4` unacked chunks sliding window keyed by `(stream_id, chunk_index)`
    */
   handleBrokerOutboundEvent(event: BrokerOutboundEvent): void {
     if (event.lane === "control") {
+      if (event.frame.type === "fence_delegated_grant") {
+        this.recordFencedDelegatedSessionIds(event.frame.session_ids);
+      }
       if (this.dropFenceFramesForTest) {
+        return;
+      }
+      if (event.frame.type === "fence_delegated_grant") {
+        const serialized = JSON.stringify({
+          type: "fence_delegated_grant",
+          grant_id: event.frame.grant_id,
+          session_ids: event.frame.session_ids,
+          reason: event.frame.reason,
+        });
+        this.enqueueAndDrain(serialized, false);
         return;
       }
       // Exact cs-relay-v1 flat `fence_binding` schema accepted by `services/host-relay`.
@@ -587,6 +668,51 @@ export class RelayBridge {
     }
 
     const deviceId = this.deviceId ?? "00000000-0000-0000-0000-000000000000";
+
+    if (event.lane === "delegated_lead") {
+      const delegatedMeta: DelegatedQueueMeta = {
+        sessionId: event.frame.session_id,
+        verifiedUntilMs: event.frame.verified_until_ms,
+      };
+      // Drop any frame for a fenced or lease-expired delegated session before serializing/queuing.
+      if (!this.isDelegatedMetaSendable(delegatedMeta)) {
+        return;
+      }
+      const direct = JSON.stringify({
+        type: "DelegatedThreadDelta",
+        lane: "delegated_lead",
+        device_id: deviceId,
+        device_generation: this.deviceGeneration,
+        session_id: event.frame.session_id,
+        grant_id: event.frame.grant_id,
+        grant_epoch: event.frame.grant_epoch,
+        workspace_id: event.frame.workspace_id,
+        lead_principal_id: event.frame.lead_principal_id,
+        binding_id: event.frame.binding_id,
+        binding_epoch: event.frame.binding_epoch,
+        thread_id: event.frame.thread_id,
+        payload: event.frame,
+      });
+      if (Buffer.byteLength(direct, "utf8") <= MAX_WS_FRAME_BYTES) {
+        this.enqueueAndDrain(direct, false, undefined, delegatedMeta);
+        return;
+      }
+      this.enqueueChunkedDelegatedPayload({
+        deviceId,
+        deviceGeneration: this.deviceGeneration,
+        sessionId: event.frame.session_id,
+        grantId: event.frame.grant_id,
+        grantEpoch: event.frame.grant_epoch,
+        workspaceId: event.frame.workspace_id,
+        leadPrincipalId: event.frame.lead_principal_id,
+        bindingId: event.frame.binding_id,
+        bindingEpoch: event.frame.binding_epoch,
+        threadId: event.frame.thread_id,
+        verifiedUntilMs: event.frame.verified_until_ms,
+        innerJson: JSON.stringify(event.frame),
+      });
+      return;
+    }
 
     if (event.frame.type === "hello_ack") {
       const helloId =
@@ -695,21 +821,97 @@ export class RelayBridge {
     this.pumpPendingChunks();
   }
 
+  private enqueueChunkedDelegatedPayload(params: {
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+    readonly sessionId: string;
+    readonly grantId: string;
+    readonly grantEpoch: number;
+    readonly workspaceId: string;
+    readonly leadPrincipalId: string;
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly threadId: string;
+    readonly verifiedUntilMs: number;
+    readonly innerJson: string;
+  }): void {
+    const delegatedMeta: DelegatedQueueMeta = {
+      sessionId: params.sessionId,
+      verifiedUntilMs: params.verifiedUntilMs,
+    };
+    if (!this.isDelegatedMetaSendable(delegatedMeta)) {
+      return;
+    }
+    const streamId = randomUUID();
+    const chunks = encodeChunkedFrames({
+      chunkId: streamId,
+      bindingId: params.bindingId,
+      bindingEpoch: params.bindingEpoch,
+      payloadKind: "owner_envelope",
+      data: params.innerJson,
+    });
+    for (const chunk of chunks) {
+      const serialized = JSON.stringify({
+        type: "ChunkFrame",
+        lane: "delegated_lead",
+        device_id: params.deviceId,
+        device_generation: params.deviceGeneration,
+        session_id: params.sessionId,
+        grant_id: params.grantId,
+        grant_epoch: params.grantEpoch,
+        workspace_id: params.workspaceId,
+        lead_principal_id: params.leadPrincipalId,
+        binding_id: params.bindingId,
+        binding_epoch: params.bindingEpoch,
+        thread_id: params.threadId,
+        stream_id: chunk.chunk_id,
+        chunk_index: chunk.chunk_index,
+        chunk_total: chunk.total_chunks,
+        encoding: "base64",
+        payload: chunk.data_base64,
+      });
+      assertWsFrameWithinLimit(serialized);
+      if (this.pendingChunks.length >= this.maxPendingChunks) {
+        this.lastError = "Pending chunk stream ceiling exceeded.";
+        this.ws?.close(1008, "backpressure_chunk_stream_full");
+        return;
+      }
+      this.pendingChunks.push({
+        frame: serialized,
+        chunkKey: `${chunk.chunk_id}:${chunk.chunk_index}`,
+        delegated: delegatedMeta,
+      });
+    }
+    this.pumpPendingChunks();
+  }
+
   private pumpPendingChunks(): void {
     while (this.pendingChunks.length > 0 && this.sendQueue.unackedChunks < this.sendQueue.maxUnackedChunks) {
       const next = this.pendingChunks[0]!;
+      if (next.delegated && !this.isDelegatedMetaSendable(next.delegated)) {
+        this.pendingChunks.shift();
+        continue;
+      }
       const nextBytes = Buffer.byteLength(next.frame, "utf8");
       if (this.sendQueue.queuedBytes + nextBytes > this.sendQueue.maxQueueBytes) {
         break;
       }
       this.pendingChunks.shift();
-      this.enqueueAndDrain(next.frame, true, next.chunkKey);
+      this.enqueueAndDrain(next.frame, true, next.chunkKey, next.delegated);
     }
   }
 
-  private enqueueAndDrain(frame: string, isChunk: boolean, chunkKey?: string): void {
+  private enqueueAndDrain(
+    frame: string,
+    isChunk: boolean,
+    chunkKey?: string,
+    delegated?: DelegatedQueueMeta,
+  ): void {
+    if (delegated && !this.isDelegatedMetaSendable(delegated)) {
+      return;
+    }
     try {
-      this.sendQueue.enqueue(frame, isChunk, chunkKey);
+      this.sendQueue.enqueue(frame, isChunk, chunkKey, delegated);
       this.drainSendQueue();
     } catch (err) {
       if (err instanceof FramingLimitError) {
@@ -722,9 +924,10 @@ export class RelayBridge {
   }
 
   private drainSendQueue(): void {
+    this.purgeDelegatedQueues((meta) => !this.isDelegatedMetaSendable(meta));
     if (!this.ws || this.state !== "connected" || this.ws.readyState !== 1) return;
-    while (this.sendQueue.canSendNext()) {
-      const next = this.sendQueue.dequeueNext();
+    while (true) {
+      const next = this.sendQueue.dequeueNextChecked((meta) => this.isDelegatedMetaSendable(meta));
       if (!next) break;
       assertWsFrameWithinLimit(next);
       this.ws.send(next);
@@ -1025,6 +1228,9 @@ export class RelayBridge {
             : this.deviceId ?? "00000000-0000-0000-0000-000000000000";
         const deviceGeneration = typeof msg.device_generation === "number" ? msg.device_generation : this.deviceGeneration;
         try {
+          if (envelopeObj?.command_kind === "binding.bind") {
+            await this.refreshProducerTicketBestEffort();
+          }
           // Forward completely opaque to Host Broker (Bridge never decrypts secretRequest.respond).
           const ack = await this.broker.call<Record<string, unknown>>("dispatch_owner_command", {
             envelope,

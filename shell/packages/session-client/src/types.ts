@@ -60,6 +60,7 @@ export const OWNER_COMMAND_KINDS = [
   "secretRequest.respond",
   "provider.switch",
   "thread.launch",
+  "binding.bind",
   "worktree.create",
   "schedule.upsert",
   "schedule.toggle",
@@ -82,6 +83,7 @@ export function isOwnerCommandKind(value: unknown): value is OwnerCommandKind {
 export const DEVICE_SCOPED_COMMAND_KINDS: ReadonlySet<OwnerCommandKind> = Object.freeze(
   new Set<OwnerCommandKind>([
     "thread.launch",
+    "binding.bind",
     "worktree.create",
     "orchestration.subscribeThread",
     "orchestration.unsubscribeThread",
