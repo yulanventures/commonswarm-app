@@ -1,6 +1,8 @@
 import {
   ArrowUpIcon,
   CornerDownRightIcon,
+  ChevronDownIcon,
+  ShieldIcon,
   ImagePlusIcon,
   SquareIcon,
   XIcon,
@@ -26,7 +28,10 @@ import type {
   RunState,
   RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
-import { Button, ComposerSurface, Input } from "../kit/index.ts";
+import {
+  Button, ComposerControl, ComposerControlIcon, ComposerSurface, Input,
+  Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger,
+} from "../kit/index.ts";
 import {
   buildNextModelSelection,
   buildProviderSwitcherCatalog,
@@ -100,6 +105,35 @@ function filesFromTransfer(dt: DataTransfer | null | undefined): File[] {
     }
   }
   return out;
+}
+
+const modeLabels: Record<RuntimeMode, string> = {
+  "approval-required": "Ask permission",
+  "auto-accept-edits": "Accept edits",
+  auto: "Auto",
+  "full-access": "Full access",
+};
+
+function SettingMenu<T extends string>({ label, value, options, onSelect }: {
+  label: string;
+  value: T;
+  options: readonly T[];
+  onSelect: (value: T) => void;
+}) {
+  if (options.length === 0) return null;
+  return (
+    <MenuSub>
+      <MenuSubTrigger>
+        {label}
+        <span className="ms-auto ps-4 text-muted-foreground">{value}</span>
+      </MenuSubTrigger>
+      <MenuSubPopup>
+        <MenuRadioGroup value={value} onValueChange={onSelect}>
+          {options.map((option) => <MenuRadioItem key={option} value={option}>{option}</MenuRadioItem>)}
+        </MenuRadioGroup>
+      </MenuSubPopup>
+    </MenuSub>
+  );
 }
 
 export function AgentComposer({
@@ -215,6 +249,9 @@ export function AgentComposer({
   );
   const providerModels = catalog.modelsByProvider[catalog.activeProvider] ?? [];
 
+  const modelLabel = catalog.activeModel && catalog.activeModel !== "default"
+    ? catalog.activeModel : catalog.activeProvider || "Model";
+
   const isRunning = runState === "working";
   const blank = isBlankWhitespace(draft);
   const canSubmit = (!blank || stagedImages.length > 0) && !sending && uploadingLabel === null && (isLive || isOfflineBound);
@@ -287,6 +324,7 @@ export function AgentComposer({
         await onSteerTurn(text);
       } else {
         await onSendTurn(text, {
+          runtimeMode: catalog.activeRuntimeMode,
           ...(attachmentIds.length > 0 ? { attachments: attachmentIds } : {}),
         });
       }
@@ -618,92 +656,53 @@ export function AgentComposer({
                 <ImagePlusIcon className="size-4" aria-hidden="true" />
               </Button>
 
-              {catalog.providers.length > 0 ? (
-                <select
-                  aria-label="Provider"
-                  data-slot="agent-switcher-select"
-                  data-switcher="provider"
-                  value={catalog.activeProvider}
-                  disabled={!isLive || switching}
-                  onChange={(event) => void applyModelChange({ provider: event.currentTarget.value })}
+              <Menu>
+                <MenuTrigger
+                  render={<ComposerControl size="xs" />}
+                  aria-label="Model and execution settings"
+                  disabled={!isLive || switching || !catalog.activeProvider}
                 >
-                  {catalog.providers.map((provider) => (
-                    <option key={provider} value={provider}>
-                      {provider}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-
-              {providerModels.length > 0 ? (
-                <select
-                  aria-label="Model"
-                  data-slot="agent-switcher-select"
-                  data-switcher="model"
-                  value={catalog.activeModel}
-                  disabled={!isLive || switching}
-                  onChange={(event) => void applyModelChange({ model: event.currentTarget.value })}
-                >
-                  {providerModels.map((model) => (
-                    <option key={model} value={model}>
-                      {model}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-
-              <select
-                aria-label="Reasoning"
-                data-slot="agent-switcher-select"
-                data-switcher="reasoning"
-                value={catalog.activeReasoningEffort}
-                disabled={!isLive || switching || !catalog.activeProvider}
-                onChange={(event) =>
-                  void applyModelChange({ reasoningEffort: event.currentTarget.value })
-                }
-              >
-                {catalog.reasoningEfforts.map((effort) => (
-                  <option key={effort} value={effort}>
-                    {effort}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Runtime mode"
-                data-slot="agent-switcher-select"
-                data-switcher="runtime-mode"
-                value={catalog.activeRuntimeMode}
-                disabled={!isLive || switching || !catalog.activeProvider}
-                onChange={(event) =>
-                  void applyModelChange({ runtimeMode: event.currentTarget.value as RuntimeMode })
-                }
-              >
-                {catalog.runtimeModes.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Interaction mode"
-                data-slot="agent-switcher-select"
-                data-switcher="interaction-mode"
-                value={catalog.activeInteractionMode}
-                disabled={!isLive || switching || !catalog.activeProvider}
-                onChange={(event) =>
-                  void applyModelChange({
-                    interactionMode: event.currentTarget.value as InteractionMode,
-                  })
-                }
-              >
-                {catalog.interactionModes.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </select>
+                  <span className="max-w-36 truncate">{modelLabel}</span>
+                  <ComposerControlIcon icon={ChevronDownIcon} size="xs" />
+                </MenuTrigger>
+                <MenuPopup align="start" side="top">
+                  <SettingMenu
+                    label="Provider"
+                    value={catalog.activeProvider}
+                    options={catalog.providers}
+                    onSelect={(provider) => void applyModelChange({ provider })}
+                  />
+                  <SettingMenu
+                    label="Model"
+                    value={catalog.activeModel}
+                    options={providerModels}
+                    onSelect={(model) => void applyModelChange({ model })}
+                  />
+                  <SettingMenu
+                    label="Reasoning"
+                    value={catalog.activeReasoningEffort}
+                    options={catalog.reasoningEfforts}
+                    onSelect={(reasoningEffort) => void applyModelChange({ reasoningEffort })}
+                  />
+                  <SettingMenu
+                    label="Interaction mode"
+                    value={catalog.activeInteractionMode}
+                    options={catalog.interactionModes}
+                    onSelect={(interactionMode) => void applyModelChange({ interactionMode })}
+                  />
+                </MenuPopup>
+              </Menu>
+              <Menu>
+                <MenuTrigger render={<ComposerControl size="xs" />} disabled={!isLive || switching || !catalog.activeProvider} aria-label={`Permissions: ${catalog.activeRuntimeMode}`}>
+                  <ComposerControlIcon icon={ShieldIcon} size="xs" />
+                  <span>{modeLabels[catalog.activeRuntimeMode]}</span>
+                </MenuTrigger>
+                <MenuPopup align="start" side="top" aria-label="Permissions">
+                  <MenuRadioGroup value={catalog.activeRuntimeMode} onValueChange={(runtimeMode) => void applyModelChange({ runtimeMode })}>
+                    {catalog.runtimeModes.map((mode) => <MenuRadioItem key={mode} value={mode}>{modeLabels[mode]}</MenuRadioItem>)}
+                  </MenuRadioGroup>
+                </MenuPopup>
+              </Menu>
             </div>
 
             <div data-slot="agent-composer-actions">

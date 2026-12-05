@@ -1274,6 +1274,7 @@ const STATES: Record<string, () => ReactNode> = {
     activeFeed: { kind: "conversation", conversationId: "dm-builder" },
     signals: [SEED_STATE.signals[1]!, SEED_STATE.signals[7]!],
   }),
+  "agent-launch": () => <AgentThreadLiveCapture showLaunch />,
   "agent-thread-live": () => <AgentThreadLiveCapture />,
   "empty-channel": () => shell({ activeFeed: { kind: "channel", channelId: "ch-design" }, signals: [] }),
   waiting: () => shell({ section: "todos" }),

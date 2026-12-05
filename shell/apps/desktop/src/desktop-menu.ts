@@ -23,6 +23,7 @@ export interface BuildDesktopMenuOptions {
   readonly appName?: string;
   readonly platform?: NodeJS.Platform;
   readonly onCheckForUpdates: () => void;
+  readonly onConfigureHostRuntimeLimit?: () => void;
 }
 
 export function buildDesktopApplicationMenuTemplate(
@@ -35,6 +36,9 @@ export function buildDesktopApplicationMenuTemplate(
     click: () => options.onCheckForUpdates(),
   };
 
+  const hostSettings = options.onConfigureHostRuntimeLimit
+    ? [{ label: "Local Host Runtime Limit…", click: options.onConfigureHostRuntimeLimit }]
+    : [];
   if (platform === "darwin") {
     return [
       {
@@ -42,6 +46,7 @@ export function buildDesktopApplicationMenuTemplate(
         submenu: [
           { role: "about", label: `About ${appName}` },
           checkUpdatesItem,
+          ...hostSettings,
           { type: "separator" },
           { role: "services" },
           { type: "separator" },
@@ -95,7 +100,7 @@ export function buildDesktopApplicationMenuTemplate(
   return [
     {
       label: "File",
-      submenu: [{ role: "quit" }],
+      submenu: [...hostSettings, { role: "quit" }],
     },
     {
       label: "Edit",

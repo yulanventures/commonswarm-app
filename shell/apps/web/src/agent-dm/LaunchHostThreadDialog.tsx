@@ -7,6 +7,7 @@ import {
   type HostDeviceShellStoreState,
   type HostLaunchWorkspaceStrategy,
   type HostVcsRef,
+  type HostProjectSummary,
   type ModelSelection,
   type RemoteAgentLaunchRecord,
   type RuntimeMode,
@@ -25,6 +26,7 @@ import { buildProviderSwitcherCatalog, sanitizeDisplayText } from "./model.ts";
 
 export interface LaunchAndBindAgentSubmitInput {
   readonly agentName: string;
+  readonly channelIds: readonly string[];
   readonly projectId: string;
   readonly cwd: string | null;
   readonly workspaceStrategy: HostLaunchWorkspaceStrategy;
@@ -47,6 +49,9 @@ export interface LaunchHostThreadDialogProps {
   readonly devices?: readonly HostDeviceDescriptor[];
   /** Called when the user picks a different target host device. */
   readonly onSelectDeviceId?: (deviceId: string) => void;
+  readonly onPickProject?: () => Promise<{ projectId: string; workspaceRoot: string } | null>;
+  readonly workspaceName?: string;
+  readonly channels?: readonly { readonly channelId: string; readonly slug: string; readonly isGeneral?: boolean }[];
   readonly defaultProjectId?: string | null;
   readonly defaultModelSelection?: ModelSelection | null;
   readonly onLaunched: (threadId: string) => void | Promise<void>;
@@ -56,7 +61,7 @@ export interface LaunchHostThreadDialogProps {
   readonly onLaunchAndBindAgent?: (input: LaunchAndBindAgentSubmitInput) => Promise<void>;
   /** Persisted incomplete remote agent launches for this account, workspace, and device. */
   readonly pendingLaunches?: readonly RemoteAgentLaunchRecord[];
-  readonly onResumePendingLaunch?: (record: RemoteAgentLaunchRecord) => Promise<void>;
+  readonly onResumePendingLaunch?: (record: RemoteAgentLaunchRecord, finishWithoutRemainingChannels?: boolean) => Promise<void>;
   readonly onCleanupPendingLaunch?: (record: RemoteAgentLaunchRecord) => Promise<void>;
 }
 
@@ -68,6 +73,9 @@ export function LaunchHostThreadDialog({
   device,
   targetDeviceId,
   devices,
+  workspaceName,
+  onPickProject,
+  channels = [],
   onSelectDeviceId,
   defaultProjectId = null,
   defaultModelSelection = null,
@@ -78,7 +86,12 @@ export function LaunchHostThreadDialog({
   onResumePendingLaunch,
   onCleanupPendingLaunch,
 }: LaunchHostThreadDialogProps) {
-  const projects = hostShellState?.projects ?? [];
+  const [picked, setPicked] = useState<HostProjectSummary | null>(null);
+  const [picking, setPicking] = useState(false);
+  const projects = useMemo(() => {
+    const list = hostShellState?.projects ?? [];
+    return picked && !list.some((project) => project.projectId === picked.projectId) ? [...list, picked] : list;
+  }, [hostShellState?.projects, picked]);
   const catalog = useMemo(
     () =>
       buildProviderSwitcherCatalog(
@@ -94,6 +107,8 @@ export function LaunchHostThreadDialog({
 
   const canBindAsAgent = Boolean(onLaunchAndBindAgent);
   const [bindAsAgent, setBindAsAgent] = useState(defaultBindAsAgent && canBindAsAgent);
+  const [channelIds, setChannelIds] = useState<readonly string[]>([]);
+  const [edited, setEdited] = useState(false);
   const [agentName, setAgentName] = useState("");
   const [projectId, setProjectId] = useState("");
   const [strategy, setStrategy] = useState<"root" | "worktree">("root");
@@ -138,6 +153,10 @@ export function LaunchHostThreadDialog({
     if (!open) return;
     setBindAsAgent(defaultBindAsAgent && canBindAsAgent);
     setAgentName("");
+    setChannelIds([]);
+    setPicked(null);
+    setPicking(false);
+    setEdited(false);
     setStrategy("root");
     setBranch("");
     setStartFromOrigin(true);
@@ -169,16 +188,13 @@ export function LaunchHostThreadDialog({
       catalog.providers[0] ||
       hostShellState?.threads.find((t) => t.modelSelection?.provider)?.modelSelection?.provider ||
       "";
-    const fallbackModel =
-      projectDefaultSel?.model ||
-      catalog.activeModel ||
-      (fallbackProvider ? (catalog.modelsByProvider[fallbackProvider]?.[0] ?? "") : "");
-    setProvider((prev) => (prev && catalog.providers.includes(prev) ? prev : fallbackProvider));
+    const activeProvider = provider && catalog.providers.includes(provider) ? provider : fallbackProvider;
+    const models = catalog.modelsByProvider[activeProvider] ?? [];
+    setProvider(activeProvider);
     setModel((prev) => {
-      const activeProv = provider && catalog.providers.includes(provider) ? provider : fallbackProvider;
-      const modelsForProv = activeProv ? (catalog.modelsByProvider[activeProv] ?? []) : [];
-      if (prev && modelsForProv.includes(prev)) return prev;
-      return fallbackModel;
+      if (prev && models.includes(prev)) return prev;
+      if (projectDefaultSel?.provider === activeProvider && projectDefaultSel.model) return projectDefaultSel.model;
+      return models[0] ?? "";
     });
     setRuntimeMode((prev) => prev || catalog.activeRuntimeMode || "approval-required");
   }, [open, defaultProjectId, projects, catalog, hostShellState?.threads, projectId, provider]);
@@ -230,7 +246,7 @@ export function LaunchHostThreadDialog({
 
   const providerModels = provider ? (catalog.modelsByProvider[provider] ?? []) : [];
   const runtimeChoices = catalog.runtimeModes.length > 0 ? catalog.runtimeModes : RUNTIME_MODES;
-  const busy = submitting || pendingActionOpId !== null;
+  const busy = picking || submitting || pendingActionOpId !== null;
   const canSubmit =
     Boolean(hostShellStore && device && hostShellState?.device.deviceId === device.deviceId) &&
     Boolean(projectId) &&
@@ -239,12 +255,35 @@ export function LaunchHostThreadDialog({
     (!bindAsAgent || agentName.trim().length > 0) &&
     (strategy === "root" || (branch.trim().length > 0 && baseRef.trim().length > 0));
 
+  async function pickProject() {
+    if (!onPickProject || busy) return;
+    const gen = openGenRef.current;
+    setPicking(true);
+    setError(null);
+    try {
+      const choice = await onPickProject();
+      if (!mountedRef.current || gen !== openGenRef.current || !choice) return;
+      setPicked({ ...choice, title: choice.workspaceRoot, defaultBranch: null });
+      setProjectId(choice.projectId);
+      setBaseRef("");
+      setSelectedRepoPaths([]);
+      setEdited(true);
+    } catch (err) {
+      if (mountedRef.current && gen === openGenRef.current) {
+        setError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not open the project folder.");
+      }
+    } finally {
+      if (mountedRef.current && gen === openGenRef.current) setPicking(false);
+    }
+  }
+
   async function handleSubmit() {
     if (!canSubmit || !hostShellStore) return;
     const capturedOpenGen = openGenRef.current;
     const capturedStore = hostShellStore;
     const capturedHostSelectionGen = hostShellStore.getSelectionGeneration();
     setSubmitting(true);
+    setEdited(false);
     setError(null);
     try {
       const workspaceStrategy: HostLaunchWorkspaceStrategy =
@@ -263,6 +302,7 @@ export function LaunchHostThreadDialog({
       if (bindAsAgent && onLaunchAndBindAgent) {
         await onLaunchAndBindAgent({
           agentName: agentName.trim(),
+          channelIds: channelIds.filter((id) => channels.some((channel) => channel.channelId === id)),
           projectId,
           cwd: selectedProject?.workspaceRoot?.trim() || null,
           workspaceStrategy,
@@ -323,13 +363,13 @@ export function LaunchHostThreadDialog({
     }
   }
 
-  async function handleResumePending(record: RemoteAgentLaunchRecord) {
+  async function handleResumePending(record: RemoteAgentLaunchRecord, finishWithoutRemainingChannels = false) {
     if (busy || !onResumePendingLaunch) return;
     const capturedOpenGen = openGenRef.current;
     setPendingActionOpId(record.operationId);
     setError(null);
     try {
-      await onResumePendingLaunch(record);
+      await onResumePendingLaunch(record, finishWithoutRemainingChannels);
       if (!mountedRef.current || openGenRef.current !== capturedOpenGen) return;
       onOpenChange(false);
     } catch (err) {
@@ -368,12 +408,13 @@ export function LaunchHostThreadDialog({
     <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onOpenChange(false); else if (next) onOpenChange(true); }}>
       <DialogPopup aria-label={dialogHeading}>
         <DialogHeader>
-          <DialogTitle>{dialogHeading}</DialogTitle>
+          <DialogTitle>{bindAsAgent && workspaceName ? `New agent in ${workspaceName}` : dialogHeading}</DialogTitle>
         </DialogHeader>
         <DialogPanel>
           <form
             id="launch-host-thread-form"
             data-slot="host-launch-form"
+            onChange={() => { setError(null); setEdited(true); }}
             onSubmit={(event) => {
               event.preventDefault();
               void handleSubmit();
@@ -397,7 +438,7 @@ export function LaunchHostThreadDialog({
                         <span data-slot="host-launch-pending-stage">
                           {describeRemoteAgentLaunchStage(rec)}
                         </span>
-                        {rec.lastError ? (
+                        {rec.lastError && !(edited && !rec.threadId && rec.agentName === agentName.trim()) ? (
                           <span data-slot="host-launch-pending-err">
                             {sanitizeDisplayText(rec.lastError)}
                           </span>
@@ -416,7 +457,12 @@ export function LaunchHostThreadDialog({
                             {isActing ? "Resuming…" : "Resume"}
                           </Button>
                         ) : null}
-                        {onCleanupPendingLaunch ? (
+                        {rec.stage === "adding_channels" && onResumePendingLaunch ? (
+                          <Button tone="quiet" size="xs" type="button" disabled={busy}
+                            onClick={() => void handleResumePending(rec, true)}>
+                            Finish without remaining channels
+                          </Button>
+                        ) : onCleanupPendingLaunch ? (
                           <Button
                             tone="quiet"
                             size="xs"
@@ -452,7 +498,7 @@ export function LaunchHostThreadDialog({
               </select>
             ) : null}
 
-            {canBindAsAgent ? (
+            {canBindAsAgent && !defaultBindAsAgent ? (
               <label data-slot="host-launch-checkbox">
                 <input
                   type="checkbox"
@@ -477,45 +523,81 @@ export function LaunchHostThreadDialog({
               />
             ) : null}
 
-            <div data-slot="host-schedule-form-grid">
-              <select
-                aria-label="Project"
-                data-slot="host-schedule-select"
-                data-launch-project=""
-                value={projectId}
-                disabled={busy || projects.length === 0}
-                onChange={(event) => {
-                  const nextId = event.currentTarget.value;
-                  setProjectId(nextId);
-                  const nextProj = projects.find((p) => p.projectId === nextId);
-                  setBaseRef(nextProj?.defaultBranch ?? "");
-                  setSelectedRepoPaths(defaultRepoPathsForProject(nextProj));
-                }}
-              >
-                {projects.length === 0 ? (
-                  <option value="">
-                    {hostShellState?.hostOnline ? "No projects" : "Connecting…"}
-                  </option>
-                ) : null}
-                {projects.map((p) => (
-                  <option key={p.projectId} value={p.projectId}>
-                    {sanitizeDisplayText(p.title)}
-                  </option>
+            {bindAsAgent ? (
+              <fieldset data-slot="host-launch-repos">
+                <legend data-slot="host-launch-repos-legend">Channels</legend>
+                <label data-slot="host-launch-checkbox">
+                  <input type="checkbox" checked disabled /> #general
+                </label>
+                {channels.filter((channel) => !channel.isGeneral).map((channel) => (
+                  <label data-slot="host-launch-checkbox" key={channel.channelId}>
+                    <input
+                      type="checkbox"
+                      checked={channelIds.includes(channel.channelId)}
+                      disabled={busy}
+                      onChange={(event) => {
+                        const checked = event.currentTarget.checked;
+                        setChannelIds((ids) => checked
+                          ? [...ids, channel.channelId]
+                          : ids.filter((id) => id !== channel.channelId));
+                      }}
+                    />
+                    #{channel.slug}
+                  </label>
                 ))}
-              </select>
+              </fieldset>
+            ) : null}
 
-              <select
-                aria-label="Workspace"
-                data-slot="host-schedule-select"
-                data-launch-strategy=""
-                value={strategy}
-                disabled={busy}
-                onChange={(event) => setStrategy(event.currentTarget.value === "worktree" ? "worktree" : "root")}
-              >
-                <option value="root">Project root</option>
-                <option value="worktree">New worktree</option>
-              </select>
+            <div data-slot="host-schedule-form-grid">
+              <label data-slot="host-launch-field">
+                Project / folder
+                <select
+                  aria-label="Project / folder"
+                  data-slot="host-schedule-select"
+                  data-launch-project=""
+                  value={projectId}
+                  disabled={busy || projects.length === 0}
+                  onChange={(event) => {
+                    const nextId = event.currentTarget.value;
+                    setProjectId(nextId);
+                    const nextProj = projects.find((p) => p.projectId === nextId);
+                    setBaseRef(nextProj?.defaultBranch ?? "");
+                    setSelectedRepoPaths(defaultRepoPathsForProject(nextProj));
+                  }}
+                >
+                  {projects.length === 0 ? (
+                    <option value="">
+                      {hostShellState?.hostOnline ? "No projects" : "Connecting…"}
+                    </option>
+                  ) : null}
+                  {projects.map((p) => (
+                    <option key={p.projectId} value={p.projectId}>
+                      {sanitizeDisplayText(p.workspaceRoot || p.title)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label data-slot="host-launch-field">
+                Checkout
+                <select
+                  aria-label="Checkout"
+                  data-slot="host-schedule-select"
+                  data-launch-strategy=""
+                  value={strategy}
+                  disabled={busy}
+                  onChange={(event) => setStrategy(event.currentTarget.value === "worktree" ? "worktree" : "root")}
+                >
+                  <option value="root">Project root</option>
+                  <option value="worktree">New worktree</option>
+                </select>
+              </label>
             </div>
+
+            {onPickProject ? (
+              <Button size="xs" tone="quiet" type="button" disabled={busy} onClick={() => void pickProject()}>
+                Choose a folder…
+              </Button>
+            ) : null}
 
             {strategy === "worktree" ? (
               <div data-slot="host-schedule-form-grid">
@@ -602,54 +684,63 @@ export function LaunchHostThreadDialog({
 
             <div data-slot="host-schedule-form-grid">
               {catalog.providers.length > 0 ? (
-                <select
-                  aria-label="Provider"
-                  data-slot="host-schedule-select"
-                  value={provider}
-                  disabled={busy}
-                  onChange={(event) => {
-                    const nextProv = event.currentTarget.value;
-                    setProvider(nextProv);
-                    setModel(catalog.modelsByProvider[nextProv]?.[0] ?? "");
-                  }}
-                >
-                  {catalog.providers.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
-                  ))}
-                </select>
+                <label data-slot="host-launch-field">
+                  Provider
+                  <select
+                    aria-label="Provider"
+                    data-slot="host-schedule-select"
+                    value={provider}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const nextProv = event.currentTarget.value;
+                      setProvider(nextProv);
+                      setModel(catalog.modelsByProvider[nextProv]?.[0] ?? "");
+                    }}
+                  >
+                    {catalog.providers.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               ) : null}
 
               {providerModels.length > 0 ? (
+                <label data-slot="host-launch-field">
+                  Model
+                  <select
+                    aria-label="Model"
+                    data-slot="host-schedule-select"
+                    value={model}
+                    disabled={busy}
+                    onChange={(event) => setModel(event.currentTarget.value)}
+                  >
+                    {providerModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+
+              <label data-slot="host-launch-field">
+                Runtime mode
                 <select
-                  aria-label="Model"
+                  aria-label="Runtime mode"
                   data-slot="host-schedule-select"
-                  value={model}
+                  value={runtimeMode}
                   disabled={busy}
-                  onChange={(event) => setModel(event.currentTarget.value)}
+                  onChange={(event) => setRuntimeMode(event.currentTarget.value as RuntimeMode)}
                 >
-                  {providerModels.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
+                  {runtimeChoices.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {mode}
                     </option>
                   ))}
                 </select>
-              ) : null}
-
-              <select
-                aria-label="Runtime mode"
-                data-slot="host-schedule-select"
-                value={runtimeMode}
-                disabled={busy}
-                onChange={(event) => setRuntimeMode(event.currentTarget.value as RuntimeMode)}
-              >
-                {runtimeChoices.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </select>
+              </label>
             </div>
 
             {!bindAsAgent ? (

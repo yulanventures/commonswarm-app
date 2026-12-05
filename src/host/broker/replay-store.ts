@@ -23,6 +23,7 @@
 import { chmodSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isRuntimeMode, type RuntimeMode } from "../engine-adapter/types.js";
 import { constantTimeEqualHex } from "./crypto.js";
 import { ensureBrokerStateDir } from "./policy.js";
 
@@ -116,6 +117,7 @@ export interface StoredLaunchAuthorization {
   readonly canonicalCwd: string;
   readonly workspaceStrategyType: "root" | "existing_worktree" | "worktree";
   readonly verifiedRepoPaths: readonly string[];
+  readonly ownerRuntimeMode?: RuntimeMode;
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
   readonly reservedByCommandId: string | null;
@@ -149,6 +151,7 @@ interface LaunchAuthorizationRow {
   readonly canonical_cwd: string;
   readonly workspace_strategy_type: string;
   readonly verified_repo_paths_json: string;
+  readonly owner_runtime_mode: string | null;
   readonly created_at_ms: number;
   readonly expires_at_ms: number;
   readonly reserved_by_command_id: string | null;
@@ -228,6 +231,7 @@ export class BrokerReplayStore {
         canonical_cwd TEXT NOT NULL,
         workspace_strategy_type TEXT NOT NULL,
         verified_repo_paths_json TEXT NOT NULL,
+        owner_runtime_mode TEXT,
         created_at_ms INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL,
         reserved_by_command_id TEXT,
@@ -275,6 +279,9 @@ export class BrokerReplayStore {
       .prepare("PRAGMA table_info(pending_launch_authorizations)")
       .all() as Array<{ name?: string }>;
     const existing = new Set(columns.map((c) => c.name));
+    if (!existing.has("owner_runtime_mode")) {
+      this.db.exec("ALTER TABLE pending_launch_authorizations ADD COLUMN owner_runtime_mode TEXT");
+    }
     if (!existing.has("reserved_by_command_id")) {
       this.db.exec("ALTER TABLE pending_launch_authorizations ADD COLUMN reserved_by_command_id TEXT");
     }
@@ -957,6 +964,7 @@ export class BrokerReplayStore {
       canonicalCwd: row.canonical_cwd,
       workspaceStrategyType: strategyType,
       verifiedRepoPaths: repos,
+      ...(isRuntimeMode(row.owner_runtime_mode) ? { ownerRuntimeMode: row.owner_runtime_mode } : {}),
       createdAtMs: row.created_at_ms,
       expiresAtMs: row.expires_at_ms,
       reservedByCommandId: row.reserved_by_command_id ?? null,
@@ -1029,9 +1037,9 @@ export class BrokerReplayStore {
         .prepare(
           `INSERT INTO pending_launch_authorizations (
              launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
-             project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+             project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json, owner_runtime_mode,
              created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`,
         )
         .run(
           record.launchToken,
@@ -1044,6 +1052,7 @@ export class BrokerReplayStore {
           record.canonicalCwd,
           record.workspaceStrategyType,
           JSON.stringify(record.verifiedRepoPaths),
+          record.ownerRuntimeMode ?? null,
           record.createdAtMs,
           record.expiresAtMs,
         );
@@ -1080,7 +1089,7 @@ export class BrokerReplayStore {
     const row = this.db
       .prepare(
         `SELECT launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
-                project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+                project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json, owner_runtime_mode,
                 created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
            FROM pending_launch_authorizations
           WHERE launch_token = ?`,
@@ -1116,7 +1125,7 @@ export class BrokerReplayStore {
       const row = this.db
         .prepare(
           `SELECT launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
-                  project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+                  project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json, owner_runtime_mode,
                   created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
              FROM pending_launch_authorizations
             WHERE launch_token = ?`,
@@ -1262,7 +1271,7 @@ export class BrokerReplayStore {
       const row = this.db
         .prepare(
           `SELECT launch_token, thread_id, owner_key_id, device_generation, launch_command_id,
-                  project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json,
+                  project_id, provider, canonical_cwd, workspace_strategy_type, verified_repo_paths_json, owner_runtime_mode,
                   created_at_ms, expires_at_ms, reserved_by_command_id, reserved_binding_id, consumed_by_command_id, consumed_at_ms
              FROM pending_launch_authorizations
             WHERE launch_token = ?`,

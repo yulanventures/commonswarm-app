@@ -219,6 +219,10 @@ test("agentStatusIndicator maps every live state truthfully without faking live 
     detail: "Access suspended",
   });
 
+  // A directly connected host can serve owner turns even after the cloud listener key ended.
+  assert.equal(agentStatusIndicator(OVERVIEW, id(3), NOW, CLOCK, undefined, null, "ready")?.inlineLabel, "Online");
+  assert.equal(agentStatusIndicator(OVERVIEW, id(4), NOW, CLOCK, undefined, null, "ready")?.kind, "paused");
+
   // Waiting: coral diamond + Waiting inline + waiting since & unseen count.
   assert.deepEqual(agentStatusIndicator(OVERVIEW, id(5), NOW, CLOCK), {
     kind: "waiting",

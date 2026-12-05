@@ -77,7 +77,7 @@ test("remote agent launch persists before first mutation, resumes across restart
       assert.equal(persistedBefore[0]!.launchCommandId, opts.commandId);
       launchCalls.push(opts);
       if (failAt === "launch") {
-        throw new Error("network timeout after thread.launch");
+        throw new SessionClientError("host_offline", "network timeout after thread.launch");
       }
       return {
         threadId: "thr-1",
@@ -137,7 +137,14 @@ test("remote agent launch persists before first mutation, resumes across restart
   assert.equal(records[0]!.cloudBound, false);
   const opId = records[0]!.operationId;
   const firstLaunchCmdId = records[0]!.launchCommandId;
+  await assert.rejects(executeOrResumeRemoteAgentLaunch({ ...baseInput, provider: "antigravity" }), /Resume it/);
+  assert.equal(launchCalls.length, 1, "Changed settings cannot duplicate an unacknowledged launch");
 
+  // A later settings refusal happens before resend and cannot settle the earlier missing acknowledgement.
+  await assert.rejects(executeOrResumeRemoteAgentLaunch({ ...baseInput, hostPort: {
+    ...hostPort, launchThread: async () => { throw new SessionClientError("invalid_request", "Provider setup unavailable"); },
+  } }), /setup unavailable/);
+  await assert.rejects(executeOrResumeRemoteAgentLaunch({ ...baseInput, provider: "antigravity" }), /Resume it/);
   // Attempt 2 (simulated restart/retry): thread.launch succeeds with SAME launchCommandId, fails on seat
   failAt = "seat";
   await assert.rejects(() => executeOrResumeRemoteAgentLaunch(baseInput), /create_agent_principal/);
@@ -432,3 +439,56 @@ test("journal enforces 16-entry cap, 24h TTL, mid-flight account fence, and sign
   clearAllRemoteAgentLaunchJournals(storage);
   assert.equal(storage.length, 0);
 });
+
+for (const finishWithoutChannels of [true, false]) {
+  test(`editing a rejected launch replaces its command and can ${finishWithoutChannels ? "skip unavailable" : "retry"} channels after binding`, async () => {
+    const storage = new MemoryRemoteAgentLaunchStorage();
+    const pinned = makePinned(USER_A, { current: true });
+    const launches: LaunchHostThreadOptions[] = [];
+    const channelIds = [crypto.randomUUID(), crypto.randomUUID()];
+    const admissions: { id: string; commandId: string }[] = [];
+    let bound = 0;
+    const hostPort: RemoteAgentLaunchHostPort = {
+      async launchThread(opts) {
+        launches.push(opts);
+        if (opts.provider === "antigravity") {
+          if (finishWithoutChannels) throw new SessionClientError("invalid_request", "Local provider is disabled");
+          throw new SessionClientError("command_rejected", "Provider instance is disabled", 502, "OrchestrationV2ThreadLaunchError");
+        }
+        return { threadId: "updated", launchAuthToken: "f".repeat(64), launchAuthExpiresAt: null, cwd: "/repo",
+          ack: { ok: true, commandId: opts.commandId!, ack: {} } };
+      },
+      async bindLaunchedThread(opts) {
+        bound++;
+        return { ok: true, commandId: opts.commandId!, ack: {} };
+      },
+    };
+    const commandPort: RemoteAgentLaunchCommandPort = {
+      async command(_p, { commandId, command }) {
+        if (command.kind === "create_agent_principal") return { principal_id: PRINCIPAL_A };
+        if (command.kind === "bind_agent_thread") return { binding: { binding_id: command.binding_id, binding_epoch: 1 } };
+        assert.equal(command.kind, "channel_member_add");
+        admissions.push({ id: String(command.channel_id), commandId });
+        if (admissions.length === 2) throw new Error("channel response lost");
+        return {};
+      },
+    };
+    const base = { storage, pinned, hostPort, commandPort, originHash: ORIGIN_HASH, workspaceId: WS_A,
+      deviceId: DEVICE_A, deviceGeneration: 1, agentName: "Builder", projectId: "proj", channelIds };
+    await assert.rejects(executeOrResumeRemoteAgentLaunch({ ...base, provider: "antigravity" }), /disabled/);
+    const updated = { ...base, provider: "codex", model: "updated-model", runtimeMode: "full-access" as const, prompt: "Hi" };
+    await assert.rejects(executeOrResumeRemoteAgentLaunch(updated), /channel response lost/);
+    assert.notEqual(launches[0]!.commandId, launches[1]!.commandId);
+    assert.deepEqual([launches[1]!.provider, launches[1]!.model, launches[1]!.runtimeMode, launches[1]!.prompt],
+      ["codex", "updated-model", "full-access", "Hi"]);
+    const pending = listRemoteAgentLaunchRecords(storage, { originHash: ORIGIN_HASH, userId: USER_A, deviceId: DEVICE_A });
+    assert.equal(pending[0]!.stage, "adding_channels");
+    const result = await executeOrResumeRemoteAgentLaunch({ ...updated, resumeOperationId: pending[0]!.operationId,
+      finishWithoutRemainingChannels: finishWithoutChannels });
+    assert.equal(result.principalId, PRINCIPAL_A);
+    assert.equal(launches.length, 2);
+    assert.equal(bound, 1);
+    assert.deepEqual(admissions.map((x) => x.id), finishWithoutChannels ? channelIds : [...channelIds, channelIds[1]]);
+    if (!finishWithoutChannels) assert.equal(admissions[1]!.commandId, admissions[2]!.commandId);
+  });
+}

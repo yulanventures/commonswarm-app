@@ -57,6 +57,9 @@ export {
   MenuRadioGroup,
   MenuRadioItem,
   MenuSeparator,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
   MenuShortcut,
   MenuTrigger,
 } from "~/components/ui/menu";
@@ -102,6 +105,7 @@ export {
   type ResolvedDetailPaneConfig,
 } from "./detail-pane-width.ts";
 // Chat pieces mirrored from upstream.
+export { ComposerControl, ComposerControlIcon } from "~/components/chat/ComposerControl";
 export { ComposerSurface, composerMainSurfaceClassName } from "./composer-surface.tsx";
 export { TimelineSystemDivider } from "~/components/chat/TimelineSystemDivider";
 export { splitMarkdownBlocks } from "~/components/chat/markdownStreamBlocks";

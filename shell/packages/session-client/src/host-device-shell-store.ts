@@ -153,6 +153,7 @@ export interface HostDeviceShellStoreState {
 }
 
 export interface HostDeviceShellStoreOptions {
+  readonly prepareProvider?: (deviceId: string, projectId: string, provider: string) => Promise<void>;
   readonly apiUrl: string;
   readonly anonKey: string;
   readonly relayUrl?: string;
@@ -309,6 +310,7 @@ function extractCreatedThreadIdFromAck(ack: Readonly<Record<string, unknown>>): 
 }
 
 export class HostDeviceShellStore {
+  private readonly prepareProvider: HostDeviceShellStoreOptions["prepareProvider"];
   private readonly pinned: PinnedAccountContext;
   private readonly expectedWorkspaceId: string | null | undefined;
   private readonly controlKeyStore: ControlKeyStore;
@@ -339,6 +341,7 @@ export class HostDeviceShellStore {
   private disposed = false;
 
   constructor(options: HostDeviceShellStoreOptions) {
+    this.prepareProvider = options.prepareProvider;
     this.pinned = options.pinned;
     this.expectedWorkspaceId =
       options.expectedWorkspaceId !== undefined
@@ -1938,12 +1941,9 @@ export class HostDeviceShellStore {
       this.state.modelSelection?.provider?.trim() ||
       projectThread?.modelSelection?.provider?.trim() ||
       undefined;
-    const resolvedModel =
-      opts.model?.trim() ||
-      matchedProject?.defaultModelSelection?.model?.trim() ||
-      this.state.modelSelection?.model?.trim() ||
-      projectThread?.modelSelection?.model?.trim() ||
-      undefined;
+    const matchingSelection = [matchedProject?.defaultModelSelection, this.state.modelSelection, projectThread?.modelSelection]
+      .find((selection) => selection?.provider === resolvedProvider && selection?.model?.trim());
+    const resolvedModel = opts.model?.trim() || matchingSelection?.model.trim();
 
     const sanitizeRepositories = (
       repos: ReadonlyArray<{ readonly path: string }> | undefined,
@@ -2024,6 +2024,16 @@ export class HostDeviceShellStore {
         )
       : undefined;
 
+    if (resolvedProvider && this.prepareProvider) {
+      this.assertPinnedCurrent();
+      try {
+        await this.prepareProvider(this.state.device.deviceId, opts.projectId, resolvedProvider);
+      } catch (err) {
+        // No launch command has been signed. The journal can accept edited launch settings.
+        throw new SessionClientError("invalid_request", err instanceof Error ? err.message : "Could not configure the provider.");
+      }
+      this.assertPinnedCurrent();
+    }
     const expectedSelectionGen = this.selectionGeneration;
     const ack = await this.sendSignedDeviceCommand(
       "thread.launch",
@@ -2032,7 +2042,7 @@ export class HostDeviceShellStore {
         ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
         workspace_strategy: workspaceStrategy,
         ...(opts.title ? { title: opts.title } : {}),
-        ...(opts.runtimeMode ? { runtime_mode: opts.runtimeMode } : {}),
+        ...(opts.runtimeMode ? { runtime_mode: opts.runtimeMode, require_runtime_mode: true } : {}),
         ...(resolvedProvider ? { provider: resolvedProvider } : {}),
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(encodedOptions ? { options: encodedOptions } : {}),

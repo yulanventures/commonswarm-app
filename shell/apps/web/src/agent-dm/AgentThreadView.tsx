@@ -447,6 +447,7 @@ export function AgentThreadView({
     return switcherThreads.find((t) => t.threadId === targetId) ?? null;
   }, [viewingExternalHostThread, selectedHostThreadId, inboxThreadId, switcherThreads]);
 
+  const currentModel = state.modelSelection ?? activeSwitcherThread?.modelSelection ?? null;
   const isLive = hostThreadAligned && canSendLiveOwnerAction(state);
   const isOfflineBound = hostThreadAligned && state.mode === "offline_bound";
   const presentation = resolveAgentThreadPresentation({
@@ -1366,7 +1367,7 @@ export function AgentThreadView({
           runState={state.runState}
           isLive={isLive}
           isOfflineBound={isOfflineBound}
-          modelSelection={state.modelSelection}
+          modelSelection={currentModel}
           device={device ?? state.device}
           hostThreads={hostShellState?.threads}
           hostProjects={hostShellState?.projects}
@@ -1387,13 +1388,14 @@ export function AgentThreadView({
           }
           onSendTurn={handleSendTurn}
           onSteerTurn={async (text) => {
+            const options = currentModel ? { runtimeMode: currentModel.runtimeMode } : {};
             if (externalTargetThreadId && hostShellStore) {
               if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) {
                 throw new SessionClientError("invalid_request", "Thread switch in progress.", 409);
               }
-              await hostShellStore.steerTurn(text, { threadId: externalTargetThreadId });
+              await hostShellStore.steerTurn(text, { threadId: externalTargetThreadId, ...options });
             } else {
-              await store.steerTurn(text);
+              await store.steerTurn(text, options);
             }
           }}
           onInterruptTurn={async () => {

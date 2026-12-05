@@ -24,6 +24,7 @@
     }
   ],
   "mirrored": {
+    "apps/web/src/components/chat/ComposerControl.tsx": "9c1e92d93641fe72f955127a8059c65161a55060",
     "apps/web/src/components/chat/ComposerSurface.tsx": "e37c50aae1e90c160928e8a0a499f7efabc3e866",
     "apps/web/src/components/chat/markdownFragments.ts": "1ed7da16ebf96ca93f9fe04c50e1c8585a310ec1",
     "apps/web/src/components/chat/markdownHast.logic.ts": "84cce71928a10531d458ac30384acd13cfc7bb9c",

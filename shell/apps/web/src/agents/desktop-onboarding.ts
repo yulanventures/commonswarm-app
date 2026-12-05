@@ -82,9 +82,11 @@ export interface DesktopOnboardingBridgeLike {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatusSnapshot) => void): () => void;
+  enableLocalProvider?(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopOnboardingIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<
     DesktopOnboardingIpcResult<{ readonly providers: readonly DetectedLocalProviderInfo[] }>
   >;
+  pickLocalProject?(input: { context: DesktopAuthoritativeClaim; deviceId: string }): Promise<DesktopOnboardingIpcResult<{ projectId: string; workspaceRoot: string } | null>>;
   setupLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly label?: string;

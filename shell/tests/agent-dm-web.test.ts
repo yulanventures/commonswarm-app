@@ -609,6 +609,9 @@ test("buildProviderSwitcherCatalog and buildNextModelSelection preserve active s
   const switchedProvider = buildNextModelSelection(current, { provider: "antigravity" }, catalog);
   assert.equal(switchedProvider.provider, "antigravity");
   assert.equal(switchedProvider.model, "gemini-4-neon");
+  assert.equal(buildNextModelSelection(current, { provider: "antigravity" }, {
+    ...catalog, modelsByProvider: {},
+  }).model, "default");
   assert.equal(switchedProvider.options?.keepFlag, true);
 
   const clearedEffort = buildNextModelSelection(current, { reasoningEffort: "default", interactionMode: "plan" }, catalog);

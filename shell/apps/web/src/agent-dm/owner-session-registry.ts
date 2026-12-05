@@ -65,6 +65,7 @@ export interface OwnerSessionRegistrySnapshot {
 }
 
 export interface OwnerSessionRegistryOptions {
+  readonly prepareProvider?: HostDeviceShellStoreOptions["prepareProvider"];
   readonly apiUrl: string;
   readonly anonKey: string;
   readonly relayUrl?: string;
@@ -666,6 +667,7 @@ export class OwnerSessionRegistry {
     initialThreadId?: string | null,
   ): HostDeviceShellStore {
     const shellOptions: HostDeviceShellStoreOptions = {
+      ...(this.options.prepareProvider ? { prepareProvider: this.options.prepareProvider } : {}),
       apiUrl: this.options.apiUrl,
       anonKey: this.options.anonKey,
       ...(this.options.relayUrl ? { relayUrl: this.options.relayUrl } : {}),

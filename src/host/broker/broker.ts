@@ -19,6 +19,7 @@
  * - Immediately cuts off locally removed bindings even if a compromised Bridge drops the
  *   outbound `fence_binding` frame.
  */
+import { readDesktopProjectFolder } from "./desktop-project-folders.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -952,8 +953,8 @@ export class HostBroker {
 
   updateLocalPolicy(nextPolicy: HostPolicy): HostPolicy {
     const validated = validateHostPolicy(nextPolicy);
+    writePrivateBrokerJsonSync(join(this.stateDir, "policy.json"), validated);
     this.policy = validated;
-    writePrivateBrokerJsonSync(join(this.stateDir, "policy.json"), this.policy);
     this.engineAdapter.setPolicyGates({
       allowRemoteProviderManage: this.policy.allow_remote_provider_manage,
     });
@@ -3733,6 +3734,12 @@ export class HostBroker {
     }
   }
 
+  private ownerRuntimeCeiling(binding: LocalBindingRecord): RuntimeMode {
+    const seatMode = this.policy.seat_policies[binding.principal_id]?.max_runtime_mode
+      ?? binding.owner_launch_runtime_mode ?? "approval-required";
+    return minRuntimeMode(seatMode, this.policy.max_runtime_mode);
+  }
+
   private resolveTargetThreadContext(
     payload: Record<string, unknown>,
     bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null,
@@ -3766,12 +3773,11 @@ export class HostBroker {
           403,
         );
       }
-      const seatPolicy = getEffectiveSeatPolicy(this.policy, bindingContext.local.principal_id);
       return {
         engineThreadId: boundThreadId,
         state: bindingContext.state,
         local: bindingContext.local,
-        maxRuntimeMode: minRuntimeMode(seatPolicy.max_runtime_mode, this.policy.max_runtime_mode),
+        maxRuntimeMode: this.ownerRuntimeCeiling(bindingContext.local),
       };
     }
 
@@ -3786,14 +3792,11 @@ export class HostBroker {
       throw new HostBrokerError("missing_thread_id", "Device-scoped thread command requires thread_id.", 400);
     }
     const matchedLocal = this.findLocalBindingsByEngineThreadId(threadId)[0] ?? null;
-    const seatMax = matchedLocal
-      ? getEffectiveSeatPolicy(this.policy, matchedLocal.principal_id).max_runtime_mode
-      : this.policy.max_runtime_mode;
     return {
       engineThreadId: threadId,
       state: this.getOrCreateDeviceThreadState(threadId),
       local: matchedLocal,
-      maxRuntimeMode: minRuntimeMode(seatMax, this.policy.max_runtime_mode),
+      maxRuntimeMode: matchedLocal ? this.ownerRuntimeCeiling(matchedLocal) : this.policy.max_runtime_mode,
     };
   }
 
@@ -4215,12 +4218,17 @@ export class HostBroker {
     bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null,
     localWorkspace?: string,
   ): Promise<Record<string, unknown>> {
-    const resolveLaunchPath = (path: string) => {
+    const resolveLaunchPath = (path: string, projectId = envelope.command_kind === "binding.bind" ? payload.engine_project_id : payload.project_id) => {
       if (localWorkspace && !this.policy.allowed_workspace_roots.length &&
           realpathSync(localWorkspace) === localWorkspace) {
+        const root = typeof projectId === "string" && readDesktopProjectFolder(this.stateDir, {
+          ownerUserId: this.ownerUserId,
+          deviceId: this.identity.deviceId,
+          deviceGeneration: this.identity.deviceGeneration,
+        }, projectId);
         return resolveAllowedWorkspacePath({
           candidatePath: path,
-          devicePolicy: { ...this.policy, allowed_workspace_roots: [localWorkspace] },
+          devicePolicy: { ...this.policy, allowed_workspace_roots: root ? [root] : [localWorkspace] },
         });
       }
       return this.resolveWorkspacePathOrThrow(path);
@@ -4343,7 +4351,10 @@ export class HostBroker {
           if (typeof params.cwd !== "string" || params.cwd.trim().length === 0) {
             throw new HostBrokerError("invalid_workspace_path", "vcs.listRefs cwd must be a valid path string.", 400);
           }
-          params.cwd = this.resolveWorkspacePathOrThrow(params.cwd);
+          const projects = this.shellState.lastShellSnapshot?.projects;
+          const project = Array.isArray(projects)
+            ? projects.map(asRecord).find((p) => p?.workspaceRoot === params.cwd) : undefined;
+          params.cwd = resolveLaunchPath(params.cwd, project?.id);
         }
         if (method === "orchestration.getWorktreeThreadIds" && params.worktreePath !== undefined) {
           if (typeof params.worktreePath !== "string" || params.worktreePath.trim().length === 0) {
@@ -4744,6 +4755,17 @@ export class HostBroker {
           : "approval-required";
         const effectiveMode = minRuntimeMode(requestedMode, this.policy.max_runtime_mode);
 
+        if (payload.require_runtime_mode === true && requestedMode !== effectiveMode) {
+          const instructions = localWorkspace
+            ? "To change the limit, open Local Host Runtime Limit in the desktop app menu."
+            : "To change the limit, update max_runtime_mode in the target host's policy.json and restart the host.";
+          throw new HostBrokerError(
+            "runtime_mode_exceeds_policy",
+            `This host allows up to ${effectiveMode}. ${instructions}`,
+            403,
+          );
+        }
+
         let workspaceStrategy:
           | { readonly type: "root"; readonly branch?: string }
           | { readonly type: "existing_worktree"; readonly worktreePath: string; readonly branch?: string }
@@ -4900,6 +4922,7 @@ export class HostBroker {
               canonicalCwd,
               workspaceStrategyType: workspaceStrategy?.type ?? "root",
               verifiedRepoPaths,
+              ownerRuntimeMode: effectiveMode,
               createdAtMs,
               expiresAtMs,
             });
@@ -5242,6 +5265,7 @@ export class HostBroker {
           wake_thread_mode: "inbox",
           workspace_root: canonicalWorkspaceRoot,
           provider: authoritativeProvider,
+          ...(preAuth.ownerRuntimeMode && { owner_launch_runtime_mode: preAuth.ownerRuntimeMode }),
           inbound_policy: "owner_only",
         });
 
@@ -5257,6 +5281,7 @@ export class HostBroker {
           existing.engine_thread_id === candidateBinding.engine_thread_id &&
           resolveLocalBindingWakeThreadMode(existing) === resolveLocalBindingWakeThreadMode(candidateBinding) &&
           (existing.workspace_root ?? null) === (candidateBinding.workspace_root ?? null) &&
+          existing.owner_launch_runtime_mode === candidateBinding.owner_launch_runtime_mode &&
           existing.provider === candidateBinding.provider &&
           existing.inbound_policy === candidateBinding.inbound_policy;
 
@@ -7931,6 +7956,9 @@ export class HostBroker {
               403,
             );
           }
+          if (candidate.owner_launch_runtime_mode !== undefined) {
+            throw new HostBrokerError("delegated_policy_change_forbidden", "Only owner launches can set a binding's owner runtime mode.", 403);
+          }
           if (candidate.inbound_policy !== "owner_only") {
             throw new HostBrokerError(
               "delegated_policy_change_forbidden",
@@ -7975,6 +8003,8 @@ export class HostBroker {
           const next = validateLocalBindingRecord({
             ...existing,
             ...rawUpdates,
+            // The owner's launch consent applies only to the original binding.
+            owner_launch_runtime_mode: undefined,
             binding_id: existing.binding_id,
             workspace_id: existing.workspace_id,
             principal_id: existing.principal_id,

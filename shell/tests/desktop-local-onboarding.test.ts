@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -28,6 +28,8 @@ import {
 } from "../apps/web/src/agents/desktop-onboarding.ts";
 import { CloudTransportAdapter } from "../packages/cloud-transport/src/index.ts";
 import { MemoryControlKeyStore, resolveControlKeyScope } from "../packages/session-client/src/index.ts";
+import { createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.ts";
+import type { EngineTransport } from "../../src/host/engine-adapter/client.ts";
 import { generateHostDeviceIdentity } from "../../src/host/broker/crypto.ts";
 import { deriveHostIdentityFingerprints } from "../../src/host/cli/fingerprints.ts";
 
@@ -1227,4 +1229,99 @@ test("DesktopHost host:getStatus fences Host SAS and approvedControlKeyIds stric
   assert.equal(raceRes.ok, false);
 
   await host.destroy();
+});
+
+test("native project picker enforces current workspace roots before creating a project and saving its grant", async (t) => {
+  const root = makePrivateTempDir("cs-project-picker-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "host-state");
+  const projects = join(root, "projects");
+  const selected = join(projects, "selected");
+  const other = join(root, "other");
+  mkdirSync(stateDir, { mode: 0o700 });
+  mkdirSync(selected, { recursive: true });
+  mkdirSync(other);
+  const setRoots = (roots: string[]) => writePrivateBrokerJsonSync(join(stateDir, "policy.json"), {
+    ...createDefaultHostPolicy(), allowed_workspace_roots: roots,
+  });
+
+  const deviceId = randomUUID();
+  let mutations = 0;
+  let afterList = () => {};
+  let afterCreate = () => {};
+  const transport: EngineTransport = {
+    async subscribe(method, _input, handlers) {
+      assert.equal(method, "orchestration.subscribeShell");
+      afterList();
+      handlers.onItem({ kind: "snapshot", snapshot: { projects: [] } });
+      return () => {};
+    },
+    async call<TResult>(method: string, input: Record<string, unknown>) {
+      assert.equal(method, "projects.mutate");
+      mutations++;
+      afterCreate();
+      return { id: input.projectId, workspaceRoot: input.workspaceRoot } as TResult;
+    },
+  };
+  const frame = { url: `${DESKTOP_APP_ORIGIN}/` };
+  const host = new DesktopHost({
+    config: { apiUrl: "https://api.commonswarm.example", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(s),
+      decryptString: (b) => b.toString(),
+    },
+    dataDir: join(root, "desktop-data"),
+    platform: "darwin",
+    getMainFrame: () => frame,
+    openExternal: () => {},
+    pickProjectDirectory: async () => selected,
+    embeddedHost: {
+      stateDir,
+      stop: async () => {},
+      getOwnerAuthToken: () => "test-owner",
+      withOwnerEngineTransport: (_scopes: readonly string[], action: (engine: EngineTransport) => Promise<unknown>) => action(transport),
+    } as unknown as EmbeddedHostSupervisor,
+  });
+  t.after(() => host.destroy());
+  // Pairing is covered by the host status tests. Exercise the real picker IPC with a paired owner.
+  t.mock.method(host, "getAuthorizedLocalHostStatus", async () => ({
+    mode: "embedded", state: "running", deviceId, deviceGeneration: 1, ownerUserId: USER_ID,
+    installationKey: { keyId: randomUUID() },
+  }));
+  await host.accounts.commitSignedInSession({
+    accessToken: "test-token", refreshToken: "test-refresh", expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    user: { id: USER_ID, email: null, displayName: "Owner" },
+  });
+  host.accounts.setActiveWorkspace(WORKSPACE_ID);
+  const { activeAccount, activeWorkspaceId, viewGeneration } = host.getAuthStateSnapshot();
+  const context = { loginId: activeAccount!.loginId, workspaceId: activeWorkspaceId, viewGeneration };
+  const pick = () => host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_PICK_PROJECT, { senderFrame: frame }, { context, deviceId });
+  const expectDenied = async (expectedMutations: number) => {
+    const result = await pick();
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.equal(result.error.code, "workspace_path_outside_roots");
+    assert.equal(mutations, expectedMutations);
+    assert.deepEqual(readdirSync(stateDir), ["policy.json"]);
+  };
+
+  setRoots([other]);
+  await expectDenied(0);
+
+  setRoots([projects]);
+  afterList = () => setRoots([other]);
+  await expectDenied(0);
+
+  setRoots([projects]);
+  afterList = () => {};
+  afterCreate = () => setRoots([other]);
+  await expectDenied(1);
+
+  afterCreate = () => {};
+  for (const roots of [[projects], []]) {
+    setRoots(roots);
+    assert.equal((await pick()).ok, true);
+  }
+  assert.equal(mutations, 3);
+  assert.equal(readdirSync(stateDir).filter((name) => name.startsWith("desktop-project-")).length, 2);
 });

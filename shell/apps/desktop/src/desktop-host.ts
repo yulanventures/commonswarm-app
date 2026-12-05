@@ -14,6 +14,12 @@
  *   disconnect transport, and clear the Electron HTTP/storage cache partition.
  */
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { openLocalProject } from "../../../../src/host/engine-adapter/local-project.js";
+import { enableLocalProjectProvider } from "../../../../src/host/engine-adapter/local-provider-settings.js";
+import { readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
+import { resolveHostStatePaths } from "../../../../src/host/cli/state.js";
+import { inspectDesktopProjectFolder, readDesktopProjectFolder, rememberDesktopProjectFolder } from "../../../../src/host/broker/desktop-project-folders.js";
 import { InstallationControlKeys } from "./installation-control-key.js";
 import {
   SIGN_IN_ATTEMPT_TTL_MS,
@@ -159,6 +165,7 @@ export interface DesktopHostOptions {
   readonly autoStartEmbeddedHost?: boolean;
   readonly onboardingBrokerIpc?: BrokerOwnerIpcPort;
   readonly detectLocalProvidersFn?: () => readonly DetectedLocalProvider[];
+  readonly pickProjectDirectory?: () => Promise<string | null>;
   readonly confirmLocalHostAction?: ConfirmLocalHostActionFn;
   readonly remoteSessionWebSocketFactory?: DesktopRemoteWebSocketFactory;
   readonly useBearerAuthHeaderOnUpgrade?: boolean;
@@ -183,6 +190,7 @@ export class DesktopHost {
   private readonly onboardingBrokerIpc: BrokerOwnerIpcPort | undefined;
   private readonly detectLocalProvidersFn: () => readonly DetectedLocalProvider[];
   private readonly installationKeys: InstallationControlKeys;
+  private readonly pickProjectDirectory: DesktopHostOptions["pickProjectDirectory"];
   private readonly confirmLocalHostAction: ConfirmLocalHostActionFn;
   private readonly getMainFrame: () => IpcFrameLike | null;
   private readonly openExternal: (url: string) => Promise<void> | void;
@@ -227,6 +235,7 @@ export class DesktopHost {
     this.onboardingBrokerIpc = options.onboardingBrokerIpc;
     this.detectLocalProvidersFn = options.detectLocalProvidersFn ?? (() => detectInstalledLocalProviders());
     // Fail closed if no main-process confirmation dialog is wired.
+    this.pickProjectDirectory = options.pickProjectDirectory;
     this.confirmLocalHostAction = options.confirmLocalHostAction ?? (async () => false);
 
     // Fails closed immediately if safeStorage is unavailable or weak (e.g. Linux basic_text).
@@ -766,6 +775,56 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(status) };
         }
 
+        case DESKTOP_IPC_CHANNELS.HOST_ENABLE_PROVIDER: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "deviceId", "provider", "projectId"]), "host:enableProvider");
+          const context = parseAuthoritativeClaim(req.context);
+          const pinned = assertAuthoritativeState(this.accounts, context);
+          const host = this.embeddedHost;
+          const status = await this.getAuthorizedLocalHostStatus(context);
+          assertPinnedContextCurrent(pinned);
+          if (!host || status.mode !== "embedded" || status.state !== "running" || !status.installationKey ||
+              !status.deviceId || status.deviceId !== req.deviceId || status.ownerUserId !== pinned.userId || !context.workspaceId) {
+            throw new DesktopIpcSecurityError("local_host_unavailable", "Select your paired local host first.");
+          }
+          const { provider, projectId } = req;
+          if (typeof provider !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(provider) ||
+              typeof projectId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/.test(projectId) ||
+              projectId in Object.prototype) {
+            throw new DesktopIpcSecurityError("invalid_payload", "Select a valid provider and project.");
+          }
+          // Custom instances can use an explicit executable outside the discovery
+          // path. Let the broker and engine decide whether they can launch.
+          if (!this.detectLocalProvidersFn().some(p => p.installed && p.engineProvider === provider)) {
+            return { ok: true, data: { configured: false } };
+          }
+          const token = host.getOwnerAuthToken();
+          const assertCurrent = (workspaceRoot?: string) => {
+            assertPinnedContextCurrent(pinned);
+            if (!token || host.getOwnerAuthToken() !== token) throw new Error("Local host restarted. Try again.");
+            const policy = validateHostPolicy(readPrivateBrokerJsonSync(resolveHostStatePaths(host.stateDir).policyPath));
+            if (workspaceRoot) {
+              const grant = readDesktopProjectFolder(host.stateDir, {
+                ownerUserId: pinned.userId, deviceId: status.deviceId!, deviceGeneration: status.deviceGeneration!,
+              }, projectId);
+              resolveAllowedWorkspacePath({
+                candidatePath: workspaceRoot,
+                devicePolicy: policy.allowed_workspace_roots.length ? policy : {
+                  ...policy, allowed_workspace_roots: [grant ?? join(host.stateDir, "Workspace")],
+                },
+              });
+            }
+            if (!policy.allowed_providers.includes(provider)) {
+              throw new DesktopIpcSecurityError("provider_not_allowed", "This provider is disabled by host policy.");
+            }
+          };
+          assertCurrent();
+          await host.withOwnerEngineTransport(["orchestration:read", "settings:write"], async transport => {
+            assertCurrent();
+            await enableLocalProjectProvider(transport, projectId, provider, assertCurrent);
+          });
+          return { ok: true, data: { configured: true } };
+        }
+
         case DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS: {
           if (rawPayload !== undefined) {
             assertStrictPayloadObject(rawPayload, new Set(), "host:detectProviders");
@@ -774,6 +833,51 @@ export class DesktopHost {
             ok: true,
             data: stripSecretsFromIpcResponse({ providers: this.detectLocalProvidersFn() }),
           };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_PICK_PROJECT: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "deviceId"]), "host:pickProject");
+          const context = parseAuthoritativeClaim(req.context);
+          const pinned = assertAuthoritativeState(this.accounts, context);
+          const host = this.embeddedHost;
+          const status = await this.getAuthorizedLocalHostStatus(context);
+          assertPinnedContextCurrent(pinned);
+          if (!host || !this.pickProjectDirectory || !context.workspaceId || status.mode !== "embedded" ||
+              status.state !== "running" || !status.installationKey || !status.deviceId ||
+              !status.deviceGeneration || status.ownerUserId !== pinned.userId || status.deviceId !== req.deviceId) {
+            throw new DesktopIpcSecurityError("local_host_unavailable", "Select your paired local host first.");
+          }
+          const token = host.getOwnerAuthToken();
+          if (!token) throw new DesktopIpcSecurityError("local_host_unavailable", "Local host is unavailable.");
+          const selected = await this.pickProjectDirectory();
+          const assertCurrent = () => {
+            assertPinnedContextCurrent(pinned);
+            if (host.getOwnerAuthToken() !== token) throw new Error("Local host restarted. Pick the folder again.");
+          };
+          assertCurrent();
+          if (!selected) return { ok: true, data: null };
+          const folder = inspectDesktopProjectFolder(host.stateDir, selected);
+          const policyPath = resolveHostStatePaths(host.stateDir).policyPath;
+          const assertFolderAllowed = () => {
+            assertCurrent();
+            const current = inspectDesktopProjectFolder(host.stateDir, folder.root);
+            if (current.root !== folder.root || current.dev !== folder.dev || current.ino !== folder.ino) {
+              throw new Error("The selected directory changed. Pick the folder again.");
+            }
+            const policy = validateHostPolicy(readPrivateBrokerJsonSync(policyPath));
+            if (policy.allowed_workspace_roots.length > 0) {
+              resolveAllowedWorkspacePath({ candidatePath: folder.root, devicePolicy: policy });
+            }
+          };
+          assertFolderAllowed();
+          const created = await host.withOwnerEngineTransport(["orchestration:read", "orchestration:operate"],
+            (transport) => openLocalProject(transport, folder.root, assertFolderAllowed));
+          if (!created?.id || created.workspaceRoot !== folder.root) throw new Error("Engine could not confirm the project folder.");
+          assertFolderAllowed();
+          rememberDesktopProjectFolder(host.stateDir, {
+            ownerUserId: pinned.userId, deviceId: status.deviceId, deviceGeneration: status.deviceGeneration,
+          }, created.id, folder);
+          return { ok: true, data: { projectId: created.id, workspaceRoot: folder.root } };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL: {

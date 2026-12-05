@@ -16,6 +16,7 @@
  *   existing owner-authorized `unbind_agent_thread` flow.
  * - Account sign-out / sign-out-all erases all journal entries for that account.
  */
+import { channelMemberAddCommand } from "../../runtime/src/channel-access.ts";
 import type { PinnedAccountContext } from "../../runtime/src/account-manager.ts";
 import { webCryptoSessionProvider, type SessionCryptoProvider } from "./crypto.ts";
 import type {
@@ -37,7 +38,8 @@ export type RemoteAgentLaunchStage =
   | "launching_thread"
   | "creating_seat"
   | "binding_cloud"
-  | "binding_local";
+  | "binding_local"
+  | "adding_channels";
 
 export interface RemoteAgentLaunchStorage {
   getItem(key: string): string | null;
@@ -63,7 +65,9 @@ export interface RemoteAgentLaunchRecord {
   readonly provider: string | null;
   readonly model: string | null;
   readonly runtimeMode: RuntimeMode | null;
+  readonly launchOutcomeUnknown: boolean;
   readonly launchCommandId: string;
+  readonly channelAdmissions: readonly { readonly channelId: string; readonly commandId: string }[];
   readonly seatCommandId: string;
   readonly bindCommandId: string;
   readonly localBindCommandId: string;
@@ -115,7 +119,9 @@ export interface StartOrResumeRemoteAgentLaunchInput {
   readonly hostPort: RemoteAgentLaunchHostPort;
   readonly commandPort: RemoteAgentLaunchCommandPort;
   readonly resumeOperationId?: string;
+  readonly finishWithoutRemainingChannels?: boolean;
   readonly agentName?: string;
+  readonly channelIds?: readonly string[];
   readonly projectId?: string;
   readonly cwd?: string | null;
   readonly workspaceStrategy?: HostLaunchWorkspaceStrategy;
@@ -244,7 +250,8 @@ function isValidStage(value: unknown): value is RemoteAgentLaunchStage {
     value === "launching_thread" ||
     value === "creating_seat" ||
     value === "binding_cloud" ||
-    value === "binding_local"
+    value === "binding_local" ||
+    value === "adding_channels"
   );
 }
 
@@ -291,6 +298,15 @@ function parseStoredRecord(raw: unknown, expectedScope: RemoteAgentLaunchScope):
   const workspaceStrategy = parseWorkspaceStrategy(rec.workspaceStrategy);
   if (!workspaceStrategy) return null;
 
+  const channelAdmissions: { channelId: string; commandId: string }[] = [];
+  if (rec.channelAdmissions !== undefined) {
+    if (!Array.isArray(rec.channelAdmissions)) return null;
+    for (const entry of rec.channelAdmissions) {
+      if (typeof entry?.channelId !== "string" || !UUID_RE.test(entry.channelId) ||
+          typeof entry.commandId !== "string" || !UUID_RE.test(entry.commandId)) return null;
+      channelAdmissions.push({ channelId: entry.channelId, commandId: entry.commandId });
+    }
+  }
   const optStr = (value: unknown): string | null =>
     typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
   const principalId = optStr(rec.principalId);
@@ -322,7 +338,11 @@ function parseStoredRecord(raw: unknown, expectedScope: RemoteAgentLaunchScope):
       rec.runtimeMode === "full-access"
         ? rec.runtimeMode
         : null,
+    // Older journals did not distinguish a rejected RPC from loss of its acknowledgement.
+    launchOutcomeUnknown: typeof rec.launchOutcomeUnknown === "boolean" ? rec.launchOutcomeUnknown
+      : !(typeof rec.lastError === "string" && /provider instance .+ is disabled for project/i.test(rec.lastError)),
     launchCommandId: rec.launchCommandId.toLowerCase(),
+    channelAdmissions,
     seatCommandId: rec.seatCommandId.toLowerCase(),
     bindCommandId: rec.bindCommandId.toLowerCase(),
     localBindCommandId: rec.localBindCommandId.toLowerCase(),
@@ -493,6 +513,8 @@ export function describeRemoteAgentLaunchStage(record: RemoteAgentLaunchRecord):
       return "Creating agent seat";
     case "binding_cloud":
       return "Binding in cloud";
+    case "adding_channels":
+      return "Adding agent to channels";
     case "binding_local":
       return "Finalizing host bind";
   }
@@ -535,7 +557,7 @@ function isAlreadyUnboundError(err: unknown): boolean {
 }
 
 function sameStrategy(a: HostLaunchWorkspaceStrategy, b: HostLaunchWorkspaceStrategy): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return JSON.stringify(parseWorkspaceStrategy(a)) === JSON.stringify(parseWorkspaceStrategy(b));
 }
 
 /**
@@ -602,10 +624,45 @@ export async function executeOrResumeRemoteAgentLaunch(
           r.workspaceId === normalizedWorkspaceId &&
           r.deviceGeneration === input.deviceGeneration &&
           r.agentName === agentName &&
-          r.projectId === projectId &&
-          sameStrategy(r.workspaceStrategy, workspaceStrategy),
+          ((!r.threadId && !r.principalId && !r.cloudBound) ||
+            (r.projectId === projectId && sameStrategy(r.workspaceStrategy, workspaceStrategy))),
       ) ?? null;
 
+    const channelIds = [...new Set((input.channelIds ?? []).map((id) => id.trim().toLowerCase()))];
+    if (channelIds.some((id) => !UUID_RE.test(id))) {
+      throw new SessionClientError("invalid_request", "Select a valid workspace channel.", 400);
+    }
+    const params = {
+      cwd: input.cwd?.trim() || null,
+      title: input.title?.trim() || agentName,
+      prompt: input.prompt?.trim() || null,
+      provider: input.provider?.trim() || null,
+      model: input.model?.trim() || null,
+      runtimeMode: input.runtimeMode ?? null,
+    };
+    const newAdmissions = () => channelIds.map((channelId) => ({
+      channelId,
+      commandId: record?.channelAdmissions.find((entry) => entry.channelId === channelId)?.commandId ?? cryptoProvider.randomUuid().toLowerCase(),
+    }));
+
+    if (record && !record.threadId && !record.principalId && !record.cloudBound) {
+      const launchChanged = record.projectId !== projectId || !sameStrategy(record.workspaceStrategy, workspaceStrategy) ||
+        (Object.keys(params) as (keyof typeof params)[]).some((key) => params[key] !== record![key]);
+      if (launchChanged && (!record.lastError || record.launchOutcomeUnknown)) {
+        throw new SessionClientError("command_rejected", "The host has not confirmed the outcome of the previous launch. Resume it before changing its settings.", 409);
+      }
+      record = {
+        ...record,
+        projectId,
+        workspaceStrategy,
+        ...params,
+        launchCommandId: launchChanged ? cryptoProvider.randomUuid().toLowerCase() : record.launchCommandId,
+        channelAdmissions: newAdmissions(),
+        lastError: null,
+        updatedAtMs: nowFn(),
+      };
+      upsertRemoteAgentLaunchRecord(input.storage, scope, record, record.updatedAtMs);
+    }
     if (!record) {
       const now = nowFn();
       record = Object.freeze({
@@ -617,13 +674,10 @@ export async function executeOrResumeRemoteAgentLaunch(
         deviceGeneration: input.deviceGeneration,
         agentName,
         projectId,
-        cwd: input.cwd?.trim() ? input.cwd.trim() : null,
         workspaceStrategy,
-        title: input.title?.trim() ? input.title.trim() : agentName,
-        prompt: input.prompt?.trim() ? input.prompt.trim() : null,
-        provider: input.provider?.trim() ? input.provider.trim() : null,
-        model: input.model?.trim() ? input.model.trim() : null,
-        runtimeMode: input.runtimeMode ?? null,
+        ...params,
+        channelAdmissions: newAdmissions(),
+        launchOutcomeUnknown: false,
         launchCommandId: cryptoProvider.randomUuid().toLowerCase(),
         seatCommandId: cryptoProvider.randomUuid().toLowerCase(),
         bindCommandId: cryptoProvider.randomUuid().toLowerCase(),
@@ -647,6 +701,11 @@ export async function executeOrResumeRemoteAgentLaunch(
     }
   }
 
+  if (input.finishWithoutRemainingChannels && (
+    !input.resumeOperationId || record.stage !== "adding_channels" || !record.threadId || !record.principalId || !record.cloudBound
+  )) {
+    throw new SessionClientError("invalid_request", "Only a bound agent waiting on channel membership can finish without channels.", 400);
+  }
   const persistProgress = (patch: Partial<RemoteAgentLaunchRecord>): RemoteAgentLaunchRecord => {
     const next: RemoteAgentLaunchRecord = Object.freeze({
       ...record!,
@@ -658,10 +717,11 @@ export async function executeOrResumeRemoteAgentLaunch(
     return next;
   };
 
+  const recoveringUnknownLaunch = record.launchOutcomeUnknown;
   try {
     // Step 1: Launch host thread with stable `launchCommandId` (idempotent on Broker replay).
     if (!record.threadId || !record.launchAuthToken) {
-      persistProgress({ stage: "launching_thread", lastError: null });
+      persistProgress({ stage: "launching_thread", launchOutcomeUnknown: true, lastError: null });
       const launchRes = await input.hostPort.launchThread({
         commandId: record.launchCommandId,
         projectId: record.projectId,
@@ -684,6 +744,7 @@ export async function executeOrResumeRemoteAgentLaunch(
       }
       persistProgress({
         threadId: launchRes.threadId,
+        launchOutcomeUnknown: false,
         launchAuthToken: launchRes.launchAuthToken,
         launchAuthExpiresAt: launchRes.launchAuthExpiresAt,
         resolvedCwd: launchRes.cwd ?? record.cwd,
@@ -772,22 +833,38 @@ export async function executeOrResumeRemoteAgentLaunch(
     }
 
     // Step 4: Commit local binding on HostBroker with stable `localBindCommandId`.
-    persistProgress({ stage: "binding_local", lastError: null });
-    await input.hostPort.bindLaunchedThread({
-      commandId: record.localBindCommandId,
-      launchAuthToken: record.launchAuthToken!,
-      bindingId: record.bindingId,
-      bindingEpoch: record.bindingEpoch ?? 1,
-      workspaceId: normalizedWorkspaceId,
-      principalId: record.principalId!,
-      engineEnvId: "local",
-      engineProjectId: record.projectId,
-      engineThreadId: record.threadId!,
-      ...(record.provider ? { provider: record.provider } : {}),
-      ...(record.resolvedCwd ? { workspaceRoot: record.resolvedCwd } : {}),
-      inboundPolicy: "owner_only",
-    });
-    assertPinned(input.pinned, normalizedWorkspaceId);
+    if (record.stage !== "adding_channels") {
+      persistProgress({ stage: "binding_local", lastError: null });
+      await input.hostPort.bindLaunchedThread({
+        commandId: record.localBindCommandId,
+        launchAuthToken: record.launchAuthToken!,
+        bindingId: record.bindingId,
+        bindingEpoch: record.bindingEpoch ?? 1,
+        workspaceId: normalizedWorkspaceId,
+        principalId: record.principalId!,
+        engineEnvId: "local",
+        engineProjectId: record.projectId,
+        engineThreadId: record.threadId!,
+        ...(record.provider ? { provider: record.provider } : {}),
+        ...(record.resolvedCwd ? { workspaceRoot: record.resolvedCwd } : {}),
+        inboundPolicy: "owner_only",
+      });
+      assertPinned(input.pinned, normalizedWorkspaceId);
+      if (record.channelAdmissions.length) persistProgress({ stage: "adding_channels" });
+    }
+    for (const admission of input.finishWithoutRemainingChannels ? [] : record.channelAdmissions) {
+      await input.commandPort.command(input.pinned, {
+        commandId: admission.commandId,
+        workspaceId: normalizedWorkspaceId,
+        scope: "workspace",
+        command: channelMemberAddCommand({
+          channelId: admission.channelId,
+          members: [{ kind: "agent", id: record.principalId! }],
+        }),
+      });
+      assertPinned(input.pinned, normalizedWorkspaceId);
+      persistProgress({ channelAdmissions: record.channelAdmissions.slice(1), lastError: null });
+    }
 
     // Completed durably end-to-end: remove pending operation record.
     deleteRemoteAgentLaunchRecord(input.storage, scope, record.operationId, nowFn());
@@ -805,7 +882,19 @@ export async function executeOrResumeRemoteAgentLaunch(
   } catch (err) {
     // Only record lastError if still in the same account/workspace; never write stale errors after account switch.
     if (input.pinned.isCurrent(normalizedWorkspaceId)) {
-      persistProgress({ lastError: errorText(err) });
+      // An interrupted connection can hide an accepted launch. Preserve its command ID until reconciled.
+      const rejected = err instanceof SessionClientError && (
+        (!recoveringUnknownLaunch && err.code === "invalid_request") ||
+        (err.code === "command_rejected" && (
+          err.serverCode === "OrchestrationV2ThreadLaunchError" ||
+          (!recoveringUnknownLaunch && err.httpStatus !== undefined && err.httpStatus < 500 &&
+            err.serverCode !== "command_outcome_unknown" && err.serverCode !== "command_in_flight")
+        ))
+      );
+      persistProgress({
+        lastError: errorText(err),
+        ...(record.stage === "launching_thread" && rejected ? { launchOutcomeUnknown: false } : {}),
+      });
     }
     throw err;
   }

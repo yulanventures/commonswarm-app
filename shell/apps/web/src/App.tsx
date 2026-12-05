@@ -1,4 +1,4 @@
-import { parseOwnerControlKeyRow, resolveControlKeyScope } from "../../../packages/session-client/src/index.ts";
+import { parseOwnerControlKeyRow, resolveControlKeyScope, type AgentThreadStoreState } from "../../../packages/session-client/src/index.ts";
 import { BookOpenIcon, CircleDotIcon, FileTextIcon, UsersIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
@@ -6,6 +6,7 @@ import {
   EMPTY_SCOPED_WORKSPACE_OVERLAY,
   buildPersistableWorkspaceView,
   computeWaitingCount,
+  canManageChannelForViewer,
   isOverviewFresh,
   listsAccessOffer,
   listsRefusalTitle,
@@ -459,6 +460,8 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   const embeddedInstallation = Boolean(runtime.desktopAuth && (!localHostStatus || localHostStatus.mode === "embedded"));
   const installationKey = localHostStatus?.state === "running" && localHostStatus.ownerUserId === state.activeAccount?.userId
     ? localHostStatus.installationKey : null;
+  const desktopOnboardingBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
+  const embeddedDeviceId = installationKey ? localHostStatus?.deviceId : null;
   // Stage 2 WorkspaceStatusBeaconStore + OwnerSessionRegistry lifecycle:
   // strictly keyed and fenced by PinnedAccountContext and torn down immediately on workspace
   // switch, account switch, or sign-out.
@@ -489,7 +492,18 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       ...(runtime.sessionWebSocketFactory ? { webSocketFactory: runtime.sessionWebSocketFactory } : {}),
       allowInsecureLoopbackForTests,
     });
+    const enableLocalProvider = desktopOnboardingBridge?.enableLocalProvider;
     const nextRegistry = new OwnerSessionRegistry({
+      ...(enableLocalProvider && embeddedDeviceId ? {
+        prepareProvider: async (deviceId: string, projectId: string, provider: string) => {
+          if (deviceId !== embeddedDeviceId) return;
+          const result = await enableLocalProvider({
+            context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
+            deviceId, projectId, provider,
+          });
+          if (!result.ok) throw new Error(result.error.message);
+        },
+      } : {}),
       ...(embeddedInstallation ? { installationKey: installationKey ?? null } : {}),
       apiUrl: config.apiUrl,
       anonKey: config.anonKey,
@@ -577,7 +591,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       setBeaconStore((current) => (current === nextBeaconStore ? null : current));
       setSessionRegistry((current) => (current === nextRegistry ? null : current));
     };
-  }, [runtime, state.activeAccount?.loginId, state.activeAccount?.userId, state.activeWorkspaceId, embeddedInstallation, installationKey?.keyId]);
+  }, [runtime, state.activeAccount?.loginId, state.activeAccount?.userId, state.activeWorkspaceId, embeddedInstallation, installationKey?.keyId, embeddedDeviceId, desktopOnboardingBridge]);
 
   const beaconSnapshot = useSyncExternalStore(
     beaconStore ? beaconStore.subscribe : NOOP_SUBSCRIBE,
@@ -596,7 +610,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   const [addAgentAt, setAddAgentAt] = useState<number | null>(null);
   const [localHostSetupOpen, setLocalHostSetupOpen] = useState(false);
   const [localHostSetupDismissed, setLocalHostSetupDismissed] = useState(false);
-  const desktopOnboardingBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
   const remoteLaunchStorage = useMemo(
     () =>
       (runtime.accounts.sharedPersistenceAvailable ? createBrowserRemoteAgentLaunchStorage() : null) ??
@@ -608,12 +621,13 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     readonly open: boolean;
     readonly deviceId: string | null;
     readonly defaultBindAsAgent: boolean;
-  }>({ open: false, deviceId: null, defaultBindAsAgent: true });
+    readonly contextKey: string | null;
+  }>({ open: false, deviceId: null, defaultBindAsAgent: true, contextKey: null });
   const [launchDialogStore, setLaunchDialogStore] = useState<HostDeviceShellStore | null>(null);
 
   // Close the unified launch dialog whenever account or workspace switches.
   useEffect(() => {
-    setLaunchDialogState({ open: false, deviceId: null, defaultBindAsAgent: true });
+    setLaunchDialogState({ open: false, deviceId: null, defaultBindAsAgent: true, contextKey: null });
   }, [contextKey]);
 
   const refreshLocalHostStatus = useCallback(async () => {
@@ -652,7 +666,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       if (!pinned.isCurrent()) return;
       if (host.installationKey && pin &&
           pin.deviceGeneration === host.deviceGeneration && pin.identityPubEd25519 === host.identityPubEd25519) {
-        setLaunchDialogState({ open: true, deviceId: id, defaultBindAsAgent: true });
+        setLaunchDialogState({ open: true, deviceId: id, defaultBindAsAgent: true, contextKey });
         void refreshHostDirectoryRef.current?.();
         return;
       }
@@ -725,6 +739,19 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   // The person's role here, from the members list. Not known until that list has been read.
   const viewerRole = state.failedReads.includes("members") ? undefined : state.members.find((member) => member.userId === state.activeAccount?.userId && member.revokedAt === null)?.role;
   const openWorkspace = state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId);
+  // Non-admins can manage channels they created or where they were promoted. These permissions
+  // are otherwise loaded only when the channel is opened.
+  const launchViewerRole = viewerRole ?? openWorkspace?.role;
+  useEffect(() => {
+    if (!launchDialogState.open || !state.listsLoaded || launchViewerRole !== "member") return;
+    const { channels, channelMembersLoaded } = runtime.controller.getState();
+    for (const channel of channels) {
+      if (!channel.isGeneral && !channel.archivedAt && !channelMembersLoaded[channel.channelId]) {
+        void runtime.controller.loadChannelAccess(channel.channelId).catch(() => {});
+      }
+    }
+  }, [launchDialogState.open, state.listsLoaded, launchViewerRole, runtime.controller]);
+
   const listsOffer = listsAccessOffer(state.todosRefusal, viewerRole === undefined ? null : viewerRole === "owner", Boolean(openWorkspace?.archivedAt));
   /**
    * After Lists & docs access is confirmed, focus goes to the page's title: the notice whose
@@ -995,6 +1022,26 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     sectionKeepsOverviewLive(state.section) && !overviewFailed && isOverviewFresh(matchingOverview, statusNow)
       ? matchingOverview
       : null;
+  const ownerRunStates = useMemo(() => {
+    const byPrincipal = new Map<string, AgentThreadStoreState["runState"]>();
+    const ownerId = state.activeAccount?.userId.toLowerCase();
+    if (!ownerId || !sessionRegistry || sessionRegistry.workspaceId !== state.activeWorkspaceId?.toLowerCase()) return byPrincipal;
+    for (const store of sessionRegistry.getAllHostShellStores()) {
+      const shell = store.getSnapshot();
+      if (shell.device.ownerUserId.toLowerCase() !== ownerId || !shell.connected || !shell.hostOnline || !shell.shellSnapshot) continue;
+      for (const thread of shell.threads) {
+        if (thread.boundPrincipalId) byPrincipal.set(thread.boundPrincipalId.toLowerCase(), thread.runState);
+      }
+    }
+    for (const store of sessionRegistry.getAllStores()) {
+      const snapshot = store.getSnapshot();
+      if (snapshot.mode === "live_owner" && snapshot.connected && snapshot.hostOnline &&
+          snapshot.binding?.ownerUserId.toLowerCase() === ownerId) {
+        byPrincipal.set(snapshot.binding.principalId.toLowerCase(), snapshot.runState);
+      }
+    }
+    return byPrincipal;
+  }, [sessionRegistry, registrySnapshot, state.activeWorkspaceId, state.activeAccount?.userId]);
   const agentStatusFor = useCallback(
     (principalId: string) =>
       resolveAgentStatusForWorkspace({
@@ -1003,8 +1050,9 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         beaconStore,
         principalId,
         nowMs: statusNow,
+        ownerRunState: ownerRunStates.get(principalId.toLowerCase()),
       }),
-    [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow],
+    [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow, ownerRunStates],
   );
 
   const openOwnerAgentDm = useCallback(
@@ -1131,6 +1179,9 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     launchDialogTargetDevice?.deviceId,
   ]);
 
+  const localDialogDevice = localHostStatus?.mode === "embedded" && localHostStatus.state === "running" &&
+    localHostStatus.ownerUserId === state.activeAccount?.userId && localHostStatus.deviceId === launchDialogTargetDevice?.deviceId
+    ? launchDialogTargetDevice : null;
   const handleLaunchAndBindAgent = useCallback(
     async (input: LaunchAndBindAgentSubmitInput) => {
       const pinned = runtime.accounts.pinContext();
@@ -1151,6 +1202,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           hostPort: store,
           commandPort: runtime.connection,
           agentName: input.agentName,
+          channelIds: input.channelIds,
           projectId: input.projectId,
           cwd: input.cwd,
           workspaceStrategy: input.workspaceStrategy,
@@ -1185,7 +1237,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   );
 
   const handleResumePendingLaunch = useCallback(
-    async (record: RemoteAgentLaunchRecord) => {
+    async (record: RemoteAgentLaunchRecord, finishWithoutRemainingChannels = false) => {
       const pinned = runtime.accounts.pinContext();
       const workspaceId = state.activeWorkspaceId;
       const targetDevice = launchDialogTargetDevice;
@@ -1204,6 +1256,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           hostPort: store,
           commandPort: runtime.connection,
           resumeOperationId: record.operationId,
+          finishWithoutRemainingChannels,
         });
         setLaunchJournalVersion((v) => v + 1);
         await runtime.controller.refreshPeople();
@@ -1969,7 +2022,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             onLaunchAgentOnHost={
               sessionRegistry
                 ? (deviceId) => {
-                    setLaunchDialogState({ open: true, deviceId, defaultBindAsAgent: true });
+                    setLaunchDialogState({ open: true, deviceId, defaultBindAsAgent: true, contextKey });
                   }
                 : undefined
             }
@@ -2204,14 +2257,31 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             await sessionRegistry?.refreshLocalSecurityState();
           }}
           onSetupComplete={(deviceId) => {
-            setLaunchDialogState({ open: true, deviceId, defaultBindAsAgent: true });
+            setLaunchDialogState({ open: true, deviceId, defaultBindAsAgent: true, contextKey });
           }}
         />
       ) : null}
 
       {sessionRegistry ? (
         <LaunchHostThreadDialog
-          open={launchDialogState.open && Boolean(state.activeAccount) && Boolean(state.activeWorkspaceId)}
+          {...(localDialogDevice && desktopOnboardingBridge?.pickLocalProject ? {
+            onPickProject: async () => {
+              const pinned = runtime.accounts.pinContext();
+              if (!pinned || !state.activeWorkspaceId || !pinned.isCurrent(state.activeWorkspaceId)) throw new Error("Workspace changed.");
+              const result = await desktopOnboardingBridge.pickLocalProject!({
+                context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
+                deviceId: localDialogDevice.deviceId,
+              });
+              if (!result.ok) throw new Error(result.error.message);
+              return result.data;
+            },
+          } : {})}
+          workspaceName={openWorkspace?.name ?? state.activeWorkspaceId ?? ""}
+          channels={state.channels.filter((channel) => canManageChannelForViewer({
+            channel, viewerUserId: state.activeAccount?.userId ?? null, viewerRole: launchViewerRole,
+            roster: state.roster, channelMembers: state.channelMembersByChannel[channel.channelId] ?? [],
+          }))}
+          open={launchDialogState.open && launchDialogState.contextKey === contextKey && Boolean(state.activeAccount) && Boolean(state.activeWorkspaceId)}
           onOpenChange={(next) => {
             if (!next) {
               setLaunchDialogState((prev) => ({ ...prev, open: false }));

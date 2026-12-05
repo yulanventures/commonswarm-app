@@ -28,6 +28,7 @@ import {
   resolveDesktopHostMode,
   verifyPersistedProcessMatches,
 } from "../apps/desktop/src/embedded-host.ts";
+import { createDefaultHostPolicy } from "../../src/host/broker/policy.ts";
 import afterPack, { auditPackedDesktopBundle } from "../apps/desktop/scripts/after-pack.mjs";
 import { stageBundledEngineArtifact } from "../apps/desktop/scripts/stage-engine.mjs";
 import {
@@ -137,7 +138,7 @@ function seedEnrolledHostState(stateDir: string, ownerUserId = "11111111-1111-41
     engine_version: "0.3.3",
     updated_at: "2026-12-04T16:00:00.000Z",
   });
-  writeFileSync(paths.policyPath, '{"schema_version":1,"preserve_marker":"keep-me"}\n', { mode: 0o600 });
+  writeFileSync(paths.policyPath, JSON.stringify({ ...createDefaultHostPolicy(), preserve_marker: "keep-me" }), { mode: 0o600 });
   return { deviceId: identity.deviceId, deviceGeneration: identity.deviceGeneration, policyPath: paths.policyPath };
 }
 
@@ -478,6 +479,12 @@ if (role === "broker") {
   assert.equal(supervisor.getOwnerAuthToken(), null);
   assert.equal(existsSync(activeLockPath), false);
   assert.equal(existsSync(join(stateDir, ".managed-pids.json")), false);
+
+  // A fresh host can bootstrap its broker token before the first broker worker starts.
+  rmSync(seeded.policyPath);
+  const fresh = await supervisor.start();
+  assert.equal(fresh.state, "running", fresh.errorMessage ?? undefined);
+  assert.deepEqual(JSON.parse(readFileSync(seeded.policyPath, "utf8")), createDefaultHostPolicy());
 });
 
 test("DesktopHost HOST_GET_STATUS enforces sender trust and exposes zero secrets or signing access to renderer", async (t) => {

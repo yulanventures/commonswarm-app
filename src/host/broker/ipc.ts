@@ -18,6 +18,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, unlinkSync } from "node:fs";
 import { type Server, type Socket, createConnection, createServer } from "node:net";
 import { type DmImageChunkInput, MAX_WS_FRAME_BYTES } from "../bridge/framing.js";
+import { isRuntimeMode } from "../engine-adapter/types.js";
 import { EngineAdapterError } from "../engine-adapter/client.js";
 import {
   type BrokerOutboundEvent,
@@ -709,7 +710,15 @@ export class BrokerIpcServer {
             break;
           }
           case "update_policy":
-            result = this.broker.updateLocalPolicy(params.policy as HostPolicy);
+            if (params.max_runtime_mode !== undefined) {
+              const policy = this.broker.getPolicy();
+              if (!isRuntimeMode(params.max_runtime_mode) || params.expected_max_runtime_mode !== policy.max_runtime_mode) {
+                throw new HostBrokerError("policy_changed", "The host runtime limit changed. Open the setting again.", 409);
+              }
+              result = this.broker.updateLocalPolicy({ ...policy, max_runtime_mode: params.max_runtime_mode });
+            } else {
+              result = this.broker.updateLocalPolicy(params.policy as HostPolicy);
+            }
             break;
           case "approve_control_key":
             result = this.broker.approveControlKey(params.key as Omit<TrustedControlKeyRecord, "approved_at" | "revoked_at">);

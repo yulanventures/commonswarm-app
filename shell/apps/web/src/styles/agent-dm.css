@@ -668,32 +668,6 @@ button[data-slot="agent-chip"]:focus-visible {
   min-width: 0;
 }
 
-[data-slot="agent-switcher-select"] {
-  height: var(--cs-spacing-btn-xs);
-  max-width: 170px;
-  padding: 0 8px;
-  border: 1px solid var(--cs-color-border);
-  border-radius: var(--cs-radius-sm);
-  background: var(--cs-color-raised);
-  color: var(--cs-color-ink-secondary);
-  font-family: var(--cs-font-mono);
-  font-size: var(--cs-text-badge);
-}
-
-[data-slot="agent-switcher-select"]:hover:not(:disabled) {
-  border-color: var(--cs-color-border-strong);
-  color: var(--cs-color-ink);
-}
-
-[data-slot="agent-switcher-select"]:focus-visible {
-  outline: 2px solid var(--cs-color-accent);
-  outline-offset: 2px;
-}
-
-[data-slot="agent-switcher-select"]:disabled {
-  opacity: 0.5;
-}
-
 [data-slot="agent-composer-actions"] {
   display: flex;
   align-items: center;
@@ -1128,7 +1102,10 @@ a[data-slot="agent-pr-chip"]:focus-visible {
 }
 
 @media (pointer: coarse) {
-  [data-slot="agent-switcher-select"],
+  [data-slot="host-launch-checkbox"],
+  [data-slot="host-launch-form"] [data-slot="host-schedule-select"],
+  [data-slot="agent-worklog-row-trigger"],
+  [data-slot="agent-thread-switcher-trigger"],
   [data-slot="agent-secret-input"],
   [data-slot="agent-inspector-section-toggle"],
   [data-slot="agent-worklog-toggle"] {
@@ -1222,6 +1199,19 @@ a[data-slot="agent-pr-chip"]:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+[data-slot="host-launch-field"] {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="host-launch-field"] select {
+  min-width: 0;
+  width: 100%;
 }
 
 [data-slot="host-launch-checkbox"] {
@@ -1525,12 +1515,12 @@ a[data-slot="agent-pr-chip"]:focus-visible {
   border-radius: var(--app-r-pill);
   overflow: hidden;
   appearance: none;
-  background: var(--yv-well);
+  background: var(--cs-color-subtle);
   accent-color: var(--yv-lime-400);
 }
 
 [data-slot="agent-plan-progress"]::-webkit-progress-bar {
-  background: var(--yv-well);
+  background: var(--cs-color-subtle);
   border-radius: var(--app-r-pill);
 }
 

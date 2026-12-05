@@ -5,16 +5,32 @@ Slack-like workspace, multiplayer, agent fleets across hosts, and cloud sync aga
 CommonSwarm API. This file describes how the fork is laid out so upstream improvements keep
 arriving with little friction.
 
-## Why a file-level mirror and not a whole-app copy
+## Native agent frontend
 
-The upstream web app is about 2,300 files, and most of them talk to the upstream server over
-its own RPC contract. CommonSwarm has a different backend (GoTrue, PostgREST and Realtime), no
-upstream server, and none of the upstream sign-in or relay services. Copying the whole app
-would mean carrying thousands of files that cannot run here.
+Desktop packages the pinned orchestration engine. The CommonSwarm web renderer still owns
+the agent thread route. It consumes native engine projections through the host broker and
+uses mirrored components for the composer surface and controls.
 
-So the fork takes upstream **file by file**. Each file that is taken is copied byte for byte
-and never edited. Each slice of the rebuild takes the next layer: UI primitives and the theme
-architecture first, then the timeline and composer, then diffs and the terminal.
+The migration target is the pinned web app's `ThreadRouteView` and `ChatView`, including
+`ChatComposer`, plus its Settings routes. The same renderer serves desktop and the web.
+CommonSwarm owns workspace navigation, accounts, channels, seat bindings and host selection.
+Select the environment from the bound device and generation and open the bound engine thread
+inside that workspace.
+
+| Milestone | Integration boundary | Acceptance |
+|---|---|---|
+| Launch and send | Signed owner commands, engine projections, resumable workspace binding | Launch both providers on a configured host, send a message, restore the selected permissions, verify channel membership requests. |
+| Native local thread | Mount the upstream router context, Effect atom registry, draft store and locale around `ThreadRouteView`. Supply the selected host through the client runtime's environment RPC session. | Launch, send, steer, cancel and reconnect using the native composer. Switch accounts and threads with drafts and subscriptions isolated. |
+| Native provider settings | Mount `ProviderSettingsPanel` in the same environment. Map provider discovery and explicit project or host configuration to locally authorized operations. | Toggle a provider, retain unrelated overrides, reconnect and launch it. Verify the UI reflects actual settings and permissions. |
+| Remote thread and settings | Implement the same scoped operations and event streams over the signed host relay. Derive the capabilities shown in the UI from the session. | Two users on different devices see only their own authorized controls. Revoking a binding ends its streams and prevents further commands. |
+| Remaining native screens | Attach onboarding and project/worktree routes, diff and terminal views, usage and updates. Route native folder dialogs through desktop IPC and updates through CommonSwarm release verification. | Exercise each enabled action on a packaged build and check compiled assets and network destinations. |
+
+At the pin, `packages/client-runtime/src/rpc/client.ts` already distinguishes unary calls,
+streaming commands and subscriptions. Its session is the seam for transport adaptation.
+Use the existing broker checks for each operation. An engine bearer token stays on the
+host. Terminal and settings require their own capability mappings before the corresponding
+views can offer write controls. Keep the upstream attribution, source blobs and package
+pin together through these changes.
 
 ## The three parts
 
@@ -174,3 +190,45 @@ console error or network request, and it audits every rendered colour, radius, f
 family and shadow against `style.md`. A value that is not a token is a default that leaked.
 
 Each slice keeps its layout spec and critique log in `docs/slices/`.
+
+### Local engine authorization
+
+The desktop main process checks the enrolled owner, paired device, provider allowlist and project folder before enabling a provider for a project. It opens a short-lived DPoP session with `orchestration:read` and `settings:write` and updates the project's provider instance override. The pinned engine replaces an earlier desktop-bootstrap bearer when a new bearer is exchanged. Using a separate proof-bound session preserves the broker's orchestration session.
+
+Standalone `worktree.create` requires an owner-signed command and a repository inside the host's configured `allowed_workspace_roots`. The embedded launcher requests the engine's `source-control:write` scope at startup when the host has configured roots. An externally supplied engine token for standalone worktree creation needs that scope. Thread launch with the worktree strategy uses the standard orchestration scopes.
+
+### Native route integration at the December pin
+
+An esbuild import trace at the pinned commit resolved the following local inputs under
+the upstream web app. Each entry was traced independently with the web source alias
+resolved, package imports external, and static media external. The counts overlap.
+
+| Entry | Local inputs |
+|---|---:|
+| ThreadRouteView | 1,070 |
+| ChatComposer | 525 |
+| ProviderSettingsPanel | 373 |
+| FirstRunGate | 107 |
+
+The native editor uses Tiptap. The surrounding composer also imports the environment atom
+registry and router. Build one native route entry and reuse its state for provider settings.
+Copying individual controls preserves their appearance but leaves thread behavior in the
+CommonSwarm implementation.
+
+The upstream `RpcSessionFactory.connect` supplies a typed client, initial server config,
+a config subscription, readiness and probe effects, frame liveness and a close signal.
+A local or relayed owner session must supply each before mounting the native routes.
+
+| Native operation | Current implementation | Work for the native route |
+|---|---|---|
+| Shell, thread and command-output subscriptions | The broker and session client carry snapshot and delta streams. | Feed native environment atoms and close subscriptions on workspace, account or device generation changes. |
+| Message dispatch and runtime mode | Signed turn and provider commands reach the engine through broker policy checks. | Translate supported native intents to signed owner actions and surface their acknowledgements and replay IDs. |
+| Turn items, diffs and older history | The broker exposes scoped reads. The pin serves history pages over HTTP. | Back the timeline's read methods with those reads and preserve the engine history cursor. |
+| Initial config, provider catalogs and runtime limits | The launch dialog combines host capability discovery and engine projections. | Supply a sanitized config snapshot and stream. Model `server.getProviderRuntimeModeLimits` and intersect it with host and seat policy. |
+| Provider settings, auth and installation | Desktop can enable one installed provider for one authorized project. | Adapt panel mutations, auth progress and installation progress independently. Verify the session permission on every write. |
+| Folder selection and desktop updates | Native folder IPC and CommonSwarm release checks already exist. | Adapt upstream LocalApi dialogs and update UI to these operations. |
+
+The first executable milestone is a native route rendering a real local thread with initial
+config, one live subscription and a signed send. The next milestone repeats those operations
+after a disconnect and on a second paired machine. These are prerequisites for replacing the
+current thread route.

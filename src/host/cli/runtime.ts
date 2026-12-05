@@ -20,6 +20,7 @@
  *   `ownerUid`), and spawns Broker and Bridge as two separate OS child processes with
  *   explicit service identities (`uid`/`gid`) and scrubbed environments.
  */
+import { brokerEngineScopes } from "../broker/policy.js";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -1354,7 +1355,7 @@ export class HostBrokerSupervisor {
     this.ownerUserId = ownerUserId.toLowerCase();
     this.deviceId = identity.deviceId;
     this.deviceGeneration = identity.deviceGeneration;
-    ensureInitialHostPolicyFile(this.paths);
+    const scopes = brokerEngineScopes(ensureInitialHostPolicyFile(this.paths).policy);
 
     try {
       if (this.hardened && this.options.verifyLoopbackIsolation) {
@@ -1408,14 +1409,14 @@ export class HostBrokerSupervisor {
         this.engineTransport = new LoopbackWsEffectRpcTransport({
           endpointUrl: this.engineUrl,
           sessionToken: token,
-          grantedScopes: ["orchestration:read", "orchestration:operate"],
+          grantedScopes: scopes,
         });
         this.ownsEngineTransport = true;
       }
 
       this.engineAdapter = new EngineAdapter({
         transport: this.engineTransport,
-        grantedScopes: ["orchestration:read", "orchestration:operate"],
+        grantedScopes: scopes,
       });
 
       if (this.options.engineBin) {

@@ -456,6 +456,7 @@ function sendBoundedHttp1Request(options: {
 function validateExchangedTokenResponseText(
   rawBody: string,
   requiredSet: ReadonlySet<string>,
+  expectedTokenType = "Bearer",
 ): ExchangedEngineTokenResult {
   let body: unknown;
   try {
@@ -476,7 +477,7 @@ function validateExchangedTokenResponseText(
   if (accessToken.length < 16) {
     throw new EmbeddedEngineError("engine_token_exchange_invalid", "Engine token exchange returned invalid access_token.");
   }
-  if (tokenType !== "Bearer" || issuedType !== ACCESS_TOKEN_TYPE) {
+  if (tokenType !== expectedTokenType || issuedType !== ACCESS_TOKEN_TYPE) {
     throw new EmbeddedEngineError(
       "engine_token_exchange_invalid",
       `Unexpected token_type (${tokenType}) or issued_token_type (${issuedType}).`,
@@ -706,6 +707,8 @@ export async function exchangeDesktopBootstrapForScopedToken(
 }
 
 export interface VerifyReadinessAndExchangeOptions {
+  /** ES256 proof for a separate main-process DPoP session. */
+  readonly dpopProof?: string;
   readonly port: number;
   readonly readinessSecret: string;
   readonly bootstrapSecret?: string;
@@ -865,6 +868,7 @@ export async function verifyReadinessAndExchangeOnSingleConnection(
             "Content-Type": "application/x-www-form-urlencoded",
             "Content-Length": String(Buffer.byteLength(formBody, "utf8")),
             Accept: "application/json",
+            ...(options.dpopProof ? { DPoP: options.dpopProof } : {}),
             Connection: "close",
           },
           body: formBody,
@@ -890,7 +894,7 @@ export async function verifyReadinessAndExchangeOnSingleConnection(
             `Engine token exchange rejected with HTTP ${tokenRes.statusCode}.`,
           );
         }
-        const validated = validateExchangedTokenResponseText(tokenRes.body, requiredSet);
+        const validated = validateExchangedTokenResponseText(tokenRes.body, requiredSet, options.dpopProof ? "DPoP" : "Bearer");
         return {
           ...validated,
           readinessAttempts: attempts,

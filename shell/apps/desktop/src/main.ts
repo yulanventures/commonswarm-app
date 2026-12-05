@@ -19,7 +19,8 @@ import {
   type DesktopLocalHostStatus,
   type EmbeddedHostSupervisorOptions,
 } from "./embedded-host.ts";
-import { formatLocalHostConfirmationDialog } from "./local-host-onboarding.ts";
+import { RUNTIME_MODES } from "../../../../src/host/engine-adapter/types.js";
+import { configureEmbeddedRuntimeLimit, formatLocalHostConfirmationDialog } from "./local-host-onboarding.ts";
 import { installDesktopApplicationMenu, type ElectronMenuLike } from "./desktop-menu.ts";
 import type { IpcEventLike, IpcFrameLike } from "./ipc-guard.ts";
 import {
@@ -56,6 +57,7 @@ export interface ElectronAppRuntimeLike {
     openExternal(url: string): Promise<void>;
   };
   dialog: {
+    showOpenDialog?(options: { title: string; properties: ["openDirectory"] }): Promise<{ canceled: boolean; filePaths: string[] }>;
     showSaveDialog(options: { title: string; defaultPath: string; message: string }): Promise<{ canceled: boolean; filePath?: string }>;
     showMessageBox?(options: {
       readonly type?: "none" | "info" | "error" | "question" | "warning";
@@ -164,6 +166,11 @@ export async function startDesktopApplication(options: {
     trustedOrigins: [appOrigin],
     claimedHttpsCallbackUrl: options.claimedHttpsCallbackUrl,
     embeddedHost,
+    pickProjectDirectory: async () => {
+      if (!electron.dialog.showOpenDialog) throw new Error("The system folder picker is unavailable.");
+      const result = await electron.dialog.showOpenDialog({ title: "Choose a project folder", properties: ["openDirectory"] });
+      return result.canceled ? null : result.filePaths[0] ?? null;
+    },
     confirmLocalHostAction: async (request) => {
       if (typeof electron.dialog.showMessageBox !== "function") {
         return false;
@@ -293,6 +300,31 @@ export async function startDesktopApplication(options: {
   installDesktopApplicationMenu(electron.menu, {
     appName: electron.app.getName?.() || "CommonSwarm",
     platform: electron.platform ?? process.platform,
+    ...(embeddedHost?.getStatus().mode === "embedded" && {
+      onConfigureHostRuntimeLimit: async () => {
+        if (!electron.dialog.showMessageBox) return;
+        try {
+          const pinned = host.accounts.pinContext();
+          if (!pinned) throw new Error("Sign in as the owner of this host.");
+          await configureEmbeddedRuntimeLimit(embeddedHost, pinned.userId, () => pinned.isCurrent(), async (current) => {
+            const choice = await electron.dialog.showMessageBox!({
+              title: "Local Host Runtime Limit",
+              message: "Choose the highest runtime mode this host allows",
+              detail: `Current limit: ${current}. Full access lets an agent run commands with your user account's permissions.`,
+              buttons: ["Cancel", ...RUNTIME_MODES],
+              defaultId: 0, cancelId: 0, noLink: true,
+            });
+            return RUNTIME_MODES[choice.response - 1];
+          });
+        } catch (error) {
+          await electron.dialog.showMessageBox({
+            type: "error", title: "Local Host Runtime Limit",
+            message: error instanceof Error ? error.message : "Could not update the local host limit.",
+            buttons: ["OK"],
+          });
+        }
+      },
+    }),
     onCheckForUpdates: () => {
       requestUpdateCheckInRenderer?.();
     },

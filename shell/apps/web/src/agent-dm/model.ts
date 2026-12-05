@@ -947,10 +947,9 @@ export function buildNextModelSelection(
 ): ModelSelection {
   const provider = (patch.provider ?? current?.provider ?? "").trim();
   const providerChanged = patch.provider !== undefined && patch.provider !== current?.provider;
-  const fallbackModel =
-    providerChanged && catalog?.modelsByProvider[provider]?.[0]
-      ? catalog.modelsByProvider[provider]![0]!
-      : (current?.model ?? "");
+  const fallbackModel = providerChanged
+    ? catalog?.modelsByProvider[provider]?.[0] ?? "default"
+    : current?.model ?? "";
   const model = (patch.model ?? fallbackModel).trim();
   const runtimeMode: RuntimeMode =
     patch.runtimeMode && isRuntimeMode(patch.runtimeMode)
@@ -1210,11 +1209,12 @@ export function resolveAgentStatusForWorkspace(params: {
   readonly principalId: string;
   readonly nowMs: number;
   readonly clock?: AgentClock;
+  readonly ownerRunState?: AgentThreadStoreState["runState"] | undefined;
 }): AgentStatusIndicator | null {
   const { workspaceId, liveOverview, beaconStore, principalId, nowMs, clock } = params;
   const beacon: AgentStatusBeacon | null =
     workspaceId && beaconStore ? beaconStore.getBeacon(workspaceId, principalId, nowMs) : null;
-  return agentStatusIndicator(liveOverview, principalId, nowMs, clock, undefined, beacon);
+  return agentStatusIndicator(liveOverview, principalId, nowMs, clock, undefined, beacon, params.ownerRunState);
 }
 
 /* ---------------- Option 2: 1:Many Host Thread Switcher Presenter ---------------- */

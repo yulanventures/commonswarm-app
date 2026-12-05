@@ -5,6 +5,8 @@ import type {
   HostDeviceShellStore,
   HostDeviceShellStoreState,
 } from "../../../../packages/session-client/src/index.ts";
+import { resolveAgentStatusForWorkspace } from "../agent-dm/model.ts";
+import { LaunchHostThreadDialog } from "../agent-dm/LaunchHostThreadDialog.tsx";
 import { AgentThreadView } from "../agent-dm/AgentThreadView.tsx";
 import { AppShell } from "../shell/AppShell.tsx";
 import type { ShellActions } from "../shell/actions.ts";
@@ -344,7 +346,7 @@ const STUB_ACTIONS: ShellActions = {
   createChannel: async () => undefined,
 };
 
-export function AgentThreadLiveCapture() {
+export function AgentThreadLiveCapture({ showLaunch = false }: { showLaunch?: boolean }) {
   const builderAgent = SEED_STATE.roster.find((a) => a.principalId === "a-builder") ?? SEED_STATE.roster[0]!;
   return (
     <AppShell
@@ -355,8 +357,20 @@ export function AgentThreadLiveCapture() {
       }}
       actions={STUB_ACTIONS}
       invitationCount={1}
+      agentStatusFor={(principalId) => resolveAgentStatusForWorkspace({
+        workspaceId: SEED_STATE.activeWorkspaceId, principalId, liveOverview: null, beaconStore: null,
+        ownerRunState: principalId === builderAgent.principalId ? SEED_THREAD_STATE.runState : undefined,
+        nowMs: Date.now(),
+      })}
       directAgent={{ principalId: builderAgent.principalId, name: builderAgent.name }}
     >
+      {showLaunch && (
+        <LaunchHostThreadDialog open onOpenChange={() => {}} onLaunched={() => {}}
+          hostShellStore={STUB_HOST_SHELL} hostShellState={SEED_HOST_SHELL_STATE} device={SEED_HOST_DEVICE}
+          workspaceName={SEED_STATE.workspaces.find((w) => w.workspaceId === SEED_STATE.activeWorkspaceId)?.name}
+          channels={SEED_STATE.channels} onPickProject={async () => null} defaultBindAsAgent onLaunchAndBindAgent={async () => {}}
+        />
+      )}
       <AgentThreadView
         store={STUB_STORE}
         hostShellStore={STUB_HOST_SHELL}

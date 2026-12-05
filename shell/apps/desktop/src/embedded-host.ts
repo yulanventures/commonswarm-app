@@ -40,6 +40,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { brokerEngineScopes } from "../../../../src/host/broker/policy.js";
+import { openLocalOwnerSession } from "../../../../src/host/engine-adapter/local-owner-session.js";
+import type { EngineTransport } from "../../../../src/host/engine-adapter/client.js";
 import { homedir } from "node:os";
 import { repairLegacyRelayUrl } from "./embedded-relay.js";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -55,6 +58,7 @@ import {
 } from "../../../../src/host/engine-adapter/embedded-launcher.js";
 import {
   ensureHostStateDir,
+  ensureInitialHostPolicyFile,
   readHostEnrollmentFile,
   writeHostEnrollmentFile,
   readHostIdentityFile,
@@ -597,6 +601,9 @@ export class EmbeddedHostSupervisor {
   private verifiedExternalSocketPath: string | null = null;
   private verifiedEngineManifest: VerifiedEngineManifest | null = null;
   private activeOwnerSocketPath: string | null = null;
+  // Only the main process retains the per-boot authority to request short-lived
+  // proof-bound sessions. The relay, broker, and renderer never receive it.
+  private ownerEngineBoot: { port: number; readinessSecret: string; bootstrapSecret: string } | null = null;
   private ownerAuthToken: string | null = null;
   private bridgeAuthToken: string | null = null;
   private deviceId: string | null = null;
@@ -712,6 +719,28 @@ export class EmbeddedHostSupervisor {
    */
   getOwnerAuthToken(): string | null {
     return this.mode === "embedded" && this.state === "running" ? this.ownerAuthToken : null;
+  }
+
+  withOwnerEngineTransport<T>(
+    scopes: readonly ("orchestration:read" | "orchestration:operate" | "settings:write")[],
+    action: (transport: EngineTransport) => Promise<T>,
+  ): Promise<T> {
+    return this.serialize(async () => {
+      const child = this.engineChild;
+      const boot = this.ownerEngineBoot;
+      if (!child || !boot || this.mode !== "embedded" || this.state !== "running") {
+        throw new Error("Local engine is unavailable.");
+      }
+      const transport = await openLocalOwnerSession({
+        ...boot, requiredScopes: scopes,
+        isChildAlive: () => this.engineChild === child && child.exitCode === null && child.signalCode === null,
+      });
+      try {
+        return await action(transport);
+      } finally {
+        await transport.close();
+      }
+    });
   }
 
   start(): Promise<DesktopLocalHostStatus> {
@@ -1121,6 +1150,7 @@ export class EmbeddedHostSupervisor {
       this.engineChild = engineChild;
       this.persistManagedPids();
 
+      const requiredScopes = brokerEngineScopes(ensureInitialHostPolicyFile(hostPaths).policy);
       const exchanged = this.options.fetchFn
         ? (await verifyEngineReadinessChallenge({
             port,
@@ -1132,6 +1162,7 @@ export class EmbeddedHostSupervisor {
           await exchangeDesktopBootstrapForScopedToken({
             port,
             bootstrapSecret,
+            requiredScopes,
             nowMs: this.nowMs(),
             fetchFn: this.options.fetchFn,
           }))
@@ -1139,10 +1170,12 @@ export class EmbeddedHostSupervisor {
             port,
             readinessSecret,
             bootstrapSecret,
+            requiredScopes,
             nowMs: this.nowMs(),
             timeoutMs: this.startupTimeoutMs,
             isChildAlive: () => engineChild.exitCode === null && engineChild.signalCode === null,
           });
+      this.ownerEngineBoot = { port, readinessSecret, bootstrapSecret };
       this.engineReady = true;
 
       // 2. Spawn separate Broker worker with private stdin bootstrap (engine token + per-boot auth tokens).
@@ -1269,6 +1302,7 @@ export class EmbeddedHostSupervisor {
     this.bridgeChild = null;
     this.brokerChild = null;
     this.engineChild = null;
+    this.ownerEngineBoot = null;
     this.ownerAuthToken = null;
     this.bridgeAuthToken = null;
     this.activeOwnerSocketPath = null;

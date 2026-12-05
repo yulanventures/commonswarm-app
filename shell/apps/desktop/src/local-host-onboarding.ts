@@ -39,6 +39,7 @@ import {
 } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
+import type { RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
 import { generateHostDeviceIdentity } from "../../../../src/host/broker/crypto.js";
 import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
 import {
@@ -85,6 +86,10 @@ export const LOCAL_PROVIDER_CATALOG: readonly LocalProviderCatalogEntry[] = Obje
   Object.freeze({ id: "gemini", label: "Gemini CLI", engineProvider: "gemini", binaries: ["gemini"] }),
   Object.freeze({ id: "cursor", label: "Cursor", engineProvider: "cursor", binaries: ["cursor-agent", "cursor"] }),
   Object.freeze({ id: "opencode", label: "OpenCode", engineProvider: "opencode", binaries: ["opencode"] }),
+  Object.freeze({ id: "fx", label: "fx", engineProvider: "fx", binaries: ["fx"] }),
+  Object.freeze({ id: "kiro", label: "Kiro", engineProvider: "kiro", binaries: ["kiro-cli"] }),
+  Object.freeze({ id: "muse", label: "Muse", engineProvider: "muse", binaries: ["muse"] }),
+  Object.freeze({ id: "pi", label: "Pi", engineProvider: "pi", binaries: ["pi"] }),
   Object.freeze({ id: "antigravity", label: "Antigravity", engineProvider: "antigravity", binaries: ["agy"] }),
   Object.freeze({ id: "hermes", label: "Hermes", engineProvider: "hermes", binaries: ["hermes"] }),
   Object.freeze({ id: "openclaw", label: "OpenClaw", engineProvider: "openclaw", binaries: ["openclaw"] }),
@@ -239,6 +244,32 @@ async function callAuthenticatedOwnerSocket<TResult>(
     if (timer) clearTimeout(timer);
     client.close();
   }
+}
+
+/** Main-process native menu action. Only the embedded host's verified socket and
+ * per-boot owner token may change its policy. */
+export async function configureEmbeddedRuntimeLimit(
+  host: Pick<EmbeddedHostSupervisor, "getVerifiedOwnerSocketPath" | "getOwnerAuthToken">,
+  userId: string,
+  isCurrent: () => boolean,
+  choose: (current: RuntimeMode) => Promise<RuntimeMode | undefined>,
+): Promise<void> {
+  const socket = host.getVerifiedOwnerSocketPath();
+  const token = host.getOwnerAuthToken();
+  if (!socket || !token) throw new Error("Start the embedded host first.");
+  const status = await defaultBrokerOwnerIpcPort.getStatus(socket);
+  if (status.owner_user_id?.toLowerCase() !== userId.toLowerCase() || !isCurrent()) {
+    throw new Error("Sign in as the owner of this host.");
+  }
+  const current = status.policy.max_runtime_mode;
+  const next = await choose(current);
+  if (!next || current === next) return;
+  if (!isCurrent() || host.getVerifiedOwnerSocketPath() !== socket || host.getOwnerAuthToken() !== token) {
+    throw new Error("The account or host changed. Open the setting again.");
+  }
+  await callAuthenticatedOwnerSocket(socket, token, "update_policy", {
+    max_runtime_mode: next, expected_max_runtime_mode: current,
+  });
 }
 
 export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({

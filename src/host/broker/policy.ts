@@ -16,6 +16,7 @@ import { constants as fsConstants, chmodSync, lstatSync, mkdirSync, openSync, re
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import {
+  type EngineScope,
   type InboundPolicy,
   type RuntimeMode,
   isInboundPolicy,
@@ -100,6 +101,8 @@ export interface LocalBindingRecord {
   readonly engine_project_id: string;
   readonly engine_thread_id: string | null;
   readonly wake_thread_mode?: LocalBindingWakeThreadMode;
+  /** Seat default for owner commands, authorized by the signed host launch. */
+  readonly owner_launch_runtime_mode?: RuntimeMode;
   readonly workspace_root?: string;
   readonly provider: string;
   readonly inbound_policy: InboundPolicy;
@@ -115,6 +118,9 @@ export function resolveLocalBindingWakeThreadMode(
 }
 
 export function validateLocalBindingRecord(binding: LocalBindingRecord): LocalBindingRecord {
+  if (binding.owner_launch_runtime_mode !== undefined && !isRuntimeMode(binding.owner_launch_runtime_mode)) {
+    throw new BrokerPolicyError("invalid_binding_runtime_mode", "Invalid owner launch runtime mode.", 400);
+  }
   const wakeMode: LocalBindingWakeThreadMode =
     binding.wake_thread_mode === "new_thread"
       ? "new_thread"
@@ -361,6 +367,13 @@ export function createDefaultHostPolicy(): HostPolicy {
     max_dm_image_bytes: DEFAULT_MAX_DM_IMAGE_BYTES,
     seat_policies: {},
   };
+}
+
+/** Standalone worktrees are authorized only inside explicitly configured host roots. */
+export function brokerEngineScopes(policy: HostPolicy): EngineScope[] {
+  const scopes: EngineScope[] = ["orchestration:read", "orchestration:operate"];
+  if (policy.allowed_workspace_roots.length) scopes.push("source-control:write");
+  return scopes;
 }
 
 export function validateHostPolicy(raw: unknown): HostPolicy {

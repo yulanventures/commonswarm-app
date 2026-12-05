@@ -53,11 +53,11 @@ export interface AgentStatusIndicator {
   readonly detail: string;
 }
 
-function stage2BeaconIndicator(
-  beacon: AgentStatusBeacon,
+function hostRunIndicator(
+  state: AgentStatusBeacon["state"],
   doing: string | null,
 ): AgentStatusIndicator {
-  switch (beacon.state) {
+  switch (state) {
     case "working":
       return {
         kind: "working",
@@ -123,6 +123,7 @@ export function agentStatusIndicator(
   clock: AgentClock = {},
   maxAgeMs: number = OVERVIEW_LIVE_MAX_AGE_MS,
   beacon?: AgentStatusBeacon | null,
+  liveOwnerState?: AgentStatusBeacon["state"],
 ): AgentStatusIndicator | null {
   if (!principalId) return null;
 
@@ -144,6 +145,15 @@ export function agentStatusIndicator(
     };
   }
 
+  // A connected owner lane observes this binding directly even when its cloud
+  // listener has no wake lease. A paused seat still needs the owner's attention.
+  if (liveOwnerState && status?.kind !== "paused") {
+    if (liveOwnerState === "offline" || liveOwnerState === "ready") {
+      return { ...hostRunIndicator("ready", null), inlineLabel: "Online", detail: "Connected to host" };
+    }
+    return hostRunIndicator(liveOwnerState, doing);
+  }
+
   // Stage 2 live coarse `AgentStatusBeacon` upgrade (valid closed 6-key schema, matching seat &
   // workspace, fresh within 60s).
   if (beacon !== undefined && beacon !== null) {
@@ -157,7 +167,7 @@ export function agentStatusIndicator(
       workspaceMatches &&
       isAgentStatusBeaconFresh(validBeacon, now, WORKSPACE_BEACON_TTL_MS)
     ) {
-      return stage2BeaconIndicator(validBeacon, doing);
+      return hostRunIndicator(validBeacon.state, doing);
     }
   }
 

@@ -28,6 +28,18 @@ import {
   isRuntimeMode,
 } from "./types.js";
 
+// Built-in selections from contracts/model.ts in the pinned server. The Node
+// host is packaged independently of the browser's Effect contract mirror.
+const DEFAULT_MODELS: ReadonlyMap<string, string> = new Map([
+  ["codex", "gpt-6-astra"], ["claudeAgent", "claude-opus-5-5"], ["antigravity", "antigravity-default"],
+  ["cursor", "auto"], ["opencode", "openai/gpt-5"],
+]);
+
+function resolveProviderModel(provider: string, model?: string): string {
+  if (model && model !== "default") return model;
+  return DEFAULT_MODELS.get(provider) ?? "default";
+}
+
 export const ENGINE_ORCHESTRATION_PROTOCOL_VERSION = "2" as const;
 export const ENGINE_ORCHESTRATION_PROTOCOL_QUERY_PARAM = "orchestrationProtocol" as const;
 export const ENGINE_ORCHESTRATION_PROTOCOL_HEADER = "x-t3-orchestration-protocol" as const;
@@ -39,6 +51,7 @@ export const ENGINE_RPC_ALLOWLIST: Readonly<Record<string, EngineScope>> = Objec
   "orchestration.subscribeThread": "orchestration:read",
   "orchestration.subscribeCommandOutput": "orchestration:read",
   "orchestration.getThreadProjection": "orchestration:read",
+  "orchestration.getThreadHistoryPage": "orchestration:read",
   "orchestration.getTurnDiff": "orchestration:read",
   "orchestration.getFullThreadDiff": "orchestration:read",
   "orchestration.getTurnItem": "orchestration:read",
@@ -57,7 +70,7 @@ export const ENGINE_RPC_ALLOWLIST: Readonly<Record<string, EngineScope>> = Objec
   "secrets.answerRequest": "orchestration:operate",
   "assets.persistChatAttachments": "orchestration:operate",
   "attachments.createUploadUrl": "orchestration:operate",
-  "vcs.createWorktree": "orchestration:operate",
+  "vcs.createWorktree": "source-control:write",
   "scheduledTasks.upsert": "orchestration:operate",
   "scheduledTasks.setEnabled": "orchestration:operate",
   "scheduledTasks.delete": "orchestration:operate",
@@ -670,6 +683,31 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
   }
 
   async call<TResult = unknown>(method: string, params: Record<string, unknown>): Promise<TResult> {
+    // The CommonSwarm wire method is stable; this pin serves bounded history over HTTP.
+    if (method === "orchestration.getThreadHistoryPage") {
+      if (this.closed || !this.grantedScopes.has("orchestration:read")) {
+        throw new EngineAdapterError("engine_read_unavailable", "Engine history read is unavailable.", 403);
+      }
+      if (typeof params.threadId !== "string" || !params.threadId.trim() || ["..", "."].includes(params.threadId) ||
+          typeof params.cursor !== "string" || !params.cursor.trim()) {
+        throw new EngineAdapterError("invalid_history_request", "Thread and cursor are required.", 400);
+      }
+      const url = new URL(this.wsUrl);
+      url.protocol = "http:";
+      url.pathname = `/api/orchestration/threads/${encodeURIComponent(params.threadId)}/history`;
+      url.search = "";
+      url.searchParams.set("cursor", params.cursor);
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${this.sessionToken}`, [ENGINE_ORCHESTRATION_PROTOCOL_HEADER]: ENGINE_ORCHESTRATION_PROTOCOL_VERSION },
+        redirect: "error",
+        ...(this.requestTimeoutMs > 0 ? { signal: AbortSignal.timeout(this.requestTimeoutMs) } : {}),
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new EngineAdapterError("engine_history_read_failed", `Engine history read returned HTTP ${res.status}.`, res.status);
+      }
+      return await res.json() as TResult;
+    }
     const ws = await this.ensureConnected();
     const id = String(++this.nextRequestId);
 
@@ -792,10 +830,10 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
   }
 }
 
-/* ---------------- Pinned `18757dfd` Native OrchestrationV2 Helpers & Workspace Beacon ---------------- */
+/* ---------------- Pinned `31d0c2fb` Native OrchestrationV2 Helpers & Workspace Beacon ---------------- */
 
 /**
- * Map pinned `18757dfd` upstream `OrchestrationV2ShellThreadStatus` / `OrchestrationV2RunStatus`
+ * Map pinned `31d0c2fb` upstream `OrchestrationV2ShellThreadStatus` / `OrchestrationV2RunStatus`
  * (and optional blocking `pendingRuntimeRequest`) to the closed 5-value Workspace `RunState`.
  */
 export function mapUpstreamRunStatusToRunState(
@@ -1135,11 +1173,16 @@ export class EngineAdapter {
 
   /** Dispatch a pre-validated, policy-clamped native `OrchestrationV2Command`. */
   async dispatchCommand(command: Record<string, unknown>): Promise<Record<string, unknown>> {
+    // The broker accepts signed owner commands. Attribute these at the trusted
+    // boundary even when an older shell omitted the pin's creation fields.
+    if (["thread.create", "thread.fork", "thread.merge_back", "message.dispatch"].includes(String(command.type))) {
+      command = { ...command, createdBy: "user", creationSource: "web" };
+    }
     return this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", command);
   }
 
   /**
-   * Translate CommonSwarm turn commands to exact pinned `18757dfd` discriminated
+   * Translate CommonSwarm turn commands to exact pinned `31d0c2fb` discriminated
    * `OrchestrationV2Command` payloads via `orchestration.dispatchCommand`.
    */
   async dispatchTurn(params: {
@@ -1179,6 +1222,10 @@ export class EngineAdapter {
 
       const messageCommand: Record<string, unknown> = {
         type: "message.dispatch",
+        // The pin authenticates WebSocket command clients as user. Broker-delivered
+        // teammate turns are marked as server sourced in the native timeline.
+        createdBy: "user",
+        creationSource: params.provenance === "owner" ? "web" : "server",
         commandId: params.commandId,
         threadId: params.engineThreadId,
         messageId: params.messageId ?? `msg-${params.commandId}`,
@@ -1225,7 +1272,7 @@ export class EngineAdapter {
   }
 
   /**
-   * Translate `subagent.stop` to pinned `18757dfd` `{ type: "subagent.stop", commandId, threadId, runId, subagentId }`.
+   * Translate `subagent.stop` to pinned `31d0c2fb` `{ type: "subagent.stop", commandId, threadId, runId, subagentId }`.
    */
   async stopSubagent(params: {
     readonly engineThreadId: string;
@@ -1385,7 +1432,7 @@ export class EngineAdapter {
       }
     }
 
-    // Upstream 18757dfd `released` means the session was torn down OR handed to a newer run.
+    // Upstream 31d0c2fb `released` means the session was torn down OR handed to a newer run.
     // Fail closed unless the projection explicitly includes `providerSessions` and `runs` AND
     // confirms zero active provider sessions and zero active/newer runs.
     const verifiedReleased =
@@ -1411,7 +1458,7 @@ export class EngineAdapter {
   }
 
   /**
-   * P4 elevated-session & prior-approval restart barrier using pinned `18757dfd` primitives:
+   * P4 elevated-session & prior-approval restart barrier using pinned `31d0c2fb` primitives:
    * 1. Snapshot pre-stop runs/providerSessions via `orchestration.getThreadProjection`.
    * 2. `orchestration.forceStopThread` (fails closed on `"releasing"`, `"shared"`, non-empty
    *    `sharedWithThreadIds`, or `"released"` where an active provider session / newer run remains).
@@ -1572,7 +1619,7 @@ export class EngineAdapter {
   }
 
   /**
-   * Translate `runtimeRequest.respond` -> pinned `18757dfd` `{ type: "runtime-request.respond", ... }`.
+   * Translate `runtimeRequest.respond` -> pinned `31d0c2fb` `{ type: "runtime-request.respond", ... }`.
    */
   async respondRuntimeRequest(params: {
     readonly engineThreadId: string;
@@ -1595,7 +1642,7 @@ export class EngineAdapter {
   }
 
   /**
-   * Translate `secretRequest.respond` -> pinned `18757dfd` `secrets.answerRequest` RPC.
+   * Translate `secretRequest.respond` -> pinned `31d0c2fb` `secrets.answerRequest` RPC.
    */
   async fulfillSecretRequest(params: {
     readonly engineThreadId: string;
@@ -1629,7 +1676,7 @@ export class EngineAdapter {
   }
 
   /**
-   * Translate `provider.switch` -> pinned `18757dfd` `provider.switch`, `thread.runtime-mode.set`,
+   * Translate `provider.switch` -> pinned `31d0c2fb` `provider.switch`, `thread.runtime-mode.set`,
    * and optional `thread.interaction-mode.set` preserving `interactionMode`.
    */
   async switchProvider(params: {
@@ -1642,9 +1689,10 @@ export class EngineAdapter {
     readonly options?: Record<string, unknown> | ReadonlyArray<{ readonly id: string; readonly value: unknown }>;
   }): Promise<Record<string, unknown>> {
     const commandId = params.commandId ?? `switch-${randomUUID()}`;
+    const model = resolveProviderModel(params.provider, params.model);
     const modelSelection: Record<string, unknown> = {
       instanceId: params.provider,
-      model: params.model,
+      model,
       ...(params.options !== undefined ? { options: params.options } : {}),
     };
     const switchRes = await this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", {
@@ -1670,7 +1718,7 @@ export class EngineAdapter {
     return {
       ...switchRes,
       provider: params.provider,
-      model: params.model,
+      model,
       runtimeMode: params.runtimeMode,
       ...(params.interactionMode !== undefined ? { interactionMode: params.interactionMode } : {}),
     };
@@ -1709,7 +1757,7 @@ export class EngineAdapter {
       title: params.title ?? "New thread",
       modelSelection: {
         instanceId: params.provider,
-        model: params.model ?? "default",
+        model: resolveProviderModel(params.provider, params.model),
         ...(params.options ? { options: params.options } : {}),
       },
       runtimeMode: params.runtimeMode,
@@ -1734,8 +1782,9 @@ export class EngineAdapter {
   }): Promise<Record<string, unknown>> {
     return this.invokeRpc<Record<string, unknown>>("vcs.createWorktree", {
       cwd: params.repoPath,
-      branch: params.branch,
-      ...(params.baseRef !== undefined ? { baseRef: params.baseRef } : {}),
+      refName: params.baseRef ?? "HEAD",
+      newRefName: params.branch,
+      path: null,
     });
   }
 
@@ -1757,7 +1806,7 @@ export class EngineAdapter {
 
   /**
    * Persist a magic-byte verified Owner DM image into Engine private attachment storage via
-   * pinned `18757dfd` `assets.persistChatAttachments` and return the verified `ChatAttachmentRef`.
+   * pinned `31d0c2fb` `assets.persistChatAttachments` and return the verified `ChatAttachmentRef`.
    */
   async uploadAttachment(params: {
     readonly engineThreadId: string;

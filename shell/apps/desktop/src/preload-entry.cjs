@@ -21,7 +21,9 @@ const CHANNELS = Object.freeze({
   SESSION_SEND: "commonswarm:session:send",
   SESSION_CLOSE: "commonswarm:session:close",
   HOST_GET_STATUS: "commonswarm:host:getStatus",
+  HOST_ENABLE_PROVIDER: "commonswarm:host:enableProvider",
   HOST_DETECT_PROVIDERS: "commonswarm:host:detectProviders",
+  HOST_PICK_PROJECT: "commonswarm:host:pickProject",
   HOST_SETUP_LOCAL: "commonswarm:host:setupLocal",
   HOST_PAIR_LOCAL: "commonswarm:host:pairLocal",
   HOST_LAUNCH_NATIVE_AGENT: "commonswarm:host:launchNativeAgent",
@@ -69,7 +71,9 @@ function buildBridge(ipcRenderer) {
       ipcRenderer.on(HOST_STATUS_CHANGED_EVENT, wrapped);
       return () => ipcRenderer.removeListener(HOST_STATUS_CHANGED_EVENT, wrapped);
     },
+    enableLocalProvider: (input) => ipcRenderer.invoke(CHANNELS.HOST_ENABLE_PROVIDER, input),
     detectLocalProviders: () => ipcRenderer.invoke(CHANNELS.HOST_DETECT_PROVIDERS),
+    pickLocalProject: (input) => ipcRenderer.invoke(CHANNELS.HOST_PICK_PROJECT, input),
     setupLocalHost: (input) => ipcRenderer.invoke(CHANNELS.HOST_SETUP_LOCAL, input),
     pairLocalHost: (input) => ipcRenderer.invoke(CHANNELS.HOST_PAIR_LOCAL, input),
     launchNativeAgent: (input) => ipcRenderer.invoke(CHANNELS.HOST_LAUNCH_NATIVE_AGENT, input),

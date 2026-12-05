@@ -3,7 +3,7 @@
  *
  * Keeps CommonSwarm's hardened two-lane security boundaries (closed 6-key Workspace
  * `AgentStatusBeacon`, signed `OwnerControlKey` command kinds, fail-closed `OrchestrationV2Command`
- * allowlist, and E2EE secret-request tracking) while passing native pinned `18757dfd`
+ * allowlist, and E2EE secret-request tracking) while passing native pinned `31d0c2fb`
  * `OrchestrationV2` frames through `HostBroker` intact without lossy v1 translation.
  */
 
@@ -51,7 +51,7 @@ export function isInboundPolicy(value: unknown): value is InboundPolicy {
   return value === "owner_only" || value === "workspace_untrusted";
 }
 
-export type EngineScope = "orchestration:read" | "orchestration:operate" | "providers:manage";
+export type EngineScope = "orchestration:read" | "orchestration:operate" | "providers:manage" | "source-control:write";
 
 export const OWNER_COMMAND_KINDS = [
   "turn.start",
@@ -118,7 +118,7 @@ export const DUAL_SCOPED_COMMAND_KINDS: ReadonlySet<OwnerCommandKind> = Object.f
 );
 
 /**
- * Explicit fail-closed allowlist of pinned `18757dfd` `OrchestrationV2Command["type"]` variants
+ * Explicit fail-closed allowlist of pinned `31d0c2fb` `OrchestrationV2Command["type"]` variants
  * permitted through `HostBroker`'s `orchestration.dispatchCommand` owner gate.
  *
  * Unconditionally excludes guest-share commands, server-internal commands (`run.output.submit`,

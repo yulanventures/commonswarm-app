@@ -20,11 +20,17 @@ import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { createDefaultHostPolicy, type HostPolicy } from "../../src/host/broker/policy.ts";
+import { randomUUID } from "node:crypto";
 import { HostBroker } from "../../src/host/broker/broker.ts";
 import {
   generateHostDeviceIdentity,
   generateRelayTicketSigningKey,
+  computeEngineThreadIdSha256,
+  signRelayTicketJwt,
+  RELAY_TICKET_ISSUER,
+  RELAY_TICKET_AUDIENCE,
   unsealSecretBox,
   verifyOwnerCommandSignature,
 } from "../../src/host/broker/crypto.ts";
@@ -60,6 +66,7 @@ import {
   type AgentThreadBindingDescriptor,
   type HostComposerStagedImage,
   type HostDeviceDescriptor,
+  type HostDeviceShellStoreOptions,
   type PinnedHostIdentity,
   type RelayWebSocketLike,
   type SealedSecretBox,
@@ -1081,8 +1088,15 @@ test("AgentThreadStore: rich OrchestrationV2 file_change diff hunks, command_exe
   store.dispose();
 });
 
-test("End-to-end Option 2 witness: HostDeviceShellStore <-> real DesktopSessionTransportManager (local owner.sock UDS) <-> real BrokerIpcServer <-> real HostBroker 1:many switching", async (t) => {
-  if (process.platform !== "darwin" && process.platform !== "linux") return;
+async function connectLocalShell(
+  t: TestContext,
+  engineAdapter: EngineAdapter,
+  options: {
+    initialPolicy?: HostPolicy;
+    includeFixtureBinding?: boolean;
+    prepareProvider?: HostDeviceShellStoreOptions["prepareProvider"];
+  },
+) {
   const currentUid = process.getuid!();
   const tempDir = await mkdtemp(join(tmpdir(), "cs-opt2b-e2e-"));
   chmodSync(tempDir, 0o700);
@@ -1094,6 +1108,244 @@ test("End-to-end Option 2 witness: HostDeviceShellStore <-> real DesktopSessionT
   const bridgeSock = join(stateDir, "bridge.sock");
 
   const relayKey = generateRelayTicketSigningKey("kid-opt2b-e2e");
+  const broker = new HostBroker({
+    stateDir,
+    ownerUserId: OWNER_ID,
+    engineAdapter,
+    initialPolicy: options.initialPolicy,
+    relayTicketVerifyJwks: { keys: [relayKey.publicJwk] },
+  });
+  t.after(() => broker.close());
+
+  const localDeviceId = broker.identity.deviceId.toLowerCase();
+  const keyId = "60000000-0000-4000-8000-000000000099";
+  const keyPair = await generateOwnerControlKeyPair(keyId);
+  const keyStore = new MemoryControlKeyStore();
+  await keyStore.putControlKey(
+    { origin: API_URL, userId: OWNER_ID },
+    { metadata: keyPair.metadata, privateKey: keyPair.privateKey },
+  );
+  broker.approveControlKey({
+    key_id: keyId,
+    algorithm: "ecdsa-p256",
+    public_key: keyPair.metadata.publicKeyP256,
+    fingerprint_sha256: keyPair.metadata.fingerprintSha256,
+    label: "Owner Local Key",
+  });
+
+  const ipcServer = new BrokerIpcServer({
+    broker,
+    bridgeSocketPath: bridgeSock,
+    ownerSocketPath: ownerSock,
+    hardened: true,
+    expectedOwnerUid: currentUid,
+    expectedBridgeUid: currentUid + 1,
+    socketMode: 0o660,
+  });
+  await ipcServer.start();
+  t.after(() => ipcServer.close());
+
+  const { pinned } = createMutablePinned(OWNER_ID, WS_ID);
+  const listeners = new Set<(event: { sessionId: string; kind: string; [k: string]: unknown }) => void>();
+  const transportMgr = new DesktopSessionTransportManager({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    localBrokerSocketPath: ownerSock,
+    remoteWebSocketFactory: () => {
+      throw new Error("Cloud Relay is offline");
+    },
+    onSessionEvent: (event) => {
+      for (const listener of listeners) listener(event as unknown as { sessionId: string; kind: string });
+    },
+  });
+  t.after(() => transportMgr.closeAll("test_done"));
+
+  const wsFactory = createDesktopSessionWebSocketFactory(
+    {
+      openSessionSocket: async (input) => {
+        try {
+          const data = await transportMgr.openSession(pinned, {
+            lane: input.lane,
+            relayUrl: input.relayUrl,
+            deviceId: input.deviceId,
+            deviceGeneration: input.deviceGeneration,
+            bindingId: input.bindingId,
+            bindingEpoch: input.bindingEpoch,
+            workspaceId: input.workspaceId,
+          });
+          return { ok: true, data };
+        } catch (err) {
+          return {
+            ok: false,
+            error: {
+              code: (err as { code?: string })?.code ?? "open_failed",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          };
+        }
+      },
+      sendSessionFrame: async (input) => {
+        try {
+          await transportMgr.sendSessionFrame(pinned, input.sessionId, input.frameJson);
+          return { ok: true, data: { sent: true } };
+        } catch (err) {
+          return {
+            ok: false,
+            error: {
+              code: (err as { code?: string })?.code ?? "send_failed",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          };
+        }
+      },
+      closeSessionSocket: async (input) => {
+        const closed = transportMgr.closeSession(input.sessionId, input.code, input.reason);
+        return { ok: true, data: { closed } };
+      },
+      onSessionEvent: (listener) => {
+        const wrapped = (ev: { sessionId: string; kind: string; [k: string]: unknown }) => {
+          listener(ev as Parameters<typeof listener>[0]);
+        };
+        listeners.add(wrapped);
+        return () => listeners.delete(wrapped);
+      },
+    },
+    () => ({ loginId: pinned.loginId, workspaceId: WS_ID, viewGeneration: pinned.viewGeneration }),
+  );
+
+  const localDevice: HostDeviceDescriptor = {
+    deviceId: localDeviceId,
+    deviceGeneration: broker.identity.deviceGeneration,
+    ownerUserId: OWNER_ID,
+    label: "Local Mac",
+    identityPubEd25519: broker.identity.identityPubEd25519,
+    secretBoxPubX25519: broker.identity.secretBoxPubX25519,
+    secretBoxPubSig: broker.identity.secretBoxPubSig,
+    controlKeyEpoch: 1,
+    lastSeenAt: "2026-12-02T12:10:00.000Z",
+    revokedAt: null,
+  };
+
+  const shellStore = new HostDeviceShellStore({
+    apiUrl: API_URL,
+    anonKey: ANON_KEY,
+    pinned,
+    device: localDevice,
+    prepareProvider: options.prepareProvider,
+    seatBindings: options.includeFixtureBinding ? [{
+      bindingId: BINDING_ID,
+      bindingEpoch: 1,
+      principalId: PRINCIPAL_OWNED,
+      primaryWorkspaceId: WS_ID,
+      ownerUserId: OWNER_ID,
+      deviceId: localDeviceId,
+      deviceGeneration: broker.identity.deviceGeneration,
+      inboundPolicy: "owner_only",
+      engineEnvId: "env-local",
+      engineProjectId: "proj-cs",
+      engineThreadId: "thr-inbox",
+      inboxThreadId: "thr-inbox",
+      wakeThreadMode: "inbox",
+    }] : [],
+    getAccessToken: async () => "user-jwt",
+    controlKeyStore: keyStore,
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          ticket: "local.device.ticket",
+          role: "viewer",
+          lane: "owner",
+          device_id: localDeviceId,
+          device_generation: broker.identity.deviceGeneration,
+          binding_id: "-",
+          binding_epoch: 0,
+          control_key_epoch: 1,
+          expires_at: "2026-12-02T12:15:00.000Z",
+          ttl_seconds: 60,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    webSocketFactory: wsFactory,
+    reauthIntervalMs: 0,
+    autoReconnect: false,
+  });
+  t.after(() => shellStore.dispose());
+
+  await shellStore.connect();
+
+  const waitUntil = async (pred: () => boolean, label: string) => {
+    const deadline = Date.now() + 10_000;
+    while (!pred()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for ${label}`);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  return { shellStore, waitUntil, broker, relayKey, keyId };
+}
+
+test("signed local launches and turns survive the bundled engine contract", {
+  skip: !process.env.CS_TEST_ENGINE_DIR && "set CS_TEST_ENGINE_DIR to a packaged engine directory",
+  timeout: 120_000,
+}, async (t) => {
+  const { withBundledEngine } = await import("../../tests/support/bundled-engine.ts");
+  await withBundledEngine(process.env.CS_TEST_ENGINE_DIR!, async ({ adapter, projectId, workspaceRoot, enableProvider }) => {
+    const { shellStore, waitUntil, broker, relayKey, keyId } = await connectLocalShell(t, adapter, {
+      initialPolicy: {
+        ...createDefaultHostPolicy(),
+        max_runtime_mode: "full-access",
+        allowed_workspace_roots: [workspaceRoot],
+        allowed_providers: ["codex", "antigravity"],
+        allow_remote_launch: true,
+      },
+      prepareProvider: async (_deviceId, targetProjectId, provider) => {
+        assert.equal(targetProjectId, projectId);
+        await enableProvider(provider);
+      },
+    });
+    await waitUntil(() => shellStore.getSnapshot().projects.some((p) => p.projectId === projectId), "engine project");
+    for (const provider of ["codex", "antigravity"] as const) {
+      const launch = await shellStore.launchThread({
+        projectId, cwd: workspaceRoot, provider, model: "default", runtimeMode: "full-access",
+        workspaceStrategy: { type: "root" },
+      });
+      assert.ok(launch.threadId);
+      assert.ok(launch.launchAuthToken);
+      const bindingId = randomUUID();
+      const principalId = randomUUID();
+      const now = Math.floor(Date.now() / 1000);
+      // The cloud half has separate edge wire tests. Use an isolated signing key for
+      // its receipt so the real broker verifies the binding before the first turn.
+      await broker.acceptProducerTicket(signRelayTicketJwt({
+        iss: RELAY_TICKET_ISSUER, aud: RELAY_TICKET_AUDIENCE,
+        role: "producer", lane: "owner", iat: now, exp: now + 60, jti: randomUUID(),
+        owner_user_id: OWNER_ID, device_id: broker.identity.deviceId,
+        device_generation: broker.identity.deviceGeneration, control_key_epoch: 1,
+        active_control_key_ids: [keyId], bindings: [{
+          binding_id: bindingId, binding_epoch: 1, workspace_id: WS_ID,
+          principal_id: principalId, engine_thread_id_sha256: computeEngineThreadIdSha256("local", launch.threadId),
+        }],
+      }, relayKey));
+      const binding = await shellStore.bindLaunchedThread({
+        launchAuthToken: launch.launchAuthToken, bindingId, bindingEpoch: 1,
+        workspaceId: WS_ID, principalId, engineEnvId: "local", engineProjectId: projectId,
+        engineThreadId: launch.threadId, provider, workspaceRoot, inboundPolicy: "owner_only",
+      });
+      assert.equal(binding.ack.ok, true);
+      const result = await shellStore.sendTurn("Hi", { threadId: launch.threadId, runtimeMode: "full-access" });
+      assert.equal(result.queuedOffline, false);
+      assert.equal(result.ack?.ok, true);
+      await waitUntil(() => shellStore.getSnapshot().items.some((m) => m.text === "Hi"), provider + " message projection");
+      assert.equal(shellStore.getSnapshot().hostOnline, true);
+      assert.equal(shellStore.getSnapshot().modelSelection?.runtimeMode, "full-access");
+      assert.equal(shellStore.getSnapshot().modelSelection?.provider, provider);
+    }
+  });
+});
+
+test("End-to-end Option 2 witness: HostDeviceShellStore <-> real DesktopSessionTransportManager (local owner.sock UDS) <-> real BrokerIpcServer <-> real HostBroker 1:many switching", async (t) => {
+  if (process.platform !== "darwin" && process.platform !== "linux") return;
   const engineCalls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
   const streamHandlers = new Map<string, (raw: unknown) => void>();
 
@@ -1220,179 +1472,7 @@ test("End-to-end Option 2 witness: HostDeviceShellStore <-> real DesktopSessionT
     },
   };
 
-  const broker = new HostBroker({
-    stateDir,
-    ownerUserId: OWNER_ID,
-    engineAdapter: new EngineAdapter({ transport: mockEngineTransport }),
-    relayTicketVerifyJwks: { keys: [relayKey.publicJwk] },
-  });
-  t.after(() => broker.close());
-
-  const localDeviceId = broker.identity.deviceId.toLowerCase();
-  const keyId = "60000000-0000-4000-8000-000000000099";
-  const keyPair = await generateOwnerControlKeyPair(keyId);
-  const keyStore = new MemoryControlKeyStore();
-  await keyStore.putControlKey(
-    { origin: API_URL, userId: OWNER_ID },
-    { metadata: keyPair.metadata, privateKey: keyPair.privateKey },
-  );
-  broker.approveControlKey({
-    key_id: keyId,
-    algorithm: "ecdsa-p256",
-    public_key: keyPair.metadata.publicKeyP256,
-    fingerprint_sha256: keyPair.metadata.fingerprintSha256,
-    label: "Owner Local Key",
-  });
-
-  const ipcServer = new BrokerIpcServer({
-    broker,
-    bridgeSocketPath: bridgeSock,
-    ownerSocketPath: ownerSock,
-    hardened: true,
-    expectedOwnerUid: currentUid,
-    expectedBridgeUid: currentUid + 1,
-    socketMode: 0o660,
-  });
-  await ipcServer.start();
-  t.after(() => ipcServer.close());
-
-  const { pinned } = createMutablePinned(OWNER_ID, WS_ID);
-  const listeners = new Set<(event: { sessionId: string; kind: string; [k: string]: unknown }) => void>();
-  const transportMgr = new DesktopSessionTransportManager({
-    config: { apiUrl: API_URL, anonKey: ANON_KEY },
-    localBrokerSocketPath: ownerSock,
-    remoteWebSocketFactory: () => {
-      throw new Error("Cloud Relay is offline");
-    },
-    onSessionEvent: (event) => {
-      for (const listener of listeners) listener(event as unknown as { sessionId: string; kind: string });
-    },
-  });
-  t.after(() => transportMgr.closeAll("test_done"));
-
-  const wsFactory = createDesktopSessionWebSocketFactory(
-    {
-      openSessionSocket: async (input) => {
-        try {
-          const data = await transportMgr.openSession(pinned, {
-            lane: input.lane,
-            relayUrl: input.relayUrl,
-            deviceId: input.deviceId,
-            deviceGeneration: input.deviceGeneration,
-            bindingId: input.bindingId,
-            bindingEpoch: input.bindingEpoch,
-            workspaceId: input.workspaceId,
-          });
-          return { ok: true, data };
-        } catch (err) {
-          return {
-            ok: false,
-            error: {
-              code: (err as { code?: string })?.code ?? "open_failed",
-              message: err instanceof Error ? err.message : String(err),
-            },
-          };
-        }
-      },
-      sendSessionFrame: async (input) => {
-        try {
-          await transportMgr.sendSessionFrame(pinned, input.sessionId, input.frameJson);
-          return { ok: true, data: { sent: true } };
-        } catch (err) {
-          return {
-            ok: false,
-            error: {
-              code: (err as { code?: string })?.code ?? "send_failed",
-              message: err instanceof Error ? err.message : String(err),
-            },
-          };
-        }
-      },
-      closeSessionSocket: async (input) => {
-        const closed = transportMgr.closeSession(input.sessionId, input.code, input.reason);
-        return { ok: true, data: { closed } };
-      },
-      onSessionEvent: (listener) => {
-        const wrapped = (ev: { sessionId: string; kind: string; [k: string]: unknown }) => {
-          listener(ev as Parameters<typeof listener>[0]);
-        };
-        listeners.add(wrapped);
-        return () => listeners.delete(wrapped);
-      },
-    },
-    () => ({ loginId: pinned.loginId, workspaceId: WS_ID, viewGeneration: pinned.viewGeneration }),
-  );
-
-  const localDevice: HostDeviceDescriptor = {
-    deviceId: localDeviceId,
-    deviceGeneration: broker.identity.deviceGeneration,
-    ownerUserId: OWNER_ID,
-    label: "Local Mac",
-    identityPubEd25519: broker.identity.identityPubEd25519,
-    secretBoxPubX25519: broker.identity.secretBoxPubX25519,
-    secretBoxPubSig: broker.identity.secretBoxPubSig,
-    controlKeyEpoch: 1,
-    lastSeenAt: "2026-12-02T12:10:00.000Z",
-    revokedAt: null,
-  };
-
-  const localBinding: AgentThreadBindingDescriptor = {
-    bindingId: BINDING_ID,
-    bindingEpoch: 1,
-    principalId: PRINCIPAL_OWNED,
-    primaryWorkspaceId: WS_ID,
-    ownerUserId: OWNER_ID,
-    deviceId: localDeviceId,
-    deviceGeneration: broker.identity.deviceGeneration,
-    inboundPolicy: "owner_only",
-    engineEnvId: "env-local",
-    engineProjectId: "proj-cs",
-    engineThreadId: "thr-inbox",
-    inboxThreadId: "thr-inbox",
-    wakeThreadMode: "inbox",
-  };
-
-  const shellStore = new HostDeviceShellStore({
-    apiUrl: API_URL,
-    anonKey: ANON_KEY,
-    pinned,
-    device: localDevice,
-    seatBindings: [localBinding],
-    getAccessToken: async () => "user-jwt",
-    controlKeyStore: keyStore,
-    fetchFn: async () =>
-      new Response(
-        JSON.stringify({
-          ticket: "local.device.ticket",
-          role: "viewer",
-          lane: "owner",
-          device_id: localDeviceId,
-          device_generation: broker.identity.deviceGeneration,
-          binding_id: "-",
-          binding_epoch: 0,
-          control_key_epoch: 1,
-          expires_at: "2026-12-02T12:15:00.000Z",
-          ttl_seconds: 60,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-    webSocketFactory: wsFactory,
-    reauthIntervalMs: 0,
-    autoReconnect: false,
-  });
-  t.after(() => shellStore.dispose());
-
-  await shellStore.connect();
-
-  const waitUntil = async (pred: () => boolean, label: string) => {
-    const deadline = Date.now() + 3_000;
-    while (!pred()) {
-      if (Date.now() > deadline) {
-        throw new Error(`Timed out waiting for ${label}`);
-      }
-      await new Promise((r) => setTimeout(r, 15));
-    }
-  };
+  const { shellStore, waitUntil } = await connectLocalShell(t, new EngineAdapter({ transport: mockEngineTransport }), { includeFixtureBinding: true });
 
   // 1. Live shell snapshot arrives over real local owner.sock UDS!
   await waitUntil(
@@ -1997,6 +2077,9 @@ test("PR-Opt2-C: upstream 18757dfd secret_request status='waiting', multi-questi
   let ws!: FakeRelayWebSocket;
 
   const store = new HostDeviceShellStore({
+    prepareProvider: async (_deviceId, _projectId, provider) => {
+      if (provider === "muse") throw new Error("Provider setup failed.");
+    },
     apiUrl: API_URL,
     anonKey: ANON_KEY,
     pinned,
@@ -2310,13 +2393,21 @@ test("PR-Opt2-C: upstream 18757dfd secret_request status='waiting', multi-questi
     assert.equal(launchPayload1.model, "gpt-6.2");
     assert.deepEqual(launchPayload1.workspace_strategy, { type: "root" });
 
+    const beforePreflightFailure = sentCommands.length;
+    await assert.rejects(store.launchThread({ projectId: "proj-main", provider: "muse" }),
+      { code: "invalid_request", message: "Provider setup failed." });
+    assert.equal(sentCommands.length, beforePreflightFailure);
+
     await store.launchThread({
       projectId: "proj-main",
+      provider: "antigravity",
       worktreePath: "/workspace/app-wt",
       branch: "feat/demo",
       autoSelect: false,
     });
     const launchPayload2 = JSON.parse(sentCommands.at(-1)!.canonical_payload_utf8) as Record<string, unknown>;
+    assert.equal(launchPayload2.provider, "antigravity");
+    assert.equal(launchPayload2.model, undefined, "Use the engine provider default instead of inheriting the Codex model.");
     assert.deepEqual(launchPayload2.workspace_strategy, {
       type: "existing_worktree",
       worktreePath: "/workspace/app-wt",

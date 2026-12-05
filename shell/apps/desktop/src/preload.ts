@@ -106,7 +106,9 @@ export interface CommonSwarmDesktopBridge {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopIpcResult<DesktopLocalHostStatus>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
+  enableLocalProvider(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>>;
+  pickLocalProject(input: { context: DesktopAuthoritativeClaim; deviceId: string }): Promise<DesktopIpcResult<{ projectId: string; workspaceRoot: string } | null>>;
   setupLocalHost(input: {
     context: DesktopAuthoritativeClaim;
     label?: string;
@@ -193,10 +195,12 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, wrapped);
     },
+    enableLocalProvider: (input) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_ENABLE_PROVIDER, input) as ReturnType<CommonSwarmDesktopBridge["enableLocalProvider"]>,
     detectLocalProviders: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS) as Promise<
         DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>
       >,
+    pickLocalProject: (input) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_PICK_PROJECT, input) as ReturnType<CommonSwarmDesktopBridge["pickLocalProject"]>,
     setupLocalHost: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL, input) as Promise<
         DesktopIpcResult<SetupEmbeddedLocalHostResult & { pair: PairLocalHostControlKeyResult }>
