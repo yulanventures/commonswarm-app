@@ -45,7 +45,7 @@ page.setDefaultTimeout(12_000);
 const emit = (type, detail) => void page.evaluate(([type, detail]) =>
   window.dispatchEvent(new CustomEvent(type, { detail })), [type, detail]).catch(() => {});
 const hostRuntime = new EmbeddedHostSupervisor({
-  stateDir: join(tmp, "host"), appVersion: "0.3.4", apiUrl: `http://127.0.0.1:${api.address().port}`,
+  stateDir: join(tmp, "host"), appVersion: "0.3.5", apiUrl: `http://127.0.0.1:${api.address().port}`,
   defaultRelayUrl: "wss://127.0.0.1:1/relay/v1", userHome: join(tmp, "home"),
   nodeExecPath: join(app, "Contents/MacOS/CommonSwarm"),
   engineDir: join(app, "Contents/Resources/engine"),

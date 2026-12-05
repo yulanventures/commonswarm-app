@@ -202,8 +202,25 @@ function sharedSiteLibPlugin(): Plugin {
   };
 }
 
+function resolveAppBuildVersion(): string {
+  for (const rel of ["../desktop/package.json", "./package.json"]) {
+    try {
+      const parsed = JSON.parse(readFileSync(resolve(import.meta.dirname, rel), "utf8")) as { version?: unknown };
+      if (typeof parsed.version === "string" && /^\d+\.\d+\.\d+$/.test(parsed.version.trim())) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try fallback package manifest.
+    }
+  }
+  return "0.0.0";
+}
+
 export default defineConfig(({ command, mode }) => ({
   base: resolveBasePath(),
+  define: {
+    __COMMONSWARM_APP_VERSION__: JSON.stringify(resolveAppBuildVersion()),
+  },
   plugins: [
     upstreamOverlayPlugin(shellRoot),
     sharedSiteLibPlugin(),

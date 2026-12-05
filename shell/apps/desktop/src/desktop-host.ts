@@ -99,6 +99,18 @@ import {
   setupEmbeddedLocalHost,
 } from "./local-host-onboarding.ts";
 import { isAllowedExternalUrl } from "./window-security.ts";
+import {
+  DESKTOP_DOWNLOAD_PAGE_URL,
+  DESKTOP_GITHUB_RELEASES_WEB_URL,
+  checkDesktopUpdates,
+  isAllowedDesktopUpdateUrl,
+  normalizeDesktopVersion,
+  readBundledEngineSummary,
+  type DesktopAppInfo,
+  type DesktopUpdateCheckResult,
+} from "./desktop-updates.ts";
+
+declare const __COSWARM_VERSION__: string;
 
 export interface DesktopAuthStateSnapshot {
   readonly accounts: readonly ShellAccountRecord[];
@@ -128,6 +140,11 @@ export interface DesktopHostOptions {
   readonly safeStorage: ElectronSafeStoragePort;
   readonly dataDir: string;
   readonly platform?: NodeJS.Platform;
+  readonly arch?: string;
+  readonly appVersion?: string;
+  readonly engineDir?: string | null;
+  readonly checkUpdatesFn?: () => Promise<DesktopUpdateCheckResult>;
+  readonly updateFetchFn?: typeof fetch;
   readonly trustedOrigins?: readonly string[];
   readonly claimedHttpsCallbackUrl?: string | null;
   readonly allowLoopbackCallback?: boolean;
@@ -173,6 +190,13 @@ export class DesktopHost {
   private readonly onStateChanged: ((snapshot: DesktopAuthStateSnapshot) => void) | null;
   private readonly claimedHttpsCallbackUrl: string | null;
   private readonly allowLoopbackCallback: boolean;
+  private readonly appVersion: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly arch: string;
+  private readonly engineDir: string | null;
+  private readonly checkUpdatesFn: (() => Promise<DesktopUpdateCheckResult>) | null;
+  private readonly updateFetchFn: typeof fetch | undefined;
+  private inFlightUpdateCheck: Promise<DesktopUpdateCheckResult> | null = null;
   private activeLoopback: {
     readonly handle: EphemeralLoopbackHandle;
     attemptId: string | null;
@@ -189,6 +213,16 @@ export class DesktopHost {
     this.claimedHttpsCallbackUrl = options.claimedHttpsCallbackUrl ?? null;
     this.allowLoopbackCallback = options.allowLoopbackCallback ?? true;
     this.embeddedHost = options.embeddedHost ?? null;
+    this.platform = options.platform ?? process.platform;
+    this.arch = options.arch?.trim() || process.arch;
+    this.engineDir = options.engineDir ?? null;
+    this.appVersion = normalizeDesktopVersion(
+      options.appVersion ??
+        this.embeddedHost?.appVersion ??
+        (typeof __COSWARM_VERSION__ === "string" ? __COSWARM_VERSION__ : "0.0.0"),
+    );
+    this.checkUpdatesFn = options.checkUpdatesFn ?? null;
+    this.updateFetchFn = options.updateFetchFn;
     this.autoStartEmbeddedHost = options.autoStartEmbeddedHost ?? true;
     this.onboardingBrokerIpc = options.onboardingBrokerIpc;
     this.detectLocalProvidersFn = options.detectLocalProvidersFn ?? (() => detectInstalledLocalProviders());
@@ -367,6 +401,49 @@ export class DesktopHost {
       activeWorkspaceId: this.accounts.getActiveWorkspaceId(),
       viewGeneration: this.accounts.getViewGeneration(),
     });
+  }
+
+  getAppInfo(): DesktopAppInfo {
+    const manifestFromSupervisor = this.embeddedHost?.getBundledEngineManifest() ?? null;
+    const manifestFromDisk = manifestFromSupervisor ? null : readBundledEngineSummary(this.engineDir);
+    const engineManifest = manifestFromSupervisor ?? manifestFromDisk;
+    const hostStatus = this.embeddedHost ? this.embeddedHost.getStatus() : null;
+    const appVersion =
+      this.appVersion !== "0.0.0"
+        ? this.appVersion
+        : normalizeDesktopVersion(hostStatus?.appVersion ?? "0.0.0");
+    return Object.freeze({
+      appVersion,
+      engineBundled: Boolean(engineManifest || hostStatus?.engineBundled),
+      engineCommit: engineManifest?.pinnedCommit ?? null,
+      engineSha256: engineManifest?.artifactSha256 ?? hostStatus?.bundledEngineSha256 ?? null,
+      platform: this.platform,
+      arch: this.arch,
+      releasesUrl: DESKTOP_GITHUB_RELEASES_WEB_URL,
+      downloadPageUrl: DESKTOP_DOWNLOAD_PAGE_URL,
+    });
+  }
+
+  async checkForUpdates(): Promise<DesktopUpdateCheckResult> {
+    if (this.inFlightUpdateCheck) {
+      return await this.inFlightUpdateCheck;
+    }
+    const info = this.getAppInfo();
+    const run = (
+      this.checkUpdatesFn
+        ? this.checkUpdatesFn()
+        : checkDesktopUpdates({
+            currentVersion: info.appVersion,
+            arch: info.arch,
+            ...(this.updateFetchFn ? { fetchFn: this.updateFetchFn } : {}),
+          })
+    ).finally(() => {
+      if (this.inFlightUpdateCheck === run) {
+        this.inFlightUpdateCheck = null;
+      }
+    });
+    this.inFlightUpdateCheck = run;
+    return await run;
   }
 
   private async closeActiveLoopback(): Promise<void> {
@@ -839,6 +916,33 @@ export class DesktopHost {
             throw new DesktopIpcSecurityError("invalid_external_url", "Only https:// URLs without credentials may open externally.");
           }
           await this.openExternal(obj.url);
+          return { ok: true, data: { opened: true } };
+        }
+
+        case DESKTOP_IPC_CHANNELS.APP_GET_INFO: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "app:getInfo");
+          }
+          return { ok: true, data: stripSecretsFromIpcResponse(this.getAppInfo()) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "app:checkUpdates");
+          }
+          const result = await this.checkForUpdates();
+          return { ok: true, data: stripSecretsFromIpcResponse(result) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL: {
+          const obj = assertStrictPayloadObject(rawPayload, new Set(["url"]), "app:openUpdateUrl");
+          if (typeof obj.url !== "string" || !isAllowedDesktopUpdateUrl(obj.url)) {
+            throw new DesktopIpcSecurityError(
+              "invalid_update_url",
+              "Only official CommonSwarm release or download URLs may open from updates.",
+            );
+          }
+          await this.openExternal(obj.url.trim());
           return { ok: true, data: { opened: true } };
         }
 

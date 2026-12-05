@@ -16,6 +16,7 @@ import {
   TooltipTrigger,
 } from "../kit/index.ts";
 import type { ShellActions } from "./actions.ts";
+import { RailVersionUpdates } from "./RailVersionUpdates.tsx";
 
 export interface WorkspaceRailProps {
   readonly workspaces: readonly WorkspaceSummary[];
@@ -63,6 +64,8 @@ export function WorkspaceRail({ workspaces, activeWorkspaceId, accounts, activeA
           );
         })}
       </nav>
+
+      <RailVersionUpdates />
 
       <Menu>
         <MenuTrigger

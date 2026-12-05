@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from "react";
 import type { ShellAuthProvider } from "../../../../packages/contracts/src/index.ts";
-import { Button } from "../kit/index.ts";
+import { Button, TooltipProvider } from "../kit/index.ts";
 import { GitHubMark, GoogleMark, SwarmTile } from "./marks.tsx";
+import { RailVersionUpdates } from "./RailVersionUpdates.tsx";
 
 export interface AuthScreenProps {
   readonly error: string | null;
@@ -43,10 +44,14 @@ export function AuthScreen({
   }
 
   return (
-    <div data-slot="auth-screen" className="flex h-svh min-h-0 bg-ground">
-      <div aria-hidden="true" className="hidden w-rail shrink-0 flex-col items-center border-hairline border-r bg-sidebar pt-2.5 md:flex">
-        <SwarmTile />
-      </div>
+    <TooltipProvider>
+      <div data-slot="auth-screen" className="flex h-svh min-h-0 bg-ground">
+        <div className="hidden w-rail shrink-0 flex-col items-center justify-between border-hairline border-r bg-sidebar pt-2.5 pb-1 md:flex">
+          <div aria-hidden="true">
+            <SwarmTile />
+          </div>
+          <RailVersionUpdates />
+        </div>
       <div aria-hidden="true" className="hidden w-nav shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
         <div className="flex h-header items-center border-hairline border-b pl-4">
           <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
@@ -119,6 +124,7 @@ export function AuthScreen({
         </section>
       </main>
     </div>
+    </TooltipProvider>
   );
 }
 

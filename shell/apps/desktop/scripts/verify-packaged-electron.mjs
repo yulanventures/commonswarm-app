@@ -19,21 +19,25 @@ import { join } from "node:path";
 
 const EXPECTED_BRIDGE_METHODS = [
   "beginOAuthSignIn",
+  "checkForUpdates",
   "closeSessionSocket",
   "command",
   "completeManualOAuthCallback",
   "detectLocalProviders",
   "discoverLocalHost",
+  "getAppInfo",
   "getAuthState",
   "getCapabilities",
   "getLocalHostStatus",
   "getPrefs",
   "launchNativeAgent",
+  "onCheckForUpdatesRequested",
   "onLocalHostStatusChanged",
   "onSessionEvent",
   "onStateChanged",
   "openExternal",
   "openSessionSocket",
+  "openUpdateUrl",
   "pairLocalHost",
   "read",
   "sendSessionFrame",
@@ -185,6 +189,8 @@ async function main() {
             const bridgeKeys = bridge ? Object.keys(bridge).sort() : null;
             const caps = bridge ? await bridge.getCapabilities() : null;
             const authState = bridge ? await bridge.getAuthState() : null;
+            const appInfo = bridge ? await bridge.getAppInfo() : null;
+            const rejectedUpdateUrl = bridge ? await bridge.openUpdateUrl("https://evil.example/CommonSwarm.dmg") : null;
             return {
               readyState: document.readyState,
               href: window.location.href,
@@ -196,6 +202,8 @@ async function main() {
               hasIpcRenderer: typeof window.ipcRenderer !== "undefined",
               caps,
               authStateOk: Boolean(authState && authState.ok),
+              appInfo,
+              rejectedUpdateUrl,
             };
           })()`,
         );
@@ -233,6 +241,10 @@ async function main() {
     assert.equal(inspection.caps?.ok, true, `getCapabilities IPC failed: ${JSON.stringify(inspection.caps)}`);
     assert.equal(inspection.caps?.data?.supportsCloudWorkspaces, true);
     assert.equal(inspection.authStateOk, true, "getAuthState IPC failed");
+    assert.equal(inspection.appInfo?.ok, true, `getAppInfo IPC failed: ${JSON.stringify(inspection.appInfo)}`);
+    assert.match(String(inspection.appInfo?.data?.appVersion ?? ""), /^\d+\.\d+\.\d+$/);
+    assert.equal(inspection.rejectedUpdateUrl?.ok, false, "openUpdateUrl must reject non-allowlisted URLs");
+    assert.equal(inspection.rejectedUpdateUrl?.error?.code, "invalid_update_url");
     console.log("PACKAGED_ELECTRON_VERIFY_PASS");
   } catch (err) {
     console.error("PACKAGED_ELECTRON_LOGS:\n" + logs.join(""));

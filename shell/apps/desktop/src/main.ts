@@ -20,6 +20,7 @@ import {
   type EmbeddedHostSupervisorOptions,
 } from "./embedded-host.ts";
 import { formatLocalHostConfirmationDialog } from "./local-host-onboarding.ts";
+import { installDesktopApplicationMenu, type ElectronMenuLike } from "./desktop-menu.ts";
 import type { IpcEventLike, IpcFrameLike } from "./ipc-guard.ts";
 import {
   createHardenedWebPreferences,
@@ -34,6 +35,7 @@ import {
 
 export interface ElectronAppRuntimeLike {
   app: {
+    getName?(): string;
     setAppUserModelId?(id: string): void;
     setAsDefaultProtocolClient(scheme: string): boolean;
     requestSingleInstanceLock(): boolean;
@@ -44,6 +46,9 @@ export interface ElectronAppRuntimeLike {
     on(event: "second-instance", listener: (_event: unknown, argv: string[]) => void): void;
     on(event: "before-quit", listener: (event?: { preventDefault?(): void }) => void): void;
   };
+  menu?: ElectronMenuLike;
+  platform?: NodeJS.Platform;
+  arch?: string;
   ipcMain: {
     handle(channel: string, listener: (event: IpcEventLike, payload?: unknown) => Promise<unknown>): void;
   };
@@ -79,7 +84,9 @@ export interface ElectronAppRuntimeLike {
       send(channel: string, data: unknown): void;
     };
     loadURL(url: string): Promise<void>;
+    show?(): void;
     focus(): void;
+    isDestroyed?(): boolean;
   };
 }
 
@@ -90,6 +97,9 @@ export async function startDesktopApplication(options: {
   readonly appUrl?: string;
   readonly preloadPath: string;
   readonly claimedHttpsCallbackUrl?: string | null;
+  readonly appVersion?: string;
+  readonly engineDir?: string | null;
+  readonly updateFetchFn?: typeof fetch;
   readonly embeddedHost?: EmbeddedHostSupervisor | null;
   readonly embeddedHostOptions?: Omit<
     EmbeddedHostSupervisorOptions,
@@ -115,6 +125,14 @@ export async function startDesktopApplication(options: {
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
+  let requestUpdateCheckInRenderer: (() => void) | null = null;
+
+  const resolvedAppVersion =
+    options.appVersion ?? options.embeddedHostOptions?.appVersion ?? electron.app.getVersion?.();
+  const resolvedEngineDir =
+    options.engineDir !== undefined
+      ? options.engineDir
+      : (options.embeddedHostOptions?.engineDir ?? null);
 
   const userDataDir = electron.app.getPath("userData");
   const embeddedHost =
@@ -124,7 +142,7 @@ export async function startDesktopApplication(options: {
         ? new EmbeddedHostSupervisor({
             ...options.embeddedHostOptions,
             stateDir: options.embeddedHostOptions.stateDir ?? join(userDataDir, "host"),
-            appVersion: options.embeddedHostOptions.appVersion ?? electron.app.getVersion?.() ?? "0.0.0",
+            appVersion: resolvedAppVersion ?? "0.0.0",
             apiUrl: typeof options.config.apiUrl === "string" ? options.config.apiUrl : "https://api.commonswarm.com",
             ...(typeof options.config.anonKey === "string" ? { anonKey: options.config.anonKey } : {}),
             onStatusChanged: (status) => {
@@ -138,6 +156,11 @@ export async function startDesktopApplication(options: {
     configOptions: options.configOptions,
     safeStorage: electron.safeStorage,
     dataDir: join(userDataDir, "commonswarm-shell-v1"),
+    platform: electron.platform,
+    arch: electron.arch,
+    ...(resolvedAppVersion ? { appVersion: resolvedAppVersion } : {}),
+    engineDir: resolvedEngineDir,
+    ...(options.updateFetchFn ? { updateFetchFn: options.updateFetchFn } : {}),
     trustedOrigins: [appOrigin],
     claimedHttpsCallbackUrl: options.claimedHttpsCallbackUrl,
     embeddedHost,
@@ -257,6 +280,23 @@ export async function startDesktopApplication(options: {
   };
   pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
   pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
+  requestUpdateCheckInRenderer = () => {
+    if (win.isDestroyed?.()) return;
+    win.show?.();
+    win.focus();
+    win.webContents.send(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, {
+      source: "menu",
+      requestedAt: new Date().toISOString(),
+    });
+  };
+
+  installDesktopApplicationMenu(electron.menu, {
+    appName: electron.app.getName?.() || "CommonSwarm",
+    platform: electron.platform ?? process.platform,
+    onCheckForUpdates: () => {
+      requestUpdateCheckInRenderer?.();
+    },
+  });
 
   installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
   await win.loadURL(appUrl);

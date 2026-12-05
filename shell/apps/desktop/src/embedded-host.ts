@@ -698,6 +698,14 @@ export class EmbeddedHostSupervisor {
     return this.options.defaultRelayUrl ?? null;
   }
 
+  getBundledEngineManifest(): { readonly pinnedCommit: string; readonly artifactSha256: string } | null {
+    if (!this.verifiedEngineManifest) return null;
+    return Object.freeze({
+      pinnedCommit: this.verifiedEngineManifest.pinnedCommit,
+      artifactSha256: this.verifiedEngineManifest.artifactSha256,
+    });
+  }
+
   /**
    * Per-boot protocol-level owner authorization token for privileged local broker mutations.
    * Strictly main-process internal — NEVER exposed over IPC or persisted on disk.

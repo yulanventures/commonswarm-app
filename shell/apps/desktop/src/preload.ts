@@ -20,6 +20,7 @@ import type {
 import type { DesktopAuthoritativeClaim } from "./ipc-guard.ts";
 import type { DesktopUiPrefs } from "./safe-storage.ts";
 import type { DesktopLocalHostStatus } from "./embedded-host.ts";
+import type { DesktopAppInfo, DesktopUpdateCheckResult } from "./desktop-updates.ts";
 import type {
   DetectedLocalProvider,
   LaunchNativeLocalAgentResult,
@@ -131,6 +132,10 @@ export interface CommonSwarmDesktopBridge {
   getPrefs(): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   setPrefs(patch: Partial<DesktopUiPrefs>): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
+  getAppInfo(): Promise<DesktopIpcResult<DesktopAppInfo>>;
+  checkForUpdates(): Promise<DesktopIpcResult<DesktopUpdateCheckResult>>;
+  openUpdateUrl(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
+  onCheckForUpdatesRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
 }
 
@@ -207,6 +212,18 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     getPrefs: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_GET) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     setPrefs: (patch) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_SET, patch) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     openExternal: (url) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.SHELL_OPEN_EXTERNAL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
+    getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_INFO) as Promise<DesktopIpcResult<DesktopAppInfo>>,
+    checkForUpdates: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES) as Promise<DesktopIpcResult<DesktopUpdateCheckResult>>,
+    openUpdateUrl: (url) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
+    onCheckForUpdatesRequested: (listener) => {
+      const wrapped = (_event: unknown, data: unknown) => {
+        listener(data as { readonly source: string; readonly requestedAt: string });
+      };
+      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
+      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
+    },
     onStateChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {
         listener(data as DesktopAuthStateSnapshot);

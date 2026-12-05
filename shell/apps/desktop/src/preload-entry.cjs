@@ -28,11 +28,15 @@ const CHANNELS = Object.freeze({
   PREFS_GET: "commonswarm:prefs:get",
   PREFS_SET: "commonswarm:prefs:set",
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
+  APP_GET_INFO: "commonswarm:app:getInfo",
+  APP_CHECK_UPDATES: "commonswarm:app:checkUpdates",
+  APP_OPEN_UPDATE_URL: "commonswarm:app:openUpdateUrl",
 });
 
 const STATE_CHANGED_EVENT = "commonswarm:event:stateChanged";
 const SESSION_EVENT = "commonswarm:event:sessionEvent";
 const HOST_STATUS_CHANGED_EVENT = "commonswarm:event:hostStatusChanged";
+const CHECK_UPDATES_REQUESTED_EVENT = "commonswarm:event:checkUpdatesRequested";
 
 function buildBridge(ipcRenderer) {
   return Object.freeze({
@@ -72,6 +76,16 @@ function buildBridge(ipcRenderer) {
     getPrefs: () => ipcRenderer.invoke(CHANNELS.PREFS_GET),
     setPrefs: (patch) => ipcRenderer.invoke(CHANNELS.PREFS_SET, patch),
     openExternal: (url) => ipcRenderer.invoke(CHANNELS.SHELL_OPEN_EXTERNAL, { url }),
+    getAppInfo: () => ipcRenderer.invoke(CHANNELS.APP_GET_INFO),
+    checkForUpdates: () => ipcRenderer.invoke(CHANNELS.APP_CHECK_UPDATES),
+    openUpdateUrl: (url) => ipcRenderer.invoke(CHANNELS.APP_OPEN_UPDATE_URL, { url }),
+    onCheckForUpdatesRequested: (listener) => {
+      const wrapped = (_event, data) => {
+        listener(data);
+      };
+      ipcRenderer.on(CHECK_UPDATES_REQUESTED_EVENT, wrapped);
+      return () => ipcRenderer.removeListener(CHECK_UPDATES_REQUESTED_EVENT, wrapped);
+    },
     onStateChanged: (listener) => {
       const wrapped = (_event, data) => {
         listener(data);
@@ -87,4 +101,11 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
   contextBridge.exposeInMainWorld("commonswarmDesktop", buildBridge(ipcRenderer));
 }
 
-module.exports = { CHANNELS, STATE_CHANGED_EVENT, SESSION_EVENT, HOST_STATUS_CHANGED_EVENT, buildBridge };
+module.exports = {
+  CHANNELS,
+  STATE_CHANGED_EVENT,
+  SESSION_EVENT,
+  HOST_STATUS_CHANGED_EVENT,
+  CHECK_UPDATES_REQUESTED_EVENT,
+  buildBridge,
+};

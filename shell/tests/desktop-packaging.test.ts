@@ -104,10 +104,12 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
   const cjsPreload = require(join(DESKTOP_ROOT, "src/preload-entry.cjs")) as {
     CHANNELS: Record<string, string>;
     STATE_CHANGED_EVENT: string;
+    CHECK_UPDATES_REQUESTED_EVENT: string;
     buildBridge: (ipc: unknown) => Record<string, unknown>;
   };
   assert.deepEqual(cjsPreload.CHANNELS, DESKTOP_IPC_CHANNELS);
   assert.equal(cjsPreload.STATE_CHANGED_EVENT, DESKTOP_EVENT_CHANNELS.STATE_CHANGED);
+  assert.equal(cjsPreload.CHECK_UPDATES_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED);
   const tsMethods = Object.keys(
     createDesktopPreloadApi({
       invoke: async () => ({}),

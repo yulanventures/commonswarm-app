@@ -37,6 +37,9 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   PREFS_GET: "commonswarm:prefs:get",
   PREFS_SET: "commonswarm:prefs:set",
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
+  APP_GET_INFO: "commonswarm:app:getInfo",
+  APP_CHECK_UPDATES: "commonswarm:app:checkUpdates",
+  APP_OPEN_UPDATE_URL: "commonswarm:app:openUpdateUrl",
 } as const);
 
 export type DesktopIpcChannel = (typeof DESKTOP_IPC_CHANNELS)[keyof typeof DESKTOP_IPC_CHANNELS];
@@ -46,4 +49,5 @@ export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   CONNECTION_STATUS: "commonswarm:event:connectionStatus",
   SESSION_EVENT: "commonswarm:event:sessionEvent",
   HOST_STATUS_CHANGED: "commonswarm:event:hostStatusChanged",
+  CHECK_UPDATES_REQUESTED: "commonswarm:event:checkUpdatesRequested",
 } as const);

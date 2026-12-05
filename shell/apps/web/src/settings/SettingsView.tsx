@@ -1,3 +1,4 @@
+import { DownloadIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   SHELL_OPEN_SOURCE_ATTRIBUTION,
@@ -5,6 +6,17 @@ import {
   type ShellAuthProvider,
 } from "../../../../packages/contracts/src/index.ts";
 import { Avatar, Button } from "../kit/index.ts";
+import {
+  EXTERNAL_LINK_REL,
+  EXTERNAL_LINK_TARGET,
+} from "../shell/external-link.ts";
+import {
+  formatArchLabel,
+  formatCompactVersion,
+  handleUpdateExternalLinkClick,
+  isAllowedUpdateExternalUrl,
+} from "../shell/app-version-updates.ts";
+import { useAppUpdates } from "../shell/AppUpdatesContext.tsx";
 import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
 import { useAppTheme } from "../theme/appearance.ts";
 import { HostPairingSection, type HostPairingControls } from "./HostPairingSection.tsx";
@@ -115,7 +127,14 @@ export function SettingsView({
   };
 
   const [theme, setTheme] = useAppTheme();
+  const { state: updates, checkForUpdates, reloadWebApp } = useAppUpdates();
   const busy = busyKey !== null;
+  const checkingUpdates = updates.status === "checking";
+  const updateAvailable = updates.status === "update_available";
+  const compactVersion = formatCompactVersion(updates.appVersion);
+  const archLabel = formatArchLabel(updates.arch);
+  const safeDownloadUrl =
+    updates.downloadUrl && isAllowedUpdateExternalUrl(updates.downloadUrl) ? updates.downloadUrl : null;
 
   return (
     <div data-slot="settings" className="outline-none">
@@ -346,6 +365,97 @@ export function SettingsView({
         </section>
 
         {hostPairing ? <HostPairingSection pairing={hostPairing} /> : null}
+
+        <section data-slot="settings-section" aria-label="Version and updates">
+          <div data-slot="settings-section-head">
+            <h3 data-slot="settings-heading">Version</h3>
+            <Button
+              tone="secondary"
+              size="xs"
+              disabled={checkingUpdates}
+              data-settings-check-updates=""
+              onClick={() => void checkForUpdates()}
+            >
+              {checkingUpdates ? "Checking…" : "Check for updates"}
+            </Button>
+          </div>
+          <div data-slot="settings-version-card">
+            <dl data-slot="updates-meta-list">
+              <div data-slot="updates-meta-row">
+                <dt data-slot="updates-meta-label">
+                  {updates.runtime === "desktop" ? "Desktop" : "Web"}
+                </dt>
+                <dd data-slot="updates-meta-value">
+                  <span>{compactVersion}</span>
+                  {updates.runtime === "desktop" && archLabel ? (
+                    <span data-slot="updates-meta-arch">{archLabel}</span>
+                  ) : null}
+                </dd>
+              </div>
+              {updates.runtime === "desktop" ? (
+                <div data-slot="updates-meta-row">
+                  <dt data-slot="updates-meta-label">Engine</dt>
+                  <dd data-slot="updates-meta-value">
+                    {updates.engineCommit
+                      ? updates.engineCommit
+                      : updates.engineBundled
+                        ? "Bundled"
+                        : "Not bundled"}
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
+            {updates.status !== "idle" ? (
+              <div data-slot="settings-version-status">
+                <span
+                  data-slot="updates-status-pill"
+                  data-tone={
+                    updateAvailable
+                      ? "accent"
+                      : updates.status === "up_to_date"
+                        ? "working"
+                        : updates.status === "error"
+                          ? "danger"
+                          : "neutral"
+                  }
+                >
+                  {updates.status === "checking"
+                    ? "Checking…"
+                    : updates.status === "up_to_date"
+                      ? "Up to date"
+                      : updates.status === "update_available"
+                        ? updates.latestVersion
+                          ? `v${updates.latestVersion} available`
+                          : "Update available"
+                        : updates.errorMessage || "Could not check for updates."}
+                </span>
+                {updates.runtime === "desktop" && updateAvailable && safeDownloadUrl ? (
+                  <a
+                    href={safeDownloadUrl}
+                    target={EXTERNAL_LINK_TARGET}
+                    rel={EXTERNAL_LINK_REL}
+                    data-slot="updates-download-link"
+                    onClick={(event) => {
+                      handleUpdateExternalLinkClick(event, safeDownloadUrl);
+                    }}
+                  >
+                    <DownloadIcon className="size-3.5" aria-hidden="true" />
+                    <span>
+                      {updates.latestVersion
+                        ? `Download v${updates.latestVersion}${updates.assetName ? " (.dmg)" : ""}`
+                        : "Download update"}
+                    </span>
+                  </a>
+                ) : null}
+                {updates.runtime === "web" && updateAvailable ? (
+                  <Button tone="primary" size="xs" onClick={reloadWebApp}>
+                    Reload
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </section>
 
         <section data-slot="settings-section" aria-label="Open source notices">
           <div data-slot="settings-section-head">

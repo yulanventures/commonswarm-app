@@ -209,6 +209,7 @@ interface DynamicElectronModule {
   };
   shell: ElectronAppRuntimeLike["shell"];
   dialog: ElectronAppRuntimeLike["dialog"];
+  Menu?: ElectronAppRuntimeLike["menu"];
   protocol: {
     registerSchemesAsPrivileged(
       schemes: Array<{
@@ -321,6 +322,9 @@ export async function launchElectronDesktop(options: {
 
   const runtime: ElectronAppRuntimeLike = {
     app: electronMod.app,
+    ...(electronMod.Menu ? { menu: electronMod.Menu } : {}),
+    platform: process.platform,
+    arch: process.arch,
     ipcMain: electronMod.ipcMain,
     shell: electronMod.shell,
     dialog: electronMod.dialog,
@@ -353,6 +357,7 @@ export async function launchElectronDesktop(options: {
     appUrl: `${DESKTOP_APP_ORIGIN}/index.html`,
     preloadPath,
     claimedHttpsCallbackUrl: env.CS_DESKTOP_CLAIMED_CALLBACK_URL?.trim() || null,
+    engineDir: resolvedEngineDir,
     ...(options.disableEmbeddedHost
       ? {}
       : {

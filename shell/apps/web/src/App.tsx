@@ -73,6 +73,7 @@ import { ListsAccessDialog } from "./components/ListsAccessDialog.tsx";
 import { WaitingView } from "./waiting/WaitingView.tsx";
 import { Button, KitProvider } from "./kit/index.ts";
 import { UpdateNotice } from "./shell/UpdateNotice.tsx";
+import { AppUpdatesProvider, useHasAppUpdatesProvider } from "./shell/AppUpdatesContext.tsx";
 import type { ShellActions } from "./shell/actions.ts";
 import { ChannelLeadControl } from "./shell/ChannelLeadControl.tsx";
 import { AppShell } from "./shell/AppShell.tsx";
@@ -177,23 +178,25 @@ export function App({ bootstrap }: AppProps) {
 
   return (
     <KitProvider>
-      {state.activeAccount ? (
-        <SignedInApp
-          runtime={runtime}
-          state={state}
-          onReauthenticate={() => startOAuth("github")}
-          onAddAccount={startOAuth}
-          onSignOutError={setAuthError}
-        />
-      ) : (
-        <AuthScreen
-          error={authError}
-          onSignIn={startOAuth}
-          desktopOAuthPending={desktopOAuthPending}
-          onSubmitManualCallback={runtime.desktopAuth ? completeManualDesktopCallback : undefined}
-        />
-      )}
-      <UpdateNotice />
+      <AppUpdatesProvider>
+        {state.activeAccount ? (
+          <SignedInApp
+            runtime={runtime}
+            state={state}
+            onReauthenticate={() => startOAuth("github")}
+            onAddAccount={startOAuth}
+            onSignOutError={setAuthError}
+          />
+        ) : (
+          <AuthScreen
+            error={authError}
+            onSignIn={startOAuth}
+            desktopOAuthPending={desktopOAuthPending}
+            onSubmitManualCallback={runtime.desktopAuth ? completeManualDesktopCallback : undefined}
+          />
+        )}
+        <UpdateNotice />
+      </AppUpdatesProvider>
     </KitProvider>
   );
 }
@@ -207,7 +210,19 @@ export interface SignedInAppProps {
 }
 
 /** The signed-in shell. Exported so the capture harness can mount it on seeded state. */
-export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, onSignOutError }: SignedInAppProps) {
+export function SignedInApp(props: SignedInAppProps) {
+  const hasUpdatesProvider = useHasAppUpdatesProvider();
+  if (!hasUpdatesProvider) {
+    return (
+      <AppUpdatesProvider>
+        <SignedInAppInner {...props} />
+      </AppUpdatesProvider>
+    );
+  }
+  return <SignedInAppInner {...props} />;
+}
+
+function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSignOutError }: SignedInAppProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   // One shared clock tick (piggybacked onto FEED_POLL_MS) so live agent indicators stay truthful
