@@ -20,7 +20,7 @@
  *   outbound `fence_binding` frame.
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
+import { realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
   ALLOWED_DM_IMAGE_MIMES,
@@ -273,7 +273,7 @@ export type BrokerOutboundEvent =
   | { readonly lane: "owner"; readonly frame: BrokerOwnerFrame }
   | { readonly lane: "delegated_lead"; readonly frame: DelegatedLeadOutboundFrame }
   | { readonly lane: "workspace_status"; readonly frame: AgentStatusBeacon }
-  | { readonly lane: "control"; readonly frame: FenceBindingEvent | FenceDelegatedGrantEvent };
+  | { readonly lane: "control"; readonly frame: FenceBindingEvent | FenceDelegatedGrantEvent | { readonly type: "refresh_producer_ticket" } };
 
 interface PendingUploadMeta {
   readonly uploadId: string;
@@ -357,6 +357,7 @@ interface SchedulesStreamState {
 }
 
 export interface HostBrokerOptions {
+  readonly embeddedWorkspace?: string;
   readonly stateDir: string;
   readonly ownerUserId: string;
   readonly engineAdapter: EngineAdapter;
@@ -565,6 +566,7 @@ export interface PreparedHostIdentityRotation {
 
 export class HostBroker {
   private readonly stateDir: string;
+  private readonly embeddedWorkspace?: string;
   readonly ownerUserId: string;
   private _identity: HostDeviceIdentity;
   private pendingIdentityRotation: HostDeviceIdentity | null = null;
@@ -593,6 +595,7 @@ export class HostBroker {
   private readonly delegatedGrantHighWaterEpoch = new Map<string, number>();
   private readonly activeDelegatedSessions = new Map<string, DelegatedLeadSessionState>();
   private readonly liveDelegatedGrantStatusChecker: LiveDelegatedGrantStatusChecker | null;
+  private readonly ticketRefreshWaiters = new Set<() => void>();
   private readonly requestProducerTicketRefresh: (() => Promise<void>) | null;
   private readonly persistBindingsFileFn: (bindingsPath: string, bindings: readonly LocalBindingRecord[]) => void;
   private readonly onAfterBindingFilePersistBeforeReceiptForTest: (() => void) | null;
@@ -633,6 +636,7 @@ export class HostBroker {
   }
 
   constructor(options: HostBrokerOptions) {
+    this.embeddedWorkspace = options.embeddedWorkspace;
     this.stateDir = ensureBrokerStateDir(options.stateDir);
     if (!options.ownerUserId || options.ownerUserId.trim().length === 0) {
       throw new HostBrokerError("invalid_owner_user_id", "ownerUserId is required.", 400);
@@ -643,7 +647,8 @@ export class HostBroker {
     this.reloadRelayVerifyJwks = options.reloadRelayVerifyJwks ?? null;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.liveDelegatedGrantStatusChecker = options.liveDelegatedGrantStatusChecker ?? null;
-    this.requestProducerTicketRefresh = options.requestProducerTicketRefresh ?? null;
+    this.requestProducerTicketRefresh = options.requestProducerTicketRefresh ??
+      (options.embeddedWorkspace ? () => this.refreshEmbeddedProducerTicket() : null);
     this.persistBindingsFileFn = options.persistBindingsFile ?? writePrivateBrokerJsonSync;
     this.onAfterBindingFilePersistBeforeReceiptForTest = options.onAfterBindingFilePersistBeforeReceiptForTest ?? null;
     this.onDelegatedAudit = options.onDelegatedAudit ?? null;
@@ -1661,6 +1666,19 @@ export class HostBroker {
 
   /* ---------------- Producer Relay Ticket Verification & Non-Blocking Subscription Reconciliation ---------------- */
 
+  private refreshEmbeddedProducerTicket(): Promise<void> {
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timeout);
+        this.ticketRefreshWaiters.delete(finish);
+        resolve();
+      };
+      const timeout = setTimeout(finish, 5_000);
+      this.ticketRefreshWaiters.add(finish);
+      this.emitOutbound({ lane: "control", frame: { type: "refresh_producer_ticket" } });
+    });
+  }
+
   async acceptProducerTicket(ticketJwt: string): Promise<{
     readonly acceptedBindingIds: readonly string[];
     readonly rejectedBindingIds: readonly string[];
@@ -1740,6 +1758,7 @@ export class HostBroker {
     }
 
     this.currentProducerTicket = claims;
+    for (const finish of this.ticketRefreshWaiters) finish();
     this.currentTicketAuthorizedBindings = nextAuthorized;
 
     // Tear down any binding subscription no longer authorized (unless held by a local owner.sock session).
@@ -3470,7 +3489,7 @@ export class HostBroker {
 
   async handleRemoteOwnerCommand(
     rawEnvelope: unknown,
-    options?: { readonly trustSource?: OwnerRequestTrustSource },
+    options?: { readonly trustSource?: OwnerRequestTrustSource; readonly desktopAuthorized?: boolean },
   ): Promise<Record<string, unknown>> {
     const trustSource: OwnerRequestTrustSource = options?.trustSource ?? "bridge";
     const ticket = trustSource === "local_owner_ipc" ? null : this.assertFreshProducerTicket();
@@ -3624,7 +3643,8 @@ export class HostBroker {
 
       let ack: Record<string, unknown>;
       try {
-        ack = await this.executeVerifiedOwnerCommand(envelope, payload, bindingContext);
+        ack = await this.executeVerifiedOwnerCommand(envelope, payload, bindingContext,
+          trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined);
       } catch (err) {
         const code =
           err instanceof HostBrokerError
@@ -4193,7 +4213,18 @@ export class HostBroker {
     envelope: SignedOwnerCommandEnvelope,
     payload: Record<string, unknown>,
     bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null,
+    localWorkspace?: string,
   ): Promise<Record<string, unknown>> {
+    const resolveLaunchPath = (path: string) => {
+      if (localWorkspace && !this.policy.allowed_workspace_roots.length &&
+          realpathSync(localWorkspace) === localWorkspace) {
+        return resolveAllowedWorkspacePath({
+          candidatePath: path,
+          devicePolicy: { ...this.policy, allowed_workspace_roots: [localWorkspace] },
+        });
+      }
+      return this.resolveWorkspacePathOrThrow(path);
+    };
     switch (envelope.command_kind) {
       case "orchestration.dispatchCommand":
         return this.executeNativeOrchestrationV2Command(envelope, payload, bindingContext);
@@ -4694,7 +4725,7 @@ export class HostBroker {
 
       case "thread.launch": {
         this.assertDeviceScopedEnvelope(envelope, bindingContext, "thread.launch");
-        if (!this.policy.allow_remote_launch) {
+        if (!localWorkspace && !this.policy.allow_remote_launch) {
           throw new HostBrokerError("remote_launch_denied", "Remote thread.launch is disabled by host policy.json.", 403);
         }
         const provider = typeof payload.provider === "string" ? payload.provider : "";
@@ -4707,7 +4738,7 @@ export class HostBroker {
         if (!provider || !this.policy.allowed_providers.includes(provider)) {
           throw new HostBrokerError("provider_not_allowed", `Provider "${provider}" is not in allowed_providers.`, 403);
         }
-        const canonicalCwd = this.resolveWorkspacePathOrThrow(cwd);
+        const canonicalCwd = resolveLaunchPath(cwd);
         const requestedMode: RuntimeMode = isRuntimeMode(payload.runtime_mode)
           ? payload.runtime_mode
           : "approval-required";
@@ -4737,7 +4768,7 @@ export class HostBroker {
                   403,
                 );
               }
-              const canonicalProjectRoot = this.resolveWorkspacePathOrThrow(shellProjectRoot);
+              const canonicalProjectRoot = resolveLaunchPath(shellProjectRoot);
               if (typeof payload.cwd === "string" && payload.cwd.trim().length > 0 && canonicalCwd !== canonicalProjectRoot) {
                 throw new HostBrokerError(
                   "workspace_path_outside_roots",
@@ -4755,7 +4786,7 @@ export class HostBroker {
           } else if (rawStrategy.type === "existing_worktree") {
             const wtPath =
               typeof rawStrategy.worktreePath === "string"
-                ? this.resolveWorkspacePathOrThrow(rawStrategy.worktreePath)
+                ? resolveLaunchPath(rawStrategy.worktreePath)
                 : canonicalCwd;
             workspaceStrategy = {
               type: "existing_worktree",
@@ -4773,7 +4804,7 @@ export class HostBroker {
                   403,
                 );
               }
-              this.resolveWorkspacePathOrThrow(shellProjectRoot);
+              resolveLaunchPath(shellProjectRoot);
             }
             let verifiedRepos: Array<{ readonly path: string }> | undefined;
             if (rawStrategy.repositories !== undefined) {
@@ -4794,7 +4825,7 @@ export class HostBroker {
                     400,
                   );
                 }
-                verifiedRepos.push({ path: this.resolveWorkspacePathOrThrow(repoRec.path) });
+                verifiedRepos.push({ path: resolveLaunchPath(repoRec.path) });
               }
             }
             workspaceStrategy = {
@@ -4896,7 +4927,7 @@ export class HostBroker {
 
       case "binding.bind": {
         this.assertDeviceScopedEnvelope(envelope, bindingContext, "binding.bind");
-        if (!this.policy.allow_remote_launch) {
+        if (!localWorkspace && !this.policy.allow_remote_launch) {
           throw new HostBrokerError("remote_launch_denied", "Remote binding.bind is disabled by host policy.json.", 403);
         }
 
@@ -5019,13 +5050,11 @@ export class HostBroker {
           throw new HostBrokerError("engine_metadata_conflict", "Requested engine_project_id conflicts with authoritative Engine projectId.", 409);
         }
 
-        const projModelSel = asRecord(projThread.modelSelection);
-        const shellModelSel = asRecord(shellThread?.modelSelection);
         const projProvider =
-          (projModelSel && typeof projModelSel.provider === "string" ? projModelSel.provider.trim() : "") ||
+          extractProviderFromModelSelection(projThread.modelSelection) ||
           (typeof projThread.provider === "string" ? projThread.provider.trim() : "");
         const shellProvider =
-          (shellModelSel && typeof shellModelSel.provider === "string" ? shellModelSel.provider.trim() : "") ||
+          extractProviderFromModelSelection(shellThread?.modelSelection) ||
           (shellThread && typeof shellThread.provider === "string" ? shellThread.provider.trim() : "");
         if (projProvider && shellProvider && projProvider !== shellProvider) {
           throw new HostBrokerError("engine_metadata_conflict", "Engine projection and shell snapshot disagree on provider.", 409);
@@ -5059,7 +5088,7 @@ export class HostBroker {
             403,
           );
         }
-        const canonicalProjectRoot = this.resolveWorkspacePathOrThrow(projectRootRaw);
+        const canonicalProjectRoot = resolveLaunchPath(projectRootRaw);
 
         const projWorktreeRaw =
           (typeof projThread.worktreePath === "string" && projThread.worktreePath.trim().length > 0
@@ -5074,8 +5103,8 @@ export class HostBroker {
             ? shellThread.cwd.trim()
             : "");
         if (projWorktreeRaw && shellWorktreeRaw) {
-          const canonA = this.resolveWorkspacePathOrThrow(projWorktreeRaw);
-          const canonB = this.resolveWorkspacePathOrThrow(shellWorktreeRaw);
+          const canonA = resolveLaunchPath(projWorktreeRaw);
+          const canonB = resolveLaunchPath(shellWorktreeRaw);
           if (canonA !== canonB) {
             throw new HostBrokerError("engine_metadata_conflict", "Engine projection and shell snapshot disagree on worktree path.", 409);
           }
@@ -5087,13 +5116,13 @@ export class HostBroker {
         ) {
           throw new HostBrokerError("engine_metadata_missing", "Authoritative Engine worktreePath is missing for worktree thread.", 403);
         }
-        const canonicalThreadRoot = threadRootRaw ? this.resolveWorkspacePathOrThrow(threadRootRaw) : null;
+        const canonicalThreadRoot = threadRootRaw ? resolveLaunchPath(threadRootRaw) : null;
         const canonicalWorkspaceRoot = canonicalThreadRoot ?? canonicalProjectRoot;
 
         // Re-verify all repository / tracked folder paths associated with the project and worktree launch.
         const pathsToConfine = new Set<string>([canonicalProjectRoot, canonicalWorkspaceRoot]);
         for (const p of preAuth.verifiedRepoPaths) {
-          pathsToConfine.add(this.resolveWorkspacePathOrThrow(p));
+          pathsToConfine.add(resolveLaunchPath(p));
         }
         const rawProjRepos = Array.isArray(projThread.repositories) ? projThread.repositories : [];
         for (const repo of rawProjRepos) {
@@ -5107,7 +5136,7 @@ export class HostBroker {
                   ? rec.worktreePath.trim()
                   : "";
           if (repoPath) {
-            pathsToConfine.add(this.resolveWorkspacePathOrThrow(repoPath));
+            pathsToConfine.add(resolveLaunchPath(repoPath));
           }
         }
         const rawTracked = Array.isArray(shellProject?.trackedFolders) ? shellProject.trackedFolders : [];
@@ -5115,11 +5144,11 @@ export class HostBroker {
           const rec = asRecord(folder);
           const folderPath = rec && typeof rec.path === "string" ? rec.path.trim() : "";
           if (folderPath) {
-            pathsToConfine.add(this.resolveWorkspacePathOrThrow(folderPath));
+            pathsToConfine.add(resolveLaunchPath(folderPath));
           }
         }
         if (typeof payload.workspace_root === "string" && payload.workspace_root.trim().length > 0) {
-          const requestedRoot = this.resolveWorkspacePathOrThrow(payload.workspace_root.trim());
+          const requestedRoot = resolveLaunchPath(payload.workspace_root.trim());
           if (requestedRoot !== canonicalWorkspaceRoot && requestedRoot !== canonicalProjectRoot) {
             throw new HostBrokerError("engine_metadata_conflict", "Requested workspace_root conflicts with authoritative Engine root.", 409);
           }
@@ -5178,14 +5207,14 @@ export class HostBroker {
         }
 
         // 4. Post-async recheck of current policy, key, device fences, and binding/thread uniqueness before atomic commit.
-        if (!this.policy.allow_remote_launch) {
+        if (!localWorkspace && !this.policy.allow_remote_launch) {
           throw new HostBrokerError("remote_launch_denied", "Remote binding.bind was disabled by host policy.json.", 403);
         }
         if (!this.policy.allowed_providers.includes(authoritativeProvider)) {
           throw new HostBrokerError("provider_not_allowed", `Provider "${authoritativeProvider}" is not in allowed_providers.`, 403);
         }
         for (const p of pathsToConfine) {
-          this.resolveWorkspacePathOrThrow(p);
+          resolveLaunchPath(p);
         }
         const currentKey = this.trustedControlKeys.get(envelope.key_id);
         if (!currentKey || currentKey.revoked_at) {

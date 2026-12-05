@@ -57,7 +57,7 @@ import {
   type OwnerRelayTicketResponse,
   type PendingRequestResolved,
   type RelayTicketResponse,
-  type SignedOwnerCommandEnvelope,
+  type OutgoingOwnerCommand,
   type ThreadDelta,
   type ThreadSnapshot,
   type WorkspaceStatusRelayTicketResponse,
@@ -1338,7 +1338,7 @@ export class RelaySessionClient {
    * Send a cryptographically signed `OwnerCommand` over the Owner lane and await `CommandAck`.
    */
   async sendOwnerCommand(
-    signedEnvelope: SignedOwnerCommandEnvelope,
+    signedEnvelope: OutgoingOwnerCommand,
     options?: { readonly timeoutMs?: number },
   ): Promise<CommandAckResult> {
     this.assertContextCurrent();
@@ -1349,11 +1349,15 @@ export class RelaySessionClient {
       throw new SessionClientError("transport_closed", "Cannot send OwnerCommand while relay is disconnected.");
     }
 
+    const signInDesktop = "signInDesktop" in signedEnvelope;
+    if (signInDesktop && !this.localDirectActive) {
+      throw new SessionClientError("forbidden", "The installation key requires a direct local host connection.");
+    }
     const commandId = signedEnvelope.command_id;
     const timeoutMs = options?.timeoutMs ?? this.commandTimeoutMs;
 
     const frame = {
-      type: "OwnerCommand",
+      type: signInDesktop ? "DesktopOwnerCommand" : "OwnerCommand",
       lane: "owner",
       device_id: signedEnvelope.device_id,
       device_generation: signedEnvelope.device_generation,
@@ -1412,7 +1416,7 @@ export class RelaySessionClient {
         readonly sha256_total: string;
         readonly file_name?: string;
       }>,
-    ) => Promise<SignedOwnerCommandEnvelope>;
+    ) => Promise<OutgoingOwnerCommand>;
     readonly chunkAckTimeoutMs?: number;
   }): Promise<OwnerDmImageUploadResult> {
     this.assertContextCurrent();

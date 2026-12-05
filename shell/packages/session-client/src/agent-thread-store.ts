@@ -28,11 +28,11 @@ import {
   MemoryControlKeyStore,
   createWebCryptoOwnerControlKeySigner,
   sealSecretBoxForHost,
-  signOwnerCommandEnvelope,
+  prepareOwnerCommandEnvelope,
   webCryptoSessionProvider,
   type ControlKeyScope,
   type ControlKeyStore,
-  type OwnerControlKeySigner,
+  type OwnerCommandAuthorizer,
   type SessionCryptoProvider,
 } from "./crypto.ts";
 import {
@@ -76,7 +76,7 @@ import {
   type QueuedTurn,
   type RunState,
   type RuntimeMode,
-  type SignedOwnerCommandEnvelope,
+  type OutgoingOwnerCommand,
   type SubagentSummary,
   type ThreadDelta,
   type ThreadSnapshot,
@@ -164,7 +164,8 @@ export interface AgentThreadStoreOptions {
   readonly device: HostDeviceDescriptor | null;
   readonly getAccessToken: (pinned: PinnedAccountContext) => Promise<string>;
   readonly controlKeyStore?: ControlKeyStore;
-  readonly signer?: OwnerControlKeySigner;
+  /** Undefined uses the browser key store. Null means the installation has no approved key. */
+  readonly signer?: OwnerCommandAuthorizer | null;
   readonly cryptoProvider?: SessionCryptoProvider;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
@@ -350,7 +351,7 @@ export class AgentThreadStore {
   private readonly expectedWorkspaceId: string | null | undefined;
   private readonly controlKeyStore: ControlKeyStore;
   private readonly scope: ControlKeyScope;
-  private readonly injectedSigner: OwnerControlKeySigner | null;
+  private readonly injectedSigner: OwnerCommandAuthorizer | null | undefined;
   private readonly cryptoProvider: SessionCryptoProvider;
   private readonly commandWindowMs: number;
   private readonly nowMs: () => number;
@@ -388,7 +389,7 @@ export class AgentThreadStore {
       origin: normalizeScopeOrigin(options.apiUrl),
       userId: options.pinned.userId,
     });
-    this.injectedSigner = options.signer ?? null;
+    this.injectedSigner = options.signer;
     this.cryptoProvider = options.cryptoProvider ?? webCryptoSessionProvider;
     this.commandWindowMs = Math.min(
       OWNER_COMMAND_MAX_WINDOW_MS,
@@ -1334,9 +1335,9 @@ export class AgentThreadStore {
 
   /* ---------------- Signed Owner Actions ---------------- */
 
-  private async resolveSigner(): Promise<OwnerControlKeySigner> {
+  private async resolveSigner(): Promise<OwnerCommandAuthorizer> {
     if (this.injectedSigner) return this.injectedSigner;
-    const stored = await this.controlKeyStore.getControlKey(this.scope);
+    const stored = this.injectedSigner === null ? null : await this.controlKeyStore.getControlKey(this.scope);
     if (!stored) {
       throw new SessionClientError(
         "missing_control_key",
@@ -1354,7 +1355,7 @@ export class AgentThreadStore {
       readonly commandId?: string;
       readonly reuseClientSeq?: number;
     },
-  ): Promise<SignedOwnerCommandEnvelope> {
+  ): Promise<OutgoingOwnerCommand> {
     this.assertPinnedCurrent();
     const binding = this.state.binding;
     if (!binding) {
@@ -1376,7 +1377,7 @@ export class AgentThreadStore {
         ? payloadObjOrCanonical
         : JSON.stringify(payloadObjOrCanonical);
 
-    return signOwnerCommandEnvelope(
+    return prepareOwnerCommandEnvelope(
       {
         device_id: binding.deviceId.toLowerCase(),
         device_generation: binding.deviceGeneration,

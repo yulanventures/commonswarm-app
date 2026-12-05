@@ -126,15 +126,16 @@ function seedEnrolledHostState(stateDir: string, ownerUserId = "11111111-1111-41
   const identity = generateHostDeviceIdentity("22222222-2222-4222-8222-222222222222", 1);
   writeHostIdentityFile(paths, identity);
   writeHostEnrollmentFile(paths, {
-    schema_version: 1,
+    version: 1,
     device_id: identity.deviceId,
     device_generation: identity.deviceGeneration,
     owner_user_id: ownerUserId,
     label: "Test Mac",
-    api_url: "https://api.commonswarm.com",
+    cloud_url: "https://api.commonswarm.com",
     relay_url: "wss://relay.commonswarm.com/relay/v1",
     enrolled_at: "2026-12-04T16:00:00.000Z",
-    control_key_epoch: 1,
+    engine_version: "0.3.3",
+    updated_at: "2026-12-04T16:00:00.000Z",
   });
   writeFileSync(paths.policyPath, '{"schema_version":1,"preserve_marker":"keep-me"}\n', { mode: 0o600 });
   return { deviceId: identity.deviceId, deviceGeneration: identity.deviceGeneration, policyPath: paths.policyPath };
@@ -407,6 +408,7 @@ if (role === "broker") {
   assert.equal(status.brokerReady, true);
   assert.equal(status.relayReady, true);
   assert.equal(status.upgradeApplied, true);
+  assert.equal(JSON.parse(readFileSync(resolveHostStatePaths(stateDir).enrollmentPath, "utf8")).relay_url, "wss://api.commonswarm.com/relay/v1");
 
   // Orphan process was cleaned up!
   let orphanAlive = true;

@@ -27,6 +27,10 @@ import {
   DESKTOP_IPC_CHANNELS,
   DESKTOP_RELEASES_URL,
 } from "../apps/desktop/src/constants.ts";
+import { verifyOwnerCommandSignature } from "../../src/host/broker/crypto.ts";
+import { createDefaultHostPolicy } from "../../src/host/broker/policy.ts";
+import type { BrokerOwnerStatusResult } from "../../src/host/cli/owner-ipc.ts";
+import { InstallationControlKeys } from "../apps/desktop/src/installation-control-key.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import { sanitizeIpcError, stripSecretsFromIpcResponse, type IpcFrameLike } from "../apps/desktop/src/ipc-guard.ts";
 import { createDesktopPreloadApi } from "../apps/desktop/src/preload.ts";
@@ -252,6 +256,51 @@ test("Milestone A2 security review Criterion #1: safeStorage fails closed on una
     () => prefs.write({ refreshToken: "nope" }),
     (err: unknown) => err instanceof DesktopStorageSecurityError && err.code === "forbidden_pref_key",
   );
+});
+
+test("installation key signs only for the approved local identity and survives a vault reopen", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "cs-install-key-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const safeStorage = createFakeSafeStorage();
+  const reopen = (origin = API_URL) => new InstallationControlKeys(new EncryptedDesktopCredentialStore({
+    safeStorage, dataDir: dir, fileName: "installation-control.vault.json",
+  }), origin);
+  const main = reopen();
+  const pinned = { userId: "owner", loginId: "login", workspaceId: "workspace", viewGeneration: 1, isCurrent: () => true };
+  const key = main.getOrCreate(pinned.userId);
+  assert.ok(!("privateKeyJwk" in key));
+  const trusted = { key_id: key.keyId, algorithm: key.algorithm, public_key: key.publicKeyP256,
+    fingerprint_sha256: key.fingerprintSha256, label: "Desktop", approved_at: key.createdAt };
+  const status: BrokerOwnerStatusResult = {
+    device_id: "host", device_generation: 1, owner_user_id: pinned.userId, identity_pubkey_ed25519: "host-identity",
+    identity_sas: "host-sas", bindings: [], policy: createDefaultHostPolicy(), trusted_control_keys: [trusted],
+  };
+  const command = { command_kind: "thread.launch", command_id: "launch", key_id: key.keyId, device_id: "host",
+    device_generation: 1, binding_id: "-", binding_epoch: 0, canonical_payload_utf8: "{}", client_seq: 999 };
+  assert.throws(() => main.signForLocalDispatch(pinned, status, command, "-", 0));
+  main.rememberPairing(pinned.userId, key.keyId, { deviceId: "host", deviceGeneration: 1, identityPubEd25519: "host-identity" });
+  const signed = main.signForLocalDispatch(pinned, status, command, "-", 0);
+  assert.equal(signed.client_seq, 1);
+  assert.ok(verifyOwnerCommandSignature(signed, { algorithm: key.algorithm, publicKey: key.publicKeyP256 }).ok);
+  const cold = reopen();
+  assert.deepEqual(cold.approvedMetadata(pinned.userId, status), key);
+  assert.equal(cold.signForLocalDispatch(pinned, status, command, "-", 0).client_seq, 2);
+  assert.equal(reopen("https://other.test").approvedMetadata(pinned.userId, status), null);
+  for (const changed of [
+    { owner_user_id: "other" }, { device_generation: 2 }, { identity_pubkey_ed25519: "other" },
+    { trusted_control_keys: [{ ...trusted, public_key: "other" }] },
+    { trusted_control_keys: [{ ...trusted, revoked_at: key.createdAt }] },
+  ]) {
+    assert.throws(() => cold.signForLocalDispatch(pinned, { ...status, ...changed }, command, "-", 0));
+  }
+  for (const changed of [{ key_id: "foreign" }, { signature: "supplied" }, { binding_epoch: 1 },
+    { command_kind: "binding.bind", canonical_payload_utf8: '{"workspace_id":"other"}' }]) {
+    assert.throws(() => cold.signForLocalDispatch(pinned, status, { ...command, ...changed }, "-", 0));
+  }
+  assert.throws(() => cold.signForLocalDispatch({ ...pinned, isCurrent: () => false }, status, command, "-", 0));
+  cold.forgetRevokedKey(pinned.userId, key.keyId);
+  assert.throws(() => main.signForLocalDispatch(pinned, status, command, "-", 0));
+  assert.notEqual(main.getOrCreate(pinned.userId).keyId, key.keyId);
 });
 
 test("Milestone A2 security review Criteria #1, #2, #3: live loopback OAuth, untrusted-frame/origin IPC refusal, authoritative state fencing, and zero credentials in IPC responses/errors", async (t) => {

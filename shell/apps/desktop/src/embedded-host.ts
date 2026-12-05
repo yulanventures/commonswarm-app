@@ -41,6 +41,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
+import { repairLegacyRelayUrl } from "./embedded-relay.js";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -55,6 +56,7 @@ import {
 import {
   ensureHostStateDir,
   readHostEnrollmentFile,
+  writeHostEnrollmentFile,
   readHostIdentityFile,
   resolveHostStatePaths,
 } from "../../../../src/host/cli/state.js";
@@ -82,6 +84,7 @@ export type DesktopLocalHostState =
   | "error";
 
 export interface DesktopLocalHostStatus {
+  readonly installationKey?: import("../../../packages/session-client/src/types.js").OwnerControlKeyMetadata | null;
   readonly mode: DesktopLocalHostMode;
   readonly state: DesktopLocalHostState;
   readonly engineBundled: boolean;
@@ -691,6 +694,10 @@ export class EmbeddedHostSupervisor {
     return resolveSocket(this.activeOwnerSocketPath, { trustedBrokerUid: null });
   }
 
+  get defaultRelayUrl(): string | null {
+    return this.options.defaultRelayUrl ?? null;
+  }
+
   /**
    * Per-boot protocol-level owner authorization token for privileged local broker mutations.
    * Strictly main-process internal — NEVER exposed over IPC or persisted on disk.
@@ -1064,6 +1071,19 @@ export class EmbeddedHostSupervisor {
 
     try {
       await this.acquireStateLock(canonicalStateDir, bundledSha);
+      // Use the enrollment protected by this lock when repairing the persisted relay.
+      const lockedEnrollment = readHostEnrollmentFile(hostPaths);
+      if (!lockedEnrollment || lockedEnrollment.device_id !== enrollment.device_id ||
+          lockedEnrollment.device_generation !== enrollment.device_generation ||
+          lockedEnrollment.owner_user_id !== enrollment.owner_user_id) {
+        throw new Error("Local host enrollment changed during startup.");
+      }
+      const repairedRelay = repairLegacyRelayUrl(this.options.apiUrl, lockedEnrollment);
+      if (repairedRelay) {
+        writeHostEnrollmentFile(hostPaths, {
+          ...lockedEnrollment, relay_url: repairedRelay, updated_at: new Date(this.nowMs()).toISOString(),
+        });
+      }
       if (versionChanged) {
         this.upgradeApplied = true;
       }
@@ -1075,10 +1095,12 @@ export class EmbeddedHostSupervisor {
       const nodeExecPath = this.options.nodeExecPath ?? process.execPath;
       const spawnFn = this.options.spawnFn ?? spawn;
 
+      const workspaceDir = assertClean0700Dir(join(canonicalStateDir, "Workspace"));
       const { child: engineChild } = spawnBundledEngine({
         nodeExecPath,
         engineEntryPath: this.verifiedEngineManifest.entryPath,
         engineHome: hostPaths.engineHomeDir,
+        workspaceDir,
         port,
         readinessSecret,
         bootstrapSecret,
@@ -1122,7 +1144,7 @@ export class EmbeddedHostSupervisor {
       if (this.options.runAsNode !== false) {
         brokerEnv.ELECTRON_RUN_AS_NODE = "1";
       }
-      const relayUrl = enrollment.relay_url ?? this.options.defaultRelayUrl ?? null;
+      const relayUrl = repairedRelay ?? lockedEnrollment.relay_url ?? this.options.defaultRelayUrl ?? null;
       const brokerChild = spawnFn(nodeExecPath, [workerEntryPath, "--role", "broker"], {
         env: brokerEnv,
         stdio: ["pipe", "pipe", "pipe"],

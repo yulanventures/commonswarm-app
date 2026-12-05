@@ -628,6 +628,10 @@ export class RelayBridge {
    */
   handleBrokerOutboundEvent(event: BrokerOutboundEvent): void {
     if (event.lane === "control") {
+      if (event.frame.type === "refresh_producer_ticket") {
+        void this.refreshProducerTicketNow();
+        return;
+      }
       if (event.frame.type === "fence_delegated_grant") {
         this.recordFencedDelegatedSessionIds(event.frame.session_ids);
       }

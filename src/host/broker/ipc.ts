@@ -681,6 +681,7 @@ export class BrokerIpcServer {
           case "dispatch_owner_command":
             result = await this.broker.handleRemoteOwnerCommand(params.envelope, {
               trustSource: "local_owner_ipc",
+              desktopAuthorized: this.ownerAuthToken !== null && constantTimeAuthTokenEqual(this.ownerAuthToken, params.owner_auth_token),
             });
             break;
           case "upload_dm_image_chunk":

@@ -6,7 +6,6 @@ import type { PinnedAccountContext } from "../../../../packages/contracts/src/in
 import {
   computeKeyFingerprints,
   decodeBase64Url,
-  generateOwnerControlKeyPair,
   resolveControlKeyScope,
   type ControlKeyStore,
   type OwnerControlKeyMetadata,
@@ -15,6 +14,7 @@ import {
 import type { DesktopAuthoritativeClaim } from "../desktop-bridge.ts";
 
 export interface DesktopLocalHostStatusSnapshot {
+  readonly installationKey?: OwnerControlKeyMetadata | null;
   readonly mode: "embedded" | "hardened" | "external";
   readonly state: "idle" | "starting" | "running" | "needs_setup" | "stopping" | "stopped" | "error";
   readonly engineBundled: boolean;
@@ -88,7 +88,7 @@ export interface DesktopOnboardingBridgeLike {
   setupLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly label?: string;
-  }): Promise<DesktopOnboardingIpcResult<LocalHostSetupResult>>;
+  }): Promise<DesktopOnboardingIpcResult<LocalHostSetupResult & { pair: LocalHostPairResult }>>;
   pairLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly expectedDeviceId: string;
@@ -142,72 +142,6 @@ export function shouldAutoOpenLocalHostOnboarding(
 ): boolean {
   if (dismissed || !status) return false;
   return status.mode === "embedded" && status.engineBundled && status.state === "needs_setup";
-}
-
-export interface DesktopOnboardingCommandPort {
-  command(
-    pinned: PinnedAccountContext,
-    input: {
-      readonly commandId: string;
-      readonly workspaceId: string;
-      readonly scope?: "workspace" | "account";
-      readonly command: Readonly<Record<string, unknown>>;
-    },
-  ): Promise<unknown>;
-}
-
-/**
- * Ensures this Desktop client has a cloud-registered, non-extractable ECDSA P-256
- * OwnerControlKey inside `controlKeyStore` (fenced on `pinned` across every await),
- * without ever exposing access tokens to the renderer.
- */
-export async function ensureDesktopLocalControlKey(params: {
-  readonly apiUrl: string;
-  readonly pinned: PinnedAccountContext;
-  readonly controlKeyStore: ControlKeyStore;
-  readonly connection: DesktopOnboardingCommandPort;
-  readonly label?: string;
-}): Promise<OwnerControlKeyMetadata> {
-  if (!params.pinned.isCurrent()) {
-    throw new Error("Account changed during setup.");
-  }
-  const scope = resolveControlKeyScope(params.apiUrl, params.pinned.userId);
-  const existing = await params.controlKeyStore.getControlKey(scope);
-  if (!params.pinned.isCurrent()) {
-    throw new Error("Account changed during setup.");
-  }
-  if (existing) {
-    return existing.metadata;
-  }
-
-  const label = (params.label?.trim() || "CommonSwarm Desktop").slice(0, 80);
-  const generated = await generateOwnerControlKeyPair(undefined, {
-    clientKind: "desktop",
-    label,
-  });
-  if (!params.pinned.isCurrent()) {
-    throw new Error("Account changed during setup.");
-  }
-
-  await params.connection.command(params.pinned, {
-    commandId: crypto.randomUUID(),
-    workspaceId: "account",
-    scope: "account",
-    command: {
-      kind: "register_owner_control_key",
-      key_id: generated.metadata.keyId,
-      client_kind: "desktop",
-      label,
-      public_key_p256: generated.metadata.publicKeyP256,
-      fingerprint_sha256: generated.metadata.fingerprintSha256,
-    },
-  });
-  if (!params.pinned.isCurrent()) {
-    throw new Error("Account changed during setup.");
-  }
-
-  await params.controlKeyStore.putControlKey(scope, generated);
-  return generated.metadata;
 }
 
 /**

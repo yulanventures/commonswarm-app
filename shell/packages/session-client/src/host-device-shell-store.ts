@@ -44,11 +44,11 @@ import {
   MemoryControlKeyStore,
   createWebCryptoOwnerControlKeySigner,
   sealSecretBoxForHost,
-  signOwnerCommandEnvelope,
+  prepareOwnerCommandEnvelope,
   webCryptoSessionProvider,
   type ControlKeyScope,
   type ControlKeyStore,
-  type OwnerControlKeySigner,
+  type OwnerCommandAuthorizer,
   type SessionCryptoProvider,
 } from "./crypto.ts";
 import {
@@ -106,7 +106,7 @@ import {
   type QueuedTurn,
   type RunState,
   type RuntimeMode,
-  type SignedOwnerCommandEnvelope,
+  type OutgoingOwnerCommand,
   type SubagentSummary,
   type ToolActivity,
   type TurnItem,
@@ -163,7 +163,8 @@ export interface HostDeviceShellStoreOptions {
   readonly initialThreadId?: string | null;
   readonly getAccessToken: (pinned: PinnedAccountContext) => Promise<string>;
   readonly controlKeyStore?: ControlKeyStore;
-  readonly signer?: OwnerControlKeySigner;
+  /** Undefined uses the browser key store. Null means the installation has no approved key. */
+  readonly signer?: OwnerCommandAuthorizer | null;
   readonly cryptoProvider?: SessionCryptoProvider;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
@@ -312,7 +313,7 @@ export class HostDeviceShellStore {
   private readonly expectedWorkspaceId: string | null | undefined;
   private readonly controlKeyStore: ControlKeyStore;
   private readonly scope: ControlKeyScope;
-  private readonly injectedSigner: OwnerControlKeySigner | null;
+  private readonly injectedSigner: OwnerCommandAuthorizer | null | undefined;
   private readonly cryptoProvider: SessionCryptoProvider;
   private readonly commandWindowMs: number;
   private readonly nowMs: () => number;
@@ -350,7 +351,7 @@ export class HostDeviceShellStore {
       origin: normalizeScopeOrigin(options.apiUrl),
       userId: options.pinned.userId,
     });
-    this.injectedSigner = options.signer ?? null;
+    this.injectedSigner = options.signer;
     this.cryptoProvider = options.cryptoProvider ?? webCryptoSessionProvider;
     this.commandWindowMs = Math.min(
       OWNER_COMMAND_MAX_WINDOW_MS,
@@ -1482,9 +1483,9 @@ export class HostDeviceShellStore {
 
   /* ---------------- Signed Device-Scoped Owner Commands ---------------- */
 
-  private async resolveSigner(): Promise<OwnerControlKeySigner> {
+  private async resolveSigner(): Promise<OwnerCommandAuthorizer> {
     if (this.injectedSigner) return this.injectedSigner;
-    const stored = await this.controlKeyStore.getControlKey(this.scope);
+    const stored = this.injectedSigner === null ? null : await this.controlKeyStore.getControlKey(this.scope);
     if (!stored) {
       throw new SessionClientError(
         "missing_control_key",
@@ -1502,7 +1503,7 @@ export class HostDeviceShellStore {
       readonly commandId?: string;
       readonly reuseClientSeq?: number;
     },
-  ): Promise<SignedOwnerCommandEnvelope> {
+  ): Promise<OutgoingOwnerCommand> {
     this.assertPinnedCurrent();
     const device = this.state.device;
     const signer = await this.resolveSigner();
@@ -1521,7 +1522,7 @@ export class HostDeviceShellStore {
         ? payloadObjOrCanonical
         : JSON.stringify(payloadObjOrCanonical);
 
-    return signOwnerCommandEnvelope(
+    return prepareOwnerCommandEnvelope(
       {
         device_id: device.deviceId.toLowerCase(),
         device_generation: device.deviceGeneration,

@@ -39,7 +39,7 @@ import {
 import {
   clearAllRemoteAgentLaunchJournals,
   clearRemoteAgentLaunchJournalForAccount,
-  createBrowserRemoteAgentLaunchStorage,
+  type RemoteAgentLaunchStorage,
   type ControlKeyStore,
   type RelayWebSocketFactory,
 } from "../../../packages/session-client/src/index.ts";
@@ -103,6 +103,15 @@ export type WebShellBootstrapResult =
   | { readonly status: "ready"; readonly runtime: WebShellRuntime }
   | { readonly status: "blocked_frame" }
   | { readonly status: "unconfigured" };
+
+export function createBrowserRemoteAgentLaunchStorage(): RemoteAgentLaunchStorage | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Runtime defense-in-depth clickjacking guard paired with HTTP `frame-ancestors 'none'`
@@ -316,11 +325,13 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
   // Persist non-extractable ECDSA P-256 OwnerControlKey handles & pinned host Ed25519 identities
   // in IndexedDB ONLY when paired with durable localStorage fencing + Web Locks; fail closed to
   // ephemeral memory otherwise. Synchronously fence and track erasure as part of sign-out.
+  const keyLocks = createBrowserLocks();
+  const durableKeys = (desktopAccounts || accounts.sharedPersistenceAvailable) && keyLocks;
   const controlKeyLifecycle = createWebControlKeyLifecycle({
     accounts,
     apiUrl: config.apiUrl,
-    fenceStorage: accounts.sharedPersistenceAvailable ? createBrowserDraftStorage() : null,
-    locks: accounts.sharedPersistenceAvailable ? createBrowserLocks() : null,
+    fenceStorage: durableKeys ? createBrowserDraftStorage() : null,
+    locks: keyLocks,
   });
   // Retry any durable pending-erasure fence left behind by an interrupted/failed prior tab.
   // Any scope that still fails stays fenced until a subsequent clearScope succeeds.
@@ -459,7 +470,13 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     if (localDaemonAdapter && pinned) {
       await localDaemonAdapter.connect(pinned).catch(() => {});
     }
-    void controller.loadAccountOverview();
+    void controller.loadAccountOverview().then(async () => {
+      const workspace = pinned?.workspaceId;
+      if (desktopAccounts && workspace && pinned.isCurrent(workspace) &&
+          controller.getState().workspaces.some((w) => w.workspaceId === workspace)) {
+        await controller.selectWorkspace(workspace);
+      }
+    });
   }
 
   return {

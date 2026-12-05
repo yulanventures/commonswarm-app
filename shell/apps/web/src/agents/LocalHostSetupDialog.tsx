@@ -13,10 +13,8 @@ import {
   Input,
 } from "../kit/index.ts";
 import {
-  ensureDesktopLocalControlKey,
   pinVerifiedLocalHostIdentity,
   type DesktopOnboardingBridgeLike,
-  type DesktopOnboardingCommandPort,
 } from "./desktop-onboarding.ts";
 
 export interface LocalHostSetupDialogProps {
@@ -26,7 +24,6 @@ export interface LocalHostSetupDialogProps {
   readonly apiUrl: string;
   readonly pinActiveContext: () => PinnedAccountContext | null;
   readonly controlKeyStore: ControlKeyStore | null;
-  readonly connection: DesktopOnboardingCommandPort;
   readonly onRefreshDirectory: () => Promise<void>;
   /** Called with the newly enrolled host deviceId so the caller opens the unified launch flow. */
   readonly onSetupComplete?: (deviceId: string) => void;
@@ -47,7 +44,6 @@ export function LocalHostSetupDialog({
   apiUrl,
   pinActiveContext,
   controlKeyStore,
-  connection,
   onRefreshDirectory,
   onSetupComplete,
 }: LocalHostSetupDialogProps) {
@@ -92,45 +88,12 @@ export function LocalHostSetupDialog({
         return;
       }
 
-      const key = await ensureDesktopLocalControlKey({
-        apiUrl,
-        pinned,
-        controlKeyStore,
-        connection,
-        label: "CommonSwarm Desktop",
-      });
-      if (openingRef.current !== token) return;
-      if (!pinned.isCurrent()) {
-        setError("Account changed during setup.");
-        return;
-      }
-
-      const pairRes = await bridge.pairLocalHost({
-        context: claimOf(pinned),
-        expectedDeviceId: setupRes.data.deviceId,
-        expectedDeviceGeneration: setupRes.data.deviceGeneration,
-        expectedIdentityPubEd25519: setupRes.data.identityPubEd25519,
-        keyId: key.keyId,
-        publicKeyP256: key.publicKeyP256,
-        label: key.label || "CommonSwarm Desktop",
-        clientKind: "desktop",
-      });
-      if (openingRef.current !== token) return;
-      if (!pinned.isCurrent()) {
-        setError("Account changed during setup.");
-        return;
-      }
-      if (!pairRes.ok) {
-        setError(pairRes.error.message);
-        return;
-      }
-
       await pinVerifiedLocalHostIdentity({
         apiUrl,
         pinned,
         controlKeyStore,
         setup: setupRes.data,
-        pair: pairRes.data,
+        pair: setupRes.data.pair,
       });
       if (openingRef.current !== token || !pinned.isCurrent()) return;
 

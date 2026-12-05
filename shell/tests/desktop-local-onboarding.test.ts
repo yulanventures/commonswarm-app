@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -22,7 +22,6 @@ import {
 } from "../apps/desktop/src/local-host-onboarding.ts";
 import {
   detectDesktopOnboardingBridge,
-  ensureDesktopLocalControlKey,
   pinVerifiedLocalHostIdentity,
   selectDefaultInstalledProvider,
   shouldAutoOpenLocalHostOnboarding,
@@ -284,9 +283,26 @@ test("setupEmbeddedLocalHost requires explicit confirmation, embedded mode, exac
     brokerIpc,
   });
   assert.equal(result.label, "Studio Mac");
+  assert.equal(JSON.parse(readFileSync(join(stateDir, "host_enrollment.json"), "utf8")).relay_url, "wss://api.commonswarm.com/relay/v1");
   assert.equal(result.ownerUserId, USER_ID);
   assert.equal(result.deviceGeneration, 1);
   assert.match(result.identitySasFingerprint, /^[0-9a-f]{4}(:[0-9a-f]{4}){7}$/);
+
+  const alreadyEnrolled = await setupEmbeddedLocalHost({
+    confirmAction: acceptConfirm,
+    pairDesktop: true,
+    userId: USER_ID,
+    apiUrl: "https://api.commonswarm.com",
+    embeddedHost: fakeSupervisor,
+    transport: {
+      command: async () => { throw new Error("Unexpected re-enrollment"); },
+      read: async () => ({ devices: [capturedDevice] }),
+    },
+    assertCurrent: makeAssertCurrent(1),
+    brokerIpc,
+  });
+  assert.equal(alreadyEnrolled.deviceId, result.deviceId);
+  assert.equal(alreadyEnrolled.label, "Studio Mac");
 
   // 7. Refuses to overwrite an existing enrollment owned by a different cloud account!
   await assert.rejects(
@@ -916,18 +932,19 @@ test("DesktopHost IPC onboarding channels enforce sender trust + main-owned conf
   );
   assert.equal(okDetect.ok, true);
 
-  // HOST_SETUP_LOCAL rejects renderer-supplied `confirmed` field (confirmation is main-process-owned only!).
-  const forgedConfirm = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL,
-    { senderFrame: mainFrame } as never,
-    { context: { loginId: "l1", workspaceId: null, viewGeneration: 0 }, confirmed: true },
-  );
-  assert.equal(forgedConfirm.ok, false);
-  if (!forgedConfirm.ok) {
-    assert.equal(forgedConfirm.error.code, "unknown_field");
+  const context = { loginId: "l1", workspaceId: null, viewGeneration: 0 };
+  for (const extra of [{ confirmed: true }, { selfKey: { keyId: randomUUID(), publicKeyP256: "foreign" } }]) {
+    const forged = await host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL,
+      { senderFrame: mainFrame } as never, { context, ...extra });
+    assert.equal(forged.ok, false);
+    if (!forged.ok) assert.equal(forged.error.code, "unknown_field");
   }
+  const forgedPair = await host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_PAIR_LOCAL,
+    { senderFrame: mainFrame } as never, { context, setupSignature: "renderer proof" });
+  assert.equal(forgedPair.ok, false);
+  if (!forgedPair.ok) assert.equal(forgedPair.error.code, "unknown_field");
 
-  // Web onboarding helpers: ensureDesktopLocalControlKey + pinVerifiedLocalHostIdentity + auto-open predicate.
+  // Pin the host identity returned by the main-process setup.
   const store = new MemoryControlKeyStore();
   const pinnedCtx = {
     loginId: "login-1",
@@ -936,22 +953,6 @@ test("DesktopHost IPC onboarding channels enforce sender trust + main-owned conf
     viewGeneration: 1,
     isCurrent: () => true,
   };
-  let registeredCloud = false;
-  const keyMeta = await ensureDesktopLocalControlKey({
-    apiUrl: "https://api.commonswarm.com",
-    pinned: pinnedCtx,
-    controlKeyStore: store,
-    connection: {
-      command: async (_p, input) => {
-        assert.equal(input.command.kind, "register_owner_control_key");
-        registeredCloud = true;
-        return { ok: true };
-      },
-    },
-  });
-  assert.equal(registeredCloud, true);
-  assert.equal(keyMeta.clientKind, "desktop");
-
   const hostIdentity = generateHostDeviceIdentity({ deviceGeneration: 1 });
   const hostFp = deriveHostIdentityFingerprints(hostIdentity.identityPubEd25519);
   const pinnedHost = await pinVerifiedLocalHostIdentity({
@@ -975,7 +976,7 @@ test("DesktopHost IPC onboarding channels enforce sender trust + main-owned conf
       deviceGeneration: 1,
       identityPubEd25519: hostIdentity.identityPubEd25519,
       identitySasFingerprint: hostFp.sasFingerprint,
-      approvedKeyId: keyMeta.keyId,
+      approvedKeyId: randomUUID(),
     },
   });
   const storedPin = await store.getPinnedHost(

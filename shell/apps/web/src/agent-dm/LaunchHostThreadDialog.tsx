@@ -41,6 +41,8 @@ export interface LaunchHostThreadDialogProps {
   readonly hostShellStore: HostDeviceShellStore | null;
   readonly hostShellState: HostDeviceShellStoreState | null;
   readonly device: HostDeviceDescriptor | null;
+  /** Selected identity is available while the registry hydrates its device descriptor. */
+  readonly targetDeviceId?: string | null;
   /** Optional list of paired hosts for device-targeted launch. */
   readonly devices?: readonly HostDeviceDescriptor[];
   /** Called when the user picks a different target host device. */
@@ -64,6 +66,7 @@ export function LaunchHostThreadDialog({
   hostShellStore,
   hostShellState,
   device,
+  targetDeviceId,
   devices,
   onSelectDeviceId,
   defaultProjectId = null,
@@ -90,7 +93,7 @@ export function LaunchHostThreadDialog({
   );
 
   const canBindAsAgent = Boolean(onLaunchAndBindAgent);
-  const [bindAsAgent, setBindAsAgent] = useState(Boolean(defaultBindAsAgent && onLaunchAndBindAgent));
+  const [bindAsAgent, setBindAsAgent] = useState(defaultBindAsAgent && canBindAsAgent);
   const [agentName, setAgentName] = useState("");
   const [projectId, setProjectId] = useState("");
   const [strategy, setStrategy] = useState<"root" | "worktree">("root");
@@ -128,11 +131,12 @@ export function LaunchHostThreadDialog({
     };
   }, []);
 
+  const selectedDeviceId = targetDeviceId ?? device?.deviceId;
   // Reset form defaults when dialog opens or target device changes.
   useEffect(() => {
     openGenRef.current += 1;
     if (!open) return;
-    setBindAsAgent(Boolean(defaultBindAsAgent && onLaunchAndBindAgent));
+    setBindAsAgent(defaultBindAsAgent && canBindAsAgent);
     setAgentName("");
     setStrategy("root");
     setBranch("");
@@ -141,7 +145,7 @@ export function LaunchHostThreadDialog({
     setPrompt("");
     setPendingActionOpId(null);
     setError(null);
-  }, [open, device?.deviceId, defaultBindAsAgent, onLaunchAndBindAgent]);
+  }, [open, selectedDeviceId, defaultBindAsAgent, canBindAsAgent]);
 
   // Synchronize project/provider/model defaults as the selected host's projects hydrate.
   useEffect(() => {
@@ -228,7 +232,7 @@ export function LaunchHostThreadDialog({
   const runtimeChoices = catalog.runtimeModes.length > 0 ? catalog.runtimeModes : RUNTIME_MODES;
   const busy = submitting || pendingActionOpId !== null;
   const canSubmit =
-    Boolean(hostShellStore) &&
+    Boolean(hostShellStore && device && hostShellState?.device.deviceId === device.deviceId) &&
     Boolean(projectId) &&
     Boolean(hostShellState?.hostOnline) &&
     !busy &&

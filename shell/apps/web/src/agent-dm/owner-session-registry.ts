@@ -72,6 +72,7 @@ export interface OwnerSessionRegistryOptions {
   readonly pinned: PinnedAccountContext;
   readonly getAccessToken: (pinned: PinnedAccountContext) => Promise<string>;
   readonly controlKeyStore?: ControlKeyStore;
+  readonly installationKey?: OwnerControlKeyMetadata | null;
   readonly signer?: OwnerControlKeySigner;
   readonly cryptoProvider?: SessionCryptoProvider;
   readonly fetchFn?: typeof globalThis.fetch;
@@ -135,6 +136,7 @@ export class OwnerSessionRegistry {
   readonly workspaceId: string;
 
   private readonly options: OwnerSessionRegistryOptions;
+  private readonly signer: HostDeviceShellStoreOptions["signer"];
   private readonly controlKeyStore: ControlKeyStore;
   private readonly maxActiveSockets: number;
   private readonly reauthJitterMs: number;
@@ -159,6 +161,8 @@ export class OwnerSessionRegistry {
   constructor(options: OwnerSessionRegistryOptions) {
     this.workspaceId = options.workspaceId.toLowerCase();
     this.options = options;
+    this.signer = options.installationKey === undefined ? options.signer :
+      options.installationKey && { keyId: options.installationKey.keyId, signInDesktop: true };
     this.controlKeyStore = options.controlKeyStore ?? createBrowserControlKeyStore();
     this.maxActiveSockets = Math.max(1, options.maxActiveSockets ?? DEFAULT_MAX_ACTIVE_OWNER_SOCKETS);
     this.reauthJitterMs = Math.max(0, options.reauthJitterMs ?? DEFAULT_OWNER_REAUTH_JITTER_MS);
@@ -266,7 +270,7 @@ export class OwnerSessionRegistry {
     return (
       !this.disposed &&
       this.options.autoConnectHostShells === true &&
-      (this.localControlKey !== null || this.options.signer !== undefined) &&
+      (this.localControlKey !== null || this.signer != null) &&
       this.options.pinned.isCurrent(this.workspaceId)
     );
   }
@@ -511,8 +515,9 @@ export class OwnerSessionRegistry {
     const scope = resolveControlKeyScope(this.options.apiUrl, this.options.pinned.userId);
     let nextLocalKey: OwnerControlKeyMetadata | null = null;
     try {
-      const stored = await this.controlKeyStore.getControlKey(scope);
-      nextLocalKey = stored ? stored.metadata : null;
+      nextLocalKey = this.options.installationKey === undefined
+        ? (await this.controlKeyStore.getControlKey(scope))?.metadata ?? null
+        : this.options.installationKey;
     } catch {
       nextLocalKey = null;
     }
@@ -671,7 +676,7 @@ export class OwnerSessionRegistry {
       ...(initialThreadId !== undefined ? { initialThreadId } : {}),
       getAccessToken: this.options.getAccessToken,
       controlKeyStore: this.controlKeyStore,
-      ...(this.options.signer ? { signer: this.options.signer } : {}),
+      ...(this.signer !== undefined ? { signer: this.signer } : {}),
       ...(this.options.cryptoProvider ? { cryptoProvider: this.options.cryptoProvider } : {}),
       ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {}),
       ...(this.options.webSocketFactory ? { webSocketFactory: this.options.webSocketFactory } : {}),
@@ -697,7 +702,7 @@ export class OwnerSessionRegistry {
       device,
       getAccessToken: this.options.getAccessToken,
       controlKeyStore: this.controlKeyStore,
-      ...(this.options.signer ? { signer: this.options.signer } : {}),
+      ...(this.signer !== undefined ? { signer: this.signer } : {}),
       ...(this.options.cryptoProvider ? { cryptoProvider: this.options.cryptoProvider } : {}),
       ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {}),
       ...(this.options.webSocketFactory ? { webSocketFactory: this.options.webSocketFactory } : {}),

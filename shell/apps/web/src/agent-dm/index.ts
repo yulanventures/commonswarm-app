@@ -20,6 +20,7 @@ export {
   computeHostSasFingerprint,
   fetchOwnerHostDirectory,
   fetchOwnerHostDirectoryResult,
+  fetchDesktopLocalDirectory,
   parseAgentThreadBindingRow,
   parseHostDeviceRow,
   type FetchOwnerHostDirectoryParams,

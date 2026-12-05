@@ -181,15 +181,6 @@ export class MemoryRemoteAgentLaunchStorage implements RemoteAgentLaunchStorage 
   }
 }
 
-export function createBrowserRemoteAgentLaunchStorage(): RemoteAgentLaunchStorage | null {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return null;
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
 function normalizeScopePart(value: string): string {
   return encodeURIComponent(value.trim().toLowerCase());
 }

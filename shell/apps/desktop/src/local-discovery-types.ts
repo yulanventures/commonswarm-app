@@ -4,6 +4,7 @@ export interface DiscoveredLocalHost {
   readonly deviceId: string;
   readonly deviceGeneration: number;
   readonly identityPubEd25519: string;
+  readonly providers?: readonly string[];
   readonly bindings: ReadonlyArray<{
     readonly bindingId: string;
     readonly bindingEpoch: number;

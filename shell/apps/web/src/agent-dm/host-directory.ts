@@ -70,6 +70,29 @@ export async function fetchOwnerHostDirectoryResult(
   }
 }
 
+/** Desktop credentials live in Electron main. Discover the host over the owner socket. */
+export async function fetchDesktopLocalDirectory(
+  params: FetchOwnerHostDirectoryParams,
+  store: ControlKeyStore,
+): Promise<OwnerHostDirectoryFetchResult> {
+  const bridge = detectDesktopSessionBridge();
+  const { pinned } = params;
+  const workspace = pinned.workspaceId;
+  const current = () => !params.signal?.aborted && pinned.isCurrent(workspace);
+  if (!workspace || !current()) return { kind: "stale_context" };
+  try {
+    const pins = await store.listPinnedHosts(resolveControlKeyScope(params.apiUrl, pinned.userId));
+    if (!current()) return { kind: "stale_context" };
+    if (pins.length && bridge) {
+      const result = await discoverDirectory(bridge, pinned, workspace, pins, current);
+      if (result) return result;
+    }
+    return { kind: "ok", directory: { devices: [], bindings: [], hostFingerprints: {} } };
+  } catch {
+    return { kind: "transient_error", message: "Could not read local host directory." };
+  }
+}
+
 interface LocalHostPin extends PinnedHostIdentity {
   readonly secretBoxPubX25519?: string;
   readonly secretBoxPubSig?: string;
@@ -103,6 +126,7 @@ async function discoverDirectory(
         deviceGeneration: host.deviceGeneration,
         ownerUserId: pinned.userId,
         label: "Local host",
+        ...(host.providers ? { capabilities: { providers: host.providers } } : {}),
         identityPubEd25519: host.identityPubEd25519,
         // Older pins have no attestation. The session client's E2EE verification
         // rejects secret delivery until a verified attestation is available.

@@ -26,6 +26,7 @@ import {
   type PinnedHostIdentity,
   type SealedSecretBox,
   type SignedOwnerCommandEnvelope,
+  type OutgoingOwnerCommand,
   type UnsignedOwnerCommandEnvelope,
 } from "./types.ts";
 
@@ -621,6 +622,17 @@ export async function buildOwnerCommandPreimage(
     commandDigest,
   ].join("\n");
   return { preimage, commandDigest };
+}
+
+export type OwnerCommandAuthorizer = OwnerControlKeySigner | { readonly signInDesktop: true; readonly keyId: string };
+
+export async function prepareOwnerCommandEnvelope(
+  envelope: UnsignedOwnerCommandEnvelope,
+  signer: OwnerCommandAuthorizer,
+  provider: SessionCryptoProvider,
+): Promise<OutgoingOwnerCommand> {
+  if ("signInDesktop" in signer) return { ...envelope, signInDesktop: true };
+  return signOwnerCommandEnvelope(envelope, signer, provider);
 }
 
 export async function signOwnerCommandEnvelope(

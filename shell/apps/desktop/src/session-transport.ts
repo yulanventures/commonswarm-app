@@ -51,6 +51,8 @@ import {
   RELAY_PROTOCOL,
 } from "../../../packages/session-client/src/types.ts";
 import { DesktopIpcSecurityError } from "./ipc-guard.ts";
+import type { InstallationControlKeys } from "./installation-control-key.js";
+import type { BrokerOwnerStatusResult } from "../../../../src/host/cli/owner-ipc.js";
 import type { DiscoveredLocalHost } from "./local-discovery-types.ts";
 
 export type DesktopSessionLane = "owner" | "workspace_status";
@@ -107,6 +109,8 @@ export interface DesktopSessionTransportOptions {
   readonly allowInsecureLoopbackForTests?: boolean;
   readonly localBrokerSocketPath?: string | null;
   readonly localBrokerSocketPathResolver?: () => string | null;
+  readonly installationKeys?: InstallationControlKeys;
+  readonly getEmbeddedOwnerToken?: (owner: string, device: string, generation: number) => string | null;
   /**
    * Optional explicitly pinned non-root Host Broker service UID (e.g. `_cs_broker` UID on
    * hardened 3-UID macOS/Linux hosts). When omitted, reads `CS_HOST_BROKER_UID` /
@@ -131,7 +135,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const CONTROL_OUTBOUND_TYPES = new Set(["auth", "reauth", "ping"]);
-const OWNER_OUTBOUND_TYPES = new Set(["OwnerCommand", "ChunkFrame", "ChunkAck", "hello"]);
+const OWNER_OUTBOUND_TYPES = new Set(["DesktopOwnerCommand", "OwnerCommand", "ChunkFrame", "ChunkAck", "hello"]);
 const CONTROL_INBOUND_TYPES = new Set(["auth_ok", "reauth_ok", "pong", "ping", "error"]);
 const OWNER_INBOUND_TYPES = new Set([
   "delivery_error",
@@ -597,7 +601,10 @@ function matchDiscoveredLocalHost(
       inboundPolicy: inbound_policy, engineEnvId: engine_env_id,
       engineProjectId: engine_project_id, engineThreadId: engine_thread_id });
   }
-  return { deviceId: device_id, deviceGeneration: device_generation, identityPubEd25519: identity_pubkey_ed25519, bindings };
+  const allowed = isPlainRecord(status.policy) ? status.policy.allowed_providers : null;
+  return { deviceId: device_id, deviceGeneration: device_generation, identityPubEd25519: identity_pubkey_ed25519,
+    ...(Array.isArray(allowed) ? { providers: allowed.filter((p): p is string => typeof p === "string") } : {}),
+    bindings };
 }
 
 interface LocalBrokerHelloResult {
@@ -757,6 +764,8 @@ class LocalBrokerUdsConnection {
 export class DesktopSessionTransportManager {
   private readonly config: PublicShellConfig;
   private readonly allowInsecureLoopbackForTests: boolean;
+  private readonly installationKeys: InstallationControlKeys | undefined;
+  private readonly getEmbeddedOwnerToken: DesktopSessionTransportOptions["getEmbeddedOwnerToken"];
   private readonly localBrokerSocketPath: string | null;
   private readonly localBrokerSocketPathResolver: (() => string | null) | null;
   private readonly localBrokerTrustedUid: number | null | undefined;
@@ -772,6 +781,8 @@ export class DesktopSessionTransportManager {
 
   constructor(options: DesktopSessionTransportOptions) {
     this.config = options.config;
+    this.installationKeys = options.installationKeys;
+    this.getEmbeddedOwnerToken = options.getEmbeddedOwnerToken;
     this.allowInsecureLoopbackForTests = options.allowInsecureLoopbackForTests === true;
     this.localBrokerSocketPathResolver = options.localBrokerSocketPathResolver ?? null;
     this.localBrokerSocketPath =
@@ -920,6 +931,9 @@ export class DesktopSessionTransportManager {
       throw new DesktopIpcSecurityError("stale_context", "Session socket context is stale.");
     }
     const validatedFrame = validateDesktopSessionFrame(frameJson, "outbound", session.lane);
+    if (validatedFrame.type === "DesktopOwnerCommand" && session.transportKind !== "local_broker_uds") {
+      throw new DesktopIpcSecurityError("forbidden_session_frame", "Installation commands require the local owner socket.");
+    }
     await session.sendFrame(validatedFrame, frameJson);
   }
 
@@ -1036,6 +1050,7 @@ export class DesktopSessionTransportManager {
 
     const brokerDeviceId = hello.device_id.toLowerCase();
     const brokerDeviceGen = hello.device_generation;
+    const ownerToken = this.getEmbeddedOwnerToken?.(pinned.userId, brokerDeviceId, brokerDeviceGen);
     const bindingId = request.bindingId ? (request.bindingId === "-" ? "-" : request.bindingId.toLowerCase()) : "-";
     const bindingEpoch = request.bindingEpoch ?? (bindingId === "-" ? 0 : 1);
 
@@ -1193,7 +1208,7 @@ export class DesktopSessionTransportManager {
           }
           return;
         }
-        if (type === "OwnerCommand") {
+        if (type === "OwnerCommand" || type === "DesktopOwnerCommand") {
           const env = isPlainRecord(frame.payload) ? frame.payload : null;
           const commandId = typeof env?.command_id === "string" ? env.command_id : undefined;
           const cmdBindingId =
@@ -1201,8 +1216,25 @@ export class DesktopSessionTransportManager {
           const cmdBindingEpoch =
             typeof frame.binding_epoch === "number" ? frame.binding_epoch : bindingEpoch;
           try {
+            let envelope: unknown = env;
+            if (type === "DesktopOwnerCommand") {
+              if (!env || !ownerToken || !this.installationKeys ||
+                  frame.device_id !== brokerDeviceId || frame.device_generation !== brokerDeviceGen ||
+                  cmdBindingId !== bindingId || cmdBindingEpoch !== bindingEpoch) {
+                throw new DesktopIpcSecurityError("forbidden", "Installation command does not match this local session.");
+              }
+              const status = await udsConn.call<BrokerOwnerStatusResult>("status", {});
+              if (!this.isSessionContextCurrent(managed) || status.device_id !== brokerDeviceId ||
+                  status.device_generation !== brokerDeviceGen ||
+                  this.getEmbeddedOwnerToken?.(pinned.userId, brokerDeviceId, brokerDeviceGen) !== ownerToken) {
+                throw new DesktopIpcSecurityError("stale_context", "The local owner session has changed.");
+              }
+              envelope = this.installationKeys.signForLocalDispatch(pinned, status, env, bindingId, bindingEpoch);
+            }
             const ack = await udsConn.call<Record<string, unknown>>("dispatch_owner_command", {
-              envelope: env,
+              envelope,
+              ...(type === "DesktopOwnerCommand" && ownerToken && (env?.command_kind === "thread.launch" || env?.command_kind === "binding.bind")
+                ? { owner_auth_token: ownerToken } : {}),
             });
             const ackFrameObj = {
               type: "CommandAck",

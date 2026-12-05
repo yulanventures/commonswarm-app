@@ -925,6 +925,7 @@ export async function verifyReadinessAndExchangeOnSingleConnection(
 }
 
 export interface SpawnBundledEngineOptions {
+  readonly workspaceDir?: string;
   readonly nodeExecPath: string;
   readonly engineEntryPath: string;
   readonly engineHome: string;
@@ -987,6 +988,7 @@ export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOpti
 
   const args = [
     options.engineEntryPath,
+    ...(options.workspaceDir ? ["--auto-bootstrap-project-from-cwd"] : []),
     "--mode",
     "desktop",
     "--no-browser",
@@ -1041,6 +1043,7 @@ export function spawnBundledEngine(options: SpawnBundledEngineOptions): {
   const spawnFn = options.spawnFn ?? spawn;
   const child = spawnFn(spec.command, [...spec.args], {
     env: { ...spec.env },
+    cwd: options.workspaceDir,
     stdio: ["ignore", "ignore", "pipe", "pipe"],
   });
   const fd3 = child.stdio[3] as Writable | null | undefined;

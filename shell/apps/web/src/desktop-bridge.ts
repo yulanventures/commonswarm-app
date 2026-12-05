@@ -120,6 +120,7 @@ export interface DesktopShellBridge {
 }
 
 export interface DesktopAuthController {
+  readonly waitForPendingSync: () => Promise<void>;
   readonly beginOAuthSignIn: (input: {
     readonly provider: ShellAuthProvider;
     readonly purpose: ShellSignInPurpose;
@@ -522,6 +523,7 @@ export class DesktopAccountManagerAdapter implements DraftOwnershipCoordinator {
 
   createDesktopAuthController(): DesktopAuthController {
     return Object.freeze({
+      waitForPendingSync: () => this.waitForPendingSync(),
       beginOAuthSignIn: async (input: {
         readonly provider: ShellAuthProvider;
         readonly purpose: ShellSignInPurpose;

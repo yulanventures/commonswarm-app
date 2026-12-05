@@ -609,6 +609,9 @@ export interface SignedOwnerCommandEnvelope {
   readonly signature: string; // 64-byte IEEE P1363 base64url
 }
 
+export type OutgoingOwnerCommand = SignedOwnerCommandEnvelope |
+  (UnsignedOwnerCommandEnvelope & { readonly signInDesktop: true });
+
 export type UnsignedOwnerCommandEnvelope = Omit<SignedOwnerCommandEnvelope, "signature">;
 
 export interface SealedSecretBox {

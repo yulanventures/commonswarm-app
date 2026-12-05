@@ -22,18 +22,24 @@ const EXPECTED_BRIDGE_METHODS = [
   "closeSessionSocket",
   "command",
   "completeManualOAuthCallback",
+  "detectLocalProviders",
   "discoverLocalHost",
   "getAuthState",
   "getCapabilities",
+  "getLocalHostStatus",
   "getPrefs",
+  "launchNativeAgent",
+  "onLocalHostStatusChanged",
   "onSessionEvent",
   "onStateChanged",
   "openExternal",
   "openSessionSocket",
+  "pairLocalHost",
   "read",
   "sendSessionFrame",
   "setActiveWorkspace",
   "setPrefs",
+  "setupLocalHost",
   "signOut",
   "signOutAll",
   "switchAccount",
@@ -61,7 +67,7 @@ async function waitForPageTarget(port, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
       if (res.ok) {
         const list = await res.json();
         const page = list.find(
@@ -133,6 +139,7 @@ async function main() {
   const logs = [];
 
   const childArgs = [
+    ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${userDataDir}`,
     ...(noSandbox ? ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] : []),
@@ -145,6 +152,11 @@ async function main() {
     PUBLIC_MCP_ORIGIN: "https://mcp.commonswarm.com",
     ELECTRON_ENABLE_LOGGING: "1",
   };
+  if (argv.includes("--zero-env")) {
+    for (const name of Object.keys(childEnv)) {
+      if (/^(?:VITE_|PUBLIC_|CS_|COMMONSWARM_)/.test(name)) delete childEnv[name];
+    }
+  }
   delete childEnv.ELECTRON_RUN_AS_NODE;
   delete childEnv.NODE_OPTIONS;
 

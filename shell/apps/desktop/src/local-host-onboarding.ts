@@ -22,6 +22,7 @@
  * - Local provider CLI detection checks executable bits via `fs.accessSync(..., X_OK)`
  *   only and NEVER executes or spawns arbitrary user binaries.
  */
+import { deriveDefaultRelayUrl, repairLegacyRelayUrl } from "./embedded-relay.js";
 import { randomUUID } from "node:crypto";
 import {
   accessSync,
@@ -288,16 +289,6 @@ export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({
     ),
 });
 
-function deriveDefaultRelayUrl(apiUrl: string): string {
-  const parsed = new URL(apiUrl);
-  const proto = parsed.protocol === "http:" ? "ws:" : "wss:";
-  const host = parsed.hostname.startsWith("api.")
-    ? `relay.${parsed.hostname.slice(4)}`
-    : parsed.hostname;
-  const port = parsed.port ? `:${parsed.port}` : "";
-  return `${proto}//${host}${port}/relay/v1`;
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -313,6 +304,8 @@ export const PAIRABLE_CLIENT_KINDS: ReadonlySet<string> = Object.freeze(
 export type LocalHostConfirmationRequest =
   | {
       readonly kind: "setup_local_host";
+      readonly accountLabel?: string;
+      readonly pairDesktop?: boolean;
       readonly userId: string;
       readonly label: string;
       readonly apiUrl: string;
@@ -375,9 +368,8 @@ export function formatLocalHostConfirmationDialog(
         title: "Set up this Mac",
         message: `Enroll "${request.label}" as a CommonSwarm local host?`,
         detail: [
-          `Account: ${request.userId}`,
-          `Host label: ${request.label}`,
-          `Cloud: ${request.apiUrl}`,
+          request.accountLabel || new URL(request.apiUrl).host,
+          ...(request.pairDesktop ? ["Allow CommonSwarm Desktop on this Mac to launch agents."] : []),
         ].join("\n"),
         confirmButtonLabel: "Set up this Mac",
       });
@@ -643,6 +635,8 @@ function removePendingLaunchRecord(stateDir: string, operationId: string, nowMs:
 export interface SetupEmbeddedLocalHostOptions {
   readonly confirmAction: ConfirmLocalHostActionFn;
   readonly label?: string;
+  readonly accountLabel?: string;
+  readonly pairDesktop?: boolean;
   readonly userId: string;
   readonly apiUrl: string;
   readonly defaultRelayUrl?: string | null;
@@ -693,10 +687,14 @@ export async function setupEmbeddedLocalHost(
       "This Mac's local host is already enrolled under a different account.",
     );
   }
-  const label = (options.label?.trim() || existingEnrollment?.label || hostname() || "This Mac").slice(0, 80);
+  const pairingExisting = Boolean(existingEnrollment && initialStatus.state === "running" && options.pairDesktop);
+  const label = ((pairingExisting ? existingEnrollment?.label : options.label?.trim()) ||
+    existingEnrollment?.label || hostname() || "This Mac").slice(0, 80);
 
   const confirmed = await options.confirmAction({
     kind: "setup_local_host",
+    ...(options.accountLabel ? { accountLabel: options.accountLabel } : {}),
+    ...(options.pairDesktop ? { pairDesktop: true } : {}),
     userId: options.userId.toLowerCase(),
     label,
     apiUrl: options.apiUrl,
@@ -713,29 +711,39 @@ export async function setupEmbeddedLocalHost(
 
   let identity = readHostIdentityFile(paths);
   if (!identity) {
+    if (pairingExisting) throw new LocalHostOnboardingError("identity_missing", "Local host identity is missing.");
     identity = generateHostDeviceIdentity({ deviceGeneration: 1 });
     writeHostIdentityFile(paths, identity);
   }
   const localFp = deriveHostIdentityFingerprints(identity.identityPubEd25519);
 
-  const cloudResponse = await options.transport.command({
-    commandId: randomUUID(),
-    workspaceId: "account",
-    scope: "account",
-    command: {
-      kind: "enroll_host_device",
-      device_id: identity.deviceId,
-      label,
-      device_generation: identity.deviceGeneration,
-      identity_pubkey_ed25519: identity.identityPubEd25519,
-      secret_box_pubkey_x25519: identity.secretBoxPubX25519,
-      secret_box_pubkey_sig: identity.secretBoxPubSig,
-      engine_version: initialStatus.appVersion,
-    },
-  });
-  options.assertCurrent();
-
-  const cloudDevice = asRecord(cloudResponse.device);
+  let cloudDevice: Record<string, unknown> | null;
+  if (pairingExisting) {
+    const directory = await options.transport.read({ resource: "my_host_devices" });
+    options.assertCurrent();
+    const id = identity.deviceId.toLowerCase();
+    cloudDevice = Array.isArray(directory.devices)
+      ? directory.devices.map(asRecord).find((row) => row?.device_id === id && !row.revoked_at) ?? null
+      : null;
+  } else {
+    const cloudResponse = await options.transport.command({
+      commandId: randomUUID(),
+      workspaceId: "account",
+      scope: "account",
+      command: {
+        kind: "enroll_host_device",
+        device_id: identity.deviceId,
+        label,
+        device_generation: identity.deviceGeneration,
+        identity_pubkey_ed25519: identity.identityPubEd25519,
+        secret_box_pubkey_x25519: identity.secretBoxPubX25519,
+        secret_box_pubkey_sig: identity.secretBoxPubSig,
+        engine_version: initialStatus.appVersion,
+      },
+    });
+    options.assertCurrent();
+    cloudDevice = asRecord(cloudResponse.device);
+  }
   const cloudDeviceId = typeof cloudDevice?.device_id === "string" ? cloudDevice.device_id.toLowerCase() : "";
   const cloudOwnerUserId = typeof cloudDevice?.owner_user_id === "string" ? cloudDevice.owner_user_id.toLowerCase() : "";
   const cloudEd25519 =
@@ -754,24 +762,27 @@ export async function setupEmbeddedLocalHost(
     throw new LocalHostOnboardingError("identity_key_mismatch", "Cloud enrollment Ed25519 key does not match local host key.");
   }
 
-  const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString();
-  const relayUrl =
-    existingEnrollment?.relay_url ??
-    options.defaultRelayUrl ??
-    deriveDefaultRelayUrl(options.apiUrl);
+  if (!pairingExisting) {
+    const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString();
+    const relayUrl =
+      (existingEnrollment && repairLegacyRelayUrl(options.apiUrl, existingEnrollment)) ??
+      existingEnrollment?.relay_url ??
+      options.defaultRelayUrl ?? options.embeddedHost.defaultRelayUrl ??
+      deriveDefaultRelayUrl(options.apiUrl);
 
-  writeHostEnrollmentFile(paths, {
-    version: 1,
-    device_id: identity.deviceId,
-    device_generation: cloudGeneration,
-    owner_user_id: cloudOwnerUserId,
-    label: cloudLabel,
-    cloud_url: options.apiUrl,
-    relay_url: relayUrl,
-    engine_version: initialStatus.appVersion,
-    enrolled_at: existingEnrollment?.enrolled_at ?? nowIso,
-    updated_at: nowIso,
-  });
+    writeHostEnrollmentFile(paths, {
+      version: 1,
+      device_id: identity.deviceId,
+      device_generation: cloudGeneration,
+      owner_user_id: cloudOwnerUserId,
+      label: cloudLabel,
+      cloud_url: options.apiUrl,
+      relay_url: relayUrl,
+      engine_version: initialStatus.appVersion,
+      enrolled_at: existingEnrollment?.enrolled_at ?? nowIso,
+      updated_at: nowIso,
+    });
+  }
 
   const startedStatus = await options.embeddedHost.start();
   options.assertCurrent();

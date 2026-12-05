@@ -1,3 +1,4 @@
+import { parseOwnerControlKeyRow, resolveControlKeyScope } from "../../../packages/session-client/src/index.ts";
 import { BookOpenIcon, CircleDotIcon, FileTextIcon, UsersIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
@@ -23,7 +24,6 @@ import {
   MemoryRemoteAgentLaunchStorage,
   WorkspaceStatusBeaconStore,
   cleanupAbandonedRemoteAgentLaunch,
-  createBrowserRemoteAgentLaunchStorage,
   executeOrResumeRemoteAgentLaunch,
   listRemoteAgentLaunchRecords,
   type ApprovalDecision,
@@ -41,6 +41,7 @@ import {
   EMPTY_OWNER_HOST_DIRECTORY,
   OwnerSessionRegistry,
   fetchOwnerHostDirectoryResult,
+  fetchDesktopLocalDirectory,
   mergeOwnerWaitingItems,
   resolveAgentDmRoute,
   resolveAgentLiveStatusTarget,
@@ -48,7 +49,7 @@ import {
   resolveBindingForHostThread,
   type OwnerSessionRegistrySnapshot,
 } from "./agent-dm/index.ts";
-import { resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
+import { createBrowserRemoteAgentLaunchStorage, resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
 import type { ChannelContextTab, ChannelWaitingPaneData } from "./chat/ChannelContextPane.tsx";
 import { ChatView } from "./chat/ChatView.tsx";
 import { pruneRememberedTimelineScroll } from "./chat/Timeline.tsx";
@@ -256,7 +257,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   const [addAgentInitialAcpKind, setAddAgentInitialAcpKind] = useState<LocalAcpAgentKind | null>(null);
   const [beaconStore, setBeaconStore] = useState<WorkspaceStatusBeaconStore | null>(null);
   const [sessionRegistry, setSessionRegistry] = useState<OwnerSessionRegistry | null>(null);
-  const refreshHostDirectoryRef = useRef<(() => void) | null>(null);
+  const refreshHostDirectoryRef = useRef<(() => Promise<void>) | null>(null);
   const initialLoginIdRef = useRef<string | null>(state.activeAccount?.loginId ?? null);
   const autoRestoredLoginRef = useRef<string | null>(null);
   const pendingWorkspaceRestoreRef = useRef<PendingWorkspaceOverlayRestore | null>(null);
@@ -439,13 +440,17 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     }
   }, [activeContextKey, state.activeFeed?.kind]);
 
+  const [localHostStatus, setLocalHostStatus] = useState<DesktopLocalHostStatusSnapshot | null>(null);
+  const embeddedInstallation = Boolean(runtime.desktopAuth && (!localHostStatus || localHostStatus.mode === "embedded"));
+  const installationKey = localHostStatus?.state === "running" && localHostStatus.ownerUserId === state.activeAccount?.userId
+    ? localHostStatus.installationKey : null;
   // Stage 2 WorkspaceStatusBeaconStore + OwnerSessionRegistry lifecycle:
   // strictly keyed and fenced by PinnedAccountContext and torn down immediately on workspace
   // switch, account switch, or sign-out.
   useEffect(() => {
     const workspaceId = state.activeWorkspaceId;
     const config = runtime.config;
-    if (!workspaceId || !config || !state.activeAccount || runtime.desktopAuth) {
+    if (!workspaceId || !config || !state.activeAccount) {
       setBeaconStore(null);
       setSessionRegistry(null);
       return;
@@ -460,7 +465,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     const allowInsecureLoopbackForTests = Boolean((import.meta.env as Record<string, unknown>).DEV);
     const getAccessToken = (ctx: typeof pinned) => runtime.accounts.getValidAccessToken(ctx);
 
-    const nextBeaconStore = new WorkspaceStatusBeaconStore({
+    const nextBeaconStore = runtime.desktopAuth ? null : new WorkspaceStatusBeaconStore({
       apiUrl: config.apiUrl,
       anonKey: config.anonKey,
       workspaceId,
@@ -470,6 +475,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
       allowInsecureLoopbackForTests,
     });
     const nextRegistry = new OwnerSessionRegistry({
+      ...(embeddedInstallation ? { installationKey: installationKey ?? null } : {}),
       apiUrl: config.apiUrl,
       anonKey: config.anonKey,
       workspaceId,
@@ -489,7 +495,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     const teardownOnStale = () => {
       if (!pinned.isCurrent(workspaceId)) {
         abortController.abort();
-        nextBeaconStore.dispose();
+        nextBeaconStore?.dispose();
         nextRegistry.dispose();
       }
     };
@@ -498,7 +504,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
         ? runtime.accounts.onChange(teardownOnStale)
         : () => {};
 
-    void nextBeaconStore.connect().catch(() => {
+    void nextBeaconStore?.connect().catch(() => {
       // Stage 1 home_overview fallback remains active whenever the relay is unreachable.
     });
 
@@ -507,10 +513,16 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     let refreshSeq = 0;
     let latestAppliedSeq = 0;
 
-    const refreshHostDirectory = () => {
+    const refreshHostDirectory = async () => {
       if (!pinned.isCurrent(workspaceId) || abortController.signal.aborted) return;
       const seq = ++refreshSeq;
-      void fetchOwnerHostDirectoryResult({
+      await runtime.desktopAuth?.waitForPendingSync();
+      if (!pinned.isCurrent(workspaceId) || abortController.signal.aborted) return;
+      const keyStore = runtime.controlKeyStore;
+      const fetchDirectory: typeof fetchOwnerHostDirectoryResult = runtime.desktopAuth && keyStore
+        ? (params) => fetchDesktopLocalDirectory(params, keyStore)
+        : fetchOwnerHostDirectoryResult;
+      await fetchDirectory({
         apiUrl: config.apiUrl,
         anonKey: config.anonKey,
         pinned,
@@ -545,12 +557,12 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
       document.removeEventListener("visibilitychange", onVisibility);
       unsubscribeAccount();
       abortController.abort();
-      nextBeaconStore.dispose();
+      nextBeaconStore?.dispose();
       nextRegistry.dispose();
       setBeaconStore((current) => (current === nextBeaconStore ? null : current));
       setSessionRegistry((current) => (current === nextRegistry ? null : current));
     };
-  }, [runtime, state.activeAccount?.loginId, state.activeAccount?.userId, state.activeWorkspaceId]);
+  }, [runtime, state.activeAccount?.loginId, state.activeAccount?.userId, state.activeWorkspaceId, embeddedInstallation, installationKey?.keyId]);
 
   const beaconSnapshot = useSyncExternalStore(
     beaconStore ? beaconStore.subscribe : NOOP_SUBSCRIBE,
@@ -569,7 +581,6 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   const [addAgentAt, setAddAgentAt] = useState<number | null>(null);
   const [localHostSetupOpen, setLocalHostSetupOpen] = useState(false);
   const [localHostSetupDismissed, setLocalHostSetupDismissed] = useState(false);
-  const [localHostStatus, setLocalHostStatus] = useState<DesktopLocalHostStatusSnapshot | null>(null);
   const desktopOnboardingBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
   const remoteLaunchStorage = useMemo(
     () =>
@@ -593,6 +604,8 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
   const refreshLocalHostStatus = useCallback(async () => {
     if (!desktopOnboardingBridge) return;
     const pinned = runtime.accounts.pinContext();
+    await runtime.desktopAuth?.waitForPendingSync();
+    if (pinned && !pinned.isCurrent()) return;
     const res = pinned
       ? await desktopOnboardingBridge.getLocalHostStatus({
           context: {
@@ -605,7 +618,32 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     if (!res.ok) return;
     if (pinned && !pinned.isCurrent()) return;
     setLocalHostStatus(res.data);
-  }, [desktopOnboardingBridge, runtime.accounts]);
+  }, [desktopOnboardingBridge, runtime.accounts, runtime.desktopAuth]);
+
+  const openLocalAgent = async () => {
+    const pinned = runtime.accounts.pinContext();
+    if (!pinned || !runtime.config || !runtime.controlKeyStore || !desktopOnboardingBridge) return;
+    await runtime.desktopAuth?.waitForPendingSync();
+    if (!pinned.isCurrent()) return;
+    const status = await desktopOnboardingBridge.getLocalHostStatus({ context: {
+      loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration,
+    } });
+    if (!pinned.isCurrent() || !status.ok) return;
+    const host = status.data;
+    const id = host.deviceId;
+    if (host.state === "running" && id && host.ownerUserId === pinned.userId) {
+      const scope = resolveControlKeyScope(runtime.config.apiUrl, pinned.userId);
+      const pin = await runtime.controlKeyStore.getPinnedHost(scope, id);
+      if (!pinned.isCurrent()) return;
+      if (host.installationKey && pin &&
+          pin.deviceGeneration === host.deviceGeneration && pin.identityPubEd25519 === host.identityPubEd25519) {
+        setLaunchDialogState({ open: true, deviceId: id, defaultBindAsAgent: true });
+        void refreshHostDirectoryRef.current?.();
+        return;
+      }
+    }
+    setLocalHostSetupOpen(true);
+  };
 
   useEffect(() => {
     if (!desktopOnboardingBridge) return;
@@ -635,6 +673,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
             identityPubEd25519: null,
             identitySasFingerprint: null,
             approvedControlKeyIds: [],
+            installationKey: null,
           }
         : prev,
     );
@@ -644,7 +683,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     refreshLocalHostStatus,
     state.activeAccount?.loginId,
     state.activeAccount?.userId,
-    state.section,
+    state.activeWorkspaceId,
   ]);
 
   useEffect(() => {
@@ -1006,8 +1045,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
     if (!launchDialogState.open) return null;
     const requested = launchDialogState.deviceId?.toLowerCase() ?? "";
     return (
-      registrySnapshot.devices.find((d) => d.deviceId.toLowerCase() === requested) ??
-      registrySnapshot.devices[0] ??
+      (requested ? registrySnapshot.devices.find((d) => d.deviceId.toLowerCase() === requested) : registrySnapshot.devices[0]) ??
       null
     );
   }, [launchDialogState.open, launchDialogState.deviceId, registrySnapshot.devices]);
@@ -1639,7 +1677,19 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
       devices: registrySnapshot.devices,
       pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
       localHostPairing,
-      onLoadCloudKeys: () => sessionRegistry.fetchCloudControlKeys(),
+      ...(desktopOnboardingBridge && localHostStatus?.mode === "embedded" ? {
+        onSetupEmbeddedHost: () => setLocalHostSetupOpen(true),
+      } : {}),
+      onLoadCloudKeys: async () => {
+        if (!runtime.desktopAuth) return sessionRegistry.fetchCloudControlKeys();
+        const pinned = runtime.accounts.pinContext();
+        if (!pinned) return { kind: "stale_context" };
+        const result = await runtime.connection.read(pinned, { resource: "my_owner_control_keys" });
+        const rows = Array.isArray(result.keys) ? result.keys : [];
+        const keys = await Promise.all(rows.map((row) => parseOwnerControlKeyRow(row)));
+        if (!pinned.isCurrent()) return { kind: "stale_context" };
+        return { kind: "ok", keys: keys.filter((key) => key !== null).filter((key) => key.userId === pinned.userId) };
+      },
       onEnrollControlKey: (opts) =>
         sessionRegistry.enrollLocalControlKey({
           clientKind,
@@ -1647,7 +1697,22 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
           ...(opts.rotate !== undefined ? { rotate: opts.rotate } : {}),
           ...(opts.revokePrevious !== undefined ? { revokePrevious: opts.revokePrevious } : {}),
         }),
-      onRevokeControlKey: (keyId) => sessionRegistry.revokeControlKey(keyId),
+      onRevokeControlKey: async (keyId) => {
+        if (!runtime.desktopAuth) return sessionRegistry.revokeControlKey(keyId);
+        const pinned = runtime.accounts.pinContext();
+        if (!pinned) throw new Error("Sign in first.");
+        const result = await runtime.connection.command(pinned, {
+          commandId: crypto.randomUUID(), scope: "account", workspaceId: "account",
+          command: { kind: "revoke_owner_control_key", key_id: keyId },
+        });
+        await refreshLocalHostStatus();
+        return {
+          keyId, revokedAt: typeof result.revoked_at === "string" ? result.revoked_at : null,
+          alreadyRevoked: result.already_revoked === true,
+          controlKeyEpoch: typeof result.control_key_epoch === "number" ? result.control_key_epoch : 0,
+          clearedLocalKey: keyId === installationKey?.keyId,
+        };
+      },
       onPinHost: (deviceId, expectedSas) => sessionRegistry.pinHost(deviceId, expectedSas),
       onUnpinHost: (deviceId) => sessionRegistry.unpinHost(deviceId),
     };
@@ -1749,7 +1814,8 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
                   tone="primary"
                   size="sm"
                   data-local-host-setup-open=""
-                  onClick={() => setLocalHostSetupOpen(true)}
+                  disabled={!sessionRegistry || localHostStatus.state === "starting" || localHostStatus.state === "stopping"}
+                  onClick={() => void openLocalAgent()}
                 >
                   {localHostStatus.state === "running" ? "New local agent" : "Set up this Mac"}
                 </Button>
@@ -2117,11 +2183,10 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
           apiUrl={runtime.config.apiUrl}
           pinActiveContext={() => runtime.accounts.pinContext()}
           controlKeyStore={runtime.controlKeyStore ?? null}
-          connection={runtime.connection}
           onRefreshDirectory={async () => {
+            await refreshLocalHostStatus();
+            await refreshHostDirectoryRef.current?.();
             await sessionRegistry?.refreshLocalSecurityState();
-            refreshHostDirectoryRef.current?.();
-            await runtime.controller.refreshPeople();
           }}
           onSetupComplete={(deviceId) => {
             setLaunchDialogState({ open: true, deviceId, defaultBindAsAgent: true });
@@ -2140,6 +2205,7 @@ export function SignedInApp({ runtime, state, onReauthenticate, onAddAccount, on
           hostShellStore={launchDialogStore}
           hostShellState={launchDialogShellState}
           device={launchDialogTargetDevice}
+          targetDeviceId={launchDialogState.deviceId}
           devices={registrySnapshot.devices}
           onSelectDeviceId={(nextDeviceId) => {
             setLaunchDialogState((prev) => ({ ...prev, deviceId: nextDeviceId }));

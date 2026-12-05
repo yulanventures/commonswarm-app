@@ -13,6 +13,8 @@
  * - Sign-out and sign-out-all wipe credential slots, stop active loopback listeners,
  *   disconnect transport, and clear the Electron HTTP/storage cache partition.
  */
+import { randomUUID } from "node:crypto";
+import { InstallationControlKeys } from "./installation-control-key.js";
 import {
   SIGN_IN_ATTEMPT_TTL_MS,
   validatePublicShellConfig,
@@ -28,6 +30,7 @@ import {
 } from "../../../packages/contracts/src/index.ts";
 import {
   CloudTransportAdapter,
+  CloudTransportError,
   DirectGoTrueAuth,
 } from "../../../packages/cloud-transport/src/index.ts";
 import {
@@ -162,6 +165,7 @@ export class DesktopHost {
   private readonly autoStartEmbeddedHost: boolean;
   private readonly onboardingBrokerIpc: BrokerOwnerIpcPort | undefined;
   private readonly detectLocalProvidersFn: () => readonly DetectedLocalProvider[];
+  private readonly installationKeys: InstallationControlKeys;
   private readonly confirmLocalHostAction: ConfirmLocalHostActionFn;
   private readonly getMainFrame: () => IpcFrameLike | null;
   private readonly openExternal: (url: string) => Promise<void> | void;
@@ -197,6 +201,12 @@ export class DesktopHost {
       dataDir: options.dataDir,
       platform: options.platform,
     });
+    this.installationKeys = new InstallationControlKeys(new EncryptedDesktopCredentialStore({
+      safeStorage: options.safeStorage,
+      dataDir: options.dataDir,
+      platform: options.platform,
+      fileName: "installation-control.vault.json",
+    }), this.config.apiUrl);
     this.prefs = new DesktopPrefsStore(options.dataDir);
 
     const staticCallbacks: string[] = [DESKTOP_CUSTOM_CALLBACK_URL];
@@ -237,6 +247,12 @@ export class DesktopHost {
       localBrokerSocketPath: options.localBrokerSocketPath,
       ...(this.embeddedHost && options.localBrokerSocketPath === undefined
         ? {
+            installationKeys: this.installationKeys,
+            getEmbeddedOwnerToken: (owner, device, generation) => {
+              const status = this.embeddedHost?.getStatus();
+              return status?.ownerUserId === owner && status.deviceId === device && status.deviceGeneration === generation
+                ? this.embeddedHost?.getOwnerAuthToken() ?? null : null;
+            },
             localBrokerSocketPathResolver: () => this.embeddedHost?.getVerifiedOwnerSocketPath() ?? null,
           }
         : {}),
@@ -340,6 +356,7 @@ export class DesktopHost {
       identityPubEd25519: brokerStatus.identity_pubkey_ed25519,
       identitySasFingerprint: hostSas,
       approvedControlKeyIds,
+      installationKey: this.installationKeys.approvedMetadata(pinned.userId, brokerStatus),
     });
   }
 
@@ -612,6 +629,9 @@ export class DesktopHost {
             ...(req.scope ? { scope: req.scope } : {}),
             command: req.command,
           });
+          if (req.command.kind === "revoke_owner_control_key" && typeof req.command.key_id === "string") {
+            this.installationKeys.forgetRevokedKey(pinned.userId, req.command.key_id);
+          }
           return { ok: true, data: stripSecretsFromIpcResponse(data) };
         }
 
@@ -621,7 +641,13 @@ export class DesktopHost {
           if (!Array.isArray(obj.pins) || obj.pins.length > 256) {
             throw new DesktopIpcSecurityError("invalid_payload", "Expected up to 256 locally pinned host identities.");
           }
-          return { ok: true, data: await this.sessionTransport.discoverLocalHost(pinned, obj.pins) };
+          const host = await this.sessionTransport.discoverLocalHost(pinned, obj.pins);
+          assertPinnedContextCurrent(pinned);
+          const allowed = host?.providers;
+          const providers = allowed && this.detectLocalProvidersFn()
+            .filter((p) => p.installed && allowed.includes(p.engineProvider))
+            .map((p) => p.engineProvider);
+          return { ok: true, data: host && { ...host, ...(providers ? { providers } : {}) } };
         }
 
         case DESKTOP_IPC_CHANNELS.SESSION_OPEN: {
@@ -679,7 +705,10 @@ export class DesktopHost {
           if (!this.embeddedHost) {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Embedded host runtime is not configured.");
           }
+          const account = this.accounts.getActiveAccount();
           const result = await setupEmbeddedLocalHost({
+            accountLabel: account?.email || account?.label,
+            pairDesktop: true,
             confirmAction: this.confirmLocalHostAction,
             ...(req.label ? { label: req.label } : {}),
             userId: pinned.userId,
@@ -692,7 +721,53 @@ export class DesktopHost {
             assertCurrent: () => assertPinnedContextCurrent(pinned),
             ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
           });
-          return { ok: true, data: stripSecretsFromIpcResponse(result) };
+          assertPinnedContextCurrent(pinned);
+          let key = this.installationKeys.getOrCreate(pinned.userId);
+          const register = () => this.connection.command(pinned, {
+            commandId: randomUUID(), workspaceId: "account", scope: "account",
+            command: {
+              kind: "register_owner_control_key", key_id: key.keyId, client_kind: "desktop",
+              label: key.label, public_key_p256: key.publicKeyP256, fingerprint_sha256: key.fingerprintSha256,
+            },
+          });
+          try {
+            await register();
+          } catch (error) {
+            if (!(error instanceof CloudTransportError && error.status === 409 && error.code === "control_key_revoked")) throw error;
+            assertPinnedContextCurrent(pinned);
+            this.installationKeys.forgetRevokedKey(pinned.userId, key.keyId);
+            key = this.installationKeys.getOrCreate(pinned.userId);
+            await register();
+          }
+          assertPinnedContextCurrent(pinned);
+          const pair = await pairLocalHostControlKey({
+            userId: pinned.userId,
+            expectedDeviceId: result.deviceId,
+            expectedDeviceGeneration: result.deviceGeneration,
+            expectedIdentityPubEd25519: result.identityPubEd25519,
+            keyId: key.keyId,
+            publicKeyP256: key.publicKeyP256,
+            label: "CommonSwarm Desktop",
+            clientKind: "desktop",
+            // This native setup invocation already confirmed this Mac and main's own key.
+            confirmAction: async (request) => request.kind === "pair_local_host" &&
+              request.deviceId === result.deviceId && request.deviceGeneration === result.deviceGeneration &&
+              request.hostSasFingerprint === result.identitySasFingerprint && request.userId === pinned.userId &&
+              request.clientKindAuthoritative && request.clientKind === "desktop" &&
+              request.keyId === key.keyId && request.keyFingerprintSha256 === key.fingerprintSha256,
+            embeddedHost: this.embeddedHost,
+            transport: {
+              command: (input) => this.connection.command(pinned, input),
+              read: (input) => this.connection.read(pinned, input),
+            },
+            assertCurrent: () => assertPinnedContextCurrent(pinned),
+            ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
+          });
+          assertPinnedContextCurrent(pinned);
+          this.installationKeys.rememberPairing(pinned.userId, pair.approvedKeyId, {
+            deviceId: pair.deviceId, deviceGeneration: pair.deviceGeneration, identityPubEd25519: pair.identityPubEd25519,
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse({ ...result, pair }) };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_PAIR_LOCAL: {

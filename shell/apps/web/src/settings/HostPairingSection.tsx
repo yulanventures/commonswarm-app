@@ -35,6 +35,7 @@ export interface HostPairingControls {
   readonly pinnedHostFingerprints: Readonly<Record<string, string>>;
   readonly localHostPairing?: LocalHostPairingControls | null;
   readonly onLoadCloudKeys: () => Promise<OwnerControlKeysFetchResult>;
+  readonly onSetupEmbeddedHost?: () => void;
   readonly onEnrollControlKey: (opts: {
     readonly label: string;
     readonly rotate?: boolean;
@@ -282,7 +283,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                   ) : null}
                 </div>
                 <div data-slot="account-actions">
-                  <Button
+                  {!pairing.onSetupEmbeddedHost && <Button
                     tone="secondary"
                     size="xs"
                     type="button"
@@ -294,7 +295,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                     }}
                   >
                     Rotate
-                  </Button>
+                  </Button>}
                   <Button
                     tone="quiet"
                     size="xs"
@@ -477,6 +478,8 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                 </div>
               ) : null}
             </>
+          ) : pairing.onSetupEmbeddedHost ? (
+            <Button size="sm" onClick={pairing.onSetupEmbeddedHost}>Set up this Mac</Button>
           ) : (
             <form
               data-slot="pairing-enroll-form"

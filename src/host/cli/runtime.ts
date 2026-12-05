@@ -1139,6 +1139,7 @@ export async function syncHostJwksFile(options: SyncHostJwksFileOptions): Promis
 /* ---------------- Role 1: HostBrokerSupervisor (--role broker) ---------------- */
 
 export interface HostBrokerSupervisorOptions {
+  readonly embeddedWorkspace?: string;
   readonly stateDir?: string;
   readonly apiUrl: string;
   readonly anonKey?: string;
@@ -1533,6 +1534,7 @@ export class HostBrokerSupervisor {
     }
 
     const broker = new HostBroker({
+      embeddedWorkspace: this.options.embeddedWorkspace,
       stateDir: this.paths.stateDir,
       ownerUserId: this.ownerUserId,
       engineAdapter: this.engineAdapter,

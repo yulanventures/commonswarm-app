@@ -9,7 +9,7 @@
  * - `--role bridge` receives ONLY `{ bridgeSocketPath, bridgeAuthToken, apiUrl,
  *   anonKey, relayUrl }` — NEVER engine tokens, ownerAuthToken, or broker state paths.
  */
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HostBridgeRunner, HostBrokerSupervisor } from "./runtime.js";
 
@@ -126,6 +126,7 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
   if (payload.role === "broker") {
     const supervisor = new HostBrokerSupervisor({
       stateDir: payload.stateDir,
+      embeddedWorkspace: join(payload.stateDir, "Workspace"),
       apiUrl: payload.apiUrl,
       ...(payload.anonKey ? { anonKey: payload.anonKey } : {}),
       ...(payload.relayUrl ? { relayUrl: payload.relayUrl } : {}),
