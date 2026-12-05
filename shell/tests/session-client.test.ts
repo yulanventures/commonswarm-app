@@ -1129,9 +1129,11 @@ test("AgentThreadStore lifecycle: snapshot/delta, signed owner actions, E2EE sec
 
   const receivedEnvelopes: SignedOwnerCommandEnvelope[] = [];
   let hostReachable = true;
+  let advertisesNative = false;
   let currentWs: FakeRelayWebSocket | null = null;
 
   const store = new AgentThreadStore({
+    negotiateNativeComposer: true,
     apiUrl: API_URL,
     anonKey: ANON_KEY,
     pinned,
@@ -1167,6 +1169,7 @@ test("AgentThreadStore lifecycle: snapshot/delta, signed owner actions, E2EE sec
               ...(helloId ? { hello_id: helloId, request_id: helloId } : {}),
               payload: {
                 broker_time_ms: Date.now(),
+                ...(advertisesNative ? { native_thread_session: true } : {}),
                 ...(helloId ? { hello_id: helloId, request_id: helloId } : {}),
               },
             });
@@ -1416,6 +1419,20 @@ test("AgentThreadStore lifecycle: snapshot/delta, signed owner actions, E2EE sec
   // Monotonic client_seq across all commands
   for (let i = 1; i < receivedEnvelopes.length; i += 1) {
     assert.ok(receivedEnvelopes[i]!.client_seq > receivedEnvelopes[i - 1]!.client_seq);
+  }
+
+  // A legacy offline turn must not cross a host upgrade. A later hello cannot downgrade it.
+  hostReachable = false;
+  const pending = await store.sendTurn("Queued on the older host");
+  assert.equal(pending.queuedOffline, true);
+  hostReachable = true;
+  const beforeUpgrade = receivedEnvelopes.length;
+  for (advertisesNative of [true, false]) {
+    store.getRelayClient()!.sendHello();
+    await store.drainOfflineQueue();
+    assert.equal(store.getSnapshot().nativeThreadSessionAvailable, true);
+    assert.equal(store.getSnapshot().offlineQueue[0]?.commandId, pending.commandId);
+    assert.equal(receivedEnvelopes.length, beforeUpgrade);
   }
 
   unsub();

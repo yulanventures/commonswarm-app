@@ -734,6 +734,7 @@ export class RelayBridge {
         payload: {
           binding_id: event.frame.binding_id,
           binding_epoch: event.frame.binding_epoch,
+          ...(event.frame.native_thread_session ? { native_thread_session: true } : {}),
           engine_seq: event.frame.engine_seq,
           broker_time_ms: event.frame.broker_time_ms,
           timestamp: event.frame.timestamp,

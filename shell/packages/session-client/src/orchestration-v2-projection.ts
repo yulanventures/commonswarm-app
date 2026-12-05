@@ -1006,10 +1006,12 @@ export function deriveStatePatchFromNativeProjection(
     const status = typeof r.status === "string" ? r.status : "";
     const id = typeof r.id === "string" ? r.id : "";
     if (status === "queued" && id) {
+      const message = items.find(item => item.itemId === r.userMessageId);
       queuedTurns.push({
         queueId: id,
-        text: typeof r.prompt === "string" ? r.prompt : "",
-        createdAt: typeof r.createdAt === "string" ? r.createdAt : new Date().toISOString(),
+        text: message?.text ?? (typeof r.prompt === "string" ? r.prompt : ""),
+        createdAt: typeof r.requestedAt === "string" ? r.requestedAt :
+          message?.createdAt ?? (typeof r.createdAt === "string" ? r.createdAt : new Date().toISOString()),
       });
     }
     if (status === "preparing" || status === "starting" || status === "running" || status === "waiting") {
@@ -1201,7 +1203,7 @@ export function deriveHostProjectsAndThreads(
   const projects: HostProjectSummary[] = [];
   for (const rawProject of shellSnapshot.projects as unknown as Array<Record<string, unknown>>) {
     const projectId = typeof rawProject.id === "string" ? rawProject.id : "";
-    if (!projectId) continue;
+    if (!projectId || rawProject.archivedAt != null) continue;
     const rawTracked = Array.isArray(rawProject.trackedFolders)
       ? rawProject.trackedFolders
       : rawProject.trackedFolders &&

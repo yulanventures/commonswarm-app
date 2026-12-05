@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { readPrivateBrokerJsonSync, writePrivateBrokerJsonSync } from "./policy.js";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { BrokerPolicyError, resolveAllowedWorkspacePath, type HostPolicy, readPrivateBrokerJsonSync, writePrivateBrokerJsonSync } from "./policy.js";
 
 interface DesktopProjectScope {
   readonly ownerUserId: string;
@@ -56,5 +56,40 @@ export function readDesktopProjectFolder(
     return current.root === grant.root && current.dev === grant.dev && current.ino === grant.ino ? current.root : null;
   } catch {
     return null;
+  }
+}
+
+/** Check the directory the embedded engine will populate, even before its first checkout exists. */
+export function assertEmbeddedWorktreeDestination(
+  stateDir: string, embeddedWorkspace: string, projectRoot: string, policy: HostPolicy,
+  operation: "thread.launch" | "worktree.create",
+): void {
+  const settings = readPrivateBrokerJsonSync<{ worktreesDirectory?: unknown }>(
+    join(stateDir, "engine", "userdata", "settings.json"), 1_048_576,
+  );
+  const directory = settings?.worktreesDirectory;
+  if (typeof directory !== "string" || !isAbsolute(directory) || dirname(directory) === directory) {
+    throw new BrokerPolicyError("worktree_directory_unavailable", "Restart the local host to configure its worktree folder.");
+  }
+  const localDefault = join(embeddedWorkspace, ".commonswarm-worktrees");
+  if (!policy.allowed_workspace_roots.length && directory !== localDefault) {
+    throw new BrokerPolicyError("workspace_path_outside_roots", "The worktree folder is outside the local workspace.");
+  }
+  const devicePolicy = policy.allowed_workspace_roots.length ? policy : { ...policy, allowed_workspace_roots: [embeddedWorkspace] };
+  const root = resolve(projectRoot);
+  const parentNames = new Set([basename(root)]);
+  if (operation === "thread.launch") {
+    // TaskFolders.plan takes the common ancestor of the project and live tracked Git
+    // repositories, including unselected ones. Its anchor is always on this chain.
+    // At the filesystem root allocateRoot uses the literal "workspace".
+    for (let anchor = root; ; anchor = dirname(anchor)) {
+      parentNames.add(basename(anchor) || "workspace");
+      if (dirname(anchor) === anchor) break;
+    }
+  }
+  for (const name of parentNames) {
+    let ancestor = join(directory, name);
+    while (!lstatSync(ancestor, { throwIfNoEntry: false })) ancestor = dirname(ancestor);
+    resolveAllowedWorkspacePath({ candidatePath: ancestor, devicePolicy });
   }
 }

@@ -125,6 +125,7 @@ export async function startDesktopApplication(options: {
   const navOptions = { appPathPrefix: deriveHttpAppPathPrefix(appUrl) };
   let mainFrame: IpcFrameLike | null = null;
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
+  let pushProjectProviders: ((data: unknown) => void) | null = null;
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
   let requestUpdateCheckInRenderer: (() => void) | null = null;
@@ -199,6 +200,7 @@ export async function startDesktopApplication(options: {
     onStateChanged: (snapshot) => {
       pushStateToRenderer?.(snapshot);
     },
+    onProjectProviders: (event) => pushProjectProviders?.(event),
     onSessionEvent: (event) => {
       pushSessionEventToRenderer?.(event);
     },
@@ -284,6 +286,9 @@ export async function startDesktopApplication(options: {
       win.focus();
     }
     lastActiveLoginId = nextLoginId;
+  };
+  pushProjectProviders = (data) => {
+    if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, data);
   };
   pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
   pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);

@@ -2,6 +2,7 @@
  * Browser-safe Desktop local-host onboarding bridge contract and helpers.
  * Zero `node:*` imports; strictly guarded by Desktop preload IPC channels.
  */
+import type { ProjectProviderBridge } from "../../../../packages/contracts/src/project-providers.ts";
 import type { PinnedAccountContext } from "../../../../packages/contracts/src/index.ts";
 import {
   computeKeyFingerprints,
@@ -77,7 +78,7 @@ export type DesktopOnboardingIpcResult<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
 
-export interface DesktopOnboardingBridgeLike {
+export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBridge> {
   getLocalHostStatus(input?: {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
@@ -86,7 +87,8 @@ export interface DesktopOnboardingBridgeLike {
   detectLocalProviders(): Promise<
     DesktopOnboardingIpcResult<{ readonly providers: readonly DetectedLocalProviderInfo[] }>
   >;
-  pickLocalProject?(input: { context: DesktopAuthoritativeClaim; deviceId: string }): Promise<DesktopOnboardingIpcResult<{ projectId: string; workspaceRoot: string } | null>>;
+  closeLocalProject?(input: { context: DesktopAuthoritativeClaim; deviceId: string; deviceGeneration: number; projectId: string }): Promise<DesktopOnboardingIpcResult<null>>;
+  pickLocalProject?(input: { context: DesktopAuthoritativeClaim; deviceId: string; deviceGeneration: number }): Promise<DesktopOnboardingIpcResult<{ projectId: string; workspaceRoot: string } | null>>;
   setupLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly label?: string;
@@ -194,4 +196,49 @@ export async function pinVerifiedLocalHostIdentity(params: {
   const scope = resolveControlKeyScope(params.apiUrl, params.pinned.userId);
   await params.controlKeyStore.putPinnedHost(scope, identity);
   return identity;
+}
+
+
+export function supportsProjectProviders(bridge: DesktopOnboardingBridgeLike | null): bridge is DesktopOnboardingBridgeLike & ProjectProviderBridge {
+  return Boolean(bridge && typeof bridge.openProjectProviders === "function" && typeof bridge.closeProjectProviders === "function"
+    && typeof bridge.setProjectProvider === "function" && typeof bridge.onProjectProviders === "function");
+}
+
+export function localHostDiagnostic(status: DesktopLocalHostStatusSnapshot): string | null {
+  if (status.mode !== "embedded") return null;
+  switch (status.state) {
+    case "starting": return "The local host is starting.";
+    case "stopping": return "The local host is stopping.";
+    case "needs_setup": return "Set up this Mac to run local agents.";
+    case "idle":
+    case "stopped": return "The local host is stopped.";
+    case "error": return status.errorMessage || "The local host could not start.";
+    case "running": return status.installationKey ? null : "Pair this installation to use the local host.";
+  }
+}
+
+export function localProjectActions(
+  bridge: DesktopOnboardingBridgeLike | null,
+  pinned: PinnedAccountContext | null,
+  device?: { deviceId: string; deviceGeneration: number },
+) {
+  if (!device || !pinned?.workspaceId || !bridge?.pickLocalProject) return undefined;
+  const target = {
+    context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
+    deviceId: device.deviceId, deviceGeneration: device.deviceGeneration,
+  };
+  const checked = async <T>(send: () => Promise<DesktopOnboardingIpcResult<T>>) => {
+    if (!pinned.isCurrent()) throw new Error("Workspace changed.");
+    const result = await send();
+    if (!pinned.isCurrent()) throw new Error("Workspace changed.");
+    if (!result.ok) throw new Error(result.error.message);
+    return result.data;
+  };
+  return {
+    deviceId: device.deviceId,
+    pick: () => checked(() => bridge.pickLocalProject!(target)),
+    close: bridge.closeLocalProject
+      ? (projectId: string) => checked(() => bridge.closeLocalProject!({ ...target, projectId }))
+      : undefined,
+  };
 }

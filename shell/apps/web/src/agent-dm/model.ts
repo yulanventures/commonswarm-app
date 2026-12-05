@@ -837,6 +837,7 @@ function resolveReasoningOptionKey(
 }
 
 export interface ProviderSwitcherCatalogExtras {
+  readonly projectCatalog?: Readonly<Record<string, readonly string[]>>;
   readonly hostThreads?: readonly HostThreadSummary[];
   readonly hostProjects?: readonly HostProjectSummary[];
 }
@@ -889,10 +890,11 @@ export function buildProviderSwitcherCatalog(
   addHarvested(modelSelection);
 
   const modelsByProvider: Record<string, readonly string[]> = {};
-  for (const provider of providerSet) {
-    const models = new Set<string>(caps.modelsByProvider[provider] ?? []);
+  const providers = extras?.projectCatalog ? Object.keys(extras.projectCatalog) : [...providerSet];
+  for (const provider of providers) {
+    const models = new Set<string>(extras?.projectCatalog?.[provider] ?? caps.modelsByProvider[provider] ?? []);
     const liveModels = harvestedModels.get(provider);
-    if (liveModels) {
+    if (liveModels && !extras?.projectCatalog) {
       for (const m of liveModels) models.add(m);
     }
     if (provider === activeProvider && activeModel) {
@@ -919,7 +921,7 @@ export function buildProviderSwitcherCatalog(
   if (activeReasoningEffort) effortSet.add(activeReasoningEffort);
 
   return Object.freeze({
-    providers: Object.freeze([...providerSet]),
+    providers: Object.freeze(providers),
     modelsByProvider: Object.freeze(modelsByProvider),
     reasoningEfforts: Object.freeze([...effortSet]),
     runtimeModes: RUNTIME_MODES,

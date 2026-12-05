@@ -152,7 +152,7 @@ function atomicWritePrivate0600(targetPath: string, content: string): void {
  * Prepare isolated `0700` engine state directory and enforce non-symlink `0600`
  * `userdata/settings.json` with `enableProviderUpdateChecks: false`.
  */
-export function prepareIsolatedEngineHome(engineHome: string, userHome?: string): {
+export function prepareIsolatedEngineHome(engineHome: string, userHome?: string, defaultWorktreesDirectory?: string): {
   readonly engineHome: string;
   readonly settingsPath: string;
 } {
@@ -222,8 +222,13 @@ export function prepareIsolatedEngineHome(engineHome: string, userHome?: string)
     }
   }
 
-  if (existing === null || existing.enableProviderUpdateChecks !== false) {
-    const next = { ...(existing ?? {}), enableProviderUpdateChecks: false };
+  const setWorktreesDirectory = defaultWorktreesDirectory && !existing?.worktreesDirectory;
+  if (existing === null || existing.enableProviderUpdateChecks !== false || setWorktreesDirectory) {
+    const next = {
+      ...existing,
+      enableProviderUpdateChecks: false,
+      ...(setWorktreesDirectory ? { worktreesDirectory: defaultWorktreesDirectory } : {}),
+    };
     atomicWritePrivate0600(settingsPath, `${JSON.stringify(next, null, 2)}\n`);
   } else if (process.platform !== "win32") {
     chmodSync(settingsPath, 0o600);
@@ -932,6 +937,7 @@ export interface SpawnBundledEngineOptions {
   readonly workspaceDir?: string;
   readonly nodeExecPath: string;
   readonly engineEntryPath: string;
+  readonly defaultWorktreesDirectory?: string;
   readonly engineHome: string;
   readonly port: number;
   readonly readinessSecret: string;
@@ -955,7 +961,7 @@ export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOpti
   if (!isAbsolute(options.engineEntryPath) || /[\x00-\x1f\x7f]/.test(options.engineEntryPath)) {
     throw new EmbeddedEngineError("invalid_engine_entry", "Engine entry path must be a clean absolute path.");
   }
-  const { engineHome } = prepareIsolatedEngineHome(options.engineHome, options.userHome);
+  const { engineHome } = prepareIsolatedEngineHome(options.engineHome, options.userHome, options.defaultWorktreesDirectory);
   if (!Number.isInteger(options.port) || options.port < 1024 || options.port > 65535) {
     throw new EmbeddedEngineError("invalid_port", `Invalid engine port: ${String(options.port)}`);
   }

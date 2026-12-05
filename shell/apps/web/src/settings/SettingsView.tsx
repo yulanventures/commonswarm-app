@@ -1,5 +1,6 @@
+import { LocalProviderVersions } from "../shell/RailUsagePopover.tsx";
 import { DownloadIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   SHELL_OPEN_SOURCE_ATTRIBUTION,
   type ShellAccountRecord,
@@ -21,6 +22,10 @@ import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
 import { useAppTheme } from "../theme/appearance.ts";
 import { HostPairingSection, type HostPairingControls } from "./HostPairingSection.tsx";
 
+import type { ProjectProviderSectionProps } from "./ProjectProviderSection.tsx";
+
+const ProjectProviderSection = lazy(() => import("./ProjectProviderSection.tsx"));
+
 export interface SettingsViewProps {
   readonly accounts: readonly ShellAccountRecord[];
   readonly activeAccount: ShellAccountRecord | null;
@@ -29,6 +34,7 @@ export interface SettingsViewProps {
   readonly onSignOutAll: () => Promise<void>;
   readonly onAddAccount?: (provider: ShellAuthProvider) => void;
   /** Owner control-key enrollment and host Ed25519 SAS pinning controls. */
+  readonly providerSettings?: ProjectProviderSectionProps;
   readonly hostPairing?: HostPairingControls | null;
 }
 
@@ -49,6 +55,7 @@ export function SettingsView({
   onSignOutAll,
   onAddAccount,
   hostPairing = null,
+  providerSettings,
 }: SettingsViewProps) {
   const [confirm, setConfirm] = useState<SignOutConfirm | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -364,6 +371,9 @@ export function SettingsView({
           ) : null}
         </section>
 
+        {providerSettings && <Suspense fallback={<p role="status">Loading providers…</p>}>
+          <ProjectProviderSection {...providerSettings} />
+        </Suspense>}
         {hostPairing ? <HostPairingSection pairing={hostPairing} /> : null}
 
         <section data-slot="settings-section" aria-label="Version and updates">
@@ -405,6 +415,8 @@ export function SettingsView({
                 </div>
               ) : null}
             </dl>
+            {updates.runtime === "desktop" && <LocalProviderVersions />}
+
             {updates.status !== "idle" ? (
               <div data-slot="settings-version-status">
                 <span

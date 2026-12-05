@@ -1,0 +1,13 @@
+// GENERATED from byte-identical upstream mirror (packages/client-runtime/src/rpc/protocol.ts); do not hand-edit.
+import { WsRpcGroup } from "../../contracts/rpc.ts";
+import * as Effect from "effect/Effect";
+import { RpcClient } from "effect/rpc";
+
+export const makeWsRpcProtocolClient = RpcClient.make(WsRpcGroup);
+type RpcClientFactory = typeof makeWsRpcProtocolClient;
+export type WsRpcProtocolClient =
+  RpcClientFactory extends Effect.Effect<infer Client, any, any> ? Client : never;
+
+// A server busy for a few seconds stops answering pings. Allow 15 seconds
+// without any frame before dropping the socket.
+export const PING_TIMEOUT = "15 seconds";

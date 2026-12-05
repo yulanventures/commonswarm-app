@@ -695,6 +695,7 @@ export class OwnerSessionRegistry {
     device: HostDeviceDescriptor | null,
   ): AgentThreadStore {
     const storeOptions: AgentThreadStoreOptions = {
+      negotiateNativeComposer: true,
       apiUrl: this.options.apiUrl,
       anonKey: this.options.anonKey,
       ...(this.options.relayUrl ? { relayUrl: this.options.relayUrl } : {}),

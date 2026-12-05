@@ -19,10 +19,13 @@
  * - Immediately cuts off locally removed bindings even if a compromised Bridge drops the
  *   outbound `fence_binding` frame.
  */
-import { readDesktopProjectFolder } from "./desktop-project-folders.js";
+import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "./desktop-provider-access.js";
+import { assertEmbeddedWorktreeDestination, readDesktopProjectFolder } from "./desktop-project-folders.js";
 import { randomBytes, randomUUID } from "node:crypto";
-import { realpathSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { promisify } from "node:util";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   ALLOWED_DM_IMAGE_MIMES,
   type ChunkFrame,
@@ -156,6 +159,58 @@ export class HostBrokerError extends Error {
     this.name = "HostBrokerError";
     this.code = code;
     this.httpStatus = httpStatus;
+  }
+}
+
+const runGit = promisify(execFile);
+
+function insideCheckpointRoot(root: string, path: string): boolean {
+  const suffix = relative(root, path);
+  return suffix !== ".." && !suffix.startsWith(".." + sep) && !isAbsolute(suffix);
+}
+
+/** Ask Git to resolve discovery, gitfiles and commondir exactly as it does for a checkpoint. */
+async function pinCheckpointRepository(cwd: string, root: string) {
+  const denied = () => new HostBrokerError("thread_session_denied", "The checkpoint repository is outside its authorized placement.", 403);
+  try {
+    const { stdout } = await runGit("git", ["-C", cwd, "rev-parse", "--path-format=absolute",
+      "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--git-path", "objects"], {
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: "1" },
+      timeout: 3000, maxBuffer: 64 * 1024, windowsHide: true,
+    });
+    const paths = stdout.replace(/\r?\n$/, "").split(/\r?\n/);
+    if (paths.length !== 4 || !paths.every(path => isAbsolute(path) && !/[\x00-\x1f\x7f]/.test(path))) throw denied();
+    const [worktree, gitDir, commonDir, objects] = paths.map(path => realpathSync(path)) as [string, string, string, string];
+    if (!insideCheckpointRoot(root, worktree) || !insideCheckpointRoot(worktree, cwd) ||
+        objects !== join(commonDir, "objects")) throw denied();
+    let backingRepo: string | undefined;
+
+    // A linked checkout may keep its administrative directory in its owning project.
+    // A gitfile pointing at a different repository has no such registration.
+    if (gitDir !== commonDir) {
+      if (dirname(gitDir) !== join(commonDir, "worktrees")) throw denied();
+      if (!insideCheckpointRoot(root, commonDir)) {
+        backingRepo = dirname(commonDir);
+        if (commonDir !== join(backingRepo, ".git")) throw denied();
+      }
+      const backlink = join(gitDir, "gitdir");
+      const info = lstatSync(backlink);
+      if (!info.isFile() || info.size > 8192) throw denied();
+      const marker = resolve(gitDir, readFileSync(backlink, "utf8").replace(/\r?\n$/, ""));
+      if (realpathSync(marker) !== join(worktree, ".git")) throw denied();
+    } else if (!insideCheckpointRoot(worktree, commonDir)) {
+      throw denied();
+    }
+    // Additional object databases are not part of this repository's verified provenance.
+    if (lstatSync(join(objects, "info", "alternates"), { throwIfNoEntry: false })) throw denied();
+    const directories = [worktree, gitDir, commonDir, objects].map(path => {
+      const stat = statSync(path, { bigint: true });
+      if (!stat.isDirectory()) throw denied();
+      return { path, device: String(stat.dev), inode: String(stat.ino) };
+    });
+    return { cwd, backingRepo, directories };
+  } catch {
+    throw denied();
   }
 }
 
@@ -408,6 +463,31 @@ export interface HostBrokerOptions {
    * BEFORE the atomic SQLite launch-auth consume + command-receipt commit transaction runs.
    */
   readonly onAfterBindingFilePersistBeforeReceiptForTest?: () => void;
+}
+
+// The native client has a much larger command union, including cross-thread
+// operations and server-authored message fields. Admit only the composer forms.
+const nativeComposerFields: Readonly<Record<string, readonly string[]>> = {
+  "message.dispatch": ["createdBy", "creationSource", "messageId", "text", "attachments", "dispatchMode", "explicitQueue", "deliveryIntent"],
+  "queued-run.edit": ["runId", "text"],
+  "queued-run.cancel": ["runId"],
+  "queued-message.promote-to-steer": ["queuedRunId", "targetRunId"],
+  "run.interrupt": ["runId", "holdQueue"],
+  "thread.runtime-mode.set": ["runtimeMode"],
+  "thread.interaction-mode.set": ["interactionMode"],
+  "thread.model-selection.set": ["modelSelection"],
+};
+
+function validateNativeComposerCommand(command: Record<string, unknown>, threadId: unknown) {
+  const type = command.type;
+  if (command.threadId !== threadId || typeof type !== "string" || !Object.hasOwn(nativeComposerFields, type) ||
+      Object.keys(command).some(key => !["commandId", "type", "threadId", ...nativeComposerFields[type]!].includes(key))) {
+    throw new HostBrokerError("thread_session_denied", "This command is unavailable in the thread composer.", 403);
+  }
+  if (type === "message.dispatch" &&
+      !["start_immediately", "queue_after_active", "steer_active"].includes(String(asRecord(command.dispatchMode)?.type))) {
+    throw new HostBrokerError("thread_session_denied", "Unsupported thread message delivery.", 403);
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -784,6 +864,45 @@ export class HostBroker {
     for (const listener of this.outboundListeners) {
       listener(event);
     }
+  }
+
+  subscribeLocalProjectProviders(
+    params: Record<string, unknown>,
+    onSnapshot: (snapshot: import("../engine-adapter/project-provider-types.js").ProjectProviderSnapshot) => void,
+    onClose: (error: Error) => void,
+  ) {
+    const { projectId, authorize } = this.localProviderAuthority(params);
+    return this.engineAdapter.subscribeProjectProviders(projectId, authorize, onSnapshot, onClose);
+  }
+
+  async readLocalProviderUsage(params: Record<string, unknown>) {
+    const { projectId, authorize } = this.localProviderAuthority(params);
+    try {
+      return await this.engineAdapter.readLocalProviderUsage(projectId, authorize);
+    } catch {
+      // Engine and filesystem failures may include paths, configuration or command output.
+      throw new HostBrokerError("provider_usage_unavailable", "Local provider information is unavailable.", 503);
+    }
+  }
+
+  private localProviderAuthority(params: Record<string, unknown>) {
+    const { projectId, keyId, deviceId, deviceGeneration, ownerUserId } = params;
+    const workspace = this.embeddedWorkspace;
+    if (!workspace || typeof projectId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/.test(projectId) ||
+        projectId in Object.prototype || typeof keyId !== "string") {
+      throw new HostBrokerError("invalid_project_target", "Select a project on the embedded host.", 400);
+    }
+    const currentOwner = () => {
+      const key = this.trustedControlKeys.get(keyId);
+      if (!key || key.revoked_at || ownerUserId !== this.ownerUserId || deviceId !== this.identity.deviceId ||
+          deviceGeneration !== this.identity.deviceGeneration) {
+        throw new HostBrokerError("local_owner_required", "Local owner authorization changed.", 403);
+      }
+      return { ownerUserId, deviceId, deviceGeneration, keyId };
+    };
+    assertDesktopProviderEnrollment(this.stateDir, currentOwner());
+    const authorize = (root: string) => authorizeDesktopProviderProject(this.stateDir, currentOwner(), projectId, root).allowedProviders;
+    return { projectId, authorize };
   }
 
   getPolicy(): HostPolicy {
@@ -3450,6 +3569,7 @@ export class HostBroker {
     const nowMs = this.nowMs();
     const timestamp = new Date(nowMs).toISOString();
     const helloAck: HelloAck = {
+      native_thread_session: true,
       version: ORCHESTRATION_V2_ENVELOPE_VERSION,
       type: "hello_ack",
       binding_id: liveCtx.local.binding_id,
@@ -3602,6 +3722,17 @@ export class HostBroker {
       throw new HostBrokerError("invalid_command_payload", "canonical_payload_utf8 must be a safe JSON object.", 400);
     }
 
+    const nativeTarget = Object.hasOwn(payload, "nativeThread") ? asRecord(payload.nativeThread) : null;
+    if (Object.hasOwn(payload, "nativeThread") && !nativeTarget) {
+      throw new HostBrokerError("thread_session_denied", "Invalid native thread target.", 403);
+    }
+    if (nativeTarget) this.authorizeNativeThread(envelope, nativeTarget, trustSource);
+    const execute = () => nativeTarget
+      ? this.executeNativeThreadRequest(envelope, nativeTarget, payload, trustSource)
+      : this.executeVerifiedOwnerCommand(envelope, payload, bindingContext,
+        trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined);
+    // Signed retries re-read current data. Never persist projection or config contents for this client.
+    const nativeRead = !!nativeTarget && envelope.command_kind === "orchestration.read";
     const runReservedExecution = async (): Promise<Record<string, unknown>> => {
       const replay = this.replayStore.checkAndReserveCommand({
         keyId: envelope.key_id,
@@ -3615,7 +3746,7 @@ export class HostBroker {
         nowMs: this.nowMs(),
       });
       if (replay.kind === "idempotent_hit") {
-        return replay.cachedAck;
+        return nativeRead ? execute() : replay.cachedAck;
       }
       if (replay.kind === "idempotent_ambiguous") {
         throw new HostBrokerError(
@@ -3644,8 +3775,7 @@ export class HostBroker {
 
       let ack: Record<string, unknown>;
       try {
-        ack = await this.executeVerifiedOwnerCommand(envelope, payload, bindingContext,
-          trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined);
+        ack = await execute();
       } catch (err) {
         const code =
           err instanceof HostBrokerError
@@ -3708,7 +3838,7 @@ export class HostBroker {
           keyId: envelope.key_id,
           deviceGeneration: envelope.device_generation,
           commandId: envelope.command_id,
-          ack,
+          ack: nativeRead ? { ok: true, command_id: envelope.command_id } : ack,
         });
       }
       return ack;
@@ -3718,6 +3848,229 @@ export class HostBroker {
       return this.runSerializedBindingOp(runReservedExecution);
     }
     return runReservedExecution();
+  }
+
+  private async executeNativeThreadRequest(envelope: SignedOwnerCommandEnvelope, target: Record<string, unknown>,
+    payload: Record<string, unknown>, source: OwnerRequestTrustSource): Promise<Record<string, unknown>> {
+    const authorize = (root?: string) => this.authorizeNativeThread(envelope, target, source, root);
+    const { local, state, threadId } = authorize();
+    const checkPlacement = (projection: Record<string, unknown>) => {
+      const thread = asRecord(projection.thread);
+      if (thread?.id !== threadId || thread.projectId !== local.engine_project_id ||
+          (thread.worktreePath != null && thread.worktreePath !== local.workspace_root)) {
+        throw new HostBrokerError("thread_session_denied", "The engine thread placement changed.", 403);
+      }
+      return thread;
+    };
+    if (envelope.command_kind === "orchestration.dispatchCommand") {
+      const command = asRecord(payload.command) ?? {};
+      validateNativeComposerCommand(command, threadId);
+      if (command.type === "message.dispatch" && !isRuntimeMode(payload.runtime_mode)) {
+        throw new HostBrokerError("invalid_runtime_mode", "Sending requires the current thread mode.", 400);
+      }
+      const projection = await this.engineAdapter.getThreadProjection(threadId);
+      const thread = checkPlacement(projection);
+      const recheck = () => {
+        const current = authorize();
+        if (command.type === "message.dispatch" && !current.allowedProviders.includes(String(thread.providerInstanceId))) {
+          throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
+        }
+      };
+      recheck();
+      return this.executeNativeOrchestrationV2Command(envelope, payload, { local, state }, recheck);
+    }
+    const params = asRecord(payload.params);
+    if (envelope.command_kind !== "orchestration.read" || params?.threadId !== threadId) {
+      throw new HostBrokerError("thread_session_denied", "This operation is unavailable in the thread session.", 403);
+    }
+    const root = local.workspace_root!;
+    const assertSameSeat = () => {
+      const current = authorize();
+      if (current.local.workspace_root !== root || current.local.principal_id !== local.principal_id || current.state !== state) {
+        throw new HostBrokerError("thread_session_denied", "The seat placement changed.", 403);
+      }
+    };
+    const readPlacedProjection = async () => {
+      const projection = await this.engineAdapter.getThreadProjection(threadId);
+      assertSameSeat();
+      const thread = checkPlacement(projection);
+      if (thread.worktreePath == null) {
+        await this.engineAdapter.readProjectProviderSnapshot(local.engine_project_id, projectRoot => {
+          if (projectRoot !== root) throw new HostBrokerError("thread_session_denied", "The project folder changed.", 403);
+          return authorize(projectRoot).allowedProviders;
+        });
+        assertSameSeat();
+      }
+      return projection;
+    };
+    let result: unknown;
+    switch (payload.method) {
+      case "commonswarm.getThreadConfig": {
+        const snapshot = await this.engineAdapter.readProjectProviderSnapshot(local.engine_project_id,
+          root => authorize(root).allowedProviders);
+        authorize(snapshot.workspaceRoot);
+        result = snapshot;
+        break;
+      }
+      case "orchestration.getThreadProjection": {
+        const projection = await this.engineAdapter.getThreadProjection(threadId);
+        checkPlacement(projection);
+        authorize();
+        result = this.redactWithScopeAndHost(state, projection);
+        break;
+      }
+      case "orchestration.getTurnItem": {
+        const { itemId } = params;
+        if (typeof itemId !== "string" || itemId.length === 0) {
+          throw new HostBrokerError("invalid_item", "Missing turn item.", 400);
+        }
+        const checkItem = (row: unknown) => {
+          const item = asRecord(row);
+          if (item?.threadId !== threadId || item.id !== itemId ||
+              (item.type !== "command_execution" && item.type !== "dynamic_tool")) {
+            throw new HostBrokerError("thread_session_denied", "This tool item is unavailable on the bound thread.", 403);
+          }
+        };
+        const verifyItem = async () => {
+          const projection = await readPlacedProjection();
+          assertSameSeat();
+          checkItem(Array.isArray(projection.turnItems)
+            ? projection.turnItems.find(item => asRecord(item)?.id === itemId) : null);
+        };
+        await verifyItem();
+        assertSameSeat();
+        const detail = await this.engineAdapter.getTurnItem({ threadId, itemId });
+        assertSameSeat();
+        checkItem(detail.item);
+        await verifyItem();
+        assertSameSeat();
+        result = { item: this.redactWithScopeAndHost(state, asRecord(detail.item)!) };
+        break;
+      }
+      case "orchestration.getTurnDiff": {
+        const { fromTurnCount, toTurnCount } = params;
+        if (!Number.isSafeInteger(fromTurnCount) || !Number.isSafeInteger(toTurnCount) ||
+            typeof fromTurnCount !== "number" || typeof toTurnCount !== "number" ||
+            fromTurnCount < 0 || toTurnCount < fromTurnCount) {
+          throw new HostBrokerError("invalid_diff_range", "Invalid checkpoint range.", 400);
+        }
+        const confine = (path: unknown) => {
+          if (typeof path !== "string") throw new HostBrokerError("thread_session_denied", "Missing checkpoint directory.", 403);
+          return resolveAllowedWorkspacePath({ candidatePath: path,
+            devicePolicy: { ...this.policy, allowed_workspace_roots: [root] },
+            seatPolicy: this.policy.seat_policies[local.principal_id] });
+        };
+        const verifyPlacement = async () => {
+          const projection = await readPlacedProjection();
+          let projectRoot = root;
+          if (asRecord(projection.thread)?.worktreePath != null) {
+            const project = await this.engineAdapter.readProjectProviderSnapshot(local.engine_project_id,
+              path => authorize(path).allowedProviders);
+            assertSameSeat();
+            authorize(project.workspaceRoot);
+            projectRoot = realpathSync(project.workspaceRoot);
+          }
+          const scopes = projection.checkpointScopes;
+          const gitMarker = lstatSync(join(root, ".git"), { throwIfNoEntry: false });
+          if (!Array.isArray(scopes) || !scopes.length || !gitMarker || (!gitMarker.isDirectory() && !gitMarker.isFile())) {
+            throw new HostBrokerError("checkpoint_unavailable", "No checkpoint repository is available for this thread.", 409);
+          }
+          const directories = new Set([root]);
+          for (const entry of scopes) {
+            const scope = asRecord(entry);
+            if (scope?.threadId !== threadId) throw new HostBrokerError("thread_session_denied", "Checkpoint thread changed.", 403);
+            directories.add(confine(scope.cwd));
+            if (scope.repositoryPath !== undefined) directories.add(confine(scope.repositoryPath));
+          }
+          const pins = [];
+          for (const cwd of [...directories].sort()) {
+            pins.push(await pinCheckpointRepository(cwd, root));
+            assertSameSeat();
+          }
+          authorize(projectRoot);
+          for (const { cwd, backingRepo } of pins) {
+            confine(cwd);
+            if (backingRepo && backingRepo !== projectRoot) {
+              try {
+                authorizeDesktopProviderProject(this.stateDir, {
+                  ownerUserId: this.ownerUserId, deviceId: envelope.device_id,
+                  deviceGeneration: envelope.device_generation, keyId: envelope.key_id,
+                }, local.engine_project_id, backingRepo, local.principal_id);
+              } catch {
+                throw new HostBrokerError("thread_session_denied", "The checkpoint repository is outside its authorized placement.", 403);
+              }
+            }
+          }
+          return { directories, identity: JSON.stringify([projectRoot, pins]) };
+        };
+        const before = await verifyPlacement();
+        assertSameSeat();
+        const diff = await this.engineAdapter.getTurnDiff({ threadId, fromTurnCount, toTurnCount });
+        assertSameSeat();
+        const after = await verifyPlacement();
+        if (after.identity !== before.identity) {
+          throw new HostBrokerError("thread_session_denied", "The checkpoint repository changed during the read.", 403);
+        }
+        assertSameSeat();
+        if (diff.threadId !== threadId || diff.fromTurnCount !== fromTurnCount || diff.toTurnCount !== toTurnCount ||
+            typeof diff.diff !== "string" || (diff.repositories !== undefined && !Array.isArray(diff.repositories))) {
+          throw new HostBrokerError("thread_session_denied", "Unexpected checkpoint diff.", 403);
+        }
+        for (const repo of (diff.repositories ?? []) as unknown[]) {
+          if (!before.directories.has(confine(asRecord(repo)?.repositoryPath))) {
+            throw new HostBrokerError("thread_session_denied", "Unexpected checkpoint repository.", 403);
+          }
+        }
+        result = this.redactWithScopeAndHost(state, diff);
+        break;
+      }
+      case "commonswarm.readThreadStream": {
+        const after = params.afterSequence;
+        let items: Record<string, unknown>[];
+        if (typeof after === "number" && Number.isSafeInteger(after) && after >= state.lastSnapshotSeq &&
+            after <= state.lastEngineSeq && state.recentEventsComplete && state.lastProjectionRaw) {
+          checkPlacement(state.lastProjectionRaw);
+          items = state.recentEvents.filter(event => event.sequence > after).map(event => event.rawItem);
+        } else {
+          const plan = await this.fetchFencedThreadResyncPlan({ engineThreadId: threadId, state, requireSubscribed: true });
+          if (!plan || plan.expectedGen !== state.subscriptionGen || state.fenced) {
+            throw new HostBrokerError("thread_session_changed", "Reconnect to the bound thread.", 409);
+          }
+          checkPlacement(plan.projection);
+          items = [{ kind: "snapshot", snapshotSequence: plan.snapshotSequence, projection: plan.projection },
+            ...(plan.kind === "replay" ? plan.events : [])];
+        }
+        authorize();
+        result = items.map(item => this.redactWithScopeAndHost(state, item));
+        break;
+      }
+      default: throw new HostBrokerError("forbidden_read_method", "This read is unavailable in the thread session.", 403);
+    }
+    return { ok: true, command_id: envelope.command_id, result };
+  }
+
+  private authorizeNativeThread(envelope: SignedOwnerCommandEnvelope, target: Record<string, unknown>,
+    source: OwnerRequestTrustSource, projectRoot?: string) {
+    const { local, state } = source === "local_owner_ipc"
+      ? this.assertLocalOwnerBinding(envelope.binding_id, envelope.binding_epoch)
+      : this.assertDualAuthorizedBinding(envelope.binding_id, envelope.binding_epoch);
+    const key = this.trustedControlKeys.get(envelope.key_id);
+    if (!key || key.revoked_at || !local.workspace_root || !local.engine_thread_id ||
+        target.workspaceId !== local.workspace_id || target.threadId !== local.engine_thread_id ||
+        target.projectId !== local.engine_project_id ||
+        (source !== "local_owner_ipc" && !this.assertFreshProducerTicket().active_control_key_ids.includes(envelope.key_id))) {
+      throw new HostBrokerError("thread_session_denied", "This seat cannot open the selected thread.", 403);
+    }
+    const owner = { ownerUserId: this.ownerUserId, deviceId: envelope.device_id,
+      deviceGeneration: envelope.device_generation, keyId: envelope.key_id };
+    const placement = authorizeDesktopProviderProject(this.stateDir, owner, local.engine_project_id, local.workspace_root, local.principal_id);
+    if (placement.workspaceRoot !== local.workspace_root) {
+      throw new HostBrokerError("thread_session_denied", "The bound workspace directory changed.", 403);
+    }
+    if (projectRoot && projectRoot !== placement.workspaceRoot) {
+      authorizeDesktopProviderProject(this.stateDir, owner, local.engine_project_id, projectRoot);
+    }
+    return { local, state, threadId: local.engine_thread_id, allowedProviders: placement.allowedProviders };
   }
 
   private assertDeviceScopedEnvelope(
@@ -3852,6 +4205,7 @@ export class HostBroker {
     envelope: SignedOwnerCommandEnvelope,
     payload: Record<string, unknown>,
     bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null,
+    recheck?: () => void,
   ): Promise<Record<string, unknown>> {
     const rawCmd = asRecord(payload.command) ?? (typeof payload.type === "string" ? payload : null);
     if (!rawCmd || typeof rawCmd.type !== "string" || rawCmd.type.length === 0) {
@@ -4111,6 +4465,15 @@ export class HostBroker {
           if (seatState && RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[seatState.activeSessionHighWaterMode]) {
             seatState.activeSessionHighWaterMode = effectiveMode;
           }
+        }
+      }
+      recheck?.();
+      if (effectiveMode !== undefined) {
+        // The engine may acknowledge the mode write after a policy or seat change.
+        const currentBinding = bindingContext && this.assertLocalOwnerBinding(envelope.binding_id, envelope.binding_epoch);
+        const currentTarget = this.resolveTargetThreadContext(payload, currentBinding, target.engineThreadId);
+        if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[currentTarget.maxRuntimeMode]) {
+          throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed. Retry the message under the current limit.", 403);
         }
       }
       const engineResult = await this.engineAdapter.dispatchCommand(sanitized);
@@ -4818,6 +5181,9 @@ export class HostBroker {
                 : {}),
             };
           } else if (rawStrategy.type === "worktree") {
+            if (this.embeddedWorkspace && !projectId) {
+              throw new HostBrokerError("project_required", "Select a project before creating a worktree.", 400);
+            }
             if (projectId) {
               if (!shellProjectRoot) {
                 throw new HostBrokerError(
@@ -4827,6 +5193,21 @@ export class HostBroker {
                 );
               }
               resolveLaunchPath(shellProjectRoot);
+              if (this.embeddedWorkspace) {
+                assertEmbeddedWorktreeDestination(this.stateDir, this.embeddedWorkspace, shellProjectRoot, this.policy, "thread.launch");
+                // The engine can include tracked repositories even when the caller omits the list.
+                const projects = this.shellState.lastShellSnapshot?.projects;
+                const project = Array.isArray(projects) ? projects.map(asRecord).find(row => row?.id === projectId) : null;
+                const tracked = project?.trackedFolders;
+                if (tracked !== undefined) {
+                  if (!Array.isArray(tracked)) throw new HostBrokerError("invalid_workspace_strategy", "Cannot verify the project's tracked folders.", 403);
+                  for (const folder of tracked) {
+                    const path = asRecord(folder)?.path;
+                    if (typeof path !== "string") throw new HostBrokerError("invalid_workspace_strategy", "Cannot verify a tracked folder.", 403);
+                    resolveLaunchPath(path);
+                  }
+                }
+              }
             }
             let verifiedRepos: Array<{ readonly path: string }> | undefined;
             if (rawStrategy.repositories !== undefined) {
@@ -5016,14 +5397,24 @@ export class HostBroker {
         }
 
         // 2. Derive authoritative project, provider, and canonical roots (including worktree/repositories) from Engine state.
-        let projectionRaw: unknown;
+        let projThread: Record<string, unknown> | null;
         try {
-          projectionRaw = await this.engineAdapter.getThreadProjection(engineThreadId);
-        } catch {
+          // The native launch receipt precedes asynchronous checkout. Preserve the
+          // reservation while the engine fills in the actual worktree path.
+          const deadline = Date.now() + 3000;
+          for (;;) {
+            const projection = asRecord(await this.engineAdapter.getThreadProjection(engineThreadId));
+            projThread = asRecord(projection?.thread) ?? projection;
+            if (preAuth.workspaceStrategyType !== "worktree" || projThread?.worktreePath !== null) break;
+            if (Date.now() >= deadline) {
+              throw new HostBrokerError("worktree_preparing", "The worktree is still being prepared. Resume the launch once it is ready.", 503);
+            }
+            await new Promise(resolve => setTimeout(resolve, 125));
+          }
+        } catch (error) {
+          if (error instanceof HostBrokerError) throw error;
           throw new HostBrokerError("engine_metadata_missing", `Could not verify Engine thread "${engineThreadId}".`, 403);
         }
-        const projectionObj = asRecord(projectionRaw);
-        const projThread = asRecord(projectionObj?.thread) ?? projectionObj;
         if (!projThread) {
           throw new HostBrokerError("engine_metadata_missing", "Engine thread projection is missing.", 403);
         }
@@ -5125,9 +5516,23 @@ export class HostBroker {
           (shellThread && typeof shellThread.cwd === "string" && shellThread.cwd.trim().length > 0
             ? shellThread.cwd.trim()
             : "");
+        // The embedded engine creates checkouts for picked projects in its own Workspace.
+        // Only the checkout reported for this reserved launch can use that directory.
+        const resolveCheckout = (path: string) => {
+          if (localWorkspace && !this.policy.allowed_workspace_roots.length &&
+              preAuth.workspaceStrategyType === "worktree") {
+            const managed = join(localWorkspace, ".commonswarm-worktrees");
+            if (path.startsWith(managed + "/") && realpathSync(managed) === managed) {
+              return resolveAllowedWorkspacePath({ candidatePath: path, devicePolicy: {
+                ...this.policy, allowed_workspace_roots: [managed],
+              } });
+            }
+          }
+          return resolveLaunchPath(path);
+        };
         if (projWorktreeRaw && shellWorktreeRaw) {
-          const canonA = resolveLaunchPath(projWorktreeRaw);
-          const canonB = resolveLaunchPath(shellWorktreeRaw);
+          const canonA = resolveCheckout(projWorktreeRaw);
+          const canonB = resolveCheckout(shellWorktreeRaw);
           if (canonA !== canonB) {
             throw new HostBrokerError("engine_metadata_conflict", "Engine projection and shell snapshot disagree on worktree path.", 409);
           }
@@ -5139,11 +5544,11 @@ export class HostBroker {
         ) {
           throw new HostBrokerError("engine_metadata_missing", "Authoritative Engine worktreePath is missing for worktree thread.", 403);
         }
-        const canonicalThreadRoot = threadRootRaw ? resolveLaunchPath(threadRootRaw) : null;
+        const canonicalThreadRoot = threadRootRaw ? resolveCheckout(threadRootRaw) : null;
         const canonicalWorkspaceRoot = canonicalThreadRoot ?? canonicalProjectRoot;
 
         // Re-verify all repository / tracked folder paths associated with the project and worktree launch.
-        const pathsToConfine = new Set<string>([canonicalProjectRoot, canonicalWorkspaceRoot]);
+        const pathsToConfine = new Set<string>([canonicalProjectRoot]);
         for (const p of preAuth.verifiedRepoPaths) {
           pathsToConfine.add(resolveLaunchPath(p));
         }
@@ -5236,6 +5641,7 @@ export class HostBroker {
         if (!this.policy.allowed_providers.includes(authoritativeProvider)) {
           throw new HostBrokerError("provider_not_allowed", `Provider "${authoritativeProvider}" is not in allowed_providers.`, 403);
         }
+        if (canonicalThreadRoot) resolveCheckout(canonicalThreadRoot);
         for (const p of pathsToConfine) {
           resolveLaunchPath(p);
         }
@@ -5399,6 +5805,9 @@ export class HostBroker {
           throw new HostBrokerError("invalid_worktree_request", "repo_path and branch are required.", 400);
         }
         const canonicalRepo = this.resolveWorkspacePathOrThrow(repoPath);
+        if (this.embeddedWorkspace) {
+          assertEmbeddedWorktreeDestination(this.stateDir, this.embeddedWorkspace, canonicalRepo, this.policy, "worktree.create");
+        }
         const engineResult = await this.engineAdapter.createWorktree({
           repoPath: canonicalRepo,
           branch,

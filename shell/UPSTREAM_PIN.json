@@ -20,5 +20,100 @@
       "commonswarm",
       "commonswarm-dev"
     ]
+  },
+  "nativeSettingsFragments": {
+    "apps/web/src/components/settings/ProviderInstanceCard.tsx": {
+      "blob": "945b96b551d40080e581c5d2dcf437ec61273f97",
+      "symbols": [
+        "ProjectOverrideInheritance",
+        "ProviderInstanceCard",
+        "ProviderStatusDiagnostic"
+      ]
+    },
+    "apps/web/src/components/settings/settingsLayout.tsx": {
+      "blob": "089a790a8d26184df316c8f78513383269ef7ef4",
+      "symbols": [
+        "SettingResetButton"
+      ]
+    },
+    "apps/web/src/components/settings/ProviderSettingsPanel.tsx": {
+      "blob": "2aea12fb248be23ba7707e21fdb81db42b18dd60",
+      "symbols": [
+        "EnvironmentProviderSettings"
+      ]
+    },
+    "apps/web/src/components/settings/providerStatus.ts": {
+      "blob": "e368ad39b86cce97d616b8140b37ecd0b67445fc",
+      "symbols": [
+        "getProviderStatusKey",
+        "getProviderSummary"
+      ]
+    },
+    "apps/web/src/components/settings/ProviderSettingsPanel.logic.ts": {
+      "blob": "b10be9b34a4954c08c76b9e83df5494e74790079",
+      "symbols": [
+        "buildProviderInstanceOverridePatch"
+      ]
+    }
+  },
+  "nativeComposerFragments": {
+    "apps/web/src/components/ComposerPromptEditorTiptap.tsx": {
+      "blob": "d93b790b5406c5207f36f64e320ef3bfb21715c4",
+      "symbols": [
+        "ComposerPromptEditorTiptap",
+        "ComposerUndoGroupingExtension",
+        "createComposerExtensions"
+      ]
+    },
+    "apps/web/src/composer-rich-text-doc.ts": {
+      "blob": "b20068af1048bb688ff1c9a1d9e2480eef5728fd",
+      "symbols": [
+        "buildTiptapContent"
+      ]
+    },
+    "apps/web/src/components/chat/ComposerPrimaryActions.tsx": {
+      "blob": "315f90461dcbe7170b17e9de099b6ed4e3aeb1c4",
+      "symbols": [
+        "ComposerPrimaryActions",
+        "StopGenerationButton",
+        "useStopPhase"
+      ]
+    },
+    "apps/web/src/shortcutModifierState.ts": {
+      "blob": "70dee96ca5ddc8c1ade93f0af95b0110bb1bffd1",
+      "symbols": [
+        "useShortcutModifierState"
+      ]
+    },
+    "apps/web/src/lib/editableFocus.ts": {
+      "blob": "eded99e0346e4a722d7bbd6e992a5be7dcfd0699",
+      "symbols": [
+        "isEditableFocused"
+      ]
+    },
+    "packages/client-runtime/src/state/composerDispatch.ts": {
+      "blob": "7feca025cbe311c4082d5d833798b5a8a634018a",
+      "symbols": [
+        "resolveComposerDispatchMode"
+      ]
+    },
+    "apps/web/src/composer-undo-grouping.ts": {
+      "blob": "c3b30f49a49fc7d72e70807d26bd227c56d5f7b8",
+      "symbols": [
+        "groupUndoByChangeKind"
+      ]
+    },
+    "apps/web/src/composer-text-direction.ts": {
+      "blob": "87ac55a86d90a979c3e181882fa03cc2674ebc14",
+      "symbols": [
+        "ComposerTextDirectionExtension"
+      ]
+    },
+    "packages/shared/src/textDirection.ts": {
+      "blob": "a4223cedfa769f30ef801940c3495ba7ee61c217",
+      "symbols": [
+        "textDirection"
+      ]
+    }
   }
 }

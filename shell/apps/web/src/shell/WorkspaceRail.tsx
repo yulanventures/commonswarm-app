@@ -1,3 +1,4 @@
+import { RailUsagePopover } from "./RailUsagePopover.tsx";
 import { LogOutIcon, SettingsIcon } from "lucide-react";
 import type { ShellAccountRecord, WorkspaceSummary } from "../../../../packages/contracts/src/index.ts";
 import {
@@ -65,6 +66,7 @@ export function WorkspaceRail({ workspaces, activeWorkspaceId, accounts, activeA
         })}
       </nav>
 
+      <RailUsagePopover />
       <RailVersionUpdates />
 
       <Menu>

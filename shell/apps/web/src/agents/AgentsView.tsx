@@ -22,6 +22,8 @@ import type {
   HostDeviceShellStore,
 } from "../../../../packages/session-client/src/index.ts";
 import { groupAgentsByHostDevice, sanitizeDisplayText } from "../agent-dm/model.ts";
+import { LocalProjectsSection, type LocalProjectActions } from "./LocalProjectsSection.tsx";
+import { localHostDiagnostic, type DesktopLocalHostStatusSnapshot } from "./desktop-onboarding.ts";
 import { HostSchedulesSection } from "./HostSchedulesSection.tsx";
 import { HostThreadsSection } from "./HostThreadsSection.tsx";
 import {
@@ -91,6 +93,9 @@ export interface AgentsViewProps {
   readonly onOpenHostThread?: (deviceId: string, threadId: string) => void;
   /** Opens the unified host launch dialog targeting `deviceId` to launch & bind a new agent. */
   readonly onLaunchAgentOnHost?: (deviceId: string) => void;
+  readonly localHost?: DesktopLocalHostStatusSnapshot | null;
+  readonly onConnectLocalHost?: () => void;
+  readonly localProjects?: LocalProjectActions;
   /** Count of pending/incomplete remote agent launches per lowercase deviceId. */
   readonly pendingLaunchesByDevice?: Readonly<Record<string, number>>;
 }
@@ -427,10 +432,19 @@ export function AgentsView(props: AgentsViewProps) {
     return stage1;
   };
 
+  const local = props.localHost?.mode === "embedded" ? props.localHost : null;
+  const diagnostic = local && localHostDiagnostic(local);
   return (
     <>
       <div ref={pageRef} tabIndex={-1} data-slot="agents" className="flex min-h-0 flex-1 flex-col overflow-y-auto outline-none">
         <div className="flex w-full max-w-waiting-max flex-col gap-5 px-3 pt-4 pb-6 md:px-pad-header">
+          {diagnostic && local && <div role="status" data-slot="agents-notice">
+            {diagnostic}
+            {props.onConnectLocalHost && local.engineBundled && local.state !== "starting" && local.state !== "stopping" &&
+              <Button tone="secondary" size="sm" data-local-host-setup-open="" onClick={props.onConnectLocalHost}>
+                {local.state === "needs_setup" ? "Set up this Mac" : "Connect this Mac"}
+              </Button>}
+          </div>}
           {statusFailed ? (
             <p role="status" data-slot="agents-notice">
               Live status did not load
@@ -442,7 +456,10 @@ export function AgentsView(props: AgentsViewProps) {
 
           {grouped.hasHostDevices
             ? grouped.hostGroups.map((hostGroup) => {
-                const { device, online, sasFingerprint, capabilities, agents: boundAgents } = hostGroup;
+                const { device, online: lastSeenOnline, sasFingerprint, capabilities, agents: boundAgents } = hostGroup;
+                const isLocal = local?.deviceId === device.deviceId && local.ownerUserId === viewerUserId &&
+                  local.deviceGeneration === device.deviceGeneration;
+                const online = isLocal ? !device.revokedAt && Boolean(local?.state === "running" && local.brokerReady && local.engineReady) : lastSeenOnline;
                 const shownProviders = capabilities.providers.slice(0, 4);
                 const extraProviders = capabilities.providers.length - shownProviders.length;
                 return (
@@ -544,6 +561,9 @@ export function AgentsView(props: AgentsViewProps) {
                       </ul>
                     ) : (
                       <p data-slot="host-device-empty">No bound agents</p>
+                    )}
+                    {props.localProjects?.deviceId === device.deviceId && acquireHostShell && releaseHostShell && (
+                      <LocalProjectsSection actions={props.localProjects} acquire={acquireHostShell} release={releaseHostShell} />
                     )}
                     {hasLocalControlKey && getHostShellStore && acquireHostShell && releaseHostShell ? (
                       <>

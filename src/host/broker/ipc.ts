@@ -13,6 +13,7 @@
  *
  * Every IPC message is bounded to `<= 64 KiB` (`MAX_WS_FRAME_BYTES`) NDJSON.
  */
+import type { ProjectProviderSnapshot } from "../engine-adapter/project-provider-types.js";
 import { spawnSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, unlinkSync } from "node:fs";
@@ -51,7 +52,8 @@ export interface BrokerIpcPushEvent {
   readonly event: BrokerOutboundEvent;
 }
 
-export type BrokerIpcWireMessage = BrokerIpcResponse | BrokerIpcPushEvent;
+interface ProjectProviderUpdate { readonly type: "project_providers"; readonly snapshot: ProjectProviderSnapshot }
+export type BrokerIpcWireMessage = BrokerIpcResponse | BrokerIpcPushEvent | ProjectProviderUpdate;
 
 export interface PeerUidVerifier {
   (socket: Socket, expectedUid: number, role: BrokerIpcRole): boolean;
@@ -78,6 +80,8 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "status",
+    "subscribe_project_providers",
+    "read_local_provider_usage",
     "update_policy",
     "approve_control_key",
     "revoke_control_key_locally",
@@ -95,6 +99,8 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 
 export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
+    "subscribe_project_providers",
+    "read_local_provider_usage",
     "update_policy",
     "approve_control_key",
     "revoke_control_key_locally",
@@ -233,6 +239,7 @@ export class BrokerIpcServer {
   private ownerServer: Server | null = null;
   private readonly bridgeSockets = new Set<Socket>();
   private readonly ownerSessionSockets = new Map<Socket, Map<string, string>>();
+  private readonly providerSockets = new Map<Socket, () => void>();
   private readonly activeSockets = new Set<Socket>();
   private unsubscribeOutbound: (() => void) | null = null;
 
@@ -350,6 +357,8 @@ export class BrokerIpcServer {
   }
 
   private cleanupOwnerSessionSocket(socket: Socket): void {
+    this.providerSockets.get(socket)?.();
+    this.providerSockets.delete(socket);
     const subs = this.ownerSessionSockets.get(socket);
     if (!subs) return;
     this.ownerSessionSockets.delete(socket);
@@ -690,6 +699,34 @@ export class BrokerIpcServer {
               trustSource: "local_owner_ipc",
             });
             break;
+          case "read_local_provider_usage":
+            if (!this.ownerAuthToken) throw new HostBrokerError("local_owner_required", "Desktop pairing is required.", 403);
+            result = await this.broker.readLocalProviderUsage(params);
+            break;
+          case "subscribe_project_providers": {
+            if (!this.ownerAuthToken || this.providerSockets.has(socket)) {
+              throw new HostBrokerError("provider_session_denied", "A separate authorized Desktop owner socket is required.", 403);
+            }
+            this.providerSockets.set(socket, () => {});
+            try {
+              const stop = await this.broker.subscribeLocalProjectProviders(params, snapshot => {
+                if (socket.destroyed) return;
+                const message = JSON.stringify({ type: "project_providers", snapshot }) + "\n";
+                if (Buffer.byteLength(message) > MAX_WS_FRAME_BYTES || socket.writableLength > MAX_WS_FRAME_BYTES) {
+                  socket.destroy();
+                  return;
+                }
+                socket.write(message);
+              }, () => socket.destroy());
+              if (socket.destroyed) await stop();
+              else this.providerSockets.set(socket, () => { void stop(); });
+            } catch (error) {
+              this.providerSockets.delete(socket);
+              throw error;
+            }
+            result = { subscribed: true };
+            break;
+          }
           case "status": {
             const engineHealth = params.probe_engine === true ? await this.broker.probeEngineHealth() : undefined;
             result = {
@@ -809,12 +846,16 @@ export class BrokerIpcServer {
 }
 
 export interface BrokerIpcClientOptions {
+  readonly onProjectProviders?: (snapshot: ProjectProviderSnapshot) => void;
+  readonly onDisconnect?: () => void;
   readonly authField?: "owner_auth_token" | "bridge_auth_token";
   readonly authToken?: string;
 }
 
 export class BrokerIpcClient {
   private readonly socketPath: string;
+  private readonly onProjectProviders: BrokerIpcClientOptions["onProjectProviders"];
+  private readonly onDisconnect: BrokerIpcClientOptions["onDisconnect"];
   private readonly authField: "owner_auth_token" | "bridge_auth_token" | null;
   private readonly authToken: string | null;
   private socket: Socket | null = null;
@@ -828,6 +869,8 @@ export class BrokerIpcClient {
 
   constructor(socketPath: string, options: BrokerIpcClientOptions = {}) {
     this.socketPath = socketPath;
+    this.onProjectProviders = options?.onProjectProviders;
+    this.onDisconnect = options?.onDisconnect;
     this.authField = options.authField ?? null;
     this.authToken = options.authToken ?? null;
   }
@@ -860,6 +903,7 @@ export class BrokerIpcClient {
           }
           this.pending.clear();
           this.socket = null;
+          this.onDisconnect?.();
         };
         sock.on("error", rejectAllPending);
         sock.on("close", rejectAllPending);
@@ -882,7 +926,9 @@ export class BrokerIpcClient {
       } catch {
         continue;
       }
-      if (msg.type === "event") {
+      if (msg.type === "project_providers") {
+        this.onProjectProviders?.(msg.snapshot);
+      } else if (msg.type === "event") {
         for (const listener of this.eventListeners) {
           listener(msg.event);
         }

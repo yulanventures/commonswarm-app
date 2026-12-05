@@ -112,6 +112,7 @@ export interface OfflineQueuedOwnerTurn {
 }
 
 export interface AgentThreadStoreState {
+  readonly nativeThreadSessionAvailable?: boolean;
   readonly mode: AgentThreadMode;
   readonly fallbackReason: AgentThreadFallbackReason;
   readonly binding: AgentThreadBindingDescriptor | null;
@@ -155,6 +156,8 @@ export interface SendTurnResult {
 }
 
 export interface AgentThreadStoreOptions {
+  /** Native composer clients negotiate the write lane with the bound host before sending. */
+  readonly negotiateNativeComposer?: boolean;
   readonly apiUrl: string;
   readonly anonKey: string;
   readonly relayUrl?: string;
@@ -353,6 +356,7 @@ export class AgentThreadStore {
   private readonly scope: ControlKeyScope;
   private readonly injectedSigner: OwnerCommandAuthorizer | null | undefined;
   private readonly cryptoProvider: SessionCryptoProvider;
+  private readonly negotiateNativeComposer: boolean;
   private readonly commandWindowMs: number;
   private readonly nowMs: () => number;
   private readonly listeners = new Set<() => void>();
@@ -379,6 +383,7 @@ export class AgentThreadStore {
   private disposed = false;
 
   constructor(options: AgentThreadStoreOptions) {
+    this.negotiateNativeComposer = options.negotiateNativeComposer === true;
     this.pinned = options.pinned;
     this.expectedWorkspaceId =
       options.expectedWorkspaceId !== undefined
@@ -695,6 +700,10 @@ export class AgentThreadStore {
       typeof payload.broker_time_ms === "number" && Number.isFinite(payload.broker_time_ms)
         ? payload.broker_time_ms
         : undefined;
+    // Reconnects may omit capabilities. Never downgrade a host already known to support native sessions.
+    this.updateState({
+      nativeThreadSessionAvailable: this.state.nativeThreadSessionAvailable === true || payload.native_thread_session === true,
+    });
     this.handleHostOnline(brokerTimeMs);
   }
 
@@ -1410,6 +1419,16 @@ export class AgentThreadStore {
     return this.relayClient;
   }
 
+  private canDispatchLegacyComposer(): boolean {
+    return !this.negotiateNativeComposer || (this.liveHelloAcked && this.state.nativeThreadSessionAvailable === false);
+  }
+
+  private assertLegacyComposerAvailable(): void {
+    if (!this.canDispatchLegacyComposer()) {
+      throw new SessionClientError("stale_context", "The legacy composer is unavailable on this connection.");
+    }
+  }
+
   private enqueueOfflineTurn(entry: OfflineQueuedOwnerTurn): void {
     const existingIdx = this.state.offlineQueue.findIndex((existing) => existing.commandId === entry.commandId);
     if (existingIdx !== -1) {
@@ -1478,6 +1497,7 @@ export class AgentThreadStore {
 
     const signed = await this.buildAndSignBindingCommand("turn.start", canonicalPayloadUtf8, { commandId });
     try {
+      this.assertLegacyComposerAvailable();
       const ack = await this.relayClient.sendOwnerCommand(signed);
       return { commandId, queuedOffline: false, ack };
     } catch (err) {
@@ -1527,6 +1547,7 @@ export class AgentThreadStore {
       !this.disposed &&
       this.pinned.isCurrent(this.expectedWorkspaceId) &&
       this.state.offlineQueue.length > 0 &&
+      this.canDispatchLegacyComposer() &&
       this.state.mode === "live_owner" &&
       this.state.connected &&
       this.state.hostOnline &&
@@ -1555,6 +1576,7 @@ export class AgentThreadStore {
           lastAttemptDeviceGeneration: signed.device_generation,
         });
         try {
+          this.assertLegacyComposerAvailable();
           await this.relayClient.sendOwnerCommand(signed);
         } catch (sendErr) {
           // If the prior attempt never reached the broker and another command bumped `max_seen_seq`,
@@ -1575,6 +1597,7 @@ export class AgentThreadStore {
               lastAttemptClientSeq: signed.client_seq,
               lastAttemptDeviceGeneration: signed.device_generation,
             });
+            this.assertLegacyComposerAvailable();
             await this.relayClient.sendOwnerCommand(signed);
           } else {
             throw sendErr;
@@ -1608,18 +1631,21 @@ export class AgentThreadStore {
       text,
       ...(opts?.runtimeMode ? { runtime_mode: opts.runtimeMode } : {}),
     });
+    this.assertLegacyComposerAvailable();
     return client.sendOwnerCommand(signed);
   }
 
   async interruptTurn(): Promise<CommandAckResult> {
     const client = this.requireLiveRelayClient();
     const signed = await this.buildAndSignBindingCommand("turn.interrupt", {});
+    this.assertLegacyComposerAvailable();
     return client.sendOwnerCommand(signed);
   }
 
   async cancelQueuedTurn(queueId: string): Promise<CommandAckResult> {
     const client = this.requireLiveRelayClient();
     const signed = await this.buildAndSignBindingCommand("turn.queue.cancel", { queue_id: queueId });
+    this.assertLegacyComposerAvailable();
     return client.sendOwnerCommand(signed);
   }
 
@@ -1715,6 +1741,7 @@ export class AgentThreadStore {
       ...(interactionMode ? { interaction_mode: interactionMode } : {}),
       ...(encodedOptions ? { options: encodedOptions } : {}),
     });
+    this.assertLegacyComposerAvailable();
     return client.sendOwnerCommand(signed);
   }
 
@@ -1723,8 +1750,11 @@ export class AgentThreadStore {
     return client.uploadOwnerDmImage({
       bytes,
       fileName,
-      signInitCommand: (initPayload) =>
-        this.buildAndSignBindingCommand("attachment.upload.init", { ...initPayload }),
+      signInitCommand: async (initPayload) => {
+        const signed = await this.buildAndSignBindingCommand("attachment.upload.init", { ...initPayload });
+        this.assertLegacyComposerAvailable();
+        return signed;
+      },
     });
   }
 
@@ -1737,6 +1767,41 @@ export class AgentThreadStore {
       subagent_id: subagentId,
     });
     return client.sendOwnerCommand(signed);
+  }
+
+  isBoundThreadCurrent(binding: AgentThreadBindingDescriptor) {
+    const { device } = this.state;
+    return !this.disposed && this.state.mode === "live_owner" && this.state.connected && this.state.hostOnline &&
+      this.state.binding === binding && this.pinned.isCurrent(binding.primaryWorkspaceId) &&
+      this.expectedWorkspaceId === binding.primaryWorkspaceId && binding.ownerUserId === this.pinned.userId &&
+      device?.ownerUserId === this.pinned.userId && !device.revokedAt && !binding.revokedAt &&
+      device.deviceId === binding.deviceId && device.deviceGeneration === binding.deviceGeneration &&
+      !!binding.engineThreadId && this.state.activeThreadId === binding.engineThreadId;
+  }
+
+  /** Bound native clients never acquire the device-wide command lane. */
+  async nativeThreadRequest(method: string, input: Readonly<Record<string, unknown>>) {
+    const client = this.requireLiveRelayClient();
+    const { binding } = this.state;
+    if (!binding || !this.isBoundThreadCurrent(binding) || !binding.engineProjectId || input.threadId !== binding.engineThreadId) {
+      throw new SessionClientError("forbidden", "This seat cannot open the selected thread.", 403);
+    }
+    const nativeThread = { workspaceId: binding.primaryWorkspaceId, projectId: binding.engineProjectId, threadId: binding.engineThreadId };
+    const dispatch = method === "orchestration.dispatchCommand";
+    const signed = await this.buildAndSignBindingCommand(dispatch ? "orchestration.dispatchCommand" : "orchestration.read",
+      dispatch ? { command: input, nativeThread,
+        ...(input.type === "message.dispatch" ? { runtime_mode: this.state.modelSelection?.runtimeMode ?? "approval-required" } : {})
+      } : { method, params: input, nativeThread },
+      dispatch && typeof input.commandId === "string" ? { commandId: input.commandId } : undefined);
+    const assertCurrent = () => {
+      if (client !== this.requireLiveRelayClient() || !this.isBoundThreadCurrent(binding)) {
+        throw new SessionClientError("stale_context", "The thread session changed.");
+      }
+    };
+    assertCurrent();
+    const { ack } = await client.sendOwnerCommand(signed);
+    assertCurrent();
+    return dispatch ? ack.engine : ack.result;
   }
 
   async readOrchestration(
@@ -1764,6 +1829,9 @@ export class AgentThreadStore {
       },
       { ...(opts?.commandId ? { commandId: opts.commandId } : {}) },
     );
+    if (command.type === "queued-run.edit" || command.type === "queued-message.promote-to-steer") {
+      this.assertLegacyComposerAvailable();
+    }
     return client.sendOwnerCommand(signed);
   }
 
@@ -2186,6 +2254,7 @@ export class AgentThreadStore {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.updateState({ connected: false, hostOnline: false, nativeProjection: null });
     this.relayClient?.dispose();
     this.relayClient = null;
     this.listeners.clear();

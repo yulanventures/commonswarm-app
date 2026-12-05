@@ -14,11 +14,14 @@ import {
 } from "../kit/index.ts";
 import {
   pinVerifiedLocalHostIdentity,
+  localHostDiagnostic,
+  type DesktopLocalHostStatusSnapshot,
   type DesktopOnboardingBridgeLike,
 } from "./desktop-onboarding.ts";
 
 export interface LocalHostSetupDialogProps {
   readonly open: boolean;
+  readonly status?: DesktopLocalHostStatusSnapshot | null;
   readonly onClose: () => void;
   readonly bridge: DesktopOnboardingBridgeLike;
   readonly apiUrl: string;
@@ -40,6 +43,7 @@ function claimOf(pinned: PinnedAccountContext): DesktopAuthoritativeClaim {
 export function LocalHostSetupDialog({
   open,
   onClose,
+  status,
   bridge,
   apiUrl,
   pinActiveContext,
@@ -50,6 +54,8 @@ export function LocalHostSetupDialog({
   const [hostLabel, setHostLabel] = useState("This Mac");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reconnect = Boolean(status?.deviceId && status.ownerUserId && status.state !== "needs_setup");
+  const action = reconnect ? "Connect this Mac" : "Set up this Mac";
   const openingRef = useRef(0);
 
   useEffect(() => {
@@ -76,7 +82,7 @@ export function LocalHostSetupDialog({
     try {
       const setupRes = await bridge.setupLocalHost({
         context: claimOf(pinned),
-        ...(hostLabel.trim() ? { label: hostLabel.trim() } : {}),
+        ...(!reconnect && hostLabel.trim() ? { label: hostLabel.trim() } : {}),
       });
       if (openingRef.current !== token) return;
       if (!pinned.isCurrent()) {
@@ -114,7 +120,7 @@ export function LocalHostSetupDialog({
     <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
       <DialogPopup data-local-host-setup-dialog="">
         <DialogHeader>
-          <DialogTitle>Set up this Mac</DialogTitle>
+          <DialogTitle>{action}</DialogTitle>
         </DialogHeader>
 
         <DialogPanel>
@@ -124,7 +130,8 @@ export function LocalHostSetupDialog({
             </p>
           ) : null}
 
-          <div data-slot="local-host-setup-form">
+          {status && localHostDiagnostic(status) && <p>{localHostDiagnostic(status)}</p>}
+          {!reconnect && <div data-slot="local-host-setup-form">
             <label data-slot="local-host-setup-field">
               <span data-slot="local-host-setup-label">Host name</span>
               <Input
@@ -135,7 +142,7 @@ export function LocalHostSetupDialog({
                 onChange={(e) => setHostLabel(e.target.value)}
               />
             </label>
-          </div>
+          </div>}
         </DialogPanel>
 
         <DialogFooter>
@@ -149,7 +156,7 @@ export function LocalHostSetupDialog({
             data-local-host-confirm=""
             onClick={() => void handleConfirmSetup()}
           >
-            {busy ? "Setting up…" : "Set up this Mac"}
+            {busy ? (reconnect ? "Connecting…" : "Setting up…") : action}
           </Button>
         </DialogFooter>
       </DialogPopup>

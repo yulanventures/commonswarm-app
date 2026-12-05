@@ -1721,3 +1721,62 @@ a[data-slot="agent-pr-chip"]:focus-visible {
     justify-content: center;
   }
 }
+
+[data-slot="agent-prompt-placeholder"] {
+  padding: 10px 14px 6px;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-base);
+  line-height: var(--cs-text-base--line-height);
+}
+
+.native-thread-timeline {
+  display: grid;
+  gap: 1rem;
+  padding-block: .5rem;
+}
+
+.native-thread-timeline [data-user-message-bubble] {
+  background: var(--cs-color-surface-raised, var(--card));
+  border: 1px solid var(--border);
+}
+
+.native-thread-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.native-thread-panel pre, .native-thread-timeline pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.native-thread-changes {
+  flex: 1;
+  min-height: 0;
+  --code-background: var(--background);
+  --code-foreground: var(--foreground);
+}
+
+.native-thread-timeline [data-user-message-fade] {
+  mask-image: linear-gradient(to bottom, black calc(100% - 1.75rem), transparent);
+}
+
+.native-message-copy {
+  color: var(--muted-foreground);
+  opacity: 0;
+  padding: 3px;
+}
+
+.native-thread-timeline article:hover .native-message-copy,
+.native-message-copy:focus-visible {
+  opacity: 1;
+}
+
+.native-thread-changes diffs-container {
+  overflow: clip;
+  border: 0;
+  border-radius: 0;
+  background: var(--code-background);
+  color: var(--code-foreground);
+}

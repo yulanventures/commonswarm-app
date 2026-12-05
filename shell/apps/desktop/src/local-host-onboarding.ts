@@ -718,7 +718,7 @@ export async function setupEmbeddedLocalHost(
       "This Mac's local host is already enrolled under a different account.",
     );
   }
-  const pairingExisting = Boolean(existingEnrollment && initialStatus.state === "running" && options.pairDesktop);
+  const pairingExisting = Boolean(existingEnrollment && options.pairDesktop);
   const label = ((pairingExisting ? existingEnrollment?.label : options.label?.trim()) ||
     existingEnrollment?.label || hostname() || "This Mac").slice(0, 80);
 
@@ -742,7 +742,7 @@ export async function setupEmbeddedLocalHost(
 
   let identity = readHostIdentityFile(paths);
   if (!identity) {
-    if (pairingExisting) throw new LocalHostOnboardingError("identity_missing", "Local host identity is missing.");
+    if (existingEnrollment) throw new LocalHostOnboardingError("identity_missing", "Local host identity is missing.");
     identity = generateHostDeviceIdentity({ deviceGeneration: 1 });
     writeHostIdentityFile(paths, identity);
   }
@@ -781,6 +781,10 @@ export async function setupEmbeddedLocalHost(
     typeof cloudDevice?.identity_pubkey_ed25519 === "string" ? cloudDevice.identity_pubkey_ed25519 : "";
   const cloudGeneration =
     typeof cloudDevice?.device_generation === "number" ? cloudDevice.device_generation : identity.deviceGeneration;
+  if (pairingExisting && (cloudDevice?.device_generation !== identity.deviceGeneration ||
+      existingEnrollment?.device_generation !== identity.deviceGeneration || existingEnrollment.device_id !== identity.deviceId)) {
+    throw new LocalHostOnboardingError("device_generation_mismatch", "Local enrollment no longer matches this host generation.");
+  }
   const cloudLabel = typeof cloudDevice?.label === "string" && cloudDevice.label.trim() ? cloudDevice.label.trim() : label;
 
   if (cloudDeviceId !== identity.deviceId.toLowerCase()) {

@@ -1,6 +1,6 @@
 import { parseOwnerControlKeyRow, resolveControlKeyScope, type AgentThreadStoreState } from "../../../packages/session-client/src/index.ts";
 import { BookOpenIcon, CircleDotIcon, FileTextIcon, UsersIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
 import {
   EMPTY_SCOPED_WORKSPACE_OVERLAY,
@@ -38,7 +38,6 @@ import {
   type LaunchAndBindAgentSubmitInput,
 } from "./agent-dm/LaunchHostThreadDialog.tsx";
 import {
-  AgentThreadView,
   EMPTY_OWNER_HOST_DIRECTORY,
   OwnerSessionRegistry,
   fetchOwnerHostDirectoryResult,
@@ -63,18 +62,21 @@ import { AddAgentDialog } from "./agents/AddAgentDialog.tsx";
 import type { LocalAcpAgentKind } from "./agents/acp-onboarding.ts";
 import {
   detectDesktopOnboardingBridge,
+  localHostDiagnostic,
+  localProjectActions,
   shouldAutoOpenLocalHostOnboarding,
   type DesktopLocalHostStatusSnapshot,
 } from "./agents/desktop-onboarding.ts";
 import { LocalHostSetupDialog } from "./agents/LocalHostSetupDialog.tsx";
 import { AgentsView } from "./agents/AgentsView.tsx";
+import { supportsProjectProviders } from "./agents/desktop-onboarding.ts";
 import { SettingsView } from "./settings/SettingsView.tsx";
 import type { HostPairingControls } from "./settings/HostPairingSection.tsx";
 import { ListsAccessDialog } from "./components/ListsAccessDialog.tsx";
 import { WaitingView } from "./waiting/WaitingView.tsx";
 import { Button, KitProvider } from "./kit/index.ts";
 import { UpdateNotice } from "./shell/UpdateNotice.tsx";
-import { AppUpdatesProvider, useHasAppUpdatesProvider } from "./shell/AppUpdatesContext.tsx";
+import { AppUpdatesProvider, ProviderUsageTarget, useHasAppUpdatesProvider } from "./shell/AppUpdatesContext.tsx";
 import type { ShellActions } from "./shell/actions.ts";
 import { ChannelLeadControl } from "./shell/ChannelLeadControl.tsx";
 import { AppShell } from "./shell/AppShell.tsx";
@@ -103,6 +105,8 @@ const EMPTY_REGISTRY_GET = () => EMPTY_REGISTRY_SNAPSHOT;
 export interface AppProps {
   readonly bootstrap: WebShellBootstrapResult;
 }
+
+const AgentThreadView = lazy(() => import("./agent-dm/AgentThreadView.tsx").then(module => ({ default: module.AgentThreadView })));
 
 export function App({ bootstrap }: AppProps) {
   const runtime = bootstrap.status === "ready" ? bootstrap.runtime : null;
@@ -1676,6 +1680,38 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   const isDesktopShell = typeof window !== "undefined" && "commonswarmDesktop" in window;
   const hasLocalControlKey = !registrySnapshot.localControlKeyLoaded || registrySnapshot.localControlKey !== null;
 
+  const providerContext = runtime.accounts.pinContext();
+  const localSettingsDevice = registrySnapshot.devices.find(device =>
+    device.deviceId === embeddedDeviceId && device.deviceGeneration === localHostStatus?.deviceGeneration);
+  const projectActions = localProjectActions(desktopOnboardingBridge, providerContext, localSettingsDevice);
+  const settingsStore = localSettingsDevice && sessionRegistry?.getHostShellStore(localSettingsDevice.deviceId);
+  const localProjectId = useSyncExternalStore(settingsStore?.subscribe ?? NOOP_SUBSCRIBE,
+    () => settingsStore?.getSnapshot().projects[0]?.projectId);
+  const usageLogin = providerContext?.loginId;
+  const usageWorkspace = providerContext?.workspaceId;
+  const usageGeneration = providerContext?.viewGeneration;
+  const deviceGeneration = localSettingsDevice?.deviceGeneration;
+  const pairedOwner = localHostStatus?.state === "running" && localHostStatus?.mode === "embedded" &&
+    localHostStatus.ownerUserId === state.activeAccount?.userId && usageWorkspace === state.activeWorkspaceId;
+  const usageTarget = useMemo(() => pairedOwner && usageLogin && usageWorkspace && usageGeneration !== undefined &&
+    embeddedDeviceId && deviceGeneration && localProjectId ? {
+      context: { loginId: usageLogin, workspaceId: usageWorkspace, viewGeneration: usageGeneration },
+      deviceId: embeddedDeviceId, deviceGeneration, projectId: localProjectId,
+    } : null, [pairedOwner, usageLogin, usageWorkspace, usageGeneration, embeddedDeviceId, deviceGeneration, localProjectId]);
+  const probeSettingsHost = useCallback(async () => {
+    if (!settingsStore) throw new Error("Local host is unavailable.");
+    const { ack } = await settingsStore.readOrchestration("server.probe");
+    const result = ack.result as { serverTime?: unknown } | undefined;
+    return typeof result?.serverTime === "string" ? { serverTime: result.serverTime } : {};
+  }, [settingsStore]);
+  const providerSettings = settingsStore && providerContext?.workspaceId && providerContext.isCurrent(state.activeWorkspaceId) &&
+    supportsProjectProviders(desktopOnboardingBridge) && localSettingsDevice && localHostStatus?.mode === "embedded"
+    ? {
+      bridge: desktopOnboardingBridge, probeHost: probeSettingsHost,
+      context: { loginId: providerContext.loginId, workspaceId: providerContext.workspaceId, viewGeneration: providerContext.viewGeneration },
+      deviceId: localSettingsDevice.deviceId, deviceGeneration: localSettingsDevice.deviceGeneration, deviceLabel: localSettingsDevice.label,
+      projects: settingsStore.getSnapshot().projects,
+    } : undefined;
   const hostPairingControls = useMemo<HostPairingControls | null>(() => {
     if (!sessionRegistry) return null;
     const clientKind = isDesktopShell ? "desktop" : "web";
@@ -1804,7 +1840,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   );
 
   return (
-    <>
+    <ProviderUsageTarget.Provider value={usageTarget}>
       <AppShell
         state={state}
         actions={actions}
@@ -1877,7 +1913,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             </div>
           ) : state.section === "roster" && state.listsLoaded && state.activeWorkspaceId ? (
             <div data-slot="roster-header-actions">
-              {desktopOnboardingBridge && localHostStatus?.mode === "embedded" && localHostStatus.engineBundled ? (
+              {desktopOnboardingBridge && localHostStatus?.mode === "embedded" && localHostStatus.engineBundled && !localHostDiagnostic(localHostStatus) ? (
                 <Button
                   tone="primary"
                   size="sm"
@@ -1932,29 +1968,31 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
 
         {state.section === "channels" ? (
           agentDmRoute.kind === "owner_bound" && boundAgentStore ? (
-            <AgentThreadView
-              key={`${contextKey}:${agentDmRoute.binding.bindingId}`}
-              store={boundAgentStore}
-              hostShellStore={activeHostShellStore}
-              agent={agentDmRoute.agent}
-              device={agentDmRoute.device}
-              hostSasFingerprint={
-                registrySnapshot.pinnedHostFingerprints[agentDmRoute.binding.deviceId.toLowerCase()] ?? null
-              }
-              hasLocalControlKey={hasLocalControlKey}
-              onOpenPairing={openHostPairing}
-              brainTopics={workspaceBaseBrainTopics}
-              onOpenBrainTopic={openBrainTopicFromOutsideChannel}
-              requestedHostThreadId={
-                pendingHostThreadTarget &&
-                pendingHostThreadTarget.contextKey === contextKey &&
-                pendingHostThreadTarget.deviceId === agentDmRoute.binding.deviceId.toLowerCase()
-                  ? pendingHostThreadTarget.threadId
-                  : null
-              }
-              onConsumeRequestedHostThread={() => setPendingHostThreadTarget(null)}
-              asyncFallback={chatView}
-            />
+            <Suspense fallback={<p role="status">Opening thread…</p>}>
+              <AgentThreadView
+                key={`${contextKey}:${agentDmRoute.binding.bindingId}`}
+                store={boundAgentStore}
+                hostShellStore={activeHostShellStore}
+                agent={agentDmRoute.agent}
+                device={agentDmRoute.device}
+                hostSasFingerprint={
+                  registrySnapshot.pinnedHostFingerprints[agentDmRoute.binding.deviceId.toLowerCase()] ?? null
+                }
+                hasLocalControlKey={hasLocalControlKey}
+                onOpenPairing={openHostPairing}
+                brainTopics={workspaceBaseBrainTopics}
+                onOpenBrainTopic={openBrainTopicFromOutsideChannel}
+                requestedHostThreadId={
+                  pendingHostThreadTarget &&
+                  pendingHostThreadTarget.contextKey === contextKey &&
+                  pendingHostThreadTarget.deviceId === agentDmRoute.binding.deviceId.toLowerCase()
+                    ? pendingHostThreadTarget.threadId
+                    : null
+                }
+                onConsumeRequestedHostThread={() => setPendingHostThreadTarget(null)}
+                asyncFallback={chatView}
+              />
+            </Suspense>
           ) : (
             chatView
           )
@@ -2002,6 +2040,9 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             onReload={() => runtime.controller.refreshPeople()}
             workspaceName={state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null}
             onBeginRemoval={(id) => runtime.controller.beginAgentRemoval(id)}
+            localHost={localHostStatus}
+            onConnectLocalHost={sessionRegistry ? () => void openLocalAgent() : undefined}
+            localProjects={projectActions}
             hostDevices={registrySnapshot.devices}
             agentBindings={registrySnapshot.bindings}
             hostFingerprints={registrySnapshot.hostFingerprints}
@@ -2215,6 +2256,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
               }
             }}
             {...(onAddAccount ? { onAddAccount } : {})}
+            providerSettings={providerSettings}
             hostPairing={hostPairingControls}
           />
         ) : null}
@@ -2247,6 +2289,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             setLocalHostSetupOpen(false);
             setLocalHostSetupDismissed(true);
           }}
+          status={localHostStatus}
           bridge={desktopOnboardingBridge}
           apiUrl={runtime.config.apiUrl}
           pinActiveContext={() => runtime.accounts.pinContext()}
@@ -2264,18 +2307,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
 
       {sessionRegistry ? (
         <LaunchHostThreadDialog
-          {...(localDialogDevice && desktopOnboardingBridge?.pickLocalProject ? {
-            onPickProject: async () => {
-              const pinned = runtime.accounts.pinContext();
-              if (!pinned || !state.activeWorkspaceId || !pinned.isCurrent(state.activeWorkspaceId)) throw new Error("Workspace changed.");
-              const result = await desktopOnboardingBridge.pickLocalProject!({
-                context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
-                deviceId: localDialogDevice.deviceId,
-              });
-              if (!result.ok) throw new Error(result.error.message);
-              return result.data;
-            },
-          } : {})}
+          onPickProject={projectActions && projectActions.deviceId === localDialogDevice?.deviceId ? projectActions.pick : undefined}
           workspaceName={openWorkspace?.name ?? state.activeWorkspaceId ?? ""}
           channels={state.channels.filter((channel) => canManageChannelForViewer({
             channel, viewerUserId: state.activeAccount?.userId ?? null, viewerRole: launchViewerRole,
@@ -2350,6 +2382,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         onSelectFeed={actions.selectFeed}
         onOpenTodo={(todoId) => void runtime.controller.readTodoDetail(todoId)}
       />
-    </>
+    </ProviderUsageTarget.Provider>
   );
 }

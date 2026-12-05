@@ -21,8 +21,13 @@ const CHANNELS = Object.freeze({
   SESSION_SEND: "commonswarm:session:send",
   SESSION_CLOSE: "commonswarm:session:close",
   HOST_GET_STATUS: "commonswarm:host:getStatus",
+  HOST_READ_PROVIDER_USAGE: "commonswarm:host:readProviderUsage",
+  HOST_OPEN_PROJECT_PROVIDERS: "commonswarm:host:openProjectProviders",
+  HOST_CLOSE_PROJECT_PROVIDERS: "commonswarm:host:closeProjectProviders",
+  HOST_SET_PROJECT_PROVIDER: "commonswarm:host:setProjectProvider",
   HOST_ENABLE_PROVIDER: "commonswarm:host:enableProvider",
   HOST_DETECT_PROVIDERS: "commonswarm:host:detectProviders",
+  HOST_CLOSE_PROJECT: "commonswarm:host:closeProject",
   HOST_PICK_PROJECT: "commonswarm:host:pickProject",
   HOST_SETUP_LOCAL: "commonswarm:host:setupLocal",
   HOST_PAIR_LOCAL: "commonswarm:host:pairLocal",
@@ -71,8 +76,18 @@ function buildBridge(ipcRenderer) {
       ipcRenderer.on(HOST_STATUS_CHANGED_EVENT, wrapped);
       return () => ipcRenderer.removeListener(HOST_STATUS_CHANGED_EVENT, wrapped);
     },
+    readProviderUsage: (input) => ipcRenderer.invoke(CHANNELS.HOST_READ_PROVIDER_USAGE, input),
+    openProjectProviders: (input) => ipcRenderer.invoke(CHANNELS.HOST_OPEN_PROJECT_PROVIDERS, input),
+    closeProjectProviders: (input) => ipcRenderer.invoke(CHANNELS.HOST_CLOSE_PROJECT_PROVIDERS, input),
+    setProjectProvider: (input) => ipcRenderer.invoke(CHANNELS.HOST_SET_PROJECT_PROVIDER, input),
+    onProjectProviders: (listener) => {
+      const wrapped = (_event, data) => listener(data);
+      ipcRenderer.on("commonswarm:event:projectProviders", wrapped);
+      return () => ipcRenderer.removeListener("commonswarm:event:projectProviders", wrapped);
+    },
     enableLocalProvider: (input) => ipcRenderer.invoke(CHANNELS.HOST_ENABLE_PROVIDER, input),
     detectLocalProviders: () => ipcRenderer.invoke(CHANNELS.HOST_DETECT_PROVIDERS),
+    closeLocalProject: (input) => ipcRenderer.invoke(CHANNELS.HOST_CLOSE_PROJECT, input),
     pickLocalProject: (input) => ipcRenderer.invoke(CHANNELS.HOST_PICK_PROJECT, input),
     setupLocalHost: (input) => ipcRenderer.invoke(CHANNELS.HOST_SETUP_LOCAL, input),
     pairLocalHost: (input) => ipcRenderer.invoke(CHANNELS.HOST_PAIR_LOCAL, input),

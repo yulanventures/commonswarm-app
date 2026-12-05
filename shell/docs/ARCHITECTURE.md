@@ -232,3 +232,94 @@ The first executable milestone is a native route rendering a real local thread w
 config, one live subscription and a signed send. The next milestone repeats those operations
 after a disconnect and on a second paired machine. These are prerequisites for replacing the
 current thread route.
+
+### Project provider settings
+
+**An engine project belongs to the enrolled device owner.** Host enrollment records
+the owner, device ID and generation. The native folder picker grants access to a
+project for that same identity. A device-scoped thread launch checks the project
+root. The subsequent seat binding assigns the thread to a CommonSwarm workspace.
+A project may therefore be used from multiple workspaces of its verified local
+owner. Workspace membership or ownership by itself grants no provider-settings access.
+
+Desktop pins the active account and workspace view before opening a project.
+Only the authenticated local owner socket accepts the config subscription.
+The broker checks the owner, current device generation and installation key.
+Both read and write paths use `authorizeDesktopProviderProject` against the
+same persisted enrollment, approved key, current root policy, and provider
+allowlist. An empty root policy falls back to the verified native folder grant
+or the embedded workspace directory. Each snapshot rechecks the current engine
+project root and authority before delivery on the requesting socket.
+
+A write requires the live read session for that exact project, directory,
+installation key and view. Workspace switches close the session. Selecting
+another authorized project requires a new session. Main constructs one project
+override after rechecking authority, and uses a separate Desktop owner settings
+connection to submit it. The broker keeps its orchestration-only credential.
+The renderer can read device configuration summaries. Executable paths,
+environment values, secret references, direct endpoints, and engine credentials
+stay on the host.
+
+The renderer supplies the pinned RPC session interface and RPC client with this
+transport. It decodes initial config and subsequent snapshots using the native
+server config schema. The current source fork reuses the provider list, detail
+layout, status presentation, override inheritance and reset controls. The complete
+upstream settings route and thread route are separate integration work.
+
+On a machine with the pinned engine, build the capture entry and run the rendered
+integration test. Setting `CS_TEST_PROVIDER_SCREENSHOT` also captures the live
+provider settings view.
+
+```sh
+pnpm --dir shell --filter @commonswarm/shell-web run build:capture
+TMPDIR=/private/tmp CS_TEST_ENGINE_DIR=/Applications/CommonSwarm.app/Contents/Resources/engine \
+  node --import tsx --test shell/tests/native-provider-settings.test.ts
+```
+
+### Bound thread RPC sessions
+
+The native thread client opens a session against one agent seat. Each request
+signs the workspace, project and thread together with the device generation,
+binding epoch and installation key. The broker checks current enrollment and
+canonical roots on both transports. Relayed requests also require the binding
+and key in the current producer ticket. A disconnected client opens a new RPC
+session and gets a fresh snapshot.
+
+The client offers projected configuration, thread snapshots and events, and
+composer commands. The host verifies the selected thread before writing, clamps
+its runtime mode and resolves attachment references through the binding. Config
+reads and probes refresh the redacted project snapshot. The settings panel owns
+project override writes. This transport checkpoint precedes the native thread
+route mount.
+
+The following test runs the bundled engine and Codex CLI against a local model
+endpoint that holds a turn open. It exercises the signed owner socket and a
+loopback instance of the relay, including cancellation and reconnect.
+
+```sh
+npm --prefix services/host-relay ci
+TMPDIR=/private/tmp CS_TEST_ENGINE_DIR=/Applications/CommonSwarm.app/Contents/Resources/engine \
+  node --import tsx --test --test-name-pattern='native bound client' shell/tests/host-device-shell-store.test.ts
+```
+
+### Composer entry
+
+A correlated seat hello advertises native thread sessions. The owner thread
+opens the signed RPC session for its current binding and closes it on a route,
+connection or binding change. Older hosts keep their existing command path.
+The renderer gets enabled provider instances and model names from the bound
+project. Each selection and text command uses the pinned RPC schema. Queued
+runs reference their text by user message ID. Attachments continue through the
+broker's verified upload path, and offline drafts keep the existing send queue.
+
+The production composer uses a scoped fork of the pinned Tiptap literal-text
+editor and primary action. Source blob IDs are recorded in `UPSTREAM_PIN.json`.
+The application still mounts `AgentThreadView` and `AgentComposer`. Integrating
+the complete upstream route also requires its scoped shell subscription and
+atom registry. The project provider panel keeps the project-only write shape.
+
+To reproduce the renderer evidence, build the web capture entry and run the
+bound-client integration test with `CS_TEST_THREAD_SCREENSHOTS` set to an output
+directory. The fixtures render the production thread component in Chromium
+with seeded workspace chrome. Its command port uses the actual signed store,
+broker and bundled engine on local and relayed sessions.

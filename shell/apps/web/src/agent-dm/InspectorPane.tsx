@@ -137,7 +137,7 @@ function InspectorSection({
 
 function CheckpointRow({ checkpoint }: { readonly checkpoint: ThreadCheckpointSummary }) {
   const [expanded, setExpanded] = useState(false);
-  const label = checkpoint.runOrdinal ? `Run #${checkpoint.runOrdinal}` : checkpoint.id.slice(0, 8);
+  const label = checkpoint.runOrdinal != null ? `Run #${checkpoint.runOrdinal}` : "Checkpoint";
   return (
     <li data-slot="agent-checkpoint-item">
       <button
@@ -155,7 +155,7 @@ function CheckpointRow({ checkpoint }: { readonly checkpoint: ThreadCheckpointSu
         ) : (
           <HistoryIcon className="size-3 shrink-0 text-ink-muted" aria-hidden="true" />
         )}
-        <span data-slot="agent-checkpoint-label">{label}</span>
+        <span data-slot="agent-checkpoint-label" title={checkpoint.id}>{label}</span>
         <StatusPill tone={checkpointTone(checkpoint.status)}>{checkpoint.status}</StatusPill>
         <span data-slot="agent-checkpoint-meta">
           {checkpoint.fileCount} {checkpoint.fileCount === 1 ? "file" : "files"}

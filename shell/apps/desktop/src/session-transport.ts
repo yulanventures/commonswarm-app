@@ -1479,6 +1479,7 @@ export class DesktopSessionTransportManager {
           binding_id: frameBindingId,
           binding_epoch: frameBindingEpoch,
           ...(typeof frame.engine_seq === "number" ? { engine_seq: frame.engine_seq } : {}),
+          ...(frame.native_thread_session === true ? { native_thread_session: true } : {}),
           ...(typeof frame.broker_time_ms === "number" ? { broker_time_ms: frame.broker_time_ms } : {}),
           ...(typeof frame.timestamp === "string" ? { timestamp: frame.timestamp } : {}),
           ...(helloId !== undefined ? { hello_id: helloId, request_id: helloId } : {}),

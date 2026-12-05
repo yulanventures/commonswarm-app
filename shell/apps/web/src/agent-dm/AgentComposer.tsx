@@ -1,10 +1,7 @@
 import {
-  ArrowUpIcon,
-  CornerDownRightIcon,
   ChevronDownIcon,
   ShieldIcon,
   ImagePlusIcon,
-  SquareIcon,
   XIcon,
 } from "lucide-react";
 import {
@@ -14,7 +11,6 @@ import {
   useState,
   type ClipboardEvent,
   type DragEvent,
-  type KeyboardEvent,
 } from "react";
 import { isBlankWhitespace } from "../../../../packages/contracts/src/index.ts";
 import type {
@@ -29,6 +25,7 @@ import type {
   RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
 import {
+  SharedTooltipProvider, TooltipProvider, isMacPlatform,
   Button, ComposerControl, ComposerControlIcon, ComposerSurface, Input,
   Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger,
 } from "../kit/index.ts";
@@ -40,6 +37,10 @@ import {
   type InteractionMode,
 } from "./model.ts";
 
+import { ComposerPromptEditorTiptap } from "./native/ComposerPromptEditorTiptap.tsx";
+import { ComposerPrimaryActions } from "./native/ComposerPrimaryActions.tsx";
+import { resolveComposerDispatchMode } from "./native/composer-dispatch.ts";
+
 export type StagedOwnerDmImage = HostComposerStagedImage;
 
 export interface AgentComposerProps {
@@ -49,8 +50,10 @@ export interface AgentComposerProps {
   readonly runState: RunState;
   readonly isLive: boolean;
   readonly isOfflineBound: boolean;
+  readonly attachmentsAvailable: boolean;
   readonly modelSelection: ModelSelection | null;
   readonly device: HostDeviceDescriptor | null;
+  readonly projectCatalog?: Readonly<Record<string, readonly string[]>>;
   readonly hostThreads?: readonly HostThreadSummary[];
   readonly hostProjects?: readonly HostProjectSummary[];
   readonly queuedTurns: readonly QueuedTurn[];
@@ -69,6 +72,7 @@ export interface AgentComposerProps {
   readonly onCancelQueuedTurn: (queueId: string) => Promise<void>;
   readonly onEditQueuedTurn?: ((queueId: string, text: string) => Promise<void>) | null;
   readonly onPromoteQueuedTurn?: ((queueId: string) => Promise<void>) | null;
+  readonly activeRunId?: string | null;
   readonly hasActiveRun?: boolean;
   readonly onSwitchProvider: (selection: ModelSelection) => Promise<void>;
   readonly onUploadImage: (bytes: Uint8Array, fileName?: string) => Promise<OwnerDmImageUploadResult>;
@@ -129,7 +133,7 @@ function SettingMenu<T extends string>({ label, value, options, onSelect }: {
       </MenuSubTrigger>
       <MenuSubPopup>
         <MenuRadioGroup value={value} onValueChange={onSelect}>
-          {options.map((option) => <MenuRadioItem key={option} value={option}>{option}</MenuRadioItem>)}
+          {options.map((option) => <MenuRadioItem closeOnClick key={option} value={option}>{option}</MenuRadioItem>)}
         </MenuRadioGroup>
       </MenuSubPopup>
     </MenuSub>
@@ -142,8 +146,10 @@ export function AgentComposer({
   runState,
   isLive,
   isOfflineBound,
+  attachmentsAvailable,
   modelSelection,
   device,
+  projectCatalog,
   hostThreads,
   hostProjects,
   queuedTurns,
@@ -160,6 +166,7 @@ export function AgentComposer({
   onEditQueuedTurn = null,
   onPromoteQueuedTurn = null,
   hasActiveRun = false,
+  activeRunId = null,
   onSwitchProvider,
   onUploadImage,
 }: AgentComposerProps) {
@@ -178,7 +185,7 @@ export function AgentComposer({
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const fieldRef = useRef<HTMLTextAreaElement>(null);
+  const fieldRef = useRef<{ focus(): void }>(null);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
   const activeDestKeyRef = useRef(destinationKey);
@@ -244,8 +251,8 @@ export function AgentComposer({
   };
 
   const catalog = useMemo(
-    () => buildProviderSwitcherCatalog(modelSelection, device, { hostThreads, hostProjects }),
-    [modelSelection, device, hostThreads, hostProjects],
+    () => buildProviderSwitcherCatalog(modelSelection, device, { hostThreads, hostProjects, projectCatalog }),
+    [modelSelection, device, hostThreads, hostProjects, projectCatalog],
   );
   const providerModels = catalog.modelsByProvider[catalog.activeProvider] ?? [];
 
@@ -258,6 +265,10 @@ export function AgentComposer({
 
   async function uploadFiles(files: readonly File[]) {
     if (files.length === 0) return;
+    if (!attachmentsAvailable) {
+      setError("Image attachments are unavailable on this thread.");
+      return;
+    }
     const uploadDestKey = activeDestKeyRef.current;
     if (!isLive) {
       setError("Host offline. Images require a live connection.");
@@ -424,20 +435,22 @@ export function AgentComposer({
     }
   }
 
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter") return;
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Enter") return false;
     if (event.metaKey || event.ctrlKey) {
       event.preventDefault();
-      void submitTurn("send");
-      return;
+      void submitTurn(isLive && isRunning && hasActiveRun && !stagedImages.length ? "steer" : "send");
+      return true;
     }
     if (!event.shiftKey && !coarsePointer()) {
       event.preventDefault();
       void submitTurn("send");
+      return true;
     }
+    return false;
   };
 
-  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+  const onPaste = (event: ClipboardEvent<HTMLDivElement>) => {
     const files = filesFromTransfer(event.clipboardData);
     if (files.length === 0) return;
     event.preventDefault();
@@ -615,16 +628,14 @@ export function AgentComposer({
             </div>
           ) : null}
 
-          <textarea
-            ref={fieldRef}
-            data-slot="composer-input"
-            data-destination-key={destinationKey}
-            aria-label={`Message ${agentName}`}
+          <ComposerPromptEditorTiptap
+            editorRef={fieldRef}
+            draftKey={destinationKey}
+            ariaLabel={`Message ${agentName}`}
             placeholder={isOfflineBound ? `Queue message for ${agentName}` : `Message ${agentName}`}
-            rows={2}
             value={draft}
             disabled={sending}
-            onChange={(event) => updateDraft(destinationKey, event.currentTarget.value)}
+            onChange={value => updateDraft(destinationKey, value)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
           />
@@ -649,7 +660,8 @@ export function AgentComposer({
                 iconOnly
                 type="button"
                 aria-label="Attach image"
-                disabled={!isLive || uploadingLabel !== null || sending}
+                title={attachmentsAvailable ? "Attach image" : "Image attachments are unavailable on this thread"}
+                disabled={!attachmentsAvailable || !isLive || uploadingLabel !== null || sending}
                 data-agent-image-picker=""
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -699,52 +711,36 @@ export function AgentComposer({
                 </MenuTrigger>
                 <MenuPopup align="start" side="top" aria-label="Permissions">
                   <MenuRadioGroup value={catalog.activeRuntimeMode} onValueChange={(runtimeMode) => void applyModelChange({ runtimeMode })}>
-                    {catalog.runtimeModes.map((mode) => <MenuRadioItem key={mode} value={mode}>{modeLabels[mode]}</MenuRadioItem>)}
+                    {catalog.runtimeModes.map((mode) => <MenuRadioItem closeOnClick key={mode} value={mode}>{modeLabels[mode]}</MenuRadioItem>)}
                   </MenuRadioGroup>
                 </MenuPopup>
               </Menu>
             </div>
 
             <div data-slot="agent-composer-actions">
-              {isLive && isRunning ? (
-                <>
-                  <Button
-                    tone="secondary"
-                    size="xs"
-                    type="button"
-                    disabled={interrupting}
-                    data-agent-interrupt=""
-                    onClick={() => void handleInterrupt()}
-                  >
-                    <SquareIcon className="size-3" aria-hidden="true" />
-                    Stop
-                  </Button>
-                  <Button
-                    tone="secondary"
-                    size="xs"
-                    type="button"
-                    disabled={blank || sending || stagedImages.length > 0}
-                    data-agent-steer=""
-                    onClick={() => void submitTurn("steer")}
-                  >
-                    <CornerDownRightIcon className="size-3.5" aria-hidden="true" />
-                    Steer
-                  </Button>
-                </>
-              ) : null}
-
-              <Button
-                tone="primary"
-                size="xs"
-                type="button"
-                disabled={!canSubmit}
-                data-agent-send=""
-                aria-label={isOfflineBound ? "Queue message" : "Send message"}
-                onClick={() => void submitTurn("send")}
-              >
-                <ArrowUpIcon className="size-3.5" aria-hidden="true" />
-                {isOfflineBound ? "Queue" : isRunning ? "Queue" : "Send"}
-              </Button>
+              <TooltipProvider>
+                <SharedTooltipProvider>
+                  <ComposerPrimaryActions
+                    canOperateThread={(isLive || isOfflineBound) && !interrupting}
+                    isRunning={isLive && isRunning}
+                    canInterrupt={isLive && isRunning && hasActiveRun}
+                    runId={activeRunId}
+                    canSteer={hasActiveRun && stagedImages.length === 0}
+                    hasSendableContent={!blank || stagedImages.length > 0}
+                    isSendBusy={sending || uploadingLabel !== null}
+                    offline={isOfflineBound}
+                    onSubmitMessage={(event) => {
+                      const mode = resolveComposerDispatchMode({
+                        running: isLive && isRunning, activeTurnDefault: "queue",
+                        canSteer: hasActiveRun && stagedImages.length === 0,
+                        alternateModifier: isMacPlatform(navigator.platform) ? event.metaKey : event.ctrlKey,
+                      });
+                      void submitTurn(mode === "steer" ? "steer" : "send");
+                    }}
+                    onInterrupt={() => void handleInterrupt()}
+                  />
+                </SharedTooltipProvider>
+              </TooltipProvider>
             </div>
           </div>
           </ComposerSurface.Main>

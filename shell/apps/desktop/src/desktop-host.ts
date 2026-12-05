@@ -13,9 +13,14 @@
  * - Sign-out and sign-out-all wipe credential slots, stop active loopback listeners,
  *   disconnect transport, and clear the Electron HTTP/storage cache partition.
  */
+import type { BrokerProviderUsageSnapshot } from "../../../../src/host/engine-adapter/provider-usage-types.js";
+import type { ProjectProviderEvent } from "../../../packages/contracts/src/project-providers.ts";
+import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "../../../../src/host/broker/desktop-provider-access.js";
+import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
+import { setProjectProviderOverride } from "../../../../src/host/engine-adapter/project-provider-config.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { openLocalProject } from "../../../../src/host/engine-adapter/local-project.js";
+import { openLocalProject, readLocalEngineProjects } from "../../../../src/host/engine-adapter/local-project.js";
 import { enableLocalProjectProvider } from "../../../../src/host/engine-adapter/local-provider-settings.js";
 import { readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
 import { resolveHostStatePaths } from "../../../../src/host/cli/state.js";
@@ -158,6 +163,7 @@ export interface DesktopHostOptions {
   readonly openExternal: (url: string) => Promise<void> | void;
   readonly clearCachePartition?: () => Promise<void> | void;
   readonly onStateChanged?: (snapshot: DesktopAuthStateSnapshot) => void;
+  readonly onProjectProviders?: (event: ProjectProviderEvent) => void;
   readonly onSessionEvent?: (event: DesktopSessionEvent) => void;
   readonly localBrokerSocketPath?: string | null;
   readonly localBrokerTrustedUid?: number | null;
@@ -209,11 +215,17 @@ export class DesktopHost {
     readonly handle: EphemeralLoopbackHandle;
     attemptId: string | null;
   } | null = null;
+  private providerSession?: {
+    id: string; abort: AbortController; deviceId: string; deviceGeneration: number;
+    projectId: string; keyId: string | null; root: string | null; pinned: PinnedAccountContext;
+  };
+  private readonly onProjectProviders: DesktopHostOptions["onProjectProviders"];
   private readonly unsubAccounts: () => void;
 
   constructor(options: DesktopHostOptions) {
     this.config = validatePublicShellConfig(options.config, options.configOptions);
     this.trustedOrigins = new Set(options.trustedOrigins ?? [DESKTOP_APP_ORIGIN]);
+    this.onProjectProviders = options.onProjectProviders;
     this.getMainFrame = options.getMainFrame;
     this.openExternal = options.openExternal;
     this.clearCachePartition = options.clearCachePartition ?? null;
@@ -306,8 +318,157 @@ export class DesktopHost {
       nowMs: options.now,
     });
     this.unsubAccounts = this.accounts.onChange(() => {
+      this.closeProviderSession();
       this.onStateChanged?.(this.getAuthStateSnapshot());
     });
+  }
+
+  private closeProviderSession() {
+    const session = this.providerSession;
+    if (!session) return;
+    this.providerSession = undefined;
+    session.abort.abort();
+    this.onProjectProviders?.({ sessionId: session.id, closed: true });
+  }
+
+  private localProviderTarget(req: Record<string, unknown>) {
+    const context = parseAuthoritativeClaim(req.context);
+    const pinned = assertAuthoritativeState(this.accounts, context);
+    const host = this.embeddedHost;
+    const { projectId, deviceId, deviceGeneration } = req;
+    if (!context.workspaceId || typeof projectId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/.test(projectId) ||
+        projectId in Object.prototype || typeof deviceId !== "string" || typeof deviceGeneration !== "number" ||
+        !Number.isSafeInteger(deviceGeneration) || deviceGeneration < 1) {
+      throw new DesktopIpcSecurityError("invalid_payload", "Select a paired host and project.");
+    }
+    const token = host?.getOwnerAuthToken();
+    if (!host || !token) throw new Error("Select your paired local host first.");
+    const verify = async () => {
+      const status = await this.getAuthorizedLocalHostStatus(context);
+      assertPinnedContextCurrent(pinned);
+      if (status.mode !== "embedded" || status.state !== "running" || !status.installationKey ||
+          status.ownerUserId !== pinned.userId || status.deviceId !== deviceId || status.deviceGeneration !== deviceGeneration ||
+          host.getOwnerAuthToken() !== token) throw new Error("Local host authorization changed.");
+      assertDesktopProviderEnrollment(host.stateDir,
+        { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: status.installationKey.keyId });
+      return status.installationKey;
+    };
+    return { projectId, deviceId, deviceGeneration, context, pinned, host, token, verify };
+  }
+
+  private async readProviderUsage(raw: unknown) {
+    const req = assertStrictPayloadObject(raw, new Set(["context", "deviceId", "deviceGeneration", "projectId"]), "provider usage");
+    const { projectId, deviceId, deviceGeneration, pinned, host, token, verify } = this.localProviderTarget(req);
+    const key = await verify();
+    const socket = host.getVerifiedOwnerSocketPath();
+    if (!socket) throw new Error("Local host is unavailable.");
+    const client = new BrokerIpcClient(socket, { authField: "owner_auth_token", authToken: token });
+    try {
+      await client.connect();
+      const deadline = setTimeout(() => client.close(), 10_000);
+      try {
+        const owner = { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: key.keyId };
+        const snapshot = await client.call<BrokerProviderUsageSnapshot>("read_local_provider_usage", { ...owner, projectId });
+        if ((await verify()).keyId !== key.keyId || socket !== host.getVerifiedOwnerSocketPath()) throw new Error("Local pairing changed.");
+        const access = authorizeDesktopProviderProject(host.stateDir, owner, projectId, snapshot.workspaceRoot);
+        return snapshot.providers.map(({ instanceId, ...row }) => {
+          if (!access.allowedProviders.includes(row.driver) || !access.allowedProviders.includes(instanceId)) throw new Error("Provider access changed.");
+          return row;
+        });
+      } finally { clearTimeout(deadline); }
+    } finally { client.close(); }
+  }
+
+  private async projectProviderRequest(raw: unknown, open: boolean): Promise<void> {
+    const keys = ["context", "deviceId", "deviceGeneration", "projectId", "sessionId", ...(open ? [] : ["provider", "enabled"])];
+    const req = assertStrictPayloadObject(raw, new Set(keys), "project provider settings");
+    const { projectId, deviceId, deviceGeneration, context, pinned, host, token, verify } = this.localProviderTarget(req);
+    const { sessionId, provider, enabled } = req;
+    if (typeof sessionId !== "string" || !/^[a-f0-9-]{36}$/i.test(sessionId)) throw new Error("Invalid config session.");
+    if (!open) {
+      if (typeof provider !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(provider) ||
+          provider in Object.prototype || !(typeof enabled === "boolean" || enabled === null)) {
+        throw new DesktopIpcSecurityError("invalid_payload", "Select a provider and its project override.");
+      }
+      const session = this.providerSession;
+      const assertView = () => {
+        assertPinnedContextCurrent(pinned);
+        if (!session || session !== this.providerSession || session.abort.signal.aborted || session.id !== sessionId ||
+            session.deviceId !== deviceId || session.deviceGeneration !== deviceGeneration || session.projectId !== projectId ||
+            !session.root || !session.keyId || session.pinned.loginId !== context.loginId ||
+            !session.pinned.isCurrent(context.workspaceId) || host.getOwnerAuthToken() !== token) {
+          throw new DesktopIpcSecurityError("provider_session_denied", "Open this project's provider settings again.");
+        }
+        return session;
+      };
+      assertView();
+      const key = await verify();
+      assertView();
+      const authorize = (root: string) => {
+        const live = assertView();
+        if (live.keyId !== key.keyId) throw new Error("The installation key changed.");
+        const access = authorizeDesktopProviderProject(host.stateDir,
+          { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: key.keyId }, projectId, root);
+        if (live.root !== access.workspaceRoot) throw new Error("The authorized host project changed.");
+        return access.allowedProviders;
+      };
+      await host.withOwnerEngineTransport(["orchestration:read", "settings:write"],
+        transport => setProjectProviderOverride(transport, projectId, provider, enabled, authorize));
+      assertView();
+      return;
+    }
+    this.closeProviderSession();
+    const abort = new AbortController();
+    const session: NonNullable<typeof this.providerSession> = {
+      id: sessionId, abort, deviceId, deviceGeneration, projectId, pinned, keyId: null, root: null,
+    };
+    this.providerSession = session;
+    try {
+      const key = await verify();
+      abort.signal.throwIfAborted();
+      session.keyId = key.keyId;
+      const socket = host.getVerifiedOwnerSocketPath();
+      if (!socket) throw new Error("Local host socket is unavailable.");
+      const client = new BrokerIpcClient(socket, {
+        authField: "owner_auth_token", authToken: token,
+        onProjectProviders: snapshot => {
+          if (abort.signal.aborted) return;
+          if (!pinned.isCurrent(context.workspaceId) || host.getOwnerAuthToken() !== token) {
+            this.closeProviderSession();
+            return;
+          }
+          try {
+            // The policy, enrollment or folder may have changed in flight.
+            const access = authorizeDesktopProviderProject(host.stateDir,
+              { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: key.keyId }, projectId, snapshot.workspaceRoot);
+            if ((session.root !== null && session.root !== access.workspaceRoot) ||
+                snapshot.providers.some(row => !access.allowedProviders.includes(row.driver) || !access.allowedProviders.includes(row.instanceId))) {
+              this.closeProviderSession();
+              return;
+            }
+            session.root = access.workspaceRoot;
+            this.onProjectProviders?.({ sessionId, snapshot: { ...snapshot, workspaceRoot: access.workspaceRoot } });
+          } catch {
+            this.closeProviderSession();
+          }
+        },
+        onDisconnect: () => { if (!abort.signal.aborted) this.closeProviderSession(); },
+      });
+      abort.signal.addEventListener("abort", () => client.close(), { once: true });
+      await client.connect();
+      if (abort.signal.aborted) {
+        client.close();
+        return;
+      }
+      await client.call("subscribe_project_providers", {
+        projectId, deviceId, deviceGeneration, ownerUserId: pinned.userId, keyId: key.keyId,
+      });
+      abort.signal.throwIfAborted();
+      assertPinnedContextCurrent(pinned);
+    } catch (error) {
+      if (!abort.signal.aborted) this.closeProviderSession();
+      throw error;
+    }
   }
 
   async initialize(): Promise<DesktopAuthStateSnapshot> {
@@ -775,6 +936,25 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(status) };
         }
 
+        case DESKTOP_IPC_CHANNELS.HOST_READ_PROVIDER_USAGE:
+          try {
+            return { ok: true, data: await this.readProviderUsage(rawPayload) };
+          } catch {
+            throw new DesktopIpcSecurityError("provider_usage_unavailable", "Local provider information is unavailable.");
+          }
+
+        case DESKTOP_IPC_CHANNELS.HOST_OPEN_PROJECT_PROVIDERS:
+        case DESKTOP_IPC_CHANNELS.HOST_SET_PROJECT_PROVIDER: {
+          await this.projectProviderRequest(rawPayload, channel === DESKTOP_IPC_CHANNELS.HOST_OPEN_PROJECT_PROVIDERS);
+          return { ok: true, data: null };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_CLOSE_PROJECT_PROVIDERS: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["sessionId"]), "close project provider settings");
+          if (this.providerSession && this.providerSession.id === req.sessionId) this.closeProviderSession();
+          return { ok: true, data: null };
+        }
+
         case DESKTOP_IPC_CHANNELS.HOST_ENABLE_PROVIDER: {
           const req = assertStrictPayloadObject(rawPayload, new Set(["context", "deviceId", "provider", "projectId"]), "host:enableProvider");
           const context = parseAuthoritativeClaim(req.context);
@@ -835,8 +1015,35 @@ export class DesktopHost {
           };
         }
 
+        case DESKTOP_IPC_CHANNELS.HOST_CLOSE_PROJECT: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "deviceId", "deviceGeneration", "projectId"]), "host:closeProject");
+          const context = parseAuthoritativeClaim(req.context);
+          const pinned = assertAuthoritativeState(this.accounts, context);
+          const host = this.embeddedHost;
+          const token = host?.getOwnerAuthToken();
+          const status = await this.getAuthorizedLocalHostStatus(context);
+          const { deviceId, deviceGeneration, installationKey } = status;
+          if (!host || !token || !context.workspaceId || status.mode !== "embedded" || status.state !== "running" ||
+              !installationKey || !deviceId || !deviceGeneration || status.ownerUserId !== pinned.userId ||
+              deviceId !== req.deviceId || deviceGeneration !== req.deviceGeneration || typeof req.projectId !== "string") {
+            throw new DesktopIpcSecurityError("local_host_unavailable", "Select your paired local host first.");
+          }
+          const projectId = req.projectId;
+          const owner = { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: installationKey.keyId };
+          await host.withOwnerEngineTransport(["orchestration:read", "orchestration:operate"], async transport => {
+            const projects = await readLocalEngineProjects(transport);
+            const project = projects.find(p => p.id === projectId);
+            if (!project) throw new Error("This project is no longer available.");
+            assertPinnedContextCurrent(pinned);
+            if (host.getOwnerAuthToken() !== token) throw new Error("Local host restarted. Try again.");
+            authorizeDesktopProviderProject(host.stateDir, owner, projectId, project.workspaceRoot);
+            await transport.call("projects.mutate", { type: "project.update", commandId: randomUUID(), projectId, archived: true });
+          });
+          return { ok: true, data: null };
+        }
+
         case DESKTOP_IPC_CHANNELS.HOST_PICK_PROJECT: {
-          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "deviceId"]), "host:pickProject");
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "deviceId", "deviceGeneration"]), "host:pickProject");
           const context = parseAuthoritativeClaim(req.context);
           const pinned = assertAuthoritativeState(this.accounts, context);
           const host = this.embeddedHost;
@@ -844,15 +1051,19 @@ export class DesktopHost {
           assertPinnedContextCurrent(pinned);
           if (!host || !this.pickProjectDirectory || !context.workspaceId || status.mode !== "embedded" ||
               status.state !== "running" || !status.installationKey || !status.deviceId ||
-              !status.deviceGeneration || status.ownerUserId !== pinned.userId || status.deviceId !== req.deviceId) {
+              !status.deviceGeneration || status.deviceGeneration !== req.deviceGeneration || status.ownerUserId !== pinned.userId || status.deviceId !== req.deviceId) {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Select your paired local host first.");
           }
           const token = host.getOwnerAuthToken();
           if (!token) throw new DesktopIpcSecurityError("local_host_unavailable", "Local host is unavailable.");
+          const owner = { ownerUserId: pinned.userId, deviceId: status.deviceId, deviceGeneration: status.deviceGeneration,
+            keyId: status.installationKey.keyId };
+          assertDesktopProviderEnrollment(host.stateDir, owner);
           const selected = await this.pickProjectDirectory();
           const assertCurrent = () => {
             assertPinnedContextCurrent(pinned);
             if (host.getOwnerAuthToken() !== token) throw new Error("Local host restarted. Pick the folder again.");
+            assertDesktopProviderEnrollment(host.stateDir, owner);
           };
           assertCurrent();
           if (!selected) return { ok: true, data: null };
@@ -1061,6 +1272,7 @@ export class DesktopHost {
 
   async destroy(): Promise<void> {
     this.unsubAccounts();
+    this.closeProviderSession();
     this.sessionTransport.closeAll("desktop_shutdown");
     await this.closeActiveLoopback();
     await this.connection.disconnect("desktop_shutdown");

@@ -193,6 +193,7 @@ export const BROKER_ALLOWED_ORCHESTRATION_READ_METHODS: ReadonlySet<string> = Ob
     "orchestration.getOlderSettledThreads",
     "orchestration.searchThreads",
     "orchestration.searchThread",
+    "server.probe",
     "scheduledTasks.list",
     "vcs.listRefs",
   ]),
@@ -206,6 +207,7 @@ export const DEVICE_ONLY_ORCHESTRATION_READ_METHODS: ReadonlySet<string> = Objec
     "orchestration.searchThreads",
     "orchestration.getThreadFamily",
     "orchestration.getWorktreeThreadIds",
+    "server.probe",
     "scheduledTasks.list",
     "vcs.listRefs",
   ]),
@@ -236,6 +238,7 @@ export interface PendingSecret {
 }
 
 export interface HelloAck {
+  readonly native_thread_session?: true;
   readonly version: typeof ORCHESTRATION_V2_ENVELOPE_VERSION;
   readonly type: "hello_ack";
   readonly binding_id: string;

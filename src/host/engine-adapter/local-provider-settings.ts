@@ -26,9 +26,9 @@ export async function enableLocalProjectProvider(
   const enabledByDefault = provider === "codex" || provider === "claudeAgent";
   const enabled = instance?.enabled !== false && instance?.config?.enabled !== false &&
     (instance?.enabled === true || instance?.config?.enabled === true || enabledByDefault);
-  if (override ?? enabled) return;
-
   assertCurrent(selected.workspaceRoot);
+  if (override === false) throw new Error("This provider is disabled for this project. Enable it in provider settings.");
+  if (override ?? enabled) return;
   await transport.call("server.updateSettings", {
     patch: {
       projectSettingsOverrides: {

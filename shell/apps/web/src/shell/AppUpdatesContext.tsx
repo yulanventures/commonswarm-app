@@ -1,3 +1,5 @@
+import type { ProjectProviderTarget } from "../../../../packages/contracts/src/project-providers.ts";
+import type { LocalProviderUsage } from "../../../../../src/host/engine-adapter/provider-usage-types.ts";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   applyDesktopAppInfo,
@@ -12,6 +14,7 @@ import {
 
 export interface AppUpdatesContextValue {
   readonly state: AppUpdatesViewState;
+  readonly usageBridge?: DesktopUpdatesBridgeLike | null;
   readonly popoverOpen: boolean;
   readonly setPopoverOpen: (open: boolean) => void;
   readonly checkForUpdates: () => Promise<void>;
@@ -155,12 +158,13 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
   const value = useMemo<AppUpdatesContextValue>(
     () => ({
       state,
+      usageBridge: bridge,
       popoverOpen,
       setPopoverOpen,
       checkForUpdates,
       reloadWebApp,
     }),
-    [state, popoverOpen, checkForUpdates, reloadWebApp],
+    [state, bridge, popoverOpen, checkForUpdates, reloadWebApp],
   );
 
   return <AppUpdatesContext.Provider value={value}>{children}</AppUpdatesContext.Provider>;
@@ -181,4 +185,28 @@ export function useAppUpdates(): AppUpdatesContextValue {
 
 export function useHasAppUpdatesProvider(): boolean {
   return useContext(AppUpdatesContext) !== null;
+}
+
+export const ProviderUsageTarget = createContext<ProjectProviderTarget | null>(null);
+
+export function useLocalProviderUsage() {
+  const target = useContext(ProviderUsageTarget);
+  const { state, usageBridge } = useAppUpdates();
+  const [snapshot, setSnapshot] = useState<{ target: ProjectProviderTarget; rows: LocalProviderUsage[] | null } | null>(null);
+  useEffect(() => {
+    if (!target || !usageBridge?.readProviderUsage) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function read() {
+      if (!target || !usageBridge?.readProviderUsage) return;
+      const result = await usageBridge.readProviderUsage(target).catch(() => null);
+      if (!active) return;
+      setSnapshot({ target, rows: result?.ok ? result.data : null });
+      timer = setTimeout(() => void read(), 30_000);
+    }
+    void read();
+    return () => { active = false; clearTimeout(timer); };
+  }, [target, usageBridge, state.checkedAt]);
+  if (!target || !usageBridge?.readProviderUsage) return null;
+  return snapshot?.target === target ? snapshot.rows : undefined;
 }

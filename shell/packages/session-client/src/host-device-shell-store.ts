@@ -1603,11 +1603,19 @@ export class HostDeviceShellStore {
     if (!cleanCwd) {
       throw new SessionClientError("invalid_request", "Workspace path is required to list Git refs.", 400);
     }
-    const res = await this.readOrchestration("vcs.listRefs", { cwd: cleanCwd });
-    if (this.disposed || !this.pinned.isCurrent(this.expectedWorkspaceId)) {
-      return Object.freeze([]);
+    const refs: unknown[] = [];
+    let cursor = 0;
+    for (;;) {
+      const res = await this.readOrchestration("vcs.listRefs", { cwd: cleanCwd, ...(cursor ? { cursor } : {}) });
+      if (this.disposed || !this.pinned.isCurrent(this.expectedWorkspaceId)) return Object.freeze([]);
+      const page = res.ack.result as { refs?: unknown[]; nextCursor?: number } | undefined;
+      if (!Array.isArray(page?.refs)) return normalizeHostVcsRefs(page);
+      refs.push(...page.refs);
+      const next = page.nextCursor;
+      if (typeof next !== "number" || !Number.isSafeInteger(next) || next <= cursor) break;
+      cursor = next;
     }
-    return normalizeHostVcsRefs(res.ack.result);
+    return normalizeHostVcsRefs(refs);
   }
 
   /**

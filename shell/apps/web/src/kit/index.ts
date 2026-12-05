@@ -110,4 +110,10 @@ export { ComposerSurface, composerMainSurfaceClassName } from "./composer-surfac
 export { TimelineSystemDivider } from "~/components/chat/TimelineSystemDivider";
 export { splitMarkdownBlocks } from "~/components/chat/markdownStreamBlocks";
 export { createUpwardScrollDetector } from "~/components/chat/timelineScrollTarget";
-export { cn } from "~/lib/utils";
+export { cn, isMacPlatform } from "~/lib/utils";
+export { Spinner } from "~/components/ui/spinner";
+export { SharedTooltipProvider, SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+export { ScrollArea } from "~/components/ui/scroll-area";
+export { SettingsGroup } from "~/components/settings/SettingsGroup";
+export { Switch } from "~/components/ui/switch";
+export { Button as NativeButton } from "~/components/ui/button";

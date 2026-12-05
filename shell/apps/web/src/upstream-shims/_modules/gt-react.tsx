@@ -31,7 +31,10 @@ function isTemplateStringsArray(value: unknown): value is TemplateStringsArray {
 function interpolateTemplate(strings: TemplateStringsArray, expressions: readonly unknown[]): string {
   let out = strings[0] ?? "";
   for (let i = 0; i < expressions.length; i += 1) {
-    out += `${expressions[i] ?? ""}${strings[i + 1] ?? ""}`;
+    const expression = expressions[i];
+    const value = expression && typeof expression === "object" && Object.getPrototypeOf(expression) === Object.prototype
+      ? Object.values(expression)[0] : expression;
+    out += `${value ?? ""}${strings[i + 1] ?? ""}`;
   }
   return out;
 }

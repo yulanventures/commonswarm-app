@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import type {
   AgentThreadStore,
   AgentThreadStoreState,
@@ -336,7 +337,7 @@ const STUB_HOST_SHELL = {
   toAgentThreadStateView: () => SEED_THREAD_STATE,
 } as unknown as HostDeviceShellStore;
 
-const STUB_ACTIONS: ShellActions = {
+export const CAPTURE_ACTIONS: ShellActions = {
   selectWorkspace: () => undefined,
   selectSection: () => undefined,
   selectFeed: () => undefined,
@@ -347,6 +348,8 @@ const STUB_ACTIONS: ShellActions = {
 };
 
 export function AgentThreadLiveCapture({ showLaunch = false }: { showLaunch?: boolean }) {
+  const live = (window as Window & { threadCaptureStore?: AgentThreadStore }).threadCaptureStore;
+  const snapshot = useSyncExternalStore((live ?? STUB_STORE).subscribe, (live ?? STUB_STORE).getSnapshot);
   const builderAgent = SEED_STATE.roster.find((a) => a.principalId === "a-builder") ?? SEED_STATE.roster[0]!;
   return (
     <AppShell
@@ -355,11 +358,11 @@ export function AgentThreadLiveCapture({ showLaunch = false }: { showLaunch?: bo
         section: "channels",
         activeFeed: { kind: "conversation", conversationId: "dm-builder" },
       }}
-      actions={STUB_ACTIONS}
+      actions={CAPTURE_ACTIONS}
       invitationCount={1}
       agentStatusFor={(principalId) => resolveAgentStatusForWorkspace({
         workspaceId: SEED_STATE.activeWorkspaceId, principalId, liveOverview: null, beaconStore: null,
-        ownerRunState: principalId === builderAgent.principalId ? SEED_THREAD_STATE.runState : undefined,
+        ownerRunState: principalId === builderAgent.principalId ? snapshot.runState : undefined,
         nowMs: Date.now(),
       })}
       directAgent={{ principalId: builderAgent.principalId, name: builderAgent.name }}
@@ -372,10 +375,10 @@ export function AgentThreadLiveCapture({ showLaunch = false }: { showLaunch?: bo
         />
       )}
       <AgentThreadView
-        store={STUB_STORE}
-        hostShellStore={STUB_HOST_SHELL}
+        store={live ?? STUB_STORE}
+        hostShellStore={live ? null : STUB_HOST_SHELL}
         agent={builderAgent}
-        device={SEED_HOST_DEVICE}
+        device={live?.getSnapshot().device ?? SEED_HOST_DEVICE}
         hostSasFingerprint="aa:bb:cc:dd:ee:ff:00:11"
         hasLocalControlKey
         brainTopics={SEED_STATE.brainTopics}

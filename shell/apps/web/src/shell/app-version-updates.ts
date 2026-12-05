@@ -1,3 +1,4 @@
+import type { ProviderUsageBridge } from "../../../../packages/contracts/src/project-providers.ts";
 /**
  * Browser-safe version display and update-check helpers for CommonSwarm Web and Desktop.
  *
@@ -56,7 +57,7 @@ export type DesktopUpdatesIpcResult<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
 
-export interface DesktopUpdatesBridgeLike {
+export interface DesktopUpdatesBridgeLike extends Partial<ProviderUsageBridge> {
   getAppInfo(): Promise<DesktopUpdatesIpcResult<DesktopAppInfoSnapshot>>;
   checkForUpdates(): Promise<DesktopUpdatesIpcResult<DesktopUpdateCheckSnapshot>>;
   openUpdateUrl(url: string): Promise<DesktopUpdatesIpcResult<{ readonly opened: boolean }>>;

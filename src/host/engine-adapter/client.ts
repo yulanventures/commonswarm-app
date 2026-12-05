@@ -1000,6 +1000,34 @@ export class EngineAdapter {
     }
   }
 
+  async readProjectProviderSnapshot(projectId: string, authorize: (root: string) => readonly string[]) {
+    if (!this.grantedScopes.has("orchestration:read")) {
+      throw new EngineAdapterError("engine_scope_denied", "Reading project providers requires orchestration:read.", 403);
+    }
+    const { readProjectProviderSnapshot } = await import("./project-provider-config.js");
+    return readProjectProviderSnapshot(this.transport, projectId, authorize, true);
+  }
+
+  async readLocalProviderUsage(projectId: string, authorize: (root: string) => readonly string[]) {
+    if (!this.grantedScopes.has("orchestration:read")) {
+      throw new EngineAdapterError("engine_scope_denied", "Reading provider usage requires orchestration:read.", 403);
+    }
+    const { readLocalProviderUsage } = await import("./project-provider-config.js");
+    return readLocalProviderUsage(this.transport, projectId, authorize);
+  }
+
+  async subscribeProjectProviders(
+    projectId: string, authorize: (root: string) => readonly string[],
+    onSnapshot: (snapshot: import("./project-provider-types.js").ProjectProviderSnapshot) => void,
+    onClose: (error: Error) => void,
+  ): Promise<EngineUnsubscribeHandle> {
+    if (!this.grantedScopes.has("orchestration:read")) {
+      throw new EngineAdapterError("engine_scope_denied", "Reading project providers requires orchestration:read.", 403);
+    }
+    const { subscribeProjectProviders } = await import("./project-provider-config.js");
+    return subscribeProjectProviders(this.transport, projectId, authorize, onSnapshot, onClose);
+  }
+
   /** Execute an allowlisted Engine RPC after enforcing constant allowlist + scope ceilings. */
   async invokeRpc<TResult = unknown>(method: string, params: Record<string, unknown> = {}): Promise<TResult> {
     assertEngineRpcAllowed(method, {

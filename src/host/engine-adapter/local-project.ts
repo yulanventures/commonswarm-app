@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { EngineAdapter, type EngineTransport } from "./client.js";
 
-type EngineProject = { readonly id: string; readonly workspaceRoot: string };
+type EngineProject = { readonly id: string; readonly workspaceRoot: string; readonly archivedAt?: string | null };
 
 export async function readLocalEngineProjects(transport: EngineTransport): Promise<readonly EngineProject[]> {
   const adapter = new EngineAdapter({ transport });
@@ -34,6 +34,11 @@ export async function readLocalEngineProjects(transport: EngineTransport): Promi
 export async function openLocalProject(transport: EngineTransport, root: string, assertCurrent: () => void): Promise<EngineProject> {
   const existing = (await readLocalEngineProjects(transport)).find((project) => project.workspaceRoot === root);
   assertCurrent();
+  if (existing?.archivedAt) {
+    return transport.call<EngineProject>("projects.mutate", {
+      type: "project.update", projectId: existing.id, commandId: randomUUID(), archived: false,
+    });
+  }
   if (existing) return existing;
   return transport.call<EngineProject>("projects.mutate", {
     type: "project.create", projectId: randomUUID(), commandId: randomUUID(), title: basename(root),

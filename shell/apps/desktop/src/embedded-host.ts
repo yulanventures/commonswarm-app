@@ -1133,10 +1133,12 @@ export class EmbeddedHostSupervisor {
       const spawnFn = this.options.spawnFn ?? spawn;
 
       const workspaceDir = assertClean0700Dir(join(canonicalStateDir, "Workspace"));
+      const policy = ensureInitialHostPolicyFile(hostPaths).policy;
       const { child: engineChild } = spawnBundledEngine({
         nodeExecPath,
         engineEntryPath: this.verifiedEngineManifest.entryPath,
         engineHome: hostPaths.engineHomeDir,
+        defaultWorktreesDirectory: join(policy.allowed_workspace_roots[0] ?? workspaceDir, ".commonswarm-worktrees"),
         workspaceDir,
         port,
         readinessSecret,
@@ -1150,7 +1152,7 @@ export class EmbeddedHostSupervisor {
       this.engineChild = engineChild;
       this.persistManagedPids();
 
-      const requiredScopes = brokerEngineScopes(ensureInitialHostPolicyFile(hostPaths).policy);
+      const requiredScopes = brokerEngineScopes(policy);
       const exchanged = this.options.fetchFn
         ? (await verifyEngineReadinessChallenge({
             port,

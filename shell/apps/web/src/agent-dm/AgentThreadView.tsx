@@ -60,7 +60,11 @@ import {
 import { Markdown } from "../chat/Markdown.tsx";
 import type { MarkdownContext } from "../chat/markdown-pipeline.ts";
 import { clockTime } from "../chat/timeline-model.ts";
+import { boundComposerMutations } from "./native/bound-composer-mutations.ts";
+import { useBoundComposer } from "./native/use-bound-composer.ts";
 import { AgentComposer, type StagedOwnerDmImage } from "./AgentComposer.tsx";
+import { ThreadTimeline } from "./native/ThreadTimeline.tsx";
+import { ThreadDetailsPanel } from "./native/ThreadDetailsPanel.tsx";
 import { InspectorPane } from "./InspectorPane.tsx";
 import { LaunchHostThreadDialog } from "./LaunchHostThreadDialog.tsx";
 import {
@@ -362,6 +366,7 @@ export function AgentThreadView({
     createEmptyHostComposerDraftMap,
   );
   const switcherRef = useRef<HTMLDivElement>(null);
+  const [checkpointSelection, setCheckpointSelection] = useState<{ threadId: string; ordinal?: number }>();
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() =>
     typeof window !== "undefined" && typeof window.matchMedia === "function"
       ? window.matchMedia("(min-width: 900px)").matches
@@ -449,6 +454,26 @@ export function AgentThreadView({
 
   const currentModel = state.modelSelection ?? activeSwitcherThread?.modelSelection ?? null;
   const isLive = hostThreadAligned && canSendLiveOwnerAction(state);
+  const nativeEnabled = isLive && !viewingExternalHostThread && bindingState.nativeThreadSessionAvailable === true;
+  const native = useBoundComposer(store, nativeEnabled);
+  const bound = useMemo(() => boundComposerMutations(store, native.actions, (text, opts) => {
+    const commandId =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID()
+        : `offline-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    setClientOfflineQueue((prev) => [
+      ...prev,
+      {
+        commandId,
+        text,
+        ...(opts?.runtimeMode ? { runtimeMode: opts.runtimeMode } : {}),
+        ...(opts?.attachments ? { attachments: opts.attachments } : {}),
+        queuedAt: new Date().toISOString(),
+        cancellable: true,
+      },
+    ]);
+  }), [store, native.actions]);
+  const legacyComposer = viewingExternalHostThread || bindingState.nativeThreadSessionAvailable === false;
   const isOfflineBound = hostThreadAligned && state.mode === "offline_bound";
   const presentation = resolveAgentThreadPresentation({
     bindingState,
@@ -503,7 +528,7 @@ export function AgentThreadView({
 
   // Automatically drain inbox client-queued offline turns sequentially in FIFO order on reconnect
   // without duplicating `command_id` (external host threads use `hostShellStore`'s own per-thread queue).
-  const isInboxLive = canSendLiveOwnerAction(bindingState);
+  const isInboxLive = bindingState.nativeThreadSessionAvailable === false && canSendLiveOwnerAction(bindingState);
   useEffect(() => {
     if (!isInboxLive || drainingRef.current || clientOfflineQueueRef.current.length === 0) return;
     let active = true;
@@ -536,7 +561,7 @@ export function AgentThreadView({
     const el = scrollerRef.current;
     if (!el || !followingRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [state.items.length, lastTextLength, state.toolActivities.length, state.pendingApprovals.length, state.pendingUserInputs.length, state.pendingSecrets.length]);
+  }, [native.projection, state.items.length, lastTextLength, state.toolActivities.length, state.pendingApprovals.length, state.pendingUserInputs.length, state.pendingSecrets.length]);
 
   const markdownContext = useMemo<MarkdownContext>(
     () => ({ brainTopics: brainTopics.map((topic) => topic.topic) }),
@@ -817,28 +842,9 @@ export function AgentThreadView({
         await hostShellStore.sendTurn(text, { ...opts, threadId: externalTargetThreadId });
         return;
       }
-      const liveNow = canSendLiveOwnerAction(store.getSnapshot());
-      if (!liveNow) {
-        const commandId =
-          typeof globalThis.crypto?.randomUUID === "function"
-            ? globalThis.crypto.randomUUID()
-            : `offline-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-        setClientOfflineQueue((prev) => [
-          ...prev,
-          {
-            commandId,
-            text,
-            ...(opts?.runtimeMode ? { runtimeMode: opts.runtimeMode } : {}),
-            ...(opts?.attachments ? { attachments: opts.attachments } : {}),
-            queuedAt: new Date().toISOString(),
-            cancellable: true,
-          },
-        ]);
-        return;
-      }
-      await store.sendTurn(text, opts);
+      await bound.send(text, opts);
     },
-    [store, hostShellStore, externalTargetThreadId],
+    [hostShellStore, externalTargetThreadId, bound],
   );
 
   const hostLabel = sanitizeDisplayText(device?.label ?? state.device?.label ?? "Host");
@@ -1271,7 +1277,7 @@ export function AgentThreadView({
           }}
         >
           <div data-slot="agent-transcript-inner">
-            {state.hasMoreOnHost ? (
+            {legacyComposer && state.hasMoreOnHost ? (
               <div data-slot="agent-history-cap">
                 <Button
                   tone="quiet"
@@ -1291,6 +1297,15 @@ export function AgentThreadView({
               </div>
             ) : null}
 
+            {!legacyComposer ? native.projection && native.actions ? (
+              <ThreadTimeline readOutput={native.actions.readOutput} projection={native.projection} agent={agent.name}
+                renderText={text => <Markdown text={text} context={markdownContext} mentions={null} onOpenTopic={onOpenBrainTopic}/>}
+                openDiff={ordinal => {
+                  setCheckpointSelection({ threadId: native.projection!.thread.id, ordinal });
+                  setInspectorTab("diffs");
+                  setInspectorOpen(true);
+                }}/>
+            ) : <p role="status">Connecting to thread…</p> : <>
             {state.items.map((item) => (
               <TranscriptTurnRow
                 key={item.itemId}
@@ -1307,6 +1322,7 @@ export function AgentThreadView({
               canLoadDetail={isLive}
               onLoadTurnItem={handleLoadTurnItem}
             />
+            </>}
 
             {state.pendingApprovals.map((approval) => (
               <ApprovalRequestCard
@@ -1360,15 +1376,18 @@ export function AgentThreadView({
           </div>
         </div>
 
+        {native.error && <p role="alert">{native.error} <button type="button" onClick={native.reconnect}>Reconnect</button></p>}
         <AgentComposer
           key={composerDestinationKey}
           destinationKey={composerDestinationKey}
           agentName={activeSwitcherThread ? sanitizeDisplayText(activeSwitcherThread.title) : agent.name}
           runState={state.runState}
-          isLive={isLive}
-          isOfflineBound={isOfflineBound}
+          isLive={isLive && (legacyComposer || !!native.actions)}
+          isOfflineBound={isOfflineBound && legacyComposer}
+          attachmentsAvailable={legacyComposer}
           modelSelection={currentModel}
           device={device ?? state.device}
+          projectCatalog={native.catalog}
           hostThreads={hostShellState?.threads}
           hostProjects={hostShellState?.projects}
           queuedTurns={state.queuedTurns}
@@ -1395,7 +1414,7 @@ export function AgentThreadView({
               }
               await hostShellStore.steerTurn(text, { threadId: externalTargetThreadId, ...options });
             } else {
-              await store.steerTurn(text, options);
+              await bound.steer(text, options);
             }
           }}
           onInterruptTurn={async () => {
@@ -1403,7 +1422,7 @@ export function AgentThreadView({
               if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
               await hostShellStore.interruptTurn(externalTargetThreadId);
             } else {
-              await store.interruptTurn();
+              await bound.interrupt();
             }
           }}
           onCancelQueuedTurn={async (queueId) => {
@@ -1411,7 +1430,7 @@ export function AgentThreadView({
               if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
               await hostShellStore.cancelQueuedTurn(queueId, externalTargetThreadId);
             } else {
-              await store.cancelQueuedTurn(queueId);
+              await bound.cancel(queueId);
             }
           }}
           onEditQueuedTurn={async (queueId, text) => {
@@ -1419,7 +1438,7 @@ export function AgentThreadView({
               if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
               await hostShellStore.editQueuedTurn(queueId, text, externalTargetThreadId);
             } else {
-              await store.editQueuedTurn(queueId, text);
+              await bound.edit(queueId, text);
             }
           }}
           onPromoteQueuedTurn={async (queueId) => {
@@ -1430,18 +1449,17 @@ export function AgentThreadView({
                 ...(state.activeRunId ? { targetRunId: state.activeRunId } : {}),
               });
             } else {
-              await store.promoteQueuedTurnToSteer(queueId, {
-                ...(state.activeRunId ? { targetRunId: state.activeRunId } : {}),
-              });
+              await bound.promote(queueId);
             }
           }}
           hasActiveRun={Boolean(state.activeRunId)}
+          activeRunId={state.activeRunId}
           onSwitchProvider={async (selection) => {
             if (externalTargetThreadId && hostShellStore) {
               if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
               await hostShellStore.switchProvider(selection, externalTargetThreadId);
             } else {
-              await store.switchProvider(selection);
+              await bound.select(selection);
             }
           }}
           onUploadImage={(bytes, fileName) => {
@@ -1451,12 +1469,16 @@ export function AgentThreadView({
               }
               return hostShellStore.uploadImage(bytes, fileName, externalTargetThreadId);
             }
-            return store.uploadImage(bytes, fileName);
+            return bound.upload(bytes, fileName);
           }}
         />
       </div>
 
-      {inspectorOpen ? (
+      {inspectorOpen && !legacyComposer ? (
+        <ThreadDetailsPanel projection={native.projection} readDiff={native.actions?.readDiff} readOutput={native.actions?.readOutput}
+          checkpointOrdinal={checkpointSelection?.threadId === native.projection?.thread.id ? checkpointSelection?.ordinal : undefined} tab={inspectorTab}
+          select={tab => { setInspectorTab(tab); writeAgentInspectorTab(tab); }} close={() => setInspectorOpen(false)}/>
+      ) : inspectorOpen ? (
         <InspectorPane
           details={threadDetails}
           workLog={workLog}

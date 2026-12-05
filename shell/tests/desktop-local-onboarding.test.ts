@@ -1,16 +1,26 @@
+import { createServer } from "node:http";
+import { BrokerIpcClient } from "../../src/host/broker/ipc.ts";
+import { normalizeHostVcsRefs } from "../packages/session-client/src/orchestration-v2-projection.ts";
+import { execFileSync } from "node:child_process";
+import { InstallationControlKeys } from "../apps/desktop/src/installation-control-key.ts";
+import { EncryptedDesktopCredentialStore } from "../apps/desktop/src/safe-storage.ts";
+import { ensureHostStateDir, writeHostIdentityFile, writeHostEnrollmentFile } from "../../src/host/cli/state.ts";
+import { readLocalEngineProjects } from "../../src/host/engine-adapter/local-project.ts";
+import { localHostDiagnostic } from "../apps/web/src/agents/desktop-onboarding.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import {
   DESKTOP_APP_ORIGIN,
   DESKTOP_IPC_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
-import type { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
+import { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
 import {
   LocalHostOnboardingError,
+  defaultBrokerOwnerIpcPort,
   detectInstalledLocalProviders,
   formatLocalHostConfirmationDialog,
   launchNativeLocalAgent,
@@ -30,7 +40,7 @@ import { CloudTransportAdapter } from "../packages/cloud-transport/src/index.ts"
 import { MemoryControlKeyStore, resolveControlKeyScope } from "../packages/session-client/src/index.ts";
 import { createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.ts";
 import type { EngineTransport } from "../../src/host/engine-adapter/client.ts";
-import { generateHostDeviceIdentity } from "../../src/host/broker/crypto.ts";
+import { generateHostDeviceIdentity, generateRelayTicketSigningKey } from "../../src/host/broker/crypto.ts";
 import { deriveHostIdentityFingerprints } from "../../src/host/cli/fingerprints.ts";
 
 function makePrivateTempDir(prefix: string): string {
@@ -1246,6 +1256,12 @@ test("native project picker enforces current workspace roots before creating a p
   });
 
   const deviceId = randomUUID();
+  const paths = ensureHostStateDir(stateDir);
+  const keyId = randomUUID();
+  const now = new Date().toISOString();
+  writeHostEnrollmentFile(paths, { version: 1, owner_user_id: USER_ID, device_id: deviceId, device_generation: 1,
+    label: "Local", cloud_url: "https://api.commonswarm.example", relay_url: null, engine_version: null, enrolled_at: now, updated_at: now });
+  writePrivateBrokerJsonSync(paths.trustedControlKeysPath, [{ key_id: keyId, revoked_at: null }]);
   let mutations = 0;
   let afterList = () => {};
   let afterCreate = () => {};
@@ -1287,7 +1303,7 @@ test("native project picker enforces current workspace roots before creating a p
   // Pairing is covered by the host status tests. Exercise the real picker IPC with a paired owner.
   t.mock.method(host, "getAuthorizedLocalHostStatus", async () => ({
     mode: "embedded", state: "running", deviceId, deviceGeneration: 1, ownerUserId: USER_ID,
-    installationKey: { keyId: randomUUID() },
+    installationKey: { keyId },
   }));
   await host.accounts.commitSignedInSession({
     accessToken: "test-token", refreshToken: "test-refresh", expiresAt: Math.floor(Date.now() / 1000) + 3600,
@@ -1296,13 +1312,13 @@ test("native project picker enforces current workspace roots before creating a p
   host.accounts.setActiveWorkspace(WORKSPACE_ID);
   const { activeAccount, activeWorkspaceId, viewGeneration } = host.getAuthStateSnapshot();
   const context = { loginId: activeAccount!.loginId, workspaceId: activeWorkspaceId, viewGeneration };
-  const pick = () => host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_PICK_PROJECT, { senderFrame: frame }, { context, deviceId });
+  const pick = () => host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_PICK_PROJECT, { senderFrame: frame }, { context, deviceId, deviceGeneration: 1 });
   const expectDenied = async (expectedMutations: number) => {
     const result = await pick();
     assert.equal(result.ok, false);
     if (!result.ok) assert.equal(result.error.code, "workspace_path_outside_roots");
     assert.equal(mutations, expectedMutations);
-    assert.deepEqual(readdirSync(stateDir), ["policy.json"]);
+    assert.equal(readdirSync(stateDir).some(file => file.startsWith("desktop-project-")), false);
   };
 
   setRoots([other]);
@@ -1324,4 +1340,184 @@ test("native project picker enforces current workspace roots before creating a p
   }
   assert.equal(mutations, 3);
   assert.equal(readdirSync(stateDir).filter((name) => name.startsWith("desktop-project-")).length, 2);
+});
+
+test("paired desktop can close and reopen a project after a cold engine and broker restart", {
+  skip: !process.env.CS_TEST_ENGINE_DIR && "Set CS_TEST_ENGINE_DIR to the pinned bundle and run npm run build",
+  timeout: 90_000,
+}, async t => {
+  const root = makePrivateTempDir("cs-projects-");
+  const stateDir = join(root, "host");
+  const dataDir = join(root, "desktop");
+  const projects = join(root, "Projects");
+  const project = join(projects, "Field Notes");
+  const outside = join(root, "Outside");
+  const partialDestination = join(root, "Scoped checkouts");
+  const permittedParent = join(partialDestination, basename(project));
+  mkdirSync(permittedParent, { recursive: true });
+  mkdirSync(project, { recursive: true });
+  mkdirSync(outside);
+  execFileSync("git", ["init", "-qb", "main", project]);
+  execFileSync("git", ["-C", project, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "initial"]);
+  execFileSync("git", ["-C", project, "branch", "release"]);
+  const paths = ensureHostStateDir(stateDir);
+  const identity = generateHostDeviceIdentity();
+  writeHostIdentityFile(paths, identity);
+  const now = new Date().toISOString();
+  const jwks = { keys: [generateRelayTicketSigningKey().publicJwk] };
+  const api = createServer((req, res) => {
+    if (!req.url?.endsWith("/.well-known/jwks.json")) { res.writeHead(404).end(); return; }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(jwks));
+  });
+  await new Promise<void>(done => api.listen(0, "127.0.0.1", done));
+  t.after(() => api.close());
+  const address = api.address();
+  assert.ok(address && typeof address === "object");
+  const config = { apiUrl: "https://api.commonswarm.example", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" };
+  writeHostEnrollmentFile(paths, { version: 1, device_id: identity.deviceId, device_generation: identity.deviceGeneration,
+    owner_user_id: USER_ID, label: "This Mac", cloud_url: config.apiUrl, relay_url: null,
+    engine_version: null, enrolled_at: now, updated_at: now });
+  writePrivateBrokerJsonSync(paths.policyPath, { ...createDefaultHostPolicy(), allowed_workspace_roots: [projects, permittedParent] });
+  const supervisor = new EmbeddedHostSupervisor({ stateDir, appVersion: "0.3.6", apiUrl: `http://127.0.0.1:${address.port}`,
+    engineDir: process.env.CS_TEST_ENGINE_DIR, expectedEngineCommit: "31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea",
+    workerEntryPath: join(import.meta.dirname, "../../dist/host/cli/embedded-worker.js"),
+    runAsNode: false, nodeExecPath: process.execPath, userHome: root, env: { PATH: process.env.PATH } });
+  const frame = { url: DESKTOP_APP_ORIGIN + "/" };
+  const safeStorage = { isEncryptionAvailable: () => true, encryptString: (s: string) => Buffer.from(s), decryptString: (b: Buffer) => b.toString() };
+  let selected = outside;
+  const host = new DesktopHost({ config, dataDir, safeStorage, platform: "darwin", getMainFrame: () => frame,
+    embeddedHost: supervisor, autoStartEmbeddedHost: false, openExternal: () => {}, pickProjectDirectory: async () => selected });
+  t.after(async () => { await host.destroy(); rmSync(root, { recursive: true, force: true }); });
+  const first = await supervisor.start();
+  assert.equal(first.state, "running", first.errorMessage ?? undefined);
+  const keys = new InstallationControlKeys(new EncryptedDesktopCredentialStore({ dataDir, platform: "darwin",
+    safeStorage, fileName: "installation-control.vault.json" }), config.apiUrl);
+  const key = keys.getOrCreate(USER_ID);
+  const { deviceId, deviceGeneration, identityPubEd25519 } = identity;
+  keys.rememberPairing(USER_ID, key.keyId, { deviceId, deviceGeneration, identityPubEd25519 });
+  await defaultBrokerOwnerIpcPort.approveControlKey(supervisor.getVerifiedOwnerSocketPath()!, supervisor.getOwnerAuthToken(), {
+    key_id: key.keyId, algorithm: "ecdsa-p256", public_key: key.publicKeyP256, fingerprint_sha256: key.fingerprintSha256, label: "Desktop",
+  });
+  await host.accounts.commitSignedInSession({ accessToken: "isolated", refreshToken: "isolated", expiresAt: Date.now()/1000 + 3600,
+    user: { id: USER_ID, email: null, displayName: "Owner" } });
+  host.accounts.setActiveWorkspace(WORKSPACE_ID);
+  const { activeAccount, viewGeneration } = host.getAuthStateSnapshot();
+  const context = { loginId: activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration };
+  const pick = () => host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_PICK_PROJECT, { senderFrame: frame }, { context, deviceId, deviceGeneration });
+  const list = () => supervisor.withOwnerEngineTransport(["orchestration:read"], readLocalEngineProjects);
+  const rejected = await pick();
+  assert.ok(!rejected.ok && rejected.error.code === "workspace_path_outside_roots", JSON.stringify(rejected));
+  assert.ok(!(await list()).some(p => p.workspaceRoot === outside));
+  assert.ok(!readdirSync(stateDir).some(name => name.startsWith("desktop-project-")));
+  selected = project;
+  const opened = await pick();
+  assert.ok(opened.ok, JSON.stringify(opened));
+  const { projectId } = opened.data as { projectId: string };
+  const ownerSocket = supervisor.getVerifiedOwnerSocketPath()!;
+  const pairedStatus = await defaultBrokerOwnerIpcPort.getStatus(ownerSocket);
+  const client = new BrokerIpcClient(ownerSocket, { authField: "owner_auth_token", authToken: supervisor.getOwnerAuthToken()! });
+  t.after(() => client.close());
+  await client.connect();
+  await client.call("hello", { binding_id: "-", binding_epoch: 0, request_snapshot: true });
+  const command = async (kind: string, payload: Record<string, unknown>) => {
+    const envelope = keys.signForLocalDispatch(host.accounts.pinContext()!, pairedStatus, {
+      device_id: deviceId, device_generation: deviceGeneration, binding_id: "-", binding_epoch: 0,
+      key_id: key.keyId, command_id: randomUUID(), command_kind: kind, canonical_payload_utf8: JSON.stringify(payload),
+    }, "-", 0);
+    return client.call<Record<string, unknown>>("dispatch_owner_command", { envelope });
+  };
+  const refs = async () => normalizeHostVcsRefs((await command("orchestration.read", {
+    method: "vcs.listRefs", params: { cwd: project },
+  })).result);
+  assert.deepEqual((await refs()).map(ref => ref.name), ["main", "release"]);
+  const launchWorktree = (branch: string) => command("thread.launch", {
+    project_id: projectId, cwd: project, provider: "codex",
+    workspace_strategy: { type: "worktree", branch, baseRef: "release", startFromOrigin: false },
+  });
+  const setWorktreesDirectory = (directory: string) => supervisor.withOwnerEngineTransport(["settings:write"], transport =>
+    transport.call("server.updateSettings", { patch: { worktreesDirectory: directory } }));
+  await setWorktreesDirectory(outside);
+  await assert.rejects(launchWorktree("denied"), /outside|escapes/);
+  assert.deepEqual(readdirSync(outside), []);
+  assert.ok(!(await refs()).some(ref => ref.name === "denied"));
+  const sibling = join(projects, "Field Guide");
+  execFileSync("git", ["clone", "-q", "--no-local", project, sibling]);
+  await supervisor.withOwnerEngineTransport(["orchestration:read", "orchestration:operate"], transport =>
+    transport.call("projects.mutate", { type: "project.update", projectId, commandId: randomUUID(),
+      trackFolders: [{ name: basename(sibling), path: sibling }] }));
+
+  await t.test("rejects a task-folder parent outside the roots before allocating a checkout", async () => {
+    // The single-repository parent is explicitly allowed. The parent for these
+    // sibling repositories is a different child of the same configured directory.
+    await setWorktreesDirectory(partialDestination);
+    await assert.rejects(launchWorktree("denied-anchor"), { code: "workspace_path_outside_roots" });
+    assert.deepEqual(readdirSync(partialDestination), [basename(project)]);
+    assert.deepEqual(readdirSync(permittedParent), []);
+    for (const repo of [project, sibling]) {
+      assert.equal(execFileSync("git", ["-C", repo, "branch", "--list", "denied-anchor"], { encoding: "utf8" }), "");
+    }
+  });
+
+  const destination = join(projects, ".commonswarm-worktrees");
+  await setWorktreesDirectory(destination);
+  const launched = await launchWorktree("review/cold-restart");
+  const deadline = Date.now() + 10_000;
+  let worktree: string | undefined;
+  while (!worktree && Date.now() < deadline) {
+    const projection = await command("orchestration.read", {
+      method: "orchestration.getThreadProjection", params: { threadId: launched.thread_id },
+    });
+    worktree = (projection.result as { thread: { worktreePath?: string } }).thread.worktreePath;
+    if (!worktree) await new Promise(done => setTimeout(done, 100));
+  }
+  assert.ok(worktree);
+  const taskRoot = dirname(worktree);
+  await t.test("allocates the multi-repository checkout under the shared anchor basename", () => {
+    assert.equal(dirname(taskRoot), join(destination, basename(projects)));
+    for (const repo of [project, sibling]) {
+      assert.equal(execFileSync("git", ["-C", join(taskRoot, basename(repo)), "branch", "--show-current"],
+        { encoding: "utf8" }).trim(), "review/cold-restart");
+    }
+  });
+  const capture = async (status: Awaited<ReturnType<DesktopHost["getAuthorizedLocalHostStatus"]>>) => {
+    const out = process.env.CS_TEST_PROJECT_SCREENSHOTS;
+    const executable = process.env.CS_TEST_ELECTRON;
+    if (out && executable) {
+      const { captureLocalProjects } = await import("./support/project-screenshots.ts");
+      await captureLocalProjects({ root, out, executable, projectId, threadId: launched.thread_id, projectRoot: project, status, refs,
+        read: action => supervisor.withOwnerEngineTransport(["orchestration:read"], action) });
+    }
+  };
+  await capture(await host.getAuthorizedLocalHostStatus(context));
+  const close = (generation: number) => host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_CLOSE_PROJECT, { senderFrame: frame },
+    { context, deviceId, deviceGeneration: generation, projectId });
+  assert.equal((await close(deviceGeneration + 1)).ok, false);
+  assert.equal((await close(deviceGeneration)).ok, true);
+  assert.ok((await list()).find(p => p.id === projectId)?.archivedAt);
+  client.close();
+  const stopped = await supervisor.stop();
+  await capture(stopped);
+  assert.equal(localHostDiagnostic(stopped), "The local host is stopped.");
+  assert.equal((await pick()).ok, false);
+  const reconnected = await setupEmbeddedLocalHost({
+    embeddedHost: supervisor, userId: USER_ID, apiUrl: config.apiUrl, pairDesktop: true,
+    assertCurrent: () => assert.ok(host.accounts.pinContext()?.isCurrent(WORKSPACE_ID)),
+    confirmAction: async () => true,
+    transport: {
+      command: async () => { throw new Error("Reconnect attempted a second enrollment."); },
+      read: async () => ({ devices: [{ device_id: deviceId, device_generation: deviceGeneration,
+        owner_user_id: USER_ID, identity_pubkey_ed25519: identityPubEd25519, label: "This Mac" }] }),
+    },
+  });
+  assert.equal(reconnected.status.state, "running");
+  assert.equal((await host.getAuthorizedLocalHostStatus(context)).installationKey?.keyId, key.keyId);
+  assert.ok((await list()).find(p => p.id === projectId)?.archivedAt);
+  assert.deepEqual(await pick(), opened);
+  assert.equal((await list()).find(p => p.id === projectId)?.archivedAt, null);
+  const persisted = await supervisor.withOwnerEngineTransport(["orchestration:read"], transport =>
+    transport.call<{ thread: { worktreePath: string } }>("orchestration.getThreadProjection", { threadId: launched.thread_id }));
+  assert.equal(persisted.thread.worktreePath, worktree);
+  assert.equal(execFileSync("git", ["-C", worktree, "branch", "--show-current"], { encoding: "utf8" }).trim(), "review/cold-restart");
 });

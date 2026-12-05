@@ -90,6 +90,7 @@ import {
   validateOwnerDmImageBytes,
   type ClientQueuedOwnerTurn,
 } from "../apps/web/src/agent-dm/model.ts";
+import { boundComposerMutations } from "../apps/web/src/agent-dm/native/bound-composer-mutations.ts";
 import { OwnerSessionRegistry } from "../apps/web/src/agent-dm/owner-session-registry.ts";
 // @ts-expect-error plain ESM guard script
 import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
@@ -371,6 +372,56 @@ test("resolveAgentDmRoute routes owner-bound DMs to live view and teammate/unbou
     }).kind,
     "not_agent_dm",
   );
+});
+
+test("bound composer emits no legacy mutations while a native session reconnects or its capability is unknown", async (t) => {
+  const { pinned } = createMutablePinned({ userId: OWNER_ID, workspaceId: WS_ID });
+  const store = new AgentThreadStore({
+    apiUrl: API_URL, anonKey: ANON_KEY, pinned, binding: makeBinding(), device: makeDevice(),
+    getAccessToken: async () => "fixture",
+  });
+  t.after(() => store.dispose());
+  const base = store.getSnapshot();
+  let capability: boolean | undefined;
+  let online = true;
+  t.mock.method(store, "getSnapshot", () => ({
+    ...base, mode: online ? "live_owner" : "offline_bound", connected: online, hostOnline: online,
+    activeRunId: "running", nativeThreadSessionAvailable: capability,
+  }));
+  const legacy: string[] = [];
+  const legacyCall = async (method: string) => { legacy.push(method); };
+  for (const method of ["sendTurn", "steerTurn", "interruptTurn", "cancelQueuedTurn", "editQueuedTurn",
+    "promoteQueuedTurnToSteer", "switchProvider", "uploadImage"] as const) {
+    t.mock.method(store, method, () => legacyCall(method));
+  }
+  const composer = boundComposerMutations(store, null, () => { legacy.push("offlineQueue"); });
+  const send = (attachments?: string[]) => composer.send("question", { attachments });
+  const mutations = [
+    () => send(), // Also queues when a run is active.
+    () => send(["staged-image"]),
+    () => composer.upload(new Uint8Array([1]), "image.png"),
+    () => composer.steer("steer", {}),
+    () => composer.interrupt(),
+    () => composer.edit("queued", "revision"),
+    () => composer.cancel("queued"),
+    () => composer.promote("queued"),
+    () => composer.select({ provider: "codex", model: "default", runtimeMode: "approval-required" }),
+  ];
+  for (capability of [true, undefined]) {
+    for (const mutate of mutations) await assert.rejects(mutate, /reconnecting|attachments are unavailable/);
+    assert.deepEqual(legacy, []);
+  }
+  online = false;
+  capability = true;
+  await assert.rejects(() => send(), /reconnecting/);
+  assert.deepEqual(legacy, []);
+  capability = false;
+  await send();
+  assert.deepEqual(legacy.splice(0), ["offlineQueue"]);
+  online = true;
+  for (const mutate of mutations) await mutate();
+  assert.deepEqual(legacy, ["sendTurn", "sendTurn", "uploadImage", "steerTurn", "interruptTurn",
+    "editQueuedTurn", "cancelQueuedTurn", "promoteQueuedTurnToSteer", "switchProvider"]);
 });
 
 test("AgentThreadStore transitions gate owner-only controls truthfully across live_owner, offline_bound, and async_fallback", async () => {

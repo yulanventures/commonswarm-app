@@ -15,7 +15,9 @@
  * - Mobile `MobileAgentDmManager` lazy `hostShellStore` attachment, strict teammate/unbound
  *   isolation (0 host shell stores, 0 relay sockets), and synchronous `disposeAll()` teardown.
  */
+import { persistTestHostEnrollment } from "./support/desktop-provider-enrollment.ts";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,7 +36,7 @@ import {
   unsealSecretBox,
   verifyOwnerCommandSignature,
 } from "../../src/host/broker/crypto.ts";
-import { BrokerIpcServer } from "../../src/host/broker/ipc.ts";
+import { BrokerIpcClient, BrokerIpcServer } from "../../src/host/broker/ipc.ts";
 import { EngineAdapter, type EngineTransport } from "../../src/host/engine-adapter/index.ts";
 import { DesktopSessionTransportManager } from "../apps/desktop/src/session-transport.ts";
 import { createDesktopSessionWebSocketFactory } from "../apps/web/src/agent-dm/desktop-session-socket.ts";
@@ -1093,7 +1095,9 @@ async function connectLocalShell(
   engineAdapter: EngineAdapter,
   options: {
     initialPolicy?: HostPolicy;
+    bridgeAuthToken?: string;
     includeFixtureBinding?: boolean;
+    providerOwner?: { embeddedWorkspace: string; ownerAuthToken: string };
     prepareProvider?: HostDeviceShellStoreOptions["prepareProvider"];
   },
 ) {
@@ -1113,9 +1117,14 @@ async function connectLocalShell(
     ownerUserId: OWNER_ID,
     engineAdapter,
     initialPolicy: options.initialPolicy,
+    embeddedWorkspace: options.providerOwner?.embeddedWorkspace,
     relayTicketVerifyJwks: { keys: [relayKey.publicJwk] },
   });
   t.after(() => broker.close());
+  if (options.providerOwner) {
+    persistTestHostEnrollment(stateDir, broker);
+    broker.updateLocalPolicy(broker.getPolicy());
+  }
 
   const localDeviceId = broker.identity.deviceId.toLowerCase();
   const keyId = "60000000-0000-4000-8000-000000000099";
@@ -1136,11 +1145,13 @@ async function connectLocalShell(
   const ipcServer = new BrokerIpcServer({
     broker,
     bridgeSocketPath: bridgeSock,
+    bridgeAuthToken: options.bridgeAuthToken,
     ownerSocketPath: ownerSock,
-    hardened: true,
+    ownerAuthToken: options.providerOwner?.ownerAuthToken,
+    hardened: !options.bridgeAuthToken,
     expectedOwnerUid: currentUid,
-    expectedBridgeUid: currentUid + 1,
-    socketMode: 0o660,
+    expectedBridgeUid: options.bridgeAuthToken ? currentUid : currentUid + 1,
+    socketMode: options.bridgeAuthToken ? 0o600 : 0o660,
   });
   await ipcServer.start();
   t.after(() => ipcServer.close());
@@ -1282,15 +1293,336 @@ async function connectLocalShell(
     }
   };
 
-  return { shellStore, waitUntil, broker, relayKey, keyId };
+  return { shellStore, waitUntil, broker, relayKey, keyId, keyStore, keyPair, localDevice, pinned, wsFactory, ownerSock, bridgeSock };
 }
+
+test("paired owner config stream revalidates project roots and generation against the bundled engine", {
+  skip: !process.env.CS_TEST_ENGINE_DIR && "Set CS_TEST_ENGINE_DIR to the pinned engine",
+}, async t => {
+  const { withBundledEngine } = await import("../../tests/support/bundled-engine.ts");
+  const { projectServerConfig } = await import("../apps/web/src/settings/native/project-settings-session.ts");
+  await withBundledEngine(process.env.CS_TEST_ENGINE_DIR!, async ({ adapter, projectId, workspaceRoot, settings, enableProvider }) => {
+    const ownerAuthToken = randomUUID();
+    const { broker, keyId, ownerSock, bridgeSock, waitUntil } = await connectLocalShell(t, adapter, {
+      initialPolicy: { ...createDefaultHostPolicy(), allowed_workspace_roots: [workspaceRoot], allowed_providers: ["antigravity"] },
+      includeFixtureBinding: false, providerOwner: { embeddedWorkspace: workspaceRoot, ownerAuthToken },
+    });
+    const target = { deviceId: broker.identity.deviceId, deviceGeneration: broker.identity.deviceGeneration, projectId,
+      context: { workspaceId: WS_ID, loginId: "test-login", viewGeneration: 1 } };
+    const request = { projectId, deviceId: target.deviceId, deviceGeneration: target.deviceGeneration, ownerUserId: OWNER_ID, keyId };
+    const seen: Array<boolean | undefined> = [];
+    let disconnected = false;
+    const client = new BrokerIpcClient(ownerSock, {
+      authField: "owner_auth_token", authToken: ownerAuthToken,
+      onProjectProviders: snapshot => {
+        const config = projectServerConfig(target, "Local host", snapshot);
+        assert.deepEqual(config.providers.map(p => p.instanceId), ["antigravity"]);
+        assert.equal(config.cwd, workspaceRoot);
+        assert.equal(config.directEndpoints, undefined);
+        assert.equal(config.secretReferences, undefined);
+        seen.push(Object.values(config.settings.projectSettingsOverrides)[0]?.providerInstances?.antigravity?.enabled);
+      },
+      onDisconnect: () => { disconnected = true; },
+    });
+    try {
+      const relayed = new BrokerIpcClient(bridgeSock);
+      try {
+        // Hardened peer UID enforcement can close the bridge before dispatch.
+        await assert.rejects(async () => {
+          await relayed.connect();
+          await relayed.call("subscribe_project_providers", request);
+        });
+      } finally { relayed.close(); }
+      const noBootToken = new BrokerIpcClient(ownerSock);
+      try {
+        await noBootToken.connect();
+        await assert.rejects(noBootToken.call("subscribe_project_providers", request), /authorization/i);
+      } finally { noBootToken.close(); }
+      await client.connect();
+      await assert.rejects(client.call("subscribe_project_providers", { ...request, ownerUserId: randomUUID() }), /authorization/i);
+      await assert.rejects(client.call("subscribe_project_providers", { ...request, keyId: randomUUID() }), /authorization/i);
+      await assert.rejects(client.call("subscribe_project_providers", { ...request, deviceGeneration: target.deviceGeneration + 1 }), /authorization/i);
+      await client.call("subscribe_project_providers", request);
+      await waitUntil(() => seen.length > 0, "initial native config");
+      assert.equal(seen[0], undefined);
+      await enableProvider("antigravity");
+      await waitUntil(() => seen.includes(true), "live project override");
+      broker.updateLocalPolicy({ ...broker.getPolicy(), allowed_workspace_roots: [broker.getPolicy().allowed_workspace_roots[0]! + "/other"] });
+      const count = seen.length;
+      await settings.call("server.updateSettings", { patch: { projectSettingsOverrides: { [projectId]: null } } });
+      await waitUntil(() => disconnected, "withdrawn project authorization");
+      assert.equal(seen.length, count);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+test("native bound client reaches the pinned engine through owner IPC and the WebSocket relay", {
+  skip: !process.env.CS_TEST_ENGINE_DIR && "set CS_TEST_ENGINE_DIR to a packaged engine directory",
+  timeout: 120_000,
+}, async (t) => {
+  const { withBundledEngine } = await import("../../tests/support/bundled-engine.ts");
+  const { exerciseBoundThread, verifyBoundThreadReconnect } = await import("../apps/web/test/bound-thread-client.ts");
+  const { startRelayServer } = await import("../../services/host-relay/src/server.ts");
+  const { RelayBridge } = await import("../../src/host/bridge/relay-bridge.ts");
+  await withBundledEngine(process.env.CS_TEST_ENGINE_DIR!, async ({ adapter, projectId, workspaceRoot }) => {
+    // Keep a real Codex CLI turn open on a loopback model endpoint while testing queue and interrupt.
+    const { createServer } = await import("node:http");
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("git", ["init", "-q", workspaceRoot]);
+    execFileSync("git", ["-C", workspaceRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Initial checkpoint"]);
+    let modelRequests = 0;
+    let richTurn: { file: string; step: number } | null = null;
+    const model = createServer(async (req, res) => {
+      if (req.method !== "POST" || req.url !== "/v1/responses") { res.writeHead(404).end(); return; }
+      modelRequests++;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (!richTurn) { req.resume(); res.write(": waiting for interrupt\n\n"); return; }
+      // Only the model output is scripted. Codex executes the tools in the disposable project.
+      const step = richTurn.step++;
+      const file = richTurn.file;
+      const callId = randomUUID();
+      const item = step === 0
+        ? { type: "function_call", id: "fc_" + callId, call_id: callId, name: "update_plan",
+            arguments: JSON.stringify({ plan: [{ step: "Write session notes", status: "completed" },
+              { step: "Verify the contents", status: "in_progress" }] }) }
+        : step === 1
+        ? { type: "custom_tool_call", id: "ct_" + callId, call_id: callId, name: "apply_patch",
+            input: "*** Begin Patch\n*** Add File: " + file + "\n+# Session notes\n+Keep the thread and its changes together.\n*** End Patch" }
+        : step === 2
+          ? { type: "function_call", id: "fc_" + callId, call_id: callId, name: "exec_command",
+              arguments: JSON.stringify({ cmd: "cat " + file }) }
+          : { type: "message", id: "msg_" + callId, role: "assistant", status: "completed",
+              content: [{ type: "output_text", text: "Added the session notes and verified their contents.", annotations: [] }] };
+      const event = (type: string, data: Record<string, unknown>) =>
+        res.write("data: " + JSON.stringify({ type, ...data }) + "\n\n");
+      const response = { id: "resp_" + callId, object: "response", status: "completed", output: [item] };
+      event("response.created", { response: { ...response, status: "in_progress", output: [] } });
+      event("response.output_item.added", { output_index: 0, item });
+      event("response.output_item.done", { output_index: 0, item });
+      event("response.completed", { response });
+      res.end();
+    });
+    await new Promise<void>(resolve => model.listen(0, "127.0.0.1", resolve));
+    t.after(() => { model.closeAllConnections(); model.close(); });
+    const address = model.address();
+    assert.ok(address && typeof address === "object");
+    const codexHome = join(workspaceRoot, "..", ".codex");
+    await mkdir(codexHome, { recursive: true });
+    await writeFile(join(codexHome, "config.toml"), [
+      'model_provider = "loopback"', '[projects.' + JSON.stringify(workspaceRoot) + ']', 'trust_level = "trusted"', '[model_providers.loopback]', 'name = "Loopback test"',
+      'base_url = "http://127.0.0.1:' + address.port + '/v1"', 'wire_api = "responses"', 'requires_openai_auth = false',
+    ].join("\n"));
+    const bridgeAuthToken = randomUUID();
+    const host = await connectLocalShell(t, adapter, { bridgeAuthToken,
+      providerOwner: { embeddedWorkspace: workspaceRoot, ownerAuthToken: randomUUID() },
+      initialPolicy: { ...createDefaultHostPolicy(), allowed_providers: ["codex", "claudeAgent"], allowed_workspace_roots: [workspaceRoot],
+        max_runtime_mode: "full-access", allow_remote_launch: true } });
+    const { broker, localDevice: device, pinned, keyStore, relayKey, keyId } = host;
+    const remoteKeyId = randomUUID();
+    const remoteKey = await generateOwnerControlKeyPair(remoteKeyId);
+    broker.approveControlKey({ key_id: remoteKeyId, algorithm: "ecdsa-p256", public_key: remoteKey.metadata.publicKeyP256,
+      fingerprint_sha256: remoteKey.metadata.fingerprintSha256, label: "Paired remote test client" });
+    const { threadId } = await adapter.launchThread({ projectId, cwd: workspaceRoot, title: "Native thread",
+      provider: "codex", runtimeMode: "full-access", workspaceStrategy: { type: "root" } });
+    assert.equal(typeof threadId, "string");
+    const binding: AgentThreadBindingDescriptor = { bindingId: randomUUID(), bindingEpoch: 1, ownerUserId: OWNER_ID,
+      primaryWorkspaceId: WS_ID, principalId: randomUUID(), deviceId: device.deviceId, deviceGeneration: device.deviceGeneration,
+      inboundPolicy: "owner_only", engineEnvId: "local", engineProjectId: projectId, engineThreadId: String(threadId),
+      inboxThreadId: String(threadId), wakeThreadMode: "inbox" };
+    await broker.addOrUpdateLocalBinding({ binding_id: binding.bindingId, binding_epoch: 1, principal_id: binding.principalId,
+      workspace_id: WS_ID, engine_env_id: "local", engine_project_id: projectId, engine_thread_id: String(threadId),
+      owner_launch_runtime_mode: "full-access", workspace_root: workspaceRoot, provider: "codex", inbound_policy: "owner_only" });
+    const base = { iss: RELAY_TICKET_ISSUER, aud: RELAY_TICKET_AUDIENCE,
+      device_id: device.deviceId, device_generation: device.deviceGeneration, control_key_epoch: 1 };
+    const claims = () => ({ ...base, jti: randomUUID(), iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 60 });
+    const relay = await startRelayServer({ env: { HOST: "127.0.0.1", PORT: "0",
+      RELAY_TICKET_VERIFY_JWKS: JSON.stringify({ keys: [relayKey.publicJwk] }) }, writeLog() {} });
+    const bridge = new RelayBridge({ broker: new BrokerIpcClient(host.bridgeSock, { authField: "bridge_auth_token", authToken: bridgeAuthToken }),
+      relayUrl: relay.wsUrl, allowInsecureLocalhostWsForTests: true, reauthIntervalMs: 0,
+      fetchProducerTicket: async () => signRelayTicketJwt({ ...claims(), role: "producer", owner_user_id: OWNER_ID,
+        active_control_key_ids: [keyId, remoteKeyId], bindings: [{ binding_id: binding.bindingId, binding_epoch: 1, workspace_id: WS_ID,
+          principal_id: binding.principalId, engine_thread_id_sha256: computeEngineThreadIdSha256("local", String(threadId)) }] }, relayKey) });
+    try {
+      await bridge.start();
+      assert.equal(bridge.getStatus().state, "connected", bridge.getStatus().lastError ?? "relay disconnected");
+      await keyStore.putControlKey({ origin: relay.baseUrl, userId: OWNER_ID }, { metadata: remoteKey.metadata, privateKey: remoteKey.privateKey });
+      for (const lane of ["local", "relay"]) {
+        const local = lane === "local";
+        const store = new AgentThreadStore({ apiUrl: local ? API_URL : relay.baseUrl, anonKey: ANON_KEY, pinned, binding, device,
+          negotiateNativeComposer: true,
+          controlKeyStore: keyStore, autoReconnect: false, reauthIntervalMs: 0, getAccessToken: async () => "test",
+          ...(local ? { webSocketFactory: host.wsFactory } : { relayUrl: relay.wsUrl, allowInsecureLoopbackForTests: true }),
+          fetchFn: async () => {
+            assert.equal(local, false, "local socket must connect without cloud auth");
+            const viewer = { ...claims(), role: "viewer" as const, lane: "owner" as const, sub: OWNER_ID,
+              binding_id: binding.bindingId, binding_epoch: 1 };
+            return Response.json({ ...viewer, ticket: signRelayTicketJwt(viewer, relayKey),
+              expires_at: new Date(viewer.exp * 1000).toISOString(), ttl_seconds: 60 });
+          } });
+        try {
+          const connected = await store.connect();
+          assert.equal(connected.lastError, null);
+          await host.waitUntil(() => store.getSnapshot().mode === "live_owner", lane + " bound thread");
+          const previousCount = modelRequests;
+          await exerciseBoundThread(store, "Hi from " + lane, async () => {
+            try { await host.waitUntil(() => modelRequests > previousCount, "local model request"); }
+            catch (cause) {
+              const snapshot = await adapter.getThreadProjection(String(threadId));
+              throw new Error("Loopback model did not receive the turn: " + JSON.stringify(snapshot.runs), { cause });
+            }
+          });
+          t.diagnostic(lane + " completed turn controls");
+          await verifyBoundThreadReconnect(store, "Hi from " + lane);
+          t.diagnostic(lane + " reconnected");
+          if (process.env.CS_TEST_THREAD_SCREENSHOTS) {
+            const { captureBoundComposer } = await import("./support/native-thread-renderer.ts");
+            await captureBoundComposer(store, join(process.env.CS_TEST_THREAD_SCREENSHOTS, lane + ".png"),
+              () => { richTurn = { file: "notes-" + lane + ".md", step: 0 }; }, "notes-" + lane + ".md");
+            richTurn = null;
+          }
+          const { signOwnerCommandEnvelope } = await import("../packages/session-client/src/crypto.ts");
+          const key = local ? host.keyPair : remoteKey;
+          const target = { workspaceId: WS_ID, projectId, threadId };
+          const read = async (nativeThread: typeof target, method = "commonswarm.getThreadConfig", bindingId = binding.bindingId) => {
+            const now = Date.now();
+            const envelope = await signOwnerCommandEnvelope({ device_id: device.deviceId, device_generation: device.deviceGeneration,
+              binding_id: bindingId, binding_epoch: 1, key_id: key.metadata.keyId,
+              client_seq: await keyStore.nextClientSeq({ origin: local ? API_URL : relay.baseUrl, userId: OWNER_ID }, device.deviceId, key.metadata.keyId),
+              command_id: randomUUID(), command_kind: "orchestration.read", issued_at_ms: now, expires_at_ms: now + 30000,
+              canonical_payload_utf8: JSON.stringify({ nativeThread, method, params: method === "orchestration.getTurnDiff" ? { threadId, fromTurnCount: 0, toTurnCount: 1 } : { threadId } }) }, key);
+            if (bindingId !== binding.bindingId) return broker.handleRemoteOwnerCommand(envelope, {
+              trustSource: local ? "local_owner_ipc" : "bridge",
+            });
+            return store.getRelayClient()!.sendOwnerCommand(envelope);
+          };
+          await assert.rejects(read({ ...target, workspaceId: randomUUID() }), /seat cannot open/);
+          await assert.rejects(read({ ...target, projectId: randomUUID() }), /seat cannot open/);
+          const previousPolicy = broker.getPolicy();
+          await assert.rejects(read(target, "orchestration.getTurnDiff", randomUUID()), /binding|seat/i);
+          const readItem = (itemId: string) => store.nativeThreadRequest("orchestration.getTurnItem", { threadId, itemId });
+          await assert.rejects(readItem(randomUUID()), /unavailable on the bound thread/);
+          const commandItem = store.getSnapshot().nativeProjection?.turnItems.find(item => item.type === "command_execution");
+          if (process.env.CS_TEST_THREAD_SCREENSHOTS) {
+            assert.ok(commandItem);
+            const hydrated = await readItem(commandItem.id);
+            assert.equal(hydrated.item.threadId, threadId);
+            assert.match(hydrated.item.output, /Keep the thread and its changes together/);
+            const original = adapter.getTurnItem.bind(adapter);
+            const wrongOwner = t.mock.method(adapter, "getTurnItem", async (params: Record<string, unknown>) => {
+              const detail = await original(params);
+              return { item: { ...(detail.item as object), threadId: randomUUID() } };
+            });
+            try { await assert.rejects(readItem(commandItem.id), /unavailable on the bound thread/); }
+            finally { wrongOwner.mock.restore(); }
+            const getSnapshot = adapter.getThreadProjection.bind(adapter);
+            let snapshotCount = 0;
+            const removed = t.mock.method(adapter, "getThreadProjection", async (id: string) => {
+              const snapshot = await getSnapshot(id);
+              return ++snapshotCount === 1 ? snapshot : { ...snapshot, turnItems: [] };
+            });
+            try { await assert.rejects(readItem(commandItem.id), /unavailable on the bound thread/); }
+            finally { removed.mock.restore(); }
+            const withdraw = t.mock.method(adapter, "getTurnItem", async (params: Record<string, unknown>) => {
+              const detail = await original(params);
+              broker.updateLocalPolicy({ ...previousPolicy, allowed_workspace_roots: [codexHome] });
+              return detail;
+            });
+            try { await assert.rejects(readItem(commandItem.id), /outside|escape|root/i); }
+            finally { withdraw.mock.restore(); broker.updateLocalPolicy(previousPolicy); }
+          }
+          const readDiff = () => read(target, "orchestration.getTurnDiff");
+          await assert.rejects(read({ ...target, threadId: randomUUID() }, "orchestration.getTurnDiff"), /seat cannot open/);
+          const getProjection = adapter.getThreadProjection.bind(adapter);
+          const outside = t.mock.method(adapter, "getThreadProjection", async (id: string) => {
+            const snapshot = await getProjection(id);
+            return { ...snapshot, checkpointScopes: [{ threadId: id, cwd: codexHome }] };
+          });
+          try { await assert.rejects(readDiff(), /outside|escape|root/i); }
+          finally { outside.mock.restore(); }
+          // Both checkouts have a regular .git file and a cwd inside the bound root.
+          // Only one is registered to the authorized repository.
+          if (local) {
+            const managed = join(workspaceRoot, "managed");
+            const foreign = join(workspaceRoot, "foreign");
+            const externalRepo = join(codexHome, "other-repository");
+            const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
+            git(codexHome, "init", "-q", externalRepo);
+            git(externalRepo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+              "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Initial checkpoint");
+            git(workspaceRoot, "worktree", "add", "-q", "--detach", managed);
+            git(externalRepo, "worktree", "add", "-q", "--detach", foreign);
+            let scopeCwd = foreign;
+            const scopes = t.mock.method(adapter, "getThreadProjection", async (id: string) => ({
+              ...await getProjection(id), checkpointScopes: [{ threadId: id, cwd: scopeCwd }],
+            }));
+            let moveDuringRead = false;
+            const displaced = join(workspaceRoot, "moved");
+            const diffRead = t.mock.method(adapter, "getTurnDiff", async (params: Record<string, unknown>) => {
+              if (moveDuringRead) {
+                git(workspaceRoot, "worktree", "move", managed, displaced);
+                git(workspaceRoot, "worktree", "add", "-q", "--detach", managed);
+              }
+              return { ...params, diff: "checkpoint contents" };
+            });
+            try {
+              await assert.rejects(readDiff(), /checkpoint repository/i);
+              assert.equal(diffRead.mock.callCount(), 0);
+              broker.updateLocalPolicy({ ...previousPolicy, allowed_workspace_roots: [workspaceRoot, externalRepo] });
+              try { await readDiff(); }
+              finally { broker.updateLocalPolicy(previousPolicy); }
+              assert.equal(diffRead.mock.callCount(), 1);
+              scopeCwd = managed;
+              await readDiff();
+              assert.equal(diffRead.mock.callCount(), 2);
+              moveDuringRead = true;
+              await assert.rejects(readDiff(), /checkpoint repository/i);
+              assert.equal(diffRead.mock.callCount(), 3);
+            } finally {
+              scopes.mock.restore();
+              diffRead.mock.restore();
+              git(workspaceRoot, "worktree", "remove", "--force", managed);
+              if (moveDuringRead) git(workspaceRoot, "worktree", "remove", "--force", displaced);
+              git(externalRepo, "worktree", "remove", "--force", foreign);
+            }
+          }
+          // This policy fence also runs without renderer captures, when interrupted turns may have no checkpoints.
+          const withdrawalScope = t.mock.method(adapter, "getThreadProjection", async (id: string) => ({
+            ...await getProjection(id), checkpointScopes: [{ threadId: id, cwd: workspaceRoot }],
+          }));
+          const withdrawal = t.mock.method(adapter, "getTurnDiff", async (params: Record<string, unknown>) => {
+            // Pause the engine response at the disclosure boundary. Earlier turns exercise the real read.
+            await new Promise<void>(resolve => setImmediate(resolve));
+            broker.updateLocalPolicy({ ...previousPolicy, allowed_workspace_roots: [codexHome] });
+            return { ...params, diff: "must not reach the client" };
+          });
+          try {
+            await assert.rejects(readDiff(), /outside|escape|root/i);
+            assert.equal(withdrawal.mock.callCount(), 1);
+          } finally {
+            withdrawal.mock.restore();
+            withdrawalScope.mock.restore();
+            broker.updateLocalPolicy(previousPolicy);
+          }
+          broker.updateLocalPolicy({ ...previousPolicy, allowed_workspace_roots: [codexHome] });
+          try {
+            await assert.rejects(read(target), /outside|escape|root/i);
+          } finally { broker.updateLocalPolicy(previousPolicy); }
+        } finally { store.dispose(); }
+      }
+    } finally { await bridge.stop(); await relay.close(); }
+  });
+});
 
 test("signed local launches and turns survive the bundled engine contract", {
   skip: !process.env.CS_TEST_ENGINE_DIR && "set CS_TEST_ENGINE_DIR to a packaged engine directory",
   timeout: 120_000,
 }, async (t) => {
   const { withBundledEngine } = await import("../../tests/support/bundled-engine.ts");
-  await withBundledEngine(process.env.CS_TEST_ENGINE_DIR!, async ({ adapter, projectId, workspaceRoot, enableProvider }) => {
+  await withBundledEngine(process.env.CS_TEST_ENGINE_DIR!, async ({ adapter, projectId, workspaceRoot, enableProvider, transport }) => {
     const { shellStore, waitUntil, broker, relayKey, keyId } = await connectLocalShell(t, adapter, {
       initialPolicy: {
         ...createDefaultHostPolicy(),
@@ -1305,10 +1637,27 @@ test("signed local launches and turns survive the bundled engine contract", {
       },
     });
     await waitUntil(() => shellStore.getSnapshot().projects.some((p) => p.projectId === projectId), "engine project");
+    const { openLocalProject } = await import("../../src/host/engine-adapter/local-project.ts");
+    await transport.call("projects.mutate", { type: "project.update", projectId, commandId: randomUUID(), archived: true });
+    await waitUntil(() => !shellStore.getSnapshot().projects.some(p => p.projectId === projectId), "closed folder to leave the picker");
+    assert.equal((await openLocalProject(transport, workspaceRoot, () => {})).id, projectId);
+    await waitUntil(() => shellStore.getSnapshot().projects.some(p => p.projectId === projectId), "reopened folder in the picker");
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    git(workspaceRoot, "init", "-b", "main");
+    git(workspaceRoot, "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "commit", "--allow-empty", "-m", "project");
+    git(workspaceRoot, "switch", "-qc", "release");
+    git(workspaceRoot, "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "commit", "--allow-empty", "-m", "release base");
+    const releaseCommit = git(workspaceRoot, "rev-parse", "HEAD");
+    git(workspaceRoot, "switch", "-q", "main");
+    const refs = await shellStore.listVcsRefs(workspaceRoot);
+    assert.ok(refs.some(ref => ref.name === "main" && ref.isCurrent), JSON.stringify(refs));
+    assert.ok(refs.some(ref => ref.name === "release"));
     for (const provider of ["codex", "antigravity"] as const) {
       const launch = await shellStore.launchThread({
         projectId, cwd: workspaceRoot, provider, model: "default", runtimeMode: "full-access",
-        workspaceStrategy: { type: "root" },
+        workspaceStrategy: { type: "worktree", branch: "agent/" + provider, baseRef: "release", startFromOrigin: false },
       });
       assert.ok(launch.threadId);
       assert.ok(launch.launchAuthToken);
@@ -1333,6 +1682,10 @@ test("signed local launches and turns survive the bundled engine contract", {
         engineThreadId: launch.threadId, provider, workspaceRoot, inboundPolicy: "owner_only",
       });
       assert.equal(binding.ack.ok, true);
+      const projection = await adapter.getThreadProjection(launch.threadId);
+      const checkout = (projection.thread as { worktreePath: string }).worktreePath;
+      assert.equal(git(checkout, "branch", "--show-current"), "agent/" + provider);
+      assert.equal(git(checkout, "rev-parse", "HEAD"), releaseCommit);
       const result = await shellStore.sendTurn("Hi", { threadId: launch.threadId, runtimeMode: "full-access" });
       assert.equal(result.queuedOffline, false);
       assert.equal(result.ack?.ok, true);

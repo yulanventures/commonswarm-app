@@ -33,7 +33,8 @@ const ALLOWED_GITHUB_RELEASE_DOWNLOAD_PATH_RE =
   /^\/yulanventures\/commonswarm-app\/releases\/download\/desktop-v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\/CommonSwarm-\1(?:-arm64)?\.dmg$/;
 const HEX_40_RE = /^[0-9a-f]{40}$/i;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
-const MAX_MANIFEST_READ_BYTES = 128 * 1024;
+// The pinned engine manifest includes one digest per bundled file.
+const MAX_MANIFEST_READ_BYTES = 1024 * 1024;
 const MAX_UPDATE_URL_LENGTH = 512;
 
 export interface ParsedSemver {

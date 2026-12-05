@@ -1,3 +1,4 @@
+import { LocalProviderVersions } from "./RailUsagePopover.tsx";
 import { DownloadIcon, RefreshCwIcon } from "lucide-react";
 import { Button, Popover, PopoverPopup, PopoverTrigger, Tooltip, TooltipPopup, TooltipTrigger } from "../kit/index.ts";
 import {
@@ -96,6 +97,7 @@ export function RailVersionUpdates() {
           align="end"
           sideOffset={10}
           padding="compact"
+          className="max-h-[75dvh] overflow-y-auto"
           data-slot="updates-popover"
           aria-label="Version and updates"
           touchBackdrop
@@ -140,6 +142,8 @@ export function RailVersionUpdates() {
                 </div>
               ) : null}
             </dl>
+
+            {popoverOpen && state.runtime === "desktop" && <LocalProviderVersions />}
 
             {state.status === "error" && state.errorMessage ? (
               <p role="alert" data-slot="updates-error">
