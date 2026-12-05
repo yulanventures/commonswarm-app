@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { adhocSignAndVerifyMacAppBundle } from "./adhoc-sign.mjs";
 import { parseAsarBuffer } from "./asar-util.mjs";
 import { validateBundledPublicConfigObject } from "./build.mjs";
+import { auditDesktopRuntimeFiles, isAuditedDesktopRuntimeJsPath } from "./runtime-imports.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ENGINE_PIN_PATH = resolve(SCRIPT_DIR, "../../../../deploy/host-engine/engine-pin.json");
@@ -61,18 +62,20 @@ function isValidBundledPublicConfig(text) {
   }
 }
 
-function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations) {
+function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations, options = {}) {
   let parsed;
   try {
     parsed = parseAsarBuffer(buffer);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     violations.push(`corrupt_asar:${asarRelPath}(${msg})`);
-    return { scannedCount: 0, validPublicConfig: false };
+    return { scannedCount: 0, validPublicConfig: false, runtimeJsFilesAudited: 0 };
   }
 
   let scannedCount = 0;
   let validPublicConfig = false;
+  const allFilePaths = new Set();
+  const runtimeJsContents = new Map();
   for (const entry of parsed.entries) {
     if (entry.kind === "link") continue;
 
@@ -80,6 +83,8 @@ function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations) {
       violations.push(`asar_forbidden_file:${asarRelPath}!${entry.path}`);
       continue;
     }
+
+    allFilePaths.add(entry.path.replaceAll("\\", "/"));
 
     if (entry.kind === "unpacked") {
       // Unpacked entries live under `<asar>.unpacked/...` which the filesystem walk audits.
@@ -103,9 +108,22 @@ function auditAsarEntries(asarRelPath, buffer, maxScanBytes, violations) {
           violations.push(`invalid_public_config:${asarRelPath}!${entry.path}`);
         }
       }
+      if (isAuditedDesktopRuntimeJsPath(entry.path)) {
+        runtimeJsContents.set(entry.path, text);
+      }
     }
   }
-  return { scannedCount, validPublicConfig };
+  const runtimeAudit = auditDesktopRuntimeFiles(allFilePaths, runtimeJsContents, {
+    requireRuntimeEntries: options.requireRuntimeEntries === true,
+  });
+  for (const violation of runtimeAudit.violations) {
+    violations.push(`asar_runtime_import:${asarRelPath}!${violation}`);
+  }
+  return {
+    scannedCount,
+    validPublicConfig,
+    runtimeJsFilesAudited: runtimeAudit.auditedJsFiles,
+  };
 }
 
 async function auditBundledEngineExtraResource(engineDir, canonicalAppRoot, enginePinPath, violations) {
@@ -220,16 +238,19 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
   const maxScanBytes = options.maxScanFileBytes ?? DEFAULT_MAX_SCAN_FILE_BYTES;
   const enginePinPath = options.enginePinPath ?? DEFAULT_ENGINE_PIN_PATH;
   const requirePublicConfig = options.requirePublicConfig === true;
+  const requireRuntimeEntries = options.requireRuntimeEntries ?? requirePublicConfig;
   const canonicalRoot = await realpath(appOutDir);
   const violations = [];
   let asarArchivesAudited = 0;
   let engineDirsAudited = 0;
   let scannedFiles = 0;
+  let runtimeJsFilesAudited = 0;
   let runtimeAppAsarPublicConfigValid = false;
+  let runtimeAppAsarRuntimeEntriesAudited = false;
   const discoveredEngineDirs = new Set();
 
   let expectedRuntimeAppAsarPath = null;
-  if (requirePublicConfig) {
+  if (requirePublicConfig || requireRuntimeEntries) {
     try {
       const resourcesDir = await resolvePackedResourcesDir(canonicalRoot);
       expectedRuntimeAppAsarPath = join(resourcesDir, "app.asar");
@@ -277,13 +298,17 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
           violations.push(`corrupt_asar:${relPath}(unreadable)`);
           continue;
         }
-        const asarResult = auditAsarEntries(relPath, rawAsar, maxScanBytes, violations);
+        const isExpectedRuntimeAppAsar =
+          expectedRuntimeAppAsarPath !== null && fullPath === expectedRuntimeAppAsarPath;
+        const asarResult = auditAsarEntries(relPath, rawAsar, maxScanBytes, violations, {
+          requireRuntimeEntries: requireRuntimeEntries && isExpectedRuntimeAppAsar,
+        });
         scannedFiles += asarResult.scannedCount;
-        if (
-          asarResult.validPublicConfig &&
-          expectedRuntimeAppAsarPath !== null &&
-          fullPath === expectedRuntimeAppAsarPath
-        ) {
+        runtimeJsFilesAudited += asarResult.runtimeJsFilesAudited;
+        if (isExpectedRuntimeAppAsar) {
+          runtimeAppAsarRuntimeEntriesAudited = true;
+        }
+        if (asarResult.validPublicConfig && isExpectedRuntimeAppAsar) {
           runtimeAppAsarPublicConfigValid = true;
         }
         continue;
@@ -314,6 +339,9 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
     engineDirsAudited += 1;
     await auditBundledEngineExtraResource(engineDir, canonicalRoot, enginePinPath, violations);
   }
+  if (requireRuntimeEntries && !runtimeAppAsarRuntimeEntriesAudited) {
+    violations.push("missing_runtime_app_asar");
+  }
   if (requirePublicConfig && !runtimeAppAsarPublicConfigValid) {
     violations.push("missing_public_config_in_asar:dist/public-config.json");
   }
@@ -326,6 +354,7 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
     asarArchivesAudited,
     engineDirsAudited,
     scannedFiles,
+    runtimeJsFilesAudited,
     runtimeAppAsarPublicConfigValid,
   };
 }
@@ -399,7 +428,10 @@ export default async function afterPack(context) {
     await adhocSignAndVerifyMacAppBundle(appBundleDir, { expectedAppId });
   }
   const requirePublicConfig = process.env.CS_DESKTOP_REQUIRE_PUBLIC_CONFIG === "1";
-  const result = await auditPackedDesktopBundle(context.appOutDir, { requirePublicConfig });
+  const result = await auditPackedDesktopBundle(context.appOutDir, {
+    requirePublicConfig,
+    requireRuntimeEntries: requirePublicConfig,
+  });
   if (stagedEngineDir && result.engineDirsAudited < 1) {
     throw new Error("Desktop afterPack expected bundled engine directory to be audited.");
   }

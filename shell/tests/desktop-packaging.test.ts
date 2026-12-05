@@ -297,7 +297,7 @@ test("Phase C reproducible unsigned desktop build & package launches via compile
   const packaged = await assembleUnsignedDesktopPackage({ outDir });
   assert.equal(packaged.audit.ok, true);
   assert.equal(packaged.audit.asarArchivesAudited, 1);
-  assert.ok(packaged.audit.scannedFiles >= 10, `expected >=10 scanned files inside app.asar, got ${packaged.audit.scannedFiles}`);
+  assert.ok(packaged.audit.scannedFiles >= 7, `expected >=7 scanned files inside app.asar, got ${packaged.audit.scannedFiles}`);
 
   // 2. Verify compiled main wrapper detects Electron via process.versions.electron (not argv[1])
   // and synchronously registers app:// before dynamic import, then import & launch it!
@@ -1111,7 +1111,8 @@ test("Packaged Electron builds fail closed when PUBLIC_SUPABASE_ANON_KEY / dist/
     );
   }
 
-  // afterPack audit with requirePublicConfig=true passes when valid role=anon public-config.json is in runtime app.asar
+  // afterPack audit with requirePublicConfig=true passes when valid role=anon public-config.json
+  // and all required runtime entries are present in runtime app.asar
   const validDir = join(root, "valid");
   await mkdir(join(validDir, "resources"), { recursive: true });
   await writeFile(
@@ -1119,6 +1120,9 @@ test("Packaged Electron builds fail closed when PUBLIC_SUPABASE_ANON_KEY / dist/
     buildAsarBufferFromFiles({
       "package.json": JSON.stringify({ name: "commonswarm", main: "dist/electron-entry.js" }),
       "dist/electron-entry.js": "export {};\n",
+      "dist/electron-main.js": "export {};\n",
+      "dist/preload-entry.cjs": "module.exports = {};\n",
+      "dist/embedded-host-worker.js": "export {};\n",
       "dist/public-config.json": JSON.stringify({
         apiUrl: "https://api.commonswarm.com",
         anonKey: ANON_KEY,
@@ -1129,6 +1133,129 @@ test("Packaged Electron builds fail closed when PUBLIC_SUPABASE_ANON_KEY / dist/
   const ok = await auditPackedDesktopBundle(validDir, { requirePublicConfig: true });
   assert.equal(ok.ok, true);
   assert.equal(ok.runtimeAppAsarPublicConfigValid, true);
+});
+
+test("Desktop runtime import gate rejects unresolved bare packages, missing relative imports, worker electron imports, and missing runtime entries; built worker boots out-of-repo with scrubbed env", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { cp } = await import("node:fs/promises");
+  const { buildDesktopMain } = await import("../apps/desktop/scripts/build.mjs");
+  const root = await mkdtemp(join(tmpdir(), "cs-desktop-runtime-imports-"));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(join(DESKTOP_ROOT, "dist"), { recursive: true, force: true });
+  });
+
+  // 1. Negative afterPack ASAR tests: unresolved bare package (@supabase/supabase-js),
+  //    missing relative import, forbidden electron import in worker, and missing worker entry.
+  const validBaseFiles = {
+    "package.json": JSON.stringify({ name: "commonswarm", main: "dist/electron-entry.js" }),
+    "dist/electron-entry.js": 'import { createRequire } from "node:module"; const req = createRequire(import.meta.url); req("electron");\n',
+    "dist/electron-main.js": 'export async function launchElectronDesktop() { return import("electron"); }\n',
+    "dist/preload-entry.cjs": 'const { contextBridge } = require("electron"); module.exports = { contextBridge };\n',
+    "dist/embedded-host-worker.js": 'import { DatabaseSync } from "node:sqlite"; export { DatabaseSync };\n',
+    "dist/public-config.json": JSON.stringify({
+      apiUrl: "https://api.commonswarm.com",
+      anonKey: ANON_KEY,
+      mcpOrigin: "https://mcp.commonswarm.com",
+    }),
+  };
+
+  const negativeCases: Array<{
+    label: string;
+    files: Record<string, string>;
+    expected: RegExp;
+  }> = [
+    {
+      label: "unresolved bare @supabase/supabase-js in worker",
+      files: {
+        ...validBaseFiles,
+        "dist/embedded-host-worker.js": 'import { createClient } from "@supabase/supabase-js"; console.log(createClient);\n',
+      },
+      expected: /unresolved_bare_import:dist\/embedded-host-worker\.js:@supabase\/supabase-js/,
+    },
+    {
+      label: "missing relative import in dist/",
+      files: {
+        ...validBaseFiles,
+        "dist/electron-entry.js": 'import "./does-not-exist.js";\n',
+      },
+      expected: /missing_relative_import:dist\/electron-entry\.js:\.\/does-not-exist\.js/,
+    },
+    {
+      label: "forbidden electron import inside worker",
+      files: {
+        ...validBaseFiles,
+        "dist/embedded-host-worker.js": 'import electron from "electron"; console.log(electron);\n',
+      },
+      expected: /forbidden_electron_import:dist\/embedded-host-worker\.js/,
+    },
+    {
+      label: "missing dist/embedded-host-worker.js entry",
+      files: {
+        "package.json": validBaseFiles["package.json"],
+        "dist/electron-entry.js": validBaseFiles["dist/electron-entry.js"],
+        "dist/preload-entry.cjs": validBaseFiles["dist/preload-entry.cjs"],
+        "dist/public-config.json": validBaseFiles["dist/public-config.json"],
+      },
+      expected: /missing_runtime_entry:dist\/embedded-host-worker\.js/,
+    },
+  ];
+
+  for (const tc of negativeCases) {
+    const dir = join(root, tc.label.replaceAll(/[^a-z0-9]+/gi, "-"));
+    await mkdir(join(dir, "resources"), { recursive: true });
+    await writeFile(join(dir, "resources", "app.asar"), buildAsarBufferFromFiles(tc.files));
+    await assert.rejects(
+      () => auditPackedDesktopBundle(dir, { requirePublicConfig: true, requireRuntimeEntries: true }),
+      tc.expected,
+      `expected afterPack audit to reject ${tc.label}`,
+    );
+  }
+
+  // 2. Real build emits a self-contained dist/embedded-host-worker.js that passes the AST gate
+  //    and loads cleanly outside the repo (under /tmp with scrubbed env) for both broker & bridge.
+  const built = await buildDesktopMain({
+    desktopRoot: DESKTOP_ROOT,
+    requirePublicConfig: true,
+    env: {
+      ...process.env,
+      PUBLIC_SUPABASE_URL: "https://api.commonswarm.com",
+      PUBLIC_SUPABASE_ANON_KEY: ANON_KEY,
+      PUBLIC_MCP_ORIGIN: "https://mcp.commonswarm.com",
+    },
+  });
+  const isolatedWorkerDir = join(root, "out-of-repo-worker");
+  await mkdir(isolatedWorkerDir, { recursive: true });
+  const isolatedWorkerPath = join(isolatedWorkerDir, "embedded-host-worker.mjs");
+  await cp(built.workerEntryPath, isolatedWorkerPath);
+
+  for (const role of ["broker", "bridge"] as const) {
+    let stderr = "";
+    let exitCode = 0;
+    try {
+      execFileSync(process.execPath, [isolatedWorkerPath, "--role", role], {
+        cwd: isolatedWorkerDir,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: isolatedWorkerDir },
+        input: "",
+        stdio: ["pipe", "pipe", "pipe"],
+        encoding: "utf8",
+      });
+    } catch (err) {
+      const e = err as { status?: number; stderr?: string };
+      exitCode = e.status ?? 1;
+      stderr = String(e.stderr ?? "");
+    }
+    assert.notEqual(exitCode, 0, `expected --role ${role} with empty stdin to fail cleanly`);
+    assert.equal(
+      /ERR_MODULE_NOT_FOUND|Cannot find package|Cannot find module/i.test(stderr),
+      false,
+      `built worker --role ${role} failed module resolution outside repo: ${stderr}`,
+    );
+    assert.ok(
+      stderr.includes("Bootstrap stdin closed without payload."),
+      `expected empty-stdin bootstrap message for --role ${role}, got: ${stderr}`,
+    );
+  }
 });
 
 test("macOS ad-hoc signing plans Frameworks-only inside-out targets, excludes Resources/engine, rejects symlink escapes, and enforces bound Info.plist", async (t) => {

@@ -197,7 +197,13 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
   );
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+declare const __CS_BUNDLED_EMBEDDED_WORKER__: boolean | undefined;
+
+if (
+  (typeof __CS_BUNDLED_EMBEDDED_WORKER__ === "undefined" || !__CS_BUNDLED_EMBEDDED_WORKER__) &&
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
   runEmbeddedHostWorker().catch((err) => {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`CommonSwarm embedded host worker failed: ${msg}\n`);

@@ -10,9 +10,11 @@
  * `launchElectronDesktop()` without relying on `process.argv[1]` (which is absent in packaged apps).
  */
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { auditDesktopDistDirectory } from "./runtime-imports.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -52,7 +54,7 @@ if (isElectronRuntime) {
 }
 
 export async function launchElectronDesktop(options = {}) {
-  const mod = await import("./shell/apps/desktop/src/electron-entry.js");
+  const mod = await import("./electron-main.js");
   return mod.launchElectronDesktop({
     webDistDir: PACKAGED_WEB_DIST_DIR,
     preloadPath: PACKAGED_PRELOAD_PATH,
@@ -74,7 +76,7 @@ if (isElectronRuntime) {
 }
 `;
 
-const WORKER_WRAPPER = `import { runEmbeddedHostWorker } from "./src/host/cli/embedded-worker.js";
+const WORKER_BUNDLE_ENTRY = `import { runEmbeddedHostWorker } from "./src/host/cli/embedded-worker.ts";
 
 runEmbeddedHostWorker().catch((err) => {
   const msg = err instanceof Error ? err.message : String(err);
@@ -82,6 +84,22 @@ runEmbeddedHostWorker().catch((err) => {
   process.exit(1);
 });
 `;
+
+function resolveEsbuildBin(desktopRoot) {
+  const candidates = [
+    resolve(desktopRoot, "node_modules/.bin/esbuild"),
+    resolve(desktopRoot, "../../node_modules/.bin/esbuild"),
+    resolve(desktopRoot, "../../../node_modules/.bin/esbuild"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    "Could not locate esbuild binary to bundle dist/embedded-host-worker.js. Run `npm ci` at the repository root.",
+  );
+}
 
 const JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
@@ -167,16 +185,72 @@ export async function buildDesktopMain(options = {}) {
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
 
+  // Typecheck both the desktop main process and the embedded host worker before bundling.
   const tscBin = resolve(desktopRoot, "node_modules/.bin/tsc");
-  execFileSync(tscBin, ["-p", join(desktopRoot, "tsconfig.build.json")], {
+  execFileSync(tscBin, ["-p", join(desktopRoot, "tsconfig.build.json"), "--noEmit"], {
     cwd: desktopRoot,
     stdio: "pipe",
     ...(options.env ? { env: options.env } : {}),
   });
 
+  const pkgJson = JSON.parse(await readFile(join(desktopRoot, "package.json"), "utf8"));
+  const desktopVersion = typeof pkgJson.version === "string" && /^[\x20-\x7e]{1,48}$/.test(pkgJson.version)
+    ? `desktop-${pkgJson.version}`
+    : "desktop-unknown";
+
+  const repoRoot = resolve(desktopRoot, "../../..");
+  const esbuildBin = resolveEsbuildBin(desktopRoot);
+
+  // Bundle the desktop main process into a self-contained ESM bundle (zero sourcemaps,
+  // zero loose unbundled `dist/src/` files, zero external runtime dependencies beyond Node
+  // built-ins and Electron itself).
+  execFileSync(
+    esbuildBin,
+    [
+      "--bundle",
+      "--format=esm",
+      "--platform=node",
+      "--target=node22",
+      "--external:node:*",
+      "--external:electron",
+      `--define:__COSWARM_VERSION__=${JSON.stringify(desktopVersion)}`,
+      `--outfile=${join(distDir, "electron-main.js")}`,
+      join(desktopRoot, "src/electron-entry.ts"),
+    ],
+    {
+      cwd: repoRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(options.env ? { env: options.env } : {}),
+    },
+  );
+
+  // Bundle the embedded host worker (broker + bridge) into a single self-contained ESM file
+  // with all third-party runtime dependencies (e.g. `@supabase/supabase-js`) inlined and zero
+  // sourcemaps, so packaged `.app` bundles never depend on monorepo `node_modules/`.
+  execFileSync(
+    esbuildBin,
+    [
+      "--bundle",
+      "--format=esm",
+      "--platform=node",
+      "--target=node22",
+      "--loader=ts",
+      "--sourcefile=embedded-worker-entry.ts",
+      "--external:node:*",
+      "--define:__CS_BUNDLED_EMBEDDED_WORKER__=true",
+      `--define:__COSWARM_VERSION__=${JSON.stringify(desktopVersion)}`,
+      `--outfile=${join(distDir, "embedded-host-worker.js")}`,
+    ],
+    {
+      cwd: repoRoot,
+      input: WORKER_BUNDLE_ENTRY,
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(options.env ? { env: options.env } : {}),
+    },
+  );
+
   await copyFile(join(desktopRoot, "src/preload-entry.cjs"), join(distDir, "preload-entry.cjs"));
   await writeFile(join(distDir, "electron-entry.js"), MAIN_WRAPPER, "utf8");
-  await writeFile(join(distDir, "embedded-host-worker.js"), WORKER_WRAPPER, "utf8");
   let publicConfigPath = null;
   if (bundledPublicConfig) {
     publicConfigPath = join(distDir, "public-config.json");
@@ -184,10 +258,13 @@ export async function buildDesktopMain(options = {}) {
   }
 
   const mainStat = await stat(join(distDir, "electron-entry.js"));
+  const mainBundleStat = await stat(join(distDir, "electron-main.js"));
   const preloadStat = await stat(join(distDir, "preload-entry.cjs"));
   const workerStat = await stat(join(distDir, "embedded-host-worker.js"));
-  if (!mainStat.isFile() || !preloadStat.isFile() || !workerStat.isFile()) {
-    throw new Error("Desktop build did not emit dist/electron-entry.js, dist/preload-entry.cjs, and dist/embedded-host-worker.js.");
+  if (!mainStat.isFile() || !mainBundleStat.isFile() || !preloadStat.isFile() || !workerStat.isFile()) {
+    throw new Error(
+      "Desktop build did not emit dist/electron-entry.js, dist/electron-main.js, dist/preload-entry.cjs, and dist/embedded-host-worker.js.",
+    );
   }
   if (requirePublicConfig) {
     const publicConfigStat = publicConfigPath ? await stat(publicConfigPath).catch(() => null) : null;
@@ -195,6 +272,10 @@ export async function buildDesktopMain(options = {}) {
       throw new Error("Desktop build did not emit required dist/public-config.json.");
     }
   }
+
+  // Fail closed at build time if any emitted desktop/worker JS file references a bare package
+  // or missing relative file outside the packaged `dist/` tree.
+  await auditDesktopDistDirectory(desktopRoot, { requireRuntimeEntries: true });
 
   return {
     distDir,

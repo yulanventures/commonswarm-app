@@ -142,7 +142,10 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
   }
 
   // 5. Run the real `afterPack` security audit on the assembled `packed/` directory (including `app.asar` and `resources/engine`).
-  const audit = await auditPackedDesktopBundle(packedDir, { requirePublicConfig });
+  const audit = await auditPackedDesktopBundle(packedDir, {
+    requirePublicConfig,
+    requireRuntimeEntries: true,
+  });
 
   return {
     mode: "stage-asar",
