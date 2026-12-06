@@ -122,7 +122,7 @@ test("native project provider controls persist on the bundled engine through the
       const engineConfig = await transport.call<{providers: {driver: string; displayName?: string}[]}>("server.getConfig", {});
       assert.ok(engineConfig.providers.some(p => p.displayName === "fixture-private-token-cookie"));
       const info = await ipc(IPC.APP_GET_INFO, undefined);
-      assert.ok(info.ok && (info.data as {engineCommit: string}).engineCommit === "59b5f58107b99e21811c008d1add5dafee677fb4");
+      assert.ok(info.ok && (info.data as {engineCommit: string}).engineCommit === "d8e049f9ed80700dbe21eb33a4f3f4922148c6e0");
       const summary = await ipc(IPC.HOST_READ_PROVIDER_USAGE, target);
       assert.ok(summary.ok && Array.isArray(summary.data) && summary.data.some(p => p.driver === "codex"));
       assert.doesNotMatch(JSON.stringify(summary), /fixture-private|FIXTURE_ONLY/);

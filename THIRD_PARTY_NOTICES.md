@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-CommonSwarm is an independent multi-user company harness built selectively on MIT-licensed UI and CLI source foundations from `pingdotgg/t3code` (pinned at commit `59b5f58107b99e21811c008d1add5dafee677fb4`, 2026-12-06).
+CommonSwarm is an independent multi-user company harness built selectively on MIT-licensed UI and CLI source foundations from `pingdotgg/t3code` (pinned at commit `d8e049f9ed80700dbe21eb33a4f3f4922148c6e0`, 2026-12-06).
 
 **Non-Affiliation Notice:** CommonSwarm is an independent product and is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. No T3 Tools, Inc. trademarks, logos, wordmarks, icons, domains, or visual trade dress are used in CommonSwarm.
 

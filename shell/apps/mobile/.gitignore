@@ -1,6 +1,6 @@
 .expo/
 .generated/
-ios/
-android/
+/ios/
+/android/
 dist/
 *.tsbuildinfo

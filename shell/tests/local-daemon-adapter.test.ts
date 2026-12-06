@@ -525,7 +525,7 @@ test("LocalDaemonAdapter close-only session capability terminates daemon session
     const wsRoot = join(tmpRoot, "workspace");
     const daemonHome = join(tmpRoot, "daemon-home");
     await mkdir(wsRoot, { recursive: true });
-    const daemon = new LocalDaemonServer({ daemonHome, transport: "tcp", workspaceRoots: [wsRoot] });
+    const daemon = new LocalDaemonServer({ daemonHome, transport: "loopback", workspaceRoots: [wsRoot] });
     t.after(() => daemon.close());
     await daemon.start();
     const rawClient = await LocalDaemonClient.connectFromHome(daemonHome);
