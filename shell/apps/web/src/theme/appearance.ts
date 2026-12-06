@@ -87,7 +87,7 @@ export function setAppTheme(
   return normalized;
 }
 
-function subscribeAppTheme(listener: () => void): () => void {
+export function subscribeAppTheme(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

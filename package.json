@@ -38,6 +38,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
+    "@noble/post-quantum": "0.7.0",
     "@supabase/supabase-js": "^2.110.8",
     "@types/node": "^25.5.0",
     "postgres": "^3.4.9",

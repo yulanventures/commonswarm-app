@@ -4,9 +4,9 @@
  */
 export const SHELL_OPEN_SOURCE_ATTRIBUTION = Object.freeze({
   upstreamRepository: "pingdotgg/t3code",
-  upstreamPinnedCommit: "31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea",
+  upstreamPinnedCommit: "59b5f58107b99e21811c008d1add5dafee677fb4",
   upstreamLicense: "MIT",
   upstreamCopyright: "Copyright (c) 2026 T3 Tools Inc.",
   statement:
-    "CommonSwarm's multi-platform shell is built selectively on MIT-licensed UI and CLI source foundations from pingdotgg/t3code (pinned at 31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea). CommonSwarm is an independent product and is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
+    "CommonSwarm's multi-platform shell is built selectively on MIT-licensed UI and CLI source foundations from pingdotgg/t3code (pinned at 59b5f58107b99e21811c008d1add5dafee677fb4). CommonSwarm is an independent product and is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
 });

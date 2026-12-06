@@ -48,6 +48,12 @@ import {
   type ToolActivity,
   type WorkspaceStatusBeaconStore,
 } from "../../../../packages/session-client/src/index.ts";
+import {
+  classifyToolActivity,
+  commandDisplayText,
+  orderDiffFilesForReview,
+  unquoteGitPatchPath,
+} from "../../../../packages/upstream-orchestration/src/client-runtime.ts";
 
 /* ---------------- Text & URL Safety ---------------- */
 
@@ -180,7 +186,7 @@ export function parseUnifiedDiffPatch(
   patch: string,
   maxLines: number = MAX_DIFF_LINES_PER_FILE,
 ): ParsedDiffFile {
-  const safePath = sanitizeDisplayText(filePath).trim() || "(unnamed file)";
+  const safePath = sanitizeDisplayText(unquoteGitPatchPath(filePath)).trim() || "(unnamed file)";
   const rawLines = patch.replace(/\r\n/g, "\n").split("\n");
   // Drop a single trailing empty element produced by a trailing newline in unified patches.
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
@@ -335,7 +341,19 @@ export function parseUnifiedDiffHunks(
   hunks: readonly DiffHunk[],
   maxLinesPerFile: number = MAX_DIFF_LINES_PER_FILE,
 ): readonly ParsedDiffFile[] {
-  return Object.freeze(hunks.map((hunk) => parseUnifiedDiffPatch(hunk.filePath, hunk.patch, maxLinesPerFile)));
+  const parsed = hunks.map((hunk) => parseUnifiedDiffPatch(hunk.filePath, hunk.patch, maxLinesPerFile));
+  if (parsed.length <= 1) {
+    return Object.freeze(parsed);
+  }
+  const ordered = orderDiffFilesForReview(
+    parsed.map((file) => ({
+      file,
+      additionLines: file.lines.filter((line) => line.kind === "add").map((line) => line.text),
+      deletionLines: file.lines.filter((line) => line.kind === "del").map((line) => line.text),
+    })),
+    (entry) => entry.file.filePath,
+  ).map((entry) => entry.file);
+  return Object.freeze(ordered);
 }
 
 /* ---------------- Work-Log Projection (`TurnWorkItem`) ---------------- */
@@ -367,7 +385,7 @@ export function projectToolActivitiesToWorkLog(
     activities.map((activity) => {
       const command =
         typeof activity.command === "string" && activity.command.trim().length > 0
-          ? sanitizeDisplayText(activity.command.trim())
+          ? sanitizeDisplayText(commandDisplayText(activity.command.trim()))
           : null;
       const output =
         typeof activity.output === "string" && activity.output.length > 0
@@ -1469,6 +1487,12 @@ export function classifyWorkItemCategory(item: TurnWorkItem): Exclude<ActivityFi
   if (kind === "file_change" || kind === "file_edit" || kind === "patch" || kind === "edit") {
     return "edits";
   }
+  const upstreamAction = classifyToolActivity({
+    itemType: kind,
+    title: item.summary ?? item.label,
+  });
+  if (upstreamAction === "command") return "commands";
+  if (upstreamAction === "file_change") return "edits";
   return "tools";
 }
 

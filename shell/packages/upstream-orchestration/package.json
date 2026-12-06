@@ -6,12 +6,20 @@
   "exports": {
     ".": "./src/index.ts",
     "./contracts": "./src/generated/contracts/index.ts",
+    "./client-runtime": "./src/client-runtime.ts",
     "./desktop": "./src/desktop.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "effect": "4.1.6"
+    "@pierre/diffs": "1.7.0-beta.4",
+    "effect": "4.1.6",
+    "remark-gfm": "4.0.1",
+    "remark-parse": "11.0.0",
+    "unified": "11.0.5"
+  },
+  "devDependencies": {
+    "@types/mdast": "4.0.4"
   }
 }

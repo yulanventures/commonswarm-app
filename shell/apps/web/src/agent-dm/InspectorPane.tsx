@@ -36,7 +36,16 @@ import {
 import { Markdown } from "../chat/Markdown.tsx";
 import type { MarkdownContext } from "../chat/markdown-pipeline.ts";
 import { clockTime } from "../chat/timeline-model.ts";
-import { Button, DetailPane, StatusPill, type StatusTone } from "../kit/index.ts";
+import {
+  Button,
+  cn,
+  DetailPane,
+  DiffStatLabel,
+  PULL_REQUEST_STATE_PRESENTATION,
+  StatusPill,
+  ThreadDetailsTasks,
+  type StatusTone,
+} from "../kit/index.ts";
 import { EXTERNAL_LINK_REL, EXTERNAL_LINK_TARGET, handleExternalLinkClick } from "../shell/external-link.ts";
 import { DiffViewer } from "./DiffViewer.tsx";
 import {
@@ -160,14 +169,7 @@ function CheckpointRow({ checkpoint }: { readonly checkpoint: ThreadCheckpointSu
         <span data-slot="agent-checkpoint-meta">
           {checkpoint.fileCount} {checkpoint.fileCount === 1 ? "file" : "files"}
         </span>
-        <span data-slot="agent-diff-stats">
-          {checkpoint.additions > 0 ? (
-            <span data-slot="agent-diff-added">+{checkpoint.additions}</span>
-          ) : null}
-          {checkpoint.deletions > 0 ? (
-            <span data-slot="agent-diff-removed">-{checkpoint.deletions}</span>
-          ) : null}
-        </span>
+        <DiffStatLabel layout="inline" additions={checkpoint.additions} deletions={checkpoint.deletions} />
       </button>
       {expanded && checkpoint.files.length > 0 ? (
         <ul data-slot="agent-checkpoint-files">
@@ -176,10 +178,7 @@ function CheckpointRow({ checkpoint }: { readonly checkpoint: ThreadCheckpointSu
               <span data-slot="agent-checkpoint-file-path" title={file.path}>
                 {file.path}
               </span>
-              <span data-slot="agent-diff-stats">
-                {file.additions > 0 ? <span data-slot="agent-diff-added">+{file.additions}</span> : null}
-                {file.deletions > 0 ? <span data-slot="agent-diff-removed">-{file.deletions}</span> : null}
-              </span>
+              <DiffStatLabel layout="inline" additions={file.additions} deletions={file.deletions} />
             </li>
           ))}
         </ul>
@@ -677,24 +676,21 @@ export function InspectorPane({
                     {details.plan.explanation ? (
                       <p data-slot="agent-plan-explanation">{details.plan.explanation}</p>
                     ) : null}
-                    <ul data-slot="agent-plan-steps">
-                      {details.plan.steps.map((step, idx) => (
-                        <li
-                          key={`${idx}:${step.step}`}
-                          data-slot="agent-plan-step"
-                          data-step-status={step.status}
-                        >
-                          {step.status === "completed" ? (
-                            <CheckCircle2Icon className="size-3.5 shrink-0 text-working" aria-hidden="true" />
-                          ) : step.status === "in_progress" ? (
-                            <Loader2Icon className="size-3.5 shrink-0 animate-spin text-working" aria-hidden="true" />
-                          ) : (
-                            <CircleIcon className="size-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
-                          )}
-                          <span>{step.step}</span>
-                        </li>
-                      ))}
-                    </ul>
+                    <ThreadDetailsTasks
+                      plan={{
+                        steps: details.plan.steps.map((step, idx) => ({
+                          id: `${idx}:${step.step}`,
+                          text: step.step,
+                          status:
+                            step.status === "in_progress"
+                              ? "running"
+                              : step.status === "completed"
+                                ? "completed"
+                                : "pending",
+                        })),
+                      }}
+                      compact={false}
+                    />
                   </div>
                 ) : (
                   <div data-slot="agent-plan-card">
@@ -910,7 +906,13 @@ export function InspectorPane({
               <p data-slot="agent-inspector-empty">No linked PRs</p>
             ) : (
               <ul data-slot="agent-pr-list">
-                {normalizedPrs.map((pr) => (
+                {normalizedPrs.map((pr) => {
+                  const prPresentation =
+                    PULL_REQUEST_STATE_PRESENTATION[
+                      pr.state === "merged" || pr.state === "closed" ? pr.state : "open"
+                    ];
+                  const PrStateIcon = prPresentation.Icon;
+                  return (
                   <li key={pr.key} data-slot="agent-pr-item">
                     <div data-slot="agent-pr-row">
                       {pr.safeUrl ? (
@@ -922,7 +924,10 @@ export function InspectorPane({
                           data-pr-state={pr.state}
                           onClick={(event) => handleExternalLinkClick(event, pr.safeUrl)}
                         >
-                          <GitPullRequestIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                          <PrStateIcon
+                            className={cn("size-3.5 shrink-0", prPresentation.toneClassName)}
+                            aria-hidden="true"
+                          />
                           <span data-slot="agent-pr-label">
                             {pr.repository}#{pr.number}
                           </span>
@@ -935,7 +940,10 @@ export function InspectorPane({
                           data-pr-state={pr.state}
                           data-unsafe-url=""
                         >
-                          <GitPullRequestIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                          <PrStateIcon
+                            className={cn("size-3.5 shrink-0", prPresentation.toneClassName)}
+                            aria-hidden="true"
+                          />
                           <span data-slot="agent-pr-label">
                             {pr.repository}#{pr.number}
                           </span>
@@ -976,7 +984,8 @@ export function InspectorPane({
                       </div>
                     ) : null}
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             )}
             {prWatchError ? (

@@ -1,18 +1,25 @@
-// Scoped presentations from the pinned TimelineUserMessageRow, TimelineAssistantRows and ProposedPlanCard.
+// Scoped presentations using verbatim mirrored upstream WorkLog, ThreadDetailsTasks,
+// useTallEnoughToFold, MessageCopyButton, DiffStatLabel, and formatWorkspaceRelativePath.
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { useTallEnoughToFold } from "./useTallEnoughToFold.ts";
-import { copyTextToClipboard } from "../../shell/clipboard.ts";
-import { Button } from "../../kit/index.ts";
-import { CheckIcon, ChevronDown, ChevronRight, CopyIcon, FileDiff, Terminal, Wrench } from "lucide-react";
+import {
+  Button,
+  DiffStatLabel,
+  formatWorkspaceRelativePath,
+  MessageCopyButton,
+  ThreadDetailsTasks,
+  useTallEnoughToFold,
+  WorkLogBlock,
+  WorkLogButton,
+  WorkLogDetails,
+  WorkLogList,
+} from "../../kit/index.ts";
+import { ChevronDown, ChevronRight, FileDiff, Terminal, Wrench } from "lucide-react";
 import type {
   OrchestrationV2ThreadProjection as Projection,
   OrchestrationV2TurnItem as Item,
 } from "../../../../../packages/upstream-orchestration/src/index.ts";
 import { createOrchestrationV2TurnItemVisibility } from "../../../../../packages/upstream-orchestration/src/index.ts";
 import { restoreSnapshotBodies } from "../../../../../packages/upstream-orchestration/src/generated/shared/orchestrationV2DedupedBodies.ts";
-import { ThreadDetailsTasks } from "./ThreadDetailsTasks.tsx";
-import { WorkLogBlock, WorkLogButton, WorkLogDetails, WorkLogList } from "./WorkLog.tsx";
-import { DiffStatLabel } from "./DiffStatLabel.tsx";
 
 type RenderText = (text: string) => ReactNode;
 
@@ -21,7 +28,6 @@ function MessageRow(
 ) {
   const { ref, tallEnough } = useTallEnoughToFold(user);
   const [expanded, setExpanded] = useState(false);
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const folded = tallEnough && !expanded;
   return (
     <article className={user ? "group flex flex-col items-end gap-1" : "group relative min-w-0 px-1 py-0.5"}>
@@ -50,15 +56,13 @@ function MessageRow(
           </Button>
         )}
       </div>
-      <button
-        type="button"
+      <MessageCopyButton
+        text={text}
+        label="Copy message"
+        size="icon-xs"
+        variant="ghost"
         className="native-message-copy"
-        aria-label={copyState === "copied" ? "Copied" : "Copy message"}
-        onClick={async () => setCopyState(await copyTextToClipboard(text) ? "copied" : "failed")}
-      >
-        {copyState === "copied" ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-      </button>
-      {copyState === "failed" && <small role="status">Could not copy message</small>}
+      />
     </article>
   );
 }
@@ -131,9 +135,7 @@ function NativeItem(
       return (
         <WorkLogButton
           icon={<FileDiff size={15} />}
-          label={cwd && item.fileName.startsWith(cwd + "/")
-            ? item.fileName.slice(cwd.length + 1)
-            : item.fileName}
+          label={formatWorkspaceRelativePath(item.fileName, cwd)}
           onClick={openDiff}
           trailing={item.additions !== undefined && item.deletions !== undefined && (
             <DiffStatLabel layout="inline" additions={item.additions} deletions={item.deletions} />

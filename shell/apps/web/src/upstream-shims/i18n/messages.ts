@@ -1,9 +1,14 @@
 /** CommonSwarm stand-in for the upstream out-of-React message resolver. English only. */
-import { formatMessage, type MessageVariables } from "gt-react";
+import { formatMessage, type MessageVariables, type Msg } from "gt-react";
 
-export type MessageResolver = (message: string, variables?: MessageVariables) => string;
+export type MessageResolver = (message: string, variables?: unknown) => string;
 
-export const m: MessageResolver = (message, variables) => formatMessage(message, variables);
+export type Unresolved<T> = {
+  readonly [K in keyof T]: T[K] extends string ? string | Msg : T[K];
+};
+
+export const m: MessageResolver = (message, variables) =>
+  formatMessage(message, (variables && typeof variables === "object" ? (variables as MessageVariables) : undefined));
 
 export function getActiveLocale(): string {
   return "en";

@@ -1,10 +1,16 @@
-import type { Element, ElementContent, Root } from "hast";
+import type { Element, Root } from "hast";
 import { toJsxRuntime, type Components } from "hast-util-to-jsx-runtime";
-import { CheckIcon, CopyIcon } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-import { Button, cn, splitMarkdownBlocks } from "../kit/index.ts";
-import { copyTextToClipboard } from "../shell/clipboard.ts";
+import {
+  cn,
+  extractFenceLanguage,
+  MarkdownDetails,
+  MarkdownTable,
+  MessageCopyButton,
+  nodeToPlainText,
+  splitMarkdownBlocks,
+} from "../kit/index.ts";
 import { EXTERNAL_LINK_REL, EXTERNAL_LINK_TARGET, handleExternalLinkClick } from "../shell/external-link.ts";
 import { markdownToSafeHast, type MarkdownContext, type MessageMentions } from "./markdown-pipeline.ts";
 
@@ -22,42 +28,16 @@ function parseBlock(block: string, context: MarkdownContext, contextKey: string,
   return tree;
 }
 
-const textOf = (node: ElementContent): string =>
-  node.type === "text" ? node.value : node.type === "element" ? node.children.map(textOf).join("") : "";
-
-function CopyCode({ code }: { readonly code: string }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
-  return (
-    <Button
-      tone="quiet"
-      size="xs"
-      iconOnly
-      aria-label={copied ? "Copied" : "Copy code"}
-      onClick={() => {
-        void copyTextToClipboard(code).then((ok) => {
-          if (!ok) return;
-          setCopied(true);
-          window.clearTimeout(timerRef.current);
-          timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-        });
-      }}
-    >
-      {copied ? <CheckIcon /> : <CopyIcon />}
-    </Button>
-  );
-}
-
 function CodeBlock({ node, children }: { readonly node?: Element; readonly children?: ReactNode }) {
   const code = node?.children.find((child): child is Element => child.type === "element" && child.tagName === "code");
-  const className = Array.isArray(code?.properties.className) ? code.properties.className.map(String) : [];
-  const language = className.find((name) => name.startsWith("language-"))?.slice("language-".length) ?? "text";
+  const className = Array.isArray(code?.properties.className) ? code.properties.className.map(String).join(" ") : undefined;
+  const language = extractFenceLanguage(className) || "text";
+  const plainCode = nodeToPlainText(children).replace(/\n$/, "");
   return (
     <div className="chat-markdown-codeblock" data-slot="code-block">
       <div className="chat-markdown-codeblock-header">
         <span>{language}</span>
-        <CopyCode code={node ? textOf(node).replace(/\n$/, "") : ""} />
+        <MessageCopyButton text={plainCode} label="Copy code" size="icon-xs" variant="ghost" />
       </div>
       <pre>{children}</pre>
     </div>
@@ -89,11 +69,8 @@ function buildComponents(onOpenTopic: (topic: string) => void): Partial<Componen
       </a>
     ),
     pre: CodeBlock,
-    table: ({ children }: { children?: ReactNode }) => (
-      <div className="chat-markdown-table-container">
-        <table>{children}</table>
-      </div>
-    ),
+    table: MarkdownTable,
+    details: MarkdownDetails,
     input: ({ checked }: { checked?: boolean }) => <input type="checkbox" checked={Boolean(checked)} disabled readOnly />,
     // A mention is the same words with a mark on them. It is text, not a control.
     "cs-mention": ({ node, children }: { node?: Element; children?: ReactNode }) => (

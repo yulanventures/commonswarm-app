@@ -2,6 +2,18 @@ export { AgentThreadView, type AgentThreadViewProps } from "./AgentThreadView.ts
 export { AgentComposer, type AgentComposerProps, type StagedOwnerDmImage } from "./AgentComposer.tsx";
 export { DiffViewer, type DiffViewerProps } from "./DiffViewer.tsx";
 export {
+  ThreadTerminalDrawer,
+  ThreadTerminalSessionController,
+  appendBoundedTerminalOutput,
+  canUseLocalThreadTerminal,
+  pickNextTerminalTabId,
+  type LocalTerminalEligibilityInput,
+  type TerminalTabRecord,
+  type ThreadTerminalDrawerProps,
+  type ThreadTerminalScope,
+  type ThreadTerminalSnapshot,
+} from "./ThreadTerminalDrawer.tsx";
+export {
   AGENT_DM_INSPECTOR_STORAGE_KEY,
   InspectorPane,
   type InspectorPaneProps,

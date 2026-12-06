@@ -1,8 +1,16 @@
-import { cn, isMacPlatform, Spinner, SharedTooltipTrigger, Tooltip, TooltipTrigger, TooltipPopup } from "../../kit/index.ts";
+import {
+  cn,
+  isMacPlatform,
+  Spinner,
+  SharedTooltipTrigger,
+  Tooltip,
+  TooltipTrigger,
+  TooltipPopup,
+  useShortcutModifierState,
+} from "../../kit/index.ts";
 import { memo, useEffect, useState, type MouseEventHandler, type PointerEventHandler } from "react";
 import { CornerUpRightIcon, ListPlusIcon } from "lucide-react";
 import { useGT } from "gt-react";
-import { useShortcutModifierState } from "./shortcutModifierState.ts";
 import { resolveComposerDispatchMode } from "./composer-dispatch.ts";
 
 const STOP_PENDING_MAX_MS = 10_000;

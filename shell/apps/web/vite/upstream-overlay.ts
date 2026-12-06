@@ -46,6 +46,7 @@ export function upstreamOverlayPlugin(shellRoot: string): Plugin {
     throw new Error("UPSTREAM_MIRROR.json must declare the fixed apps/web/src/ mirror mapping.");
   }
   const mirrorRoot = resolve(shellRoot, root.local);
+  const generatedRoot = resolve(shellRoot, "apps/web/src/upstream-generated");
   const shimRoot = resolve(shellRoot, root.shims);
   const moduleShims = new Map(
     Object.entries(manifest.moduleShims).map(([specifier, shim]) => [specifier, resolve(shellRoot, shim.local)]),
@@ -72,14 +73,14 @@ export function upstreamOverlayPlugin(shellRoot: string): Plugin {
         overlayPath = source.slice(2);
       } else if (source.startsWith(".") && importer) {
         const from = importer.split("?")[0]!;
-        const owner = [mirrorRoot, shimRoot].find((dir) => inside(from, dir));
+        const owner = [mirrorRoot, generatedRoot, shimRoot].find((dir) => inside(from, dir));
         if (owner) {
           const rel = relative(owner, resolve(dirname(from), source));
           if (!rel.startsWith("..")) overlayPath = rel;
         }
       }
       if (overlayPath === null) return null;
-      return probe(join(shimRoot, overlayPath)) ?? probe(join(mirrorRoot, overlayPath));
+      return probe(join(shimRoot, overlayPath)) ?? probe(join(generatedRoot, overlayPath)) ?? probe(join(mirrorRoot, overlayPath));
     },
     transform(code, id) {
       const list = rewrites.get(id.split("?")[0]!);

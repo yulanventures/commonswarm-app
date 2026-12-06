@@ -1,6 +1,6 @@
 /**
  * `@commonswarm/engine-adapter` — Single Host Adapter around pinned unedited `commonswarm-engine`
- * (`pingdotgg/t3code` commit `31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea`).
+ * (`pingdotgg/t3code` commit `59b5f58107b99e21811c008d1add5dafee677fb4`).
  *
  * Security invariants:
  * - Constant RPC allowlist & forbidden namespace fence tested in CI; refuses forbidden/unlisted

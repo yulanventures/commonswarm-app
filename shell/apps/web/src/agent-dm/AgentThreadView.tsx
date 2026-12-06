@@ -10,6 +10,7 @@ import {
   Loader2Icon,
   PanelRightIcon,
   PlusIcon,
+  TerminalSquareIcon,
   WifiOffIcon,
   WrenchIcon,
   XCircleIcon,
@@ -26,6 +27,8 @@ import {
 import type {
   AgentSeatRecord,
   BrainTopicSummary,
+  LocalExecutionPort,
+  PinnedAccountContext,
 } from "../../../../packages/contracts/src/index.ts";
 import {
   SessionClientError,
@@ -67,6 +70,7 @@ import { ThreadTimeline } from "./native/ThreadTimeline.tsx";
 import { ThreadDetailsPanel } from "./native/ThreadDetailsPanel.tsx";
 import { InspectorPane } from "./InspectorPane.tsx";
 import { LaunchHostThreadDialog } from "./LaunchHostThreadDialog.tsx";
+import { ThreadTerminalDrawer, canUseLocalThreadTerminal } from "./ThreadTerminalDrawer.tsx";
 import {
   ApprovalRequestCard,
   SecretRequestCard,
@@ -107,6 +111,11 @@ export interface AgentThreadViewProps {
   /** Optional host thread ID requested by global navigation (e.g. AgentsView host threads/schedules). */
   readonly requestedHostThreadId?: string | null;
   readonly onConsumeRequestedHostThread?: (() => void) | null;
+  /** Optional local Desktop execution port for the embedded thread terminal drawer. */
+  readonly localExecution?: LocalExecutionPort | null;
+  readonly localHostDeviceId?: string | null;
+  readonly workspaceId?: string | null;
+  readonly pinContext?: (() => PinnedAccountContext | null) | null;
   /** Rendered cleanly without owner-only controls whenever `mode === "async_fallback"`. */
   readonly asyncFallback: ReactNode;
 }
@@ -345,6 +354,10 @@ export function AgentThreadView({
   onOpenBrainTopic,
   requestedHostThreadId = null,
   onConsumeRequestedHostThread = null,
+  localExecution = null,
+  localHostDeviceId = null,
+  workspaceId = null,
+  pinContext = null,
   asyncFallback,
 }: AgentThreadViewProps) {
   const bindingState = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -372,6 +385,7 @@ export function AgentThreadView({
       ? window.matchMedia("(min-width: 900px)").matches
       : true,
   );
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<AgentInspectorTab>(() => readAgentInspectorTab());
   const selectInspectorTab = useCallback((next: AgentInspectorTab) => {
     setInspectorTab(next);
@@ -453,6 +467,24 @@ export function AgentThreadView({
   }, [viewingExternalHostThread, selectedHostThreadId, inboxThreadId, switcherThreads]);
 
   const currentModel = state.modelSelection ?? activeSwitcherThread?.modelSelection ?? null;
+  const threadHostDeviceId =
+    (device ?? state.device)?.deviceId ?? bindingState.binding?.deviceId ?? null;
+  const canUseLocalTerminal = Boolean(
+    localExecution &&
+      pinContext &&
+      canUseLocalThreadTerminal({
+        supportsTerminal: localExecution.getCapabilities().supportsTerminal,
+        workspaceId,
+        localHostDeviceId,
+        threadHostDeviceId,
+      }),
+  );
+
+  useEffect(() => {
+    if (!canUseLocalTerminal) {
+      setTerminalOpen(false);
+    }
+  }, [canUseLocalTerminal]);
   const isLive = hostThreadAligned && canSendLiveOwnerAction(state);
   const nativeEnabled = isLive && !viewingExternalHostThread && bindingState.nativeThreadSessionAvailable === true;
   const native = useBoundComposer(store, nativeEnabled);
@@ -1147,6 +1179,21 @@ export function AgentThreadView({
               </Menu>
             ) : null}
 
+            {canUseLocalTerminal ? (
+              <Button
+                tone={terminalOpen ? "secondary" : "quiet"}
+                size="xs"
+                type="button"
+                aria-expanded={terminalOpen}
+                aria-label={terminalOpen ? "Hide terminal" : "Show terminal"}
+                data-agent-terminal-toggle=""
+                onClick={() => setTerminalOpen((prev) => !prev)}
+              >
+                <TerminalSquareIcon className="size-3.5" aria-hidden="true" />
+                <span>Terminal</span>
+              </Button>
+            ) : null}
+
             <Button
               tone={inspectorOpen ? "secondary" : "quiet"}
               size="xs"
@@ -1472,6 +1519,26 @@ export function AgentThreadView({
             return bound.upload(bytes, fileName);
           }}
         />
+
+        {canUseLocalTerminal && localExecution && workspaceId && pinContext ? (
+          <ThreadTerminalDrawer
+            open={terminalOpen}
+            workspaceId={workspaceId}
+            threadId={externalTargetThreadId ?? inboxThreadId ?? bindingState.binding?.bindingId ?? agent.principalId}
+            localHostDeviceId={localHostDeviceId ?? null}
+            threadHostDeviceId={threadHostDeviceId}
+            cwd={
+              activeSwitcherThread?.worktreePath ??
+              hostShellState?.projects.find(
+                (p) => p.projectId === (activeSwitcherThread?.projectId ?? bindingState.binding?.engineProjectId),
+              )?.workspaceRoot ??
+              null
+            }
+            localExecution={localExecution}
+            pinContext={pinContext}
+            onClose={() => setTerminalOpen(false)}
+          />
+        ) : null}
       </div>
 
       {inspectorOpen && !legacyComposer ? (

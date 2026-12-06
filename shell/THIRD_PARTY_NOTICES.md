@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-CommonSwarm is an independent multi-user company harness built selectively on MIT-licensed UI and CLI source foundations from `pingdotgg/t3code` (pinned at commit `31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea`, 2026-12-04).
+CommonSwarm is an independent multi-user company harness built selectively on MIT-licensed UI and CLI source foundations from `pingdotgg/t3code` (pinned at commit `59b5f58107b99e21811c008d1add5dafee677fb4`, 2026-12-06).
 
 **Non-Affiliation Notice:** CommonSwarm is an independent product and is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. No T3 Tools, Inc. trademarks, logos, wordmarks, icons, domains, or visual trade dress are used in CommonSwarm.
 
@@ -65,3 +65,14 @@ redistributing the components, which an MIT-licensed public repository cannot me
 | `hast-util-sanitize`, `hast-util-to-jsx-runtime` | MIT |
 | `@fontsource-variable/outfit` (Outfit) | SIL Open Font License 1.1 |
 | `@fontsource-variable/jetbrains-mono` (JetBrains Mono) | SIL Open Font License 1.1 |
+
+## Post-Quantum Cryptography Dependencies
+
+Shared post-quantum primitives (ML-KEM-768, ML-DSA-65, and X-Wing draft-11) pin exact MIT-licensed releases by Paul Miller (`https://paulmillr.com/noble/`) with lockfile SHA-512 integrity verification:
+
+| Package | Version | License | Integrity (SHA-512) |
+|---|---|---|---|
+| `@noble/post-quantum` | `0.7.0` | MIT | `sha512-IH2tpuGV4vBMdpCCua2BN7EuUICtmGp6DlBMNBYAYcL6QQ7eHt85GjLyD7ZT6Qx/xgIPIMqsSLDGvYqOm8Vqag==` |
+| `@noble/curves` | `2.3.0` | MIT | `sha512-v7cY+4oWYPQszRj6ZFGzTVL7uP2TaLo1xMhWHzYC5wj0ZhOXQ5x+sBre8rF3hi8cAoi0bh1qXoovoOkdFtvqEg==` |
+| `@noble/hashes` | `2.3.0` | MIT | `sha512-oN+QwyX7VSHotibwubG3kpzbwKrfnyR6OOO+3Nk/53ADL7FmgHHz4TgrbaYKvvOw09u6QTx0oiH1cNCIOuN0CQ==` |
+| `@noble/ciphers` | `2.3.0` | MIT | `sha512-Clu/xdfgVTf9o7ngLOURaxePwR0j8sjclKEtVij10/jGulwFsPWCvvRgG/XjUVf8Nei+jLG6uwyXzUTGY1DQrw==` |

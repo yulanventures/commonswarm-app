@@ -1,6 +1,10 @@
 import { GaugeIcon } from "lucide-react";
 import { useState } from "react";
 import { LOCAL_PROVIDER_NAMES, type LocalProviderUsage } from "../../../../../src/host/engine-adapter/provider-usage-types.ts";
+import {
+  formatPercent,
+  formatResetsIn,
+} from "../../../../packages/upstream-orchestration/src/client-runtime.ts";
 import { Popover, PopoverPopup, PopoverTrigger, Tooltip, TooltipPopup, TooltipTrigger } from "../kit/index.ts";
 import { useAppUpdates, useLocalProviderUsage } from "./AppUpdatesContext.tsx";
 
@@ -46,12 +50,32 @@ function UsageMeters() {
     {installed?.length ? installed.map((p, i) => <section key={i} className="grid gap-2 border-t border-hairline pt-2">
       <h4 className="text-xs font-semibold text-ink">{LOCAL_PROVIDER_NAMES[p.driver]}</h4>
       {p.windows.length ? p.windows.map((w, j) => {
-        const remaining = Math.round((100 - w.usedPercent) * 10) / 10;
+        const clampedUsed = Math.max(0, Math.min(100, w.usedPercent));
+        const remaining = Math.round((100 - clampedUsed) * 10) / 10;
         const label = { session: "Session", weekly: "Weekly", monthly: "Monthly", other: "Usage window" }[w.kind];
+        const resetCountdownText = w.resetsAt
+          ? formatResetsIn(
+              {
+                id: `${p.driver}:${w.kind}:${j}`,
+                label,
+                kind: w.kind,
+                usedPercent: clampedUsed,
+                resetsAt: w.resetsAt,
+              },
+              Date.now(),
+            )
+          : null;
         return <div key={j} className="grid gap-1 text-xs">
-          <div className="flex justify-between"><span>{label}</span><span>{remaining}% left</span></div>
+          <div className="flex justify-between">
+            <span>{label}</span>
+            <span>{formatPercent(remaining / 100)} left</span>
+          </div>
           <meter className="w-full" min={0} max={100} value={remaining} aria-label={`${LOCAL_PROVIDER_NAMES[p.driver]} ${label} remaining`} />
-          {w.resetsAt && <time className="text-ink-muted" dateTime={w.resetsAt}>Resets {new Date(w.resetsAt).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}</time>}
+          {w.resetsAt && (
+            <time className="text-ink-muted" dateTime={w.resetsAt}>
+              {resetCountdownText ?? `Resets ${new Date(w.resetsAt).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}`}
+            </time>
+          )}
         </div>;
       }) : <p className="text-xs text-ink-muted">{p.meterStatus === "access_required" ? "Usage access is off."
         : p.meterStatus === "zero_spend_cap" ? "Monthly spend limit is zero." : "No usage meter available."}</p>}

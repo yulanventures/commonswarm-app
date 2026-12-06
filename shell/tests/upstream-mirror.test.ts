@@ -87,9 +87,17 @@ test("fork boundary: the pin, the mirror manifest and the tsconfig overlay agree
   assert.equal(manifest.pinnedCommit, pin.pinnedCommit);
 
   const tsconfig = JSON.parse(readFileSync(join(WEB, "tsconfig.json"), "utf8"));
-  // Shims are tried before the mirror, for `~/…` imports and for relative ones.
-  assert.deepEqual(tsconfig.compilerOptions.paths["~/*"], ["./src/upstream-shims/*", "./upstream/src/*"]);
-  assert.deepEqual(tsconfig.compilerOptions.rootDirs, ["./upstream/src", "./src/upstream-shims"]);
+  // Shims are tried before generated workspace-rewritten mirrors, then raw mirrors.
+  assert.deepEqual(tsconfig.compilerOptions.paths["~/*"], [
+    "./src/upstream-shims/*",
+    "./src/upstream-generated/*",
+    "./upstream/src/*",
+  ]);
+  assert.deepEqual(tsconfig.compilerOptions.rootDirs, [
+    "./src/upstream-shims",
+    "./src/upstream-generated",
+    "./upstream/src",
+  ]);
   for (const [specifier, shim] of Object.entries(manifest.moduleShims as Record<string, { local: string }>)) {
     assert.deepEqual(tsconfig.compilerOptions.paths[specifier], [`./${relative("apps/web", shim.local)}`]);
   }
@@ -99,7 +107,14 @@ test("fork boundary: app code reaches mirrored upstream modules only through the
   const offenders: string[] = [];
   for (const file of walk(join(WEB, "src"))) {
     const rel = relative(join(WEB, "src"), file);
-    if (!/\.tsx?$/.test(rel) || rel.startsWith("kit/") || rel.startsWith("upstream-shims/")) continue;
+    if (
+      !/\.tsx?$/.test(rel) ||
+      rel.startsWith("kit/") ||
+      rel.startsWith("upstream-shims/") ||
+      rel.startsWith("upstream-generated/")
+    ) {
+      continue;
+    }
     if (/from\s+["']~\//.test(readFileSync(file, "utf8"))) offenders.push(rel);
   }
   assert.deepEqual(offenders, [], "import mirrored modules from src/kit, not through ~/");

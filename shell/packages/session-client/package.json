@@ -7,6 +7,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@commonswarm/upstream-orchestration": "workspace:*"
+    "@commonswarm/upstream-orchestration": "workspace:*",
+    "@noble/post-quantum": "0.7.0"
   }
 }

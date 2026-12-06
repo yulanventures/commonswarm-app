@@ -1990,6 +1990,10 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                     : null
                 }
                 onConsumeRequestedHostThread={() => setPendingHostThreadTarget(null)}
+                localExecution={localExecution}
+                localHostDeviceId={embeddedDeviceId ?? null}
+                workspaceId={state.activeWorkspaceId}
+                pinContext={() => runtime.accounts.pinContext()}
                 asyncFallback={chatView}
               />
             </Suspense>

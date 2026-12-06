@@ -64,6 +64,30 @@ export interface LocalDaemonAdapterOptions {
   readonly fetchImpl?: typeof fetch;
   /** Optional fallback cloud transport for realtime subscriptions while Phase B1 runs hybrid. */
   readonly realtimeDelegate?: EnvironmentTransportPort | null;
+  /** Base backoff delay (ms) for retrying failed terminal-close RPCs. Defaults to 250ms. */
+  readonly terminalCloseRetryBaseMs?: number;
+}
+
+const DEFAULT_TERMINAL_CLOSE_RETRY_BASE_MS = 250;
+const MAX_TERMINAL_CLOSE_RETRY_MS = 30_000;
+
+function isTerminalAlreadyAbsentError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = "code" in err && typeof err.code === "string" ? err.code : "";
+  return code === "terminal_not_found";
+}
+
+function isMatchingClosedTerminalSession(
+  session: LocalTerminalSessionSummary | undefined,
+  workspaceId: string,
+  sessionId: string,
+): boolean {
+  return Boolean(
+    session &&
+      session.closed === true &&
+      session.workspaceId === workspaceId &&
+      session.sessionId === sessionId,
+  );
 }
 
 function validateLoopbackRpcEndpoint(rawUrl: string): string {
@@ -175,6 +199,13 @@ function pinnedClaim(pinned: PinnedAccountContext) {
 export class LocalDaemonAdapter implements EnvironmentTransportPort, LocalExecutionPort {
   private readonly rpc: LocalDaemonRpcCaller;
   private readonly realtimeDelegate: EnvironmentTransportPort | null;
+  private readonly terminalCloseRetryBaseMs: number;
+  private readonly pendingTerminalCloses = new Map<
+    string,
+    { readonly workspaceId: string; readonly sessionId: string; attempts: number }
+  >();
+  private readonly inFlightTerminalCloses = new Map<string, Promise<void>>();
+  private pendingTerminalCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private capabilities: EnvironmentCapabilities = Object.freeze({
     supportsCloudWorkspaces: false,
     supportsRealtimeSignals: false,
@@ -201,6 +232,113 @@ export class LocalDaemonAdapter implements EnvironmentTransportPort, LocalExecut
       );
     }
     this.realtimeDelegate = options.realtimeDelegate ?? null;
+    this.terminalCloseRetryBaseMs = Math.max(
+      1,
+      options.terminalCloseRetryBaseMs ?? DEFAULT_TERMINAL_CLOSE_RETRY_BASE_MS,
+    );
+  }
+
+  getPendingTerminalCloseCount(): number {
+    return this.pendingTerminalCloses.size;
+  }
+
+  private clearPendingTerminalCloseTimer(): void {
+    if (this.pendingTerminalCloseTimer !== null) {
+      clearTimeout(this.pendingTerminalCloseTimer);
+      this.pendingTerminalCloseTimer = null;
+    }
+  }
+
+  private schedulePendingTerminalCloseRetry(): void {
+    if (this.pendingTerminalCloses.size === 0 || this.pendingTerminalCloseTimer !== null) {
+      return;
+    }
+    let minAttempts = Number.POSITIVE_INFINITY;
+    for (const entry of this.pendingTerminalCloses.values()) {
+      if (entry.attempts < minAttempts) minAttempts = entry.attempts;
+    }
+    const exponent = Math.max(0, Math.min(8, Number.isFinite(minAttempts) ? minAttempts - 1 : 0));
+    const delayMs = Math.min(MAX_TERMINAL_CLOSE_RETRY_MS, this.terminalCloseRetryBaseMs * 2 ** exponent);
+    const timer = setTimeout(() => {
+      this.pendingTerminalCloseTimer = null;
+      void this.flushPendingTerminalCloses().catch(() => undefined);
+    }, delayMs);
+    const maybeTimer: unknown = timer;
+    if (
+      typeof maybeTimer === "object" &&
+      maybeTimer !== null &&
+      "unref" in maybeTimer &&
+      typeof (maybeTimer as { unref?: unknown }).unref === "function"
+    ) {
+      (maybeTimer as { unref: () => void }).unref();
+    }
+    this.pendingTerminalCloseTimer = timer;
+  }
+
+  private attemptOwnedTerminalClose(workspaceId: string, sessionId: string): Promise<void> {
+    const key = `${workspaceId}\0${sessionId}`;
+    const existing = this.inFlightTerminalCloses.get(key);
+    if (existing) return existing;
+
+    const entry = this.pendingTerminalCloses.get(key) ?? { workspaceId, sessionId, attempts: 0 };
+    this.pendingTerminalCloses.set(key, entry);
+
+    const run = this.rpc
+      .call<{ session?: LocalTerminalSessionSummary }>("daemon.terminal.close", {
+        workspaceId,
+        sessionId,
+      })
+      .then((res) => {
+        if (!isMatchingClosedTerminalSession(res?.session, workspaceId, sessionId)) {
+          throw new LocalDaemonAdapterError(
+            "terminal_close_incomplete",
+            `Daemon did not confirm closure of terminal session ${sessionId}.`,
+          );
+        }
+        this.pendingTerminalCloses.delete(key);
+        if (this.pendingTerminalCloses.size === 0) {
+          this.clearPendingTerminalCloseTimer();
+        }
+      })
+      .catch((err: unknown) => {
+        if (isTerminalAlreadyAbsentError(err)) {
+          this.pendingTerminalCloses.delete(key);
+          if (this.pendingTerminalCloses.size === 0) {
+            this.clearPendingTerminalCloseTimer();
+          }
+          return;
+        }
+        entry.attempts += 1;
+        this.pendingTerminalCloses.set(key, entry);
+        this.schedulePendingTerminalCloseRetry();
+        throw err;
+      })
+      .finally(() => {
+        this.inFlightTerminalCloses.delete(key);
+      });
+
+    this.inFlightTerminalCloses.set(key, run);
+    return run;
+  }
+
+  /**
+   * Retries every retained terminal-close cleanup until the daemon confirms a matching
+   * closed session or returns the session-specific `terminal_not_found` error.
+   */
+  async flushPendingTerminalCloses(): Promise<void> {
+    const entries = [...this.pendingTerminalCloses.values()];
+    if (entries.length === 0) {
+      this.clearPendingTerminalCloseTimer();
+      return;
+    }
+    await Promise.allSettled(
+      entries.map((entry) => this.attemptOwnedTerminalClose(entry.workspaceId, entry.sessionId)),
+    );
+    if (this.pendingTerminalCloses.size > 0) {
+      this.schedulePendingTerminalCloseRetry();
+    } else {
+      this.clearPendingTerminalCloseTimer();
+    }
   }
 
   getCapabilities(): EnvironmentCapabilities {
@@ -223,9 +361,18 @@ export class LocalDaemonAdapter implements EnvironmentTransportPort, LocalExecut
       supportsTerminal: Boolean(caps.supportsTerminal),
       supportsAcpProviders: Boolean(caps.supportsAcpProviders),
     });
+    if (this.pendingTerminalCloses.size > 0) {
+      void this.flushPendingTerminalCloses().catch(() => undefined);
+    }
   }
 
   async disconnect(reason = "manual_disconnect"): Promise<void> {
+    if (this.pendingTerminalCloses.size > 0) {
+      await this.flushPendingTerminalCloses().catch(() => undefined);
+    }
+    if (this.pendingTerminalCloses.size === 0) {
+      this.clearPendingTerminalCloseTimer();
+    }
     if (this.realtimeDelegate) {
       await this.realtimeDelegate.disconnect(reason);
     }
@@ -487,6 +634,9 @@ export class LocalDaemonAdapter implements EnvironmentTransportPort, LocalExecut
     if (!pinned.isCurrent(input.workspaceId)) {
       throw new LocalDaemonAdapterError("stale_context", "Terminal open refused: stale context.");
     }
+    if (this.pendingTerminalCloses.size > 0) {
+      void this.flushPendingTerminalCloses().catch(() => undefined);
+    }
     const res = await this.rpc.call<{ session: LocalTerminalSessionSummary }>(
       "daemon.terminal.open",
       {
@@ -495,10 +645,24 @@ export class LocalDaemonAdapter implements EnvironmentTransportPort, LocalExecut
       },
       signal,
     );
+    const openedSession = res.session;
+    const closeSession = (): Promise<void> =>
+      this.attemptOwnedTerminalClose(input.workspaceId, openedSession.sessionId);
     if (!pinned.isCurrent(input.workspaceId)) {
+      if (!openedSession.closed) {
+        // Retain cleanup ownership inside LocalDaemonAdapter even if the first close RPC fails transiently.
+        await closeSession().catch(() => undefined);
+      }
       throw new LocalDaemonAdapterError("stale_context", "Terminal open discarded: context changed in flight.");
     }
-    return res.session;
+    const summary: LocalTerminalSessionSummary = { ...openedSession };
+    Object.defineProperty(summary, "closeSession", {
+      value: closeSession,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return summary;
   }
 
   async writeTerminal(
@@ -563,6 +727,12 @@ export class LocalDaemonAdapter implements EnvironmentTransportPort, LocalExecut
       },
       signal,
     );
+    if (isMatchingClosedTerminalSession(res.session, input.workspaceId, input.sessionId)) {
+      this.pendingTerminalCloses.delete(`${input.workspaceId}\0${input.sessionId}`);
+      if (this.pendingTerminalCloses.size === 0) {
+        this.clearPendingTerminalCloseTimer();
+      }
+    }
     if (!pinned.isCurrent(input.workspaceId)) {
       throw new LocalDaemonAdapterError("stale_context", "Terminal close discarded: context changed in flight.");
     }

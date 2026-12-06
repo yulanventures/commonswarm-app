@@ -8,7 +8,16 @@
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2TurnItem,
 } from "../../upstream-orchestration/src/index.ts";
+import {
+  commandIndicatesFailure,
+  commandItemOutput,
+  mcpToolResultOutput,
+  orderDiffFilesForReview,
+  turnItemOutputText,
+  unquoteGitPatchPath,
+} from "../../upstream-orchestration/src/client-runtime.ts";
 import type {
   AgentThreadBindingDescriptor,
   DiffHunk,
@@ -346,6 +355,17 @@ function firstNonEmptyLine(text: string, maxChars = 120): string {
  * returned by `orchestration.getTurnItem`.
  */
 export function extractTurnItemDetailText(rawItem: Readonly<Record<string, unknown>>): string | null {
+  if (typeof rawItem.type === "string") {
+    const upstreamOutput = turnItemOutputText(rawItem as unknown as OrchestrationV2TurnItem);
+    if (upstreamOutput && upstreamOutput.trim().length > 0) {
+      return stringifyBoundedValue(upstreamOutput);
+    }
+  }
+  if (rawItem.output && typeof rawItem.output === "object" && !Array.isArray(rawItem.output)) {
+    const mcpOutput = mcpToolResultOutput(rawItem.output as Record<string, unknown>);
+    const fromMcp = stringifyBoundedValue(mcpOutput);
+    if (fromMcp) return fromMcp;
+  }
   const fromOutput = stringifyBoundedValue(rawItem.output);
   if (fromOutput) return fromOutput;
   const fromText = stringifyBoundedValue(rawItem.text);
@@ -799,12 +819,17 @@ export function deriveStatePatchFromNativeProjection(
     if (tiType === "command_execution" && tiId) {
       const cmdInput = typeof ti.input === "string" ? ti.input.trim() : "";
       const streamed = commandOutputByItemId?.get(tiId);
+      const upstreamCmdOutput = commandItemOutput(
+        ti as unknown as Extract<OrchestrationV2TurnItem, { type: "command_execution" }>,
+      );
       const output =
         streamed !== undefined && streamed.length > 0
           ? streamed
-          : typeof ti.output === "string"
-            ? ti.output
-            : "";
+          : typeof upstreamCmdOutput === "string"
+            ? upstreamCmdOutput
+            : typeof ti.output === "string"
+              ? ti.output
+              : "";
       const trailingLine = output
         ? output
             .trim()
@@ -818,11 +843,14 @@ export function deriveStatePatchFromNativeProjection(
           : cmdInput || trailingLine || "command";
       const exitCode =
         typeof ti.exitCode === "number" && Number.isFinite(ti.exitCode) ? ti.exitCode : undefined;
+      const outputIndicatesFailure =
+        ti.outputIndicatesFailure === true ||
+        commandIndicatesFailure({ exitCode, output: output || undefined });
       const bodyTruncated = isItemTruncated(ti, tiId);
       toolActivities.push({
         activityId: tiId,
         toolKind: "command",
-        status: mapTurnItemStatus(ti.status, ti.outputIndicatesFailure, ti.exitCode),
+        status: mapTurnItemStatus(ti.status, outputIndicatesFailure, ti.exitCode),
         summary,
         ...(cmdInput ? { command: cmdInput } : {}),
         ...(output.length > 0 ? { output } : {}),
@@ -833,12 +861,13 @@ export function deriveStatePatchFromNativeProjection(
     }
 
     if (tiType === "file_change" && tiId) {
-      const filePath =
+      const rawFilePath =
         typeof ti.fileName === "string" && ti.fileName.length > 0
           ? ti.fileName
           : typeof ti.path === "string" && ti.path.length > 0
             ? ti.path
             : null;
+      const filePath = rawFilePath ? unquoteGitPatchPath(rawFilePath) : null;
       if (filePath) {
         const patch = synthesizeFileChangePatch(ti);
         diffHunksByPath.set(filePath, { filePath, patch });
@@ -1120,13 +1149,26 @@ export function deriveStatePatchFromNativeProjection(
     | undefined;
   const hasMoreOnHost = timelineWindow?.hasOlderTurnItems === true;
 
+  const orderedDiffHunks = orderDiffFilesForReview(
+    [...diffHunksByPath.values()].map((hunk) => {
+      const additionLines: string[] = [];
+      const deletionLines: string[] = [];
+      for (const line of hunk.patch.split("\n")) {
+        if (line.startsWith("+") && !line.startsWith("+++ ")) additionLines.push(line.slice(1));
+        else if (line.startsWith("-") && !line.startsWith("--- ")) deletionLines.push(line.slice(1));
+      }
+      return { hunk, additionLines, deletionLines };
+    }),
+    (entry) => entry.hunk.filePath,
+  ).map((entry) => entry.hunk);
+
   return {
     activeRunId,
     runState,
     modelSelection,
     items: Object.freeze(items),
     toolActivities: Object.freeze(toolActivities),
-    diffHunks: Object.freeze([...diffHunksByPath.values()]),
+    diffHunks: Object.freeze(orderedDiffHunks),
     pendingApprovals: Object.freeze(pendingApprovals),
     pendingUserInputs: Object.freeze(pendingUserInputs),
     pendingSecrets: Object.freeze(pendingSecrets),

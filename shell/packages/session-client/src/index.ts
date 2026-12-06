@@ -1,5 +1,6 @@
 export * from "./types.ts";
 export * from "./crypto.ts";
+export * from "./pq-crypto.ts";
 export * from "./host-directory.ts";
 export * from "./owner-pairing.ts";
 export * from "./relay-client.ts";

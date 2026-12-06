@@ -144,6 +144,12 @@ export interface LocalTerminalSessionSummary {
   readonly createdAt: string;
   readonly closed: boolean;
   readonly exitCode: number | null;
+  /**
+   * Optional idempotent close-only capability minted at open time for this exact
+   * `(workspaceId, sessionId)`. Terminates the backend session even after the opening
+   * account/workspace context becomes stale, without granting read, write, or open authority.
+   */
+  readonly closeSession?: () => Promise<void>;
 }
 
 export interface LocalTerminalPollResult {

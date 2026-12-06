@@ -1381,7 +1381,7 @@ test("paired desktop can close and reopen a project after a cold engine and brok
     engine_version: null, enrolled_at: now, updated_at: now });
   writePrivateBrokerJsonSync(paths.policyPath, { ...createDefaultHostPolicy(), allowed_workspace_roots: [projects, permittedParent] });
   const supervisor = new EmbeddedHostSupervisor({ stateDir, appVersion: "0.3.6", apiUrl: `http://127.0.0.1:${address.port}`,
-    engineDir: process.env.CS_TEST_ENGINE_DIR, expectedEngineCommit: "31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea",
+    engineDir: process.env.CS_TEST_ENGINE_DIR, expectedEngineCommit: "59b5f58107b99e21811c008d1add5dafee677fb4",
     workerEntryPath: join(import.meta.dirname, "../../dist/host/cli/embedded-worker.js"),
     runAsNode: false, nodeExecPath: process.execPath, userHome: root, env: { PATH: process.env.PATH } });
   const frame = { url: DESKTOP_APP_ORIGIN + "/" };

@@ -13,6 +13,10 @@ import {
   type RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
 import {
+  foldRefSearchText,
+  sanitizeNewRefName,
+} from "../../../../packages/upstream-orchestration/src/client-runtime.ts";
+import {
   Button,
   Dialog,
   DialogFooter,
@@ -21,6 +25,7 @@ import {
   DialogPopup,
   DialogTitle,
   Input,
+  RefreshIcon,
 } from "../kit/index.ts";
 import { buildProviderSwitcherCatalog, sanitizeDisplayText } from "./model.ts";
 
@@ -122,6 +127,8 @@ export function LaunchHostThreadDialog({
   const [model, setModel] = useState("");
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>("approval-required");
   const [refs, setRefs] = useState<readonly HostVcsRef[]>([]);
+  const [refQuery, setRefQuery] = useState("");
+  const [refsRefreshNonce, setRefsRefreshNonce] = useState(0);
   const [loadingRefs, setLoadingRefs] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pendingActionOpId, setPendingActionOpId] = useState<string | null>(null);
@@ -159,6 +166,7 @@ export function LaunchHostThreadDialog({
     setEdited(false);
     setStrategy("root");
     setBranch("");
+    setRefQuery("");
     setStartFromOrigin(true);
     setTitle("");
     setPrompt("");
@@ -242,7 +250,15 @@ export function LaunchHostThreadDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, strategy, selectedProject, hostShellState?.hostOnline, hostShellStore]);
+  }, [open, strategy, selectedProject, hostShellState?.hostOnline, hostShellStore, refsRefreshNonce]);
+
+  const filteredRefs = useMemo(() => {
+    const foldedQuery = foldRefSearchText(refQuery);
+    if (!foldedQuery) return refs;
+    return refs.filter((ref) => foldRefSearchText(ref.name).includes(foldedQuery));
+  }, [refs, refQuery]);
+
+  const normalizedBranch = useMemo(() => sanitizeNewRefName(branch), [branch]);
 
   const providerModels = provider ? (catalog.modelsByProvider[provider] ?? []) : [];
   const runtimeChoices = catalog.runtimeModes.length > 0 ? catalog.runtimeModes : RUNTIME_MODES;
@@ -253,7 +269,7 @@ export function LaunchHostThreadDialog({
     Boolean(hostShellState?.hostOnline) &&
     !busy &&
     (!bindAsAgent || agentName.trim().length > 0) &&
-    (strategy === "root" || (branch.trim().length > 0 && baseRef.trim().length > 0));
+    (strategy === "root" || (normalizedBranch.length > 0 && baseRef.trim().length > 0));
 
   async function pickProject() {
     if (!onPickProject || busy) return;
@@ -290,7 +306,7 @@ export function LaunchHostThreadDialog({
         strategy === "worktree"
           ? {
               type: "worktree" as const,
-              branch: branch.trim(),
+              branch: normalizedBranch || branch.trim(),
               baseRef: baseRef.trim(),
               startFromOrigin,
               ...(trackedFolders.length > 0 && selectedRepoPaths.length > 0
@@ -610,23 +626,48 @@ export function LaunchHostThreadDialog({
                   onChange={(event) => setBranch(event.currentTarget.value)}
                 />
                 {refs.length > 0 ? (
-                  <select
-                    aria-label="Base ref"
-                    data-slot="host-schedule-select"
-                    data-launch-base-ref=""
-                    value={baseRef}
-                    disabled={busy}
-                    onChange={(event) => setBaseRef(event.currentTarget.value)}
-                  >
-                    <option value="" disabled>
-                      Select base ref…
-                    </option>
-                    {refs.map((ref) => (
-                      <option key={`${ref.kind}:${ref.name}`} value={ref.name}>
-                        {sanitizeDisplayText(ref.name)}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    {refs.length > 8 ? (
+                      <Input
+                        aria-label="Filter refs"
+                        placeholder="Filter refs…"
+                        value={refQuery}
+                        disabled={busy}
+                        onChange={(event) => setRefQuery(event.currentTarget.value)}
+                      />
+                    ) : null}
+                    <div className="flex min-w-0 items-center gap-1">
+                      <select
+                        aria-label="Base ref"
+                        data-slot="host-schedule-select"
+                        data-launch-base-ref=""
+                        className="min-w-0 flex-1"
+                        value={baseRef}
+                        disabled={busy}
+                        onChange={(event) => setBaseRef(event.currentTarget.value)}
+                      >
+                        <option value="" disabled>
+                          Select base ref…
+                        </option>
+                        {filteredRefs.map((ref) => (
+                          <option key={`${ref.kind}:${ref.name}`} value={ref.name}>
+                            {sanitizeDisplayText(ref.name)}
+                          </option>
+                        ))}
+                      </select>
+                      <Button
+                        iconOnly
+                        size="xs"
+                        tone="quiet"
+                        type="button"
+                        disabled={busy || loadingRefs}
+                        aria-label="Refresh refs"
+                        onClick={() => setRefsRefreshNonce((n) => n + 1)}
+                      >
+                        <RefreshIcon refreshing={loadingRefs} className="size-3.5" />
+                      </Button>
+                    </div>
+                  </div>
                 ) : (
                   <Input
                     aria-label="Base ref"

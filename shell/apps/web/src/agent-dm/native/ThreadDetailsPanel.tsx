@@ -1,13 +1,21 @@
-// The inline ThreadDetailsCard presentation from 31d0c2fb, using this thread's authorized projection.
+// Inline ThreadDetailsCard presentation using verbatim mirrored upstream ThreadDetailsSection,
+// ThreadDetailsTasks, WorkLogButton, DiffStatLabel, MiddleTruncate, and PULL_REQUEST_STATE_PRESENTATION.
 import { lazy, Suspense, useMemo } from "react";
 import { FileDiff, GitBranch, History, X } from "lucide-react";
 import type { OrchestrationV2ThreadProjection as Projection } from "../../../../../packages/upstream-orchestration/src/index.ts";
-import { Button, DetailPane } from "../../kit/index.ts";
-import { DiffStatLabel } from "./DiffStatLabel.tsx";
+import {
+  Button,
+  cn,
+  DetailPane,
+  DiffStatLabel,
+  MiddleTruncate,
+  PULL_REQUEST_STATE_PRESENTATION,
+  ThreadDetailsSection,
+  ThreadDetailsTasks,
+  WorkLogButton,
+} from "../../kit/index.ts";
+import { EXTERNAL_LINK_REL, EXTERNAL_LINK_TARGET, handleExternalLinkClick } from "../../shell/external-link.ts";
 import { ToolOutput, ToolRow } from "./ThreadTimeline.tsx";
-import { ThreadDetailsTasks } from "./ThreadDetailsTasks.tsx";
-import { ThreadDetailsSection } from "./ThreadDetailsSection.tsx";
-import { WorkLogButton } from "./WorkLog.tsx";
 import { deriveStatePatchFromNativeProjection } from "../../../../../packages/session-client/src/index.ts";
 import { type AgentInspectorTab, normalizeLinkedPrs, projectToolActivitiesToWorkLog } from "../model.ts";
 
@@ -85,8 +93,9 @@ export function ThreadDetailsPanel(
                 <div className="grid gap-3 px-2.5">
                   <p>{projection.thread.modelSelection.model} · {projection.thread.runtimeMode}</p>
                   {projection.thread.branch && (
-                    <p className="flex items-center gap-1.5">
-                      <GitBranch size={14} /> {projection.thread.branch}
+                    <p className="flex min-w-0 items-center gap-1.5">
+                      <GitBranch size={14} className="shrink-0" />
+                      <MiddleTruncate value={projection.thread.branch} className="min-w-0 flex-1 font-mono text-xs" />
                     </p>
                   )}
                   <WorkLogButton
@@ -132,19 +141,34 @@ export function ThreadDetailsPanel(
             : <p>No tool activity</p>)
           : tab === "prs"
           ? (state.linkedPrs.length
-            ? normalizeLinkedPrs(state.linkedPrs).map((pr) => (
-              <section key={pr.key} className="p-2">
-                {pr.safeUrl
-                  ? (
-                    <a href={pr.safeUrl} target="_blank" rel="noopener noreferrer">
-                      {pr.repository} #{pr.number}
-                    </a>
-                  )
-                  : <span>{pr.repository} #{pr.number}</span>}
-                {pr.title && <p>{pr.title}</p>}
-                <small>{[pr.state, pr.checksState, pr.reviewDecision].filter(Boolean).join(" · ")}</small>
-              </section>
-            ))
+            ? normalizeLinkedPrs(state.linkedPrs).map((pr) => {
+              const presentation =
+                PULL_REQUEST_STATE_PRESENTATION[
+                  pr.state === "merged" || pr.state === "closed" ? pr.state : "open"
+                ];
+              const StateIcon = presentation.Icon;
+              return (
+                <section key={pr.key} className="p-2">
+                  <div className="flex items-center gap-1.5">
+                    <StateIcon className={cn("size-3.5 shrink-0", presentation.toneClassName)} aria-hidden="true" />
+                    {pr.safeUrl
+                      ? (
+                        <a
+                          href={pr.safeUrl}
+                          target={EXTERNAL_LINK_TARGET}
+                          rel={EXTERNAL_LINK_REL}
+                          onClick={(event) => handleExternalLinkClick(event, pr.safeUrl)}
+                        >
+                          {pr.repository} #{pr.number}
+                        </a>
+                      )
+                      : <span>{pr.repository} #{pr.number}</span>}
+                  </div>
+                  {pr.title && <p>{pr.title}</p>}
+                  <small>{[pr.state, pr.checksState, pr.reviewDecision].filter(Boolean).join(" · ")}</small>
+                </section>
+              );
+            })
             : <p>No linked pull requests</p>)
           : (state.subagents.length
             ? state.subagents.map((agent) => (
