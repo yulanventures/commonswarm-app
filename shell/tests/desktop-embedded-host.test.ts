@@ -389,7 +389,7 @@ if (role === "broker") {
     runAsNode: false,
     userHome: join(root, "fake-home"),
     env: { PATH: process.env.PATH },
-    platform: "darwin",
+    platform: process.platform,
     existsFn: (p) => (p.startsWith("/opt/commonswarm") ? false : existsSync(p)),
     readInstalledBrokerUidFn: () => null,
     startupTimeoutMs: 10_000,
@@ -411,7 +411,16 @@ if (role === "broker") {
   assert.equal(status.upgradeApplied, true);
   assert.equal(JSON.parse(readFileSync(resolveHostStatePaths(stateDir).enrollmentPath, "utf8")).relay_url, "wss://api.commonswarm.com/relay/v1");
 
-  // Orphan process was cleaned up!
+  // Orphan process was cleaned up (allow Node libuv SIGCHLD reap on Linux before kill(pid, 0))!
+  if (orphan.exitCode === null && orphan.signalCode === null) {
+    await new Promise<void>((resolveExit) => {
+      const timer = setTimeout(resolveExit, 1_000);
+      orphan.once("exit", () => {
+        clearTimeout(timer);
+        resolveExit();
+      });
+    });
+  }
   let orphanAlive = true;
   try {
     process.kill(orphan.pid, 0);
@@ -457,7 +466,7 @@ if (role === "broker") {
     runAsNode: false,
     userHome: join(root, "fake-home"),
     env: { PATH: process.env.PATH },
-    platform: "darwin",
+    platform: process.platform,
     existsFn: (p) => (p.startsWith("/opt/commonswarm") ? false : existsSync(p)),
     readInstalledBrokerUidFn: () => null,
     allowReplaceOlderVersion: false,
