@@ -720,10 +720,20 @@ test("HostBroker + HostDeviceShellStore worktree launch requires baseRef, forwar
       join(shellRoot, "apps/mobile/src/MobileAgentThreadView.tsx"),
       "utf8",
     );
+    const mobileLaunchSheetSrc = readFileSync(
+      join(shellRoot, "apps/mobile/src/components/agent/LaunchHostThreadSheet.tsx"),
+      "utf8",
+    );
+    const mobileLaunchFenceSrc = readFileSync(
+      join(shellRoot, "apps/mobile/src/lib/agent-thread-fence.ts"),
+      "utf8",
+    );
     assert.match(webDialogSrc, /baseRef\.trim\(\)\.length > 0/);
     assert.match(webDialogSrc, /data-launch-repo-path=/);
-    assert.match(mobileThreadSrc, /listVcsRefs/);
-    assert.match(mobileThreadSrc, /baseRef:\s*cleanBaseRef/);
+    assert.match(mobileThreadSrc, /<LaunchHostThreadSheet\b/);
+    assert.match(mobileLaunchSheetSrc, /listVcsRefs/);
+    assert.match(mobileLaunchSheetSrc, /baseRef:\s*validation\.resolvedBaseRef!/);
+    assert.match(mobileLaunchFenceSrc, /if \(!resolvedBaseRef\)/);
   } finally {
     shellStore.dispose();
     desktopManager.closeAll("test_done");

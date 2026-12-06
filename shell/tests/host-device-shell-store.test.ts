@@ -2119,6 +2119,10 @@ test("Composer draft & staged-image isolation across thread switches (Web, Deskt
     const webThreadSrc = readFileSync(join(shellRoot, "apps/web/src/agent-dm/AgentThreadView.tsx"), "utf8");
     const webComposerSrc = readFileSync(join(shellRoot, "apps/web/src/agent-dm/AgentComposer.tsx"), "utf8");
     const mobileThreadSrc = readFileSync(join(shellRoot, "apps/mobile/src/MobileAgentThreadView.tsx"), "utf8");
+    const mobileComposerSrc = readFileSync(
+      join(shellRoot, "apps/mobile/src/components/agent/AgentComposer.tsx"),
+      "utf8",
+    );
 
     assert.match(webThreadSrc, /resolveAgentComposerDestinationKey/);
     assert.match(webThreadSrc, /<AgentComposer[\s\S]*key=\{composerDestinationKey\}[\s\S]*destinationKey=\{composerDestinationKey\}/);
@@ -2126,8 +2130,10 @@ test("Composer draft & staged-image isolation across thread switches (Web, Deskt
     assert.match(webComposerSrc, /uploadDestKey = activeDestKeyRef\.current/);
     assert.match(webComposerSrc, /submitDestKey = activeDestKeyRef\.current/);
     assert.match(mobileThreadSrc, /resolveAgentComposerDestinationKey/);
-    assert.match(mobileThreadSrc, /<TextInput[\s\S]*key=\{composerDestinationKey\}/);
-    assert.match(mobileThreadSrc, /prepareScopedComposerSubmission\(scopedDrafts, submitDestKey\)/);
+    assert.match(mobileThreadSrc, /<AgentComposer[\s\S]*destinationKey=\{composerDestinationKey\}/);
+    assert.match(mobileComposerSrc, /<TextInput[\s\S]*key=\{destinationKey\}/);
+    assert.match(mobileThreadSrc, /reconcileContextFencedDrafts\(/);
+    assert.match(mobileThreadSrc, /prepareScopedComposerSubmission\(alignedDrafts, submitDestKey\)/);
     assert.equal(
       mobileThreadSrc.includes("setComposerText("),
       false,

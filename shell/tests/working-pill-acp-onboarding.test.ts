@@ -274,7 +274,8 @@ test("UI wiring and a11y contracts for clickable status pills and Hermes/OpenCla
   assert.match(agentsViewSrc, /data-host-add-acp=/);
 
   // NavColumn passes NO onClick to AgentStatusInline inside NavRow (prevents nested buttons!).
-  assert.match(navColumnSrc, /<AgentStatusInline status=\{agentStatus\} \/>/);
+  assert.match(navColumnSrc, /<AgentStatusInline status=\{item\.status\} \/>/);
+  assert.doesNotMatch(navColumnSrc, /<AgentStatusInline[^>]*\bonClick\b/);
 
   // Guided ACP onboarding renders Hermes/OpenClaw rows and never executes commands remotely.
   assert.match(addDialogSrc, /LOCAL_ACP_AGENT_CATALOG/);

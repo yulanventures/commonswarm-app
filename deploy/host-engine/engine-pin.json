@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "upstreamRepository": "pingdotgg/t3code",
+  "pinnedCommit": "31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea",
+  "pinnedDate": "2026-12-04",
+  "upstreamLicense": "MIT",
+  "unmodifiedUpstream": true,
+  "providerMcpOverlayCommit": "31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea",
+  "buildCommand": ["pnpm", "--filter", "t3", "run", "build:bundle"],
+  "bundleRelativeDir": "apps/server/dist",
+  "bundleEntryRelativePath": "apps/server/dist/bin.mjs",
+  "runtimeContract": {
+    "listenHost": "127.0.0.1",
+    "listenPort": 3774,
+    "requiredArgs": ["--mode", "desktop", "--no-browser", "--host", "127.0.0.1", "--port", "3774"],
+    "requiredEnv": {
+      "T3CODE_OTEL_SDK_DISABLED": "1"
+    },
+    "requiredSettings": {
+      "enableProviderUpdateChecks": false
+    },
+    "forbiddenEnvExact": [
+      "T3CODE_RELAY_URL",
+      "T3CODE_LAN",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+      "GOG_KEYRING_PASSWORD",
+      "NODE_OPTIONS",
+      "PYTHONOPTIMIZE",
+      "OP_SERVICE_ACCOUNT_TOKEN",
+      "CLAUDECODE",
+      "ANTIGRAVITY_CSRF_TOKEN",
+      "CODEX_THREAD_ID",
+      "CODEX_SANDBOX"
+    ],
+    "forbiddenEnvPrefixes": [
+      "CLERK_",
+      "T3CODE_RELAY_",
+      "CLAUDE_CODE_",
+      "T3_ACP_MCP_",
+      "HERMES_T3_",
+      "SWARM_"
+    ],
+    "zeroStartupPairingCredentials": true,
+    "pfAnchorName": "com.commonswarm.engine"
+  },
+  "forbiddenOutputSubtrees": [
+    "shell",
+    "src",
+    "shared",
+    "site",
+    "supabase",
+    "services/mcp-auth"
+  ]
+}

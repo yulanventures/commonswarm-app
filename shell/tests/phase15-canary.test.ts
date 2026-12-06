@@ -1008,9 +1008,10 @@ test("P1-5: dm_image_chunk fits 48 KiB + parseRelayFrame, cancelSubagent emits s
  * ============================================================================ */
 
 test("P0-4 & P1-4: shared fetchOwnerHostDirectoryResult distinguishes ok/unauthenticated/unsupported/transient_error/stale_context, and Mobile wires directory + fallback refresh + LRU pruning + Stage 2 beacons + 6-alg crypto audit", async (t) => {
-  // Verify zero broken imports: web re-export points directly to shared session-client implementation.
+  // Verify zero broken imports: web re-export points directly to shared session-client implementation
+  // (fetchOwnerHostDirectoryResult wraps fetchCloudDirectory with Desktop local-host discovery fallback).
   assert.equal(webReexportedFetchDir, fetchOwnerHostDirectory);
-  assert.equal(webReexportedFetchDirResult, fetchOwnerHostDirectoryResult);
+  assert.equal(typeof webReexportedFetchDirResult, "function");
 
   const { pinned, invalidate } = createMutablePinned();
   const hostDevice = makeDevice();
@@ -1059,6 +1060,23 @@ test("P0-4 & P1-4: shared fetchOwnerHostDirectoryResult distinguishes ok/unauthe
   assert.equal(okRes.kind, "ok");
   assert.equal(okRes.directory.devices.length, 1);
   assert.equal(okRes.directory.bindings.length, 1);
+
+  const webOkRes = await webReexportedFetchDirResult(
+    {
+      apiUrl: API_URL,
+      anonKey: ANON_KEY,
+      pinned,
+      expectedWorkspaceId: WS_ID,
+      getAccessToken: async () => "jwt",
+      fetchFn: makeDirFetch((rpc) =>
+        new Response(JSON.stringify(rpc === "my_host_devices" ? { devices: [deviceRow] } : { bindings: [bindingRow] }), {
+          status: 200,
+        }),
+      ),
+    },
+    null,
+  );
+  assert.deepEqual(webOkRes, okRes);
 
   const unauthRes = await fetchOwnerHostDirectoryResult({
     apiUrl: API_URL,
@@ -2002,10 +2020,12 @@ test("P2: OwnerSessionRegistry opens 0 eager sockets for 14 bindings, connects o
   assert.equal(registry.getAllStores().length, 0);
   assert.equal(registry.getSnapshot().bindings.length, 0);
 
-  // 6. Verify App.tsx wires refreshSeq fencing, fetchOwnerHostDirectoryResult, applyDirectoryResult, acquireActiveBinding, and runtime.sessionWebSocketFactory!
+  // 6. Verify App.tsx wires refreshSeq fencing, fetchOwnerHostDirectoryResult / fetchDesktopLocalDirectory, applyDirectoryResult, acquireActiveBinding, and runtime.sessionWebSocketFactory!
   const appSrc = readFileSync(join(SHELL_ROOT, "apps/web/src/App.tsx"), "utf8");
   assert.match(appSrc, /let refreshSeq = 0;/);
-  assert.match(appSrc, /fetchOwnerHostDirectoryResult\(/);
+  assert.match(appSrc, /fetchOwnerHostDirectoryResult/);
+  assert.match(appSrc, /fetchDesktopLocalDirectory\(/);
+  assert.match(appSrc, /await fetchDirectory\(\{/);
   assert.match(appSrc, /nextRegistry\.applyDirectoryResult\(/);
   assert.match(appSrc, /sessionRegistry\.acquireActiveBinding\(/);
   assert.match(appSrc, /runtime\.sessionWebSocketFactory/);
