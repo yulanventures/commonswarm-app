@@ -1,6 +1,7 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDefaultConfig } from "expo/metro-config";
+import { withUniwindConfig } from "uniwind/metro";
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
 const shellRoot = resolve(projectRoot, "..", "..");
@@ -40,4 +41,8 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   }
 };
 
-export default config;
+export default withUniwindConfig(config, {
+  cssEntryFile: "./global.css",
+  dtsFile: "./src/uniwind-types.d.ts",
+  polyfills: { rem: 14 },
+});

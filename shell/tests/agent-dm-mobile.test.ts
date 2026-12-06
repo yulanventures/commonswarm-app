@@ -1403,8 +1403,10 @@ test("shell/apps/mobile/src/ has zero node:*, zero Buffer, zero AsyncStorage/loc
   assert.match(threadViewSrc, /cancelSubagent/);
 
   const appSrc = readFileSync(join(MOBILE_SRC_DIR, "App.tsx"), "utf8");
-  assert.match(appSrc, /<MobileAgentThreadView\b/);
-  assert.match(appSrc, /<MobileWaitingEngineCard\b/);
+  const messagesSrc = readFileSync(join(MOBILE_SRC_DIR, "screens/MessagesScreens.tsx"), "utf8");
+  const waitingSrc = readFileSync(join(MOBILE_SRC_DIR, "screens/WaitingScreens.tsx"), "utf8");
+  assert.match(messagesSrc, /<MobileAgentThreadView\b/);
+  assert.match(waitingSrc, /<MobileWaitingEngineCard\b/);
   assert.match(appSrc, /host\.agentDms/);
 
   const hygiene = checkShellTrademarkHygiene(SHELL_ROOT);

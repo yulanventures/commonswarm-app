@@ -18,7 +18,12 @@
  *   always preserving the signed `command_id` on every `CommandAck` (success or rejection).
  */
 import { randomUUID } from "node:crypto";
-import type { BrokerOutboundEvent, ViewerHelloResult } from "../broker/broker.js";
+import { HostBrokerError, type BrokerOutboundEvent, type ViewerHelloResult } from "../broker/broker.js";
+import {
+  delegatedRelaySessionMatches,
+  parseDelegatedRelaySession,
+  type DelegatedRelaySession,
+} from "../broker/delegated-lead.js";
 import type { SignedHostTicketRequest } from "../broker/crypto.js";
 import { BrokerIpcClient } from "../broker/ipc.js";
 import type { ChatAttachmentRef } from "../engine-adapter/types.js";
@@ -274,6 +279,14 @@ interface PendingOutboundChunk {
   readonly delegated?: DelegatedQueueMeta;
 }
 
+interface RemoteDelegatedSession {
+  readonly relay: DelegatedRelaySession;
+  ready: boolean;
+  expiresAtMs: number;
+  verifiedUntilMs: number;
+  expiryTimer?: NodeJS.Timeout;
+}
+
 export class RelayBridge {
   private readonly relayUrl: string;
   private readonly broker: BrokerBridgeTransport;
@@ -288,6 +301,9 @@ export class RelayBridge {
   private readonly dropFenceFramesForTest: boolean;
   private readonly sendQueue: BoundedSendQueue;
   private readonly pendingChunks: PendingOutboundChunk[] = [];
+  private readonly delegatedSendQueue: BoundedSendQueue;
+  private readonly remoteDelegatedSessions = new Map<string, RemoteDelegatedSession>();
+  private readonly pendingDelegatedChunks: PendingOutboundChunk[] = [];
   private readonly maxPendingChunks = 320; // > 10 MiB at 36 KiB raw per chunk
   private readonly fencedDelegatedSessionIds = new Set<string>();
   private readonly maxFencedDelegatedSessions = 2048;
@@ -303,6 +319,8 @@ export class RelayBridge {
   private lastConnectedAt: string | null = null;
   private lastError: string | null = null;
   private ticketExpiresAtSec: number | null = null;
+  private producerControlKeyEpoch: number | null = null;
+  private delegatedEpochChangePending = false;
   private deviceId: string | null = null;
   private deviceGeneration = 1;
   private droppedInvalidBeacons = 0;
@@ -324,6 +342,10 @@ export class RelayBridge {
       maxQueueBytes: options.maxQueueBytes,
       maxUnackedChunks: options.maxUnackedChunks,
     });
+    this.delegatedSendQueue = new BoundedSendQueue({
+      maxQueueBytes: options.maxQueueBytes,
+      maxUnackedChunks: options.maxUnackedChunks,
+    });
   }
 
   getStatus(): BridgeStatus {
@@ -333,8 +355,8 @@ export class RelayBridge {
       reconnectAttempts: this.reconnectAttempts,
       lastConnectedAt: this.lastConnectedAt,
       lastError: this.lastError,
-      queuedBytes: this.sendQueue.queuedBytes,
-      unackedChunks: this.sendQueue.unackedChunks,
+      queuedBytes: this.sendQueue.queuedBytes + this.delegatedSendQueue.queuedBytes,
+      unackedChunks: this.sendQueue.unackedChunks + this.delegatedSendQueue.unackedChunks,
       ticketExpiresAtSec: this.ticketExpiresAtSec,
       droppedInvalidBeacons: this.droppedInvalidBeacons,
     };
@@ -385,6 +407,9 @@ export class RelayBridge {
     }
     this.sendQueue.clear();
     this.pendingChunks.length = 0;
+    this.delegatedSendQueue.clear();
+    this.pendingDelegatedChunks.length = 0;
+    await this.closeRemoteDelegatedSessions();
     this.broker.close();
   }
 
@@ -410,9 +435,18 @@ export class RelayBridge {
     this.deviceId = signedRequest.device_id;
     this.deviceGeneration = signedRequest.device_generation;
     const ticket = await this.fetchProducerTicket(signedRequest);
-    const verified = await this.broker.call<{ readonly expiresAtSec: number }>("submit_producer_ticket", {
+    const verified = await this.broker.call<{
+      readonly expiresAtSec: number;
+      readonly controlKeyEpoch: number;
+    }>("submit_producer_ticket", {
       ticket,
     });
+    if (this.producerControlKeyEpoch !== verified.controlKeyEpoch) {
+      this.purgeDelegatedQueues(() => true);
+      this.delegatedEpochChangePending = this.state === "connected";
+      this.producerControlKeyEpoch = verified.controlKeyEpoch;
+      void this.closeRemoteDelegatedSessions();
+    }
     this.ticketExpiresAtSec = verified.expiresAtSec;
     return ticket;
   }
@@ -497,6 +531,9 @@ export class RelayBridge {
           this.clearTimers();
           this.sendQueue.clear();
           this.pendingChunks.length = 0;
+          this.delegatedSendQueue.clear();
+          this.pendingDelegatedChunks.length = 0;
+          void this.closeRemoteDelegatedSessions();
           if (!this.stopped) {
             this.lastError = `Relay closed (${event.code ?? 1006}${event.reason ? `: ${event.reason}` : ""})`;
             this.state = "disconnected";
@@ -582,7 +619,9 @@ export class RelayBridge {
   }
 
   private isDelegatedMetaSendable(meta: DelegatedQueueMeta): boolean {
+    const remote = meta.connectionId && this.remoteDelegatedSessions.get(meta.connectionId);
     return (
+      (!meta.connectionId || (!!remote && this.nowMs() < Math.min(remote.expiresAtMs, remote.verifiedUntilMs))) &&
       !this.fencedDelegatedSessionIds.has(meta.sessionId) &&
       Number.isFinite(meta.verifiedUntilMs) &&
       this.nowMs() < meta.verifiedUntilMs
@@ -590,13 +629,124 @@ export class RelayBridge {
   }
 
   private purgeDelegatedQueues(predicate: (meta: DelegatedQueueMeta) => boolean): void {
-    for (let i = this.pendingChunks.length - 1; i >= 0; i -= 1) {
-      const entry = this.pendingChunks[i]!;
+    for (let i = this.pendingDelegatedChunks.length - 1; i >= 0; i -= 1) {
+      const entry = this.pendingDelegatedChunks[i]!;
       if (entry.delegated && predicate(entry.delegated)) {
-        this.pendingChunks.splice(i, 1);
+        this.pendingDelegatedChunks.splice(i, 1);
       }
     }
-    this.sendQueue.purgeDelegated(predicate);
+    this.delegatedSendQueue.purgeDelegated(predicate);
+  }
+
+  private async closeRemoteDelegatedSession(session: RemoteDelegatedSession): Promise<void> {
+    if (this.remoteDelegatedSessions.get(session.relay.connection_id) !== session) return;
+    this.remoteDelegatedSessions.delete(session.relay.connection_id);
+    clearTimeout(session.expiryTimer);
+    this.purgeDelegatedQueues((meta) => meta.connectionId === session.relay.connection_id);
+    await this.broker.call("close_delegated_lead_session", { relay: session.relay }).catch(() => {});
+  }
+
+  private async closeRemoteDelegatedSessions(): Promise<void> {
+    await Promise.all([...this.remoteDelegatedSessions.values()].map((session) => this.closeRemoteDelegatedSession(session)));
+  }
+
+  private scheduleRemoteDelegatedExpiry(session: RemoteDelegatedSession): void {
+    clearTimeout(session.expiryTimer);
+    const deadlineMs = Math.min(session.expiresAtMs, session.verifiedUntilMs);
+    session.expiryTimer = setTimeout(() => {
+      if (this.nowMs() < deadlineMs) {
+        this.scheduleRemoteDelegatedExpiry(session);
+      } else {
+        void this.closeRemoteDelegatedSession(session);
+      }
+    }, Math.max(0, deadlineMs - this.nowMs()));
+    session.expiryTimer.unref();
+  }
+
+  private async handleDelegatedRelayRequest(msg: Record<string, unknown>, ws: RelayWebSocketLike): Promise<void> {
+    const relay = parseDelegatedRelaySession(msg);
+    if (!relay || this.ws !== ws || this.state !== "connected" ||
+        relay.device_id !== this.deviceId || relay.device_generation !== this.deviceGeneration ||
+        relay.control_key_epoch !== this.producerControlKeyEpoch) return;
+
+    const current = this.remoteDelegatedSessions.get(relay.connection_id);
+    if (msg.type === "close_delegated_session") {
+      if (current && delegatedRelaySessionMatches(relay, current.relay)) await this.closeRemoteDelegatedSession(current);
+      return;
+    }
+    if (this.delegatedEpochChangePending || this.fencedDelegatedSessionIds.has(relay.session_id)) return;
+    if (msg.type === "reauth_delegated_session") {
+      if (current?.ready && delegatedRelaySessionMatches(relay, current.relay) &&
+          this.nowMs() < current.expiresAtMs && typeof msg.expires_at_ms === "number" &&
+          Number.isSafeInteger(msg.expires_at_ms) && this.nowMs() < msg.expires_at_ms) {
+        current.expiresAtMs = msg.expires_at_ms;
+        this.scheduleRemoteDelegatedExpiry(current);
+        this.purgeDelegatedQueues((meta) => !this.isDelegatedMetaSendable(meta));
+      }
+      return;
+    }
+
+    const deadlineMs = msg.deadline_ms;
+    if (typeof deadlineMs !== "number" || !Number.isSafeInteger(deadlineMs) || this.nowMs() >= deadlineMs) return;
+    let reply: Record<string, unknown>;
+    let session: RemoteDelegatedSession;
+    if (msg.type === "open_delegated_session") {
+      if (current || typeof msg.expires_at_ms !== "number" || !Number.isSafeInteger(msg.expires_at_ms) ||
+          deadlineMs > msg.expires_at_ms || typeof msg.key_id !== "string" ||
+          typeof msg.key_fingerprint_sha256 !== "string") return;
+      session = { relay, ready: false, expiresAtMs: msg.expires_at_ms, verifiedUntilMs: deadlineMs };
+      this.remoteDelegatedSessions.set(relay.connection_id, session);
+      this.scheduleRemoteDelegatedExpiry(session);
+      reply = { type: "DelegatedSessionResult" };
+      try {
+        const result = await this.broker.call<{ verified_until: string }>("open_delegated_lead_session", {
+          relay, key_id: msg.key_id, key_fingerprint_sha256: msg.key_fingerprint_sha256, deadline_ms: deadlineMs,
+        });
+        if (this.remoteDelegatedSessions.get(relay.connection_id) !== session) {
+          await this.broker.call("close_delegated_lead_session", { relay }).catch(() => {});
+          return;
+        }
+        session.verifiedUntilMs = Date.parse(result.verified_until);
+        this.scheduleRemoteDelegatedExpiry(session);
+        reply.verified_until_ms = session.verifiedUntilMs;
+        session.ready = true;
+      } catch (error) {
+        reply.code = error instanceof HostBrokerError ? error.code : "delegated_session_failed";
+      }
+    } else {
+      if (!current?.ready || !delegatedRelaySessionMatches(relay, current.relay) ||
+          deadlineMs > current.expiresAtMs || !msg.envelope || typeof msg.envelope !== "object" ||
+          Array.isArray(msg.envelope)) return;
+      session = current;
+      const envelope = msg.envelope as Record<string, unknown>;
+      if (typeof envelope.command_id !== "string" || envelope.session_id !== relay.session_id ||
+          envelope.device_id !== relay.device_id || envelope.device_generation !== relay.device_generation ||
+          envelope.workspace_id !== relay.workspace_id || envelope.grant_id !== relay.grant_id ||
+          envelope.grant_epoch !== relay.grant_epoch || envelope.lead_principal_id !== relay.lead_principal_id ||
+          envelope.control_key_epoch !== relay.control_key_epoch) return;
+      reply = { type: "DelegatedCommandResult", command_id: envelope.command_id };
+      try {
+        reply.payload = await this.broker.call("dispatch_delegated_lead_command", {
+          relay, envelope, deadline_ms: deadlineMs,
+        });
+      } catch (error) {
+        reply.code = error instanceof HostBrokerError ? error.code : "delegated_command_failed";
+      }
+    }
+    if (this.ws !== ws || this.remoteDelegatedSessions.get(relay.connection_id) !== session ||
+        this.nowMs() >= Math.min(deadlineMs, session.expiresAtMs)) return;
+    if (typeof reply.code === "string" && !/^[a-z0-9_]{1,80}$/u.test(reply.code)) {
+      reply.code = "delegated_request_failed";
+    }
+    const address = { lane: "delegated_lead", ...relay };
+    let serialized = JSON.stringify({ ...reply, ...address });
+    if (Buffer.byteLength(serialized, "utf8") > MAX_WS_FRAME_BYTES) {
+      serialized = JSON.stringify({ ...address, type: reply.type, command_id: reply.command_id, code: "result_too_large" });
+    }
+    this.enqueueAndDrain(serialized, false, undefined, {
+      sessionId: relay.session_id, connectionId: relay.connection_id, verifiedUntilMs: Math.min(deadlineMs, session.expiresAtMs),
+    });
+    if (msg.type === "open_delegated_session" && !session.ready) await this.closeRemoteDelegatedSession(session);
   }
 
   private recordFencedDelegatedSessionIds(sessionIds: readonly string[]): void {
@@ -634,6 +784,12 @@ export class RelayBridge {
       }
       if (event.frame.type === "fence_delegated_grant") {
         this.recordFencedDelegatedSessionIds(event.frame.session_ids);
+        for (const session of this.remoteDelegatedSessions.values()) {
+          if (session.relay.grant_id === event.frame.grant_id &&
+              event.frame.session_ids.includes(session.relay.session_id)) {
+            void this.closeRemoteDelegatedSession(session);
+          }
+        }
       }
       if (this.dropFenceFramesForTest) {
         return;
@@ -645,7 +801,15 @@ export class RelayBridge {
           session_ids: event.frame.session_ids,
           reason: event.frame.reason,
         });
-        this.enqueueAndDrain(serialized, false);
+        if (this.state === "connected" && this.ws?.readyState === 1) {
+          // A chunk waiting on a viewer ACK must never hold up a grant fence.
+          assertWsFrameWithinLimit(serialized);
+          this.ws.send(serialized);
+        } else {
+          this.enqueueAndDrain(serialized, false);
+        }
+        this.pumpPendingChunks();
+        this.drainSendQueue();
         return;
       }
       // Exact cs-relay-v1 flat `fence_binding` schema accepted by `services/host-relay`.
@@ -674,9 +838,23 @@ export class RelayBridge {
     const deviceId = this.deviceId ?? "00000000-0000-0000-0000-000000000000";
 
     if (event.lane === "delegated_lead") {
+      const controlKeyEpoch = this.producerControlKeyEpoch;
+      if (!controlKeyEpoch || this.delegatedEpochChangePending) return;
+      const remote = event.frame.connection_id ? this.remoteDelegatedSessions.get(event.frame.connection_id) : undefined;
+      if (event.frame.connection_id) {
+        const frameAddress = parseDelegatedRelaySession({ device_id: deviceId, device_generation: this.deviceGeneration, ...event.frame });
+        if (!remote?.ready || !frameAddress || !delegatedRelaySessionMatches(remote.relay, frameAddress) ||
+            remote.relay.control_key_epoch !== controlKeyEpoch ||
+            this.nowMs() >= Math.min(remote.verifiedUntilMs, remote.expiresAtMs)) return;
+        if (event.frame.verified_until_ms > remote.verifiedUntilMs) {
+          remote.verifiedUntilMs = event.frame.verified_until_ms;
+          this.scheduleRemoteDelegatedExpiry(remote);
+        }
+      }
       const delegatedMeta: DelegatedQueueMeta = {
         sessionId: event.frame.session_id,
-        verifiedUntilMs: event.frame.verified_until_ms,
+        connectionId: event.frame.connection_id,
+        verifiedUntilMs: Math.min(event.frame.verified_until_ms, remote?.expiresAtMs ?? Infinity),
       };
       // Drop any frame for a fenced or lease-expired delegated session before serializing/queuing.
       if (!this.isDelegatedMetaSendable(delegatedMeta)) {
@@ -687,6 +865,8 @@ export class RelayBridge {
         lane: "delegated_lead",
         device_id: deviceId,
         device_generation: this.deviceGeneration,
+        control_key_epoch: controlKeyEpoch,
+        connection_id: event.frame.connection_id,
         session_id: event.frame.session_id,
         grant_id: event.frame.grant_id,
         grant_epoch: event.frame.grant_epoch,
@@ -695,6 +875,7 @@ export class RelayBridge {
         binding_id: event.frame.binding_id,
         binding_epoch: event.frame.binding_epoch,
         thread_id: event.frame.thread_id,
+        verified_until_ms: event.frame.verified_until_ms,
         payload: event.frame,
       });
       if (Buffer.byteLength(direct, "utf8") <= MAX_WS_FRAME_BYTES) {
@@ -704,6 +885,9 @@ export class RelayBridge {
       this.enqueueChunkedDelegatedPayload({
         deviceId,
         deviceGeneration: this.deviceGeneration,
+        controlKeyEpoch,
+        connectionId: event.frame.connection_id,
+        queueDeadlineMs: delegatedMeta.verifiedUntilMs,
         sessionId: event.frame.session_id,
         grantId: event.frame.grant_id,
         grantEpoch: event.frame.grant_epoch,
@@ -829,6 +1013,9 @@ export class RelayBridge {
   private enqueueChunkedDelegatedPayload(params: {
     readonly deviceId: string;
     readonly deviceGeneration: number;
+    readonly controlKeyEpoch: number;
+    readonly connectionId?: string;
+    readonly queueDeadlineMs: number;
     readonly sessionId: string;
     readonly grantId: string;
     readonly grantEpoch: number;
@@ -842,7 +1029,8 @@ export class RelayBridge {
   }): void {
     const delegatedMeta: DelegatedQueueMeta = {
       sessionId: params.sessionId,
-      verifiedUntilMs: params.verifiedUntilMs,
+      connectionId: params.connectionId,
+      verifiedUntilMs: params.queueDeadlineMs,
     };
     if (!this.isDelegatedMetaSendable(delegatedMeta)) {
       return;
@@ -855,12 +1043,18 @@ export class RelayBridge {
       payloadKind: "owner_envelope",
       data: params.innerJson,
     });
+    if (this.pendingDelegatedChunks.length + chunks.length > this.maxPendingChunks) {
+      this.lastError = "Pending delegated chunk stream ceiling exceeded.";
+      return;
+    }
     for (const chunk of chunks) {
       const serialized = JSON.stringify({
         type: "ChunkFrame",
         lane: "delegated_lead",
         device_id: params.deviceId,
         device_generation: params.deviceGeneration,
+        control_key_epoch: params.controlKeyEpoch,
+        connection_id: params.connectionId,
         session_id: params.sessionId,
         grant_id: params.grantId,
         grant_epoch: params.grantEpoch,
@@ -869,6 +1063,7 @@ export class RelayBridge {
         binding_id: params.bindingId,
         binding_epoch: params.bindingEpoch,
         thread_id: params.threadId,
+        verified_until_ms: params.verifiedUntilMs,
         stream_id: chunk.chunk_id,
         chunk_index: chunk.chunk_index,
         chunk_total: chunk.total_chunks,
@@ -876,12 +1071,7 @@ export class RelayBridge {
         payload: chunk.data_base64,
       });
       assertWsFrameWithinLimit(serialized);
-      if (this.pendingChunks.length >= this.maxPendingChunks) {
-        this.lastError = "Pending chunk stream ceiling exceeded.";
-        this.ws?.close(1008, "backpressure_chunk_stream_full");
-        return;
-      }
-      this.pendingChunks.push({
+      this.pendingDelegatedChunks.push({
         frame: serialized,
         chunkKey: `${chunk.chunk_id}:${chunk.chunk_index}`,
         delegated: delegatedMeta,
@@ -891,17 +1081,22 @@ export class RelayBridge {
   }
 
   private pumpPendingChunks(): void {
-    while (this.pendingChunks.length > 0 && this.sendQueue.unackedChunks < this.sendQueue.maxUnackedChunks) {
-      const next = this.pendingChunks[0]!;
+    this.pumpChunkQueue(this.pendingChunks, this.sendQueue);
+    this.pumpChunkQueue(this.pendingDelegatedChunks, this.delegatedSendQueue);
+  }
+
+  private pumpChunkQueue(chunks: PendingOutboundChunk[], queue: BoundedSendQueue): void {
+    while (chunks.length > 0 && queue.unackedChunks < queue.maxUnackedChunks) {
+      const next = chunks[0]!;
       if (next.delegated && !this.isDelegatedMetaSendable(next.delegated)) {
-        this.pendingChunks.shift();
+        chunks.shift();
         continue;
       }
       const nextBytes = Buffer.byteLength(next.frame, "utf8");
-      if (this.sendQueue.queuedBytes + nextBytes > this.sendQueue.maxQueueBytes) {
+      if (queue.queuedBytes + nextBytes > queue.maxQueueBytes) {
         break;
       }
-      this.pendingChunks.shift();
+      chunks.shift();
       this.enqueueAndDrain(next.frame, true, next.chunkKey, next.delegated);
     }
   }
@@ -916,12 +1111,13 @@ export class RelayBridge {
       return;
     }
     try {
-      this.sendQueue.enqueue(frame, isChunk, chunkKey, delegated);
+      const queue = delegated ? this.delegatedSendQueue : this.sendQueue;
+      queue.enqueue(frame, isChunk, chunkKey, delegated);
       this.drainSendQueue();
     } catch (err) {
       if (err instanceof FramingLimitError) {
         this.lastError = err.message;
-        this.ws?.close(err.wsCloseCode, err.code);
+        if (!delegated) this.ws?.close(err.wsCloseCode, err.code);
       } else {
         throw err;
       }
@@ -931,11 +1127,13 @@ export class RelayBridge {
   private drainSendQueue(): void {
     this.purgeDelegatedQueues((meta) => !this.isDelegatedMetaSendable(meta));
     if (!this.ws || this.state !== "connected" || this.ws.readyState !== 1) return;
-    while (true) {
-      const next = this.sendQueue.dequeueNextChecked((meta) => this.isDelegatedMetaSendable(meta));
-      if (!next) break;
-      assertWsFrameWithinLimit(next);
-      this.ws.send(next);
+    for (const queue of [this.sendQueue, this.delegatedSendQueue]) {
+      while (true) {
+        const next = queue.dequeueNextChecked((meta) => this.isDelegatedMetaSendable(meta));
+        if (!next) break;
+        assertWsFrameWithinLimit(next);
+        this.ws.send(next);
+      }
     }
   }
 
@@ -1048,6 +1246,33 @@ export class RelayBridge {
       return;
     }
 
+    if (msg.lane === "delegated_lead") {
+      switch (msg.type) {
+        case "open_delegated_session":
+        case "close_delegated_session":
+        case "reauth_delegated_session":
+        case "DelegatedCommand":
+          await this.handleDelegatedRelayRequest(msg, sourceWs);
+          return;
+        case "ChunkAck": {
+          const relay = parseDelegatedRelaySession(msg);
+          if (msg.connection_id !== undefined) {
+            const session = relay && this.remoteDelegatedSessions.get(relay.connection_id);
+            if (!relay || !session?.ready || !delegatedRelaySessionMatches(relay, session.relay)) return;
+          }
+          if (typeof msg.stream_id === "string" && Number.isSafeInteger(msg.chunk_index) &&
+              this.delegatedSendQueue.ackChunk(`${msg.stream_id}:${msg.chunk_index}`,
+                (meta) => !!meta && meta.connectionId === msg.connection_id)) {
+            this.pumpPendingChunks();
+            this.drainSendQueue();
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    }
+
     switch (msg.type) {
       case "auth_ok": {
         if (this.ws === sourceWs && (this.state === "authenticating" || this.state === "connecting")) {
@@ -1056,6 +1281,7 @@ export class RelayBridge {
             this.authTimer = null;
           }
           this.state = "connected";
+          this.delegatedEpochChangePending = false;
           this.reconnectAttempts = 0;
           this.lastConnectedAt = new Date(this.nowMs()).toISOString();
           this.lastError = null;
@@ -1066,7 +1292,10 @@ export class RelayBridge {
         }
         return;
       }
-      case "reauth_ok":
+      case "reauth_ok": {
+        this.delegatedEpochChangePending = false;
+        return;
+      }
       case "pong":
       case "fence_ack": {
         return;
@@ -1175,8 +1404,7 @@ export class RelayBridge {
         if (!streamId || !Number.isSafeInteger(chunkIndex) || chunkIndex < 0) {
           return;
         }
-        const chunkKey = `${streamId}:${chunkIndex}`;
-        const released = this.sendQueue.ackChunk(chunkKey);
+        const released = this.sendQueue.ackChunk(`${streamId}:${chunkIndex}`);
         if (released) {
           this.pumpPendingChunks();
           this.drainSendQueue();

@@ -360,6 +360,8 @@ export interface SignedDelegatedLeadCommandEnvelope {
   readonly workspace_id: string;
   readonly device_id: string;
   readonly device_generation: number;
+  /** Required for relay commands. Local IPC envelopes also support the original preimage. */
+  readonly control_key_epoch?: number;
   readonly session_id: string;
   readonly destination: string;
   readonly command_id: string;
@@ -376,7 +378,8 @@ export function buildDelegatedLeadCommandPreimage(
 ): { readonly preimage: string; readonly commandDigest: string } {
   const commandDigest = sha256Hex(Buffer.from(envelope.canonical_payload_utf8, "utf8"));
   const preimage = [
-    DELEGATED_LEAD_COMMAND_PREIMAGE_DOMAIN,
+    envelope.control_key_epoch === undefined
+      ? DELEGATED_LEAD_COMMAND_PREIMAGE_DOMAIN : `${DELEGATED_LEAD_COMMAND_PREIMAGE_DOMAIN}:relay`,
     envelope.grant_id,
     String(envelope.grant_epoch),
     envelope.key_id,
@@ -384,6 +387,7 @@ export function buildDelegatedLeadCommandPreimage(
     envelope.workspace_id,
     envelope.device_id,
     String(envelope.device_generation),
+    ...(envelope.control_key_epoch === undefined ? [] : [String(envelope.control_key_epoch)]),
     envelope.session_id,
     envelope.destination,
     envelope.command_id,

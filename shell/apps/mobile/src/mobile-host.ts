@@ -112,6 +112,14 @@ export interface MobileAuthStateSnapshot {
   readonly viewGeneration: number;
 }
 
+export type MobileExpectedAccountContext =
+  | PinnedAccountContext
+  | {
+      readonly loginId: string;
+      readonly workspaceId?: string | null;
+      readonly viewGeneration?: number;
+    };
+
 export interface MobileHostOptions {
   readonly config: { apiUrl?: unknown; anonKey?: unknown; mcpOrigin?: unknown };
   readonly configOptions?: ValidatePublicShellConfigOptions;
@@ -581,8 +589,19 @@ export class MobileHost {
 
   /* ---------------- Owner Control Key & Host SAS Pairing ---------------- */
 
-  async getLocalControlKey(): Promise<OwnerControlKeyMetadata | null> {
-    const pinned = this.accounts.pinContext();
+  async getLocalControlKey(
+    options?: { readonly expectedContext?: MobileExpectedAccountContext },
+  ): Promise<OwnerControlKeyMetadata | null> {
+    let pinned: PinnedAccountContext | null;
+    if (options?.expectedContext) {
+      try {
+        pinned = this.resolveExpectedPinnedContext(options.expectedContext);
+      } catch {
+        return null;
+      }
+    } else {
+      pinned = this.accounts.pinContext();
+    }
     if (!pinned) return null;
     const scope = resolveControlKeyScope(this.config.apiUrl, pinned.userId);
     const stored = await this.controlKeys.getControlKey(scope);
@@ -590,8 +609,19 @@ export class MobileHost {
     return stored ? stored.metadata : null;
   }
 
-  async listPinnedHosts(): Promise<readonly PinnedHostIdentity[]> {
-    const pinned = this.accounts.pinContext();
+  async listPinnedHosts(
+    options?: { readonly expectedContext?: MobileExpectedAccountContext },
+  ): Promise<readonly PinnedHostIdentity[]> {
+    let pinned: PinnedAccountContext | null;
+    if (options?.expectedContext) {
+      try {
+        pinned = this.resolveExpectedPinnedContext(options.expectedContext);
+      } catch {
+        return Object.freeze([]);
+      }
+    } else {
+      pinned = this.accounts.pinContext();
+    }
     if (!pinned) return Object.freeze([]);
     const scope = resolveControlKeyScope(this.config.apiUrl, pinned.userId);
     const list = await this.controlKeys.listPinnedHosts(scope);
@@ -666,8 +696,11 @@ export class MobileHost {
     });
   }
 
-  async revokeClientControlKey(keyId: string): Promise<RevokeClientControlKeyResult> {
-    const pinned = this.requirePinnedContext();
+  async revokeClientControlKey(
+    keyId: string,
+    options?: { readonly expectedContext?: MobileExpectedAccountContext },
+  ): Promise<RevokeClientControlKeyResult> {
+    const pinned = this.resolveExpectedPinnedContext(options?.expectedContext);
     return revokeClientControlKey({
       apiUrl: this.config.apiUrl,
       anonKey: this.config.anonKey,
@@ -696,12 +729,17 @@ export class MobileHost {
       cryptoProvider: this.pairingCryptoProvider,
       nowMs: this.nowMs,
     });
-    await this.agentDms.refreshAllPinnedHosts();
+    if (pinned.isCurrent(pinned.workspaceId)) {
+      await this.agentDms.refreshAllPinnedHosts();
+    }
     return identity;
   }
 
-  async unpinHostDevice(deviceId: string): Promise<void> {
-    const pinned = this.requirePinnedContext();
+  async unpinHostDevice(
+    deviceId: string,
+    options?: { readonly expectedContext?: MobileExpectedAccountContext },
+  ): Promise<void> {
+    const pinned = this.resolveExpectedPinnedContext(options?.expectedContext);
     await unpinHostDeviceIdentity({
       apiUrl: this.config.apiUrl,
       pinned,
@@ -709,7 +747,47 @@ export class MobileHost {
       deviceId,
       controlKeyStore: this.controlKeys,
     });
-    await this.agentDms.refreshAllPinnedHosts();
+    if (pinned.isCurrent(pinned.workspaceId)) {
+      await this.agentDms.refreshAllPinnedHosts();
+    }
+  }
+
+  private resolveExpectedPinnedContext(
+    expectedContext?: MobileExpectedAccountContext,
+  ): PinnedAccountContext {
+    if (!expectedContext) {
+      return this.requirePinnedContext();
+    }
+    if ("isCurrent" in expectedContext && typeof expectedContext.isCurrent === "function") {
+      this.assertStillCurrent(expectedContext);
+      return expectedContext;
+    }
+    const pinned = this.requirePinnedContext();
+    if (pinned.loginId !== expectedContext.loginId) {
+      throw new ShellAuthError(
+        "stale_context",
+        "Account changed before host or control key mutation.",
+      );
+    }
+    if (
+      expectedContext.workspaceId !== undefined &&
+      pinned.workspaceId !== expectedContext.workspaceId
+    ) {
+      throw new ShellAuthError(
+        "stale_context",
+        "Workspace changed before host or control key mutation.",
+      );
+    }
+    if (
+      expectedContext.viewGeneration !== undefined &&
+      pinned.viewGeneration !== expectedContext.viewGeneration
+    ) {
+      throw new ShellAuthError(
+        "stale_context",
+        "View generation changed before host or control key mutation.",
+      );
+    }
+    return pinned;
   }
 
   private requirePinnedContext(): PinnedAccountContext {

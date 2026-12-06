@@ -141,6 +141,35 @@ export interface FenceDelegatedGrantEvent {
   readonly fenced_at: string;
 }
 
+const DELEGATED_RELAY_IDS = [
+  "device_id", "workspace_id", "grant_id", "lead_principal_id", "connection_id",
+] as const;
+const DELEGATED_RELAY_EPOCHS = ["device_generation", "grant_epoch", "control_key_epoch"] as const;
+const DELEGATED_RELAY_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+
+export type DelegatedRelaySession = Readonly<
+  Record<(typeof DELEGATED_RELAY_IDS)[number] | "session_id", string> &
+  Record<(typeof DELEGATED_RELAY_EPOCHS)[number], number>
+>;
+
+export function parseDelegatedRelaySession(raw: unknown): DelegatedRelaySession | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const obj = raw as Record<string, unknown>;
+  const id = obj.session_id;
+  if (typeof id !== "string" || !id || id.length > 128 || id !== id.trim() ||
+      /[\u0000-\u001f\u007f]/u.test(id)) return;
+  const ids = DELEGATED_RELAY_IDS.map((key) => [key, obj[key]] as const);
+  const epochs = DELEGATED_RELAY_EPOCHS.map((key) => [key, obj[key]] as const);
+  if (ids.some(([, value]) => typeof value !== "string" || !DELEGATED_RELAY_UUID_RE.test(value)) ||
+      epochs.some(([, value]) => typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)) return;
+  return { ...Object.fromEntries([...ids, ...epochs]), session_id: id } as DelegatedRelaySession;
+}
+
+export function delegatedRelaySessionMatches(a: DelegatedRelaySession, b: DelegatedRelaySession): boolean {
+  return a.session_id === b.session_id && DELEGATED_RELAY_IDS.every((key) => a[key] === b[key]) &&
+    DELEGATED_RELAY_EPOCHS.every((key) => a[key] === b[key]);
+}
+
 /**
  * Outbound stream frame emitted on the dedicated `delegated_lead` lane.
  * Preserves full session and grant ownership through Broker -> IPC -> RelayBridge egress
@@ -148,6 +177,8 @@ export interface FenceDelegatedGrantEvent {
  */
 export interface DelegatedLeadOutboundFrame {
   readonly type: "delegated_thread_item";
+  readonly connection_id?: string;
+  readonly control_key_epoch?: number;
   readonly session_id: string;
   readonly grant_id: string;
   readonly grant_epoch: number;
@@ -173,6 +204,7 @@ export interface DelegatedTurnProvenance {
 
 export interface DelegatedLeadSessionState {
   readonly session_id: string;
+  readonly relay?: DelegatedRelaySession;
   readonly grant_id: string;
   readonly grant_epoch: number;
   readonly authority_digest: string;

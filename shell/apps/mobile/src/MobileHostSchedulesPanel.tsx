@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   formatHostScheduleSummary,
@@ -10,6 +10,13 @@ import {
 } from "../../../packages/session-client/src/index.ts";
 import { buildScheduleEdit } from "../../../packages/session-client/src/schedule-codec.ts";
 import type { MobileThemePalette } from "./constants.ts";
+import { AgentSheetFenceController } from "./lib/agent-thread-fence.ts";
+import {
+  armDeleteScheduleConfirmation,
+  executeTargetBoundConfirmation,
+  matchesDeleteScheduleConfirmation,
+  type DeleteScheduleConfirmationTarget,
+} from "./lib/host-fleet-model.ts";
 import type { MobileHost } from "./mobile-host.ts";
 
 const NOOP_SUBSCRIBE = () => () => {};
@@ -31,11 +38,13 @@ export interface MobileHostSchedulesPanelProps {
 function DeviceSchedulesCard({
   host,
   workspaceId,
+  contextKey,
   device,
   palette,
 }: {
   readonly host: MobileHost;
   readonly workspaceId: string;
+  readonly contextKey: string;
   readonly device: HostDeviceDescriptor;
   readonly palette: MobileThemePalette;
 }): React.ReactElement {
@@ -63,9 +72,29 @@ function DeviceSchedulesCard({
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [intervalMinutes, setIntervalMinutes] = useState("60");
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteTarget, setConfirmDeleteTarget] =
+    useState<DeleteScheduleConfirmationTarget | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const fenceRef = useRef<AgentSheetFenceController | null>(null);
+  if (!fenceRef.current) {
+    fenceRef.current = new AgentSheetFenceController({
+      contextFenceKey: contextKey,
+      deviceId: `${device.deviceId}:${device.deviceGeneration}`,
+      threadKey: null,
+    });
+  }
+  const fence = fenceRef.current;
+
+  useEffect(() => {
+    fence.updateAnchor({
+      contextFenceKey: contextKey,
+      deviceId: `${device.deviceId}:${device.deviceGeneration}`,
+      threadKey: null,
+    });
+    setConfirmDeleteTarget(null);
+  }, [contextKey, device.deviceId, device.deviceGeneration, fence]);
 
   useEffect(() => {
     if (!expanded) {
@@ -91,6 +120,14 @@ function DeviceSchedulesCard({
   const timeZone = shellState?.schedulesTimeZone ?? null;
 
   useEffect(() => {
+    setConfirmDeleteTarget((prev) => {
+      if (!prev) return null;
+      const liveTask = schedules.find((t) => t.id === prev.scheduleId) ?? null;
+      return matchesDeleteScheduleConfirmation(prev, contextKey, device, liveTask) ? prev : null;
+    });
+  }, [contextKey, device, schedules]);
+
+  useEffect(() => {
     if (!expanded || !store || !isLive || schedulesLoaded) return;
     void store.refreshSchedules().catch((err) => {
       setError(err instanceof Error ? err.message : "Could not load schedules.");
@@ -102,34 +139,91 @@ function DeviceSchedulesCard({
       if (!store) return;
       setBusyId(task.id);
       setError(null);
-      try {
+      const outcome = await fence.runSafe(async () => {
         await store.toggleSchedule(task.id, !task.enabled);
         await store.refreshSchedules().catch(() => {});
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not update schedule.");
-      } finally {
-        setBusyId(null);
+      });
+      if (outcome.status === "stale") return;
+      setBusyId(null);
+      if (outcome.status === "error") {
+        setError(outcome.error instanceof Error ? outcome.error.message : "Could not update schedule.");
       }
     },
-    [store],
+    [store, fence],
+  );
+
+  const handleRunNow = useCallback(
+    async (task: HostScheduledTask) => {
+      if (!store) return;
+      setBusyId(task.id);
+      setError(null);
+      const outcome = await fence.runSafe(async () => {
+        await store.runScheduleNow(task.id);
+        await store.refreshSchedules().catch(() => {});
+      });
+      if (outcome.status === "stale") return;
+      setBusyId(null);
+      if (outcome.status === "error") {
+        setError(outcome.error instanceof Error ? outcome.error.message : "Could not run schedule.");
+      }
+    },
+    [store, fence],
   );
 
   const handleDelete = useCallback(
-    async (id: string) => {
-      if (!store) return;
-      setBusyId(id);
+    async (
+      armedTarget: DeleteScheduleConfirmationTarget | null,
+      task: HostScheduledTask,
+    ) => {
+      if (!store || !armedTarget) return;
+      if (!matchesDeleteScheduleConfirmation(armedTarget, contextKey, device, task)) {
+        setConfirmDeleteTarget(null);
+        setError("Schedule changed. Tap Delete again to confirm.");
+        return;
+      }
+      setBusyId(armedTarget.scheduleId);
       setError(null);
-      try {
-        await store.deleteSchedule(id);
-        setConfirmDeleteId(null);
-        await store.refreshSchedules().catch(() => {});
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not delete schedule.");
-      } finally {
-        setBusyId(null);
+      const isStillCurrent = () => {
+        const anchor = fence.getAnchor();
+        return (
+          anchor.contextFenceKey === armedTarget.contextFenceKey &&
+          anchor.deviceId === `${armedTarget.deviceId}:${armedTarget.deviceGeneration}`
+        );
+      };
+      const outcome = await fence.runSafe(async () =>
+        executeTargetBoundConfirmation({
+          isStillCurrent,
+          isTargetCurrent: () => {
+            const liveTask =
+              store.getSnapshot().schedules.find((s) => s.id === armedTarget.scheduleId) ?? null;
+            return matchesDeleteScheduleConfirmation(
+              armedTarget,
+              fence.getAnchor().contextFenceKey,
+              device,
+              liveTask,
+            );
+          },
+          onTargetChanged: () => {
+            setConfirmDeleteTarget(null);
+          },
+          mutate: async () => {
+            await store.deleteSchedule(armedTarget.scheduleId);
+            await store.refreshSchedules().catch(() => {});
+          },
+        }),
+      );
+      if (outcome.status === "stale") return;
+      setBusyId(null);
+      setConfirmDeleteTarget(null);
+      if (outcome.status === "error") {
+        setError(outcome.error instanceof Error ? outcome.error.message : "Could not delete schedule.");
+        return;
+      }
+      if (outcome.value.status === "target_changed") {
+        setError("Schedule changed. Tap Delete again to confirm.");
       }
     },
-    [store],
+    [store, fence, contextKey, device],
   );
 
   const handleSave = useCallback(async () => {
@@ -314,7 +408,12 @@ function DeviceSchedulesCard({
           ) : (
             schedules.map((task) => {
               const isBusy = busyId === task.id;
-              const confirming = confirmDeleteId === task.id;
+              const confirming = matchesDeleteScheduleConfirmation(
+                confirmDeleteTarget,
+                contextKey,
+                device,
+                task,
+              );
               return (
                 <View key={task.id} style={[styles.taskRow, { borderColor: palette.border }]}>
                   <View style={styles.taskHeader}>
@@ -326,6 +425,15 @@ function DeviceSchedulesCard({
                     </Text>
                   </View>
                   <View style={styles.controls}>
+                    <Pressable
+                      style={[styles.pillButton, { borderColor: palette.accent }]}
+                      disabled={isBusy || !isLive || Boolean(task.blockedByPolicy) || task.lastRunStatus === "running"}
+                      onPress={() => void handleRunNow(task)}
+                    >
+                      <Text style={[styles.buttonText, { color: palette.accentInk }]}>
+                        Run now
+                      </Text>
+                    </Pressable>
                     <Pressable
                       style={[styles.pillButton, { borderColor: palette.border }]}
                       disabled={isBusy || !isLive || (!task.enabled && task.isReadOnlyWebhook)}
@@ -348,7 +456,7 @@ function DeviceSchedulesCard({
                       <Pressable
                         style={[styles.pillButton, { borderColor: "#D9483F" }]}
                         disabled={isBusy}
-                        onPress={() => void handleDelete(task.id)}
+                        onPress={() => void handleDelete(confirmDeleteTarget, task)}
                       >
                         <Text style={styles.errorText}>Confirm</Text>
                       </Pressable>
@@ -356,7 +464,11 @@ function DeviceSchedulesCard({
                       <Pressable
                         style={[styles.pillButton, { borderColor: palette.border }]}
                         disabled={isBusy || !isLive}
-                        onPress={() => setConfirmDeleteId(task.id)}
+                        onPress={() =>
+                          setConfirmDeleteTarget(
+                            armDeleteScheduleConfirmation(contextKey, device, task),
+                          )
+                        }
                       >
                         <Text style={[styles.buttonText, { color: palette.muted }]}>Delete</Text>
                       </Pressable>
@@ -382,6 +494,7 @@ export function MobileHostSchedulesPanel({
 
   useEffect(() => {
     let active = true;
+    setDevices([]);
     void host
       .fetchHostDirectory()
       .then((res) => {
@@ -404,6 +517,7 @@ export function MobileHostSchedulesPanel({
           key={device.deviceId}
           host={host}
           workspaceId={workspaceId}
+          contextKey={contextKey}
           device={device}
           palette={palette}
         />

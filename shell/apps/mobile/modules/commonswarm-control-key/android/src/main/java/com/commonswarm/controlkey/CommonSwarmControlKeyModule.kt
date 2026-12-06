@@ -15,6 +15,7 @@ import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
+import java.security.SecureRandom
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
@@ -45,6 +46,15 @@ class CommonSwarmControlKeyModule : Module() {
 
     AsyncFunction("deleteKey") { tag: String ->
       deleteKey(tag)
+    }
+
+    Function("getRandomBytes") { count: Int ->
+      if (count <= 0 || count > 65536) {
+        throw ControlKeyException("Random byte count must be between 1 and 65536.")
+      }
+      val bytes = ByteArray(count)
+      SecureRandom().nextBytes(bytes)
+      Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
   }
 

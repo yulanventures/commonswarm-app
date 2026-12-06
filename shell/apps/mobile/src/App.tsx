@@ -1,608 +1,482 @@
 /**
- * Production Expo root component for CommonSwarm Mobile.
+ * Root React Native entry component for CommonSwarm Mobile (Expo iOS / Android).
  *
- * Boots `MobileHost` wired directly to real `CommonSwarmControlKey` (non-extractable
- * iOS Secure Enclave / Keychain and AndroidKeyStore signing handles), `expo-secure-store`,
- * `expo-web-browser`, and `expo-linking` adapters; fails closed into a locked security screen
- * if OS Keychain / Android Keystore is unavailable; renders all 7 cloud workspace surfaces
- * plus native `<MobileAgentThreadView>` drill-down for Direct messages and live engine prompt
- * sync in Waiting with zero taglines or filler labels.
+ * Security & architecture invariants:
+ * - Production builds ALWAYS construct `createProductionMobileHost()` wired directly to
+ *   `CommonSwarmControlKey`, `expo-secure-store` (`AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`),
+ *   `expo-web-browser` (`ASWebAuthenticationSession` / Custom Tabs), and `expo-linking`.
+ * - Fails closed when OS keystore is unavailable (renders fail-closed `AuthScreen`).
+ * - Adaptive native navigation (`MobileNavigator`): 5-tab native stack shell on iPhone/Android
+ *   phone, persistent split workspace sidebar + detail pane on iPad/tablet.
  */
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import {
-  Pressable,
-  SafeAreaView,
-  ScrollView,
-  StyleSheet,
-  Text,
-  useColorScheme,
-  View,
-} from "react-native";
-import {
-  FILE_CONTENT_WARNING,
-  SHELL_OPEN_SOURCE_ATTRIBUTION,
-  type ConversationRecord,
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { ActivityIndicator, StatusBar, StyleSheet, View } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
+import { KeyboardProvider } from "react-native-keyboard-controller";
+import { SafeAreaProvider } from "react-native-safe-area-context";
+import type {
+  ShellAuthProvider,
+  ShellSignInPurpose,
 } from "../../../packages/contracts/src/index.ts";
 import type { WorkspaceControllerState } from "../../../packages/runtime/src/index.ts";
+import { buildMobileContextFenceKey } from "./lib/file-inspector-fence.ts";
 import {
-  MOBILE_SURFACES,
-  MOBILE_THEME_TOKENS,
-  type MobileSurfaceId,
-} from "./constants.ts";
-import {
-  resolveMobileDmRoute,
-  type MobileDmRouteResolution,
-} from "./agent-dm-model.ts";
-import type { MobileAgentDmManagerSnapshot } from "./mobile-agent-dm-manager.ts";
+  createPreviewMobileHost,
+  shouldEnablePreviewFixture,
+} from "./lib/preview-fixture.ts";
+import type { MobileThemePreference } from "./lib/mobile-theme.ts";
 import type { MobileAuthStateSnapshot, MobileHost, MobileLinkingPort } from "./mobile-host.ts";
-import { MobileAgentThreadView, MobileWaitingEngineCard } from "./MobileAgentThreadView.tsx";
-import { MobileHostPairingPanel } from "./MobileHostPairingPanel.tsx";
-import { MobileHostSchedulesPanel } from "./MobileHostSchedulesPanel.tsx";
-import { createProductionLinkingPort, createProductionMobileHost } from "./native-adapters.ts";
+import {
+  createProductionLinkingPort,
+  createProductionMobileHost,
+} from "./native-adapters.ts";
+import {
+  MobileNavigator,
+  mobileNavigationRef,
+  type MobilePreviewScreen,
+} from "./navigation/MobileNavigator.tsx";
+import { AuthScreen } from "./screens/AuthScreen.tsx";
+import { MobileHostProvider, type MobileHostContextValue } from "./screens/MobileHostContext.tsx";
+import { WorkspaceSwitcherModal } from "./screens/WorkspaceHubAndSettings.tsx";
+import { MobileThemeProvider, useMobileTheme } from "./ui/ThemeContext.tsx";
 
 export interface MobileAppProps {
   readonly host?: MobileHost;
   readonly linking?: MobileLinkingPort;
-  readonly [extraProp: string]: unknown;
 }
 
-const SURFACE_LABELS: Readonly<Record<MobileSurfaceId, string>> = Object.freeze({
-  channels: "Channels",
-  dms: "Direct",
-  brain: "Brain",
-  roster: "Roster",
-  todos: "Waiting",
-  files: "Files",
-  invitations: "Invites",
-});
+declare const process: {
+  readonly env: {
+    readonly NODE_ENV?: string;
+    readonly EXPO_PUBLIC_MOBILE_PREVIEW_FIXTURE?: string;
+    readonly EXPO_PUBLIC_MOBILE_PREVIEW_SCREEN?: string;
+  };
+};
 
-const NOOP_SUBSCRIBE = (_listener: () => void): (() => void) => () => {};
+function getRuntimeEnv(): Readonly<Record<string, string | undefined>> {
+  return {
+    NODE_ENV: process.env.NODE_ENV,
+    EXPO_PUBLIC_MOBILE_PREVIEW_FIXTURE: process.env.EXPO_PUBLIC_MOBILE_PREVIEW_FIXTURE,
+    EXPO_PUBLIC_MOBILE_PREVIEW_SCREEN: process.env.EXPO_PUBLIC_MOBILE_PREVIEW_SCREEN,
+  };
+}
 
-const EMPTY_DM_SNAPSHOT: MobileAgentDmManagerSnapshot = Object.freeze({
-  activeConversationId: null,
-  activeSession: null,
-  waitingItems: Object.freeze([]),
-  sessionCount: 0,
-  statusBeacons: Object.freeze({}),
-});
+function isDevRuntime(): boolean {
+  return (globalThis as { __DEV__?: boolean }).__DEV__ === true;
+}
 
-const GET_EMPTY_DM_SNAPSHOT = (): MobileAgentDmManagerSnapshot => EMPTY_DM_SNAPSHOT;
+function MobileAppInner({
+  host: injectedHost,
+  linking: injectedLinking,
+}: MobileAppProps): React.ReactElement {
+  const { palette, scheme, setPreference } = useMobileTheme();
+  const [host, setHost] = useState<MobileHost | null>(() => injectedHost ?? null);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+  const [busyAuth, setBusyAuth] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
 
-const DEFAULT_FALLBACK_ROUTE: MobileDmRouteResolution = Object.freeze({
-  routeKind: "async_fallback",
-  fallbackReason: "unbound",
-  showOwnerControls: false,
-  shouldConnectRelay: false,
-  hostLabel: null,
-});
+  const linkingRef = useRef<MobileLinkingPort | null>(injectedLinking ?? null);
+  if (!linkingRef.current) {
+    linkingRef.current = createProductionLinkingPort();
+  }
+  const linking = linkingRef.current;
 
-export function MobileApp(props: MobileAppProps = {}): React.ReactElement {
-  const scheme = useColorScheme();
-  const palette = scheme === "dark" ? MOBILE_THEME_TOKENS.dark : MOBILE_THEME_TOKENS.light;
+  useEffect(() => {
+    let active = true;
+    let ownedHost: MobileHost | null = null;
 
-  const hostResult = useMemo<{ host: MobileHost | null; bootError: string | null }>(() => {
-    try {
-      return { host: props.host ?? createProductionMobileHost(), bootError: null };
-    } catch (error) {
-      return {
-        host: null,
-        bootError: error instanceof Error ? error.message : "Secure credential storage is unavailable.",
-      };
+    const boot = async () => {
+      try {
+        let resolvedHost = injectedHost ?? null;
+        if (!resolvedHost) {
+          if (shouldEnablePreviewFixture(isDevRuntime(), getRuntimeEnv())) {
+            resolvedHost = await createPreviewMobileHost();
+            ownedHost = resolvedHost;
+          } else {
+            resolvedHost = createProductionMobileHost();
+            ownedHost = resolvedHost;
+            await resolvedHost.initialize();
+          }
+        } else {
+          await resolvedHost.initialize();
+        }
+        if (!active) {
+          ownedHost?.destroy();
+          return;
+        }
+        const savedPrefs = resolvedHost.prefs.read();
+        if (savedPrefs.theme === "dark" || savedPrefs.theme === "light" || savedPrefs.theme === "system") {
+          setPreference(savedPrefs.theme);
+        }
+        setHost(resolvedHost);
+        setInitError(null);
+        setReady(true);
+      } catch (err) {
+        if (!active) return;
+        setInitError(
+          err instanceof Error ? err.message : "Secure storage is unavailable on this device.",
+        );
+        setReady(true);
+      }
+    };
+
+    void boot();
+    return () => {
+      active = false;
+      ownedHost?.destroy();
+    };
+  }, [injectedHost, setPreference]);
+
+  const [authState, setAuthState] = useState<MobileAuthStateSnapshot>(() =>
+    host
+      ? host.getAuthStateSnapshot()
+      : { accounts: [], activeAccount: null, activeWorkspaceId: null, viewGeneration: 0 },
+  );
+
+  useEffect(() => {
+    if (!host) return;
+    setAuthState(host.getAuthStateSnapshot());
+    const unsub = host.accounts.onChange(() => {
+      setAuthState(host.getAuthStateSnapshot());
+    });
+    return unsub;
+  }, [host]);
+
+  useEffect(() => {
+    if (!host || !ready) return;
+    let detach: (() => void) | null = null;
+    let active = true;
+    void host
+      .attachLinkingListener(linking, {
+        onHandled: (outcome) => {
+          if (!active) return;
+          if (outcome.route === "app") {
+            if (outcome.workspaceId) {
+              void host.selectWorkspace(outcome.workspaceId);
+            }
+            if (outcome.surface && mobileNavigationRef.isReady()) {
+              const nav = mobileNavigationRef as unknown as {
+                navigate: (name: string, params?: unknown) => void;
+              };
+              if (outcome.surface === "channels") {
+                nav.navigate("ChannelsTab", { screen: "ChannelsList" });
+              } else if (outcome.surface === "dms") {
+                nav.navigate("MessagesTab", { screen: "DirectMessagesList" });
+              } else if (outcome.surface === "todos") {
+                nav.navigate("WaitingTab", { screen: "WaitingQueue" });
+              } else if (outcome.surface === "brain") {
+                nav.navigate("BrainTab", { screen: "BrainList" });
+              } else if (outcome.surface === "files") {
+                nav.navigate("MoreTab", { screen: "Files" });
+              } else if (outcome.surface === "roster") {
+                nav.navigate("MoreTab", { screen: "Roster" });
+              }
+            }
+          }
+        },
+        onRejected: (err) => {
+          if (!active) return;
+          setAuthError(err instanceof Error ? err.message : "Rejected incoming link.");
+        },
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          detach = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      detach?.();
+    };
+  }, [host, ready, linking]);
+
+  const [controllerState, setControllerState] = useState<WorkspaceControllerState | null>(null);
+
+  useEffect(() => {
+    if (!host || !ready) return;
+    const ctrl = host.controller;
+    setControllerState(ctrl.getState());
+    const unsub = ctrl.subscribe(() => {
+      setControllerState(ctrl.getState());
+    });
+    if (authState.activeAccount && ctrl.getState().workspaces.length === 0) {
+      void ctrl.loadAccountOverview().then(() => {
+        const nextWs = ctrl.getState().workspaces[0]?.workspaceId;
+        if (nextWs && !host.accounts.getActiveWorkspaceId()) {
+          void host.selectWorkspace(nextWs);
+        }
+      });
     }
-  }, [props.host]);
-
-  const linking = useMemo<MobileLinkingPort>(
-    () => props.linking ?? createProductionLinkingPort(),
-    [props.linking],
-  );
-
-  const [auth, setAuth] = useState<MobileAuthStateSnapshot | null>(() =>
-    hostResult.host ? hostResult.host.getAuthStateSnapshot() : null,
-  );
-  const [workspaceState, setWorkspaceState] = useState<WorkspaceControllerState | null>(null);
-  const [surface, setSurface] = useState<MobileSurfaceId>("channels");
-  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
-  const [fatalError, setFatalError] = useState<string | null>(hostResult.bootError);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [ready, setReady] = useState<boolean>(false);
+    return unsub;
+  }, [host, ready, authState.activeAccount?.loginId]);
 
   const agentDmSnapshot = useSyncExternalStore(
-    hostResult.host ? hostResult.host.agentDms.subscribe : NOOP_SUBSCRIBE,
-    hostResult.host ? hostResult.host.agentDms.getSnapshot : GET_EMPTY_DM_SNAPSHOT,
-    hostResult.host ? hostResult.host.agentDms.getSnapshot : GET_EMPTY_DM_SNAPSHOT,
+    useCallback(
+      (listener: () => void) => (host ? host.agentDms.subscribe(listener) : () => {}),
+      [host],
+    ),
+    useCallback(() => (host ? host.agentDms.getSnapshot() : null), [host]),
+    useCallback(() => (host ? host.agentDms.getSnapshot() : null), [host]),
   );
 
-  const contextFenceKey = `${auth?.activeAccount?.loginId ?? ""}:${auth?.activeWorkspaceId ?? ""}:${auth?.viewGeneration ?? 0}`;
-
-  useEffect(() => {
-    setSelectedConversationId(null);
-  }, [contextFenceKey]);
-
-  // Stage 2 WorkspaceStatusBeaconStore lifecycle tied strictly to active (account, workspace).
-  useEffect(() => {
-    const host = hostResult.host;
-    if (!host || !ready || !auth?.activeAccount || !auth?.activeWorkspaceId) {
-      host?.agentDms.disposeWorkspaceBeacons();
-      return;
-    }
-    host.agentDms.syncWorkspaceBeacons();
-    return () => {
-      host.agentDms.disposeWorkspaceBeacons();
-    };
-  }, [hostResult.host, ready, contextFenceKey, auth?.activeAccount, auth?.activeWorkspaceId]);
-
-  useEffect(() => {
-    const host = hostResult.host;
-    if (!host) return;
-
-    let disposed = false;
-    let detachLinking: (() => void) | null = null;
-    let unsubController: (() => void) | null = null;
-
-    const unsubAccounts = host.accounts.onChange(() => {
-      if (!disposed) setAuth(host.getAuthStateSnapshot());
-    });
-
-    void (async () => {
+  const onSignIn = useCallback(
+    async (provider: ShellAuthProvider, purpose: ShellSignInPurpose) => {
+      if (!host || busyAuth) return;
+      setBusyAuth(true);
+      setAuthError(null);
       try {
-        const snapshot = await host.initialize();
-        if (disposed) return;
-        setAuth(snapshot);
-        setWorkspaceState(host.controller.getState());
-        unsubController = host.controller.subscribe(() => {
-          if (!disposed) setWorkspaceState(host.controller.getState());
-        });
-        setReady(true);
-
-        detachLinking = await host.attachLinkingListener(linking, {
-          onHandled: (outcome) => {
-            if (disposed) return;
-            setStatusError(null);
-            if (outcome.route === "app") {
-              if (outcome.surface) setSurface(outcome.surface);
-              if (outcome.workspaceId && host.accounts.getActiveAccount()) {
-                void host.selectWorkspace(outcome.workspaceId).catch((err: unknown) => {
-                  if (!disposed) setStatusError(err instanceof Error ? err.message : "Failed to open workspace.");
-                });
-              }
-            } else if (outcome.route === "invite") {
-              setSurface("invitations");
-            }
-          },
-          onRejected: (err) => {
-            if (!disposed) {
-              setStatusError(err instanceof Error ? err.message : "Deep link rejected.");
-            }
-          },
-        });
-      } catch (error) {
-        if (!disposed) {
-          setFatalError(error instanceof Error ? error.message : "Device secure storage unavailable.");
+        const res = await host.signInWithOAuth({ provider, purpose });
+        if (res.status === "signed_in") {
+          await host.controller.loadAccountOverview();
+          const firstWs = host.controller.getState().workspaces[0]?.workspaceId;
+          if (firstWs && !host.accounts.getActiveWorkspaceId()) {
+            await host.selectWorkspace(firstWs);
+          }
         }
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : "Sign-in failed.");
+      } finally {
+        setBusyAuth(false);
       }
-    })();
+    },
+    [host, busyAuth],
+  );
 
-    return () => {
-      disposed = true;
-      detachLinking?.();
-      unsubAccounts();
-      unsubController?.();
-      if (!props.host) {
-        void host.destroy();
+  const onSwitchAccount = useCallback(
+    async (loginId: string) => {
+      if (!host) return;
+      setAuthError(null);
+      try {
+        await host.switchAccount(loginId);
+        await host.controller.loadAccountOverview();
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : "Account switch failed.");
       }
-    };
-  }, [hostResult.host, linking, props.host]);
+    },
+    [host],
+  );
 
-  if (fatalError || !hostResult.host) {
-    return (
-      <SafeAreaView style={[styles.container, { backgroundColor: palette.canvas }]}>
-        <View style={styles.section}>
-          <Text style={[styles.heading, { color: palette.ink }]}>CommonSwarm</Text>
-          <Text style={[styles.errorText, { color: palette.ink }]}>{fatalError ?? "Keystore unavailable."}</Text>
-        </View>
-      </SafeAreaView>
-    );
-  }
+  const onSelectWorkspace = useCallback(
+    async (workspaceId: string) => {
+      if (!host) return;
+      setAuthError(null);
+      try {
+        await host.selectWorkspace(workspaceId);
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : "Workspace switch failed.");
+      }
+    },
+    [host],
+  );
 
-  const host = hostResult.host;
-  const activeAccount = auth?.activeAccount ?? null;
+  const onSignOut = useCallback(
+    async (loginId?: string) => {
+      if (!host) return;
+      setAuthError(null);
+      try {
+        await host.signOut(loginId);
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : "Sign-out failed.");
+      }
+    },
+    [host],
+  );
 
-  const selectedConversation: ConversationRecord | null =
-    surface === "dms" && selectedConversationId
-      ? (workspaceState?.conversations ?? []).find((c) => c.conversationId === selectedConversationId) ?? null
-      : null;
-
-  const activeDmSession =
-    selectedConversation && agentDmSnapshot.activeSession?.conversationId === selectedConversation.conversationId
-      ? agentDmSnapshot.activeSession
-      : selectedConversation
-        ? host.agentDms.getSession(selectedConversation.conversationId)
-        : null;
-
-  const handleOAuth = (provider: "github" | "google") => {
-    setStatusError(null);
-    void host
-      .signInWithOAuth({
-        provider,
-        purpose: activeAccount ? "add-account" : "signed-out",
-      })
-      .catch((err: unknown) => {
-        setStatusError(err instanceof Error ? err.message : "Sign-in failed.");
-      });
-  };
-
-  const handleOpenConversation = (conv: ConversationRecord) => {
-    setStatusError(null);
-    setSelectedConversationId(conv.conversationId);
-    const pinned = host.accounts.pinContext();
-    void host.agentDms
-      .openConversation(conv, { roster: workspaceState?.roster })
-      .then((session) => {
-        if (!pinned || !pinned.isCurrent(pinned.workspaceId)) return;
-        if (!session || !session.route.showOwnerControls) {
-          void host.controller.selectFeed({ kind: "conversation", conversationId: conv.conversationId });
-        }
-      })
-      .catch((err: unknown) => {
-        setStatusError(err instanceof Error ? err.message : "Failed to open conversation.");
-      });
-  };
-
-  const handleBackToDirectList = () => {
-    host.agentDms.closeActiveConversation();
-    setSelectedConversationId(null);
-  };
-
-  const handleOpenExternalUrl = async (safeUrl: string): Promise<unknown> => {
-    if (!linking.openURL) {
-      throw new Error("External link handler unavailable.");
+  const onSignOutAll = useCallback(async () => {
+    if (!host) return;
+    setAuthError(null);
+    try {
+      await host.signOutAll();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Sign-out failed.");
     }
-    return linking.openURL(safeUrl);
-  };
+  }, [host]);
 
-  if (ready && activeAccount && surface === "dms" && selectedConversation) {
-    const resolvedRoute =
-      activeDmSession?.route ??
-      resolveMobileDmRoute({
-        conversation: selectedConversation,
-        activeUserId: activeAccount.userId,
-        roster: workspaceState?.roster,
-        binding: null,
-        device: null,
-      }) ??
-      DEFAULT_FALLBACK_ROUTE;
+  const onOpenExternalUrl = useCallback(
+    async (url: string) => {
+      if (!linking.openURL) {
+        throw new Error("External link handler unavailable.");
+      }
+      await linking.openURL(url);
+    },
+    [linking],
+  );
 
-    const asyncSignals = (workspaceState?.signals ?? []).filter(
-      (sig) => sig.conversationId === selectedConversation.conversationId,
-    );
+  const onJumpToBrainTopic = useCallback((topic: string, fileId?: string | null) => {
+    if (mobileNavigationRef.isReady()) {
+      (mobileNavigationRef as unknown as { navigate: (name: string, params?: unknown) => void }).navigate(
+        "BrainTab",
+        {
+          screen: "BrainTopic",
+          params: { topic, title: topic, fileId: fileId ?? null },
+        },
+      );
+    }
+  }, []);
 
-    return (
-      <SafeAreaView style={[styles.container, { backgroundColor: palette.canvas }]}>
-        <MobileAgentThreadView
-          conversation={selectedConversation}
-          route={resolvedRoute}
-          store={activeDmSession?.store ?? null}
-          hostShellStore={activeDmSession?.hostShellStore ?? null}
-          pinnedHost={activeDmSession?.pinnedHost ?? null}
-          device={activeDmSession?.device ?? null}
-          localOfflineQueue={activeDmSession?.localOfflineQueue ?? []}
-          asyncSignals={asyncSignals}
-          palette={palette}
-          onBack={handleBackToDirectList}
-          onSubmitTurn={(text, opts) => host.agentDms.submitTurn(selectedConversation.conversationId, text, opts)}
-          onCancelLocalOfflineTurn={(commandId) => {
-            host.agentDms.cancelLocalOfflineTurn(selectedConversation.conversationId, commandId);
-          }}
-          onSendAsyncMessage={async (body) => {
-            const currentFeed = host.controller.getState().activeFeed;
-            if (
-              !currentFeed ||
-              currentFeed.kind !== "conversation" ||
-              currentFeed.conversationId !== selectedConversation.conversationId
-            ) {
-              await host.controller.selectFeed({
-                kind: "conversation",
-                conversationId: selectedConversation.conversationId,
-              });
-            }
-            await host.controller.postSignal({ body });
-          }}
-          onOpenUrl={handleOpenExternalUrl}
-        />
-      </SafeAreaView>
-    );
-  }
+  const onJumpToConversation = useCallback(
+    (conversationId: string) => {
+      const conv = controllerState?.conversations.find(
+        (c) => c.conversationId === conversationId,
+      );
+      if (mobileNavigationRef.isReady()) {
+        (mobileNavigationRef as unknown as { navigate: (name: string, params?: unknown) => void }).navigate(
+          "MessagesTab",
+          {
+            screen: "Conversation",
+            params: { conversationId, title: conv?.title ?? "Message" },
+          },
+        );
+      }
+    },
+    [controllerState?.conversations],
+  );
 
-  const engineWaitingCount = agentDmSnapshot.waitingItems.length;
+  const knownBrainTopics = useMemo(
+    () => (controllerState?.brainTopics ?? []).map((t) => t.topic),
+    [controllerState?.brainTopics],
+  );
+
+  const engineWaitingItems = agentDmSnapshot?.waitingItems ?? [];
+  const waitingBadgeCount =
+    engineWaitingItems.length +
+    (controllerState?.waitingAsks.length ?? 0) +
+    (controllerState?.waitingTodos.length ?? 0);
+
+  const contextFenceKey = buildMobileContextFenceKey(authState);
+
+  const hostContextValue = useMemo<MobileHostContextValue | null>(() => {
+    if (!host || !controllerState) return null;
+    return {
+      host,
+      authState,
+      contextFenceKey,
+      controllerState,
+      engineWaitingItems,
+      beaconsByPrincipal: agentDmSnapshot?.statusBeacons ?? {},
+      knownBrainTopics,
+      waitingBadgeCount,
+      busyAuth,
+      authError,
+      clearAuthError: () => setAuthError(null),
+      onSignIn,
+      onSwitchAccount,
+      onSelectWorkspace,
+      onSignOut,
+      onSignOutAll,
+      onOpenWorkspaceSwitcher: () => setSwitcherOpen(true),
+      onOpenExternalUrl,
+      onJumpToBrainTopic,
+      onJumpToConversation,
+    };
+  }, [
+    host,
+    controllerState,
+    authState,
+    contextFenceKey,
+    engineWaitingItems,
+    agentDmSnapshot?.statusBeacons,
+    knownBrainTopics,
+    waitingBadgeCount,
+    busyAuth,
+    authError,
+    onSignIn,
+    onSwitchAccount,
+    onSelectWorkspace,
+    onSignOut,
+    onSignOutAll,
+    onOpenExternalUrl,
+    onJumpToBrainTopic,
+    onJumpToConversation,
+  ]);
 
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor: palette.canvas }]}>
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        <View style={[styles.header, { borderBottomColor: palette.border }]}>
-          <Text style={[styles.heading, { color: palette.ink }]}>CommonSwarm</Text>
-          {activeAccount ? (
-            <View style={styles.row}>
-              <Text style={[styles.label, { color: palette.muted }]}>{activeAccount.label}</Text>
-              <Pressable
-                style={[styles.button, { borderColor: palette.border }]}
-                onPress={() => {
-                  setSelectedConversationId(null);
-                  void host.signOut().catch((err: unknown) => {
-                    setStatusError(err instanceof Error ? err.message : "Sign-out failed.");
-                  });
-                }}
-              >
-                <Text style={{ color: palette.ink }}>Sign out</Text>
-              </Pressable>
-            </View>
-          ) : null}
+    <View style={[styles.root, { backgroundColor: palette.canvas }]}>
+      <StatusBar barStyle={scheme === "dark" ? "light-content" : "dark-content"} />
+      {!ready ? (
+        <View style={styles.loading}>
+          <ActivityIndicator size="small" color={palette.muted} />
         </View>
-
-        {statusError ? (
-          <View style={[styles.banner, { borderColor: palette.border }]}>
-            <Text style={{ color: palette.ink }}>{statusError}</Text>
-          </View>
-        ) : null}
-
-        {!ready ? (
-          <View style={styles.section}>
-            <Text style={{ color: palette.muted }}>Loading…</Text>
-          </View>
-        ) : !activeAccount ? (
-          <View style={styles.section}>
-            <Pressable
-              style={[styles.primaryButton, { backgroundColor: palette.accent }]}
-              onPress={() => handleOAuth("github")}
-            >
-              <Text style={styles.primaryButtonText}>Continue with GitHub</Text>
-            </Pressable>
-            <Pressable
-              style={[styles.button, { borderColor: palette.border }]}
-              onPress={() => handleOAuth("google")}
-            >
-              <Text style={{ color: palette.ink }}>Continue with Google</Text>
-            </Pressable>
-          </View>
-        ) : (
-          <View style={styles.section}>
-            <View style={styles.tabRow}>
-              {MOBILE_SURFACES.map((item) => {
-                const label =
-                  item === "todos" && engineWaitingCount > 0
-                    ? `${SURFACE_LABELS[item]} ${engineWaitingCount}`
-                    : SURFACE_LABELS[item];
-                return (
-                  <Pressable
-                    key={item}
-                    style={[
-                      styles.tab,
-                      {
-                        borderColor: palette.border,
-                        backgroundColor: surface === item ? palette.selected : palette.canvas,
-                      },
-                    ]}
-                    onPress={() => {
-                      setSurface(item);
-                      if (item !== "dms") {
-                        setSelectedConversationId(null);
-                      }
-                    }}
-                  >
-                    <Text style={{ color: palette.ink }}>{label}</Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {surface === "channels" ? (
-              <View style={styles.list}>
-                {(workspaceState?.channels ?? []).map((ch) => (
-                  <Text key={ch.channelId} style={{ color: palette.ink }}>
-                    #{ch.name}
-                  </Text>
-                ))}
-              </View>
-            ) : null}
-
-            {surface === "dms" ? (
-              <View style={styles.list}>
-                {(workspaceState?.conversations ?? []).map((conv) => {
-                  const displayName = conv.title || conv.participantNames.join(", ") || conv.conversationId;
-                  const liveBeacon = conv.peerAgentId
-                    ? agentDmSnapshot.statusBeacons[conv.peerAgentId.toLowerCase()] ?? null
-                    : null;
-                  return (
-                    <Pressable
-                      key={conv.conversationId}
-                      style={[
-                        styles.conversationRow,
-                        { borderColor: palette.border, backgroundColor: palette.raised },
-                      ]}
-                      onPress={() => handleOpenConversation(conv)}
-                    >
-                      <Text numberOfLines={1} style={[styles.conversationTitle, { color: palette.ink }]}>
-                        {displayName}
-                      </Text>
-                      <View style={styles.row}>
-                        {liveBeacon ? (
-                          <Text style={[styles.meta, { color: palette.muted }]}>{liveBeacon.state}</Text>
-                        ) : null}
-                        {conv.unreadCount > 0 ? (
-                          <View style={[styles.unreadBadge, { backgroundColor: palette.accent }]}>
-                            <Text style={[styles.unreadText, { color: palette.onAccent }]}>{conv.unreadCount}</Text>
-                          </View>
-                        ) : null}
-                        <Text style={{ color: palette.muted }}>›</Text>
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : null}
-
-            {surface === "brain" ? (
-              <View style={styles.list}>
-                {(workspaceState?.brainTopics ?? []).map((topic) => (
-                  <Text key={topic.fileId ?? `${topic.channelId ?? "workspace"}:${topic.topic}`} style={{ color: palette.ink }}>
-                    {topic.title}
-                  </Text>
-                ))}
-              </View>
-            ) : null}
-
-            {surface === "roster" ? (
-              <View style={styles.list}>
-                <MobileHostPairingPanel
-                  host={host}
-                  contextKey={contextFenceKey}
-                  palette={palette}
-                />
-                <MobileHostSchedulesPanel
-                  host={host}
-                  workspaceId={workspaceState?.activeWorkspaceId ?? null}
-                  contextKey={contextFenceKey}
-                  palette={palette}
-                />
-                {(workspaceState?.roster ?? []).map((agent) => {
-                  const liveBeacon = agentDmSnapshot.statusBeacons[agent.principalId.toLowerCase()] ?? null;
-                  return (
-                    <View key={agent.principalId} style={styles.row}>
-                      <Text style={{ color: palette.ink }}>{agent.name}</Text>
-                      {liveBeacon ? (
-                        <Text style={[styles.meta, { color: palette.muted }]}>{liveBeacon.state}</Text>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </View>
-            ) : null}
-
-            {surface === "todos" ? (
-              <View style={styles.list}>
-                {agentDmSnapshot.waitingItems.map((item) => {
-                  const session = host.agentDms.getSessionByBindingId(item.bindingId);
-                  return (
-                    <MobileWaitingEngineCard
-                      key={item.key}
-                      item={item}
-                      pinnedHost={session?.pinnedHost ?? null}
-                      device={session?.device ?? null}
-                      palette={palette}
-                      onRespondApproval={(bindingId, requestId, decision) =>
-                        host.agentDms.respondWaitingApproval(bindingId, requestId, decision)
-                      }
-                      onRespondUserInput={(bindingId, requestId, answers) =>
-                        host.agentDms.respondWaitingUserInput(bindingId, requestId, answers)
-                      }
-                      onRespondSecret={(input) => host.agentDms.respondWaitingSecretRequest(input)}
-                    />
-                  );
-                })}
-                {(workspaceState?.todos ?? []).map((todo) => (
-                  <View key={todo.todoId} style={[styles.card, { borderColor: palette.border }]}>
-                    <Text style={{ color: palette.ink }}>{todo.title}</Text>
-                    {todo.kind === "approval" && todo.decisionStatus === null ? (
-                      <View style={styles.row}>
-                        <Pressable
-                          style={[styles.primaryButton, { backgroundColor: palette.accent }]}
-                          onPress={() => {
-                            void host.controller.decideApproval(todo, "approve");
-                          }}
-                        >
-                          <Text style={styles.primaryButtonText}>Approve</Text>
-                        </Pressable>
-                        <Pressable
-                          style={[styles.button, { borderColor: palette.border }]}
-                          onPress={() => {
-                            void host.controller.decideApproval(todo, "decline");
-                          }}
-                        >
-                          <Text style={{ color: palette.ink }}>Decline</Text>
-                        </Pressable>
-                      </View>
-                    ) : null}
-                  </View>
-                ))}
-              </View>
-            ) : null}
-
-            {surface === "files" ? (
-              <View style={styles.list}>
-                <Text style={[styles.meta, { color: palette.muted }]}>{FILE_CONTENT_WARNING}</Text>
-                {(workspaceState?.files ?? []).map((file) => {
-                  const decision = host.classifyFilePreview({
-                    name: file.name,
-                    declaredMimeType: file.contentType,
-                    downloadUrl: file.downloadUrl,
-                  });
-                  return (
-                    <Text key={file.fileId} style={{ color: palette.ink }}>
-                      {file.name} [{decision.mode}]
-                    </Text>
-                  );
-                })}
-              </View>
-            ) : null}
-
-            {surface === "invitations" ? (
-              <View style={styles.list}>
-                {/* Joining a workspace is a review with consent. That review is in the web app;
-                    this screen never listed enough to decide on, so it points there instead. */}
-                <Text style={{ color: palette.ink }}>Review invitations in the web app.</Text>
-              </View>
-            ) : null}
-          </View>
-        )}
-
-        <View style={[styles.footer, { borderTopColor: palette.border }]}>
-          <Text style={[styles.meta, { color: palette.muted }]}>
-            {SHELL_OPEN_SOURCE_ATTRIBUTION.statement}
-          </Text>
+      ) : initError || !host ? (
+        <AuthScreen
+          secureStoreUnavailable={initError ?? "Secure storage is unavailable on this device."}
+          busy={false}
+          error={null}
+          onSignIn={() => {}}
+        />
+      ) : !authState.activeAccount ? (
+        <AuthScreen
+          busy={busyAuth}
+          error={authError}
+          onDismissError={() => setAuthError(null)}
+          onSignIn={(provider) => void onSignIn(provider, "signed-out")}
+        />
+      ) : hostContextValue ? (
+        <MobileHostProvider value={hostContextValue}>
+          <MobileNavigator
+            key={contextFenceKey}
+            previewScreen={
+              shouldEnablePreviewFixture(isDevRuntime(), getRuntimeEnv())
+                ? (getRuntimeEnv().EXPO_PUBLIC_MOBILE_PREVIEW_SCREEN as
+                    | MobilePreviewScreen
+                    | undefined)
+                : undefined
+            }
+          />
+          <WorkspaceSwitcherModal
+            visible={switcherOpen}
+            onClose={() => setSwitcherOpen(false)}
+          />
+        </MobileHostProvider>
+      ) : (
+        <View style={styles.loading}>
+          <ActivityIndicator size="small" color={palette.muted} />
         </View>
-      </ScrollView>
-    </SafeAreaView>
+      )}
+    </View>
+  );
+}
+
+export function MobileApp(props: MobileAppProps): React.ReactElement {
+  const handlePreferenceChange = useCallback(
+    (next: MobileThemePreference) => {
+      try {
+        props.host?.prefs.write({ theme: next });
+      } catch {
+        // Ignore preference write failure if host is not yet mounted.
+      }
+    },
+    [props.host],
+  );
+
+  return (
+    <GestureHandlerRootView style={styles.root}>
+      <SafeAreaProvider>
+        <KeyboardProvider>
+          <MobileThemeProvider onPreferenceChange={handlePreferenceChange}>
+            <MobileAppInner {...props} />
+          </MobileThemeProvider>
+        </KeyboardProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1 },
-  scrollContent: { padding: 16, gap: 16 },
-  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingBottom: 12, borderBottomWidth: 1 },
-  heading: { fontSize: 20, fontWeight: "600" },
-  section: { gap: 12 },
-  row: { flexDirection: "row", alignItems: "center", gap: 8 },
-  tabRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  tab: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1 },
-  list: { gap: 8 },
-  conversationRow: {
-    minHeight: 48,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 10,
-    borderWidth: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
+  root: {
+    flex: 1,
   },
-  conversationTitle: { flex: 1, fontSize: 15, fontWeight: "500" },
-  unreadBadge: {
-    minWidth: 22,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 999,
+  loading: {
+    flex: 1,
     alignItems: "center",
+    justifyContent: "center",
   },
-  unreadText: { fontSize: 12, fontWeight: "600" },
-  card: { padding: 12, borderRadius: 8, borderWidth: 1, gap: 8 },
-  banner: { padding: 10, borderRadius: 6, borderWidth: 1 },
-  primaryButton: { paddingHorizontal: 14, paddingVertical: 10, borderRadius: 6, alignItems: "center" },
-  primaryButtonText: { color: "#ffffff", fontWeight: "600" },
-  button: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 6, borderWidth: 1, alignItems: "center" },
-  label: { fontSize: 13 },
-  errorText: { fontSize: 14 },
-  meta: { fontSize: 12 },
-  footer: { paddingTop: 12, borderTopWidth: 1 },
 });
 
 export default MobileApp;

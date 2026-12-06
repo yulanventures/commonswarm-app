@@ -1,0 +1,109 @@
+@import "tailwindcss";
+@import "uniwind";
+
+/* CommonSwarm Mobile Alloy Design Tokens (aligned to shell/style.md) */
+@layer theme {
+  :root {
+    @variant ios {
+      --font-mono: "Menlo";
+    }
+    @variant android {
+      --font-mono: "monospace";
+    }
+
+    @variant light {
+      --color-screen: #faf9f6;
+      --color-sidebar: #f3f2ee;
+      --color-card: #ffffff;
+      --color-elevated: #f5f4f0;
+      --color-subtle: #eeede8;
+      --color-active: #e5e3dc;
+      --color-hairline: #e6e3dc;
+      --color-border: #d7d4cc;
+      --color-foreground: #16171a;
+      --color-body: #25272d;
+      --color-prose: #343740;
+      --color-secondary: #52555e;
+      --color-muted: #71757f;
+      --color-primary: #526619;
+      --color-primary-foreground: #ffffff;
+      --color-primary-surface: #ecf2d8;
+      --color-primary-ink: #3c4d0f;
+      --color-sky: #2563eb;
+      --color-sky-foreground: #ffffff;
+      --color-sky-surface: #e8f0fe;
+      --color-sky-ink: #1d4ed8;
+      --color-working: #18794e;
+      --color-working-surface: #e6f6ee;
+      --color-working-ink: #115e3b;
+      --color-needs-you: #b45309;
+      --color-needs-you-surface: #fff2e8;
+      --color-needs-you-ink: #9a3412;
+      --color-approval-surface: #fff9f2;
+      --color-approval-border: #e8c4a0;
+      --color-danger: #c2302a;
+      --color-danger-surface: #fef2f2;
+      --color-danger-ink: #991b1b;
+      --color-offline: #71757f;
+      --color-link: #1d5fa7;
+      --color-chevron: #9ca0aa;
+    }
+
+    @variant dark {
+      --color-screen: #0b0c0f;
+      --color-sidebar: #0b0c0f;
+      --color-card: #111317;
+      --color-elevated: #14171c;
+      --color-subtle: #1c2027;
+      --color-active: #252932;
+      --color-hairline: #22252a;
+      --color-border: #292c31;
+      --color-foreground: #f0f0ed;
+      --color-body: #e6e8ec;
+      --color-prose: #c5ccd6;
+      --color-secondary: #b4bac4;
+      --color-muted: #969ba5;
+      --color-primary: #d6f25c;
+      --color-primary-foreground: #151b0a;
+      --color-primary-surface: #19200c;
+      --color-primary-ink: #c3d985;
+      --color-sky: #8ab2ff;
+      --color-sky-foreground: #10182a;
+      --color-sky-surface: #121b2e;
+      --color-sky-ink: #8aa2d5;
+      --color-working: #80963a;
+      --color-working-surface: #161e0d;
+      --color-working-ink: #c3d985;
+      --color-needs-you: #cebaa2;
+      --color-needs-you-surface: #24170d;
+      --color-needs-you-ink: #e3d5c2;
+      --color-approval-surface: #17120e;
+      --color-approval-border: #503b28;
+      --color-danger: #d9483f;
+      --color-danger-surface: #2a1214;
+      --color-danger-ink: #f5a6a0;
+      --color-offline: #777e88;
+      --color-link: #8aa2d5;
+      --color-chevron: #676d77;
+    }
+  }
+}
+
+@theme {
+  --text-3xs: 11px;
+  --text-3xs--line-height: 14px;
+  --text-2xs: 12px;
+  --text-2xs--line-height: 16px;
+  --text-xs: 13px;
+  --text-xs--line-height: 17px;
+  --text-sm: 14px;
+  --text-sm--line-height: 19px;
+  --text-base: 16px;
+  --text-base--line-height: 22px;
+  --text-lg: 17px;
+  --text-lg--line-height: 23px;
+  --text-xl: 20px;
+  --text-xl--line-height: 26px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 30px;
+}

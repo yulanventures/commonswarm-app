@@ -11,6 +11,7 @@ import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
+import { MOBILE_UNIVERSAL_LINK_ORIGIN } from "./constants.ts";
 import {
   createExpoLinkingPort,
   createExpoNativeKeyHandleProvider,
@@ -21,6 +22,30 @@ import {
 import { createProductionMobileBindingResolver } from "./mobile-agent-dm-manager.ts";
 import { MobileHost, type MobileHostOptions, type MobileLinkingPort } from "./mobile-host.ts";
 import type { NativeKeyHandleProvider } from "./secure-control-key-store.ts";
+import type { RelayWebSocketFactory, RelayWebSocketLike } from "../../../packages/session-client/src/index.ts";
+
+/**
+ * React Native's iOS `RCTWebSocketModule` synthesizes `Origin: https://<ws-host>`
+ * (e.g. `https://api.commonswarm.com`) when no `Origin` header is provided, which
+ * `services/host-relay` rejects because its allowlist expects the app origin
+ * (`https://commonswarm.com`). Passing `{ headers: { Origin } }` ensures native iOS
+ * and Android sockets authenticate cleanly against the production relay allowlist.
+ */
+export function createMobileRelayWebSocketFactory(
+  origin: string = MOBILE_UNIVERSAL_LINK_ORIGIN,
+): RelayWebSocketFactory {
+  return (url: string): RelayWebSocketLike => {
+    const WsCtor = globalThis.WebSocket as unknown as new (
+      u: string,
+      protocols?: string | string[] | null,
+      options?: { readonly headers?: Readonly<Record<string, string>> },
+    ) => RelayWebSocketLike;
+    if (typeof WsCtor !== "function") {
+      throw new Error("WebSocket global is unavailable on this mobile runtime.");
+    }
+    return new WsCtor(url, undefined, { headers: { origin } });
+  };
+}
 
 export function createProductionSecureStorePort() {
   return createExpoSecureStorePort(SecureStore);
@@ -44,11 +69,28 @@ export function createProductionNativeKeyHandleProvider(): NativeKeyHandleProvid
   return createExpoNativeKeyHandleProvider(requireOptionalNativeModule);
 }
 
+declare const process:
+  | {
+      readonly env?: Record<string, string | undefined>;
+    }
+  | undefined;
+
 export function createProductionMobileHost(
   overrides: Partial<MobileHostOptions> = {},
 ): MobileHost {
   const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
-  const env = proc?.env ?? {};
+  const env: Record<string, string | undefined> = {
+    ...(proc?.env ?? {}),
+    ...(typeof process !== "undefined" && process.env && process.env.EXPO_PUBLIC_SUPABASE_URL
+      ? { EXPO_PUBLIC_SUPABASE_URL: process.env.EXPO_PUBLIC_SUPABASE_URL }
+      : {}),
+    ...(typeof process !== "undefined" && process.env && process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY
+      ? { EXPO_PUBLIC_SUPABASE_ANON_KEY: process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY }
+      : {}),
+    ...(typeof process !== "undefined" && process.env && process.env.EXPO_PUBLIC_MCP_ORIGIN
+      ? { EXPO_PUBLIC_MCP_ORIGIN: process.env.EXPO_PUBLIC_MCP_ORIGIN }
+      : {}),
+  };
   const config = overrides.config ?? resolveExpoPublicConfig(Constants, env, overrides.configOptions);
   const host = new MobileHost({
     ...overrides,
@@ -61,6 +103,8 @@ export function createProductionMobileHost(
         : createProductionNativeKeyHandleProvider(),
     requireNativeKeyHandle: true,
     useProductionBindingResolver: overrides.agentDmBindingResolver === undefined,
+    agentDmWebSocketFactory:
+      overrides.agentDmWebSocketFactory ?? createMobileRelayWebSocketFactory(),
     enableStatusBeacons: overrides.enableStatusBeacons ?? true,
   });
   if (!overrides.agentDmBindingResolver && !host.agentDms.getBindingResolver()) {

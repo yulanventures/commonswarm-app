@@ -96,6 +96,8 @@ import {
   DELEGATED_SESSION_MIN_LEASE_MS,
   type DelegatedLeadAuditEntry,
   type DelegatedLeadOutboundFrame,
+  type DelegatedRelaySession,
+  delegatedRelaySessionMatches,
   type DelegatedLeadSessionState,
   type FenceDelegatedGrantEvent,
   type LiveDelegatedGrantSnapshot,
@@ -856,7 +858,7 @@ export class HostBroker {
       if (!session || !deadlineValid || !this.isDelegatedSessionAuthorityFresh(event.frame.session_id, expected)) {
         if (session) {
           const reason = this.getDelegatedSessionInvalidReason(session, expected);
-          void this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+          void this.fenceDelegatedSessions([session], reason);
         }
         return;
       }
@@ -7246,38 +7248,28 @@ export class HostBroker {
     });
   }
 
-  async terminateDelegatedSessionsForGrant(grantId: string, reason: string): Promise<readonly string[]> {
+  async terminateDelegatedSessionsForGrant(
+    grantId: string,
+    reason: string,
+    throughEpoch = Infinity,
+  ): Promise<readonly string[]> {
     const normalized = grantId.toLowerCase();
-    const matching = [...this.activeDelegatedSessions.values()].filter((s) => s.grant_id === normalized);
-    if (matching.length === 0) return [];
-    const sessionIds = matching.map((s) => s.session_id);
-    for (const session of matching) {
-      await this.teardownDelegatedSession(session, reason);
-    }
-    this.emitOutbound({
-      lane: "control",
-      frame: {
-        type: "fence_delegated_grant",
-        device_id: this.identity.deviceId,
-        device_generation: this.identity.deviceGeneration,
-        grant_id: normalized,
-        session_ids: sessionIds,
-        reason,
-        fenced_at: new Date(this.nowMs()).toISOString(),
-      },
-    });
-    return sessionIds;
+    return this.fenceDelegatedSessions([...this.activeDelegatedSessions.values()].filter((session) =>
+      session.grant_id === normalized && session.grant_epoch <= throughEpoch,
+    ), reason);
   }
 
-  private async terminateDelegatedSessionsForKey(keyId: string, reason: string): Promise<void> {
-    const normalized = keyId.toLowerCase();
-    const grants = new Set<string>();
-    const matching = [...this.activeDelegatedSessions.values()].filter((s) => s.key_id === normalized);
-    for (const session of matching) {
-      grants.add(session.grant_id);
-      await this.teardownDelegatedSession(session, reason);
-    }
-    for (const grantId of grants) {
+  private async fenceDelegatedSessions(
+    sessions: readonly DelegatedLeadSessionState[], reason: string,
+  ): Promise<readonly string[]> {
+    const sessionIdsByGrant = new Map<string, string[]>();
+    const teardowns = sessions.map((session) => {
+      const ids = sessionIdsByGrant.get(session.grant_id) ?? [];
+      ids.push(session.session_id);
+      sessionIdsByGrant.set(session.grant_id, ids);
+      return this.teardownDelegatedSession(session, reason);
+    });
+    for (const [grantId, sessionIds] of sessionIdsByGrant) {
       this.emitOutbound({
         lane: "control",
         frame: {
@@ -7285,19 +7277,26 @@ export class HostBroker {
           device_id: this.identity.deviceId,
           device_generation: this.identity.deviceGeneration,
           grant_id: grantId,
-          session_ids: matching.filter((s) => s.grant_id === grantId).map((s) => s.session_id),
+          session_ids: sessionIds,
           reason,
           fenced_at: new Date(this.nowMs()).toISOString(),
         },
       });
     }
+    await Promise.all(teardowns);
+    return sessions.map((session) => session.session_id);
+  }
+
+  private async terminateDelegatedSessionsForKey(keyId: string, reason: string): Promise<void> {
+    const normalized = keyId.toLowerCase();
+    await this.fenceDelegatedSessions([...this.activeDelegatedSessions.values()].filter(
+      (session) => session.key_id === normalized,
+    ), reason);
   }
 
   private async terminateAllDelegatedSessions(reason: string): Promise<void> {
     const grantIds = new Set([...this.activeDelegatedSessions.values()].map((s) => s.grant_id));
-    for (const grantId of grantIds) {
-      await this.terminateDelegatedSessionsForGrant(grantId, reason);
-    }
+    await Promise.all([...grantIds].map((grantId) => this.terminateDelegatedSessionsForGrant(grantId, reason)));
   }
 
   /**
@@ -7308,6 +7307,7 @@ export class HostBroker {
   private async verifyLiveDelegatedGrantAuthority(params: {
     readonly localKey: TrustedDelegatedLeadKeyRecord;
     readonly expectedGrantEpoch?: number;
+    readonly expectedControlKeyEpoch?: number;
   }): Promise<LiveDelegatedGrantSnapshot> {
     const { localKey } = params;
     if (this.policy.allow_delegated_lead_orchestration !== true) {
@@ -7362,6 +7362,9 @@ export class HostBroker {
       );
     }
 
+    if (params.expectedControlKeyEpoch !== undefined && parsed.control_key_epoch !== params.expectedControlKeyEpoch) {
+      throw new HostBrokerError("control_key_epoch_fenced", "Live control_key_epoch no longer matches the delegated relay session.", 409);
+    }
     const liveGrant = parsed.grant;
     if (
       liveGrant.grantor_user_id !== this.ownerUserId.toLowerCase() ||
@@ -7396,6 +7399,15 @@ export class HostBroker {
     return liveGrant;
   }
 
+  private assertDelegatedRelayAuthority(relay: DelegatedRelaySession, deadlineMs: number): void {
+    const producer = this.assertFreshProducerTicket();
+    if (relay.device_id !== this.identity.deviceId || relay.device_generation !== this.identity.deviceGeneration ||
+        relay.control_key_epoch !== producer.control_key_epoch || !Number.isSafeInteger(deadlineMs) ||
+        this.nowMs() >= deadlineMs) {
+      throw new HostBrokerError("delegated_relay_authority_expired", "Delegated relay authority is stale or mismatched.", 403);
+    }
+  }
+
   /**
    * Establish a delegated lead session after verifying local opt-in, local delegated key
    * enrollment, and live cloud grant status.
@@ -7407,6 +7419,11 @@ export class HostBroker {
     readonly lead_principal_id: string;
     readonly workspace_id: string;
     readonly onTerminate?: (reason: string) => void;
+    readonly remote?: {
+      readonly relay: DelegatedRelaySession;
+      readonly fingerprint: string;
+      readonly deadlineMs: number;
+    };
   }): Promise<{
     readonly session_id: string;
     readonly grant_epoch: number;
@@ -7422,13 +7439,16 @@ export class HostBroker {
     if (!sessionId || sessionId.length > 128 || /[\u0000-\u001f\u007f]/.test(sessionId)) {
       throw new HostBrokerError("invalid_delegated_session", "session_id must be 1..128 clean characters.", 400);
     }
+    const remote = params.remote;
+    if (remote) this.assertDelegatedRelayAuthority(remote.relay, remote.deadlineMs);
     const localKey = this.delegatedLeadKeys.get(keyId);
     if (
       !localKey ||
       localKey.revoked_at ||
       localKey.grant_id !== grantId ||
       localKey.lead_principal_id !== leadPrincipalId ||
-      localKey.workspace_id !== workspaceId
+      localKey.workspace_id !== workspaceId ||
+      (remote && localKey.fingerprint_sha256 !== remote.fingerprint)
     ) {
       this.recordDelegatedAudit({
         grant_id: grantId || "-",
@@ -7448,7 +7468,9 @@ export class HostBroker {
     const checkStartedAtMs = this.nowMs();
     let liveGrant: LiveDelegatedGrantSnapshot;
     try {
-      liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+      liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+        localKey, expectedControlKeyEpoch: remote?.relay.control_key_epoch,
+      });
     } catch (err) {
       this.recordDelegatedAudit({
         grant_id: grantId,
@@ -7465,6 +7487,16 @@ export class HostBroker {
       throw err;
     }
 
+    if (remote) {
+      this.assertDelegatedRelayAuthority(remote.relay, remote.deadlineMs);
+      if (liveGrant.grant_epoch !== remote.relay.grant_epoch) {
+        throw new HostBrokerError("delegated_grant_epoch_mismatch", "Ticket grant_epoch does not match the live grant.", 403);
+      }
+      if (this.delegatedLeadKeys.get(keyId) !== localKey || this.policy.allow_delegated_lead_orchestration !== true) {
+        throw new HostBrokerError("delegated_session_fenced", "Delegated authority changed during session open.", 403);
+      }
+    }
+
     const nowMs = this.nowMs();
     const nowIso = new Date(nowMs).toISOString();
     const grantExpiresAtMs = Date.parse(liveGrant.grant_expires_at);
@@ -7477,11 +7509,13 @@ export class HostBroker {
       );
     }
     const existing = this.activeDelegatedSessions.get(sessionId);
-    if (existing) {
-      await this.teardownDelegatedSession(existing, "session_replaced");
+    if (existing && (remote || existing.relay)) {
+      throw new HostBrokerError("delegated_session_in_use", "Delegated session ID is already active.", 409);
     }
+    if (existing) await this.teardownDelegatedSession(existing, "session_replaced");
     this.activeDelegatedSessions.set(sessionId, {
       session_id: sessionId,
+      ...(remote ? { relay: remote.relay } : {}),
       grant_id: grantId,
       grant_epoch: liveGrant.grant_epoch,
       authority_digest: computeDelegatedGrantAuthorityDigest(liveGrant),
@@ -7542,6 +7576,8 @@ export class HostBroker {
       return false;
     }
     if (this.policy.allow_delegated_lead_orchestration !== true) return false;
+    if (session.relay && (!this.isProducerTicketFresh() ||
+        session.relay.control_key_epoch !== this.currentProducerTicket?.control_key_epoch)) return false;
     const localKey = this.delegatedLeadKeys.get(session.key_id);
     if (!localKey || localKey.revoked_at) return false;
     const nowMs = this.nowMs();
@@ -7568,7 +7604,7 @@ export class HostBroker {
     if (!session) return false;
     if (!this.isDelegatedSessionAuthorityFresh(sessionId, expected)) {
       const reason = this.getDelegatedSessionInvalidReason(session, expected);
-      await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+      await this.fenceDelegatedSessions([session], reason);
       return false;
     }
     await Promise.resolve(deliver());
@@ -7586,6 +7622,7 @@ export class HostBroker {
     readonly binding_id?: string;
     readonly thread_id?: string;
     readonly after_sequence?: number;
+    readonly remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number };
   }): Promise<{
     readonly ok: true;
     readonly session_id: string;
@@ -7601,6 +7638,7 @@ export class HostBroker {
     if (!session) {
       throw new HostBrokerError("delegated_session_not_found", "Delegated session is not active.", 403);
     }
+    this.assertDelegatedSessionTransport(session, params.remote);
     if (this.policy.allow_delegated_lead_orchestration !== true) {
       await this.terminateDelegatedSessionsForGrant(session.grant_id, "policy_disabled");
       throw new HostBrokerError("delegated_lead_disabled_locally", "Host policy.json disables delegated lead orchestration.", 403);
@@ -7612,8 +7650,13 @@ export class HostBroker {
     }
 
     const checkStartedAtMs = this.nowMs();
-    const liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
-    if (this.activeDelegatedSessions.get(sessionId) !== session) {
+    const liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+      localKey, expectedControlKeyEpoch: session.relay?.control_key_epoch,
+    });
+    this.assertDelegatedSessionTransport(session, params.remote);
+    if (this.activeDelegatedSessions.get(sessionId) !== session ||
+        (params.remote && (this.delegatedLeadKeys.get(session.key_id) !== localKey ||
+          this.policy.allow_delegated_lead_orchestration !== true))) {
       throw new HostBrokerError("delegated_session_fenced", "Delegated session was fenced during live check.", 409);
     }
     if (!this.sessionMatchesLiveGrantAuthority(session, liveGrant)) {
@@ -7689,6 +7732,9 @@ export class HostBroker {
               : { value: sanitized };
           const frame: DelegatedLeadOutboundFrame = {
             type: "delegated_thread_item",
+            ...(session.relay ? {
+              connection_id: session.relay.connection_id, control_key_epoch: session.relay.control_key_epoch,
+            } : {}),
             session_id: session.session_id,
             grant_id: session.grant_id,
             grant_epoch: session.grant_epoch,
@@ -7721,6 +7767,7 @@ export class HostBroker {
 
     if (
       this.activeDelegatedSessions.get(sessionId) !== session ||
+      (params.remote && this.nowMs() >= params.remote.deadlineMs) ||
       !this.isDelegatedSessionAuthorityFresh(sessionId, expectedOwnership)
     ) {
       await Promise.resolve(unsubscribe()).catch(() => {});
@@ -7803,9 +7850,9 @@ export class HostBroker {
     session.subscriptions.set(subscriptionKey, unsubscribe);
   }
 
-  async closeDelegatedLeadSession(sessionId: string): Promise<boolean> {
+  async closeDelegatedLeadSession(sessionId: string, relay?: DelegatedRelaySession): Promise<boolean> {
     const session = this.activeDelegatedSessions.get(sessionId);
-    if (!session) return false;
+    if (!session || (session.relay ? !relay || !delegatedRelaySessionMatches(session.relay, relay) : !!relay)) return false;
     await this.teardownDelegatedSession(session, "session_closed");
     return true;
   }
@@ -7832,15 +7879,19 @@ export class HostBroker {
       }
       const checkStartedAtMs = this.nowMs();
       try {
-        const liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+        if (session.relay) this.assertDelegatedRelayAuthority(session.relay, session.verified_until_ms);
+        const liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+          localKey, expectedControlKeyEpoch: session.relay?.control_key_epoch,
+        });
         // Never resurrect or mutate a session that was already evicted/fenced while the status
         // request was held in flight.
         if (this.activeDelegatedSessions.get(session.session_id) !== session) {
           terminated.push(session.session_id);
           continue;
         }
+        if (session.relay) this.assertDelegatedRelayAuthority(session.relay, session.verified_until_ms);
         if (!this.sessionMatchesLiveGrantAuthority(session, liveGrant)) {
-          await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+          await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed", session.grant_epoch);
           terminated.push(session.session_id);
           continue;
         }
@@ -7848,7 +7899,7 @@ export class HostBroker {
         const nextLeaseUntil = this.computeDelegatedSessionLeaseUntil(session.grant_expires_at_ms, checkStartedAtMs);
         if (nextLeaseUntil <= nowMs) {
           const reason = nowMs >= session.grant_expires_at_ms ? "grant_expired" : "live_authority_expired";
-          await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+          await this.fenceDelegatedSessions([session], reason);
           terminated.push(session.session_id);
           continue;
         }
@@ -7857,7 +7908,7 @@ export class HostBroker {
         kept.push(session.session_id);
       } catch {
         if (this.activeDelegatedSessions.get(session.session_id) === session) {
-          await this.terminateDelegatedSessionsForGrant(session.grant_id, "live_authority_lost");
+          await this.fenceDelegatedSessions([session], "live_authority_lost");
         }
         terminated.push(session.session_id);
       }
@@ -7915,10 +7966,25 @@ export class HostBroker {
     return found;
   }
 
+  private assertDelegatedSessionTransport(
+    session: DelegatedLeadSessionState,
+    remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number },
+  ): void {
+    if (!session.relay && !remote) return;
+    if (!remote || !session.relay || !delegatedRelaySessionMatches(session.relay, remote.relay) ||
+        this.activeDelegatedSessions.get(session.session_id) !== session) {
+      throw new HostBrokerError("delegated_tuple_mismatch", "Delegated request does not match the established relay session.", 403);
+    }
+    this.assertDelegatedRelayAuthority(session.relay, Math.min(remote.deadlineMs, session.verified_until_ms));
+  }
+
   /**
    * Sole authoritative Host Broker dispatch gate for signed Delegated Lead Orchestration commands.
    */
-  async handleDelegatedLeadCommand(rawEnvelope: unknown): Promise<Record<string, unknown>> {
+  async handleDelegatedLeadCommand(
+    rawEnvelope: unknown,
+    remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number },
+  ): Promise<Record<string, unknown>> {
     if (!rawEnvelope || typeof rawEnvelope !== "object" || Array.isArray(rawEnvelope)) {
       throw new HostBrokerError("invalid_delegated_envelope", "Signed delegated command envelope is required.", 400);
     }
@@ -8027,6 +8093,12 @@ export class HostBroker {
       deny("delegated_session_not_active", "Delegated lead session is not established or mismatched.", 403);
     }
 
+    this.assertDelegatedSessionTransport(session, remote);
+    if (remote && (envelope.grant_epoch !== session.grant_epoch ||
+        envelope.control_key_epoch !== remote.relay.control_key_epoch)) {
+      deny("delegated_tuple_mismatch", "Delegated envelope does not match the established relay session.");
+    }
+
     // Verify canonical cryptographic signature.
     const sigCheck = verifyDelegatedLeadCommandSignature(envelope, {
       algorithm: localKey.algorithm,
@@ -8043,11 +8115,13 @@ export class HostBroker {
       liveGrant = await this.verifyLiveDelegatedGrantAuthority({
         localKey,
         expectedGrantEpoch: envelope.grant_epoch,
+        expectedControlKeyEpoch: session.relay?.control_key_epoch,
       });
     } catch (err) {
       const brokerErr = err instanceof HostBrokerError ? err : new HostBrokerError("live_grant_status_unavailable", "Live check failed.", 503);
-      if (brokerErr.code === "grant_epoch_stale") {
-        await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+      if (this.activeDelegatedSessions.get(sessionId) === session &&
+          (brokerErr.code === "grant_epoch_stale" || brokerErr.code === "control_key_epoch_fenced")) {
+        await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed", session.grant_epoch);
       }
       deny(brokerErr.code, brokerErr.message, brokerErr.httpStatus);
     }
@@ -8058,13 +8132,23 @@ export class HostBroker {
       envelope.grant_epoch !== session.grant_epoch ||
       !this.sessionMatchesLiveGrantAuthority(session, liveGrant)
     ) {
-      await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed");
+      await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed", session.grant_epoch);
       deny(
         "delegated_session_fenced",
         "Delegated grant authority changed; open a fresh session under the updated grant.",
         409,
         liveGrant.grant_epoch,
       );
+    }
+    try {
+      this.assertDelegatedSessionTransport(session, remote);
+    } catch (error) {
+      if (error instanceof HostBrokerError) deny(error.code, error.message, error.httpStatus, liveGrant.grant_epoch);
+      throw error;
+    }
+    if (remote && (this.delegatedLeadKeys.get(keyId) !== localKey || this.policy.allow_delegated_lead_orchestration !== true ||
+        this.nowMs() >= envelope.expires_at_ms)) {
+      deny("delegated_session_fenced", "Delegated command authority changed during live verification.");
     }
     const nowAfterCheckMs = this.nowMs();
     const nextLeaseUntil = this.computeDelegatedSessionLeaseUntil(session.grant_expires_at_ms, checkStartedAtMs);
@@ -8214,6 +8298,16 @@ export class HostBroker {
           break;
         }
         case "thread_read": {
+          if (remote && payload.subscribe === true) {
+            result = await this.subscribeDelegatedLeadThread({
+              session_id: sessionId,
+              binding_id: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+              thread_id: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+              after_sequence: typeof payload.after_sequence === "number" ? payload.after_sequence : undefined,
+              remote: { ...remote, deadlineMs: Math.min(remote.deadlineMs, envelope.expires_at_ms) },
+            });
+            break;
+          }
           const target = this.findAuthorizedDelegatedBinding({
             bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
             engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,

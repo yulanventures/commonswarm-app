@@ -1103,14 +1103,47 @@ test("Local Expo native module manifest, iOS Swift / Android Kotlin implementati
     assert.doesNotMatch(codeOnly, /\bsessionStorage\b/, `${file} must never reference sessionStorage`);
   }
 
-  // 6. Zero new npm dependencies added to shell/apps/mobile/package.json.
+  // 6. Vetted MIT Expo 58 UI/navigation dependencies only (zero Clerk, zero AsyncStorage, zero external crypto libs).
   const mobilePkg = JSON.parse(readFileSync(join(MOBILE_ROOT, "package.json"), "utf8")) as {
     dependencies: Record<string, string>;
   };
-  assert.deepEqual(
-    Object.keys(mobilePkg.dependencies).sort(),
-    ["expo", "expo-constants", "expo-linking", "expo-secure-store", "expo-web-browser", "react", "react-native"],
-  );
+  const depNames = Object.keys(mobilePkg.dependencies).sort();
+  assert.deepEqual(depNames, [
+    "@expo/ui",
+    "@legendapp/list",
+    "@react-navigation/bottom-tabs",
+    "@react-navigation/elements",
+    "@react-navigation/native",
+    "@react-navigation/native-stack",
+    "@tabler/icons-react-native",
+    "clsx",
+    "expo",
+    "expo-blur",
+    "expo-clipboard",
+    "expo-constants",
+    "expo-font",
+    "expo-glass-effect",
+    "expo-haptics",
+    "expo-linking",
+    "expo-secure-store",
+    "expo-splash-screen",
+    "expo-symbols",
+    "expo-web-browser",
+    "react",
+    "react-native",
+    "react-native-gesture-handler",
+    "react-native-keyboard-controller",
+    "react-native-reanimated",
+    "react-native-safe-area-context",
+    "react-native-screens",
+    "react-native-svg",
+    "react-native-worklets",
+    "tailwind-merge",
+    "uniwind",
+  ]);
+  for (const dep of depNames) {
+    assert.doesNotMatch(dep, /clerk|async-storage|crypto|keychain/i, `Disallowed mobile dependency: ${dep}`);
+  }
 
   // 7. Trademark & OSS hygiene passes cleanly.
   const hygiene = checkShellTrademarkHygiene(SHELL_ROOT);

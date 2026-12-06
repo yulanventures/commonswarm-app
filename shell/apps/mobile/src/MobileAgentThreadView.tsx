@@ -1,19 +1,21 @@
 /**
- * Native iPhone Agent DM view (`<MobileAgentThreadView>`) consuming `@commonswarm/session-client`'s
- * `AgentThreadStore` via `useSyncExternalStore`, plus reusable inline prompt cards shared with the
- * mobile Waiting surface.
+ * Native Agent Thread view (`<MobileAgentThreadView>`) consuming `@commonswarm/session-client`'s
+ * `AgentThreadStore` and `HostDeviceShellStore` via `useSyncExternalStore`, plus reusable inline
+ * prompt cards shared with the mobile Waiting surface.
  *
  * Security & UI invariants:
  * - Zero `node:*`, `Buffer`, `AsyncStorage`, or `localStorage` usage.
- * - E2EE `request_secret` uses `secureTextEntry={true}`, displays the locally pinned host SAS
- *   fingerprint badge, fails closed when unverified, and clears draft input state immediately on submit.
+ * - E2EE `request_secret` uses `secureTextEntry={field.secureTextEntry}`, displays the locally
+ *   pinned host SAS fingerprint badge, fails closed when unverified, and clears draft state
+ *   immediately on submit.
  * - Linked PR chips enforce `https://`-only URLs via `filterSafeLinkedPrs` and `openSafeLinkedPrUrl`.
  * - `async_fallback` renders plain native Async DM without owner-only controls or relay traffic.
+ * - All modal sheets, drafts, and async completions are strictly fenced to `contextFenceKey`.
  * - Zero taglines, helper text, or filler labels.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  KeyboardAvoidingView,
+  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -23,29 +25,25 @@ import {
   TextInput,
   View,
 } from "react-native";
+import * as Clipboard from "expo-clipboard";
+import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import type {
   ConversationRecord,
   SignalRecord,
 } from "../../../packages/contracts/src/index.ts";
 import {
   canCommitPostActionNavigation,
-  clearScopedComposerDraft,
-  createEmptyHostComposerDraftMap,
-  getScopedComposerDraft,
   isHostThreadDestinationAligned,
   prepareScopedComposerSubmission,
   resolveAgentComposerDestinationKey,
-  setScopedComposerDraftText,
   type AgentThreadStore,
   type AgentThreadStoreState,
   type ApprovalDecision,
-  type CommandAckResult,
-  type HostComposerDraftMap,
   type HostDeviceDescriptor,
   type HostDeviceShellStore,
   type HostDeviceShellStoreState,
   type HostThreadNavigationToken,
-  type HostVcsRef,
+  type LaunchHostThreadResult,
   type OfflineQueuedOwnerTurn,
   type OwnerWaitingMirrorItem,
   type PendingApproval,
@@ -68,7 +66,6 @@ import {
   formatHostSasBadge,
   formatMobileHostThreadKindBadge,
   formatRunStateLabel,
-  getMobileComposerCapabilities,
   mergeOfflineQueuedTurns,
   openSafeLinkedPrUrl,
   resolveMobileAgentThreadPresentation,
@@ -76,12 +73,35 @@ import {
   selectMobileHostSwitcherThreads,
   submitMobileSecretRequest,
   summarizeDiffHunks,
-  summarizeToolActivities,
   type MobileDmRouteResolution,
 } from "./agent-dm-model.ts";
+import { AgentComposer } from "./components/agent/AgentComposer.tsx";
+import { AgentDiffViewer } from "./components/agent/AgentDiffViewer.tsx";
+import { AgentPlanCard, AgentWorkLog } from "./components/agent/AgentWorkLog.tsx";
+import { LaunchHostThreadSheet } from "./components/agent/LaunchHostThreadSheet.tsx";
 import type { MobileThemePalette } from "./constants.ts";
+import {
+  clearContextFencedDraft,
+  createContextFencedDraftState,
+  readContextFencedDraftText,
+  reconcileContextFencedDrafts,
+  writeContextFencedDraftText,
+  type ContextFencedComposerDraftState,
+} from "./lib/agent-thread-fence.ts";
+import {
+  buildLinkedPrViewModels,
+  buildThreadFileQuickSummaries,
+} from "./lib/host-fleet-model.ts";
+import {
+  buildWorkLogViewModel,
+  deriveComposerToolbarState,
+  extractThreadPlanChecklist,
+  formatRuntimeModeShortLabel,
+} from "./lib/work-log-model.ts";
+import { AppSymbol } from "./ui/AppSymbol.tsx";
+import { EmptyState, triggerHaptic } from "./ui/Primitives.tsx";
 
-type MobileThreadTab = "thread" | "subagents" | "diffs" | "prs";
+type MobileThreadTab = "thread" | "diffs" | "subagents" | "prs";
 
 const NOOP_SUBSCRIBE = (_listener: () => void): (() => void) => () => {};
 
@@ -115,7 +135,11 @@ const EMPTY_FALLBACK_STATE: AgentThreadStoreState = Object.freeze({
 const GET_EMPTY_FALLBACK_STATE = (): AgentThreadStoreState => EMPTY_FALLBACK_STATE;
 const GET_NULL_HOST_SHELL_STATE = (): HostDeviceShellStoreState | null => null;
 
-const MONO_FONT = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
+const MONO_FONT = Platform.select({
+  ios: "Menlo",
+  android: "monospace",
+  default: "monospace",
+});
 
 /* ---------------- Shared Inline Interactive Cards (DM + Waiting Surface) ---------------- */
 
@@ -137,6 +161,7 @@ export function MobileApprovalCard(props: MobileApprovalCardProps): React.ReactE
     setErrorText(null);
     try {
       await onRespond(approval.requestId, decision);
+      triggerHaptic(decision === "deny" ? "warning" : "success");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : "Failed to respond.");
     } finally {
@@ -146,20 +171,33 @@ export function MobileApprovalCard(props: MobileApprovalCardProps): React.ReactE
 
   return (
     <View
+      testID={`approval-card-${approval.requestId}`}
       style={[
         styles.promptCard,
         { backgroundColor: palette.approvalSurface, borderColor: palette.approvalBorder },
       ]}
     >
       <View style={styles.cardHeaderRow}>
+        <View style={styles.promptTitleRow}>
+          <AppSymbol name="shield" size={15} color={palette.needsYouInk} />
+          <Text style={[styles.promptLabel, { color: palette.needsYouInk }]}>Approval</Text>
+        </View>
         <View style={[styles.badgePill, { backgroundColor: palette.needsYouSurface }]}>
-          <Text style={[styles.monoBadgeText, { color: palette.needsYouInk }]}>{approval.toolKind}</Text>
+          <Text style={[styles.monoBadgeText, { color: palette.needsYouInk }]}>
+            {approval.toolKind}
+          </Text>
         </View>
       </View>
+
       <Text style={[styles.bodyText, { color: palette.ink }]}>{approval.description}</Text>
-      {errorText ? <Text style={[styles.errorLine, { color: palette.dangerInk }]}>{errorText}</Text> : null}
+
+      {errorText ? (
+        <Text style={[styles.errorLine, { color: palette.dangerInk }]}>{errorText}</Text>
+      ) : null}
+
       <View style={styles.actionRow}>
         <Pressable
+          testID={`approval-approve-${approval.requestId}`}
           disabled={busy || disabled}
           style={[
             styles.primaryActionButton,
@@ -171,12 +209,18 @@ export function MobileApprovalCard(props: MobileApprovalCardProps): React.ReactE
         >
           <Text style={[styles.primaryActionText, { color: palette.onAccent }]}>Approve</Text>
         </Pressable>
+
         {approval.allowAcceptAlways ? (
           <Pressable
+            testID={`approval-always-${approval.requestId}`}
             disabled={busy || disabled}
             style={[
               styles.secondaryActionButton,
-              { borderColor: palette.border, opacity: busy || disabled ? 0.5 : 1 },
+              {
+                borderColor: palette.border,
+                backgroundColor: palette.canvas,
+                opacity: busy || disabled ? 0.5 : 1,
+              },
             ]}
             onPress={() => {
               void handleDecision("approve_always");
@@ -185,17 +229,23 @@ export function MobileApprovalCard(props: MobileApprovalCardProps): React.ReactE
             <Text style={[styles.secondaryActionText, { color: palette.ink }]}>Always</Text>
           </Pressable>
         ) : null}
+
         <Pressable
+          testID={`approval-deny-${approval.requestId}`}
           disabled={busy || disabled}
           style={[
             styles.secondaryActionButton,
-            { borderColor: palette.border, opacity: busy || disabled ? 0.5 : 1 },
+            {
+              borderColor: palette.border,
+              backgroundColor: palette.canvas,
+              opacity: busy || disabled ? 0.5 : 1,
+            },
           ]}
           onPress={() => {
             void handleDecision("deny");
           }}
         >
-          <Text style={[styles.secondaryActionText, { color: palette.ink }]}>Decline</Text>
+          <Text style={[styles.secondaryActionText, { color: palette.dangerInk }]}>Decline</Text>
         </Pressable>
       </View>
     </View>
@@ -227,7 +277,9 @@ export function MobileUserInputCard(props: MobileUserInputCardProps): React.Reac
     [userInput],
   );
   const isSingleSimple = questions.length === 1 && questions[0]!.multiSelect !== true;
-  const [selectedByQuestion, setSelectedByQuestion] = useState<Record<string, string | readonly string[]>>(() => {
+  const [selectedByQuestion, setSelectedByQuestion] = useState<
+    Record<string, string | readonly string[]>
+  >(() => {
     const init: Record<string, string | readonly string[]> = {};
     for (const q of questions) {
       if (q.initialAnswer) {
@@ -246,6 +298,7 @@ export function MobileUserInputCard(props: MobileUserInputCardProps): React.Reac
     setErrorText(null);
     try {
       await onRespond(userInput.requestId, answers);
+      triggerHaptic("success");
       setTextByQuestion({});
       setSelectedByQuestion({});
     } catch (err) {
@@ -284,6 +337,7 @@ export function MobileUserInputCard(props: MobileUserInputCardProps): React.Reac
 
   return (
     <View
+      testID={`user-input-card-${userInput.requestId}`}
       style={[
         styles.promptCard,
         { backgroundColor: palette.raised, borderColor: palette.border },
@@ -316,13 +370,16 @@ export function MobileUserInputCard(props: MobileUserInputCardProps): React.Reac
                         },
                       ]}
                       onPress={() => {
+                        triggerHaptic("selection");
                         if (isSingleSimple) {
                           void submitAnswers({ [q.id]: submitValue });
                           return;
                         }
                         setSelectedByQuestion((prev) => {
                           if (q.multiSelect) {
-                            const current = Array.isArray(prev[q.id]) ? [...(prev[q.id] as readonly string[])] : [];
+                            const current = Array.isArray(prev[q.id])
+                              ? [...(prev[q.id] as readonly string[])]
+                              : [];
                             const next = current.includes(submitValue)
                               ? current.filter((v) => v !== submitValue)
                               : [...current, submitValue];
@@ -357,7 +414,11 @@ export function MobileUserInputCard(props: MobileUserInputCardProps): React.Reac
                   placeholderTextColor={palette.muted}
                   style={[
                     styles.inlineTextInput,
-                    { borderColor: palette.border, backgroundColor: palette.canvas, color: palette.ink },
+                    {
+                      borderColor: palette.border,
+                      backgroundColor: palette.canvas,
+                      color: palette.ink,
+                    },
                   ]}
                   returnKeyType="send"
                   onSubmitEditing={() => {
@@ -382,7 +443,9 @@ export function MobileUserInputCard(props: MobileUserInputCardProps): React.Reac
                       if (trimmed) void submitAnswers({ [q.id]: trimmed });
                     }}
                   >
-                    <Text style={[styles.primaryActionText, { color: palette.onAccent }]}>Send</Text>
+                    <Text style={[styles.primaryActionText, { color: palette.onAccent }]}>
+                      Send
+                    </Text>
                   </Pressable>
                 ) : null}
               </View>
@@ -409,7 +472,9 @@ export function MobileUserInputCard(props: MobileUserInputCardProps): React.Reac
           </Pressable>
         </View>
       ) : null}
-      {errorText ? <Text style={[styles.errorLine, { color: palette.dangerInk }]}>{errorText}</Text> : null}
+      {errorText ? (
+        <Text style={[styles.errorLine, { color: palette.dangerInk }]}>{errorText}</Text>
+      ) : null}
     </View>
   );
 }
@@ -447,6 +512,7 @@ export function MobileSecretRequestCard(props: MobileSecretRequestCardProps): Re
     };
     try {
       await onSubmit(snapshot, clearDraft);
+      triggerHaptic("success");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : "Failed to seal secret.");
     } finally {
@@ -460,13 +526,21 @@ export function MobileSecretRequestCard(props: MobileSecretRequestCardProps): Re
 
   return (
     <View
+      testID={`secret-card-${secret.requestId}`}
       style={[
         styles.promptCard,
         { backgroundColor: palette.approvalSurface, borderColor: palette.approvalBorder },
       ]}
     >
       <View style={styles.cardHeaderRow}>
-        <Text style={[styles.cardTitle, { color: palette.ink }]}>{secret.label}</Text>
+        <View style={styles.promptTitleRow}>
+          <AppSymbol
+            name="shieldLock"
+            size={15}
+            color={sasBadge.verified ? palette.workingInk : palette.dangerInk}
+          />
+          <Text style={[styles.cardTitle, { color: palette.ink }]}>{secret.label}</Text>
+        </View>
         <View
           style={[
             styles.badgePill,
@@ -485,7 +559,11 @@ export function MobileSecretRequestCard(props: MobileSecretRequestCardProps): Re
           </Text>
         </View>
       </View>
-      {secret.reason ? <Text style={[styles.bodyText, { color: palette.secondary }]}>{secret.reason}</Text> : null}
+
+      {secret.reason ? (
+        <Text style={[styles.bodyText, { color: palette.secondary }]}>{secret.reason}</Text>
+      ) : null}
+
       {fields.map((field) => (
         <View key={field.name} style={styles.secretFieldBlock}>
           <Text style={[styles.fieldLabel, { color: palette.muted }]}>{field.label}</Text>
@@ -509,7 +587,11 @@ export function MobileSecretRequestCard(props: MobileSecretRequestCardProps): Re
           />
         </View>
       ))}
-      {errorText ? <Text style={[styles.errorLine, { color: palette.dangerInk }]}>{errorText}</Text> : null}
+
+      {errorText ? (
+        <Text style={[styles.errorLine, { color: palette.dangerInk }]}>{errorText}</Text>
+      ) : null}
+
       <View style={styles.actionRow}>
         <Pressable
           disabled={!canSubmit}
@@ -533,7 +615,11 @@ export interface MobileWaitingEngineCardProps {
   readonly pinnedHost: PinnedHostIdentity | null;
   readonly device: HostDeviceDescriptor | null;
   readonly palette: MobileThemePalette;
-  readonly onRespondApproval: (bindingId: string, requestId: string, decision: ApprovalDecision) => Promise<unknown>;
+  readonly onRespondApproval: (
+    bindingId: string,
+    requestId: string,
+    decision: ApprovalDecision,
+  ) => Promise<unknown>;
   readonly onRespondUserInput: (
     bindingId: string,
     requestId: string,
@@ -547,8 +633,11 @@ export interface MobileWaitingEngineCardProps {
   }) => Promise<unknown>;
 }
 
-export function MobileWaitingEngineCard(props: MobileWaitingEngineCardProps): React.ReactElement | null {
-  const { item, pinnedHost, device, palette, onRespondApproval, onRespondUserInput, onRespondSecret } = props;
+export function MobileWaitingEngineCard(
+  props: MobileWaitingEngineCardProps,
+): React.ReactElement | null {
+  const { item, pinnedHost, device, palette, onRespondApproval, onRespondUserInput, onRespondSecret } =
+    props;
   if (item.kind === "approval" && item.approval) {
     return (
       <MobileApprovalCard
@@ -589,13 +678,15 @@ export function MobileWaitingEngineCard(props: MobileWaitingEngineCardProps): Re
   return null;
 }
 
-/* ---------------- Main Native iPhone <MobileAgentThreadView> ---------------- */
+/* ---------------- Main Native <MobileAgentThreadView> ---------------- */
 
 export interface MobileAgentThreadViewProps {
   readonly conversation: ConversationRecord;
   readonly route: MobileDmRouteResolution;
   readonly store: AgentThreadStore | null;
   readonly hostShellStore?: HostDeviceShellStore | null;
+  readonly contextFenceKey?: string;
+  readonly initialSelectedHostThreadId?: string | null;
   readonly pinnedHost: PinnedHostIdentity | null;
   readonly device: HostDeviceDescriptor | null;
   readonly localOfflineQueue: readonly OfflineQueuedOwnerTurn[];
@@ -626,6 +717,8 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     route,
     store,
     hostShellStore = null,
+    contextFenceKey: propContextFenceKey,
+    initialSelectedHostThreadId = null,
     pinnedHost,
     device,
     localOfflineQueue,
@@ -637,6 +730,8 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     onSendAsyncMessage,
     onOpenUrl,
   } = props;
+
+  const effectiveContextFenceKey = propContextFenceKey ?? conversation.conversationId;
 
   const bindingState = useSyncExternalStore(
     store ? store.subscribe : NOOP_SUBSCRIBE,
@@ -650,44 +745,84 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   );
 
   const [activeTab, setActiveTab] = useState<MobileThreadTab>("thread");
-  const [workLogExpanded, setWorkLogExpanded] = useState<boolean>(false);
+  const [focusedDiffFilePath, setFocusedDiffFilePath] = useState<string | null>(null);
+  const [workLogExpanded, setWorkLogExpanded] = useState<boolean>(true);
   const [expandedWorkIds, setExpandedWorkIds] = useState<Readonly<Record<string, boolean>>>({});
   const [loadingTurnItemId, setLoadingTurnItemId] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
-  const [expandedDiffPaths, setExpandedDiffPaths] = useState<Readonly<Record<string, boolean>>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState<boolean>(false);
   const [threadPickerOpen, setThreadPickerOpen] = useState<boolean>(false);
-  const [selectedHostThreadId, setSelectedHostThreadId] = useState<string | null>(null);
+  const [launchSheetOpen, setLaunchSheetOpen] = useState<boolean>(false);
+  const [selectedHostThreadId, setSelectedHostThreadId] = useState<string | null>(
+    initialSelectedHostThreadId,
+  );
   const [parentThreadStack, setParentThreadStack] = useState<readonly (string | null)[]>([]);
-  const [launchingThread, setLaunchingThread] = useState<boolean>(false);
-  const [launchBranchDraft, setLaunchBranchDraft] = useState<string>("");
-  const [launchBaseRefDraft, setLaunchBaseRefDraft] = useState<string>("");
-  const [launchRefs, setLaunchRefs] = useState<readonly HostVcsRef[]>([]);
-  const [launchRepoPaths, setLaunchRepoPaths] = useState<readonly string[]>([]);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState<string>("");
   const [threadActionBusy, setThreadActionBusy] = useState<boolean>(false);
-  const [scopedDrafts, setScopedDrafts] = useState<HostComposerDraftMap>(createEmptyHostComposerDraftMap);
+  const [fencedDraftState, setFencedDraftState] = useState<ContextFencedComposerDraftState>(() =>
+    createContextFencedDraftState(effectiveContextFenceKey),
+  );
   const [sending, setSending] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [copiedItemId, setCopiedItemId] = useState<string | null>(null);
 
+  const selectionGenRef = useRef(0);
+
+  // Fence all component & modal state strictly on contextFenceKey / store / conversation changes.
   useEffect(() => {
     selectionGenRef.current += 1;
-    setSelectedHostThreadId(null);
+    setSelectedHostThreadId(initialSelectedHostThreadId);
     setParentThreadStack([]);
     setExpandedWorkIds({});
     setLoadingTurnItemId(null);
     setLoadingHistory(false);
     setThreadPickerOpen(false);
-    setScopedDrafts(createEmptyHostComposerDraftMap());
+    setModelPickerOpen(false);
+    setLaunchSheetOpen(false);
+    setActiveTab("thread");
+    setFocusedDiffFilePath(null);
+    setFencedDraftState(createContextFencedDraftState(effectiveContextFenceKey));
     setActionError(null);
-  }, [store, hostShellStore, conversation.conversationId]);
+    setEditingQueueId(null);
+    setEditingQueueText("");
+  }, [
+    store,
+    hostShellStore,
+    conversation.conversationId,
+    effectiveContextFenceKey,
+    initialSelectedHostThreadId,
+  ]);
 
   const inboxThreadId =
     bindingState.activeThreadId ??
     bindingState.binding?.inboxThreadId ??
     bindingState.binding?.engineThreadId ??
     null;
+
+  useEffect(() => {
+    if (!hostShellStore || !initialSelectedHostThreadId) return;
+    if (initialSelectedHostThreadId === inboxThreadId) return;
+    let active = true;
+    const myGen = selectionGenRef.current;
+    const ensureSelected = async () => {
+      try {
+        if (hostShellStore.getRelayClient().getState() === "idle") {
+          await hostShellStore.connect();
+        }
+        if (!active || selectionGenRef.current !== myGen) return;
+        if (hostShellStore.getSnapshot().activeThreadId !== initialSelectedHostThreadId) {
+          await hostShellStore.selectThread(initialSelectedHostThreadId);
+        }
+      } catch {
+        // Surface connection state via banner.
+      }
+    };
+    void ensureSelected();
+    return () => {
+      active = false;
+    };
+  }, [hostShellStore, initialSelectedHostThreadId, inboxThreadId]);
   const viewingExternalHostThread = Boolean(
     hostShellStore &&
       selectedHostThreadId !== null &&
@@ -718,62 +853,10 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     bindingState.binding?.engineProjectId ||
     hostShellState?.projects[0]?.projectId ||
     null;
-  const launchTargetProject = useMemo(
-    () =>
-      launchTargetProjectId
-        ? (hostShellState?.projects.find((p) => p.projectId === launchTargetProjectId) ?? null)
-        : null,
-    [hostShellState?.projects, launchTargetProjectId],
-  );
-  const launchTrackedFolders = launchTargetProject?.trackedFolders ?? [];
-
-  useEffect(() => {
-    if (!threadPickerOpen || !launchTargetProject) return;
-    const defaultFolders = launchTargetProject.trackedFolders ?? [];
-    setLaunchRepoPaths(
-      defaultFolders.length > 0 && defaultFolders.length <= 8
-        ? defaultFolders.map((f) => f.path)
-        : [],
-    );
-    setLaunchBaseRefDraft((prev) =>
-      prev.trim().length > 0 ? prev : (launchTargetProject.defaultBranch ?? ""),
-    );
-    const cwd = launchTargetProject.workspaceRoot?.trim() ?? "";
-    if (!hostShellStore || !hostShellState?.hostOnline || !cwd) {
-      setLaunchRefs([]);
-      return;
-    }
-    let cancelled = false;
-    void hostShellStore
-      .listVcsRefs(cwd)
-      .then((list) => {
-        if (cancelled) return;
-        setLaunchRefs(list);
-        setLaunchBaseRefDraft((prev) => {
-          if (prev.trim().length > 0) return prev;
-          const preferred =
-            list.find(
-              (r) =>
-                r.kind === "remote" &&
-                launchTargetProject.defaultBranch &&
-                r.name.endsWith(`/${launchTargetProject.defaultBranch}`),
-            ) ??
-            list.find((r) => r.isCurrent) ??
-            list[0];
-          return preferred ? preferred.name : prev;
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setLaunchRefs([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [threadPickerOpen, launchTargetProject, hostShellStore, hostShellState?.hostOnline]);
 
   const presentation = resolveMobileAgentThreadPresentation({
     route,
-    hasStore: store !== null,
+    hasStore: store !== null || viewingExternalHostThread,
     bindingState,
     hasHostShellStore: hostShellStore !== null,
     viewingExternalHostThread,
@@ -782,6 +865,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   const showHostThreadSwitcher = presentation.showHostThreadSwitcher;
   const effectiveDevice = state.device ?? device;
   const hostLabel = effectiveDevice?.label ?? route.hostLabel;
+
   const composerDestinationKey = resolveAgentComposerDestinationKey({
     conversationId: conversation.conversationId,
     bindingId: bindingState.binding?.bindingId ?? null,
@@ -796,7 +880,6 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   storeRef.current = store;
   const hostShellStoreRef = useRef(hostShellStore);
   hostShellStoreRef.current = hostShellStore;
-  const selectionGenRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -814,7 +897,11 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     hostSelectionGen: hostShellStoreRef.current?.getSelectionGeneration(),
   });
 
-  const composerText = getScopedComposerDraft(scopedDrafts, composerDestinationKey).text;
+  const composerText = readContextFencedDraftText(
+    fencedDraftState,
+    effectiveContextFenceKey,
+    composerDestinationKey,
+  );
 
   useEffect(() => {
     setExpandedWorkIds({});
@@ -824,23 +911,66 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     setEditingQueueText("");
   }, [composerDestinationKey]);
 
-  const toolSummary = useMemo(() => summarizeToolActivities(state.toolActivities), [state.toolActivities]);
+  const workLogVm = useMemo(
+    () => buildWorkLogViewModel(state.toolActivities),
+    [state.toolActivities],
+  );
+  const activePlan = useMemo(
+    () =>
+      extractThreadPlanChecklist(
+        viewingExternalHostThread
+          ? hostShellState?.activeThreadProjection
+          : state.nativeProjection,
+        state.toolActivities,
+      ),
+    [
+      viewingExternalHostThread,
+      hostShellState?.activeThreadProjection,
+      state.nativeProjection,
+      state.toolActivities,
+    ],
+  );
   const diffSummary = useMemo(() => summarizeDiffHunks(state.diffHunks), [state.diffHunks]);
   const safeLinkedPrs = useMemo(() => filterSafeLinkedPrs(state.linkedPrs), [state.linkedPrs]);
   const modelChoices = useMemo(() => extractOwnerModelChoices(state), [state]);
-  const composerCaps = useMemo(() => getMobileComposerCapabilities(state), [state]);
+  const toolbarState = useMemo(
+    () =>
+      deriveComposerToolbarState({
+        isOwnerLane,
+        state,
+        hostThreadAligned,
+        hasSwitchableModelChoices: modelChoices.hasSwitchableChoices,
+      }),
+    [isOwnerLane, state, hostThreadAligned, modelChoices.hasSwitchableChoices],
+  );
   const offlineEntries = useMemo(
-    () => mergeOfflineQueuedTurns(viewingExternalHostThread ? [] : localOfflineQueue, state.offlineQueue),
+    () =>
+      mergeOfflineQueuedTurns(
+        viewingExternalHostThread ? [] : localOfflineQueue,
+        state.offlineQueue,
+      ),
     [viewingExternalHostThread, localOfflineQueue, state.offlineQueue],
   );
 
-  const baseTitle = conversation.title || conversation.participantNames.join(", ") || conversation.conversationId;
-  const title = viewingExternalHostThread && activeSwitcherThread ? activeSwitcherThread.title : baseTitle;
+  const baseTitle =
+    conversation.title || conversation.participantNames.join(", ") || conversation.conversationId;
+  const title =
+    viewingExternalHostThread && activeSwitcherThread ? activeSwitcherThread.title : baseTitle;
   const statusLabel = formatRunStateLabel(state.mode, state.runState);
   const lastSeenLabel = formatCompactLastSeen(state.lastSeenAt);
 
   const handleOpenThreadPicker = () => {
+    triggerHaptic("light");
     setThreadPickerOpen(true);
+    if (hostShellStore && hostShellStore.getRelayClient().getState() === "idle") {
+      void hostShellStore.connect().catch(() => undefined);
+    }
+  };
+
+  const handleOpenLaunchSheet = () => {
+    triggerHaptic("light");
+    setThreadPickerOpen(false);
+    setLaunchSheetOpen(true);
     if (hostShellStore && hostShellStore.getRelayClient().getState() === "idle") {
       void hostShellStore.connect().catch(() => undefined);
     }
@@ -885,6 +1015,14 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     }
   };
 
+  const handleLaunchedThread = async (result: LaunchHostThreadResult) => {
+    setLaunchSheetOpen(false);
+    if (result.threadId) {
+      setActiveTab("thread");
+      await handleSelectHostThread(result.threadId);
+    }
+  };
+
   const handleOpenSubagentThread = async (childThreadId: string) => {
     if (!hostShellStore) return;
     const currentThread = viewingExternalHostThread ? selectedHostThreadId : inboxThreadId;
@@ -907,7 +1045,9 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     setActionError(null);
     try {
       if (externalTargetThreadId && hostShellStore) {
-        if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
+        if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) {
+          return;
+        }
         await hostShellStore.loadFullHistory(externalTargetThreadId);
       } else if (store) {
         await store.loadFullHistory();
@@ -925,7 +1065,9 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     setActionError(null);
     try {
       if (externalTargetThreadId && hostShellStore) {
-        if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
+        if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) {
+          return;
+        }
         await hostShellStore.fetchTurnItemBody(activityId, externalTargetThreadId);
       } else if (store) {
         await store.fetchTurnItemBody(activityId);
@@ -941,73 +1083,6 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     setExpandedWorkIds((prev) => ({ ...prev, [activityId]: !prev[activityId] }));
   };
 
-  const handleLaunchNewHostThread = async () => {
-    if (!hostShellStore || !hostShellState || launchingThread) return;
-    const targetProjectId = launchTargetProjectId;
-    if (!targetProjectId) return;
-    const targetProject = launchTargetProject;
-    const targetCwd = targetProject?.workspaceRoot || undefined;
-    const targetProvider =
-      state.modelSelection?.provider ||
-      targetProject?.defaultModelSelection?.provider ||
-      activeSwitcherThread?.modelSelection?.provider ||
-      hostShellState.threads.find((t) => t.projectId === targetProjectId && t.modelSelection?.provider)?.modelSelection?.provider ||
-      hostShellState.threads[0]?.modelSelection?.provider ||
-      undefined;
-    const targetModel =
-      state.modelSelection?.model ||
-      targetProject?.defaultModelSelection?.model ||
-      activeSwitcherThread?.modelSelection?.model ||
-      undefined;
-    const cleanBranch = launchBranchDraft.trim();
-    const cleanBaseRef = launchBaseRefDraft.trim() || targetProject?.defaultBranch?.trim() || "";
-    if (cleanBranch && !cleanBaseRef) {
-      setActionError("Base ref is required to create a new worktree (e.g. origin/main).");
-      return;
-    }
-    const captured = readNavToken();
-    setLaunchingThread(true);
-    setActionError(null);
-    try {
-      const res = await hostShellStore.launchThread({
-        projectId: targetProjectId,
-        ...(targetCwd ? { cwd: targetCwd } : {}),
-        workspaceStrategy: cleanBranch
-          ? {
-              type: "worktree",
-              branch: cleanBranch,
-              baseRef: cleanBaseRef,
-              startFromOrigin: true,
-              ...(launchTrackedFolders.length > 0 && launchRepoPaths.length > 0
-                ? { repositories: launchRepoPaths.map((path) => ({ path })) }
-                : {}),
-            }
-          : { type: "root" },
-        runtimeMode: state.modelSelection?.runtimeMode,
-        ...(targetProvider ? { provider: targetProvider } : {}),
-        ...(targetModel ? { model: targetModel } : {}),
-        autoSelect: false,
-      });
-      if (!canCommitPostActionNavigation(captured, readNavToken())) {
-        return;
-      }
-      setLaunchBranchDraft("");
-      setLaunchBaseRefDraft("");
-      setThreadPickerOpen(false);
-      if (res.threadId) {
-        await handleSelectHostThread(res.threadId);
-      }
-    } catch (err) {
-      if (canCommitPostActionNavigation(captured, readNavToken())) {
-        setActionError(err instanceof Error ? err.message : "Launch failed.");
-      }
-    } finally {
-      if (mountedRef.current) {
-        setLaunchingThread(false);
-      }
-    }
-  };
-
   const handleOpenPr = useCallback(
     (safeUrl: string) => {
       setActionError(null);
@@ -1018,9 +1093,26 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     [onOpenUrl],
   );
 
+  const handleCopyItem = async (itemId: string, text: string) => {
+    try {
+      await Clipboard.setStringAsync(text);
+      triggerHaptic("light");
+      setCopiedItemId(itemId);
+      setTimeout(() => {
+        setCopiedItemId((prev) => (prev === itemId ? null : prev));
+      }, 1400);
+    } catch {
+      // Ignore clipboard failures on headless runtimes.
+    }
+  };
+
   const handleSendPrimary = async () => {
     const submitDestKey = activeDestKeyRef.current;
-    const prepared = prepareScopedComposerSubmission(scopedDrafts, submitDestKey);
+    const alignedDrafts = reconcileContextFencedDrafts(
+      fencedDraftState,
+      effectiveContextFenceKey,
+    ).drafts;
+    const prepared = prepareScopedComposerSubmission(alignedDrafts, submitDestKey);
     if (!prepared || sending) return;
     const targetThreadId = externalTargetThreadId;
     if (
@@ -1041,7 +1133,10 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
       } else {
         await onSubmitTurn(prepared.text);
       }
-      setScopedDrafts((prev) => clearScopedComposerDraft(prev, submitDestKey));
+      setFencedDraftState((prev) =>
+        clearContextFencedDraft(prev, effectiveContextFenceKey, submitDestKey),
+      );
+      triggerHaptic("success");
     } catch (err) {
       if (activeDestKeyRef.current === submitDestKey) {
         setActionError(err instanceof Error ? err.message : "Send failed.");
@@ -1053,8 +1148,12 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
 
   const handleSteer = async () => {
     const submitDestKey = activeDestKeyRef.current;
-    const prepared = prepareScopedComposerSubmission(scopedDrafts, submitDestKey);
-    if (!prepared || sending || !store || !composerCaps.canSteer) return;
+    const alignedDrafts = reconcileContextFencedDrafts(
+      fencedDraftState,
+      effectiveContextFenceKey,
+    ).drafts;
+    const prepared = prepareScopedComposerSubmission(alignedDrafts, submitDestKey);
+    if (!prepared || sending || (!store && !hostShellStore) || !toolbarState.canSteer) return;
     const targetThreadId = externalTargetThreadId;
     if (
       targetThreadId &&
@@ -1068,10 +1167,13 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     try {
       if (targetThreadId && hostShellStore) {
         await hostShellStore.steerTurn(prepared.text, { threadId: targetThreadId });
-      } else {
+      } else if (store) {
         await store.steerTurn(prepared.text);
       }
-      setScopedDrafts((prev) => clearScopedComposerDraft(prev, submitDestKey));
+      setFencedDraftState((prev) =>
+        clearContextFencedDraft(prev, effectiveContextFenceKey, submitDestKey),
+      );
+      triggerHaptic("success");
     } catch (err) {
       if (activeDestKeyRef.current === submitDestKey) {
         setActionError(err instanceof Error ? err.message : "Steer failed.");
@@ -1082,7 +1184,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   };
 
   const handleInterrupt = async () => {
-    if (!store || !composerCaps.canInterrupt) return;
+    if ((!store && !hostShellStore) || !toolbarState.canInterrupt) return;
     if (
       externalTargetThreadId &&
       hostShellStore &&
@@ -1094,7 +1196,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     try {
       if (externalTargetThreadId && hostShellStore) {
         await hostShellStore.interruptTurn(externalTargetThreadId);
-      } else {
+      } else if (store) {
         await store.interruptTurn();
       }
     } catch (err) {
@@ -1103,7 +1205,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   };
 
   const handleCancelHostQueued = async (queueId: string) => {
-    if (!store) return;
+    if (!store && !hostShellStore) return;
     if (
       externalTargetThreadId &&
       hostShellStore &&
@@ -1115,7 +1217,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     try {
       if (externalTargetThreadId && hostShellStore) {
         await hostShellStore.cancelQueuedTurn(queueId, externalTargetThreadId);
-      } else {
+      } else if (store) {
         await store.cancelQueuedTurn(queueId);
       }
       if (editingQueueId === queueId) {
@@ -1129,7 +1231,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
 
   const handleSaveHostQueuedEdit = async (queueId: string) => {
     const clean = editingQueueText.trim();
-    if (!store || !clean) return;
+    if ((!store && !hostShellStore) || !clean) return;
     if (
       externalTargetThreadId &&
       hostShellStore &&
@@ -1141,7 +1243,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     try {
       if (externalTargetThreadId && hostShellStore) {
         await hostShellStore.editQueuedTurn(queueId, clean, externalTargetThreadId);
-      } else {
+      } else if (store) {
         await store.editQueuedTurn(queueId, clean);
       }
       setEditingQueueId(null);
@@ -1152,7 +1254,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   };
 
   const handlePromoteHostQueued = async (queueId: string) => {
-    if (!store || !state.activeRunId) return;
+    if ((!store && !hostShellStore) || !state.activeRunId) return;
     if (
       externalTargetThreadId &&
       hostShellStore &&
@@ -1167,7 +1269,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
           threadId: externalTargetThreadId,
           targetRunId: state.activeRunId,
         });
-      } else {
+      } else if (store) {
         await store.promoteQueuedTurnToSteer(queueId, { targetRunId: state.activeRunId });
       }
     } catch (err) {
@@ -1176,10 +1278,15 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   };
 
   const handleTogglePrWatch = async (
-    pr: { readonly host?: string; readonly repository: string; readonly number: number; readonly safeUrl: string },
+    pr: {
+      readonly host?: string;
+      readonly repository: string;
+      readonly number: number;
+      readonly safeUrl: string;
+    },
     watching: boolean,
   ) => {
-    if (!store || state.mode !== "live_owner" || !hostThreadAligned) return;
+    if ((!store && !hostShellStore) || state.mode !== "live_owner" || !hostThreadAligned) return;
     setActionError(null);
     try {
       const prInput = {
@@ -1189,9 +1296,13 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
         url: pr.safeUrl,
       };
       if (externalTargetThreadId && hostShellStore) {
-        if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
-        await hostShellStore.setPullRequestWatch(prInput, watching, { threadId: externalTargetThreadId });
-      } else {
+        if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) {
+          return;
+        }
+        await hostShellStore.setPullRequestWatch(prInput, watching, {
+          threadId: externalTargetThreadId,
+        });
+      } else if (store) {
         await store.setPullRequestWatch(prInput, watching);
       }
     } catch (err) {
@@ -1215,7 +1326,10 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
       if (action === "fork") {
         const sourceId = externalTargetThreadId ?? inboxThreadId;
         if (hostShellStore && sourceId) {
-          const forked = await hostShellStore.forkThread({ sourceThreadId: sourceId, autoSelect: false });
+          const forked = await hostShellStore.forkThread({
+            sourceThreadId: sourceId,
+            autoSelect: false,
+          });
           if (forked.threadId && canCommitPostActionNavigation(captured, readNavToken())) {
             await handleSelectHostThread(forked.threadId);
           }
@@ -1255,7 +1369,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   };
 
   const handleCancelSubagent = async (subagentId: string) => {
-    if (!store) return;
+    if (!store && !hostShellStore) return;
     if (
       externalTargetThreadId &&
       hostShellStore &&
@@ -1267,7 +1381,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     try {
       if (externalTargetThreadId && hostShellStore) {
         await hostShellStore.cancelSubagent(subagentId, { threadId: externalTargetThreadId });
-      } else {
+      } else if (store) {
         await store.cancelSubagent(subagentId);
       }
     } catch (err) {
@@ -1280,7 +1394,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     readonly model?: string;
     readonly runtimeMode?: RuntimeMode;
   }) => {
-    if (!store) return;
+    if (!store && !hostShellStore) return;
     if (
       externalTargetThreadId &&
       hostShellStore &&
@@ -1294,29 +1408,35 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     try {
       if (externalTargetThreadId && hostShellStore) {
         await hostShellStore.switchProvider(next, externalTargetThreadId);
-      } else {
+      } else if (store) {
         await store.switchProvider(next);
       }
+      triggerHaptic("selection");
       setModelPickerOpen(false);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Switch failed.");
     }
   };
 
-  const toggleDiffFile = (filePath: string) => {
-    setExpandedDiffPaths((prev) => ({ ...prev, [filePath]: !prev[filePath] }));
-  };
+  const pendingCount =
+    state.pendingApprovals.length + state.pendingUserInputs.length + state.pendingSecrets.length;
 
   return (
     <KeyboardAvoidingView
       style={[styles.root, { backgroundColor: palette.canvas }]}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      behavior="padding"
+      keyboardVerticalOffset={Platform.OS === "ios" ? 90 : 0}
     >
-      {/* Top Bar */}
-      <View style={[styles.topBar, { borderBottomColor: palette.border }]}>
+      {/* Top Thread Header */}
+      <View
+        style={[
+          styles.topBar,
+          { borderBottomColor: palette.hairline, backgroundColor: palette.raised },
+        ]}
+      >
         <Pressable
           accessibilityRole="button"
-          style={[styles.backButton, { borderColor: palette.border }]}
+          style={[styles.iconPillButton, { borderColor: palette.hairline }]}
           onPress={() => {
             if (parentThreadStack.length > 0) {
               void handleBackToParentThread();
@@ -1325,54 +1445,98 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
             }
           }}
         >
+          <AppSymbol name="chevronLeft" size={14} color={palette.ink} />
           <Text style={[styles.backButtonText, { color: palette.ink }]}>
-            {parentThreadStack.length > 0 ? "‹ Parent" : "‹ Direct"}
+            {parentThreadStack.length > 0 ? "Parent" : "Back"}
           </Text>
         </Pressable>
 
-        <Text numberOfLines={1} style={[styles.threadTitle, { color: palette.ink }]}>
-          {title}
-        </Text>
+        <View style={styles.titleBlock}>
+          <Text numberOfLines={1} style={[styles.threadTitle, { color: palette.ink }]}>
+            {title}
+          </Text>
+          {isOwnerLane ? (
+            <View style={styles.statusSubRow}>
+              <View
+                style={[
+                  styles.statusDot,
+                  { backgroundColor: statusDotColor(state.mode, state.runState, palette) },
+                ]}
+              />
+              <Text numberOfLines={1} style={[styles.statusSubText, { color: palette.muted }]}>
+                {hostLabel ? `${statusLabel} · ${hostLabel}` : statusLabel}
+              </Text>
+            </View>
+          ) : null}
+        </View>
 
-        {showHostThreadSwitcher && hostShellStore ? (
-          <Pressable
-            accessibilityRole="button"
-            style={[styles.backButton, { borderColor: palette.border, backgroundColor: palette.subtle }]}
-            onPress={handleOpenThreadPicker}
-          >
-            <Text style={[styles.statusPillText, { color: palette.ink }]}>
-              {switcherThreads.length > 0 ? `Threads ${switcherThreads.length} ▾` : "Threads ▾"}
-            </Text>
-          </Pressable>
-        ) : null}
+        <View style={styles.headerTrailing}>
+          {showHostThreadSwitcher && hostShellStore ? (
+            <>
+              <Pressable
+                testID="thread-switcher-button"
+                accessibilityRole="button"
+                style={[
+                  styles.headerActionBtn,
+                  { borderColor: palette.hairline, backgroundColor: palette.subtle },
+                ]}
+                onPress={handleOpenThreadPicker}
+              >
+                <Text style={[styles.headerActionText, { color: palette.ink }]}>
+                  {switcherThreads.length > 0 ? `Threads ${switcherThreads.length}` : "Threads"}
+                </Text>
+                <AppSymbol name="chevronDown" size={11} color={palette.muted} />
+              </Pressable>
 
-        {isOwnerLane ? (
-          <View style={[styles.statusPill, { backgroundColor: palette.subtle, borderColor: palette.border }]}>
-            <View
-              style={[
-                styles.statusDot,
-                { backgroundColor: statusDotColor(state.mode, state.runState, palette) },
-              ]}
-            />
-            <Text numberOfLines={1} style={[styles.statusPillText, { color: palette.ink }]}>
-              {hostLabel ? `${statusLabel} · ${hostLabel}` : statusLabel}
-            </Text>
-          </View>
-        ) : null}
+              <Pressable
+                testID="thread-launch-button"
+                accessibilityRole="button"
+                accessibilityLabel="Launch host thread"
+                style={[
+                  styles.launchIconBtn,
+                  { backgroundColor: palette.accentSurface, borderColor: palette.hairline },
+                ]}
+                onPress={handleOpenLaunchSheet}
+              >
+                <AppSymbol name="plus" size={15} color={palette.accentInk} />
+              </Pressable>
+            </>
+          ) : null}
+        </View>
       </View>
+
+      {/* Calm Reconnect Banner (Connecting) */}
+      {isOwnerLane && state.mode === "connecting" ? (
+        <View
+          testID="agent-reconnect-banner"
+          style={[
+            styles.calmBanner,
+            { backgroundColor: palette.elevated, borderBottomColor: palette.hairline },
+          ]}
+        >
+          <ActivityIndicator size="small" color={palette.muted} />
+          <Text style={[styles.calmBannerText, { color: palette.secondary }]}>
+            {hostLabel ? `Reconnecting to ${hostLabel}...` : "Reconnecting..."}
+          </Text>
+        </View>
+      ) : null}
 
       {/* Truthful Offline Bound Banner + Queued Turn List + Cancel */}
       {isOwnerLane && state.mode === "offline_bound" ? (
         <View
+          testID="agent-offline-banner"
           style={[
             styles.offlineBanner,
             { backgroundColor: palette.needsYouSurface, borderBottomColor: palette.approvalBorder },
           ]}
         >
           <View style={styles.offlineBannerHeader}>
-            <Text style={[styles.offlineBannerTitle, { color: palette.needsYouInk }]}>
-              {lastSeenLabel ? `Host offline · ${lastSeenLabel}` : "Host offline"}
-            </Text>
+            <View style={styles.promptTitleRow}>
+              <AppSymbol name="warning" size={14} color={palette.needsYouInk} />
+              <Text style={[styles.offlineBannerTitle, { color: palette.needsYouInk }]}>
+                {lastSeenLabel ? `Host offline · ${lastSeenLabel}` : "Host offline"}
+              </Text>
+            </View>
             {offlineEntries.length > 0 ? (
               <Text style={[styles.monoBadgeText, { color: palette.needsYouInk }]}>
                 {offlineEntries.length} queued
@@ -1382,7 +1546,10 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
           {offlineEntries.map((entry) => (
             <View
               key={entry.commandId}
-              style={[styles.queuedRow, { borderColor: palette.approvalBorder, backgroundColor: palette.canvas }]}
+              style={[
+                styles.queuedRow,
+                { borderColor: palette.approvalBorder, backgroundColor: palette.canvas },
+              ]}
             >
               <Text numberOfLines={2} style={[styles.queuedText, { color: palette.ink }]}>
                 {entry.text}
@@ -1404,44 +1571,81 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
 
       {/* Compact Segmented Drawer Tabs (Owner Lane Only) */}
       {isOwnerLane ? (
-        <View style={[styles.segmentedBar, { borderBottomColor: palette.border }]}>
+        <View
+          style={[
+            styles.segmentedBar,
+            { borderBottomColor: palette.hairline, backgroundColor: palette.canvas },
+          ]}
+        >
           {(
             [
-              { id: "thread", label: "Thread" },
               {
-                id: "subagents",
-                label: state.subagents.length > 0 ? `Subagents ${state.subagents.length}` : "Subagents",
+                id: "thread",
+                label: pendingCount > 0 ? `Thread · ${pendingCount}` : "Thread",
               },
               {
                 id: "diffs",
                 label: diffSummary.fileCount > 0 ? `Diffs ${diffSummary.fileCount}` : "Diffs",
               },
               {
+                id: "subagents",
+                label:
+                  state.subagents.length > 0 ? `Agents ${state.subagents.length}` : "Agents",
+              },
+              {
                 id: "prs",
                 label: safeLinkedPrs.length > 0 ? `PRs ${safeLinkedPrs.length}` : "PRs",
               },
             ] as const
-          ).map((tab) => (
-            <Pressable
-              key={tab.id}
-              style={[
-                styles.segmentTab,
-                {
-                  borderColor: palette.border,
-                  backgroundColor: activeTab === tab.id ? palette.selected : palette.canvas,
-                },
-              ]}
-              onPress={() => setActiveTab(tab.id)}
-            >
-              <Text style={[styles.segmentTabText, { color: palette.ink }]}>{tab.label}</Text>
-            </Pressable>
-          ))}
+          ).map((tab) => {
+            const selected = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                testID={`agent-tab-${tab.id}`}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
+                hitSlop={4}
+                style={[
+                  styles.segmentTab,
+                  {
+                    borderColor: selected ? palette.border : "transparent",
+                    backgroundColor: selected ? palette.selected : "transparent",
+                  },
+                ]}
+                onPress={() => {
+                  triggerHaptic("selection");
+                  if (tab.id !== "diffs") {
+                    setFocusedDiffFilePath(null);
+                  }
+                  setActiveTab(tab.id);
+                }}
+              >
+                <Text
+                  style={[
+                    styles.segmentTabText,
+                    { color: selected ? palette.ink : palette.muted },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
       ) : null}
 
       {actionError ? (
-        <View style={[styles.errorBanner, { backgroundColor: palette.dangerSurface, borderBottomColor: palette.danger }]}>
+        <View
+          style={[
+            styles.errorBanner,
+            { backgroundColor: palette.dangerSurface, borderBottomColor: palette.danger },
+          ]}
+        >
           <Text style={[styles.errorLine, { color: palette.dangerInk }]}>{actionError}</Text>
+          <Pressable hitSlop={8} onPress={() => setActionError(null)}>
+            <AppSymbol name="close" size={14} color={palette.dangerInk} />
+          </Pressable>
         </View>
       ) : null}
 
@@ -1452,17 +1656,26 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
         keyboardShouldPersistTaps="handled"
       >
         {!isOwnerLane ? (
-          /* Clean Native Async DM Fallback (Teammate DM / Unbound Agent — Zero Owner Controls) */
+          /* Clean Native Async DM Fallback (Zero Owner Controls) */
           <View style={styles.sectionStack}>
-            {asyncSignals.map((sig) => (
-              <View
-                key={sig.id}
-                style={[styles.messageCard, { borderColor: palette.border, backgroundColor: palette.raised }]}
-              >
-                <Text style={[styles.roleLabel, { color: palette.muted }]}>{sig.author.displayName}</Text>
-                <Text style={[styles.bodyText, { color: palette.ink }]}>{sig.body}</Text>
-              </View>
-            ))}
+            {asyncSignals.length === 0 ? (
+              <EmptyState icon="messages" title={`No messages with ${baseTitle}`} />
+            ) : (
+              asyncSignals.map((sig) => (
+                <View
+                  key={sig.id}
+                  style={[
+                    styles.messageCard,
+                    { borderColor: palette.hairline, backgroundColor: palette.raised },
+                  ]}
+                >
+                  <Text style={[styles.roleLabel, { color: palette.muted }]}>
+                    {sig.author.displayName}
+                  </Text>
+                  <Text style={[styles.bodyText, { color: palette.ink }]}>{sig.body}</Text>
+                </View>
+              ))
+            )}
           </View>
         ) : activeTab === "thread" ? (
           <View style={styles.sectionStack}>
@@ -1472,9 +1685,13 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                 {safeLinkedPrs.map((pr) => (
                   <Pressable
                     key={`${pr.repository}#${pr.number}`}
-                    style={[styles.prChip, { borderColor: palette.border, backgroundColor: palette.subtle }]}
+                    style={[
+                      styles.prChip,
+                      { borderColor: palette.hairline, backgroundColor: palette.raised },
+                    ]}
                     onPress={() => handleOpenPr(pr.safeUrl)}
                   >
+                    <AppSymbol name="gitPullRequest" size={13} color={palette.link} />
                     <Text style={[styles.prChipText, { color: palette.link }]}>
                       {pr.repository}#{pr.number}
                     </Text>
@@ -1493,7 +1710,8 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                   {
                     borderColor: palette.border,
                     backgroundColor: palette.subtle,
-                    opacity: loadingHistory || state.mode !== "live_owner" || !hostThreadAligned ? 0.5 : 1,
+                    opacity:
+                      loadingHistory || state.mode !== "live_owner" || !hostThreadAligned ? 0.5 : 1,
                   },
                 ]}
                 onPress={() => {
@@ -1501,253 +1719,457 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                 }}
               >
                 <Text style={[styles.metaLabel, { color: palette.ink }]}>
-                  {loadingHistory ? "Loading earlier messages…" : "Load earlier messages"}
+                  {loadingHistory ? "Loading earlier messages..." : "Load earlier messages"}
                 </Text>
               </Pressable>
             ) : null}
 
+            {/* Active Plan Checklist */}
+            {activePlan ? <AgentPlanCard plan={activePlan} palette={palette} /> : null}
+
             {/* Live Streaming Transcript */}
-            {state.items.map((item) => (
+            {state.items.length === 0 && workLogVm.total === 0 && pendingCount === 0 ? (
+              <EmptyState icon="agent" title={`Ready on ${hostLabel ?? "host"}`} />
+            ) : null}
+
+            {state.items.map((item) => {
+              const isOwner = item.role === "owner";
+              const speaker = isOwner ? "You" : item.role === "agent" ? title : item.role;
+              return (
+                <View
+                  key={item.itemId}
+                  testID={`thread-item-${item.itemId}`}
+                  style={[
+                    styles.messageCard,
+                    isOwner ? styles.ownerMessageCard : styles.agentMessageCard,
+                    {
+                      borderColor: isOwner ? palette.border : palette.hairline,
+                      backgroundColor: isOwner ? palette.selected : palette.raised,
+                    },
+                  ]}
+                >
+                  <View style={styles.messageHeader}>
+                    <Text
+                      style={[
+                        styles.roleLabel,
+                        { color: isOwner ? palette.accentInk : palette.muted },
+                      ]}
+                    >
+                      {speaker}
+                    </Text>
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() => void handleCopyItem(item.itemId, item.text)}
+                    >
+                      <AppSymbol
+                        name={copiedItemId === item.itemId ? "check" : "copy"}
+                        size={12}
+                        color={copiedItemId === item.itemId ? palette.working : palette.muted}
+                      />
+                    </Pressable>
+                  </View>
+                  <Text selectable style={[styles.bodyText, { color: palette.ink }]}>
+                    {item.text}
+                  </Text>
+                </View>
+              );
+            })}
+
+            {/* Live Streaming Pulse Row */}
+            {state.mode === "live_owner" && state.runState === "working" ? (
               <View
-                key={item.itemId}
+                testID="agent-live-working-row"
                 style={[
-                  styles.messageCard,
-                  {
-                    borderColor: palette.border,
-                    backgroundColor: item.role === "owner" ? palette.selected : palette.raised,
-                  },
+                  styles.streamingRow,
+                  { backgroundColor: palette.workingSurface, borderColor: palette.hairline },
                 ]}
               >
-                <Text style={[styles.roleLabel, { color: palette.muted }]}>
-                  {item.role === "owner" ? "You" : item.role === "agent" ? title : item.role}
+                <ActivityIndicator size="small" color={palette.workingInk} />
+                <Text style={[styles.streamingText, { color: palette.workingInk }]}>
+                  Streaming response...
                 </Text>
-                <Text style={[styles.bodyText, { color: palette.ink }]}>{item.text}</Text>
               </View>
-            ))}
+            ) : null}
 
             {/* Collapsible Work Log / Tool Calls */}
-            {toolSummary.total > 0 ? (
-              <View style={[styles.workLogBox, { borderColor: palette.border, backgroundColor: palette.raised }]}>
-                <Pressable
-                  style={styles.workLogHeader}
-                  onPress={() => setWorkLogExpanded((prev) => !prev)}
-                >
-                  <Text style={[styles.workLogTitle, { color: palette.ink }]}>
-                    {toolSummary.running > 0
-                      ? `Work log · ${toolSummary.total} · ${toolSummary.running} running`
-                      : `Work log · ${toolSummary.total}`}
-                  </Text>
-                  <Text style={[styles.metaLabel, { color: palette.muted }]}>
-                    {workLogExpanded ? "▾" : "▸"}
-                  </Text>
-                </Pressable>
-                {workLogExpanded ? (
-                  <View style={styles.workLogList}>
-                    {state.toolActivities.map((act) => {
-                      const bodyText = act.output ?? act.detail ?? null;
-                      const expandable = Boolean(act.command || bodyText || act.bodyTruncated);
-                      const isExpanded = expandable && Boolean(expandedWorkIds[act.activityId]);
-                      const isLoadingItem = loadingTurnItemId === act.activityId;
-                      return (
-                        <View
-                          key={act.activityId}
-                          style={[styles.workLogItemWrap, { borderTopColor: palette.border }]}
-                        >
-                          <Pressable
-                            disabled={!expandable}
-                            style={styles.workLogItem}
-                            onPress={() => {
-                              if (expandable) toggleWorkItem(act.activityId);
-                            }}
-                          >
-                            {expandable ? (
-                              <Text style={[styles.metaLabel, { color: palette.muted }]}>
-                                {isExpanded ? "▾" : "▸"}
-                              </Text>
-                            ) : null}
-                            <View
-                              style={[
-                                styles.statusDot,
-                                {
-                                  backgroundColor:
-                                    act.status === "running"
-                                      ? palette.working
-                                      : act.status === "failed" || act.status === "denied"
-                                        ? palette.danger
-                                        : palette.muted,
-                                },
-                              ]}
-                            />
-                            <Text style={[styles.monoText, { color: palette.ink }]}>{act.toolKind}</Text>
-                            {act.summary ? (
-                              <Text numberOfLines={2} style={[styles.metaLabel, { color: palette.secondary, flex: 1 }]}>
-                                {act.summary}
-                              </Text>
-                            ) : null}
-                            {typeof act.exitCode === "number" ? (
-                              <Text
-                                style={[
-                                  styles.monoBadgeText,
-                                  { color: act.exitCode === 0 ? palette.workingInk : palette.dangerInk },
-                                ]}
-                              >
-                                exit {act.exitCode}
-                              </Text>
-                            ) : null}
-                          </Pressable>
+            <AgentWorkLog
+              viewModel={workLogVm}
+              expanded={workLogExpanded}
+              expandedItemIds={expandedWorkIds}
+              loadingItemId={loadingTurnItemId}
+              canHydrateBody={state.mode === "live_owner" && hostThreadAligned}
+              palette={palette}
+              onToggleExpanded={() => setWorkLogExpanded((prev) => !prev)}
+              onToggleItem={toggleWorkItem}
+              onLoadFullOutput={(activityId) => void handleLoadTurnItem(activityId)}
+            />
 
-                          {isExpanded ? (
-                            <View style={[styles.workLogDetailBox, { backgroundColor: palette.subtle }]}>
-                              {act.command ? (
-                                <Text style={[styles.monoText, { color: palette.ink }]}>
-                                  $ {act.command}
-                                </Text>
-                              ) : null}
-                              {bodyText ? (
-                                <ScrollView nestedScrollEnabled style={styles.workLogOutputScroll}>
-                                  <Text style={[styles.diffLine, { color: palette.secondary }]}>
-                                    {bodyText}
-                                  </Text>
-                                </ScrollView>
-                              ) : null}
-                              {act.bodyTruncated ? (
-                                <Pressable
-                                  disabled={isLoadingItem || state.mode !== "live_owner" || !hostThreadAligned}
-                                  style={[
-                                    styles.smallCancelButton,
-                                    {
-                                      borderColor: palette.border,
-                                      alignSelf: "flex-start",
-                                      opacity:
-                                        isLoadingItem || state.mode !== "live_owner" || !hostThreadAligned ? 0.5 : 1,
-                                    },
-                                  ]}
-                                  onPress={() => {
-                                    void handleLoadTurnItem(act.activityId);
-                                  }}
-                                >
-                                  <Text style={[styles.smallCancelText, { color: palette.ink }]}>
-                                    {isLoadingItem ? "Loading…" : "Load full output"}
-                                  </Text>
-                                </Pressable>
-                              ) : null}
-                            </View>
+            {/* Quick Diff Preview Pill inside Thread when Diffs Exist */}
+            {diffSummary.fileCount > 0 ? (
+              <Pressable
+                testID="thread-open-diffs-pill"
+                accessibilityRole="button"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setActiveTab("diffs");
+                }}
+                style={[
+                  styles.diffBannerCard,
+                  { backgroundColor: palette.raised, borderColor: palette.hairline },
+                ]}
+              >
+                <View style={styles.promptTitleRow}>
+                  <AppSymbol name="diff" size={15} color={palette.accentInk} />
+                  <Text style={[styles.cardTitle, { color: palette.ink }]}>
+                    {diffSummary.fileCount} {diffSummary.fileCount === 1 ? "file" : "files"} changed
+                  </Text>
+                </View>
+                <View style={styles.diffBannerRight}>
+                  <Text style={[styles.monoBadgeText, { color: palette.workingInk }]}>
+                    +{diffSummary.totalAdded}
+                  </Text>
+                  <Text style={[styles.monoBadgeText, { color: palette.dangerInk }]}>
+                    -{diffSummary.totalRemoved}
+                  </Text>
+                  <AppSymbol name="chevronRight" size={13} color={palette.chevron} />
+                </View>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : activeTab === "diffs" ? (
+          /* Syntax-Highlighted Diff Viewer + Files Sheet */
+          <AgentDiffViewer
+            diffHunks={state.diffHunks}
+            contextFenceKey={`${effectiveContextFenceKey}:${composerDestinationKey}`}
+            palette={palette}
+            initialFocusedFilePath={focusedDiffFilePath}
+          />
+        ) : activeTab === "subagents" ? (
+          /* Active Subagents Tab */
+          <View style={styles.sectionStack}>
+            {state.subagents.length === 0 ? (
+              <EmptyState icon="agent" title="No subagents" />
+            ) : (
+              state.subagents.map((sub) => {
+                const active = sub.state === "working" || sub.state === "waiting";
+                const displayLabel = sub.title ?? sub.role;
+                const childThreadId = sub.childThreadId ?? null;
+                return (
+                  <View
+                    key={sub.subagentId}
+                    testID={`agent-subagent-card-${sub.subagentId}`}
+                    style={[
+                      styles.drawerCard,
+                      { borderColor: palette.hairline, backgroundColor: palette.raised },
+                    ]}
+                  >
+                    <View style={styles.drawerCardRow}>
+                      <View style={styles.promptTitleRow}>
+                        <View
+                          style={[
+                            styles.statusDot,
+                            { backgroundColor: statusDotColor("live_owner", sub.state, palette) },
+                          ]}
+                        />
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.cardTitle, { color: palette.ink }]}
+                          >
+                            {displayLabel}
+                          </Text>
+                          {sub.title && sub.role && sub.title !== sub.role ? (
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.metaLabel, { color: palette.muted }]}
+                            >
+                              {sub.role}
+                            </Text>
                           ) : null}
                         </View>
-                      );
-                    })}
-                  </View>
-                ) : null}
-              </View>
-            ) : null}
-
-            {/* Host-Side Queued Turns */}
-            {state.queuedTurns.length > 0 ? (
-              <View style={styles.sectionStack}>
-                {state.queuedTurns.map((qt) => {
-                  const isEditing = editingQueueId === qt.queueId;
-                  return (
-                    <View
-                      key={qt.queueId}
-                      style={[styles.drawerCard, { borderColor: palette.border, backgroundColor: palette.subtle }]}
-                    >
-                      {isEditing ? (
-                        <View style={styles.sectionStack}>
-                          <TextInput
-                            value={editingQueueText}
-                            onChangeText={setEditingQueueText}
-                            placeholder="Queued turn"
-                            placeholderTextColor={palette.muted}
-                            style={[
-                              styles.inlineTextInput,
-                              { borderColor: palette.border, backgroundColor: palette.canvas, color: palette.ink },
-                            ]}
-                          />
-                          <View style={styles.actionRow}>
-                            <Pressable
-                              disabled={!composerCaps.canCancelHostQueue || editingQueueText.trim().length === 0}
-                              style={[
-                                styles.primaryActionButton,
-                                {
-                                  backgroundColor: palette.accent,
-                                  opacity:
-                                    !composerCaps.canCancelHostQueue || editingQueueText.trim().length === 0
-                                      ? 0.45
-                                      : 1,
-                                },
-                              ]}
-                              onPress={() => {
-                                void handleSaveHostQueuedEdit(qt.queueId);
-                              }}
-                            >
-                              <Text style={[styles.primaryActionText, { color: palette.onAccent }]}>Save</Text>
-                            </Pressable>
-                            <Pressable
-                              style={[styles.smallCancelButton, { borderColor: palette.border }]}
-                              onPress={() => {
-                                setEditingQueueId(null);
-                                setEditingQueueText("");
-                              }}
-                            >
-                              <Text style={[styles.smallCancelText, { color: palette.ink }]}>Cancel</Text>
-                            </Pressable>
-                          </View>
-                        </View>
-                      ) : (
-                        <>
-                          <Text numberOfLines={3} style={[styles.queuedText, { color: palette.ink }]}>
-                            {qt.text}
+                      </View>
+                      <View
+                        style={[
+                          styles.badgePill,
+                          {
+                            backgroundColor:
+                              sub.state === "working"
+                                ? palette.workingSurface
+                                : sub.state === "waiting"
+                                  ? palette.needsYouSurface
+                                  : sub.state === "error"
+                                    ? palette.dangerSurface
+                                    : palette.subtle,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.monoBadgeText,
+                            {
+                              color:
+                                sub.state === "working"
+                                  ? palette.workingInk
+                                  : sub.state === "waiting"
+                                    ? palette.needsYouInk
+                                    : sub.state === "error"
+                                      ? palette.dangerInk
+                                      : palette.ink,
+                            },
+                          ]}
+                        >
+                          {sub.state}
+                        </Text>
+                      </View>
+                    </View>
+                    <View style={styles.actionRow}>
+                      {childThreadId && hostShellStore ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={[
+                            styles.secondaryActionButton,
+                            { borderColor: palette.border, backgroundColor: palette.canvas },
+                          ]}
+                          onPress={() => {
+                            void handleOpenSubagentThread(childThreadId);
+                          }}
+                        >
+                          <Text style={[styles.secondaryActionText, { color: palette.ink }]}>
+                            Open thread
                           </Text>
-                          <View style={styles.actionRow}>
-                            <Pressable
-                              disabled={!composerCaps.canCancelHostQueue}
-                              style={[
-                                styles.smallCancelButton,
-                                { borderColor: palette.border, opacity: composerCaps.canCancelHostQueue ? 1 : 0.45 },
-                              ]}
-                              onPress={() => {
-                                setEditingQueueId(qt.queueId);
-                                setEditingQueueText(qt.text);
-                              }}
-                            >
-                              <Text style={[styles.smallCancelText, { color: palette.ink }]}>Edit</Text>
-                            </Pressable>
-                            {composerCaps.canSteer && state.activeRunId ? (
-                              <Pressable
-                                disabled={!composerCaps.canCancelHostQueue}
-                                style={[
-                                  styles.smallCancelButton,
-                                  { borderColor: palette.border, opacity: composerCaps.canCancelHostQueue ? 1 : 0.45 },
-                                ]}
-                                onPress={() => {
-                                  void handlePromoteHostQueued(qt.queueId);
-                                }}
+                        </Pressable>
+                      ) : null}
+                      {active && state.mode === "live_owner" ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={[
+                            styles.secondaryActionButton,
+                            { borderColor: palette.danger, backgroundColor: palette.dangerSurface },
+                          ]}
+                          onPress={() => {
+                            void handleCancelSubagent(sub.subagentId);
+                          }}
+                        >
+                          <Text style={[styles.secondaryActionText, { color: palette.dangerInk }]}>
+                            Stop
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  </View>
+                );
+              })
+            )}
+          </View>
+        ) : (
+          /* Linked PRs & Changed Files Inspector Tab (https:// only) */
+          <View style={styles.sectionStack}>
+            {(() => {
+              const prModels = buildLinkedPrViewModels(safeLinkedPrs);
+              const fileModels = buildThreadFileQuickSummaries(state.diffHunks);
+              return (
+                <>
+                  {prModels.length === 0 ? (
+                    <EmptyState icon="gitPullRequest" title="No linked pull requests" />
+                  ) : (
+                    prModels.map((item) => {
+                      const { pr } = item;
+                      const stateBg =
+                        item.stateTone === "working"
+                          ? palette.workingSurface
+                          : item.stateTone === "accent"
+                            ? palette.accentSurface
+                            : palette.subtle;
+                      const stateFg =
+                        item.stateTone === "working"
+                          ? palette.workingInk
+                          : item.stateTone === "accent"
+                            ? palette.accentInk
+                            : palette.secondary;
+                      const checksBg =
+                        item.checksTone === "working"
+                          ? palette.workingSurface
+                          : item.checksTone === "danger"
+                            ? palette.dangerSurface
+                            : item.checksTone === "needsYou"
+                              ? palette.needsYouSurface
+                              : palette.subtle;
+                      const checksFg =
+                        item.checksTone === "working"
+                          ? palette.workingInk
+                          : item.checksTone === "danger"
+                            ? palette.dangerInk
+                            : item.checksTone === "needsYou"
+                              ? palette.needsYouInk
+                              : palette.secondary;
+                      return (
+                        <View
+                          key={item.displayRef}
+                          testID={`agent-pr-card-${pr.number}`}
+                          style={[
+                            styles.drawerCard,
+                            { borderColor: palette.hairline, backgroundColor: palette.raised },
+                          ]}
+                        >
+                          <Pressable
+                            accessibilityRole="link"
+                            accessibilityLabel={`Open ${item.displayRef}`}
+                            style={styles.drawerCardRow}
+                            onPress={() => handleOpenPr(item.safeUrl)}
+                          >
+                            <View style={styles.promptTitleRow}>
+                              <AppSymbol
+                                name={pr.state === "merged" ? "gitMerge" : "gitPullRequest"}
+                                size={16}
+                                color={stateFg}
+                              />
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.prChipText, { color: palette.link, flexShrink: 1 }]}
                               >
-                                <Text style={[styles.smallCancelText, { color: palette.ink }]}>Steer</Text>
-                              </Pressable>
+                                {item.displayRef}
+                              </Text>
+                            </View>
+                            <View style={[styles.badgePill, { backgroundColor: stateBg }]}>
+                              <Text style={[styles.monoBadgeText, { color: stateFg }]}>
+                                {item.stateLabel}
+                              </Text>
+                            </View>
+                          </Pressable>
+
+                          <View style={styles.actionRow}>
+                            {item.checksLabel ? (
+                              <View style={[styles.badgePill, { backgroundColor: checksBg }]}>
+                                <Text style={[styles.monoBadgeText, { color: checksFg }]}>
+                                  {item.checksLabel}
+                                </Text>
+                              </View>
                             ) : null}
                             <Pressable
-                              disabled={!composerCaps.canCancelHostQueue}
+                              accessibilityRole="link"
                               style={[
-                                styles.smallCancelButton,
-                                { borderColor: palette.border, opacity: composerCaps.canCancelHostQueue ? 1 : 0.45 },
+                                styles.secondaryActionButton,
+                                { borderColor: palette.border, backgroundColor: palette.canvas },
                               ]}
-                              onPress={() => {
-                                void handleCancelHostQueued(qt.queueId);
-                              }}
+                              onPress={() => handleOpenPr(item.safeUrl)}
                             >
-                              <Text style={[styles.smallCancelText, { color: palette.ink }]}>Cancel</Text>
+                              <AppSymbol name="externalLink" size={14} color={palette.ink} />
+                              <Text style={[styles.secondaryActionText, { color: palette.ink }]}>
+                                Open
+                              </Text>
                             </Pressable>
+                            {item.isOpen && state.mode === "live_owner" && hostThreadAligned ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: Boolean(pr.watching) }}
+                                style={[
+                                  styles.secondaryActionButton,
+                                  {
+                                    borderColor: pr.watching ? palette.accent : palette.border,
+                                    backgroundColor: pr.watching
+                                      ? palette.accentSurface
+                                      : palette.canvas,
+                                  },
+                                ]}
+                                onPress={() => {
+                                  void handleTogglePrWatch({ ...pr, safeUrl: item.safeUrl }, !pr.watching);
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    styles.secondaryActionText,
+                                    { color: pr.watching ? palette.accentInk : palette.ink },
+                                  ]}
+                                >
+                                  {pr.watching ? "Watching" : "Watch"}
+                                </Text>
+                              </Pressable>
+                            ) : null}
                           </View>
-                        </>
-                      )}
-                    </View>
-                  );
-                })}
-              </View>
-            ) : null}
+                        </View>
+                      );
+                    })
+                  )}
 
-            {/* Inline Approval Cards */}
+                  {fileModels.length > 0 ? (
+                    <View
+                      style={[
+                        styles.drawerCard,
+                        { borderColor: palette.hairline, backgroundColor: palette.raised },
+                      ]}
+                    >
+                      <View style={styles.drawerCardRow}>
+                        <View style={styles.promptTitleRow}>
+                          <AppSymbol name="diff" size={15} color={palette.secondary} />
+                          <Text style={[styles.cardTitle, { color: palette.ink }]}>
+                            {`Changed files (${fileModels.length})`}
+                          </Text>
+                        </View>
+                      </View>
+                      {fileModels.map((file) => (
+                        <Pressable
+                          key={file.filePath}
+                          accessibilityRole="button"
+                          onPress={() => {
+                            triggerHaptic("selection");
+                            setFocusedDiffFilePath(file.filePath);
+                            setActiveTab("diffs");
+                          }}
+                          style={[
+                            styles.fileQuickRow,
+                            { borderTopColor: palette.hairline },
+                          ]}
+                        >
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.cardTitle, { color: palette.ink, fontSize: 13 }]}
+                            >
+                              {file.fileName}
+                            </Text>
+                            {file.directory ? (
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.metaLabel, { color: palette.muted }]}
+                              >
+                                {file.directory}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <Text style={[styles.monoBadgeText, { color: palette.workingInk }]}>
+                            {file.isBinary ? "bin" : `+${file.addedLines}`}
+                          </Text>
+                          {!file.isBinary ? (
+                            <Text style={[styles.monoBadgeText, { color: palette.dangerInk }]}>
+                              {`-${file.removedLines}`}
+                            </Text>
+                          ) : null}
+                          <AppSymbol name="chevronRight" size={14} color={palette.muted} />
+                        </Pressable>
+                      ))}
+                    </View>
+                  ) : null}
+                </>
+              );
+            })()}
+          </View>
+        )}
+      </ScrollView>
+
+      {/* Sticky Pending Action Dock (Approvals / User Input / E2EE Secrets, immediately reachable) */}
+      {isOwnerLane && activeTab === "thread" && pendingCount > 0 ? (
+        <View
+          testID="agent-pending-prompt-dock"
+          style={[
+            styles.pendingDock,
+            { backgroundColor: palette.canvas, borderTopColor: palette.hairline },
+          ]}
+        >
+          <ScrollView
+            style={styles.pendingDockScroll}
+            contentContainerStyle={styles.sectionStack}
+            keyboardShouldPersistTaps="handled"
+          >
             {state.pendingApprovals.map((approval) => (
               <MobileApprovalCard
                 key={`${composerDestinationKey}:${approval.requestId}`}
@@ -1756,10 +2178,19 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                 disabled={state.mode !== "live_owner" || !hostThreadAligned}
                 onRespond={(requestId, decision) => {
                   if (externalTargetThreadId && hostShellStore) {
-                    if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) {
+                    if (
+                      !isHostThreadDestinationAligned(
+                        hostShellStore.getSnapshot(),
+                        externalTargetThreadId,
+                      )
+                    ) {
                       return Promise.resolve();
                     }
-                    return hostShellStore.respondApproval(requestId, decision, externalTargetThreadId);
+                    return hostShellStore.respondApproval(
+                      requestId,
+                      decision,
+                      externalTargetThreadId,
+                    );
                   }
                   if (!store) return Promise.resolve();
                   return store.respondApproval(requestId, decision);
@@ -1767,7 +2198,6 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
               />
             ))}
 
-            {/* Inline ask_question Cards */}
             {state.pendingUserInputs.map((userInput) => (
               <MobileUserInputCard
                 key={`${composerDestinationKey}:${userInput.requestId}`}
@@ -1776,10 +2206,19 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                 disabled={state.mode !== "live_owner" || !hostThreadAligned}
                 onRespond={(requestId, answers) => {
                   if (externalTargetThreadId && hostShellStore) {
-                    if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) {
+                    if (
+                      !isHostThreadDestinationAligned(
+                        hostShellStore.getSnapshot(),
+                        externalTargetThreadId,
+                      )
+                    ) {
                       return Promise.resolve();
                     }
-                    return hostShellStore.respondUserInput(requestId, answers, externalTargetThreadId);
+                    return hostShellStore.respondUserInput(
+                      requestId,
+                      answers,
+                      externalTargetThreadId,
+                    );
                   }
                   if (!store) return Promise.resolve();
                   return store.respondUserInput(requestId, answers);
@@ -1787,7 +2226,6 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
               />
             ))}
 
-            {/* Inline E2EE request_secret Cards */}
             {state.pendingSecrets.map((secret) => (
               <MobileSecretRequestCard
                 key={`${composerDestinationKey}:${secret.requestId}`}
@@ -1800,15 +2238,25 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                   if (
                     externalTargetThreadId &&
                     hostShellStore &&
-                    !isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)
+                    !isHostThreadDestinationAligned(
+                      hostShellStore.getSnapshot(),
+                      externalTargetThreadId,
+                    )
                   ) {
                     return Promise.reject(new Error("Thread switch in progress."));
                   }
                   const secretStore =
                     externalTargetThreadId && hostShellStore
                       ? {
-                          respondSecretRequest: (requestId: string, values: Readonly<Record<string, string>>) =>
-                            hostShellStore.respondSecretRequest(requestId, values, externalTargetThreadId),
+                          respondSecretRequest: (
+                            requestId: string,
+                            values: Readonly<Record<string, string>>,
+                          ) =>
+                            hostShellStore.respondSecretRequest(
+                              requestId,
+                              values,
+                              externalTargetThreadId,
+                            ),
                         }
                       : store;
                   if (!secretStore) {
@@ -1825,239 +2273,51 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                 }}
               />
             ))}
-          </View>
-        ) : activeTab === "subagents" ? (
-          /* Active Subagents Tab */
-          <View style={styles.sectionStack}>
-            {state.subagents.map((sub) => {
-              const active = sub.state === "working" || sub.state === "waiting";
-              const displayLabel = sub.title ?? sub.role;
-              const childThreadId = sub.childThreadId ?? null;
-              return (
-                <View
-                  key={sub.subagentId}
-                  style={[styles.drawerCard, { borderColor: palette.border, backgroundColor: palette.raised }]}
-                >
-                  <View style={styles.drawerCardRow}>
-                    <Text style={[styles.cardTitle, { color: palette.ink, flex: 1 }]}>{displayLabel}</Text>
-                    <View style={[styles.badgePill, { backgroundColor: palette.subtle }]}>
-                      <Text style={[styles.monoBadgeText, { color: palette.ink }]}>{sub.state}</Text>
-                    </View>
-                  </View>
-                  <View style={styles.actionRow}>
-                    {childThreadId && hostShellStore ? (
-                      <Pressable
-                        style={[styles.secondaryActionButton, { borderColor: palette.border }]}
-                        onPress={() => {
-                          void handleOpenSubagentThread(childThreadId);
-                        }}
-                      >
-                        <Text style={[styles.secondaryActionText, { color: palette.ink }]}>Open</Text>
-                      </Pressable>
-                    ) : null}
-                    {active && state.mode === "live_owner" ? (
-                      <Pressable
-                        style={[styles.secondaryActionButton, { borderColor: palette.border }]}
-                        onPress={() => {
-                          void handleCancelSubagent(sub.subagentId);
-                        }}
-                      >
-                        <Text style={[styles.secondaryActionText, { color: palette.ink }]}>Cancel</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                </View>
-              );
-            })}
-          </View>
-        ) : activeTab === "diffs" ? (
-          /* Compact Diff Summary Tab */
-          <View style={styles.sectionStack}>
-            {diffSummary.fileCount > 0 ? (
-              <Text style={[styles.monoText, { color: palette.muted }]}>
-                {diffSummary.fileCount} files · +{diffSummary.totalAdded} -{diffSummary.totalRemoved}
-              </Text>
-            ) : null}
-            {diffSummary.files.map((file) => {
-              const isExpanded = Boolean(expandedDiffPaths[file.filePath]);
-              return (
-                <View
-                  key={file.filePath}
-                  style={[styles.drawerCard, { borderColor: palette.border, backgroundColor: palette.raised }]}
-                >
-                  <Pressable style={styles.drawerCardRow} onPress={() => toggleDiffFile(file.filePath)}>
-                    <Text numberOfLines={1} style={[styles.monoText, { color: palette.ink, flex: 1 }]}>
-                      {file.filePath}
-                    </Text>
-                    <Text style={[styles.monoBadgeText, { color: palette.working }]}>+{file.addedLines}</Text>
-                    <Text style={[styles.monoBadgeText, { color: palette.danger }]}>-{file.removedLines}</Text>
-                  </Pressable>
-                  {isExpanded ? (
-                    <View style={[styles.diffCodeBox, { backgroundColor: palette.subtle }]}>
-                      {file.lines.map((line, idx) => (
-                        <Text
-                          key={`${file.filePath}:${idx}`}
-                          style={[
-                            styles.diffLine,
-                            {
-                              color: line.startsWith("+")
-                                ? palette.workingInk
-                                : line.startsWith("-")
-                                  ? palette.dangerInk
-                                  : palette.secondary,
-                            },
-                          ]}
-                        >
-                          {line}
-                        </Text>
-                      ))}
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })}
-          </View>
-        ) : (
-          /* Linked PRs Tab (https:// only) */
-          <View style={styles.sectionStack}>
-            {safeLinkedPrs.map((pr) => (
-              <View
-                key={`${pr.repository}#${pr.number}`}
-                style={[styles.drawerCard, { borderColor: palette.border, backgroundColor: palette.raised }]}
-              >
-                <Pressable style={styles.drawerCardRow} onPress={() => handleOpenPr(pr.safeUrl)}>
-                  <Text style={[styles.prChipText, { color: palette.link, flex: 1 }]}>
-                    {pr.repository}#{pr.number}
-                  </Text>
-                  <View style={[styles.badgePill, { backgroundColor: palette.subtle }]}>
-                    <Text style={[styles.monoBadgeText, { color: palette.ink }]}>{pr.state}</Text>
-                  </View>
-                </Pressable>
-                <View style={styles.actionRow}>
-                  {pr.checksState ? (
-                    <View style={[styles.badgePill, { backgroundColor: palette.subtle }]}>
-                      <Text style={[styles.monoBadgeText, { color: palette.secondary }]}>
-                        CI: {pr.checksState}
-                      </Text>
-                    </View>
-                  ) : null}
-                  {pr.state === "open" && state.mode === "live_owner" && hostThreadAligned ? (
-                    <Pressable
-                      style={[
-                        styles.smallCancelButton,
-                        {
-                          borderColor: pr.watching ? palette.accent : palette.border,
-                          backgroundColor: pr.watching ? palette.selected : palette.canvas,
-                        },
-                      ]}
-                      onPress={() => {
-                        void handleTogglePrWatch(pr, !pr.watching);
-                      }}
-                    >
-                      <Text style={[styles.smallCancelText, { color: palette.ink }]}>
-                        {pr.watching ? "Watching" : "Watch"}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              </View>
-            ))}
-          </View>
-        )}
-      </ScrollView>
-
-      {/* Native Bottom Composer */}
-      <View style={[styles.composerContainer, { borderTopColor: palette.border, backgroundColor: palette.raised }]}>
-        {isOwnerLane && state.modelSelection ? (
-          <View style={styles.modelBarRow}>
-            <Pressable
-              disabled={!modelChoices.hasSwitchableChoices || state.mode !== "live_owner" || !hostThreadAligned}
-              style={[
-                styles.modelTrigger,
-                {
-                  borderColor: palette.border,
-                  backgroundColor: palette.subtle,
-                  opacity:
-                    modelChoices.hasSwitchableChoices && state.mode === "live_owner" && hostThreadAligned ? 1 : 0.75,
-                },
-              ]}
-              onPress={() => setModelPickerOpen(true)}
-            >
-              <Text numberOfLines={1} style={[styles.monoBadgeText, { color: palette.ink }]}>
-                {state.modelSelection.provider} / {state.modelSelection.model} · {state.modelSelection.runtimeMode}
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-
-        <View style={styles.composerInputRow}>
-          <TextInput
-            key={composerDestinationKey}
-            value={composerText}
-            onChangeText={(nextText) =>
-              setScopedDrafts((prev) => setScopedComposerDraftText(prev, composerDestinationKey, nextText))
-            }
-            multiline
-            placeholder="Message"
-            placeholderTextColor={palette.muted}
-            style={[
-              styles.composerInput,
-              { borderColor: palette.border, backgroundColor: palette.canvas, color: palette.ink },
-            ]}
-          />
+          </ScrollView>
         </View>
+      ) : null}
 
-        <View style={styles.composerActionsRow}>
-          {isOwnerLane && composerCaps.canInterrupt && hostThreadAligned ? (
-            <Pressable
-              style={[styles.secondaryActionButton, { borderColor: palette.danger }]}
-              onPress={() => {
-                void handleInterrupt();
-              }}
-            >
-              <Text style={[styles.secondaryActionText, { color: palette.dangerInk }]}>Stop</Text>
-            </Pressable>
-          ) : null}
+      {/* Rich Native Bottom Composer + ComposerToolbar */}
+      <AgentComposer
+        destinationKey={composerDestinationKey}
+        text={composerText}
+        onChangeText={(nextText) =>
+          setFencedDraftState((prev) =>
+            writeContextFencedDraftText(
+              prev,
+              effectiveContextFenceKey,
+              composerDestinationKey,
+              nextText,
+            ),
+          )
+        }
+        toolbar={toolbarState}
+        activeBranch={activeSwitcherThread?.branch ?? null}
+        sending={sending}
+        queuedTurns={state.queuedTurns}
+        activeRunId={state.activeRunId}
+        editingQueueId={editingQueueId}
+        editingQueueText={editingQueueText}
+        onStartEditQueue={(queueId, currentText) => {
+          setEditingQueueId(queueId);
+          setEditingQueueText(currentText);
+        }}
+        onChangeEditQueueText={setEditingQueueText}
+        onSaveEditQueue={(queueId) => void handleSaveHostQueuedEdit(queueId)}
+        onCancelEditQueue={() => {
+          setEditingQueueId(null);
+          setEditingQueueText("");
+        }}
+        onPromoteQueueToSteer={(queueId) => void handlePromoteHostQueued(queueId)}
+        onCancelQueuedTurn={(queueId) => void handleCancelHostQueued(queueId)}
+        onOpenModelPicker={() => setModelPickerOpen(true)}
+        onSendPrimary={() => void handleSendPrimary()}
+        onSteer={() => void handleSteer()}
+        onInterrupt={() => void handleInterrupt()}
+        palette={palette}
+      />
 
-          {isOwnerLane && composerCaps.canSteer ? (
-            <Pressable
-              disabled={sending || !hostThreadAligned || composerText.trim().length === 0}
-              style={[
-                styles.secondaryActionButton,
-                {
-                  borderColor: palette.border,
-                  opacity: sending || !hostThreadAligned || composerText.trim().length === 0 ? 0.45 : 1,
-                },
-              ]}
-              onPress={() => {
-                void handleSteer();
-              }}
-            >
-              <Text style={[styles.secondaryActionText, { color: palette.ink }]}>Steer</Text>
-            </Pressable>
-          ) : null}
-
-          <Pressable
-            disabled={sending || !hostThreadAligned || composerText.trim().length === 0}
-            style={[
-              styles.primaryActionButton,
-              {
-                backgroundColor: palette.accent,
-                opacity: sending || !hostThreadAligned || composerText.trim().length === 0 ? 0.45 : 1,
-              },
-            ]}
-            onPress={() => {
-              void handleSendPrimary();
-            }}
-          >
-            <Text style={[styles.primaryActionText, { color: palette.onAccent }]}>
-              {isOwnerLane ? composerCaps.primaryActionLabel : "Send"}
-            </Text>
-          </Pressable>
-        </View>
-      </View>
-
-      {/* Native 1:Many Host Thread Switcher Modal (Owner Lane & new_thread_placement) */}
+      {/* Native 1:Many Host Thread Switcher Sheet */}
       {showHostThreadSwitcher && hostShellStore ? (
         <Modal
           visible={threadPickerOpen}
@@ -2066,22 +2326,41 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
           onRequestClose={() => setThreadPickerOpen(false)}
         >
           <View style={styles.modalScrim}>
+            <Pressable
+              style={styles.modalBackdrop}
+              onPress={() => setThreadPickerOpen(false)}
+            />
             <View
               style={[
                 styles.modalSheet,
                 { backgroundColor: palette.raised, borderColor: palette.border },
               ]}
             >
+              <View style={styles.handleWrap}>
+                <View style={[styles.handle, { backgroundColor: palette.border }]} />
+              </View>
               <View style={styles.drawerCardRow}>
-                <Text style={[styles.cardTitle, { color: palette.ink }]}>
+                <Text style={[styles.sheetTitle, { color: palette.ink }]}>
                   {hostLabel ? `${hostLabel} threads` : "Host threads"}
                 </Text>
-                <Pressable
-                  style={[styles.secondaryActionButton, { borderColor: palette.border }]}
-                  onPress={() => setThreadPickerOpen(false)}
-                >
-                  <Text style={[styles.secondaryActionText, { color: palette.ink }]}>Close</Text>
-                </Pressable>
+                <View style={styles.headerTrailing}>
+                  <Pressable
+                    testID="switcher-open-launch"
+                    style={[styles.primaryCompactBtn, { backgroundColor: palette.accent }]}
+                    onPress={handleOpenLaunchSheet}
+                  >
+                    <AppSymbol name="plus" size={13} color={palette.onAccent} />
+                    <Text style={[styles.primaryCompactText, { color: palette.onAccent }]}>
+                      Launch
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.closeCircleBtn, { backgroundColor: palette.subtle }]}
+                    onPress={() => setThreadPickerOpen(false)}
+                  >
+                    <AppSymbol name="close" size={14} color={palette.ink} />
+                  </Pressable>
+                </View>
               </View>
 
               <ScrollView contentContainerStyle={styles.sectionStack}>
@@ -2089,7 +2368,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                   style={[
                     styles.drawerCard,
                     {
-                      borderColor: !viewingExternalHostThread ? palette.accent : palette.border,
+                      borderColor: !viewingExternalHostThread ? palette.accent : palette.hairline,
                       backgroundColor: !viewingExternalHostThread ? palette.selected : palette.canvas,
                     },
                   ]}
@@ -2101,12 +2380,19 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                     <View
                       style={[
                         styles.statusDot,
-                        { backgroundColor: statusDotColor(bindingState.mode, bindingState.runState, palette) },
+                        {
+                          backgroundColor: statusDotColor(
+                            bindingState.mode,
+                            bindingState.runState,
+                            palette,
+                          ),
+                        },
                       ]}
                     />
                     <Text numberOfLines={1} style={[styles.cardTitle, { color: palette.ink, flex: 1 }]}>
                       {inboxThreadId
-                        ? (switcherThreads.find((t) => t.threadId === inboxThreadId)?.title ?? baseTitle)
+                        ? (switcherThreads.find((t) => t.threadId === inboxThreadId)?.title ??
+                            baseTitle)
                         : baseTitle}
                     </Text>
                     <View style={[styles.badgePill, { backgroundColor: palette.subtle }]}>
@@ -2120,7 +2406,8 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                 {switcherThreads
                   .filter((t) => t.threadId !== inboxThreadId)
                   .map((thread) => {
-                    const isSelected = viewingExternalHostThread && selectedHostThreadId === thread.threadId;
+                    const isSelected =
+                      viewingExternalHostThread && selectedHostThreadId === thread.threadId;
                     const badge = thread.branch ?? formatMobileHostThreadKindBadge(thread.kind);
                     return (
                       <Pressable
@@ -2128,7 +2415,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                         style={[
                           styles.drawerCard,
                           {
-                            borderColor: isSelected ? palette.accent : palette.border,
+                            borderColor: isSelected ? palette.accent : palette.hairline,
                             backgroundColor: isSelected ? palette.selected : palette.canvas,
                           },
                         ]}
@@ -2149,12 +2436,17 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                               },
                             ]}
                           />
-                          <Text numberOfLines={1} style={[styles.cardTitle, { color: palette.ink, flex: 1 }]}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.cardTitle, { color: palette.ink, flex: 1 }]}
+                          >
                             {thread.title}
                           </Text>
                           {badge ? (
                             <View style={[styles.badgePill, { backgroundColor: palette.subtle }]}>
-                              <Text style={[styles.monoBadgeText, { color: palette.muted }]}>{badge}</Text>
+                              <Text style={[styles.monoBadgeText, { color: palette.muted }]}>
+                                {badge}
+                              </Text>
                             </View>
                           ) : null}
                         </View>
@@ -2195,132 +2487,11 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                         style={[styles.smallCancelButton, { borderColor: palette.border }]}
                         onPress={() => void handleOrganizeActiveThread("archive")}
                       >
-                        <Text style={[styles.smallCancelText, { color: palette.ink }]}>Archive</Text>
+                        <Text style={[styles.smallCancelText, { color: palette.dangerInk }]}>
+                          Archive
+                        </Text>
                       </Pressable>
                     ) : null}
-                  </View>
-                ) : null}
-
-                {hostShellState?.hostOnline && launchTargetProjectId ? (
-                  <View style={styles.sectionStack}>
-                    <TextInput
-                      value={launchBranchDraft}
-                      onChangeText={setLaunchBranchDraft}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      placeholder="Worktree branch (optional)"
-                      placeholderTextColor={palette.muted}
-                      style={[
-                        styles.inlineTextInput,
-                        { borderColor: palette.border, backgroundColor: palette.canvas, color: palette.ink },
-                      ]}
-                    />
-                    {launchBranchDraft.trim().length > 0 ? (
-                      <>
-                        <TextInput
-                          value={launchBaseRefDraft}
-                          onChangeText={setLaunchBaseRefDraft}
-                          autoCapitalize="none"
-                          autoCorrect={false}
-                          placeholder="Base ref (required, e.g. origin/main)"
-                          placeholderTextColor={palette.muted}
-                          style={[
-                            styles.inlineTextInput,
-                            { borderColor: palette.border, backgroundColor: palette.canvas, color: palette.ink },
-                          ]}
-                        />
-                        {launchRefs.length > 0 ? (
-                          <View style={styles.actionRow}>
-                            {launchRefs.slice(0, 4).map((ref) => {
-                              const selected = launchBaseRefDraft.trim() === ref.name;
-                              return (
-                                <Pressable
-                                  key={`${ref.kind}:${ref.name}`}
-                                  style={[
-                                    styles.smallCancelButton,
-                                    {
-                                      borderColor: selected ? palette.accent : palette.border,
-                                      backgroundColor: selected ? palette.accent : palette.canvas,
-                                    },
-                                  ]}
-                                  onPress={() => setLaunchBaseRefDraft(ref.name)}
-                                >
-                                  <Text
-                                    style={[
-                                      styles.smallCancelText,
-                                      { color: selected ? palette.onAccent : palette.ink },
-                                    ]}
-                                  >
-                                    {ref.name}
-                                  </Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
-                        ) : null}
-                        {launchTrackedFolders.length > 0 ? (
-                          <View style={styles.actionRow}>
-                            {launchTrackedFolders.map((folder) => {
-                              const selected = launchRepoPaths.includes(folder.path);
-                              return (
-                                <Pressable
-                                  key={folder.path}
-                                  style={[
-                                    styles.smallCancelButton,
-                                    {
-                                      borderColor: selected ? palette.accent : palette.border,
-                                      backgroundColor: selected ? palette.accent : palette.canvas,
-                                    },
-                                  ]}
-                                  onPress={() =>
-                                    setLaunchRepoPaths((prev) =>
-                                      prev.includes(folder.path)
-                                        ? prev.filter((p) => p !== folder.path)
-                                        : [...prev, folder.path],
-                                    )
-                                  }
-                                >
-                                  <Text
-                                    style={[
-                                      styles.smallCancelText,
-                                      { color: selected ? palette.onAccent : palette.ink },
-                                    ]}
-                                  >
-                                    {folder.name}
-                                  </Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
-                        ) : null}
-                      </>
-                    ) : null}
-                    <Pressable
-                      disabled={
-                        launchingThread ||
-                        (launchBranchDraft.trim().length > 0 &&
-                          !(launchBaseRefDraft.trim() || launchTargetProject?.defaultBranch?.trim()))
-                      }
-                      style={[
-                        styles.primaryActionButton,
-                        {
-                          backgroundColor: palette.accent,
-                          opacity:
-                            launchingThread ||
-                            (launchBranchDraft.trim().length > 0 &&
-                              !(launchBaseRefDraft.trim() || launchTargetProject?.defaultBranch?.trim()))
-                              ? 0.5
-                              : 1,
-                        },
-                      ]}
-                      onPress={() => {
-                        void handleLaunchNewHostThread();
-                      }}
-                    >
-                      <Text style={[styles.primaryActionText, { color: palette.onAccent }]}>
-                        {launchingThread ? "Starting…" : launchBranchDraft.trim() ? "New worktree thread" : "New thread"}
-                      </Text>
-                    </Pressable>
                   </View>
                 ) : null}
               </ScrollView>
@@ -2329,7 +2500,22 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
         </Modal>
       ) : null}
 
-      {/* Compact Native Provider / Model / Mode Picker Modal */}
+      {/* Remote Project & Worktree Launch Sheet */}
+      {showHostThreadSwitcher && hostShellStore ? (
+        <LaunchHostThreadSheet
+          visible={launchSheetOpen}
+          hostShellStore={hostShellStore}
+          contextFenceKey={effectiveContextFenceKey}
+          hostLabel={hostLabel}
+          initialProjectId={launchTargetProjectId}
+          initialModelSelection={state.modelSelection}
+          palette={palette}
+          onClose={() => setLaunchSheetOpen(false)}
+          onLaunched={(result) => void handleLaunchedThread(result)}
+        />
+      ) : null}
+
+      {/* Provider / Model / Runtime Mode Picker Sheet */}
       {isOwnerLane ? (
         <Modal
           visible={modelPickerOpen}
@@ -2338,58 +2524,76 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
           onRequestClose={() => setModelPickerOpen(false)}
         >
           <View style={styles.modalScrim}>
+            <Pressable
+              style={styles.modalBackdrop}
+              onPress={() => setModelPickerOpen(false)}
+            />
             <View
+              testID="model-picker-sheet"
               style={[
                 styles.modalSheet,
                 { backgroundColor: palette.raised, borderColor: palette.border },
               ]}
             >
+              <View style={styles.handleWrap}>
+                <View style={[styles.handle, { backgroundColor: palette.border }]} />
+              </View>
               <View style={styles.drawerCardRow}>
-                <Text style={[styles.cardTitle, { color: palette.ink }]}>Model & Mode</Text>
+                <Text style={[styles.sheetTitle, { color: palette.ink }]}>Model & Mode</Text>
                 <Pressable
-                  style={[styles.secondaryActionButton, { borderColor: palette.border }]}
+                  style={[styles.closeCircleBtn, { backgroundColor: palette.subtle }]}
                   onPress={() => setModelPickerOpen(false)}
                 >
-                  <Text style={[styles.secondaryActionText, { color: palette.ink }]}>Close</Text>
+                  <AppSymbol name="close" size={14} color={palette.ink} />
                 </Pressable>
               </View>
 
               <ScrollView contentContainerStyle={styles.sectionStack}>
                 {modelChoices.providers.map((entry) => (
                   <View key={entry.provider} style={styles.sectionStack}>
-                    <Text style={[styles.fieldLabel, { color: palette.muted }]}>{entry.provider}</Text>
+                    <Text style={[styles.fieldLabel, { color: palette.muted }]}>
+                      {entry.provider}
+                    </Text>
                     <View style={styles.optionWrap}>
-                      {(entry.models.length > 0 ? entry.models : [state.modelSelection?.model ?? entry.provider]).map(
-                        (model) => {
-                          const selected =
-                            state.modelSelection?.provider === entry.provider &&
-                            state.modelSelection?.model === model;
-                          return (
-                            <Pressable
-                              key={`${entry.provider}:${model}`}
+                      {(entry.models.length > 0
+                        ? entry.models
+                        : [state.modelSelection?.model ?? entry.provider]
+                      ).map((model) => {
+                        const selected =
+                          state.modelSelection?.provider === entry.provider &&
+                          state.modelSelection?.model === model;
+                        return (
+                          <Pressable
+                            key={`${entry.provider}:${model}`}
+                            style={[
+                              styles.optionChip,
+                              {
+                                borderColor: selected ? palette.accent : palette.border,
+                                backgroundColor: selected ? palette.accentSurface : palette.canvas,
+                              },
+                            ]}
+                            onPress={() => {
+                              void handleSwitchModel({ provider: entry.provider, model });
+                            }}
+                          >
+                            <Text
                               style={[
-                                styles.optionChip,
-                                {
-                                  borderColor: selected ? palette.accent : palette.border,
-                                  backgroundColor: selected ? palette.selected : palette.subtle,
-                                },
+                                styles.optionChipText,
+                                { color: selected ? palette.accentInk : palette.ink },
                               ]}
-                              onPress={() => {
-                                void handleSwitchModel({ provider: entry.provider, model });
-                              }}
                             >
-                              <Text style={[styles.optionChipText, { color: palette.ink }]}>{model}</Text>
-                            </Pressable>
-                          );
-                        },
-                      )}
+                              {model}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
                     </View>
                   </View>
                 ))}
 
                 {modelChoices.runtimeModes.length > 0 ? (
                   <View style={styles.sectionStack}>
-                    <Text style={[styles.fieldLabel, { color: palette.muted }]}>Mode</Text>
+                    <Text style={[styles.fieldLabel, { color: palette.muted }]}>Runtime Mode</Text>
                     <View style={styles.optionWrap}>
                       {modelChoices.runtimeModes.map((mode) => {
                         const selected = state.modelSelection?.runtimeMode === mode;
@@ -2400,14 +2604,21 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                               styles.optionChip,
                               {
                                 borderColor: selected ? palette.accent : palette.border,
-                                backgroundColor: selected ? palette.selected : palette.subtle,
+                                backgroundColor: selected ? palette.accentSurface : palette.canvas,
                               },
                             ]}
                             onPress={() => {
                               void handleSwitchModel({ runtimeMode: mode });
                             }}
                           >
-                            <Text style={[styles.optionChipText, { color: palette.ink }]}>{mode}</Text>
+                            <Text
+                              style={[
+                                styles.optionChipText,
+                                { color: selected ? palette.accentInk : palette.ink },
+                              ]}
+                            >
+                              {formatRuntimeModeShortLabel(mode)}
+                            </Text>
                           </Pressable>
                         );
                       })}
@@ -2428,37 +2639,59 @@ const styles = StyleSheet.create({
   topBar: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  backButton: {
-    minHeight: 44,
-    paddingHorizontal: 12,
-    borderRadius: 8,
-    borderWidth: 1,
-    justifyContent: "center",
-  },
-  backButtonText: { fontSize: 14, fontWeight: "600" },
-  threadTitle: { flex: 1, fontSize: 17, fontWeight: "600" },
-  statusPill: {
+  iconPillButton: {
+    minHeight: 36,
+    paddingHorizontal: 10,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    maxWidth: 170,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
+    gap: 4,
   },
-  statusDot: { width: 8, height: 8, borderRadius: 4 },
-  statusPillText: { fontSize: 12, fontWeight: "600" },
+  backButtonText: { fontSize: 13.5, fontWeight: "600" },
+  titleBlock: { flex: 1, minWidth: 0, gap: 1 },
+  threadTitle: { fontSize: 15.5, fontWeight: "700" },
+  statusSubRow: { flexDirection: "row", alignItems: "center", gap: 5 },
+  statusSubText: { fontSize: 11.5, fontWeight: "500" },
+  statusDot: { width: 7, height: 7, borderRadius: 3.5 },
+  headerTrailing: { flexDirection: "row", alignItems: "center", gap: 6 },
+  headerActionBtn: {
+    minHeight: 34,
+    paddingHorizontal: 9,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  headerActionText: { fontSize: 12.5, fontWeight: "600" },
+  launchIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  calmBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  calmBannerText: { fontSize: 12.5, fontWeight: "500" },
   offlineBanner: {
     paddingHorizontal: 12,
     paddingVertical: 10,
     gap: 8,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   offlineBannerHeader: {
     flexDirection: "row",
@@ -2468,26 +2701,38 @@ const styles = StyleSheet.create({
   offlineBannerTitle: { fontSize: 13, fontWeight: "600" },
   segmentedBar: {
     flexDirection: "row",
-    gap: 6,
+    gap: 4,
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
+    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   segmentTab: {
-    minHeight: 36,
+    minHeight: 32,
     paddingHorizontal: 10,
     borderRadius: 8,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     justifyContent: "center",
   },
-  segmentTabText: { fontSize: 13, fontWeight: "500" },
+  segmentTabText: { fontSize: 12.5, fontWeight: "600" },
   errorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   bodyScroll: { flex: 1 },
-  bodyContent: { padding: 12, gap: 12 },
+  bodyContent: { padding: 12, paddingBottom: 20, gap: 10 },
+  pendingDock: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  pendingDockScroll: {
+    maxHeight: 240,
+  },
   sectionStack: { gap: 10 },
   prChipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   prChip: {
@@ -2496,50 +2741,59 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: 1,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  prChipText: { fontSize: 13, fontWeight: "600", fontFamily: MONO_FONT },
+  prChipText: { fontSize: 12.5, fontWeight: "600", fontFamily: MONO_FONT },
   messageCard: {
     padding: 12,
-    borderRadius: 10,
-    borderWidth: 1,
-    gap: 4,
+    borderRadius: 13,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 5,
   },
-  roleLabel: { fontSize: 12, fontWeight: "600" },
-  bodyText: { fontSize: 15, lineHeight: 21 },
-  workLogBox: { borderRadius: 10, borderWidth: 1, overflow: "hidden" },
-  workLogHeader: {
-    minHeight: 44,
-    paddingHorizontal: 12,
+  ownerMessageCard: {
+    marginLeft: 18,
+  },
+  agentMessageCard: {
+    marginRight: 8,
+  },
+  messageHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-  workLogTitle: { fontSize: 13, fontWeight: "600" },
-  workLogList: { gap: 0 },
-  workLogItemWrap: { borderTopWidth: 1 },
-  workLogItem: {
+  roleLabel: { fontSize: 11.5, fontWeight: "700", letterSpacing: 0.2 },
+  bodyText: { fontSize: 15, lineHeight: 21.5 },
+  streamingRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  workLogDetailBox: {
+  streamingText: { fontSize: 13, fontWeight: "600" },
+  diffBannerCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    gap: 6,
+    paddingVertical: 11,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  workLogOutputScroll: {
-    maxHeight: 200,
+  diffBannerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
   },
   loadHistoryButton: {
     alignSelf: "center",
-    minHeight: 36,
+    minHeight: 34,
     paddingHorizontal: 14,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     justifyContent: "center",
     alignItems: "center",
   },
@@ -2551,23 +2805,30 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 8,
     borderRadius: 8,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   queuedText: { flex: 1, fontSize: 14 },
   smallCancelButton: {
-    minHeight: 36,
+    minHeight: 34,
     paddingHorizontal: 10,
     borderRadius: 8,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     justifyContent: "center",
   },
-  smallCancelText: { fontSize: 13, fontWeight: "500" },
+  smallCancelText: { fontSize: 12.5, fontWeight: "600" },
   promptCard: {
-    padding: 12,
-    borderRadius: 12,
-    borderWidth: 1,
+    padding: 13,
+    borderRadius: 13,
+    borderWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
+  promptTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+  },
+  promptLabel: { fontSize: 13, fontWeight: "700" },
   cardHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -2575,106 +2836,107 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 8,
   },
-  cardTitle: { fontSize: 15, fontWeight: "600" },
+  cardTitle: { fontSize: 14.5, fontWeight: "600" },
   badgePill: {
     paddingHorizontal: 8,
-    paddingVertical: 4,
+    paddingVertical: 3,
     borderRadius: 6,
   },
-  monoBadgeText: { fontSize: 12, fontWeight: "600", fontFamily: MONO_FONT },
-  monoText: { fontSize: 13, fontFamily: MONO_FONT },
+  monoBadgeText: { fontSize: 11.5, fontWeight: "600", fontFamily: MONO_FONT },
   metaLabel: { fontSize: 12 },
-  errorLine: { fontSize: 13, fontWeight: "500" },
+  errorLine: { fontSize: 13, fontWeight: "500", flex: 1 },
   actionRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   primaryActionButton: {
+    flexDirection: "row",
+    gap: 6,
     minHeight: 44,
     paddingHorizontal: 16,
-    borderRadius: 9,
+    borderRadius: 10,
     alignItems: "center",
     justifyContent: "center",
   },
-  primaryActionText: { fontSize: 14, fontWeight: "600" },
+  primaryActionText: { fontSize: 14, fontWeight: "700" },
   secondaryActionButton: {
+    flexDirection: "row",
+    gap: 6,
     minHeight: 44,
     paddingHorizontal: 14,
-    borderRadius: 9,
-    borderWidth: 1,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
   },
   secondaryActionText: { fontSize: 14, fontWeight: "600" },
   optionWrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   optionChip: {
-    minHeight: 40,
+    minHeight: 38,
     paddingHorizontal: 12,
-    borderRadius: 8,
-    borderWidth: 1,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
     justifyContent: "center",
   },
-  optionChipText: { fontSize: 14, fontWeight: "500" },
+  optionChipText: { fontSize: 13.5, fontWeight: "600" },
   inlineInputRow: { flexDirection: "row", alignItems: "center", gap: 8 },
   inlineTextInput: {
     flex: 1,
-    minHeight: 44,
+    minHeight: 42,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: 9,
-    borderWidth: 1,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
     fontSize: 15,
   },
   secretFieldBlock: { gap: 4 },
   fieldLabel: { fontSize: 12, fontWeight: "600" },
-  drawerCard: { padding: 12, borderRadius: 10, borderWidth: 1, gap: 8 },
+  drawerCard: { padding: 12, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, gap: 8 },
   drawerCardRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
   },
-  diffCodeBox: { padding: 8, borderRadius: 8, gap: 2 },
-  diffLine: { fontSize: 12, fontFamily: MONO_FONT },
-  composerContainer: {
-    padding: 12,
-    gap: 8,
-    borderTopWidth: 1,
-  },
-  modelBarRow: { flexDirection: "row", alignItems: "center" },
-  modelTrigger: {
-    minHeight: 36,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    borderWidth: 1,
-    justifyContent: "center",
-  },
-  composerInputRow: { flexDirection: "row", alignItems: "flex-end" },
-  composerInput: {
-    flex: 1,
-    minHeight: 44,
-    maxHeight: 120,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 12,
-    borderWidth: 1,
-    fontSize: 16,
-  },
-  composerActionsRow: {
+  fileQuickRow: {
     flexDirection: "row",
-    justifyContent: "flex-end",
     alignItems: "center",
     gap: 8,
+    minHeight: 44,
+    paddingTop: 8,
+    marginTop: 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   modalScrim: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.55)",
     justifyContent: "flex-end",
   },
+  modalBackdrop: { flex: 1 },
   modalSheet: {
-    maxHeight: "70%",
-    padding: 16,
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
-    borderTopWidth: 1,
+    maxHeight: "74%",
+    paddingHorizontal: 16,
+    paddingBottom: 28,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopWidth: StyleSheet.hairlineWidth,
     gap: 12,
+  },
+  handleWrap: { alignItems: "center", paddingTop: 10 },
+  handle: { width: 36, height: 4, borderRadius: 2 },
+  sheetTitle: { fontSize: 17, fontWeight: "700" },
+  primaryCompactBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minHeight: 32,
+    paddingHorizontal: 11,
+    borderRadius: 9,
+  },
+  primaryCompactText: { fontSize: 12.5, fontWeight: "700" },
+  closeCircleBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });
 

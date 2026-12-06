@@ -63,6 +63,11 @@ export interface CommonSwarmControlKeyNativeModule {
   getNonExtractableP256Key(tag: string): Promise<CommonSwarmControlKeyNativeRecord | null>;
   signP256(tag: string, preimageBase64: string): Promise<string>;
   deleteKey(tag: string): Promise<boolean | void>;
+  verifyEd25519?(
+    publicKeyBase64: string,
+    signatureBase64: string,
+    messageBase64: string,
+  ): Promise<boolean>;
 }
 
 export type OptionalNativeModuleLoader = <T = unknown>(moduleName: string) => T | null;
@@ -496,5 +501,24 @@ export function createNativeControlKeyHandleProvider(
       }
       await resolved.deleteKey(keyHandleRef);
     },
+    ...(typeof resolved.verifyEd25519 === "function"
+      ? {
+          async verifyEd25519(
+            publicKeyBytes: Uint8Array,
+            signatureBytes: Uint8Array,
+            messageBytes: Uint8Array,
+          ): Promise<boolean> {
+            if (publicKeyBytes.byteLength !== 32 || signatureBytes.byteLength !== 64) {
+              return false;
+            }
+            const ok = await resolved.verifyEd25519!(
+              encodeBase64(publicKeyBytes),
+              encodeBase64(signatureBytes),
+              encodeBase64(messageBytes),
+            );
+            return ok === true;
+          },
+        }
+      : {}),
   });
 }

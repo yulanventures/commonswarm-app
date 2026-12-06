@@ -1,3 +1,4 @@
+import CryptoKit
 import ExpoModulesCore
 import Foundation
 import Security
@@ -52,6 +53,33 @@ public final class CommonSwarmControlKeyModule: Module {
 
     AsyncFunction("deleteKey") { (tag: String) -> Bool in
       return try self.deleteKey(tag: tag)
+    }
+
+    Function("getRandomBytes") { (count: Int) -> String in
+      guard count > 0, count <= 65536 else {
+        throw ControlKeyOperationException("Random byte count must be between 1 and 65536.")
+      }
+      var bytes = [UInt8](repeating: 0, count: count)
+      let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+      guard status == errSecSuccess else {
+        throw ControlKeyOperationException("SecRandomCopyBytes failed with OSStatus \(status).")
+      }
+      return Data(bytes).base64EncodedString()
+    }
+
+    AsyncFunction("verifyEd25519") { (publicKeyBase64: String, signatureBase64: String, messageBase64: String) -> Bool in
+      guard let pubData = Data(base64Encoded: publicKeyBase64), pubData.count == 32,
+            let sigData = Data(base64Encoded: signatureBase64), sigData.count == 64,
+            let msgData = Data(base64Encoded: messageBase64)
+      else {
+        return false
+      }
+      do {
+        let pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubData)
+        return pubKey.isValidSignature(sigData, for: msgData)
+      } catch {
+        return false
+      }
     }
   }
 

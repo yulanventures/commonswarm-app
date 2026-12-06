@@ -287,6 +287,7 @@ export class ChunkReassembler {
 
 export interface DelegatedQueueMeta {
   readonly sessionId: string;
+  readonly connectionId?: string;
   readonly verifiedUntilMs: number;
 }
 
@@ -305,7 +306,7 @@ export class BoundedSendQueue {
     readonly delegated?: DelegatedQueueMeta;
   }> = [];
   private queuedBytesCount = 0;
-  private readonly inFlightChunkKeys = new Set<string>();
+  private readonly inFlightChunks = new Map<string, DelegatedQueueMeta | undefined>();
   private unkeyedInFlightChunks = 0;
   readonly maxQueueBytes: number;
   readonly maxUnackedChunks: number;
@@ -324,11 +325,11 @@ export class BoundedSendQueue {
   }
 
   get unackedChunks(): number {
-    return this.inFlightChunkKeys.size + this.unkeyedInFlightChunks;
+    return this.inFlightChunks.size + this.unkeyedInFlightChunks;
   }
 
   hasInFlightChunk(chunkKey: string): boolean {
-    return this.inFlightChunkKeys.has(chunkKey);
+    return this.inFlightChunks.has(chunkKey);
   }
 
   enqueue(frame: string, isChunk = false, chunkKey?: string, delegated?: DelegatedQueueMeta): void {
@@ -351,7 +352,7 @@ export class BoundedSendQueue {
   }
 
   /**
-   * Purge all queued delegated entries matching `predicate` and reclaim their queued byte budget.
+   * Reclaim queued bytes and in-flight window slots for fenced or expired delegated entries.
    */
   purgeDelegated(predicate: (meta: DelegatedQueueMeta) => boolean): number {
     let removed = 0;
@@ -362,6 +363,9 @@ export class BoundedSendQueue {
         this.queuedBytesCount -= item.bytes;
         removed += 1;
       }
+    }
+    for (const [chunkKey, delegated] of this.inFlightChunks) {
+      if (delegated && predicate(delegated)) this.inFlightChunks.delete(chunkKey);
     }
     return removed;
   }
@@ -396,7 +400,7 @@ export class BoundedSendQueue {
       this.queuedBytesCount -= item.bytes;
       if (item.isChunk) {
         if (item.chunkKey !== undefined) {
-          this.inFlightChunkKeys.add(item.chunkKey);
+          this.inFlightChunks.set(item.chunkKey, item.delegated);
         } else {
           this.unkeyedInFlightChunks += 1;
         }
@@ -412,9 +416,10 @@ export class BoundedSendQueue {
    * chunk is currently in-flight — duplicate ACKs from multiple viewers return `false` and
    * never double-release window capacity.
    */
-  ackChunk(chunkKey?: string): boolean {
+  ackChunk(chunkKey?: string, matches?: (meta: DelegatedQueueMeta | undefined) => boolean): boolean {
     if (chunkKey !== undefined) {
-      return this.inFlightChunkKeys.delete(chunkKey);
+      if (matches && !matches(this.inFlightChunks.get(chunkKey))) return false;
+      return this.inFlightChunks.delete(chunkKey);
     }
     if (this.unkeyedInFlightChunks > 0) {
       this.unkeyedInFlightChunks -= 1;
@@ -426,7 +431,7 @@ export class BoundedSendQueue {
   clear(): void {
     this.items.length = 0;
     this.queuedBytesCount = 0;
-    this.inFlightChunkKeys.clear();
+    this.inFlightChunks.clear();
     this.unkeyedInFlightChunks = 0;
   }
 }

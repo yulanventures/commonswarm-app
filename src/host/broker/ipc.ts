@@ -28,6 +28,7 @@ import {
   type TeammateTurnRequest,
   type WakeTurnRequest,
 } from "./broker.js";
+import { parseDelegatedRelaySession } from "./delegated-lead.js";
 import { BrokerCryptoError } from "./crypto.js";
 import { BrokerPolicyError, type HostPolicy, type LocalBindingRecord, type TrustedControlKeyRecord } from "./policy.js";
 
@@ -575,18 +576,31 @@ export class BrokerIpcServer {
           case "upload_dm_image_chunk":
             result = await this.broker.handleDmImageChunk(params.chunk as DmImageChunkInput);
             break;
-          case "open_delegated_lead_session":
+          case "open_delegated_lead_session": {
+            const relay = parseDelegatedRelaySession(params.relay);
+            if (params.relay !== undefined && !relay) {
+              throw new HostBrokerError("delegated_tuple_mismatch", "Invalid delegated relay session.", 403);
+            }
             result = await this.broker.openDelegatedLeadSession({
-              session_id: String(params.session_id ?? ""),
-              grant_id: String(params.grant_id ?? ""),
+              session_id: relay?.session_id ?? String(params.session_id ?? ""),
+              grant_id: relay?.grant_id ?? String(params.grant_id ?? ""),
               key_id: String(params.key_id ?? ""),
-              lead_principal_id: String(params.lead_principal_id ?? ""),
-              workspace_id: String(params.workspace_id ?? ""),
+              lead_principal_id: relay?.lead_principal_id ?? String(params.lead_principal_id ?? ""),
+              workspace_id: relay?.workspace_id ?? String(params.workspace_id ?? ""),
+              ...(relay ? { remote: {
+                relay, fingerprint: String(params.key_fingerprint_sha256 ?? ""), deadlineMs: Number(params.deadline_ms),
+              } } : {}),
             });
             break;
-          case "close_delegated_lead_session":
-            result = { closed: await this.broker.closeDelegatedLeadSession(String(params.session_id ?? "")) };
+          }
+          case "close_delegated_lead_session": {
+            const relay = parseDelegatedRelaySession(params.relay);
+            if (params.relay !== undefined && !relay) {
+              throw new HostBrokerError("delegated_tuple_mismatch", "Invalid delegated relay session.", 403);
+            }
+            result = { closed: await this.broker.closeDelegatedLeadSession(relay?.session_id ?? String(params.session_id ?? ""), relay) };
             break;
+          }
           case "subscribe_delegated_lead_thread":
             result = await this.broker.subscribeDelegatedLeadThread({
               session_id: String(params.session_id ?? ""),
@@ -599,9 +613,16 @@ export class BrokerIpcServer {
               ...(typeof params.after_sequence === "number" ? { after_sequence: params.after_sequence } : {}),
             });
             break;
-          case "dispatch_delegated_lead_command":
-            result = await this.broker.handleDelegatedLeadCommand(params.envelope);
+          case "dispatch_delegated_lead_command": {
+            const relay = parseDelegatedRelaySession(params.relay);
+            if (params.relay !== undefined && !relay) {
+              throw new HostBrokerError("delegated_tuple_mismatch", "Invalid delegated relay session.", 403);
+            }
+            result = await this.broker.handleDelegatedLeadCommand(
+              params.envelope, relay ? { relay, deadlineMs: Number(params.deadline_ms) } : undefined,
+            );
             break;
+          }
           case "revalidate_delegated_lead_sessions":
             result = await this.broker.revalidateActiveDelegatedSessions();
             break;

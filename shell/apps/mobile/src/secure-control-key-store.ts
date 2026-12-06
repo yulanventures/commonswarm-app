@@ -142,6 +142,11 @@ export interface NativeKeyHandleProvider {
     keyId: string,
     keyHandleRef: string,
   ): Promise<void>;
+  verifyEd25519?(
+    publicKeyBytes: Uint8Array,
+    signatureBytes: Uint8Array,
+    messageBytes: Uint8Array,
+  ): Promise<boolean>;
 }
 
 const NATIVE_KEY_HANDLE_SYMBOL = Symbol.for("commonswarm.mobile.nativeKeyHandleRef");
@@ -583,6 +588,26 @@ export function createMobileSessionCryptoProvider(
     return webCryptoSessionProvider;
   }
 
+  const requireRandomSource = (): Crypto => {
+    if (!cryptoObj || typeof cryptoObj.getRandomValues !== "function") {
+      throw new SessionClientError(
+        "invalid_crypto_key",
+        "WebCrypto (crypto.subtle + getRandomValues) is unavailable in this mobile runtime.",
+      );
+    }
+    return cryptoObj;
+  };
+
+  const requireSha256Subtle = (): SubtleCrypto => {
+    if (!cryptoObj || !cryptoObj.subtle || typeof cryptoObj.subtle.digest !== "function") {
+      throw new SessionClientError(
+        "invalid_crypto_key",
+        "WebCrypto (crypto.subtle + getRandomValues) is unavailable in this mobile runtime.",
+      );
+    }
+    return cryptoObj.subtle;
+  };
+
   const requireCrypto = (): Crypto => {
     if (!hasMobileWebCrypto(cryptoObj)) {
       throw new SessionClientError(
@@ -595,13 +620,13 @@ export function createMobileSessionCryptoProvider(
 
   return Object.freeze({
     randomBytes(length: number): Uint8Array<ArrayBuffer> {
-      const c = requireCrypto();
+      const c = requireRandomSource();
       const out = new Uint8Array(new ArrayBuffer(length));
       c.getRandomValues(out);
       return out;
     },
     randomUuid(): string {
-      const c = requireCrypto();
+      const c = requireRandomSource();
       if (typeof c.randomUUID === "function") {
         return c.randomUUID();
       }
@@ -615,8 +640,8 @@ export function createMobileSessionCryptoProvider(
       return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
     },
     async sha256(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
-      const c = requireCrypto();
-      const digest = await c.subtle.digest("SHA-256", toArrayBufferBytes(data));
+      const subtle = requireSha256Subtle();
+      const digest = await subtle.digest("SHA-256", toArrayBufferBytes(data));
       return new Uint8Array(digest);
     },
     async generateOwnerControlKeyP256(
@@ -693,6 +718,17 @@ export function createMobileSessionCryptoProvider(
       messageBytes: Uint8Array,
     ): Promise<boolean> {
       if (publicKeyBytes.byteLength !== 32 || signatureBytes.byteLength !== 64) return false;
+      if (nativeHandleProvider && typeof nativeHandleProvider.verifyEd25519 === "function") {
+        try {
+          return await nativeHandleProvider.verifyEd25519(
+            publicKeyBytes,
+            signatureBytes,
+            messageBytes,
+          );
+        } catch {
+          return false;
+        }
+      }
       const c = requireCrypto();
       try {
         const pubKey = await c.subtle.importKey(
@@ -1897,8 +1933,9 @@ export async function enrollMobileOwnerControlKey(
         createdAt,
       });
       const privateHandle = createNativeKeyHandleCryptoKey(nativeKey.keyHandleRef);
-      const publicKeyHandle = subtle
-        ? await subtle.importKey(
+      const publicKeyHandle =
+        subtle && typeof subtle.importKey === "function"
+          ? await subtle.importKey(
             "raw",
             toArrayBufferBytes(nativeKey.publicKeyRawP256),
             { name: "ECDSA", namedCurve: "P-256" },
