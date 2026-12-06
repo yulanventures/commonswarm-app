@@ -51,6 +51,14 @@ import {
   type TurnItem,
 } from "../../../../packages/session-client/src/index.ts";
 import {
+  IDLE_THREAD_HANDOFF_STATE,
+  reduceThreadHandoffClientState,
+  threadCanStartHandoff,
+  threadHandoffClosesComposer,
+  threadHandoffSendBlockReason,
+  type ThreadHandoffClientState,
+} from "../../../../packages/upstream-orchestration/src/index.ts";
+import {
   Avatar,
   Button,
   Input,
@@ -70,6 +78,15 @@ import { ThreadTimeline } from "./native/ThreadTimeline.tsx";
 import { ThreadDetailsPanel } from "./native/ThreadDetailsPanel.tsx";
 import { InspectorPane } from "./InspectorPane.tsx";
 import { LaunchHostThreadDialog } from "./LaunchHostThreadDialog.tsx";
+import { ThreadHandoffBanner } from "./ThreadHandoffBanner.tsx";
+import { ThreadHandoffDialog } from "./ThreadHandoffDialog.tsx";
+import {
+  createThreadHandoffId,
+  selectHandoffTargetHosts,
+  type HandoffTargetHostOption,
+  type ThreadHandoffCompletion,
+  type ThreadHandoffStartRequest,
+} from "./thread-handoff-model.ts";
 import { ThreadTerminalDrawer, canUseLocalThreadTerminal } from "./ThreadTerminalDrawer.tsx";
 import {
   ApprovalRequestCard,
@@ -116,6 +133,13 @@ export interface AgentThreadViewProps {
   readonly localHostDeviceId?: string | null;
   readonly workspaceId?: string | null;
   readonly pinContext?: (() => PinnedAccountContext | null) | null;
+  /** Optional owner host directory devices for "Continue on another machine" handoff. */
+  readonly peerDevices?: readonly HostDeviceDescriptor[];
+  readonly pinnedHostFingerprints?: Readonly<Record<string, string>>;
+  readonly viewerUserId?: string | null;
+  readonly hostShellStatesByDeviceId?: Readonly<Record<string, HostDeviceShellStoreState | null | undefined>>;
+  readonly onHandoffThread?: ((request: ThreadHandoffStartRequest) => Promise<ThreadHandoffCompletion>) | null;
+  readonly onOpenHandedOffThread?: ((target: { readonly deviceId: string; readonly threadId: string }) => void | Promise<void>) | null;
   /** Rendered cleanly without owner-only controls whenever `mode === "async_fallback"`. */
   readonly asyncFallback: ReactNode;
 }
@@ -358,6 +382,12 @@ export function AgentThreadView({
   localHostDeviceId = null,
   workspaceId = null,
   pinContext = null,
+  peerDevices = [],
+  pinnedHostFingerprints,
+  viewerUserId = null,
+  hostShellStatesByDeviceId,
+  onHandoffThread = null,
+  onOpenHandedOffThread = null,
   asyncFallback,
 }: AgentThreadViewProps) {
   const bindingState = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -371,6 +401,9 @@ export function AgentThreadView({
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [launchDialogOpen, setLaunchDialogOpen] = useState(false);
+  const [handoffDialogOpen, setHandoffDialogOpen] = useState(false);
+  const [handoffState, setHandoffState] = useState<ThreadHandoffClientState>(IDLE_THREAD_HANDOFF_STATE);
+  const [handoffDialogError, setHandoffDialogError] = useState<string | null>(null);
   const [renamingThread, setRenamingThread] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [threadActionBusy, setThreadActionBusy] = useState(false);
@@ -863,6 +896,10 @@ export function AgentThreadView({
       text: string,
       opts?: { readonly attachments?: readonly string[]; readonly runtimeMode?: RuntimeMode },
     ) => {
+      const handoffBlock = threadHandoffSendBlockReason(handoffState);
+      if (handoffBlock !== null) {
+        throw new SessionClientError("invalid_request", handoffBlock, 409);
+      }
       if (externalTargetThreadId && hostShellStore) {
         if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) {
           throw new SessionClientError(
@@ -876,7 +913,7 @@ export function AgentThreadView({
       }
       await bound.send(text, opts);
     },
-    [hostShellStore, externalTargetThreadId, bound],
+    [handoffState, hostShellStore, externalTargetThreadId, bound],
   );
 
   const hostLabel = sanitizeDisplayText(device?.label ?? state.device?.label ?? "Host");
@@ -891,6 +928,111 @@ export function AgentThreadView({
         schedules: hostShellState?.schedules,
       }),
     [state, agent.name, hostLabel, activeSwitcherThread, hostShellState?.projects, hostShellState?.schedules],
+  );
+
+  useEffect(() => {
+    setHandoffState(IDLE_THREAD_HANDOFF_STATE);
+    setHandoffDialogOpen(false);
+    setHandoffDialogError(null);
+  }, [composerDestinationKey]);
+
+  const effectiveSourceDeviceId = (device ?? state.device)?.deviceId ?? bindingState.binding?.deviceId ?? null;
+  const effectiveSourceThreadId = externalTargetThreadId ?? inboxThreadId;
+  const sourceRepoName = useMemo(() => {
+    const root = threadDetails.workspaceRoot ?? threadDetails.worktreePath ?? "";
+    const parts = root.replace(/\\/g, "/").split("/").filter(Boolean);
+    return parts.at(-1) ?? null;
+  }, [threadDetails.workspaceRoot, threadDetails.worktreePath]);
+  const handoffTargetOptions = useMemo(
+    () =>
+      selectHandoffTargetHosts({
+        devices: peerDevices,
+        viewerUserId,
+        sourceDeviceId: effectiveSourceDeviceId,
+        ...(pinnedHostFingerprints ? { pinnedHostFingerprints } : {}),
+        ...(hostShellStatesByDeviceId ? { hostShellStatesByDeviceId } : {}),
+        sourceProjectTitle: threadDetails.projectTitle,
+        sourceRepoName,
+      }),
+    [
+      peerDevices,
+      viewerUserId,
+      effectiveSourceDeviceId,
+      pinnedHostFingerprints,
+      hostShellStatesByDeviceId,
+      threadDetails.projectTitle,
+      sourceRepoName,
+    ],
+  );
+  const handoffClosesComposer = threadHandoffClosesComposer(handoffState);
+  const canContinueOnAnotherMachine = Boolean(
+    isLive &&
+      effectiveSourceDeviceId &&
+      effectiveSourceThreadId &&
+      workspaceId &&
+      threadCanStartHandoff(handoffState) &&
+      onHandoffThread &&
+      handoffTargetOptions.length > 0,
+  );
+
+  const handleConfirmHandoff = useCallback(
+    async (selection: { readonly option: HandoffTargetHostOption; readonly projectId: string | null }) => {
+      if (!effectiveSourceDeviceId || !effectiveSourceThreadId || !workspaceId) return;
+      if (!onHandoffThread) {
+        setHandoffDialogError("Host relay handoff handler is not connected in this session.");
+        return;
+      }
+      const captured = readNavToken();
+      const handoffId = createThreadHandoffId();
+      setHandoffDialogError(null);
+      setHandoffDialogOpen(false);
+      setHandoffState((prev) =>
+        reduceThreadHandoffClientState(prev, {
+          type: "start",
+          handoffId,
+          targetDeviceId: selection.option.deviceId,
+          targetLabel: selection.option.label,
+          stage: "packing",
+        }),
+      );
+      try {
+        const result = await onHandoffThread({
+          handoffId,
+          workspaceId,
+          sourceDeviceId: effectiveSourceDeviceId,
+          sourceThreadId: effectiveSourceThreadId,
+          targetDeviceId: selection.option.deviceId,
+          targetDeviceGeneration: selection.option.deviceGeneration,
+          targetLabel: selection.option.label,
+          targetProjectId: selection.projectId,
+          onStage: (stage) => {
+            if (!canCommitPostActionNavigation(captured, readNavToken())) return;
+            setHandoffState((prev) => reduceThreadHandoffClientState(prev, { type: "stage", handoffId, stage }));
+          },
+        });
+        if (!canCommitPostActionNavigation(captured, readNavToken())) return;
+        setHandoffState((prev) =>
+          reduceThreadHandoffClientState(prev, {
+            type: "succeed",
+            handoffId,
+            targetThreadId: result.targetThreadId,
+            ...(result.worktreePath !== undefined ? { worktreePath: result.worktreePath } : {}),
+            ...(result.branch !== undefined ? { branch: result.branch } : {}),
+          }),
+        );
+      } catch (err) {
+        if (!canCommitPostActionNavigation(captured, readNavToken())) return;
+        const message = err instanceof Error ? sanitizeDisplayText(err.message) : "Could not move thread.";
+        setHandoffState((prev) =>
+          reduceThreadHandoffClientState(prev, {
+            type: "fail",
+            handoffId,
+            lastError: message,
+          }),
+        );
+      }
+    },
+    [effectiveSourceDeviceId, effectiveSourceThreadId, workspaceId, onHandoffThread, readNavToken],
   );
 
   const handleCancelOfflineTurn = useCallback((commandId: string) => {
@@ -1166,6 +1308,17 @@ export function AgentThreadView({
                   {hostShellStore ? (
                     <MenuItem onClick={() => void handleForkActiveThread()}>Fork thread</MenuItem>
                   ) : null}
+                  {canContinueOnAnotherMachine ? (
+                    <MenuItem
+                      data-thread-action-handoff=""
+                      onClick={() => {
+                        setHandoffDialogError(null);
+                        setHandoffDialogOpen(true);
+                      }}
+                    >
+                      Continue on another machine
+                    </MenuItem>
+                  ) : null}
                   <MenuItem onClick={() => void handlePinActiveThread(!(activeSwitcherThread?.pinned ?? false))}>
                     {activeSwitcherThread?.pinned ? "Unpin" : "Pin"}
                   </MenuItem>
@@ -1314,6 +1467,20 @@ export function AgentThreadView({
           </div>
         ) : null}
 
+        <ThreadHandoffBanner
+          handoff={handoffState}
+          onOpenTarget={onOpenHandedOffThread}
+          onRetry={
+            canContinueOnAnotherMachine
+              ? () => {
+                  setHandoffDialogError(null);
+                  setHandoffDialogOpen(true);
+                }
+              : null
+          }
+          onDismiss={() => setHandoffState((prev) => reduceThreadHandoffClientState(prev, { type: "dismiss" }))}
+        />
+
         <div
           ref={scrollerRef}
           data-slot="agent-transcript"
@@ -1429,8 +1596,8 @@ export function AgentThreadView({
           destinationKey={composerDestinationKey}
           agentName={activeSwitcherThread ? sanitizeDisplayText(activeSwitcherThread.title) : agent.name}
           runState={state.runState}
-          isLive={isLive && (legacyComposer || !!native.actions)}
-          isOfflineBound={isOfflineBound && legacyComposer}
+          isLive={isLive && !handoffClosesComposer && (legacyComposer || !!native.actions)}
+          isOfflineBound={isOfflineBound && !handoffClosesComposer && legacyComposer}
           attachmentsAvailable={legacyComposer}
           modelSelection={currentModel}
           device={device ?? state.device}
@@ -1563,12 +1730,17 @@ export function AgentThreadView({
           threadActions={{
             busy: threadActionBusy,
             canFork: Boolean(hostShellStore),
+            canHandoff: canContinueOnAnotherMachine,
             canArchive: viewingExternalHostThread,
             onRename: () => {
               setRenameDraft(activeSwitcherThread?.title ?? agent.name);
               setRenamingThread(true);
             },
             onFork: handleForkActiveThread,
+            onHandoff: () => {
+              setHandoffDialogError(null);
+              setHandoffDialogOpen(true);
+            },
             onTogglePin: () => handlePinActiveThread(!(activeSwitcherThread?.pinned ?? false)),
             onToggleSettle: () => handleSettleActiveThread(!(activeSwitcherThread?.settled ?? false)),
             onArchive: handleArchiveActiveThread,
@@ -1607,6 +1779,16 @@ export function AgentThreadView({
           onLaunched={handleLaunchedHostThread}
         />
       ) : null}
+
+      <ThreadHandoffDialog
+        open={handoffDialogOpen}
+        onOpenChange={setHandoffDialogOpen}
+        options={handoffTargetOptions}
+        submitting={handoffState.state === "departing"}
+        error={handoffDialogError}
+        onOpenPairing={onOpenPairing}
+        onConfirm={handleConfirmHandoff}
+      />
     </div>
   );
 }

@@ -41,6 +41,7 @@ export { NavList, NavRow, NavSection, type NavRowProps } from "./nav.tsx";
 export {
   Dialog,
   DialogClose,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -48,6 +49,7 @@ export {
   DialogTitle,
   DialogTrigger,
 } from "~/components/ui/dialog";
+export { Radio, RadioGroup } from "~/components/ui/radio-group";
 export {
   Menu,
   MenuGroup,

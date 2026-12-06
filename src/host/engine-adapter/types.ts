@@ -63,6 +63,8 @@ export const OWNER_COMMAND_KINDS = [
   "secretRequest.respond",
   "provider.switch",
   "thread.launch",
+  "thread.handoff.pack",
+  "thread.handoff.apply",
   "binding.bind",
   "worktree.create",
   "schedule.upsert",
@@ -86,6 +88,8 @@ export function isOwnerCommandKind(value: unknown): value is OwnerCommandKind {
 export const DEVICE_SCOPED_COMMAND_KINDS: ReadonlySet<OwnerCommandKind> = Object.freeze(
   new Set<OwnerCommandKind>([
     "thread.launch",
+    "thread.handoff.pack",
+    "thread.handoff.apply",
     "binding.bind",
     "worktree.create",
     "orchestration.subscribeThread",
@@ -235,6 +239,8 @@ export interface PendingSecret {
   readonly fields: readonly PendingSecretField[];
   readonly recipientUserId: string;
   readonly createdAt: string;
+  /** Optional dark PQC Slice A single-use attested X-Wing recipient key for per-request forward secrecy. */
+  readonly pqRecipientV2?: import("../broker/secret-reply-v2.js").PendingSecretSingleUseRecipientV2;
 }
 
 export interface HelloAck {

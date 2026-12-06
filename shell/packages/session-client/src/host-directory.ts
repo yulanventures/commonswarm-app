@@ -20,6 +20,7 @@ import {
   isInboundPolicy,
   type AgentThreadBindingDescriptor,
   type HostDeviceDescriptor,
+  type HostDevicePqV2Descriptor,
 } from "./types.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -72,6 +73,44 @@ export function parseHostDeviceRow(raw: unknown): HostDeviceDescriptor | null {
     ? Object.freeze({ ...raw.capabilities })
     : undefined;
 
+  const pqProtocolFloor: 1 | 2 | undefined =
+    raw.pq_protocol_floor === 1 || raw.pq_protocol_floor === 2
+      ? raw.pq_protocol_floor
+      : undefined;
+
+  let pqV2: HostDevicePqV2Descriptor | undefined;
+  const pqSuite = readNonEmptyString(raw.pq_suite);
+  const pqIdentityKeyId = readNonEmptyString(raw.pq_identity_key_id);
+  const pqIdentityMlDsa65Pk = readNonEmptyString(raw.pq_identity_pubkey_ml_dsa_65);
+  const pqKemKeyId = readNonEmptyString(raw.pq_kem_key_id);
+  const pqXwingPk = readNonEmptyString(raw.pq_kem_pubkey_xwing);
+  const pqHybridFp = readNonEmptyString(raw.pq_hybrid_fingerprint_sha384);
+  if (
+    pqSuite === "ed25519+ml-dsa-65" &&
+    pqIdentityKeyId &&
+    pqIdentityMlDsa65Pk &&
+    pqKemKeyId &&
+    pqXwingPk &&
+    pqHybridFp &&
+    /^[0-9a-f]{96}$/i.test(pqHybridFp)
+  ) {
+    pqV2 = Object.freeze({
+      v: 2 as const,
+      suite: "ed25519+ml-dsa-65" as const,
+      identityKeyId: pqIdentityKeyId,
+      identityMlDsa65Pk: pqIdentityMlDsa65Pk,
+      kemKeyId: pqKemKeyId,
+      xwingPk: pqXwingPk,
+      hybridFingerprintSha384: pqHybridFp.toLowerCase(),
+      ...(isRecord(raw.pq_device_attestation_v2)
+        ? { attestationCarrier: Object.freeze({ ...raw.pq_device_attestation_v2 }) }
+        : {}),
+      ...(isRecord(raw.pq_device_public_bundle_v2)
+        ? { devicePublicBundleV2: Object.freeze({ ...raw.pq_device_public_bundle_v2 }) }
+        : {}),
+    });
+  }
+
   return Object.freeze({
     deviceId,
     deviceGeneration,
@@ -84,6 +123,8 @@ export function parseHostDeviceRow(raw: unknown): HostDeviceDescriptor | null {
     lastSeenAt: readNullableString(raw.last_seen_at),
     revokedAt: null,
     ...(capabilities ? { capabilities } : {}),
+    ...(pqProtocolFloor !== undefined ? { pqProtocolFloor } : {}),
+    ...(pqV2 !== undefined ? { pqV2 } : {}),
   });
 }
 

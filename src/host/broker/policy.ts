@@ -33,6 +33,19 @@ import {
   isDelegatedLeadCapability,
   isDelegatedLeadRuntimeMode,
 } from "./crypto.js";
+import {
+  PQ_ED25519_PUBLIC_KEY_BYTES,
+  PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+  PQ_P256_PUBLIC_KEY_BYTES,
+  isPqProtocolFloor,
+  isPqSigSuiteAllowedForRolePolicy,
+  pqComputeHybridKeyFingerprint,
+  pqConstantTimeEqual,
+  pqDecodeBase64Url,
+  pqUtf8Encode,
+  type PqProtocolFloor,
+  type PqSigSuiteV2,
+} from "./pq-crypto.js";
 
 export const DEFAULT_MAX_DM_IMAGE_BYTES = 10_485_760; // 10 MiB
 
@@ -86,6 +99,10 @@ export interface HostPolicy {
   readonly allow_remote_provider_manage: boolean;
   readonly allow_remote_terminal: boolean;
   readonly allow_delegated_lead_orchestration?: boolean;
+  /** Dark PQC Slice C monotonic floor override (1 = legacy compatibility, 2 = hybrid-PQ v2 required). */
+  readonly pq_protocol_floor?: PqProtocolFloor;
+  /** Kept false by default: Delegated Lead v2 production stays disabled until PQ authority path is verified. */
+  readonly allow_delegated_lead_v2_production?: boolean;
   readonly max_dm_image_bytes: number;
   readonly seat_policies: Readonly<Record<string, SeatPolicy>>;
 }
@@ -155,6 +172,17 @@ export function validateLocalBindingRecord(binding: LocalBindingRecord): LocalBi
   };
 }
 
+export interface TrustedHybridKeyPinV2 {
+  readonly v: 2;
+  readonly role: "owner" | "delegated";
+  readonly suite: PqSigSuiteV2;
+  readonly classical_public_key: string;
+  readonly ml_dsa_65_public_key: string;
+  readonly hybrid_fingerprint_sha384: string;
+  readonly hybrid_sas_fingerprint: string;
+  readonly existing_ed25519_owner_profile?: boolean;
+}
+
 export interface TrustedControlKeyRecord {
   readonly key_id: string;
   readonly key_role?: "owner";
@@ -164,6 +192,9 @@ export interface TrustedControlKeyRecord {
   readonly label: string;
   readonly approved_at: string;
   readonly revoked_at?: string | null;
+  readonly protocol_floor?: PqProtocolFloor;
+  readonly legacy_pin?: boolean;
+  readonly pq_v2?: TrustedHybridKeyPinV2;
 }
 
 export interface TrustedDelegatedLeadKeyRecord {
@@ -182,6 +213,139 @@ export interface TrustedDelegatedLeadKeyRecord {
   readonly allowed_workspace_roots: readonly string[];
   readonly approved_at: string;
   readonly revoked_at?: string | null;
+  readonly protocol_floor?: PqProtocolFloor;
+  readonly legacy_pin?: boolean;
+  readonly pq_v2?: TrustedHybridKeyPinV2;
+}
+
+const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
+const HYBRID_SAS_RE = /^[0-9a-f]{4}(?::[0-9a-f]{4}){7}$/;
+
+/**
+ * Synchronously validate the structural invariants of a `TrustedHybridKeyPinV2` tuple.
+ * Rejects wrong role/suite combinations, mismatched classical key, bad ML-DSA-65 length,
+ * and malformed fingerprint/SAS strings.
+ */
+export function validateTrustedHybridKeyPinV2Shape(
+  raw: unknown,
+  expected: {
+    readonly role: "owner" | "delegated";
+    readonly classicalAlgorithm: ControlKeyAlgorithm;
+    readonly classicalPublicKey: string;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+  },
+): TrustedHybridKeyPinV2 {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BrokerPolicyError("invalid_pq_v2_pin", "pq_v2 pin must be an object.", 400);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.v !== 2) {
+    throw new BrokerPolicyError("invalid_pq_v2_pin", "pq_v2 pin must set v=2.", 400);
+  }
+  if (obj.role !== expected.role) {
+    throw new BrokerPolicyError(
+      "invalid_pq_role",
+      `pq_v2 pin role must be "${expected.role}" (got "${String(obj.role)}").`,
+      403,
+    );
+  }
+  const allowExisting =
+    expected.allowExistingEd25519OwnerProfile === true ||
+    (expected.role === "owner" &&
+      expected.classicalAlgorithm === "ed25519" &&
+      obj.existing_ed25519_owner_profile === true);
+  if (!isPqSigSuiteAllowedForRolePolicy(expected.role, obj.suite, { allowExistingEd25519OwnerProfile: allowExisting })) {
+    throw new BrokerPolicyError(
+      "invalid_pq_suite",
+      `Suite "${String(obj.suite)}" is not permitted for role "${expected.role}".`,
+      403,
+    );
+  }
+  const expectedSuite: PqSigSuiteV2 =
+    expected.classicalAlgorithm === "ecdsa-p256" ? "ecdsa-p256+ml-dsa-65" : "ed25519+ml-dsa-65";
+  if (obj.suite !== expectedSuite) {
+    throw new BrokerPolicyError(
+      "invalid_pq_suite",
+      `pq_v2 suite "${obj.suite}" disagrees with classical algorithm "${expected.classicalAlgorithm}".`,
+      400,
+    );
+  }
+  if (obj.classical_public_key !== expected.classicalPublicKey) {
+    throw new BrokerPolicyError(
+      "pq_classical_key_mismatch",
+      "pq_v2 classical_public_key must match the enrolled classical public_key.",
+      400,
+    );
+  }
+  try {
+    pqDecodeBase64Url(obj.classical_public_key, {
+      exactBytes: expected.classicalAlgorithm === "ecdsa-p256" ? PQ_P256_PUBLIC_KEY_BYTES : PQ_ED25519_PUBLIC_KEY_BYTES,
+      fieldName: "classical_public_key",
+    });
+    pqDecodeBase64Url(obj.ml_dsa_65_public_key, {
+      exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+      fieldName: "ml_dsa_65_public_key",
+    });
+  } catch {
+    throw new BrokerPolicyError("invalid_pq_v2_pin", "pq_v2 public key encoding or length is invalid.", 400);
+  }
+  if (typeof obj.hybrid_fingerprint_sha384 !== "string" || !SHA384_HEX_RE.test(obj.hybrid_fingerprint_sha384.toLowerCase())) {
+    throw new BrokerPolicyError("invalid_pq_v2_pin", "hybrid_fingerprint_sha384 must be 96 hex chars.", 400);
+  }
+  if (typeof obj.hybrid_sas_fingerprint !== "string" || !HYBRID_SAS_RE.test(obj.hybrid_sas_fingerprint.toLowerCase())) {
+    throw new BrokerPolicyError("invalid_pq_v2_pin", "hybrid_sas_fingerprint must be 8 colon-separated hex groups.", 400);
+  }
+  return {
+    v: 2,
+    role: expected.role,
+    suite: obj.suite,
+    classical_public_key: expected.classicalPublicKey,
+    ml_dsa_65_public_key: obj.ml_dsa_65_public_key as string,
+    hybrid_fingerprint_sha384: obj.hybrid_fingerprint_sha384.toLowerCase(),
+    hybrid_sas_fingerprint: obj.hybrid_sas_fingerprint.toLowerCase(),
+    ...(obj.existing_ed25519_owner_profile === true ? { existing_ed25519_owner_profile: true } : {}),
+  };
+}
+
+/**
+ * Cryptographically verify a `TrustedHybridKeyPinV2` including recomputing the role-specific
+ * SHA-384 hybrid fingerprint and SAS from raw classical + ML-DSA-65 public key bytes.
+ */
+export async function validateTrustedHybridKeyPinV2(
+  raw: unknown,
+  expected: {
+    readonly role: "owner" | "delegated";
+    readonly classicalAlgorithm: ControlKeyAlgorithm;
+    readonly classicalPublicKey: string;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+  },
+): Promise<TrustedHybridKeyPinV2> {
+  const shaped = validateTrustedHybridKeyPinV2Shape(raw, expected);
+  const classicalBytes = pqDecodeBase64Url(shaped.classical_public_key, {
+    exactBytes: expected.classicalAlgorithm === "ecdsa-p256" ? PQ_P256_PUBLIC_KEY_BYTES : PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "classical_public_key",
+  });
+  const mlDsaBytes = pqDecodeBase64Url(shaped.ml_dsa_65_public_key, {
+    exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+    fieldName: "ml_dsa_65_public_key",
+  });
+  const derived = await pqComputeHybridKeyFingerprint({
+    role: expected.role,
+    suite: shaped.suite,
+    classicalPublicKey: classicalBytes,
+    mlDsa65PublicKey: mlDsaBytes,
+  });
+  if (
+    !pqConstantTimeEqual(pqUtf8Encode(derived.fingerprintSha384), pqUtf8Encode(shaped.hybrid_fingerprint_sha384)) ||
+    !pqConstantTimeEqual(pqUtf8Encode(derived.sasFingerprint), pqUtf8Encode(shaped.hybrid_sas_fingerprint))
+  ) {
+    throw new BrokerPolicyError(
+      "pq_hybrid_fingerprint_mismatch",
+      "pq_v2 hybrid_fingerprint_sha384 or hybrid_sas_fingerprint does not match raw component public keys.",
+      400,
+    );
+  }
+  return shaped;
 }
 
 const DELEGATED_KEY_UUID_RE =
@@ -336,6 +500,28 @@ export function validateTrustedDelegatedLeadKeyInput(
     }
   }
 
+  let validatedPqV2: TrustedHybridKeyPinV2 | undefined;
+  let protocolFloor: PqProtocolFloor | undefined;
+  if (obj.protocol_floor !== undefined) {
+    if (!isPqProtocolFloor(obj.protocol_floor)) {
+      throw new BrokerPolicyError("invalid_delegated_key", "protocol_floor must be 1 or 2.", 400);
+    }
+    protocolFloor = obj.protocol_floor;
+  }
+  if (obj.pq_v2 !== undefined) {
+    validatedPqV2 = validateTrustedHybridKeyPinV2Shape(obj.pq_v2, {
+      role: "delegated",
+      classicalAlgorithm: algorithm,
+      classicalPublicKey: public_key,
+    });
+    if (protocolFloor === 1) {
+      throw new BrokerPolicyError("invalid_delegated_key", "Delegated key with pq_v2 cannot declare protocol_floor=1.", 400);
+    }
+    protocolFloor = 2;
+  } else if (protocolFloor === 2) {
+    throw new BrokerPolicyError("invalid_delegated_key", "Delegated key with protocol_floor=2 requires pq_v2 material.", 400);
+  }
+
   return {
     key_id,
     key_role: "delegated_lead",
@@ -350,6 +536,8 @@ export function validateTrustedDelegatedLeadKeyInput(
     allowed_providers: providers.sort(),
     max_runtime_mode: obj.max_runtime_mode,
     allowed_workspace_roots: roots.sort(),
+    ...(protocolFloor !== undefined ? { protocol_floor: protocolFloor, legacy_pin: protocolFloor === 1 } : {}),
+    ...(validatedPqV2 !== undefined ? { pq_v2: validatedPqV2 } : {}),
   };
 }
 
@@ -424,6 +612,10 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     };
   }
 
+  if (obj.pq_protocol_floor !== undefined && !isPqProtocolFloor(obj.pq_protocol_floor)) {
+    throw new BrokerPolicyError("invalid_policy", "pq_protocol_floor must be 1 or 2.", 400);
+  }
+
   return {
     version: 1,
     max_runtime_mode: obj.max_runtime_mode,
@@ -435,6 +627,8 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     // Interactive PTY terminal remains unconditionally disabled in Phase 0-3.
     allow_remote_terminal: false,
     allow_delegated_lead_orchestration: obj.allow_delegated_lead_orchestration === true,
+    ...(obj.pq_protocol_floor !== undefined ? { pq_protocol_floor: obj.pq_protocol_floor } : {}),
+    ...(obj.allow_delegated_lead_v2_production === true ? { allow_delegated_lead_v2_production: true } : {}),
     max_dm_image_bytes: maxDmImageBytes,
     seat_policies: seatPolicies,
   };

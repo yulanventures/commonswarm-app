@@ -8,6 +8,17 @@
 import { presentsAdminCredential } from "../_shared/admin-credential-boundary.ts";
 import { readBoundedJson } from "../_shared/bounded-json.ts";
 import {
+  type LoadedPqAuthoritySigningKey,
+  type PqAuthorityAttestationV2Carrier,
+  type PqAuthorityRootPin,
+  type PqAuthorityRootPinSet,
+  type PqDsa65Backend,
+  loadPqAuthoritySigningKey,
+  signGrantStatusAuthorityV2Edge,
+  signRelayTicketAuthorityV2Edge,
+  verifyRelayTicketAuthorityV2Edge,
+} from "../_shared/pq-authority.ts";
+import {
   commandAllowedOrigins,
   withCommandCors,
 } from "../command/cors.ts";
@@ -23,6 +34,12 @@ export const HOST_GRANT_STATUS_PREIMAGE_PREFIX =
   "commonswarm-relay-host-grant-status-v1";
 export const DELEGATED_LEAD_RELAY_ENABLED_ENV =
   "SWARM_DELEGATED_LEAD_RELAY_ENABLED";
+export const DELEGATED_LEAD_V2_PRODUCTION_ENABLED_ENV =
+  "SWARM_DELEGATED_LEAD_V2_PRODUCTION_ENABLED";
+export const RELAY_PQ_AUTHORITY_SIGNING_KEY_ENV =
+  "RELAY_PQ_AUTHORITY_SIGNING_KEY";
+export const RELAY_PQ_AUTHORITY_VERIFY_ROOTS_ENV =
+  "RELAY_PQ_AUTHORITY_VERIFY_ROOTS";
 export const RELAY_AUTH_MAX_BODY_BYTES = 16 * 1024;
 export const JWKS_CACHE_CONTROL = "public, max-age=300";
 
@@ -57,6 +74,7 @@ const ED25519_PUBKEY_B64U_RE = /^[A-Za-z0-9_-]{43}$/;
 const ED25519_SIG_B64U_RE = /^[A-Za-z0-9_-]{86}$/;
 const HOST_NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -73,6 +91,7 @@ export interface PublicEcJwk {
 
 export interface RelayJwks {
   keys: PublicEcJwk[];
+  pq_authority_roots?: PqAuthorityRootPin[];
 }
 
 export interface ProducerTicketBinding {
@@ -81,6 +100,13 @@ export interface ProducerTicketBinding {
   workspace_id: string;
   principal_id: string;
   engine_thread_id_sha256: string;
+}
+
+export interface ProducerTicketPeerHost {
+  device_id: string;
+  device_generation: number;
+  identity_pubkey_ed25519: string;
+  workspace_ids?: string[];
 }
 
 export interface ProducerRelayTicketClaims {
@@ -95,6 +121,8 @@ export interface ProducerRelayTicketClaims {
   control_key_epoch: number;
   active_control_key_ids: string[];
   bindings: ProducerTicketBinding[];
+  owner_workspace_ids?: string[];
+  peer_hosts?: ProducerTicketPeerHost[];
   iat: number;
   exp: number;
 }
@@ -142,6 +170,9 @@ export interface DelegatedLeadGrantSnapshot {
   device_generation: number;
   delegated_key_id: string;
   delegated_key_fingerprint_sha256: string;
+  pq_protocol_floor?: 1 | 2;
+  delegated_key_pq_suite?: "ed25519+ml-dsa-65" | null;
+  delegated_key_hybrid_fingerprint_sha384?: string | null;
   capabilities: string[];
   allowed_providers: string[];
   max_runtime_mode: DelegatedLeadRuntimeMode;
@@ -217,6 +248,8 @@ export interface HostProducerContext {
   control_key_epoch: number;
   active_control_key_ids: string[];
   bindings: ProducerTicketBinding[];
+  owner_workspace_ids?: string[];
+  peer_hosts?: ProducerTicketPeerHost[];
 }
 
 export type DelegatedLeadTicketContextResult =
@@ -281,6 +314,7 @@ export interface RelayAuthHandlerDeps {
   store: RelayAuthStore;
   nowMs?: () => number;
   randomUuid?: () => string;
+  pqDsaBackend?: PqDsa65Backend;
 }
 
 export function encodeBase64Url(bytes: Uint8Array): string {
@@ -550,13 +584,53 @@ export async function signRelayTicket(
 }
 
 export type VerifyRelayTicketResult =
-  | { ok: true; kid: string; claims: RelayTicketClaims }
+  | { ok: true; kid: string; claims: RelayTicketClaims; pqAuthorityRootId?: string }
   | { ok: false; reason: string };
+
+export interface VerifyRelayTicketOptions {
+  pqAuthorityPins?: PqAuthorityRootPinSet;
+  pqAuthorityAttestation?: unknown;
+  pqDsaBackend?: PqDsa65Backend;
+}
 
 export async function verifyRelayTicket(
   ticket: string,
   jwks: RelayJwks,
   nowSec = Math.floor(Date.now() / 1000),
+  options?: VerifyRelayTicketOptions,
+): Promise<VerifyRelayTicketResult> {
+  const baseResult = await verifyRelayTicketEs256(ticket, jwks, nowSec);
+  if (!baseResult.ok) return baseResult;
+  if (options?.pqAuthorityPins !== undefined) {
+    if (options.pqAuthorityAttestation === undefined || options.pqAuthorityAttestation === null) {
+      return { ok: false, reason: "missing_pq_authority_signature" };
+    }
+    const pqCheck = await verifyRelayTicketAuthorityV2Edge({
+      ticket_jwt: ticket,
+      expected_iat_sec: baseResult.claims.iat,
+      expected_exp_sec: baseResult.claims.exp,
+      attestation: options.pqAuthorityAttestation,
+      pinnedRoots: options.pqAuthorityPins,
+      pqDsaBackend: options.pqDsaBackend,
+      nowSec,
+    });
+    if (!pqCheck.ok) {
+      return { ok: false, reason: pqCheck.reason };
+    }
+    return {
+      ok: true,
+      kid: baseResult.kid,
+      claims: baseResult.claims,
+      pqAuthorityRootId: pqCheck.rootId,
+    };
+  }
+  return baseResult;
+}
+
+async function verifyRelayTicketEs256(
+  ticket: string,
+  jwks: RelayJwks,
+  nowSec: number,
 ): Promise<VerifyRelayTicketResult> {
   const parts = ticket.split(".");
   if (parts.length !== 3) return { ok: false, reason: "malformed_jwt" };
@@ -674,12 +748,22 @@ export async function verifyRelayTicket(
     if (bindings === null) {
       return { ok: false, reason: "invalid_producer_bindings" };
     }
+    const ownerWorkspaceIds = validateOwnerWorkspaceIds(payload.owner_workspace_ids);
+    if (ownerWorkspaceIds === null) {
+      return { ok: false, reason: "invalid_producer_owner_workspaces" };
+    }
+    const peerHosts = validateProducerPeerHosts(payload.peer_hosts, payload.device_id);
+    if (peerHosts === null) {
+      return { ok: false, reason: "invalid_producer_peer_hosts" };
+    }
     return {
       ok: true,
       kid: header.kid,
       claims: {
         ...(payload as unknown as ProducerRelayTicketClaims),
         bindings,
+        ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
+        ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
       },
     };
   }
@@ -844,6 +928,32 @@ export function validateDelegatedLeadGrantSnapshot(
     roots.push(item);
   }
 
+  let pqFloor: 1 | 2 | undefined;
+  let pqSuite: "ed25519+ml-dsa-65" | undefined;
+  let pqHybridFp: string | undefined;
+  const hasFloor = raw.pq_protocol_floor !== undefined && raw.pq_protocol_floor !== null;
+  const hasSuite = raw.delegated_key_pq_suite !== undefined && raw.delegated_key_pq_suite !== null;
+  const hasHybridFp =
+    raw.delegated_key_hybrid_fingerprint_sha384 !== undefined &&
+    raw.delegated_key_hybrid_fingerprint_sha384 !== null;
+  if (hasFloor) {
+    if (raw.pq_protocol_floor !== 1 && raw.pq_protocol_floor !== 2) return null;
+    pqFloor = raw.pq_protocol_floor;
+  }
+  if (hasSuite || hasHybridFp || pqFloor === 2) {
+    if (raw.delegated_key_pq_suite !== "ed25519+ml-dsa-65") return null;
+    if (
+      typeof raw.delegated_key_hybrid_fingerprint_sha384 !== "string" ||
+      !SHA384_HEX_RE.test(raw.delegated_key_hybrid_fingerprint_sha384)
+    ) {
+      return null;
+    }
+    if (pqFloor === 1) return null;
+    pqFloor = 2;
+    pqSuite = "ed25519+ml-dsa-65";
+    pqHybridFp = raw.delegated_key_hybrid_fingerprint_sha384.toLowerCase();
+  }
+
   return {
     grant_id: raw.grant_id.toLowerCase(),
     grant_epoch: raw.grant_epoch,
@@ -854,6 +964,9 @@ export function validateDelegatedLeadGrantSnapshot(
     device_generation: raw.device_generation,
     delegated_key_id: raw.delegated_key_id.toLowerCase(),
     delegated_key_fingerprint_sha256: raw.delegated_key_fingerprint_sha256.toLowerCase(),
+    ...(pqFloor !== undefined ? { pq_protocol_floor: pqFloor } : {}),
+    ...(pqSuite !== undefined ? { delegated_key_pq_suite: pqSuite } : {}),
+    ...(pqHybridFp !== undefined ? { delegated_key_hybrid_fingerprint_sha384: pqHybridFp } : {}),
     capabilities: [...capsSeen].sort(),
     allowed_providers: providers.sort(),
     max_runtime_mode: raw.max_runtime_mode as DelegatedLeadRuntimeMode,
@@ -964,6 +1077,82 @@ export function validateProducerBindings(raw: unknown): ProducerTicketBinding[] 
   return result;
 }
 
+const MAX_PRODUCER_OWNER_WORKSPACES = 64;
+const MAX_PRODUCER_PEER_HOSTS = 32;
+
+export function validateOwnerWorkspaceIds(raw: unknown): string[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > MAX_PRODUCER_OWNER_WORKSPACES) return null;
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const id of raw) {
+    if (typeof id !== "string" || !UUID_RE.test(id)) return null;
+    const normalized = id.toLowerCase();
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+export function validateProducerPeerHosts(
+  raw: unknown,
+  selfDeviceId?: string,
+): ProducerTicketPeerHost[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > MAX_PRODUCER_PEER_HOSTS) return null;
+  const normalizedSelf = selfDeviceId ? selfDeviceId.toLowerCase() : null;
+  const seen = new Set<string>();
+  const result: ProducerTicketPeerHost[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) return null;
+    const keys = Object.keys(item);
+    for (const key of keys) {
+      if (
+        key !== "device_id" &&
+        key !== "device_generation" &&
+        key !== "identity_pubkey_ed25519" &&
+        key !== "workspace_ids"
+      ) {
+        return null;
+      }
+    }
+    if (
+      typeof item.device_id !== "string" ||
+      !UUID_RE.test(item.device_id) ||
+      !isPositiveSafeInt(item.device_generation) ||
+      typeof item.identity_pubkey_ed25519 !== "string" ||
+      !ED25519_PUBKEY_B64U_RE.test(item.identity_pubkey_ed25519)
+    ) {
+      return null;
+    }
+    const pubBytes = decodeBase64Url(item.identity_pubkey_ed25519);
+    if (pubBytes === null || pubBytes.byteLength !== 32) {
+      return null;
+    }
+    const workspaceIds = validateOwnerWorkspaceIds(item.workspace_ids);
+    if (workspaceIds === null) {
+      return null;
+    }
+    const normalizedDeviceId = item.device_id.toLowerCase();
+    if (seen.has(normalizedDeviceId)) {
+      return null;
+    }
+    seen.add(normalizedDeviceId);
+    if (normalizedSelf !== null && normalizedDeviceId === normalizedSelf) {
+      continue;
+    }
+    result.push({
+      device_id: normalizedDeviceId,
+      device_generation: item.device_generation,
+      identity_pubkey_ed25519: item.identity_pubkey_ed25519,
+      ...(workspaceIds !== undefined ? { workspace_ids: workspaceIds } : {}),
+    });
+  }
+  return result;
+}
+
 function bearerToken(request: Request): string | null {
   const header = request.headers.get("authorization");
   if (header === null) return null;
@@ -1050,6 +1239,9 @@ export function createRelayAuthHandler(
 
   let cachedKeySignature: string | null = null;
   let cachedKeyPromise: Promise<RelayKeyLoadResult> | null = null;
+  type PqAuthorityLoadState = Awaited<ReturnType<typeof loadPqAuthoritySigningKey>>;
+  let cachedPqSignature: string | null = null;
+  let cachedPqPromise: Promise<PqAuthorityLoadState> | null = null;
 
   function resolveKeys(): Promise<RelayKeyLoadResult> {
     const signingJwkRaw = deps.getEnv("RELAY_TICKET_SIGNING_JWK");
@@ -1071,6 +1263,43 @@ export function createRelayAuthHandler(
     return cachedKeyPromise;
   }
 
+  function resolvePqAuthority(): Promise<PqAuthorityLoadState> {
+    const pqSigningRaw = deps.getEnv(RELAY_PQ_AUTHORITY_SIGNING_KEY_ENV);
+    const pqVerifyRaw = deps.getEnv(RELAY_PQ_AUTHORITY_VERIFY_ROOTS_ENV);
+    const signature = JSON.stringify([
+      pqSigningRaw ?? "",
+      pqVerifyRaw ?? "",
+      deps.pqDsaBackend !== undefined ? "1" : "0",
+    ]);
+    if (cachedPqSignature !== signature || cachedPqPromise === null) {
+      cachedPqSignature = signature;
+      cachedPqPromise = loadPqAuthoritySigningKey({
+        signingKeyJson: pqSigningRaw,
+        verifyRootsJson: pqVerifyRaw,
+        pqDsaBackend: deps.pqDsaBackend,
+      });
+    }
+    return cachedPqPromise;
+  }
+
+  async function maybeSignTicketPqAuthority(params: {
+    pqState: PqAuthorityLoadState;
+    ticket: string;
+    iat: number;
+    exp: number;
+  }): Promise<PqAuthorityAttestationV2Carrier | undefined> {
+    if (!params.pqState.ok || !params.pqState.configured || !deps.pqDsaBackend) {
+      return undefined;
+    }
+    return await signRelayTicketAuthorityV2Edge({
+      signing: params.pqState.signing,
+      ticket_jwt: params.ticket,
+      issued_at_sec: params.iat,
+      expires_at_sec: params.exp,
+      pqDsaBackend: deps.pqDsaBackend,
+    });
+  }
+
   async function handleInner(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const subpath = normalizeRelayAuthPath(url.pathname);
@@ -1090,10 +1319,17 @@ export function createRelayAuthHandler(
         return jsonNoStore(405, { error: "method_not_allowed" });
       }
       const keyResult = await resolveKeys();
-      if (!keyResult.ok) {
+      const pqResult = await resolvePqAuthority();
+      if (!keyResult.ok || !pqResult.ok) {
         return jsonNoStore(503, { error: "relay_auth_unconfigured" });
       }
-      return new Response(JSON.stringify(keyResult.keys.jwks), {
+      const jwksBody: RelayJwks = pqResult.configured
+        ? {
+            keys: keyResult.keys.jwks.keys,
+            pq_authority_roots: [...pqResult.verifyRoots],
+          }
+        : keyResult.keys.jwks;
+      return new Response(JSON.stringify(jwksBody), {
         status: 200,
         headers: {
           "content-type": "application/json; charset=utf-8",
@@ -1113,7 +1349,8 @@ export function createRelayAuthHandler(
         return jsonNoStore(405, { error: "method_not_allowed" });
       }
       const keyResult = await resolveKeys();
-      if (!keyResult.ok) {
+      const pqResult = await resolvePqAuthority();
+      if (!keyResult.ok || !pqResult.ok) {
         return jsonNoStore(503, { error: "relay_auth_unconfigured" });
       }
       const parsedBody = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES);
@@ -1205,8 +1442,12 @@ export function createRelayAuthHandler(
       }
 
       const bindings = validateProducerBindings(ctx.bindings);
+      const ownerWorkspaceIds = validateOwnerWorkspaceIds(ctx.owner_workspace_ids);
+      const peerHosts = validateProducerPeerHosts(ctx.peer_hosts, ctx.device_id);
       if (
         bindings === null ||
+        ownerWorkspaceIds === null ||
+        peerHosts === null ||
         !UUID_RE.test(ctx.device_id) ||
         !UUID_RE.test(ctx.owner_user_id) ||
         !isPositiveSafeInt(ctx.device_generation) ||
@@ -1232,13 +1473,22 @@ export function createRelayAuthHandler(
         control_key_epoch: ctx.control_key_epoch,
         active_control_key_ids: activeKeyIds,
         bindings,
+        ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
+        ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
         iat: nowSec,
         exp: ticketExp,
       };
 
       const ticket = await signRelayTicket(claims, keyResult.keys);
+      const pqAuthority = await maybeSignTicketPqAuthority({
+        pqState: pqResult,
+        ticket,
+        iat: claims.iat,
+        exp: claims.exp,
+      });
       return jsonNoStore(200, {
         ticket,
+        ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
         role: "producer",
         device_id: claims.device_id,
         device_generation: claims.device_generation,
@@ -1260,7 +1510,8 @@ export function createRelayAuthHandler(
         return jsonNoStore(403, { error: "delegated_lead_disabled" });
       }
       const keyResult = await resolveKeys();
-      if (!keyResult.ok) {
+      const pqResult = await resolvePqAuthority();
+      if (!keyResult.ok || !pqResult.ok) {
         return jsonNoStore(503, { error: "relay_auth_unconfigured" });
       }
       if (typeof deps.store.getHostDelegatedGrantStatus !== "function") {
@@ -1361,13 +1612,33 @@ export function createRelayAuthHandler(
 
       const checkedAt = new Date(currentMs).toISOString();
       if (!ctx.active) {
+        const reason = typeof ctx.reason === "string" && ctx.reason.length > 0 ? ctx.reason : "inactive";
+        const pqAuthority = pqResult.configured && deps.pqDsaBackend
+          ? await signGrantStatusAuthorityV2Edge({
+              signing: pqResult.signing,
+              issued_at_sec: nowSec,
+              expires_at_sec: nowSec + RELAY_TICKET_TTL_SECONDS,
+              status: {
+                device_id: ctx.device_id.toLowerCase(),
+                device_generation: ctx.device_generation,
+                grant_id: normalizedGrantId,
+                control_key_epoch: ctx.control_key_epoch,
+                active: false,
+                reason,
+                checked_at: checkedAt,
+                request_nonce: body.nonce,
+              },
+              pqDsaBackend: deps.pqDsaBackend,
+            })
+          : undefined;
         return jsonNoStore(200, {
           active: false,
-          reason: typeof ctx.reason === "string" && ctx.reason.length > 0 ? ctx.reason : "inactive",
+          reason,
           device_id: ctx.device_id.toLowerCase(),
           device_generation: ctx.device_generation,
           control_key_epoch: ctx.control_key_epoch,
           checked_at: checkedAt,
+          ...(pqAuthority !== undefined ? { request_nonce: body.nonce, pq_authority: pqAuthority } : {}),
         });
       }
 
@@ -1381,6 +1652,25 @@ export function createRelayAuthHandler(
         return jsonNoStore(503, { error: "temporarily_unavailable" });
       }
 
+      const pqAuthority = pqResult.configured && deps.pqDsaBackend
+        ? await signGrantStatusAuthorityV2Edge({
+            signing: pqResult.signing,
+            issued_at_sec: nowSec,
+            expires_at_sec: nowSec + RELAY_TICKET_TTL_SECONDS,
+            status: {
+              device_id: ctx.device_id.toLowerCase(),
+              device_generation: ctx.device_generation,
+              grant_id: normalizedGrantId,
+              control_key_epoch: ctx.control_key_epoch,
+              active: true,
+              checked_at: checkedAt,
+              request_nonce: body.nonce,
+              grant,
+            },
+            pqDsaBackend: deps.pqDsaBackend,
+          })
+        : undefined;
+
       return jsonNoStore(200, {
         active: true,
         device_id: ctx.device_id.toLowerCase(),
@@ -1388,6 +1678,7 @@ export function createRelayAuthHandler(
         control_key_epoch: ctx.control_key_epoch,
         checked_at: checkedAt,
         grant,
+        ...(pqAuthority !== undefined ? { request_nonce: body.nonce, pq_authority: pqAuthority } : {}),
       });
     }
 
@@ -1397,7 +1688,8 @@ export function createRelayAuthHandler(
         return jsonNoStore(405, { error: "method_not_allowed" });
       }
       const keyResult = await resolveKeys();
-      if (!keyResult.ok) {
+      const pqResult = await resolvePqAuthority();
+      if (!keyResult.ok || !pqResult.ok) {
         return jsonNoStore(503, { error: "relay_auth_unconfigured" });
       }
 
@@ -1509,8 +1801,15 @@ export function createRelayAuthHandler(
         };
 
         const ticket = await signRelayTicket(claims, keyResult.keys);
+        const pqAuthority = await maybeSignTicketPqAuthority({
+          pqState: pqResult,
+          ticket,
+          iat: claims.iat,
+          exp: claims.exp,
+        });
         return jsonNoStore(200, {
           ticket,
+          ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
           role: "viewer",
           lane: "owner",
           device_id: claims.device_id,
@@ -1589,8 +1888,15 @@ export function createRelayAuthHandler(
         };
 
         const ticket = await signRelayTicket(claims, keyResult.keys);
+        const pqAuthority = await maybeSignTicketPqAuthority({
+          pqState: pqResult,
+          ticket,
+          iat: claims.iat,
+          exp: claims.exp,
+        });
         return jsonNoStore(200, {
           ticket,
+          ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
           role: "viewer",
           lane: "workspace_status",
           workspace_id: workspaceId,
@@ -1653,6 +1959,13 @@ export function createRelayAuthHandler(
           return jsonNoStore(503, { error: "temporarily_unavailable" });
         }
 
+        if (
+          grant.pq_protocol_floor === 2 &&
+          (deps.getEnv(DELEGATED_LEAD_V2_PRODUCTION_ENABLED_ENV) !== "1" || !pqResult.configured)
+        ) {
+          return jsonNoStore(403, { error: "delegated_lead_v2_disabled" });
+        }
+
         const grantExpSec = Math.floor(Date.parse(grant.grant_expires_at) / 1000);
         const boundedExpSec = Math.min(expSec, grantExpSec);
         if (boundedExpSec <= nowSec) {
@@ -1673,8 +1986,15 @@ export function createRelayAuthHandler(
         };
 
         const ticket = await signRelayTicket(claims, keyResult.keys);
+        const pqAuthority = await maybeSignTicketPqAuthority({
+          pqState: pqResult,
+          ticket,
+          iat: claims.iat,
+          exp: claims.exp,
+        });
         return jsonNoStore(200, {
           ticket,
+          ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
           role: "viewer",
           lane: "delegated_lead",
           grant_id: claims.grant_id,
@@ -1686,6 +2006,11 @@ export function createRelayAuthHandler(
           control_key_epoch: claims.control_key_epoch,
           delegated_key_id: claims.delegated_key_id,
           delegated_key_fingerprint_sha256: claims.delegated_key_fingerprint_sha256,
+          ...(claims.pq_protocol_floor !== undefined ? { pq_protocol_floor: claims.pq_protocol_floor } : {}),
+          ...(claims.delegated_key_pq_suite !== undefined ? { delegated_key_pq_suite: claims.delegated_key_pq_suite } : {}),
+          ...(claims.delegated_key_hybrid_fingerprint_sha384 !== undefined
+            ? { delegated_key_hybrid_fingerprint_sha384: claims.delegated_key_hybrid_fingerprint_sha384 }
+            : {}),
           capabilities: claims.capabilities,
           allowed_providers: claims.allowed_providers,
           max_runtime_mode: claims.max_runtime_mode,

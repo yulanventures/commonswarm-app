@@ -70,6 +70,7 @@ import {
   BrokerCryptoError,
   type DelegatedLeadCapability,
   type HostDeviceIdentity,
+  type HostDeviceIdentityPqV2,
   MAX_CLOCK_SKEW_FUTURE_MS,
   MAX_OWNER_COMMAND_WINDOW_MS,
   type ProducerRelayTicketClaims,
@@ -80,16 +81,64 @@ import {
   type SignedHostTicketRequest,
   type SignedOwnerCommandEnvelope,
   computeEngineThreadIdSha256,
+  computeKeyFingerprints,
   generateHostDeviceIdentity,
+  generateHostDeviceIdentityPqV2,
   isDelegatedLeadCapability,
+  signHostDeviceAttestationV2,
   signHostGrantStatusRequest,
   signHostTicketRequest,
+  sha256Hex,
   unsealSecretBox,
   validateRelayVerifyJwks,
   verifyDelegatedLeadCommandSignature,
   verifyOwnerCommandSignature,
-  verifyProducerRelayTicketJwt,
+  verifyProducerRelayTicketWithPqAuthority,
 } from "./crypto.js";
+import {
+  PQ_ED25519_PUBLIC_KEY_BYTES,
+  PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+  PQ_P256_PUBLIC_KEY_BYTES,
+  PQ_PROTOCOL_FLOOR_HYBRID_V2,
+  PQ_PROTOCOL_FLOOR_LEGACY,
+  PQ_XWING_PUBLIC_KEY_BYTES,
+  PQ_XWING_SECRET_KEY_BYTES,
+  PqCryptoError,
+  normalizePqU64,
+  parseDelegatedCommandV2CarrierJson,
+  parseDelegatedCommandV2CarrierObject,
+  parseOwnerCommandV2CarrierJson,
+  parseOwnerCommandV2CarrierObject,
+  pqConstantTimeEqual,
+  pqDecodeBase64Url,
+  pqEncodeBase64Url,
+  pqUtf8Encode,
+  pqZeroBytes,
+  validateSecretBoxV2EnvelopeObject,
+  verifyDelegatedCommandV2,
+  verifyEnrollmentPopV2,
+  verifyGrantStatusAuthorityV2,
+  verifyOwnerCommandV2,
+  webCryptoPqProvider,
+  type DecodedSecretBoxV2Envelope,
+  type DeviceAttestationV2Carrier,
+  type PqAuthorityRootPin,
+  type PqAuthorityRootPinSet,
+  type PqCryptoProvider,
+  type PqProtocolFloor,
+  type PqSigSuiteV2,
+} from "./pq-crypto.js";
+import {
+  SECRET_REPLY_V2_DEFAULT_KEM_SUITE,
+  SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE,
+  SECRET_REPLY_V2_MAX_CIPHERTEXT_BYTES,
+  SecretReplyV2KeyManager,
+  buildDevicePublicBundleV2FromAttestation,
+  classifySecretBoxEnvelopeVersion,
+  unsealSecretReplyV2,
+  type DevicePublicBundleV2,
+  type PendingSecretSingleUseRecipientV2,
+} from "./secret-reply-v2.js";
 import {
   DELEGATED_SESSION_DEFAULT_LEASE_MS,
   DELEGATED_SESSION_MAX_LEASE_MS,
@@ -118,6 +167,7 @@ import {
   type LocalBindingWakeThreadMode,
   type TrustedControlKeyRecord,
   type TrustedDelegatedLeadKeyRecord,
+  type TrustedHybridKeyPinV2,
   VERIFIED_UNTRUSTED_PROVIDERS,
   computeLocalBindingThreadSha256,
   createDefaultHostPolicy,
@@ -130,6 +180,7 @@ import {
   validateHostPolicy,
   validateLocalBindingRecord,
   validateTrustedDelegatedLeadKeyInput,
+  validateTrustedHybridKeyPinV2,
   writePrivateBrokerJsonSync,
 } from "./policy.js";
 import {
@@ -138,6 +189,15 @@ import {
   type StoredCommandRecord,
   type StoredWakeDispatchRecord,
 } from "./replay-store.js";
+import type { HandoffAuthorizedSourcePin } from "../engine-adapter/thread-handoff.js";
+import {
+  ThreadHandoffBrokerError,
+  assertBrokerThreadHandoffApplyAuthority,
+  assertBrokerThreadHandoffPackAuthority,
+  cloneAuthorizedHandoffPeerHosts,
+  handleBrokerThreadHandoffApply,
+  handleBrokerThreadHandoffPack,
+} from "./thread-handoff-broker.js";
 
 const MAX_UPLOADED_ATTACHMENTS_PER_SCOPE = 64;
 const LAUNCH_AUTH_TTL_MS = 10 * 60_000;
@@ -426,6 +486,16 @@ export interface HostBrokerOptions {
    * `invalid_ticket_sig` so key rotations take effect without restarting Host Broker.
    */
   readonly reloadRelayVerifyJwks?: () => RelayVerifyJwks | null;
+  /**
+   * Optional pinned PQ signing root set (`ed25519+ml-dsa-65`) for dark dual verification
+   * on relay tickets and grant-status authority responses. When non-null, Broker fails
+   * closed on missing or invalid PQ authority signatures.
+   */
+  readonly pqAuthorityRootPins?: PqAuthorityRootPinSet | null;
+  /** Optional dark hybrid-PQ v2 host identity persisted alongside `device_identity.json`. */
+  readonly pqIdentityV2?: HostDeviceIdentityPqV2 | null;
+  /** Optional initial monotonic protocol floor (1 = legacy compatibility, 2 = hybrid-PQ v2). */
+  readonly initialProtocolFloor?: PqProtocolFloor;
   readonly identity?: HostDeviceIdentity;
   readonly initialPolicy?: HostPolicy;
   readonly verifiedUntrustedProviders?: ReadonlySet<string>;
@@ -461,9 +531,30 @@ export interface HostBrokerOptions {
    */
   readonly persistBindingsFile?: (bindingsPath: string, bindings: readonly LocalBindingRecord[]) => void;
   /**
+   * Optional PQC crypto provider override (defaults to `webCryptoPqProvider`).
+   * Passed through to hybrid v2 command verification and Secret Reply v2 decryption.
+   */
+  readonly pqProvider?: PqCryptoProvider;
+  /** Optional short rotation window (ms) for host Secret Reply v2 X-Wing KEM keys. */
+  readonly secretReplyV2RotationWindowMs?: number;
+  /** Optional retired KEM grace window (ms) before retired private keys are zeroed/destroyed. */
+  readonly secretReplyV2RetiredGraceMs?: number;
+  /** Optional TTL (ms) for single-use attested per-request Secret Reply v2 recipient keys. */
+  readonly secretReplyV2SingleUseTtlMs?: number;
+  /**
+   * Optional dark v2-required profile flag for `secretRequest.respond`.
+   * When true, v1 secret boxes are refused even if the persisted protocol floor is still 1.
+   */
+  readonly requireSecretReplyV2?: boolean;
+  /**
    * Optional test-only fault hook invoked right after `bindings.json` is durably persisted and
    * BEFORE the atomic SQLite launch-auth consume + command-receipt commit transaction runs.
    */
+  /**
+   * Authoritative peer host pins permitted to send signed E2EE `thread.handoff.apply`
+   * envelopes to this host. Fail closed when empty or mismatched.
+   */
+  readonly authorizedHandoffPeerHosts?: readonly HandoffAuthorizedSourcePin[];
   readonly onAfterBindingFilePersistBeforeReceiptForTest?: () => void;
 }
 
@@ -647,16 +738,83 @@ export interface PreparedHostIdentityRotation {
   readonly secret_box_pubkey_sig: string;
 }
 
+interface PqAuthorityRootPinSnapshot {
+  readonly revision: number;
+  readonly pins: PqAuthorityRootPinSet | null;
+}
+
+interface VerifiedLiveDelegatedGrantAuthority {
+  readonly grant: LiveDelegatedGrantSnapshot;
+  readonly pqAuthorityRootRevision: number;
+  readonly pqAuthorityRootPin: PqAuthorityRootPin | null;
+}
+
+function clonePqAuthorityRootPin(pin: PqAuthorityRootPin): PqAuthorityRootPin {
+  return Object.freeze({
+    v: pin.v,
+    root_id: pin.root_id,
+    suite: pin.suite,
+    ed25519_pk: pin.ed25519_pk,
+    ml_dsa_65_pk: pin.ml_dsa_65_pk,
+    fingerprint_sha384: pin.fingerprint_sha384,
+  });
+}
+
+function clonePqAuthorityRootPinSet(pins: PqAuthorityRootPinSet | null): PqAuthorityRootPinSet | null {
+  if (!pins) return null;
+  return Object.freeze({
+    v: pins.v,
+    roots: Object.freeze(pins.roots.map(clonePqAuthorityRootPin)),
+  });
+}
+
+function pqAuthorityRootPinMatches(a: PqAuthorityRootPin, b: PqAuthorityRootPin): boolean {
+  return (
+    a.v === b.v &&
+    a.root_id === b.root_id &&
+    a.suite === b.suite &&
+    a.ed25519_pk === b.ed25519_pk &&
+    a.ml_dsa_65_pk === b.ml_dsa_65_pk &&
+    pqConstantTimeEqual(
+      pqUtf8Encode(a.fingerprint_sha384.toLowerCase()),
+      pqUtf8Encode(b.fingerprint_sha384.toLowerCase()),
+    )
+  );
+}
+
+interface VerifiedOwnerCommandV2Context {
+  readonly commandVersion: 2;
+  readonly suite: PqSigSuiteV2;
+  readonly workspaceId: string;
+  readonly controlKeyEpoch: number;
+  readonly sessionId: string;
+  readonly revalidateLiveAuthority: () => {
+    readonly trustedKey: TrustedControlKeyRecord;
+    readonly pqPin: TrustedHybridKeyPinV2;
+    readonly bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null;
+    readonly nowMs: number;
+  };
+}
+
 export class HostBroker {
   private readonly stateDir: string;
   private readonly embeddedWorkspace?: string;
   readonly ownerUserId: string;
   private _identity: HostDeviceIdentity;
+  private _identityPqV2: HostDeviceIdentityPqV2 | null = null;
+  private secretReplyV2Manager: SecretReplyV2KeyManager | null = null;
+  private readonly requireSecretReplyV2: boolean;
+  private readonly secretReplyV2RotationWindowMs?: number;
+  private readonly secretReplyV2RetiredGraceMs?: number;
+  private readonly secretReplyV2SingleUseTtlMs?: number;
   private pendingIdentityRotation: HostDeviceIdentity | null = null;
   private readonly inFlightWakeLaunchesByBinding = new Map<string, Set<Promise<unknown>>>();
   private readonly engineAdapter: EngineAdapter;
   private relayTicketVerifyJwks: RelayVerifyJwks;
   private readonly reloadRelayVerifyJwks: (() => RelayVerifyJwks | null) | null;
+  private pqAuthorityRootPins: PqAuthorityRootPinSet | null;
+  private pqAuthorityRootPinsRevision = 1;
+  private readonly pqProvider: PqCryptoProvider;
   private readonly replayStore: BrokerReplayStore;
   private readonly verifiedUntrustedProviders: ReadonlySet<string>;
   private readonly nowMs: () => number;
@@ -712,10 +870,513 @@ export class HostBroker {
   private scheduleMutationChain: Promise<unknown> = Promise.resolve();
   private bindingMutationChain: Promise<unknown> = Promise.resolve();
   private currentProducerTicket: ProducerRelayTicketClaims | null = null;
+  private currentProducerTicketPqRootRevision: number | null = null;
+  private currentProducerTicketPqRootActive = false;
   private currentTicketAuthorizedBindings = new Map<string, ProducerTicketBinding>();
+  private authorizedHandoffPeerHosts: readonly HandoffAuthorizedSourcePin[] = Object.freeze([]);
+  private ticketHandoffPeerHosts: readonly HandoffAuthorizedSourcePin[] | null = null;
+
+  getAuthorizedHandoffPeerHosts(): readonly HandoffAuthorizedSourcePin[] {
+    return this.getLiveAuthorizedHandoffPeerHosts();
+  }
+
+  private getLiveAuthorizedHandoffPeerHosts(): readonly HandoffAuthorizedSourcePin[] {
+    if (this.currentProducerTicket !== null) {
+      if (!this.isProducerTicketFresh()) {
+        return Object.freeze([]);
+      }
+      if (this.ticketHandoffPeerHosts !== null) {
+        return this.ticketHandoffPeerHosts;
+      }
+    }
+    return this.authorizedHandoffPeerHosts;
+  }
+
+  private assertLiveHandoffTicketFresh(): void {
+    if (this.currentProducerTicket !== null && !this.isProducerTicketFresh()) {
+      throw new HostBrokerError("producer_ticket_expired", "Producer relay ticket has expired.", 401);
+    }
+  }
+
+  private assertHandoffReplayDisclosureAuthorized(
+    commandKind: string,
+    payload: Record<string, unknown>,
+    assertLiveAuthority?: () => void,
+  ): void {
+    if (commandKind !== "thread.handoff.pack" && commandKind !== "thread.handoff.apply") {
+      return;
+    }
+    assertLiveAuthority?.();
+    this.assertLiveHandoffTicketFresh();
+    const workspaceId = typeof payload.workspace_id === "string" ? payload.workspace_id.trim() : "";
+    if (!workspaceId) {
+      throw new HostBrokerError("invalid_handoff_request", `${commandKind} requires workspace_id.`, 400);
+    }
+    const authCtx = {
+      workspaceId,
+      ownerUserId: this.ownerUserId,
+      identity: this.identity,
+      getAuthorizedPeerHosts: () => this.getLiveAuthorizedHandoffPeerHosts(),
+      assertLiveAuthority: () => {
+        assertLiveAuthority?.();
+        this.assertLiveHandoffTicketFresh();
+      },
+    };
+    try {
+      if (commandKind === "thread.handoff.pack") {
+        assertBrokerThreadHandoffPackAuthority(authCtx, payload);
+      } else {
+        assertBrokerThreadHandoffApplyAuthority(authCtx, payload);
+      }
+    } catch (err) {
+      if (err instanceof ThreadHandoffBrokerError) {
+        throw new HostBrokerError(err.code, err.message, err.httpStatus);
+      }
+      throw err;
+    }
+  }
+
+  setAuthorizedHandoffPeerHosts(pins: readonly HandoffAuthorizedSourcePin[]): void {
+    this.authorizedHandoffPeerHosts = cloneAuthorizedHandoffPeerHosts(pins);
+  }
 
   get identity(): HostDeviceIdentity {
     return this._identity;
+  }
+
+  get identityPqV2(): HostDeviceIdentityPqV2 | null {
+    return this._identityPqV2;
+  }
+
+  getProtocolFloor(): PqProtocolFloor {
+    return this.replayStore.getProtocolFloor();
+  }
+
+  advanceProtocolFloor(nextFloor: PqProtocolFloor): PqProtocolFloor {
+    if (nextFloor !== PQ_PROTOCOL_FLOOR_LEGACY && nextFloor !== PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+      throw new HostBrokerError("invalid_protocol_floor", `Unsupported protocol floor: ${String(nextFloor)}`, 400);
+    }
+    const ok = this.replayStore.advanceProtocolFloor(nextFloor);
+    if (!ok) {
+      throw new HostBrokerError(
+        "protocol_downgrade_refused",
+        `Cannot lower persisted protocol floor from v${this.replayStore.getProtocolFloor()} to v${nextFloor}.`,
+        403,
+      );
+    }
+    return this.replayStore.getProtocolFloor();
+  }
+
+  getPqAuthorityRootPins(): PqAuthorityRootPinSet | null {
+    return this.pqAuthorityRootPins;
+  }
+
+  getPqAuthorityRootPinsRevision(): number {
+    return this.pqAuthorityRootPinsRevision;
+  }
+
+  setPqAuthorityRootPins(pins: PqAuthorityRootPinSet | null): void {
+    this.pqAuthorityRootPins = clonePqAuthorityRootPinSet(pins);
+    this.pqAuthorityRootPinsRevision += 1;
+  }
+
+  private snapshotPqAuthorityRootPins(): PqAuthorityRootPinSnapshot {
+    return Object.freeze({
+      revision: this.pqAuthorityRootPinsRevision,
+      pins: this.pqAuthorityRootPins,
+    });
+  }
+
+  private isPqAuthorityRootPinActive(
+    expectedRevision: number,
+    expectedRootPin: PqAuthorityRootPin | null,
+    requireActivePin = false,
+  ): boolean {
+    if (requireActivePin && (!this.pqAuthorityRootPins || !expectedRootPin)) {
+      return false;
+    }
+    if (this.pqAuthorityRootPinsRevision !== expectedRevision) {
+      return false;
+    }
+    if (expectedRootPin) {
+      if (!this.pqAuthorityRootPins) return false;
+      const livePin = this.pqAuthorityRootPins.roots.find((r) => r.root_id === expectedRootPin.root_id);
+      if (!livePin || !pqAuthorityRootPinMatches(livePin, expectedRootPin)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private assertPqAuthorityRootRevisionCurrent(
+    expectedRevision: number,
+    expectedRootPin: PqAuthorityRootPin | null,
+    options?: { readonly requireActivePin?: boolean },
+  ): void {
+    const requireActivePin = options?.requireActivePin ?? false;
+    if (requireActivePin && (!this.pqAuthorityRootPins || !expectedRootPin)) {
+      throw new HostBrokerError(
+        "delegated_lead_v2_requires_pq_authority",
+        "Delegated Lead v2 requires an active pinned PQ authority signing root.",
+        403,
+      );
+    }
+    if (this.pqAuthorityRootPinsRevision !== expectedRevision) {
+      throw new HostBrokerError(
+        "pq_authority_root_changed",
+        "Pinned PQ authority root set changed after grant verification; re-verification is required.",
+        403,
+      );
+    }
+    if (expectedRootPin) {
+      const livePin = this.pqAuthorityRootPins?.roots.find((r) => r.root_id === expectedRootPin.root_id);
+      if (!livePin || !pqAuthorityRootPinMatches(livePin, expectedRootPin)) {
+        throw new HostBrokerError(
+          "pq_authority_root_changed",
+          "Verified PQ authority signing root is no longer active in the current pinned root set.",
+          403,
+        );
+      }
+    }
+  }
+
+  private initSecretReplyV2ManagerFromIdentity(pqV2: HostDeviceIdentityPqV2): SecretReplyV2KeyManager {
+    if (this.secretReplyV2Manager) {
+      this.secretReplyV2Manager.destroyAll();
+    }
+    const pubBytes = pqDecodeBase64Url(pqV2.xwingPub, {
+      exactBytes: PQ_XWING_PUBLIC_KEY_BYTES,
+      fieldName: "xwingPub",
+    });
+    const privBytes = pqDecodeBase64Url(pqV2.xwingPriv, {
+      exactBytes: PQ_XWING_SECRET_KEY_BYTES,
+      fieldName: "xwingPriv",
+    });
+    try {
+      const manager = new SecretReplyV2KeyManager({
+        initialKemKeyId: pqV2.kemKeyId,
+        initialPublicKey: pubBytes,
+        initialSecretKey: privBytes,
+        nowMs: this.nowMs,
+        provider: this.pqProvider,
+        ...(this.secretReplyV2RotationWindowMs !== undefined
+          ? { rotationWindowMs: this.secretReplyV2RotationWindowMs }
+          : {}),
+        ...(this.secretReplyV2RetiredGraceMs !== undefined
+          ? { retiredGraceMs: this.secretReplyV2RetiredGraceMs }
+          : {}),
+        ...(this.secretReplyV2SingleUseTtlMs !== undefined
+          ? { singleUseTtlMs: this.secretReplyV2SingleUseTtlMs }
+          : {}),
+      });
+      this.secretReplyV2Manager = manager;
+      return manager;
+    } finally {
+      pqZeroBytes(privBytes);
+    }
+  }
+
+  private async ensureSecretReplyV2Manager(): Promise<{
+    readonly pqV2: HostDeviceIdentityPqV2;
+    readonly manager: SecretReplyV2KeyManager;
+  }> {
+    const pqV2 = await this.ensureHostIdentityPqV2();
+    const manager = this.secretReplyV2Manager ?? this.initSecretReplyV2ManagerFromIdentity(pqV2);
+    return { pqV2, manager };
+  }
+
+  /**
+   * Lazily provision and persist the host's dark hybrid-PQ v2 identity (`ed25519+ml-dsa-65` +
+   * X-Wing KEM key) in `0600 device_identity_pq_v2.json` bound to `this.identity.identityPubEd25519`.
+   */
+  async ensureHostIdentityPqV2(): Promise<HostDeviceIdentityPqV2> {
+    if (this._identityPqV2 && this._identityPqV2.identityPubEd25519 === this._identity.identityPubEd25519) {
+      if (!this.secretReplyV2Manager) {
+        this.initSecretReplyV2ManagerFromIdentity(this._identityPqV2);
+      }
+      return this._identityPqV2;
+    }
+    const generated = await generateHostDeviceIdentityPqV2(this._identity);
+    writePrivateBrokerJsonSync(join(this.stateDir, "device_identity_pq_v2.json"), generated);
+    this._identityPqV2 = generated;
+    this.initSecretReplyV2ManagerFromIdentity(generated);
+    return generated;
+  }
+
+  async buildSignedDeviceAttestationV2(params: {
+    readonly controlKeyEpoch: number;
+    readonly expiresInMs?: number;
+  }): Promise<{
+    readonly carrier: DeviceAttestationV2Carrier;
+    readonly fingerprintSha384: string;
+    readonly sasFingerprint: string;
+  }> {
+    const { pqV2, manager } = await this.ensureSecretReplyV2Manager();
+    const activeKem = manager.getActiveKemPublicInfo();
+    const issuedAtMs = this.nowMs();
+    const requestedExpiresAtMs =
+      params.expiresInMs !== undefined ? issuedAtMs + params.expiresInMs : activeKem.expiresAtMs;
+    const expiresAtMs = Math.max(issuedAtMs + 1, requestedExpiresAtMs);
+    return signHostDeviceAttestationV2({
+      identity: this._identity,
+      pqV2: {
+        ...pqV2,
+        kemKeyId: activeKem.kemKeyId,
+        xwingPub: activeKem.publicKeyB64u,
+      },
+      ownerUserId: this.ownerUserId,
+      controlKeyEpoch: params.controlKeyEpoch,
+      issuedAtMs,
+      expiresAtMs,
+    });
+  }
+
+  /**
+   * Build a signed versioned `DevicePublicBundleV2` containing the host's hybrid identity and
+   * currently active attested X-Wing recipient key (`kem_key_id`, `xwing_pk`).
+   * Automatically rotates the KEM key (independently of host identity) if the active KEM window expired.
+   */
+  async buildDevicePublicBundleV2(params: {
+    readonly controlKeyEpoch: number;
+    readonly expiresInMs?: number;
+  }): Promise<{
+    readonly bundle: DevicePublicBundleV2;
+    readonly fingerprintSha384: string;
+    readonly sasFingerprint: string;
+  }> {
+    const { manager } = await this.ensureSecretReplyV2Manager();
+    if (manager.isActiveKemExpired(this.nowMs())) {
+      await this.rotateSecretReplyKemKeyV2();
+    }
+    const activeKem = this.secretReplyV2Manager!.getActiveKemPublicInfo();
+    const pqV2 = this._identityPqV2!;
+    const issuedAtMs = activeKem.issuedAtMs;
+    const expiresAtMs =
+      params.expiresInMs !== undefined
+        ? Math.min(activeKem.expiresAtMs, this.nowMs() + Math.max(1, Math.floor(params.expiresInMs)))
+        : activeKem.expiresAtMs;
+    const signed = await signHostDeviceAttestationV2({
+      identity: this._identity,
+      pqV2: {
+        ...pqV2,
+        kemKeyId: activeKem.kemKeyId,
+        xwingPub: activeKem.publicKeyB64u,
+      },
+      ownerUserId: this.ownerUserId,
+      controlKeyEpoch: params.controlKeyEpoch,
+      issuedAtMs,
+      expiresAtMs: Math.max(issuedAtMs + 1, expiresAtMs),
+    });
+    const bundle = buildDevicePublicBundleV2FromAttestation({
+      carrier: signed.carrier,
+      fingerprintSha384: signed.fingerprintSha384,
+      kemSuite: SECRET_REPLY_V2_DEFAULT_KEM_SUITE,
+    });
+    return {
+      bundle,
+      fingerprintSha384: signed.fingerprintSha384,
+      sasFingerprint: signed.sasFingerprint,
+    };
+  }
+
+  /**
+   * Rotate the host's X-Wing KEM key independently of host hybrid identity (`ed25519+ml-dsa-65`),
+   * persisting the new active KEM key while keeping the previous key in a short retired grace slot
+   * until pending requests complete or expire.
+   */
+  async rotateSecretReplyKemKeyV2(options?: {
+    readonly kemKeyId?: string;
+    readonly rotationWindowMs?: number;
+    readonly retiredGraceMs?: number;
+    readonly controlKeyEpoch?: number;
+  }): Promise<{
+    readonly previousKemKeyId: string;
+    readonly kemKeyId: string;
+    readonly xwingPub: string;
+    readonly issuedAtMs: number;
+    readonly expiresAtMs: number;
+    readonly bundle?: DevicePublicBundleV2;
+  }> {
+    const { pqV2, manager } = await this.ensureSecretReplyV2Manager();
+    const rotated = manager.rotateHostKemKey({
+      ...(options?.kemKeyId !== undefined ? { kemKeyId: options.kemKeyId } : {}),
+      ...(options?.rotationWindowMs !== undefined ? { rotationWindowMs: options.rotationWindowMs } : {}),
+      ...(options?.retiredGraceMs !== undefined ? { retiredGraceMs: options.retiredGraceMs } : {}),
+    });
+    const updatedIdentity: HostDeviceIdentityPqV2 = {
+      ...pqV2,
+      kemKeyId: rotated.active.kemKeyId,
+      xwingPub: rotated.active.publicKeyB64u,
+      xwingPriv: rotated.newSecretKeyB64u,
+    };
+    writePrivateBrokerJsonSync(join(this.stateDir, "device_identity_pq_v2.json"), updatedIdentity);
+    this._identityPqV2 = updatedIdentity;
+
+    let bundle: DevicePublicBundleV2 | undefined;
+    if (options?.controlKeyEpoch !== undefined) {
+      const built = await this.buildDevicePublicBundleV2({ controlKeyEpoch: options.controlKeyEpoch });
+      bundle = built.bundle;
+    }
+    return {
+      previousKemKeyId: rotated.previousKemKeyId,
+      kemKeyId: rotated.active.kemKeyId,
+      xwingPub: rotated.active.publicKeyB64u,
+      issuedAtMs: rotated.active.issuedAtMs,
+      expiresAtMs: rotated.active.expiresAtMs,
+      ...(bundle !== undefined ? { bundle } : {}),
+    };
+  }
+
+  purgeExpiredSecretReplyKeysV2(): { readonly purgedRetired: number; readonly purgedSingleUse: number } {
+    if (!this.secretReplyV2Manager) {
+      return { purgedRetired: 0, purgedSingleUse: 0 };
+    }
+    return this.secretReplyV2Manager.purgeExpiredKeys(this.nowMs());
+  }
+
+  destroyRetiredSecretReplyKeysV2(options?: { readonly kemKeyId?: string }): number {
+    if (!this.secretReplyV2Manager) {
+      return 0;
+    }
+    return this.secretReplyV2Manager.destroyRetiredKeysNow(options);
+  }
+
+  /**
+   * Issue a single-use hybrid-attested X-Wing recipient key bound strictly to an open
+   * `PendingSecret` request for per-request forward secrecy. Erased and zeroed immediately
+   * upon consumption, decline, expiry, or request removal.
+   */
+  async issueSingleUseSecretRecipientV2(params: {
+    readonly bindingId: string;
+    readonly bindingEpoch?: number;
+    readonly engineThreadId?: string;
+    readonly requestId: string;
+    readonly controlKeyEpoch?: number;
+    readonly ttlMs?: number;
+    readonly kemKeyId?: string;
+  }): Promise<PendingSecretSingleUseRecipientV2> {
+    const { pqV2, manager } = await this.ensureSecretReplyV2Manager();
+    const bindingId = params.bindingId;
+    let targetState: ThreadSecurityState;
+    let mirrorState: ThreadSecurityState | null = null;
+    let engineThreadId: string;
+    let bindingEpoch: number;
+
+    if (bindingId === "-") {
+      engineThreadId = params.engineThreadId?.trim() ?? "";
+      if (!engineThreadId) {
+        throw new HostBrokerError(
+          "missing_thread_id",
+          "engineThreadId is required for device-scoped single-use secret recipient issuance.",
+          400,
+        );
+      }
+      bindingEpoch = 0;
+      targetState = this.getOrCreateDeviceThreadState(engineThreadId);
+      const matchedLocal = this.findLocalBindingsByEngineThreadId(engineThreadId)[0] ?? null;
+      mirrorState = matchedLocal ? this.runtimeStates.get(matchedLocal.binding_id) ?? null : null;
+    } else {
+      const local = this.localBindings.get(bindingId);
+      const state = this.runtimeStates.get(bindingId);
+      if (!local || !state || state.fenced) {
+        throw new HostBrokerError("binding_not_authorized", `Binding "${bindingId}" is not active.`, 403);
+      }
+      if (params.bindingEpoch !== undefined && params.bindingEpoch !== local.binding_epoch) {
+        throw new HostBrokerError("binding_epoch_mismatch", "Binding epoch mismatch.", 403);
+      }
+      if (!local.engine_thread_id) {
+        throw new HostBrokerError("binding_has_no_inbox_thread", "Binding has no inbox thread.", 400);
+      }
+      engineThreadId = local.engine_thread_id;
+      bindingEpoch = local.binding_epoch;
+      targetState = state;
+      mirrorState = this.deviceThreadStates.get(engineThreadId) ?? null;
+    }
+
+    const openSecret =
+      targetState.openSecretRequests.get(params.requestId) ??
+      mirrorState?.openSecretRequests.get(params.requestId);
+    if (!openSecret) {
+      throw new HostBrokerError(
+        "secret_request_not_open",
+        `PendingSecret "${params.requestId}" is not open on thread "${engineThreadId}".`,
+        403,
+      );
+    }
+
+    const issued = manager.issueSingleUseKey({
+      requestId: params.requestId,
+      threadId: engineThreadId,
+      bindingId,
+      bindingEpoch,
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      ...(params.kemKeyId !== undefined ? { kemKeyId: params.kemKeyId } : {}),
+    });
+
+    const controlKeyEpoch =
+      params.controlKeyEpoch ?? this.currentProducerTicket?.control_key_epoch ?? 1;
+    const signed = await signHostDeviceAttestationV2({
+      identity: this._identity,
+      pqV2: {
+        ...pqV2,
+        kemKeyId: issued.kemKeyId,
+        xwingPub: issued.publicKeyB64u,
+      },
+      ownerUserId: this.ownerUserId,
+      controlKeyEpoch,
+      issuedAtMs: issued.issuedAtMs,
+      expiresAtMs: issued.expiresAtMs,
+    });
+
+    const carrier: PendingSecretSingleUseRecipientV2 = Object.freeze({
+      v: 2 as const,
+      suite: SECRET_REPLY_V2_DEFAULT_KEM_SUITE,
+      request_id: params.requestId,
+      kem_key_id: issued.kemKeyId,
+      xwing_pk: issued.publicKeyB64u,
+      issued_at_ms: String(issued.issuedAtMs),
+      expires_at_ms: String(issued.expiresAtMs),
+      attestation: signed.carrier,
+    });
+
+    const updatedSecret: PendingSecret = {
+      ...openSecret,
+      pqRecipientV2: carrier,
+    };
+    if (targetState.openSecretRequests.has(params.requestId)) {
+      targetState.openSecretRequests.set(params.requestId, updatedSecret);
+    }
+    if (mirrorState?.openSecretRequests.has(params.requestId)) {
+      mirrorState.openSecretRequests.set(params.requestId, updatedSecret);
+    }
+    return carrier;
+  }
+
+  getSecretReplyV2Status(): {
+    readonly initialized: boolean;
+    readonly activeKemKeyId: string | null;
+    readonly retiredCount: number;
+    readonly singleUseCount: number;
+    readonly requireSecretReplyV2: boolean;
+  } {
+    if (!this.secretReplyV2Manager) {
+      return {
+        initialized: false,
+        activeKemKeyId: null,
+        retiredCount: 0,
+        singleUseCount: 0,
+        requireSecretReplyV2: this.requireSecretReplyV2,
+      };
+    }
+    this.secretReplyV2Manager.purgeExpiredKeys(this.nowMs());
+    const counts = this.secretReplyV2Manager.getKeyCounts();
+    return {
+      initialized: true,
+      activeKemKeyId: counts.active > 0 ? this.secretReplyV2Manager.getActiveKemPublicInfo().kemKeyId : null,
+      retiredCount: counts.retired,
+      singleUseCount: counts.singleUse,
+      requireSecretReplyV2: this.requireSecretReplyV2,
+    };
   }
 
   constructor(options: HostBrokerOptions) {
@@ -728,6 +1389,14 @@ export class HostBroker {
     this.engineAdapter = options.engineAdapter;
     this.relayTicketVerifyJwks = options.relayTicketVerifyJwks;
     this.reloadRelayVerifyJwks = options.reloadRelayVerifyJwks ?? null;
+    this.pqAuthorityRootPins = clonePqAuthorityRootPinSet(options.pqAuthorityRootPins ?? null);
+    this.pqAuthorityRootPinsRevision = 1;
+    this.authorizedHandoffPeerHosts = cloneAuthorizedHandoffPeerHosts(options.authorizedHandoffPeerHosts);
+    this.pqProvider = options.pqProvider ?? webCryptoPqProvider;
+    this.requireSecretReplyV2 = options.requireSecretReplyV2 === true;
+    this.secretReplyV2RotationWindowMs = options.secretReplyV2RotationWindowMs;
+    this.secretReplyV2RetiredGraceMs = options.secretReplyV2RetiredGraceMs;
+    this.secretReplyV2SingleUseTtlMs = options.secretReplyV2SingleUseTtlMs;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.liveDelegatedGrantStatusChecker = options.liveDelegatedGrantStatusChecker ?? null;
     this.requestProducerTicketRefresh = options.requestProducerTicketRefresh ??
@@ -771,6 +1440,22 @@ export class HostBroker {
       writePrivateBrokerJsonSync(identityPath, this._identity);
     }
 
+    const pqIdentityPath = join(this.stateDir, "device_identity_pq_v2.json");
+    const persistedPqIdentity = readPrivateBrokerJsonSync<HostDeviceIdentityPqV2>(pqIdentityPath);
+    if (
+      persistedPqIdentity &&
+      persistedPqIdentity.v === 2 &&
+      persistedPqIdentity.suite === "ed25519+ml-dsa-65" &&
+      persistedPqIdentity.identityPubEd25519 === this._identity.identityPubEd25519
+    ) {
+      this._identityPqV2 = persistedPqIdentity;
+      this.initSecretReplyV2ManagerFromIdentity(this._identityPqV2);
+    } else if (options.pqIdentityV2) {
+      this._identityPqV2 = options.pqIdentityV2;
+      writePrivateBrokerJsonSync(pqIdentityPath, this._identityPqV2);
+      this.initSecretReplyV2ManagerFromIdentity(this._identityPqV2);
+    }
+
     const pendingIdentityPath = join(this.stateDir, "pending_identity_rotation.json");
     const persistedPendingIdentity = readPrivateBrokerJsonSync<HostDeviceIdentity>(pendingIdentityPath);
     if (
@@ -788,6 +1473,9 @@ export class HostBroker {
     } else {
       this.policy = options.initialPolicy ? validateHostPolicy(options.initialPolicy) : createDefaultHostPolicy();
       writePrivateBrokerJsonSync(policyPath, this.policy);
+    }
+    if (options.initialProtocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || this.policy.pq_protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+      this.replayStore.advanceProtocolFloor(PQ_PROTOCOL_FLOOR_HYBRID_V2);
     }
     this.engineAdapter.setPolicyGates({
       allowRemoteProviderManage: this.policy.allow_remote_provider_manage,
@@ -818,6 +1506,9 @@ export class HostBroker {
     if (Array.isArray(persistedKeys)) {
       for (const k of persistedKeys) {
         this.trustedControlKeys.set(k.key_id, k);
+        if (k.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || k.pq_v2 !== undefined) {
+          this.replayStore.advanceKeyProtocolFloor(k.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+        }
       }
     }
 
@@ -832,6 +1523,9 @@ export class HostBroker {
             approved_at: typeof rawKey.approved_at === "string" ? rawKey.approved_at : new Date(this.nowMs()).toISOString(),
             revoked_at: rawKey.revoked_at ?? null,
           });
+          if (validated.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || validated.pq_v2 !== undefined) {
+            this.replayStore.advanceKeyProtocolFloor(validated.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+          }
         }
       }
     }
@@ -1074,6 +1768,19 @@ export class HostBroker {
 
   updateLocalPolicy(nextPolicy: HostPolicy): HostPolicy {
     const validated = validateHostPolicy(nextPolicy);
+    if (
+      validated.pq_protocol_floor === PQ_PROTOCOL_FLOOR_LEGACY &&
+      this.replayStore.getProtocolFloor() >= PQ_PROTOCOL_FLOOR_HYBRID_V2
+    ) {
+      throw new HostBrokerError(
+        "protocol_downgrade_refused",
+        "Cannot lower persisted pq_protocol_floor from v2 to v1 via policy update.",
+        403,
+      );
+    }
+    if (validated.pq_protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+      this.replayStore.advanceProtocolFloor(PQ_PROTOCOL_FLOOR_HYBRID_V2);
+    }
     writePrivateBrokerJsonSync(join(this.stateDir, "policy.json"), validated);
     this.policy = validated;
     this.engineAdapter.setPolicyGates({
@@ -1096,14 +1803,249 @@ export class HostBroker {
         409,
       );
     }
+    if (record.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || record.pq_v2 !== undefined) {
+      throw new HostBrokerError(
+        "pq_enrollment_pop_required",
+        "Upgrading or enrolling a v2 hybrid OwnerControlKey requires approveControlKeyV2 with verified hybrid proof-of-possession.",
+        403,
+      );
+    }
+    const existing = this.trustedControlKeys.get(record.key_id);
+    if (
+      this.replayStore.getProtocolFloor() >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      this.replayStore.getKeyProtocolFloor(normalizedId) >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      existing?.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      existing?.pq_v2 !== undefined
+    ) {
+      throw new HostBrokerError(
+        "protocol_downgrade_refused",
+        `Cannot approve legacy v1 OwnerControlKey "${record.key_id}": monotonic hybrid-PQ v2 floor is active.`,
+        403,
+      );
+    }
     const entry: TrustedControlKeyRecord = {
       ...record,
       key_role: "owner",
+      protocol_floor: PQ_PROTOCOL_FLOOR_LEGACY,
+      legacy_pin: true,
       approved_at: new Date(this.nowMs()).toISOString(),
       revoked_at: null,
     };
     this.trustedControlKeys.set(entry.key_id, entry);
     this.persistTrustedControlKeys();
+    return entry;
+  }
+
+  /**
+   * Owner-approved hybrid-PQ v2 control key enrollment/upgrade.
+   * Requires verified hybrid proof-of-possession (BOTH classical + ML-DSA-65 signatures) bound
+   * to a fresh challenge and owner-approved identity. An old v1 signature alone can never upgrade a pin.
+   */
+  async approveControlKeyV2(params: {
+    readonly key_id: string;
+    readonly label: string;
+    readonly enrollmentPopJson?: string;
+    readonly enrollmentPopCarrier?: unknown;
+    readonly expectedChallengeNonce: Uint8Array;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+  }): Promise<TrustedControlKeyRecord> {
+    const normalizedId = params.key_id.trim().toLowerCase();
+    if (!UUID_STRICT_RE.test(normalizedId)) {
+      throw new HostBrokerError("invalid_control_key", "key_id must be a valid UUID.", 400);
+    }
+    if (this.delegatedLeadKeys.has(normalizedId)) {
+      throw new HostBrokerError(
+        "control_key_role_collision",
+        `Key "${params.key_id}" is already enrolled as a delegated_lead key and cannot be promoted to OwnerControlKey.`,
+        409,
+      );
+    }
+    const label = typeof params.label === "string" ? params.label.trim() : "";
+    if (label.length < 1 || label.length > 120) {
+      throw new HostBrokerError("invalid_control_key", "label must be 1..120 characters.", 400);
+    }
+
+    const existing = this.trustedControlKeys.get(params.key_id) ?? this.trustedControlKeys.get(normalizedId);
+    const allowExistingEd25519 =
+      params.allowExistingEd25519OwnerProfile === true &&
+      (existing === undefined || existing.algorithm === "ed25519");
+
+    const popResult = await verifyEnrollmentPopV2({
+      ...(params.enrollmentPopJson !== undefined
+        ? { rawJson: params.enrollmentPopJson }
+        : { carrier: params.enrollmentPopCarrier }),
+      expectedRole: "owner",
+      expectedOwnerUserId: this.ownerUserId,
+      expectedTargetId: this.identity.deviceId,
+      expectedKeyId: params.key_id,
+      expectedChallengeNonce: params.expectedChallengeNonce,
+      allowExistingEd25519OwnerProfile: allowExistingEd25519,
+      nowMs: this.nowMs(),
+    });
+    if (!popResult.ok) {
+      throw new HostBrokerError(
+        "pq_enrollment_pop_failed",
+        `Owner control key v2 enrollment proof-of-possession failed (${popResult.reason}).`,
+        403,
+      );
+    }
+
+    const { pop, fingerprintSha384, sasFingerprint } = popResult;
+    const classicalAlgorithm = pop.suite === "ecdsa-p256+ml-dsa-65" ? "ecdsa-p256" : "ed25519";
+    const classicalPubB64u = pqEncodeBase64Url(pop.classical_pk);
+    const mlDsaPubB64u = pqEncodeBase64Url(pop.ml_dsa_pk);
+    const classicalFp = computeKeyFingerprints(pop.classical_pk).fingerprintSha256;
+
+    const pqV2: TrustedHybridKeyPinV2 = await validateTrustedHybridKeyPinV2(
+      {
+        v: 2,
+        role: "owner",
+        suite: pop.suite,
+        classical_public_key: classicalPubB64u,
+        ml_dsa_65_public_key: mlDsaPubB64u,
+        hybrid_fingerprint_sha384: fingerprintSha384,
+        hybrid_sas_fingerprint: sasFingerprint,
+        ...(pop.suite === "ed25519+ml-dsa-65" ? { existing_ed25519_owner_profile: true } : {}),
+      },
+      {
+        role: "owner",
+        classicalAlgorithm,
+        classicalPublicKey: classicalPubB64u,
+        allowExistingEd25519OwnerProfile: allowExistingEd25519,
+      },
+    );
+
+    const entry: TrustedControlKeyRecord = {
+      key_id: params.key_id,
+      key_role: "owner",
+      algorithm: classicalAlgorithm,
+      public_key: classicalPubB64u,
+      fingerprint_sha256: classicalFp,
+      label,
+      protocol_floor: PQ_PROTOCOL_FLOOR_HYBRID_V2,
+      legacy_pin: false,
+      pq_v2: pqV2,
+      approved_at: new Date(this.nowMs()).toISOString(),
+      revoked_at: null,
+    };
+    this.trustedControlKeys.set(entry.key_id, entry);
+    this.replayStore.advanceKeyProtocolFloor(entry.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+    this.persistTrustedControlKeys();
+    return entry;
+  }
+
+  /**
+   * Host-local hybrid-PQ v2 delegated lead key enrollment: requires verified `ed25519+ml-dsa-65`
+   * proof-of-possession bound to fresh challenge and owner-approved identity.
+   */
+  async approveDelegatedLeadKeyV2(params: {
+    readonly key_id: string;
+    readonly grant_id: string;
+    readonly workspace_id: string;
+    readonly lead_principal_id: string;
+    readonly label: string;
+    readonly max_capabilities: readonly DelegatedLeadCapability[];
+    readonly allowed_providers: readonly string[];
+    readonly max_runtime_mode: "approval-required" | "auto-accept-edits" | "auto";
+    readonly allowed_workspace_roots: readonly string[];
+    readonly enrollmentPopJson?: string;
+    readonly enrollmentPopCarrier?: unknown;
+    readonly expectedChallengeNonce: Uint8Array;
+  }): Promise<TrustedDelegatedLeadKeyRecord> {
+    const normalizedId = params.key_id.trim().toLowerCase();
+    for (const ownerKeyId of this.trustedControlKeys.keys()) {
+      if (ownerKeyId.toLowerCase() === normalizedId) {
+        throw new HostBrokerError(
+          "delegated_key_role_collision",
+          `Key "${normalizedId}" is already enrolled as an OwnerControlKey and cannot share a key_id with delegated_lead.`,
+          409,
+        );
+      }
+    }
+
+    const popResult = await verifyEnrollmentPopV2({
+      ...(params.enrollmentPopJson !== undefined
+        ? { rawJson: params.enrollmentPopJson }
+        : { carrier: params.enrollmentPopCarrier }),
+      expectedRole: "delegated",
+      expectedOwnerUserId: this.ownerUserId,
+      expectedTargetId: this.identity.deviceId,
+      expectedKeyId: normalizedId,
+      expectedChallengeNonce: params.expectedChallengeNonce,
+      allowExistingEd25519OwnerProfile: false,
+      nowMs: this.nowMs(),
+    });
+    if (!popResult.ok) {
+      throw new HostBrokerError(
+        "pq_enrollment_pop_failed",
+        `Delegated lead key v2 enrollment proof-of-possession failed (${popResult.reason}).`,
+        403,
+      );
+    }
+
+    const { pop, fingerprintSha384, sasFingerprint } = popResult;
+    const classicalPubB64u = pqEncodeBase64Url(pop.classical_pk);
+    const mlDsaPubB64u = pqEncodeBase64Url(pop.ml_dsa_pk);
+    const classicalFp = computeKeyFingerprints(pop.classical_pk).fingerprintSha256;
+
+    const pqV2: TrustedHybridKeyPinV2 = await validateTrustedHybridKeyPinV2(
+      {
+        v: 2,
+        role: "delegated",
+        suite: "ed25519+ml-dsa-65",
+        classical_public_key: classicalPubB64u,
+        ml_dsa_65_public_key: mlDsaPubB64u,
+        hybrid_fingerprint_sha384: fingerprintSha384,
+        hybrid_sas_fingerprint: sasFingerprint,
+      },
+      {
+        role: "delegated",
+        classicalAlgorithm: "ed25519",
+        classicalPublicKey: classicalPubB64u,
+      },
+    );
+
+    const validated = validateTrustedDelegatedLeadKeyInput({
+      key_id: normalizedId,
+      key_role: "delegated_lead",
+      grant_id: params.grant_id,
+      workspace_id: params.workspace_id,
+      lead_principal_id: params.lead_principal_id,
+      algorithm: "ed25519",
+      public_key: classicalPubB64u,
+      fingerprint_sha256: classicalFp,
+      label: params.label,
+      max_capabilities: params.max_capabilities,
+      allowed_providers: params.allowed_providers,
+      max_runtime_mode: params.max_runtime_mode,
+      allowed_workspace_roots: params.allowed_workspace_roots,
+      protocol_floor: PQ_PROTOCOL_FLOOR_HYBRID_V2,
+      pq_v2: pqV2,
+    });
+
+    const entry: TrustedDelegatedLeadKeyRecord = {
+      ...validated,
+      protocol_floor: PQ_PROTOCOL_FLOOR_HYBRID_V2,
+      legacy_pin: false,
+      pq_v2: pqV2,
+      approved_at: new Date(this.nowMs()).toISOString(),
+      revoked_at: null,
+    };
+    this.delegatedLeadKeys.set(entry.key_id, entry);
+    this.replayStore.advanceKeyProtocolFloor(entry.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+    this.persistDelegatedLeadKeys();
+    this.recordDelegatedAudit({
+      grant_id: entry.grant_id,
+      grant_epoch: null,
+      key_id: entry.key_id,
+      lead_principal_id: entry.lead_principal_id,
+      workspace_id: entry.workspace_id,
+      session_id: "-",
+      action: "approve_delegated_lead_key_v2",
+      target: `device:${this.identity.deviceId}`,
+      decision: "allow",
+      reason: "local_owner_ipc_approved_pq_v2",
+    });
     return entry;
   }
 
@@ -1391,6 +2333,11 @@ export class HostBroker {
 
   private clearThreadEphemeralState(scopeKey: string, state: ThreadSecurityState): void {
     state.redactor.clear();
+    if (this.secretReplyV2Manager) {
+      for (const reqId of state.openSecretRequests.keys()) {
+        this.secretReplyV2Manager.eraseSingleUseKeyForRequest(reqId);
+      }
+    }
     state.openSecretRequests.clear();
     state.inFlightSecretRequests.clear();
     state.secretRequestHasFields.clear();
@@ -1801,7 +2748,10 @@ export class HostBroker {
     });
   }
 
-  async acceptProducerTicket(ticketJwt: string): Promise<{
+  async acceptProducerTicket(
+    ticketJwt: string,
+    pqAuthorityAttestation?: unknown,
+  ): Promise<{
     readonly acceptedBindingIds: readonly string[];
     readonly rejectedBindingIds: readonly string[];
     readonly controlKeyEpoch: number;
@@ -1824,14 +2774,28 @@ export class HostBroker {
       }
     }
 
+    const rootSnapshot = this.snapshotPqAuthorityRootPins();
     let claims: ProducerRelayTicketClaims;
     try {
-      claims = verifyProducerRelayTicketJwt(ticketJwt, this.relayTicketVerifyJwks, nowSec);
+      claims = await verifyProducerRelayTicketWithPqAuthority({
+        token: ticketJwt,
+        jwks: this.relayTicketVerifyJwks,
+        pqAuthorityPins: rootSnapshot.pins,
+        pqAuthorityAttestation,
+        nowSec,
+      });
     } catch (err) {
       if (err instanceof BrokerCryptoError) {
         throw new HostBrokerError(err.code, err.message, err.httpStatus);
       }
       throw err;
+    }
+    if (this.pqAuthorityRootPinsRevision !== rootSnapshot.revision) {
+      throw new HostBrokerError(
+        "pq_authority_root_changed",
+        "Pinned PQ authority root set changed while verifying Producer Relay Ticket; retry with a fresh ticket.",
+        401,
+      );
     }
 
     if (claims.device_id !== this.identity.deviceId || claims.device_generation !== this.identity.deviceGeneration) {
@@ -1880,6 +2844,39 @@ export class HostBroker {
     }
 
     this.currentProducerTicket = claims;
+    this.currentProducerTicketPqRootRevision = rootSnapshot.revision;
+    this.currentProducerTicketPqRootActive = rootSnapshot.pins !== null;
+    if (claims.peer_hosts !== undefined) {
+      const selfId = this._identity.deviceId.trim().toLowerCase();
+      const ownerWorkspaceSet =
+        claims.owner_workspace_ids !== undefined
+          ? new Set(claims.owner_workspace_ids.map((id) => id.trim().toLowerCase()))
+          : null;
+      const ticketPins: HandoffAuthorizedSourcePin[] = [];
+      for (const peer of claims.peer_hosts) {
+        if (peer.device_id.trim().toLowerCase() === selfId) continue;
+        let workspaceIds: readonly string[];
+        if (peer.workspace_ids !== undefined && ownerWorkspaceSet !== null) {
+          workspaceIds = peer.workspace_ids.filter((id) => ownerWorkspaceSet.has(id.trim().toLowerCase()));
+        } else if (peer.workspace_ids !== undefined) {
+          workspaceIds = peer.workspace_ids;
+        } else if (claims.owner_workspace_ids !== undefined) {
+          workspaceIds = claims.owner_workspace_ids;
+        } else {
+          workspaceIds = [];
+        }
+        ticketPins.push({
+          deviceId: peer.device_id,
+          deviceGeneration: peer.device_generation,
+          ownerUserId: claims.owner_user_id,
+          workspaceIds,
+          identityPubEd25519: peer.identity_pubkey_ed25519,
+        });
+      }
+      this.ticketHandoffPeerHosts = cloneAuthorizedHandoffPeerHosts(ticketPins);
+    } else {
+      this.ticketHandoffPeerHosts = null;
+    }
     for (const finish of this.ticketRefreshWaiters) finish();
     this.currentTicketAuthorizedBindings = nextAuthorized;
 
@@ -2840,8 +3837,14 @@ export class HostBroker {
       if (!turnItem) continue;
       const extracted = extractSecretRequestFromTurnItem(turnItem, this.ownerUserId);
       if (extracted && extracted.isOpen) {
+        const existingOpen = state.openSecretRequests.get(extracted.pendingSecret.requestId);
         snapshotSecretIds.add(extracted.pendingSecret.requestId);
-        state.openSecretRequests.set(extracted.pendingSecret.requestId, extracted.pendingSecret);
+        state.openSecretRequests.set(
+          extracted.pendingSecret.requestId,
+          existingOpen?.pqRecipientV2 !== undefined
+            ? { ...extracted.pendingSecret, pqRecipientV2: existingOpen.pqRecipientV2 }
+            : extracted.pendingSecret,
+        );
         state.secretRequestHasFields.set(extracted.pendingSecret.requestId, extracted.hasExplicitFields);
       }
     }
@@ -2850,6 +3853,7 @@ export class HostBroker {
       if (!snapshotSecretIds.has(existingId) && !state.inFlightSecretRequests.has(existingId)) {
         state.openSecretRequests.delete(existingId);
         state.secretRequestHasFields.delete(existingId);
+        this.secretReplyV2Manager?.eraseSingleUseKeyForRequest(existingId);
       }
     }
 
@@ -3020,11 +4024,18 @@ export class HostBroker {
           const extracted = extractSecretRequestFromTurnItem(payload, this.ownerUserId);
           if (extracted) {
             if (extracted.isOpen) {
-              state.openSecretRequests.set(extracted.pendingSecret.requestId, extracted.pendingSecret);
+              const existingOpen = state.openSecretRequests.get(extracted.pendingSecret.requestId);
+              state.openSecretRequests.set(
+                extracted.pendingSecret.requestId,
+                existingOpen?.pqRecipientV2 !== undefined
+                  ? { ...extracted.pendingSecret, pqRecipientV2: existingOpen.pqRecipientV2 }
+                  : extracted.pendingSecret,
+              );
               state.secretRequestHasFields.set(extracted.pendingSecret.requestId, extracted.hasExplicitFields);
             } else if (state.openSecretRequests.has(extracted.pendingSecret.requestId)) {
               state.openSecretRequests.delete(extracted.pendingSecret.requestId);
               state.secretRequestHasFields.delete(extracted.pendingSecret.requestId);
+              this.secretReplyV2Manager?.eraseSingleUseKeyForRequest(extracted.pendingSecret.requestId);
               resolvedNotice = {
                 version: ORCHESTRATION_V2_ENVELOPE_VERSION,
                 type: "pending_request_resolved",
@@ -3359,6 +4370,17 @@ export class HostBroker {
         401,
       );
     }
+    if (
+      (this.pqAuthorityRootPins !== null || this.currentProducerTicketPqRootActive) &&
+      (!this.currentProducerTicketPqRootActive ||
+        this.currentProducerTicketPqRootRevision !== this.pqAuthorityRootPinsRevision)
+    ) {
+      throw new HostBrokerError(
+        "pq_authority_root_changed",
+        "Pinned PQ authority root set changed after Producer Relay Ticket verification; re-verification is required.",
+        401,
+      );
+    }
     return this.currentProducerTicket;
   }
 
@@ -3655,6 +4677,18 @@ export class HostBroker {
         403,
       );
     }
+    if (
+      this.replayStore.getProtocolFloor() >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      this.replayStore.getKeyProtocolFloor(envelope.key_id) >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      trustedKey.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      trustedKey.pq_v2 !== undefined
+    ) {
+      throw new HostBrokerError(
+        "protocol_version_floor_violation",
+        `Rejected classical v1 owner command for key "${envelope.key_id}": monotonic hybrid-PQ v2 floor is active.`,
+        403,
+      );
+    }
     if (ticket && !ticket.active_control_key_ids.includes(envelope.key_id)) {
       throw new HostBrokerError(
         "control_key_cloud_revoked",
@@ -3729,10 +4763,38 @@ export class HostBroker {
       throw new HostBrokerError("thread_session_denied", "Invalid native thread target.", 403);
     }
     if (nativeTarget) this.authorizeNativeThread(envelope, nativeTarget, trustSource);
+    const revalidateV1HandoffAuthority = (): void => {
+      if (trustSource !== "local_owner_ipc") {
+        const liveTicket = this.assertFreshProducerTicket();
+        if (!liveTicket.active_control_key_ids.includes(envelope.key_id)) {
+          throw new HostBrokerError(
+            "control_key_cloud_revoked",
+            `OwnerControlKey "${envelope.key_id}" is absent from the fresh Producer Ticket active_control_key_ids.`,
+            403,
+          );
+        }
+      } else {
+        this.assertLiveHandoffTicketFresh();
+      }
+      const liveKey = this.trustedControlKeys.get(envelope.key_id);
+      if (!liveKey || liveKey.revoked_at) {
+        throw new HostBrokerError(
+          "untrusted_control_key",
+          `OwnerControlKey "${envelope.key_id}" is not locally approved on this host.`,
+          403,
+        );
+      }
+    };
     const execute = () => nativeTarget
       ? this.executeNativeThreadRequest(envelope, nativeTarget, payload, trustSource)
-      : this.executeVerifiedOwnerCommand(envelope, payload, bindingContext,
-        trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined);
+      : this.executeVerifiedOwnerCommand(
+          envelope,
+          payload,
+          bindingContext,
+          trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined,
+          undefined,
+          revalidateV1HandoffAuthority,
+        );
     // Signed retries re-read current data. Never persist projection or config contents for this client.
     const nativeRead = !!nativeTarget && envelope.command_kind === "orchestration.read";
     const runReservedExecution = async (): Promise<Record<string, unknown>> => {
@@ -3748,6 +4810,11 @@ export class HostBroker {
         nowMs: this.nowMs(),
       });
       if (replay.kind === "idempotent_hit") {
+        this.assertHandoffReplayDisclosureAuthorized(
+          envelope.command_kind,
+          payload,
+          revalidateV1HandoffAuthority,
+        );
         return nativeRead ? execute() : replay.cachedAck;
       }
       if (replay.kind === "idempotent_ambiguous") {
@@ -3791,7 +4858,8 @@ export class HostBroker {
             : err instanceof EngineAdapterError
               ? err.httpStatus
               : 502;
-        const message = err instanceof Error ? err.message : String(err);
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const message = this.hostRedactor.redactText(rawMessage);
 
         const definitelyUnapplied =
           err instanceof HostBrokerError ||
@@ -3846,10 +4914,446 @@ export class HostBroker {
       return ack;
     };
 
-    if (envelope.command_kind === "binding.bind") {
+    if (
+      envelope.command_kind === "binding.bind" ||
+      (envelope.command_kind === "secretRequest.respond" &&
+        classifySecretBoxEnvelopeVersion(payload.sealed_box) === "v2")
+    ) {
       return this.runSerializedBindingOp(runReservedExecution);
     }
     return runReservedExecution();
+  }
+
+  /**
+   * Dark hybrid-PQ v2 owner command verification and dispatch (`commonswarm-owner-command-pq-v2`).
+   * Verifies BOTH classical and ML-DSA-65 signatures over the entry-time canonical v2 preimage,
+   * matches suite and BOTH component public keys + SHA-384 hybrid fingerprint against the locally
+   * approved owner key pin, enforces the device-scope sentinel (`binding_id = "-"`, `binding_epoch = 0`),
+   * and preserves identical replay protection and execution gates as v1.
+   */
+  async handleRemoteOwnerCommandV2(
+    rawEnvelope: unknown,
+    options?: { readonly trustSource?: OwnerRequestTrustSource; readonly desktopAuthorized?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const trustSource: OwnerRequestTrustSource = options?.trustSource ?? "bridge";
+
+    let parsed: ReturnType<typeof parseOwnerCommandV2CarrierObject>;
+    try {
+      parsed =
+        typeof rawEnvelope === "string"
+          ? parseOwnerCommandV2CarrierJson(rawEnvelope)
+          : parseOwnerCommandV2CarrierObject(rawEnvelope);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid v2 owner command carrier.";
+      const code = err instanceof PqCryptoError ? `invalid_pq_command_${err.code}` : "invalid_command_envelope";
+      throw new HostBrokerError(code, msg, 400);
+    }
+
+    const { command } = parsed;
+    if (!isOwnerCommandKind(command.command_kind)) {
+      throw new HostBrokerError(
+        "forbidden_command_kind",
+        `Command kind "${command.command_kind}" is not permitted.`,
+        403,
+      );
+    }
+
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    const deviceGenerationBig = normalizePqU64(command.device_generation, "device_generation");
+    const bindingEpochBig = normalizePqU64(command.binding_epoch, "binding_epoch");
+    const clientSeqBig = normalizePqU64(command.client_seq, "client_seq");
+    const issuedAtMsBig = normalizePqU64(command.issued_at_ms, "issued_at_ms");
+    const expiresAtMsBig = normalizePqU64(command.expires_at_ms, "expires_at_ms");
+    const controlKeyEpochBig = normalizePqU64(command.control_key_epoch, "control_key_epoch");
+    if (
+      deviceGenerationBig > maxSafe ||
+      bindingEpochBig > maxSafe ||
+      clientSeqBig > maxSafe ||
+      issuedAtMsBig > maxSafe ||
+      expiresAtMsBig > maxSafe ||
+      controlKeyEpochBig > maxSafe
+    ) {
+      throw new HostBrokerError("invalid_command_envelope", "v2 owner command integer field exceeds safe range.", 400);
+    }
+    const deviceGeneration = Number(deviceGenerationBig);
+    const bindingEpoch = Number(bindingEpochBig);
+    const clientSeq = Number(clientSeqBig);
+    const issuedAtMs = Number(issuedAtMsBig);
+    const expiresAtMs = Number(expiresAtMsBig);
+
+    if (
+      !Number.isFinite(issuedAtMs) ||
+      !Number.isFinite(expiresAtMs) ||
+      expiresAtMs <= issuedAtMs ||
+      expiresAtMs - issuedAtMs > MAX_OWNER_COMMAND_WINDOW_MS
+    ) {
+      throw new HostBrokerError("invalid_command_window", "Command validity window must be > 0 and <= 60,000 ms.", 403);
+    }
+
+    const isDeviceOnly = DEVICE_SCOPED_COMMAND_KINDS.has(command.command_kind);
+    const allowsDeviceScope = isDeviceOnly || DUAL_SCOPED_COMMAND_KINDS.has(command.command_kind);
+    const signedWorkspaceId = command.workspace_id.toLowerCase();
+
+    const revalidateLiveOwnerAuthority = (
+      verifiedKeyPin?: TrustedHybridKeyPinV2,
+    ): {
+      readonly trustedKey: TrustedControlKeyRecord;
+      readonly pqPin: TrustedHybridKeyPinV2;
+      readonly bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null;
+      readonly nowMs: number;
+    } => {
+      const liveTicket = trustSource === "local_owner_ipc" ? null : this.assertFreshProducerTicket();
+
+      if (command.device_id !== this.identity.deviceId || deviceGeneration !== this.identity.deviceGeneration) {
+        throw new HostBrokerError(
+          "device_generation_mismatch",
+          "Command device_id or device_generation does not match host.",
+          403,
+        );
+      }
+
+      const liveKey = this.trustedControlKeys.get(command.key_id);
+      if (!liveKey || liveKey.revoked_at) {
+        throw new HostBrokerError(
+          "untrusted_control_key",
+          `OwnerControlKey "${command.key_id}" is not locally approved on this host.`,
+          403,
+        );
+      }
+      if (!liveKey.pq_v2 || liveKey.pq_v2.role !== "owner") {
+        throw new HostBrokerError(
+          "untrusted_pq_control_key",
+          `OwnerControlKey "${command.key_id}" is not enrolled with a pinned hybrid-PQ v2 owner tuple.`,
+          403,
+        );
+      }
+      if (liveKey.pq_v2.suite !== command.suite) {
+        throw new HostBrokerError(
+          "pq_suite_mismatch",
+          `Owner command suite "${command.suite}" does not match pinned owner key suite "${liveKey.pq_v2.suite}".`,
+          403,
+        );
+      }
+      if (verifiedKeyPin !== undefined) {
+        const sameKeyPin =
+          liveKey.pq_v2.suite === verifiedKeyPin.suite &&
+          liveKey.pq_v2.classical_public_key === verifiedKeyPin.classical_public_key &&
+          liveKey.pq_v2.ml_dsa_65_public_key === verifiedKeyPin.ml_dsa_65_public_key &&
+          pqConstantTimeEqual(
+            pqUtf8Encode(liveKey.pq_v2.hybrid_fingerprint_sha384),
+            pqUtf8Encode(verifiedKeyPin.hybrid_fingerprint_sha384),
+          );
+        if (!sameKeyPin) {
+          throw new HostBrokerError(
+            "untrusted_pq_control_key",
+            `OwnerControlKey "${command.key_id}" pinned hybrid-PQ v2 material changed during verification or queueing.`,
+            403,
+          );
+        }
+      }
+
+      if (liveTicket) {
+        if (!liveTicket.active_control_key_ids.includes(command.key_id)) {
+          throw new HostBrokerError(
+            "control_key_cloud_revoked",
+            `OwnerControlKey "${command.key_id}" is absent from the fresh Producer Ticket active_control_key_ids.`,
+            403,
+          );
+        }
+        if (controlKeyEpochBig !== BigInt(liveTicket.control_key_epoch)) {
+          throw new HostBrokerError(
+            "control_key_epoch_mismatch",
+            "v2 owner command control_key_epoch does not match fresh Producer Ticket control_key_epoch.",
+            403,
+          );
+        }
+      }
+
+      const liveNowMs = this.nowMs();
+      if (issuedAtMs > liveNowMs + MAX_CLOCK_SKEW_FUTURE_MS) {
+        throw new HostBrokerError("command_future_dated", "Command issued_at_ms exceeds maximum future clock skew.", 403);
+      }
+      if (liveNowMs > expiresAtMs) {
+        throw new HostBrokerError("command_expired", "Command expires_at_ms has passed.", 403);
+      }
+
+      let liveBindingContext:
+        | { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState }
+        | null = null;
+      if (command.binding_id === "-") {
+        if (!allowsDeviceScope || bindingEpoch !== 0) {
+          throw new HostBrokerError(
+            "invalid_device_scope_binding",
+            `Device-scoped command "${command.command_kind}" requires binding_id="-" and binding_epoch=0.`,
+            400,
+          );
+        }
+      } else if (isDeviceOnly) {
+        throw new HostBrokerError(
+          "invalid_device_scope_binding",
+          `Device-scoped command "${command.command_kind}" must set binding_id="-" and binding_epoch=0.`,
+          400,
+        );
+      } else {
+        liveBindingContext =
+          trustSource === "local_owner_ipc"
+            ? this.assertLocalOwnerBinding(command.binding_id, bindingEpoch)
+            : this.assertDualAuthorizedBinding(command.binding_id, bindingEpoch);
+        if (signedWorkspaceId !== liveBindingContext.local.workspace_id.toLowerCase()) {
+          throw new HostBrokerError(
+            "binding_workspace_mismatch",
+            "Signed v2 owner command workspace_id does not match the live binding workspace.",
+            403,
+          );
+        }
+      }
+
+      return {
+        trustedKey: liveKey,
+        pqPin: liveKey.pq_v2,
+        bindingContext: liveBindingContext,
+        nowMs: liveNowMs,
+      };
+    };
+
+    // Fast pre-verification authority check + snapshot of the exact pinned key material to verify against.
+    const initialAuthority = revalidateLiveOwnerAuthority();
+    const verifiedKeyPin: TrustedHybridKeyPinV2 = { ...initialAuthority.pqPin };
+
+    const expectedClassicalLen =
+      verifiedKeyPin.suite === "ecdsa-p256+ml-dsa-65" ? PQ_P256_PUBLIC_KEY_BYTES : PQ_ED25519_PUBLIC_KEY_BYTES;
+    const pinnedClassicalPk = pqDecodeBase64Url(verifiedKeyPin.classical_public_key, {
+      exactBytes: expectedClassicalLen,
+    });
+    const pinnedPqPk = pqDecodeBase64Url(verifiedKeyPin.ml_dsa_65_public_key, {
+      exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+    });
+
+    const sigCheck = await verifyOwnerCommandV2(
+      {
+        ...(typeof rawEnvelope === "string" ? { rawJson: rawEnvelope } : { carrier: rawEnvelope }),
+        pinnedOwnerPublicKey: {
+          suite: verifiedKeyPin.suite,
+          classicalPublicKey: pinnedClassicalPk,
+          mlDsa65PublicKey: pinnedPqPk,
+        },
+        expectedHybridFingerprintSha384: verifiedKeyPin.hybrid_fingerprint_sha384,
+        allowExistingEd25519OwnerProfile: verifiedKeyPin.suite === "ed25519+ml-dsa-65",
+      },
+      this.pqProvider,
+    );
+    if (!sigCheck.ok) {
+      throw new HostBrokerError(
+        "invalid_owner_signature",
+        `Hybrid-PQ v2 OwnerControlKey signature verification failed (${sigCheck.reason}).`,
+        403,
+      );
+    }
+
+    let canonicalPayloadUtf8: string;
+    let payload: Record<string, unknown>;
+    try {
+      canonicalPayloadUtf8 = new TextDecoder("utf-8", { fatal: true }).decode(sigCheck.command.payload_bytes);
+      const parsedPayload = JSON.parse(canonicalPayloadUtf8) as unknown;
+      if (
+        !parsedPayload ||
+        typeof parsedPayload !== "object" ||
+        Array.isArray(parsedPayload) ||
+        hasForbiddenKeysDeep(parsedPayload)
+      ) {
+        throw new Error("invalid object");
+      }
+      payload = parsedPayload as Record<string, unknown>;
+    } catch {
+      throw new HostBrokerError("invalid_command_payload", "v2 owner command payload must be a safe UTF-8 JSON object.", 400);
+    }
+
+    const envelope: SignedOwnerCommandEnvelope = {
+      command_id: sigCheck.command.command_id,
+      command_kind: sigCheck.command.command_kind as SignedOwnerCommandEnvelope["command_kind"],
+      device_id: sigCheck.command.device_id,
+      device_generation: deviceGeneration,
+      binding_id: sigCheck.command.binding_id,
+      binding_epoch: bindingEpoch,
+      key_id: sigCheck.command.key_id,
+      client_seq: clientSeq,
+      issued_at_ms: issuedAtMs,
+      expires_at_ms: expiresAtMs,
+      canonical_payload_utf8: canonicalPayloadUtf8,
+      signature: pqEncodeBase64Url(sigCheck.signature.classicalSignature),
+    };
+    const commandDigest = sha256Hex(
+      JSON.stringify([
+        "commonswarm-owner-command-pq-v2",
+        sigCheck.command.suite,
+        sigCheck.command.workspace_id,
+        sigCheck.command.device_id,
+        sigCheck.command.device_generation.toString(),
+        sigCheck.command.control_key_epoch.toString(),
+        sigCheck.command.key_id,
+        sigCheck.command.binding_id,
+        sigCheck.command.binding_epoch.toString(),
+        sigCheck.command.command_id,
+        sigCheck.command.client_seq.toString(),
+        sigCheck.command.issued_at_ms.toString(),
+        sigCheck.command.expires_at_ms.toString(),
+        sigCheck.command.command_kind,
+        sigCheck.payloadHashHex,
+      ]),
+    );
+
+    const nativeTarget = Object.hasOwn(payload, "nativeThread") ? asRecord(payload.nativeThread) : null;
+    if (Object.hasOwn(payload, "nativeThread") && !nativeTarget) {
+      throw new HostBrokerError("thread_session_denied", "Invalid native thread target.", 403);
+    }
+    const nativeRead = !!nativeTarget && envelope.command_kind === "orchestration.read";
+    const runReservedExecution = async (): Promise<Record<string, unknown>> => {
+      // Revalidate live owner key, Producer Ticket/epoch, expiry, and binding (including workspace)
+      // inside the serialized execution boundary BEFORE any replay lookup/disclosure or dispatch.
+      const liveAuthority = revalidateLiveOwnerAuthority(verifiedKeyPin);
+      if (nativeTarget) {
+        this.authorizeNativeThread(envelope, nativeTarget, trustSource);
+      }
+
+      const v2AuthContext: VerifiedOwnerCommandV2Context = {
+        commandVersion: 2,
+        suite: sigCheck.command.suite,
+        workspaceId: sigCheck.command.workspace_id,
+        controlKeyEpoch: Number(controlKeyEpochBig),
+        sessionId: sigCheck.command.session_id,
+        revalidateLiveAuthority: () => revalidateLiveOwnerAuthority(verifiedKeyPin),
+      };
+
+      const revalidateV2HandoffAuthority = (): void => {
+        revalidateLiveOwnerAuthority(verifiedKeyPin);
+        this.assertLiveHandoffTicketFresh();
+      };
+      const execute = () =>
+        nativeTarget
+          ? this.executeNativeThreadRequest(envelope, nativeTarget, payload, trustSource)
+          : this.executeVerifiedOwnerCommand(
+              envelope,
+              payload,
+              liveAuthority.bindingContext,
+              trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined,
+              v2AuthContext,
+              revalidateV2HandoffAuthority,
+            );
+
+      const replay = this.replayStore.checkAndReserveCommand({
+        keyId: envelope.key_id,
+        deviceGeneration: envelope.device_generation,
+        bindingId: envelope.binding_id,
+        bindingEpoch: envelope.binding_epoch,
+        commandId: envelope.command_id,
+        commandKind: envelope.command_kind,
+        clientSeq: envelope.client_seq,
+        commandDigest,
+        nowMs: liveAuthority.nowMs,
+      });
+      if (replay.kind === "idempotent_hit") {
+        this.assertHandoffReplayDisclosureAuthorized(
+          envelope.command_kind,
+          payload,
+          revalidateV2HandoffAuthority,
+        );
+        return nativeRead ? execute() : replay.cachedAck;
+      }
+      if (replay.kind === "idempotent_ambiguous") {
+        throw new HostBrokerError(
+          "command_outcome_unknown",
+          `Command "${envelope.command_id}" previously ended with an ambiguous Engine outcome (${replay.cachedError.code}); fenced to prevent duplicate execution.`,
+          409,
+        );
+      }
+      if (replay.kind === "idempotent_failed") {
+        throw new HostBrokerError(
+          replay.cachedError.code,
+          replay.cachedError.message,
+          replay.cachedError.httpStatus,
+        );
+      }
+      if (replay.kind === "in_flight") {
+        throw new HostBrokerError(
+          "command_in_flight",
+          `Command "${replay.commandId}" is already executing on the host.`,
+          409,
+        );
+      }
+      if (replay.kind === "replay_detected") {
+        throw new HostBrokerError("replay_detected", replay.reason, 403);
+      }
+
+      let ack: Record<string, unknown>;
+      try {
+        ack = await execute();
+      } catch (err) {
+        const code =
+          err instanceof HostBrokerError
+            ? err.code
+            : err instanceof EngineAdapterError
+              ? err.code
+              : "engine_dispatch_failed";
+        const httpStatus =
+          err instanceof HostBrokerError
+            ? err.httpStatus
+            : err instanceof EngineAdapterError
+              ? err.httpStatus
+              : 502;
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const message = this.hostRedactor.redactText(rawMessage);
+        const definitelyUnapplied =
+          err instanceof HostBrokerError ||
+          (err instanceof EngineAdapterError && err.outcome === "definite_rejected");
+
+        if (!definitelyUnapplied) {
+          this.replayStore.recordCommandAmbiguous({
+            keyId: envelope.key_id,
+            deviceGeneration: envelope.device_generation,
+            commandId: envelope.command_id,
+            error: {
+              ok: false,
+              status: "ambiguous",
+              command_id: envelope.command_id,
+              code,
+              message,
+              httpStatus,
+              retryable: false,
+              ambiguous: true,
+            },
+          });
+        } else {
+          const retryable =
+            (err instanceof EngineAdapterError || err instanceof HostBrokerError) && err.httpStatus >= 500;
+          this.replayStore.recordCommandFailure({
+            keyId: envelope.key_id,
+            deviceGeneration: envelope.device_generation,
+            commandId: envelope.command_id,
+            error: {
+              ok: false,
+              status: "failed",
+              command_id: envelope.command_id,
+              code,
+              message,
+              httpStatus,
+              retryable,
+            },
+          });
+        }
+        throw err;
+      }
+      if (envelope.command_kind !== "binding.bind") {
+        this.replayStore.recordCommandCompleted({
+          keyId: envelope.key_id,
+          deviceGeneration: envelope.device_generation,
+          commandId: envelope.command_id,
+          ack: nativeRead ? { ok: true, command_id: envelope.command_id } : ack,
+        });
+      }
+      return ack;
+    };
+
+    return this.runSerializedBindingOp(runReservedExecution);
   }
 
   private async executeNativeThreadRequest(envelope: SignedOwnerCommandEnvelope, target: Record<string, unknown>,
@@ -4582,6 +6086,8 @@ export class HostBroker {
     payload: Record<string, unknown>,
     bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null,
     localWorkspace?: string,
+    v2AuthContext?: VerifiedOwnerCommandV2Context,
+    assertLiveHandoffAuthority?: () => void,
   ): Promise<Record<string, unknown>> {
     const resolveLaunchPath = (path: string, projectId = envelope.command_kind === "binding.bind" ? payload.engine_project_id : payload.project_id) => {
       if (localWorkspace && !this.policy.allowed_workspace_roots.length &&
@@ -4949,10 +6455,15 @@ export class HostBroker {
 
       case "secretRequest.respond": {
         const target = this.resolveTargetThreadContext(payload, bindingContext);
-        const sealedBox = payload.sealed_box as SealedSecretBox | undefined;
+        const rawSealedBox = payload.sealed_box;
         const decline = payload.decline === true;
-        const requestId = typeof payload.request_id === "string" ? payload.request_id : sealedBox?.request_id ?? "";
-        if (!requestId || (!decline && (!sealedBox || typeof sealedBox !== "object"))) {
+        const requestId =
+          typeof payload.request_id === "string"
+            ? payload.request_id
+            : rawSealedBox && typeof rawSealedBox === "object" && !Array.isArray(rawSealedBox) && typeof (rawSealedBox as { request_id?: unknown }).request_id === "string"
+              ? String((rawSealedBox as { request_id: string }).request_id)
+              : "";
+        if (!requestId || (!decline && (!rawSealedBox || typeof rawSealedBox !== "object" || Array.isArray(rawSealedBox)))) {
           throw new HostBrokerError("invalid_secret_response", "request_id and sealed_box are required.", 400);
         }
         const mirrorState =
@@ -4961,9 +6472,26 @@ export class HostBroker {
             : target.local
               ? this.runtimeStates.get(target.local.binding_id) ?? null
               : null;
-        const openSecret =
-          target.state.openSecretRequests.get(requestId) ??
-          mirrorState?.openSecretRequests.get(requestId);
+        const readLiveOpenSecretState = () => {
+          const primary = target.state.openSecretRequests.get(requestId);
+          const mirrored = mirrorState?.openSecretRequests.get(requestId);
+          const liveOpen = primary ?? mirrored ?? null;
+          if (!liveOpen) return null;
+          const primaryRecipient = primary?.pqRecipientV2;
+          const mirroredRecipient = mirrored?.pqRecipientV2;
+          const recipientConflict =
+            primaryRecipient !== undefined &&
+            mirroredRecipient !== undefined &&
+            primaryRecipient.kem_key_id !== mirroredRecipient.kem_key_id;
+          return {
+            openSecret: liveOpen,
+            advertisedRecipient: primaryRecipient ?? mirroredRecipient,
+            recipientConflict,
+          };
+        };
+
+        const admittedOpen = readLiveOpenSecretState();
+        const openSecret = admittedOpen?.openSecret;
         if (!openSecret) {
           throw new HostBrokerError(
             "secret_request_not_open",
@@ -4982,40 +6510,372 @@ export class HostBroker {
           );
         }
 
-        let decryptedValues: Record<string, string> = {};
-        if (!decline) {
-          let decrypted: { readonly request_id: string; readonly values: Record<string, string> };
-          try {
-            decrypted = unsealSecretBox({
-              brokerX25519PrivJwk: this.identity.secretBoxPrivX25519Jwk,
-              sealedBox: sealedBox!,
-              deviceId: this.identity.deviceId,
-              deviceGeneration: this.identity.deviceGeneration,
-              bindingId: envelope.binding_id,
-              bindingEpoch: envelope.binding_epoch,
-              requestId,
-              keyId: envelope.key_id,
-            });
-          } catch (err) {
-            if (err instanceof BrokerCryptoError) {
-              throw new HostBrokerError(err.code, err.message, err.httpStatus);
-            }
-            throw err;
-          }
-          decryptedValues = decrypted.values;
-
-          // Register all decrypted secret values into thread, mirrored seat, & host-wide exact redactors BEFORE Engine call.
-          for (const value of Object.values(decryptedValues)) {
-            target.state.redactor.registerSecret(value);
-            mirrorState?.redactor.registerSecret(value);
-            this.hostRedactor.registerSecret(value);
-          }
-        }
-
         const hasExplicitFields =
           target.state.secretRequestHasFields.get(requestId) ??
           mirrorState?.secretRequestHasFields.get(requestId) ??
           openSecret.fields.length > 0;
+
+        if (decline) {
+          this.secretReplyV2Manager?.eraseSingleUseKeyForRequest(requestId);
+          target.state.inFlightSecretRequests.add(requestId);
+          mirrorState?.inFlightSecretRequests.add(requestId);
+          try {
+            await this.engineAdapter.fulfillSecretRequest({
+              engineThreadId: target.engineThreadId,
+              requestId,
+              values: {},
+              hasExplicitFields,
+              decline: true,
+            });
+          } finally {
+            target.state.inFlightSecretRequests.delete(requestId);
+            mirrorState?.inFlightSecretRequests.delete(requestId);
+          }
+
+          target.state.openSecretRequests.delete(requestId);
+          target.state.secretRequestHasFields.delete(requestId);
+          mirrorState?.openSecretRequests.delete(requestId);
+          mirrorState?.secretRequestHasFields.delete(requestId);
+          this.secretReplyV2Manager?.eraseSingleUseKeyForRequest(requestId);
+
+          this.emitOutbound({
+            lane: "owner",
+            frame: {
+              version: ORCHESTRATION_V2_ENVELOPE_VERSION,
+              type: "pending_request_resolved",
+              binding_id: envelope.binding_id,
+              binding_epoch: envelope.binding_epoch,
+              thread_id: target.engineThreadId,
+              request_id: requestId,
+              kind: "secret",
+              resolved_at: new Date(this.nowMs()).toISOString(),
+            },
+          });
+          return { ok: true, command_id: envelope.command_id, request_id: requestId, fulfilled: false, declined: true };
+        }
+
+        const liveOwnerKey = this.trustedControlKeys.get(envelope.key_id);
+        const advertisedSingleUseRecipient = admittedOpen?.advertisedRecipient;
+        const advertisedSingleUseKemKeyId = advertisedSingleUseRecipient?.kem_key_id;
+        const mustUseV2 =
+          v2AuthContext !== undefined ||
+          this.requireSecretReplyV2 ||
+          this.replayStore.getProtocolFloor() >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+          this.replayStore.getKeyProtocolFloor(envelope.key_id) >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+          liveOwnerKey?.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+          liveOwnerKey?.pq_v2 !== undefined ||
+          advertisedSingleUseRecipient !== undefined ||
+          (this.secretReplyV2Manager?.hasSingleUseKeyForRequest(requestId, this.nowMs()) ?? false);
+
+        const boxVersion = classifySecretBoxEnvelopeVersion(rawSealedBox);
+        if (mustUseV2 && boxVersion !== "v2") {
+          throw new HostBrokerError(
+            "protocol_downgrade_refused",
+            "Secret reply v1 is refused under a v2 pin or v2-required profile.",
+            403,
+          );
+        }
+
+        if (boxVersion === "v2") {
+          if (admittedOpen?.recipientConflict) {
+            throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+          }
+
+          let decodedV2: DecodedSecretBoxV2Envelope;
+          try {
+            decodedV2 = validateSecretBoxV2EnvelopeObject(rawSealedBox, {
+              maxCiphertextBytes: SECRET_REPLY_V2_MAX_CIPHERTEXT_BYTES,
+            });
+          } catch {
+            throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+          }
+
+          // Whenever the open request advertises a per-request single-use recipient (`pqRecipientV2`),
+          // require exact `kem_key_id` match at admission before key lookup or decryption.
+          if (
+            advertisedSingleUseKemKeyId !== undefined &&
+            decodedV2.kem_key_id !== advertisedSingleUseKemKeyId
+          ) {
+            throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+          }
+
+          const aadBindingId = bindingContext ? bindingContext.local.binding_id : "-";
+          const aadBindingEpoch = bindingContext ? bindingContext.local.binding_epoch : 0;
+          let aadWorkspaceId: string;
+          if (bindingContext) {
+            aadWorkspaceId = bindingContext.local.workspace_id;
+          } else if (target.local) {
+            if (
+              v2AuthContext &&
+              v2AuthContext.workspaceId.toLowerCase() !== target.local.workspace_id.toLowerCase()
+            ) {
+              throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+            }
+            aadWorkspaceId = target.local.workspace_id;
+          } else if (v2AuthContext) {
+            aadWorkspaceId = v2AuthContext.workspaceId;
+          } else {
+            throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+          }
+
+          const aadControlKeyEpoch =
+            v2AuthContext !== undefined
+              ? v2AuthContext.controlKeyEpoch
+              : this.currentProducerTicket && this.isProducerTicketFresh()
+                ? this.currentProducerTicket.control_key_epoch
+                : null;
+          if (aadControlKeyEpoch === null) {
+            throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+          }
+
+          const manager = this.secretReplyV2Manager;
+          const resolvedKey = manager
+            ? manager.resolveDecryptionKey({
+                kemKeyId: decodedV2.kem_key_id,
+                requestId: openSecret.requestId,
+                threadId: target.engineThreadId,
+                bindingId: aadBindingId,
+                bindingEpoch: aadBindingEpoch,
+                ...(advertisedSingleUseKemKeyId !== undefined
+                  ? { requiredSingleUseKemKeyId: advertisedSingleUseKemKeyId }
+                  : {}),
+                nowMs: this.nowMs(),
+              })
+            : null;
+          if (
+            !resolvedKey ||
+            (advertisedSingleUseKemKeyId !== undefined &&
+              (resolvedKey.kind !== "single_use" ||
+                resolvedKey.kemKeyId !== advertisedSingleUseKemKeyId))
+          ) {
+            throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+          }
+
+          target.state.inFlightSecretRequests.add(requestId);
+          mirrorState?.inFlightSecretRequests.add(requestId);
+          try {
+            let decryptedValues: Record<string, string>;
+            try {
+              const decrypted = await unsealSecretReplyV2(
+                {
+                  envelope: decodedV2,
+                  context: {
+                    suite: decodedV2.suite,
+                    owner_user_id: this.ownerUserId,
+                    workspace_id: aadWorkspaceId,
+                    device_id: this.identity.deviceId,
+                    device_generation: this.identity.deviceGeneration,
+                    control_key_epoch: aadControlKeyEpoch,
+                    binding_id: aadBindingId,
+                    binding_epoch: aadBindingEpoch,
+                    thread_id: target.engineThreadId,
+                    request_id: openSecret.requestId,
+                    sender_key_id: envelope.key_id,
+                    kem_key_id: resolvedKey.kemKeyId,
+                    recipient_public_key: resolvedKey.publicKey,
+                  },
+                  recipientSecretKey: resolvedKey.secretKeyCopy,
+                },
+                this.pqProvider,
+              );
+              decryptedValues = decrypted.values;
+            } catch {
+              throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+            } finally {
+              pqZeroBytes(resolvedKey.secretKeyCopy);
+            }
+
+            // Post-await TOCTOU revalidation BEFORE registering secrets, consuming the request,
+            // or dispatching to Engine: owner key, Producer Ticket, PQ root revision, command expiry,
+            // binding placement/workspace, open secret request, and KEM key liveness.
+            if (v2AuthContext) {
+              const postAuth = v2AuthContext.revalidateLiveAuthority();
+              if (postAuth.bindingContext) {
+                if (
+                  postAuth.bindingContext.local.engine_thread_id !== target.engineThreadId ||
+                  postAuth.bindingContext.local.workspace_id.toLowerCase() !== aadWorkspaceId.toLowerCase()
+                ) {
+                  throw new HostBrokerError(
+                    "binding_not_authorized",
+                    "Binding target changed during secret reply decryption.",
+                    403,
+                  );
+                }
+              } else if (target.local) {
+                const liveMatched = this.findLocalBindingsByEngineThreadId(target.engineThreadId)[0] ?? null;
+                if (liveMatched && liveMatched.workspace_id.toLowerCase() !== aadWorkspaceId.toLowerCase()) {
+                  throw new HostBrokerError(
+                    "binding_workspace_mismatch",
+                    "Thread workspace binding changed during secret reply decryption.",
+                    403,
+                  );
+                }
+              }
+            } else {
+              const postKey = this.trustedControlKeys.get(envelope.key_id);
+              if (!postKey || postKey.revoked_at) {
+                throw new HostBrokerError("untrusted_control_key", "OwnerControlKey revoked during secret decryption.", 403);
+              }
+              if (this.nowMs() > envelope.expires_at_ms) {
+                throw new HostBrokerError("command_expired", "Command expired during secret decryption.", 403);
+              }
+              if (this.currentProducerTicket) {
+                const postTicket = this.assertFreshProducerTicket();
+                if (!postTicket.active_control_key_ids.includes(envelope.key_id)) {
+                  throw new HostBrokerError("control_key_cloud_revoked", "OwnerControlKey revoked during secret decryption.", 403);
+                }
+                if (postTicket.control_key_epoch !== aadControlKeyEpoch) {
+                  throw new HostBrokerError("control_key_epoch_mismatch", "Control key epoch changed during secret decryption.", 403);
+                }
+              }
+              if (bindingContext) {
+                const postBinding = this.localBindings.get(aadBindingId);
+                const postState = this.runtimeStates.get(aadBindingId);
+                if (
+                  !postBinding ||
+                  !postState ||
+                  postState.fenced ||
+                  postBinding.binding_epoch !== aadBindingEpoch ||
+                  postBinding.workspace_id.toLowerCase() !== aadWorkspaceId.toLowerCase() ||
+                  postBinding.engine_thread_id !== target.engineThreadId
+                ) {
+                  throw new HostBrokerError("binding_not_authorized", "Binding changed during secret decryption.", 403);
+                }
+              }
+            }
+
+            const postOpen = readLiveOpenSecretState();
+            if (!postOpen) {
+              throw new HostBrokerError(
+                "secret_request_not_open",
+                `PendingSecret "${requestId}" is no longer open on thread "${target.engineThreadId}".`,
+                403,
+              );
+            }
+            if (postOpen.recipientConflict) {
+              throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+            }
+            const postAdvertisedKemKeyId = postOpen.advertisedRecipient?.kem_key_id;
+            if (
+              advertisedSingleUseKemKeyId !== undefined ||
+              postAdvertisedKemKeyId !== undefined
+            ) {
+              if (
+                postAdvertisedKemKeyId === undefined ||
+                postAdvertisedKemKeyId !== advertisedSingleUseKemKeyId ||
+                resolvedKey.kind !== "single_use" ||
+                resolvedKey.kemKeyId !== postAdvertisedKemKeyId
+              ) {
+                throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+              }
+            }
+            if (
+              !manager ||
+              !manager.isResolvedKeyStillLive(resolvedKey, this.nowMs(), {
+                ...(postAdvertisedKemKeyId !== undefined
+                  ? { requiredSingleUseKemKeyId: postAdvertisedKemKeyId }
+                  : {}),
+              })
+            ) {
+              throw new HostBrokerError("secret_box_v2_failed", SECRET_REPLY_V2_GENERIC_ERROR_MESSAGE, 403);
+            }
+
+            if (resolvedKey.kind === "single_use") {
+              manager.consumeSingleUseKey(requestId);
+            }
+
+            // Register all decrypted secret values into thread, mirrored seat, & host-wide exact redactors BEFORE Engine call.
+            for (const value of Object.values(decryptedValues)) {
+              target.state.redactor.registerSecret(value);
+              mirrorState?.redactor.registerSecret(value);
+              this.hostRedactor.registerSecret(value);
+            }
+
+            try {
+              await this.engineAdapter.fulfillSecretRequest({
+                engineThreadId: target.engineThreadId,
+                requestId,
+                values: decryptedValues,
+                hasExplicitFields,
+                decline: false,
+              });
+            } catch (err) {
+              if (err instanceof HostBrokerError) {
+                throw new HostBrokerError(err.code, this.hostRedactor.redactText(err.message), err.httpStatus);
+              }
+              if (err instanceof EngineAdapterError) {
+                throw new EngineAdapterError(
+                  err.code,
+                  this.hostRedactor.redactText(err.message),
+                  err.httpStatus,
+                  err.outcome,
+                );
+              }
+              throw new HostBrokerError(
+                "engine_dispatch_failed",
+                this.hostRedactor.redactText(err instanceof Error ? err.message : "Secret reply fulfillment failed."),
+                502,
+              );
+            }
+
+            target.state.openSecretRequests.delete(requestId);
+            target.state.secretRequestHasFields.delete(requestId);
+            mirrorState?.openSecretRequests.delete(requestId);
+            mirrorState?.secretRequestHasFields.delete(requestId);
+            manager.eraseSingleUseKeyForRequest(requestId);
+
+            this.emitOutbound({
+              lane: "owner",
+              frame: {
+                version: ORCHESTRATION_V2_ENVELOPE_VERSION,
+                type: "pending_request_resolved",
+                binding_id: envelope.binding_id,
+                binding_epoch: envelope.binding_epoch,
+                thread_id: target.engineThreadId,
+                request_id: requestId,
+                kind: "secret",
+                resolved_at: new Date(this.nowMs()).toISOString(),
+              },
+            });
+            return { ok: true, command_id: envelope.command_id, request_id: requestId, fulfilled: true, declined: false };
+          } finally {
+            pqZeroBytes(resolvedKey.secretKeyCopy);
+            target.state.inFlightSecretRequests.delete(requestId);
+            mirrorState?.inFlightSecretRequests.delete(requestId);
+          }
+        }
+
+        if (boxVersion !== "v1") {
+          throw new HostBrokerError("invalid_sealed_box", "Malformed sealed secret-box parameters.", 400);
+        }
+
+        const sealedBox = rawSealedBox as SealedSecretBox;
+        let decrypted: { readonly request_id: string; readonly values: Record<string, string> };
+        try {
+          decrypted = unsealSecretBox({
+            brokerX25519PrivJwk: this.identity.secretBoxPrivX25519Jwk,
+            sealedBox,
+            deviceId: this.identity.deviceId,
+            deviceGeneration: this.identity.deviceGeneration,
+            bindingId: envelope.binding_id,
+            bindingEpoch: envelope.binding_epoch,
+            requestId,
+            keyId: envelope.key_id,
+          });
+        } catch (err) {
+          if (err instanceof BrokerCryptoError) {
+            throw new HostBrokerError(err.code, err.message, err.httpStatus);
+          }
+          throw err;
+        }
+        const decryptedValues = decrypted.values;
+
+        // Register all decrypted secret values into thread, mirrored seat, & host-wide exact redactors BEFORE Engine call.
+        for (const value of Object.values(decryptedValues)) {
+          target.state.redactor.registerSecret(value);
+          mirrorState?.redactor.registerSecret(value);
+          this.hostRedactor.registerSecret(value);
+        }
 
         target.state.inFlightSecretRequests.add(requestId);
         mirrorState?.inFlightSecretRequests.add(requestId);
@@ -5025,7 +6885,7 @@ export class HostBroker {
             requestId,
             values: decryptedValues,
             hasExplicitFields,
-            decline,
+            decline: false,
           });
         } finally {
           target.state.inFlightSecretRequests.delete(requestId);
@@ -5050,7 +6910,7 @@ export class HostBroker {
             resolved_at: new Date(this.nowMs()).toISOString(),
           },
         });
-        return { ok: true, command_id: envelope.command_id, request_id: requestId, fulfilled: !decline, declined: decline };
+        return { ok: true, command_id: envelope.command_id, request_id: requestId, fulfilled: true, declined: false };
       }
 
       case "provider.switch": {
@@ -5816,6 +7676,56 @@ export class HostBroker {
           ...(typeof payload.base_ref === "string" ? { baseRef: payload.base_ref } : {}),
         });
         return { ok: true, command_id: envelope.command_id, repo_path: canonicalRepo, engine: engineResult };
+      }
+
+      case "thread.handoff.pack":
+      case "thread.handoff.apply": {
+        this.assertDeviceScopedEnvelope(envelope, bindingContext, envelope.command_kind);
+        const workspaceId = typeof payload.workspace_id === "string" ? payload.workspace_id.trim() : "";
+        if (!workspaceId) {
+          throw new HostBrokerError("invalid_handoff_request", `${envelope.command_kind} requires workspace_id.`, 400);
+        }
+        const handoffCtx = {
+          commandId: envelope.command_id,
+          workspaceId,
+          ownerUserId: this.ownerUserId,
+          stateDir: this.stateDir,
+          identity: this.identity,
+          policy: this.policy,
+          ...(localWorkspace !== undefined ? { localWorkspace } : {}),
+          engineAdapter: this.engineAdapter,
+          shellSnapshot: this.shellState.lastShellSnapshot,
+          nowMs: this.nowMs,
+          resolveLaunchPath,
+          resolveProjectWorkspaceRoot: (projectId: string) => this.resolveProjectWorkspaceRootFromShell(projectId),
+          ...(this.embeddedWorkspace
+            ? {
+                assertEmbeddedWorktreeDestination: (repoRoot: string) =>
+                  assertEmbeddedWorktreeDestination(
+                    this.stateDir,
+                    this.embeddedWorkspace!,
+                    repoRoot,
+                    this.policy,
+                    "worktree.create",
+                  ),
+              }
+            : {}),
+          getAuthorizedPeerHosts: () => this.getLiveAuthorizedHandoffPeerHosts(),
+          assertLiveAuthority: () => {
+            assertLiveHandoffAuthority?.();
+            this.assertLiveHandoffTicketFresh();
+          },
+        };
+        try {
+          return envelope.command_kind === "thread.handoff.pack"
+            ? await handleBrokerThreadHandoffPack(handoffCtx, payload)
+            : await handleBrokerThreadHandoffApply(handoffCtx, payload);
+        } catch (err) {
+          if (err instanceof ThreadHandoffBrokerError) {
+            throw new HostBrokerError(err.code, err.message, err.httpStatus);
+          }
+          throw err;
+        }
       }
 
       case "schedule.upsert": {
@@ -7084,6 +8994,7 @@ export class HostBroker {
     this.deviceThreadStates.clear();
     this.devicePendingUploads.clear();
     this.hostRedactor.clear();
+    this.secretReplyV2Manager?.destroyAll();
     this.localOwnerSubscribers.clear();
     this.stopDelegatedRevalidationTimer();
     void this.terminateAllDelegatedSessions("broker_shutdown");
@@ -7149,6 +9060,16 @@ export class HostBroker {
     if (this.policy.allow_delegated_lead_orchestration !== true) return "policy_disabled";
     const localKey = this.delegatedLeadKeys.get(session.key_id);
     if (!localKey || localKey.revoked_at) return "local_key_revoked";
+    if (
+      session.pq_authority_root_revision !== undefined &&
+      !this.isPqAuthorityRootPinActive(
+        session.pq_authority_root_revision,
+        session.pq_authority_root_pin ?? null,
+        this.pqAuthorityRootPins !== null,
+      )
+    ) {
+      return "pq_authority_root_changed";
+    }
     if (
       expected &&
       ((expected.grantId !== undefined && session.grant_id !== expected.grantId.toLowerCase()) ||
@@ -7308,7 +9229,7 @@ export class HostBroker {
     readonly localKey: TrustedDelegatedLeadKeyRecord;
     readonly expectedGrantEpoch?: number;
     readonly expectedControlKeyEpoch?: number;
-  }): Promise<LiveDelegatedGrantSnapshot> {
+  }): Promise<VerifiedLiveDelegatedGrantAuthority> {
     const { localKey } = params;
     if (this.policy.allow_delegated_lead_orchestration !== true) {
       await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "policy_disabled");
@@ -7353,6 +9274,77 @@ export class HostBroker {
         503,
       );
     }
+
+    // Dark PQ authority dual verification: whenever a PQ authority pin is active, fail closed
+    // on missing, mismatched-nonce, or invalid PQ authority signature BEFORE trusting the status!
+    // Capture an immutable snapshot + monotonic revision of the root set so any concurrent or
+    // subsequent `setPqAuthorityRootPins` replacement invalidates this verification result.
+    const rootSnapshot = this.snapshotPqAuthorityRootPins();
+    let verifiedRootPin: PqAuthorityRootPin | null = null;
+    if (rootSnapshot.pins !== null) {
+      if (!parsed.pq_authority) {
+        await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "missing_pq_authority_signature");
+        throw new HostBrokerError(
+          "missing_pq_authority_signature",
+          "Active PQ authority pin requires a dual-verified PQ authority signature on grant status responses.",
+          403,
+        );
+      }
+      if (parsed.request_nonce !== signedReq.nonce) {
+        await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "pq_authority_nonce_mismatch");
+        throw new HostBrokerError(
+          "pq_authority_verification_failed",
+          "Grant status PQ authority response nonce does not match host request nonce.",
+          403,
+        );
+      }
+      const pqAuthOk = await verifyGrantStatusAuthorityV2(
+        {
+          status: {
+            device_id: parsed.device_id ?? this.identity.deviceId,
+            device_generation: parsed.device_generation ?? this.identity.deviceGeneration,
+            grant_id: localKey.grant_id,
+            control_key_epoch: parsed.control_key_epoch ?? 0,
+            active: parsed.active,
+            ...(!parsed.active ? { reason: parsed.reason } : {}),
+            checked_at: parsed.checked_at ?? "",
+            request_nonce: signedReq.nonce,
+            ...(parsed.active ? { grant: parsed.grant } : {}),
+          },
+          attestation: parsed.pq_authority,
+          pinnedRoots: rootSnapshot.pins,
+          nowSec: Math.floor(this.nowMs() / 1000),
+        },
+        this.pqProvider,
+      );
+      if (!pqAuthOk.ok) {
+        await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "pq_authority_verification_failed");
+        throw new HostBrokerError(
+          "pq_authority_verification_failed",
+          `Grant status PQ authority dual verification failed (${pqAuthOk.reason}).`,
+          403,
+        );
+      }
+      verifiedRootPin = rootSnapshot.pins.roots.find((r) => r.root_id === pqAuthOk.rootId) ?? null;
+      if (!verifiedRootPin) {
+        await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "pq_authority_verification_failed");
+        throw new HostBrokerError(
+          "pq_authority_verification_failed",
+          "Verified PQ authority signing root was not found in the pinned root snapshot.",
+          403,
+        );
+      }
+      this.assertPqAuthorityRootRevisionCurrent(rootSnapshot.revision, verifiedRootPin, {
+        requireActivePin: true,
+      });
+    } else if (this.pqAuthorityRootPinsRevision !== rootSnapshot.revision) {
+      throw new HostBrokerError(
+        "pq_authority_root_changed",
+        "Pinned PQ authority root set changed during grant status verification; retry required.",
+        403,
+      );
+    }
+
     if (!parsed.active) {
       await this.terminateDelegatedSessionsForGrant(localKey.grant_id, parsed.reason);
       throw new HostBrokerError(
@@ -7366,12 +9358,21 @@ export class HostBroker {
       throw new HostBrokerError("control_key_epoch_fenced", "Live control_key_epoch no longer matches the delegated relay session.", 409);
     }
     const liveGrant = parsed.grant;
+    const hybridPinMismatch =
+      localKey.pq_v2 !== undefined &&
+      (liveGrant.delegated_key_pq_suite !== "ed25519+ml-dsa-65" ||
+        typeof liveGrant.delegated_key_hybrid_fingerprint_sha384 !== "string" ||
+        !pqConstantTimeEqual(
+          pqUtf8Encode(liveGrant.delegated_key_hybrid_fingerprint_sha384.toLowerCase()),
+          pqUtf8Encode(localKey.pq_v2.hybrid_fingerprint_sha384.toLowerCase()),
+        ));
     if (
       liveGrant.grantor_user_id !== this.ownerUserId.toLowerCase() ||
       liveGrant.workspace_id !== localKey.workspace_id ||
       liveGrant.lead_principal_id !== localKey.lead_principal_id ||
       liveGrant.delegated_key_id !== localKey.key_id ||
       liveGrant.delegated_key_fingerprint_sha256 !== localKey.fingerprint_sha256 ||
+      hybridPinMismatch ||
       Date.parse(liveGrant.grant_expires_at) <= this.nowMs()
     ) {
       await this.terminateDelegatedSessionsForGrant(localKey.grant_id, "grant_binding_mismatch");
@@ -7396,7 +9397,11 @@ export class HostBroker {
         409,
       );
     }
-    return liveGrant;
+    return {
+      grant: liveGrant,
+      pqAuthorityRootRevision: rootSnapshot.revision,
+      pqAuthorityRootPin: verifiedRootPin,
+    };
   }
 
   private assertDelegatedRelayAuthority(relay: DelegatedRelaySession, deadlineMs: number): void {
@@ -7466,9 +9471,9 @@ export class HostBroker {
     }
 
     const checkStartedAtMs = this.nowMs();
-    let liveGrant: LiveDelegatedGrantSnapshot;
+    let verifiedGrant: VerifiedLiveDelegatedGrantAuthority;
     try {
-      liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+      verifiedGrant = await this.verifyLiveDelegatedGrantAuthority({
         localKey, expectedControlKeyEpoch: remote?.relay.control_key_epoch,
       });
     } catch (err) {
@@ -7486,6 +9491,11 @@ export class HostBroker {
       });
       throw err;
     }
+    const liveGrant = verifiedGrant.grant;
+    this.assertPqAuthorityRootRevisionCurrent(
+      verifiedGrant.pqAuthorityRootRevision,
+      verifiedGrant.pqAuthorityRootPin,
+    );
 
     if (remote) {
       this.assertDelegatedRelayAuthority(remote.relay, remote.deadlineMs);
@@ -7526,6 +9536,8 @@ export class HostBroker {
       opened_at: nowIso,
       last_verified_at: nowIso,
       verified_until_ms: verifiedUntilMs,
+      pq_authority_root_revision: verifiedGrant.pqAuthorityRootRevision,
+      pq_authority_root_pin: verifiedGrant.pqAuthorityRootPin,
       subscriptions: new Map(),
       ...(params.onTerminate ? { onTerminate: params.onTerminate } : {}),
     });
@@ -7580,6 +9592,16 @@ export class HostBroker {
         session.relay.control_key_epoch !== this.currentProducerTicket?.control_key_epoch)) return false;
     const localKey = this.delegatedLeadKeys.get(session.key_id);
     if (!localKey || localKey.revoked_at) return false;
+    if (
+      session.pq_authority_root_revision !== undefined &&
+      !this.isPqAuthorityRootPinActive(
+        session.pq_authority_root_revision,
+        session.pq_authority_root_pin ?? null,
+        this.pqAuthorityRootPins !== null,
+      )
+    ) {
+      return false;
+    }
     const nowMs = this.nowMs();
     return nowMs < session.verified_until_ms && nowMs < session.grant_expires_at_ms;
   }
@@ -7650,9 +9672,14 @@ export class HostBroker {
     }
 
     const checkStartedAtMs = this.nowMs();
-    const liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+    const verifiedGrant = await this.verifyLiveDelegatedGrantAuthority({
       localKey, expectedControlKeyEpoch: session.relay?.control_key_epoch,
     });
+    const liveGrant = verifiedGrant.grant;
+    this.assertPqAuthorityRootRevisionCurrent(
+      verifiedGrant.pqAuthorityRootRevision,
+      verifiedGrant.pqAuthorityRootPin,
+    );
     this.assertDelegatedSessionTransport(session, params.remote);
     if (this.activeDelegatedSessions.get(sessionId) !== session ||
         (params.remote && (this.delegatedLeadKeys.get(session.key_id) !== localKey ||
@@ -7694,6 +9721,8 @@ export class HostBroker {
 
     session.last_verified_at = new Date(nowMs).toISOString();
     session.verified_until_ms = nextLeaseUntil;
+    session.pq_authority_root_revision = verifiedGrant.pqAuthorityRootRevision;
+    session.pq_authority_root_pin = verifiedGrant.pqAuthorityRootPin;
 
     const targetBindingId = target.binding_id;
     const targetBindingEpoch = target.binding_epoch;
@@ -7822,7 +9851,12 @@ export class HostBroker {
       throw new HostBrokerError("untrusted_delegated_key", "Delegated lead key is no longer active.", 403);
     }
     const checkStartedAtMs = this.nowMs();
-    const liveGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+    const verifiedGrant = await this.verifyLiveDelegatedGrantAuthority({ localKey });
+    const liveGrant = verifiedGrant.grant;
+    this.assertPqAuthorityRootRevisionCurrent(
+      verifiedGrant.pqAuthorityRootRevision,
+      verifiedGrant.pqAuthorityRootPin,
+    );
     if (this.activeDelegatedSessions.get(sessionId) !== session) {
       throw new HostBrokerError("delegated_session_fenced", "Delegated session was fenced during live check.", 409);
     }
@@ -7843,6 +9877,8 @@ export class HostBroker {
     }
     session.last_verified_at = new Date(nowMs).toISOString();
     session.verified_until_ms = nextLeaseUntil;
+    session.pq_authority_root_revision = verifiedGrant.pqAuthorityRootRevision;
+    session.pq_authority_root_pin = verifiedGrant.pqAuthorityRootPin;
     const prev = session.subscriptions.get(subscriptionKey);
     if (prev) {
       await Promise.resolve(prev()).catch(() => {});
@@ -7880,9 +9916,14 @@ export class HostBroker {
       const checkStartedAtMs = this.nowMs();
       try {
         if (session.relay) this.assertDelegatedRelayAuthority(session.relay, session.verified_until_ms);
-        const liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+        const verifiedGrant = await this.verifyLiveDelegatedGrantAuthority({
           localKey, expectedControlKeyEpoch: session.relay?.control_key_epoch,
         });
+        const liveGrant = verifiedGrant.grant;
+        this.assertPqAuthorityRootRevisionCurrent(
+          verifiedGrant.pqAuthorityRootRevision,
+          verifiedGrant.pqAuthorityRootPin,
+        );
         // Never resurrect or mutate a session that was already evicted/fenced while the status
         // request was held in flight.
         if (this.activeDelegatedSessions.get(session.session_id) !== session) {
@@ -7905,6 +9946,8 @@ export class HostBroker {
         }
         session.last_verified_at = new Date(nowMs).toISOString();
         session.verified_until_ms = nextLeaseUntil;
+        session.pq_authority_root_revision = verifiedGrant.pqAuthorityRootRevision;
+        session.pq_authority_root_pin = verifiedGrant.pqAuthorityRootPin;
         kept.push(session.session_id);
       } catch {
         if (this.activeDelegatedSessions.get(session.session_id) === session) {
@@ -8080,6 +10123,18 @@ export class HostBroker {
     ) {
       deny("untrusted_delegated_key", "Delegated lead key is not locally approved for this grant/workspace/lead.", 403);
     }
+    if (
+      this.replayStore.getProtocolFloor() >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      this.replayStore.getKeyProtocolFloor(keyId) >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      localKey.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+      localKey.pq_v2 !== undefined
+    ) {
+      deny(
+        "protocol_version_floor_violation",
+        "Rejected classical v1 delegated command: monotonic hybrid-PQ v2 floor is active.",
+        403,
+      );
+    }
 
     // Established session binding check.
     const session = this.activeDelegatedSessions.get(sessionId);
@@ -8110,9 +10165,9 @@ export class HostBroker {
 
     // Live revocation & authority check (fails closed on outage or revocation and tears down sessions!).
     const checkStartedAtMs = this.nowMs();
-    let liveGrant: LiveDelegatedGrantSnapshot;
+    let verifiedGrant: VerifiedLiveDelegatedGrantAuthority;
     try {
-      liveGrant = await this.verifyLiveDelegatedGrantAuthority({
+      verifiedGrant = await this.verifyLiveDelegatedGrantAuthority({
         localKey,
         expectedGrantEpoch: envelope.grant_epoch,
         expectedControlKeyEpoch: session.relay?.control_key_epoch,
@@ -8124,6 +10179,16 @@ export class HostBroker {
         await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed", session.grant_epoch);
       }
       deny(brokerErr.code, brokerErr.message, brokerErr.httpStatus);
+    }
+    const liveGrant = verifiedGrant.grant;
+    try {
+      this.assertPqAuthorityRootRevisionCurrent(
+        verifiedGrant.pqAuthorityRootRevision,
+        verifiedGrant.pqAuthorityRootPin,
+      );
+    } catch (error) {
+      if (error instanceof HostBrokerError) deny(error.code, error.message, error.httpStatus, liveGrant.grant_epoch);
+      throw error;
     }
     if (this.activeDelegatedSessions.get(sessionId) !== session) {
       deny("delegated_session_fenced", "Delegated session was fenced during live authority check.", 409, liveGrant.grant_epoch);
@@ -8159,6 +10224,8 @@ export class HostBroker {
     }
     session.last_verified_at = new Date(nowAfterCheckMs).toISOString();
     session.verified_until_ms = nextLeaseUntil;
+    session.pq_authority_root_revision = verifiedGrant.pqAuthorityRootRevision;
+    session.pq_authority_root_pin = verifiedGrant.pqAuthorityRootPin;
 
     // Check capability intersection (local delegated key ∩ live cloud grant).
     const action: DelegatedLeadCapability = envelope.command_kind;
@@ -8229,319 +10296,17 @@ export class HostBroker {
 
     let result: Record<string, unknown>;
     try {
-      switch (action) {
-        case "host_status_read": {
-          const bindings = [...this.localBindings.values()]
-            .filter((b) => {
-              if (b.workspace_id.toLowerCase() !== liveGrant.workspace_id) return false;
-              try {
-                authorizeDelegatedProvider({ provider: b.provider, devicePolicy: this.policy, localKey, liveGrant });
-                if (!b.workspace_root) return false;
-                authorizeDelegatedWorkspaceRoot({
-                  candidatePath: b.workspace_root,
-                  devicePolicy: this.policy,
-                  localKey,
-                  liveGrant,
-                });
-                return true;
-              } catch {
-                return false;
-              }
-            })
-            .map((b) => ({
-              binding_id: b.binding_id,
-              binding_epoch: b.binding_epoch,
-              workspace_id: b.workspace_id,
-              principal_id: b.principal_id,
-              provider: b.provider,
-              engine_thread_id: b.engine_thread_id,
-              workspace_root: b.workspace_root,
-            }));
-          result = {
-            ok: true,
-            correlation_id: correlationId,
-            device_id: this.identity.deviceId,
-            device_generation: this.identity.deviceGeneration,
-            workspace_id: liveGrant.workspace_id,
-            grant_id: liveGrant.grant_id,
-            grant_epoch: liveGrant.grant_epoch,
-            bindings,
-          };
-          break;
-        }
-        case "thread_list": {
-          const threads = [...this.localBindings.values()]
-            .filter((b) => {
-              if (b.workspace_id.toLowerCase() !== liveGrant.workspace_id || !b.engine_thread_id) return false;
-              try {
-                authorizeDelegatedProvider({ provider: b.provider, devicePolicy: this.policy, localKey, liveGrant });
-                if (!b.workspace_root) return false;
-                authorizeDelegatedWorkspaceRoot({
-                  candidatePath: b.workspace_root,
-                  devicePolicy: this.policy,
-                  localKey,
-                  liveGrant,
-                });
-                return true;
-              } catch {
-                return false;
-              }
-            })
-            .map((b) => ({
-              binding_id: b.binding_id,
-              principal_id: b.principal_id,
-              provider: b.provider,
-              engine_thread_id: b.engine_thread_id,
-              workspace_root: b.workspace_root,
-            }));
-          result = { ok: true, correlation_id: correlationId, workspace_id: liveGrant.workspace_id, threads };
-          break;
-        }
-        case "thread_read": {
-          if (remote && payload.subscribe === true) {
-            result = await this.subscribeDelegatedLeadThread({
-              session_id: sessionId,
-              binding_id: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
-              thread_id: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
-              after_sequence: typeof payload.after_sequence === "number" ? payload.after_sequence : undefined,
-              remote: { ...remote, deadlineMs: Math.min(remote.deadlineMs, envelope.expires_at_ms) },
-            });
-            break;
-          }
-          const target = this.findAuthorizedDelegatedBinding({
-            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
-            engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
-            localKey,
-            liveGrant,
-          });
-          if (!target.engine_thread_id) {
-            throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
-          }
-          const projection = await this.engineAdapter.getThreadProjection(target.engine_thread_id);
-          const sanitized = this.hostRedactor.redactValue(projection) as Record<string, unknown>;
-          result = {
-            ok: true,
-            correlation_id: correlationId,
-            binding_id: target.binding_id,
-            thread_id: target.engine_thread_id,
-            projection: sanitized,
-          };
-          break;
-        }
-        case "thread_launch": {
-          if (!this.policy.allow_remote_launch) {
-            throw new HostBrokerError("remote_launch_disabled", "Host policy.json has allow_remote_launch disabled.", 403);
-          }
-          const provider = authorizeDelegatedProvider({
-            provider: String(payload.provider ?? ""),
-            devicePolicy: this.policy,
-            localKey,
-            liveGrant,
-          });
-          const canonicalCwd = authorizeDelegatedWorkspaceRoot({
-            candidatePath: String(payload.cwd ?? ""),
-            devicePolicy: this.policy,
-            localKey,
-            liveGrant,
-          });
-          const effectiveMode = clampDelegatedRuntimeMode({
-            requestedMode: payload.runtime_mode,
-            devicePolicy: this.policy,
-            localKey,
-            liveGrant,
-          });
-          const turnLabel = formatDelegatedTurnLabel({
-            grant_id: liveGrant.grant_id,
-            grant_epoch: liveGrant.grant_epoch,
-            key_id: localKey.key_id,
-            lead_principal_id: liveGrant.lead_principal_id,
-            workspace_id: liveGrant.workspace_id,
-            correlation_id: correlationId,
-          });
-          const rawPrompt = typeof payload.prompt === "string" && payload.prompt.trim().length > 0 ? payload.prompt : undefined;
-          const launched = await this.engineAdapter.launchThread({
-            commandId: envelope.command_id,
-            cwd: canonicalCwd,
-            provider,
-            ...(typeof payload.model === "string" && payload.model.length > 0 ? { model: payload.model } : {}),
-            ...(typeof payload.title === "string" && payload.title.length > 0 ? { title: payload.title } : {}),
-            runtimeMode: effectiveMode,
-            ...(rawPrompt !== undefined ? { prompt: `${turnLabel}\n${rawPrompt}` } : {}),
-          });
-          result = {
-            ok: true,
-            correlation_id: correlationId,
-            effective_runtime_mode: effectiveMode,
-            canonical_cwd: canonicalCwd,
-            provider,
-            provenance_label: turnLabel,
-            engine: launched,
-          };
-          break;
-        }
-        case "thread_send": {
-          const target = this.findAuthorizedDelegatedBinding({
-            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
-            engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
-            localKey,
-            liveGrant,
-          });
-          if (!target.engine_thread_id) {
-            throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
-          }
-          const rawText = typeof payload.text === "string" ? payload.text : "";
-          if (rawText.trim().length === 0 || rawText.includes("\x00")) {
-            throw new HostBrokerError("invalid_turn_text", "Non-empty clean text is required for thread_send.", 400);
-          }
-          const effectiveMode = clampDelegatedRuntimeMode({
-            requestedMode: payload.runtime_mode,
-            devicePolicy: this.policy,
-            localKey,
-            liveGrant,
-            seatPolicy: getEffectiveSeatPolicy(this.policy, target.principal_id),
-          });
-          const turnLabel = formatDelegatedTurnLabel({
-            grant_id: liveGrant.grant_id,
-            grant_epoch: liveGrant.grant_epoch,
-            key_id: localKey.key_id,
-            lead_principal_id: liveGrant.lead_principal_id,
-            workspace_id: liveGrant.workspace_id,
-            correlation_id: correlationId,
-          });
-          const engineResult = await this.engineAdapter.dispatchTurn({
-            engineThreadId: target.engine_thread_id,
-            commandId: envelope.command_id,
-            kind: "turn.start",
-            text: `${turnLabel}\n${rawText}`,
-            runtimeMode: effectiveMode,
-            allowAcceptAlways: false,
-            provenance: "teammate",
-            approvalRecipientUserId: this.ownerUserId,
-            senderPrincipalId: liveGrant.lead_principal_id,
-          });
-          result = {
-            ok: true,
-            correlation_id: correlationId,
-            binding_id: target.binding_id,
-            thread_id: target.engine_thread_id,
-            effective_runtime_mode: effectiveMode,
-            provenance_label: turnLabel,
-            engine: engineResult,
-          };
-          break;
-        }
-        case "thread_interrupt": {
-          const target = this.findAuthorizedDelegatedBinding({
-            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
-            engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
-            localKey,
-            liveGrant,
-          });
-          if (!target.engine_thread_id) {
-            throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
-          }
-          const stopResult = await this.engineAdapter.forceStopThread(target.engine_thread_id);
-          result = {
-            ok: true,
-            correlation_id: correlationId,
-            binding_id: target.binding_id,
-            thread_id: target.engine_thread_id,
-            engine: stopResult,
-          };
-          break;
-        }
-        case "binding_create": {
-          const candidate = validateLocalBindingRecord(payload.binding as LocalBindingRecord);
-          if (candidate.workspace_id.toLowerCase() !== liveGrant.workspace_id) {
-            throw new HostBrokerError(
-              "delegated_workspace_scope_violation",
-              "binding_create must stay within the delegated grant workspace_id.",
-              403,
-            );
-          }
-          if (candidate.owner_launch_runtime_mode !== undefined) {
-            throw new HostBrokerError("delegated_policy_change_forbidden", "Only owner launches can set a binding's owner runtime mode.", 403);
-          }
-          if (candidate.inbound_policy !== "owner_only") {
-            throw new HostBrokerError(
-              "delegated_policy_change_forbidden",
-              'Delegated binding_create may only create "owner_only" bindings; inbound_policy changes stay on the host owner lane.',
-              403,
-            );
-          }
-          if (this.localBindings.has(candidate.binding_id)) {
-            throw new HostBrokerError("binding_already_exists", "Binding already exists; use binding_move.", 409);
-          }
-          authorizeDelegatedProvider({ provider: candidate.provider, devicePolicy: this.policy, localKey, liveGrant });
-          if (!candidate.workspace_root) {
-            throw new HostBrokerError("delegated_root_missing", "binding_create requires a canonical workspace_root.", 400);
-          }
-          const canonicalRoot = authorizeDelegatedWorkspaceRoot({
-            candidatePath: candidate.workspace_root,
-            devicePolicy: this.policy,
-            localKey,
-            liveGrant,
-          });
-          const saved = await this.addOrUpdateLocalBinding({ ...candidate, workspace_root: canonicalRoot });
-          result = { ok: true, correlation_id: correlationId, binding: saved };
-          break;
-        }
-        case "binding_move": {
-          const existing = this.findAuthorizedDelegatedBinding({
-            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
-            localKey,
-            liveGrant,
-          });
-          const rawUpdates =
-            payload.updates && typeof payload.updates === "object" && !Array.isArray(payload.updates)
-              ? (payload.updates as Record<string, unknown>)
-              : {};
-          if (rawUpdates.inbound_policy !== undefined && rawUpdates.inbound_policy !== existing.inbound_policy) {
-            throw new HostBrokerError(
-              "delegated_policy_change_forbidden",
-              "Delegated binding_move cannot change inbound_policy; policy changes stay on the host owner lane.",
-              403,
-            );
-          }
-          const next = validateLocalBindingRecord({
-            ...existing,
-            ...rawUpdates,
-            // The owner's launch consent applies only to the original binding.
-            owner_launch_runtime_mode: undefined,
-            binding_id: existing.binding_id,
-            workspace_id: existing.workspace_id,
-            principal_id: existing.principal_id,
-            inbound_policy: existing.inbound_policy,
-          } as LocalBindingRecord);
-          authorizeDelegatedProvider({ provider: next.provider, devicePolicy: this.policy, localKey, liveGrant });
-          if (!next.workspace_root) {
-            throw new HostBrokerError("delegated_root_missing", "binding_move requires a canonical workspace_root.", 400);
-          }
-          const canonicalRoot = authorizeDelegatedWorkspaceRoot({
-            candidatePath: next.workspace_root,
-            devicePolicy: this.policy,
-            localKey,
-            liveGrant,
-          });
-          const saved = await this.addOrUpdateLocalBinding({
-            ...next,
-            workspace_root: canonicalRoot,
-            binding_epoch: existing.binding_epoch + 1,
-          });
-          result = { ok: true, correlation_id: correlationId, binding: saved };
-          break;
-        }
-        case "binding_unbind": {
-          const existing = this.findAuthorizedDelegatedBinding({
-            bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
-            localKey,
-            liveGrant,
-          });
-          const receipt = await this.removeLocalBindingWithReceipt(existing.binding_id, "local_unbind");
-          result = { ok: true, correlation_id: correlationId, receipt };
-          break;
-        }
-      }
+      result = await this.executeVerifiedDelegatedAction({
+        action,
+        payload,
+        localKey,
+        liveGrant,
+        correlationId,
+        sessionId,
+        commandId: envelope.command_id,
+        expiresAtMs: envelope.expires_at_ms,
+        remote,
+      });
     } catch (err) {
       completeError(err);
     }
@@ -8566,5 +10331,781 @@ export class HostBroker {
       reason: "authorized",
     });
     return result!;
+  }
+
+  /**
+   * Dark hybrid-PQ v2 Delegated Lead command verification and dispatch (`commonswarm-delegated-command-pq-v2`).
+   * Remains disabled for v2 production until BOTH `policy.allow_delegated_lead_v2_production === true`
+   * AND a pinned PQ authority signing root is configured and verified on live grant status.
+   */
+  async handleDelegatedLeadCommandV2(
+    rawEnvelope: unknown,
+    remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number },
+  ): Promise<Record<string, unknown>> {
+    const correlationId = randomUUID();
+    let auditGrantId = "-";
+    let auditKeyId = "-";
+    let auditLeadPrincipalId = "-";
+    let auditWorkspaceId = "-";
+    let auditSessionId = "-";
+    let auditAction = "unknown";
+    let auditDestination = "-";
+
+    const deny: (code: string, message: string, httpStatus?: number, grantEpoch?: number | null) => never = (
+      code,
+      message,
+      httpStatus = 403,
+      grantEpoch = null,
+    ) => {
+      this.recordDelegatedAudit({
+        correlation_id: correlationId,
+        grant_id: auditGrantId,
+        grant_epoch: grantEpoch,
+        key_id: auditKeyId,
+        lead_principal_id: auditLeadPrincipalId,
+        workspace_id: auditWorkspaceId,
+        session_id: auditSessionId,
+        action: auditAction,
+        target: auditDestination,
+        decision: "deny",
+        reason: code,
+      });
+      throw new HostBrokerError(code, message, httpStatus);
+    };
+
+    if (this.policy.allow_delegated_lead_orchestration !== true) {
+      deny("delegated_lead_disabled_locally", "Host policy.json disables delegated lead orchestration.", 403);
+    }
+    if (this.policy.allow_delegated_lead_v2_production !== true) {
+      deny(
+        "delegated_lead_v2_disabled",
+        "Delegated Lead v2 production commands are disabled until the PQ authority path is explicitly verified and enabled.",
+        403,
+      );
+    }
+    if (!this.pqAuthorityRootPins) {
+      deny(
+        "delegated_lead_v2_requires_pq_authority",
+        "Delegated Lead v2 requires an active pinned PQ authority signing root.",
+        403,
+      );
+    }
+
+    let parsed: ReturnType<typeof parseDelegatedCommandV2CarrierObject>;
+    try {
+      parsed =
+        typeof rawEnvelope === "string"
+          ? parseDelegatedCommandV2CarrierJson(rawEnvelope)
+          : parseDelegatedCommandV2CarrierObject(rawEnvelope);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid v2 delegated command carrier.";
+      const code = err instanceof PqCryptoError ? `invalid_pq_delegated_${err.code}` : "invalid_delegated_envelope";
+      deny(code, msg, 400);
+    }
+
+    const { command } = parsed;
+    auditGrantId = command.grant_id.toLowerCase();
+    auditKeyId = command.key_id.toLowerCase();
+    auditWorkspaceId = command.workspace_id.toLowerCase();
+    auditSessionId = command.session_id;
+    auditAction = command.command_kind;
+    auditDestination = command.binding_id;
+
+    if (OWNER_ONLY_FORBIDDEN_DELEGATED_ACTIONS.has(command.command_kind) || !isDelegatedLeadCapability(command.command_kind)) {
+      deny("delegated_action_forbidden", `Action "${command.command_kind}" is restricted to host owner lane only.`, 403);
+    }
+
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    const deviceGenerationBig = normalizePqU64(command.device_generation, "device_generation");
+    const controlKeyEpochBig = normalizePqU64(command.control_key_epoch, "control_key_epoch");
+    const grantEpochBig = normalizePqU64(command.grant_epoch, "grant_epoch");
+    const bindingEpochBig = normalizePqU64(command.binding_epoch, "binding_epoch");
+    const clientSeqBig = normalizePqU64(command.client_seq, "client_seq");
+    const issuedAtMsBig = normalizePqU64(command.issued_at_ms, "issued_at_ms");
+    const expiresAtMsBig = normalizePqU64(command.expires_at_ms, "expires_at_ms");
+    if (
+      deviceGenerationBig > maxSafe ||
+      controlKeyEpochBig > maxSafe ||
+      grantEpochBig > maxSafe ||
+      bindingEpochBig > maxSafe ||
+      clientSeqBig > maxSafe ||
+      issuedAtMsBig > maxSafe ||
+      expiresAtMsBig > maxSafe
+    ) {
+      deny("invalid_delegated_envelope", "v2 delegated command integer field exceeds safe range.", 400);
+    }
+    const deviceGeneration = Number(deviceGenerationBig);
+    const controlKeyEpoch = Number(controlKeyEpochBig);
+    const grantEpoch = Number(grantEpochBig);
+    const bindingEpoch = Number(bindingEpochBig);
+    const clientSeq = Number(clientSeqBig);
+    const issuedAtMs = Number(issuedAtMsBig);
+    const expiresAtMs = Number(expiresAtMsBig);
+
+    if (command.device_id !== this.identity.deviceId || deviceGeneration !== this.identity.deviceGeneration) {
+      deny("device_generation_mismatch", "Delegated envelope device_id or device_generation does not match host.", 403);
+    }
+
+    const nowMs = this.nowMs();
+    if (
+      !Number.isFinite(issuedAtMs) ||
+      !Number.isFinite(expiresAtMs) ||
+      expiresAtMs <= issuedAtMs ||
+      expiresAtMs - issuedAtMs > MAX_OWNER_COMMAND_WINDOW_MS
+    ) {
+      deny("invalid_command_window", "Delegated command validity window must be > 0 and <= 60,000 ms.", 403);
+    }
+    if (issuedAtMs > nowMs + MAX_CLOCK_SKEW_FUTURE_MS) {
+      deny("command_future_dated", "Delegated command issued_at_ms exceeds maximum future skew.", 403);
+    }
+    if (nowMs > expiresAtMs) {
+      deny("command_expired", "Delegated command expires_at_ms has passed.", 403);
+    }
+
+    const localKey = this.delegatedLeadKeys.get(auditKeyId);
+    if (
+      !localKey ||
+      localKey.revoked_at ||
+      localKey.grant_id !== auditGrantId ||
+      localKey.workspace_id !== auditWorkspaceId
+    ) {
+      deny("untrusted_delegated_key", "Delegated lead key is not locally approved for this grant/workspace.", 403);
+    }
+    auditLeadPrincipalId = localKey.lead_principal_id;
+    if (!localKey.pq_v2 || localKey.pq_v2.role !== "delegated" || localKey.pq_v2.suite !== "ed25519+ml-dsa-65") {
+      deny(
+        "untrusted_pq_delegated_key",
+        "Delegated lead key is not enrolled with a pinned ed25519+ml-dsa-65 hybrid-PQ v2 tuple.",
+        403,
+      );
+    }
+    if (command.suite !== localKey.pq_v2.suite) {
+      deny("pq_suite_mismatch", "Delegated command suite does not match pinned delegated key suite.", 403);
+    }
+
+    const session = this.activeDelegatedSessions.get(auditSessionId);
+    if (
+      !session ||
+      session.grant_id !== auditGrantId ||
+      session.key_id !== auditKeyId ||
+      session.lead_principal_id !== localKey.lead_principal_id ||
+      session.workspace_id !== auditWorkspaceId
+    ) {
+      deny("delegated_session_not_active", "Delegated lead session is not established or mismatched.", 403);
+    }
+
+    this.assertDelegatedSessionTransport(session, remote);
+    if (remote && (grantEpoch !== session.grant_epoch || controlKeyEpoch !== remote.relay.control_key_epoch)) {
+      deny("delegated_tuple_mismatch", "Delegated envelope does not match the established relay session.");
+    }
+
+    const verifiedKeyPin: TrustedHybridKeyPinV2 = { ...localKey.pq_v2 };
+    const pinnedClassicalPk = pqDecodeBase64Url(verifiedKeyPin.classical_public_key, {
+      exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    });
+    const pinnedPqPk = pqDecodeBase64Url(verifiedKeyPin.ml_dsa_65_public_key, {
+      exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+    });
+    const sigCheck = await verifyDelegatedCommandV2(
+      {
+        ...(typeof rawEnvelope === "string" ? { rawJson: rawEnvelope } : { carrier: rawEnvelope }),
+        pinnedDelegatedPublicKey: {
+          suite: "ed25519+ml-dsa-65",
+          classicalPublicKey: pinnedClassicalPk,
+          mlDsa65PublicKey: pinnedPqPk,
+        },
+        expectedHybridFingerprintSha384: verifiedKeyPin.hybrid_fingerprint_sha384,
+      },
+      this.pqProvider,
+    );
+    if (!sigCheck.ok) {
+      deny(
+        "invalid_delegated_signature",
+        `Delegated lead hybrid-PQ v2 signature verification failed (${sigCheck.reason}).`,
+        403,
+      );
+    }
+
+    const checkStartedAtMs = this.nowMs();
+    let verifiedGrant: VerifiedLiveDelegatedGrantAuthority;
+    try {
+      verifiedGrant = await this.verifyLiveDelegatedGrantAuthority({
+        localKey,
+        expectedGrantEpoch: grantEpoch,
+        expectedControlKeyEpoch: session.relay?.control_key_epoch,
+      });
+    } catch (err) {
+      const brokerErr = err instanceof HostBrokerError
+        ? err
+        : new HostBrokerError("live_grant_status_unavailable", "Live check failed.", 503);
+      if (
+        this.activeDelegatedSessions.get(auditSessionId) === session &&
+        (brokerErr.code === "grant_epoch_stale" || brokerErr.code === "control_key_epoch_fenced")
+      ) {
+        await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed", session.grant_epoch);
+      }
+      deny(brokerErr.code, brokerErr.message, brokerErr.httpStatus);
+    }
+    const liveGrant = verifiedGrant.grant;
+    if (
+      typeof liveGrant.delegated_key_hybrid_fingerprint_sha384 !== "string" ||
+      !pqConstantTimeEqual(
+        pqUtf8Encode(liveGrant.delegated_key_hybrid_fingerprint_sha384.toLowerCase()),
+        pqUtf8Encode(verifiedKeyPin.hybrid_fingerprint_sha384.toLowerCase()),
+      )
+    ) {
+      deny(
+        "delegated_hybrid_fingerprint_missing",
+        "Live cloud grant status must pin the exact delegated hybrid SHA-384 fingerprint for v2 commands.",
+        403,
+        liveGrant.grant_epoch,
+      );
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      const canonicalPayloadUtf8 = new TextDecoder("utf-8", { fatal: true }).decode(sigCheck.command.payload_bytes);
+      const parsedPayload = JSON.parse(canonicalPayloadUtf8) as unknown;
+      if (
+        !parsedPayload ||
+        typeof parsedPayload !== "object" ||
+        Array.isArray(parsedPayload) ||
+        hasForbiddenKeysDeep(parsedPayload)
+      ) {
+        throw new Error("invalid");
+      }
+      payload = parsedPayload as Record<string, unknown>;
+    } catch {
+      deny("invalid_command_payload", "v2 delegated command payload must be a safe UTF-8 JSON object.", 400, liveGrant.grant_epoch);
+    }
+
+    const action: DelegatedLeadCapability = command.command_kind as DelegatedLeadCapability;
+    const commandDigest = sha256Hex(
+      JSON.stringify([
+        "commonswarm-delegated-command-pq-v2",
+        sigCheck.command.suite,
+        sigCheck.command.workspace_id,
+        sigCheck.command.device_id,
+        sigCheck.command.device_generation.toString(),
+        sigCheck.command.control_key_epoch.toString(),
+        sigCheck.command.key_id,
+        sigCheck.command.grant_id,
+        sigCheck.command.grant_epoch.toString(),
+        sigCheck.command.binding_id,
+        sigCheck.command.binding_epoch.toString(),
+        sigCheck.command.session_id,
+        sigCheck.command.command_id,
+        sigCheck.command.client_seq.toString(),
+        sigCheck.command.issued_at_ms.toString(),
+        sigCheck.command.expires_at_ms.toString(),
+        sigCheck.command.command_kind,
+        sigCheck.payloadHashHex,
+      ]),
+    );
+    const replayKeyId = `delegated-v2:${auditGrantId}:${auditKeyId}:${auditSessionId}`;
+
+    return this.runSerializedBindingOp(async (): Promise<Record<string, unknown>> => {
+      // Revalidate live policy, exact PQ authority root-set revision and active signer root,
+      // key revocation/pin, session/transport, command expiry, and target binding inside the
+      // serialized boundary BEFORE replay lookup/disclosure or dispatch.
+      if (this.policy.allow_delegated_lead_orchestration !== true) {
+        deny("delegated_lead_disabled_locally", "Host policy.json disables delegated lead orchestration.", 403, liveGrant.grant_epoch);
+      }
+      if (this.policy.allow_delegated_lead_v2_production !== true) {
+        deny("delegated_lead_v2_disabled", "Delegated Lead v2 production commands are disabled.", 403, liveGrant.grant_epoch);
+      }
+      try {
+        this.assertPqAuthorityRootRevisionCurrent(
+          verifiedGrant.pqAuthorityRootRevision,
+          verifiedGrant.pqAuthorityRootPin,
+          { requireActivePin: true },
+        );
+      } catch (error) {
+        if (error instanceof HostBrokerError) {
+          deny(error.code, error.message, error.httpStatus, liveGrant.grant_epoch);
+        }
+        throw error;
+      }
+      if (command.device_id !== this.identity.deviceId || deviceGeneration !== this.identity.deviceGeneration) {
+        deny("device_generation_mismatch", "Delegated envelope device_id or device_generation does not match host.", 403, liveGrant.grant_epoch);
+      }
+
+      const liveKey = this.delegatedLeadKeys.get(auditKeyId);
+      if (
+        !liveKey ||
+        liveKey.revoked_at ||
+        liveKey.grant_id !== auditGrantId ||
+        liveKey.workspace_id !== auditWorkspaceId ||
+        !liveKey.pq_v2 ||
+        liveKey.pq_v2.role !== "delegated" ||
+        liveKey.pq_v2.suite !== verifiedKeyPin.suite ||
+        liveKey.pq_v2.classical_public_key !== verifiedKeyPin.classical_public_key ||
+        liveKey.pq_v2.ml_dsa_65_public_key !== verifiedKeyPin.ml_dsa_65_public_key ||
+        !pqConstantTimeEqual(
+          pqUtf8Encode(liveKey.pq_v2.hybrid_fingerprint_sha384),
+          pqUtf8Encode(verifiedKeyPin.hybrid_fingerprint_sha384),
+        )
+      ) {
+        deny("untrusted_delegated_key", "Delegated lead key was revoked or altered during verification or queueing.", 403, liveGrant.grant_epoch);
+      }
+
+      if (this.activeDelegatedSessions.get(auditSessionId) !== session) {
+        deny("delegated_session_fenced", "Delegated session was fenced during live authority check.", 409, liveGrant.grant_epoch);
+      }
+      if (grantEpoch !== session.grant_epoch || !this.sessionMatchesLiveGrantAuthority(session, liveGrant)) {
+        await this.terminateDelegatedSessionsForGrant(session.grant_id, "grant_authority_changed", session.grant_epoch);
+        deny(
+          "delegated_session_fenced",
+          "Delegated grant authority changed; open a fresh session under the updated grant.",
+          409,
+          liveGrant.grant_epoch,
+        );
+      }
+      try {
+        this.assertDelegatedSessionTransport(session, remote);
+      } catch (error) {
+        if (error instanceof HostBrokerError) deny(error.code, error.message, error.httpStatus, liveGrant.grant_epoch);
+        throw error;
+      }
+
+      const liveNowMs = this.nowMs();
+      if (issuedAtMs > liveNowMs + MAX_CLOCK_SKEW_FUTURE_MS) {
+        deny("command_future_dated", "Delegated command issued_at_ms exceeds maximum future skew.", 403, liveGrant.grant_epoch);
+      }
+      if (liveNowMs > expiresAtMs) {
+        deny("command_expired", "Delegated command expires_at_ms has passed.", 403, liveGrant.grant_epoch);
+      }
+      const nextLeaseUntil = this.computeDelegatedSessionLeaseUntil(session.grant_expires_at_ms, checkStartedAtMs);
+      if (nextLeaseUntil <= liveNowMs) {
+        const reason = liveNowMs >= session.grant_expires_at_ms ? "grant_expired" : "live_authority_expired";
+        await this.terminateDelegatedSessionsForGrant(session.grant_id, reason);
+        deny(reason, "Delegated session live authority lease expired.", 403, liveGrant.grant_epoch);
+      }
+
+      if (!liveKey.max_capabilities.includes(action) || !liveGrant.capabilities.includes(action)) {
+        deny("delegated_capability_denied", `Capability "${action}" is not permitted by local key and live grant.`, 403, liveGrant.grant_epoch);
+      }
+
+      if (auditDestination !== "-") {
+        const liveTargetBinding = this.localBindings.get(auditDestination);
+        if (liveTargetBinding) {
+          if (liveTargetBinding.workspace_id.toLowerCase() !== auditWorkspaceId) {
+            deny("delegated_workspace_scope_violation", "Signed delegated command workspace_id does not match the live binding workspace.", 403, liveGrant.grant_epoch);
+          }
+          if (liveTargetBinding.binding_epoch !== bindingEpoch) {
+            deny("binding_epoch_mismatch", "Signed delegated command binding_epoch does not match the live binding epoch.", 409, liveGrant.grant_epoch);
+          }
+        }
+      }
+
+      session.last_verified_at = new Date(liveNowMs).toISOString();
+      session.verified_until_ms = nextLeaseUntil;
+      session.pq_authority_root_revision = verifiedGrant.pqAuthorityRootRevision;
+      session.pq_authority_root_pin = verifiedGrant.pqAuthorityRootPin;
+
+      const replay = this.replayStore.checkAndReserveCommand({
+        keyId: replayKeyId,
+        deviceGeneration,
+        bindingId: auditDestination,
+        bindingEpoch: liveGrant.grant_epoch,
+        commandId: sigCheck.command.command_id,
+        commandKind: action,
+        clientSeq,
+        commandDigest,
+        nowMs: liveNowMs,
+      });
+      if (replay.kind === "idempotent_hit") {
+        return replay.cachedAck;
+      }
+      if (replay.kind === "idempotent_ambiguous") {
+        deny("command_outcome_unknown", `Command "${sigCheck.command.command_id}" previously ended ambiguously.`, 409, liveGrant.grant_epoch);
+      }
+      if (replay.kind === "idempotent_failed") {
+        deny(replay.cachedError.code, replay.cachedError.message, replay.cachedError.httpStatus, liveGrant.grant_epoch);
+      }
+      if (replay.kind === "in_flight") {
+        deny("command_in_flight", `Command "${sigCheck.command.command_id}" is already executing.`, 409, liveGrant.grant_epoch);
+      }
+      if (replay.kind === "replay_detected") {
+        deny("replay_detected", replay.reason, 403, liveGrant.grant_epoch);
+      }
+
+      const completeError: (err: unknown) => never = (err) => {
+        const typed =
+          err instanceof HostBrokerError || err instanceof BrokerPolicyError || err instanceof EngineAdapterError
+            ? err
+            : new HostBrokerError("delegated_command_failed", err instanceof Error ? err.message : "Failed", 500);
+        this.replayStore.recordCommandFailure({
+          keyId: replayKeyId,
+          deviceGeneration,
+          commandId: sigCheck.command.command_id,
+          error: {
+            ok: false,
+            command_id: sigCheck.command.command_id,
+            status: "failed",
+            code: typed.code,
+            message: typed.message,
+            httpStatus: typed.httpStatus,
+            retryable: false,
+            ambiguous: false,
+          },
+        });
+        deny(typed.code, typed.message, typed.httpStatus, liveGrant.grant_epoch);
+      };
+
+      let result: Record<string, unknown>;
+      try {
+        result = await this.executeVerifiedDelegatedAction({
+          action,
+          payload,
+          localKey: liveKey,
+          liveGrant,
+          correlationId,
+          sessionId: auditSessionId,
+          commandId: sigCheck.command.command_id,
+          expiresAtMs,
+          remote,
+        });
+      } catch (err) {
+        completeError(err);
+      }
+
+      this.replayStore.recordCommandCompleted({
+        keyId: replayKeyId,
+        deviceGeneration,
+        commandId: sigCheck.command.command_id,
+        ack: result!,
+      });
+      this.recordDelegatedAudit({
+        correlation_id: correlationId,
+        grant_id: liveGrant.grant_id,
+        grant_epoch: liveGrant.grant_epoch,
+        key_id: liveKey.key_id,
+        lead_principal_id: liveGrant.lead_principal_id,
+        workspace_id: liveGrant.workspace_id,
+        session_id: auditSessionId,
+        action,
+        target: auditDestination,
+        decision: "allow",
+        reason: "authorized",
+      });
+      return result!;
+    });
+  }
+
+  private async executeVerifiedDelegatedAction(params: {
+    readonly action: DelegatedLeadCapability;
+    readonly payload: Record<string, unknown>;
+    readonly localKey: TrustedDelegatedLeadKeyRecord;
+    readonly liveGrant: LiveDelegatedGrantSnapshot;
+    readonly correlationId: string;
+    readonly sessionId: string;
+    readonly commandId: string;
+    readonly expiresAtMs: number;
+    readonly remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number };
+  }): Promise<Record<string, unknown>> {
+    const { action, payload, localKey, liveGrant, correlationId, sessionId, commandId, expiresAtMs, remote } = params;
+    switch (action) {
+      case "host_status_read": {
+        const bindings = [...this.localBindings.values()]
+          .filter((b) => {
+            if (b.workspace_id.toLowerCase() !== liveGrant.workspace_id) return false;
+            try {
+              authorizeDelegatedProvider({ provider: b.provider, devicePolicy: this.policy, localKey, liveGrant });
+              if (!b.workspace_root) return false;
+              authorizeDelegatedWorkspaceRoot({
+                candidatePath: b.workspace_root,
+                devicePolicy: this.policy,
+                localKey,
+                liveGrant,
+              });
+              return true;
+            } catch {
+              return false;
+            }
+          })
+          .map((b) => ({
+            binding_id: b.binding_id,
+            binding_epoch: b.binding_epoch,
+            workspace_id: b.workspace_id,
+            principal_id: b.principal_id,
+            provider: b.provider,
+            engine_thread_id: b.engine_thread_id,
+            workspace_root: b.workspace_root,
+          }));
+        return {
+          ok: true,
+          correlation_id: correlationId,
+          device_id: this.identity.deviceId,
+          device_generation: this.identity.deviceGeneration,
+          workspace_id: liveGrant.workspace_id,
+          grant_id: liveGrant.grant_id,
+          grant_epoch: liveGrant.grant_epoch,
+          bindings,
+        };
+      }
+      case "thread_list": {
+        const threads = [...this.localBindings.values()]
+          .filter((b) => {
+            if (b.workspace_id.toLowerCase() !== liveGrant.workspace_id || !b.engine_thread_id) return false;
+            try {
+              authorizeDelegatedProvider({ provider: b.provider, devicePolicy: this.policy, localKey, liveGrant });
+              if (!b.workspace_root) return false;
+              authorizeDelegatedWorkspaceRoot({
+                candidatePath: b.workspace_root,
+                devicePolicy: this.policy,
+                localKey,
+                liveGrant,
+              });
+              return true;
+            } catch {
+              return false;
+            }
+          })
+          .map((b) => ({
+            binding_id: b.binding_id,
+            principal_id: b.principal_id,
+            provider: b.provider,
+            engine_thread_id: b.engine_thread_id,
+            workspace_root: b.workspace_root,
+          }));
+        return { ok: true, correlation_id: correlationId, workspace_id: liveGrant.workspace_id, threads };
+      }
+      case "thread_read": {
+        if (remote && payload.subscribe === true) {
+          return this.subscribeDelegatedLeadThread({
+            session_id: sessionId,
+            binding_id: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+            thread_id: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+            after_sequence: typeof payload.after_sequence === "number" ? payload.after_sequence : undefined,
+            remote: { ...remote, deadlineMs: Math.min(remote.deadlineMs, expiresAtMs) },
+          });
+        }
+        const target = this.findAuthorizedDelegatedBinding({
+          bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+          engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+          localKey,
+          liveGrant,
+        });
+        if (!target.engine_thread_id) {
+          throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
+        }
+        const projection = await this.engineAdapter.getThreadProjection(target.engine_thread_id);
+        const sanitized = this.hostRedactor.redactValue(projection) as Record<string, unknown>;
+        return {
+          ok: true,
+          correlation_id: correlationId,
+          binding_id: target.binding_id,
+          thread_id: target.engine_thread_id,
+          projection: sanitized,
+        };
+      }
+      case "thread_launch": {
+        if (!this.policy.allow_remote_launch) {
+          throw new HostBrokerError("remote_launch_disabled", "Host policy.json has allow_remote_launch disabled.", 403);
+        }
+        const provider = authorizeDelegatedProvider({
+          provider: String(payload.provider ?? ""),
+          devicePolicy: this.policy,
+          localKey,
+          liveGrant,
+        });
+        const canonicalCwd = authorizeDelegatedWorkspaceRoot({
+          candidatePath: String(payload.cwd ?? ""),
+          devicePolicy: this.policy,
+          localKey,
+          liveGrant,
+        });
+        const effectiveMode = clampDelegatedRuntimeMode({
+          requestedMode: payload.runtime_mode,
+          devicePolicy: this.policy,
+          localKey,
+          liveGrant,
+        });
+        const turnLabel = formatDelegatedTurnLabel({
+          grant_id: liveGrant.grant_id,
+          grant_epoch: liveGrant.grant_epoch,
+          key_id: localKey.key_id,
+          lead_principal_id: liveGrant.lead_principal_id,
+          workspace_id: liveGrant.workspace_id,
+          correlation_id: correlationId,
+        });
+        const rawPrompt = typeof payload.prompt === "string" && payload.prompt.trim().length > 0 ? payload.prompt : undefined;
+        const launched = await this.engineAdapter.launchThread({
+          commandId,
+          cwd: canonicalCwd,
+          provider,
+          ...(typeof payload.model === "string" && payload.model.length > 0 ? { model: payload.model } : {}),
+          ...(typeof payload.title === "string" && payload.title.length > 0 ? { title: payload.title } : {}),
+          runtimeMode: effectiveMode,
+          ...(rawPrompt !== undefined ? { prompt: `${turnLabel}\n${rawPrompt}` } : {}),
+        });
+        return {
+          ok: true,
+          correlation_id: correlationId,
+          effective_runtime_mode: effectiveMode,
+          canonical_cwd: canonicalCwd,
+          provider,
+          provenance_label: turnLabel,
+          engine: launched,
+        };
+      }
+      case "thread_send": {
+        const target = this.findAuthorizedDelegatedBinding({
+          bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+          engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+          localKey,
+          liveGrant,
+        });
+        if (!target.engine_thread_id) {
+          throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
+        }
+        const rawText = typeof payload.text === "string" ? payload.text : "";
+        if (rawText.trim().length === 0 || rawText.includes("\x00")) {
+          throw new HostBrokerError("invalid_turn_text", "Non-empty clean text is required for thread_send.", 400);
+        }
+        const effectiveMode = clampDelegatedRuntimeMode({
+          requestedMode: payload.runtime_mode,
+          devicePolicy: this.policy,
+          localKey,
+          liveGrant,
+          seatPolicy: getEffectiveSeatPolicy(this.policy, target.principal_id),
+        });
+        const turnLabel = formatDelegatedTurnLabel({
+          grant_id: liveGrant.grant_id,
+          grant_epoch: liveGrant.grant_epoch,
+          key_id: localKey.key_id,
+          lead_principal_id: liveGrant.lead_principal_id,
+          workspace_id: liveGrant.workspace_id,
+          correlation_id: correlationId,
+        });
+        const engineResult = await this.engineAdapter.dispatchTurn({
+          engineThreadId: target.engine_thread_id,
+          commandId,
+          kind: "turn.start",
+          text: `${turnLabel}\n${rawText}`,
+          runtimeMode: effectiveMode,
+          allowAcceptAlways: false,
+          provenance: "teammate",
+          approvalRecipientUserId: this.ownerUserId,
+          senderPrincipalId: liveGrant.lead_principal_id,
+        });
+        return {
+          ok: true,
+          correlation_id: correlationId,
+          binding_id: target.binding_id,
+          thread_id: target.engine_thread_id,
+          effective_runtime_mode: effectiveMode,
+          provenance_label: turnLabel,
+          engine: engineResult,
+        };
+      }
+      case "thread_interrupt": {
+        const target = this.findAuthorizedDelegatedBinding({
+          bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+          engineThreadId: typeof payload.thread_id === "string" ? payload.thread_id : undefined,
+          localKey,
+          liveGrant,
+        });
+        if (!target.engine_thread_id) {
+          throw new HostBrokerError("thread_not_found", "Target binding has no active thread_id.", 404);
+        }
+        const stopResult = await this.engineAdapter.forceStopThread(target.engine_thread_id);
+        return {
+          ok: true,
+          correlation_id: correlationId,
+          binding_id: target.binding_id,
+          thread_id: target.engine_thread_id,
+          engine: stopResult,
+        };
+      }
+      case "binding_create": {
+        const candidate = validateLocalBindingRecord(payload.binding as LocalBindingRecord);
+        if (candidate.workspace_id.toLowerCase() !== liveGrant.workspace_id) {
+          throw new HostBrokerError(
+            "delegated_workspace_scope_violation",
+            "binding_create must stay within the delegated grant workspace_id.",
+            403,
+          );
+        }
+        if (candidate.owner_launch_runtime_mode !== undefined) {
+          throw new HostBrokerError("delegated_policy_change_forbidden", "Only owner launches can set a binding's owner runtime mode.", 403);
+        }
+        if (candidate.inbound_policy !== "owner_only") {
+          throw new HostBrokerError(
+            "delegated_policy_change_forbidden",
+            'Delegated binding_create may only create "owner_only" bindings; inbound_policy changes stay on the host owner lane.',
+            403,
+          );
+        }
+        if (this.localBindings.has(candidate.binding_id)) {
+          throw new HostBrokerError("binding_already_exists", "Binding already exists; use binding_move.", 409);
+        }
+        authorizeDelegatedProvider({ provider: candidate.provider, devicePolicy: this.policy, localKey, liveGrant });
+        if (!candidate.workspace_root) {
+          throw new HostBrokerError("delegated_root_missing", "binding_create requires a canonical workspace_root.", 400);
+        }
+        const canonicalRoot = authorizeDelegatedWorkspaceRoot({
+          candidatePath: candidate.workspace_root,
+          devicePolicy: this.policy,
+          localKey,
+          liveGrant,
+        });
+        const saved = await this.addOrUpdateLocalBinding({ ...candidate, workspace_root: canonicalRoot });
+        return { ok: true, correlation_id: correlationId, binding: saved };
+      }
+      case "binding_move": {
+        const existing = this.findAuthorizedDelegatedBinding({
+          bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+          localKey,
+          liveGrant,
+        });
+        const rawUpdates =
+          payload.updates && typeof payload.updates === "object" && !Array.isArray(payload.updates)
+            ? (payload.updates as Record<string, unknown>)
+            : {};
+        if (rawUpdates.inbound_policy !== undefined && rawUpdates.inbound_policy !== existing.inbound_policy) {
+          throw new HostBrokerError(
+            "delegated_policy_change_forbidden",
+            "Delegated binding_move cannot change inbound_policy; policy changes stay on the host owner lane.",
+            403,
+          );
+        }
+        const next = validateLocalBindingRecord({
+          ...existing,
+          ...rawUpdates,
+          owner_launch_runtime_mode: undefined,
+          binding_id: existing.binding_id,
+          workspace_id: existing.workspace_id,
+          principal_id: existing.principal_id,
+          inbound_policy: existing.inbound_policy,
+        } as LocalBindingRecord);
+        authorizeDelegatedProvider({ provider: next.provider, devicePolicy: this.policy, localKey, liveGrant });
+        if (!next.workspace_root) {
+          throw new HostBrokerError("delegated_root_missing", "binding_move requires a canonical workspace_root.", 400);
+        }
+        const canonicalRoot = authorizeDelegatedWorkspaceRoot({
+          candidatePath: next.workspace_root,
+          devicePolicy: this.policy,
+          localKey,
+          liveGrant,
+        });
+        const saved = await this.addOrUpdateLocalBinding({
+          ...next,
+          workspace_root: canonicalRoot,
+          binding_epoch: existing.binding_epoch + 1,
+        });
+        return { ok: true, correlation_id: correlationId, binding: saved };
+      }
+      case "binding_unbind": {
+        const existing = this.findAuthorizedDelegatedBinding({
+          bindingId: typeof payload.binding_id === "string" ? payload.binding_id : undefined,
+          localKey,
+          liveGrant,
+        });
+        const receipt = await this.removeLocalBindingWithReceipt(existing.binding_id, "local_unbind");
+        return { ok: true, correlation_id: correlationId, receipt };
+      }
+    }
   }
 }

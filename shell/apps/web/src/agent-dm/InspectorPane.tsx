@@ -18,6 +18,7 @@ import {
   HistoryIcon,
   ListChecksIcon,
   Loader2Icon,
+  MonitorUpIcon,
   PencilIcon,
   PinIcon,
   SquareIcon,
@@ -190,9 +191,11 @@ function CheckpointRow({ checkpoint }: { readonly checkpoint: ThreadCheckpointSu
 export interface InspectorThreadActions {
   readonly busy: boolean;
   readonly canFork: boolean;
+  readonly canHandoff?: boolean;
   readonly canArchive: boolean;
   readonly onRename: () => void;
   readonly onFork: () => Promise<void> | void;
+  readonly onHandoff?: () => void;
   readonly onTogglePin: () => Promise<void> | void;
   readonly onToggleSettle: () => Promise<void> | void;
   readonly onArchive: () => Promise<void> | void;
@@ -612,6 +615,19 @@ export function InspectorPane({
                       >
                         <GitForkIcon className="size-3" aria-hidden="true" />
                         <span>Fork</span>
+                      </Button>
+                    ) : null}
+                    {threadActions.canHandoff && threadActions.onHandoff ? (
+                      <Button
+                        tone="secondary"
+                        size="xs"
+                        type="button"
+                        disabled={threadActions.busy}
+                        data-details-action="handoff"
+                        onClick={threadActions.onHandoff}
+                      >
+                        <MonitorUpIcon className="size-3" aria-hidden="true" />
+                        <span>Move machine</span>
                       </Button>
                     ) : null}
                     <Button

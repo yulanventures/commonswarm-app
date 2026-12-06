@@ -92,6 +92,7 @@ const MAX_REASON_LENGTH = 200;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 const PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MANDATORY_OWNER_ONLY_PROVIDER_RE = /^(openclaw|hermes)($|[-_])/;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/;
@@ -116,6 +117,9 @@ interface LeadHostGrantDbRow {
   grant_epoch: string | number;
   delegated_key_id: string;
   delegated_key_fingerprint_sha256: string;
+  pq_protocol_floor?: number | null;
+  delegated_key_pq_suite?: string | null;
+  delegated_key_hybrid_fingerprint_sha384?: string | null;
   capabilities: string[];
   allowed_providers: string[];
   max_runtime_mode: string;
@@ -334,6 +338,16 @@ function serializeGrant(row: LeadHostGrantDbRow): Record<string, unknown> {
     grant_epoch: parseDbBigInt(row.grant_epoch),
     delegated_key_id: row.delegated_key_id.toLowerCase(),
     delegated_key_fingerprint_sha256: row.delegated_key_fingerprint_sha256.toLowerCase(),
+    ...(row.pq_protocol_floor !== undefined && row.pq_protocol_floor !== null
+      ? { pq_protocol_floor: row.pq_protocol_floor }
+      : {}),
+    ...(row.delegated_key_pq_suite !== undefined && row.delegated_key_pq_suite !== null
+      ? { delegated_key_pq_suite: row.delegated_key_pq_suite }
+      : {}),
+    ...(row.delegated_key_hybrid_fingerprint_sha384 !== undefined &&
+        row.delegated_key_hybrid_fingerprint_sha384 !== null
+      ? { delegated_key_hybrid_fingerprint_sha384: row.delegated_key_hybrid_fingerprint_sha384.toLowerCase() }
+      : {}),
     capabilities: [...row.capabilities].sort(),
     allowed_providers: [...row.allowed_providers].sort(),
     max_runtime_mode: row.max_runtime_mode,
@@ -610,7 +624,7 @@ export async function handleLeadHostGrantCommand(
           "allowed_workspace_roots",
           "ttl_seconds",
         ],
-        ["reason"],
+        ["reason", "pq_protocol_floor", "delegated_key_pq_suite", "delegated_key_hybrid_fingerprint_sha384"],
       )
     ) {
       await insertAudit({ auth, commandKind: kind, outcome: "validation", reason: "invalid_fields", detail: ignoredIdentity });
@@ -635,6 +649,35 @@ export async function handleLeadHostGrantCommand(
     const ttlSeconds = parseTtlSeconds(command!.ttl_seconds);
     const reasonParsed = parseReason(command!.reason);
 
+    const hasAnyPqField =
+      command!.pq_protocol_floor !== undefined ||
+      command!.delegated_key_pq_suite !== undefined ||
+      command!.delegated_key_hybrid_fingerprint_sha384 !== undefined;
+    let pqPin: {
+      pqProtocolFloor: 2;
+      pqSuite: "ed25519+ml-dsa-65";
+      hybridFingerprintSha384: string;
+    } | null = null;
+    let pqInvalidReason: string | null = null;
+    if (hasAnyPqField) {
+      if (command!.pq_protocol_floor !== undefined && command!.pq_protocol_floor !== 2) {
+        pqInvalidReason = "invalid_pq_protocol_floor";
+      } else if (command!.delegated_key_pq_suite !== "ed25519+ml-dsa-65") {
+        pqInvalidReason = "invalid_delegated_pq_suite";
+      } else if (
+        typeof command!.delegated_key_hybrid_fingerprint_sha384 !== "string" ||
+        !SHA384_HEX_RE.test(command!.delegated_key_hybrid_fingerprint_sha384)
+      ) {
+        pqInvalidReason = "invalid_delegated_hybrid_fingerprint";
+      } else {
+        pqPin = {
+          pqProtocolFloor: 2,
+          pqSuite: "ed25519+ml-dsa-65",
+          hybridFingerprintSha384: command!.delegated_key_hybrid_fingerprint_sha384,
+        };
+      }
+    }
+
     if (
       grantId === null ||
       workspaceId === null ||
@@ -648,9 +691,10 @@ export async function handleLeadHostGrantCommand(
       maxRuntimeMode === null ||
       workspaceRoots === null ||
       ttlSeconds === null ||
-      !reasonParsed.ok
+      !reasonParsed.ok ||
+      pqInvalidReason !== null
     ) {
-      const reason = !providersParsed.ok ? providersParsed.reason : "invalid_grant_arguments";
+      const reason = pqInvalidReason ?? (!providersParsed.ok ? providersParsed.reason : "invalid_grant_arguments");
       await insertAudit({ auth, commandKind: kind, workspaceId, outcome: "validation", reason, detail: ignoredIdentity });
       return { status: 400, body: { error: "invalid_request", reason } };
     }
@@ -676,6 +720,13 @@ export async function handleLeadHostGrantCommand(
     `;
     if (existing) {
       const sameOwner = existing.grantor_user_id.toLowerCase() === ownerUserId;
+      const samePq = pqPin !== null
+        ? existing.pq_protocol_floor === 2 &&
+          existing.delegated_key_pq_suite === pqPin.pqSuite &&
+          existing.delegated_key_hybrid_fingerprint_sha384?.toLowerCase() === pqPin.hybridFingerprintSha384
+        : (existing.pq_protocol_floor === undefined || existing.pq_protocol_floor === null || existing.pq_protocol_floor === 1) &&
+          (existing.delegated_key_pq_suite === undefined || existing.delegated_key_pq_suite === null) &&
+          (existing.delegated_key_hybrid_fingerprint_sha384 === undefined || existing.delegated_key_hybrid_fingerprint_sha384 === null);
       const samePayload =
         sameOwner &&
         existing.workspace_id.toLowerCase() === workspaceId &&
@@ -684,6 +735,7 @@ export async function handleLeadHostGrantCommand(
         parseDbBigInt(existing.device_generation) === deviceGeneration &&
         existing.delegated_key_id.toLowerCase() === delegatedKeyId &&
         existing.delegated_key_fingerprint_sha256.toLowerCase() === fingerprint &&
+        samePq &&
         sameSortedStrings(existing.capabilities, capabilities) &&
         sameSortedStrings(existing.allowed_providers, providersParsed.providers) &&
         existing.max_runtime_mode === maxRuntimeMode &&
@@ -709,40 +761,81 @@ export async function handleLeadHostGrantCommand(
     let inserted: LeadHostGrantDbRow;
     try {
       const rows = await tx.savepoint(async (sp) =>
-        await sp<LeadHostGrantDbRow[]>`
-          INSERT INTO swarm.lead_host_orchestration_grants (
-            grant_id,
-            workspace_id,
-            grantor_user_id,
-            lead_principal_id,
-            device_id,
-            device_generation,
-            grant_epoch,
-            delegated_key_id,
-            delegated_key_fingerprint_sha256,
-            capabilities,
-            allowed_providers,
-            max_runtime_mode,
-            allowed_workspace_roots,
-            expires_at
-          ) VALUES (
-            ${grantId}::uuid,
-            ${workspaceId}::uuid,
-            ${ownerUserId}::uuid,
-            ${leadPrincipalId}::uuid,
-            ${deviceId}::uuid,
-            ${deviceGeneration}::bigint,
-            1,
-            ${delegatedKeyId}::uuid,
-            ${fingerprint},
-            ${capabilities}::text[],
-            ${providersParsed.providers}::text[],
-            ${maxRuntimeMode},
-            ${workspaceRoots}::text[],
-            statement_timestamp() + make_interval(secs => ${ttlSeconds})
-          )
-          RETURNING *
-        `
+        pqPin !== null
+          ? await sp<LeadHostGrantDbRow[]>`
+            INSERT INTO swarm.lead_host_orchestration_grants (
+              grant_id,
+              workspace_id,
+              grantor_user_id,
+              lead_principal_id,
+              device_id,
+              device_generation,
+              grant_epoch,
+              delegated_key_id,
+              delegated_key_fingerprint_sha256,
+              pq_protocol_floor,
+              delegated_key_pq_suite,
+              delegated_key_hybrid_fingerprint_sha384,
+              capabilities,
+              allowed_providers,
+              max_runtime_mode,
+              allowed_workspace_roots,
+              expires_at
+            ) VALUES (
+              ${grantId}::uuid,
+              ${workspaceId}::uuid,
+              ${ownerUserId}::uuid,
+              ${leadPrincipalId}::uuid,
+              ${deviceId}::uuid,
+              ${deviceGeneration}::bigint,
+              1,
+              ${delegatedKeyId}::uuid,
+              ${fingerprint},
+              2,
+              ${pqPin.pqSuite},
+              ${pqPin.hybridFingerprintSha384},
+              ${capabilities}::text[],
+              ${providersParsed.providers}::text[],
+              ${maxRuntimeMode},
+              ${workspaceRoots}::text[],
+              statement_timestamp() + make_interval(secs => ${ttlSeconds})
+            )
+            RETURNING *
+          `
+          : await sp<LeadHostGrantDbRow[]>`
+            INSERT INTO swarm.lead_host_orchestration_grants (
+              grant_id,
+              workspace_id,
+              grantor_user_id,
+              lead_principal_id,
+              device_id,
+              device_generation,
+              grant_epoch,
+              delegated_key_id,
+              delegated_key_fingerprint_sha256,
+              capabilities,
+              allowed_providers,
+              max_runtime_mode,
+              allowed_workspace_roots,
+              expires_at
+            ) VALUES (
+              ${grantId}::uuid,
+              ${workspaceId}::uuid,
+              ${ownerUserId}::uuid,
+              ${leadPrincipalId}::uuid,
+              ${deviceId}::uuid,
+              ${deviceGeneration}::bigint,
+              1,
+              ${delegatedKeyId}::uuid,
+              ${fingerprint},
+              ${capabilities}::text[],
+              ${providersParsed.providers}::text[],
+              ${maxRuntimeMode},
+              ${workspaceRoots}::text[],
+              statement_timestamp() + make_interval(secs => ${ttlSeconds})
+            )
+            RETURNING *
+          `
       );
       inserted = rows[0]!;
     } catch (error) {

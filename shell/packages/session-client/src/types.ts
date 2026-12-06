@@ -60,6 +60,8 @@ export const OWNER_COMMAND_KINDS = [
   "secretRequest.respond",
   "provider.switch",
   "thread.launch",
+  "thread.handoff.pack",
+  "thread.handoff.apply",
   "binding.bind",
   "worktree.create",
   "schedule.upsert",
@@ -83,6 +85,8 @@ export function isOwnerCommandKind(value: unknown): value is OwnerCommandKind {
 export const DEVICE_SCOPED_COMMAND_KINDS: ReadonlySet<OwnerCommandKind> = Object.freeze(
   new Set<OwnerCommandKind>([
     "thread.launch",
+    "thread.handoff.pack",
+    "thread.handoff.apply",
     "binding.bind",
     "worktree.create",
     "orchestration.subscribeThread",
@@ -251,6 +255,8 @@ export interface PendingSecret {
   readonly fields: readonly PendingSecretField[];
   readonly recipientUserId: string;
   readonly createdAt: string;
+  /** Optional dark PQC Slice A single-use attested X-Wing recipient key for per-request forward secrecy. */
+  readonly pqRecipientV2?: import("./secret-reply-v2.ts").PendingSecretSingleUseRecipientV2;
 }
 
 export interface QueuedTurn {
@@ -553,6 +559,18 @@ export interface AgentStatusBeacon {
 
 /* ---------------- Client Descriptors & Envelopes ---------------- */
 
+export interface HostDevicePqV2Descriptor {
+  readonly v: 2;
+  readonly suite: "ed25519+ml-dsa-65";
+  readonly identityKeyId: string;
+  readonly identityMlDsa65Pk: string;
+  readonly kemKeyId: string;
+  readonly xwingPk: string;
+  readonly hybridFingerprintSha384: string;
+  readonly attestationCarrier?: Readonly<Record<string, unknown>> | null;
+  readonly devicePublicBundleV2?: Readonly<Record<string, unknown>> | null;
+}
+
 export interface HostDeviceDescriptor {
   readonly deviceId: string;
   readonly deviceGeneration: number;
@@ -565,6 +583,8 @@ export interface HostDeviceDescriptor {
   readonly lastSeenAt: string | null;
   readonly revokedAt?: string | null;
   readonly capabilities?: Readonly<Record<string, unknown>>;
+  readonly pqProtocolFloor?: 1 | 2;
+  readonly pqV2?: HostDevicePqV2Descriptor | null;
 }
 
 export interface AgentThreadBindingDescriptor {
@@ -585,6 +605,20 @@ export interface AgentThreadBindingDescriptor {
   readonly revokedAt?: string | null;
 }
 
+export interface PinnedHostIdentityPqV2 {
+  readonly v: 2;
+  readonly suite: "ed25519+ml-dsa-65";
+  readonly identityKeyId: string;
+  readonly identityClassicalPk: string;
+  readonly identityMlDsa65Pk: string;
+  readonly kemKeyId: string;
+  readonly xwingPk: string;
+  readonly hybridFingerprintSha384: string;
+  readonly hybridSasFingerprint: string;
+  readonly controlKeyEpoch: number;
+  readonly attestedExpiresAtMs: number;
+}
+
 export interface PinnedHostIdentity {
   readonly deviceId: string;
   readonly deviceGeneration: number;
@@ -592,6 +626,12 @@ export interface PinnedHostIdentity {
   readonly identityFingerprintSha256: string;
   readonly identitySasFingerprint: string;
   readonly pinnedAt: string;
+  /** Monotonic protocol floor: 1 = explicit legacy v1 pin, 2 = verified hybrid-PQ v2 pin. */
+  readonly protocolFloor?: 1 | 2;
+  /** Explicitly marks legacy v1 pins until owner-approved v2 pairing/reprovisioning upgrades them. */
+  readonly legacyPin?: boolean;
+  /** Verified hybrid-PQ v2 host identity tuple (present whenever `protocolFloor === 2`). */
+  readonly pqV2?: PinnedHostIdentityPqV2;
 }
 
 export interface SignedOwnerCommandEnvelope {
@@ -624,6 +664,14 @@ export interface SealedSecretBox {
 
 export type OwnerControlKeyClientKind = "web" | "desktop" | "mobile" | "cli";
 
+export interface OwnerControlKeyPqV2Metadata {
+  readonly v: 2;
+  readonly suite: "ecdsa-p256+ml-dsa-65" | "ed25519+ml-dsa-65";
+  readonly publicKeyMlDsa65: string; // canonical unpadded base64url of 1952B ML-DSA-65 pubkey
+  readonly hybridFingerprintSha384: string; // 96 lowercase hex chars
+  readonly hybridSasFingerprint: string; // 8 colon-separated 2-byte hex groups
+}
+
 export interface OwnerControlKeyMetadata {
   readonly keyId: string;
   readonly algorithm: "ecdsa-p256";
@@ -633,6 +681,8 @@ export interface OwnerControlKeyMetadata {
   readonly label?: string;
   readonly clientKind?: OwnerControlKeyClientKind;
   readonly createdAt: string;
+  readonly protocolFloor?: 1 | 2;
+  readonly pqV2?: OwnerControlKeyPqV2Metadata;
 }
 
 export interface OwnerRelayTicketResponse {
@@ -705,6 +755,10 @@ export type SessionClientErrorCode =
   | "invalid_command_window"
   | "invalid_command_kind"
   | "x25519_attestation_failed"
+  | "pq_attestation_failed"
+  | "pq_pop_failed"
+  | "pq_authority_failed"
+  | "protocol_downgrade_refused"
   | "sas_mismatch"
   | "invalid_crypto_key"
   | "missing_control_key"

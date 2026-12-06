@@ -40,6 +40,7 @@ import {
 import {
   EMPTY_OWNER_HOST_DIRECTORY,
   OwnerSessionRegistry,
+  executeClientThreadHandoffOverRelay,
   fetchOwnerHostDirectoryResult,
   fetchDesktopLocalDirectory,
   mergeOwnerWaitingItems,
@@ -1994,6 +1995,31 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                 localHostDeviceId={embeddedDeviceId ?? null}
                 workspaceId={state.activeWorkspaceId}
                 pinContext={() => runtime.accounts.pinContext()}
+                peerDevices={registrySnapshot.devices}
+                pinnedHostFingerprints={registrySnapshot.pinnedHostFingerprints}
+                viewerUserId={state.activeAccount?.userId ?? null}
+                hostShellStatesByDeviceId={
+                  sessionRegistry
+                    ? Object.fromEntries(
+                        sessionRegistry
+                          .getAllHostShellStores()
+                          .map((shell) => [shell.getSnapshot().device.deviceId.toLowerCase(), shell.getSnapshot()]),
+                      )
+                    : undefined
+                }
+                onHandoffThread={
+                  sessionRegistry
+                    ? (request) =>
+                        executeClientThreadHandoffOverRelay({
+                          request,
+                          devices: registrySnapshot.devices,
+                          pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
+                          viewerUserId: state.activeAccount?.userId ?? null,
+                          acquireHostShell: (deviceId) => sessionRegistry.acquireHostShell(deviceId),
+                        })
+                    : null
+                }
+                onOpenHandedOffThread={({ deviceId, threadId }) => openHostScheduleThread(deviceId, threadId)}
                 asyncFallback={chatView}
               />
             </Suspense>

@@ -25,6 +25,28 @@ import {
   verify,
 } from "node:crypto";
 import { type OwnerCommandKind, isOwnerCommandKind } from "../engine-adapter/types.js";
+import {
+  PQ_ED25519_PUBLIC_KEY_BYTES,
+  PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+  PQ_ML_DSA_65_SECRET_KEY_BYTES,
+  PQ_P256_PUBLIC_KEY_BYTES,
+  PQ_PROTOCOL_VERSION_V2,
+  mlDsa65GenerateKeyPair,
+  pqComputeAuthorityRootFingerprint,
+  pqComputeHybridKeyFingerprint,
+  pqDecodeBase64Url,
+  pqEncodeBase64Url,
+  pqZeroBytes,
+  signDeviceAttestationV2,
+  signRelayTicketAuthorityV2,
+  verifyRelayTicketAuthorityV2,
+  xwingGenerateKeyPair,
+  type DeviceAttestationV2Carrier,
+  type PqAuthorityAttestationV2Carrier,
+  type PqAuthorityRootPin,
+  type PqAuthorityRootPinSet,
+  type PqSigSuiteV2,
+} from "./pq-crypto.js";
 
 export type JsonWebKey = webcrypto.JsonWebKey;
 
@@ -600,6 +622,13 @@ export interface ProducerTicketBinding {
   readonly engine_thread_id_sha256: string;
 }
 
+export interface ProducerTicketPeerHost {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly identity_pubkey_ed25519: string;
+  readonly workspace_ids?: readonly string[];
+}
+
 export interface ProducerRelayTicketClaims {
   readonly iss: typeof RELAY_TICKET_ISSUER;
   readonly aud: typeof RELAY_TICKET_AUDIENCE;
@@ -612,6 +641,8 @@ export interface ProducerRelayTicketClaims {
   readonly control_key_epoch: number;
   readonly active_control_key_ids: readonly string[];
   readonly bindings: readonly ProducerTicketBinding[];
+  readonly owner_workspace_ids?: readonly string[];
+  readonly peer_hosts?: readonly ProducerTicketPeerHost[];
   readonly iat: number;
   readonly exp: number;
 }
@@ -687,6 +718,57 @@ function parseProducerTicketBinding(raw: unknown): ProducerTicketBinding {
     principal_id: obj.principal_id,
     engine_thread_id_sha256: obj.engine_thread_id_sha256,
   };
+}
+
+const MAX_PRODUCER_OWNER_WORKSPACES = 64;
+const MAX_PRODUCER_PEER_HOSTS = 32;
+
+function parseProducerWorkspaceIdList(raw: unknown, fieldName: string): readonly string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_PRODUCER_OWNER_WORKSPACES) {
+    throw new BrokerCryptoError("invalid_ticket_claims", `${fieldName} must be an array of at most ${MAX_PRODUCER_OWNER_WORKSPACES} workspace IDs.`, 401);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of raw) {
+    if (!isNonEmptyString(id)) {
+      throw new BrokerCryptoError("invalid_ticket_claims", `${fieldName} must contain non-empty strings.`, 401);
+    }
+    const normalized = id.trim().toLowerCase();
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return Object.freeze(out);
+}
+
+function parseProducerTicketPeerHost(raw: unknown): ProducerTicketPeerHost {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BrokerCryptoError("invalid_ticket_peer_host", "Producer ticket peer_hosts entry must be an object.", 401);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    !isNonEmptyString(obj.device_id) ||
+    !isPositiveInt(obj.device_generation) ||
+    !isNonEmptyString(obj.identity_pubkey_ed25519)
+  ) {
+    throw new BrokerCryptoError(
+      "invalid_ticket_peer_host",
+      "Producer ticket peer_hosts entry must include valid device_id, device_generation, and identity_pubkey_ed25519.",
+      401,
+    );
+  }
+  decodeRawEd25519PublicKey(obj.identity_pubkey_ed25519);
+  const workspaceIds =
+    obj.workspace_ids !== undefined
+      ? parseProducerWorkspaceIdList(obj.workspace_ids, "peer_hosts[].workspace_ids")
+      : undefined;
+  return Object.freeze({
+    device_id: obj.device_id.trim().toLowerCase(),
+    device_generation: obj.device_generation,
+    identity_pubkey_ed25519: obj.identity_pubkey_ed25519.trim(),
+    ...(workspaceIds !== undefined ? { workspace_ids: workspaceIds } : {}),
+  });
 }
 
 /**
@@ -853,6 +935,33 @@ export function verifyProducerRelayTicketJwt(
 
   const bindings = rawBindings.map(parseProducerTicketBinding);
 
+  const ownerWorkspaceIds =
+    payload.owner_workspace_ids !== undefined
+      ? parseProducerWorkspaceIdList(payload.owner_workspace_ids, "owner_workspace_ids")
+      : undefined;
+
+  let peerHosts: readonly ProducerTicketPeerHost[] | undefined;
+  if (payload.peer_hosts !== undefined) {
+    if (!Array.isArray(payload.peer_hosts) || payload.peer_hosts.length > MAX_PRODUCER_PEER_HOSTS) {
+      throw new BrokerCryptoError(
+        "invalid_ticket_peer_host",
+        `Producer ticket peer_hosts must be an array of at most ${MAX_PRODUCER_PEER_HOSTS} entries.`,
+        401,
+      );
+    }
+    const seenPeers = new Set<string>();
+    const parsedPeers: ProducerTicketPeerHost[] = [];
+    for (const rawPeer of payload.peer_hosts) {
+      const peer = parseProducerTicketPeerHost(rawPeer);
+      if (seenPeers.has(peer.device_id)) {
+        throw new BrokerCryptoError("invalid_ticket_peer_host", "Producer ticket peer_hosts contains duplicate device_id.", 401);
+      }
+      seenPeers.add(peer.device_id);
+      parsedPeers.push(peer);
+    }
+    peerHosts = Object.freeze(parsedPeers);
+  }
+
   return {
     iss: RELAY_TICKET_ISSUER,
     aud: RELAY_TICKET_AUDIENCE,
@@ -865,6 +974,8 @@ export function verifyProducerRelayTicketJwt(
     control_key_epoch: payload.control_key_epoch,
     active_control_key_ids: activeKeyIds,
     bindings,
+    ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
+    ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
     iat,
     exp,
   };
@@ -1060,4 +1171,343 @@ export function constantTimeEqualHex(a: string, b: string): boolean {
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+/* ---------------- PQC Slice C: Hybrid Identities, Keys, and PQ Authority Dual Verification ---------------- */
+
+export interface HostDeviceIdentityPqV2 {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly suite: "ed25519+ml-dsa-65";
+  readonly identityKeyId: string;
+  readonly identityPubEd25519: string;
+  readonly identityPubMlDsa65: string;
+  readonly identityPrivMlDsa65: string;
+  readonly kemKeyId: string;
+  readonly xwingPub: string;
+  readonly xwingPriv: string;
+  readonly hybridFingerprintSha384: string;
+  readonly hybridSasFingerprint: string;
+}
+
+export async function generateHostDeviceIdentityPqV2(
+  identity: Pick<HostDeviceIdentity, "identityPubEd25519">,
+  options?: { readonly identityKeyId?: string; readonly kemKeyId?: string },
+): Promise<HostDeviceIdentityPqV2> {
+  const edPubBytes = pqDecodeBase64Url(identity.identityPubEd25519, {
+    exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "identityPubEd25519",
+  });
+  const dsaPair = mlDsa65GenerateKeyPair();
+  const xwingPair = xwingGenerateKeyPair();
+  const identityKeyId = options?.identityKeyId ?? randomUUID();
+  const kemKeyId = options?.kemKeyId ?? randomUUID();
+  try {
+    const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint({
+      role: "host",
+      suite: "ed25519+ml-dsa-65",
+      classicalPublicKey: edPubBytes,
+      mlDsa65PublicKey: dsaPair.publicKey,
+    });
+    return {
+      v: PQ_PROTOCOL_VERSION_V2,
+      suite: "ed25519+ml-dsa-65",
+      identityKeyId,
+      identityPubEd25519: identity.identityPubEd25519,
+      identityPubMlDsa65: pqEncodeBase64Url(dsaPair.publicKey),
+      identityPrivMlDsa65: pqEncodeBase64Url(dsaPair.secretKey),
+      kemKeyId,
+      xwingPub: pqEncodeBase64Url(xwingPair.publicKey),
+      xwingPriv: pqEncodeBase64Url(xwingPair.secretKey),
+      hybridFingerprintSha384: fingerprintSha384,
+      hybridSasFingerprint: sasFingerprint,
+    };
+  } finally {
+    pqZeroBytes(dsaPair.secretKey, xwingPair.secretKey);
+  }
+}
+
+export async function signHostDeviceAttestationV2(params: {
+  readonly identity: Pick<
+    HostDeviceIdentity,
+    "deviceId" | "deviceGeneration" | "identityPubEd25519" | "identityPrivEd25519Jwk"
+  >;
+  readonly pqV2: HostDeviceIdentityPqV2;
+  readonly ownerUserId: string;
+  readonly controlKeyEpoch: number;
+  readonly issuedAtMs: number;
+  readonly expiresAtMs: number;
+}): Promise<{
+  readonly carrier: DeviceAttestationV2Carrier;
+  readonly fingerprintSha384: string;
+  readonly sasFingerprint: string;
+}> {
+  const edPub = pqDecodeBase64Url(params.identity.identityPubEd25519, {
+    exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "identityPubEd25519",
+  });
+  const dsaPub = pqDecodeBase64Url(params.pqV2.identityPubMlDsa65, {
+    exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+    fieldName: "identityPubMlDsa65",
+  });
+  const dsaPriv = pqDecodeBase64Url(params.pqV2.identityPrivMlDsa65, {
+    exactBytes: PQ_ML_DSA_65_SECRET_KEY_BYTES,
+    fieldName: "identityPrivMlDsa65",
+  });
+  const xwingPub = pqDecodeBase64Url(params.pqV2.xwingPub, {
+    exactBytes: 1216,
+    fieldName: "xwingPub",
+  });
+  const edPriv = createPrivateKey({ key: params.identity.identityPrivEd25519Jwk, format: "jwk" });
+  try {
+    const signed = await signDeviceAttestationV2({
+      attestation: {
+        suite: "ed25519+ml-dsa-65",
+        owner_user_id: params.ownerUserId,
+        device_id: params.identity.deviceId,
+        device_generation: params.identity.deviceGeneration,
+        control_key_epoch: params.controlKeyEpoch,
+        identity_key_id: params.pqV2.identityKeyId,
+        identity_classical_pk: edPub,
+        identity_ml_dsa_pk: dsaPub,
+        kem_key_id: params.pqV2.kemKeyId,
+        xwing_pk: xwingPub,
+        issued_at_ms: params.issuedAtMs,
+        expires_at_ms: params.expiresAtMs,
+      },
+      signClassical: (msg) => new Uint8Array(sign(null, msg, edPriv)),
+      mlDsa65SecretKey: dsaPriv,
+    });
+    return {
+      carrier: signed.carrier,
+      fingerprintSha384: signed.fingerprintSha384,
+      sasFingerprint: signed.sasFingerprint,
+    };
+  } finally {
+    pqZeroBytes(dsaPriv);
+  }
+}
+
+export interface HybridControlKeyPairV2 extends OwnerControlKeyPair {
+  readonly role: "owner" | "delegated";
+  readonly suite: PqSigSuiteV2;
+  readonly mlDsa65PublicKey: string;
+  readonly mlDsa65SecretKey: string;
+  readonly hybridFingerprintSha384: string;
+  readonly hybridSasFingerprint: string;
+  readonly existingEd25519OwnerProfile?: boolean;
+}
+
+export async function generateOwnerControlKeyHybridP256V2(
+  keyId: string = randomUUID(),
+): Promise<HybridControlKeyPairV2> {
+  const classical = generateOwnerControlKeyP256(keyId);
+  const classicalBytes = pqDecodeBase64Url(classical.publicKey, {
+    exactBytes: PQ_P256_PUBLIC_KEY_BYTES,
+    fieldName: "publicKey",
+  });
+  const dsa = mlDsa65GenerateKeyPair();
+  try {
+    const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint({
+      role: "owner",
+      suite: "ecdsa-p256+ml-dsa-65",
+      classicalPublicKey: classicalBytes,
+      mlDsa65PublicKey: dsa.publicKey,
+    });
+    return {
+      ...classical,
+      role: "owner",
+      suite: "ecdsa-p256+ml-dsa-65",
+      mlDsa65PublicKey: pqEncodeBase64Url(dsa.publicKey),
+      mlDsa65SecretKey: pqEncodeBase64Url(dsa.secretKey),
+      hybridFingerprintSha384: fingerprintSha384,
+      hybridSasFingerprint: sasFingerprint,
+    };
+  } finally {
+    pqZeroBytes(dsa.secretKey);
+  }
+}
+
+export async function generateOwnerControlKeyHybridEd25519V2(
+  keyId: string = randomUUID(),
+): Promise<HybridControlKeyPairV2> {
+  const classical = generateOwnerControlKeyEd25519(keyId);
+  const classicalBytes = pqDecodeBase64Url(classical.publicKey, {
+    exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "publicKey",
+  });
+  const dsa = mlDsa65GenerateKeyPair();
+  try {
+    const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint({
+      role: "owner",
+      suite: "ed25519+ml-dsa-65",
+      classicalPublicKey: classicalBytes,
+      mlDsa65PublicKey: dsa.publicKey,
+    });
+    return {
+      ...classical,
+      role: "owner",
+      suite: "ed25519+ml-dsa-65",
+      mlDsa65PublicKey: pqEncodeBase64Url(dsa.publicKey),
+      mlDsa65SecretKey: pqEncodeBase64Url(dsa.secretKey),
+      hybridFingerprintSha384: fingerprintSha384,
+      hybridSasFingerprint: sasFingerprint,
+      existingEd25519OwnerProfile: true,
+    };
+  } finally {
+    pqZeroBytes(dsa.secretKey);
+  }
+}
+
+export async function generateDelegatedLeadKeyHybridV2(
+  keyId: string = randomUUID(),
+): Promise<HybridControlKeyPairV2> {
+  const classical = generateOwnerControlKeyEd25519(keyId);
+  const classicalBytes = pqDecodeBase64Url(classical.publicKey, {
+    exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "publicKey",
+  });
+  const dsa = mlDsa65GenerateKeyPair();
+  try {
+    const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint({
+      role: "delegated",
+      suite: "ed25519+ml-dsa-65",
+      classicalPublicKey: classicalBytes,
+      mlDsa65PublicKey: dsa.publicKey,
+    });
+    return {
+      ...classical,
+      role: "delegated",
+      suite: "ed25519+ml-dsa-65",
+      mlDsa65PublicKey: pqEncodeBase64Url(dsa.publicKey),
+      mlDsa65SecretKey: pqEncodeBase64Url(dsa.secretKey),
+      hybridFingerprintSha384: fingerprintSha384,
+      hybridSasFingerprint: sasFingerprint,
+    };
+  } finally {
+    pqZeroBytes(dsa.secretKey);
+  }
+}
+
+export interface PqAuthoritySigningRoot {
+  readonly rootId: string;
+  readonly suite: "ed25519+ml-dsa-65";
+  readonly ed25519PrivateJwk: JsonWebKey;
+  readonly ed25519PublicB64u: string;
+  readonly mlDsa65SecretKeyB64u: string;
+  readonly mlDsa65PublicKeyB64u: string;
+  readonly pin: PqAuthorityRootPin;
+}
+
+export async function generatePqAuthoritySigningRoot(
+  rootId = `pq-root-${randomUUID().slice(0, 8)}`,
+): Promise<PqAuthoritySigningRoot> {
+  const edPair = generateKeyPairSync("ed25519");
+  const edPubJwk = edPair.publicKey.export({ format: "jwk" }) as { x: string };
+  const edPrivJwk = edPair.privateKey.export({ format: "jwk" });
+  const edPubBytes = pqDecodeBase64Url(edPubJwk.x, {
+    exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "ed25519_pk",
+  });
+  const dsa = mlDsa65GenerateKeyPair();
+  try {
+    const fingerprintSha384 = await pqComputeAuthorityRootFingerprint({
+      root_id: rootId,
+      suite: "ed25519+ml-dsa-65",
+      ed25519PublicKey: edPubBytes,
+      mlDsa65PublicKey: dsa.publicKey,
+    });
+    const mlDsaPubB64u = pqEncodeBase64Url(dsa.publicKey);
+    const mlDsaSkB64u = pqEncodeBase64Url(dsa.secretKey);
+    return {
+      rootId,
+      suite: "ed25519+ml-dsa-65",
+      ed25519PrivateJwk: edPrivJwk,
+      ed25519PublicB64u: edPubJwk.x,
+      mlDsa65SecretKeyB64u: mlDsaSkB64u,
+      mlDsa65PublicKeyB64u: mlDsaPubB64u,
+      pin: {
+        v: PQ_PROTOCOL_VERSION_V2,
+        root_id: rootId,
+        suite: "ed25519+ml-dsa-65",
+        ed25519_pk: edPubJwk.x,
+        ml_dsa_65_pk: mlDsaPubB64u,
+        fingerprint_sha384: fingerprintSha384,
+      },
+    };
+  } finally {
+    pqZeroBytes(dsa.secretKey);
+  }
+}
+
+export async function signRelayTicketWithPqAuthority(
+  claims: Record<string, unknown> & { readonly iat: number; readonly exp: number },
+  es256SigningKey: RelayTicketSigningKey,
+  pqRoot: PqAuthoritySigningRoot,
+): Promise<{
+  readonly ticket: string;
+  readonly pq_authority: PqAuthorityAttestationV2Carrier;
+}> {
+  const ticket = signRelayTicketJwt(claims, es256SigningKey);
+  const edPriv = createPrivateKey({ key: pqRoot.ed25519PrivateJwk, format: "jwk" });
+  const dsaPriv = pqDecodeBase64Url(pqRoot.mlDsa65SecretKeyB64u, {
+    exactBytes: PQ_ML_DSA_65_SECRET_KEY_BYTES,
+    fieldName: "mlDsa65SecretKey",
+  });
+  try {
+    const pqAuthority = await signRelayTicketAuthorityV2({
+      root_id: pqRoot.rootId,
+      suite: pqRoot.suite,
+      ticket_jwt: ticket,
+      issued_at_sec: claims.iat,
+      expires_at_sec: claims.exp,
+      signEd25519: (msg) => new Uint8Array(sign(null, msg, edPriv)),
+      mlDsa65SecretKey: dsaPriv,
+    });
+    return { ticket, pq_authority: pqAuthority };
+  } finally {
+    pqZeroBytes(dsaPriv);
+  }
+}
+
+/**
+ * Dual-verify a Producer Relay Ticket:
+ * - Always verifies classical ES256 JWT against `jwks`.
+ * - Whenever `pqAuthorityPins` is active (non-null/non-undefined), REQUIRES a valid
+ *   `pqAuthorityAttestation` verified over canonical LP bytes under a pinned PQ signing root.
+ *   Fails closed on missing or invalid PQ component.
+ */
+export async function verifyProducerRelayTicketWithPqAuthority(params: {
+  readonly token: string;
+  readonly jwks: RelayVerifyJwks;
+  readonly pqAuthorityPins?: PqAuthorityRootPinSet | null;
+  readonly pqAuthorityAttestation?: unknown;
+  readonly nowSec?: number;
+}): Promise<ProducerRelayTicketClaims> {
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const claims = verifyProducerRelayTicketJwt(params.token, params.jwks, nowSec);
+  if (params.pqAuthorityPins !== undefined && params.pqAuthorityPins !== null) {
+    if (params.pqAuthorityAttestation === undefined || params.pqAuthorityAttestation === null) {
+      throw new BrokerCryptoError(
+        "missing_pq_authority_signature",
+        "Active PQ authority pin requires a dual-verified PQ authority signature on relay tickets.",
+        401,
+      );
+    }
+    const pqCheck = await verifyRelayTicketAuthorityV2({
+      ticket_jwt: params.token,
+      expected_iat_sec: claims.iat,
+      expected_exp_sec: claims.exp,
+      attestation: params.pqAuthorityAttestation,
+      pinnedRoots: params.pqAuthorityPins,
+      nowSec,
+    });
+    if (!pqCheck.ok) {
+      throw new BrokerCryptoError(
+        "pq_authority_verification_failed",
+        `Relay ticket PQ authority dual verification failed (${pqCheck.reason}).`,
+        401,
+      );
+    }
+  }
+  return claims;
 }

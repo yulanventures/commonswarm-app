@@ -1520,3 +1520,132 @@ test("pqSignHybrid and pqVerifyHybrid snapshot mutable buffers before the first 
     "pqVerifyHybrid must reject split-message mutation attack across classical await",
   );
 });
+
+test("17. Slice 0 hardening: pqSignHybrid captures validated suite and options before awaiting classical signer", async () => {
+  const edPair = await generateWebCryptoEd25519Pair();
+  const dsaPair = mlDsa65GenerateKeyPair();
+  const entryMessage = pqUtf8Encode("entry-time-canonical-bytes-0001");
+  const mutableMsg = new Uint8Array(entryMessage);
+  const entryEntropy = new Uint8Array(32).fill(0x5a);
+  const mutableEntropy = new Uint8Array(entryEntropy);
+
+  let enteredClassical!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => {
+    enteredClassical = resolve;
+  });
+  let releaseClassical!: () => void;
+  const releaseGate = new Promise<void>((resolve) => {
+    releaseClassical = resolve;
+  });
+
+  const mutableParams: {
+    suite: "ed25519+ml-dsa-65" | "ecdsa-p256+ml-dsa-65";
+    role: "host";
+    message: Uint8Array;
+    signClassical: (message: Uint8Array) => Promise<Uint8Array>;
+    mlDsa65SecretKey: Uint8Array;
+    extraEntropy: Uint8Array;
+  } = {
+    suite: "ed25519+ml-dsa-65",
+    role: "host",
+    message: mutableMsg,
+    signClassical: async (msg) => {
+      enteredClassical();
+      await releaseGate;
+      return webCryptoPqProvider.signEd25519!(edPair.privateKey, msg);
+    },
+    mlDsa65SecretKey: dsaPair.secretKey,
+    extraEntropy: mutableEntropy,
+  };
+
+  const signPromise = pqSignHybrid(mutableParams);
+  await enteredPromise;
+
+  // Mutate caller options object, message buffer, and entropy buffer mid-await!
+  mutableParams.suite = "ecdsa-p256+ml-dsa-65";
+  mutableMsg.fill(0xff);
+  mutableEntropy.fill(0x00);
+  releaseClassical();
+
+  const signed = await signPromise;
+  assert.equal(
+    signed.suite,
+    "ed25519+ml-dsa-65",
+    "pqSignHybrid must return the entry-time validated suite, not a mid-await mutated params.suite",
+  );
+
+  // Both classical and ML-DSA-65 signatures must verify over the entry-time canonical bytes.
+  const verified = await pqVerifyHybrid({
+    role: "host",
+    pinnedPublicKey: {
+      suite: "ed25519+ml-dsa-65",
+      classicalPublicKey: edPair.publicKey,
+      mlDsa65PublicKey: dsaPair.publicKey,
+    },
+    signature: signed,
+    message: entryMessage,
+  });
+  assert.equal(verified, true, "both hybrid components must verify over entry-time bytes");
+
+  // Also verify buildOwnerCommandV2Preimage captures params.suite before awaiting sha384.
+  let enteredHash!: () => void;
+  const enteredHashPromise = new Promise<void>((resolve) => {
+    enteredHash = resolve;
+  });
+  let releaseHash!: () => void;
+  const releaseHashGate = new Promise<void>((resolve) => {
+    releaseHash = resolve;
+  });
+  const pausedHashProvider: PqCryptoProvider = {
+    ...webCryptoPqProvider,
+    async sha384(data) {
+      enteredHash();
+      await releaseHashGate;
+      return webCryptoPqProvider.sha384(data);
+    },
+  };
+  const ownerPayload = pqUtf8Encode('{"kind":"status"}');
+  const mutableOwnerCmd: {
+    suite: "ecdsa-p256+ml-dsa-65" | "ed25519+ml-dsa-65";
+    workspace_id: string;
+    device_id: string;
+    device_generation: number;
+    control_key_epoch: number;
+    key_id: string;
+    binding_id: string;
+    binding_epoch: number;
+    session_id: string;
+    command_id: string;
+    client_seq: number;
+    issued_at_ms: number;
+    expires_at_ms: number;
+    command_kind: string;
+    payload_bytes: Uint8Array;
+  } = {
+    suite: "ecdsa-p256+ml-dsa-65",
+    workspace_id: "ws-1",
+    device_id: "dev-1",
+    device_generation: 1,
+    control_key_epoch: 1,
+    key_id: "key-1",
+    binding_id: "-",
+    binding_epoch: 0,
+    session_id: "sess-1",
+    command_id: "cmd-1",
+    client_seq: 1,
+    issued_at_ms: 1700000000000,
+    expires_at_ms: 1700000060000,
+    command_kind: "host_status_read",
+    payload_bytes: new Uint8Array(ownerPayload),
+  };
+
+  const preimagePromise = buildOwnerCommandV2Preimage(mutableOwnerCmd, pausedHashProvider);
+  await enteredHashPromise;
+  mutableOwnerCmd.suite = "ed25519+ml-dsa-65";
+  mutableOwnerCmd.payload_bytes.fill(0xaa);
+  releaseHash();
+  const built = await preimagePromise;
+  const fields = pqDecodeLpFields(built.preimage, 18);
+  assert.equal(new TextDecoder().decode(fields[1]), "ecdsa-p256+ml-dsa-65");
+  assert.deepEqual(built.payloadHash, await webCryptoPqProvider.sha384(ownerPayload));
+});

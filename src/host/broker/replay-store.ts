@@ -391,6 +391,55 @@ export class BrokerReplayStore {
   }
 
   /**
+   * Persisted monotonic PQC protocol version floor (1 = legacy, 2 = hybrid-PQ).
+   * Once advanced to 2, any lower-version enrollment or command fails closed across restarts.
+   */
+  getProtocolFloor(): 1 | 2 {
+    const row = this.db
+      .prepare("SELECT int_value FROM broker_meta WHERE meta_key = 'pq_protocol_floor'")
+      .get() as { int_value?: number } | undefined;
+    return row?.int_value === 2 ? 2 : 1;
+  }
+
+  advanceProtocolFloor(floor: 1 | 2): boolean {
+    if (floor !== 1 && floor !== 2) return false;
+    const current = this.getProtocolFloor();
+    if (floor < current) return false;
+    if (floor > current) {
+      this.db
+        .prepare(
+          "INSERT INTO broker_meta (meta_key, int_value) VALUES ('pq_protocol_floor', ?) ON CONFLICT(meta_key) DO UPDATE SET int_value = excluded.int_value",
+        )
+        .run(floor);
+    }
+    return true;
+  }
+
+  getKeyProtocolFloor(keyId: string): 1 | 2 {
+    const normalized = typeof keyId === "string" ? keyId.trim().toLowerCase() : "";
+    if (!normalized) return 1;
+    const row = this.db
+      .prepare("SELECT int_value FROM broker_meta WHERE meta_key = ?")
+      .get(`pq_key_floor:${normalized}`) as { int_value?: number } | undefined;
+    return row?.int_value === 2 ? 2 : 1;
+  }
+
+  advanceKeyProtocolFloor(keyId: string, floor: 1 | 2): boolean {
+    const normalized = typeof keyId === "string" ? keyId.trim().toLowerCase() : "";
+    if (!normalized || (floor !== 1 && floor !== 2)) return false;
+    const current = this.getKeyProtocolFloor(normalized);
+    if (floor < current) return false;
+    if (floor > current) {
+      this.db
+        .prepare(
+          "INSERT INTO broker_meta (meta_key, int_value) VALUES (?, ?) ON CONFLICT(meta_key) DO UPDATE SET int_value = excluded.int_value",
+        )
+        .run(`pq_key_floor:${normalized}`, floor);
+    }
+    return true;
+  }
+
+  /**
    * Transactionally check idempotency/monotonicity and durably reserve a command as `"pending"`
    * BEFORE the Engine RPC executes.
    */

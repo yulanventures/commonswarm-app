@@ -73,6 +73,22 @@ export const PQ_RELAY_SERVER_HELLO_DOMAIN_V2 = "commonswarm-relay-pq-server-v2" 
 export const PQ_RELAY_RECORD_DOMAIN_V2 = "commonswarm-relay-record-v2" as const;
 export const PQ_CLOUD_RECORD_DOMAIN_V2 = "commonswarm-cloud-record-v2" as const;
 export const PQ_HYBRID_KEY_FINGERPRINT_DOMAIN_V2 = "commonswarm-hybrid-key-fp-v2" as const;
+export const PQ_ENROLLMENT_POP_DOMAIN_V2 = "commonswarm-enrollment-pop-v2" as const;
+export const PQ_AUTHORITY_ROOT_FINGERPRINT_DOMAIN_V2 = "commonswarm-pq-authority-root-v2" as const;
+export const PQ_RELAY_TICKET_AUTHORITY_DOMAIN_V2 = "commonswarm-relay-ticket-pq-auth-v2" as const;
+export const PQ_GRANT_STATUS_AUTHORITY_DOMAIN_V2 = "commonswarm-grant-status-pq-auth-v2" as const;
+
+export const PQ_PROTOCOL_FLOOR_LEGACY = 1 as const;
+export const PQ_PROTOCOL_FLOOR_HYBRID_V2 = 2 as const;
+export type PqProtocolFloor = typeof PQ_PROTOCOL_FLOOR_LEGACY | typeof PQ_PROTOCOL_FLOOR_HYBRID_V2;
+
+export const PQ_AUTHORITY_SIG_SUITES_V2 = Object.freeze(["ed25519+ml-dsa-65"] as const);
+export type PqAuthoritySigSuiteV2 = (typeof PQ_AUTHORITY_SIG_SUITES_V2)[number];
+
+export const PQ_MAX_ENROLLMENT_POP_WINDOW_MS = 300_000 as const;
+export const PQ_MAX_CLOCK_SKEW_FUTURE_MS = 10_000 as const;
+export const PQ_MIN_CHALLENGE_NONCE_BYTES = 16 as const;
+export const PQ_MAX_CHALLENGE_NONCE_BYTES = 64 as const;
 
 export const PQ_RELAY_KDF_LABELS_V2 = Object.freeze({
   c2sKey: "commonswarm-relay-v2/c2s/key",
@@ -145,7 +161,13 @@ export type PqCryptoErrorCode =
   | "kem_failed"
   | "signature_failed"
   | "aead_failed"
-  | "provider_unavailable";
+  | "provider_unavailable"
+  | "protocol_downgrade_refused"
+  | "pop_failed"
+  | "attestation_failed"
+  | "authority_failed"
+  | "expired"
+  | "revoked";
 
 export class PqCryptoError extends Error {
   readonly code: PqCryptoErrorCode;
@@ -161,6 +183,41 @@ export class PqCryptoError extends Error {
 
 export function isPqVersionV2(value: unknown): value is typeof PQ_PROTOCOL_VERSION_V2 {
   return value === PQ_PROTOCOL_VERSION_V2;
+}
+
+export function isPqProtocolFloor(value: unknown): value is PqProtocolFloor {
+  return value === PQ_PROTOCOL_FLOOR_LEGACY || value === PQ_PROTOCOL_FLOOR_HYBRID_V2;
+}
+
+export function isPqAuthoritySigSuiteV2(value: unknown): value is PqAuthoritySigSuiteV2 {
+  return typeof value === "string" && (PQ_AUTHORITY_SIG_SUITES_V2 as readonly string[]).includes(value);
+}
+
+/**
+ * Enforce a monotonic protocol version floor (1 = legacy, 2 = hybrid-PQ).
+ * Fails closed on any invalid version or downgrade attempt below `currentFloor`.
+ */
+export function assertMonotonicProtocolFloor(
+  currentFloor: PqProtocolFloor,
+  incomingVersion: unknown,
+  context = "protocol version",
+): PqProtocolFloor {
+  if (!isPqProtocolFloor(currentFloor)) {
+    throw new PqCryptoError("invalid_version", `Invalid persisted floor for ${context}.`);
+  }
+  if (!isPqProtocolFloor(incomingVersion)) {
+    throw new PqCryptoError(
+      "invalid_version",
+      `Unsupported ${context}: expected 1 or 2, got ${String(incomingVersion)}.`,
+    );
+  }
+  if (incomingVersion < currentFloor) {
+    throw new PqCryptoError(
+      "protocol_downgrade_refused",
+      `Refused downgrade of ${context} from floor v${currentFloor} to v${incomingVersion}.`,
+    );
+  }
+  return incomingVersion;
 }
 
 export function isPqKemSuiteV2(value: unknown): value is PqKemSuiteV2 {
@@ -194,6 +251,24 @@ export function isPqSigSuiteAllowedForRole<R extends PqHybridKeyRoleV2>(
     return (PQ_OWNER_SIG_SUITES_V2 as readonly string[]).includes(suite);
   }
   return false;
+}
+
+/**
+ * Enforce exact role-specific signature suite policy:
+ * - `host` and `delegated`: strictly `ed25519+ml-dsa-65`.
+ * - `owner`: `ecdsa-p256+ml-dsa-65` by default; `ed25519+ml-dsa-65` allowed ONLY when
+ *   `allowExistingEd25519OwnerProfile === true` for an existing Ed25519 owner profile.
+ */
+export function isPqSigSuiteAllowedForRolePolicy<R extends PqHybridKeyRoleV2>(
+  role: R,
+  suite: unknown,
+  options?: { readonly allowExistingEd25519OwnerProfile?: boolean },
+): suite is PqRoleSigSuiteV2<R> {
+  if (!isPqSigSuiteAllowedForRole(role, suite)) return false;
+  if (role === "owner" && suite === "ed25519+ml-dsa-65") {
+    return options?.allowExistingEd25519OwnerProfile === true;
+  }
+  return true;
 }
 
 export function isPqRelayDirectionV2(value: unknown): value is PqRelayDirectionV2 {
@@ -1697,16 +1772,17 @@ export async function pqComputeHybridKeyFingerprint(
   },
   provider: PqCryptoProvider = webCryptoPqProvider,
 ): Promise<{ readonly fingerprintSha384: string; readonly sasFingerprint: string }> {
-  if (!isPqHybridKeyRoleV2(params.role)) {
-    throw new PqCryptoError("invalid_field", `Unknown hybrid key role: ${String(params.role)}`);
+  const { role, suite, classicalPublicKey, mlDsa65PublicKey } = params;
+  if (!isPqHybridKeyRoleV2(role)) {
+    throw new PqCryptoError("invalid_field", `Unknown hybrid key role: ${String(role)}`);
   }
-  assertValidHybridPublicKey(params, params.role);
+  assertValidHybridPublicKey({ suite, classicalPublicKey, mlDsa65PublicKey }, role);
   const preimage = pqEncodeFields([
     { kind: "utf8", value: PQ_HYBRID_KEY_FINGERPRINT_DOMAIN_V2 },
-    { kind: "utf8", value: params.role },
-    { kind: "utf8", value: params.suite },
-    { kind: "bytes", value: params.classicalPublicKey },
-    { kind: "bytes", value: params.mlDsa65PublicKey },
+    { kind: "utf8", value: role },
+    { kind: "utf8", value: suite },
+    { kind: "bytes", value: pqToArrayBufferBytes(classicalPublicKey) },
+    { kind: "bytes", value: pqToArrayBufferBytes(mlDsa65PublicKey) },
   ]);
   const digest = await pqSha384(preimage, provider);
   const pairs: string[] = [];
@@ -1734,21 +1810,30 @@ export async function pqSignHybrid(
   },
   provider: PqCryptoProvider = webCryptoPqProvider,
 ): Promise<PqHybridSignature> {
-  if (!isPqSigSuiteV2(params.suite)) {
-    throw new PqCryptoError("invalid_suite", `Unsupported hybrid signature suite: ${String(params.suite)}`);
+  // Capture every mutable options property into local constants at entry BEFORE validation
+  // and BEFORE the first await so mutating `params` mid-await cannot mislabel outputs.
+  const suite = params.suite;
+  const role = params.role;
+  const message = params.message;
+  const signClassical = params.signClassical;
+  const mlDsa65SecretKey = params.mlDsa65SecretKey;
+  const extraEntropy = params.extraEntropy;
+
+  if (!isPqSigSuiteV2(suite)) {
+    throw new PqCryptoError("invalid_suite", `Unsupported hybrid signature suite: ${String(suite)}`);
   }
-  if (params.role !== undefined && !isPqSigSuiteAllowedForRole(params.role, params.suite)) {
+  if (role !== undefined && !isPqSigSuiteAllowedForRole(role, suite)) {
     throw new PqCryptoError(
       "invalid_role_suite",
-      `Suite "${params.suite}" is not allowed for role "${params.role}".`,
+      `Suite "${suite}" is not allowed for role "${role}".`,
     );
   }
-  if (!(params.message instanceof Uint8Array)) {
+  if (!(message instanceof Uint8Array)) {
     throw new PqCryptoError("invalid_encoding", "Hybrid signature message must be a Uint8Array.");
   }
   if (
-    !(params.mlDsa65SecretKey instanceof Uint8Array) ||
-    params.mlDsa65SecretKey.byteLength !== PQ_ML_DSA_65_SECRET_KEY_BYTES
+    !(mlDsa65SecretKey instanceof Uint8Array) ||
+    mlDsa65SecretKey.byteLength !== PQ_ML_DSA_65_SECRET_KEY_BYTES
   ) {
     throw new PqCryptoError(
       "invalid_length",
@@ -1756,10 +1841,10 @@ export async function pqSignHybrid(
     );
   }
   if (
-    params.extraEntropy !== undefined &&
-    params.extraEntropy !== false &&
-    (!(params.extraEntropy instanceof Uint8Array) ||
-      params.extraEntropy.byteLength !== PQ_ML_DSA_65_SIGN_RAND_BYTES)
+    extraEntropy !== undefined &&
+    extraEntropy !== false &&
+    (!(extraEntropy instanceof Uint8Array) ||
+      extraEntropy.byteLength !== PQ_ML_DSA_65_SIGN_RAND_BYTES)
   ) {
     throw new PqCryptoError(
       "invalid_length",
@@ -1769,16 +1854,16 @@ export async function pqSignHybrid(
 
   // Snapshot all mutable inputs BEFORE the first await and pass the classical callback
   // its own isolated copy so caller or callback mutations cannot split the two components.
-  const messageSnapshot = pqToArrayBufferBytes(params.message);
+  const messageSnapshot = pqToArrayBufferBytes(message);
   const classicalMessageCopy = pqToArrayBufferBytes(messageSnapshot);
-  const mlDsaSkSnapshot = pqToArrayBufferBytes(params.mlDsa65SecretKey);
+  const mlDsaSkSnapshot = pqToArrayBufferBytes(mlDsa65SecretKey);
   const extraEntropySnapshot =
-    params.extraEntropy instanceof Uint8Array
-      ? pqToArrayBufferBytes(params.extraEntropy)
-      : params.extraEntropy;
+    extraEntropy instanceof Uint8Array
+      ? pqToArrayBufferBytes(extraEntropy)
+      : extraEntropy;
 
   try {
-    const classicalRaw = await params.signClassical(classicalMessageCopy);
+    const classicalRaw = await signClassical(classicalMessageCopy);
     if (!(classicalRaw instanceof Uint8Array) || classicalRaw.byteLength !== 64) {
       throw new PqCryptoError("signature_failed", "Classical component signature must be 64 raw bytes.");
     }
@@ -1788,7 +1873,7 @@ export async function pqSignHybrid(
       provider,
     });
     return {
-      suite: params.suite,
+      suite,
       classicalSignature,
       mlDsa65Signature,
     };
@@ -2167,10 +2252,11 @@ export async function buildOwnerCommandV2Preimage(
   params: OwnerCommandV2Params,
   provider: PqCryptoProvider = webCryptoPqProvider,
 ): Promise<{ readonly preimage: Uint8Array<ArrayBuffer>; readonly payloadHash: Uint8Array<ArrayBuffer> }> {
-  if (!isPqSigSuiteAllowedForRole("owner", params.suite)) {
+  const suite = params.suite;
+  if (!isPqSigSuiteAllowedForRole("owner", suite)) {
     throw new PqCryptoError(
       "invalid_role_suite",
-      `Invalid owner command signature suite: ${String(params.suite)}`,
+      `Invalid owner command signature suite: ${String(suite)}`,
     );
   }
   if (params.grant_id !== undefined && params.grant_id !== "") {
@@ -2205,11 +2291,12 @@ export async function buildOwnerCommandV2Preimage(
   if (!(params.payload_bytes instanceof Uint8Array)) {
     throw new PqCryptoError("invalid_field", "payload_bytes must be a Uint8Array.");
   }
+  const payloadBytesSnapshot = pqToArrayBufferBytes(params.payload_bytes);
 
-  const payloadHash = await pqSha384(params.payload_bytes, provider);
+  const payloadHash = await pqSha384(payloadBytesSnapshot, provider);
   const preimage = pqEncodeFields([
     { kind: "utf8", value: PQ_OWNER_COMMAND_DOMAIN_V2 },
-    { kind: "utf8", value: params.suite },
+    { kind: "utf8", value: suite },
     { kind: "utf8", value: workspaceId },
     { kind: "utf8", value: deviceId },
     { kind: "u64", value: deviceGeneration },
@@ -2238,10 +2325,11 @@ export async function buildDelegatedCommandV2Preimage(
   params: DelegatedCommandV2Params,
   provider: PqCryptoProvider = webCryptoPqProvider,
 ): Promise<{ readonly preimage: Uint8Array<ArrayBuffer>; readonly payloadHash: Uint8Array<ArrayBuffer> }> {
-  if (!isPqSigSuiteAllowedForRole("delegated", params.suite)) {
+  const suite = params.suite;
+  if (!isPqSigSuiteAllowedForRole("delegated", suite)) {
     throw new PqCryptoError(
       "invalid_role_suite",
-      `Invalid delegated command signature suite: ${String(params.suite)}`,
+      `Invalid delegated command signature suite: ${String(suite)}`,
     );
   }
   const workspaceId = requireNonEmptyUtf8Field(params.workspace_id, "workspace_id");
@@ -2275,11 +2363,12 @@ export async function buildDelegatedCommandV2Preimage(
   if (!(params.payload_bytes instanceof Uint8Array)) {
     throw new PqCryptoError("invalid_field", "payload_bytes must be a Uint8Array.");
   }
+  const payloadBytesSnapshot = pqToArrayBufferBytes(params.payload_bytes);
 
-  const payloadHash = await pqSha384(params.payload_bytes, provider);
+  const payloadHash = await pqSha384(payloadBytesSnapshot, provider);
   const preimage = pqEncodeFields([
     { kind: "utf8", value: PQ_DELEGATED_COMMAND_DOMAIN_V2 },
-    { kind: "utf8", value: params.suite },
+    { kind: "utf8", value: suite },
     { kind: "utf8", value: workspaceId },
     { kind: "utf8", value: deviceId },
     { kind: "u64", value: deviceGeneration },
@@ -2674,8 +2763,14 @@ export async function sealSecretBoxV2(
   },
   provider: PqCryptoProvider = webCryptoPqProvider,
 ): Promise<SecretBoxV2Envelope> {
-  if (!isPqKemSuiteV2(params.context.suite)) {
-    throw new PqCryptoError("invalid_suite", `Unsupported secret box suite: ${String(params.context.suite)}`);
+  const contextSnapshot: Omit<SecretBoxV2AadParams, "kem_ct" | "nonce"> = {
+    ...params.context,
+    recipient_public_key: pqToArrayBufferBytes(params.context.recipient_public_key),
+  };
+  const suite = contextSnapshot.suite;
+  const kemKeyId = contextSnapshot.kem_key_id;
+  if (!isPqKemSuiteV2(suite)) {
+    throw new PqCryptoError("invalid_suite", `Unsupported secret box suite: ${String(suite)}`);
   }
   if (!(params.plaintext instanceof Uint8Array)) {
     throw new PqCryptoError("invalid_encoding", "Secret box plaintext must be a Uint8Array.");
@@ -2685,14 +2780,14 @@ export async function sealSecretBoxV2(
     params.nonce !== undefined
       ? pqToArrayBufferBytes(requireExactBytesField(params.nonce, PQ_AES_256_GCM_NONCE_BYTES, "nonce"))
       : provider.randomBytes(PQ_AES_256_GCM_NONCE_BYTES);
-  const enc = xwingEncapsulate(params.context.recipient_public_key, {
+  const enc = xwingEncapsulate(contextSnapshot.recipient_public_key, {
     ...(params.encapsSeed !== undefined ? { seed: params.encapsSeed } : {}),
     provider,
   });
   let aesKey: Uint8Array<ArrayBuffer> | null = null;
   try {
     const aad = buildSecretBoxV2Aad({
-      ...params.context,
+      ...contextSnapshot,
       kem_ct: enc.cipherText,
       nonce,
     });
@@ -2703,8 +2798,8 @@ export async function sealSecretBoxV2(
     );
     return {
       v: PQ_PROTOCOL_VERSION_V2,
-      suite: params.context.suite,
-      kem_key_id: params.context.kem_key_id,
+      suite,
+      kem_key_id: kemKeyId,
       kem_ct: pqEncodeBase64Url(enc.cipherText),
       nonce: pqEncodeBase64Url(nonce),
       ciphertext: pqEncodeBase64Url(ciphertext),
@@ -3054,4 +3149,1951 @@ export function buildCloudRecordV2Aad(params: CloudRecordV2AadParams): Uint8Arra
     { kind: "u64", value: dataRevision },
     { kind: "u64", value: keyVersion },
   ]);
+}
+
+/* ---------------- Slice C: Hybrid Enrollment, Commands v2, and PQ Authority Dual Verification ---------------- */
+
+const LEGACY_DEVICE_BUNDLE_V1_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "v",
+  "device_id",
+  "device_generation",
+  "identity_pubkey_ed25519",
+  "secret_box_pubkey_x25519",
+  "secret_box_pubkey_sig",
+]);
+
+const LEGACY_DEVICE_BUNDLE_V1_REQUIRED_KEYS: ReadonlySet<string> = new Set([
+  "device_id",
+  "device_generation",
+  "identity_pubkey_ed25519",
+  "secret_box_pubkey_x25519",
+  "secret_box_pubkey_sig",
+]);
+
+export interface ParsedDevicePublicBundleV1 {
+  readonly v: 1;
+  readonly legacy: true;
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly identity_pubkey_ed25519: string;
+  readonly secret_box_pubkey_x25519: string;
+  readonly secret_box_pubkey_sig: string;
+}
+
+/**
+ * Strictly parse a legacy v1 device public bundle.
+ * Rejects v2 carriers and any v2 PQ fields so v1 and v2 parsers remain strictly separate.
+ */
+export function parseDevicePublicBundleV1(candidate: unknown): ParsedDevicePublicBundleV1 {
+  const obj = assertStrictObjectKeys(
+    candidate,
+    LEGACY_DEVICE_BUNDLE_V1_ALLOWED_KEYS,
+    LEGACY_DEVICE_BUNDLE_V1_REQUIRED_KEYS,
+  );
+  if (obj.v !== undefined && obj.v !== 1) {
+    throw new PqCryptoError("invalid_version", `Legacy v1 device bundle must omit v or set v=1 (got ${String(obj.v)}).`);
+  }
+  const deviceId = requireNonEmptyUtf8Field(obj.device_id, "device_id");
+  const deviceGeneration = obj.device_generation;
+  if (typeof deviceGeneration !== "number" || !Number.isSafeInteger(deviceGeneration) || deviceGeneration < 1) {
+    throw new PqCryptoError("invalid_field", "device_generation must be a positive safe integer.");
+  }
+  const edPk = pqDecodeBase64Url(obj.identity_pubkey_ed25519, {
+    exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "identity_pubkey_ed25519",
+  });
+  const xPk = pqDecodeBase64Url(obj.secret_box_pubkey_x25519, {
+    exactBytes: PQ_X25519_PUBLIC_KEY_BYTES,
+    fieldName: "secret_box_pubkey_x25519",
+  });
+  if (isLowOrderX25519Point(xPk)) {
+    throw new PqCryptoError("x25519_all_zero_shared_secret", "Rejected low-order X25519 public key.");
+  }
+  const sig = pqDecodeBase64Url(obj.secret_box_pubkey_sig, {
+    exactBytes: PQ_ED25519_SIGNATURE_BYTES,
+    fieldName: "secret_box_pubkey_sig",
+  });
+  return {
+    v: 1,
+    legacy: true,
+    device_id: deviceId,
+    device_generation: deviceGeneration,
+    identity_pubkey_ed25519: pqEncodeBase64Url(edPk),
+    secret_box_pubkey_x25519: pqEncodeBase64Url(xPk),
+    secret_box_pubkey_sig: pqEncodeBase64Url(sig),
+  };
+}
+
+/**
+ * Validate a 1216-byte X-Wing public key (ML-KEM-768 FIPS 203 modulus + non-low-order X25519).
+ */
+export function pqValidateXWingPublicKey(publicKey: Uint8Array): boolean {
+  if (!(publicKey instanceof Uint8Array) || publicKey.byteLength !== PQ_XWING_PUBLIC_KEY_BYTES) {
+    return false;
+  }
+  const pkX = publicKey.subarray(PQ_ML_KEM_768_PUBLIC_KEY_BYTES, PQ_XWING_PUBLIC_KEY_BYTES);
+  if (isLowOrderX25519Point(pkX)) {
+    return false;
+  }
+  // Check FIPS 203 Section 7.2 12-bit coefficient modulus (< 3329) on the 1152-byte t_hat vector.
+  // Each 3-byte group encodes two 12-bit little-endian coefficients.
+  for (let i = 0; i < 1152; i += 3) {
+    const b0 = publicKey[i]!;
+    const b1 = publicKey[i + 1]!;
+    const b2 = publicKey[i + 2]!;
+    const c0 = b0 | ((b1 & 0x0f) << 8);
+    const c1 = (b1 >> 4) | (b2 << 4);
+    if (c0 >= 3329 || c1 >= 3329) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface DeviceAttestationV2Carrier {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly suite: typeof PQ_HOST_SIG_SUITES_V2[number];
+  readonly owner_user_id: string;
+  readonly device_id: string;
+  readonly device_generation: string;
+  readonly control_key_epoch: string;
+  readonly identity_key_id: string;
+  readonly identity_classical_pk: string;
+  readonly identity_ml_dsa_pk: string;
+  readonly kem_key_id: string;
+  readonly xwing_pk: string;
+  readonly issued_at_ms: string;
+  readonly expires_at_ms: string;
+  readonly signature: PqHybridSignatureCarrierV2;
+}
+
+export function encodeDeviceAttestationV2Carrier(
+  attestation: DeviceAttestationV2Params,
+  signature: PqHybridSignature,
+): DeviceAttestationV2Carrier {
+  buildDeviceAttestationV2Preimage(attestation);
+  if (!pqValidateXWingPublicKey(attestation.xwing_pk)) {
+    throw new PqCryptoError("invalid_field", "xwing_pk failed X-Wing public key validation.");
+  }
+  if (signature.suite !== attestation.suite) {
+    throw new PqCryptoError("invalid_suite", "Device attestation signature suite mismatch.");
+  }
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    suite: attestation.suite,
+    owner_user_id: attestation.owner_user_id,
+    device_id: attestation.device_id,
+    device_generation: normalizePqU64(attestation.device_generation, "device_generation").toString(10),
+    control_key_epoch: normalizePqU64(attestation.control_key_epoch, "control_key_epoch").toString(10),
+    identity_key_id: attestation.identity_key_id,
+    identity_classical_pk: pqEncodeBase64Url(attestation.identity_classical_pk),
+    identity_ml_dsa_pk: pqEncodeBase64Url(attestation.identity_ml_dsa_pk),
+    kem_key_id: attestation.kem_key_id,
+    xwing_pk: pqEncodeBase64Url(attestation.xwing_pk),
+    issued_at_ms: normalizePqU64(attestation.issued_at_ms, "issued_at_ms").toString(10),
+    expires_at_ms: normalizePqU64(attestation.expires_at_ms, "expires_at_ms").toString(10),
+    signature: encodeHybridSignatureCarrierV2(signature),
+  };
+}
+
+export function parseDeviceAttestationV2CarrierObject(
+  candidate: unknown,
+): { readonly attestation: DeviceAttestationV2Params; readonly signature: PqHybridSignature } {
+  const obj = assertStrictObjectKeys(
+    candidate,
+    DEVICE_ATTESTATION_CARRIER_KEYS,
+    DEVICE_ATTESTATION_CARRIER_KEYS,
+  );
+  if (!isPqVersionV2(obj.v)) {
+    throw new PqCryptoError("invalid_version", `Expected v=2, got ${String(obj.v)}.`);
+  }
+  if (!isPqSigSuiteAllowedForRole("host", obj.suite)) {
+    throw new PqCryptoError("invalid_role_suite", `Invalid host attestation suite: ${String(obj.suite)}`);
+  }
+  const signature = parseHybridSignatureCarrierV2Object(obj.signature, {
+    expectedSuite: obj.suite,
+    role: "host",
+  });
+  const xwingPk = pqDecodeBase64Url(obj.xwing_pk, {
+    exactBytes: PQ_XWING_PUBLIC_KEY_BYTES,
+    fieldName: "xwing_pk",
+  });
+  if (!pqValidateXWingPublicKey(xwingPk)) {
+    throw new PqCryptoError("invalid_field", "xwing_pk failed X-Wing public key validation.");
+  }
+  const attestation: DeviceAttestationV2Params = {
+    suite: obj.suite,
+    owner_user_id: requireNonEmptyUtf8Field(obj.owner_user_id, "owner_user_id"),
+    device_id: requireNonEmptyUtf8Field(obj.device_id, "device_id"),
+    device_generation: parseStrictU64Decimal(obj.device_generation, "device_generation"),
+    control_key_epoch: parseStrictU64Decimal(obj.control_key_epoch, "control_key_epoch"),
+    identity_key_id: requireNonEmptyUtf8Field(obj.identity_key_id, "identity_key_id"),
+    identity_classical_pk: pqDecodeBase64Url(obj.identity_classical_pk, {
+      exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+      fieldName: "identity_classical_pk",
+    }),
+    identity_ml_dsa_pk: pqDecodeBase64Url(obj.identity_ml_dsa_pk, {
+      exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+      fieldName: "identity_ml_dsa_pk",
+    }),
+    kem_key_id: requireNonEmptyUtf8Field(obj.kem_key_id, "kem_key_id"),
+    xwing_pk: xwingPk,
+    issued_at_ms: parseStrictU64Decimal(obj.issued_at_ms, "issued_at_ms"),
+    expires_at_ms: parseStrictU64Decimal(obj.expires_at_ms, "expires_at_ms"),
+  };
+  buildDeviceAttestationV2Preimage(attestation);
+  return { attestation, signature };
+}
+
+export async function signDeviceAttestationV2(
+  params: {
+    readonly attestation: DeviceAttestationV2Params;
+    readonly signClassical: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+    readonly mlDsa65SecretKey: Uint8Array;
+    readonly extraEntropy?: Uint8Array | false;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<{
+  readonly attestation: DeviceAttestationV2Params;
+  readonly signature: PqHybridSignature;
+  readonly carrier: DeviceAttestationV2Carrier;
+  readonly fingerprintSha384: string;
+  readonly sasFingerprint: string;
+}> {
+  const attSnapshot: DeviceAttestationV2Params = {
+    suite: params.attestation.suite,
+    owner_user_id: params.attestation.owner_user_id,
+    device_id: params.attestation.device_id,
+    device_generation: normalizePqU64(params.attestation.device_generation, "device_generation"),
+    control_key_epoch: normalizePqU64(params.attestation.control_key_epoch, "control_key_epoch"),
+    identity_key_id: params.attestation.identity_key_id,
+    identity_classical_pk: pqToArrayBufferBytes(params.attestation.identity_classical_pk),
+    identity_ml_dsa_pk: pqToArrayBufferBytes(params.attestation.identity_ml_dsa_pk),
+    kem_key_id: params.attestation.kem_key_id,
+    xwing_pk: pqToArrayBufferBytes(params.attestation.xwing_pk),
+    issued_at_ms: normalizePqU64(params.attestation.issued_at_ms, "issued_at_ms"),
+    expires_at_ms: normalizePqU64(params.attestation.expires_at_ms, "expires_at_ms"),
+  };
+  if (!pqValidateXWingPublicKey(attSnapshot.xwing_pk)) {
+    throw new PqCryptoError("invalid_field", "xwing_pk failed X-Wing public key validation.");
+  }
+  const preimage = buildDeviceAttestationV2Preimage(attSnapshot);
+  const signature = await pqSignHybrid(
+    {
+      suite: attSnapshot.suite,
+      role: "host",
+      message: preimage,
+      signClassical: params.signClassical,
+      mlDsa65SecretKey: params.mlDsa65SecretKey,
+      ...(params.extraEntropy !== undefined ? { extraEntropy: params.extraEntropy } : {}),
+    },
+    provider,
+  );
+  const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint(
+    {
+      role: "host",
+      suite: attSnapshot.suite,
+      classicalPublicKey: attSnapshot.identity_classical_pk,
+      mlDsa65PublicKey: attSnapshot.identity_ml_dsa_pk,
+    },
+    provider,
+  );
+  return {
+    attestation: attSnapshot,
+    signature,
+    carrier: encodeDeviceAttestationV2Carrier(attSnapshot, signature),
+    fingerprintSha384,
+    sasFingerprint,
+  };
+}
+
+export type VerifyDeviceAttestationV2Result =
+  | {
+      readonly ok: true;
+      readonly attestation: DeviceAttestationV2Params;
+      readonly signature: PqHybridSignature;
+      readonly fingerprintSha384: string;
+      readonly sasFingerprint: string;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Strictly verify a `commonswarm-device-pq-v2` carrier (never falls back to v1).
+ * Checks version, host role-suite, X-Wing public key validity, revocation, owner/device/generation/epoch
+ * bindings, validity window, optional pinned host tuple, and BOTH Ed25519 + ML-DSA-65 signatures.
+ */
+export async function verifyDeviceAttestationV2(
+  params: {
+    readonly rawJson?: string;
+    readonly carrier?: unknown;
+    readonly expectedOwnerUserId?: string;
+    readonly expectedDeviceId?: string;
+    readonly minDeviceGeneration?: PqU64Input;
+    readonly minControlKeyEpoch?: PqU64Input;
+    readonly pinnedHostPublicKey?: PqHybridPublicKey;
+    readonly expectedHybridFingerprintSha384?: string;
+    readonly revoked?: boolean;
+    readonly nowMs?: number;
+    readonly maxBytes?: number;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<VerifyDeviceAttestationV2Result> {
+  try {
+    if (params.revoked === true) {
+      return { ok: false, reason: "device_revoked" };
+    }
+    const parsed =
+      params.rawJson !== undefined
+        ? parseDeviceAttestationV2CarrierJson(params.rawJson, {
+            ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+          })
+        : parseDeviceAttestationV2CarrierObject(params.carrier);
+    const { attestation, signature } = parsed;
+
+    if (!pqValidateXWingPublicKey(attestation.xwing_pk)) {
+      return { ok: false, reason: "invalid_xwing_public_key" };
+    }
+    if (
+      params.expectedOwnerUserId !== undefined &&
+      attestation.owner_user_id.toLowerCase() !== params.expectedOwnerUserId.toLowerCase()
+    ) {
+      return { ok: false, reason: "owner_mismatch" };
+    }
+    if (
+      params.expectedDeviceId !== undefined &&
+      attestation.device_id.toLowerCase() !== params.expectedDeviceId.toLowerCase()
+    ) {
+      return { ok: false, reason: "device_id_mismatch" };
+    }
+    const devGen = normalizePqU64(attestation.device_generation, "device_generation");
+    if (params.minDeviceGeneration !== undefined) {
+      const minGen = normalizePqU64(params.minDeviceGeneration, "minDeviceGeneration");
+      if (devGen < minGen) {
+        return { ok: false, reason: "stale_device_generation" };
+      }
+    }
+    const ckEpoch = normalizePqU64(attestation.control_key_epoch, "control_key_epoch");
+    if (params.minControlKeyEpoch !== undefined) {
+      const minEpoch = normalizePqU64(params.minControlKeyEpoch, "minControlKeyEpoch");
+      if (ckEpoch < minEpoch) {
+        return { ok: false, reason: "stale_control_key_epoch" };
+      }
+    }
+    const issuedAtMs = normalizePqU64(attestation.issued_at_ms, "issued_at_ms");
+    const expiresAtMs = normalizePqU64(attestation.expires_at_ms, "expires_at_ms");
+    if (params.nowMs !== undefined) {
+      const now = normalizePqU64(Math.floor(params.nowMs), "nowMs");
+      if (issuedAtMs > now + BigInt(PQ_MAX_CLOCK_SKEW_FUTURE_MS)) {
+        return { ok: false, reason: "attestation_future_dated" };
+      }
+      if (now >= expiresAtMs) {
+        return { ok: false, reason: "attestation_expired" };
+      }
+    }
+
+    const identityPk: PqHybridPublicKey = {
+      suite: attestation.suite,
+      classicalPublicKey: pqToArrayBufferBytes(attestation.identity_classical_pk),
+      mlDsa65PublicKey: pqToArrayBufferBytes(attestation.identity_ml_dsa_pk),
+    };
+
+    if (params.pinnedHostPublicKey !== undefined) {
+      const pinned = params.pinnedHostPublicKey;
+      if (
+        pinned.suite !== identityPk.suite ||
+        !pqConstantTimeEqual(pinned.classicalPublicKey, identityPk.classicalPublicKey) ||
+        !pqConstantTimeEqual(pinned.mlDsa65PublicKey, identityPk.mlDsa65PublicKey)
+      ) {
+        return { ok: false, reason: "pinned_host_key_mismatch" };
+      }
+    }
+
+    const preimage = buildDeviceAttestationV2Preimage(attestation);
+    const sigOk = await pqVerifyHybrid(
+      {
+        role: "host",
+        pinnedPublicKey: identityPk,
+        signature,
+        message: preimage,
+      },
+      provider,
+    );
+    if (!sigOk) {
+      return { ok: false, reason: "invalid_hybrid_signature" };
+    }
+
+    const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint(
+      {
+        role: "host",
+        suite: identityPk.suite,
+        classicalPublicKey: identityPk.classicalPublicKey,
+        mlDsa65PublicKey: identityPk.mlDsa65PublicKey,
+      },
+      provider,
+    );
+
+    if (params.expectedHybridFingerprintSha384 !== undefined) {
+      const expected = pqUtf8Encode(params.expectedHybridFingerprintSha384.toLowerCase());
+      const actual = pqUtf8Encode(fingerprintSha384);
+      if (!pqConstantTimeEqual(expected, actual)) {
+        return { ok: false, reason: "hybrid_fingerprint_mismatch" };
+      }
+    }
+
+    return {
+      ok: true,
+      attestation,
+      signature,
+      fingerprintSha384,
+      sasFingerprint,
+    };
+  } catch (err) {
+    if (err instanceof PqCryptoError) {
+      return { ok: false, reason: err.code };
+    }
+    return { ok: false, reason: "attestation_failed" };
+  }
+}
+
+/* ---- Enrollment Proof-of-Possession v2 (`commonswarm-enrollment-pop-v2`) ---- */
+
+export interface EnrollmentPopV2Params {
+  readonly role: PqHybridKeyRoleV2;
+  readonly suite: PqSigSuiteV2;
+  readonly owner_user_id: string;
+  readonly target_id: string;
+  readonly key_id: string;
+  readonly classical_pk: Uint8Array;
+  readonly ml_dsa_pk: Uint8Array;
+  readonly challenge_nonce: Uint8Array;
+  readonly issued_at_ms: PqU64Input;
+  readonly expires_at_ms: PqU64Input;
+}
+
+export interface EnrollmentPopV2Carrier {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly role: PqHybridKeyRoleV2;
+  readonly suite: PqSigSuiteV2;
+  readonly owner_user_id: string;
+  readonly target_id: string;
+  readonly key_id: string;
+  readonly classical_pk: string;
+  readonly ml_dsa_pk: string;
+  readonly challenge_nonce: string;
+  readonly issued_at_ms: string;
+  readonly expires_at_ms: string;
+  readonly signature: PqHybridSignatureCarrierV2;
+}
+
+const ENROLLMENT_POP_V2_CARRIER_KEYS: ReadonlySet<string> = new Set([
+  "v",
+  "role",
+  "suite",
+  "owner_user_id",
+  "target_id",
+  "key_id",
+  "classical_pk",
+  "ml_dsa_pk",
+  "challenge_nonce",
+  "issued_at_ms",
+  "expires_at_ms",
+  "signature",
+]);
+
+/**
+ * Exact canonical LP preimage for `commonswarm-enrollment-pop-v2`:
+ * `commonswarm-enrollment-pop-v2, role, suite, owner_user_id, target_id, key_id,
+ * classical_pk, ml_dsa_pk, challenge_nonce, issued_at_ms, expires_at_ms`.
+ */
+export function buildEnrollmentPopV2Preimage(
+  params: EnrollmentPopV2Params,
+  options?: { readonly allowExistingEd25519OwnerProfile?: boolean },
+): Uint8Array<ArrayBuffer> {
+  if (!isPqHybridKeyRoleV2(params.role)) {
+    throw new PqCryptoError("invalid_field", `Unknown enrollment PoP role: ${String(params.role)}`);
+  }
+  if (!isPqSigSuiteAllowedForRolePolicy(params.role, params.suite, options)) {
+    throw new PqCryptoError(
+      "invalid_role_suite",
+      `Suite "${String(params.suite)}" is not allowed for enrollment role "${params.role}".`,
+    );
+  }
+  assertValidHybridPublicKey(
+    {
+      suite: params.suite,
+      classicalPublicKey: params.classical_pk,
+      mlDsa65PublicKey: params.ml_dsa_pk,
+    },
+    params.role,
+  );
+  const ownerUserId = requireNonEmptyUtf8Field(params.owner_user_id, "owner_user_id");
+  const targetId = requireNonEmptyUtf8Field(params.target_id, "target_id");
+  const keyId = requireNonEmptyUtf8Field(params.key_id, "key_id");
+  if (
+    !(params.challenge_nonce instanceof Uint8Array) ||
+    params.challenge_nonce.byteLength < PQ_MIN_CHALLENGE_NONCE_BYTES ||
+    params.challenge_nonce.byteLength > PQ_MAX_CHALLENGE_NONCE_BYTES
+  ) {
+    throw new PqCryptoError(
+      "invalid_length",
+      `challenge_nonce must be ${PQ_MIN_CHALLENGE_NONCE_BYTES}..${PQ_MAX_CHALLENGE_NONCE_BYTES} bytes.`,
+    );
+  }
+  const issuedAtMs = normalizePqU64(params.issued_at_ms, "issued_at_ms");
+  const expiresAtMs = normalizePqU64(params.expires_at_ms, "expires_at_ms");
+  if (expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > BigInt(PQ_MAX_ENROLLMENT_POP_WINDOW_MS)) {
+    throw new PqCryptoError(
+      "invalid_field",
+      `Enrollment PoP window must satisfy 0 < expires_at_ms - issued_at_ms <= ${PQ_MAX_ENROLLMENT_POP_WINDOW_MS}.`,
+    );
+  }
+  return pqEncodeFields([
+    { kind: "utf8", value: PQ_ENROLLMENT_POP_DOMAIN_V2 },
+    { kind: "utf8", value: params.role },
+    { kind: "utf8", value: params.suite },
+    { kind: "utf8", value: ownerUserId },
+    { kind: "utf8", value: targetId },
+    { kind: "utf8", value: keyId },
+    { kind: "bytes", value: pqToArrayBufferBytes(params.classical_pk) },
+    { kind: "bytes", value: pqToArrayBufferBytes(params.ml_dsa_pk) },
+    { kind: "bytes", value: pqToArrayBufferBytes(params.challenge_nonce) },
+    { kind: "u64", value: issuedAtMs },
+    { kind: "u64", value: expiresAtMs },
+  ]);
+}
+
+export function encodeEnrollmentPopV2Carrier(
+  pop: EnrollmentPopV2Params,
+  signature: PqHybridSignature,
+  options?: { readonly allowExistingEd25519OwnerProfile?: boolean },
+): EnrollmentPopV2Carrier {
+  buildEnrollmentPopV2Preimage(pop, options);
+  if (signature.suite !== pop.suite) {
+    throw new PqCryptoError("invalid_suite", "Enrollment PoP signature suite mismatch.");
+  }
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    role: pop.role,
+    suite: pop.suite,
+    owner_user_id: pop.owner_user_id,
+    target_id: pop.target_id,
+    key_id: pop.key_id,
+    classical_pk: pqEncodeBase64Url(pop.classical_pk),
+    ml_dsa_pk: pqEncodeBase64Url(pop.ml_dsa_pk),
+    challenge_nonce: pqEncodeBase64Url(pop.challenge_nonce),
+    issued_at_ms: normalizePqU64(pop.issued_at_ms, "issued_at_ms").toString(10),
+    expires_at_ms: normalizePqU64(pop.expires_at_ms, "expires_at_ms").toString(10),
+    signature: encodeHybridSignatureCarrierV2(signature),
+  };
+}
+
+export function parseEnrollmentPopV2CarrierObject(
+  candidate: unknown,
+  options?: { readonly allowExistingEd25519OwnerProfile?: boolean },
+): { readonly pop: EnrollmentPopV2Params; readonly signature: PqHybridSignature } {
+  const obj = assertStrictObjectKeys(
+    candidate,
+    ENROLLMENT_POP_V2_CARRIER_KEYS,
+    ENROLLMENT_POP_V2_CARRIER_KEYS,
+  );
+  if (!isPqVersionV2(obj.v)) {
+    throw new PqCryptoError("invalid_version", `Expected enrollment PoP v=2, got ${String(obj.v)}.`);
+  }
+  if (!isPqHybridKeyRoleV2(obj.role)) {
+    throw new PqCryptoError("invalid_field", `Unknown enrollment PoP role: ${String(obj.role)}`);
+  }
+  if (!isPqSigSuiteAllowedForRolePolicy(obj.role, obj.suite, options)) {
+    throw new PqCryptoError(
+      "invalid_role_suite",
+      `Suite "${String(obj.suite)}" is not allowed for enrollment role "${obj.role}".`,
+    );
+  }
+  const signature = parseHybridSignatureCarrierV2Object(obj.signature, {
+    expectedSuite: obj.suite,
+    role: obj.role,
+  });
+  const classicalPk = pqDecodeBase64Url(obj.classical_pk, {
+    exactBytes: expectedClassicalPublicKeyBytes(obj.suite),
+    fieldName: "classical_pk",
+  });
+  const mlDsaPk = pqDecodeBase64Url(obj.ml_dsa_pk, {
+    exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+    fieldName: "ml_dsa_pk",
+  });
+  const challengeNonce = pqDecodeBase64Url(obj.challenge_nonce, {
+    minBytes: PQ_MIN_CHALLENGE_NONCE_BYTES,
+    maxBytes: PQ_MAX_CHALLENGE_NONCE_BYTES,
+    fieldName: "challenge_nonce",
+  });
+  const pop: EnrollmentPopV2Params = {
+    role: obj.role,
+    suite: obj.suite,
+    owner_user_id: requireNonEmptyUtf8Field(obj.owner_user_id, "owner_user_id"),
+    target_id: requireNonEmptyUtf8Field(obj.target_id, "target_id"),
+    key_id: requireNonEmptyUtf8Field(obj.key_id, "key_id"),
+    classical_pk: classicalPk,
+    ml_dsa_pk: mlDsaPk,
+    challenge_nonce: challengeNonce,
+    issued_at_ms: parseStrictU64Decimal(obj.issued_at_ms, "issued_at_ms"),
+    expires_at_ms: parseStrictU64Decimal(obj.expires_at_ms, "expires_at_ms"),
+  };
+  buildEnrollmentPopV2Preimage(pop, options);
+  return { pop, signature };
+}
+
+export function parseEnrollmentPopV2CarrierJson(
+  rawJson: string,
+  options?: {
+    readonly maxBytes?: number;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+  },
+): { readonly pop: EnrollmentPopV2Params; readonly signature: PqHybridSignature } {
+  const obj = parseStrictJsonObject(rawJson, {
+    maxBytes: options?.maxBytes ?? PQ_DEFAULT_MAX_CARRIER_JSON_BYTES,
+    allowedKeys: ENROLLMENT_POP_V2_CARRIER_KEYS,
+    requiredKeys: ENROLLMENT_POP_V2_CARRIER_KEYS,
+    maxDepth: 3,
+  });
+  return parseEnrollmentPopV2CarrierObject(obj, options);
+}
+
+export async function signEnrollmentPopV2(
+  params: {
+    readonly pop: EnrollmentPopV2Params;
+    readonly signClassical: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+    readonly mlDsa65SecretKey: Uint8Array;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+    readonly extraEntropy?: Uint8Array | false;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<{
+  readonly pop: EnrollmentPopV2Params;
+  readonly signature: PqHybridSignature;
+  readonly carrier: EnrollmentPopV2Carrier;
+  readonly fingerprintSha384: string;
+  readonly sasFingerprint: string;
+}> {
+  const allowExisting = params.allowExistingEd25519OwnerProfile === true;
+  const popSnapshot: EnrollmentPopV2Params = {
+    role: params.pop.role,
+    suite: params.pop.suite,
+    owner_user_id: params.pop.owner_user_id,
+    target_id: params.pop.target_id,
+    key_id: params.pop.key_id,
+    classical_pk: pqToArrayBufferBytes(params.pop.classical_pk),
+    ml_dsa_pk: pqToArrayBufferBytes(params.pop.ml_dsa_pk),
+    challenge_nonce: pqToArrayBufferBytes(params.pop.challenge_nonce),
+    issued_at_ms: normalizePqU64(params.pop.issued_at_ms, "issued_at_ms"),
+    expires_at_ms: normalizePqU64(params.pop.expires_at_ms, "expires_at_ms"),
+  };
+  const preimage = buildEnrollmentPopV2Preimage(popSnapshot, {
+    allowExistingEd25519OwnerProfile: allowExisting,
+  });
+  const signature = await pqSignHybrid(
+    {
+      suite: popSnapshot.suite,
+      role: popSnapshot.role,
+      message: preimage,
+      signClassical: params.signClassical,
+      mlDsa65SecretKey: params.mlDsa65SecretKey,
+      ...(params.extraEntropy !== undefined ? { extraEntropy: params.extraEntropy } : {}),
+    },
+    provider,
+  );
+  const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint(
+    {
+      role: popSnapshot.role,
+      suite: popSnapshot.suite,
+      classicalPublicKey: popSnapshot.classical_pk,
+      mlDsa65PublicKey: popSnapshot.ml_dsa_pk,
+    },
+    provider,
+  );
+  return {
+    pop: popSnapshot,
+    signature,
+    carrier: encodeEnrollmentPopV2Carrier(popSnapshot, signature, {
+      allowExistingEd25519OwnerProfile: allowExisting,
+    }),
+    fingerprintSha384,
+    sasFingerprint,
+  };
+}
+
+export type VerifyEnrollmentPopV2Result =
+  | {
+      readonly ok: true;
+      readonly pop: EnrollmentPopV2Params;
+      readonly signature: PqHybridSignature;
+      readonly fingerprintSha384: string;
+      readonly sasFingerprint: string;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Verify a hybrid proof-of-possession bound to a fresh challenge nonce and owner-approved identity.
+ * Verifies BOTH classical + ML-DSA-65 signatures over exact entry-time canonical bytes.
+ */
+export async function verifyEnrollmentPopV2(
+  params: {
+    readonly rawJson?: string;
+    readonly carrier?: unknown;
+    readonly expectedRole: PqHybridKeyRoleV2;
+    readonly expectedOwnerUserId: string;
+    readonly expectedTargetId: string;
+    readonly expectedKeyId: string;
+    readonly expectedChallengeNonce: Uint8Array;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+    readonly nowMs: number;
+    readonly maxBytes?: number;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<VerifyEnrollmentPopV2Result> {
+  try {
+    const allowExisting = params.allowExistingEd25519OwnerProfile === true;
+    const expectedRole = params.expectedRole;
+    const expectedOwnerUserId = params.expectedOwnerUserId;
+    const expectedTargetId = params.expectedTargetId;
+    const expectedKeyId = params.expectedKeyId;
+    const expectedChallengeSnapshot = pqToArrayBufferBytes(params.expectedChallengeNonce);
+    const now = normalizePqU64(Math.floor(params.nowMs), "nowMs");
+
+    if (
+      expectedChallengeSnapshot.byteLength < PQ_MIN_CHALLENGE_NONCE_BYTES ||
+      expectedChallengeSnapshot.byteLength > PQ_MAX_CHALLENGE_NONCE_BYTES
+    ) {
+      return { ok: false, reason: "invalid_expected_challenge" };
+    }
+
+    const parsed =
+      params.rawJson !== undefined
+        ? parseEnrollmentPopV2CarrierJson(params.rawJson, {
+            ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+            allowExistingEd25519OwnerProfile: allowExisting,
+          })
+        : parseEnrollmentPopV2CarrierObject(params.carrier, {
+            allowExistingEd25519OwnerProfile: allowExisting,
+          });
+    const { pop, signature } = parsed;
+
+    if (pop.role !== expectedRole) {
+      return { ok: false, reason: "role_mismatch" };
+    }
+    if (!isPqSigSuiteAllowedForRolePolicy(expectedRole, pop.suite, { allowExistingEd25519OwnerProfile: allowExisting })) {
+      return { ok: false, reason: "invalid_role_suite" };
+    }
+    if (pop.owner_user_id.toLowerCase() !== expectedOwnerUserId.toLowerCase()) {
+      return { ok: false, reason: "owner_mismatch" };
+    }
+    if (pop.target_id.toLowerCase() !== expectedTargetId.toLowerCase()) {
+      return { ok: false, reason: "target_mismatch" };
+    }
+    if (pop.key_id.toLowerCase() !== expectedKeyId.toLowerCase()) {
+      return { ok: false, reason: "key_id_mismatch" };
+    }
+    if (!pqConstantTimeEqual(pop.challenge_nonce, expectedChallengeSnapshot)) {
+      return { ok: false, reason: "challenge_mismatch" };
+    }
+
+    const issuedAtMs = normalizePqU64(pop.issued_at_ms, "issued_at_ms");
+    const expiresAtMs = normalizePqU64(pop.expires_at_ms, "expires_at_ms");
+    if (issuedAtMs > now + BigInt(PQ_MAX_CLOCK_SKEW_FUTURE_MS)) {
+      return { ok: false, reason: "pop_future_dated" };
+    }
+    if (now >= expiresAtMs) {
+      return { ok: false, reason: "pop_expired" };
+    }
+
+    const preimage = buildEnrollmentPopV2Preimage(pop, { allowExistingEd25519OwnerProfile: allowExisting });
+    const sigOk = await pqVerifyHybrid(
+      {
+        role: expectedRole,
+        pinnedPublicKey: {
+          suite: pop.suite,
+          classicalPublicKey: pop.classical_pk,
+          mlDsa65PublicKey: pop.ml_dsa_pk,
+        },
+        signature,
+        message: preimage,
+      },
+      provider,
+    );
+    if (!sigOk) {
+      return { ok: false, reason: "invalid_pop_signature" };
+    }
+
+    const { fingerprintSha384, sasFingerprint } = await pqComputeHybridKeyFingerprint(
+      {
+        role: expectedRole,
+        suite: pop.suite,
+        classicalPublicKey: pop.classical_pk,
+        mlDsa65PublicKey: pop.ml_dsa_pk,
+      },
+      provider,
+    );
+
+    return {
+      ok: true,
+      pop,
+      signature,
+      fingerprintSha384,
+      sasFingerprint,
+    };
+  } catch (err) {
+    if (err instanceof PqCryptoError) {
+      return { ok: false, reason: err.code };
+    }
+    return { ok: false, reason: "pop_failed" };
+  }
+}
+
+/* ---- Dark v2 Owner & Delegated Command Carriers, Signing & Verification ---- */
+
+export interface OwnerCommandV2Carrier {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly suite: PqSigSuiteV2;
+  readonly workspace_id: string;
+  readonly device_id: string;
+  readonly device_generation: string;
+  readonly control_key_epoch: string;
+  readonly key_id: string;
+  readonly binding_id: string;
+  readonly binding_epoch: string;
+  readonly session_id: string;
+  readonly command_id: string;
+  readonly client_seq: string;
+  readonly issued_at_ms: string;
+  readonly expires_at_ms: string;
+  readonly command_kind: string;
+  readonly payload_b64u: string;
+  readonly signature: PqHybridSignatureCarrierV2;
+}
+
+export interface DelegatedCommandV2Carrier {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly suite: typeof PQ_DELEGATED_SIG_SUITES_V2[number];
+  readonly workspace_id: string;
+  readonly device_id: string;
+  readonly device_generation: string;
+  readonly control_key_epoch: string;
+  readonly key_id: string;
+  readonly grant_id: string;
+  readonly grant_epoch: string;
+  readonly binding_id: string;
+  readonly binding_epoch: string;
+  readonly session_id: string;
+  readonly command_id: string;
+  readonly client_seq: string;
+  readonly issued_at_ms: string;
+  readonly expires_at_ms: string;
+  readonly command_kind: string;
+  readonly payload_b64u: string;
+  readonly signature: PqHybridSignatureCarrierV2;
+}
+
+export function encodeOwnerCommandV2Carrier(
+  command: OwnerCommandV2Params,
+  signature: PqHybridSignature,
+): OwnerCommandV2Carrier {
+  if (!isPqSigSuiteAllowedForRole("owner", command.suite) || signature.suite !== command.suite) {
+    throw new PqCryptoError("invalid_role_suite", `Invalid owner command suite: ${String(command.suite)}`);
+  }
+  if (command.grant_id !== undefined && command.grant_id !== "") {
+    throw new PqCryptoError("invalid_field", "Owner commands must leave grant_id empty.");
+  }
+  if (command.grant_epoch !== undefined && command.grant_epoch !== "") {
+    throw new PqCryptoError("invalid_field", "Owner commands must leave grant_epoch empty.");
+  }
+  const bindingId = requireNonEmptyUtf8Field(command.binding_id, "binding_id");
+  const bindingEpoch = normalizePqU64(command.binding_epoch, "binding_epoch");
+  validateBindingScopePair(bindingId, bindingEpoch);
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    suite: command.suite,
+    workspace_id: requireNonEmptyUtf8Field(command.workspace_id, "workspace_id"),
+    device_id: requireNonEmptyUtf8Field(command.device_id, "device_id"),
+    device_generation: normalizePqU64(command.device_generation, "device_generation").toString(10),
+    control_key_epoch: normalizePqU64(command.control_key_epoch, "control_key_epoch").toString(10),
+    key_id: requireNonEmptyUtf8Field(command.key_id, "key_id"),
+    binding_id: bindingId,
+    binding_epoch: bindingEpoch.toString(10),
+    session_id: requireNonEmptyUtf8Field(command.session_id, "session_id"),
+    command_id: requireNonEmptyUtf8Field(command.command_id, "command_id"),
+    client_seq: normalizePqU64(command.client_seq, "client_seq").toString(10),
+    issued_at_ms: normalizePqU64(command.issued_at_ms, "issued_at_ms").toString(10),
+    expires_at_ms: normalizePqU64(command.expires_at_ms, "expires_at_ms").toString(10),
+    command_kind: requireNonEmptyUtf8Field(command.command_kind, "command_kind"),
+    payload_b64u: pqEncodeBase64Url(command.payload_bytes),
+    signature: encodeHybridSignatureCarrierV2(signature),
+  };
+}
+
+export function encodeDelegatedCommandV2Carrier(
+  command: DelegatedCommandV2Params,
+  signature: PqHybridSignature,
+): DelegatedCommandV2Carrier {
+  if (!isPqSigSuiteAllowedForRole("delegated", command.suite) || signature.suite !== command.suite) {
+    throw new PqCryptoError("invalid_role_suite", `Invalid delegated command suite: ${String(command.suite)}`);
+  }
+  const grantId = requireNonEmptyUtf8Field(command.grant_id, "grant_id");
+  const grantEpoch = normalizePqU64(command.grant_epoch, "grant_epoch");
+  if (grantEpoch < 1n) {
+    throw new PqCryptoError("invalid_field", "grant_epoch must be >= 1.");
+  }
+  const bindingId = requireNonEmptyUtf8Field(command.binding_id, "binding_id");
+  const bindingEpoch = normalizePqU64(command.binding_epoch, "binding_epoch");
+  validateBindingScopePair(bindingId, bindingEpoch);
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    suite: command.suite,
+    workspace_id: requireNonEmptyUtf8Field(command.workspace_id, "workspace_id"),
+    device_id: requireNonEmptyUtf8Field(command.device_id, "device_id"),
+    device_generation: normalizePqU64(command.device_generation, "device_generation").toString(10),
+    control_key_epoch: normalizePqU64(command.control_key_epoch, "control_key_epoch").toString(10),
+    key_id: requireNonEmptyUtf8Field(command.key_id, "key_id"),
+    grant_id: grantId,
+    grant_epoch: grantEpoch.toString(10),
+    binding_id: bindingId,
+    binding_epoch: bindingEpoch.toString(10),
+    session_id: requireNonEmptyUtf8Field(command.session_id, "session_id"),
+    command_id: requireNonEmptyUtf8Field(command.command_id, "command_id"),
+    client_seq: normalizePqU64(command.client_seq, "client_seq").toString(10),
+    issued_at_ms: normalizePqU64(command.issued_at_ms, "issued_at_ms").toString(10),
+    expires_at_ms: normalizePqU64(command.expires_at_ms, "expires_at_ms").toString(10),
+    command_kind: requireNonEmptyUtf8Field(command.command_kind, "command_kind"),
+    payload_b64u: pqEncodeBase64Url(command.payload_bytes),
+    signature: encodeHybridSignatureCarrierV2(signature),
+  };
+}
+
+export function parseOwnerCommandV2CarrierObject(
+  candidate: unknown,
+  options?: { readonly maxPayloadBytes?: number },
+): { readonly command: OwnerCommandV2Params; readonly signature: PqHybridSignature } {
+  const obj = assertStrictObjectKeys(
+    candidate,
+    OWNER_COMMAND_V2_CARRIER_KEYS,
+    OWNER_COMMAND_V2_CARRIER_KEYS,
+  );
+  if (!isPqVersionV2(obj.v)) {
+    throw new PqCryptoError("invalid_version", `Expected owner command v=2, got ${String(obj.v)}.`);
+  }
+  if (!isPqSigSuiteAllowedForRole("owner", obj.suite)) {
+    throw new PqCryptoError(
+      "invalid_role_suite",
+      `Invalid owner command signature suite: ${String(obj.suite)}`,
+    );
+  }
+  const signature = parseHybridSignatureCarrierV2Object(obj.signature, {
+    expectedSuite: obj.suite,
+    role: "owner",
+  });
+  const deviceGeneration = parseStrictU64Decimal(obj.device_generation, "device_generation");
+  if (deviceGeneration < 1n) {
+    throw new PqCryptoError("invalid_field", "device_generation must be >= 1.");
+  }
+  const controlKeyEpoch = parseStrictU64Decimal(obj.control_key_epoch, "control_key_epoch");
+  const bindingId = requireNonEmptyUtf8Field(obj.binding_id, "binding_id");
+  const bindingEpoch = parseStrictU64Decimal(obj.binding_epoch, "binding_epoch");
+  validateBindingScopePair(bindingId, bindingEpoch);
+  const clientSeq = parseStrictU64Decimal(obj.client_seq, "client_seq");
+  if (clientSeq < 1n) {
+    throw new PqCryptoError("invalid_field", "client_seq must be >= 1.");
+  }
+  const issuedAtMs = parseStrictU64Decimal(obj.issued_at_ms, "issued_at_ms");
+  const expiresAtMs = parseStrictU64Decimal(obj.expires_at_ms, "expires_at_ms");
+  if (expiresAtMs <= issuedAtMs) {
+    throw new PqCryptoError("invalid_field", "expires_at_ms must be greater than issued_at_ms.");
+  }
+  const payloadBytes = pqDecodeBase64Url(obj.payload_b64u, {
+    ...(options?.maxPayloadBytes !== undefined ? { maxBytes: options.maxPayloadBytes } : {}),
+    fieldName: "payload_b64u",
+  });
+  return {
+    command: {
+      suite: obj.suite,
+      workspace_id: requireNonEmptyUtf8Field(obj.workspace_id, "workspace_id"),
+      device_id: requireNonEmptyUtf8Field(obj.device_id, "device_id"),
+      device_generation: deviceGeneration,
+      control_key_epoch: controlKeyEpoch,
+      key_id: requireNonEmptyUtf8Field(obj.key_id, "key_id"),
+      binding_id: bindingId,
+      binding_epoch: bindingEpoch,
+      session_id: requireNonEmptyUtf8Field(obj.session_id, "session_id"),
+      command_id: requireNonEmptyUtf8Field(obj.command_id, "command_id"),
+      client_seq: clientSeq,
+      issued_at_ms: issuedAtMs,
+      expires_at_ms: expiresAtMs,
+      command_kind: requireNonEmptyUtf8Field(obj.command_kind, "command_kind"),
+      payload_bytes: payloadBytes,
+    },
+    signature,
+  };
+}
+
+export function parseDelegatedCommandV2CarrierObject(
+  candidate: unknown,
+  options?: { readonly maxPayloadBytes?: number },
+): { readonly command: DelegatedCommandV2Params; readonly signature: PqHybridSignature } {
+  const obj = assertStrictObjectKeys(
+    candidate,
+    DELEGATED_COMMAND_V2_CARRIER_KEYS,
+    DELEGATED_COMMAND_V2_CARRIER_KEYS,
+  );
+  if (!isPqVersionV2(obj.v)) {
+    throw new PqCryptoError("invalid_version", `Expected delegated command v=2, got ${String(obj.v)}.`);
+  }
+  if (!isPqSigSuiteAllowedForRole("delegated", obj.suite)) {
+    throw new PqCryptoError(
+      "invalid_role_suite",
+      `Invalid delegated command signature suite: ${String(obj.suite)}`,
+    );
+  }
+  const signature = parseHybridSignatureCarrierV2Object(obj.signature, {
+    expectedSuite: obj.suite,
+    role: "delegated",
+  });
+  const deviceGeneration = parseStrictU64Decimal(obj.device_generation, "device_generation");
+  if (deviceGeneration < 1n) {
+    throw new PqCryptoError("invalid_field", "device_generation must be >= 1.");
+  }
+  const controlKeyEpoch = parseStrictU64Decimal(obj.control_key_epoch, "control_key_epoch");
+  const grantId = requireNonEmptyUtf8Field(obj.grant_id, "grant_id");
+  const grantEpoch = parseStrictU64Decimal(obj.grant_epoch, "grant_epoch");
+  if (grantEpoch < 1n) {
+    throw new PqCryptoError("invalid_field", "grant_epoch must be >= 1.");
+  }
+  const bindingId = requireNonEmptyUtf8Field(obj.binding_id, "binding_id");
+  const bindingEpoch = parseStrictU64Decimal(obj.binding_epoch, "binding_epoch");
+  validateBindingScopePair(bindingId, bindingEpoch);
+  const clientSeq = parseStrictU64Decimal(obj.client_seq, "client_seq");
+  if (clientSeq < 1n) {
+    throw new PqCryptoError("invalid_field", "client_seq must be >= 1.");
+  }
+  const issuedAtMs = parseStrictU64Decimal(obj.issued_at_ms, "issued_at_ms");
+  const expiresAtMs = parseStrictU64Decimal(obj.expires_at_ms, "expires_at_ms");
+  if (expiresAtMs <= issuedAtMs) {
+    throw new PqCryptoError("invalid_field", "expires_at_ms must be greater than issued_at_ms.");
+  }
+  const payloadBytes = pqDecodeBase64Url(obj.payload_b64u, {
+    ...(options?.maxPayloadBytes !== undefined ? { maxBytes: options.maxPayloadBytes } : {}),
+    fieldName: "payload_b64u",
+  });
+  return {
+    command: {
+      suite: obj.suite,
+      workspace_id: requireNonEmptyUtf8Field(obj.workspace_id, "workspace_id"),
+      device_id: requireNonEmptyUtf8Field(obj.device_id, "device_id"),
+      device_generation: deviceGeneration,
+      control_key_epoch: controlKeyEpoch,
+      key_id: requireNonEmptyUtf8Field(obj.key_id, "key_id"),
+      grant_id: grantId,
+      grant_epoch: grantEpoch,
+      binding_id: bindingId,
+      binding_epoch: bindingEpoch,
+      session_id: requireNonEmptyUtf8Field(obj.session_id, "session_id"),
+      command_id: requireNonEmptyUtf8Field(obj.command_id, "command_id"),
+      client_seq: clientSeq,
+      issued_at_ms: issuedAtMs,
+      expires_at_ms: expiresAtMs,
+      command_kind: requireNonEmptyUtf8Field(obj.command_kind, "command_kind"),
+      payload_bytes: payloadBytes,
+    },
+    signature,
+  };
+}
+
+export async function signOwnerCommandV2(
+  params: {
+    readonly command: OwnerCommandV2Params;
+    readonly signClassical: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+    readonly mlDsa65SecretKey: Uint8Array;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+    readonly extraEntropy?: Uint8Array | false;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<{
+  readonly command: OwnerCommandV2Params;
+  readonly signature: PqHybridSignature;
+  readonly carrier: OwnerCommandV2Carrier;
+  readonly payloadHashHex: string;
+}> {
+  const allowExisting = params.allowExistingEd25519OwnerProfile === true;
+  const cmdSnapshot: OwnerCommandV2Params = {
+    suite: params.command.suite,
+    workspace_id: params.command.workspace_id,
+    device_id: params.command.device_id,
+    device_generation: normalizePqU64(params.command.device_generation, "device_generation"),
+    control_key_epoch: normalizePqU64(params.command.control_key_epoch, "control_key_epoch"),
+    key_id: params.command.key_id,
+    ...(params.command.grant_id !== undefined ? { grant_id: params.command.grant_id } : {}),
+    ...(params.command.grant_epoch !== undefined ? { grant_epoch: params.command.grant_epoch } : {}),
+    binding_id: params.command.binding_id,
+    binding_epoch: normalizePqU64(params.command.binding_epoch, "binding_epoch"),
+    session_id: params.command.session_id,
+    command_id: params.command.command_id,
+    client_seq: normalizePqU64(params.command.client_seq, "client_seq"),
+    issued_at_ms: normalizePqU64(params.command.issued_at_ms, "issued_at_ms"),
+    expires_at_ms: normalizePqU64(params.command.expires_at_ms, "expires_at_ms"),
+    command_kind: params.command.command_kind,
+    payload_bytes: pqToArrayBufferBytes(params.command.payload_bytes),
+  };
+  if (!isPqSigSuiteAllowedForRolePolicy("owner", cmdSnapshot.suite, { allowExistingEd25519OwnerProfile: allowExisting })) {
+    throw new PqCryptoError(
+      "invalid_role_suite",
+      `Suite "${String(cmdSnapshot.suite)}" is not allowed for owner command.`,
+    );
+  }
+  const { preimage, payloadHash } = await buildOwnerCommandV2Preimage(cmdSnapshot, provider);
+  const signature = await pqSignHybrid(
+    {
+      suite: cmdSnapshot.suite,
+      role: "owner",
+      message: preimage,
+      signClassical: params.signClassical,
+      mlDsa65SecretKey: params.mlDsa65SecretKey,
+      ...(params.extraEntropy !== undefined ? { extraEntropy: params.extraEntropy } : {}),
+    },
+    provider,
+  );
+  return {
+    command: cmdSnapshot,
+    signature,
+    carrier: encodeOwnerCommandV2Carrier(cmdSnapshot, signature),
+    payloadHashHex: pqBytesToHex(payloadHash),
+  };
+}
+
+export type VerifyOwnerCommandV2Result =
+  | {
+      readonly ok: true;
+      readonly command: OwnerCommandV2Params;
+      readonly signature: PqHybridSignature;
+      readonly payloadHashHex: string;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+export async function verifyOwnerCommandV2(
+  params: {
+    readonly rawJson?: string;
+    readonly carrier?: unknown;
+    readonly pinnedOwnerPublicKey: PqHybridPublicKey;
+    readonly expectedHybridFingerprintSha384?: string;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+    readonly maxBytes?: number;
+    readonly maxPayloadBytes?: number;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<VerifyOwnerCommandV2Result> {
+  try {
+    const allowExisting = params.allowExistingEd25519OwnerProfile === true;
+    const pinnedSnapshot: PqHybridPublicKey = {
+      suite: params.pinnedOwnerPublicKey.suite,
+      classicalPublicKey: pqToArrayBufferBytes(params.pinnedOwnerPublicKey.classicalPublicKey),
+      mlDsa65PublicKey: pqToArrayBufferBytes(params.pinnedOwnerPublicKey.mlDsa65PublicKey),
+    };
+    const expectedFp = params.expectedHybridFingerprintSha384?.toLowerCase();
+
+    if (!isPqSigSuiteAllowedForRolePolicy("owner", pinnedSnapshot.suite, { allowExistingEd25519OwnerProfile: allowExisting })) {
+      return { ok: false, reason: "invalid_role_suite" };
+    }
+    assertValidHybridPublicKey(pinnedSnapshot, "owner");
+
+    const parsed =
+      params.rawJson !== undefined
+        ? parseOwnerCommandV2CarrierJson(params.rawJson, {
+            ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+            ...(params.maxPayloadBytes !== undefined ? { maxPayloadBytes: params.maxPayloadBytes } : {}),
+          })
+        : parseOwnerCommandV2CarrierObject(params.carrier, {
+            ...(params.maxPayloadBytes !== undefined ? { maxPayloadBytes: params.maxPayloadBytes } : {}),
+          });
+    const { command, signature } = parsed;
+
+    if (command.suite !== pinnedSnapshot.suite || signature.suite !== pinnedSnapshot.suite) {
+      return { ok: false, reason: "suite_mismatch" };
+    }
+    if (expectedFp !== undefined) {
+      const derived = await pqComputeHybridKeyFingerprint(
+        {
+          role: "owner",
+          suite: pinnedSnapshot.suite,
+          classicalPublicKey: pinnedSnapshot.classicalPublicKey,
+          mlDsa65PublicKey: pinnedSnapshot.mlDsa65PublicKey,
+        },
+        provider,
+      );
+      if (!pqConstantTimeEqual(pqUtf8Encode(derived.fingerprintSha384), pqUtf8Encode(expectedFp))) {
+        return { ok: false, reason: "hybrid_fingerprint_mismatch" };
+      }
+    }
+
+    const { preimage, payloadHash } = await buildOwnerCommandV2Preimage(command, provider);
+    const sigOk = await pqVerifyHybrid(
+      {
+        role: "owner",
+        pinnedPublicKey: pinnedSnapshot,
+        signature,
+        message: preimage,
+      },
+      provider,
+    );
+    if (!sigOk) {
+      return { ok: false, reason: "invalid_hybrid_signature" };
+    }
+
+    return {
+      ok: true,
+      command,
+      signature,
+      payloadHashHex: pqBytesToHex(payloadHash),
+    };
+  } catch (err) {
+    if (err instanceof PqCryptoError) {
+      return { ok: false, reason: err.code };
+    }
+    return { ok: false, reason: "signature_failed" };
+  }
+}
+
+export async function signDelegatedCommandV2(
+  params: {
+    readonly command: DelegatedCommandV2Params;
+    readonly signClassical: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+    readonly mlDsa65SecretKey: Uint8Array;
+    readonly extraEntropy?: Uint8Array | false;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<{
+  readonly command: DelegatedCommandV2Params;
+  readonly signature: PqHybridSignature;
+  readonly carrier: DelegatedCommandV2Carrier;
+  readonly payloadHashHex: string;
+}> {
+  const cmdSnapshot: DelegatedCommandV2Params = {
+    suite: params.command.suite,
+    workspace_id: params.command.workspace_id,
+    device_id: params.command.device_id,
+    device_generation: normalizePqU64(params.command.device_generation, "device_generation"),
+    control_key_epoch: normalizePqU64(params.command.control_key_epoch, "control_key_epoch"),
+    key_id: params.command.key_id,
+    grant_id: params.command.grant_id,
+    grant_epoch: normalizePqU64(params.command.grant_epoch, "grant_epoch"),
+    binding_id: params.command.binding_id,
+    binding_epoch: normalizePqU64(params.command.binding_epoch, "binding_epoch"),
+    session_id: params.command.session_id,
+    command_id: params.command.command_id,
+    client_seq: normalizePqU64(params.command.client_seq, "client_seq"),
+    issued_at_ms: normalizePqU64(params.command.issued_at_ms, "issued_at_ms"),
+    expires_at_ms: normalizePqU64(params.command.expires_at_ms, "expires_at_ms"),
+    command_kind: params.command.command_kind,
+    payload_bytes: pqToArrayBufferBytes(params.command.payload_bytes),
+  };
+  const { preimage, payloadHash } = await buildDelegatedCommandV2Preimage(cmdSnapshot, provider);
+  const signature = await pqSignHybrid(
+    {
+      suite: cmdSnapshot.suite,
+      role: "delegated",
+      message: preimage,
+      signClassical: params.signClassical,
+      mlDsa65SecretKey: params.mlDsa65SecretKey,
+      ...(params.extraEntropy !== undefined ? { extraEntropy: params.extraEntropy } : {}),
+    },
+    provider,
+  );
+  return {
+    command: cmdSnapshot,
+    signature,
+    carrier: encodeDelegatedCommandV2Carrier(cmdSnapshot, signature),
+    payloadHashHex: pqBytesToHex(payloadHash),
+  };
+}
+
+export type VerifyDelegatedCommandV2Result =
+  | {
+      readonly ok: true;
+      readonly command: DelegatedCommandV2Params;
+      readonly signature: PqHybridSignature;
+      readonly payloadHashHex: string;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+export async function verifyDelegatedCommandV2(
+  params: {
+    readonly rawJson?: string;
+    readonly carrier?: unknown;
+    readonly pinnedDelegatedPublicKey: PqHybridPublicKey;
+    readonly expectedHybridFingerprintSha384?: string;
+    readonly maxBytes?: number;
+    readonly maxPayloadBytes?: number;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<VerifyDelegatedCommandV2Result> {
+  try {
+    const pinnedSnapshot: PqHybridPublicKey = {
+      suite: params.pinnedDelegatedPublicKey.suite,
+      classicalPublicKey: pqToArrayBufferBytes(params.pinnedDelegatedPublicKey.classicalPublicKey),
+      mlDsa65PublicKey: pqToArrayBufferBytes(params.pinnedDelegatedPublicKey.mlDsa65PublicKey),
+    };
+    const expectedFp = params.expectedHybridFingerprintSha384?.toLowerCase();
+
+    if (!isPqSigSuiteAllowedForRole("delegated", pinnedSnapshot.suite)) {
+      return { ok: false, reason: "invalid_role_suite" };
+    }
+    assertValidHybridPublicKey(pinnedSnapshot, "delegated");
+
+    const parsed =
+      params.rawJson !== undefined
+        ? parseDelegatedCommandV2CarrierJson(params.rawJson, {
+            ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+            ...(params.maxPayloadBytes !== undefined ? { maxPayloadBytes: params.maxPayloadBytes } : {}),
+          })
+        : parseDelegatedCommandV2CarrierObject(params.carrier, {
+            ...(params.maxPayloadBytes !== undefined ? { maxPayloadBytes: params.maxPayloadBytes } : {}),
+          });
+    const { command, signature } = parsed;
+
+    if (command.suite !== pinnedSnapshot.suite || signature.suite !== pinnedSnapshot.suite) {
+      return { ok: false, reason: "suite_mismatch" };
+    }
+    if (expectedFp !== undefined) {
+      const derived = await pqComputeHybridKeyFingerprint(
+        {
+          role: "delegated",
+          suite: pinnedSnapshot.suite,
+          classicalPublicKey: pinnedSnapshot.classicalPublicKey,
+          mlDsa65PublicKey: pinnedSnapshot.mlDsa65PublicKey,
+        },
+        provider,
+      );
+      if (!pqConstantTimeEqual(pqUtf8Encode(derived.fingerprintSha384), pqUtf8Encode(expectedFp))) {
+        return { ok: false, reason: "hybrid_fingerprint_mismatch" };
+      }
+    }
+
+    const { preimage, payloadHash } = await buildDelegatedCommandV2Preimage(command, provider);
+    const sigOk = await pqVerifyHybrid(
+      {
+        role: "delegated",
+        pinnedPublicKey: pinnedSnapshot,
+        signature,
+        message: preimage,
+      },
+      provider,
+    );
+    if (!sigOk) {
+      return { ok: false, reason: "invalid_hybrid_signature" };
+    }
+
+    return {
+      ok: true,
+      command,
+      signature,
+      payloadHashHex: pqBytesToHex(payloadHash),
+    };
+  } catch (err) {
+    if (err instanceof PqCryptoError) {
+      return { ok: false, reason: err.code };
+    }
+    return { ok: false, reason: "signature_failed" };
+  }
+}
+
+/* ---- Dark PQ Authority Signing Root & Dual Verification (Relay Tickets & Grant Status) ---- */
+
+export interface PqAuthorityRootPin {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly root_id: string;
+  readonly suite: PqAuthoritySigSuiteV2;
+  readonly ed25519_pk: string;
+  readonly ml_dsa_65_pk: string;
+  readonly fingerprint_sha384: string;
+}
+
+export interface PqAuthorityRootPinSet {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly roots: readonly PqAuthorityRootPin[];
+}
+
+export interface PqAuthorityAttestationV2Carrier {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly root_id: string;
+  readonly suite: PqAuthoritySigSuiteV2;
+  readonly issued_at_sec: string;
+  readonly expires_at_sec: string;
+  readonly signature: PqHybridSignatureCarrierV2;
+}
+
+const PQ_AUTHORITY_ROOT_PIN_KEYS: ReadonlySet<string> = new Set([
+  "v",
+  "root_id",
+  "suite",
+  "ed25519_pk",
+  "ml_dsa_65_pk",
+  "fingerprint_sha384",
+]);
+
+const PQ_AUTHORITY_PIN_SET_KEYS: ReadonlySet<string> = new Set(["v", "roots"]);
+
+const PQ_AUTHORITY_ATTESTATION_KEYS: ReadonlySet<string> = new Set([
+  "v",
+  "root_id",
+  "suite",
+  "issued_at_sec",
+  "expires_at_sec",
+  "signature",
+]);
+
+const AUTHORITY_ROOT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
+
+export async function pqComputeAuthorityRootFingerprint(
+  params: {
+    readonly root_id: string;
+    readonly suite: PqAuthoritySigSuiteV2;
+    readonly ed25519PublicKey: Uint8Array;
+    readonly mlDsa65PublicKey: Uint8Array;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<string> {
+  const { root_id, suite, ed25519PublicKey, mlDsa65PublicKey } = params;
+  if (typeof root_id !== "string" || !AUTHORITY_ROOT_ID_RE.test(root_id)) {
+    throw new PqCryptoError("invalid_field", "Invalid PQ authority root_id.");
+  }
+  if (!isPqAuthoritySigSuiteV2(suite)) {
+    throw new PqCryptoError("invalid_suite", `Unsupported PQ authority suite: ${String(suite)}`);
+  }
+  const edPk = requireExactBytesField(ed25519PublicKey, PQ_ED25519_PUBLIC_KEY_BYTES, "ed25519PublicKey");
+  const dsaPk = requireExactBytesField(mlDsa65PublicKey, PQ_ML_DSA_65_PUBLIC_KEY_BYTES, "mlDsa65PublicKey");
+  const preimage = pqEncodeFields([
+    { kind: "utf8", value: PQ_AUTHORITY_ROOT_FINGERPRINT_DOMAIN_V2 },
+    { kind: "utf8", value: root_id },
+    { kind: "utf8", value: suite },
+    { kind: "bytes", value: pqToArrayBufferBytes(edPk) },
+    { kind: "bytes", value: pqToArrayBufferBytes(dsaPk) },
+  ]);
+  const digest = await pqSha384(preimage, provider);
+  return pqBytesToHex(digest);
+}
+
+export async function validatePqAuthorityRootPin(
+  candidate: unknown,
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<PqAuthorityRootPin> {
+  const obj = assertStrictObjectKeys(candidate, PQ_AUTHORITY_ROOT_PIN_KEYS, PQ_AUTHORITY_ROOT_PIN_KEYS);
+  if (!isPqVersionV2(obj.v)) {
+    throw new PqCryptoError("invalid_version", `Expected PQ authority root pin v=2, got ${String(obj.v)}.`);
+  }
+  if (typeof obj.root_id !== "string" || !AUTHORITY_ROOT_ID_RE.test(obj.root_id)) {
+    throw new PqCryptoError("invalid_field", "Invalid PQ authority root_id.");
+  }
+  if (!isPqAuthoritySigSuiteV2(obj.suite)) {
+    throw new PqCryptoError("invalid_suite", `Unsupported PQ authority suite: ${String(obj.suite)}`);
+  }
+  const edPk = pqDecodeBase64Url(obj.ed25519_pk, {
+    exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+    fieldName: "ed25519_pk",
+  });
+  const dsaPk = pqDecodeBase64Url(obj.ml_dsa_65_pk, {
+    exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+    fieldName: "ml_dsa_65_pk",
+  });
+  if (typeof obj.fingerprint_sha384 !== "string" || !SHA384_HEX_RE.test(obj.fingerprint_sha384)) {
+    throw new PqCryptoError("invalid_field", "fingerprint_sha384 must be 96 lowercase hex chars.");
+  }
+  const derived = await pqComputeAuthorityRootFingerprint(
+    {
+      root_id: obj.root_id,
+      suite: obj.suite,
+      ed25519PublicKey: edPk,
+      mlDsa65PublicKey: dsaPk,
+    },
+    provider,
+  );
+  if (!pqConstantTimeEqual(pqUtf8Encode(derived), pqUtf8Encode(obj.fingerprint_sha384))) {
+    throw new PqCryptoError("authority_failed", "PQ authority root fingerprint_sha384 mismatch.");
+  }
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    root_id: obj.root_id,
+    suite: obj.suite,
+    ed25519_pk: pqEncodeBase64Url(edPk),
+    ml_dsa_65_pk: pqEncodeBase64Url(dsaPk),
+    fingerprint_sha384: derived,
+  };
+}
+
+export async function validatePqAuthorityRootPinSet(
+  candidate: unknown,
+  options?: { readonly allowEmpty?: boolean; readonly provider?: PqCryptoProvider },
+): Promise<PqAuthorityRootPinSet> {
+  const provider = options?.provider ?? webCryptoPqProvider;
+  const obj = assertStrictObjectKeys(candidate, PQ_AUTHORITY_PIN_SET_KEYS, PQ_AUTHORITY_PIN_SET_KEYS);
+  if (!isPqVersionV2(obj.v)) {
+    throw new PqCryptoError("invalid_version", `Expected PQ authority pin set v=2, got ${String(obj.v)}.`);
+  }
+  if (!Array.isArray(obj.roots)) {
+    throw new PqCryptoError("invalid_field", "PQ authority pin set roots must be an array.");
+  }
+  if ((obj.roots.length === 0 && options?.allowEmpty !== true) || obj.roots.length > 16) {
+    throw new PqCryptoError("invalid_field", "PQ authority pin set must contain 1..16 roots.");
+  }
+  const seen = new Set<string>();
+  const validated: PqAuthorityRootPin[] = [];
+  for (const rawRoot of obj.roots) {
+    const pin = await validatePqAuthorityRootPin(rawRoot, provider);
+    if (seen.has(pin.root_id)) {
+      throw new PqCryptoError("invalid_field", `Duplicate PQ authority root_id "${pin.root_id}".`);
+    }
+    seen.add(pin.root_id);
+    validated.push(pin);
+  }
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    roots: validated,
+  };
+}
+
+export function parsePqAuthorityAttestationV2Object(
+  candidate: unknown,
+): {
+  readonly v: typeof PQ_PROTOCOL_VERSION_V2;
+  readonly root_id: string;
+  readonly suite: PqAuthoritySigSuiteV2;
+  readonly issued_at_sec: bigint;
+  readonly expires_at_sec: bigint;
+  readonly signature: PqHybridSignature;
+} {
+  const obj = assertStrictObjectKeys(candidate, PQ_AUTHORITY_ATTESTATION_KEYS, PQ_AUTHORITY_ATTESTATION_KEYS);
+  if (!isPqVersionV2(obj.v)) {
+    throw new PqCryptoError("invalid_version", `Expected PQ authority attestation v=2, got ${String(obj.v)}.`);
+  }
+  if (typeof obj.root_id !== "string" || !AUTHORITY_ROOT_ID_RE.test(obj.root_id)) {
+    throw new PqCryptoError("invalid_field", "Invalid PQ authority root_id.");
+  }
+  if (!isPqAuthoritySigSuiteV2(obj.suite)) {
+    throw new PqCryptoError("invalid_suite", `Unsupported PQ authority suite: ${String(obj.suite)}`);
+  }
+  const issuedAtSec = parseStrictU64Decimal(obj.issued_at_sec, "issued_at_sec");
+  const expiresAtSec = parseStrictU64Decimal(obj.expires_at_sec, "expires_at_sec");
+  if (expiresAtSec <= issuedAtSec) {
+    throw new PqCryptoError("invalid_field", "PQ authority attestation expires_at_sec must exceed issued_at_sec.");
+  }
+  const signature = parseHybridSignatureCarrierV2Object(obj.signature, {
+    expectedSuite: obj.suite,
+    role: "host",
+  });
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    root_id: obj.root_id,
+    suite: obj.suite,
+    issued_at_sec: issuedAtSec,
+    expires_at_sec: expiresAtSec,
+    signature,
+  };
+}
+
+export function parsePqAuthorityAttestationV2Json(
+  rawJson: string,
+  options?: { readonly maxBytes?: number },
+): ReturnType<typeof parsePqAuthorityAttestationV2Object> {
+  const obj = parseStrictJsonObject(rawJson, {
+    maxBytes: options?.maxBytes ?? PQ_DEFAULT_MAX_SIGNATURE_JSON_BYTES,
+    allowedKeys: PQ_AUTHORITY_ATTESTATION_KEYS,
+    requiredKeys: PQ_AUTHORITY_ATTESTATION_KEYS,
+    maxDepth: 3,
+  });
+  return parsePqAuthorityAttestationV2Object(obj);
+}
+
+/**
+ * Exact canonical LP preimage for `commonswarm-relay-ticket-pq-auth-v2`:
+ * `commonswarm-relay-ticket-pq-auth-v2, root_id, suite, ticket_jwt_utf8, issued_at_sec, expires_at_sec`.
+ */
+export function buildRelayTicketAuthorityV2Preimage(params: {
+  readonly root_id: string;
+  readonly suite: PqAuthoritySigSuiteV2;
+  readonly ticket_jwt: string;
+  readonly issued_at_sec: PqU64Input;
+  readonly expires_at_sec: PqU64Input;
+}): Uint8Array<ArrayBuffer> {
+  if (typeof params.root_id !== "string" || !AUTHORITY_ROOT_ID_RE.test(params.root_id)) {
+    throw new PqCryptoError("invalid_field", "Invalid PQ authority root_id.");
+  }
+  if (!isPqAuthoritySigSuiteV2(params.suite)) {
+    throw new PqCryptoError("invalid_suite", `Unsupported PQ authority suite: ${String(params.suite)}`);
+  }
+  const ticketJwt = requireNonEmptyUtf8Field(params.ticket_jwt, "ticket_jwt");
+  const issuedAtSec = normalizePqU64(params.issued_at_sec, "issued_at_sec");
+  const expiresAtSec = normalizePqU64(params.expires_at_sec, "expires_at_sec");
+  if (expiresAtSec <= issuedAtSec) {
+    throw new PqCryptoError("invalid_field", "expires_at_sec must exceed issued_at_sec.");
+  }
+  return pqEncodeFields([
+    { kind: "utf8", value: PQ_RELAY_TICKET_AUTHORITY_DOMAIN_V2 },
+    { kind: "utf8", value: params.root_id },
+    { kind: "utf8", value: params.suite },
+    { kind: "utf8", value: ticketJwt },
+    { kind: "u64", value: issuedAtSec },
+    { kind: "u64", value: expiresAtSec },
+  ]);
+}
+
+export async function signRelayTicketAuthorityV2(
+  params: {
+    readonly root_id: string;
+    readonly suite: PqAuthoritySigSuiteV2;
+    readonly ticket_jwt: string;
+    readonly issued_at_sec: PqU64Input;
+    readonly expires_at_sec: PqU64Input;
+    readonly signEd25519: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+    readonly mlDsa65SecretKey: Uint8Array;
+    readonly extraEntropy?: Uint8Array | false;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<PqAuthorityAttestationV2Carrier> {
+  const rootId = params.root_id;
+  const suite = params.suite;
+  const issuedAtSec = normalizePqU64(params.issued_at_sec, "issued_at_sec");
+  const expiresAtSec = normalizePqU64(params.expires_at_sec, "expires_at_sec");
+  const preimage = buildRelayTicketAuthorityV2Preimage({
+    root_id: rootId,
+    suite,
+    ticket_jwt: params.ticket_jwt,
+    issued_at_sec: issuedAtSec,
+    expires_at_sec: expiresAtSec,
+  });
+  const signature = await pqSignHybrid(
+    {
+      suite,
+      role: "host",
+      message: preimage,
+      signClassical: params.signEd25519,
+      mlDsa65SecretKey: params.mlDsa65SecretKey,
+      ...(params.extraEntropy !== undefined ? { extraEntropy: params.extraEntropy } : {}),
+    },
+    provider,
+  );
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    root_id: rootId,
+    suite,
+    issued_at_sec: issuedAtSec.toString(10),
+    expires_at_sec: expiresAtSec.toString(10),
+    signature: encodeHybridSignatureCarrierV2(signature),
+  };
+}
+
+export async function verifyRelayTicketAuthorityV2(
+  params: {
+    readonly ticket_jwt: string;
+    readonly expected_iat_sec: PqU64Input;
+    readonly expected_exp_sec: PqU64Input;
+    readonly attestation: unknown;
+    readonly rawAttestationJson?: string;
+    readonly pinnedRoots: PqAuthorityRootPinSet;
+    readonly nowSec?: number;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<{ readonly ok: true; readonly rootId: string } | { readonly ok: false; readonly reason: string }> {
+  try {
+    const expectedIat = normalizePqU64(params.expected_iat_sec, "expected_iat_sec");
+    const expectedExp = normalizePqU64(params.expected_exp_sec, "expected_exp_sec");
+    const parsed =
+      params.rawAttestationJson !== undefined
+        ? parsePqAuthorityAttestationV2Json(params.rawAttestationJson)
+        : parsePqAuthorityAttestationV2Object(params.attestation);
+    if (parsed.issued_at_sec !== expectedIat || parsed.expires_at_sec !== expectedExp) {
+      return { ok: false, reason: "pq_authority_time_mismatch" };
+    }
+    if (params.nowSec !== undefined) {
+      const now = normalizePqU64(Math.floor(params.nowSec), "nowSec");
+      if (now >= parsed.expires_at_sec) {
+        return { ok: false, reason: "pq_authority_expired" };
+      }
+    }
+    const pin = params.pinnedRoots.roots.find((r) => r.root_id === parsed.root_id);
+    if (!pin) {
+      return { ok: false, reason: "unknown_pq_authority_root" };
+    }
+    if (pin.suite !== parsed.suite) {
+      return { ok: false, reason: "pq_authority_suite_mismatch" };
+    }
+    const edPk = pqDecodeBase64Url(pin.ed25519_pk, {
+      exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+      fieldName: "ed25519_pk",
+    });
+    const dsaPk = pqDecodeBase64Url(pin.ml_dsa_65_pk, {
+      exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+      fieldName: "ml_dsa_65_pk",
+    });
+    const preimage = buildRelayTicketAuthorityV2Preimage({
+      root_id: parsed.root_id,
+      suite: parsed.suite,
+      ticket_jwt: params.ticket_jwt,
+      issued_at_sec: parsed.issued_at_sec,
+      expires_at_sec: parsed.expires_at_sec,
+    });
+    const ok = await pqVerifyHybrid(
+      {
+        role: "host",
+        pinnedPublicKey: {
+          suite: pin.suite,
+          classicalPublicKey: edPk,
+          mlDsa65PublicKey: dsaPk,
+        },
+        signature: parsed.signature,
+        message: preimage,
+      },
+      provider,
+    );
+    if (!ok) {
+      return { ok: false, reason: "invalid_pq_authority_signature" };
+    }
+    return { ok: true, rootId: pin.root_id };
+  } catch (err) {
+    if (err instanceof PqCryptoError) {
+      return { ok: false, reason: err.code };
+    }
+    return { ok: false, reason: "authority_failed" };
+  }
+}
+
+export interface GrantStatusAuthorityPayloadV2 {
+  readonly device_id: string;
+  readonly device_generation: PqU64Input;
+  readonly grant_id: string;
+  readonly control_key_epoch: PqU64Input;
+  readonly active: boolean;
+  readonly reason?: string;
+  readonly checked_at: string;
+  readonly request_nonce?: string;
+  readonly grant?: {
+    readonly grant_id: string;
+    readonly grant_epoch: PqU64Input;
+    readonly workspace_id: string;
+    readonly grantor_user_id: string;
+    readonly lead_principal_id: string;
+    readonly device_id: string;
+    readonly device_generation: PqU64Input;
+    readonly delegated_key_id: string;
+    readonly delegated_key_fingerprint_sha256: string;
+    readonly delegated_key_hybrid_fingerprint_sha384?: string | null;
+    readonly capabilities: readonly string[];
+    readonly allowed_providers: readonly string[];
+    readonly max_runtime_mode: string;
+    readonly allowed_workspace_roots: readonly string[];
+    readonly grant_expires_at: string;
+  };
+}
+
+/**
+ * Exact canonical LP preimage for `commonswarm-grant-status-pq-auth-v2`.
+ * Commits to the full grant status snapshot (including hybrid key fingerprint and request nonce).
+ */
+export async function buildGrantStatusAuthorityV2Preimage(
+  params: {
+    readonly root_id: string;
+    readonly suite: PqAuthoritySigSuiteV2;
+    readonly issued_at_sec: PqU64Input;
+    readonly expires_at_sec: PqU64Input;
+    readonly status: GrantStatusAuthorityPayloadV2;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const rootId = params.root_id;
+  const suite = params.suite;
+  if (typeof rootId !== "string" || !AUTHORITY_ROOT_ID_RE.test(rootId)) {
+    throw new PqCryptoError("invalid_field", "Invalid PQ authority root_id.");
+  }
+  if (!isPqAuthoritySigSuiteV2(suite)) {
+    throw new PqCryptoError("invalid_suite", `Unsupported PQ authority suite: ${String(suite)}`);
+  }
+  const issuedAtSec = normalizePqU64(params.issued_at_sec, "issued_at_sec");
+  const expiresAtSec = normalizePqU64(params.expires_at_sec, "expires_at_sec");
+  if (expiresAtSec <= issuedAtSec) {
+    throw new PqCryptoError("invalid_field", "expires_at_sec must exceed issued_at_sec.");
+  }
+
+  const st = params.status;
+  const deviceId = requireNonEmptyUtf8Field(st.device_id.toLowerCase(), "device_id");
+  const deviceGeneration = normalizePqU64(st.device_generation, "device_generation");
+  const grantId = requireNonEmptyUtf8Field(st.grant_id.toLowerCase(), "grant_id");
+  const controlKeyEpoch = normalizePqU64(st.control_key_epoch, "control_key_epoch");
+  const checkedAt = requireNonEmptyUtf8Field(st.checked_at, "checked_at");
+  const requestNonce = st.request_nonce ?? "";
+  if (typeof requestNonce !== "string") {
+    throw new PqCryptoError("invalid_field", "request_nonce must be a string when provided.");
+  }
+  pqAssertWellFormedUnicode(requestNonce, "request_nonce");
+
+  let bodyBytes: Uint8Array<ArrayBuffer>;
+  if (!st.active) {
+    const reason = requireNonEmptyUtf8Field(st.reason ?? "inactive", "reason");
+    bodyBytes = pqEncodeFields([
+      { kind: "utf8", value: "inactive" },
+      { kind: "utf8", value: reason },
+    ]);
+  } else {
+    if (!st.grant) {
+      throw new PqCryptoError("invalid_field", "Active grant status authority payload requires grant snapshot.");
+    }
+    const g = st.grant;
+    const hybridFp = g.delegated_key_hybrid_fingerprint_sha384 ?? "";
+    bodyBytes = pqEncodeFields([
+      { kind: "utf8", value: "active" },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.grant_id.toLowerCase(), "grant.grant_id") },
+      { kind: "u64", value: normalizePqU64(g.grant_epoch, "grant.grant_epoch") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.workspace_id.toLowerCase(), "grant.workspace_id") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.grantor_user_id.toLowerCase(), "grant.grantor_user_id") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.lead_principal_id.toLowerCase(), "grant.lead_principal_id") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.device_id.toLowerCase(), "grant.device_id") },
+      { kind: "u64", value: normalizePqU64(g.device_generation, "grant.device_generation") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.delegated_key_id.toLowerCase(), "grant.delegated_key_id") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.delegated_key_fingerprint_sha256.toLowerCase(), "grant.delegated_key_fingerprint_sha256") },
+      hybridFp.length > 0 ? { kind: "utf8", value: hybridFp.toLowerCase() } : { kind: "empty" },
+      { kind: "utf8", value: [...g.capabilities].sort().join(",") },
+      { kind: "utf8", value: [...g.allowed_providers].sort().join(",") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.max_runtime_mode, "grant.max_runtime_mode") },
+      { kind: "utf8", value: [...g.allowed_workspace_roots].sort().join("\n") },
+      { kind: "utf8", value: requireNonEmptyUtf8Field(g.grant_expires_at, "grant.grant_expires_at") },
+    ]);
+  }
+
+  const statusDigest = await pqSha384(bodyBytes, provider);
+  return pqEncodeFields([
+    { kind: "utf8", value: PQ_GRANT_STATUS_AUTHORITY_DOMAIN_V2 },
+    { kind: "utf8", value: rootId },
+    { kind: "utf8", value: suite },
+    { kind: "utf8", value: deviceId },
+    { kind: "u64", value: deviceGeneration },
+    { kind: "utf8", value: grantId },
+    { kind: "u64", value: controlKeyEpoch },
+    { kind: "utf8", value: st.active ? "1" : "0" },
+    { kind: "utf8", value: checkedAt },
+    requestNonce.length > 0 ? { kind: "utf8", value: requestNonce } : { kind: "empty" },
+    { kind: "u64", value: issuedAtSec },
+    { kind: "u64", value: expiresAtSec },
+    { kind: "bytes", value: statusDigest },
+  ]);
+}
+
+export async function signGrantStatusAuthorityV2(
+  params: {
+    readonly root_id: string;
+    readonly suite: PqAuthoritySigSuiteV2;
+    readonly issued_at_sec: PqU64Input;
+    readonly expires_at_sec: PqU64Input;
+    readonly status: GrantStatusAuthorityPayloadV2;
+    readonly signEd25519: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+    readonly mlDsa65SecretKey: Uint8Array;
+    readonly extraEntropy?: Uint8Array | false;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<PqAuthorityAttestationV2Carrier> {
+  const rootId = params.root_id;
+  const suite = params.suite;
+  const issuedAtSec = normalizePqU64(params.issued_at_sec, "issued_at_sec");
+  const expiresAtSec = normalizePqU64(params.expires_at_sec, "expires_at_sec");
+  const preimage = await buildGrantStatusAuthorityV2Preimage(
+    {
+      root_id: rootId,
+      suite,
+      issued_at_sec: issuedAtSec,
+      expires_at_sec: expiresAtSec,
+      status: params.status,
+    },
+    provider,
+  );
+  const signature = await pqSignHybrid(
+    {
+      suite,
+      role: "host",
+      message: preimage,
+      signClassical: params.signEd25519,
+      mlDsa65SecretKey: params.mlDsa65SecretKey,
+      ...(params.extraEntropy !== undefined ? { extraEntropy: params.extraEntropy } : {}),
+    },
+    provider,
+  );
+  return {
+    v: PQ_PROTOCOL_VERSION_V2,
+    root_id: rootId,
+    suite,
+    issued_at_sec: issuedAtSec.toString(10),
+    expires_at_sec: expiresAtSec.toString(10),
+    signature: encodeHybridSignatureCarrierV2(signature),
+  };
+}
+
+export async function verifyGrantStatusAuthorityV2(
+  params: {
+    readonly status: GrantStatusAuthorityPayloadV2;
+    readonly attestation: unknown;
+    readonly rawAttestationJson?: string;
+    readonly pinnedRoots: PqAuthorityRootPinSet;
+    readonly nowSec: number;
+  },
+  provider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<{ readonly ok: true; readonly rootId: string } | { readonly ok: false; readonly reason: string }> {
+  try {
+    const now = normalizePqU64(Math.floor(params.nowSec), "nowSec");
+    const parsed =
+      params.rawAttestationJson !== undefined
+        ? parsePqAuthorityAttestationV2Json(params.rawAttestationJson)
+        : parsePqAuthorityAttestationV2Object(params.attestation);
+    if (parsed.issued_at_sec > now + 10n) {
+      return { ok: false, reason: "pq_authority_future_dated" };
+    }
+    if (now >= parsed.expires_at_sec) {
+      return { ok: false, reason: "pq_authority_expired" };
+    }
+    const pin = params.pinnedRoots.roots.find((r) => r.root_id === parsed.root_id);
+    if (!pin) {
+      return { ok: false, reason: "unknown_pq_authority_root" };
+    }
+    if (pin.suite !== parsed.suite) {
+      return { ok: false, reason: "pq_authority_suite_mismatch" };
+    }
+    const edPk = pqDecodeBase64Url(pin.ed25519_pk, {
+      exactBytes: PQ_ED25519_PUBLIC_KEY_BYTES,
+      fieldName: "ed25519_pk",
+    });
+    const dsaPk = pqDecodeBase64Url(pin.ml_dsa_65_pk, {
+      exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+      fieldName: "ml_dsa_65_pk",
+    });
+    const preimage = await buildGrantStatusAuthorityV2Preimage(
+      {
+        root_id: parsed.root_id,
+        suite: parsed.suite,
+        issued_at_sec: parsed.issued_at_sec,
+        expires_at_sec: parsed.expires_at_sec,
+        status: params.status,
+      },
+      provider,
+    );
+    const ok = await pqVerifyHybrid(
+      {
+        role: "host",
+        pinnedPublicKey: {
+          suite: pin.suite,
+          classicalPublicKey: edPk,
+          mlDsa65PublicKey: dsaPk,
+        },
+        signature: parsed.signature,
+        message: preimage,
+      },
+      provider,
+    );
+    if (!ok) {
+      return { ok: false, reason: "invalid_pq_authority_signature" };
+    }
+    return { ok: true, rootId: pin.root_id };
+  } catch (err) {
+    if (err instanceof PqCryptoError) {
+      return { ok: false, reason: err.code };
+    }
+    return { ok: false, reason: "authority_failed" };
+  }
 }

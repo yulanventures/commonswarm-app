@@ -30,6 +30,13 @@ import {
   isDelegatedLeadRuntimeMode,
 } from "./crypto.js";
 import {
+  isPqProtocolFloor,
+  parsePqAuthorityAttestationV2Object,
+  type PqAuthorityAttestationV2Carrier,
+  type PqAuthorityRootPin,
+  type PqProtocolFloor,
+} from "./pq-crypto.js";
+import {
   BrokerPolicyError,
   type HostPolicy,
   type SeatPolicy,
@@ -42,6 +49,7 @@ import {
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 const PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const ROOT_DOT_SEGMENT_RE = /(^|\/)(\.|\.\.)(\/|$)/;
@@ -84,6 +92,9 @@ export interface LiveDelegatedGrantSnapshot {
   readonly device_generation: number;
   readonly delegated_key_id: string;
   readonly delegated_key_fingerprint_sha256: string;
+  readonly pq_protocol_floor?: PqProtocolFloor;
+  readonly delegated_key_pq_suite?: "ed25519+ml-dsa-65";
+  readonly delegated_key_hybrid_fingerprint_sha384?: string;
   readonly capabilities: readonly DelegatedLeadCapability[];
   readonly allowed_providers: readonly string[];
   readonly max_runtime_mode: DelegatedLeadRuntimeMode;
@@ -99,6 +110,8 @@ export type LiveDelegatedGrantStatus =
       readonly control_key_epoch: number;
       readonly checked_at: string;
       readonly grant: LiveDelegatedGrantSnapshot;
+      readonly request_nonce?: string;
+      readonly pq_authority?: PqAuthorityAttestationV2Carrier;
     }
   | {
       readonly active: false;
@@ -107,6 +120,8 @@ export type LiveDelegatedGrantStatus =
       readonly device_generation?: number;
       readonly control_key_epoch?: number;
       readonly checked_at?: string;
+      readonly request_nonce?: string;
+      readonly pq_authority?: PqAuthorityAttestationV2Carrier;
     };
 
 export type LiveDelegatedGrantStatusChecker = (
@@ -215,6 +230,8 @@ export interface DelegatedLeadSessionState {
   readonly opened_at: string;
   last_verified_at: string;
   verified_until_ms: number;
+  pq_authority_root_revision?: number;
+  pq_authority_root_pin?: PqAuthorityRootPin | null;
   readonly subscriptions: Map<string, () => void | Promise<void>>;
   readonly onTerminate?: (reason: string) => void;
 }
@@ -235,6 +252,11 @@ export function computeDelegatedGrantAuthorityDigest(grant: LiveDelegatedGrantSn
     device_generation: grant.device_generation,
     delegated_key_id: grant.delegated_key_id,
     delegated_key_fingerprint_sha256: grant.delegated_key_fingerprint_sha256,
+    ...(grant.pq_protocol_floor !== undefined ? { pq_protocol_floor: grant.pq_protocol_floor } : {}),
+    ...(grant.delegated_key_pq_suite !== undefined ? { delegated_key_pq_suite: grant.delegated_key_pq_suite } : {}),
+    ...(grant.delegated_key_hybrid_fingerprint_sha384 !== undefined
+      ? { delegated_key_hybrid_fingerprint_sha384: grant.delegated_key_hybrid_fingerprint_sha384 }
+      : {}),
     capabilities: [...grant.capabilities].sort(),
     allowed_providers: [...grant.allowed_providers].sort(),
     max_runtime_mode: grant.max_runtime_mode,
@@ -261,6 +283,21 @@ export function validateLiveDelegatedGrantStatus(
   },
 ): LiveDelegatedGrantStatus | null {
   if (!isPlainRecord(raw) || typeof raw.active !== "boolean") return null;
+
+  let pqAuthority: PqAuthorityAttestationV2Carrier | undefined;
+  if (raw.pq_authority !== undefined && raw.pq_authority !== null) {
+    try {
+      parsePqAuthorityAttestationV2Object(raw.pq_authority);
+      pqAuthority = raw.pq_authority as PqAuthorityAttestationV2Carrier;
+    } catch {
+      return null;
+    }
+  }
+  const requestNonce =
+    typeof raw.request_nonce === "string" && raw.request_nonce.length > 0 && raw.request_nonce.length <= 128
+      ? raw.request_nonce
+      : undefined;
+
   if (!raw.active) {
     return {
       active: false,
@@ -269,6 +306,8 @@ export function validateLiveDelegatedGrantStatus(
       ...(typeof raw.device_generation === "number" ? { device_generation: raw.device_generation } : {}),
       ...(typeof raw.control_key_epoch === "number" ? { control_key_epoch: raw.control_key_epoch } : {}),
       ...(typeof raw.checked_at === "string" ? { checked_at: raw.checked_at } : {}),
+      ...(requestNonce !== undefined ? { request_nonce: requestNonce } : {}),
+      ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
     };
   }
 
@@ -363,12 +402,40 @@ export function validateLiveDelegatedGrantStatus(
     roots.push(r);
   }
 
+  // Optional dark PQ grant pinning fields (all-or-nothing when v2 PQ material is present).
+  let pqFloor: PqProtocolFloor | undefined;
+  if (g.pq_protocol_floor !== undefined && g.pq_protocol_floor !== null) {
+    if (!isPqProtocolFloor(g.pq_protocol_floor)) return null;
+    pqFloor = g.pq_protocol_floor;
+  }
+  const hasPqFields =
+    (g.delegated_key_pq_suite !== undefined && g.delegated_key_pq_suite !== null) ||
+    (g.delegated_key_hybrid_fingerprint_sha384 !== undefined && g.delegated_key_hybrid_fingerprint_sha384 !== null) ||
+    pqFloor === 2;
+  let pqSuite: "ed25519+ml-dsa-65" | undefined;
+  let pqHybridFp: string | undefined;
+  if (hasPqFields) {
+    if (g.delegated_key_pq_suite !== "ed25519+ml-dsa-65") return null;
+    if (
+      typeof g.delegated_key_hybrid_fingerprint_sha384 !== "string" ||
+      !SHA384_HEX_RE.test(g.delegated_key_hybrid_fingerprint_sha384.toLowerCase())
+    ) {
+      return null;
+    }
+    pqSuite = "ed25519+ml-dsa-65";
+    pqHybridFp = g.delegated_key_hybrid_fingerprint_sha384.toLowerCase();
+    if (pqFloor === 1) return null;
+    pqFloor = 2;
+  }
+
   return {
     active: true,
     device_id: raw.device_id.toLowerCase(),
     device_generation: raw.device_generation,
     control_key_epoch: raw.control_key_epoch,
     checked_at: raw.checked_at,
+    ...(requestNonce !== undefined ? { request_nonce: requestNonce } : {}),
+    ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
     grant: {
       grant_id: g.grant_id.toLowerCase(),
       grant_epoch: g.grant_epoch,
@@ -379,6 +446,9 @@ export function validateLiveDelegatedGrantStatus(
       device_generation: g.device_generation,
       delegated_key_id: g.delegated_key_id.toLowerCase(),
       delegated_key_fingerprint_sha256: g.delegated_key_fingerprint_sha256.toLowerCase(),
+      ...(pqFloor !== undefined ? { pq_protocol_floor: pqFloor } : {}),
+      ...(pqSuite !== undefined ? { delegated_key_pq_suite: pqSuite } : {}),
+      ...(pqHybridFp !== undefined ? { delegated_key_hybrid_fingerprint_sha384: pqHybridFp } : {}),
       capabilities: caps.sort(),
       allowed_providers: providers.sort(),
       max_runtime_mode: g.max_runtime_mode,

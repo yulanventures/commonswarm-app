@@ -26,6 +26,11 @@
  * - Every accepted and refused decision writes an audit row via `insertAudit`.
  */
 import type postgres from "postgres";
+import {
+  type PqDsa65Backend,
+  verifyDeviceAttestationV2Edge,
+  verifyOwnerControlKeyPopV2Edge,
+} from "../_shared/pq-authority.ts";
 
 export interface HostControlPlaneCommandInput {
   command_id?: unknown;
@@ -119,6 +124,8 @@ export interface HandleHostControlPlaneParams {
   auth: HostControlPlaneAuthContext | null;
   ignoredIdentity: string | null;
   insertAudit: (audit: HostControlPlaneAuditEntry) => Promise<void>;
+  pqDsaBackend?: PqDsa65Backend;
+  nowMs?: () => number;
 }
 
 const UUID_RE =
@@ -130,6 +137,7 @@ const ED25519_PUBKEY_B64U_RE = /^[A-Za-z0-9_-]{43}$/;
 const ED25519_SIG_B64U_RE = /^[A-Za-z0-9_-]{86}$/;
 const P256_RAW_B64U_RE = /^[A-Za-z0-9_-]{87}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 const MAX_CAPABILITIES_BYTES = 32_768;
 
 const textEncoder = new TextEncoder();
@@ -436,6 +444,12 @@ interface HostDeviceDbRow {
   created_at: Date | string;
   last_seen_at: Date | string | null;
   revoked_at: Date | string | null;
+  pq_protocol_floor?: number | null;
+  pq_suite?: string | null;
+  identity_pubkey_ml_dsa_65?: string | null;
+  kem_pubkey_xwing?: string | null;
+  pq_attestation_v2?: Record<string, unknown> | null;
+  pq_hybrid_fingerprint_sha384?: string | null;
 }
 
 interface OwnerControlKeyDbRow {
@@ -447,6 +461,10 @@ interface OwnerControlKeyDbRow {
   fingerprint_sha256: string;
   created_at: Date | string;
   revoked_at: Date | string | null;
+  pq_protocol_floor?: number | null;
+  pq_suite?: string | null;
+  pq_pubkey_ml_dsa_65?: string | null;
+  pq_hybrid_fingerprint_sha384?: string | null;
 }
 
 interface AgentThreadBindingDbRow {
@@ -473,6 +491,12 @@ function serializeHostDevice(
   row: HostDeviceDbRow,
   identityFingerprintSha256: string,
 ): Record<string, unknown> {
+  const hasPqV2 =
+    row.pq_protocol_floor === 2 &&
+    typeof row.pq_suite === "string" &&
+    typeof row.identity_pubkey_ml_dsa_65 === "string" &&
+    typeof row.kem_pubkey_xwing === "string" &&
+    typeof row.pq_hybrid_fingerprint_sha384 === "string";
   return {
     device_id: row.device_id.toLowerCase(),
     owner_user_id: row.user_id.toLowerCase(),
@@ -488,10 +512,30 @@ function serializeHostDevice(
     created_at: toIsoString(row.created_at),
     last_seen_at: toIsoString(row.last_seen_at),
     revoked_at: toIsoString(row.revoked_at),
+    ...(row.pq_protocol_floor !== undefined && row.pq_protocol_floor !== null
+      ? { pq_protocol_floor: row.pq_protocol_floor }
+      : {}),
+    ...(hasPqV2
+      ? {
+          pq_v2: {
+            v: 2,
+            suite: row.pq_suite,
+            identity_pubkey_ml_dsa_65: row.identity_pubkey_ml_dsa_65,
+            kem_pubkey_xwing: row.kem_pubkey_xwing,
+            hybrid_fingerprint_sha384: row.pq_hybrid_fingerprint_sha384,
+            ...(row.pq_attestation_v2 ? { attestation: row.pq_attestation_v2 } : {}),
+          },
+        }
+      : {}),
   };
 }
 
 function serializeOwnerControlKey(row: OwnerControlKeyDbRow): Record<string, unknown> {
+  const hasPqV2 =
+    row.pq_protocol_floor === 2 &&
+    typeof row.pq_suite === "string" &&
+    typeof row.pq_pubkey_ml_dsa_65 === "string" &&
+    typeof row.pq_hybrid_fingerprint_sha384 === "string";
   return {
     key_id: row.key_id.toLowerCase(),
     user_id: row.user_id.toLowerCase(),
@@ -501,6 +545,19 @@ function serializeOwnerControlKey(row: OwnerControlKeyDbRow): Record<string, unk
     fingerprint_sha256: row.fingerprint_sha256,
     created_at: toIsoString(row.created_at),
     revoked_at: toIsoString(row.revoked_at),
+    ...(row.pq_protocol_floor !== undefined && row.pq_protocol_floor !== null
+      ? { pq_protocol_floor: row.pq_protocol_floor }
+      : {}),
+    ...(hasPqV2
+      ? {
+          pq_v2: {
+            v: 2,
+            suite: row.pq_suite,
+            ml_dsa_65_public_key: row.pq_pubkey_ml_dsa_65,
+            hybrid_fingerprint_sha384: row.pq_hybrid_fingerprint_sha384,
+          },
+        }
+      : {}),
   };
 }
 
@@ -713,7 +770,7 @@ async function verifyActiveSeatAndWorkspaceOwned(
 export async function handleHostControlPlaneCommand(
   params: HandleHostControlPlaneParams,
 ): Promise<HostControlPlaneCommandResult> {
-  const { tx, body, auth, ignoredIdentity, insertAudit } = params;
+  const { tx, body, auth, ignoredIdentity, insertAudit, pqDsaBackend, nowMs } = params;
   const command = isPlainRecord(body.command) ? body.command : null;
   const kind = command && typeof command.kind === "string" ? command.kind : "unknown";
 
@@ -794,6 +851,8 @@ export async function handleHostControlPlaneCommand(
         minClientVersion,
         ignoredIdentity,
         insertAudit,
+        pqDsaBackend,
+        nowMs,
       );
     case "revoke_host_device":
       return await handleRevokeHostDevice(
@@ -814,6 +873,8 @@ export async function handleHostControlPlaneCommand(
         minClientVersion,
         ignoredIdentity,
         insertAudit,
+        pqDsaBackend,
+        nowMs,
       );
     case "revoke_owner_control_key":
       return await handleRevokeOwnerControlKey(
@@ -866,6 +927,8 @@ async function handleEnrollHostDevice(
   minClientVersion: string,
   ignoredIdentity: string | null,
   insertAudit: (audit: HostControlPlaneAuditEntry) => Promise<void>,
+  pqDsaBackend?: PqDsa65Backend,
+  nowMs?: () => number,
 ): Promise<HostControlPlaneCommandResult> {
   const validShape = hasAllowedKeys(
     command,
@@ -878,7 +941,7 @@ async function handleEnrollHostDevice(
       "secret_box_pubkey_x25519",
       "secret_box_pubkey_sig",
     ],
-    ["capabilities", "engine_version"],
+    ["capabilities", "engine_version", "pq_v2"],
   );
   const deviceId = parseUuid(command.device_id);
   const label = command.label;
@@ -940,31 +1003,102 @@ async function handleEnrollHostDevice(
     return { status: 400, body: { error: attestation.reason } };
   }
 
-  const existingRows = await tx<(HostDeviceDbRow & { tombstoned: boolean })[]>`
-    SELECT
-      d.device_id,
-      d.user_id,
-      d.label,
-      d.device_kind,
-      d.device_generation,
-      d.identity_pubkey_ed25519,
-      d.secret_box_pubkey_x25519,
-      d.secret_box_pubkey_sig,
-      d.capabilities,
-      d.control_key_epoch,
-      d.created_at,
-      d.last_seen_at,
-      d.revoked_at,
-      EXISTS (
-        SELECT 1
-        FROM swarm.revocation_tombstones AS rt
-        WHERE rt.kind = 'device'
-          AND rt.target_id = d.device_id
-      ) AS tombstoned
-    FROM swarm.devices AS d
-    WHERE d.device_id = ${deviceId}::uuid
-    FOR UPDATE
-  `;
+  let verifiedPqV2: {
+    suite: "ed25519+ml-dsa-65";
+    identityMlDsa65Pk: string;
+    kemXWingPk: string;
+    hybridFingerprintSha384: string;
+    rawAttestation: Record<string, unknown>;
+  } | null = null;
+  if (command.pq_v2 !== undefined) {
+    const pqCheck = await verifyDeviceAttestationV2Edge({
+      rawAttestation: command.pq_v2,
+      expectedOwnerUserId: ownerUserId,
+      expectedDeviceId: deviceId,
+      expectedDeviceGeneration: deviceGeneration,
+      expectedIdentityEd25519: identityPub,
+      nowMs: nowMs ? nowMs() : Date.now(),
+      pqDsaBackend,
+    });
+    if (!pqCheck.ok) {
+      await insertAudit({
+        auth,
+        commandKind: "enroll_host_device",
+        outcome: "validation",
+        reason: pqCheck.reason,
+        detail: ignoredIdentity,
+      });
+      return {
+        status: pqCheck.reason === "pq_authority_unavailable" ? 503 : 400,
+        body: { error: pqCheck.reason },
+      };
+    }
+    verifiedPqV2 = {
+      suite: pqCheck.suite,
+      identityMlDsa65Pk: pqCheck.identityMlDsa65Pk,
+      kemXWingPk: pqCheck.kemXWingPk,
+      hybridFingerprintSha384: pqCheck.hybridFingerprintSha384,
+      rawAttestation: command.pq_v2 as Record<string, unknown>,
+    };
+  }
+
+  const existingRows = verifiedPqV2 !== null
+    ? await tx<(HostDeviceDbRow & { tombstoned: boolean })[]>`
+      SELECT
+        d.device_id,
+        d.user_id,
+        d.label,
+        d.device_kind,
+        d.device_generation,
+        d.identity_pubkey_ed25519,
+        d.secret_box_pubkey_x25519,
+        d.secret_box_pubkey_sig,
+        d.capabilities,
+        d.control_key_epoch,
+        d.created_at,
+        d.last_seen_at,
+        d.revoked_at,
+        d.pq_protocol_floor,
+        d.pq_suite,
+        d.identity_pubkey_ml_dsa_65,
+        d.kem_pubkey_xwing,
+        d.pq_attestation_v2,
+        d.pq_hybrid_fingerprint_sha384,
+        EXISTS (
+          SELECT 1
+          FROM swarm.revocation_tombstones AS rt
+          WHERE rt.kind = 'device'
+            AND rt.target_id = d.device_id
+        ) AS tombstoned
+      FROM swarm.devices AS d
+      WHERE d.device_id = ${deviceId}::uuid
+      FOR UPDATE
+    `
+    : await tx<(HostDeviceDbRow & { tombstoned: boolean })[]>`
+      SELECT
+        d.device_id,
+        d.user_id,
+        d.label,
+        d.device_kind,
+        d.device_generation,
+        d.identity_pubkey_ed25519,
+        d.secret_box_pubkey_x25519,
+        d.secret_box_pubkey_sig,
+        d.capabilities,
+        d.control_key_epoch,
+        d.created_at,
+        d.last_seen_at,
+        d.revoked_at,
+        EXISTS (
+          SELECT 1
+          FROM swarm.revocation_tombstones AS rt
+          WHERE rt.kind = 'device'
+            AND rt.target_id = d.device_id
+        ) AS tombstoned
+      FROM swarm.devices AS d
+      WHERE d.device_id = ${deviceId}::uuid
+      FOR UPDATE
+    `;
   const existing = existingRows[0];
 
   if (existing !== undefined) {
@@ -1000,10 +1134,17 @@ async function handleEnrollHostDevice(
     }
 
     const currentGeneration = parseDbBigInt(existing.device_generation);
+    const pqKeysChanged = verifiedPqV2 !== null && (
+      existing.pq_suite !== verifiedPqV2.suite ||
+      existing.identity_pubkey_ml_dsa_65 !== verifiedPqV2.identityMlDsa65Pk ||
+      existing.kem_pubkey_xwing !== verifiedPqV2.kemXWingPk ||
+      existing.pq_hybrid_fingerprint_sha384 !== verifiedPqV2.hybridFingerprintSha384
+    );
     const keysChanged =
       existing.identity_pubkey_ed25519 !== identityPub ||
       existing.secret_box_pubkey_x25519 !== secretBoxPub ||
-      existing.secret_box_pubkey_sig !== secretBoxSig;
+      existing.secret_box_pubkey_sig !== secretBoxSig ||
+      pqKeysChanged;
 
     if (deviceGeneration < currentGeneration) {
       await insertAudit({
@@ -1041,6 +1182,36 @@ async function handleEnrollHostDevice(
     let updated: HostDeviceDbRow | undefined;
     try {
       updated = await tx.savepoint(async (sp) => {
+        if (verifiedPqV2 !== null) {
+          const rows = await sp<HostDeviceDbRow[]>`
+            UPDATE swarm.devices
+            SET
+              label = ${label},
+              device_generation = ${deviceGeneration}::bigint,
+              identity_pubkey_ed25519 = ${identityPub},
+              secret_box_pubkey_x25519 = ${secretBoxPub},
+              secret_box_pubkey_sig = ${secretBoxSig},
+              capabilities = ${sp.json(capsResult.capabilities as postgres.JSONValue)}::jsonb,
+              pq_protocol_floor = 2,
+              pq_suite = ${verifiedPqV2.suite},
+              identity_pubkey_ml_dsa_65 = ${verifiedPqV2.identityMlDsa65Pk},
+              kem_pubkey_xwing = ${verifiedPqV2.kemXWingPk},
+              pq_attestation_v2 = ${sp.json(verifiedPqV2.rawAttestation as postgres.JSONValue)}::jsonb,
+              pq_hybrid_fingerprint_sha384 = ${verifiedPqV2.hybridFingerprintSha384},
+              last_seen_at = statement_timestamp()
+            WHERE device_id = ${deviceId}::uuid
+              AND user_id = ${ownerUserId}::uuid
+              AND device_kind = 'host'
+              AND revoked_at IS NULL
+            RETURNING
+              device_id, user_id, label, device_kind, device_generation,
+              identity_pubkey_ed25519, secret_box_pubkey_x25519, secret_box_pubkey_sig,
+              capabilities, control_key_epoch, created_at, last_seen_at, revoked_at,
+              pq_protocol_floor, pq_suite, identity_pubkey_ml_dsa_65, kem_pubkey_xwing,
+              pq_attestation_v2, pq_hybrid_fingerprint_sha384
+          `;
+          return rows[0];
+        }
         const rows = await sp<HostDeviceDbRow[]>`
           UPDATE swarm.devices
           SET
@@ -1136,6 +1307,52 @@ async function handleEnrollHostDevice(
   let inserted: HostDeviceDbRow | undefined;
   try {
     inserted = await tx.savepoint(async (sp) => {
+      if (verifiedPqV2 !== null) {
+        const rows = await sp<HostDeviceDbRow[]>`
+          INSERT INTO swarm.devices (
+            device_id,
+            user_id,
+            label,
+            device_kind,
+            device_generation,
+            identity_pubkey_ed25519,
+            secret_box_pubkey_x25519,
+            secret_box_pubkey_sig,
+            capabilities,
+            pq_protocol_floor,
+            pq_suite,
+            identity_pubkey_ml_dsa_65,
+            kem_pubkey_xwing,
+            pq_attestation_v2,
+            pq_hybrid_fingerprint_sha384,
+            last_seen_at
+          ) VALUES (
+            ${deviceId}::uuid,
+            ${ownerUserId}::uuid,
+            ${label},
+            'host',
+            ${deviceGeneration}::bigint,
+            ${identityPub},
+            ${secretBoxPub},
+            ${secretBoxSig},
+            ${sp.json(capsResult.capabilities as postgres.JSONValue)}::jsonb,
+            2,
+            ${verifiedPqV2.suite},
+            ${verifiedPqV2.identityMlDsa65Pk},
+            ${verifiedPqV2.kemXWingPk},
+            ${sp.json(verifiedPqV2.rawAttestation as postgres.JSONValue)}::jsonb,
+            ${verifiedPqV2.hybridFingerprintSha384},
+            statement_timestamp()
+          )
+          RETURNING
+            device_id, user_id, label, device_kind, device_generation,
+            identity_pubkey_ed25519, secret_box_pubkey_x25519, secret_box_pubkey_sig,
+            capabilities, control_key_epoch, created_at, last_seen_at, revoked_at,
+            pq_protocol_floor, pq_suite, identity_pubkey_ml_dsa_65, kem_pubkey_xwing,
+            pq_attestation_v2, pq_hybrid_fingerprint_sha384
+        `;
+        return rows[0];
+      }
       const rows = await sp<HostDeviceDbRow[]>`
         INSERT INTO swarm.devices (
           device_id,
@@ -1346,11 +1563,13 @@ async function handleRegisterOwnerControlKey(
   minClientVersion: string,
   ignoredIdentity: string | null,
   insertAudit: (audit: HostControlPlaneAuditEntry) => Promise<void>,
+  pqDsaBackend?: PqDsa65Backend,
+  nowMs?: () => number,
 ): Promise<HostControlPlaneCommandResult> {
   const validShape = hasAllowedKeys(
     command,
     ["kind", "key_id", "client_kind", "label", "public_key_p256"],
-    ["fingerprint_sha256"],
+    ["fingerprint_sha256", "pq_v2"],
   );
   const keyId = parseUuid(command.key_id);
   const clientKind = command.client_kind;
@@ -1406,12 +1625,93 @@ async function handleRegisterOwnerControlKey(
     return { status: 400, body: { error: "fingerprint_mismatch" } };
   }
 
-  const existingRows = await tx<OwnerControlKeyDbRow[]>`
-    SELECT key_id, user_id, label, client_kind, public_key_p256, fingerprint_sha256, created_at, revoked_at
-    FROM swarm.owner_control_keys
-    WHERE key_id = ${keyId}::uuid
-    FOR UPDATE
-  `;
+  let verifiedPqV2: {
+    suite: "ecdsa-p256+ml-dsa-65";
+    mlDsa65PublicKey: string;
+    hybridFingerprintSha384: string;
+  } | null = null;
+  if (command.pq_v2 !== undefined) {
+    const rawPq = command.pq_v2;
+    if (
+      !isPlainRecord(rawPq) ||
+      !hasAllowedKeys(
+        rawPq,
+        ["suite", "ml_dsa_65_public_key", "enrollment_pop"],
+        ["hybrid_fingerprint_sha384"],
+      ) ||
+      rawPq.suite !== "ecdsa-p256+ml-dsa-65" ||
+      typeof rawPq.ml_dsa_65_public_key !== "string" ||
+      (rawPq.hybrid_fingerprint_sha384 !== undefined &&
+        (typeof rawPq.hybrid_fingerprint_sha384 !== "string" ||
+          !SHA384_HEX_RE.test(rawPq.hybrid_fingerprint_sha384)))
+    ) {
+      await insertAudit({
+        auth,
+        commandKind: "register_owner_control_key",
+        outcome: "validation",
+        reason: "invalid_pq_control_key_request",
+        detail: ignoredIdentity,
+      });
+      return { status: 400, body: { error: "invalid_pq_control_key_request" } };
+    }
+    const popCheck = await verifyOwnerControlKeyPopV2Edge({
+      rawPop: rawPq.enrollment_pop,
+      expectedOwnerUserId: ownerUserId,
+      expectedKeyId: keyId,
+      expectedPublicKeyP256: publicKeyP256,
+      expectedMlDsa65PublicKey: rawPq.ml_dsa_65_public_key,
+      nowMs: nowMs ? nowMs() : Date.now(),
+      pqDsaBackend,
+    });
+    if (!popCheck.ok) {
+      await insertAudit({
+        auth,
+        commandKind: "register_owner_control_key",
+        outcome: "validation",
+        reason: popCheck.reason,
+        detail: ignoredIdentity,
+      });
+      return {
+        status: popCheck.reason === "pq_authority_unavailable" ? 503 : 400,
+        body: { error: popCheck.reason },
+      };
+    }
+    if (
+      rawPq.hybrid_fingerprint_sha384 !== undefined &&
+      rawPq.hybrid_fingerprint_sha384 !== popCheck.hybridFingerprintSha384
+    ) {
+      await insertAudit({
+        auth,
+        commandKind: "register_owner_control_key",
+        outcome: "validation",
+        reason: "hybrid_fingerprint_mismatch",
+        detail: ignoredIdentity,
+      });
+      return { status: 400, body: { error: "hybrid_fingerprint_mismatch" } };
+    }
+    verifiedPqV2 = {
+      suite: "ecdsa-p256+ml-dsa-65",
+      mlDsa65PublicKey: rawPq.ml_dsa_65_public_key,
+      hybridFingerprintSha384: popCheck.hybridFingerprintSha384,
+    };
+  }
+
+  const existingRows = verifiedPqV2 !== null
+    ? await tx<OwnerControlKeyDbRow[]>`
+      SELECT
+        key_id, user_id, label, client_kind, public_key_p256, fingerprint_sha256,
+        created_at, revoked_at, pq_protocol_floor, pq_suite, pq_pubkey_ml_dsa_65,
+        pq_hybrid_fingerprint_sha384
+      FROM swarm.owner_control_keys
+      WHERE key_id = ${keyId}::uuid
+      FOR UPDATE
+    `
+    : await tx<OwnerControlKeyDbRow[]>`
+      SELECT key_id, user_id, label, client_kind, public_key_p256, fingerprint_sha256, created_at, revoked_at
+      FROM swarm.owner_control_keys
+      WHERE key_id = ${keyId}::uuid
+      FOR UPDATE
+    `;
   const existing = existingRows[0];
   if (existing !== undefined) {
     if (existing.user_id.toLowerCase() !== ownerUserId) {
@@ -1434,10 +1734,17 @@ async function handleRegisterOwnerControlKey(
       });
       return { status: 409, body: { error: "control_key_revoked" } };
     }
+    const pqMismatch = verifiedPqV2 !== null && (
+      existing.pq_protocol_floor !== 2 ||
+      existing.pq_suite !== verifiedPqV2.suite ||
+      existing.pq_pubkey_ml_dsa_65 !== verifiedPqV2.mlDsa65PublicKey ||
+      existing.pq_hybrid_fingerprint_sha384 !== verifiedPqV2.hybridFingerprintSha384
+    );
     if (
       existing.public_key_p256 !== publicKeyP256 ||
       existing.client_kind !== clientKind ||
-      existing.fingerprint_sha256 !== computedFingerprint
+      existing.fingerprint_sha256 !== computedFingerprint ||
+      pqMismatch
     ) {
       await insertAudit({
         auth,
@@ -1450,14 +1757,26 @@ async function handleRegisterOwnerControlKey(
     }
     let currentRow = existing;
     if (existing.label !== label) {
-      const [updated] = await tx<OwnerControlKeyDbRow[]>`
-        UPDATE swarm.owner_control_keys
-        SET label = ${label}
-        WHERE key_id = ${keyId}::uuid
-          AND user_id = ${ownerUserId}::uuid
-          AND revoked_at IS NULL
-        RETURNING key_id, user_id, label, client_kind, public_key_p256, fingerprint_sha256, created_at, revoked_at
-      `;
+      const [updated] = verifiedPqV2 !== null
+        ? await tx<OwnerControlKeyDbRow[]>`
+          UPDATE swarm.owner_control_keys
+          SET label = ${label}
+          WHERE key_id = ${keyId}::uuid
+            AND user_id = ${ownerUserId}::uuid
+            AND revoked_at IS NULL
+          RETURNING
+            key_id, user_id, label, client_kind, public_key_p256, fingerprint_sha256,
+            created_at, revoked_at, pq_protocol_floor, pq_suite, pq_pubkey_ml_dsa_65,
+            pq_hybrid_fingerprint_sha384
+        `
+        : await tx<OwnerControlKeyDbRow[]>`
+          UPDATE swarm.owner_control_keys
+          SET label = ${label}
+          WHERE key_id = ${keyId}::uuid
+            AND user_id = ${ownerUserId}::uuid
+            AND revoked_at IS NULL
+          RETURNING key_id, user_id, label, client_kind, public_key_p256, fingerprint_sha256, created_at, revoked_at
+        `;
       if (updated) currentRow = updated;
     }
     await insertAudit({
@@ -1483,6 +1802,38 @@ async function handleRegisterOwnerControlKey(
   let inserted: OwnerControlKeyDbRow | undefined;
   try {
     inserted = await tx.savepoint(async (sp) => {
+      if (verifiedPqV2 !== null) {
+        const rows = await sp<OwnerControlKeyDbRow[]>`
+          INSERT INTO swarm.owner_control_keys (
+            key_id,
+            user_id,
+            label,
+            client_kind,
+            public_key_p256,
+            fingerprint_sha256,
+            pq_protocol_floor,
+            pq_suite,
+            pq_pubkey_ml_dsa_65,
+            pq_hybrid_fingerprint_sha384
+          ) VALUES (
+            ${keyId}::uuid,
+            ${ownerUserId}::uuid,
+            ${label},
+            ${clientKind},
+            ${publicKeyP256},
+            ${computedFingerprint},
+            2,
+            ${verifiedPqV2.suite},
+            ${verifiedPqV2.mlDsa65PublicKey},
+            ${verifiedPqV2.hybridFingerprintSha384}
+          )
+          RETURNING
+            key_id, user_id, label, client_kind, public_key_p256, fingerprint_sha256,
+            created_at, revoked_at, pq_protocol_floor, pq_suite, pq_pubkey_ml_dsa_65,
+            pq_hybrid_fingerprint_sha384
+        `;
+        return rows[0];
+      }
       const rows = await sp<OwnerControlKeyDbRow[]>`
         INSERT INTO swarm.owner_control_keys (
           key_id,

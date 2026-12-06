@@ -32,11 +32,27 @@ import {
   type HostDeviceDescriptor,
   type OwnerControlKeyClientKind,
   type OwnerControlKeyMetadata,
+  type OwnerControlKeyPqV2Metadata,
   type PinnedHostIdentity,
+  type PinnedHostIdentityPqV2,
 } from "./types.ts";
+import {
+  PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+  PQ_PROTOCOL_FLOOR_HYBRID_V2,
+  PQ_PROTOCOL_FLOOR_LEGACY,
+  pqComputeHybridKeyFingerprint,
+  pqConstantTimeEqual,
+  pqDecodeBase64Url,
+  pqEncodeBase64Url,
+  verifyDeviceAttestationV2,
+  verifyEnrollmentPopV2,
+  webCryptoPqProvider,
+  type PqCryptoProvider,
+} from "./pq-crypto.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 const SAS_RE = /^[0-9a-f]{4}(?::[0-9a-f]{4}){7}$/;
 const UNSAFE_LABEL_CHARS_RE =
   /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
@@ -59,6 +75,8 @@ export interface CloudOwnerControlKeyDescriptor {
   readonly sasFingerprint: string;
   readonly createdAt: string;
   readonly revokedAt: string | null;
+  readonly protocolFloor?: 1 | 2;
+  readonly pqV2?: OwnerControlKeyPqV2Metadata;
 }
 
 export type OwnerControlKeysFetchResult =
@@ -282,6 +300,58 @@ export async function parseOwnerControlKeyRow(
     return null;
   }
 
+  // Optional dark v2 PQ metadata verification (all-or-nothing, strict byte-derived SHA-384 check).
+  const hasAnyPqField =
+    raw.pq_suite != null ||
+    raw.pq_pubkey_ml_dsa_65 != null ||
+    raw.pq_hybrid_fingerprint_sha384 != null ||
+    raw.pq_protocol_floor === 2;
+  let pqV2: OwnerControlKeyPqV2Metadata | undefined;
+  let protocolFloor: 1 | 2 | undefined;
+  if (raw.pq_protocol_floor !== undefined && raw.pq_protocol_floor !== null) {
+    if (raw.pq_protocol_floor !== 1 && raw.pq_protocol_floor !== 2) return null;
+    protocolFloor = raw.pq_protocol_floor;
+  }
+  if (hasAnyPqField) {
+    if (raw.pq_suite !== "ecdsa-p256+ml-dsa-65") return null;
+    if (typeof raw.pq_pubkey_ml_dsa_65 !== "string" || typeof raw.pq_hybrid_fingerprint_sha384 !== "string") {
+      return null;
+    }
+    const reportedHybridFp = raw.pq_hybrid_fingerprint_sha384.trim().toLowerCase();
+    if (!SHA384_HEX_RE.test(reportedHybridFp)) return null;
+    let mlDsaBytes: Uint8Array<ArrayBuffer>;
+    try {
+      mlDsaBytes = pqDecodeBase64Url(raw.pq_pubkey_ml_dsa_65.trim(), {
+        exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+        fieldName: "pq_pubkey_ml_dsa_65",
+      });
+    } catch {
+      return null;
+    }
+    let hybridDerived: { readonly fingerprintSha384: string; readonly sasFingerprint: string };
+    try {
+      hybridDerived = await pqComputeHybridKeyFingerprint({
+        role: "owner",
+        suite: "ecdsa-p256+ml-dsa-65",
+        classicalPublicKey: pubBytes,
+        mlDsa65PublicKey: mlDsaBytes,
+      });
+    } catch {
+      return null;
+    }
+    if (!constantTimeAsciiEqual(hybridDerived.fingerprintSha384, reportedHybridFp)) {
+      return null;
+    }
+    protocolFloor = 2;
+    pqV2 = Object.freeze({
+      v: 2 as const,
+      suite: "ecdsa-p256+ml-dsa-65" as const,
+      publicKeyMlDsa65: pqEncodeBase64Url(mlDsaBytes),
+      hybridFingerprintSha384: hybridDerived.fingerprintSha384,
+      hybridSasFingerprint: hybridDerived.sasFingerprint,
+    });
+  }
+
   return Object.freeze({
     keyId,
     userId,
@@ -292,6 +362,8 @@ export async function parseOwnerControlKeyRow(
     sasFingerprint: derived.sasFingerprint,
     createdAt,
     revokedAt,
+    ...(protocolFloor !== undefined ? { protocolFloor } : {}),
+    ...(pqV2 !== undefined ? { pqV2 } : {}),
   });
 }
 
@@ -887,19 +959,249 @@ export async function pinHostDeviceIdentity(
     );
   }
 
+  const scope = resolveControlKeyScope(apiUrl, pinned.userId);
+  const cleanDeviceId = device.deviceId.toLowerCase();
+
+  // Enforce monotonic version floor: once pinned at v2, a v1 bundle/signature can NEVER downgrade it.
+  const persistedFloor = controlKeyStore.getHostProtocolFloor
+    ? await controlKeyStore.getHostProtocolFloor(scope, cleanDeviceId)
+    : PQ_PROTOCOL_FLOOR_LEGACY;
+  const existingPin = await controlKeyStore.getPinnedHost(scope, cleanDeviceId);
+  assertPinnedCurrent(pinned, expectedWorkspaceId);
+  const existingFloor =
+    persistedFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+    existingPin?.protocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
+    existingPin?.pqV2 !== undefined
+      ? PQ_PROTOCOL_FLOOR_HYBRID_V2
+      : PQ_PROTOCOL_FLOOR_LEGACY;
+  if (existingFloor >= PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+    throw new SessionClientError(
+      "protocol_downgrade_refused",
+      "Cannot pin legacy v1 host identity: this device already has a monotonic hybrid-PQ v2 floor.",
+      403,
+    );
+  }
+
   const identity = Object.freeze({
-    deviceId: device.deviceId.toLowerCase(),
+    deviceId: cleanDeviceId,
     deviceGeneration: device.deviceGeneration,
     identityPubEd25519: device.identityPubEd25519,
     identityFingerprintSha256: fingerprintSha256,
     identitySasFingerprint: sasFingerprint,
     pinnedAt: new Date(nowMs()).toISOString(),
+    protocolFloor: PQ_PROTOCOL_FLOOR_LEGACY,
+    legacyPin: true,
     secretBoxPubX25519: device.secretBoxPubX25519,
     secretBoxPubSig: device.secretBoxPubSig,
   });
 
-  const scope = resolveControlKeyScope(apiUrl, pinned.userId);
   await controlKeyStore.putPinnedHost(scope, identity);
+  return identity;
+}
+
+export interface PinHostDeviceIdentityV2Params {
+  readonly apiUrl: string;
+  readonly pinned: PinnedAccountContext;
+  readonly expectedWorkspaceId?: string | null;
+  readonly controlKeyStore: ControlKeyStore;
+  /** Raw JSON or parsed `commonswarm-device-pq-v2` attestation carrier. */
+  readonly attestationJson?: string;
+  readonly attestationCarrier?: unknown;
+  /** Optional fresh proof-of-possession bound to `expectedChallengeNonce` and owner identity. */
+  readonly enrollmentPopJson?: string;
+  readonly enrollmentPopCarrier?: unknown;
+  readonly expectedChallengeNonce?: Uint8Array;
+  /** Required role-specific hybrid SAS fingerprint (commits to Ed25519 + ML-DSA-65 + role "host"). */
+  readonly expectedHybridSasFingerprint: string;
+  readonly revoked?: boolean;
+  readonly cryptoProvider?: SessionCryptoProvider;
+  readonly pqProvider?: PqCryptoProvider;
+  readonly nowMs?: () => number;
+}
+
+/**
+ * Cryptographically verify and locally pin a host device's v2 hybrid-PQ (`ed25519+ml-dsa-65`)
+ * identity and attested X-Wing recipient key (`commonswarm-device-pq-v2`), advancing the
+ * monotonic protocol floor to `2` with zero downgrade path back to v1.
+ */
+export async function pinHostDeviceIdentityV2(
+  params: PinHostDeviceIdentityV2Params,
+): Promise<PinnedHostIdentity> {
+  const {
+    apiUrl,
+    pinned,
+    expectedWorkspaceId,
+    controlKeyStore,
+    attestationJson,
+    attestationCarrier,
+    enrollmentPopJson,
+    enrollmentPopCarrier,
+    expectedChallengeNonce,
+    expectedHybridSasFingerprint,
+    revoked = false,
+    cryptoProvider = webCryptoSessionProvider,
+    pqProvider = webCryptoPqProvider,
+    nowMs = () => Date.now(),
+  } = params;
+
+  assertPinnedCurrent(pinned, expectedWorkspaceId);
+
+  if (revoked) {
+    throw new SessionClientError("forbidden", "Cannot pin a revoked host device.", 403);
+  }
+
+  const normalizedExpectedSas =
+    typeof expectedHybridSasFingerprint === "string"
+      ? normalizeSasFingerprint(expectedHybridSasFingerprint)
+      : null;
+  if (normalizedExpectedSas === null) {
+    throw new SessionClientError(
+      "sas_mismatch",
+      "Hybrid host SAS confirmation is required: enter the 8-group hybrid SAS fingerprint.",
+      403,
+    );
+  }
+
+  const currentNowMs = nowMs();
+  const verifiedAtt = await verifyDeviceAttestationV2(
+    {
+      ...(attestationJson !== undefined ? { rawJson: attestationJson } : { carrier: attestationCarrier }),
+      expectedOwnerUserId: pinned.userId.toLowerCase(),
+      revoked,
+      nowMs: currentNowMs,
+    },
+    pqProvider,
+  );
+  assertPinnedCurrent(pinned, expectedWorkspaceId);
+  if (!verifiedAtt.ok) {
+    throw new SessionClientError(
+      "pq_attestation_failed",
+      `Host v2 hybrid device attestation failed (${verifiedAtt.reason}); refusing to pin.`,
+      403,
+    );
+  }
+
+  const { attestation, fingerprintSha384, sasFingerprint: hybridSasFingerprint } = verifiedAtt;
+  const cleanDeviceId = attestation.device_id.toLowerCase();
+  if (!UUID_RE.test(cleanDeviceId)) {
+    throw new SessionClientError("invalid_request", "Attested host device_id must be a valid UUID.", 400);
+  }
+  const deviceGenNum = Number(attestation.device_generation);
+  const controlKeyEpochNum = Number(attestation.control_key_epoch);
+  const attestedExpiresAtMs = Number(attestation.expires_at_ms);
+  if (
+    !Number.isSafeInteger(deviceGenNum) ||
+    deviceGenNum < 1 ||
+    !Number.isSafeInteger(controlKeyEpochNum) ||
+    controlKeyEpochNum < 0 ||
+    !Number.isSafeInteger(attestedExpiresAtMs)
+  ) {
+    throw new SessionClientError("pq_attestation_failed", "Attested host numeric metadata is out of safe range.", 400);
+  }
+
+  // If a challenge nonce or enrollment PoP is supplied, verify BOTH classical + ML-DSA-65 PoP signatures
+  // bound to the fresh challenge and owner-approved identity, and check key agreement.
+  const hasPopInput =
+    enrollmentPopJson !== undefined ||
+    enrollmentPopCarrier !== undefined ||
+    expectedChallengeNonce !== undefined;
+  if (hasPopInput) {
+    if (!(expectedChallengeNonce instanceof Uint8Array)) {
+      throw new SessionClientError(
+        "pq_pop_failed",
+        "Enrollment proof-of-possession requires a fresh expectedChallengeNonce.",
+        403,
+      );
+    }
+    const verifiedPop = await verifyEnrollmentPopV2(
+      {
+        ...(enrollmentPopJson !== undefined ? { rawJson: enrollmentPopJson } : { carrier: enrollmentPopCarrier }),
+        expectedRole: "host",
+        expectedOwnerUserId: pinned.userId.toLowerCase(),
+        expectedTargetId: cleanDeviceId,
+        expectedKeyId: attestation.identity_key_id,
+        expectedChallengeNonce,
+        nowMs: currentNowMs,
+      },
+      pqProvider,
+    );
+    assertPinnedCurrent(pinned, expectedWorkspaceId);
+    if (!verifiedPop.ok) {
+      throw new SessionClientError(
+        "pq_pop_failed",
+        `Host enrollment proof-of-possession failed (${verifiedPop.reason}).`,
+        403,
+      );
+    }
+    if (
+      !pqConstantTimeEqual(verifiedPop.pop.classical_pk, attestation.identity_classical_pk) ||
+      !pqConstantTimeEqual(verifiedPop.pop.ml_dsa_pk, attestation.identity_ml_dsa_pk) ||
+      !constantTimeAsciiEqual(verifiedPop.fingerprintSha384, fingerprintSha384)
+    ) {
+      throw new SessionClientError(
+        "pq_pop_failed",
+        "Host enrollment proof-of-possession keys do not match attested device identity.",
+        403,
+      );
+    }
+  }
+
+  if (!sasFingerprintsEqual(normalizedExpectedSas, hybridSasFingerprint)) {
+    throw new SessionClientError(
+      "sas_mismatch",
+      "Host hybrid SAS verification failed: provided fingerprint does not match the host's Ed25519+ML-DSA-65 identity.",
+      403,
+    );
+  }
+
+  const scope = resolveControlKeyScope(apiUrl, pinned.userId);
+  const existingPin = await controlKeyStore.getPinnedHost(scope, cleanDeviceId);
+  assertPinnedCurrent(pinned, expectedWorkspaceId);
+  if (existingPin && deviceGenNum < existingPin.deviceGeneration) {
+    throw new SessionClientError(
+      "protocol_downgrade_refused",
+      `Refused stale host device_generation ${deviceGenNum} below pinned generation ${existingPin.deviceGeneration}.`,
+      403,
+    );
+  }
+
+  const classicalFp = await computeKeyFingerprints(attestation.identity_classical_pk, cryptoProvider);
+  assertPinnedCurrent(pinned, expectedWorkspaceId);
+
+  const classicalPkB64u = pqEncodeBase64Url(attestation.identity_classical_pk);
+  const mlDsaPkB64u = pqEncodeBase64Url(attestation.identity_ml_dsa_pk);
+  const xwingPkB64u = pqEncodeBase64Url(attestation.xwing_pk);
+
+  const pqV2: PinnedHostIdentityPqV2 = Object.freeze({
+    v: 2 as const,
+    suite: "ed25519+ml-dsa-65" as const,
+    identityKeyId: attestation.identity_key_id,
+    identityClassicalPk: classicalPkB64u,
+    identityMlDsa65Pk: mlDsaPkB64u,
+    kemKeyId: attestation.kem_key_id,
+    xwingPk: xwingPkB64u,
+    hybridFingerprintSha384: fingerprintSha384,
+    hybridSasFingerprint,
+    controlKeyEpoch: controlKeyEpochNum,
+    attestedExpiresAtMs,
+  });
+
+  const identity: PinnedHostIdentity = Object.freeze({
+    deviceId: cleanDeviceId,
+    deviceGeneration: deviceGenNum,
+    identityPubEd25519: classicalPkB64u,
+    identityFingerprintSha256: classicalFp.fingerprintSha256,
+    identitySasFingerprint: classicalFp.sasFingerprint,
+    pinnedAt: new Date(currentNowMs).toISOString(),
+    protocolFloor: PQ_PROTOCOL_FLOOR_HYBRID_V2,
+    legacyPin: false,
+    pqV2,
+  });
+
+  await controlKeyStore.putPinnedHost(scope, identity);
+  if (controlKeyStore.advanceHostProtocolFloor) {
+    await controlKeyStore.advanceHostProtocolFloor(scope, cleanDeviceId, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+  }
   return identity;
 }
 

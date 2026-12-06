@@ -29,6 +29,17 @@ import {
   type OutgoingOwnerCommand,
   type UnsignedOwnerCommandEnvelope,
 } from "./types.ts";
+import {
+  PQ_PROTOCOL_FLOOR_HYBRID_V2,
+  PQ_PROTOCOL_FLOOR_LEGACY,
+  signOwnerCommandV2,
+  webCryptoPqProvider,
+  type OwnerCommandV2Carrier,
+  type PqCryptoProvider,
+  type PqHybridSignature,
+  type PqProtocolFloor,
+  type PqSigSuiteV2,
+} from "./pq-crypto.ts";
 
 export const DEVICE_X25519_ATTESTATION_DOMAIN = "commonswarm-device-x25519-v1" as const;
 export const OWNER_COMMAND_PREIMAGE_DOMAIN = "commonswarm-owner-cmd-v1" as const;
@@ -714,6 +725,115 @@ export async function signOwnerCommandEnvelope(
   };
 }
 
+/**
+ * Dark v2 owner command signing helper using the canonical `commonswarm-owner-command-pq-v2`
+ * preimage and hybrid signature (`ecdsa-p256+ml-dsa-65` by default; `ed25519+ml-dsa-65` ONLY
+ * when `allowExistingEd25519OwnerProfile === true`).
+ */
+export async function signOwnerCommandV2Envelope(
+  params: {
+    readonly suite?: PqSigSuiteV2;
+    readonly workspaceId: string;
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+    readonly controlKeyEpoch: number;
+    readonly keyId: string;
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly sessionId: string;
+    readonly commandId: string;
+    readonly clientSeq: number;
+    readonly issuedAtMs: number;
+    readonly expiresAtMs: number;
+    readonly commandKind: UnsignedOwnerCommandEnvelope["command_kind"];
+    readonly canonicalPayloadUtf8: string;
+    readonly signClassical: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+    readonly mlDsa65SecretKey: Uint8Array;
+    readonly allowExistingEd25519OwnerProfile?: boolean;
+  },
+  pqProvider: PqCryptoProvider = webCryptoPqProvider,
+): Promise<{
+  readonly carrier: OwnerCommandV2Carrier;
+  readonly signature: PqHybridSignature;
+  readonly payloadHashHex: string;
+}> {
+  if (!isOwnerCommandKind(params.commandKind)) {
+    throw new SessionClientError(
+      "invalid_command_kind",
+      `Unsupported owner command kind: ${String(params.commandKind)}`,
+    );
+  }
+  if (
+    !Number.isFinite(params.issuedAtMs) ||
+    !Number.isFinite(params.expiresAtMs) ||
+    params.expiresAtMs <= params.issuedAtMs ||
+    params.expiresAtMs - params.issuedAtMs > OWNER_COMMAND_MAX_WINDOW_MS
+  ) {
+    throw new SessionClientError(
+      "invalid_command_window",
+      `Owner command expiry window must satisfy 0 < (expires_at_ms - issued_at_ms) <= ${OWNER_COMMAND_MAX_WINDOW_MS}.`,
+    );
+  }
+  const isDeviceScoped = params.bindingId === "-" && params.bindingEpoch === 0;
+  const isBindingScoped =
+    Boolean(params.bindingId) &&
+    params.bindingId !== "-" &&
+    Number.isSafeInteger(params.bindingEpoch) &&
+    params.bindingEpoch >= 1;
+  if (DEVICE_SCOPED_COMMAND_KINDS.has(params.commandKind)) {
+    if (!isDeviceScoped) {
+      throw new SessionClientError(
+        "invalid_request",
+        `Device-scoped command "${params.commandKind}" requires binding_id="-" and binding_epoch=0.`,
+      );
+    }
+  } else if (DUAL_SCOPED_COMMAND_KINDS.has(params.commandKind)) {
+    if (!isDeviceScoped && !isBindingScoped) {
+      throw new SessionClientError(
+        "invalid_request",
+        `Command "${params.commandKind}" requires device scope or binding scope.`,
+      );
+    }
+  } else if (!isBindingScoped) {
+    throw new SessionClientError(
+      "invalid_request",
+      `Binding-scoped command "${params.commandKind}" requires a valid binding_id and binding_epoch >= 1.`,
+    );
+  }
+
+  const suite: PqSigSuiteV2 = params.suite ?? "ecdsa-p256+ml-dsa-65";
+  const signed = await signOwnerCommandV2(
+    {
+      command: {
+        suite,
+        workspace_id: params.workspaceId,
+        device_id: params.deviceId,
+        device_generation: params.deviceGeneration,
+        control_key_epoch: params.controlKeyEpoch,
+        key_id: params.keyId,
+        binding_id: params.bindingId,
+        binding_epoch: params.bindingEpoch,
+        session_id: params.sessionId,
+        command_id: params.commandId,
+        client_seq: params.clientSeq,
+        issued_at_ms: params.issuedAtMs,
+        expires_at_ms: params.expiresAtMs,
+        command_kind: params.commandKind,
+        payload_bytes: utf8Encode(params.canonicalPayloadUtf8),
+      },
+      signClassical: params.signClassical,
+      mlDsa65SecretKey: params.mlDsa65SecretKey,
+      allowExistingEd25519OwnerProfile: params.allowExistingEd25519OwnerProfile === true,
+    },
+    pqProvider,
+  );
+  return {
+    carrier: signed.carrier,
+    signature: signed.signature,
+    payloadHashHex: signed.payloadHashHex,
+  };
+}
+
 /* ---------------- Ed25519 Attestation + E2EE Sealed-Box request_secret ---------------- */
 
 export function buildHostX25519AttestationMessage(
@@ -955,10 +1075,63 @@ export interface ControlKeyStore {
   listPinnedHosts(scope: ControlKeyScope): Promise<readonly PinnedHostIdentity[]>;
   deletePinnedHost(scope: ControlKeyScope, deviceId: string): Promise<void>;
 
+  /** Optional monotonic per-host protocol floor (1 = legacy, 2 = hybrid-PQ). */
+  getHostProtocolFloor?(scope: ControlKeyScope, deviceId: string): Promise<PqProtocolFloor>;
+  advanceHostProtocolFloor?(scope: ControlKeyScope, deviceId: string, nextFloor: PqProtocolFloor): Promise<PqProtocolFloor>;
+
   nextClientSeq(scope: ControlKeyScope, deviceId: string, keyId: string): Promise<number>;
   getLastClientSeq(scope: ControlKeyScope, deviceId: string, keyId: string): Promise<number>;
 
   clearScope(scope: ControlKeyScope): Promise<void>;
+}
+
+/**
+ * Determine the effective protocol floor of a `PinnedHostIdentity` and validate that
+ * a floor-2 pin carries verified hybrid-PQ v2 material (never a legacy v1 pin).
+ */
+export function resolvePinnedHostProtocolFloor(identity: PinnedHostIdentity): PqProtocolFloor {
+  const declared = identity.protocolFloor;
+  if (declared !== undefined && declared !== PQ_PROTOCOL_FLOOR_LEGACY && declared !== PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+    throw new SessionClientError(
+      "invalid_request",
+      `Invalid pinned host protocolFloor: ${String(declared)}.`,
+      400,
+    );
+  }
+  const hasValidPqV2 =
+    identity.pqV2 !== undefined &&
+    identity.pqV2.v === 2 &&
+    identity.pqV2.suite === "ed25519+ml-dsa-65" &&
+    identity.pqV2.identityClassicalPk.length > 0 &&
+    identity.pqV2.identityMlDsa65Pk.length > 0 &&
+    identity.pqV2.hybridFingerprintSha384.length === 96;
+
+  if (declared === PQ_PROTOCOL_FLOOR_HYBRID_V2 || identity.pqV2 !== undefined) {
+    if (!hasValidPqV2) {
+      throw new SessionClientError(
+        "pq_attestation_failed",
+        "Cannot store a protocolFloor=2 host pin without verified hybrid-PQ v2 identity material.",
+        403,
+      );
+    }
+    if (declared === PQ_PROTOCOL_FLOOR_LEGACY) {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        "Conflicting legacy protocolFloor=1 on a hybrid-PQ v2 host pin.",
+        403,
+      );
+    }
+    return PQ_PROTOCOL_FLOOR_HYBRID_V2;
+  }
+  return PQ_PROTOCOL_FLOOR_LEGACY;
+}
+
+function normalizePinnedHostForStorage(identity: PinnedHostIdentity, floor: PqProtocolFloor): PinnedHostIdentity {
+  return {
+    ...identity,
+    protocolFloor: floor,
+    legacyPin: floor === PQ_PROTOCOL_FLOOR_LEGACY,
+  };
 }
 
 function scopeKey(scope: ControlKeyScope): string {
@@ -979,6 +1152,7 @@ function seqKey(scope: ControlKeyScope, deviceId: string, keyId: string): string
 export class MemoryControlKeyStore implements ControlKeyStore {
   private readonly controlKeys = new Map<string, StoredControlKeyRecord>();
   private readonly pinnedHosts = new Map<string, PinnedHostIdentity>();
+  private readonly hostFloors = new Map<string, PqProtocolFloor>();
   private readonly seqs = new Map<string, number>();
 
   async getControlKey(scope: ControlKeyScope): Promise<StoredControlKeyRecord | null> {
@@ -993,12 +1167,54 @@ export class MemoryControlKeyStore implements ControlKeyStore {
     this.controlKeys.delete(scopeKey(scope));
   }
 
+  async getHostProtocolFloor(scope: ControlKeyScope, deviceId: string): Promise<PqProtocolFloor> {
+    const key = pinnedHostKey(scope, deviceId);
+    const storedFloor = this.hostFloors.get(key) ?? PQ_PROTOCOL_FLOOR_LEGACY;
+    const existingPin = this.pinnedHosts.get(key);
+    const pinFloor = existingPin?.protocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || existingPin?.pqV2 !== undefined
+      ? PQ_PROTOCOL_FLOOR_HYBRID_V2
+      : PQ_PROTOCOL_FLOOR_LEGACY;
+    return storedFloor >= pinFloor ? storedFloor : pinFloor;
+  }
+
+  async advanceHostProtocolFloor(
+    scope: ControlKeyScope,
+    deviceId: string,
+    nextFloor: PqProtocolFloor,
+  ): Promise<PqProtocolFloor> {
+    if (nextFloor !== PQ_PROTOCOL_FLOOR_LEGACY && nextFloor !== PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+      throw new SessionClientError("invalid_request", `Invalid protocol floor: ${String(nextFloor)}.`, 400);
+    }
+    const current = await this.getHostProtocolFloor(scope, deviceId);
+    if (nextFloor < current) {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        `Refused downgrade of host "${deviceId}" protocol floor from v${current} to v${nextFloor}.`,
+        403,
+      );
+    }
+    const key = pinnedHostKey(scope, deviceId);
+    this.hostFloors.set(key, nextFloor);
+    return nextFloor;
+  }
+
   async getPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null> {
     return this.pinnedHosts.get(pinnedHostKey(scope, deviceId)) ?? null;
   }
 
   async putPinnedHost(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void> {
-    this.pinnedHosts.set(pinnedHostKey(scope, identity.deviceId), identity);
+    const incomingFloor = resolvePinnedHostProtocolFloor(identity);
+    const currentFloor = await this.getHostProtocolFloor(scope, identity.deviceId);
+    if (incomingFloor < currentFloor) {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        `Refused pinning legacy v${incomingFloor} identity for host "${identity.deviceId}" already pinned at floor v${currentFloor}.`,
+        403,
+      );
+    }
+    const key = pinnedHostKey(scope, identity.deviceId);
+    this.hostFloors.set(key, incomingFloor);
+    this.pinnedHosts.set(key, normalizePinnedHostForStorage(identity, incomingFloor));
   }
 
   async listPinnedHosts(scope: ControlKeyScope): Promise<readonly PinnedHostIdentity[]> {
@@ -1032,6 +1248,9 @@ export class MemoryControlKeyStore implements ControlKeyStore {
     for (const key of [...this.pinnedHosts.keys()]) {
       if (key.startsWith(prefix)) this.pinnedHosts.delete(key);
     }
+    for (const key of [...this.hostFloors.keys()]) {
+      if (key.startsWith(prefix)) this.hostFloors.delete(key);
+    }
     for (const key of [...this.seqs.keys()]) {
       if (key.startsWith(prefix)) this.seqs.delete(key);
     }
@@ -1041,7 +1260,8 @@ export class MemoryControlKeyStore implements ControlKeyStore {
 const IDB_STORE_CONTROL_KEYS = "control_keys";
 const IDB_STORE_PINNED_HOSTS = "pinned_hosts";
 const IDB_STORE_CLIENT_SEQS = "client_seqs";
-const IDB_DB_VERSION = 1;
+const IDB_STORE_PROTOCOL_FLOORS = "protocol_floors";
+const IDB_DB_VERSION = 2;
 
 function idbRequestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -1095,6 +1315,9 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
           if (!db.objectStoreNames.contains(IDB_STORE_CLIENT_SEQS)) {
             db.createObjectStore(IDB_STORE_CLIENT_SEQS);
           }
+          if (!db.objectStoreNames.contains(IDB_STORE_PROTOCOL_FLOORS)) {
+            db.createObjectStore(IDB_STORE_PROTOCOL_FLOORS);
+          }
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => {
@@ -1129,6 +1352,51 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
     await idbTransactionComplete(tx);
   }
 
+  async getHostProtocolFloor(scope: ControlKeyScope, deviceId: string): Promise<PqProtocolFloor> {
+    const db = await this.openDb();
+    const key = pinnedHostKey(scope, deviceId);
+    const tx = db.transaction([IDB_STORE_PROTOCOL_FLOORS, IDB_STORE_PINNED_HOSTS], "readonly");
+    const [storedFloor, existingPin] = await Promise.all([
+      idbRequestToPromise(
+        tx.objectStore(IDB_STORE_PROTOCOL_FLOORS).get(key) as IDBRequest<number | undefined>,
+      ),
+      idbRequestToPromise(
+        tx.objectStore(IDB_STORE_PINNED_HOSTS).get(key) as IDBRequest<PinnedHostIdentity | undefined>,
+      ),
+    ]);
+    const persistedFloor: PqProtocolFloor =
+      storedFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 ? PQ_PROTOCOL_FLOOR_HYBRID_V2 : PQ_PROTOCOL_FLOOR_LEGACY;
+    const pinFloor: PqProtocolFloor =
+      existingPin?.protocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || existingPin?.pqV2 !== undefined
+        ? PQ_PROTOCOL_FLOOR_HYBRID_V2
+        : PQ_PROTOCOL_FLOOR_LEGACY;
+    return persistedFloor >= pinFloor ? persistedFloor : pinFloor;
+  }
+
+  async advanceHostProtocolFloor(
+    scope: ControlKeyScope,
+    deviceId: string,
+    nextFloor: PqProtocolFloor,
+  ): Promise<PqProtocolFloor> {
+    if (nextFloor !== PQ_PROTOCOL_FLOOR_LEGACY && nextFloor !== PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+      throw new SessionClientError("invalid_request", `Invalid protocol floor: ${String(nextFloor)}.`, 400);
+    }
+    const current = await this.getHostProtocolFloor(scope, deviceId);
+    if (nextFloor < current) {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        `Refused downgrade of host "${deviceId}" protocol floor from v${current} to v${nextFloor}.`,
+        403,
+      );
+    }
+    const db = await this.openDb();
+    const key = pinnedHostKey(scope, deviceId);
+    const tx = db.transaction(IDB_STORE_PROTOCOL_FLOORS, "readwrite");
+    tx.objectStore(IDB_STORE_PROTOCOL_FLOORS).put(nextFloor, key);
+    await idbTransactionComplete(tx);
+    return nextFloor;
+  }
+
   async getPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null> {
     const db = await this.openDb();
     const tx = db.transaction(IDB_STORE_PINNED_HOSTS, "readonly");
@@ -1141,9 +1409,20 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
   }
 
   async putPinnedHost(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void> {
+    const incomingFloor = resolvePinnedHostProtocolFloor(identity);
+    const currentFloor = await this.getHostProtocolFloor(scope, identity.deviceId);
+    if (incomingFloor < currentFloor) {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        `Refused pinning legacy v${incomingFloor} identity for host "${identity.deviceId}" already pinned at floor v${currentFloor}.`,
+        403,
+      );
+    }
     const db = await this.openDb();
-    const tx = db.transaction(IDB_STORE_PINNED_HOSTS, "readwrite");
-    tx.objectStore(IDB_STORE_PINNED_HOSTS).put(identity, pinnedHostKey(scope, identity.deviceId));
+    const key = pinnedHostKey(scope, identity.deviceId);
+    const tx = db.transaction([IDB_STORE_PINNED_HOSTS, IDB_STORE_PROTOCOL_FLOORS], "readwrite");
+    tx.objectStore(IDB_STORE_PINNED_HOSTS).put(normalizePinnedHostForStorage(identity, incomingFloor), key);
+    tx.objectStore(IDB_STORE_PROTOCOL_FLOORS).put(incomingFloor, key);
     await idbTransactionComplete(tx);
   }
 
@@ -1220,7 +1499,7 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
     const prefix = `${sKey}::`;
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(
-        [IDB_STORE_CONTROL_KEYS, IDB_STORE_PINNED_HOSTS, IDB_STORE_CLIENT_SEQS],
+        [IDB_STORE_CONTROL_KEYS, IDB_STORE_PINNED_HOSTS, IDB_STORE_CLIENT_SEQS, IDB_STORE_PROTOCOL_FLOORS],
         "readwrite",
       );
       tx.objectStore(IDB_STORE_CONTROL_KEYS).delete(sKey);
@@ -1231,6 +1510,16 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
         for (const k of pinnedKeysReq.result) {
           if (typeof k === "string" && k.startsWith(prefix)) {
             pinnedStore.delete(k);
+          }
+        }
+      };
+
+      const floorStore = tx.objectStore(IDB_STORE_PROTOCOL_FLOORS);
+      const floorKeysReq = floorStore.getAllKeys() as IDBRequest<IDBValidKey[]>;
+      floorKeysReq.onsuccess = () => {
+        for (const k of floorKeysReq.result) {
+          if (typeof k === "string" && k.startsWith(prefix)) {
+            floorStore.delete(k);
           }
         }
       };

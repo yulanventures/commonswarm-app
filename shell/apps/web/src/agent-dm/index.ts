@@ -1,4 +1,20 @@
 export { AgentThreadView, type AgentThreadViewProps } from "./AgentThreadView.tsx";
+export { ThreadHandoffDialog, type ThreadHandoffDialogProps } from "./ThreadHandoffDialog.tsx";
+export { ThreadHandoffBanner, type ThreadHandoffBannerProps } from "./ThreadHandoffBanner.tsx";
+export {
+  createThreadHandoffId,
+  selectHandoffTargetHosts,
+  type HandoffProjectChoice,
+  type HandoffTargetHostOption,
+  type SelectHandoffTargetHostsInput,
+  type ThreadHandoffCompletion,
+  type ThreadHandoffStartRequest,
+} from "./thread-handoff-model.ts";
+export {
+  executeClientThreadHandoffOverRelay,
+  type ExecuteClientThreadHandoffOverRelayInput,
+  type HandoffShellPort,
+} from "./thread-handoff-coordinator.ts";
 export { AgentComposer, type AgentComposerProps, type StagedOwnerDmImage } from "./AgentComposer.tsx";
 export { DiffViewer, type DiffViewerProps } from "./DiffViewer.tsx";
 export {

@@ -43,7 +43,6 @@ import type {
 import {
   MemoryControlKeyStore,
   createWebCryptoOwnerControlKeySigner,
-  sealSecretBoxForHost,
   prepareOwnerCommandEnvelope,
   webCryptoSessionProvider,
   type ControlKeyScope,
@@ -51,6 +50,12 @@ import {
   type OwnerCommandAuthorizer,
   type SessionCryptoProvider,
 } from "./crypto.ts";
+import {
+  PQ_PROTOCOL_FLOOR_LEGACY,
+  webCryptoPqProvider,
+  type PqCryptoProvider,
+} from "./pq-crypto.ts";
+import { sealSecretBoxWithDowngradeGuard } from "./secret-reply-v2.ts";
 import {
   appendCommandOutputChunk,
   deriveHostProjectsAndThreads,
@@ -167,6 +172,8 @@ export interface HostDeviceShellStoreOptions {
   /** Undefined uses the browser key store. Null means the installation has no approved key. */
   readonly signer?: OwnerCommandAuthorizer | null;
   readonly cryptoProvider?: SessionCryptoProvider;
+  readonly pqProvider?: PqCryptoProvider;
+  readonly requireSecretReplyV2?: boolean;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
   readonly allowInsecureLoopbackForTests?: boolean;
@@ -317,6 +324,8 @@ export class HostDeviceShellStore {
   private readonly scope: ControlKeyScope;
   private readonly injectedSigner: OwnerCommandAuthorizer | null | undefined;
   private readonly cryptoProvider: SessionCryptoProvider;
+  private readonly pqProvider: PqCryptoProvider;
+  private readonly requireSecretReplyV2: boolean;
   private readonly commandWindowMs: number;
   private readonly nowMs: () => number;
   private readonly listeners = new Set<() => void>();
@@ -356,6 +365,8 @@ export class HostDeviceShellStore {
     });
     this.injectedSigner = options.signer;
     this.cryptoProvider = options.cryptoProvider ?? webCryptoSessionProvider;
+    this.pqProvider = options.pqProvider ?? webCryptoPqProvider;
+    this.requireSecretReplyV2 = options.requireSecretReplyV2 === true;
     this.commandWindowMs = Math.min(
       OWNER_COMMAND_MAX_WINDOW_MS,
       Math.max(1_000, options.commandWindowMs ?? OWNER_COMMAND_MAX_WINDOW_MS),
@@ -2552,25 +2563,48 @@ export class HostDeviceShellStore {
         403,
       );
     }
+    const persistedFloor = this.controlKeyStore.getHostProtocolFloor
+      ? await this.controlKeyStore.getHostProtocolFloor(this.scope, device.deviceId)
+      : PQ_PROTOCOL_FLOOR_LEGACY;
+    this.assertPinnedCurrent();
 
     const signer = await this.resolveSigner();
     this.assertPinnedCurrent();
 
-    const sealedBox = await sealSecretBoxForHost(
-      {
-        pinnedDeviceIdentityPubEd25519: pinnedHost.identityPubEd25519,
-        brokerX25519Pub: device.secretBoxPubX25519,
-        x25519AttestationSig: device.secretBoxPubSig,
-        deviceId: device.deviceId.toLowerCase(),
-        deviceGeneration: device.deviceGeneration,
-        bindingId: "-",
-        bindingEpoch: 0,
-        requestId,
-        keyId: signer.keyId,
-        values,
-      },
-      this.cryptoProvider,
-    );
+    const pendingSecret =
+      this.state.pendingSecrets.find((item) => item.requestId === requestId) ??
+      this.hydratedPendingByThread.get(targetThreadId)?.secrets.find((item) => item.requestId === requestId) ??
+      null;
+    const matchedBinding =
+      this.seatBindings.find(
+        (b) => b.engineThreadId === targetThreadId || b.inboxThreadId === targetThreadId,
+      ) ?? null;
+    const workspaceId = (
+      matchedBinding?.primaryWorkspaceId ??
+      this.expectedWorkspaceId ??
+      this.pinned.workspaceId ??
+      ""
+    ).toLowerCase();
+
+    const sealedBox = await sealSecretBoxWithDowngradeGuard({
+      pinnedHost,
+      persistedFloor,
+      requireV2: this.requireSecretReplyV2,
+      ownerUserId: this.pinned.userId.toLowerCase(),
+      workspaceId,
+      device,
+      pendingSecret,
+      controlKeyEpoch: device.controlKeyEpoch,
+      bindingId: "-",
+      bindingEpoch: 0,
+      threadId: targetThreadId,
+      requestId,
+      senderKeyId: signer.keyId,
+      values,
+      nowMs: this.nowMs(),
+      cryptoProvider: this.cryptoProvider,
+      pqProvider: this.pqProvider,
+    });
     this.assertPinnedCurrent();
 
     const signed = await this.buildAndSignDeviceCommand("secretRequest.respond", {
@@ -2616,6 +2650,94 @@ export class HostDeviceShellStore {
           thread_id: targetThreadId,
         }),
     });
+  }
+
+  /**
+   * Ask Source Host to pack the thread's conversation + git branch + staged/unstaged/untracked
+   * changes into a source-signed E2EE envelope sealed for `targetDevice`'s attested X25519 key.
+   * Returns only the opaque ciphertext envelope (zero plaintext).
+   */
+  async packThreadHandoff(opts: {
+    readonly handoffId: string;
+    readonly threadId: string;
+    readonly targetDevice: Pick<
+      HostDeviceDescriptor,
+      "deviceId" | "deviceGeneration" | "ownerUserId" | "identityPubEd25519" | "secretBoxPubX25519" | "secretBoxPubSig"
+    >;
+    readonly continuationPrompt?: string;
+    readonly cwd?: string;
+  }): Promise<{
+    readonly handoffId: string;
+    readonly envelope: Readonly<Record<string, unknown>>;
+    readonly ack: CommandAckResult;
+  }> {
+    this.assertPinnedCurrent();
+    const ack = await this.sendSignedDeviceCommand("thread.handoff.pack", {
+      workspace_id: this.expectedWorkspaceId,
+      handoff_id: opts.handoffId,
+      thread_id: opts.threadId,
+      target_device: {
+        device_id: opts.targetDevice.deviceId,
+        device_generation: opts.targetDevice.deviceGeneration,
+        owner_user_id: opts.targetDevice.ownerUserId,
+        identity_pubkey_ed25519: opts.targetDevice.identityPubEd25519,
+        secret_box_pubkey_x25519: opts.targetDevice.secretBoxPubX25519,
+        secret_box_pubkey_sig: opts.targetDevice.secretBoxPubSig,
+      },
+      ...(opts.continuationPrompt ? { continuation_prompt: opts.continuationPrompt } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    });
+    const envelope = ack.ack.envelope;
+    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+      throw new SessionClientError("command_rejected", "Source host did not return a sealed handoff envelope.", 502);
+    }
+    return {
+      handoffId: typeof ack.ack.handoff_id === "string" ? ack.ack.handoff_id : opts.handoffId,
+      envelope: envelope as Readonly<Record<string, unknown>>,
+      ack,
+    };
+  }
+
+  /**
+   * Deliver an opaque source-signed E2EE handoff envelope to Target Host.
+   * Target Host verifies the source Ed25519 signature against its authoritative peer host pins
+   * and decrypts with its own private X25519 key (which never leaves Target Host).
+   */
+  async applyThreadHandoff(opts: {
+    readonly envelope: Readonly<Record<string, unknown>>;
+    readonly projectId?: string | null;
+    readonly cwd?: string;
+    readonly provider?: string;
+    readonly runtimeMode?: RuntimeMode;
+  }): Promise<{
+    readonly handoffId: string;
+    readonly threadId: string;
+    readonly worktreePath: string | null;
+    readonly branch: string | null;
+    readonly tip: string | null;
+    readonly ack: CommandAckResult;
+  }> {
+    this.assertPinnedCurrent();
+    const ack = await this.sendSignedDeviceCommand("thread.handoff.apply", {
+      workspace_id: this.expectedWorkspaceId,
+      envelope: opts.envelope,
+      ...(opts.projectId ? { project_id: opts.projectId } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.provider ? { provider: opts.provider } : {}),
+      ...(opts.runtimeMode ? { runtime_mode: opts.runtimeMode } : {}),
+    });
+    const threadId = typeof ack.ack.thread_id === "string" ? ack.ack.thread_id.trim() : "";
+    if (!threadId) {
+      throw new SessionClientError("command_rejected", "Target host did not return the continued thread ID.", 502);
+    }
+    return {
+      handoffId: typeof ack.ack.handoff_id === "string" ? ack.ack.handoff_id : "",
+      threadId,
+      worktreePath: typeof ack.ack.worktree_path === "string" ? ack.ack.worktree_path : null,
+      branch: typeof ack.ack.branch === "string" ? ack.ack.branch : null,
+      tip: typeof ack.ack.tip === "string" ? ack.ack.tip : null,
+      ack,
+    };
   }
 
   dispose(): void {

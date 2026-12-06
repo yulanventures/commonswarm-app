@@ -27,7 +27,6 @@ import {
 import {
   MemoryControlKeyStore,
   createWebCryptoOwnerControlKeySigner,
-  sealSecretBoxForHost,
   prepareOwnerCommandEnvelope,
   webCryptoSessionProvider,
   type ControlKeyScope,
@@ -35,6 +34,12 @@ import {
   type OwnerCommandAuthorizer,
   type SessionCryptoProvider,
 } from "./crypto.ts";
+import {
+  PQ_PROTOCOL_FLOOR_LEGACY,
+  webCryptoPqProvider,
+  type PqCryptoProvider,
+} from "./pq-crypto.ts";
+import { sealSecretBoxWithDowngradeGuard } from "./secret-reply-v2.ts";
 import {
   RelaySessionClient,
   type CommandAckResult,
@@ -170,6 +175,8 @@ export interface AgentThreadStoreOptions {
   /** Undefined uses the browser key store. Null means the installation has no approved key. */
   readonly signer?: OwnerCommandAuthorizer | null;
   readonly cryptoProvider?: SessionCryptoProvider;
+  readonly pqProvider?: PqCryptoProvider;
+  readonly requireSecretReplyV2?: boolean;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
   readonly allowInsecureLoopbackForTests?: boolean;
@@ -356,6 +363,8 @@ export class AgentThreadStore {
   private readonly scope: ControlKeyScope;
   private readonly injectedSigner: OwnerCommandAuthorizer | null | undefined;
   private readonly cryptoProvider: SessionCryptoProvider;
+  private readonly pqProvider: PqCryptoProvider;
+  private readonly requireSecretReplyV2: boolean;
   private readonly negotiateNativeComposer: boolean;
   private readonly commandWindowMs: number;
   private readonly nowMs: () => number;
@@ -396,6 +405,8 @@ export class AgentThreadStore {
     });
     this.injectedSigner = options.signer;
     this.cryptoProvider = options.cryptoProvider ?? webCryptoSessionProvider;
+    this.pqProvider = options.pqProvider ?? webCryptoPqProvider;
+    this.requireSecretReplyV2 = options.requireSecretReplyV2 === true;
     this.commandWindowMs = Math.min(
       OWNER_COMMAND_MAX_WINDOW_MS,
       Math.max(1_000, options.commandWindowMs ?? OWNER_COMMAND_MAX_WINDOW_MS),
@@ -1702,25 +1713,35 @@ export class AgentThreadStore {
         403,
       );
     }
+    const persistedFloor = this.controlKeyStore.getHostProtocolFloor
+      ? await this.controlKeyStore.getHostProtocolFloor(this.scope, binding.deviceId)
+      : PQ_PROTOCOL_FLOOR_LEGACY;
+    this.assertPinnedCurrent();
 
     const signer = await this.resolveSigner();
     this.assertPinnedCurrent();
 
-    const sealedBox = await sealSecretBoxForHost(
-      {
-        pinnedDeviceIdentityPubEd25519: pinnedHost.identityPubEd25519,
-        brokerX25519Pub: device.secretBoxPubX25519,
-        x25519AttestationSig: device.secretBoxPubSig,
-        deviceId: binding.deviceId.toLowerCase(),
-        deviceGeneration: binding.deviceGeneration,
-        bindingId: binding.bindingId.toLowerCase(),
-        bindingEpoch: binding.bindingEpoch,
-        requestId,
-        keyId: signer.keyId,
-        values,
-      },
-      this.cryptoProvider,
-    );
+    const pendingSecret = this.state.pendingSecrets.find((item) => item.requestId === requestId) ?? null;
+    const threadId = binding.engineThreadId ?? binding.inboxThreadId ?? binding.bindingId.toLowerCase();
+    const sealedBox = await sealSecretBoxWithDowngradeGuard({
+      pinnedHost,
+      persistedFloor,
+      requireV2: this.requireSecretReplyV2,
+      ownerUserId: this.pinned.userId.toLowerCase(),
+      workspaceId: binding.primaryWorkspaceId.toLowerCase(),
+      device,
+      pendingSecret,
+      controlKeyEpoch: device.controlKeyEpoch,
+      bindingId: binding.bindingId.toLowerCase(),
+      bindingEpoch: binding.bindingEpoch,
+      threadId,
+      requestId,
+      senderKeyId: signer.keyId,
+      values,
+      nowMs: this.nowMs(),
+      cryptoProvider: this.cryptoProvider,
+      pqProvider: this.pqProvider,
+    });
     this.assertPinnedCurrent();
 
     const signed = await this.buildAndSignBindingCommand("secretRequest.respond", {

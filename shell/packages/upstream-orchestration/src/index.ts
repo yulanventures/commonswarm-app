@@ -31,3 +31,16 @@ export {
 
 /** Decode and validate an unknown value against the mirrored upstream `OrchestrationV2Command` Effect Schema. */
 export const decodeOrchestrationV2Command = Schema.decodeUnknownSync(OrchestrationV2Command);
+
+export {
+  IDLE_THREAD_HANDOFF_STATE,
+  defaultHandoffTarget,
+  reduceThreadHandoffClientState,
+  threadCanStartHandoff,
+  threadHandoffClosesComposer,
+  threadHandoffSendBlockReason,
+  type ThreadHandoffAction,
+  type ThreadHandoffClientState,
+  type ThreadHandoffStage,
+  type ThreadHandoffTargetOptionLike,
+} from "./thread-handoff.ts";
