@@ -53,20 +53,29 @@ export function LocalHostSetupDialog({
 }: LocalHostSetupDialogProps) {
   const [hostLabel, setHostLabel] = useState("This Mac");
   const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<"idle" | "enrolling" | "finishing">("idle");
   const [error, setError] = useState<string | null>(null);
-  const reconnect = Boolean(status?.deviceId && status.ownerUserId && status.state !== "needs_setup");
-  const action = reconnect ? "Connect this Mac" : "Set up this Mac";
+  const derivedReconnect = Boolean(status?.deviceId && status.ownerUserId && status.state !== "needs_setup");
+  // Pin setup vs reconnect mode when the dialog opens so mid-enrollment status updates
+  // never switch the heading from "Set up this Mac" to "Connect this Mac" mid-flight.
+  const [reconnectMode, setReconnectMode] = useState(derivedReconnect);
+  const action = reconnectMode ? "Connect this Mac" : "Set up this Mac";
   const openingRef = useRef(0);
 
   useEffect(() => {
     if (!open) {
       openingRef.current += 1;
       setBusy(false);
+      setPhase("idle");
       setError(null);
       return;
     }
     openingRef.current += 1;
+    setReconnectMode(Boolean(status?.deviceId && status.ownerUserId && status.state !== "needs_setup"));
+    setPhase("idle");
     setError(null);
+    // Intentionally capture mode on dialog open only, never mid-enrollment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const handleConfirmSetup = async () => {
@@ -78,11 +87,12 @@ export function LocalHostSetupDialog({
     }
     const token = openingRef.current;
     setBusy(true);
+    setPhase("enrolling");
     setError(null);
     try {
       const setupRes = await bridge.setupLocalHost({
         context: claimOf(pinned),
-        ...(!reconnect && hostLabel.trim() ? { label: hostLabel.trim() } : {}),
+        ...(!reconnectMode && hostLabel.trim() ? { label: hostLabel.trim() } : {}),
       });
       if (openingRef.current !== token) return;
       if (!pinned.isCurrent()) {
@@ -94,6 +104,7 @@ export function LocalHostSetupDialog({
         return;
       }
 
+      setPhase("finishing");
       await pinVerifiedLocalHostIdentity({
         apiUrl,
         pinned,
@@ -112,9 +123,21 @@ export function LocalHostSetupDialog({
       if (openingRef.current !== token) return;
       setError(err instanceof Error ? err.message : "Local setup failed.");
     } finally {
-      if (openingRef.current === token) setBusy(false);
+      if (openingRef.current === token) {
+        setBusy(false);
+        setPhase("idle");
+      }
     }
   };
+
+  const progressText =
+    phase === "finishing"
+      ? "Finishing setup and opening New agent…"
+      : phase === "enrolling"
+        ? reconnectMode
+          ? "Connecting this Mac…"
+          : "Setting up this Mac…"
+        : null;
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
@@ -130,8 +153,14 @@ export function LocalHostSetupDialog({
             </p>
           ) : null}
 
-          {status && localHostDiagnostic(status) && <p>{localHostDiagnostic(status)}</p>}
-          {!reconnect && <div data-slot="local-host-setup-form">
+          {progressText ? (
+            <p role="status" data-slot="local-host-setup-progress">
+              {progressText}
+            </p>
+          ) : (
+            status && localHostDiagnostic(status) && <p>{localHostDiagnostic(status)}</p>
+          )}
+          {!reconnectMode && <div data-slot="local-host-setup-form">
             <label data-slot="local-host-setup-field">
               <span data-slot="local-host-setup-label">Host name</span>
               <Input
@@ -156,7 +185,7 @@ export function LocalHostSetupDialog({
             data-local-host-confirm=""
             onClick={() => void handleConfirmSetup()}
           >
-            {busy ? (reconnect ? "Connecting…" : "Setting up…") : action}
+            {busy ? (phase === "finishing" ? "Finishing…" : reconnectMode ? "Connecting…" : "Setting up…") : action}
           </Button>
         </DialogFooter>
       </DialogPopup>

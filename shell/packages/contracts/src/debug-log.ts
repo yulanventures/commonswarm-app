@@ -142,6 +142,9 @@ const ALLOWED_DIAGNOSTIC_ACTIONS: ReadonlySet<string> = new Set([
   "command",
   "upload_storage",
   "download_storage",
+  "preview_storage",
+  "refresh_files",
+  "remove_file",
   // Main-process lifecycle actions
   "updater:state",
   "session:error",

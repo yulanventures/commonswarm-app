@@ -265,6 +265,13 @@ const RUNTIME_MODE_DIALOG_LABELS: Readonly<Record<RuntimeMode, string>> = Object
   "full-access": "Full access",
 });
 
+const RUNTIME_MODE_DIALOG_DESCRIPTIONS: Readonly<Record<RuntimeMode, string>> = Object.freeze({
+  "approval-required": "Ask before edits and commands.",
+  "auto-accept-edits": "Approve file edits automatically; ask before commands.",
+  auto: "Approve safe edits and checks automatically; ask before risky commands.",
+  "full-access": "Run commands with your user account's permissions without prompts (opt-in only).",
+});
+
 export interface ConfigureEmbeddedRuntimeLimitResult {
   readonly changed: boolean;
   readonly previousMaxRuntimeMode: RuntimeMode;
@@ -282,11 +289,25 @@ export interface RuntimeLimitDialogOptions {
 }
 
 export function formatRuntimeLimitDialogOptions(current: RuntimeMode): RuntimeLimitDialogOptions {
+  const modeDescriptions = RUNTIME_MODES.map(
+    (mode) => `${RUNTIME_MODE_DIALOG_LABELS[mode]}${mode === current ? " (Current)" : ""}: ${RUNTIME_MODE_DIALOG_DESCRIPTIONS[mode]}`,
+  ).join("\n");
   return {
-    title: "Local Host Runtime Limit",
-    message: "Choose the highest runtime mode this host allows",
-    detail: `Current limit: ${RUNTIME_MODE_DIALOG_LABELS[current]}. Full access lets an agent run commands with your user account's permissions.`,
-    buttons: ["Cancel", ...RUNTIME_MODES.map((mode) => RUNTIME_MODE_DIALOG_LABELS[mode])],
+    title: "This Mac Runtime Limit",
+    message: "Choose the highest permission level agents on this Mac can use",
+    detail: [
+      `This Mac maximum (current): ${RUNTIME_MODE_DIALOG_LABELS[current]}. Individual agents can still use a stricter agent permission.`,
+      "",
+      modeDescriptions,
+    ].join("\n"),
+    buttons: [
+      "Cancel",
+      ...RUNTIME_MODES.map((mode) =>
+        mode === current
+          ? `${RUNTIME_MODE_DIALOG_LABELS[mode]} (Current)`
+          : RUNTIME_MODE_DIALOG_LABELS[mode],
+      ),
+    ],
     defaultId: 0,
     cancelId: 0,
     noLink: true,

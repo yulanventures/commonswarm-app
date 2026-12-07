@@ -78,6 +78,7 @@ const SESSION_EVENT = "commonswarm:event:sessionEvent";
 const HOST_STATUS_CHANGED_EVENT = "commonswarm:event:hostStatusChanged";
 const CHECK_UPDATES_REQUESTED_EVENT = "commonswarm:event:checkUpdatesRequested";
 const COPY_DEBUG_LOG_REQUESTED_EVENT = "commonswarm:event:copyDebugLogRequested";
+const SETUP_LOCAL_HOST_REQUESTED_EVENT = "commonswarm:event:setupLocalHostRequested";
 const UPDATE_STATE_CHANGED_EVENT = "commonswarm:event:updateStateChanged";
 const WINDOW_CHROME_CHANGED_EVENT = "commonswarm:event:windowChromeChanged";
 
@@ -422,6 +423,13 @@ function buildBridge(ipcRenderer) {
       ipcRenderer.on(COPY_DEBUG_LOG_REQUESTED_EVENT, wrapped);
       return () => ipcRenderer.removeListener(COPY_DEBUG_LOG_REQUESTED_EVENT, wrapped);
     },
+    onSetupLocalHostRequested: (listener) => {
+      const wrapped = (_event, data) => {
+        listener(data);
+      };
+      ipcRenderer.on(SETUP_LOCAL_HOST_REQUESTED_EVENT, wrapped);
+      return () => ipcRenderer.removeListener(SETUP_LOCAL_HOST_REQUESTED_EVENT, wrapped);
+    },
     onUpdateStateChanged: (listener) => {
       const wrapped = (_event, data) => {
         listener(data);
@@ -458,6 +466,7 @@ module.exports = {
   HOST_STATUS_CHANGED_EVENT,
   CHECK_UPDATES_REQUESTED_EVENT,
   COPY_DEBUG_LOG_REQUESTED_EVENT,
+  SETUP_LOCAL_HOST_REQUESTED_EVENT,
   UPDATE_STATE_CHANGED_EVENT,
   WINDOW_CHROME_CHANGED_EVENT,
   buildBridge,

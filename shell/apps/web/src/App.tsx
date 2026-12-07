@@ -9,6 +9,7 @@ import {
   classifySidebarAgentKind,
   computeWaitingCount,
   canManageChannelForViewer,
+  canRenameWorkspace,
   isOverviewFresh,
   listsAccessOffer,
   listsRefusalTitle,
@@ -50,6 +51,7 @@ import {
   executeClientThreadHandoffOverRelay,
   fetchOwnerHostDirectoryResult,
   fetchDesktopLocalDirectory,
+  formatProviderReadiness,
   mergeOwnerWaitingItems,
   resolveAgentDmRoute,
   resolveAgentHostLocation,
@@ -59,6 +61,7 @@ import {
   selectHandoffTargetHosts,
   selectHostThreadsForAgentBinding,
   type OwnerSessionRegistrySnapshot,
+  type ProviderReadinessInfo,
 } from "./agent-dm/index.ts";
 import { createBrowserRemoteAgentLaunchStorage, resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
 import type { ChannelContextTab, ChannelWaitingPaneData } from "./chat/ChannelContextPane.tsx";
@@ -81,7 +84,7 @@ import {
 import { LocalHostSetupDialog } from "./agents/LocalHostSetupDialog.tsx";
 import { AgentsView } from "./agents/AgentsView.tsx";
 import { supportsProjectProviders } from "./agents/desktop-onboarding.ts";
-import { SettingsView } from "./settings/SettingsView.tsx";
+import { SettingsView, renameActiveSettingsWorkspace } from "./settings/SettingsView.tsx";
 import type { ConnectorsSectionProps } from "./settings/ConnectorsSection.tsx";
 import type { HostPairingControls } from "./settings/HostPairingSection.tsx";
 import type {
@@ -636,6 +639,8 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   const [ownedWorkspaceCounts, setOwnedWorkspaceCounts] = useState<Readonly<Record<string, number>>>({});
   const ownedWorkspaceCountsSeqRef = useRef(0);
   const [localHostSetupOpen, setLocalHostSetupOpen] = useState(false);
+  const [settingsFocus, setSettingsFocus] = useState<{ readonly section: "workspace"; readonly nonce: number } | null>(null);
+  const [localProviderReadinessById, setLocalProviderReadinessById] = useState<Readonly<Record<string, ProviderReadinessInfo>>>({});
   const [localHostSetupDismissed, setLocalHostSetupDismissed] = useState(false);
   const remoteLaunchStorage = useMemo(
     () =>
@@ -716,9 +721,15 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         void refreshLocalHostStatus();
       }
     });
+    const unsubSetup = desktopOnboardingBridge.onSetupLocalHostRequested?.(() => {
+      if (!active) return;
+      setLocalHostSetupDismissed(false);
+      setLocalHostSetupOpen(true);
+    });
     return () => {
       active = false;
       unsub();
+      unsubSetup?.();
     };
   }, [desktopOnboardingBridge, refreshLocalHostStatus]);
 
@@ -904,6 +915,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       selectSection: (section) => {
         pendingWorkspaceRestoreRef.current = null;
         if (section !== "channels") setScopedDirectAgentId(null);
+        if (section === "settings") setSettingsFocus(null);
         runtime.controller.setSection(section);
       },
       selectFeed: (target) => {
@@ -941,6 +953,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       openWorkspaceSettings: (workspaceId) => {
         pendingWorkspaceRestoreRef.current = null;
         setScopedDirectAgentId(null);
+        setSettingsFocus((current) => ({ section: "workspace", nonce: (current?.nonce ?? 0) + 1 }));
         const loginId = runtime.accounts.getActiveAccount()?.loginId ?? null;
         if (loginId) {
           autoRestoredLoginRef.current = loginId;
@@ -1330,6 +1343,31 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     localHostStatus.ownerUserId?.toLowerCase() === state.activeAccount?.userId?.toLowerCase() &&
     localHostStatus.deviceId?.toLowerCase() === launchDialogTargetDevice?.deviceId?.toLowerCase()
     ? launchDialogTargetDevice : null;
+  useEffect(() => {
+    if (!launchDialogState.open || !localDialogDevice || !desktopOnboardingBridge?.detectLocalProviders) {
+      return;
+    }
+    let active = true;
+    void desktopOnboardingBridge
+      .detectLocalProviders()
+      .then((res) => {
+        if (!active || !res.ok) return;
+        const map: Record<string, ProviderReadinessInfo> = {};
+        for (const p of res.data.providers) {
+          const readiness = formatProviderReadiness({ installed: p.installed });
+          if (!readiness) continue;
+          const engineKey = p.engineProvider.trim().toLowerCase();
+          const idKey = p.id.trim().toLowerCase();
+          if (engineKey) map[engineKey] = readiness;
+          if (idKey) map[idKey] = readiness;
+        }
+        setLocalProviderReadinessById(map);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [launchDialogState.open, localDialogDevice, desktopOnboardingBridge]);
   const handleLaunchAndBindAgent = useCallback(
     async (input: LaunchAndBindAgentSubmitInput) => {
       const pinned = runtime.accounts.pinContext();
@@ -1820,6 +1858,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
 
   const openHostPairing = useCallback(() => {
     setScopedDirectAgentId(null);
+    setSettingsFocus(null);
     runtime.controller.setSection("settings");
   }, [runtime, setScopedDirectAgentId]);
 
@@ -2088,6 +2127,12 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           ...(localHostStatus.mode === "embedded"
             ? {
                 maxRuntimeMode: localHostStatus.maxRuntimeMode ?? null,
+                localRuntime: {
+                  state: localHostStatus.state,
+                  brokerReady: localHostStatus.brokerReady,
+                  engineReady: localHostStatus.engineReady,
+                  relayReady: localHostStatus.relayReady,
+                },
                 ...(desktopOnboardingBridge.configureLocalHostRuntimeLimit
                   ? { onConfigureRuntimeLimit: handleConfigureLocalHostRuntimeLimit }
                   : {}),
@@ -2571,7 +2616,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                 </Button>
               ) : null}
               <Button tone="secondary" size="sm" data-add-agent-open="" onClick={() => setAddAgentDialog({ stayN: stay.current.n, mode: "all" })}>
-                Add agent
+                Add existing agent
               </Button>
             </div>
           ) : state.section === "files" && state.listsLoaded && state.activeWorkspaceId && !didNotLoad("files") ? (
@@ -2935,6 +2980,27 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
               }
             }}
             {...(onAddAccount ? { onAddAccount } : {})}
+            workspaceSettings={
+              openWorkspace && state.activeAccount
+                ? {
+                    loginId: state.activeAccount.loginId,
+                    viewGeneration: runtime.accounts.getViewGeneration(),
+                    workspace: openWorkspace,
+                    canRename: canRenameWorkspace(openWorkspace),
+                    onRename: (name, expected) =>
+                      renameActiveSettingsWorkspace({
+                        expected,
+                        name,
+                        pinContext: () => runtime.accounts.pinContext(),
+                        getActiveWorkspaceId: () => runtime.controller.getState().activeWorkspaceId,
+                        renameWorkspace: (workspaceId, nextName, options) =>
+                          runtime.controller.renameWorkspace(workspaceId, nextName, options),
+                      }),
+                  }
+                : null
+            }
+            focusSection={settingsFocus?.section ?? null}
+            focusNonce={settingsFocus?.nonce ?? 0}
             providerSettings={providerSettings}
             connectors={connectorsControls}
             hostPairing={hostPairingControls}
@@ -2994,6 +3060,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
               ? handleConfigureLocalHostRuntimeLimit
               : undefined
           }
+          providerReadinessById={localDialogDevice ? localProviderReadinessById : undefined}
           workspaceName={openWorkspace?.name ?? state.activeWorkspaceId ?? ""}
           channels={state.channels.filter((channel) => canManageChannelForViewer({
             channel, viewerUserId: state.activeAccount?.userId ?? null, viewerRole: launchViewerRole,

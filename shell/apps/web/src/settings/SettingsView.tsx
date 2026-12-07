@@ -1,12 +1,18 @@
 import { LocalProviderVersions } from "../shell/RailUsagePopover.tsx";
-import { DownloadIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, DownloadIcon } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   SHELL_OPEN_SOURCE_ATTRIBUTION,
   type ShellAccountRecord,
   type ShellAuthProvider,
 } from "../../../../packages/contracts/src/index.ts";
+import {
+  StaleContextError,
+  WORKSPACE_NAME_MAX_LENGTH,
+  normalizeWorkspaceNameInput,
+} from "../../../../packages/runtime/src/index.ts";
 import { formatRuntimeModeLabel } from "../../../../packages/session-client/src/index.ts";
+import { resolveHostDevicePresence, sanitizeDisplayText } from "../agent-dm/model.ts";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -20,8 +26,11 @@ import {
   Collapsible,
   CollapsiblePanel,
   CollapsibleTrigger,
+  Input,
   SettingsGroup,
+  StatusPill,
 } from "../kit/index.ts";
+import { copyTextToClipboard } from "../shell/clipboard.ts";
 import {
   EXTERNAL_LINK_REL,
   EXTERNAL_LINK_TARGET,
@@ -46,9 +55,27 @@ import type { ProjectProviderSectionProps } from "./ProjectProviderSection.tsx";
 
 const ProjectProviderSection = lazy(() => import("./ProjectProviderSection.tsx"));
 
+import {
+  formatWorkspaceSettingsContextKey,
+  renameActiveSettingsWorkspace,
+  type WorkspaceSettingsContext,
+  type WorkspaceSettingsControls,
+} from "./workspace-settings-model.ts";
+
+export {
+  formatWorkspaceSettingsContextKey,
+  renameActiveSettingsWorkspace,
+  type WorkspaceSettingsContext,
+  type WorkspaceSettingsControls,
+};
+
 export interface SettingsViewProps {
   readonly accounts: readonly ShellAccountRecord[];
   readonly activeAccount: ShellAccountRecord | null;
+  readonly workspaceSettings?: WorkspaceSettingsControls | null;
+  /** Optional focus target (e.g. `"workspace"` when opened from a workspace tile's context menu). */
+  readonly focusSection?: "workspace" | null;
+  readonly focusNonce?: number;
   readonly onSwitchAccount?: (loginId: string) => Promise<void>;
   readonly onSignOutAccount?: (loginId: string) => Promise<void>;
   readonly onSignOutAll: () => Promise<void>;
@@ -71,6 +98,9 @@ type SignOutConfirm =
 export function SettingsView({
   accounts,
   activeAccount,
+  workspaceSettings = null,
+  focusSection = null,
+  focusNonce = 0,
   onSwitchAccount,
   onSignOutAccount,
   onSignOutAll,
@@ -83,8 +113,80 @@ export function SettingsView({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const workspaceContext: WorkspaceSettingsContext | null = workspaceSettings
+    ? {
+        loginId: workspaceSettings.loginId,
+        workspaceId: workspaceSettings.workspace.workspaceId,
+        viewGeneration: workspaceSettings.viewGeneration,
+      }
+    : null;
+  const workspaceContextKey = workspaceContext
+    ? formatWorkspaceSettingsContextKey(workspaceContext)
+    : null;
+  const [workspaceDraftState, setWorkspaceDraftState] = useState<{
+    readonly contextKey: string;
+    readonly baseName: string;
+    readonly value: string;
+  } | null>(null);
+  const [workspaceRenameFeedback, setWorkspaceRenameFeedback] = useState<{
+    readonly contextKey: string;
+    readonly status: "saved" | "error";
+    readonly message?: string;
+  } | null>(null);
+  const [workspaceRenameBusyKey, setWorkspaceRenameBusyKey] = useState<string | null>(null);
+  const [workspaceIdCopiedKey, setWorkspaceIdCopiedKey] = useState<string | null>(null);
+  const activeWorkspaceContextRef = useRef<string | null>(workspaceContextKey);
+  activeWorkspaceContextRef.current = workspaceContextKey;
+  const workspaceRenameSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const workspaceIdCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const workspaceSectionRef = useRef<HTMLElement>(null);
+  const workspaceNameInputRef = useRef<HTMLInputElement>(null);
   const signOutAllTriggerRef = useRef<HTMLButtonElement>(null);
   const accountSignOutRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (workspaceIdCopyTimerRef.current) {
+        clearTimeout(workspaceIdCopyTimerRef.current);
+        workspaceIdCopyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const workspaceNameDraft =
+    workspaceSettings &&
+    workspaceContextKey &&
+    workspaceDraftState?.contextKey === workspaceContextKey &&
+    workspaceDraftState.baseName === workspaceSettings.workspace.name
+      ? workspaceDraftState.value
+      : (workspaceSettings?.workspace.name ?? "");
+  const workspaceRenameBusy =
+    workspaceContextKey !== null && workspaceRenameBusyKey === workspaceContextKey;
+  const workspaceRenameError =
+    workspaceContextKey !== null &&
+    workspaceRenameFeedback?.contextKey === workspaceContextKey &&
+    workspaceRenameFeedback.status === "error"
+      ? (workspaceRenameFeedback.message ?? "Could not rename workspace.")
+      : null;
+  const workspaceRenameSaved =
+    workspaceContextKey !== null &&
+    workspaceRenameFeedback?.contextKey === workspaceContextKey &&
+    workspaceRenameFeedback.status === "saved";
+  const workspaceIdCopied =
+    workspaceContextKey !== null && workspaceIdCopiedKey === workspaceContextKey;
+
+  useEffect(() => {
+    if (focusSection !== "workspace" || !workspaceSettings) return;
+    workspaceSectionRef.current?.scrollIntoView?.({ block: "start" });
+    if (workspaceSettings.canRename) {
+      workspaceNameInputRef.current?.focus();
+    } else {
+      workspaceSectionRef.current?.focus();
+    }
+  }, [focusSection, focusNonce, workspaceSettings]);
 
   // Drop confirmation if the targeted account leaves the list.
   useEffect(() => {
@@ -181,7 +283,120 @@ export function SettingsView({
       debugLogTimerRef.current = null;
     }, 2_000);
   };
-  const busy = busyKey !== null;
+  const handleRenameWorkspace = async () => {
+    if (
+      !workspaceSettings ||
+      !workspaceContext ||
+      !workspaceContextKey ||
+      !workspaceSettings.canRename ||
+      busyKey !== null ||
+      workspaceRenameBusy
+    ) {
+      return;
+    }
+    const capturedContext = workspaceContext;
+    const capturedContextKey = workspaceContextKey;
+    const capturedBaseName = workspaceSettings.workspace.name;
+    const capturedOnRename = workspaceSettings.onRename;
+    if (activeWorkspaceContextRef.current !== capturedContextKey) return;
+
+    let normalized: string;
+    try {
+      normalized = normalizeWorkspaceNameInput(workspaceNameDraft);
+    } catch (err) {
+      setWorkspaceRenameFeedback({
+        contextKey: capturedContextKey,
+        status: "error",
+        message: err instanceof Error ? err.message : "Enter a valid workspace name.",
+      });
+      return;
+    }
+    if (normalized === capturedBaseName.trim()) {
+      setWorkspaceRenameFeedback((current) =>
+        current?.contextKey === capturedContextKey ? null : current,
+      );
+      return;
+    }
+    const requestSeq = ++workspaceRenameSeqRef.current;
+    setWorkspaceRenameBusyKey(capturedContextKey);
+    setWorkspaceRenameFeedback((current) =>
+      current?.contextKey === capturedContextKey ? null : current,
+    );
+    try {
+      await capturedOnRename(normalized, capturedContext);
+      if (
+        !mountedRef.current ||
+        activeWorkspaceContextRef.current !== capturedContextKey ||
+        workspaceRenameSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
+      setWorkspaceDraftState((current) =>
+        current?.contextKey === capturedContextKey ? null : current,
+      );
+      setWorkspaceRenameFeedback({ contextKey: capturedContextKey, status: "saved" });
+    } catch (err) {
+      const isStale =
+        err instanceof StaleContextError ||
+        (err instanceof Error && err.name === "StaleContextError");
+      if (
+        isStale ||
+        !mountedRef.current ||
+        activeWorkspaceContextRef.current !== capturedContextKey ||
+        workspaceRenameSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
+      setWorkspaceRenameFeedback({
+        contextKey: capturedContextKey,
+        status: "error",
+        message: err instanceof Error ? err.message : "Could not rename workspace.",
+      });
+    } finally {
+      if (mountedRef.current) {
+        setWorkspaceRenameBusyKey((current) => (current === capturedContextKey ? null : current));
+      }
+    }
+  };
+
+  const handleCopyWorkspaceId = async () => {
+    if (!workspaceSettings || !workspaceContextKey) return;
+    const capturedContextKey = workspaceContextKey;
+    const copied = await copyTextToClipboard(workspaceSettings.workspace.workspaceId);
+    if (!copied || !mountedRef.current || activeWorkspaceContextRef.current !== capturedContextKey) return;
+    setWorkspaceIdCopiedKey(capturedContextKey);
+    if (workspaceIdCopyTimerRef.current) clearTimeout(workspaceIdCopyTimerRef.current);
+    workspaceIdCopyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) {
+        setWorkspaceIdCopiedKey((current) => (current === capturedContextKey ? null : current));
+      }
+      workspaceIdCopyTimerRef.current = null;
+    }, 2_000);
+  };
+
+  const busy = busyKey !== null || workspaceRenameBusy;
+  const localHostPairing = hostPairing?.localHostPairing ?? null;
+  const localDevice = localHostPairing
+    ? hostPairing?.devices.find((d) => d.deviceId.toLowerCase() === localHostPairing.deviceId.toLowerCase()) ?? null
+    : null;
+  const thisMacPresence = localDevice
+    ? resolveHostDevicePresence({
+        device: localDevice,
+        nowMs: Date.now(),
+        isLocalHost: true,
+        localRuntime: localHostPairing?.localRuntime ?? null,
+      })
+    : null;
+  const showThisMacSection = Boolean(
+    localHostPairing || hostPairing?.onSetupEmbeddedHost || providerSettings,
+  );
+  const workspaceTrimmed = workspaceNameDraft.trim();
+  const canSaveWorkspaceRename =
+    Boolean(workspaceSettings?.canRename) &&
+    !busy &&
+    workspaceTrimmed.length > 0 &&
+    workspaceTrimmed.length <= WORKSPACE_NAME_MAX_LENGTH &&
+    workspaceTrimmed !== workspaceSettings?.workspace.name.trim();
   const canCheckUpdates = canCheckAppUpdates(updates);
   const checkingUpdates = updates.status === "checking";
   const downloadingUpdates = updates.status === "downloading";
@@ -198,6 +413,117 @@ export function SettingsView({
   return (
     <div data-slot="settings" className="outline-none">
       <div data-slot="settings-inner">
+        {workspaceSettings ? (
+          <section
+            ref={workspaceSectionRef}
+            tabIndex={-1}
+            data-slot="settings-section"
+            data-settings-workspace=""
+            aria-label="Workspace settings"
+          >
+            <div data-slot="settings-section-head">
+              <h3 data-slot="settings-heading">
+                Workspace
+                {workspaceSettings.workspace.role ? (
+                  <span data-slot="settings-count">{workspaceSettings.workspace.role}</span>
+                ) : null}
+              </h3>
+            </div>
+            <SettingsGroup>
+              <form
+                key={workspaceContextKey ?? "workspace-none"}
+                data-slot="settings-row"
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleRenameWorkspace();
+                }}
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <label htmlFor="settings-workspace-name" className="text-sm font-medium text-foreground">
+                    Workspace name
+                  </label>
+                  {workspaceSettings.canRename ? (
+                    <Input
+                      ref={workspaceNameInputRef}
+                      id="settings-workspace-name"
+                      aria-label="Workspace name"
+                      maxLength={WORKSPACE_NAME_MAX_LENGTH}
+                      value={workspaceNameDraft}
+                      disabled={busy}
+                      data-settings-workspace-name=""
+                      onChange={(event) => {
+                        if (!workspaceContextKey) return;
+                        const nextValue = event.currentTarget.value;
+                        setWorkspaceDraftState({
+                          contextKey: workspaceContextKey,
+                          baseName: workspaceSettings.workspace.name,
+                          value: nextValue,
+                        });
+                        setWorkspaceRenameFeedback((current) =>
+                          current?.contextKey === workspaceContextKey ? null : current,
+                        );
+                      }}
+                    />
+                  ) : (
+                    <div className="text-sm text-foreground" data-settings-workspace-name="">
+                      {sanitizeDisplayText(workspaceSettings.workspace.name)}
+                    </div>
+                  )}
+                  {workspaceRenameError ? (
+                    <p role="alert" data-slot="settings-error">
+                      {workspaceRenameError}
+                    </p>
+                  ) : workspaceRenameSaved ? (
+                    <p role="status" data-settings-workspace-saved="" className="text-xs text-muted-foreground">
+                      Saved
+                    </p>
+                  ) : null}
+                </div>
+                {workspaceSettings.canRename ? (
+                  <Button
+                    tone="primary"
+                    size="xs"
+                    type="submit"
+                    disabled={!canSaveWorkspaceRename}
+                    data-settings-workspace-save=""
+                  >
+                    {workspaceRenameBusy ? "Saving…" : "Save"}
+                  </Button>
+                ) : null}
+              </form>
+              <div data-slot="settings-row" className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="text-sm font-medium text-foreground">Workspace ID</div>
+                  <code className="text-xs text-muted-foreground" data-settings-workspace-id="">
+                    {workspaceSettings.workspace.workspaceId}
+                  </code>
+                </div>
+                <Button
+                  tone="quiet"
+                  size="xs"
+                  type="button"
+                  disabled={busy}
+                  data-settings-workspace-copy-id=""
+                  onClick={() => void handleCopyWorkspaceId()}
+                >
+                  {workspaceIdCopied ? (
+                    <>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3.5" aria-hidden="true" />
+                      Copy ID
+                    </>
+                  )}
+                </Button>
+              </div>
+            </SettingsGroup>
+          </section>
+        ) : null}
+
         <section data-slot="settings-section" aria-label="Appearance">
           <div data-slot="settings-section-head">
             <h3 data-slot="settings-heading">Appearance</h3>
@@ -427,7 +753,93 @@ export function SettingsView({
           ) : null}
         </section>
 
-        {hostPairing ? <HostPairingSection pairing={hostPairing} /> : null}
+        {showThisMacSection ? (
+          <section data-slot="settings-section" data-settings-this-mac="" aria-label="This Mac">
+            <div data-slot="settings-section-head">
+              <h3 data-slot="settings-heading">This Mac</h3>
+              {thisMacPresence ? (
+                <StatusPill tone={thisMacPresence.tone} data-settings-this-mac-status={thisMacPresence.kind}>
+                  {thisMacPresence.label}
+                </StatusPill>
+              ) : null}
+            </div>
+            <SettingsGroup>
+              {localHostPairing ? (
+                <>
+                  <div
+                    data-slot="settings-row"
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="text-sm font-medium text-foreground">
+                        {localDevice ? sanitizeDisplayText(localDevice.label) : "This Mac"}
+                      </div>
+                      <div className="text-xs text-muted-foreground" data-settings-this-mac-detail="">
+                        {thisMacPresence?.detail ?? (thisMacPresence ? thisMacPresence.label : "Connected")}
+                      </div>
+                    </div>
+                  </div>
+                  {localHostPairing.onConfigureRuntimeLimit ? (
+                    <div
+                      data-slot="settings-row"
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-sm font-medium text-foreground">This Mac limit</div>
+                        <div
+                          className="text-xs text-muted-foreground"
+                          data-settings-host-runtime-limit=""
+                        >
+                          {localHostPairing.maxRuntimeMode
+                            ? `Allows up to ${formatRuntimeModeLabel(localHostPairing.maxRuntimeMode)}`
+                            : "Unavailable"}
+                        </div>
+                      </div>
+                      <Button
+                        tone="secondary"
+                        size="xs"
+                        type="button"
+                        disabled={busy}
+                        data-settings-change-host-limit=""
+                        onClick={() => void handleConfigureLocalHostRuntimeLimit()}
+                      >
+                        {busyKey === "host:runtime-limit" ? "Opening…" : "Change Mac limit…"}
+                      </Button>
+                    </div>
+                  ) : null}
+                </>
+              ) : hostPairing?.onSetupEmbeddedHost ? (
+                <div
+                  data-slot="settings-row"
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-sm font-medium text-foreground">Local host</div>
+                    <div className="text-xs text-muted-foreground">Not set up yet</div>
+                  </div>
+                  <Button
+                    tone="primary"
+                    size="xs"
+                    type="button"
+                    data-settings-setup-this-mac=""
+                    onClick={hostPairing.onSetupEmbeddedHost}
+                  >
+                    Set up this Mac
+                  </Button>
+                </div>
+              ) : null}
+            </SettingsGroup>
+            {providerSettings ? (
+              <div className="pt-3">
+                <Suspense fallback={<p role="status">Loading providers…</p>}>
+                  <ProjectProviderSection {...providerSettings} />
+                </Suspense>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+
+        {hostPairing ? <HostPairingSection pairing={hostPairing} section="hosts" /> : null}
         {connectors ? <ConnectorsSection {...connectors} /> : null}
 
         <section data-slot="settings-section" aria-label="Version and updates">
@@ -576,47 +988,7 @@ export function SettingsView({
             </CollapsibleTrigger>
             <CollapsiblePanel data-settings-advanced-panel="">
               <div className="flex flex-col gap-6 pt-3">
-                {hostPairing?.localHostPairing?.onConfigureRuntimeLimit ? (
-                  <section data-slot="settings-section" aria-label="Local host">
-                    <div data-slot="settings-section-head">
-                      <h3 data-slot="settings-heading">Local host</h3>
-                    </div>
-                    <SettingsGroup>
-                      <div
-                        data-slot="settings-row"
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="text-sm font-medium text-foreground">Runtime limit</div>
-                          <div
-                            className="text-xs text-muted-foreground"
-                            data-settings-host-runtime-limit=""
-                          >
-                            {hostPairing.localHostPairing.maxRuntimeMode
-                              ? `Allows up to ${formatRuntimeModeLabel(hostPairing.localHostPairing.maxRuntimeMode)}`
-                              : "Unavailable"}
-                          </div>
-                        </div>
-                        <Button
-                          tone="secondary"
-                          size="xs"
-                          type="button"
-                          disabled={busy}
-                          data-settings-change-host-limit=""
-                          onClick={() => void handleConfigureLocalHostRuntimeLimit()}
-                        >
-                          {busyKey === "host:runtime-limit" ? "Opening…" : "Change host limit…"}
-                        </Button>
-                      </div>
-                    </SettingsGroup>
-                  </section>
-                ) : null}
-
-                {providerSettings && (
-                  <Suspense fallback={<p role="status">Loading providers…</p>}>
-                    <ProjectProviderSection {...providerSettings} />
-                  </Suspense>
-                )}
+                {hostPairing ? <HostPairingSection pairing={hostPairing} section="control-keys" /> : null}
 
                 <DesktopPermissionsSection />
 

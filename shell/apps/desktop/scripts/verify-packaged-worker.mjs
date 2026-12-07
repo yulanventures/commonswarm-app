@@ -167,7 +167,7 @@ export async function verifyPackagedDesktopWorkers(options) {
       writeHostIdentityFile(paths, identity);
       const ownerUserId = "00000000-0000-4000-8000-000000000001";
       const nowIso = new Date().toISOString();
-      const appVersion = options.appVersion ?? "0.3.16";
+      const appVersion = options.appVersion ?? "0.3.17";
       writeHostEnrollmentFile(paths, {
         version: 1,
         device_id: identity.deviceId,

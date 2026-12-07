@@ -879,6 +879,78 @@ export interface ProviderSwitcherCatalogExtras {
 export const DEFAULT_NEW_AGENT_RUNTIME_MODE: RuntimeMode = "auto";
 
 /**
+ * Canonical human product names for agent engine provider IDs.
+ * Unknown IDs fall back to sanitized raw text rather than hiding a custom provider.
+ */
+export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  codex: "Codex",
+  claudeagent: "Claude Code",
+  claude: "Claude Code",
+  "claude-code": "Claude Code",
+  gemini: "Gemini CLI",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  fx: "fx",
+  kiro: "Kiro",
+  muse: "Muse",
+  pi: "Pi",
+  antigravity: "Antigravity",
+  hermes: "Hermes",
+  openclaw: "OpenClaw",
+});
+
+export function formatProviderDisplayName(providerId: string): string {
+  const cleaned = sanitizeDisplayText(providerId).trim();
+  if (!cleaned) return "";
+  return PROVIDER_DISPLAY_NAMES[cleaned.toLowerCase()] ?? cleaned;
+}
+
+export type ProviderReadinessKind = "ready" | "installed" | "sign_in_needed" | "not_installed";
+
+export interface ProviderReadinessInfo {
+  readonly kind: ProviderReadinessKind;
+  readonly label: string;
+}
+
+export function formatProviderReadiness(input: {
+  readonly installed?: boolean;
+  readonly enabled?: boolean;
+  readonly status?: "ready" | "warning" | "error" | "disabled";
+  readonly authStatus?: "authenticated" | "unauthenticated" | "unknown";
+} | null | undefined): ProviderReadinessInfo | null {
+  if (!input) return null;
+  if (input.installed === false) {
+    return { kind: "not_installed", label: "Not installed" };
+  }
+  if (input.authStatus === "unauthenticated") {
+    return { kind: "sign_in_needed", label: "Sign in needed" };
+  }
+  if (input.status === "ready" && input.authStatus === "authenticated") {
+    return { kind: "ready", label: "Ready" };
+  }
+  if (input.status === "ready") {
+    return { kind: "ready", label: "Ready" };
+  }
+  if (input.installed === true) {
+    return { kind: "installed", label: "Installed" };
+  }
+  return null;
+}
+
+export function formatRuntimeModeDescription(mode: RuntimeMode): string {
+  switch (mode) {
+    case "approval-required":
+      return "Ask before edits and commands";
+    case "auto-accept-edits":
+      return "Approve file edits, ask before commands";
+    case "auto":
+      return "Approve safe edits and checks automatically";
+    case "full-access":
+      return "Run commands with your account permissions";
+  }
+}
+
+/**
  * Default runtime mode for launching a new agent or thread: defaults to `auto`,
  * clamped down to the selected host's live ceiling when that host enforces a
  * stricter policy (such as an older host still set to `approval-required`).
@@ -1068,6 +1140,106 @@ export function isHostDeviceOnline(
   const seenMs = Date.parse(device.lastSeenAt);
   if (!Number.isFinite(seenMs) || !Number.isFinite(nowMs)) return false;
   return nowMs - seenMs <= HOST_ONLINE_MAX_AGE_MS && seenMs <= nowMs + 60_000;
+}
+
+export interface LocalHostRuntimePresence {
+  readonly state: "idle" | "starting" | "running" | "needs_setup" | "stopping" | "stopped" | "error";
+  readonly brokerReady: boolean;
+  readonly engineReady: boolean;
+  readonly relayReady: boolean;
+}
+
+export type HostDevicePresenceKind = "online" | "local_only" | "starting" | "offline";
+
+export interface HostDevicePresence {
+  readonly kind: HostDevicePresenceKind;
+  /** True whenever the host can accept local or remote launch commands now. */
+  readonly reachable: boolean;
+  /** Short status label rendered consistently in Agents and Settings. */
+  readonly label: string;
+  /** Semantic tone for StatusPill / host indicators. */
+  readonly tone: "working" | "needs-you" | "idle";
+  /** Optional concise distinction when local runtime and remote relay diverge. */
+  readonly detail: string | null;
+}
+
+/**
+ * Single source of truth for host connectivity status across Agents and Settings so
+ * This Mac never displays bare "Online" on one screen and "Offline" on another.
+ */
+export function resolveHostDevicePresence(params: {
+  readonly device: HostDeviceDescriptor;
+  readonly nowMs: number;
+  readonly hasLiveAgentBeacon?: boolean;
+  readonly isLocalHost?: boolean;
+  readonly localRuntime?: LocalHostRuntimePresence | null;
+}): HostDevicePresence {
+  const { device, nowMs, hasLiveAgentBeacon = false, isLocalHost = false, localRuntime = null } = params;
+  if (device.revokedAt) {
+    return Object.freeze({
+      kind: "offline",
+      reachable: false,
+      label: "Offline",
+      tone: "idle",
+      detail: null,
+    });
+  }
+  const cloudOnline = isHostDeviceOnline(device, nowMs, hasLiveAgentBeacon);
+  if (isLocalHost && localRuntime) {
+    if (localRuntime.state === "starting") {
+      return Object.freeze({
+        kind: "starting",
+        reachable: false,
+        label: "Starting...",
+        tone: "needs-you",
+        detail: null,
+      });
+    }
+    const localReady =
+      localRuntime.state === "running" && localRuntime.brokerReady && localRuntime.engineReady;
+    if (localReady) {
+      const remoteReady = localRuntime.relayReady || cloudOnline;
+      if (remoteReady) {
+        return Object.freeze({
+          kind: "online",
+          reachable: true,
+          label: "Online",
+          tone: "working",
+          detail: null,
+        });
+      }
+      return Object.freeze({
+        kind: "local_only",
+        reachable: true,
+        label: "Online on this Mac",
+        tone: "working",
+        detail: "Remote relay disconnected",
+      });
+    }
+    return Object.freeze({
+      kind: "offline",
+      reachable: false,
+      label: "Offline",
+      tone: "idle",
+      detail: null,
+    });
+  }
+  if (cloudOnline) {
+    return Object.freeze({
+      kind: "online",
+      reachable: true,
+      label: "Online",
+      tone: "working",
+      detail: null,
+    });
+  }
+  return Object.freeze({
+    kind: "offline",
+    reachable: false,
+    label: "Offline",
+    tone: "idle",
+    detail: null,
+  });
 }
 
 export interface BoundAgentEntry {

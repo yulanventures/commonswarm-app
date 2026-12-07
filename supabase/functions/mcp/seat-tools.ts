@@ -135,14 +135,14 @@ export async function executeSeatList(
       ORDER BY (c.workspace_id = g.home_workspace_id) DESC, lower(w.name), c.workspace_id
       LIMIT ${SEAT_LIST_LIMIT}
     `;
-    const workspaces: SeatListWorkspace[] = workspaceRows.map((row) => ({
+    const workspaces: SeatListWorkspace[] = Array.from(workspaceRows, (row) => ({
       workspace_id: row.workspace_id,
       name: sanitizeDisplayText(row.name, 80),
       is_home: row.is_home === true,
     }));
     const authorizedWorkspaceIds = workspaces.map((row) => row.workspace_id);
 
-    const seats = authorizedWorkspaceIds.length === 0
+    const rawSeats = authorizedWorkspaceIds.length === 0
       ? []
       : await tx<Record<string, unknown>[]>`
           SELECT h.handle, s.name, s.workspace_id, s.principal_id, s.created_at
@@ -161,6 +161,13 @@ export async function executeSeatList(
           ORDER BY s.created_at, s.seat_id
           LIMIT ${SEAT_LIST_LIMIT}
         `;
+    const seats: Record<string, unknown>[] = Array.from(rawSeats, (row) => ({
+      handle: row.handle,
+      name: row.name,
+      workspace_id: row.workspace_id,
+      principal_id: row.principal_id,
+      created_at: row.created_at,
+    }));
 
     const recoverableRows = authorizedWorkspaceIds.length === 0
       ? []
@@ -248,7 +255,8 @@ export async function executeSeatList(
           LIMIT ${SEAT_LIST_LIMIT}
         `;
 
-    const unboundCandidates = recoverableRows
+    const recoverableList = Array.from(recoverableRows);
+    const unboundCandidates = recoverableList
       .filter((row) => row.bound_to_connection !== true)
       .map((row) => ({ principalId: row.principal_id, workspaceId: row.workspace_id }));
     const reclaimVerdicts = unboundCandidates.length > 0
@@ -260,7 +268,7 @@ export async function executeSeatList(
         })
       : new Map();
 
-    const recoverableSeats: RecoverableSeatEntry[] = recoverableRows
+    const recoverableSeats: RecoverableSeatEntry[] = recoverableList
       .filter((row) => {
         if (row.bound_to_connection === true) return true;
         const key = `${row.principal_id.toLowerCase()}:${row.workspace_id.toLowerCase()}`;

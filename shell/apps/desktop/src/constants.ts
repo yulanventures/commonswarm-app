@@ -92,6 +92,7 @@ export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   HOST_STATUS_CHANGED: "commonswarm:event:hostStatusChanged",
   CHECK_UPDATES_REQUESTED: "commonswarm:event:checkUpdatesRequested",
   COPY_DEBUG_LOG_REQUESTED: "commonswarm:event:copyDebugLogRequested",
+  SETUP_LOCAL_HOST_REQUESTED: "commonswarm:event:setupLocalHostRequested",
   UPDATE_STATE_CHANGED: "commonswarm:event:updateStateChanged",
   WINDOW_CHROME_CHANGED: "commonswarm:event:windowChromeChanged",
 } as const);

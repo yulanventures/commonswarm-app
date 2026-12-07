@@ -331,6 +331,7 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   getWindowChrome(): Promise<DesktopIpcResult<DesktopWindowChromeState>>;
   onCheckForUpdatesRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onCopyDebugLogRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
+  onSetupLocalHostRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onUpdateStateChanged(listener: (state: DesktopUpdateState) => void): () => void;
   onWindowChromeChanged(listener: (state: DesktopWindowChromeState) => void): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
@@ -826,6 +827,13 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       };
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED, wrapped);
+    },
+    onSetupLocalHostRequested: (listener) => {
+      const wrapped = (_event: unknown, data: unknown) => {
+        listener(data as { readonly source: string; readonly requestedAt: string });
+      };
+      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED, wrapped);
+      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED, wrapped);
     },
     onUpdateStateChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {

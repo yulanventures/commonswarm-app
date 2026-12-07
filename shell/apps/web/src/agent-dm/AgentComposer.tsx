@@ -32,6 +32,7 @@ import {
 import {
   buildNextModelSelection,
   buildProviderSwitcherCatalog,
+  formatProviderDisplayName,
   sanitizeDisplayText,
   validateOwnerDmImageBytes,
   type InteractionMode,
@@ -119,22 +120,24 @@ const modeLabels: Record<RuntimeMode, string> = {
   "full-access": "Full access",
 };
 
-function SettingMenu<T extends string>({ label, value, options, onSelect }: {
+function SettingMenu<T extends string>({ label, value, options, onSelect, formatOption }: {
   label: string;
   value: T;
   options: readonly T[];
   onSelect: (value: T) => void;
+  formatOption?: (value: T) => string;
 }) {
   if (options.length === 0) return null;
+  const format = formatOption ?? ((option: T) => option);
   return (
     <MenuSub>
       <MenuSubTrigger>
         {label}
-        <span className="ms-auto ps-4 text-muted-foreground">{value}</span>
+        <span className="ms-auto ps-4 text-muted-foreground">{format(value)}</span>
       </MenuSubTrigger>
       <MenuSubPopup>
         <MenuRadioGroup value={value} onValueChange={onSelect}>
-          {options.map((option) => <MenuRadioItem closeOnClick key={option} value={option}>{option}</MenuRadioItem>)}
+          {options.map((option) => <MenuRadioItem closeOnClick key={option} value={option}>{format(option)}</MenuRadioItem>)}
         </MenuRadioGroup>
       </MenuSubPopup>
     </MenuSub>
@@ -258,7 +261,7 @@ export function AgentComposer({
   const providerModels = catalog.modelsByProvider[catalog.activeProvider] ?? [];
 
   const modelLabel = catalog.activeModel && catalog.activeModel !== "default"
-    ? catalog.activeModel : catalog.activeProvider || "Model";
+    ? catalog.activeModel : formatProviderDisplayName(catalog.activeProvider) || "Model";
 
   const isRunning = runState === "working";
   const blank = isBlankWhitespace(draft);
@@ -683,6 +686,7 @@ export function AgentComposer({
                     label="Provider"
                     value={catalog.activeProvider}
                     options={catalog.providers}
+                    formatOption={formatProviderDisplayName}
                     onSelect={(provider) => void applyModelChange({ provider })}
                   />
                   <SettingMenu

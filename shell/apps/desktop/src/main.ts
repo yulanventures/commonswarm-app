@@ -185,6 +185,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
   let requestUpdateCheckInRenderer: (() => void) | null = null;
   let requestCopyDebugLogInRenderer: (() => void) | null = null;
+  let requestSetupLocalHostInRenderer: (() => void) | null = null;
   let refreshDesktopApplicationMenu: (() => void) | null = null;
   const resolvedPlatform = electron.platform ?? process.platform;
   let windowFullScreen = false;
@@ -454,6 +455,15 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
           requestedAt: new Date().toISOString(),
         });
       };
+      requestSetupLocalHostInRenderer = () => {
+        if (win.isDestroyed?.()) return;
+        win.show?.();
+        win.focus();
+        win.webContents.send(DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED, {
+          source: "menu",
+          requestedAt: new Date().toISOString(),
+        });
+      };
 
       let menuHasRuntimeLimit: boolean | null = null;
       refreshDesktopApplicationMenu = () => {
@@ -468,13 +478,31 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
           ...(hasRuntimeLimit
             ? {
                 onConfigureHostRuntimeLimit: async () => {
+                  const status = embeddedHost?.getStatus();
+                  const readyForPolicy =
+                    status?.mode === "embedded" &&
+                    status.state === "running" &&
+                    Boolean(embeddedHost?.getVerifiedOwnerSocketPath()) &&
+                    Boolean(embeddedHost?.getOwnerAuthToken());
+                  if (!readyForPolicy) {
+                    requestSetupLocalHostInRenderer?.();
+                    return;
+                  }
                   if (!electron.dialog.showMessageBox) return;
                   try {
                     await host.configureLocalHostRuntimeLimit();
                   } catch (error) {
+                    const code =
+                      error && typeof error === "object" && "code" in error
+                        ? (error as { readonly code?: unknown }).code
+                        : null;
+                    if (code === "local_host_unavailable") {
+                      requestSetupLocalHostInRenderer?.();
+                      return;
+                    }
                     await electron.dialog.showMessageBox({
                       type: "error",
-                      title: "Local Host Runtime Limit",
+                      title: "This Mac Runtime Limit",
                       message: error instanceof Error ? error.message : "Could not update the local host limit.",
                       buttons: ["OK"],
                     });

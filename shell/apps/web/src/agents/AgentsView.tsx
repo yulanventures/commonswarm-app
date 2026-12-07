@@ -21,7 +21,12 @@ import type {
   HostDeviceDescriptor,
   HostDeviceShellStore,
 } from "../../../../packages/session-client/src/index.ts";
-import { groupAgentsByHostDevice, sanitizeDisplayText } from "../agent-dm/model.ts";
+import {
+  formatProviderDisplayName,
+  groupAgentsByHostDevice,
+  resolveHostDevicePresence,
+  sanitizeDisplayText,
+} from "../agent-dm/model.ts";
 import { LocalProjectsSection, type LocalProjectActions } from "./LocalProjectsSection.tsx";
 import { localHostDiagnostic, type DesktopLocalHostStatusSnapshot } from "./desktop-onboarding.ts";
 import { HostSchedulesSection } from "./HostSchedulesSection.tsx";
@@ -459,7 +464,25 @@ export function AgentsView(props: AgentsViewProps) {
                 const { device, online: lastSeenOnline, sasFingerprint, capabilities, agents: boundAgents } = hostGroup;
                 const isLocal = local?.deviceId === device.deviceId && local.ownerUserId === viewerUserId &&
                   local.deviceGeneration === device.deviceGeneration;
-                const online = isLocal ? !device.revokedAt && Boolean(local?.state === "running" && local.brokerReady && local.engineReady) : lastSeenOnline;
+                const presence = resolveHostDevicePresence({
+                  device,
+                  nowMs: now,
+                  hasLiveAgentBeacon: lastSeenOnline,
+                  isLocalHost: isLocal,
+                  localRuntime: isLocal && local
+                    ? {
+                        state: local.state,
+                        brokerReady: local.brokerReady,
+                        engineReady: local.engineReady,
+                        relayReady: local.relayReady,
+                      }
+                    : null,
+                });
+                const online = presence.reachable;
+                const pendingCount = pendingLaunchesByDevice?.[device.deviceId.toLowerCase()] ?? 0;
+                const showCardLaunchButton = Boolean(
+                  hasLocalControlKey && onLaunchAgentOnHost && (!isLocal || pendingCount > 0),
+                );
                 const shownProviders = capabilities.providers.slice(0, 4);
                 const extraProviders = capabilities.providers.length - shownProviders.length;
                 return (
@@ -468,6 +491,7 @@ export function AgentsView(props: AgentsViewProps) {
                     data-slot="host-device-group"
                     data-device-id={device.deviceId}
                     data-online={online ? "true" : "false"}
+                    data-host-presence={presence.kind}
                     aria-label={sanitizeDisplayText(device.label)}
                   >
                     <h3 data-slot="host-device-head">
@@ -482,7 +506,7 @@ export function AgentsView(props: AgentsViewProps) {
                       ) : null}
                       {shownProviders.map((provider) => (
                         <span key={provider} data-slot="host-device-badge">
-                          {provider}
+                          {formatProviderDisplayName(provider)}
                         </span>
                       ))}
                       {extraProviders > 0 ? (
@@ -507,18 +531,16 @@ export function AgentsView(props: AgentsViewProps) {
                           {!hasLocalControlKey ? "Pair" : "Pin SAS"}
                         </Button>
                       ) : null}
-                      {hasLocalControlKey && onLaunchAgentOnHost ? (
+                      {showCardLaunchButton ? (
                         <Button
                           tone="secondary"
                           size="xs"
                           type="button"
-                          disabled={!online && !(pendingLaunchesByDevice?.[device.deviceId.toLowerCase()] ?? 0)}
+                          disabled={!online && !pendingCount}
                           data-host-new-agent={device.deviceId.toLowerCase()}
-                          onClick={() => onLaunchAgentOnHost(device.deviceId)}
+                          onClick={() => onLaunchAgentOnHost!(device.deviceId)}
                         >
-                          {(pendingLaunchesByDevice?.[device.deviceId.toLowerCase()] ?? 0) > 0
-                            ? `Pending (${pendingLaunchesByDevice![device.deviceId.toLowerCase()]})`
-                            : "New agent"}
+                          {pendingCount > 0 ? `Pending (${pendingCount})` : "New agent"}
                         </Button>
                       ) : null}
                       {onAddAcpAgent ? (
@@ -532,8 +554,13 @@ export function AgentsView(props: AgentsViewProps) {
                           Add Hermes / OpenClaw
                         </Button>
                       ) : null}
-                      <span data-slot="host-device-state" data-online={online ? "true" : "false"}>
-                        {online ? "Online" : "Offline"}
+                      <span
+                        data-slot="host-device-state"
+                        data-online={online ? "true" : "false"}
+                        data-host-presence={presence.kind}
+                        title={presence.detail ?? undefined}
+                      >
+                        {presence.detail ? `${presence.label} (${presence.detail})` : presence.label}
                       </span>
                     </h3>
                     {boundAgents.length > 0 ? (

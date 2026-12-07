@@ -62,6 +62,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "onLocalHostStatusChanged",
   "onProjectProviders",
   "onSessionEvent",
+  "onSetupLocalHostRequested",
   "onStateChanged",
   "onUpdateStateChanged",
   "onWindowChromeChanged",

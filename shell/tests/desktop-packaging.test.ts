@@ -120,6 +120,7 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
     STATE_CHANGED_EVENT: string;
     CHECK_UPDATES_REQUESTED_EVENT: string;
     COPY_DEBUG_LOG_REQUESTED_EVENT: string;
+    SETUP_LOCAL_HOST_REQUESTED_EVENT: string;
     UPDATE_STATE_CHANGED_EVENT: string;
     buildBridge: (ipc: unknown) => Record<string, unknown>;
   };
@@ -127,6 +128,7 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
   assert.equal(cjsPreload.STATE_CHANGED_EVENT, DESKTOP_EVENT_CHANNELS.STATE_CHANGED);
   assert.equal(cjsPreload.CHECK_UPDATES_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED);
   assert.equal(cjsPreload.COPY_DEBUG_LOG_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED);
+  assert.equal(cjsPreload.SETUP_LOCAL_HOST_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED);
   assert.equal(cjsPreload.UPDATE_STATE_CHANGED_EVENT, DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED);
   const tsMethods = Object.keys(
     createDesktopPreloadApi({

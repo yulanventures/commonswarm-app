@@ -39,6 +39,7 @@ import { resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "../chat/
 import { ImageLightbox } from "../chat/ImageLightbox.tsx";
 import { ScopeBadge } from "../components/ScopeBadge.tsx";
 import { Button, Input } from "../kit/index.ts";
+import { copySanitizedDebugLog, recordRendererError } from "../lib/debug-log.ts";
 import { StageNotice } from "../shell/AuthScreen.tsx";
 
 export type LoadWorkspaceFileBlob = (
@@ -100,6 +101,12 @@ interface PreviewState {
   readonly media: AttachmentMediaResult;
 }
 
+interface FileRowErrorState {
+  readonly action: "download" | "preview" | "remove";
+  readonly message: string;
+  readonly retryable: boolean;
+}
+
 /**
  * Workspace files surface built on style.md tokens and kit primitives.
  *
@@ -140,8 +147,27 @@ export function FilesView({
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [confirmingFileId, setConfirmingFileId] = useState<string | null>(null);
   const [removingFileId, setRemovingFileId] = useState<string | null>(null);
-  const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({});
+  const [rowErrors, setRowErrors] = useState<Readonly<Record<string, FileRowErrorState>>>({});
+  const [copiedDebugKey, setCopiedDebugKey] = useState<string | null>(null);
+  const copyDebugTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [, setClockTick] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      if (copyDebugTimerRef.current) clearTimeout(copyDebugTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyDebugLog = useCallback(async (key: string) => {
+    const res = await copySanitizedDebugLog();
+    if (!res.copied) return;
+    setCopiedDebugKey(key);
+    if (copyDebugTimerRef.current) clearTimeout(copyDebugTimerRef.current);
+    copyDebugTimerRef.current = setTimeout(() => {
+      setCopiedDebugKey((current) => (current === key ? null : current));
+      copyDebugTimerRef.current = null;
+    }, 2_000);
+  }, []);
 
   const uploading = uploadStatus !== null;
 
@@ -247,15 +273,15 @@ export function FilesView({
   );
   const now = Date.now();
 
-  const setRowError = useCallback((fileId: string, message: string | null) => {
+  const setRowError = useCallback((fileId: string, nextError: FileRowErrorState | null) => {
     setRowErrors((current) => {
-      if (message === null) {
+      if (nextError === null) {
         if (!(fileId in current)) return current;
         const next = { ...current };
         delete next[fileId];
         return next;
       }
-      return { ...current, [fileId]: message };
+      return { ...current, [fileId]: nextError };
     });
   }, []);
 
@@ -266,6 +292,7 @@ export function FilesView({
     try {
       await onRefresh();
     } catch (error) {
+      recordRendererError("storage", "refresh_files", error);
       setBannerError(fileActionErrorMessage(error, "refresh"));
     } finally {
       setRefreshing(false);
@@ -286,6 +313,7 @@ export function FilesView({
         setBannerError(result.message);
       }
     } catch (error) {
+      recordRendererError("storage", "upload_storage", error);
       setBannerError(fileActionErrorMessage(error, "upload"));
     } finally {
       setUploadStatus(null);
@@ -308,7 +336,12 @@ export function FilesView({
     } catch (error) {
       const name = error instanceof Error ? error.name : "";
       if (name !== "StaleContextError" && name !== "AbortError") {
-        setRowError(file.fileId, fileActionErrorMessage(error, "download"));
+        recordRendererError("storage", "download_storage", error);
+        setRowError(file.fileId, {
+          action: "download",
+          message: fileActionErrorMessage(error, "download"),
+          retryable: true,
+        });
       }
     } finally {
       setDownloadingIds((current) => {
@@ -352,7 +385,12 @@ export function FilesView({
       if (controller.signal.aborted || reqId !== previewReqIdRef.current) return;
       const name = error instanceof Error ? error.name : "";
       if (name !== "StaleContextError" && name !== "AbortError") {
-        setRowError(file.fileId, fileActionErrorMessage(error, "preview"));
+        recordRendererError("storage", "preview_storage", error);
+        setRowError(file.fileId, {
+          action: "preview",
+          message: fileActionErrorMessage(error, "preview"),
+          retryable: true,
+        });
       }
     } finally {
       if (reqId === previewReqIdRef.current) {
@@ -379,13 +417,18 @@ export function FilesView({
         requestAnimationFrame(() => pageRef.current?.focus());
       } else if (result.status === "refused") {
         setConfirmingFileId(null);
-        setRowError(file.fileId, result.message);
+        setRowError(file.fileId, { action: "remove", message: result.message, retryable: false });
       } else {
         setConfirmingFileId(null);
       }
     } catch (error) {
       setConfirmingFileId(null);
-      setRowError(file.fileId, fileActionErrorMessage(error, "remove"));
+      recordRendererError("storage", "remove_file", error);
+      setRowError(file.fileId, {
+        action: "remove",
+        message: fileActionErrorMessage(error, "remove"),
+        retryable: false,
+      });
     } finally {
       setRemovingFileId(null);
     }
@@ -412,15 +455,26 @@ export function FilesView({
       >
         <span>{bannerError ?? uploadStatus}</span>
         {bannerError ? (
-          <Button
-            tone="quiet"
-            size="xs"
-            iconOnly
-            aria-label="Dismiss error"
-            onClick={() => setBannerError(null)}
-          >
-            <XIcon className="size-3.5" aria-hidden="true" />
-          </Button>
+          <div data-slot="files-feedback-actions">
+            <Button
+              tone="quiet"
+              size="xs"
+              type="button"
+              data-files-banner-copy-debug-log=""
+              onClick={() => void handleCopyDebugLog("banner")}
+            >
+              {copiedDebugKey === "banner" ? "Copied" : "Copy debug log"}
+            </Button>
+            <Button
+              tone="quiet"
+              size="xs"
+              iconOnly
+              aria-label="Dismiss error"
+              onClick={() => setBannerError(null)}
+            >
+              <XIcon className="size-3.5" aria-hidden="true" />
+            </Button>
+          </div>
         ) : null}
       </div>
     ) : null;
@@ -694,9 +748,38 @@ export function FilesView({
                     ) : null}
 
                     {rowError ? (
-                      <p role="alert" data-slot="file-row-error">
-                        {rowError}
-                      </p>
+                      <div role="alert" data-slot="file-row-error" data-file-error-action={rowError.action}>
+                        <span>{rowError.message}</span>
+                        <div data-slot="file-row-error-actions">
+                          {rowError.retryable ? (
+                            <Button
+                              tone="secondary"
+                              size="xs"
+                              type="button"
+                              disabled={isDownloading || isPreviewing || isRemoving}
+                              data-file-error-retry={file.fileId}
+                              onClick={() => {
+                                if (rowError.action === "preview") {
+                                  void handlePreview(file);
+                                } else {
+                                  void handleDownload(file);
+                                }
+                              }}
+                            >
+                              Retry
+                            </Button>
+                          ) : null}
+                          <Button
+                            tone="quiet"
+                            size="xs"
+                            type="button"
+                            data-file-error-copy-debug-log={file.fileId}
+                            onClick={() => void handleCopyDebugLog(file.fileId)}
+                          >
+                            {copiedDebugKey === file.fileId ? "Copied" : "Copy debug log"}
+                          </Button>
+                        </div>
+                      </div>
                     ) : null}
                   </li>
                 );

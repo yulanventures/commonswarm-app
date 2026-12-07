@@ -42,8 +42,11 @@ import {
 import { isRuntimeModePolicyError } from "../agents/desktop-onboarding.ts";
 import {
   buildProviderSwitcherCatalog,
+  formatProviderDisplayName,
+  formatRuntimeModeDescription,
   resolveDefaultLaunchRuntimeMode,
   sanitizeDisplayText,
+  type ProviderReadinessInfo,
 } from "./model.ts";
 
 export { isRuntimeModePolicyError };
@@ -91,6 +94,8 @@ export interface LaunchHostThreadDialogProps {
   readonly localHostMaxRuntimeMode?: RuntimeMode | null;
   /** Opens the trusted native OS dialog to change the local embedded host runtime limit. */
   readonly onConfigureLocalHostRuntimeLimit?: () => Promise<RuntimeMode | null>;
+  /** Optional provider readiness map keyed by lowercase provider id (e.g. `codex`, `claudeagent`). */
+  readonly providerReadinessById?: Readonly<Record<string, ProviderReadinessInfo>>;
 }
 
 export function LaunchHostThreadDialog({
@@ -115,6 +120,7 @@ export function LaunchHostThreadDialog({
   onCleanupPendingLaunch,
   localHostMaxRuntimeMode = null,
   onConfigureLocalHostRuntimeLimit,
+  providerReadinessById = {},
 }: LaunchHostThreadDialogProps) {
   const [picked, setPicked] = useState<HostProjectSummary | null>(null);
   const [picking, setPicking] = useState(false);
@@ -393,9 +399,12 @@ export function LaunchHostThreadDialog({
           : { type: "root" as const };
 
       if (bindAsAgent && onLaunchAndBindAgent) {
+        const selectableChannelIds = new Set(
+          channels.filter((channel) => !channel.isGeneral).map((channel) => channel.channelId),
+        );
         await onLaunchAndBindAgent({
           agentName: agentName.trim(),
-          channelIds: channelIds.filter((id) => channels.some((channel) => channel.channelId === id)),
+          channelIds: channelIds.filter((id) => selectableChannelIds.has(id)),
           projectId,
           cwd: selectedProject?.workspaceRoot?.trim() || null,
           workspaceStrategy,
@@ -703,14 +712,24 @@ export function LaunchHostThreadDialog({
                           }}
                         >
                           <SelectTrigger aria-label="Provider" size="sm">
-                            <SelectValue>{provider}</SelectValue>
+                            <SelectValue>{formatProviderDisplayName(provider)}</SelectValue>
                           </SelectTrigger>
                           <SelectPopup>
-                            {catalog.providers.map((p) => (
-                              <SelectItem key={p} value={p}>
-                                <PickerRowContent title={p} />
-                              </SelectItem>
-                            ))}
+                            {catalog.providers.map((p) => {
+                              const readiness = providerReadinessById[p.trim().toLowerCase()] ?? null;
+                              return (
+                                <SelectItem key={p} value={p}>
+                                  <PickerRowContent
+                                    title={formatProviderDisplayName(p)}
+                                    description={
+                                      readiness ? (
+                                        <span className="text-xs text-muted-foreground">{readiness.label}</span>
+                                      ) : undefined
+                                    }
+                                  />
+                                </SelectItem>
+                              );
+                            })}
                           </SelectPopup>
                         </Select>
                       </div>
@@ -743,7 +762,7 @@ export function LaunchHostThreadDialog({
                     ) : null}
 
                     <div data-slot="host-launch-field">
-                      <span>Permissions</span>
+                      <span>Agent permission</span>
                       <Select
                         value={runtimeMode}
                         disabled={busy}
@@ -754,7 +773,7 @@ export function LaunchHostThreadDialog({
                           setRuntimeMode(nextMode as RuntimeMode);
                         }}
                       >
-                        <SelectTrigger aria-label="Runtime mode" size="sm" data-launch-runtime-mode="">
+                        <SelectTrigger aria-label="Agent permission" size="sm" data-launch-runtime-mode="">
                           <SelectValue>{formatRuntimeModeLabel(runtimeMode)}</SelectValue>
                         </SelectTrigger>
                         <SelectPopup>
@@ -762,14 +781,15 @@ export function LaunchHostThreadDialog({
                             const aboveLimit = Boolean(
                               localHostMaxRuntimeMode && isRuntimeModeAboveLimit(mode, localHostMaxRuntimeMode),
                             );
+                            const modeDesc = formatRuntimeModeDescription(mode);
                             return (
                               <SelectItem key={mode} value={mode}>
                                 <PickerRowContent
                                   title={formatRuntimeModeLabel(mode)}
                                   description={
-                                    aboveLimit ? (
-                                      <span className="text-xs text-muted-foreground">Above host limit</span>
-                                    ) : undefined
+                                    <span className="text-xs text-muted-foreground">
+                                      {aboveLimit ? `Above This Mac maximum (${modeDesc})` : modeDesc}
+                                    </span>
                                   }
                                 />
                               </SelectItem>
@@ -784,7 +804,7 @@ export function LaunchHostThreadDialog({
                     exceedsLocalLimit ? (
                       <div data-slot="host-launch-limit-notice" role="status">
                         <span>
-                          This Mac allows up to {formatRuntimeModeLabel(localHostMaxRuntimeMode)}.
+                          This Mac maximum is {formatRuntimeModeLabel(localHostMaxRuntimeMode)}.
                         </span>
                         <Button
                           size="xs"
@@ -794,12 +814,12 @@ export function LaunchHostThreadDialog({
                           data-launch-change-host-limit=""
                           onClick={() => void handleConfigureHostLimit()}
                         >
-                          {configuringLimit ? "Opening…" : "Change host limit…"}
+                          {configuringLimit ? "Opening…" : "Change Mac limit…"}
                         </Button>
                       </div>
                     ) : (
                       <div data-slot="host-launch-limit-row">
-                        <span>Host limit: {formatRuntimeModeLabel(localHostMaxRuntimeMode)}</span>
+                        <span>This Mac maximum: {formatRuntimeModeLabel(localHostMaxRuntimeMode)}</span>
                         <Button
                           size="xs"
                           tone="quiet"
@@ -808,22 +828,22 @@ export function LaunchHostThreadDialog({
                           data-launch-change-host-limit=""
                           onClick={() => void handleConfigureHostLimit()}
                         >
-                          {configuringLimit ? "Opening…" : "Change host limit…"}
+                          {configuringLimit ? "Opening…" : "Change Mac limit…"}
                         </Button>
                       </div>
                     )
                   ) : null}
 
                   {bindAsAgent ? (
-                    <fieldset data-slot="host-launch-repos">
-                      <legend data-slot="host-launch-repos-legend">Channels</legend>
-                      <label data-slot="host-launch-checkbox">
-                        <input type="checkbox" checked disabled /> #general
-                      </label>
+                    <fieldset data-slot="host-launch-repos" data-launch-channels="">
+                      <legend data-slot="host-launch-repos-legend">
+                        {channelIds.length === 0 ? "Channels (optional): Private (only you)" : `Channels (optional): ${channelIds.length} selected`}
+                      </legend>
                       {channels.filter((channel) => !channel.isGeneral).map((channel) => (
                         <label data-slot="host-launch-checkbox" key={channel.channelId}>
                           <input
                             type="checkbox"
+                            data-launch-channel={channel.slug}
                             checked={channelIds.includes(channel.channelId)}
                             disabled={busy}
                             onChange={(event) => {
@@ -999,7 +1019,7 @@ export function LaunchHostThreadDialog({
                     data-launch-error-change-host-limit=""
                     onClick={() => void handleConfigureHostLimit()}
                   >
-                    {configuringLimit ? "Opening…" : "Change host limit…"}
+                    {configuringLimit ? "Opening…" : "Change Mac limit…"}
                   </Button>
                 </div>
               ) : (

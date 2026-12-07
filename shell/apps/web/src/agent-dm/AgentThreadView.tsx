@@ -106,6 +106,7 @@ import {
   drainClientOfflineQueue,
   extractAgentThreadDetails,
   formatHostThreadKindBadge,
+  formatProviderDisplayName,
   mergeOfflineQueuedTurns,
   projectToolActivitiesToWorkLog,
   readAgentInspectorTab,
@@ -1396,7 +1397,7 @@ export function AgentThreadView({
                 data-agent-header-model=""
                 onClick={() => selectInspectorTab("details")}
               >
-                {sanitizeDisplayText(state.modelSelection.provider)} /{" "}
+                {formatProviderDisplayName(state.modelSelection.provider)} /{" "}
                 {sanitizeDisplayText(state.modelSelection.model)}
               </button>
             ) : null}

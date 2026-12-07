@@ -104,6 +104,9 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
   }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
   configureLocalHostRuntimeLimit?(): Promise<DesktopOnboardingIpcResult<ConfigureLocalHostRuntimeLimitResult>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatusSnapshot) => void): () => void;
+  onSetupLocalHostRequested?(
+    listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
+  ): () => void;
   enableLocalProvider?(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopOnboardingIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<
     DesktopOnboardingIpcResult<{ readonly providers: readonly DetectedLocalProviderInfo[] }>

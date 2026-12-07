@@ -99,6 +99,25 @@ export function sqlSeatTool(tool: string, use: "command" | "read"): string {
   return tool;
 }
 
+/**
+ * Maps a capability binding to the narrow SQL tool category accepted by
+ * `swarm.resolve_hosted_mcp_connection_context` (`claim_hosted_seat`, `whoami`, `members`, `check`).
+ * Derives hosted-seat read tool categories from `HOSTED_SEAT_READ_TOOLS` + `sqlSeatTool` so new
+ * read tools (such as `asks_open`) cannot drift from connection-context resolution, while
+ * non-`check` command tools fail closed.
+ */
+export function sqlConnectionContextTool(
+  kind: "hosted_grant" | "hosted_seat",
+  tool: HostedGrantTool | HostedSeatTool,
+): string {
+  if (kind !== "hosted_seat") return tool;
+  if (tool === "check") return "check";
+  if ((HOSTED_SEAT_READ_TOOLS as readonly string[]).includes(tool)) {
+    return sqlSeatTool(tool, "read");
+  }
+  return tool;
+}
+
 async function providerActive(binding: GrantBinding | SeatBinding): Promise<boolean> {
   const status = await binding.providerStatus(binding.providerGrantId);
   return status.active === true;
@@ -321,10 +340,7 @@ export async function resolveHostedConnectionContext(
       const rows = await scope<{ context: HostedConnectionContext | null }[]>`
         SELECT swarm.resolve_hosted_mcp_connection_context(
           ${binding.grantId}::uuid, ${binding.providerGrantId},
-          ${binding.kind === "hosted_seat" && (binding.tool === "file_ls" || binding.tool === "roster" ||
-            binding.tool === "channel_ls" || binding.tool === "channel_read" ||
-            binding.tool === "conversations" || binding.tool === "conversation_read" ||
-            binding.tool === "memory_search" || binding.tool === "memory_get") ? "members" : binding.tool},
+          ${sqlConnectionContextTool(binding.kind, binding.tool)},
           ${authorized.workspace_id}::uuid, ${seat?.handle ?? null}
         ) AS context
       `;

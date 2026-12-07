@@ -155,11 +155,14 @@ test("runtime-limit labels, dialog formatting, and policy error detection", () =
   assert.equal(isRuntimeModeAboveLimit("auto", "full-access"), false);
 
   const dialogOpts = formatRuntimeLimitDialogOptions("approval-required");
-  assert.equal(dialogOpts.title, "Local Host Runtime Limit");
-  assert.match(dialogOpts.detail, /Current limit: Ask permission\./);
+  assert.equal(dialogOpts.title, "This Mac Runtime Limit");
+  assert.match(dialogOpts.message, /Choose the highest permission level agents on this Mac can use/);
+  assert.match(dialogOpts.detail, /This Mac maximum \(current\): Ask permission\./);
+  assert.match(dialogOpts.detail, /Ask permission \(Current\):/);
+  assert.match(dialogOpts.detail, /Auto: /);
   assert.deepEqual(dialogOpts.buttons, [
     "Cancel",
-    "Ask permission",
+    "Ask permission (Current)",
     "Auto-accept edits",
     "Auto",
     "Full access",
@@ -310,6 +313,60 @@ test("desktop menu: resolves CommonSwarm app name and refreshes Local Host Runti
   assert.ok(limitMenuItem?.click, "embedded host must wire CommonSwarm > Local Host Runtime Limit…");
   await limitMenuItem.click();
   assert.equal(embeddedDialogCalls.length, 1, "menu click must open native dialog or error dialog");
+
+  // When embedded host is unenrolled (needs_setup), clicking Local Host Runtime Limit… routes
+  // straight to "Set up this Mac" in the renderer instead of showing a dead-end error box.
+  const unenrolledTemplates: Array<readonly { label?: string; submenu?: readonly { label?: string; click?: () => void }[] }[]> = [];
+  const unenrolledUserDataDir = mkdtempSync(join(tmpdir(), "cs-runtime-limit-menu-setup-"));
+  t.after(() => rmSync(unenrolledUserDataDir, { recursive: true, force: true }));
+  const unenrolledFake = createFakeEmbeddedHost({ mode: "embedded", state: "needs_setup" });
+  const unenrolledDialogCalls: unknown[] = [];
+  const pushedEvents: Array<{ channel: string; payload: unknown }> = [];
+  await startDesktopApplication({
+    electron: {
+      ...electron,
+      app: { ...electron.app, getPath: () => unenrolledUserDataDir },
+      menu: {
+        buildFromTemplate: (template) => template,
+        setApplicationMenu: (menu) => {
+          unenrolledTemplates.push(menu as typeof unenrolledTemplates[number]);
+        },
+      },
+      dialog: {
+        showSaveDialog: async () => ({ canceled: true }),
+        showMessageBox: async (opts) => {
+          unenrolledDialogCalls.push(opts);
+          return { response: 0 };
+        },
+      },
+      createBrowserWindow: () => ({
+        webContents: {
+          mainFrame,
+          on: () => {},
+          setWindowOpenHandler: () => {},
+          send: (channel: string, payload: unknown) => {
+            pushedEvents.push({ channel, payload });
+          },
+        },
+        loadURL: async () => {},
+        focus: () => {},
+      }),
+    },
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    preloadPath: join(SHELL_ROOT, "apps/desktop/src/preload-entry.cjs"),
+    embeddedHost: unenrolledFake,
+    disableAutoUpdate: true,
+  });
+  const unenrolledLimitItem = unenrolledTemplates[0]?.[0]?.submenu?.find(
+    (item) => item.label === "Local Host Runtime Limit…",
+  );
+  assert.ok(unenrolledLimitItem?.click);
+  await unenrolledLimitItem.click();
+  assert.equal(unenrolledDialogCalls.length, 0, "unenrolled menu click must not show a dead-end error dialog");
+  assert.ok(
+    pushedEvents.some((ev) => ev.channel === "commonswarm:event:setupLocalHostRequested"),
+    "unenrolled menu click must route renderer straight to Set up this Mac",
+  );
 });
 
 test("HOST_CONFIGURE_RUNTIME_LIMIT: parameterless IPC rejects payloads, enforces native OS dialog, coalesces concurrent calls, and updates HOST_GET_STATUS", async (t) => {
@@ -817,10 +874,11 @@ test("New agent dialog default runtime mode, Advanced declutter, and SettingsVie
   assert.match(launchInsideAdvanced, /data-launch-strategy=""/);
   assert.match(launchInsideAdvanced, /aria-label="Thread title"/);
 
-  // 3. SettingsView declutter:
-  //    - Up top: Appearance, Accounts, Computers/Hosts, Connectors, Version
-  //    - Collapsed-by-default Advanced disclosure (`useState(false)`) holds Local host runtime limit,
-  //      ProjectProviderSection, DesktopPermissionsSection, and Open Source Notices
+  // 3. SettingsView layout:
+  //    - Up top: Workspace settings, Appearance, Accounts, unified This Mac (status + limit + Providers),
+  //      Hosts, Connectors, Version
+  //    - Collapsed-by-default Advanced disclosure (`useState(false)`) holds Control keys,
+  //      DesktopPermissionsSection, Diagnostics, and Open Source Notices
   //    - Hardened single-account fallback guard at click time when onSignOutAccount is omitted
   const settingsViewSrc = readFileSync(
     join(SHELL_ROOT, "apps/web/src/settings/SettingsView.tsx"),
@@ -841,18 +899,19 @@ test("New agent dialog default runtime mode, Advanced declutter, and SettingsVie
   const settingsBeforeAdvanced = settingsViewSrc.slice(0, settingsAdvancedStart);
   const settingsInsideAdvanced = settingsViewSrc.slice(settingsAdvancedStart, settingsAdvancedEnd);
 
+  assert.match(settingsBeforeAdvanced, /aria-label="Workspace settings"/);
   assert.match(settingsBeforeAdvanced, /aria-label="Appearance"/);
   assert.match(settingsBeforeAdvanced, /aria-label="Accounts"/);
-  assert.match(settingsBeforeAdvanced, /<HostPairingSection\b/);
+  assert.match(settingsBeforeAdvanced, /aria-label="This Mac"/);
+  assert.match(settingsBeforeAdvanced, /data-settings-change-host-limit=""/);
+  assert.match(settingsBeforeAdvanced, /<ProjectProviderSection\b/);
+  assert.match(settingsBeforeAdvanced, /<HostPairingSection pairing=\{hostPairing\} section="hosts"/);
   assert.match(settingsBeforeAdvanced, /<ConnectorsSection\b/);
   assert.match(settingsBeforeAdvanced, /aria-label="Version and updates"/);
-  assert.doesNotMatch(settingsBeforeAdvanced, /<ProjectProviderSection\b/);
   assert.doesNotMatch(settingsBeforeAdvanced, /<DesktopPermissionsSection\b/);
-  assert.doesNotMatch(settingsBeforeAdvanced, /data-settings-change-host-limit=""/);
   assert.doesNotMatch(settingsBeforeAdvanced, /Open Source Notices/);
 
-  assert.match(settingsInsideAdvanced, /data-settings-change-host-limit=""/);
-  assert.match(settingsInsideAdvanced, /<ProjectProviderSection\b/);
+  assert.match(settingsInsideAdvanced, /<HostPairingSection pairing=\{hostPairing\} section="control-keys"/);
   assert.match(settingsInsideAdvanced, /<DesktopPermissionsSection\b/);
   assert.match(settingsInsideAdvanced, /Open Source Notices/);
 });

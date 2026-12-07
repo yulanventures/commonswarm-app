@@ -143,6 +143,9 @@ export interface DesktopShellBridge {
   onCopyDebugLogRequested?(
     listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
   ): () => void;
+  onSetupLocalHostRequested?(
+    listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
+  ): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
 }
 

@@ -525,16 +525,35 @@ export function fileActionErrorMessage(error: unknown, action: WorkspaceFileActi
       ? "You don't have permission to remove this file."
       : "You don't have permission for that file.";
   }
+
+  const errName = error instanceof Error ? error.name : "";
+  const redactedReason =
+    code === "request_timeout" || status === 408 || errName === "CloudRequestTimeoutError"
+      ? "request timed out"
+      : code === "auth_expired" || status === 401 || errName === "CloudAuthExpiredError"
+        ? "sign in again"
+        : code === "network_error" || error instanceof TypeError
+          ? "connection failed"
+          : code === "storage_download_failed" || code === "storage_upload_failed"
+            ? status >= 400 && status <= 599
+              ? `storage HTTP ${status}`
+              : "storage transfer failed"
+            : status >= 500 && status <= 599
+              ? `server HTTP ${status}`
+              : status >= 400 && status <= 499
+                ? `HTTP ${status}`
+                : null;
+
   switch (action) {
     case "upload":
-      return "File upload failed.";
+      return redactedReason ? `File upload failed (${redactedReason}).` : "File upload failed.";
     case "download":
-      return "Download failed.";
+      return redactedReason ? `Download failed (${redactedReason}).` : "Download failed.";
     case "preview":
-      return "Preview could not load.";
+      return redactedReason ? `Preview could not load (${redactedReason}).` : "Preview could not load.";
     case "remove":
-      return "Could not remove that file.";
+      return redactedReason ? `Could not remove that file (${redactedReason}).` : "Could not remove that file.";
     case "refresh":
-      return "Files did not refresh.";
+      return redactedReason ? `Files did not refresh (${redactedReason}).` : "Files did not refresh.";
   }
 }

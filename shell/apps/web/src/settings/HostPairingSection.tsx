@@ -16,7 +16,11 @@ import {
   type RevokeClientControlKeyResult,
   type RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
-import { isHostDeviceOnline, sanitizeDisplayText } from "../agent-dm/model.ts";
+import {
+  resolveHostDevicePresence,
+  sanitizeDisplayText,
+  type LocalHostRuntimePresence,
+} from "../agent-dm/model.ts";
 import { Button, Input, StatusPill } from "../kit/index.ts";
 
 export interface LocalHostPairingControls {
@@ -26,6 +30,7 @@ export interface LocalHostPairingControls {
   readonly identitySasFingerprint: string;
   readonly approvedControlKeyIds: readonly string[];
   readonly maxRuntimeMode?: RuntimeMode | null;
+  readonly localRuntime?: LocalHostRuntimePresence | null;
   readonly onApproveKeyOnLocalHost: (key: CloudOwnerControlKeyDescriptor) => Promise<void>;
   readonly onConfigureRuntimeLimit?: () => Promise<RuntimeMode | null>;
 }
@@ -54,7 +59,13 @@ type KeyConfirmAction =
   | { readonly kind: "rotate" }
   | { readonly kind: "revoke"; readonly keyId: string; readonly label: string };
 
-export function HostPairingSection({ pairing }: { readonly pairing: HostPairingControls }) {
+export function HostPairingSection({
+  pairing,
+  section = "all",
+}: {
+  readonly pairing: HostPairingControls;
+  readonly section?: "all" | "hosts" | "control-keys";
+}) {
   const {
     defaultLabel,
     localControlKey,
@@ -252,8 +263,12 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
   const localHostDeviceIdLower = localHostPairing?.deviceId.toLowerCase() ?? null;
   const nowMs = Date.now();
 
+  const showControlKeys = section === "all" || section === "control-keys";
+  const showHosts = section === "all" || section === "hosts";
+
   return (
     <>
+      {showControlKeys ? (
       <section data-slot="settings-section" aria-label="Control keys">
         <div data-slot="settings-section-head">
           <h3 data-slot="settings-heading">
@@ -625,7 +640,9 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
           </ul>
         ) : null}
       </section>
+      ) : null}
 
+      {showHosts ? (
       <section data-slot="settings-section" aria-label="Enrolled hosts">
         <div data-slot="settings-section-head">
           <h3 data-slot="settings-heading">
@@ -645,7 +662,12 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
               const pinnedSas = pinnedHostFingerprints[idLower] ?? null;
               const isLocalHost = localHostDeviceIdLower !== null && idLower === localHostDeviceIdLower;
               const localHostSas = isLocalHost ? localHostPairing?.identitySasFingerprint ?? null : null;
-              const online = isHostDeviceOnline(device, nowMs);
+              const presence = resolveHostDevicePresence({
+                device,
+                nowMs,
+                isLocalHost,
+                localRuntime: isLocalHost ? localHostPairing?.localRuntime ?? null : null,
+              });
               const isPinning = pinningDeviceId === idLower;
 
               return (
@@ -653,6 +675,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                   key={device.deviceId}
                   data-slot="account-row"
                   data-host-device-id={idLower}
+                  data-host-presence={presence.kind}
                   data-pinned={pinnedSas ? "true" : "false"}
                   data-confirming={isPinning ? "" : undefined}
                 >
@@ -666,19 +689,24 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                       <div data-slot="account-head">
                         <span data-slot="account-label">{sanitizeDisplayText(device.label)}</span>
                         {isLocalHost ? <StatusPill tone="working">This Mac</StatusPill> : null}
-                        <StatusPill tone={online ? "working" : "idle"}>
-                          {online ? "Online" : "Offline"}
+                        <StatusPill tone={presence.tone}>
+                          {presence.label}
                         </StatusPill>
                         {pinnedSas ? (
                           <StatusPill tone="brand">Pinned</StatusPill>
                         ) : null}
                       </div>
+                      {presence.detail ? (
+                        <span data-slot="account-meta" data-host-presence-detail={idLower}>
+                          {presence.detail}
+                        </span>
+                      ) : null}
                       <span data-slot="account-meta" data-host-sas={idLower}>
                         {localHostSas ?? pinnedSas ?? device.deviceId}
                       </span>
                       {isLocalHost && localHostPairing?.maxRuntimeMode ? (
                         <span data-slot="account-meta" data-host-runtime-limit={idLower}>
-                          Runtime limit: {formatRuntimeModeLabel(localHostPairing.maxRuntimeMode)}
+                          This Mac limit: {formatRuntimeModeLabel(localHostPairing.maxRuntimeMode)}
                         </span>
                       ) : null}
                     </div>
@@ -694,7 +722,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                         data-host-change-runtime-limit={idLower}
                         onClick={() => void handleConfigureLocalHostRuntimeLimit()}
                       >
-                        {busyKey === "runtime-limit" ? "Opening…" : "Change host limit…"}
+                        {busyKey === "runtime-limit" ? "Opening…" : "Change Mac limit…"}
                       </Button>
                     ) : null}
                     {localHostSas ? (
@@ -800,6 +828,7 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
           </ul>
         )}
       </section>
+      ) : null}
     </>
   );
 }

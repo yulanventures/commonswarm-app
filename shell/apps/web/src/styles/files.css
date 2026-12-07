@@ -93,6 +93,13 @@
   color: var(--cs-color-needs-you-ink);
 }
 
+[data-slot="files-feedback-actions"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+
 /* Restrained untrusted-bytes note: always present when files are listed (★R8). */
 [data-slot="files-warning"] {
   display: flex;
@@ -358,12 +365,24 @@
 }
 
 [data-slot="file-row-error"] {
+  display: flex;
   flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin: 0;
   padding-left: 26px;
   color: var(--cs-color-needs-you-ink);
   font-size: var(--cs-text-xs);
   line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="file-row-error-actions"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
 }
 
 @media (max-width: 640px) {
