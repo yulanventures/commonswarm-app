@@ -31,6 +31,7 @@ jobs:
       - name: Install & test shell workspace
         run: |
           (cd shell && pnpm install --frozen-lockfile)
+          (cd shell && pnpm exec playwright-core install --with-deps chromium-headless-shell)
           npm run shell:test
           npm run shell:build:web
           npm run shell:typecheck:desktop
