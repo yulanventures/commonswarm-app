@@ -1,7 +1,7 @@
 {
   "name": "@commonswarm/shell-desktop",
   "productName": "CommonSwarm",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "description": "CommonSwarm Desktop shell",
   "author": "CommonSwarm",
   "private": true,

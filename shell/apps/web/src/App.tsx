@@ -4,7 +4,9 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useS
 import type { ShellAuthProvider } from "../../../packages/contracts/src/index.ts";
 import {
   EMPTY_SCOPED_WORKSPACE_OVERLAY,
+  accountAgentFromRow,
   buildPersistableWorkspaceView,
+  classifySidebarAgentKind,
   computeWaitingCount,
   canManageChannelForViewer,
   isOverviewFresh,
@@ -18,6 +20,8 @@ import {
   workspaceViewContextKey,
   type PendingWorkspaceOverlayRestore,
   type ScopedWorkspaceOverlay,
+  type SidebarAgentRowDetail,
+  type SidebarAgentSubThread,
   type WorkspaceControllerState,
   type WorkspaceListName,
 } from "../../../packages/runtime/src/index.ts";
@@ -53,6 +57,7 @@ import {
   resolveAgentStatusForWorkspace,
   resolveBindingForHostThread,
   selectHandoffTargetHosts,
+  selectHostThreadsForAgentBinding,
   type OwnerSessionRegistrySnapshot,
 } from "./agent-dm/index.ts";
 import { createBrowserRemoteAgentLaunchStorage, resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
@@ -624,7 +629,12 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   const stay = useRef({ place: "", n: 0 });
   const place = `${contextKey}:${state.section}`;
   if (stay.current.place !== place) stay.current = { place, n: stay.current.n + 1 };
-  const [addAgentAt, setAddAgentAt] = useState<number | null>(null);
+  const [addAgentDialog, setAddAgentDialog] = useState<{
+    readonly stayN: number;
+    readonly mode: "all" | "existing";
+  } | null>(null);
+  const [ownedWorkspaceCounts, setOwnedWorkspaceCounts] = useState<Readonly<Record<string, number>>>({});
+  const ownedWorkspaceCountsSeqRef = useRef(0);
   const [localHostSetupOpen, setLocalHostSetupOpen] = useState(false);
   const [localHostSetupDismissed, setLocalHostSetupDismissed] = useState(false);
   const remoteLaunchStorage = useMemo(
@@ -1108,6 +1118,65 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow, ownerRunStates],
   );
 
+  // Keep OwnerSessionRegistry strictly synced with the active workspace's authoritative roster
+  // so explicitly shared owned host-bound agents activate live threads without cross-workspace leaks.
+  useEffect(() => {
+    if (!sessionRegistry) return;
+    const ids = didNotLoad("roster") ? [] : state.roster.map((agent) => agent.principalId);
+    sessionRegistry.setRosterPrincipalIds(ids);
+  }, [sessionRegistry, state.roster, state.failedReads]);
+
+  const rosterPrincipalIdsKey = useMemo(
+    () =>
+      didNotLoad("roster")
+        ? ""
+        : state.roster
+            .map((agent) => agent.principalId.toLowerCase())
+            .sort()
+            .join(","),
+    [state.roster, state.failedReads],
+  );
+
+  const refreshOwnedWorkspaceCounts = useCallback(async () => {
+    const workspaceId = state.activeWorkspaceId;
+    const pinned = runtime.accounts.pinContext();
+    if (!pinned || !workspaceId || !pinned.isCurrent(workspaceId)) return;
+    const seq = ++ownedWorkspaceCountsSeqRef.current;
+    try {
+      const res = await runtime.connection.read<Record<string, unknown>>(pinned, { resource: "account_agents" });
+      if (seq !== ownedWorkspaceCountsSeqRef.current || !pinned.isCurrent(workspaceId)) return;
+      if (!Array.isArray(res.agents)) return;
+      const counts: Record<string, number> = {};
+      for (const row of res.agents) {
+        const agent = accountAgentFromRow(row);
+        if (!agent) continue;
+        const activeCount = agent.workspaces.filter((w) => w.revokedAt === null && w.archivedAt === null).length;
+        counts[agent.id.toLowerCase()] = activeCount;
+      }
+      setOwnedWorkspaceCounts(counts);
+    } catch {
+      // Non-fatal metadata enrichment; sidebar rows still render cleanly without counts.
+    }
+  }, [runtime.accounts, runtime.connection, state.activeWorkspaceId]);
+
+  useEffect(() => {
+    ownedWorkspaceCountsSeqRef.current += 1;
+    setOwnedWorkspaceCounts({});
+    if (!state.activeAccount || !state.activeWorkspaceId) return;
+    void refreshOwnedWorkspaceCounts();
+  }, [contextKey, state.activeAccount?.userId, state.activeWorkspaceId, rosterPrincipalIdsKey, refreshOwnedWorkspaceCounts]);
+
+  const openDirectPerson = useCallback(
+    (userId: string) => {
+      pendingWorkspaceRestoreRef.current = null;
+      setScopedDirectAgentId(null);
+      setScopedChannelPaneTab(null);
+      runtime.controller.setSection("channels");
+      void runtime.controller.openUserDirectMessage(userId);
+    },
+    [runtime, setScopedDirectAgentId, setScopedChannelPaneTab],
+  );
+
   const openOwnerAgentDm = useCallback(
     (principalId: string) => {
       pendingWorkspaceRestoreRef.current = null;
@@ -1125,9 +1194,15 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         });
         return;
       }
-      const hasOwnerBinding = registrySnapshot.bindings.some(
-        (b) => b.principalId.toLowerCase() === normalized,
-      );
+      const viewerId = state.activeAccount?.userId.trim().toLowerCase() ?? null;
+      const hasOwnerBinding =
+        viewerId !== null &&
+        registrySnapshot.bindings.some(
+          (b) =>
+            !b.revokedAt &&
+            b.ownerUserId.toLowerCase() === viewerId &&
+            b.principalId.toLowerCase() === normalized,
+        );
       if (hasOwnerBinding) {
         setScopedDirectAgentId(principalId);
         runtime.controller.setSection("channels");
@@ -1425,6 +1500,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         conversations: state.conversations,
         bindings: registrySnapshot.bindings,
         hostThreadsByDevice,
+        allowSharedWorkspaceBindings: true,
       });
       if (!target) return null;
       return () => {
@@ -1516,6 +1592,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         workspaceId: state.activeWorkspaceId,
         bindings: registrySnapshot.bindings,
         devices: registrySnapshot.devices,
+        allowSharedWorkspaceBindings: true,
       }),
     [
       state.activeFeed,
@@ -2126,6 +2203,11 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     [sessionRegistry, registrySnapshot],
   );
 
+  const rosterPrincipalIds = useMemo(
+    () => new Set((didNotLoad("roster") ? [] : state.roster).map((agent) => agent.principalId.toLowerCase())),
+    [state.roster, state.failedReads],
+  );
+
   const agentHostFor = useCallback(
     (principalId: string) =>
       resolveAgentHostLocation({
@@ -2137,6 +2219,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
         hostShellStatesByDeviceId,
         localHostDeviceId: embeddedDeviceId ?? null,
+        allowSharedWorkspaceBindings: rosterPrincipalIds.has(principalId.trim().toLowerCase()),
       }),
     [
       state.activeAccount?.userId,
@@ -2146,8 +2229,134 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       registrySnapshot.pinnedHostFingerprints,
       hostShellStatesByDeviceId,
       embeddedDeviceId,
+      rosterPrincipalIds,
     ],
   );
+
+  const agentDetailFor = useCallback(
+    (principalId: string): SidebarAgentRowDetail | null => {
+      const normPrincipal = principalId.trim().toLowerCase();
+      if (!normPrincipal || didNotLoad("roster")) return null;
+      const seat = state.roster.find((agent) => agent.principalId.toLowerCase() === normPrincipal) ?? null;
+      if (!seat) return null;
+
+      const viewerId = state.activeAccount?.userId.trim().toLowerCase() ?? null;
+      const isOwner = Boolean(viewerId && seat.ownerUserId.toLowerCase() === viewerId);
+      const sharedWorkspaceCount = isOwner ? (ownedWorkspaceCounts[normPrincipal] ?? 0) : 0;
+      const hostLocation = agentHostFor(seat.principalId);
+      const agentKind = classifySidebarAgentKind(seat, Boolean(hostLocation));
+
+      if (!hostLocation || agentKind !== "thread") {
+        return {
+          agentKind,
+          modelLabel: seat.model,
+          ...(sharedWorkspaceCount > 1 ? { sharedWorkspaceCount } : {}),
+        };
+      }
+
+      const binding =
+        registrySnapshot.bindings.find(
+          (b) => !b.revokedAt && b.bindingId.toLowerCase() === hostLocation.bindingId.toLowerCase(),
+        ) ?? null;
+      const storeSnap = sessionRegistry?.getStore(hostLocation.bindingId)?.getSnapshot() ?? null;
+      const shellSnap = hostShellStatesByDeviceId?.[hostLocation.deviceId.toLowerCase()] ?? null;
+      const matchingThreads = binding
+        ? selectHostThreadsForAgentBinding({
+            binding,
+            threads: shellSnap?.threads ?? [],
+          })
+        : [];
+      const rankedThreads = [...matchingThreads].sort((a, b) => {
+        if (a.hasPendingRequest !== b.hasPendingRequest) return a.hasPendingRequest ? -1 : 1;
+        const aWork = a.runState === "working" ? 1 : 0;
+        const bWork = b.runState === "working" ? 1 : 0;
+        if (aWork !== bWork) return bWork - aWork;
+        return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+      });
+      const primaryThread = rankedThreads[0] ?? null;
+      const subThreads: SidebarAgentSubThread[] = rankedThreads.slice(0, 4).map((thread) => ({
+        threadId: thread.threadId,
+        deviceId: hostLocation.deviceId,
+        title: thread.title || "Thread",
+        branch: thread.branch ?? null,
+        runState: thread.runState,
+      }));
+      const modelLabel =
+        (storeSnap?.mode === "live_owner" ? storeSnap.modelSelection?.model : null) ??
+        primaryThread?.modelSelection?.model ??
+        seat.model;
+
+      return {
+        agentKind: "thread",
+        hostLabel: hostLocation.label,
+        hostOnline: hostLocation.online,
+        isLocalMac: hostLocation.isLocalMac,
+        modelLabel,
+        branchLabel: primaryThread?.branch ?? null,
+        threadTitle: primaryThread?.title ?? null,
+        ...(sharedWorkspaceCount > 1 ? { sharedWorkspaceCount } : {}),
+        ...(subThreads.length > 0 ? { subThreads } : {}),
+      };
+    },
+    [
+      state.roster,
+      state.failedReads,
+      state.activeAccount?.userId,
+      ownedWorkspaceCounts,
+      agentHostFor,
+      registrySnapshot.bindings,
+      sessionRegistry,
+      hostShellStatesByDeviceId,
+    ],
+  );
+
+  const handleSidebarNewAgent = useCallback(() => {
+    const viewerId = state.activeAccount?.userId.trim().toLowerCase() ?? null;
+    const ownedHosts = viewerId
+      ? registrySnapshot.devices.filter(
+          (device) => !device.revokedAt && device.ownerUserId.toLowerCase() === viewerId,
+        )
+      : [];
+    if (ownedHosts.length > 0) {
+      const localHost = embeddedDeviceId
+        ? ownedHosts.find((d) => d.deviceId.toLowerCase() === embeddedDeviceId.toLowerCase()) ?? null
+        : null;
+      const onlineHost = ownedHosts.find((d) => {
+        const snap = hostShellStatesByDeviceId?.[d.deviceId.toLowerCase()];
+        return snap ? snap.hostOnline : Boolean(d.lastSeenAt);
+      });
+      const chosen = localHost ?? onlineHost ?? ownedHosts[0]!;
+      setLaunchDialogState({ open: true, deviceId: chosen.deviceId, defaultBindAsAgent: true, contextKey });
+      void refreshHostDirectoryRef.current?.();
+      return;
+    }
+    if (
+      desktopOnboardingBridge &&
+      localHostStatus?.mode === "embedded" &&
+      localHostStatus.engineBundled &&
+      !localHostDiagnostic(localHostStatus)
+    ) {
+      void openLocalAgent();
+      return;
+    }
+    setAddAgentDialog({ stayN: stay.current.n, mode: "all" });
+  }, [
+    state.activeAccount?.userId,
+    registrySnapshot.devices,
+    embeddedDeviceId,
+    hostShellStatesByDeviceId,
+    contextKey,
+    desktopOnboardingBridge,
+    localHostStatus,
+  ]);
+
+  const handleSidebarExistingAgent = useCallback(() => {
+    setAddAgentDialog({ stayN: stay.current.n, mode: "existing" });
+  }, []);
+
+  const handleSidebarInvitePerson = useCallback(() => {
+    actions.selectSection("invitations");
+  }, [actions]);
 
   const activeStageHostLocation = useMemo(() => {
     if (state.section !== "channels" || agentDmRoute.kind !== "owner_bound") return null;
@@ -2279,8 +2488,14 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         liveOverview={liveOverview}
         agentStatusFor={agentStatusFor}
         agentHostFor={agentHostFor}
+        agentDetailFor={agentDetailFor}
         agentStatusActionFor={agentStatusActionFor}
         onOpenDirectAgent={openOwnerAgentDm}
+        onOpenDirectPerson={openDirectPerson}
+        onOpenAgentSubThread={openHostScheduleThread}
+        onAddNewAgent={handleSidebarNewAgent}
+        onAddExistingAgent={handleSidebarExistingAgent}
+        onInvitePerson={handleSidebarInvitePerson}
         stageMeta={activeStageHostMeta}
         channelLead={activeChannel && <ChannelLeadControl key={contextKey + activeChannel.channelId} channel={activeChannel}
           controller={runtime.controller} state={state} viewerRole={viewerRole} />}
@@ -2355,7 +2570,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                   {localHostStatus.state === "running" ? "New local agent" : "Set up this Mac"}
                 </Button>
               ) : null}
-              <Button tone="secondary" size="sm" data-add-agent-open="" onClick={() => setAddAgentAt(stay.current.n)}>
+              <Button tone="secondary" size="sm" data-add-agent-open="" onClick={() => setAddAgentDialog({ stayN: stay.current.n, mode: "all" })}>
                 Add agent
               </Button>
             </div>
@@ -2518,7 +2733,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             onOpenAgentDm={openOwnerAgentDm}
             onAddAcpAgent={(kind) => {
               setAddAgentInitialAcpKind(kind);
-              setAddAgentAt(stay.current.n);
+              setAddAgentDialog({ stayN: stay.current.n, mode: "all" });
             }}
             getHostShellStore={sessionRegistry ? getHostShellStore : undefined}
             acquireHostShell={sessionRegistry ? acquireHostShell : undefined}
@@ -2812,9 +3027,11 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       ) : null}
 
       <AddAgentDialog
-        open={addAgentAt === stay.current.n && state.section === "roster"}
+        open={addAgentDialog !== null && addAgentDialog.stayN === stay.current.n}
+        mode={addAgentDialog?.mode ?? "all"}
+        onLaunchNewAgent={handleSidebarNewAgent}
         onClose={() => {
-          setAddAgentAt(null);
+          setAddAgentDialog(null);
           setAddAgentInitialAcpKind(null);
         }}
         onBegin={() => runtime.controller.beginAgentAdd()}
@@ -2822,6 +3039,8 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         // its row would say "Status unavailable" until the timer came round.
         onAdded={() =>
           runtime.controller.refreshPeople().then(() => {
+            void refreshHostDirectoryRef.current?.();
+            void refreshOwnedWorkspaceCounts();
             if (sectionKeepsOverviewLive(sectionRef.current)) void runtime.controller.refreshOverview();
           })
         }

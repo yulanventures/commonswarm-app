@@ -10,6 +10,7 @@ import { localHostDiagnostic } from "../apps/web/src/agents/desktop-onboarding.t
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import {
@@ -38,7 +39,8 @@ import {
 } from "../apps/web/src/agents/desktop-onboarding.ts";
 import { CloudTransportAdapter } from "../packages/cloud-transport/src/index.ts";
 import { MemoryControlKeyStore, resolveControlKeyScope } from "../packages/session-client/src/index.ts";
-import { createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.ts";
+import { BrokerPolicyError, createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.ts";
+import { ensureHostStateDir, writeHostEnrollmentFile, writeHostIdentityFile } from "../../src/host/cli/state.ts";
 import type { EngineTransport } from "../../src/host/engine-adapter/client.ts";
 import { generateHostDeviceIdentity, generateRelayTicketSigningKey } from "../../src/host/broker/crypto.ts";
 import { deriveHostIdentityFingerprints } from "../../src/host/cli/fingerprints.ts";
@@ -178,10 +180,214 @@ test("setupEmbeddedLocalHost requires explicit confirmation, embedded mode, exac
   assert.equal(capturedDevice, null);
   assert.deepEqual(confirmCalls[0], {
     kind: "setup_local_host",
+    maxRuntimeMode: "auto",
     userId: USER_ID,
     label: "Declined Mac",
     apiUrl: "https://api.commonswarm.com",
   });
+  const freshSetupDialog = formatLocalHostConfirmationDialog(confirmCalls[0]!);
+  assert.match(freshSetupDialog.detail, /Runtime limit: Auto \(Full access still requires explicit opt-in; change anytime in Settings\)\./);
+
+  // Existing host with saved `approval-required` policy.json keeps its ceiling (never silently escalated on setup/upgrade).
+  const legacyStateDir = mkdtempSync(join(tmpdir(), "cs-desktop-legacy-policy-"));
+  t.after(() => rmSync(legacyStateDir, { recursive: true, force: true }));
+  writePrivateBrokerJsonSync(join(legacyStateDir, "policy.json"), {
+    ...createDefaultHostPolicy(),
+    max_runtime_mode: "approval-required",
+  });
+  const legacySupervisor = {
+    ...fakeSupervisor,
+    stateDir: legacyStateDir,
+    getStatus: () => ({ ...fakeSupervisor.getStatus() }),
+  } as unknown as EmbeddedHostSupervisor;
+  let legacyConfirmReq: LocalHostConfirmationRequest | null = null;
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: async (req) => {
+          legacyConfirmReq = req;
+          return false;
+        },
+        label: "Existing Mac",
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: legacySupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "confirmation_required",
+  );
+  assert.equal(legacyConfirmReq?.kind, "setup_local_host");
+  assert.equal((legacyConfirmReq as Extract<LocalHostConfirmationRequest, { kind: "setup_local_host" }>).maxRuntimeMode, "approval-required");
+  assert.match(
+    formatLocalHostConfirmationDialog(legacyConfirmReq!).detail,
+    /Runtime limit: Ask permission \(Full access still requires explicit opt-in; change anytime in Settings\)\./,
+  );
+  const legacyPolicyAfter = JSON.parse(readFileSync(join(legacyStateDir, "policy.json"), "utf8")) as Record<string, unknown>;
+  assert.equal(legacyPolicyAfter.max_runtime_mode, "approval-required", "existing policy.json must never be silently escalated");
+
+  // Existing enrolled Mac with identity + enrollment preserved but policy.json missing must fail closed
+  // (never prompt with auto or synthesize an auto policy.json).
+  const restoredStateDir = mkdtempSync(join(tmpdir(), "cs-desktop-missing-policy-"));
+  t.after(() => rmSync(restoredStateDir, { recursive: true, force: true }));
+  const restoredPaths = ensureHostStateDir(restoredStateDir);
+  const restoredIdentity = generateHostDeviceIdentity({ deviceGeneration: 1 });
+  writeHostIdentityFile(restoredPaths, restoredIdentity);
+  writeHostEnrollmentFile(restoredPaths, {
+    version: 1,
+    device_id: restoredIdentity.deviceId,
+    device_generation: 1,
+    owner_user_id: USER_ID,
+    label: "Restored Mac",
+    cloud_url: "https://api.commonswarm.com",
+    relay_url: null,
+    engine_version: "0.3.14",
+    enrolled_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  let restoredConfirmCalled = false;
+  const restoredSupervisor = {
+    ...fakeSupervisor,
+    stateDir: restoredStateDir,
+    getStatus: () => ({ ...fakeSupervisor.getStatus() }),
+  } as unknown as EmbeddedHostSupervisor;
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: async () => {
+          restoredConfirmCalled = true;
+          return true;
+        },
+        label: "Restored Mac",
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: restoredSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof BrokerPolicyError && err.code === "missing_policy",
+  );
+  assert.equal(restoredConfirmCalled, false);
+  assert.equal(existsSync(restoredPaths.policyPath), false);
+
+  // Paused confirmation dialog regression 1: preprovisioned approval-required policy.json (no enrollment)
+  // removed while dialog is open must fail closed (missing_policy) and never synthesize auto.
+  const removedDuringConfirmDir = mkdtempSync(join(tmpdir(), "cs-desktop-removed-policy-"));
+  t.after(() => rmSync(removedDuringConfirmDir, { recursive: true, force: true }));
+  const removedPaths = ensureHostStateDir(removedDuringConfirmDir);
+  writePrivateBrokerJsonSync(removedPaths.policyPath, {
+    ...createDefaultHostPolicy(),
+    max_runtime_mode: "approval-required",
+  });
+  let removedSeenMode: string | undefined;
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: async (req) => {
+          removedSeenMode = req.kind === "setup_local_host" ? req.maxRuntimeMode : undefined;
+          rmSync(removedPaths.policyPath);
+          return true;
+        },
+        label: "Preprovisioned Mac",
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: {
+          ...fakeSupervisor,
+          stateDir: removedDuringConfirmDir,
+          getStatus: () => ({ ...fakeSupervisor.getStatus() }),
+        } as unknown as EmbeddedHostSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof BrokerPolicyError && err.code === "missing_policy",
+  );
+  assert.equal(removedSeenMode, "approval-required");
+  assert.equal(existsSync(removedPaths.policyPath), false, "must never synthesize auto after preprovisioned policy removal");
+  assert.equal(existsSync(removedPaths.identityPath), false);
+  assert.equal(capturedDevice, null);
+
+  // Paused confirmation dialog regression 2: preprovisioned approval-required policy.json replaced
+  // with a different ceiling (auto) while dialog is open must reject with policy_changed before setup.
+  const replacedDuringConfirmDir = mkdtempSync(join(tmpdir(), "cs-desktop-replaced-policy-"));
+  t.after(() => rmSync(replacedDuringConfirmDir, { recursive: true, force: true }));
+  const replacedPaths = ensureHostStateDir(replacedDuringConfirmDir);
+  writePrivateBrokerJsonSync(replacedPaths.policyPath, {
+    ...createDefaultHostPolicy(),
+    max_runtime_mode: "approval-required",
+  });
+  let replacedSeenMode: string | undefined;
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: async (req) => {
+          replacedSeenMode = req.kind === "setup_local_host" ? req.maxRuntimeMode : undefined;
+          writePrivateBrokerJsonSync(replacedPaths.policyPath, {
+            ...createDefaultHostPolicy(),
+            max_runtime_mode: "auto",
+          });
+          return true;
+        },
+        label: "Replaced Policy Mac",
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: {
+          ...fakeSupervisor,
+          stateDir: replacedDuringConfirmDir,
+          getStatus: () => ({ ...fakeSupervisor.getStatus() }),
+        } as unknown as EmbeddedHostSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "policy_changed",
+  );
+  assert.equal(replacedSeenMode, "approval-required");
+  assert.equal(existsSync(replacedPaths.identityPath), false);
+  assert.equal(capturedDevice, null);
+
+  // Paused confirmation dialog regression 3: concurrent first creation of a stricter policy.json
+  // during fresh-setup confirmation must preserve the stricter policy untouched and reject setup.
+  const concurrentCreateDir = mkdtempSync(join(tmpdir(), "cs-desktop-concurrent-policy-"));
+  t.after(() => rmSync(concurrentCreateDir, { recursive: true, force: true }));
+  const concurrentPaths = ensureHostStateDir(concurrentCreateDir);
+  let concurrentSeenMode: string | undefined;
+  await assert.rejects(
+    () =>
+      setupEmbeddedLocalHost({
+        confirmAction: async (req) => {
+          concurrentSeenMode = req.kind === "setup_local_host" ? req.maxRuntimeMode : undefined;
+          writePrivateBrokerJsonSync(concurrentPaths.policyPath, {
+            ...createDefaultHostPolicy(),
+            max_runtime_mode: "approval-required",
+          });
+          return true;
+        },
+        label: "Concurrent Policy Mac",
+        userId: USER_ID,
+        apiUrl: "https://api.commonswarm.com",
+        embeddedHost: {
+          ...fakeSupervisor,
+          stateDir: concurrentCreateDir,
+          getStatus: () => ({ ...fakeSupervisor.getStatus() }),
+        } as unknown as EmbeddedHostSupervisor,
+        transport,
+        assertCurrent: makeAssertCurrent(1),
+        brokerIpc,
+      }),
+    (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "policy_changed",
+  );
+  assert.equal(concurrentSeenMode, "auto");
+  const concurrentDiskPolicy = JSON.parse(readFileSync(concurrentPaths.policyPath, "utf8")) as Record<string, unknown>;
+  assert.equal(
+    concurrentDiskPolicy.max_runtime_mode,
+    "approval-required",
+    "concurrently created stricter policy must never be overwritten by auto",
+  );
+  assert.equal(existsSync(concurrentPaths.identityPath), false);
+  assert.equal(capturedDevice, null);
 
   // 1b. Aborts if account changes DURING confirmAction wait!
   await assert.rejects(

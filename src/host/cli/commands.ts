@@ -66,12 +66,14 @@ import {
   clearPendingReconciliation,
   ensureHostStateDir,
   ensureInitialHostPolicyFile,
+  hasExistingHostIdentityOrEnrollment,
   readBridgeStatusFile,
   readHostEnrollmentFile,
   readHostIdentityFile,
   readLocalBindingsFile,
   readPendingReconciliations,
   readPersistedRuntimeStatus,
+  readRequiredHostPolicyFile,
   readTrustedControlKeysFile,
   resolveHostStatePaths,
   upsertPendingReconciliation,
@@ -116,7 +118,16 @@ export interface EnrollHostResult {
 export async function enrollHost(options: EnrollHostOptions): Promise<EnrollHostResult> {
   const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString();
   const paths = ensureHostStateDir(options.stateDir);
-  const { created: policyCreated } = ensureInitialHostPolicyFile(paths);
+  const existingHostState = hasExistingHostIdentityOrEnrollment(paths);
+  let policyCreated = false;
+  if (existingHostState) {
+    // Re-enrolling an existing host requires its persisted policy.json; never synthesize defaults.
+    readRequiredHostPolicyFile(paths);
+  } else {
+    // Explicit fresh host enrollment initializes policy.json with the new-host default (auto)
+    // unless a valid policy.json was already staged by the owner.
+    policyCreated = ensureInitialHostPolicyFile(paths, { freshEnrollment: true }).created;
+  }
 
   let identity = readHostIdentityFile(paths);
   let identityCreated = false;

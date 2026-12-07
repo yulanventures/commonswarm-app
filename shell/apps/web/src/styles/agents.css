@@ -308,6 +308,25 @@
   min-height: calc(3 * var(--cs-spacing-row-lg));
 }
 
+[data-slot="add-agent-shared-disclosure"] {
+  margin: 0 0 8px;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-row);
+  background: var(--cs-color-surface-subtle);
+  padding: 8px 10px;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  line-height: 1.4;
+}
+
+[data-slot="add-agent-empty"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+}
+
 [data-slot="add-agent-rows"] {
   margin: 0;
   padding: 0;

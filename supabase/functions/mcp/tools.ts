@@ -290,7 +290,7 @@ export const CORE_TOOL_TABLE = [
   {
     name: "seat_list", effect: "read", title: "List this connection's seats",
     securitySchemes: [{ type: "oauth2", scopes: ["mcp"] }],
-    description: "List the agents this connection holds, with each one's handle, name, agent id (principal_id) and workspace. Call it before claim_seat to see which names are in use, or to find an old one to release.",
+    description: "List the agents this connection holds (handle, name, principal_id, workspace_id), plus your authenticated account, approved workspaces, and any recoverable prior-connection agents (recoverable_seats) that you can reclaim with claim_seat using agent_id and workspace_id to keep prior DMs, inbox, and open asks intact. Call it before claim_seat even on a fresh reconnect.",
     annotations: { title: "List this connection's seats", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: objectSchema({}, []),
   },

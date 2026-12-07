@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { DetailPane } from "../kit/detail-pane.tsx";
+import {
+  DetailPane,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "../kit/index.ts";
 import type {
-  EnvironmentCapabilities,
   LocalDiffSnapshot,
   LocalExecutionPort,
   LocalExecutionRunRecord,
@@ -10,21 +16,13 @@ import type {
   LocalWorktreeRecord,
   PinnedAccountContext,
 } from "../../../../packages/contracts/src/index.ts";
+import {
+  hasAnyLocalExecutionCapability,
+  visibleLocalExecutionTabs,
+  type LocalExecutionTab,
+} from "./local-execution-model.ts";
 
-export type LocalExecutionTab = "runs" | "worktrees" | "diffs" | "terminal";
-
-export function visibleLocalExecutionTabs(capabilities: EnvironmentCapabilities): readonly LocalExecutionTab[] {
-  const tabs: LocalExecutionTab[] = [];
-  if (capabilities.supportsAcpProviders) tabs.push("runs");
-  if (capabilities.supportsLocalWorktrees) tabs.push("worktrees");
-  if (capabilities.supportsInlineDiffs) tabs.push("diffs");
-  if (capabilities.supportsTerminal) tabs.push("terminal");
-  return tabs;
-}
-
-export function hasAnyLocalExecutionCapability(capabilities: EnvironmentCapabilities): boolean {
-  return visibleLocalExecutionTabs(capabilities).length > 0;
-}
+export { hasAnyLocalExecutionCapability, visibleLocalExecutionTabs, type LocalExecutionTab };
 
 export interface LocalExecutionPaneProps {
   readonly workspaceId: string;
@@ -415,21 +413,26 @@ export function LocalExecutionPane({
               }}
             >
               <div className="cs-row">
-                <select
-                  className="cs-select cs-w-130"
-                  aria-label="Provider"
+                <Select
                   value={selectedProvider}
-                  onChange={(e) => setSelectedProvider(e.target.value)}
+                  onValueChange={(next) => {
+                    if (typeof next === "string" && next.length > 0) setSelectedProvider(next);
+                  }}
                 >
-                  {(providers.length > 0
-                    ? providers
-                    : [{ id: "claude", kind: "acp", available: true }]
-                  ).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id}
-                    </option>
-                  ))}
-                </select>
+                  <SelectTrigger size="sm" aria-label="Provider" className="w-36">
+                    <SelectValue>{selectedProvider}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {(providers.length > 0
+                      ? providers
+                      : [{ id: "claude", kind: "acp", available: true }]
+                    ).map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.id}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
                 <button type="button" className="cs-btn" onClick={() => void refreshRuns()}>
                   Refresh
                 </button>

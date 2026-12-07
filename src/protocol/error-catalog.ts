@@ -32,6 +32,7 @@ export const ERROR_REASON_CATALOG: Readonly<Record<string, AxErrorReason>> = {
   host_session_required: "profile_session_mismatch",
   setup_host_session_required: "profile_session_mismatch",
   host_session_invalid: "profile_session_mismatch",
+  hosted_seat_prior_grant: "profile_session_mismatch",
 
   // Request / command idempotency conflict
   request_id_conflict: "request_id_conflict",
@@ -97,6 +98,8 @@ export const ERROR_REASON_CATALOG: Readonly<Record<string, AxErrorReason>> = {
   hosted_seat_forbidden: "access_lost",
   hosted_seat_revoked: "access_lost",
   hosted_seat_unavailable: "access_lost",
+  hosted_workspace_archived: "access_lost",
+  hosted_workspace_access_lost: "access_lost",
   hosted_check_batch_forbidden: "access_lost",
 
   // Auth expired / unauthenticated

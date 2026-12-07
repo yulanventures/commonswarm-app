@@ -37,6 +37,10 @@ export interface AddAgentDialogProps {
   readonly opensAppLinks: boolean;
   /** Optional local ACP kind to open directly (e.g. from an enrolled host header). */
   readonly initialAcpKind?: LocalAcpAgentKind | null;
+  /** `"existing"` focuses on adding the viewer's own existing agents from other workspaces. */
+  readonly mode?: "all" | "existing";
+  /** Optional jump to launch a brand-new agent when no existing agents are available in `"existing"` mode. */
+  readonly onLaunchNewAgent?: () => void;
 }
 
 /** One app in the list: its name, who makes it (or that it cannot be connected yet), and that it opens. */
@@ -79,7 +83,7 @@ const IDLE: Row = { status: "idle", failed: null, doubted: false };
  * Add one of the person's own agents to the open workspace (docs/slices/slice-3.md, part 3).
  * The list is the shared filter over the account directory; the server judges each add.
  */
-export function AddAgentDialog({ open, onClose, onBegin, onAdded, onBeginConnect, workspaceId = null, workspaceName, email, agentNames, opensAppLinks, initialAcpKind = null }: AddAgentDialogProps) {
+export function AddAgentDialog({ open, onClose, onBegin, onAdded, onBeginConnect, workspaceId = null, workspaceName, email, agentNames, opensAppLinks, initialAcpKind = null, mode = "all", onLaunchNewAgent }: AddAgentDialogProps) {
   const [opening, setOpening] = useState<Opening | null>(null);
   /** The app whose view is open, or null for the list. */
   const [app, setApp] = useState<AgentHostEntry | null>(null);
@@ -166,6 +170,9 @@ export function AddAgentDialog({ open, onClose, onBegin, onAdded, onBeginConnect
   const agents = opening?.agents ?? "asking";
   const busy = opening ? Object.values(opening.rows).some((row) => row.status === "adding") : false;
   const apps = connectableHosts();
+  const existingOnly = mode === "existing";
+  const activeWorkspaceCount = (agent: AccountAgent): number =>
+    agent.workspaces.filter((w) => w.revokedAt === null && w.archivedAt === null).length;
   if (acpKind) {
     return (
       <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
@@ -213,9 +220,9 @@ export function AddAgentDialog({ open, onClose, onBegin, onAdded, onBeginConnect
         if (!next && !busy) onClose();
       }}
     >
-      <DialogPopup showCloseButton={false} data-add-agent={typeof agents === "string" ? agents : agents.length === 0 ? "none" : "list"}>
+      <DialogPopup showCloseButton={false} data-add-agent={typeof agents === "string" ? agents : agents.length === 0 ? "none" : "list"} data-add-agent-mode={mode}>
         <DialogHeader>
-          <DialogTitle>Add an agent</DialogTitle>
+          <DialogTitle>{existingOnly ? "Add existing agent" : "Add an agent"}</DialogTitle>
         </DialogHeader>
         <DialogPanel scrollFade={false}>
           <div data-slot="add-agent-body" ref={list}>
@@ -226,35 +233,63 @@ export function AddAgentDialog({ open, onClose, onBegin, onAdded, onBeginConnect
                   Try again
                 </Button>
               </p>
-            ) : agents.length === 0 ? null : (
-              <ul data-slot="add-agent-rows">
-                {agents.map((agent) => {
-                  const row = opening?.rows[agent.id] ?? IDLE;
-                  return (
-                    <li key={agent.id} data-slot="add-agent-row" data-status={row.status}>
-                      <Avatar id={agent.id} name={agent.name} size="xs" shape="tile" />
-                      <span data-slot="add-agent-name">{agent.name}</span>
-                      <span data-slot="add-agent-kind">{accountAgentKind(agent)}</span>
-                      {row.status === "added" ? (
-                        <span data-slot="add-agent-done">Added</span>
-                      ) : (
-                        <Button tone="secondary" size="sm" disabled={row.status === "adding"} aria-label={`Add ${agent.name}`} onClick={() => void add(agent)}>
-                          Add
-                        </Button>
-                      )}
-                      {row.failed ? (
-                        <p role="alert" data-slot="add-agent-failed">
-                          {row.failed}
-                        </p>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
+            ) : agents.length === 0 ? (
+              existingOnly ? (
+                <div data-slot="add-agent-empty">
+                  <p data-slot="add-agent-note">No other owned agents to add here.</p>
+                  {onLaunchNewAgent ? (
+                    <Button
+                      tone="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => {
+                        onClose();
+                        onLaunchNewAgent();
+                      }}
+                    >
+                      New agent
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null
+            ) : (
+              <>
+                <p data-slot="add-agent-shared-disclosure">
+                  Shared across workspaces: this agent&apos;s thread can access all workspaces you grant it.
+                </p>
+                <ul data-slot="add-agent-rows">
+                  {agents.map((agent) => {
+                    const row = opening?.rows[agent.id] ?? IDLE;
+                    const wsCount = activeWorkspaceCount(agent);
+                    const wsLabel = wsCount === 1 ? "1 workspace" : `${wsCount} workspaces`;
+                    return (
+                      <li key={agent.id} data-slot="add-agent-row" data-status={row.status}>
+                        <Avatar id={agent.id} name={agent.name} size="xs" shape="tile" />
+                        <span data-slot="add-agent-name">{agent.name}</span>
+                        <span data-slot="add-agent-kind">
+                          {accountAgentKind(agent)} ({wsLabel})
+                        </span>
+                        {row.status === "added" ? (
+                          <span data-slot="add-agent-done">Added</span>
+                        ) : (
+                          <Button tone="secondary" size="sm" disabled={row.status === "adding"} aria-label={`Add ${agent.name}`} onClick={() => void add(agent)}>
+                            Add
+                          </Button>
+                        )}
+                        {row.failed ? (
+                          <p role="alert" data-slot="add-agent-failed">
+                            {row.failed}
+                          </p>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
             )}
             {/* The apps an agent can be connected from. Shown once the read of the person's own
                 agents has answered, either way, so the list does not move under the pointer. */}
-            {agents === "asking" ? null : (
+            {agents === "asking" || existingOnly ? null : (
               <ul data-slot="add-agent-apps">
                 {apps.primary.map((host) => (
                   <AppRow key={host.id} host={host} disabled={busy} onOpen={setApp} />

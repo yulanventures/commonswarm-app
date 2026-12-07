@@ -35,9 +35,9 @@ import {
 import {
   Avatar,
   Button,
+  CommandDialog,
+  CommandDialogPopup,
   CountBadge,
-  Dialog,
-  DialogPopup,
   DialogTitle,
   Kbd,
 } from "../kit/index.ts";
@@ -261,17 +261,15 @@ export function CommandPalette(props: CommandPaletteProps) {
   }, [flat]);
 
   return (
-    <Dialog
+    <CommandDialog
       open={open}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
     >
-      <DialogPopup
+      <CommandDialogPopup
         aria-label="Command palette"
         data-command-palette=""
-        bottomStickOnMobile={false}
-        showCloseButton={false}
         initialFocus={inputRef}
       >
         <DialogTitle className="sr-only">Command palette</DialogTitle>
@@ -397,7 +395,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             Close
           </span>
         </div>
-      </DialogPopup>
-    </Dialog>
+      </CommandDialogPopup>
+    </CommandDialog>
   );
 }

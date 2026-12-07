@@ -26,6 +26,8 @@ import {
   type VerifiedMcpToken,
 } from "./auth.ts";
 import { executeClaimSeat } from "./claim-seat.ts";
+import { checkHostedGrantLiveness } from "./grant-liveness.ts";
+import { diagnoseHostedSeatDenial } from "./seat-diagnostics.ts";
 import {
   FILE_PAGE_MAX_BYTES,
   FileContentUnavailable,
@@ -342,6 +344,31 @@ async function executeTool(call: HostedToolCall): Promise<Record<string, unknown
           });
         } catch {
           // Alert recording must never change the tool refusal returned to the caller.
+        }
+      }
+      if (error.code === "hosted_seat_forbidden" && !error.requiresReauth) {
+        const authDeps = {
+          withAuthTransaction: async <T>(run: (tx: Sql) => Promise<T>): Promise<T> =>
+            await authDb.begin("isolation level read committed", async (tx) => {
+              await setRole(tx, "swarm_command");
+              return await run(tx);
+            }) as unknown as T,
+          providerStatus,
+        };
+        if (typeof call.arguments.seat === "string") {
+          const diagnosis = await diagnoseHostedSeatDenial(call.token, call.arguments.seat, authDeps);
+          throw new HostedToolFailure(
+            diagnosis.code,
+            error.retryAt,
+            diagnosis.agentId !== undefined && diagnosis.workspaceId !== undefined
+              ? { agent_id: diagnosis.agentId, workspace_id: diagnosis.workspaceId }
+              : undefined,
+            { requiresReauth: diagnosis.requiresReauth },
+          );
+        }
+        const liveness = await checkHostedGrantLiveness(call.token, authDeps);
+        if (liveness === "dead") {
+          throw new HostedToolFailure("hosted_seat_forbidden", error.retryAt, undefined, { requiresReauth: true });
         }
       }
     }

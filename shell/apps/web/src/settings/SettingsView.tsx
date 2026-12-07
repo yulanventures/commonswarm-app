@@ -7,7 +7,21 @@ import {
   type ShellAuthProvider,
 } from "../../../../packages/contracts/src/index.ts";
 import { formatRuntimeModeLabel } from "../../../../packages/session-client/src/index.ts";
-import { Avatar, Button, SettingsGroup } from "../kit/index.ts";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+  Avatar,
+  Button,
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+  SettingsGroup,
+} from "../kit/index.ts";
 import {
   EXTERNAL_LINK_REL,
   EXTERNAL_LINK_TARGET,
@@ -67,7 +81,7 @@ export function SettingsView({
   const [confirm, setConfirm] = useState<SignOutConfirm | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const keepButtonRef = useRef<HTMLButtonElement>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const signOutAllTriggerRef = useRef<HTMLButtonElement>(null);
   const accountSignOutRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
@@ -80,13 +94,6 @@ export function SettingsView({
       setConfirm(null);
     }
   }, [confirm, accounts]);
-
-  // Move focus to the safe "Keep" choice when a sign-out confirmation opens.
-  useEffect(() => {
-    if (confirm) {
-      keepButtonRef.current?.focus();
-    }
-  }, [confirm]);
 
   const cancelConfirm = (target: SignOutConfirm) => {
     if (busyKey !== null) return;
@@ -176,25 +183,30 @@ export function SettingsView({
         <section data-slot="settings-section" aria-label="Appearance">
           <div data-slot="settings-section-head">
             <h3 data-slot="settings-heading">Appearance</h3>
-            <div className="app-seg" role="group" aria-label="Theme" data-settings-theme="">
-              <button
-                type="button"
-                aria-pressed={theme === "dark"}
-                data-theme-choice="dark"
-                onClick={() => setTheme("dark")}
-              >
-                Dark
-              </button>
-              <button
-                type="button"
-                aria-pressed={theme === "light"}
-                data-theme-choice="light"
-                onClick={() => setTheme("light")}
-              >
-                Light
-              </button>
-            </div>
           </div>
+          <SettingsGroup>
+            <div data-slot="settings-row" className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <span className="text-sm font-medium text-foreground">Theme</span>
+              <div className="app-seg" role="group" aria-label="Theme" data-settings-theme="">
+                <button
+                  type="button"
+                  aria-pressed={theme === "dark"}
+                  data-theme-choice="dark"
+                  onClick={() => setTheme("dark")}
+                >
+                  Dark
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={theme === "light"}
+                  data-theme-choice="light"
+                  onClick={() => setTheme("light")}
+                >
+                  Light
+                </button>
+              </div>
+            </div>
+          </SettingsGroup>
         </section>
 
         <section data-slot="settings-section" aria-label="Accounts">
@@ -225,44 +237,6 @@ export function SettingsView({
             <p role="alert" data-slot="settings-error">
               {error}
             </p>
-          ) : null}
-
-          {confirm?.kind === "all" ? (
-            <div
-              data-slot="settings-confirm"
-              role="group"
-              aria-label="Confirm signing out all accounts"
-              onKeyDown={(event) => {
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  cancelConfirm(confirm);
-                }
-              }}
-            >
-              <span data-slot="settings-confirm-text">
-                Sign out all {accounts.length} accounts? Saved drafts for every account will be cleared.
-              </span>
-              <div data-slot="settings-confirm-actions">
-                <Button
-                  ref={keepButtonRef}
-                  tone="secondary"
-                  size="xs"
-                  disabled={busy}
-                  onClick={() => cancelConfirm(confirm)}
-                >
-                  Keep
-                </Button>
-                <Button
-                  tone="danger"
-                  size="xs"
-                  disabled={busy}
-                  data-settings-confirm-signout-all=""
-                  onClick={() => void handleSignOutAll()}
-                >
-                  {busyKey === "signout:all" ? "Signing out…" : "Sign out all"}
-                </Button>
-              </div>
-            </div>
           ) : null}
 
           <ul data-slot="account-rows" aria-label="Signed-in accounts">
@@ -327,52 +301,89 @@ export function SettingsView({
                       </Button>
                     ) : null}
                   </div>
-
-                  {isConfirming ? (
-                    <div
-                      data-slot="settings-confirm"
-                      role="group"
-                      aria-label={`Confirm signing out ${account.label}`}
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") {
-                          event.preventDefault();
-                          cancelConfirm(confirm);
-                        }
-                      }}
-                    >
-                      <span data-slot="settings-confirm-text">
-                        Sign out {account.label}? Saved drafts for this account will be cleared.
-                      </span>
-                      <div data-slot="settings-confirm-actions">
-                        <Button
-                          ref={keepButtonRef}
-                          tone="secondary"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => cancelConfirm(confirm)}
-                        >
-                          Keep
-                        </Button>
-                        <Button
-                          tone="danger"
-                          size="xs"
-                          disabled={busy}
-                          data-account-confirm-signout=""
-                          onClick={() =>
-                            void (onSignOutAccount ? handleSignOutOne(account.loginId) : handleSignOutAll())
-                          }
-                        >
-                          {busyKey === `signout:${account.loginId}` || busyKey === "signout:all"
-                            ? "Signing out…"
-                            : "Sign out"}
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
                 </li>
               );
             })}
           </ul>
+
+          <AlertDialog
+            open={confirm !== null}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen && confirm && !busy) {
+                cancelConfirm(confirm);
+              }
+            }}
+          >
+            <AlertDialogPopup
+              aria-label={
+                confirm?.kind === "all"
+                  ? "Confirm signing out all accounts"
+                  : confirm
+                    ? `Confirm signing out ${confirm.label}`
+                    : "Confirm sign out"
+              }
+            >
+              <AlertDialogHeader>
+                <AlertDialogTitle>
+                  {confirm?.kind === "all"
+                    ? `Sign out all ${accounts.length} accounts?`
+                    : confirm
+                      ? `Sign out ${confirm.label}?`
+                      : "Sign out?"}
+                </AlertDialogTitle>
+                <AlertDialogDescription>
+                  {confirm?.kind === "all"
+                    ? "Saved drafts for every account will be cleared."
+                    : "Saved drafts for this account will be cleared."}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogClose
+                  render={
+                    <Button
+                      tone="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => {
+                        if (confirm) cancelConfirm(confirm);
+                      }}
+                    />
+                  }
+                >
+                  Keep
+                </AlertDialogClose>
+                {confirm?.kind === "all" ? (
+                  <Button
+                    tone="danger"
+                    size="sm"
+                    disabled={busy}
+                    data-settings-confirm-signout-all=""
+                    onClick={() => void handleSignOutAll()}
+                  >
+                    {busyKey === "signout:all" ? "Signing out…" : "Sign out all"}
+                  </Button>
+                ) : confirm ? (
+                  <Button
+                    tone="danger"
+                    size="sm"
+                    disabled={busy}
+                    data-account-confirm-signout=""
+                    onClick={() => {
+                      if (onSignOutAccount) {
+                        void handleSignOutOne(confirm.loginId);
+                      } else if (accounts.length === 1 && accounts[0]?.loginId === confirm.loginId) {
+                        void handleSignOutAll();
+                      }
+                    }}
+                  >
+                    {busyKey === `signout:${confirm.loginId}` || busyKey === "signout:all"
+                      ? "Signing out…"
+                      : "Sign out"}
+                  </Button>
+                ) : null}
+              </AlertDialogFooter>
+            </AlertDialogPopup>
+          </AlertDialog>
 
           {onAddAccount ? (
             <div data-slot="settings-add-account">
@@ -398,46 +409,8 @@ export function SettingsView({
           ) : null}
         </section>
 
-        {providerSettings && <Suspense fallback={<p role="status">Loading providers…</p>}>
-          <ProjectProviderSection {...providerSettings} />
-        </Suspense>}
-        {connectors ? <ConnectorsSection {...connectors} /> : null}
-        {hostPairing?.localHostPairing?.onConfigureRuntimeLimit ? (
-          <section data-slot="settings-section" aria-label="Local host">
-            <div data-slot="settings-section-head">
-              <h3 data-slot="settings-heading">Local host</h3>
-            </div>
-            <SettingsGroup>
-              <div
-                data-slot="settings-row"
-                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-              >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="text-sm font-medium text-foreground">Runtime limit</div>
-                  <div
-                    className="text-xs text-muted-foreground"
-                    data-settings-host-runtime-limit=""
-                  >
-                    {hostPairing.localHostPairing.maxRuntimeMode
-                      ? `Allows up to ${formatRuntimeModeLabel(hostPairing.localHostPairing.maxRuntimeMode)}`
-                      : "Unavailable"}
-                  </div>
-                </div>
-                <Button
-                  tone="secondary"
-                  size="xs"
-                  type="button"
-                  disabled={busy}
-                  data-settings-change-host-limit=""
-                  onClick={() => void handleConfigureLocalHostRuntimeLimit()}
-                >
-                  {busyKey === "host:runtime-limit" ? "Opening…" : "Change host limit…"}
-                </Button>
-              </div>
-            </SettingsGroup>
-          </section>
-        ) : null}
         {hostPairing ? <HostPairingSection pairing={hostPairing} /> : null}
+        {connectors ? <ConnectorsSection {...connectors} /> : null}
 
         <section data-slot="settings-section" aria-label="Version and updates">
           <div data-slot="settings-section-head">
@@ -578,20 +551,73 @@ export function SettingsView({
           </div>
         </section>
 
-        <DesktopPermissionsSection />
+        <section data-slot="settings-section" aria-label="Advanced settings">
+          <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen} data-settings-advanced="">
+            <CollapsibleTrigger data-opens="advanced" data-settings-advanced-trigger="">
+              Advanced
+            </CollapsibleTrigger>
+            <CollapsiblePanel data-settings-advanced-panel="">
+              <div className="flex flex-col gap-6 pt-3">
+                {hostPairing?.localHostPairing?.onConfigureRuntimeLimit ? (
+                  <section data-slot="settings-section" aria-label="Local host">
+                    <div data-slot="settings-section-head">
+                      <h3 data-slot="settings-heading">Local host</h3>
+                    </div>
+                    <SettingsGroup>
+                      <div
+                        data-slot="settings-row"
+                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="text-sm font-medium text-foreground">Runtime limit</div>
+                          <div
+                            className="text-xs text-muted-foreground"
+                            data-settings-host-runtime-limit=""
+                          >
+                            {hostPairing.localHostPairing.maxRuntimeMode
+                              ? `Allows up to ${formatRuntimeModeLabel(hostPairing.localHostPairing.maxRuntimeMode)}`
+                              : "Unavailable"}
+                          </div>
+                        </div>
+                        <Button
+                          tone="secondary"
+                          size="xs"
+                          type="button"
+                          disabled={busy}
+                          data-settings-change-host-limit=""
+                          onClick={() => void handleConfigureLocalHostRuntimeLimit()}
+                        >
+                          {busyKey === "host:runtime-limit" ? "Opening…" : "Change host limit…"}
+                        </Button>
+                      </div>
+                    </SettingsGroup>
+                  </section>
+                ) : null}
 
-        <section data-slot="settings-section" aria-label="Open source notices">
-          <div data-slot="settings-section-head">
-            <h3 data-slot="settings-heading">Open Source Notices</h3>
-          </div>
-          <div data-slot="settings-notice-card">
-            <p data-slot="settings-notice-body">{SHELL_OPEN_SOURCE_ATTRIBUTION.statement}</p>
-            <p data-slot="settings-notice-meta">{SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamCopyright}</p>
-            <p data-slot="settings-notice-mono">
-              {SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamLicense} ·{" "}
-              {SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamPinnedCommit.slice(0, 12)}
-            </p>
-          </div>
+                {providerSettings && (
+                  <Suspense fallback={<p role="status">Loading providers…</p>}>
+                    <ProjectProviderSection {...providerSettings} />
+                  </Suspense>
+                )}
+
+                <DesktopPermissionsSection />
+
+                <section data-slot="settings-section" aria-label="Open source notices">
+                  <div data-slot="settings-section-head">
+                    <h3 data-slot="settings-heading">Open Source Notices</h3>
+                  </div>
+                  <div data-slot="settings-notice-card">
+                    <p data-slot="settings-notice-body">{SHELL_OPEN_SOURCE_ATTRIBUTION.statement}</p>
+                    <p data-slot="settings-notice-meta">{SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamCopyright}</p>
+                    <p data-slot="settings-notice-mono">
+                      {SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamLicense} ·{" "}
+                      {SHELL_OPEN_SOURCE_ATTRIBUTION.upstreamPinnedCommit.slice(0, 12)}
+                    </p>
+                  </div>
+                </section>
+              </div>
+            </CollapsiblePanel>
+          </Collapsible>
         </section>
       </div>
     </div>

@@ -3,7 +3,9 @@
  * (`0600` `bindings.json`), and local trusted control keys (`0600` `trusted_control_keys.json`).
  *
  * Security invariants:
- * - Fresh-device safe defaults: `max_runtime_mode = "approval-required"`, `allow_accept_always = false`,
+ * - Fresh-device defaults: `max_runtime_mode = "auto"` (for newly created `policy.json` only;
+ *   existing hosts retain their saved limit on upgrade, and `full-access` still requires explicit opt-in),
+ *   `allow_accept_always = false`,
  *   `allow_remote_launch = false`, `allow_remote_provider_manage = false`, `allow_remote_terminal = false`,
  *   `allowed_workspace_roots = []`, default seat `inbound_policy = "owner_only"`.
  * - Mandatory `owner_only` providers (`openclaw`, `openclaw-t3-acp`, `hermes`, `hermes-t3-acp`)
@@ -12,7 +14,7 @@
  *   real-engine P4 downgrade & non-reuse witness per provider family.
  * - Canonical workspace root confinement via `realpathSync` blocks symlink and parent escapes.
  */
-import { constants as fsConstants, chmodSync, lstatSync, mkdirSync, openSync, readSync, closeSync, realpathSync, renameSync, unlinkSync, writeFileSync, fsyncSync } from "node:fs";
+import { constants as fsConstants, chmodSync, linkSync, lstatSync, mkdirSync, openSync, readSync, closeSync, realpathSync, renameSync, unlinkSync, writeFileSync, fsyncSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import {
@@ -541,6 +543,10 @@ export function validateTrustedDelegatedLeadKeyInput(
   };
 }
 
+/** Default runtime ceiling for explicitly fresh host enrollments (`policy.json`).
+ * Existing enrolled hosts always keep their saved limit on upgrade and fail closed if policy.json is missing. */
+export const DEFAULT_NEW_HOST_MAX_RUNTIME_MODE: RuntimeMode = "auto";
+
 export function createDefaultHostPolicy(): HostPolicy {
   return {
     version: 1,
@@ -554,6 +560,14 @@ export function createDefaultHostPolicy(): HostPolicy {
     allow_delegated_lead_orchestration: false,
     max_dm_image_bytes: DEFAULT_MAX_DM_IMAGE_BYTES,
     seat_policies: {},
+  };
+}
+
+/** Policy initialized strictly for an explicit fresh host enrollment (no prior identity/enrollment). */
+export function createFreshEnrollmentHostPolicy(): HostPolicy {
+  return {
+    ...createDefaultHostPolicy(),
+    max_runtime_mode: DEFAULT_NEW_HOST_MAX_RUNTIME_MODE,
   };
 }
 
@@ -851,14 +865,87 @@ export function writePrivateBrokerJsonSync(filePath: string, data: unknown): voi
   }
 }
 
-export function readPrivateBrokerJsonSync<T>(filePath: string, maxBytes = 262_144): T | null {
+/**
+ * Atomically publishes a complete, fsync'd `0600` JSON file ONLY if `filePath` does not already exist.
+ * Returns `true` when this call created `filePath`, or `false` if `filePath` already existed (`EEXIST`),
+ * leaving any existing file completely untouched.
+ */
+export function writePrivateBrokerJsonExclusiveSync(filePath: string, data: unknown): boolean {
+  const dir = dirname(filePath);
+  ensureBrokerStateDir(dir);
+  const content = JSON.stringify(data, null, 2) + "\n";
+  const tmpPath = join(dir, `.tmp.${process.pid}.${randomUUID()}`);
+  const flags =
+    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmpPath, flags, 0o600);
+    writeFileSync(fd, content, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    if (process.platform !== "win32") chmodSync(tmpPath, 0o600);
+    try {
+      linkSync(tmpPath, filePath);
+      return true;
+    } catch (linkErr) {
+      const code = (linkErr as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        return false;
+      }
+      if (code === "ENOTSUP" || code === "ENOSYS" || code === "EPERM" || code === "EXDEV") {
+        let destFd: number | null = null;
+        try {
+          destFd = openSync(filePath, flags, 0o600);
+          writeFileSync(destFd, content, "utf8");
+          fsyncSync(destFd);
+          closeSync(destFd);
+          destFd = null;
+          if (process.platform !== "win32") chmodSync(filePath, 0o600);
+          return true;
+        } catch (openErr) {
+          if (destFd !== null) {
+            try {
+              closeSync(destFd);
+            } catch {
+              // ignore
+            }
+          }
+          if ((openErr as NodeJS.ErrnoException).code === "EEXIST") {
+            return false;
+          }
+          throw openErr;
+        }
+      }
+      throw linkErr;
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function readPrivateBrokerJsonEntrySync<T>(
+  filePath: string,
+  maxBytes = 262_144,
+): { readonly exists: true; readonly value: T } | { readonly exists: false } {
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let fd: number;
   try {
     fd = openSync(filePath, flags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return null;
+    if (code === "ENOENT") return { exists: false };
     if (code === "ELOOP") {
       throw new BrokerPolicyError("symlink_refused", `Refusing symlink at ${filePath}.`, 403);
     }
@@ -885,8 +972,16 @@ export function readPrivateBrokerJsonSync<T>(filePath: string, maxBytes = 262_14
       if (read === 0) break;
       offset += read;
     }
-    return JSON.parse(buf.subarray(0, offset).toString("utf8")) as T;
+    return {
+      exists: true,
+      value: JSON.parse(buf.subarray(0, offset).toString("utf8")) as T,
+    };
   } finally {
     closeSync(fd);
   }
+}
+
+export function readPrivateBrokerJsonSync<T>(filePath: string, maxBytes = 262_144): T | null {
+  const entry = readPrivateBrokerJsonEntrySync<T>(filePath, maxBytes);
+  return entry.exists ? entry.value : null;
 }

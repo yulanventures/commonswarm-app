@@ -2467,6 +2467,60 @@ export class WorkspaceController {
     return conversationId;
   }
 
+  /**
+   * Opens (or creates) a canonical 1:1 direct message conversation with an active human
+   * workspace member, refreshes the conversation list, and selects it as the active feed.
+   */
+  async openUserDirectMessage(userId: string): Promise<string | null> {
+    const workspaceId = this.state.activeWorkspaceId;
+    const normalized = userId.trim().toLowerCase();
+    if (!workspaceId || !normalized) return null;
+    const existing = this.state.conversations.find(
+      (c) => c.kind === "dm" && c.peerUserId?.toLowerCase() === normalized,
+    );
+    if (existing) {
+      this.setSection("channels");
+      await this.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
+      return existing.conversationId;
+    }
+    const pinned = this.requirePinned(workspaceId);
+    const navSeq = ++this.navigationSeq;
+    const result = await this.connection.command<Record<string, unknown>>(pinned, {
+      commandId: this.generateId(),
+      workspaceId,
+      command: {
+        kind: "conversation_open",
+        members: [{ kind: "user", id: normalized }],
+      },
+    });
+    if (!pinned.isCurrent(workspaceId)) return null;
+    const convObj =
+      result.conversation && typeof result.conversation === "object" && !Array.isArray(result.conversation)
+        ? (result.conversation as Record<string, unknown>)
+        : null;
+    let conversationId =
+      typeof convObj?.conversation_id === "string" && convObj.conversation_id.trim()
+        ? convObj.conversation_id.trim().toLowerCase()
+        : null;
+    const res = await this.connection.read<Record<string, unknown>>(pinned, {
+      resource: "conversations",
+      workspaceId,
+      payload: conversationsRequest(),
+    });
+    if (!pinned.isCurrent(workspaceId)) return null;
+    const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
+    this.patch({ channels: this.preserveChannelMetadata(channels), conversations });
+    if (!conversationId) {
+      conversationId =
+        conversations.find((c) => c.kind === "dm" && c.peerUserId?.toLowerCase() === normalized)?.conversationId ??
+        null;
+    }
+    if (!conversationId || navSeq !== this.navigationSeq) return null;
+    this.setSection("channels");
+    await this.selectFeed({ kind: "conversation", conversationId });
+    return conversationId;
+  }
+
   // --- Channel Access / Explicit Agent Permissions ---
 
   /**

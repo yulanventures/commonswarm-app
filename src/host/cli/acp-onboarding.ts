@@ -42,19 +42,23 @@ import { basename, delimiter, dirname, isAbsolute, join, normalize, relative, re
 import type { HostControlPlaneClient } from "../../cloud/host-control-plane.js";
 import { HostBrokerError } from "../broker/broker.js";
 import {
+  BrokerPolicyError,
   type HostPolicy,
   type LocalBindingWakeThreadMode,
+  createDefaultHostPolicy,
   isProviderMandatoryOwnerOnly,
-  readPrivateBrokerJsonSync,
+  readPrivateBrokerJsonEntrySync,
   validateHostPolicy,
+  writePrivateBrokerJsonExclusiveSync,
   writePrivateBrokerJsonSync,
 } from "../broker/policy.js";
 import { type CoordinatedBindResult, bindHostAgentThread } from "./commands.js";
 import { type TrustedJwksPathStatLike, verifyTrustedJwksFilePath } from "./runtime.js";
 import {
   ensureHostStateDir,
-  ensureInitialHostPolicyFile,
+  hasExistingHostIdentityOrEnrollment,
   readLocalBindingsFile,
+  readRequiredHostPolicyFile,
   resolveHostStatePaths,
 } from "./state.js";
 
@@ -691,22 +695,31 @@ function updateHostPolicyForAcpAgent(params: {
 }): { readonly policyPath: string; readonly policyUpdated: boolean } {
   const { stateDir, providerId, canonicalAnchorRoot, principalId, dryRun } = params;
   const paths = dryRun ? resolveHostStatePaths(stateDir) : ensureHostStateDir(stateDir);
-  if (!dryRun) {
-    ensureInitialHostPolicyFile(paths);
+  const existingHostState = hasExistingHostIdentityOrEnrollment(paths);
+  let current: HostPolicy;
+  let hadExistingPolicy = false;
+  if (existingHostState) {
+    // An enrolled host must have a valid persisted policy.json; never synthesize defaults.
+    current = readRequiredHostPolicyFile(paths);
+    hadExistingPolicy = true;
+  } else {
+    let policyEntry:
+      | { readonly exists: true; readonly value: unknown }
+      | { readonly exists: false };
+    try {
+      policyEntry = readPrivateBrokerJsonEntrySync<unknown>(paths.policyPath);
+    } catch (err) {
+      if (err instanceof BrokerPolicyError) throw err;
+      throw new BrokerPolicyError(
+        "invalid_policy",
+        `Host policy at ${paths.policyPath} is unreadable or invalid JSON. Restore policy.json or recover host policy explicitly.`,
+        400,
+      );
+    }
+    // ACP setup is not fresh host enrollment; an unenrolled directory starts fail-closed at approval-required.
+    hadExistingPolicy = policyEntry.exists;
+    current = policyEntry.exists ? validateHostPolicy(policyEntry.value) : createDefaultHostPolicy();
   }
-  const rawExisting = readPrivateBrokerJsonSync<unknown>(paths.policyPath);
-  const current: HostPolicy = rawExisting ? validateHostPolicy(rawExisting) : validateHostPolicy({
-    version: 1,
-    max_runtime_mode: "approval-required",
-    allowed_workspace_roots: [],
-    allowed_providers: ["antigravity", "codex", "claudeAgent", "grok", "muse"],
-    allow_accept_always: false,
-    allow_remote_launch: false,
-    allow_remote_provider_manage: false,
-    allow_remote_terminal: false,
-    max_dm_image_bytes: 10_485_760,
-    seat_policies: {},
-  });
 
   const nextProviders = current.allowed_providers.includes(providerId)
     ? [...current.allowed_providers]
@@ -737,7 +750,18 @@ function updateHostPolicyForAcpAgent(params: {
   });
 
   if (!dryRun) {
-    writePrivateBrokerJsonSync(paths.policyPath, nextPolicy);
+    if (hadExistingPolicy) {
+      writePrivateBrokerJsonSync(paths.policyPath, nextPolicy);
+    } else {
+      const published = writePrivateBrokerJsonExclusiveSync(paths.policyPath, nextPolicy);
+      if (!published) {
+        throw new BrokerPolicyError(
+          "policy_changed",
+          `Host policy at ${paths.policyPath} was created concurrently during ACP setup. Re-run to update the persisted policy.`,
+          409,
+        );
+      }
+    }
   }
   return {
     policyPath: paths.policyPath,

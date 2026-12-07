@@ -188,6 +188,7 @@ import {
   ensureBrokerStateDir,
   getEffectiveSeatPolicy,
   isProviderMandatoryOwnerOnly,
+  readPrivateBrokerJsonEntrySync,
   readPrivateBrokerJsonSync,
   resolveAllowedWorkspacePath,
   resolveLocalBindingWakeThreadMode,
@@ -195,6 +196,7 @@ import {
   validateLocalBindingRecord,
   validateTrustedDelegatedLeadKeyInput,
   validateTrustedHybridKeyPinV2,
+  writePrivateBrokerJsonExclusiveSync,
   writePrivateBrokerJsonSync,
 } from "./policy.js";
 import {
@@ -2166,9 +2168,56 @@ export class HostBroker {
     }
     this.verifiedUntrustedProviders = Object.freeze(verifiedSet);
 
+    const identityPath = join(this.stateDir, "device_identity.json");
+    const enrollmentPath = join(this.stateDir, "host_enrollment.json");
+    const policyPath = join(this.stateDir, "policy.json");
+    const hasExistingHostState = (() => {
+      for (const candidate of [identityPath, enrollmentPath]) {
+        try {
+          lstatSync(candidate);
+          return true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            return true;
+          }
+        }
+      }
+      return false;
+    })();
+
+    let policyEntry:
+      | { readonly exists: true; readonly value: unknown }
+      | { readonly exists: false };
+    try {
+      policyEntry = readPrivateBrokerJsonEntrySync<unknown>(policyPath);
+    } catch (err) {
+      if (err instanceof BrokerPolicyError) throw err;
+      throw new BrokerPolicyError(
+        "invalid_policy",
+        `Host policy at ${policyPath} is unreadable or invalid JSON. Restore policy.json or recover host policy explicitly.`,
+        400,
+      );
+    }
+
+    let resolvedPolicy: HostPolicy;
+    let shouldWriteInitialPolicy = false;
+    if (policyEntry.exists) {
+      resolvedPolicy = validateHostPolicy(policyEntry.value);
+    } else if (hasExistingHostState) {
+      throw new BrokerPolicyError(
+        "missing_policy",
+        `Host policy is missing for an existing host at ${policyPath}. Restore policy.json or recover host policy explicitly.`,
+        400,
+      );
+    } else {
+      resolvedPolicy = options.initialPolicy
+        ? validateHostPolicy(options.initialPolicy)
+        : createDefaultHostPolicy();
+      shouldWriteInitialPolicy = true;
+    }
+
     this.replayStore = new BrokerReplayStore(join(this.stateDir, "replay.sqlite"));
 
-    const identityPath = join(this.stateDir, "device_identity.json");
     const persistedIdentity = readPrivateBrokerJsonSync<HostDeviceIdentity>(identityPath);
     if (persistedIdentity) {
       this._identity = persistedIdentity;
@@ -2203,14 +2252,33 @@ export class HostBroker {
       this.pendingIdentityRotation = persistedPendingIdentity;
     }
 
-    const policyPath = join(this.stateDir, "policy.json");
-    const persistedPolicy = readPrivateBrokerJsonSync<unknown>(policyPath);
-    if (persistedPolicy) {
-      this.policy = validateHostPolicy(persistedPolicy);
-    } else {
-      this.policy = options.initialPolicy ? validateHostPolicy(options.initialPolicy) : createDefaultHostPolicy();
-      writePrivateBrokerJsonSync(policyPath, this.policy);
+    if (shouldWriteInitialPolicy) {
+      const created = writePrivateBrokerJsonExclusiveSync(policyPath, resolvedPolicy);
+      if (!created) {
+        let concurrentEntry:
+          | { readonly exists: true; readonly value: unknown }
+          | { readonly exists: false };
+        try {
+          concurrentEntry = readPrivateBrokerJsonEntrySync<unknown>(policyPath);
+        } catch (err) {
+          if (err instanceof BrokerPolicyError) throw err;
+          throw new BrokerPolicyError(
+            "invalid_policy",
+            `Host policy at ${policyPath} is unreadable or invalid JSON. Restore policy.json or recover host policy explicitly.`,
+            400,
+          );
+        }
+        if (!concurrentEntry.exists) {
+          throw new BrokerPolicyError(
+            "missing_policy",
+            `Host policy disappeared during startup at ${policyPath}. Restore policy.json or recover host policy explicitly.`,
+            400,
+          );
+        }
+        resolvedPolicy = validateHostPolicy(concurrentEntry.value);
+      }
     }
+    this.policy = resolvedPolicy;
     if (options.initialProtocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || this.policy.pq_protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2) {
       this.replayStore.advanceProtocolFloor(PQ_PROTOCOL_FLOOR_HYBRID_V2);
     }

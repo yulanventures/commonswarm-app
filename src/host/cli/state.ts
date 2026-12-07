@@ -20,14 +20,18 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { HostDeviceIdentity } from "../broker/crypto.js";
 import {
+  BrokerPolicyError,
   type HostPolicy,
   type LocalBindingRecord,
   type LocalBindingWakeThreadMode,
   type TrustedControlKeyRecord,
   createDefaultHostPolicy,
+  createFreshEnrollmentHostPolicy,
   ensureBrokerStateDir,
+  readPrivateBrokerJsonEntrySync,
   readPrivateBrokerJsonSync,
   validateHostPolicy,
+  writePrivateBrokerJsonExclusiveSync,
   writePrivateBrokerJsonSync,
 } from "../broker/policy.js";
 import type { BridgeConnectionState } from "../bridge/relay-bridge.js";
@@ -200,17 +204,78 @@ export function writeHostIdentityFile(paths: HostStatePaths, identity: HostDevic
   writePrivateBrokerJsonSync(paths.identityPath, identity);
 }
 
-export function ensureInitialHostPolicyFile(paths: HostStatePaths): {
+function pathExistsStrict(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+export function hasExistingHostIdentityOrEnrollment(paths: HostStatePaths): boolean {
+  return pathExistsStrict(paths.identityPath) || pathExistsStrict(paths.enrollmentPath);
+}
+
+function readHostPolicyEntryStrict(
+  policyPath: string,
+): { readonly exists: true; readonly value: unknown } | { readonly exists: false } {
+  try {
+    return readPrivateBrokerJsonEntrySync<unknown>(policyPath);
+  } catch (err) {
+    if (err instanceof BrokerPolicyError) throw err;
+    throw new BrokerPolicyError(
+      "invalid_policy",
+      `Host policy at ${policyPath} is unreadable or invalid JSON. Restore policy.json or recover host policy explicitly.`,
+      400,
+    );
+  }
+}
+
+/**
+ * Reads and validates an enrolled host's persisted `policy.json`.
+ * Never synthesizes defaults on missing or invalid policy files.
+ */
+export function readRequiredHostPolicyFile(paths: HostStatePaths): HostPolicy {
+  const entry = readHostPolicyEntryStrict(paths.policyPath);
+  if (!entry.exists) {
+    throw new BrokerPolicyError(
+      "missing_policy",
+      `Host policy is missing at ${paths.policyPath}. Restore policy.json or recover host policy explicitly.`,
+      400,
+    );
+  }
+  return validateHostPolicy(entry.value);
+}
+
+export function ensureInitialHostPolicyFile(
+  paths: HostStatePaths,
+  options?: { readonly freshEnrollment?: boolean },
+): {
   readonly policy: HostPolicy;
   readonly created: boolean;
 } {
-  const existing = readPrivateBrokerJsonSync<unknown>(paths.policyPath);
-  if (existing !== null) {
-    return { policy: validateHostPolicy(existing), created: false };
+  const entry = readHostPolicyEntryStrict(paths.policyPath);
+  if (entry.exists) {
+    return { policy: validateHostPolicy(entry.value), created: false };
   }
-  const initial = createDefaultHostPolicy();
-  writePrivateBrokerJsonSync(paths.policyPath, initial);
-  return { policy: initial, created: true };
+  if (hasExistingHostIdentityOrEnrollment(paths)) {
+    throw new BrokerPolicyError(
+      "missing_policy",
+      `Host policy is missing for an existing host at ${paths.policyPath}. Restore policy.json or recover host policy explicitly.`,
+      400,
+    );
+  }
+  const initial =
+    options?.freshEnrollment === true
+      ? createFreshEnrollmentHostPolicy()
+      : createDefaultHostPolicy();
+  const created = writePrivateBrokerJsonExclusiveSync(paths.policyPath, initial);
+  if (created) {
+    return { policy: initial, created: true };
+  }
+  // A concurrent writer published policy.json first; preserve and validate it without overwriting.
+  return { policy: readRequiredHostPolicyFile(paths), created: false };
 }
 
 export function readHostEnrollmentFile(paths: HostStatePaths): HostEnrollmentMetadata | null {

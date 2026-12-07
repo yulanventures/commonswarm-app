@@ -489,11 +489,13 @@ if (role === "broker") {
   assert.equal(existsSync(activeLockPath), false);
   assert.equal(existsSync(join(stateDir, ".managed-pids.json")), false);
 
-  // A fresh host can bootstrap its broker token before the first broker worker starts.
+  // An already-enrolled host whose policy.json is missing must fail closed on restart
+  // (never silently recreate defaults or escalate to auto).
   rmSync(seeded.policyPath);
-  const fresh = await supervisor.start();
-  assert.equal(fresh.state, "running", fresh.errorMessage ?? undefined);
-  assert.deepEqual(JSON.parse(readFileSync(seeded.policyPath, "utf8")), createDefaultHostPolicy());
+  const missingPolicy = await supervisor.start();
+  assert.equal(missingPolicy.state, "error");
+  assert.equal(missingPolicy.errorCode, "missing_policy");
+  assert.equal(existsSync(seeded.policyPath), false);
 });
 
 test("DesktopHost HOST_GET_STATUS enforces sender trust and exposes zero secrets or signing access to renderer", async (t) => {

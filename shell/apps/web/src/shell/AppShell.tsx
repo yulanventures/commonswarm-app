@@ -4,6 +4,7 @@ import {
   computeWaitingCount,
   workingAgentCount,
   type AgentStatusIndicator,
+  type SidebarAgentRowDetail,
   type WorkspaceControllerState,
   type WorkspaceOverview,
 } from "../../../../packages/runtime/src/index.ts";
@@ -46,10 +47,22 @@ export interface AppShellProps {
     readonly online: boolean;
     readonly isLocalMac?: boolean;
   } | null;
+  /** Rich per-agent metadata resolver for "Agents and People" rows. */
+  readonly agentDetailFor?: (principalId: string) => SidebarAgentRowDetail | null;
   /** Returns a click handler jumping straight to an agent's active live thread, or null. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
   /** Opens (or creates) a direct conversation/thread with any active workspace agent. */
   readonly onOpenDirectAgent?: (principalId: string) => void;
+  /** Opens (or creates) a direct conversation with a human workspace member. */
+  readonly onOpenDirectPerson?: (userId: string) => void;
+  /** Navigates directly to a specific live host sub-thread for an owned thread agent. */
+  readonly onOpenAgentSubThread?: (deviceId: string, threadId: string) => void;
+  /** Launches or connects a new agent into the active workspace. */
+  readonly onAddNewAgent?: () => void;
+  /** Opens the viewer's own existing agents from other workspaces to grant access here. */
+  readonly onAddExistingAgent?: () => void;
+  /** Opens the workspace person-invitation flow. */
+  readonly onInvitePerson?: () => void;
   /** Prominent metadata chip shown right beside the stage title (e.g. owned agent host location). */
   readonly stageMeta?: ReactNode;
   /** Controls at the right end of the stage header. */
@@ -101,10 +114,13 @@ function placeTitle(
   if (feed?.kind === "conversation") {
     const conversation = state.conversations.find((c) => c.conversationId === feed.conversationId);
     const peerAgentId = conversation?.peerAgentId ?? null;
+    const peerUserId = conversation?.peerUserId ?? null;
     const status = peerAgentId ? (agentStatusFor?.(peerAgentId) ?? null) : null;
     return {
       glyph: peerAgentId ? (
         <Avatar id={peerAgentId} name={conversation?.title ?? "Agent"} size="sm" shape="tile" status={status} cutout="ground" />
+      ) : peerUserId ? (
+        <Avatar id={peerUserId} name={conversation?.title ?? "Person"} size="sm" shape="round" cutout="ground" />
       ) : null,
       title: conversation?.title ?? "Direct message",
       agentStatus: status,
@@ -156,7 +172,7 @@ function AppStageHeader(props: {
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentStatusActionFor, onOpenDirectAgent, stageMeta, channelLead, headerActions, aside, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, children }: AppShellProps) {
   const desktopChrome = useDesktopChrome();
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
@@ -229,6 +245,8 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               channels={state.channels}
               conversations={state.conversations}
               roster={state.roster}
+              members={state.members}
+              viewerUserId={account.userId}
               activeFeed={state.activeFeed}
               directAgentId={directAgent?.principalId ?? null}
               waitingCount={waitingCount}
@@ -237,8 +255,14 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               workingAgentCount={liveWorkingAgents}
               {...(agentStatusFor ? { agentStatusFor } : {})}
               {...(agentHostFor ? { agentHostFor } : {})}
+              {...(agentDetailFor ? { agentDetailFor } : {})}
               {...(agentStatusActionFor ? { agentStatusActionFor } : {})}
               {...(onOpenDirectAgent ? { onOpenDirectAgent } : {})}
+              {...(onOpenDirectPerson ? { onOpenDirectPerson } : {})}
+              {...(onOpenAgentSubThread ? { onOpenAgentSubThread } : {})}
+              {...(onAddNewAgent ? { onAddNewAgent } : {})}
+              {...(onAddExistingAgent ? { onAddExistingAgent } : {})}
+              {...(onInvitePerson ? { onInvitePerson } : {})}
               connectionStatus={state.connectionStatus}
               actions={actions}
             />

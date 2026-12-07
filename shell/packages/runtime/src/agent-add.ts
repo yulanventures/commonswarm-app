@@ -5,7 +5,7 @@
  * (`src/protocol/account-agents.ts`), the one the site uses. The server judges the add itself,
  * and asks for more than a browser can see, so an agent that is offered can still be refused.
  */
-export { accountAgentKind, type AccountAgent } from "../../../../src/protocol/account-agents.ts";
+export { accountAgentFromRow, accountAgentKind, type AccountAgent } from "../../../../src/protocol/account-agents.ts";
 
 /** The command that adds an agent to a workspace: exactly the two keys the edge takes. */
 export function addAgentCommand(principalId: string): { readonly kind: "add_agent_to_workspace"; readonly principal_id: string } {

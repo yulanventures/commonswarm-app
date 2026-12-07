@@ -11,6 +11,11 @@ import {
   DiffPanelShell,
   DiffStatLabel,
   FileExplorerPane,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
   StyledDiffCodeView,
   getDiffLineStat,
   getRenderablePatch,
@@ -184,17 +189,25 @@ export default function ThreadChanges({
               <DiffStatLabel layout="inline" additions={stats.additions} deletions={stats.deletions} />
             ) : null}
             {ordinal ? (
-              <select
-                aria-label="Checkpoint"
-                value={ordinal}
-                onChange={(event) => setSelected(Number(event.target.value))}
+              <Select
+                value={String(ordinal)}
+                onValueChange={(next) => {
+                  if (typeof next === "string" && next.length > 0) {
+                    setSelected(Number(next));
+                  }
+                }}
               >
-                {ordinals.map((n) => (
-                  <option key={n} value={n}>
-                    Run #{n}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger size="sm" aria-label="Checkpoint" className="w-auto min-w-24">
+                  <SelectValue>{`Run #${ordinal}`}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {ordinals.map((n) => (
+                    <SelectItem key={n} value={String(n)}>
+                      Run #{n}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">

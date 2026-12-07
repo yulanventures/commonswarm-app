@@ -120,10 +120,12 @@ export interface NavRowProps extends Omit<ComponentProps<typeof SidebarMenuButto
   readonly leading?: ReactNode;
   readonly subtitle?: ReactNode;
   readonly trailing?: ReactNode;
+  /** Optional nested sub-menu (e.g. mirrored `SidebarMenuSub`) rendered inside the same `SidebarMenuItem`. */
+  readonly subItems?: ReactNode;
   readonly children: ReactNode;
 }
 
-export function NavRow({ active = false, unread = false, leading, subtitle, trailing, className, children, ...props }: NavRowProps) {
+export function NavRow({ active = false, unread = false, leading, subtitle, trailing, subItems, className, children, ...props }: NavRowProps) {
   const glide = use(GlideContext);
   const rowRef = useRef<HTMLButtonElement>(null);
 
@@ -167,6 +169,7 @@ export function NavRow({ active = false, unread = false, leading, subtitle, trai
         )}
         {trailing}
       </SidebarMenuButton>
+      {subItems}
     </SidebarMenuItem>
   );
 }

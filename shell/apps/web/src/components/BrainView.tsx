@@ -26,7 +26,17 @@ import {
   type WorkspaceFileScopeFilter,
 } from "../../../../packages/runtime/src/index.ts";
 import { Markdown } from "../chat/Markdown.tsx";
-import { Button, DetailPane, Input } from "../kit/index.ts";
+import {
+  Button,
+  DetailPane,
+  Input,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+  Textarea,
+} from "../kit/index.ts";
 import { StageNotice } from "../shell/AuthScreen.tsx";
 import { ScopeBadge } from "./ScopeBadge.tsx";
 
@@ -581,19 +591,30 @@ export function BrainView({
                   </div>
                 ) : (
                   <>
-                    <select
-                      data-slot="brain-scope-select"
-                      aria-label="Page scope"
-                      value={scopeChannelId}
-                      onChange={(event) => setScopeChannelId(event.target.value)}
+                    <Select
+                      value={scopeChannelId || "__workspace__"}
+                      onValueChange={(next) => {
+                        if (typeof next === "string") {
+                          setScopeChannelId(next === "__workspace__" ? "" : next);
+                        }
+                      }}
                     >
-                      <option value="">Workspace</option>
-                      {writableChannels.map((channel) => (
-                        <option key={channel.channelId} value={channel.channelId}>
-                          #{channel.slug}
-                        </option>
-                      ))}
-                    </select>
+                      <SelectTrigger size="sm" data-slot="brain-scope-select" aria-label="Page scope">
+                        <SelectValue>
+                          {scopeChannelId
+                            ? `#${writableChannels.find((c) => c.channelId === scopeChannelId)?.slug ?? "channel"}`
+                            : "Workspace"}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        <SelectItem value="__workspace__">Workspace</SelectItem>
+                        {writableChannels.map((channel) => (
+                          <SelectItem key={channel.channelId} value={channel.channelId}>
+                            #{channel.slug}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
                     <Input
                       value={topicInput}
                       onChange={(event) => setTopicInput(event.target.value)}
@@ -604,7 +625,8 @@ export function BrainView({
                     />
                   </>
                 )}
-                <textarea
+                <Textarea
+                  size="sm"
                   data-slot="brain-textarea"
                   rows={16}
                   value={bodyInput}

@@ -3,8 +3,10 @@ import {
   BotIcon,
   CircleDotIcon,
   FolderIcon,
+  GitBranchIcon,
   HashIcon,
   LaptopIcon,
+  LayersIcon,
   LockIcon,
   MonitorIcon,
   PlusIcon,
@@ -19,10 +21,12 @@ import type {
   ConnectionStatus,
   ConversationRecord,
   ShellWorkspaceSection,
+  WorkspaceMemberRecord,
 } from "../../../../packages/contracts/src/index.ts";
 import {
   resolveSidebarDirectMessages,
   type AgentStatusIndicator,
+  type SidebarAgentRowDetail,
   type SidebarDirectMessageItem,
 } from "../../../../packages/runtime/src/index.ts";
 import {
@@ -32,12 +36,19 @@ import {
   CountBadge,
   Kbd,
   LiveCount,
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuTrigger,
   MiddleTruncate,
   NavList,
   NavRow,
   NavSection,
   SidebarContent,
   SidebarFooter,
+  SidebarMenuSub,
+  SidebarMenuSubButton,
+  SidebarMenuSubItem,
   StatusPill,
   useSidebar,
 } from "../kit/index.ts";
@@ -50,6 +61,8 @@ export interface NavColumnProps {
   readonly channels: readonly ChannelRecord[];
   readonly conversations: readonly ConversationRecord[];
   readonly roster?: readonly AgentSeatRecord[];
+  readonly members?: readonly WorkspaceMemberRecord[];
+  readonly viewerUserId?: string | null;
   readonly activeFeed: ActiveFeedTarget | null;
   readonly directAgentId?: string | null;
   readonly waitingCount: number;
@@ -64,10 +77,22 @@ export interface NavColumnProps {
     readonly online: boolean;
     readonly isLocalMac?: boolean;
   } | null;
+  /** Rich per-agent metadata resolver (thread vs MCP vs external, host, model, branch, sub-threads, shared workspaces). */
+  readonly agentDetailFor?: (principalId: string) => SidebarAgentRowDetail | null;
   /** Returns a click handler jumping to an agent's active live thread, or null to open the DM directly. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
   /** Opens (or creates) a direct conversation/thread with any active workspace agent. */
   readonly onOpenDirectAgent?: (principalId: string) => void;
+  /** Opens (or creates) a 1:1 direct conversation with a human workspace member. */
+  readonly onOpenDirectPerson?: (userId: string) => void;
+  /** Navigates directly to a specific live host sub-thread for an owned thread agent. */
+  readonly onOpenAgentSubThread?: (deviceId: string, threadId: string) => void;
+  /** Launches or connects a new agent into the active workspace. */
+  readonly onAddNewAgent?: () => void;
+  /** Opens the viewer's own existing agents from other workspaces to grant access here. */
+  readonly onAddExistingAgent?: () => void;
+  /** Opens the workspace person-invitation flow. */
+  readonly onInvitePerson?: () => void;
   readonly connectionStatus: ConnectionStatus;
   readonly actions: ShellActions;
   /** When true (macOS integrated top bar), AppShell renders the unified sidebar header above rail + nav. */
@@ -93,6 +118,8 @@ export function NavColumn(props: NavColumnProps) {
     channels,
     conversations,
     roster = [],
+    members = [],
+    viewerUserId = null,
     activeFeed,
     directAgentId = null,
     waitingCount,
@@ -100,8 +127,14 @@ export function NavColumn(props: NavColumnProps) {
     workingAgentCount,
     agentStatusFor,
     agentHostFor,
+    agentDetailFor,
     agentStatusActionFor,
     onOpenDirectAgent,
+    onOpenDirectPerson,
+    onOpenAgentSubThread,
+    onAddNewAgent,
+    onAddExistingAgent,
+    onInvitePerson,
     connectionStatus,
     actions,
     hideHeader = false,
@@ -119,9 +152,12 @@ export function NavColumn(props: NavColumnProps) {
 
   const dmGroups = resolveSidebarDirectMessages({
     roster,
+    members,
+    viewerUserId,
     conversations,
     activeFeed,
     ...(agentStatusFor ? { agentStatusFor } : {}),
+    ...(agentDetailFor ? { agentDetailFor } : {}),
   });
   const showDmSubgroups = dmGroups.unread.length > 0 && dmGroups.other.length > 0;
   const normalizedDirectAgentId = directAgentId?.toLowerCase() ?? null;
@@ -143,37 +179,113 @@ export function NavColumn(props: NavColumnProps) {
       item.principalId && item.status?.inlineLabel
         ? (agentStatusActionFor?.(item.principalId) ?? null)
         : null;
-    const hostLocation = item.principalId ? (agentHostFor?.(item.principalId) ?? null) : null;
-    const HostGlyph = hostLocation?.isLocalMac ? LaptopIcon : MonitorIcon;
+
+    const fallbackHost = item.principalId ? (agentHostFor?.(item.principalId) ?? null) : null;
+    const detail = item.agentDetail;
+    const isAgent = item.entityKind === "agent";
+    const hostLabel = detail?.hostLabel ?? fallbackHost?.label ?? null;
+    const hostOnline = detail?.hostLabel ? (detail.hostOnline ?? false) : (fallbackHost?.online ?? false);
+    const isLocalMac = detail?.hostLabel ? (detail.isLocalMac ?? false) : (fallbackHost?.isLocalMac ?? false);
+    const effectiveAgentKind = detail?.agentKind ?? (hostLabel ? "thread" : item.transport === "hosted_mcp" ? "mcp" : "external");
+    const HostGlyph = isLocalMac ? LaptopIcon : MonitorIcon;
+    const sharedWorkspaceCount = detail?.sharedWorkspaceCount ?? 0;
+    const secondaryMeta = detail?.branchLabel ?? detail?.modelLabel ?? item.model ?? detail?.threadTitle ?? null;
+    const subThreads =
+      isAgent && effectiveAgentKind === "thread" && onOpenAgentSubThread && detail?.subThreads && detail.subThreads.length > 1
+        ? detail.subThreads.slice(0, 4)
+        : null;
+
+    const subtitle = isAgent ? (
+      <span
+        data-slot="sidebar-agent-detail"
+        data-agent-kind={effectiveAgentKind}
+        className="flex min-w-0 items-center gap-1.5 text-[11px] font-normal text-ink-muted"
+      >
+        {effectiveAgentKind === "thread" && hostLabel ? (
+          <span
+            data-slot="sidebar-agent-host"
+            data-agent-host-label={hostLabel}
+            data-online={hostOnline ? "true" : "false"}
+            title={`${hostLabel} (${hostOnline ? "online" : "offline"})`}
+            className="flex min-w-0 items-center gap-1"
+          >
+            <HostGlyph className="size-2.5 shrink-0 opacity-75" aria-hidden="true" />
+            <MiddleTruncate value={hostLabel} />
+          </span>
+        ) : (
+          <span
+            data-slot="sidebar-agent-kind-badge"
+            data-agent-kind={effectiveAgentKind}
+            className="shrink-0 rounded bg-subtle px-1 text-[10px] font-medium text-ink-muted"
+          >
+            {effectiveAgentKind === "mcp" ? "MCP" : "External"}
+          </span>
+        )}
+        {secondaryMeta ? (
+          <span
+            data-slot="sidebar-agent-meta"
+            title={secondaryMeta}
+            className="flex min-w-0 items-center gap-0.5 truncate opacity-80"
+          >
+            {detail?.branchLabel ? <GitBranchIcon className="size-2.5 shrink-0 opacity-70" aria-hidden="true" /> : null}
+            <MiddleTruncate value={secondaryMeta} />
+          </span>
+        ) : null}
+        {sharedWorkspaceCount > 1 ? (
+          <span
+            data-slot="sidebar-agent-shared"
+            title={`Shared across ${sharedWorkspaceCount} workspaces`}
+            className="shrink-0 rounded bg-subtle px-1 text-[10px] text-ink-muted"
+          >
+            {sharedWorkspaceCount} ws
+          </span>
+        ) : null}
+      </span>
+    ) : undefined;
+
+    const subItems = subThreads ? (
+      <SidebarMenuSub data-slot="sidebar-agent-subthreads" className="mx-3 my-0.5 px-2">
+        {subThreads.map((sub) => (
+          <SidebarMenuSubItem key={sub.threadId}>
+            <SidebarMenuSubButton
+              size="sm"
+              render={<button type="button" />}
+              data-slot="sidebar-agent-subthread"
+              data-thread-id={sub.threadId}
+              className="h-6 w-full text-ink-muted hover:text-ink"
+              onClick={go(() => onOpenAgentSubThread!(sub.deviceId, sub.threadId))}
+            >
+              <MiddleTruncate value={sub.title} />
+              {sub.branch ? (
+                <span className="ml-auto shrink-0 truncate text-[10px] text-ink-muted opacity-75">
+                  {sub.branch}
+                </span>
+              ) : null}
+            </SidebarMenuSubButton>
+          </SidebarMenuSubItem>
+        ))}
+      </SidebarMenuSub>
+    ) : undefined;
 
     return (
       <NavRow
         key={item.key}
         active={active}
         unread={item.unreadCount > 0}
+        data-entity-kind={item.entityKind}
+        data-agent-kind={isAgent ? effectiveAgentKind : undefined}
         leading={
           <Avatar
-            id={item.principalId ?? item.conversationId ?? item.key}
+            id={item.principalId ?? item.userId ?? item.conversationId ?? item.key}
             name={item.title}
             size="xs"
-            shape={item.principalId ? "tile" : "round"}
-            status={item.status}
+            shape={isAgent ? "tile" : "round"}
+            status={isAgent ? item.status : null}
             cutout="sidebar"
           />
         }
-        subtitle={
-          hostLocation ? (
-            <span
-              data-slot="sidebar-agent-host"
-              data-agent-host-label={hostLocation.label}
-              data-online={hostLocation.online ? "true" : "false"}
-              className="flex min-w-0 items-center gap-1 text-[11px] font-normal text-ink-muted"
-            >
-              <HostGlyph className="size-2.5 shrink-0 opacity-75" aria-hidden="true" />
-              <MiddleTruncate value={hostLocation.label} />
-            </span>
-          ) : undefined
-        }
+        subtitle={subtitle}
+        subItems={subItems}
         trailing={
           item.unreadCount > 0 ? (
             <CountBadge count={item.unreadCount} label={`${item.unreadCount} unread`} />
@@ -193,6 +305,10 @@ export function NavColumn(props: NavColumnProps) {
           if (item.conversationId) {
             actions.selectSection("channels");
             actions.selectFeed({ kind: "conversation", conversationId: item.conversationId });
+            return;
+          }
+          if (item.userId && onOpenDirectPerson) {
+            onOpenDirectPerson(item.userId);
           }
         })}
       >
@@ -266,27 +382,85 @@ export function NavColumn(props: NavColumnProps) {
             })}
           </NavSection>
 
-          {dmGroups.total > 0 ? (
-            <NavSection title="Direct messages">
-              {showDmSubgroups ? (
-                <>
-                  <div data-slot="nav-subgroup-title" className="px-2 pt-1 pb-0.5 font-medium text-2xs text-ink-muted">
-                    Unread
-                  </div>
-                  {dmGroups.unread.map(renderDmRow)}
-                  <div data-slot="nav-subgroup-title" className="px-2 pt-2.5 pb-0.5 font-medium text-2xs text-ink-muted">
-                    All
-                  </div>
-                  {dmGroups.other.map(renderDmRow)}
-                </>
-              ) : (
-                <>
-                  {dmGroups.unread.map(renderDmRow)}
-                  {dmGroups.other.map(renderDmRow)}
-                </>
-              )}
-            </NavSection>
-          ) : null}
+          <NavSection
+            title="Agents and People"
+            action={
+              <Menu>
+                <MenuTrigger
+                  render={
+                    <Button
+                      tone="quiet"
+                      size="xs"
+                      iconOnly
+                      aria-label="Add agent or person"
+                      data-agents-people-add-trigger=""
+                    />
+                  }
+                >
+                  <PlusIcon />
+                </MenuTrigger>
+                <MenuPopup align="end" side="bottom" className="min-w-48">
+                  <MenuItem
+                    data-agents-people-add="new-agent"
+                    onClick={go(() => {
+                      if (onAddNewAgent) {
+                        onAddNewAgent();
+                      } else {
+                        actions.selectSection("roster");
+                      }
+                    })}
+                  >
+                    <BotIcon className="size-3.5" aria-hidden="true" />
+                    New agent
+                  </MenuItem>
+                  <MenuItem
+                    data-agents-people-add="existing-agent"
+                    onClick={go(() => {
+                      if (onAddExistingAgent) {
+                        onAddExistingAgent();
+                      } else {
+                        actions.selectSection("roster");
+                      }
+                    })}
+                  >
+                    <LayersIcon className="size-3.5" aria-hidden="true" />
+                    Add existing agent
+                  </MenuItem>
+                  <MenuItem
+                    data-agents-people-add="invite-person"
+                    onClick={go(() => {
+                      if (onInvitePerson) {
+                        onInvitePerson();
+                      } else {
+                        actions.selectSection("invitations");
+                      }
+                    })}
+                  >
+                    <UserPlusIcon className="size-3.5" aria-hidden="true" />
+                    Invite a person
+                  </MenuItem>
+                </MenuPopup>
+              </Menu>
+            }
+          >
+            {showDmSubgroups ? (
+              <>
+                <div data-slot="nav-subgroup-title" className="px-2 pt-1 pb-0.5 font-medium text-2xs text-ink-muted">
+                  Unread
+                </div>
+                {dmGroups.unread.map(renderDmRow)}
+                <div data-slot="nav-subgroup-title" className="px-2 pt-2.5 pb-0.5 font-medium text-2xs text-ink-muted">
+                  All
+                </div>
+                {dmGroups.other.map(renderDmRow)}
+              </>
+            ) : (
+              <>
+                {dmGroups.unread.map(renderDmRow)}
+                {dmGroups.other.map(renderDmRow)}
+              </>
+            )}
+          </NavSection>
         </NavList>
       </SidebarContent>
 

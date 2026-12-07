@@ -21,7 +21,7 @@ import type { EnvironmentCapabilities, GoTrueAuthPort, ShellSessionTokens } from
 import {
   hasAnyLocalExecutionCapability,
   visibleLocalExecutionTabs,
-} from "../apps/web/src/components/LocalExecutionPane.tsx";
+} from "../apps/web/src/components/local-execution-model.ts";
 import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
 
 const execFileAsync = promisify(execFile);

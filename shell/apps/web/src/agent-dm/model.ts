@@ -27,6 +27,7 @@ import {
   detectImageMimeFromMagicBytes,
   encodeModelOptionSelections,
   isRuntimeMode,
+  isRuntimeModeAboveLimit,
   type AgentStatusBeacon,
   type AgentThreadBindingDescriptor,
   type AgentThreadStore,
@@ -444,6 +445,12 @@ export function resolveAgentDmRoute(params: {
   readonly workspaceId: string | null;
   readonly bindings: readonly AgentThreadBindingDescriptor[];
   readonly devices: readonly HostDeviceDescriptor[];
+  /**
+   * When true, an owner's active host-bound agent explicitly granted membership in the
+   * current workspace's `roster` may resolve its live thread even if its primary workspace
+   * is another workspace. Defaults to false (strict primary-workspace match).
+   */
+  readonly allowSharedWorkspaceBindings?: boolean;
 }): AgentDmRoute {
   const {
     activeFeed,
@@ -454,6 +461,7 @@ export function resolveAgentDmRoute(params: {
     workspaceId,
     bindings,
     devices,
+    allowSharedWorkspaceBindings = false,
   } = params;
 
   let peerAgentId: string | null = null;
@@ -497,7 +505,15 @@ export function resolveAgentDmRoute(params: {
         b.principalId.toLowerCase() === normalizedPeer &&
         b.ownerUserId.toLowerCase() === normalizedViewer &&
         (normalizedWorkspace === null || b.primaryWorkspaceId.toLowerCase() === normalizedWorkspace),
-    ) ?? null;
+    ) ??
+    (allowSharedWorkspaceBindings
+      ? (bindings.find(
+          (b) =>
+            !b.revokedAt &&
+            b.principalId.toLowerCase() === normalizedPeer &&
+            b.ownerUserId.toLowerCase() === normalizedViewer,
+        ) ?? null)
+      : null);
 
   if (!binding) {
     return {
@@ -858,6 +874,24 @@ export interface ProviderSwitcherCatalogExtras {
   readonly projectCatalog?: Readonly<Record<string, readonly string[]>>;
   readonly hostThreads?: readonly HostThreadSummary[];
   readonly hostProjects?: readonly HostProjectSummary[];
+}
+
+export const DEFAULT_NEW_AGENT_RUNTIME_MODE: RuntimeMode = "auto";
+
+/**
+ * Default runtime mode for launching a new agent or thread: defaults to `auto`,
+ * clamped down to the selected host's live ceiling when that host enforces a
+ * stricter policy (such as an older host still set to `approval-required`).
+ */
+export function resolveDefaultLaunchRuntimeMode(
+  hostMaxRuntimeMode: RuntimeMode | null | undefined,
+): RuntimeMode {
+  if (!hostMaxRuntimeMode || !isRuntimeMode(hostMaxRuntimeMode)) {
+    return DEFAULT_NEW_AGENT_RUNTIME_MODE;
+  }
+  return isRuntimeModeAboveLimit(DEFAULT_NEW_AGENT_RUNTIME_MODE, hostMaxRuntimeMode)
+    ? hostMaxRuntimeMode
+    : DEFAULT_NEW_AGENT_RUNTIME_MODE;
 }
 
 export function buildProviderSwitcherCatalog(
@@ -1346,6 +1380,86 @@ export type AgentLiveStatusTarget =
  * - For teammates or unbound seats: jump to an existing DM conversation when present, or return
  *   `null` so non-owners never see a dead-end clickable button or leak host-thread metadata.
  */
+/**
+ * Strictly selects host threads belonging to a specific `AgentThreadBindingDescriptor`.
+ *
+ * Security invariants:
+ * - Rejects any thread declaring a conflicting `boundPrincipalId` or `boundBindingId`
+ *   (even if it shares a project or parent/root ID with this binding).
+ * - Accepts exact binding/principal/thread associations (`boundPrincipalId`, `boundBindingId`,
+ *   `inboxThreadId`, `engineThreadId`).
+ * - Accepts verified child/descendant threads whose `parentThreadId` chain (or `rootThreadId`
+ *   when `parentThreadId` is absent) leads to a verified thread of this binding.
+ * - Never falls back to `projectId`-only matching so sharing one agent into a workspace cannot
+ *   expose or navigate to another agent's or unbound thread in the same project.
+ */
+export function selectHostThreadsForAgentBinding(params: {
+  readonly binding: AgentThreadBindingDescriptor;
+  readonly threads: readonly HostThreadSummary[];
+}): readonly HostThreadSummary[] {
+  const { binding, threads } = params;
+  if (threads.length === 0) return [];
+  const normPrincipal = binding.principalId.trim().toLowerCase();
+  const normBinding = binding.bindingId.trim().toLowerCase();
+
+  const hasConflictingIdentity = (thread: HostThreadSummary): boolean => {
+    const threadPrincipal = thread.boundPrincipalId?.trim().toLowerCase() ?? "";
+    if (threadPrincipal && threadPrincipal !== normPrincipal) return true;
+    const threadBinding = thread.boundBindingId?.trim().toLowerCase() ?? "";
+    if (threadBinding && threadBinding !== normBinding) return true;
+    return false;
+  };
+
+  const isExactBindingMatch = (thread: HostThreadSummary): boolean => {
+    if (hasConflictingIdentity(thread)) return false;
+    const threadPrincipal = thread.boundPrincipalId?.trim().toLowerCase() ?? "";
+    if (threadPrincipal && threadPrincipal === normPrincipal) return true;
+    const threadBinding = thread.boundBindingId?.trim().toLowerCase() ?? "";
+    if (threadBinding && threadBinding === normBinding) return true;
+    if (binding.inboxThreadId && thread.threadId === binding.inboxThreadId) return true;
+    if (binding.engineThreadId && thread.threadId === binding.engineThreadId) return true;
+    return false;
+  };
+
+  const threadById = new Map<string, HostThreadSummary>();
+  for (const thread of threads) {
+    threadById.set(thread.threadId, thread);
+  }
+
+  const verifiedIds = new Set<string>();
+  for (const knownId of [binding.inboxThreadId, binding.engineThreadId]) {
+    if (!knownId) continue;
+    const row = threadById.get(knownId);
+    if (!row || !hasConflictingIdentity(row)) {
+      verifiedIds.add(knownId);
+    }
+  }
+  for (const thread of threads) {
+    if (isExactBindingMatch(thread)) {
+      verifiedIds.add(thread.threadId);
+    }
+  }
+
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const thread of threads) {
+      if (verifiedIds.has(thread.threadId)) continue;
+      if (hasConflictingIdentity(thread)) continue;
+      const parentId = thread.parentThreadId?.trim() || null;
+      const rootId = thread.rootThreadId?.trim() || null;
+      const verifiedByParent = parentId !== null && verifiedIds.has(parentId);
+      const verifiedByRoot = parentId === null && rootId !== null && verifiedIds.has(rootId);
+      if (verifiedByParent || verifiedByRoot) {
+        verifiedIds.add(thread.threadId);
+        progressed = true;
+      }
+    }
+  }
+
+  return threads.filter((thread) => !hasConflictingIdentity(thread) && verifiedIds.has(thread.threadId));
+}
+
 export function resolveAgentLiveStatusTarget(params: {
   readonly principalId: string;
   readonly viewerUserId: string | null;
@@ -1354,12 +1468,14 @@ export function resolveAgentLiveStatusTarget(params: {
   readonly conversations: readonly ConversationRecord[];
   readonly bindings: readonly AgentThreadBindingDescriptor[];
   readonly hostThreadsByDevice?: ReadonlyMap<string, readonly HostThreadSummary[]>;
+  readonly allowSharedWorkspaceBindings?: boolean;
 }): AgentLiveStatusTarget | null {
   const cleanPrincipal = params.principalId.trim();
   if (!cleanPrincipal) return null;
   const normPrincipal = cleanPrincipal.toLowerCase();
   const normViewer = params.viewerUserId?.trim().toLowerCase() ?? null;
   const normWorkspace = params.workspaceId?.trim().toLowerCase() ?? null;
+  const allowSharedWorkspaceBindings = params.allowSharedWorkspaceBindings ?? false;
 
   const seat =
     params.roster.find((agent) => agent.principalId.toLowerCase() === normPrincipal) ?? null;
@@ -1372,21 +1488,21 @@ export function resolveAgentLiveStatusTarget(params: {
           b.principalId.toLowerCase() === normPrincipal &&
           b.ownerUserId.toLowerCase() === normViewer &&
           (normWorkspace === null || b.primaryWorkspaceId.toLowerCase() === normWorkspace),
-      ) ?? null;
+      ) ??
+      (allowSharedWorkspaceBindings
+        ? (params.bindings.find(
+            (b) =>
+              !b.revokedAt &&
+              b.principalId.toLowerCase() === normPrincipal &&
+              b.ownerUserId.toLowerCase() === normViewer,
+          ) ?? null)
+        : null);
 
     if (binding) {
       const deviceThreads = params.hostThreadsByDevice?.get(binding.deviceId.toLowerCase()) ?? [];
-      const candidates = deviceThreads.filter((thread) => {
-        if (thread.boundPrincipalId && thread.boundPrincipalId.toLowerCase() === normPrincipal) {
-          return true;
-        }
-        if (thread.boundBindingId && thread.boundBindingId.toLowerCase() === binding.bindingId.toLowerCase()) {
-          return true;
-        }
-        if (binding.inboxThreadId && thread.threadId === binding.inboxThreadId) return true;
-        if (binding.engineThreadId && thread.threadId === binding.engineThreadId) return true;
-        if (binding.engineProjectId && thread.projectId === binding.engineProjectId) return true;
-        return false;
+      const candidates = selectHostThreadsForAgentBinding({
+        binding,
+        threads: deviceThreads,
       });
 
       if (candidates.length > 0) {

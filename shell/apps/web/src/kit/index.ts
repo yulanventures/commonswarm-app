@@ -53,6 +53,14 @@ export {
 } from "~/components/ui/anchoredCopyToast";
 export { anchoredToastManager } from "~/components/ui/toast";
 export {
+  CommandDialog,
+  CommandDialogPopup,
+  CommandFooter,
+  CommandPanel,
+} from "~/components/ui/command";
+export { RightPanelResizeHandle } from "~/components/preview/RightPanelResizeHandle";
+export { McpServerIcon } from "~/components/McpServerIcon";
+export {
   Dialog,
   DialogClose,
   DialogDescription,
@@ -94,6 +102,9 @@ export {
   SidebarFooter,
   SidebarHeader,
   SidebarInset,
+  SidebarMenuSub,
+  SidebarMenuSubButton,
+  SidebarMenuSubItem,
   SidebarProvider,
   SidebarRail,
   SidebarTrigger,

@@ -83,9 +83,9 @@ import {
   type PersistedBridgeRuntimeStatus,
   type PersistedHostRuntimeStatus,
   ensureHostStateDir,
-  ensureInitialHostPolicyFile,
   readHostEnrollmentFile,
   readHostIdentityFile,
+  readRequiredHostPolicyFile,
   writeBridgeStatusFile,
   writePersistedRuntimeStatus,
 } from "./state.js";
@@ -1355,7 +1355,7 @@ export class HostBrokerSupervisor {
     this.ownerUserId = ownerUserId.toLowerCase();
     this.deviceId = identity.deviceId;
     this.deviceGeneration = identity.deviceGeneration;
-    const scopes = brokerEngineScopes(ensureInitialHostPolicyFile(this.paths).policy);
+    const scopes = brokerEngineScopes(readRequiredHostPolicyFile(this.paths));
 
     try {
       if (this.hardened && this.options.verifyLoopbackIsolation) {

@@ -28,6 +28,9 @@ const MESSAGES = {
   credential_kind_forbidden: "This connection cannot perform this operation. Reconnect your CommonSwarm account and approve workspace access.",
   unauthenticated: "Your connection is no longer authenticated. Reconnect your CommonSwarm account and retry.",
   hosted_seat_forbidden: SEAT_MESSAGE,
+  hosted_seat_prior_grant: "That seat handle belongs to a prior OAuth connection and is not available on this connection. Call seat_list to see your active seats, approved workspaces, and recoverable agents, or reconnect and approve that workspace.",
+  hosted_workspace_archived: "This seat's workspace is archived, so seat operations are unavailable. Your connection is still active; call seat_list to see any other approved workspaces.",
+  hosted_workspace_access_lost: "This connection no longer has access to this seat's workspace (membership or workspace approval was removed). Your connection is still active; ask a workspace admin to restore membership or reconnect and approve that workspace, or call seat_list to see your other approved workspaces.",
   hosted_seat_revoked: "This seat was removed and cannot be restored. Call claim_seat with a new request_id to get a new seat; its owner may reuse the same name.",
   hosted_seat_name_invalid: "That agent name can't be used. Use 1 to 80 characters with no spaces at either end and no control characters.",
   hosted_seat_name_taken: "Another agent in this workspace already uses that name. Call claim_seat again with suggested_name and a new request_id, or ask the person which name to use. If existing_agent_id is this chat's own agent, reconnect with claim_seat agent_id instead. Never share another chat's agent.",
@@ -152,19 +155,39 @@ export class HostedToolFailure extends Error {
   readonly retryAt: string | null;
   /** A taken name's validated suggestion and, when it is this connection's own, the agent's id. */
   readonly nameHelp: { suggested_name?: string; existing_agent_id?: string };
+  /** Validated reclaim target when a stale handle belongs to a prior OAuth grant of the same owner in an approved workspace. */
+  readonly reclaimTarget: { agent_id: string; workspace_id: string } | null;
   /** The workspaces a claim can join, for the two refusals that ask the person to choose. */
   readonly workspaces: ClaimWorkspaceChoice[] | null;
   /** Disambiguation choices when a bare filename matches multiple scopes. */
   readonly matches: AmbiguousScopeMatch[] | null;
-  constructor(code: unknown, resetsAt?: unknown, body?: Record<string, unknown>) {
+  /**
+   * True only when the caller's OAuth grant itself is missing, inactive, expired, or revoked
+   * and requires re-authentication. Seat-level and endpoint-level refusals on a live grant keep
+   * `requiresReauth = false` so MCP clients do not loop on spurious `invalid_token` reconnects.
+   */
+  readonly requiresReauth: boolean;
+  constructor(
+    code: unknown,
+    resetsAt?: unknown,
+    body?: Record<string, unknown>,
+    options?: { readonly requiresReauth?: boolean },
+  ) {
     super("Hosted tool failed");
     this.name = "HostedToolFailure";
     this.code = knownCode(code) ? code : "tool_failed";
+    this.requiresReauth = options?.requiresReauth ?? (this.code === "hosted_grant_forbidden");
     const suggested = body?.suggested_name, existing = body?.existing_agent_id;
     this.nameHelp = this.code === "hosted_seat_name_taken" ? {
       ...(validSeatName(suggested) ? { suggested_name: suggested } : {}),
       ...(validUuid(existing) ? { existing_agent_id: existing.toLowerCase() } : {}),
     } : {};
+    const reclaimAgent = body?.agent_id, reclaimWorkspace = body?.workspace_id;
+    this.reclaimTarget = this.code === "hosted_seat_prior_grant" &&
+        validUuid(reclaimAgent) &&
+        validUuid(reclaimWorkspace)
+      ? { agent_id: reclaimAgent.toLowerCase(), workspace_id: reclaimWorkspace.toLowerCase() }
+      : null;
     this.workspaces = CLAIM_WORKSPACE_CODES.has(this.code) ? claimWorkspaceChoices(body?.workspaces) : null;
     this.matches = this.code === "ambiguous_artifact_scope" ? ambiguousScopeMatches(body?.matches) : null;
     // Rate metadata is the only backend value allowed into failure copy. Accept
@@ -192,6 +215,7 @@ const READ_TOOL_MESSAGES: Partial<Record<ToolErrorCode, string>> = {
 
 export function hostedToolError(error: unknown, tool: HostedToolName): {
   error: string; message: string; suggested_name?: string; existing_agent_id?: string;
+  agent_id?: string; workspace_id?: string;
   workspaces?: ClaimWorkspaceChoice[]; matches?: AmbiguousScopeMatch[];
 } {
   const write = takesRequestId(tool);
@@ -217,11 +241,14 @@ export function hostedToolError(error: unknown, tool: HostedToolName): {
     ? "Workspace access or recipient access is missing. Ask a workspace admin to restore access, reconnect, and use members to select current recipients."
     : code === "channel_archived" && (tool === "file_put" || tool === "memory_save")
     ? "That channel is archived, so its files and Brain are read-only. Omit channel to write to Workspace base, or pick a live channel from channel_ls."
+    : code === "hosted_seat_prior_grant" && error.reclaimTarget !== null
+    ? "That seat handle belongs to a prior OAuth connection. Your current connection is active. Call claim_seat with agent_id and workspace_id (and a new request_id) to reclaim this agent with its DMs, inbox, and open asks intact, or call seat_list to inspect your connection."
     : (!write && READ_TOOL_MESSAGES[code]) || MESSAGES[code];
   return {
     error: code,
     message,
     ...error.nameHelp,
+    ...(error.reclaimTarget === null ? {} : error.reclaimTarget),
     ...(error.workspaces === null ? {} : { workspaces: error.workspaces }),
     ...(error.matches === null ? {} : { matches: error.matches }),
   };

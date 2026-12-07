@@ -1,6 +1,14 @@
 import { FolderIcon, MicIcon, MonitorIcon, ShieldIcon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Button } from "../kit/index.ts";
+import {
+  Button,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+  SettingsGroup,
+} from "../kit/index.ts";
 import type { DesktopIpcResult } from "../desktop-bridge.ts";
 
 export type DesktopPermissionKind = "microphone" | "screen" | "folders";
@@ -163,27 +171,39 @@ export function DesktopPermissionsSection({
             <ShieldIcon className="size-4 text-ink-muted" aria-hidden="true" />
             <h3 className="text-sm font-medium">Secret Storage Backend</h3>
           </div>
-          <select
-            aria-label="Linux secret storage backend"
-            value={linuxStore}
-            disabled={busy}
-            onChange={async (ev) => {
-              const next = ev.target.value as LinuxSecretStoreOption;
-              setLinuxStore(next);
-              setBusy(true);
-              try {
-                await bridge.setPrefs?.({ linuxPasswordStore: next });
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {LINUX_STORE_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          <SettingsGroup>
+            <div data-slot="settings-row" className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <span className="text-sm font-medium text-foreground">Keyring backend</span>
+              <Select
+                value={linuxStore}
+                disabled={busy}
+                onValueChange={async (value) => {
+                  if (typeof value !== "string") return;
+                  const next = value as LinuxSecretStoreOption;
+                  setLinuxStore(next);
+                  setBusy(true);
+                  try {
+                    await bridge.setPrefs?.({ linuxPasswordStore: next });
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <SelectTrigger size="sm" aria-label="Linux secret storage backend" className="w-64">
+                  <SelectValue>
+                    {LINUX_STORE_OPTIONS.find((opt) => opt.value === linuxStore)?.label ?? linuxStore}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {LINUX_STORE_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+          </SettingsGroup>
         </div>
       ) : null}
     </section>

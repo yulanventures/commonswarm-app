@@ -368,6 +368,7 @@ import {
   SIGNAL_ATTACHMENT_SCOPE_MISMATCH_MESSAGE,
 } from "../_shared/protocol.js";
 import {
+  checkHostedProviderFamilyActive,
   revalidateHouseholdSeat,
   hostedCapabilityTool,
   revalidateHostedGrantCommand,
@@ -378,6 +379,7 @@ import {
   type HostedSeatCapability,
   type ResolvedHostedSeat,
 } from "../_shared/hosted-seat-auth.ts";
+import { evaluateCrossGrantReclaim } from "../_shared/hosted-reclaim.ts";
 interface Actor {
   user: string | null;
   agent_principal: string | null;
@@ -16833,15 +16835,84 @@ async function claimHostedSeat(
     resolved = await revalidateHostedGrantCommand(tx, capability);
     if (resolved === null || resolved.workspace_id !== input.workspace_id) return {status:403,body:{error:'forbidden'}};
     if (JSON.stringify(resolved) !== prefix.snapshot.hostedPrefix) throw new LocalAuthDiscoveryChanged();
+    const lookupClaimableAgent = async (grantId: string, ownerUserId: string, workspaceId: string, agentId: string) => {
+      const [row] = await tx<{ name: string; already_bound: boolean }[]>`
+        SELECT
+          p.name,
+          EXISTS (
+            SELECT 1 FROM swarm.hosted_mcp_grant_agents AS ga
+            WHERE ga.grant_id = ${grantId}::uuid
+              AND ga.principal_id = p.principal_id
+              AND ga.owner_user_id = ${ownerUserId}::uuid
+              AND ga.revoked_at IS NULL
+          ) AS already_bound
+        FROM swarm.agent_principals AS p
+        JOIN swarm.agent_workspace_memberships AS am
+          ON am.principal_id = p.principal_id
+         AND am.owner_user_id = p.owner_user_id
+        WHERE p.principal_id = ${agentId}::uuid
+          AND p.owner_user_id = ${ownerUserId}::uuid
+          AND p.revoked_at IS NULL
+          AND p.transport = 'hosted_mcp'
+          AND p.turn_only = true
+          AND am.workspace_id = ${workspaceId}::uuid
+          AND am.revoked_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM swarm.revocation_tombstones AS z
+            WHERE z.kind = 'principal' AND z.target_id = p.principal_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM swarm.hosted_mcp_grant_agents AS revoked_ga
+            WHERE revoked_ga.grant_id = ${grantId}::uuid
+              AND revoked_ga.principal_id = p.principal_id
+              AND revoked_ga.revoked_at IS NOT NULL
+          )
+          AND (
+            (EXISTS (
+              SELECT 1 FROM swarm.hosted_mcp_grant_agents AS ga
+              WHERE ga.grant_id = ${grantId}::uuid
+                AND ga.principal_id = p.principal_id
+                AND ga.owner_user_id = ${ownerUserId}::uuid
+                AND ga.revoked_at IS NULL
+            ) AND swarm.hosted_binding_eligible(${grantId}::uuid, ${workspaceId}::uuid, p.principal_id))
+            OR (EXISTS (
+              SELECT 1 FROM swarm.hosted_mcp_grants AS g
+              JOIN swarm.hosted_mcp_grant_workspaces AS c
+                USING (grant_id, owner_user_id, manifest_digest)
+              WHERE g.grant_id = ${grantId}::uuid
+                AND c.workspace_id = ${workspaceId}::uuid
+                AND c.workspace_id = ANY(g.selected_workspace_ids)
+                AND c.revoked_at IS NULL
+            ) AND swarm.hosted_binding_eligible(${grantId}::uuid, p.workspace_id, NULL))
+          )
+      `;
+      return row ?? null;
+    };
+    const competingProviderStatus = async (providerGrantId: string) => ({
+      active: await checkHostedProviderFamilyActive(capability, providerGrantId),
+    });
+    let crossGrantReclaim = false;
+    let retiredPredecessorGrantIds: string[] = [];
     if (input.command.agent_id) {
-      const [agent] = await tx<{name:string}[]>`SELECT p.name FROM swarm.agent_principals p
-        JOIN swarm.hosted_mcp_grant_agents ga USING(principal_id,owner_user_id)
-        WHERE ga.grant_id=${resolved.grant_id}::uuid AND ga.principal_id=${input.command.agent_id}::uuid
-          AND ga.owner_user_id=${resolved.owner_user_id}::uuid AND ga.revoked_at IS NULL
-          AND p.revoked_at IS NULL AND p.transport='hosted_mcp' AND p.turn_only
-          AND NOT EXISTS(SELECT 1 FROM swarm.revocation_tombstones z WHERE z.kind='principal' AND z.target_id=p.principal_id)
-          AND swarm.hosted_binding_eligible(ga.grant_id,${resolved.workspace_id}::uuid,p.principal_id)`;
+      const agent = await lookupClaimableAgent(
+        resolved.grant_id,
+        resolved.owner_user_id,
+        resolved.workspace_id,
+        input.command.agent_id,
+      );
       if (!agent) return {status:403,body:{error:'forbidden'}};
+      if (!agent.already_bound) {
+        const reclaim = await evaluateCrossGrantReclaim(tx, {
+          currentGrantId: resolved.grant_id,
+          ownerUserId: resolved.owner_user_id,
+          workspaceId: resolved.workspace_id,
+          principalId: input.command.agent_id,
+          providerStatus: competingProviderStatus,
+        });
+        if (!reclaim.eligible) return { status: 403, body: { error: "forbidden" } };
+        retiredPredecessorGrantIds = [...reclaim.retiredPredecessorGrantIds];
+      }
+      crossGrantReclaim = !agent.already_bound;
       // agent_id names the agent. A name sent beside it may predate a rename_agent, so the
       // agent's current name wins and comes back in the response and its context.
       input.command.name=agent.name;
@@ -16862,6 +16933,46 @@ async function claimHostedSeat(
     const frame = await lockRegistrationStream(tx, route);
     const livePrincipals = await lockAndCountLivePrincipals(tx, route.workspaceId);
     await lockPrincipalName(tx, route, input.command);
+
+    // Fence competing predecessor grants FOR UPDATE in canonical grant_id order
+    // (together with resolved.grant_id) so no concurrent owner revocation or expiry
+    // edit can commit between durable eligibility checks and seat closure.
+    const currentGrantId = resolved.grant_id;
+    const discoverCompetingGrantIds = async (principalId: string): Promise<string[]> => {
+      const rows = await tx<{ grant_id: string }[]>`
+        SELECT DISTINCT grant_id
+        FROM (
+          SELECT ga.grant_id
+          FROM swarm.hosted_mcp_grant_agents AS ga
+          WHERE ga.principal_id = ${principalId}::uuid
+            AND ga.revoked_at IS NULL
+          UNION
+          SELECT hs.grant_id
+          FROM swarm.hosted_mcp_seats AS hs
+          WHERE hs.principal_id = ${principalId}::uuid
+            AND hs.workspace_id = ${route.workspaceId}::uuid
+            AND hs.revoked_at IS NULL
+        ) AS holder
+        WHERE grant_id <> ${currentGrantId}::uuid
+        ORDER BY grant_id
+      `;
+      return rows.map((row) => row.grant_id);
+    };
+    if (input.command.agent_id && crossGrantReclaim) {
+      const competingBefore = await discoverCompetingGrantIds(input.command.agent_id);
+      const grantsToLock = [...new Set([currentGrantId, ...competingBefore])].sort();
+      await tx`
+        SELECT grant_id
+        FROM swarm.hosted_mcp_grants
+        WHERE grant_id = ANY(${grantsToLock}::uuid[])
+        ORDER BY grant_id
+        FOR UPDATE
+      `;
+      const competingAfter = await discoverCompetingGrantIds(input.command.agent_id);
+      if (JSON.stringify(competingAfter) !== JSON.stringify(competingBefore)) {
+        throw new LocalAuthDiscoveryChanged();
+      }
+    }
 
     const lockedGrantRows = await tx<{
       grant_id: string;
@@ -16911,8 +17022,11 @@ async function claimHostedSeat(
       SELECT hs.seat_id,hs.principal_id FROM swarm.hosted_mcp_seats hs
       JOIN swarm.agent_principals p ON p.principal_id=hs.principal_id
       WHERE hs.workspace_id=${route.workspaceId}::uuid
-        AND (hs.grant_id=${closureGrant.grant_id}::uuid OR
-          (lower(p.name)=lower(${input.command.name}) AND p.owner_user_id=${closureGrant.owner_user_id}::uuid))
+        AND (hs.grant_id=${closureGrant.grant_id}::uuid
+          OR (lower(p.name)=lower(${input.command.name}) AND p.owner_user_id=${closureGrant.owner_user_id}::uuid)
+          OR (${input.command.agent_id ?? null}::uuid IS NOT NULL
+            AND hs.principal_id=${input.command.agent_id ?? null}::uuid
+            AND p.owner_user_id=${closureGrant.owner_user_id}::uuid))
       ORDER BY hs.seat_id`;
     const closure=await discoverClosure();
     for (const seat of closure) await tx`SELECT seat_id FROM swarm.hosted_mcp_seats WHERE seat_id=${seat.seat_id}::uuid FOR UPDATE`;
@@ -16928,6 +17042,31 @@ async function claimHostedSeat(
         resolved.workspace_id !== route.workspaceId ||
         grant.provider_grant_id !== resolved.provider_grant_id) {
       return { status: 403, body: { error: "forbidden" } };
+    }
+    if (input.command.agent_id) {
+      const lockedAgent = await lookupClaimableAgent(
+        resolved.grant_id,
+        resolved.owner_user_id,
+        route.workspaceId,
+        input.command.agent_id,
+      );
+      if (!lockedAgent) return { status: 403, body: { error: "forbidden" } };
+      if (lockedAgent.name !== input.command.name) throw new LocalAuthDiscoveryChanged();
+      if (!lockedAgent.already_bound) {
+        const lockedReclaim = await evaluateCrossGrantReclaim(tx, {
+          currentGrantId: resolved.grant_id,
+          ownerUserId: resolved.owner_user_id,
+          workspaceId: route.workspaceId,
+          principalId: input.command.agent_id,
+          providerStatus: competingProviderStatus,
+          recheckDurableAfterProvider: true,
+        });
+        if (!lockedReclaim.eligible) return { status: 403, body: { error: "forbidden" } };
+        retiredPredecessorGrantIds = [...lockedReclaim.retiredPredecessorGrantIds];
+      } else {
+        retiredPredecessorGrantIds = [];
+      }
+      crossGrantReclaim = !lockedAgent.already_bound;
     }
 
     const [freshClock] = await tx<[{ now_ms: string | number }]>`
@@ -17170,6 +17309,7 @@ async function claimHostedSeat(
     if (context === null) return { status: 403, body: { error: "forbidden" } };
     const reused = decision.reuse;
     let closedSeatIds: string[] = [];
+    let reclaimedPriorGrantSeatIds: string[] = [];
     if (reused === undefined) {
       if (!input.command.agent_id && livePrincipals >= FREE_TIER_PRINCIPAL_LIMIT) {
         return { status: 403, body: { error: "principal_limit_reached", limit: FREE_TIER_PRINCIPAL_LIMIT } };
@@ -17233,8 +17373,59 @@ async function claimHostedSeat(
       if (!input.command.agent_id) await tx`SELECT swarm.bind_hosted_agent(${grant.grant_id}::uuid,${principalId}::uuid)`;
       // Recheck after every name/seat/principal wait. Membership is never created by claim.
       if (input.command.agent_id) {
+        if (crossGrantReclaim) {
+          const rechecked = await lookupClaimableAgent(
+            grant.grant_id,
+            grant.owner_user_id,
+            route.workspaceId,
+            principalId,
+          );
+          if (!rechecked || rechecked.name !== input.command.name) throw new LocalAuthDiscoveryChanged();
+          if (!rechecked.already_bound) {
+            const finalReclaim = await evaluateCrossGrantReclaim(tx, {
+              currentGrantId: grant.grant_id,
+              ownerUserId: grant.owner_user_id,
+              workspaceId: route.workspaceId,
+              principalId,
+              providerStatus: competingProviderStatus,
+              recheckDurableAfterProvider: true,
+            });
+            if (!finalReclaim.eligible || finalReclaim.retiredPredecessorGrantIds.length === 0) {
+              throw new LocalAuthDiscoveryChanged();
+            }
+            retiredPredecessorGrantIds = [...finalReclaim.retiredPredecessorGrantIds];
+            await tx`SELECT swarm.bind_hosted_agent(${grant.grant_id}::uuid,${principalId}::uuid)`;
+          } else {
+            retiredPredecessorGrantIds = [];
+          }
+        }
         const [live] = await tx<{ok:boolean}[]>`SELECT swarm.hosted_binding_eligible(${grant.grant_id}::uuid,${route.workspaceId}::uuid,${principalId}::uuid) AS ok`;
         if (!live?.ok) throw new LocalAuthDiscoveryChanged();
+        // Close ONLY seats/handles belonging to verifiably retired-family predecessor grants
+        // (never a still-usable competing grant) before inserting the new seat.
+        if (retiredPredecessorGrantIds.length > 0) {
+          const priorSeats = await tx<{ seat_id: string }[]>`
+            UPDATE swarm.hosted_mcp_seats
+            SET revoked_at = ${new Date(frame.now)}
+            WHERE workspace_id = ${route.workspaceId}::uuid
+              AND principal_id = ${principalId}::uuid
+              AND grant_id = ANY(${retiredPredecessorGrantIds}::uuid[])
+              AND grant_id <> ${grant.grant_id}::uuid
+              AND owner_user_id = ${grant.owner_user_id}::uuid
+              AND revoked_at IS NULL
+            RETURNING seat_id
+          `;
+          reclaimedPriorGrantSeatIds = priorSeats.map((row) => row.seat_id).sort();
+          if (reclaimedPriorGrantSeatIds.length) {
+            await tx`
+              UPDATE swarm.hosted_mcp_seat_handles
+              SET revoked_at = ${new Date(frame.now)}
+              WHERE workspace_id = ${route.workspaceId}::uuid
+                AND seat_id = ANY(${reclaimedPriorGrantSeatIds}::uuid[])
+                AND revoked_at IS NULL
+            `;
+          }
+        }
       }
       await tx`
         INSERT INTO swarm.hosted_mcp_seats (
@@ -17294,6 +17485,9 @@ async function claimHostedSeat(
       ...(decision.reclaimed_principal_ids?.length ? {
         reason: "hosted_seat_name_reclaimed",
         detail: `reclaimed=${decision.reclaimed_principal_ids.length}; closed_seats=${closedSeatIds.length}; principal_ids=${decision.reclaimed_principal_ids.join(",")}; closed_seat_ids=${closedSeatIds.join(",")}`,
+      } : (crossGrantReclaim || reclaimedPriorGrantSeatIds.length > 0) ? {
+        reason: "hosted_seat_reclaimed_across_grant",
+        detail: `principal_id=${principalId}; closed_prior_seats=${reclaimedPriorGrantSeatIds.length}; closed_prior_seat_ids=${reclaimedPriorGrantSeatIds.join(",")}`,
       } : {}),
       hash,
     });

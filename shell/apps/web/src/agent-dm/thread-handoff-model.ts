@@ -274,6 +274,8 @@ export function resolveAgentHostLocation(input: {
   readonly pinnedHostFingerprints?: Readonly<Record<string, string>>;
   readonly hostShellStatesByDeviceId?: Readonly<Record<string, HostDeviceShellStoreState | null | undefined>>;
   readonly localHostDeviceId?: string | null;
+  /** When true (only when caller verified principalId is in the active workspace roster), resolves shared-workspace bindings. */
+  readonly allowSharedWorkspaceBindings?: boolean;
   readonly nowMs?: number;
 }): AgentHostLocation | null {
   const viewer = normalizeId(input.viewerUserId);
@@ -281,7 +283,7 @@ export function resolveAgentHostLocation(input: {
   const workspace = normalizeId(input.workspaceId);
   if (!viewer || !principal || !workspace) return null;
 
-  const binding =
+  const primaryBinding =
     input.bindings.find(
       (candidate) =>
         !candidate.revokedAt &&
@@ -289,6 +291,16 @@ export function resolveAgentHostLocation(input: {
         normalizeId(candidate.primaryWorkspaceId) === workspace &&
         normalizeId(candidate.ownerUserId) === viewer,
     ) ?? null;
+  const binding =
+    primaryBinding ??
+    (input.allowSharedWorkspaceBindings
+      ? (input.bindings.find(
+          (candidate) =>
+            !candidate.revokedAt &&
+            normalizeId(candidate.principalId) === principal &&
+            normalizeId(candidate.ownerUserId) === viewer,
+        ) ?? null)
+      : null);
   if (!binding) return null;
 
   const deviceKey = normalizeId(binding.deviceId);

@@ -70,7 +70,16 @@ import {
   Field,
   Input,
   Popover, PopoverPopup, PopoverTrigger,
+  Select,
+  SelectGroup,
+  SelectGroupLabel,
+  SelectItem,
+  SelectPopup,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
   StatusPill,
+  Textarea,
   Tooltip,
   TooltipPopup,
   TooltipTrigger,
@@ -538,7 +547,33 @@ export type WaitingAssignmentProps = Pick<WaitingViewProps,
 
 type AssignmentProps = WaitingAssignmentProps;
 
-function AssigneeOptions({ todo, members, agents }: {
+const EMPTY_SELECT_VALUE = "__none__";
+
+function toSelectValue(raw: string): string {
+  return raw === "" ? EMPTY_SELECT_VALUE : raw;
+}
+
+function fromSelectValue(selected: unknown): string {
+  if (typeof selected !== "string" || selected === EMPTY_SELECT_VALUE) return "";
+  return selected;
+}
+
+function resolveChoiceDisplayLabel(
+  value: string,
+  kind: TodoKind,
+  members: readonly WorkspaceMemberRecord[],
+  agents: readonly AgentSeatRecord[],
+  fallbackParty?: TodoParty | null,
+): string {
+  const emptyLabel = kind === "approval" ? "Choose a person" : "Unassigned";
+  if (!value) return emptyLabel;
+  const party = decodePartyValue(value);
+  if (party) return resolveTodoPartyLabel(party, members, agents) ?? emptyLabel;
+  if (fallbackParty) return resolveTodoPartyLabel(fallbackParty, members, agents) ?? emptyLabel;
+  return emptyLabel;
+}
+
+function AssigneeSelectItems({ todo, members, agents }: {
   todo: TodoItem; members: readonly WorkspaceMemberRecord[]; agents: readonly AgentSeatRecord[];
 }) {
   const current = todo.assignee;
@@ -546,13 +581,36 @@ function AssigneeOptions({ todo, members, agents }: {
     ? members.some((member) => member.userId.toLowerCase() === current.id.toLowerCase())
     : agents.some((agent) => agent.principalId.toLowerCase() === current.id.toLowerCase()));
   return <>
-    {todo.kind === "task" && <option value="">Unassigned</option>}
-    {!listed && <option value={encodePartyValue(current)} disabled>{resolveTodoPartyLabel(current, members, agents)}</option>}
-    {todo.kind === "approval" && !current && <option value="" disabled>Choose a person</option>}
-    <optgroup label="People">{members.map((member) =>
-      <option key={member.userId} value={encodePartyValue({ kind: "user", id: member.userId })}>{member.displayName}</option>)}</optgroup>
-    {todo.kind === "task" && <optgroup label="Agents">{agents.map((agent) =>
-      <option key={agent.principalId} value={encodePartyValue({ kind: "agent", id: agent.principalId })}>{agent.name}</option>)}</optgroup>}
+    {todo.kind === "task" ? <SelectItem value={EMPTY_SELECT_VALUE}>Unassigned</SelectItem> : null}
+    {!listed && current ? (
+      <SelectItem value={encodePartyValue(current)} disabled>
+        {resolveTodoPartyLabel(current, members, agents)}
+      </SelectItem>
+    ) : null}
+    {todo.kind === "approval" && !current ? (
+      <SelectItem value={EMPTY_SELECT_VALUE} disabled>Choose a person</SelectItem>
+    ) : null}
+    {members.length > 0 ? (
+      <SelectGroup>
+        <SelectGroupLabel>People</SelectGroupLabel>
+        {members.map((member) => (
+          <SelectItem key={member.userId} value={encodePartyValue({ kind: "user", id: member.userId })}>
+            {member.displayName}
+          </SelectItem>
+        ))}
+      </SelectGroup>
+    ) : null}
+    {todo.kind === "task" && members.length > 0 && agents.length > 0 ? <SelectSeparator /> : null}
+    {todo.kind === "task" && agents.length > 0 ? (
+      <SelectGroup>
+        <SelectGroupLabel>Agents</SelectGroupLabel>
+        {agents.map((agent) => (
+          <SelectItem key={agent.principalId} value={encodePartyValue({ kind: "agent", id: agent.principalId })}>
+            {agent.name}
+          </SelectItem>
+        ))}
+      </SelectGroup>
+    ) : null}
   </>;
 }
 
@@ -627,13 +685,27 @@ function ReassignControl({ todo, todoId, disabled, assignment, minimumVersion = 
     <PopoverPopup side={side} width="sm" padding="compact" align="start" aria-label="Reassign to-do" touchBackdrop>
       <div className="grid gap-2">
         {mayAssign ? <>
-          <label className="grid gap-1 text-xs text-ink-secondary">
-            {reviewed.kind === "approval" ? "Approver" : "Assignee"}
-            <select data-slot="waiting-select" value={choice} disabled={busy}
-              onChange={(event) => setChoice(event.currentTarget.value)}>
-              <AssigneeOptions todo={reviewed} members={liveMembers} agents={agents} />
-            </select>
-          </label>
+          <div className="grid gap-1 text-xs text-ink-secondary">
+            <span>{reviewed.kind === "approval" ? "Approver" : "Assignee"}</span>
+            <Select
+              value={toSelectValue(choice)}
+              disabled={busy}
+              onValueChange={(next) => setChoice(fromSelectValue(next))}
+            >
+              <SelectTrigger
+                size="sm"
+                data-slot="waiting-select"
+                aria-label={reviewed.kind === "approval" ? "Approver" : "Assignee"}
+              >
+                <SelectValue>
+                  {resolveChoiceDisplayLabel(choice, reviewed.kind, liveMembers, agents, reviewed.assignee)}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <AssigneeSelectItems todo={reviewed} members={liveMembers} agents={agents} />
+              </SelectPopup>
+            </Select>
+          </div>
           <div className="flex gap-2">
             <Button size="sm" tone="primary" disabled={disabled || busy || !changed || !listed} onClick={() => void submit(startNow)}>
               {startNow ? "Reassign & start" : "Reassign"}
@@ -1041,77 +1113,109 @@ function NewTodoDialog({
               />
 
               <div data-slot="waiting-dialog-field">
-                <label htmlFor="waiting-new-kind" data-slot="waiting-dialog-label">
+                <span id="waiting-new-kind-label" data-slot="waiting-dialog-label">
                   Kind
-                </label>
-                <select
-                  id="waiting-new-kind"
-                  data-slot="waiting-select"
+                </span>
+                <Select
                   value={kind}
-                  onChange={(event) => {
-                    const nextKind = event.currentTarget.value as TodoKind;
-                    setKind(nextKind);
-                    if (nextKind === "approval" && assigneeValue.startsWith("agent:")) {
+                  onValueChange={(next) => {
+                    if (next !== "task" && next !== "approval") return;
+                    setKind(next);
+                    if (next === "approval" && assigneeValue.startsWith("agent:")) {
                       setAssigneeValue("");
                     }
                   }}
                 >
-                  <option value="task">Task</option>
-                  <option value="approval">Approval</option>
-                </select>
+                  <SelectTrigger
+                    id="waiting-new-kind"
+                    size="sm"
+                    data-slot="waiting-select"
+                    aria-labelledby="waiting-new-kind-label"
+                  >
+                    <SelectValue>{kind === "approval" ? "Approval" : "Task"}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="task">Task</SelectItem>
+                    <SelectItem value="approval">Approval</SelectItem>
+                  </SelectPopup>
+                </Select>
               </div>
 
               {kind === "approval" ? (
                 <div data-slot="waiting-dialog-field">
-                  <label htmlFor="waiting-new-approver" data-slot="waiting-dialog-label">
+                  <span id="waiting-new-approver-label" data-slot="waiting-dialog-label">
                     Approver
-                  </label>
-                  <select
-                    id="waiting-new-approver"
-                    data-slot="waiting-select"
-                    value={assigneeValue}
-                    onChange={(event) => setAssigneeValue(event.currentTarget.value)}
-                    required
+                  </span>
+                  <Select
+                    value={toSelectValue(assigneeValue)}
+                    onValueChange={(next) => setAssigneeValue(fromSelectValue(next))}
                   >
-                    <option value="">Select approver</option>
-                    {liveMembers.map((member) => (
-                      <option key={member.userId} value={encodePartyValue({ kind: "user", id: member.userId })}>
-                        {member.displayName}
-                      </option>
-                    ))}
-                  </select>
+                    <SelectTrigger
+                      id="waiting-new-approver"
+                      size="sm"
+                      data-slot="waiting-select"
+                      aria-labelledby="waiting-new-approver-label"
+                    >
+                      <SelectValue>
+                        {assigneeValue
+                          ? resolveChoiceDisplayLabel(assigneeValue, "approval", liveMembers, agents)
+                          : "Select approver"}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value={EMPTY_SELECT_VALUE} disabled>Select approver</SelectItem>
+                      {liveMembers.map((member) => (
+                        <SelectItem key={member.userId} value={encodePartyValue({ kind: "user", id: member.userId })}>
+                          {member.displayName}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
                 </div>
               ) : (
                 <div data-slot="waiting-dialog-field">
-                  <label htmlFor="waiting-new-assignee" data-slot="waiting-dialog-label">
+                  <span id="waiting-new-assignee-label" data-slot="waiting-dialog-label">
                     Assignee
-                  </label>
-                  <select
-                    id="waiting-new-assignee"
-                    data-slot="waiting-select"
-                    value={assigneeValue}
-                    onChange={(event) => setAssigneeValue(event.currentTarget.value)}
+                  </span>
+                  <Select
+                    value={toSelectValue(assigneeValue)}
+                    onValueChange={(next) => setAssigneeValue(fromSelectValue(next))}
                   >
-                    <option value="">Unassigned</option>
-                    {liveMembers.length > 0 ? (
-                      <optgroup label="People">
-                        {liveMembers.map((member) => (
-                          <option key={member.userId} value={encodePartyValue({ kind: "user", id: member.userId })}>
-                            {member.displayName}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ) : null}
-                    {agents.length > 0 ? (
-                      <optgroup label="Agents">
-                        {agents.map((agent) => (
-                          <option key={agent.principalId} value={encodePartyValue({ kind: "agent", id: agent.principalId })}>
-                            {agent.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ) : null}
-                  </select>
+                    <SelectTrigger
+                      id="waiting-new-assignee"
+                      size="sm"
+                      data-slot="waiting-select"
+                      aria-labelledby="waiting-new-assignee-label"
+                    >
+                      <SelectValue>
+                        {resolveChoiceDisplayLabel(assigneeValue, "task", liveMembers, agents)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value={EMPTY_SELECT_VALUE}>Unassigned</SelectItem>
+                      {liveMembers.length > 0 ? (
+                        <SelectGroup>
+                          <SelectGroupLabel>People</SelectGroupLabel>
+                          {liveMembers.map((member) => (
+                            <SelectItem key={member.userId} value={encodePartyValue({ kind: "user", id: member.userId })}>
+                              {member.displayName}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      ) : null}
+                      {liveMembers.length > 0 && agents.length > 0 ? <SelectSeparator /> : null}
+                      {agents.length > 0 ? (
+                        <SelectGroup>
+                          <SelectGroupLabel>Agents</SelectGroupLabel>
+                          {agents.map((agent) => (
+                            <SelectItem key={agent.principalId} value={encodePartyValue({ kind: "agent", id: agent.principalId })}>
+                              {agent.name}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      ) : null}
+                    </SelectPopup>
+                  </Select>
                 </div>
               )}
 
@@ -1119,8 +1223,9 @@ function NewTodoDialog({
                 <label htmlFor="waiting-new-notes" data-slot="waiting-dialog-label">
                   Notes
                 </label>
-                <textarea
+                <Textarea
                   id="waiting-new-notes"
+                  size="sm"
                   data-slot="waiting-textarea"
                   placeholder="Optional details"
                   value={notes}
@@ -1744,22 +1849,32 @@ export function WaitingView(props: WaitingViewProps) {
 
             {detailCanAssign ? (
               <div data-slot="waiting-assign">
-                <label htmlFor="waiting-detail-assignee" data-slot="waiting-dialog-label">
+                <span id="waiting-detail-assignee-label" data-slot="waiting-dialog-label">
                   {detail.kind === "approval" ? "Approver" : "Assignee"}
-                </label>
+                </span>
                 <div data-slot="waiting-assign-controls">
-                  <select
-                    id="waiting-detail-assignee"
-                    data-slot="waiting-select"
-                    value={assigneeValue}
+                  <Select
+                    value={toSelectValue(assigneeValue)}
                     disabled={detailBusy}
-                    onChange={(event) => {
-                      setAssigneeValue(event.currentTarget.value);
+                    onValueChange={(next) => {
+                      setAssigneeValue(fromSelectValue(next));
                       setDetailError(null);
                     }}
                   >
-                    <AssigneeOptions todo={detail} members={liveMembers} agents={props.agents} />
-                  </select>
+                    <SelectTrigger
+                      id="waiting-detail-assignee"
+                      size="sm"
+                      data-slot="waiting-select"
+                      aria-labelledby="waiting-detail-assignee-label"
+                    >
+                      <SelectValue>
+                        {resolveChoiceDisplayLabel(assigneeValue, detail.kind, liveMembers, props.agents, detail.assignee)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <AssigneeSelectItems todo={detail} members={liveMembers} agents={props.agents} />
+                    </SelectPopup>
+                  </Select>
                   <Button
                     tone="secondary"
                     size="sm"
@@ -1864,7 +1979,8 @@ export function WaitingView(props: WaitingViewProps) {
 
             {detailCanDecide ? (
               <div data-slot="waiting-detail-block" data-approval="">
-                <textarea
+                <Textarea
+                  size="sm"
                   aria-label="Decision note"
                   data-slot="waiting-textarea"
                   maxLength={TODO_DECISION_NOTE_LIMIT}

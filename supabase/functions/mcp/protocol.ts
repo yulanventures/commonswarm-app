@@ -7,7 +7,7 @@ import { FILE_GET_IMAGE_MAX_BYTES, HOSTED_TOOL_TABLE, HostedToolImage, HostedToo
 import { scheduleBrainTouch, type EmitBrainTouchInput } from "../_shared/brain-telemetry.ts";
 
 // @ts-ignore TS5097: Deno requires the source extension; Node tests use tsx.
-import { hostedToolError } from "./tool-errors.ts";
+import { HostedToolFailure, hostedToolError } from "./tool-errors.ts";
 // @ts-ignore TS5097: Deno requires the source extension; Node tests use tsx.
 import { HOSTED_MEMORY_TOOLS_ENABLED } from "./memory-release.ts";
 // @ts-ignore TS5097: Deno requires the source extension; Node tests use tsx.
@@ -390,11 +390,12 @@ export function createMcpProtocolHandler(options: McpProtocolOptions) {
           result = {
             isError: true,
             content: [{ type: "text", text: JSON.stringify(failure) }],
-            // These stable executor codes cover inactive provider grants and
-            // durable seat authorization denials. Batch ownership and ordinary
-            // tool failures do not ask the client to reconnect. Transport JWT
-            // failures keep their existing HTTP 401 challenge above.
-            ...(["hosted_grant_forbidden", "hosted_seat_forbidden", "hosted_seat_revoked"].includes(code)
+            // Emit mcp/www_authenticate (`error="invalid_token"`) ONLY when the OAuth grant itself
+            // is no longer valid (`hosted_grant_forbidden` or explicit `requiresReauth` on a dead
+            // grant). Seat-level and endpoint-level denials on a live OAuth grant must not ask the
+            // client to discard its valid token and reconnect. Transport JWT failures keep their
+            // existing HTTP 401 challenge above.
+            ...(code === "hosted_grant_forbidden" || (error instanceof HostedToolFailure && error.requiresReauth)
               ? { _meta: { "mcp/www_authenticate": [
                 `${WWW_AUTHENTICATE}, error="invalid_token", error_description="Authorization is no longer valid. Reconnect your account."`,
               ] } }

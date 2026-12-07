@@ -142,6 +142,7 @@ export {
   resolveAgentLiveStatusTarget,
   resolveAgentStatusForWorkspace,
   resolveBindingForHostThread,
+  selectHostThreadsForAgentBinding,
   safeLinkedPrUrl,
   sanitizeDisplayText,
   summarizeDiffHunks,

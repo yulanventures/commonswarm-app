@@ -60,10 +60,10 @@ import {
 } from "../../../../src/host/engine-adapter/embedded-launcher.js";
 import {
   ensureHostStateDir,
-  ensureInitialHostPolicyFile,
   readHostEnrollmentFile,
   writeHostEnrollmentFile,
   readHostIdentityFile,
+  readRequiredHostPolicyFile,
   resolveHostStatePaths,
 } from "../../../../src/host/cli/state.js";
 import {
@@ -1159,7 +1159,7 @@ export class EmbeddedHostSupervisor {
       const spawnFn = this.options.spawnFn ?? spawn;
 
       const workspaceDir = assertClean0700Dir(join(canonicalStateDir, "Workspace"));
-      const policy = ensureInitialHostPolicyFile(hostPaths).policy;
+      const policy = readRequiredHostPolicyFile(hostPaths);
       const providerMcpIssuance = this.providerMcpIssuer ? await this.providerMcpIssuer() : undefined;
       const engineCompileCache = enableDesktopCompileCache({
         userDataDir: canonicalStateDir,

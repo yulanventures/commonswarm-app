@@ -61,7 +61,7 @@ import {
 import { ScopeBadge } from "../components/ScopeBadge.tsx";
 import type { BrainTopicOpenTarget, BrainTopicSaveInput } from "../components/BrainView.tsx";
 import type { LoadWorkspaceFileBlob } from "../files/FilesView.tsx";
-import { Avatar, Button, DetailPane, Input } from "../kit/index.ts";
+import { Avatar, Button, DetailPane, Input, Textarea } from "../kit/index.ts";
 import {
   AskCard,
   WaitingTodoCard,
@@ -927,7 +927,8 @@ export function ChannelContextPane({
                     data-channel-brain-topic=""
                   />
                 ) : null}
-                <textarea
+                <Textarea
+                  size="sm"
                   data-slot="brain-textarea"
                   rows={12}
                   value={brainBodyInput}

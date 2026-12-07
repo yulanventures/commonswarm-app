@@ -12,7 +12,16 @@ import {
   type RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
 import { sanitizeDisplayText } from "../agent-dm/model.ts";
-import { Button, Input } from "../kit/index.ts";
+import {
+  Button,
+  Input,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+  Textarea,
+} from "../kit/index.ts";
 
 const NOOP_SUBSCRIBE = () => () => {};
 const GET_NULL_SHELL_STATE = (): HostDeviceShellStoreState | null => null;
@@ -369,18 +378,28 @@ export function HostSchedulesSection({
                   onChange={(e) => setForm({ ...form, title: e.target.value })}
                 />
                 {shellState && shellState.projects.length > 0 ? (
-                  <select
-                    aria-label="Project"
-                    data-slot="host-schedule-select"
+                  <Select
                     value={form.projectId}
-                    onChange={(e) => setForm({ ...form, projectId: e.target.value })}
+                    onValueChange={(next) => {
+                      if (typeof next === "string") setForm({ ...form, projectId: next });
+                    }}
                   >
-                    {shellState.projects.map((p) => (
-                      <option key={p.projectId} value={p.projectId}>
-                        {sanitizeDisplayText(p.title)}
-                      </option>
-                    ))}
-                  </select>
+                    <SelectTrigger size="sm" aria-label="Project" data-slot="host-schedule-select">
+                      <SelectValue>
+                        {(() => {
+                          const found = shellState.projects.find((p) => p.projectId === form.projectId);
+                          return found ? sanitizeDisplayText(found.title) : "Project";
+                        })()}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {shellState.projects.map((p) => (
+                        <SelectItem key={p.projectId} value={p.projectId}>
+                          {sanitizeDisplayText(p.title)}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
                 ) : (
                   <Input
                     aria-label="Project ID"
@@ -389,23 +408,40 @@ export function HostSchedulesSection({
                     onChange={(e) => setForm({ ...form, projectId: e.target.value })}
                   />
                 )}
-                <select
-                  aria-label="Cadence"
-                  data-slot="host-schedule-select"
+                <Select
                   value={form.kind}
-                  onChange={(e) => setForm({ ...form, kind: e.target.value as FormScheduleKind })}
+                  onValueChange={(next) => {
+                    if (typeof next === "string") setForm({ ...form, kind: next as FormScheduleKind });
+                  }}
                 >
-                  <option value="interval">Interval</option>
-                  <option value="daily">Daily</option>
-                  <option value="weekdays">Weekdays</option>
-                  {form.original?.schedule.type === "fixed_time" && form.original.schedule.cadence === "weekly" ? (
-                    <option value="weekly">Weekly</option>
-                  ) : null}
-                  {form.original?.schedule.type === "fixed_time" && form.original.schedule.cadence === "monthly" ? (
-                    <option value="monthly">Monthly</option>
-                  ) : null}
-                  <option value="once">Once</option>
-                </select>
+                  <SelectTrigger size="sm" aria-label="Cadence" data-slot="host-schedule-select">
+                    <SelectValue>
+                      {form.kind === "interval"
+                        ? "Interval"
+                        : form.kind === "daily"
+                          ? "Daily"
+                          : form.kind === "weekdays"
+                            ? "Weekdays"
+                            : form.kind === "weekly"
+                              ? "Weekly"
+                              : form.kind === "monthly"
+                                ? "Monthly"
+                                : "Once"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="interval">Interval</SelectItem>
+                    <SelectItem value="daily">Daily</SelectItem>
+                    <SelectItem value="weekdays">Weekdays</SelectItem>
+                    {form.original?.schedule.type === "fixed_time" && form.original.schedule.cadence === "weekly" ? (
+                      <SelectItem value="weekly">Weekly</SelectItem>
+                    ) : null}
+                    {form.original?.schedule.type === "fixed_time" && form.original.schedule.cadence === "monthly" ? (
+                      <SelectItem value="monthly">Monthly</SelectItem>
+                    ) : null}
+                    <SelectItem value="once">Once</SelectItem>
+                  </SelectPopup>
+                </Select>
                 {form.kind === "interval" ? (
                   <Input
                     aria-label="Interval minutes"
@@ -442,31 +478,56 @@ export function HostSchedulesSection({
                   value={form.model}
                   onChange={(e) => setForm({ ...form, model: e.target.value })}
                 />
-                <select
-                  aria-label="Runtime mode"
-                  data-slot="host-schedule-select"
+                <Select
                   value={form.runtimeMode}
-                  onChange={(e) => setForm({ ...form, runtimeMode: e.target.value as RuntimeMode })}
+                  onValueChange={(next) => {
+                    if (typeof next === "string") setForm({ ...form, runtimeMode: next as RuntimeMode });
+                  }}
                 >
-                  <option value="approval-required">Approval required</option>
-                  <option value="auto-accept-edits">Auto-accept edits</option>
-                  <option value="auto">Auto</option>
-                  <option value="full-access">Full access</option>
-                </select>
-                <select
-                  aria-label="Thread mode"
-                  data-slot="host-schedule-select"
+                  <SelectTrigger size="sm" aria-label="Runtime mode" data-slot="host-schedule-select">
+                    <SelectValue>
+                      {form.runtimeMode === "approval-required"
+                        ? "Approval required"
+                        : form.runtimeMode === "auto-accept-edits"
+                          ? "Auto-accept edits"
+                          : form.runtimeMode === "auto"
+                            ? "Auto"
+                            : "Full access"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="approval-required">Approval required</SelectItem>
+                    <SelectItem value="auto-accept-edits">Auto-accept edits</SelectItem>
+                    <SelectItem value="auto">Auto</SelectItem>
+                    <SelectItem value="full-access">Full access</SelectItem>
+                  </SelectPopup>
+                </Select>
+                <Select
                   value={form.threadMode}
-                  onChange={(e) =>
-                    setForm({ ...form, threadMode: e.target.value as HostScheduledTaskThreadMode })
-                  }
+                  onValueChange={(next) => {
+                    if (typeof next === "string") {
+                      setForm({ ...form, threadMode: next as HostScheduledTaskThreadMode });
+                    }
+                  }}
                 >
-                  <option value="new_thread">New thread</option>
-                  <option value="continue">Continue thread</option>
-                  <option value="fresh_session">Fresh session</option>
-                </select>
+                  <SelectTrigger size="sm" aria-label="Thread mode" data-slot="host-schedule-select">
+                    <SelectValue>
+                      {form.threadMode === "new_thread"
+                        ? "New thread"
+                        : form.threadMode === "continue"
+                          ? "Continue thread"
+                          : "Fresh session"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="new_thread">New thread</SelectItem>
+                    <SelectItem value="continue">Continue thread</SelectItem>
+                    <SelectItem value="fresh_session">Fresh session</SelectItem>
+                  </SelectPopup>
+                </Select>
               </div>
-              <textarea
+              <Textarea
+                size="sm"
                 aria-label="Prompt"
                 data-slot="host-schedule-prompt"
                 rows={3}

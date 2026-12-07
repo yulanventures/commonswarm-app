@@ -29,6 +29,10 @@ import {
   type RuntimeMode,
 } from "../packages/session-client/src/index.ts";
 import { isRuntimeModePolicyError } from "../apps/web/src/agents/desktop-onboarding.ts";
+import {
+  DEFAULT_NEW_AGENT_RUNTIME_MODE,
+  resolveDefaultLaunchRuntimeMode,
+} from "../apps/web/src/agent-dm/model.ts";
 
 const SHELL_ROOT = resolve(import.meta.dirname, "..");
 const REPO_ROOT = resolve(SHELL_ROOT, "..");
@@ -762,4 +766,93 @@ test("broker copy + LaunchHostThreadDialog + HostPairingSection + App.tsx contra
     "App.tsx must never pass local-host configure button for remote/non-embedded hosts",
   );
   assert.match(appSrc, /maxRuntimeMode:\s*null,/);
+});
+
+test("New agent dialog default runtime mode, Advanced declutter, and SettingsView Advanced declutter contracts", () => {
+  // 1. Default runtime mode aligns to `auto`, clamped down to any stricter live host ceiling
+  //    (and never auto-escalating to `full-access`).
+  assert.equal(DEFAULT_NEW_AGENT_RUNTIME_MODE, "auto");
+  assert.equal(resolveDefaultLaunchRuntimeMode(null), "auto");
+  assert.equal(resolveDefaultLaunchRuntimeMode(undefined), "auto");
+  assert.equal(resolveDefaultLaunchRuntimeMode("auto"), "auto");
+  assert.equal(resolveDefaultLaunchRuntimeMode("full-access"), "auto");
+  assert.equal(resolveDefaultLaunchRuntimeMode("auto-accept-edits"), "auto-accept-edits");
+  assert.equal(resolveDefaultLaunchRuntimeMode("approval-required"), "approval-required");
+
+  // 2. LaunchHostThreadDialog declutter:
+  //    - Computer selector shown only when 2+ hosts exist (`devices.length > 1`)
+  //    - Up front: Agent name, Computer (2+), Project/folder, First message
+  //    - Collapsed-by-default Advanced disclosure (`useState(false)`) holds Provider/Model,
+  //      Permissions/Host limit, Channels, Checkout/Worktree options, and Thread title
+  //    - Auto-expands Advanced only when a runtime-limit warning or error fires
+  const launchDialogSrc = readFileSync(
+    join(SHELL_ROOT, "apps/web/src/agent-dm/LaunchHostThreadDialog.tsx"),
+    "utf8",
+  );
+  assert.match(launchDialogSrc, /resolveDefaultLaunchRuntimeMode\(localHostMaxRuntimeMode\)/);
+  assert.match(launchDialogSrc, /devices && devices\.length > 1 && onSelectDeviceId/);
+  assert.match(launchDialogSrc, /const \[advancedOpen, setAdvancedOpen\] = useState\(false\);/);
+  assert.match(launchDialogSrc, /if \(exceedsLocalLimit \|\| \(error && errorIsRuntimeLimit\)\) \{\s*setAdvancedOpen\(true\);/);
+  assert.match(launchDialogSrc, /<Collapsible open=\{advancedOpen\} onOpenChange=\{setAdvancedOpen\} data-launch-advanced="">/);
+  assert.match(launchDialogSrc, /<CollapsibleTrigger data-opens="advanced" data-launch-advanced-trigger="">/);
+
+  const launchAdvancedStart = launchDialogSrc.indexOf("data-launch-advanced=\"\"");
+  const launchAdvancedEnd = launchDialogSrc.indexOf("</Collapsible>", launchAdvancedStart);
+  assert.ok(launchAdvancedStart > 0 && launchAdvancedEnd > launchAdvancedStart);
+  const launchBeforeAdvanced = launchDialogSrc.slice(0, launchAdvancedStart);
+  const launchInsideAdvanced = launchDialogSrc.slice(launchAdvancedStart, launchAdvancedEnd);
+
+  assert.match(launchBeforeAdvanced, /data-launch-agent-name=""/);
+  assert.match(launchBeforeAdvanced, /data-launch-device=""/);
+  assert.match(launchBeforeAdvanced, /data-launch-project=""/);
+  assert.match(launchBeforeAdvanced, /aria-label="First message"/);
+  assert.doesNotMatch(launchBeforeAdvanced, /data-launch-runtime-mode=""/);
+  assert.doesNotMatch(launchBeforeAdvanced, /data-launch-strategy=""/);
+
+  assert.match(launchInsideAdvanced, /aria-label="Provider"/);
+  assert.match(launchInsideAdvanced, /aria-label="Model"/);
+  assert.match(launchInsideAdvanced, /data-launch-runtime-mode=""/);
+  assert.match(launchInsideAdvanced, /data-launch-change-host-limit=""/);
+  assert.match(launchInsideAdvanced, /Channels/);
+  assert.match(launchInsideAdvanced, /data-launch-strategy=""/);
+  assert.match(launchInsideAdvanced, /aria-label="Thread title"/);
+
+  // 3. SettingsView declutter:
+  //    - Up top: Appearance, Accounts, Computers/Hosts, Connectors, Version
+  //    - Collapsed-by-default Advanced disclosure (`useState(false)`) holds Local host runtime limit,
+  //      ProjectProviderSection, DesktopPermissionsSection, and Open Source Notices
+  //    - Hardened single-account fallback guard at click time when onSignOutAccount is omitted
+  const settingsViewSrc = readFileSync(
+    join(SHELL_ROOT, "apps/web/src/settings/SettingsView.tsx"),
+    "utf8",
+  );
+  assert.match(settingsViewSrc, /const \[advancedOpen, setAdvancedOpen\] = useState\(false\);/);
+  assert.match(
+    settingsViewSrc,
+    /accounts\.length === 1 && accounts\[0\]\?\.loginId === confirm\.loginId/,
+    "SettingsView optional onSignOutAccount fallback must verify single-account loginId at click time",
+  );
+  assert.match(settingsViewSrc, /<Collapsible open=\{advancedOpen\} onOpenChange=\{setAdvancedOpen\} data-settings-advanced="">/);
+  assert.match(settingsViewSrc, /<CollapsibleTrigger data-opens="advanced" data-settings-advanced-trigger="">/);
+
+  const settingsAdvancedStart = settingsViewSrc.indexOf("data-settings-advanced=\"\"");
+  const settingsAdvancedEnd = settingsViewSrc.indexOf("</Collapsible>", settingsAdvancedStart);
+  assert.ok(settingsAdvancedStart > 0 && settingsAdvancedEnd > settingsAdvancedStart);
+  const settingsBeforeAdvanced = settingsViewSrc.slice(0, settingsAdvancedStart);
+  const settingsInsideAdvanced = settingsViewSrc.slice(settingsAdvancedStart, settingsAdvancedEnd);
+
+  assert.match(settingsBeforeAdvanced, /aria-label="Appearance"/);
+  assert.match(settingsBeforeAdvanced, /aria-label="Accounts"/);
+  assert.match(settingsBeforeAdvanced, /<HostPairingSection\b/);
+  assert.match(settingsBeforeAdvanced, /<ConnectorsSection\b/);
+  assert.match(settingsBeforeAdvanced, /aria-label="Version and updates"/);
+  assert.doesNotMatch(settingsBeforeAdvanced, /<ProjectProviderSection\b/);
+  assert.doesNotMatch(settingsBeforeAdvanced, /<DesktopPermissionsSection\b/);
+  assert.doesNotMatch(settingsBeforeAdvanced, /data-settings-change-host-limit=""/);
+  assert.doesNotMatch(settingsBeforeAdvanced, /Open Source Notices/);
+
+  assert.match(settingsInsideAdvanced, /data-settings-change-host-limit=""/);
+  assert.match(settingsInsideAdvanced, /<ProjectProviderSection\b/);
+  assert.match(settingsInsideAdvanced, /<DesktopPermissionsSection\b/);
+  assert.match(settingsInsideAdvanced, /Open Source Notices/);
 });

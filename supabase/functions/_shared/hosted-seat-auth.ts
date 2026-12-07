@@ -5,8 +5,8 @@ import { HOUSEHOLD_TOOL_REGISTRY } from "./protocol.js";
 type Sql = postgres.TransactionSql<Record<string, unknown>>;
 
 export const HOSTED_GRANT_TOOLS = ["claim_hosted_seat", "seat_list"] as const;
-export const HOSTED_SEAT_COMMAND_TOOLS = ["ask", "note", "reply", "reraise", "react", "working_on", "check", "file_get", "file_put", "seat_release", "memory_save", "memory_forget", "dm", "thread", "mark_read", ...HOUSEHOLD_TOOL_REGISTRY.filter(row => row.effect !== "read").map(row => row.name)] as const;
-export const HOSTED_SEAT_READ_TOOLS = ["whoami", "members", "roster", "channel_ls", "channel_read", "conversations", "conversation_read", "file_ls", "memory_search", "memory_get", ...HOUSEHOLD_TOOL_REGISTRY.filter(row => row.effect === "read").map(row => row.name)] as const;
+export const HOSTED_SEAT_COMMAND_TOOLS = ["ask", "note", "reply", "reraise", "react", "withdraw", "working_on", "check", "file_get", "file_put", "seat_release", "memory_save", "memory_forget", "dm", "thread", "mark_read", ...HOUSEHOLD_TOOL_REGISTRY.filter(row => row.effect !== "read").map(row => row.name)] as const;
+export const HOSTED_SEAT_READ_TOOLS = ["whoami", "members", "roster", "asks_open", "channel_ls", "channel_read", "conversations", "conversation_read", "file_ls", "memory_search", "memory_get", ...HOUSEHOLD_TOOL_REGISTRY.filter(row => row.effect === "read").map(row => row.name)] as const;
 
 export type HostedGrantTool = typeof HOSTED_GRANT_TOOLS[number];
 export type HostedSeatCommandTool = typeof HOSTED_SEAT_COMMAND_TOOLS[number];
@@ -88,13 +88,13 @@ function seatTool(value: string): value is HostedSeatTool {
  * existing category, as the household tools do; the opaque capability keeps the real tool
  * name, so the command allowlist still binds file_get to an exact file_download_url.
  */
-function sqlSeatTool(tool: string, use: "command" | "read"): string {
+export function sqlSeatTool(tool: string, use: "command" | "read"): string {
   if (HOUSEHOLD_TOOL_REGISTRY.some(row => row.name === tool)) return use === "command" ? "note" : "members";
-  if (tool === "file_ls" || tool === "roster" || tool === "channel_ls" || tool === "channel_read" ||
+  if (tool === "file_ls" || tool === "roster" || tool === "asks_open" || tool === "channel_ls" || tool === "channel_read" ||
     tool === "conversations" || tool === "conversation_read" ||
     tool === "memory_search" || tool === "memory_get") return "members";
   if (tool === "file_get" || tool === "file_put" || tool === "seat_release" || tool === "reraise" || tool === "react" ||
-    tool === "memory_save" || tool === "memory_forget" ||
+    tool === "withdraw" || tool === "memory_save" || tool === "memory_forget" ||
     tool === "dm" || tool === "thread" || tool === "mark_read") return "note";
   return tool;
 }
@@ -203,6 +203,26 @@ export async function revalidateHostedGrantCommand(
 ): Promise<ResolvedHostedGrant | null> {
   const binding = bindings.get(capability);
   return binding?.kind === "hosted_grant" ? await resolveGrant(tx, binding) : null;
+}
+
+/**
+ * Checks provider family liveness for a competing grant through the trusted
+ * `providerStatus` callback bound inside an already-authenticated grant capability.
+ * Fail-closed: returns `true` (still usable) if the capability is unrecognized or
+ * `providerStatus` fails, so transient failures can never mark a live grant retired.
+ */
+export async function checkHostedProviderFamilyActive(
+  capability: HostedGrantCapability,
+  providerGrantId: string,
+): Promise<boolean> {
+  const binding = bindings.get(capability);
+  if (binding?.kind !== "hosted_grant") return true;
+  try {
+    const status = await binding.providerStatus(providerGrantId);
+    return status.active === true;
+  } catch {
+    return true;
+  }
 }
 
 export async function revalidateHostedSeatCommand(

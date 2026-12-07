@@ -150,6 +150,8 @@ export class OwnerSessionRegistry {
   private bindings: readonly AgentThreadBindingDescriptor[] = Object.freeze([]);
   private hostFingerprints: Readonly<Record<string, string>> = Object.freeze({});
   private pinnedHostFingerprints: Readonly<Record<string, string>> = Object.freeze({});
+  private rosterPrincipalIds = new Set<string>();
+  private lastDirectory: OwnerHostDirectory | null = null;
   private localControlKey: OwnerControlKeyMetadata | null = null;
   private localControlKeyLoaded = false;
   private directoryStale = false;
@@ -493,6 +495,8 @@ export class OwnerSessionRegistry {
         this.bindings = Object.freeze([]);
         this.hostFingerprints = Object.freeze({});
         this.pinnedHostFingerprints = Object.freeze({});
+        this.lastDirectory = null;
+        this.rosterPrincipalIds.clear();
         this.localControlKey = null;
         this.localControlKeyLoaded = false;
         this.emit();
@@ -549,6 +553,24 @@ export class OwnerSessionRegistry {
   }
 
   /**
+   * Updates the authoritative set of active agent principal IDs in this workspace's roster
+   * so owned host-bound agents explicitly granted access to a second workspace via
+   * `add_agent_to_workspace` resolve their live host thread cleanly without leaking agents
+   * that are not members of this workspace.
+   */
+  setRosterPrincipalIds(principalIds: readonly string[]): void {
+    if (this.disposed || !this.options.pinned.isCurrent(this.workspaceId)) return;
+    const next = new Set(principalIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
+    if (next.size === this.rosterPrincipalIds.size && [...next].every((id) => this.rosterPrincipalIds.has(id))) {
+      return;
+    }
+    this.rosterPrincipalIds = next;
+    if (this.lastDirectory) {
+      this.syncDirectory(this.lastDirectory);
+    }
+  }
+
+  /**
    * Reconcile the owner's host devices and active workspace bindings, disposing stores for revoked
    * or removed bindings and creating/updating stores for live workspace bindings.
    */
@@ -558,9 +580,15 @@ export class OwnerSessionRegistry {
       return;
     }
 
+    this.lastDirectory = directory;
+    const viewerUserId = this.options.pinned.userId.trim().toLowerCase();
     const activeDevices = directory.devices.filter((d) => !d.revokedAt);
     const workspaceBindings = directory.bindings.filter(
-      (b) => !b.revokedAt && b.primaryWorkspaceId.toLowerCase() === this.workspaceId,
+      (b) =>
+        !b.revokedAt &&
+        b.ownerUserId.toLowerCase() === viewerUserId &&
+        (b.primaryWorkspaceId.toLowerCase() === this.workspaceId ||
+          this.rosterPrincipalIds.has(b.principalId.toLowerCase())),
     );
     const deviceById = new Map(activeDevices.map((d) => [d.deviceId.toLowerCase(), d]));
     const activeBindingIds = new Set(workspaceBindings.map((b) => b.bindingId.toLowerCase()));
@@ -971,6 +999,8 @@ export class OwnerSessionRegistry {
     this.bindings = Object.freeze([]);
     this.hostFingerprints = Object.freeze({});
     this.pinnedHostFingerprints = Object.freeze({});
+    this.lastDirectory = null;
+    this.rosterPrincipalIds.clear();
     this.localControlKey = null;
     this.localControlKeyLoaded = false;
     this.directoryStale = false;

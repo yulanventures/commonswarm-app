@@ -43,9 +43,13 @@ import { RUNTIME_MODES, type RuntimeMode } from "../../../../src/host/engine-ada
 import { generateHostDeviceIdentity } from "../../../../src/host/broker/crypto.js";
 import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
 import {
+  BrokerPolicyError,
+  DEFAULT_NEW_HOST_MAX_RUNTIME_MODE,
   type LocalBindingRecord,
   type TrustedControlKeyRecord,
   type TrustedDelegatedLeadKeyRecord,
+  readPrivateBrokerJsonEntrySync,
+  validateHostPolicy,
   validateTrustedDelegatedLeadKeyInput,
 } from "../../../../src/host/broker/policy.js";
 import {
@@ -60,8 +64,10 @@ import {
 import {
   ensureHostStateDir,
   ensureInitialHostPolicyFile,
+  hasExistingHostIdentityOrEnrollment,
   readHostEnrollmentFile,
   readHostIdentityFile,
+  readRequiredHostPolicyFile,
   writeHostEnrollmentFile,
   writeHostIdentityFile,
 } from "../../../../src/host/cli/state.js";
@@ -435,6 +441,7 @@ export type LocalHostConfirmationRequest =
       readonly kind: "setup_local_host";
       readonly accountLabel?: string;
       readonly pairDesktop?: boolean;
+      readonly maxRuntimeMode?: RuntimeMode;
       readonly userId: string;
       readonly label: string;
       readonly apiUrl: string;
@@ -502,16 +509,20 @@ export function formatLocalHostConfirmationDialog(
   request: LocalHostConfirmationRequest,
 ): FormattedConfirmationDialog {
   switch (request.kind) {
-    case "setup_local_host":
+    case "setup_local_host": {
+      const ceilingMode = request.maxRuntimeMode ?? DEFAULT_NEW_HOST_MAX_RUNTIME_MODE;
+      const ceilingLabel = RUNTIME_MODE_DIALOG_LABELS[ceilingMode];
       return Object.freeze({
         title: "Set up this Mac",
         message: `Enroll "${request.label}" as a CommonSwarm local host?`,
         detail: [
           request.accountLabel || new URL(request.apiUrl).host,
           ...(request.pairDesktop ? ["Allow CommonSwarm Desktop on this Mac to launch agents."] : []),
+          `Runtime limit: ${ceilingLabel} (Full access still requires explicit opt-in; change anytime in Settings).`,
         ].join("\n"),
         confirmButtonLabel: "Set up this Mac",
       });
+    }
     case "pair_local_host": {
       const clientKindText = request.clientKindAuthoritative
         ? request.clientKind
@@ -845,14 +856,44 @@ export async function setupEmbeddedLocalHost(
       "This Mac's local host is already enrolled under a different account.",
     );
   }
+  const existingHostState = hasExistingHostIdentityOrEnrollment(paths);
   const pairingExisting = Boolean(existingEnrollment && options.pairDesktop);
   const label = ((pairingExisting ? existingEnrollment?.label : options.label?.trim()) ||
     existingEnrollment?.label || hostname() || "This Mac").slice(0, 80);
+
+  // Existing hosts must keep their persisted policy.json (never synthesize defaults on missing policy).
+  // Only an explicit fresh enrollment defaults a missing policy.json to Auto.
+  // Pin both policy presence and ceiling across confirmation so drift during the dialog is rejected.
+  let hadPersistedPolicyBeforeConfirm: boolean;
+  let setupMaxRuntimeMode: RuntimeMode;
+  if (existingHostState) {
+    setupMaxRuntimeMode = readRequiredHostPolicyFile(paths).max_runtime_mode;
+    hadPersistedPolicyBeforeConfirm = true;
+  } else {
+    let policyEntry:
+      | { readonly exists: true; readonly value: unknown }
+      | { readonly exists: false };
+    try {
+      policyEntry = readPrivateBrokerJsonEntrySync<unknown>(paths.policyPath);
+    } catch (err) {
+      if (err instanceof BrokerPolicyError) throw err;
+      throw new BrokerPolicyError(
+        "invalid_policy",
+        `Host policy at ${paths.policyPath} is unreadable or invalid JSON. Restore policy.json or recover host policy explicitly.`,
+        400,
+      );
+    }
+    hadPersistedPolicyBeforeConfirm = policyEntry.exists;
+    setupMaxRuntimeMode = policyEntry.exists
+      ? validateHostPolicy(policyEntry.value).max_runtime_mode
+      : DEFAULT_NEW_HOST_MAX_RUNTIME_MODE;
+  }
 
   const confirmed = await options.confirmAction({
     kind: "setup_local_host",
     ...(options.accountLabel ? { accountLabel: options.accountLabel } : {}),
     ...(options.pairDesktop ? { pairDesktop: true } : {}),
+    maxRuntimeMode: setupMaxRuntimeMode,
     userId: options.userId.toLowerCase(),
     label,
     apiUrl: options.apiUrl,
@@ -865,7 +906,30 @@ export async function setupEmbeddedLocalHost(
     );
   }
 
-  ensureInitialHostPolicyFile(paths);
+  if (hasExistingHostIdentityOrEnrollment(paths) !== existingHostState) {
+    throw new LocalHostOnboardingError(
+      "policy_changed",
+      "Local host enrollment state changed during setup confirmation. Please review and try again.",
+    );
+  }
+
+  if (hadPersistedPolicyBeforeConfirm) {
+    const postConfirmPolicy = readRequiredHostPolicyFile(paths);
+    if (postConfirmPolicy.max_runtime_mode !== setupMaxRuntimeMode) {
+      throw new LocalHostOnboardingError(
+        "policy_changed",
+        "Local host runtime limit changed during setup confirmation. Please review and try again.",
+      );
+    }
+  } else {
+    const ensured = ensureInitialHostPolicyFile(paths, { freshEnrollment: true });
+    if (!ensured.created || ensured.policy.max_runtime_mode !== setupMaxRuntimeMode) {
+      throw new LocalHostOnboardingError(
+        "policy_changed",
+        "Local host policy was created or changed during setup confirmation. Please review and try again.",
+      );
+    }
+  }
 
   let identity = readHostIdentityFile(paths);
   if (!identity) {

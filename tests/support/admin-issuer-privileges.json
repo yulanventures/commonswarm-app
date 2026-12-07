@@ -498,5 +498,6 @@
   ["swarm_command","TABLE","swarm.lead_host_orchestration_audit","SELECT",false],
   ["swarm_read","FUNCTION","swarm_read.my_lead_host_orchestration_grants()","EXECUTE",false],
   ["swarm_read","FUNCTION","swarm_read.relay_delegated_lead_ticket_context(uuid,uuid,bytea)","EXECUTE",false],
-  ["swarm_read","FUNCTION","swarm_read.relay_host_delegated_grant_status(uuid,bigint,uuid)","EXECUTE",false]
+  ["swarm_read","FUNCTION","swarm_read.relay_host_delegated_grant_status(uuid,bigint,uuid)","EXECUTE",false],
+  ["swarm_command","FUNCTION","swarm.hosted_grant_refresh_family_tombstoned(uuid,uuid)","EXECUTE",false]
 ]
