@@ -48,8 +48,14 @@ import {
 import { inspectDesktopProjectFolder, readDesktopProjectFolder, rememberDesktopProjectFolder } from "../../../../src/host/broker/desktop-project-folders.js";
 import { InstallationControlKeys } from "./installation-control-key.js";
 import {
+  ALLOWED_DIAGNOSTIC_COMMAND_KINDS,
+  ALLOWED_DIAGNOSTIC_READ_RESOURCES,
+  DiagnosticLogBuffer,
   SIGN_IN_ATTEMPT_TTL_MS,
+  formatDiagnosticLogText,
   validatePublicShellConfig,
+  type DesktopDebugLogSnapshot,
+  type DiagnosticCategory,
   type EnvironmentCapabilities,
   type EnvironmentTransportPort,
   type ExclusiveLockPort,
@@ -87,6 +93,7 @@ import {
   parseBeginOAuthPayload,
   parseCommandPayload,
   parseCompleteManualCallbackPayload,
+  parseDownloadStoragePayload,
   parseHostGetStatusPayload,
   parseHostLaunchNativeAgentPayload,
   parseHostPairLocalPayload,
@@ -95,6 +102,7 @@ import {
   parseSessionClosePayload,
   parseSessionOpenPayload,
   parseSessionSendPayload,
+  parseUploadStoragePayload,
   sanitizeIpcError,
   stripSecretsFromIpcResponse,
   type DesktopAuthoritativeClaim,
@@ -358,6 +366,7 @@ export class DesktopHost {
   private readonly arch: string;
   private readonly engineDir: string | null;
   readonly updater: DesktopAutoUpdaterController;
+  readonly debugLog: DiagnosticLogBuffer;
   private activeLoopback: {
     readonly handle: EphemeralLoopbackHandle;
     attemptId: string | null;
@@ -411,6 +420,11 @@ export class DesktopHost {
         this.embeddedHost?.appVersion ??
         (typeof __COSWARM_VERSION__ === "string" ? __COSWARM_VERSION__ : "0.0.0"),
     );
+    this.debugLog = new DiagnosticLogBuffer({
+      source: "main",
+      capacity: 100,
+      ...(options.now ? { nowIso: () => new Date(options.now!()).toISOString() } : {}),
+    });
     this.updater = new DesktopAutoUpdaterController({
       currentVersion: this.appVersion,
       platform: this.platform,
@@ -427,7 +441,17 @@ export class DesktopHost {
         (async () => {
           await this.destroy({ forUpdateInstall: true });
         }),
-      ...(options.onUpdateStateChanged ? { onStateChanged: options.onUpdateStateChanged } : {}),
+      onStateChanged: (state) => {
+        if (state.status === "error" || state.errorContext !== null) {
+          this.debugLog.record({
+            level: "error",
+            category: "updater",
+            action: "updater:state",
+            code: state.errorContext ?? "update_error",
+          });
+        }
+        options.onUpdateStateChanged?.(state);
+      },
       ...(options.updateStartupDelayMs !== undefined ? { startupDelayMs: options.updateStartupDelayMs } : {}),
       ...(options.updatePollIntervalMs !== undefined ? { pollIntervalMs: options.updatePollIntervalMs } : {}),
       ...(options.allowTestUpdateDownloadUrl ? { allowTestDownloadUrl: options.allowTestUpdateDownloadUrl } : {}),
@@ -613,7 +637,24 @@ export class DesktopHost {
       localBrokerTrustedUid: options.localBrokerTrustedUid,
       remoteWebSocketFactory: options.remoteSessionWebSocketFactory,
       useBearerAuthHeaderOnUpgrade: options.useBearerAuthHeaderOnUpgrade,
-      onSessionEvent: options.onSessionEvent,
+      onSessionEvent: (event) => {
+        if (event.kind === "error") {
+          this.debugLog.record({
+            level: "error",
+            category: "relay",
+            action: "session:error",
+            code: "session_error",
+          });
+        } else if (event.kind === "close" && event.code !== 1000) {
+          this.debugLog.record({
+            level: "warn",
+            category: "relay",
+            action: "session:close",
+            code: typeof event.code === "number" ? `ws_${event.code}` : "session_closed",
+          });
+        }
+        options.onSessionEvent?.(event);
+      },
       nowMs: options.now,
     });
     this.unsubAccounts = this.accounts.onChange(() => {
@@ -625,7 +666,15 @@ export class DesktopHost {
       this.embeddedHost.setProviderMcpIssuer(() => this.ensureProviderMcpIssuanceBridge());
     }
     if (this.embeddedHost && typeof this.embeddedHost.addStatusListener === "function") {
-      this.unsubEmbeddedHostStatus = this.embeddedHost.addStatusListener(() => {
+      this.unsubEmbeddedHostStatus = this.embeddedHost.addStatusListener((status) => {
+        if (status?.state === "error") {
+          this.debugLog.record({
+            level: "error",
+            category: "host",
+            action: "embedded_host:error",
+            code: status.errorCode ?? "host_error",
+          });
+        }
         void this.fenceMcpGatewayOnContextChange().catch(() => {});
       });
     }
@@ -2080,6 +2129,49 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(data) };
         }
 
+        case DESKTOP_IPC_CHANNELS.TRANSPORT_UPLOAD_STORAGE: {
+          const req = parseUploadStoragePayload(rawPayload, this.config.apiUrl);
+          const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
+          const body = new Blob([new Uint8Array(req.bytes)], { type: req.contentType });
+          const res = await this.connection.uploadStorageBytes(pinned, {
+            workspaceId: req.workspaceId,
+            uploadPath: req.uploadPath,
+            contentType: req.contentType,
+            body,
+          });
+          assertPinnedContextCurrent(pinned, req.workspaceId);
+          return {
+            ok: true,
+            data: {
+              ok: Boolean(res.ok),
+              status: Number(res.status),
+            },
+          };
+        }
+
+        case DESKTOP_IPC_CHANNELS.TRANSPORT_DOWNLOAD_STORAGE: {
+          const req = parseDownloadStoragePayload(rawPayload, this.config.apiUrl);
+          const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
+          const blob = await this.connection.downloadStorageBytes(pinned, {
+            workspaceId: req.workspaceId,
+            downloadPath: req.downloadPath,
+            maxBytes: req.maxBytes,
+          });
+          assertPinnedContextCurrent(pinned, req.workspaceId);
+          if (blob.size > req.maxBytes) {
+            throw new DesktopIpcSecurityError("file_too_large", "Attachment exceeds maximum allowed size.", 413);
+          }
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          assertPinnedContextCurrent(pinned, req.workspaceId);
+          return {
+            ok: true,
+            data: {
+              bytes,
+              contentType: typeof blob.type === "string" ? blob.type.slice(0, 256) : "",
+            },
+          };
+        }
+
         case DESKTOP_IPC_CHANNELS.SESSION_DISCOVER_LOCAL: {
           const obj = assertStrictPayloadObject(rawPayload, new Set(["context", "pins"]), "session:discover-local");
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
@@ -3154,6 +3246,13 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(this.getAppInfo()) };
         }
 
+        case DESKTOP_IPC_CHANNELS.APP_GET_DEBUG_LOG: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "app:getDebugLog");
+          }
+          return { ok: true, data: stripSecretsFromIpcResponse(this.getDebugLogSnapshot()) };
+        }
+
         case DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES: {
           if (rawPayload !== undefined) {
             assertStrictPayloadObject(rawPayload, new Set(), "app:checkUpdates");
@@ -3222,8 +3321,97 @@ export class DesktopHost {
         }
       }
     } catch (error) {
-      return { ok: false, error: sanitizeIpcError(error) };
+      const sanitized = sanitizeIpcError(error);
+      this.recordIpcDiagnosticFailure(channel, rawPayload, sanitized);
+      return { ok: false, error: sanitized };
     }
+  }
+
+  getDebugLogSnapshot(): DesktopDebugLogSnapshot {
+    return {
+      runtime: "desktop",
+      appVersion: this.appVersion,
+      platform: this.platform,
+      arch: this.arch,
+      entries: this.debugLog.snapshot(),
+    };
+  }
+
+  formatDebugLogText(): string {
+    const snap = this.getDebugLogSnapshot();
+    return formatDiagnosticLogText({
+      runtime: snap.runtime,
+      appVersion: snap.appVersion,
+      platform: snap.platform,
+      arch: snap.arch,
+      entries: snap.entries,
+    });
+  }
+
+  private recordIpcDiagnosticFailure(
+    channel: DesktopIpcChannel,
+    rawPayload: unknown,
+    sanitized: SanitizedIpcError,
+  ): void {
+    const knownChannels = Object.values(DESKTOP_IPC_CHANNELS) as readonly string[];
+    const isKnownChannel = knownChannels.includes(channel);
+    let category: DiagnosticCategory = "ipc";
+    if (
+      channel === DESKTOP_IPC_CHANNELS.TRANSPORT_UPLOAD_STORAGE ||
+      channel === DESKTOP_IPC_CHANNELS.TRANSPORT_DOWNLOAD_STORAGE
+    ) {
+      category = "storage";
+    } else if (
+      channel === DESKTOP_IPC_CHANNELS.TRANSPORT_READ ||
+      channel === DESKTOP_IPC_CHANNELS.TRANSPORT_COMMAND
+    ) {
+      category = "transport";
+    } else if (isKnownChannel && channel.startsWith("commonswarm:host:")) {
+      category = "host";
+    } else if (isKnownChannel && channel.startsWith("commonswarm:session:")) {
+      category = "relay";
+    } else if (isKnownChannel && channel.startsWith("commonswarm:auth:")) {
+      category = "auth";
+    } else if (isKnownChannel && channel.startsWith("commonswarm:app:")) {
+      category = "updater";
+    }
+    let action = isKnownChannel ? channel.slice("commonswarm:".length).toLowerCase() : "unknown_channel";
+    const rejectedAtBoundary =
+      sanitized.code === "untrusted_sender" ||
+      sanitized.code === "untrusted_frame" ||
+      sanitized.code === "untrusted_origin" ||
+      sanitized.code === "invalid_payload" ||
+      sanitized.code === "unknown_field" ||
+      sanitized.code === "forbidden_credential_field" ||
+      sanitized.code === "payload_too_large" ||
+      sanitized.code === "unknown_channel";
+    if (!rejectedAtBoundary && rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)) {
+      const payloadObj = rawPayload as Record<string, unknown>;
+      if (
+        channel === DESKTOP_IPC_CHANNELS.TRANSPORT_READ &&
+        typeof payloadObj.resource === "string" &&
+        ALLOWED_DIAGNOSTIC_READ_RESOURCES.has(payloadObj.resource)
+      ) {
+        action = `transport:read:${payloadObj.resource}`;
+      } else if (
+        channel === DESKTOP_IPC_CHANNELS.TRANSPORT_COMMAND &&
+        payloadObj.command &&
+        typeof payloadObj.command === "object" &&
+        !Array.isArray(payloadObj.command)
+      ) {
+        const kind = (payloadObj.command as Record<string, unknown>).kind;
+        if (typeof kind === "string" && ALLOWED_DIAGNOSTIC_COMMAND_KINDS.has(kind)) {
+          action = `transport:command:${kind}`;
+        }
+      }
+    }
+    this.debugLog.record({
+      level: "error",
+      category,
+      action,
+      code: sanitized.code,
+      status: sanitized.status,
+    });
   }
 
   getVaultV2Status(): DesktopHostVaultV2Status {

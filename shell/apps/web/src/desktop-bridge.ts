@@ -12,19 +12,27 @@
  * - `WorkspaceController` and invitation review route reads/commands through main-process IPC
  *   fenced on authoritative `(loginId, workspaceId, viewGeneration)`.
  */
-import type {
-  EnvironmentCapabilities,
-  EnvironmentTransportPort,
-  PinnedAccountContext,
-  ShellAccountRecord,
-  ShellAuthProvider,
-  ShellSignInPurpose,
-  ShellSignOutResult,
-  SubscriptionHandle,
-  TransportCommandRequest,
-  TransportReadRequest,
-  WorkspaceSignalEvent,
+import {
+  ALLOWED_DIAGNOSTIC_COMMAND_KINDS,
+  ALLOWED_DIAGNOSTIC_READ_RESOURCES,
+  CHAT_ATTACHMENT_MAX_BYTES,
+  resolveSafeStorageUrl,
+  type DesktopDebugLogSnapshot,
+  type EnvironmentCapabilities,
+  type EnvironmentTransportPort,
+  type PinnedAccountContext,
+  type ShellAccountRecord,
+  type ShellAuthProvider,
+  type ShellSignInPurpose,
+  type ShellSignOutResult,
+  type SubscriptionHandle,
+  type TransportCommandRequest,
+  type TransportReadRequest,
+  type TransportStorageDownloadRequest,
+  type TransportStorageUploadRequest,
+  type WorkspaceSignalEvent,
 } from "../../../packages/contracts/src/index.ts";
+import { recordRendererError } from "./lib/debug-log.ts";
 import {
   createInProcessLockPort,
   type DraftOwnershipCoordinator,
@@ -61,6 +69,8 @@ export interface DesktopAuthStateSnapshot {
 export interface DesktopSanitizedIpcError {
   readonly code: string;
   readonly message: string;
+  readonly status?: number;
+  readonly detail?: string;
 }
 
 export type DesktopIpcResult<T = unknown> =
@@ -116,6 +126,23 @@ export interface DesktopShellBridge {
     scope?: "workspace" | "account";
     command: Readonly<Record<string, unknown>>;
   }): Promise<DesktopIpcResult<T>>;
+  uploadStorage?(input: {
+    context: DesktopAuthoritativeClaim;
+    workspaceId: string;
+    uploadPath: string;
+    contentType: string;
+    bytes: Uint8Array | ArrayBuffer;
+  }): Promise<DesktopIpcResult<{ readonly ok: boolean; readonly status: number }>>;
+  downloadStorage?(input: {
+    context: DesktopAuthoritativeClaim;
+    workspaceId: string;
+    downloadPath: string;
+    maxBytes?: number;
+  }): Promise<DesktopIpcResult<{ readonly bytes: Uint8Array; readonly contentType: string }>>;
+  getDebugLog?(): Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>;
+  onCopyDebugLogRequested?(
+    listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
+  ): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
 }
 
@@ -130,11 +157,29 @@ export interface DesktopAuthController {
 
 export class DesktopBridgeTransportError extends Error {
   readonly code: string;
+  readonly status?: number;
+  readonly detail: string | null;
 
-  constructor(code: string, message: string) {
+  constructor(
+    code: string,
+    message: string,
+    options?: { readonly status?: number; readonly detail?: string | null },
+  ) {
     super(message);
-    this.name = code === "auth_expired" ? "CloudAuthExpiredError" : "DesktopIpcTransportError";
+    this.name =
+      code === "auth_expired"
+        ? "CloudAuthExpiredError"
+        : code === "request_timeout"
+          ? "CloudRequestTimeoutError"
+          : "DesktopIpcTransportError";
     this.code = code;
+    if (typeof options?.status === "number" && Number.isSafeInteger(options.status)) {
+      this.status = options.status;
+    }
+    this.detail =
+      typeof options?.detail === "string" && options.detail.trim().length > 0
+        ? options.detail.trim()
+        : null;
   }
 }
 
@@ -165,7 +210,10 @@ function fnv1aHex(input: string): string {
 
 function unwrapIpc<T>(res: DesktopIpcResult<T>, fallbackMessage: string): T {
   if (!res.ok) {
-    throw new DesktopBridgeTransportError(res.error.code, res.error.message || fallbackMessage);
+    throw new DesktopBridgeTransportError(res.error.code, res.error.message || fallbackMessage, {
+      status: res.error.status,
+      detail: res.error.detail,
+    });
   }
   return res.data;
 }
@@ -591,7 +639,12 @@ export function createSyncedDesktopTransport(
       await ensureSynced(pinned);
       const res = await bridge.getCapabilities();
       if (!res.ok) {
-        throw new DesktopBridgeTransportError(res.error.code, res.error.message);
+        const err = new DesktopBridgeTransportError(res.error.code, res.error.message, {
+          status: res.error.status,
+          detail: res.error.detail,
+        });
+        recordRendererError("transport", "connect", err);
+        throw err;
       }
       capabilities = res.data;
     },
@@ -608,7 +661,15 @@ export function createSyncedDesktopTransport(
         ...(request.payload ? { payload: request.payload } : {}),
       });
       if (!res.ok) {
-        throw new DesktopBridgeTransportError(res.error.code, res.error.message);
+        const err = new DesktopBridgeTransportError(res.error.code, res.error.message, {
+          status: res.error.status,
+          detail: res.error.detail,
+        });
+        const action = ALLOWED_DIAGNOSTIC_READ_RESOURCES.has(request.resource)
+          ? `read:${request.resource}`
+          : "read";
+        recordRendererError("transport", action, err);
+        throw err;
       }
       return res.data;
     },
@@ -625,9 +686,150 @@ export function createSyncedDesktopTransport(
         command: request.command,
       });
       if (!res.ok) {
-        throw new DesktopBridgeTransportError(res.error.code, res.error.message);
+        const err = new DesktopBridgeTransportError(res.error.code, res.error.message, {
+          status: res.error.status,
+          detail: res.error.detail,
+        });
+        const kind = typeof request.command.kind === "string" ? request.command.kind : "";
+        const action = ALLOWED_DIAGNOSTIC_COMMAND_KINDS.has(kind) ? `command:${kind}` : "command";
+        recordRendererError("transport", action, err);
+        throw err;
       }
       return res.data;
+    },
+    async uploadStorageBytes(
+      pinned: PinnedAccountContext,
+      request: TransportStorageUploadRequest,
+    ): Promise<{ readonly ok: boolean; readonly status: number }> {
+      if (typeof bridge.uploadStorage !== "function") {
+        const err = new DesktopBridgeTransportError(
+          "unsupported_transport",
+          "This Desktop bridge does not support file uploads.",
+          { status: 501 },
+        );
+        recordRendererError("storage", "upload_storage", err);
+        throw err;
+      }
+      if (request.body.size > CHAT_ATTACHMENT_MAX_BYTES) {
+        const err = new DesktopBridgeTransportError(
+          "file_too_large",
+          "Attachment exceeds maximum allowed size (25 MB).",
+          { status: 413 },
+        );
+        recordRendererError("storage", "upload_storage", err);
+        throw err;
+      }
+      try {
+        resolveSafeStorageUrl("https://storage.local", request.uploadPath);
+      } catch {
+        const err = new DesktopBridgeTransportError(
+          "unsafe_storage_path",
+          "CommonSwarm did not return a safe upload path.",
+          { status: 502 },
+        );
+        recordRendererError("storage", "upload_storage", err);
+        throw err;
+      }
+      const context = await ensureSynced(pinned);
+      if (!pinned.isCurrent(request.workspaceId)) {
+        throw new DesktopBridgeTransportError("stale_context", "Pinned desktop context is no longer current.", {
+          status: 409,
+        });
+      }
+      const bytes = new Uint8Array(await request.body.arrayBuffer());
+      if (bytes.byteLength > CHAT_ATTACHMENT_MAX_BYTES) {
+        const err = new DesktopBridgeTransportError(
+          "file_too_large",
+          "Attachment exceeds maximum allowed size (25 MB).",
+          { status: 413 },
+        );
+        recordRendererError("storage", "upload_storage", err);
+        throw err;
+      }
+      if (!pinned.isCurrent(request.workspaceId)) {
+        throw new DesktopBridgeTransportError("stale_context", "Pinned desktop context changed before upload.", {
+          status: 409,
+        });
+      }
+      const res = await bridge.uploadStorage({
+        context,
+        workspaceId: request.workspaceId,
+        uploadPath: request.uploadPath,
+        contentType: request.contentType,
+        bytes,
+      });
+      if (!res.ok) {
+        const err = new DesktopBridgeTransportError(res.error.code, res.error.message, {
+          status: res.error.status,
+          detail: res.error.detail,
+        });
+        recordRendererError("storage", "upload_storage", err);
+        throw err;
+      }
+      return { ok: Boolean(res.data.ok), status: Number(res.data.status) };
+    },
+    async downloadStorageBytes(
+      pinned: PinnedAccountContext,
+      request: TransportStorageDownloadRequest,
+    ): Promise<Blob> {
+      if (typeof bridge.downloadStorage !== "function") {
+        const err = new DesktopBridgeTransportError(
+          "unsupported_transport",
+          "This Desktop bridge does not support file downloads.",
+          { status: 501 },
+        );
+        recordRendererError("storage", "download_storage", err);
+        throw err;
+      }
+      try {
+        resolveSafeStorageUrl("https://storage.local", request.downloadPath);
+      } catch {
+        const err = new DesktopBridgeTransportError(
+          "unsafe_storage_path",
+          "CommonSwarm did not return a safe download path.",
+          { status: 502 },
+        );
+        recordRendererError("storage", "download_storage", err);
+        throw err;
+      }
+      const maxBytes =
+        typeof request.maxBytes === "number" && Number.isSafeInteger(request.maxBytes) && request.maxBytes > 0
+          ? Math.min(request.maxBytes, CHAT_ATTACHMENT_MAX_BYTES)
+          : CHAT_ATTACHMENT_MAX_BYTES;
+      const context = await ensureSynced(pinned);
+      if (!pinned.isCurrent(request.workspaceId)) {
+        throw new DesktopBridgeTransportError("stale_context", "Pinned desktop context is no longer current.", {
+          status: 409,
+        });
+      }
+      const res = await bridge.downloadStorage({
+        context,
+        workspaceId: request.workspaceId,
+        downloadPath: request.downloadPath,
+        maxBytes,
+      });
+      if (!res.ok) {
+        const err = new DesktopBridgeTransportError(res.error.code, res.error.message, {
+          status: res.error.status,
+          detail: res.error.detail,
+        });
+        recordRendererError("storage", "download_storage", err);
+        throw err;
+      }
+      const raw = res.data.bytes;
+      const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
+      if (bytes.byteLength > maxBytes) {
+        const err = new DesktopBridgeTransportError(
+          "file_too_large",
+          "Attachment exceeds maximum allowed size.",
+          { status: 413 },
+        );
+        recordRendererError("storage", "download_storage", err);
+        throw err;
+      }
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      return new Blob([copy], { type: res.data.contentType || "" });
     },
     async subscribeWorkspaceSignals(
       _pinned: PinnedAccountContext,

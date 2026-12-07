@@ -227,6 +227,7 @@ interface DynamicElectronModule {
     defaultSession: ElectronAppRuntimeLike["session"];
   };
   shell: ElectronAppRuntimeLike["shell"];
+  clipboard?: ElectronAppRuntimeLike["clipboard"];
   dialog: ElectronAppRuntimeLike["dialog"];
   autoUpdater?: ElectronAppRuntimeLike["autoUpdater"];
   Menu?: ElectronAppRuntimeLike["menu"];
@@ -373,6 +374,7 @@ export async function launchElectronDesktop(options: {
     arch: process.arch,
     ipcMain: electronMod.ipcMain,
     shell: electronMod.shell,
+    ...(electronMod.clipboard ? { clipboard: electronMod.clipboard } : {}),
     dialog: electronMod.dialog,
     safeStorage: electronMod.safeStorage,
     ...(electronMod.systemPreferences ? { systemPreferences: electronMod.systemPreferences } : {}),

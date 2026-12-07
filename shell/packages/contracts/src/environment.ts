@@ -248,6 +248,19 @@ export interface LocalExecutionPort {
   ): Promise<LocalTerminalSessionSummary>;
 }
 
+export interface TransportStorageUploadRequest {
+  readonly workspaceId: string;
+  readonly uploadPath: string;
+  readonly contentType: string;
+  readonly body: Blob;
+}
+
+export interface TransportStorageDownloadRequest {
+  readonly workspaceId: string;
+  readonly downloadPath: string;
+  readonly maxBytes?: number;
+}
+
 export interface EnvironmentTransportPort {
   getCapabilities(): EnvironmentCapabilities;
   connect(pinned: PinnedAccountContext): Promise<void>;

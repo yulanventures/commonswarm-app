@@ -2,7 +2,13 @@
  * Main-process IPC validation, trusted sender/frame enforcement, authoritative
  * state comparison, and secret-free error sanitization — security review Criteria #1 & #2.
  */
-import type { PinnedAccountContext, ShellAuthProvider, ShellSignInPurpose } from "../../../packages/contracts/src/index.ts";
+import {
+  CHAT_ATTACHMENT_MAX_BYTES,
+  resolveSafeStorageUrl,
+  type PinnedAccountContext,
+  type ShellAuthProvider,
+  type ShellSignInPurpose,
+} from "../../../packages/contracts/src/index.ts";
 import type { ShellAccountManager } from "../../../packages/runtime/src/index.ts";
 
 export interface IpcFrameLike {
@@ -22,15 +28,21 @@ export interface DesktopAuthoritativeClaim {
 export interface SanitizedIpcError {
   readonly code: string;
   readonly message: string;
+  readonly status?: number;
+  readonly detail?: string;
 }
 
 export class DesktopIpcSecurityError extends Error {
   readonly code: string;
+  readonly status?: number;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, status?: number) {
     super(message);
     this.name = "DesktopIpcSecurityError";
     this.code = code;
+    if (typeof status === "number" && Number.isSafeInteger(status) && status >= 100 && status <= 599) {
+      this.status = status;
+    }
   }
 }
 
@@ -38,8 +50,14 @@ const MAX_IPC_PAYLOAD_BYTES = 256 * 1024;
 const UUID_OR_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const RESOURCE_RE = /^[a-z0-9_]{1,64}$/;
 const JWT_LIKE_RE = /\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g;
-const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
-const SECRET_KV_RE = /\b(refresh_token|access_token|provider_token|provider_refresh_token|apikey|authorization|code_verifier)\s*[:=]\s*["']?[^\s"',}]+["']?/gi;
+const BEARER_RE = /\b(?:Bearer|Basic|Token|Digest|ApiKey)\s+[A-Za-z0-9._~+/=-]+/gi;
+const COOKIE_HEADER_RE = /\b(set-cookie|cookie)\s*[:=]\s*[^\r\n]+/gi;
+const SECRET_KV_RE =
+  /(["']?\b(?:refresh_token|access_token|provider_token|provider_refresh_token|id_token|apikey|api_key|authorization|code_verifier|client_secret|secret|password|passwd|session_id|session_token|token|sig|signature)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;}]+)/gi;
+const SIGNED_QUERY_TOKEN_RE = /([?&](?:token|sig|signature|access_token|refresh_token)=)[^&\s"'<>)]+/gi;
+const RAW_OBJECT_OR_HEADER_RE = /^\s*[{[]|\b(?:set-cookie|cookie|authorization)\s*[:=]/i;
+const MAX_STORAGE_PATH_LEN = 4096;
+const MAX_CONTENT_TYPE_LEN = 256;
 const FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "accessToken",
   "access_token",
@@ -633,25 +651,185 @@ export function parseHostLaunchNativeAgentPayload(raw: unknown): ParsedHostLaunc
   };
 }
 
+export interface ParsedUploadStoragePayload {
+  readonly context: DesktopAuthoritativeClaim;
+  readonly workspaceId: string;
+  readonly uploadPath: string;
+  readonly contentType: string;
+  readonly bytes: Uint8Array;
+}
+
+export function parseUploadStoragePayload(raw: unknown, apiUrl: string): ParsedUploadStoragePayload {
+  if (!isPlainRecord(raw)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "transport:uploadStorage payload must be an object.", 400);
+  }
+  const allowedKeys = new Set(["context", "workspaceId", "uploadPath", "contentType", "bytes"]);
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      throw new DesktopIpcSecurityError("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`, 400);
+    }
+    if (!allowedKeys.has(key)) {
+      throw new DesktopIpcSecurityError("unknown_field", `Unexpected field in transport:uploadStorage payload: ${key}.`, 400);
+    }
+  }
+  const context = parseAuthoritativeClaim(raw.context);
+  if (typeof raw.workspaceId !== "string" || !UUID_OR_ID_RE.test(raw.workspaceId)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "transport:uploadStorage workspaceId must be a valid identifier.", 400);
+  }
+  if (
+    typeof raw.uploadPath !== "string" ||
+    raw.uploadPath.length === 0 ||
+    raw.uploadPath.length > MAX_STORAGE_PATH_LEN
+  ) {
+    throw new DesktopIpcSecurityError("unsafe_storage_path", "CommonSwarm did not receive a safe upload path.", 400);
+  }
+  try {
+    resolveSafeStorageUrl(apiUrl, raw.uploadPath);
+  } catch {
+    throw new DesktopIpcSecurityError("unsafe_storage_path", "CommonSwarm did not receive a safe upload path.", 400);
+  }
+  if (
+    typeof raw.contentType !== "string" ||
+    raw.contentType.trim().length === 0 ||
+    raw.contentType.length > MAX_CONTENT_TYPE_LEN ||
+    /[\u0000-\u001f\u007f]/.test(raw.contentType)
+  ) {
+    throw new DesktopIpcSecurityError("invalid_payload", "transport:uploadStorage contentType must be a valid media type.", 400);
+  }
+  let sourceBytes: Uint8Array;
+  if (raw.bytes instanceof Uint8Array) {
+    if (raw.bytes.byteLength > CHAT_ATTACHMENT_MAX_BYTES) {
+      throw new DesktopIpcSecurityError("file_too_large", "Attachment exceeds maximum allowed size (25 MB).", 413);
+    }
+    // Copy exact slice so oversized detached/shared parent buffers are never retained.
+    sourceBytes = new Uint8Array(raw.bytes.byteLength);
+    sourceBytes.set(raw.bytes);
+  } else if (raw.bytes instanceof ArrayBuffer) {
+    if (raw.bytes.byteLength > CHAT_ATTACHMENT_MAX_BYTES) {
+      throw new DesktopIpcSecurityError("file_too_large", "Attachment exceeds maximum allowed size (25 MB).", 413);
+    }
+    sourceBytes = new Uint8Array(raw.bytes.slice(0));
+  } else {
+    throw new DesktopIpcSecurityError("invalid_payload", "transport:uploadStorage bytes must be a Uint8Array or ArrayBuffer.", 400);
+  }
+  return {
+    context,
+    workspaceId: raw.workspaceId,
+    uploadPath: raw.uploadPath,
+    contentType: raw.contentType.trim(),
+    bytes: sourceBytes,
+  };
+}
+
+export interface ParsedDownloadStoragePayload {
+  readonly context: DesktopAuthoritativeClaim;
+  readonly workspaceId: string;
+  readonly downloadPath: string;
+  readonly maxBytes: number;
+}
+
+export function parseDownloadStoragePayload(raw: unknown, apiUrl: string): ParsedDownloadStoragePayload {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["context", "workspaceId", "downloadPath", "maxBytes"]),
+    "transport:downloadStorage",
+  );
+  const context = parseAuthoritativeClaim(obj.context);
+  if (typeof obj.workspaceId !== "string" || !UUID_OR_ID_RE.test(obj.workspaceId)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "transport:downloadStorage workspaceId must be a valid identifier.", 400);
+  }
+  if (
+    typeof obj.downloadPath !== "string" ||
+    obj.downloadPath.length === 0 ||
+    obj.downloadPath.length > MAX_STORAGE_PATH_LEN
+  ) {
+    throw new DesktopIpcSecurityError("unsafe_storage_path", "CommonSwarm did not receive a safe download path.", 400);
+  }
+  try {
+    resolveSafeStorageUrl(apiUrl, obj.downloadPath);
+  } catch {
+    throw new DesktopIpcSecurityError("unsafe_storage_path", "CommonSwarm did not receive a safe download path.", 400);
+  }
+  let maxBytes = CHAT_ATTACHMENT_MAX_BYTES;
+  if (obj.maxBytes !== undefined) {
+    if (
+      typeof obj.maxBytes !== "number" ||
+      !Number.isSafeInteger(obj.maxBytes) ||
+      obj.maxBytes < 1 ||
+      obj.maxBytes > CHAT_ATTACHMENT_MAX_BYTES
+    ) {
+      throw new DesktopIpcSecurityError(
+        "invalid_payload",
+        `transport:downloadStorage maxBytes must be between 1 and ${CHAT_ATTACHMENT_MAX_BYTES}.`,
+        400,
+      );
+    }
+    maxBytes = obj.maxBytes;
+  }
+  return {
+    context,
+    workspaceId: obj.workspaceId,
+    downloadPath: obj.downloadPath,
+    maxBytes,
+  };
+}
+
+function redactIpcSecretText(raw: string, maxLen = 300): string {
+  return raw
+    .replace(COOKIE_HEADER_RE, "$1=[redacted]")
+    .replace(JWT_LIKE_RE, "[redacted-jwt]")
+    .replace(BEARER_RE, "Bearer [redacted]")
+    .replace(SECRET_KV_RE, "$1[redacted]")
+    .replace(SIGNED_QUERY_TOKEN_RE, "$1[redacted]")
+    .slice(0, maxLen);
+}
+
 /**
  * security review Criterion #1:
- * Scrub any credential/JWT/Bearer/refresh_token artifacts from BOTH IPC response objects
- * and IPC error payloads before crossing back into the renderer process.
+ * Scrub any credential/JWT/Bearer/JSON-secret/cookie artifacts from BOTH IPC response objects
+ * and IPC error payloads before crossing back into the renderer process while preserving
+ * sanitized HTTP `status` and concise non-raw `detail` diagnostics.
  */
 export function sanitizeIpcError(error: unknown): SanitizedIpcError {
+  const isTimeout = error instanceof Error && error.name === "CloudRequestTimeoutError";
   const code =
     error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
       ? (error as { code: string }).code
       : error instanceof Error && error.name === "CloudAuthExpiredError"
         ? "auth_expired"
-        : "ipc_error";
+        : isTimeout
+          ? "request_timeout"
+          : "ipc_error";
+  const rawStatus =
+    error && typeof error === "object" && "status" in error
+      ? (error as { status?: unknown }).status
+      : undefined;
+  const status =
+    typeof rawStatus === "number" && Number.isSafeInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+      ? rawStatus
+      : isTimeout
+        ? 408
+        : undefined;
   const rawMessage = error instanceof Error ? error.message : typeof error === "string" ? error : "Operation failed.";
-  const redacted = rawMessage
-    .replace(JWT_LIKE_RE, "[redacted-jwt]")
-    .replace(BEARER_RE, "Bearer [redacted]")
-    .replace(SECRET_KV_RE, "$1=[redacted]")
-    .slice(0, 300);
-  return Object.freeze({ code, message: redacted });
+  const redacted = redactIpcSecretText(rawMessage, 300);
+  const isCloudTransportError = error instanceof Error && error.name === "CloudTransportError";
+  const rawDetail =
+    isCloudTransportError &&
+    "detail" in error &&
+    typeof (error as { detail?: unknown }).detail === "string"
+      ? (error as { detail: string }).detail.trim()
+      : "";
+  // Drop raw JSON dumps or raw HTTP header lines from crossing IPC in `detail`.
+  const safeDetail =
+    rawDetail.length > 0 && !RAW_OBJECT_OR_HEADER_RE.test(rawDetail)
+      ? redactIpcSecretText(rawDetail, 300)
+      : undefined;
+  return Object.freeze({
+    code,
+    message: redacted,
+    ...(status !== undefined ? { status } : {}),
+    ...(safeDetail ? { detail: safeDetail } : {}),
+  });
 }
 
 export function stripSecretsFromIpcResponse<T>(value: T, depth = 0): T {

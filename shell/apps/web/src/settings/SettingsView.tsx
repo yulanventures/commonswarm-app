@@ -37,6 +37,7 @@ import {
 import { useAppUpdates } from "../shell/AppUpdatesContext.tsx";
 import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
 import { useAppTheme } from "../theme/appearance.ts";
+import { copySanitizedDebugLog } from "../lib/debug-log.ts";
 import { ConnectorsSection, type ConnectorsSectionProps } from "./ConnectorsSection.tsx";
 import { DesktopPermissionsSection } from "./DesktopPermissionsSection.tsx";
 import { HostPairingSection, type HostPairingControls } from "./HostPairingSection.tsx";
@@ -163,6 +164,23 @@ export function SettingsView({
 
   const [theme, setTheme] = useAppTheme();
   const { state: updates, checkForUpdates, downloadDesktopUpdate, installDesktopUpdate, reloadWebApp } = useAppUpdates();
+  const [debugLogCopied, setDebugLogCopied] = useState(false);
+  const debugLogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (debugLogTimerRef.current) clearTimeout(debugLogTimerRef.current);
+    };
+  }, []);
+  const handleCopyDebugLog = async () => {
+    const res = await copySanitizedDebugLog({ appVersion: updates.appVersion });
+    if (!res.copied) return;
+    setDebugLogCopied(true);
+    if (debugLogTimerRef.current) clearTimeout(debugLogTimerRef.current);
+    debugLogTimerRef.current = setTimeout(() => {
+      setDebugLogCopied(false);
+      debugLogTimerRef.current = null;
+    }, 2_000);
+  };
   const busy = busyKey !== null;
   const canCheckUpdates = canCheckAppUpdates(updates);
   const checkingUpdates = updates.status === "checking";
@@ -601,6 +619,31 @@ export function SettingsView({
                 )}
 
                 <DesktopPermissionsSection />
+
+                <section data-slot="settings-section" aria-label="Diagnostics">
+                  <div data-slot="settings-section-head">
+                    <h3 data-slot="settings-heading">Diagnostics</h3>
+                  </div>
+                  <SettingsGroup>
+                    <div
+                      data-slot="settings-row"
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-sm font-medium text-foreground">Debug log</div>
+                      </div>
+                      <Button
+                        tone="secondary"
+                        size="xs"
+                        type="button"
+                        data-settings-copy-debug-log=""
+                        onClick={() => void handleCopyDebugLog()}
+                      >
+                        {debugLogCopied ? "Copied" : "Copy debug log"}
+                      </Button>
+                    </div>
+                  </SettingsGroup>
+                </section>
 
                 <section data-slot="settings-section" aria-label="Open source notices">
                   <div data-slot="settings-section-head">

@@ -8,7 +8,6 @@ import {
 } from "../../../../packages/contracts/src/index.ts";
 import {
   CHAT_ATTACHMENT_ACCEPT,
-  fileActionErrorMessage,
   formatAttachmentBytes,
   isUncertainPostDeliveryError,
   prepareStagedAttachments,
@@ -32,8 +31,12 @@ import {
   TooltipTrigger,
   cn,
 } from "../kit/index.ts";
+import { copySanitizedDebugLog, recordRendererError } from "../lib/debug-log.ts";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox.tsx";
 import { applyMention, mentionMatches, mentionQueryAt, type MentionCandidate } from "./mention-query.ts";
+import { formatSendFailureMessage } from "./send-error.ts";
+
+export { formatSendFailureMessage } from "./send-error.ts";
 
 export interface ComposerExistingAttachment {
   readonly fileId: string;
@@ -84,7 +87,6 @@ export interface ComposerProps {
 const fallbackDrafts = new Map<string, string>();
 const fallbackStagedDrafts = new Map<string, readonly StagedChatAttachment[]>();
 const coarsePointer = () => typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
-const NOT_SENT = "Not sent. Your message is still here.";
 
 function ComposerImageThumb({
   src,
@@ -191,6 +193,8 @@ export function Composer({
   const [progress, setProgress] = useState<string | null>(null);
   /** Why the last send or attachment staging did not go, or null. */
   const [failed, setFailed] = useState<string | null>(null);
+  const [copiedDebugLog, setCopiedDebugLog] = useState(false);
+  const copyDebugTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** The list belongs to typing: it is open only while the field has focus. */
   const [focused, setFocused] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -358,10 +362,28 @@ export function Composer({
     if (failed) setFailed(null);
   };
 
+  const handleCopyDebugLog = async () => {
+    const res = await copySanitizedDebugLog();
+    if (!res.copied) return;
+    setCopiedDebugLog(true);
+    if (copyDebugTimerRef.current) clearTimeout(copyDebugTimerRef.current);
+    copyDebugTimerRef.current = setTimeout(() => {
+      setCopiedDebugLog(false);
+      copyDebugTimerRef.current = null;
+    }, 2_000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copyDebugTimerRef.current) clearTimeout(copyDebugTimerRef.current);
+    };
+  }, []);
+
   const send = async () => {
     if (!canSend) return;
     setSending(true);
     setFailed(null);
+    setCopiedDebugLog(false);
     const snapshot = staged;
     setProgress(
       snapshot.length === 1
@@ -406,24 +428,9 @@ export function Composer({
         pendingCommandIdRef.current = null;
       }
       // Not sent: text and staged attachments stay so nothing typed or staged is lost.
-      const code = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "";
-      const detail = (error as { detail?: string | null })?.detail;
-      if (error instanceof Error && error.name === "ChatSendRefusedError") {
-        setFailed(error.message);
-      } else if (
-        code === "channel_archived" ||
-        code === "channel_not_found" ||
-        code === "signal_attachment_scope_mismatch" ||
-        code === "signal_attachment_unavailable" ||
-        code === "signal_attachment_version_unavailable" ||
-        code === "file_not_found"
-      ) {
-        setFailed(fileActionErrorMessage(error, "upload"));
-      } else if (typeof detail === "string" && detail.trim()) {
-        setFailed(detail.trim());
-      } else {
-        setFailed(NOT_SENT);
-      }
+      // Record sanitized error metadata only (never draft text or attachment names/bytes).
+      recordRendererError("chat", hasAttachments ? "send_signal_with_attachments" : "send_signal", error);
+      setFailed(formatSendFailureMessage(error));
     } finally {
       setSending(false);
       setProgress(null);
@@ -779,9 +786,20 @@ export function Composer({
                 ) : null}
                 {/* Status wraps cleanly: live sending/upload progress with spinner in muted ink, refusals in needs-you ink. */}
                 {failed ? (
-                  <span role="alert" data-slot="composer-status" className="min-w-0 py-0.5 text-needs-you-ink text-xs leading-snug">
-                    {failed}
-                  </span>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 py-0.5">
+                    <span role="alert" data-slot="composer-status" className="min-w-0 text-needs-you-ink text-xs leading-snug">
+                      {failed}
+                    </span>
+                    <Button
+                      type="button"
+                      tone="quiet"
+                      size="xs"
+                      data-composer-copy-debug-log=""
+                      onClick={() => void handleCopyDebugLog()}
+                    >
+                      {copiedDebugLog ? "Copied" : "Copy debug log"}
+                    </Button>
+                  </div>
                 ) : progress ? (
                   <span
                     role="status"

@@ -6,10 +6,13 @@ import type { ProviderUsageBridge, ProjectProviderBridge, ProjectProviderEvent, 
  * Exposes ONLY narrow typed IPC methods on `window.commonswarmDesktop` — NEVER exposes
  * raw `ipcRenderer`, Node APIs, or credential material.
  */
-import type {
-  EnvironmentCapabilities,
-  ShellAuthProvider,
-  ShellSignInPurpose,
+import {
+  CHAT_ATTACHMENT_MAX_BYTES,
+  resolveSafeStorageUrl,
+  type DesktopDebugLogSnapshot,
+  type EnvironmentCapabilities,
+  type ShellAuthProvider,
+  type ShellSignInPurpose,
 } from "../../../packages/contracts/src/index.ts";
 import type {
   McpConnectorView,
@@ -97,6 +100,19 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
     scope?: "workspace" | "account";
     command: Readonly<Record<string, unknown>>;
   }): Promise<DesktopIpcResult<T>>;
+  uploadStorage(input: {
+    context: DesktopAuthoritativeClaim;
+    workspaceId: string;
+    uploadPath: string;
+    contentType: string;
+    bytes: Uint8Array | ArrayBuffer;
+  }): Promise<DesktopIpcResult<{ readonly ok: boolean; readonly status: number }>>;
+  downloadStorage(input: {
+    context: DesktopAuthoritativeClaim;
+    workspaceId: string;
+    downloadPath: string;
+    maxBytes?: number;
+  }): Promise<DesktopIpcResult<{ readonly bytes: Uint8Array; readonly contentType: string }>>;
   discoverLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly pins: readonly Pick<import("../../../packages/session-client/src/types.ts").PinnedHostIdentity,
@@ -304,6 +320,7 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   setPrefs(patch: Partial<DesktopUiPrefs>): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
   getAppInfo(): Promise<DesktopIpcResult<DesktopAppInfo>>;
+  getDebugLog(): Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>;
   checkForUpdates(): Promise<DesktopIpcResult<DesktopUpdateCheckResult>>;
   getUpdateState(): Promise<DesktopIpcResult<DesktopUpdateState>>;
   downloadUpdate(): Promise<DesktopIpcResult<DesktopUpdateActionResult>>;
@@ -313,9 +330,271 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   openUpdateUrl(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
   getWindowChrome(): Promise<DesktopIpcResult<DesktopWindowChromeState>>;
   onCheckForUpdatesRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
+  onCopyDebugLogRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onUpdateStateChanged(listener: (state: DesktopUpdateState) => void): () => void;
   onWindowChromeChanged(listener: (state: DesktopWindowChromeState) => void): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
+}
+
+const PRELOAD_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const PRELOAD_MAX_STORAGE_PATH_LEN = 4096;
+const PRELOAD_MAX_CONTENT_TYPE_LEN = 256;
+const PRELOAD_FORBIDDEN_CREDENTIAL_KEYS = new Set([
+  "accessToken",
+  "access_token",
+  "refreshToken",
+  "refresh_token",
+  "providerToken",
+  "provider_token",
+  "providerRefreshToken",
+  "provider_refresh_token",
+  "authorization",
+  "pkceVerifier",
+  "code_verifier",
+]);
+
+function preloadFail<T>(code: string, message: string, status?: number): DesktopIpcResult<T> {
+  return {
+    ok: false,
+    error: Object.freeze({
+      code,
+      message,
+      ...(status !== undefined ? { status } : {}),
+    }),
+  };
+}
+
+function validatePreloadContext(raw: unknown): DesktopAuthoritativeClaim | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 3) return null;
+  for (const key of keys) {
+    if (key !== "loginId" && key !== "workspaceId" && key !== "viewGeneration") return null;
+  }
+  if (typeof obj.loginId !== "string" || !PRELOAD_ID_RE.test(obj.loginId)) return null;
+  if (obj.workspaceId !== null && (typeof obj.workspaceId !== "string" || !PRELOAD_ID_RE.test(obj.workspaceId))) {
+    return null;
+  }
+  if (
+    typeof obj.viewGeneration !== "number" ||
+    !Number.isSafeInteger(obj.viewGeneration) ||
+    obj.viewGeneration < 0
+  ) {
+    return null;
+  }
+  return {
+    loginId: obj.loginId,
+    workspaceId: obj.workspaceId,
+    viewGeneration: obj.viewGeneration,
+  };
+}
+
+function normalizePreloadUploadStorageInput(input: unknown):
+  | {
+      readonly ok: true;
+      readonly payload: {
+        readonly context: DesktopAuthoritativeClaim;
+        readonly workspaceId: string;
+        readonly uploadPath: string;
+        readonly contentType: string;
+        readonly bytes: Uint8Array;
+      };
+    }
+  | { readonly ok: false; readonly result: DesktopIpcResult<{ readonly ok: boolean; readonly status: number }> } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, result: preloadFail("invalid_payload", "transport:uploadStorage payload must be an object.", 400) };
+  }
+  const obj = input as Record<string, unknown>;
+  const allowed = new Set(["context", "workspaceId", "uploadPath", "contentType", "bytes"]);
+  for (const key of Object.keys(obj)) {
+    if (PRELOAD_FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      return {
+        ok: false,
+        result: preloadFail("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`, 400),
+      };
+    }
+    if (!allowed.has(key)) {
+      return {
+        ok: false,
+        result: preloadFail("unknown_field", `Unexpected field in transport:uploadStorage payload: ${key}.`, 400),
+      };
+    }
+  }
+  const context = validatePreloadContext(obj.context);
+  if (!context) {
+    return { ok: false, result: preloadFail("invalid_payload", "transport:uploadStorage context is invalid.", 400) };
+  }
+  if (typeof obj.workspaceId !== "string" || !PRELOAD_ID_RE.test(obj.workspaceId)) {
+    return {
+      ok: false,
+      result: preloadFail("invalid_payload", "transport:uploadStorage workspaceId must be a valid identifier.", 400),
+    };
+  }
+  if (
+    typeof obj.uploadPath !== "string" ||
+    obj.uploadPath.length === 0 ||
+    obj.uploadPath.length > PRELOAD_MAX_STORAGE_PATH_LEN
+  ) {
+    return {
+      ok: false,
+      result: preloadFail("unsafe_storage_path", "CommonSwarm did not receive a safe upload path.", 400),
+    };
+  }
+  try {
+    resolveSafeStorageUrl("https://storage.local", obj.uploadPath);
+  } catch {
+    return {
+      ok: false,
+      result: preloadFail("unsafe_storage_path", "CommonSwarm did not receive a safe upload path.", 400),
+    };
+  }
+  if (
+    typeof obj.contentType !== "string" ||
+    obj.contentType.trim().length === 0 ||
+    obj.contentType.length > PRELOAD_MAX_CONTENT_TYPE_LEN ||
+    /[\u0000-\u001f\u007f]/.test(obj.contentType)
+  ) {
+    return {
+      ok: false,
+      result: preloadFail("invalid_payload", "transport:uploadStorage contentType must be a valid media type.", 400),
+    };
+  }
+  const isUint8 =
+    obj.bytes instanceof Uint8Array ||
+    (ArrayBuffer.isView(obj.bytes) && Object.prototype.toString.call(obj.bytes) === "[object Uint8Array]");
+  const isArrayBuf =
+    obj.bytes instanceof ArrayBuffer ||
+    Object.prototype.toString.call(obj.bytes) === "[object ArrayBuffer]";
+  let normalizedBytes: Uint8Array;
+  if (isUint8) {
+    const view = obj.bytes as Uint8Array;
+    if (
+      view.byteLength > CHAT_ATTACHMENT_MAX_BYTES ||
+      view.buffer.byteLength > CHAT_ATTACHMENT_MAX_BYTES
+    ) {
+      return {
+        ok: false,
+        result: preloadFail("file_too_large", "Attachment exceeds maximum allowed size (25 MB).", 413),
+      };
+    }
+    normalizedBytes = new Uint8Array(view.byteLength);
+    normalizedBytes.set(view);
+  } else if (isArrayBuf) {
+    const buf = obj.bytes as ArrayBuffer;
+    if (buf.byteLength > CHAT_ATTACHMENT_MAX_BYTES) {
+      return {
+        ok: false,
+        result: preloadFail("file_too_large", "Attachment exceeds maximum allowed size (25 MB).", 413),
+      };
+    }
+    const src = new Uint8Array(buf);
+    normalizedBytes = new Uint8Array(src.byteLength);
+    normalizedBytes.set(src);
+  } else {
+    return {
+      ok: false,
+      result: preloadFail("invalid_payload", "transport:uploadStorage bytes must be a Uint8Array or ArrayBuffer.", 400),
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      context,
+      workspaceId: obj.workspaceId,
+      uploadPath: obj.uploadPath,
+      contentType: obj.contentType.trim(),
+      bytes: normalizedBytes,
+    },
+  };
+}
+
+function normalizePreloadDownloadStorageInput(input: unknown):
+  | {
+      readonly ok: true;
+      readonly payload: {
+        readonly context: DesktopAuthoritativeClaim;
+        readonly workspaceId: string;
+        readonly downloadPath: string;
+        readonly maxBytes?: number;
+      };
+    }
+  | { readonly ok: false; readonly result: DesktopIpcResult<{ readonly bytes: Uint8Array; readonly contentType: string }> } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, result: preloadFail("invalid_payload", "transport:downloadStorage payload must be an object.", 400) };
+  }
+  const obj = input as Record<string, unknown>;
+  const allowed = new Set(["context", "workspaceId", "downloadPath", "maxBytes"]);
+  for (const key of Object.keys(obj)) {
+    if (PRELOAD_FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      return {
+        ok: false,
+        result: preloadFail("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`, 400),
+      };
+    }
+    if (!allowed.has(key)) {
+      return {
+        ok: false,
+        result: preloadFail("unknown_field", `Unexpected field in transport:downloadStorage payload: ${key}.`, 400),
+      };
+    }
+  }
+  const context = validatePreloadContext(obj.context);
+  if (!context) {
+    return { ok: false, result: preloadFail("invalid_payload", "transport:downloadStorage context is invalid.", 400) };
+  }
+  if (typeof obj.workspaceId !== "string" || !PRELOAD_ID_RE.test(obj.workspaceId)) {
+    return {
+      ok: false,
+      result: preloadFail("invalid_payload", "transport:downloadStorage workspaceId must be a valid identifier.", 400),
+    };
+  }
+  if (
+    typeof obj.downloadPath !== "string" ||
+    obj.downloadPath.length === 0 ||
+    obj.downloadPath.length > PRELOAD_MAX_STORAGE_PATH_LEN
+  ) {
+    return {
+      ok: false,
+      result: preloadFail("unsafe_storage_path", "CommonSwarm did not receive a safe download path.", 400),
+    };
+  }
+  try {
+    resolveSafeStorageUrl("https://storage.local", obj.downloadPath);
+  } catch {
+    return {
+      ok: false,
+      result: preloadFail("unsafe_storage_path", "CommonSwarm did not receive a safe download path.", 400),
+    };
+  }
+  let maxBytes: number | undefined;
+  if (obj.maxBytes !== undefined) {
+    if (
+      typeof obj.maxBytes !== "number" ||
+      !Number.isSafeInteger(obj.maxBytes) ||
+      obj.maxBytes < 1 ||
+      obj.maxBytes > CHAT_ATTACHMENT_MAX_BYTES
+    ) {
+      return {
+        ok: false,
+        result: preloadFail(
+          "invalid_payload",
+          `transport:downloadStorage maxBytes must be between 1 and ${CHAT_ATTACHMENT_MAX_BYTES}.`,
+          400,
+        ),
+      };
+    }
+    maxBytes = obj.maxBytes;
+  }
+  return {
+    ok: true,
+    payload: {
+      context,
+      workspaceId: obj.workspaceId,
+      downloadPath: obj.downloadPath,
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+    },
+  };
 }
 
 export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ipcRenderer"]): CommonSwarmDesktopBridge {
@@ -348,6 +627,20 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       scope?: "workspace" | "account";
       command: Readonly<Record<string, unknown>>;
     }) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.TRANSPORT_COMMAND, input) as Promise<DesktopIpcResult<T>>,
+    uploadStorage: (input) => {
+      const checked = normalizePreloadUploadStorageInput(input);
+      if (!checked.ok) return Promise.resolve(checked.result);
+      return ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.TRANSPORT_UPLOAD_STORAGE, checked.payload) as Promise<
+        DesktopIpcResult<{ readonly ok: boolean; readonly status: number }>
+      >;
+    },
+    downloadStorage: (input) => {
+      const checked = normalizePreloadDownloadStorageInput(input);
+      if (!checked.ok) return Promise.resolve(checked.result);
+      return ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.TRANSPORT_DOWNLOAD_STORAGE, checked.payload) as Promise<
+        DesktopIpcResult<{ readonly bytes: Uint8Array; readonly contentType: string }>
+      >;
+    },
     discoverLocalHost: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.SESSION_DISCOVER_LOCAL, input) as ReturnType<CommonSwarmDesktopBridge["discoverLocalHost"]>,
     openSessionSocket: (input) =>
@@ -506,6 +799,8 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     setPrefs: (patch) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_SET, patch) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     openExternal: (url) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.SHELL_OPEN_EXTERNAL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
     getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_INFO) as Promise<DesktopIpcResult<DesktopAppInfo>>,
+    getDebugLog: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_DEBUG_LOG) as Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>,
     checkForUpdates: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES) as Promise<DesktopIpcResult<DesktopUpdateCheckResult>>,
     getUpdateState: () =>
@@ -524,6 +819,13 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       };
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
+    },
+    onCopyDebugLogRequested: (listener) => {
+      const wrapped = (_event: unknown, data: unknown) => {
+        listener(data as { readonly source: string; readonly requestedAt: string });
+      };
+      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED, wrapped);
+      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED, wrapped);
     },
     onUpdateStateChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {

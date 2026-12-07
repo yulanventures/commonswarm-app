@@ -34,11 +34,13 @@ const EXPECTED_BRIDGE_METHODS = [
   "deviceOpenUrl",
   "deviceScreenshot",
   "discoverLocalHost",
+  "downloadStorage",
   "downloadUpdate",
   "enableLocalProvider",
   "getAppInfo",
   "getAuthState",
   "getCapabilities",
+  "getDebugLog",
   "getLocalHostStatus",
   "getPermissionsStatus",
   "getPrefs",
@@ -56,6 +58,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "mcpUpsertRemote",
   "mcpUpsertStdio",
   "onCheckForUpdatesRequested",
+  "onCopyDebugLogRequested",
   "onLocalHostStatusChanged",
   "onProjectProviders",
   "onSessionEvent",
@@ -87,6 +90,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "signOut",
   "signOutAll",
   "switchAccount",
+  "uploadStorage",
 ];
 
 function fakeAnonJwt() {

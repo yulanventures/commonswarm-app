@@ -1,6 +1,7 @@
 import type { ProjectProviderTarget } from "../../../../packages/contracts/src/project-providers.ts";
 import type { LocalProviderUsage } from "../../../../../src/host/engine-adapter/provider-usage-types.ts";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { copySanitizedDebugLog, subscribeDesktopCopyDebugLogMenu } from "../lib/debug-log.ts";
 import {
   applyDesktopAppInfo,
   applyDesktopUpdateCheckResult,
@@ -247,6 +248,14 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
       unsubscribe();
     };
   }, [bridge, checkForUpdates]);
+
+  // Wire Desktop Help -> "Copy Debug Log" menu item to export merged main + renderer sanitized logs.
+  useEffect(() => {
+    return subscribeDesktopCopyDebugLogMenu(() => {
+      if (!mountedRef.current) return;
+      void copySanitizedDebugLog({ appVersion: state.appVersion });
+    });
+  }, [state.appVersion]);
 
   const reloadWebApp = useCallback(() => {
     if (typeof window !== "undefined") {

@@ -16,6 +16,8 @@ const CHANNELS = Object.freeze({
   TRANSPORT_CAPABILITIES: "commonswarm:transport:capabilities",
   TRANSPORT_READ: "commonswarm:transport:read",
   TRANSPORT_COMMAND: "commonswarm:transport:command",
+  TRANSPORT_UPLOAD_STORAGE: "commonswarm:transport:uploadStorage",
+  TRANSPORT_DOWNLOAD_STORAGE: "commonswarm:transport:downloadStorage",
   SESSION_DISCOVER_LOCAL: "commonswarm:session:discover-local",
   SESSION_OPEN: "commonswarm:session:open",
   SESSION_SEND: "commonswarm:session:send",
@@ -62,6 +64,7 @@ const CHANNELS = Object.freeze({
   PREFS_SET: "commonswarm:prefs:set",
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
   APP_GET_INFO: "commonswarm:app:getInfo",
+  APP_GET_DEBUG_LOG: "commonswarm:app:getDebugLog",
   APP_CHECK_UPDATES: "commonswarm:app:checkUpdates",
   APP_GET_UPDATE_STATE: "commonswarm:app:getUpdateState",
   APP_DOWNLOAD_UPDATE: "commonswarm:app:downloadUpdate",
@@ -74,8 +77,242 @@ const STATE_CHANGED_EVENT = "commonswarm:event:stateChanged";
 const SESSION_EVENT = "commonswarm:event:sessionEvent";
 const HOST_STATUS_CHANGED_EVENT = "commonswarm:event:hostStatusChanged";
 const CHECK_UPDATES_REQUESTED_EVENT = "commonswarm:event:checkUpdatesRequested";
+const COPY_DEBUG_LOG_REQUESTED_EVENT = "commonswarm:event:copyDebugLogRequested";
 const UPDATE_STATE_CHANGED_EVENT = "commonswarm:event:updateStateChanged";
 const WINDOW_CHROME_CHANGED_EVENT = "commonswarm:event:windowChromeChanged";
+
+const MAX_STORAGE_BYTES = 25 * 1024 * 1024;
+const MAX_STORAGE_PATH_LEN = 4096;
+const MAX_CONTENT_TYPE_LEN = 256;
+const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const FORBIDDEN_CREDENTIAL_KEYS = new Set([
+  "accessToken",
+  "access_token",
+  "refreshToken",
+  "refresh_token",
+  "providerToken",
+  "provider_token",
+  "providerRefreshToken",
+  "provider_refresh_token",
+  "authorization",
+  "pkceVerifier",
+  "code_verifier",
+]);
+
+function preloadError(code, message, status) {
+  const err = status !== undefined ? { code, message, status } : { code, message };
+  return { ok: false, error: Object.freeze(err) };
+}
+
+function isSafeStoragePath(storagePath) {
+  if (
+    typeof storagePath !== "string" ||
+    storagePath.length === 0 ||
+    storagePath.length > MAX_STORAGE_PATH_LEN ||
+    !storagePath.startsWith("/storage/v1/") ||
+    storagePath.startsWith("//") ||
+    storagePath.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(storagePath)
+  ) {
+    return false;
+  }
+  try {
+    const base = new URL("https://storage.local/");
+    const resolved = new URL(storagePath, base);
+    const lowerPath = resolved.pathname.toLowerCase();
+    return (
+      resolved.origin === base.origin &&
+      resolved.pathname.startsWith("/storage/v1/") &&
+      !lowerPath.includes("%2e") &&
+      !lowerPath.includes("%5c")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function validatePreloadContext(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== 3) return null;
+  for (const key of keys) {
+    if (key !== "loginId" && key !== "workspaceId" && key !== "viewGeneration") return null;
+  }
+  if (typeof raw.loginId !== "string" || !ID_RE.test(raw.loginId)) return null;
+  if (raw.workspaceId !== null && (typeof raw.workspaceId !== "string" || !ID_RE.test(raw.workspaceId))) {
+    return null;
+  }
+  if (
+    typeof raw.viewGeneration !== "number" ||
+    !Number.isSafeInteger(raw.viewGeneration) ||
+    raw.viewGeneration < 0
+  ) {
+    return null;
+  }
+  return {
+    loginId: raw.loginId,
+    workspaceId: raw.workspaceId,
+    viewGeneration: raw.viewGeneration,
+  };
+}
+
+function normalizeUploadStorageInput(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, result: preloadError("invalid_payload", "transport:uploadStorage payload must be an object.", 400) };
+  }
+  const allowed = new Set(["context", "workspaceId", "uploadPath", "contentType", "bytes"]);
+  for (const key of Object.keys(input)) {
+    if (FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      return {
+        ok: false,
+        result: preloadError("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`, 400),
+      };
+    }
+    if (!allowed.has(key)) {
+      return {
+        ok: false,
+        result: preloadError("unknown_field", `Unexpected field in transport:uploadStorage payload: ${key}.`, 400),
+      };
+    }
+  }
+  const context = validatePreloadContext(input.context);
+  if (!context) {
+    return { ok: false, result: preloadError("invalid_payload", "transport:uploadStorage context is invalid.", 400) };
+  }
+  if (typeof input.workspaceId !== "string" || !ID_RE.test(input.workspaceId)) {
+    return {
+      ok: false,
+      result: preloadError("invalid_payload", "transport:uploadStorage workspaceId must be a valid identifier.", 400),
+    };
+  }
+  if (!isSafeStoragePath(input.uploadPath)) {
+    return {
+      ok: false,
+      result: preloadError("unsafe_storage_path", "CommonSwarm did not receive a safe upload path.", 400),
+    };
+  }
+  if (
+    typeof input.contentType !== "string" ||
+    input.contentType.trim().length === 0 ||
+    input.contentType.length > MAX_CONTENT_TYPE_LEN ||
+    /[\u0000-\u001f\u007f]/.test(input.contentType)
+  ) {
+    return {
+      ok: false,
+      result: preloadError("invalid_payload", "transport:uploadStorage contentType must be a valid media type.", 400),
+    };
+  }
+  const isUint8 =
+    input.bytes instanceof Uint8Array ||
+    (ArrayBuffer.isView(input.bytes) && Object.prototype.toString.call(input.bytes) === "[object Uint8Array]");
+  const isArrayBuf =
+    input.bytes instanceof ArrayBuffer ||
+    Object.prototype.toString.call(input.bytes) === "[object ArrayBuffer]";
+  let normalizedBytes;
+  if (isUint8) {
+    if (
+      input.bytes.byteLength > MAX_STORAGE_BYTES ||
+      input.bytes.buffer.byteLength > MAX_STORAGE_BYTES
+    ) {
+      return {
+        ok: false,
+        result: preloadError("file_too_large", "Attachment exceeds maximum allowed size (25 MB).", 413),
+      };
+    }
+    normalizedBytes = new Uint8Array(input.bytes.byteLength);
+    normalizedBytes.set(input.bytes);
+  } else if (isArrayBuf) {
+    if (input.bytes.byteLength > MAX_STORAGE_BYTES) {
+      return {
+        ok: false,
+        result: preloadError("file_too_large", "Attachment exceeds maximum allowed size (25 MB).", 413),
+      };
+    }
+    const src = new Uint8Array(input.bytes);
+    normalizedBytes = new Uint8Array(src.byteLength);
+    normalizedBytes.set(src);
+  } else {
+    return {
+      ok: false,
+      result: preloadError("invalid_payload", "transport:uploadStorage bytes must be a Uint8Array or ArrayBuffer.", 400),
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      context,
+      workspaceId: input.workspaceId,
+      uploadPath: input.uploadPath,
+      contentType: input.contentType.trim(),
+      bytes: normalizedBytes,
+    },
+  };
+}
+
+function normalizeDownloadStorageInput(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, result: preloadError("invalid_payload", "transport:downloadStorage payload must be an object.", 400) };
+  }
+  const allowed = new Set(["context", "workspaceId", "downloadPath", "maxBytes"]);
+  for (const key of Object.keys(input)) {
+    if (FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      return {
+        ok: false,
+        result: preloadError("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`, 400),
+      };
+    }
+    if (!allowed.has(key)) {
+      return {
+        ok: false,
+        result: preloadError("unknown_field", `Unexpected field in transport:downloadStorage payload: ${key}.`, 400),
+      };
+    }
+  }
+  const context = validatePreloadContext(input.context);
+  if (!context) {
+    return { ok: false, result: preloadError("invalid_payload", "transport:downloadStorage context is invalid.", 400) };
+  }
+  if (typeof input.workspaceId !== "string" || !ID_RE.test(input.workspaceId)) {
+    return {
+      ok: false,
+      result: preloadError("invalid_payload", "transport:downloadStorage workspaceId must be a valid identifier.", 400),
+    };
+  }
+  if (!isSafeStoragePath(input.downloadPath)) {
+    return {
+      ok: false,
+      result: preloadError("unsafe_storage_path", "CommonSwarm did not receive a safe download path.", 400),
+    };
+  }
+  let maxBytes;
+  if (input.maxBytes !== undefined) {
+    if (
+      typeof input.maxBytes !== "number" ||
+      !Number.isSafeInteger(input.maxBytes) ||
+      input.maxBytes < 1 ||
+      input.maxBytes > MAX_STORAGE_BYTES
+    ) {
+      return {
+        ok: false,
+        result: preloadError(
+          "invalid_payload",
+          `transport:downloadStorage maxBytes must be between 1 and ${MAX_STORAGE_BYTES}.`,
+          400,
+        ),
+      };
+    }
+    maxBytes = input.maxBytes;
+  }
+  const payload = {
+    context,
+    workspaceId: input.workspaceId,
+    downloadPath: input.downloadPath,
+  };
+  if (maxBytes !== undefined) {
+    payload.maxBytes = maxBytes;
+  }
+  return { ok: true, payload };
+}
 
 function buildBridge(ipcRenderer) {
   return Object.freeze({
@@ -89,6 +326,16 @@ function buildBridge(ipcRenderer) {
     getCapabilities: () => ipcRenderer.invoke(CHANNELS.TRANSPORT_CAPABILITIES),
     read: (input) => ipcRenderer.invoke(CHANNELS.TRANSPORT_READ, input),
     command: (input) => ipcRenderer.invoke(CHANNELS.TRANSPORT_COMMAND, input),
+    uploadStorage: (input) => {
+      const checked = normalizeUploadStorageInput(input);
+      if (!checked.ok) return Promise.resolve(checked.result);
+      return ipcRenderer.invoke(CHANNELS.TRANSPORT_UPLOAD_STORAGE, checked.payload);
+    },
+    downloadStorage: (input) => {
+      const checked = normalizeDownloadStorageInput(input);
+      if (!checked.ok) return Promise.resolve(checked.result);
+      return ipcRenderer.invoke(CHANNELS.TRANSPORT_DOWNLOAD_STORAGE, checked.payload);
+    },
     discoverLocalHost: (input) => ipcRenderer.invoke(CHANNELS.SESSION_DISCOVER_LOCAL, input),
     openSessionSocket: (input) => ipcRenderer.invoke(CHANNELS.SESSION_OPEN, input),
     sendSessionFrame: (input) => ipcRenderer.invoke(CHANNELS.SESSION_SEND, input),
@@ -154,6 +401,7 @@ function buildBridge(ipcRenderer) {
     setPrefs: (patch) => ipcRenderer.invoke(CHANNELS.PREFS_SET, patch),
     openExternal: (url) => ipcRenderer.invoke(CHANNELS.SHELL_OPEN_EXTERNAL, { url }),
     getAppInfo: () => ipcRenderer.invoke(CHANNELS.APP_GET_INFO),
+    getDebugLog: () => ipcRenderer.invoke(CHANNELS.APP_GET_DEBUG_LOG),
     checkForUpdates: () => ipcRenderer.invoke(CHANNELS.APP_CHECK_UPDATES),
     getUpdateState: () => ipcRenderer.invoke(CHANNELS.APP_GET_UPDATE_STATE),
     downloadUpdate: () => ipcRenderer.invoke(CHANNELS.APP_DOWNLOAD_UPDATE),
@@ -166,6 +414,13 @@ function buildBridge(ipcRenderer) {
       };
       ipcRenderer.on(CHECK_UPDATES_REQUESTED_EVENT, wrapped);
       return () => ipcRenderer.removeListener(CHECK_UPDATES_REQUESTED_EVENT, wrapped);
+    },
+    onCopyDebugLogRequested: (listener) => {
+      const wrapped = (_event, data) => {
+        listener(data);
+      };
+      ipcRenderer.on(COPY_DEBUG_LOG_REQUESTED_EVENT, wrapped);
+      return () => ipcRenderer.removeListener(COPY_DEBUG_LOG_REQUESTED_EVENT, wrapped);
     },
     onUpdateStateChanged: (listener) => {
       const wrapped = (_event, data) => {
@@ -202,6 +457,7 @@ module.exports = {
   SESSION_EVENT,
   HOST_STATUS_CHANGED_EVENT,
   CHECK_UPDATES_REQUESTED_EVENT,
+  COPY_DEBUG_LOG_REQUESTED_EVENT,
   UPDATE_STATE_CHANGED_EVENT,
   WINDOW_CHROME_CHANGED_EVENT,
   buildBridge,

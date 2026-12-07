@@ -78,6 +78,9 @@ export interface ElectronAppRuntimeLike {
   shell: {
     openExternal(url: string): Promise<void>;
   };
+  clipboard?: {
+    writeText(text: string): void;
+  };
   dialog: {
     showOpenDialog?(options: { title: string; properties: ["openDirectory"] }): Promise<{ canceled: boolean; filePaths: string[] }>;
     showSaveDialog(options: { title: string; defaultPath: string; message: string }): Promise<{ canceled: boolean; filePath?: string }>;
@@ -181,6 +184,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
   let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
   let requestUpdateCheckInRenderer: (() => void) | null = null;
+  let requestCopyDebugLogInRenderer: (() => void) | null = null;
   let refreshDesktopApplicationMenu: (() => void) | null = null;
   const resolvedPlatform = electron.platform ?? process.platform;
   let windowFullScreen = false;
@@ -436,6 +440,20 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
           requestedAt: new Date().toISOString(),
         });
       };
+      requestCopyDebugLogInRenderer = () => {
+        // Immediately copy the sanitized main-process log as a baseline even if renderer is busy,
+        // and notify the active window so it can overwrite with the merged main + renderer log.
+        try {
+          electron.clipboard?.writeText(host.formatDebugLogText());
+        } catch {
+          // Best-effort clipboard copy if system clipboard is unavailable.
+        }
+        if (win.isDestroyed?.()) return;
+        win.webContents.send(DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED, {
+          source: "menu",
+          requestedAt: new Date().toISOString(),
+        });
+      };
 
       let menuHasRuntimeLimit: boolean | null = null;
       refreshDesktopApplicationMenu = () => {
@@ -466,6 +484,9 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
             : {}),
           onCheckForUpdates: () => {
             requestUpdateCheckInRenderer?.();
+          },
+          onCopyDebugLog: () => {
+            requestCopyDebugLogInRenderer?.();
           },
         });
       };

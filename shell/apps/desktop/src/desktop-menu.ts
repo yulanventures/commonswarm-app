@@ -24,6 +24,7 @@ export interface BuildDesktopMenuOptions {
   readonly platform?: NodeJS.Platform;
   readonly onCheckForUpdates: () => void;
   readonly onConfigureHostRuntimeLimit?: () => void;
+  readonly onCopyDebugLog?: () => void;
 }
 
 export function resolveDesktopMenuAppName(appName?: string | null): string {
@@ -46,6 +47,9 @@ export function buildDesktopApplicationMenuTemplate(
 
   const hostSettings = options.onConfigureHostRuntimeLimit
     ? [{ label: "Local Host Runtime Limit…", click: options.onConfigureHostRuntimeLimit }]
+    : [];
+  const copyDebugLogItems: DesktopMenuItemTemplate[] = options.onCopyDebugLog
+    ? [{ label: "Copy Debug Log", click: () => options.onCopyDebugLog?.() }]
     : [];
   if (platform === "darwin") {
     return [
@@ -102,6 +106,15 @@ export function buildDesktopApplicationMenuTemplate(
           { role: "close" },
         ],
       },
+      ...(copyDebugLogItems.length > 0
+        ? [
+            {
+              label: "Help",
+              role: "help",
+              submenu: copyDebugLogItems,
+            },
+          ]
+        : []),
     ];
   }
 
@@ -142,7 +155,7 @@ export function buildDesktopApplicationMenuTemplate(
     },
     {
       label: "Help",
-      submenu: [checkUpdatesItem],
+      submenu: [checkUpdatesItem, ...copyDebugLogItems],
     },
   ];
 }
