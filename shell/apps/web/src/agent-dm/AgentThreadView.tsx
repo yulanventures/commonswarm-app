@@ -56,8 +56,12 @@ import {
   threadCanStartHandoff,
   threadHandoffClosesComposer,
   threadHandoffSendBlockReason,
+  type McpAppFramePolicy,
+  type McpSignInNoticeView,
   type ThreadHandoffClientState,
 } from "../../../../packages/upstream-orchestration/src/index.ts";
+import { McpAppFrame } from "../mcp/McpAppFrame.tsx";
+import { McpSignInCard } from "../mcp/McpSignInCard.tsx";
 import {
   Avatar,
   Button,
@@ -140,6 +144,24 @@ export interface AgentThreadViewProps {
   readonly hostShellStatesByDeviceId?: Readonly<Record<string, HostDeviceShellStoreState | null | undefined>>;
   readonly onHandoffThread?: ((request: ThreadHandoffStartRequest) => Promise<ThreadHandoffCompletion>) | null;
   readonly onOpenHandedOffThread?: ((target: { readonly deviceId: string; readonly threadId: string }) => void | Promise<void>) | null;
+  /** Optional pending MCP connector OAuth sign-in notices triggered during this thread. */
+  readonly mcpSignInNotices?: readonly McpSignInNoticeView[];
+  readonly onLaunchMcpSignIn?: ((notice: McpSignInNoticeView) => void | Promise<void>) | null;
+  readonly onDismissMcpSignIn?: ((noticeId: string) => void) | null;
+  /** Optional sandboxed MCP Apps attached to this thread. */
+  readonly mcpApps?: readonly {
+    readonly frameSessionId: string;
+    readonly connectorId: string;
+    readonly connectorLabel: string;
+    readonly html: string;
+    readonly policy?: McpAppFramePolicy;
+  }[];
+  readonly onApprovedMcpAppToolCall?: ((input: {
+    readonly frameSessionId: string;
+    readonly connectorId: string;
+    readonly toolName: string;
+    readonly arguments: Record<string, unknown>;
+  }) => Promise<{ readonly content: readonly { readonly type: "text"; readonly text: string }[]; readonly isError?: boolean }>) | null;
   /** Rendered cleanly without owner-only controls whenever `mode === "async_fallback"`. */
   readonly asyncFallback: ReactNode;
 }
@@ -388,6 +410,11 @@ export function AgentThreadView({
   hostShellStatesByDeviceId,
   onHandoffThread = null,
   onOpenHandedOffThread = null,
+  mcpSignInNotices = [],
+  onLaunchMcpSignIn = null,
+  onDismissMcpSignIn = null,
+  mcpApps = [],
+  onApprovedMcpAppToolCall = null,
   asyncFallback,
 }: AgentThreadViewProps) {
   const bindingState = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -1587,6 +1614,33 @@ export function AgentThreadView({
                 }}
               />
             ))}
+
+            {onLaunchMcpSignIn
+              ? mcpSignInNotices.map((notice) => (
+                  <McpSignInCard
+                    key={`${composerDestinationKey}:${notice.noticeId}`}
+                    notice={notice}
+                    disabled={!isLive}
+                    onLaunchSystemBrowserSignIn={onLaunchMcpSignIn}
+                    {...(onDismissMcpSignIn ? { onDismiss: onDismissMcpSignIn } : {})}
+                  />
+                ))
+              : null}
+
+            {onApprovedMcpAppToolCall
+              ? mcpApps.map((app) => (
+                  <McpAppFrame
+                    key={`${composerDestinationKey}:${app.frameSessionId}`}
+                    frameSessionId={app.frameSessionId}
+                    connectorId={app.connectorId}
+                    connectorLabel={app.connectorLabel}
+                    html={app.html}
+                    policy={app.policy}
+                    theme="dark"
+                    onApprovedToolCall={onApprovedMcpAppToolCall}
+                  />
+                ))
+              : null}
           </div>
         </div>
 

@@ -203,9 +203,11 @@ export interface FileVersionCreateResult extends ArtifactScopeProvenance {
   version_id: string;
   version_n: number;
   name: string;
-  upload_path: string;
+  upload_path: string | null;
   upload_token: string | null;
   upload_expires_in_seconds: number;
+  upload_mode?: "direct_signed" | "encrypted_v2";
+  content_encryption_version?: 1 | 2;
 }
 
 export interface FileVersionCommitResult extends ArtifactScopeProvenance {
@@ -218,16 +220,23 @@ export interface FileVersionCommitResult extends ArtifactScopeProvenance {
   sha256_note: string;
   reference: string;
   retired_version_n?: number;
+  content_encryption_version?: 1 | 2;
+  encrypted_derivatives?: string[];
 }
 
 export interface FileDownloadUrlResult extends ArtifactScopeProvenance {
   file_id: string;
+  version_id?: string;
   version_n: number;
   name: string;
   size_bytes: number;
   content_type: string;
-  download_path: string;
-  download_url_expires_in_seconds: number;
+  download_path: string | null;
+  download_url_expires_in_seconds?: number;
+  download_mode?: "direct_signed" | "encrypted_v2_decrypted";
+  content_encryption_version?: 1 | 2;
+  object_kind?: "original" | "preview" | "extracted_text";
+  content_b64?: string;
   content_warning: string;
   version_state?: "live" | "retired";
   live_version_count?: number | string;
@@ -449,25 +458,46 @@ export async function fileVersionCreate(
 
 export async function fileVersionCommit(
   options: SendOptions,
-  input: { fileId: string; versionId: string; sha256: string | null },
+  input: {
+    fileId: string;
+    versionId: string;
+    sha256: string | null;
+    plaintextBytes?: Uint8Array;
+    previewBytes?: Uint8Array;
+    extractedText?: string;
+  },
 ): Promise<FileVersionCommitResult> {
   const result = await sendFileCommand<FileVersionCommitResult>(options, {
     kind: "file_version_commit",
     file_id: input.fileId,
     version_id: input.versionId,
     sha256: input.sha256,
+    ...(input.plaintextBytes === undefined
+      ? {}
+      : { plaintext_bytes_b64: Buffer.from(input.plaintextBytes).toString("base64") }),
+    ...(input.previewBytes === undefined
+      ? {}
+      : { preview_bytes_b64: Buffer.from(input.previewBytes).toString("base64") }),
+    ...(input.extractedText === undefined
+      ? {}
+      : { extracted_text: input.extractedText }),
   });
   return { ...result, ...normalizeScopeProvenance(result) };
 }
 
 export async function fileDownloadUrl(
   options: SendOptions,
-  input: { fileId: string; versionN: number | null },
+  input: {
+    fileId: string;
+    versionN: number | null;
+    objectKind?: "original" | "preview" | "extracted_text";
+  },
 ): Promise<FileDownloadUrlResult> {
   const result = await sendFileCommand<FileDownloadUrlResult>(options, {
     kind: "file_download_url",
     file_id: input.fileId,
     version_n: input.versionN,
+    ...(input.objectKind === undefined ? {} : { object_kind: input.objectKind }),
   });
   return { ...result, ...normalizeScopeProvenance(result) };
 }
@@ -627,6 +657,47 @@ export async function getObject(
     );
   }
   return new Uint8Array(body);
+}
+
+const CANONICAL_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Resolves file bytes from a `file_download_url` grant:
+ * - For v2 encrypted files (`download_mode: "encrypted_v2_decrypted"`), validates and
+ *   decodes `content_b64` directly without issuing any raw storage GET.
+ * - For v1 signed grants, downloads via `getObject(target, grant.download_path, ...)`.
+ */
+export async function downloadFileGrantBytes(
+  target: CloudTarget,
+  grant: Pick<FileDownloadUrlResult, "download_path" | "download_mode" | "content_b64">,
+  fetcher: typeof fetch = fetch,
+  options: ReadDeadlineOptions = {},
+): Promise<Uint8Array> {
+  if (
+    grant.download_mode === "encrypted_v2_decrypted" ||
+    (grant.download_path === null && typeof grant.content_b64 === "string")
+  ) {
+    if (typeof grant.content_b64 !== "string") {
+      throw new FileTransportError("encrypted v2 download response is missing content_b64");
+    }
+    const maxEncodedLen = Math.ceil(FILE_MAX_VERSION_BYTES / 3) * 4;
+    if (
+      grant.content_b64.length > maxEncodedLen ||
+      grant.content_b64.length % 4 !== 0 ||
+      !CANONICAL_BASE64_RE.test(grant.content_b64)
+    ) {
+      throw new FileTransportError("encrypted v2 download response carried malformed content_b64");
+    }
+    const decoded = Buffer.from(grant.content_b64, "base64");
+    if (decoded.byteLength > FILE_MAX_VERSION_BYTES) {
+      throw new FileTransportError("encrypted v2 download exceeded the maximum file size");
+    }
+    return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+  }
+  if (typeof grant.download_path !== "string" || grant.download_path.length === 0) {
+    throw new FileTransportError("the server returned neither a download_path nor v2 content_b64");
+  }
+  return await getObject(target, grant.download_path, fetcher, options);
 }
 
 export class LocalFileExists extends Error {

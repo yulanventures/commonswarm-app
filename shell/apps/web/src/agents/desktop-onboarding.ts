@@ -12,6 +12,10 @@ import {
   type OwnerControlKeyMetadata,
   type PinnedHostIdentity,
 } from "../../../../packages/session-client/src/index.ts";
+import type {
+  McpConnectorView,
+  McpToolGrantMode,
+} from "../../../../packages/upstream-orchestration/src/index.ts";
 import type { DesktopAuthoritativeClaim } from "../desktop-bridge.ts";
 
 export interface DesktopLocalHostStatusSnapshot {
@@ -111,6 +115,75 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
     readonly provider: string;
     readonly cwd?: string;
   }): Promise<DesktopOnboardingIpcResult<LaunchNativeAgentResult>>;
+  mcpListConnectors?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly connectors: readonly McpConnectorView[] }>>;
+  mcpUpsertRemote?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId?: string;
+    readonly name: string;
+    readonly label?: string;
+    readonly endpointUrl: string;
+    readonly issuer: string;
+    readonly resource?: string;
+    readonly scopes?: readonly string[];
+    readonly presetId?: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpUpsertStdio?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId?: string;
+    readonly name: string;
+    readonly label?: string;
+    readonly executablePath: string;
+    readonly executableSha256?: string;
+    readonly argv: readonly string[];
+    readonly cwd: string;
+    readonly env?: Readonly<Record<string, string>>;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpSetEnabled?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId: string;
+    readonly enabled: boolean;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpRemoveConnector?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly removed: boolean }>>;
+  mcpSetToolGrant?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId: string;
+    readonly toolName: string;
+    readonly mode: McpToolGrantMode;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpApproveToolCall?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId: string;
+    readonly toolName: string;
+    readonly arguments: Record<string, unknown>;
+    readonly ttlMs?: number;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly approvalId: string; readonly expiresAtMs: number }>>;
+  mcpStartSignIn?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId: string;
+    readonly authorizationEndpoint?: string;
+    readonly tokenEndpoint?: string;
+    readonly clientId?: string;
+    readonly scopes?: readonly string[];
+  }): Promise<DesktopOnboardingIpcResult<{
+    readonly started: true;
+    readonly connectorId: string;
+    readonly connectorLabel: string;
+    readonly issuer: string;
+    readonly resource: string;
+    readonly scopes: readonly string[];
+    readonly redirectUri: string;
+    readonly stateExpiresAtMs: number;
+    readonly launchTarget: "system_browser";
+  }>>;
+  mcpRevokeSignIn?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly connectorId: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly revoked: boolean; readonly connector: McpConnectorView | null }>>;
 }
 
 export function detectDesktopOnboardingBridge(

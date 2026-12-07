@@ -7,6 +7,13 @@ import {
   handleLeadHostGrantCommand,
   isLeadHostGrantCommandKind,
 } from "./lead-host-grants.ts";
+import {
+  encryptFileDerivativeObjectV2,
+  maybePrepareMemoryWriteV2,
+  maybePrepareSignalInsertV2,
+  prepareDarkCloudRecordWriteV2,
+  resolveCommandEdgeCloudEncryptionRuntime,
+} from "./cloud-encryption-v2.ts";
 import { CommandTimer, slowCommandLine } from "./slow-command-log.ts";
 import { humanInvitationTransaction } from './household-invitations.ts';
 import { parseHouseholdAttachment, HouseholdAttachmentError } from "./household-attachments.ts";
@@ -186,9 +193,11 @@ import {
   fileTombstone,
   fileVersionCommit,
   fileVersionCreate, householdManagedFileRefusal,
+  isV2StoredFileReceipt,
   promoteStagedAttachments,
   reauthorizeStoredFileReplay,
   retireStagedAttachmentsForRefusal,
+  sanitizeFileResponseForLedger,
   validateFileCommand,
   type FileActor,
   type FileCommand,
@@ -1249,6 +1258,11 @@ const seatAdminEnabled = Deno.env.get("SWARM_SEAT_ADMIN") === "1";
 /* Public mentions. Off: a body that sends `mentions` is refused and the workspace lead is still
  * reached by re-addressing the post to it. On: `mentions` is accepted and the lead is mentioned. */
 const chatMentionsEnabled = Deno.env.get("SWARM_CHAT_MENTIONS") === "1";
+/** PQC Slice D dark opt-in cloud content encryption writer runtime (off by default). */
+export const cloudEncryptionV2CommandRuntime = resolveCommandEdgeCloudEncryptionRuntime(
+  (name) => Deno.env.get(name),
+);
+export { encryptFileDerivativeObjectV2, prepareDarkCloudRecordWriteV2 };
 /** Agents may exchange this many messages in a row in one thread through mentions; then a person has to post. */
 const MENTION_AGENT_HOP_MAX = 6;
 type MentionSource = "author" | "lead" | "thread";
@@ -13666,6 +13680,13 @@ async function postSignal(
   if (hostedCapability !== null && await revalidateHostedSeatCommand(tx, hostedCapability) === null) {
     return { status: "hosted_refused" };
   }
+  const preparedSignalV2 = await maybePrepareSignalInsertV2(
+    cloudEncryptionV2CommandRuntime,
+    tx,
+    route.workspaceId,
+    signalId,
+    { body: command.body, about: command.about },
+  );
   const rows = await tx<{
     inserted: boolean;
     refusal_code: AskChainRefusal | "thread_horizon" | null;
@@ -13849,7 +13870,8 @@ async function postSignal(
         about, kind, body, until, created_at,
         channel_id, thread_root_id, broadcast_to_channel,
         parent_signal_id, chain_root_id, chain_hop, chain_participants,
-        sender_lifecycle_epoch
+        sender_lifecycle_epoch,
+        content_encryption_version, content_data_revision, content_ciphertext_v2
       )
     /* SELECT ... WHERE, not VALUES, so the thread horizon and every declared
      * parent rule are evaluated in the writing statement. A handler pre-check
@@ -13864,9 +13886,9 @@ async function postSignal(
         ${target.toAgentPrincipalId}::uuid,
         ${target.inReplyTo}::uuid,
         ${command.reply_status ?? null},
-        ${command.about},
+        ${preparedSignalV2.about},
         ${command.signal_kind},
-        ${command.body},
+        ${preparedSignalV2.body},
         candidate.until_value,
         statement_timestamp(),
         ${placement.channelId}::uuid,
@@ -13878,7 +13900,12 @@ async function postSignal(
         chain.chain_participants,
         ${signalCredentialKind === "agent" && command.signal_kind === "ask"
           ? auth.agent?.ask_lifecycle_epoch ?? null
-          : null}::bigint
+          : null}::bigint,
+        ${preparedSignalV2.contentEncryptionVersion}::smallint,
+        ${preparedSignalV2.contentDataRevision}::bigint,
+        ${preparedSignalV2.contentCiphertextV2
+          ? tx.json(preparedSignalV2.contentCiphertextV2 as unknown as postgres.JSONValue)
+          : null}::jsonb
       FROM candidate
       CROSS JOIN chain_context AS chain
       WHERE (
@@ -15101,21 +15128,43 @@ async function memoryCommand(
         return decided({ status: 409, body: { error: "memory_limit",
           message: `A workspace can hold ${MEMORY_ACTIVE_CAP} memories. Whoever saved a memory can forget it to make room.` } });
       }
+      const newMemoryId = crypto.randomUUID();
+      const preparedMemV2 = await maybePrepareMemoryWriteV2(
+        cloudEncryptionV2CommandRuntime,
+        tx,
+        route.workspaceId,
+        newMemoryId,
+        1,
+        { statement: command.statement, evidence: command.evidence },
+      );
       const [created] = await tx<Row[]>`
         INSERT INTO swarm.memories (memory_id, workspace_id, channel_id, subject_key, kind, statement, evidence, revision,
-          author_kind, author_id, sponsor_user_id, last_editor_kind, last_editor_id, review_at)
-        VALUES (gen_random_uuid(), ${route.workspaceId}::uuid, ${targetChannelId}::uuid, ${command.subject}, ${command.memory_kind},
-          ${command.statement}, ${tx.json(command.evidence)}::jsonb, 1, ${editorKind}, ${editorId}::uuid,
-          ${sponsor}::uuid, ${editorKind}, ${editorId}::uuid, statement_timestamp() + interval '90 days')
+          author_kind, author_id, sponsor_user_id, last_editor_kind, last_editor_id, review_at,
+          content_encryption_version, content_data_revision, content_ciphertext_v2)
+        VALUES (${newMemoryId}::uuid, ${route.workspaceId}::uuid, ${targetChannelId}::uuid, ${command.subject}, ${command.memory_kind},
+          ${preparedMemV2.statement}, ${tx.json(preparedMemV2.evidence as unknown as postgres.JSONValue)}::jsonb, 1, ${editorKind}, ${editorId}::uuid,
+          ${sponsor}::uuid, ${editorKind}, ${editorId}::uuid, statement_timestamp() + interval '90 days',
+          ${preparedMemV2.contentEncryptionVersion}::smallint, ${preparedMemV2.contentDataRevision}::bigint,
+          ${preparedMemV2.contentCiphertextV2
+            ? tx.json(preparedMemV2.contentCiphertextV2 as unknown as postgres.JSONValue)
+            : null}::jsonb)
         RETURNING memory_id, subject_key, kind, statement, evidence, revision, status, author_kind, author_id
       `;
       await tx`
         INSERT INTO swarm.memory_versions (memory_id, workspace_id, revision, action, kind, statement, evidence,
-          editor_kind, editor_id, sponsor_user_id)
+          editor_kind, editor_id, sponsor_user_id,
+          content_encryption_version, content_data_revision, content_ciphertext_v2)
         VALUES (${created!.memory_id}::uuid, ${route.workspaceId}::uuid, 1, 'save', ${command.memory_kind},
-          ${command.statement}, ${tx.json(command.evidence)}::jsonb, ${editorKind}, ${editorId}::uuid, ${sponsor}::uuid)
+          ${preparedMemV2.statement}, ${tx.json(preparedMemV2.evidence as unknown as postgres.JSONValue)}::jsonb, ${editorKind}, ${editorId}::uuid, ${sponsor}::uuid,
+          ${preparedMemV2.contentEncryptionVersion}::smallint, ${preparedMemV2.contentDataRevision}::bigint,
+          ${preparedMemV2.versionCiphertextV2
+            ? tx.json(preparedMemV2.versionCiphertextV2 as unknown as postgres.JSONValue)
+            : null}::jsonb)
       `;
-      response = { ok: true, event_ids: [], memory: recordOf(created!), memory_outcome: "created" };
+      const createdForReply = preparedMemV2.contentEncryptionVersion === 2
+        ? { ...created!, statement: command.statement, evidence: command.evidence }
+        : created!;
+      response = { ok: true, event_ids: [], memory: recordOf(createdForReply), memory_outcome: "created" };
     } else if (
       current.kind === command.memory_kind && current.statement === command.statement &&
       JSON.stringify(current.evidence) === JSON.stringify(command.evidence)
@@ -15129,11 +15178,25 @@ async function memoryCommand(
         message: MEMORY_EXISTS_CONFLICT_MESSAGE,
         memory: recordOf(current) } });
     } else {
+      const nextRevision = current.revision + 1;
+      const preparedMemEditV2 = await maybePrepareMemoryWriteV2(
+        cloudEncryptionV2CommandRuntime,
+        tx,
+        route.workspaceId,
+        current.memory_id,
+        nextRevision,
+        { statement: command.statement, evidence: command.evidence },
+      );
       const [updated] = await tx<Row[]>`
-        UPDATE swarm.memories SET kind = ${command.memory_kind}, statement = ${command.statement},
-          evidence = ${tx.json(command.evidence)}::jsonb, revision = revision + 1,
+        UPDATE swarm.memories SET kind = ${command.memory_kind}, statement = ${preparedMemEditV2.statement},
+          evidence = ${tx.json(preparedMemEditV2.evidence as unknown as postgres.JSONValue)}::jsonb, revision = revision + 1,
           last_editor_kind = ${editorKind}, last_editor_id = ${editorId}::uuid,
-          updated_at = statement_timestamp(), review_at = statement_timestamp() + interval '90 days'
+          updated_at = statement_timestamp(), review_at = statement_timestamp() + interval '90 days',
+          content_encryption_version = ${preparedMemEditV2.contentEncryptionVersion}::smallint,
+          content_data_revision = ${preparedMemEditV2.contentDataRevision}::bigint,
+          content_ciphertext_v2 = ${preparedMemEditV2.contentCiphertextV2
+            ? tx.json(preparedMemEditV2.contentCiphertextV2 as unknown as postgres.JSONValue)
+            : null}::jsonb
         WHERE memory_id = ${current.memory_id}::uuid AND revision = ${current.revision}
         RETURNING memory_id, subject_key, kind, statement, evidence, revision, status, author_kind, author_id
       `;
@@ -15142,13 +15205,22 @@ async function memoryCommand(
       if (updated === undefined) return await noActiveSubject();
       await tx`
         INSERT INTO swarm.memory_versions (memory_id, workspace_id, revision, action, kind, statement, evidence,
-          editor_kind, editor_id, sponsor_user_id)
+          editor_kind, editor_id, sponsor_user_id,
+          content_encryption_version, content_data_revision, content_ciphertext_v2)
         VALUES (${updated.memory_id}::uuid, ${route.workspaceId}::uuid, ${updated.revision}, 'edit',
-          ${command.memory_kind}, ${command.statement}, ${tx.json(command.evidence)}::jsonb,
-          ${editorKind}, ${editorId}::uuid, ${sponsor}::uuid)
+          ${command.memory_kind}, ${preparedMemEditV2.statement},
+          ${tx.json(preparedMemEditV2.evidence as unknown as postgres.JSONValue)}::jsonb,
+          ${editorKind}, ${editorId}::uuid, ${sponsor}::uuid,
+          ${preparedMemEditV2.contentEncryptionVersion}::smallint, ${preparedMemEditV2.contentDataRevision}::bigint,
+          ${preparedMemEditV2.versionCiphertextV2
+            ? tx.json(preparedMemEditV2.versionCiphertextV2 as unknown as postgres.JSONValue)
+            : null}::jsonb)
       `;
+      const updatedForReply = preparedMemEditV2.contentEncryptionVersion === 2
+        ? { ...updated, statement: command.statement, evidence: command.evidence }
+        : updated;
       response = {
-        ok: true, event_ids: [], memory: recordOf(updated), memory_outcome: "updated",
+        ok: true, event_ids: [], memory: recordOf(updatedForReply), memory_outcome: "updated",
         previous_statement: current.statement,
       };
     }
@@ -18733,6 +18805,7 @@ async function handleTransaction(
             command as FileCommand,
             fileReplayActor,
             storedRaw,
+            isV2StoredFileReceipt(storedRaw) ? fileStorage() : undefined,
           );
           const fileReplayChannelIds = reauth.channelId
             ? [...new Set([...(replayChannelIds ?? []), reauth.channelId])]
@@ -20948,6 +21021,7 @@ async function handleTransaction(
           fileCommand,
           fileActor,
           stored,
+          isV2StoredFileReceipt(stored) ? fileStorage() : undefined,
         );
         if (!reauth.ok) {
           await insertAudit(tx, {
@@ -21283,8 +21357,10 @@ async function handleTransaction(
         events: [],
         min_client_version: minClientVersion,
       };
-      // ★R16: the stored response makes create idempotent — a retry with the
-      // same command id replays the SAME pending slot and upload URL.
+      // ★R16: the stored response makes create idempotent. For v2 encrypted files,
+      // persist ONLY an opaque versioned metadata receipt (never content_b64 or
+      // plaintext filenames) and reauthorize + rehydrate on demand on replay.
+      const ledgerFileResponse = sanitizeFileResponseForLedger(fileCommand, fileResponse);
       const inserted = await tx<{ command_id: string }[]>`
         INSERT INTO swarm.idempotency_keys (
           principal_kind, principal_id, command_id,
@@ -21296,7 +21372,7 @@ async function handleTransaction(
           ${route.workspaceId}::uuid,
           ${route.streamId}::uuid,
           ${hash},
-          ${tx.json(fileResponse as unknown as postgres.JSONValue)}::jsonb
+          ${tx.json(ledgerFileResponse as unknown as postgres.JSONValue)}::jsonb
         )
         ON CONFLICT (principal_kind, principal_id, command_id) DO NOTHING
         RETURNING command_id

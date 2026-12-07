@@ -10,6 +10,17 @@ import type { HouseholdIdentity } from './household-objects.ts';
 import type { HouseholdAccessFacts } from '../_shared/household-object-policy.d.ts';
 import type { HouseholdTodoState, Todo, TodoCommand, TodoComment, TodoGate, Party, TodoNotice, TodoOutcome } from '../_shared/household-todos.d.ts';
 import type { AgentWorkFacts } from '../_shared/household-todo-policy.d.ts';
+import {
+  WorkspaceDekRingV2,
+  decryptCloudRecordTextV2,
+} from '../_shared/cloud-record-v2.ts';
+import {
+  createCommandEdgeWrappedDekStore,
+  maybePrepareCommentInsertV2,
+  maybePrepareTodoWriteV2,
+  resolveCommandEdgeCloudEncryptionRuntime,
+  type CommandEdgeCloudEncryptionRuntime,
+} from './cloud-encryption-v2.ts';
 
 type Sql = postgres.TransactionSql<Record<string, unknown>>;
 type Core = Pick<typeof import('../_shared/household-todos.d.ts'), 'decideTodo' | 'reduceTodoEvents' | 'emptyHouseholdTodoState' | 'evaluateGate'>
@@ -162,7 +173,67 @@ export async function checkAgentHouseholdContentAccess(
   return result;
 }
 
-export function createHouseholdTodoStore({ core, access, notice }: { core: Core; access: HouseholdTodoAccess; notice: HouseholdTodoNoticePort }) {
+export function createHouseholdTodoStore({
+  core,
+  access,
+  notice,
+  cloudEncryptionRuntime,
+}: {
+  core: Core;
+  access: HouseholdTodoAccess;
+  notice: HouseholdTodoNoticePort;
+  cloudEncryptionRuntime?: CommandEdgeCloudEncryptionRuntime;
+}) {
+  const encryptionRuntime =
+    cloudEncryptionRuntime ??
+    resolveCommandEdgeCloudEncryptionRuntime((name) =>
+      typeof Deno !== 'undefined' ? Deno.env.get(name) : undefined,
+    );
+  async function hydrateTodoRowV2(tx: Sql, workspaceId: string, row: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!encryptionRuntime.readV2Enabled || Number(row.content_encryption_version ?? 1) !== 2) return row;
+    if (!encryptionRuntime.kekProvider) throw new Error('Cloud KEK provider required to decrypt v2 todo row.');
+    const env = row.content_ciphertext_v2 as Record<string, unknown> | null | undefined;
+    if (!env || typeof env !== 'object') return row;
+    const ring = new WorkspaceDekRingV2({
+      kekProvider: encryptionRuntime.kekProvider,
+      store: createCommandEdgeWrappedDekStore(tx),
+    });
+    const rev = row.content_data_revision as string | number | bigint;
+    const todoId = String(row.todo_id);
+    const out: Record<string, unknown> = { ...row };
+    for (const col of ['title', 'notes', 'gate_note'] as const) {
+      if (Object.prototype.hasOwnProperty.call(env, col)) {
+        out[col] = await decryptCloudRecordTextV2(
+          ring,
+          { workspace_id: workspaceId, table: 'swarm.household_todos', record_id: todoId, column: col, data_revision: rev },
+          env[col],
+        );
+      }
+    }
+    return out;
+  }
+  async function hydrateCommentRowV2(tx: Sql, workspaceId: string, row: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!encryptionRuntime.readV2Enabled || Number(row.content_encryption_version ?? 1) !== 2) return row;
+    if (!encryptionRuntime.kekProvider) throw new Error('Cloud KEK provider required to decrypt v2 comment row.');
+    const env = row.content_ciphertext_v2 as Record<string, unknown> | null | undefined;
+    if (!env || typeof env !== 'object' || !Object.prototype.hasOwnProperty.call(env, 'body')) return row;
+    const ring = new WorkspaceDekRingV2({
+      kekProvider: encryptionRuntime.kekProvider,
+      store: createCommandEdgeWrappedDekStore(tx),
+    });
+    const body = await decryptCloudRecordTextV2(
+      ring,
+      {
+        workspace_id: workspaceId,
+        table: 'swarm.household_comments',
+        record_id: String(row.comment_id),
+        column: 'body',
+        data_revision: row.content_data_revision as string | number | bigint,
+      },
+      env.body,
+    );
+    return { ...row, body };
+  }
   async function authorize(tx: Sql, workspaceId: string, identity: HouseholdIdentity, op: 'read' | 'create' | 'update') {
     const checked = await access(tx, workspaceId, identity);
     const denied = checked ? core.householdAccessRefusal(checked.facts, workspaceId, op, checked.now) : 'workspace_access_refused';
@@ -178,7 +249,10 @@ export function createHouseholdTodoStore({ core, access, notice }: { core: Core;
     const rows = create
       ? await tx`SELECT * FROM swarm.household_todos WHERE workspace_id=${workspaceId}::uuid ORDER BY todo_id FOR UPDATE`
       : await tx`SELECT * FROM swarm.household_todos WHERE workspace_id=${workspaceId}::uuid ORDER BY todo_id`;
-    current.todos = Object.fromEntries(rows.map(r => { const todo = todoFromRow(r); return [todo.todo_id, todo]; }));
+    const hydratedRows = encryptionRuntime.readV2Enabled
+      ? await Promise.all(rows.map((r) => hydrateTodoRowV2(tx, workspaceId, r)))
+      : rows;
+    current.todos = Object.fromEntries(hydratedRows.map(r => { const todo = todoFromRow(r); return [todo.todo_id, todo]; }));
     const policies = await tx`SELECT principal_id,accepts_from,set_by_user,set_at FROM swarm.household_agent_work_policies WHERE workspace_id=${workspaceId}::uuid`;
     current.policies = Object.fromEntries(policies.map(r => [String(r.principal_id), { principal_id: String(r.principal_id), accepts_from: r.accepts_from as 'owner' | 'anyone', set_by_user: String(r.set_by_user), set_at: iso(r.set_at) }]));
     return current;
@@ -201,21 +275,32 @@ export function createHouseholdTodoStore({ core, access, notice }: { core: Core;
     const originChannelId = originPlacement === 'channel' && todo.origin_channel_id ? todo.origin_channel_id.toLowerCase() : null;
     const originConversationId = (originPlacement === 'dm' || originPlacement === 'group_dm') && todo.origin_conversation_id
       ? todo.origin_conversation_id.toLowerCase() : null;
+    const preparedTodoV2 = await maybePrepareTodoWriteV2(
+      encryptionRuntime,
+      tx,
+      todo.workspace_id,
+      todo.todo_id,
+      todo.version,
+      { title: todo.title, notes: todo.notes, gate_note: gate.kind === 'hold' ? gate.note : null },
+    );
     const record = { workspace_id: todo.workspace_id, todo_id: todo.todo_id, version: todo.version,
       kind: todo.kind === 'approval' ? 'approval' : 'task',
-      title: todo.title, notes: todo.notes, state: todo.state, due_on: todo.due_on,
+      title: preparedTodoV2.title, notes: preparedTodoV2.notes, state: todo.state, due_on: todo.due_on,
       created_by_user: todo.created_by.user_id, created_by_principal: todo.created_by.principal_id, created_at: todo.created_at,
       assignee_user: todo.assignee?.kind === 'user' ? todo.assignee.id : null, assignee_principal: todo.assignee?.kind === 'agent' ? todo.assignee.id : null,
       assigned_by_user: todo.assigned_by?.user_id ?? null, assigned_by_principal: todo.assigned_by?.principal_id ?? null, assigned_at: todo.assigned_at,
       offer_id: offer?.offer_id ?? null, offer_user: offer?.to.kind === 'user' ? offer.to.id : null, offer_principal: offer?.to.kind === 'agent' ? offer.to.id : null,
       offer_decider: offer?.decider_user_id ?? null, offer_start: offer?.start ?? null, offer_gate: offer ? json(tx, offer.gate) : null,
       offer_by_user: offer?.by.user_id ?? null, offer_by_principal: offer?.by.principal_id ?? null, offered_at: offer?.at ?? null,
-      gate_kind: gate.kind, gate_note: gate.kind === 'hold' ? gate.note : null, gate_todo_id: gate.kind === 'after' ? gate.todo_id : null,
+      gate_kind: gate.kind, gate_note: preparedTodoV2.gate_note, gate_todo_id: gate.kind === 'after' ? gate.todo_id : null,
       gate_at: gate.kind === 'at' ? gate.at : null, gate_set_by: todo.gate_set_by, queue_rank: todo.queue_rank,
       state_by_user: todo.state_by.user_id, state_by_principal: todo.state_by.principal_id, state_at: todo.state_at, comment_count: todo.comment_count, last_seq: lastSeq,
       decision_status: todo.decision_status ?? null, decision_by_user: todo.decision_by_user ?? null,
       decision_at: todo.decision_at ?? null, decision_note: todo.decision_note ?? null,
-      origin_placement: originPlacement, origin_channel_id: originChannelId, origin_conversation_id: originConversationId };
+      origin_placement: originPlacement, origin_channel_id: originChannelId, origin_conversation_id: originConversationId,
+      content_encryption_version: preparedTodoV2.content_encryption_version,
+      content_data_revision: preparedTodoV2.content_data_revision,
+      content_ciphertext_v2: preparedTodoV2.content_ciphertext_v2 ? json(tx, preparedTodoV2.content_ciphertext_v2) : null };
     // kind, origin_placement, origin_channel_id and origin_conversation_id are immutable creation provenance: never overwritten on UPDATE.
     const mutableKeys = Object.keys(record).filter(k =>
       k !== 'workspace_id' && k !== 'todo_id' && k !== 'kind'
@@ -304,9 +389,20 @@ export function createHouseholdTodoStore({ core, access, notice }: { core: Core;
     for (const todo of Object.values(next.todos)) if (JSON.stringify(todo) !== JSON.stringify(current.todos[todo.todo_id])) await saveTodo(tx, todo, next.last_seq);
     const notices: HouseholdTodoNoticeReceipt[] = [];
     for (const intent of decision.notices) notices.push(await notice(tx, workspaceId, identity, intent));
-    for (const comment of Object.values(next.comments)) await tx`INSERT INTO swarm.household_comments(workspace_id,comment_id,target_kind,target_id,author_user,author_principal,body,mentions,notice_signal_id,seq,created_at)
-      VALUES (${workspaceId}::uuid,${comment.comment_id}::uuid,${comment.target.kind},${comment.target.id},${comment.author.user_id}::uuid,${comment.author.principal_id}::uuid,
-      ${comment.body},${json(tx, comment.mentions)},${notices[0]?.status === 'sent' ? notices[0].signal_id : null}::uuid,${next.last_seq},${comment.created_at})`;
+    for (const comment of Object.values(next.comments)) {
+      const preparedCommentV2 = await maybePrepareCommentInsertV2(
+        encryptionRuntime,
+        tx,
+        workspaceId,
+        comment.comment_id,
+        { body: comment.body },
+      );
+      await tx`INSERT INTO swarm.household_comments(workspace_id,comment_id,target_kind,target_id,author_user,author_principal,body,mentions,notice_signal_id,seq,created_at,content_encryption_version,content_data_revision,content_ciphertext_v2)
+        VALUES (${workspaceId}::uuid,${comment.comment_id}::uuid,${comment.target.kind},${comment.target.id},${comment.author.user_id}::uuid,${comment.author.principal_id}::uuid,
+        ${preparedCommentV2.body},${json(tx, comment.mentions)},${notices[0]?.status === 'sent' ? notices[0].signal_id : null}::uuid,${next.last_seq},${comment.created_at},
+        ${preparedCommentV2.contentEncryptionVersion}::smallint,${preparedCommentV2.contentDataRevision}::bigint,
+        ${preparedCommentV2.contentCiphertextV2 ? json(tx, preparedCommentV2.contentCiphertextV2) : null}::jsonb)`;
+    }
     for (const policy of Object.values(next.policies)) if (JSON.stringify(policy) !== JSON.stringify(current.policies[policy.principal_id])) await tx`INSERT INTO swarm.household_agent_work_policies(workspace_id,principal_id,accepts_from,set_by_user,set_at)
       VALUES (${workspaceId}::uuid,${policy.principal_id}::uuid,${policy.accepts_from},${policy.set_by_user}::uuid,${policy.set_at})
       ON CONFLICT(workspace_id,principal_id) DO UPDATE SET accepts_from=EXCLUDED.accepts_from,set_by_user=EXCLUDED.set_by_user,set_at=EXCLUDED.set_at`;
@@ -360,7 +456,10 @@ export function createHouseholdTodoStore({ core, access, notice }: { core: Core;
   async function comments(tx: Sql, workspaceId: string, target: TodoComment['target'], offset: number, limit: number) {
     const rows = await tx`SELECT * FROM swarm.household_comments WHERE workspace_id=${workspaceId}::uuid AND target_kind=${target.kind} AND target_id=${target.id}
       ORDER BY seq,comment_id OFFSET ${offset} LIMIT ${limit + 1}`;
-    return rows.map(commentFromRow);
+    const hydrated = encryptionRuntime.readV2Enabled
+      ? await Promise.all(rows.map((r) => hydrateCommentRowV2(tx, workspaceId, r)))
+      : rows;
+    return hydrated.map(commentFromRow);
   }
   async function queueContentAccess(tx: Sql, workspaceId: string, principalId: string, options: { lock?: boolean } = {}): Promise<'none' | 'read' | 'read_write'> {
     return await checkAgentHouseholdContentAccess(tx, workspaceId, principalId, core, options);

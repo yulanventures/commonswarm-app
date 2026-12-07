@@ -82,6 +82,7 @@ import {
   type SignedOwnerCommandEnvelope,
   computeEngineThreadIdSha256,
   computeKeyFingerprints,
+  createHostHybridSignerV2,
   generateHostDeviceIdentity,
   generateHostDeviceIdentityPqV2,
   isDelegatedLeadCapability,
@@ -139,6 +140,19 @@ import {
   type DevicePublicBundleV2,
   type PendingSecretSingleUseRecipientV2,
 } from "./secret-reply-v2.js";
+import {
+  BrokerRelayE2eeV2Manager,
+  RelayE2eeV2Error,
+  decodeRelayV2InnerOwnerMessage,
+  encodeRelayV2InnerOwnerMessage,
+  type BrokerRelayE2eeV2ManagedEntry,
+  type DecodedRelayClientHelloV2,
+  type RelayE2eeV2SessionLimits,
+  type RelayRecordV2WireFrame,
+  type RelayServerHelloV2WireFrame,
+  type RelayV2InnerOwnerMessage,
+  type VerifiedClientHelloAuthorityV2,
+} from "./relay-e2ee-v2.js";
 import {
   DELEGATED_SESSION_DEFAULT_LEASE_MS,
   DELEGATED_SESSION_MAX_LEASE_MS,
@@ -387,11 +401,35 @@ export interface FenceBindingEvent {
 
 export type { DelegatedLeadOutboundFrame } from "./delegated-lead.js";
 
+export interface RelayV2WireOutboundFrame {
+  readonly type: "relay_v2_wire_frame";
+  readonly binding_id: string;
+  readonly binding_epoch: number;
+  readonly session_id: string;
+  readonly wire_frame: RelayServerHelloV2WireFrame | RelayRecordV2WireFrame;
+}
+
+export interface RelayV2SessionClosedEvent {
+  readonly type: "relay_v2_session_closed";
+  readonly session_id: string;
+  readonly binding_id: string;
+  readonly binding_epoch: number;
+  readonly reason: string;
+}
+
 export type BrokerOutboundEvent =
   | { readonly lane: "owner"; readonly frame: BrokerOwnerFrame }
+  | { readonly lane: "owner_v2"; readonly frame: RelayV2WireOutboundFrame }
   | { readonly lane: "delegated_lead"; readonly frame: DelegatedLeadOutboundFrame }
   | { readonly lane: "workspace_status"; readonly frame: AgentStatusBeacon }
-  | { readonly lane: "control"; readonly frame: FenceBindingEvent | FenceDelegatedGrantEvent | { readonly type: "refresh_producer_ticket" } };
+  | {
+      readonly lane: "control";
+      readonly frame:
+        | FenceBindingEvent
+        | FenceDelegatedGrantEvent
+        | RelayV2SessionClosedEvent
+        | { readonly type: "refresh_producer_ticket" };
+    };
 
 interface PendingUploadMeta {
   readonly uploadId: string;
@@ -546,6 +584,29 @@ export interface HostBrokerOptions {
    * When true, v1 secret boxes are refused even if the persisted protocol floor is still 1.
    */
   readonly requireSecretReplyV2?: boolean;
+  /**
+   * Optional dark opt-in flag enabling PQC Slice B Owner Relay E2EE v2 sessions.
+   * Defaults to false so existing v1 relay behavior has zero regressions.
+   */
+  readonly enableRelayE2eeV2?: boolean;
+  /**
+   * Optional dark strict-v2 profile flag for Owner Relay E2EE v2.
+   * When true (implies `enableRelayE2eeV2: true`), Host Broker never emits plaintext
+   * `lane: "owner"` frames (even while 0 v2 viewers are attached) so zero plaintext
+   * ever enters Relay Bridge or the host-relay ring buffer.
+   */
+  readonly requireRelayE2eeV2?: boolean;
+  /** Optional tighter Relay E2EE v2 session limits (always clamped <= hard spec ceilings). */
+  readonly relayE2eeV2Limits?: Partial<RelayE2eeV2SessionLimits>;
+  /** Optional tighter Relay E2EE v2 pending handshake cap (clamped <= manager ceiling). */
+  readonly relayE2eeV2MaxPendingHandshakes?: number;
+  /** Optional tighter Relay E2EE v2 total (pending + in-flight + active) session cap. */
+  readonly relayE2eeV2MaxActiveSessions?: number;
+  /**
+   * When true (default when `enableRelayE2eeV2` is enabled), suppresses plaintext `lane: "owner"`
+   * frames for bindings that have an active Relay E2EE v2 session so zero plaintext reaches the relay.
+   */
+  readonly suppressPlaintextOwnerEventsWhenV2Active?: boolean;
   /**
    * Optional test-only fault hook invoked right after `bindings.json` is durably persisted and
    * BEFORE the atomic SQLite launch-auth consume + command-receipt commit transaction runs.
@@ -807,6 +868,10 @@ export class HostBroker {
   private readonly secretReplyV2RotationWindowMs?: number;
   private readonly secretReplyV2RetiredGraceMs?: number;
   private readonly secretReplyV2SingleUseTtlMs?: number;
+  private readonly enableRelayE2eeV2: boolean;
+  private readonly requireRelayE2eeV2: boolean;
+  private readonly suppressPlaintextOwnerEventsWhenV2Active: boolean;
+  private readonly relayE2eeV2Manager: BrokerRelayE2eeV2Manager | null;
   private pendingIdentityRotation: HostDeviceIdentity | null = null;
   private readonly inFlightWakeLaunchesByBinding = new Map<string, Set<Promise<unknown>>>();
   private readonly engineAdapter: EngineAdapter;
@@ -1379,6 +1444,583 @@ export class HostBroker {
     };
   }
 
+  /* ---------------- PQC Slice B: Dark Owner Relay E2EE v2 Session Hooks ---------------- */
+
+  private validateRelayE2eeV2Authority(
+    routing: BrokerRelayE2eeV2ManagedEntry["session"]["routing"],
+    trustSource: OwnerRequestTrustSource,
+    expectedOwnerFingerprintSha384?: string,
+  ): VerifiedClientHelloAuthorityV2 {
+    if (
+      routing.device_id !== this.identity.deviceId.toLowerCase() ||
+      routing.device_generation !== BigInt(this.identity.deviceGeneration)
+    ) {
+      throw new RelayE2eeV2Error("routing_mismatch", "Relay v2 session device_id or device_generation mismatch.", 4403);
+    }
+    if (this._identityPqV2 && routing.device_key_id !== this._identityPqV2.identityKeyId) {
+      throw new RelayE2eeV2Error("pin_mismatch", "Relay v2 session device_key_id does not match live host hybrid identity.", 4403);
+    }
+    if (routing.owner_user_id !== this.ownerUserId.toLowerCase()) {
+      throw new RelayE2eeV2Error("authority_rejected", "Relay v2 session owner_user_id does not match host owner.", 4403);
+    }
+
+    const liveKey = this.trustedControlKeys.get(routing.client_key_id);
+    if (!liveKey || liveKey.revoked_at) {
+      throw new RelayE2eeV2Error(
+        "authority_rejected",
+        `OwnerControlKey "${routing.client_key_id}" is not locally approved or has been revoked.`,
+        4403,
+      );
+    }
+    if (!liveKey.pq_v2 || liveKey.pq_v2.role !== "owner") {
+      throw new RelayE2eeV2Error(
+        "pin_mismatch",
+        `OwnerControlKey "${routing.client_key_id}" lacks a pinned hybrid-PQ v2 owner tuple.`,
+        4403,
+      );
+    }
+    if (
+      expectedOwnerFingerprintSha384 !== undefined &&
+      !pqConstantTimeEqual(
+        pqUtf8Encode(liveKey.pq_v2.hybrid_fingerprint_sha384.toLowerCase()),
+        pqUtf8Encode(expectedOwnerFingerprintSha384.toLowerCase()),
+      )
+    ) {
+      throw new RelayE2eeV2Error("pin_mismatch", "OwnerControlKey hybrid-PQ pin changed.", 4403);
+    }
+
+    if (trustSource === "bridge") {
+      let liveTicket: ProducerRelayTicketClaims;
+      try {
+        liveTicket = this.assertFreshProducerTicket();
+      } catch (err) {
+        throw new RelayE2eeV2Error(
+          "authority_rejected",
+          err instanceof Error ? err.message : "Producer ticket is missing or expired.",
+          4401,
+        );
+      }
+      if (!liveTicket.active_control_key_ids.includes(routing.client_key_id)) {
+        throw new RelayE2eeV2Error(
+          "authority_rejected",
+          `OwnerControlKey "${routing.client_key_id}" is absent from fresh Producer Ticket active_control_key_ids.`,
+          4403,
+        );
+      }
+      if (BigInt(liveTicket.control_key_epoch) !== routing.control_key_epoch) {
+        throw new RelayE2eeV2Error(
+          "authority_rejected",
+          "Relay v2 session control_key_epoch no longer matches live Producer Ticket.",
+          4409,
+        );
+      }
+    }
+
+    if (routing.binding_id === "-") {
+      if (routing.binding_epoch !== 0n) {
+        throw new RelayE2eeV2Error("routing_mismatch", "Device-scoped Relay v2 session requires binding_epoch 0.");
+      }
+    } else {
+      const bindingEpochNum = Number(routing.binding_epoch);
+      let bindingCtx: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState };
+      try {
+        bindingCtx =
+          trustSource === "local_owner_ipc"
+            ? this.assertLocalOwnerBinding(routing.binding_id, bindingEpochNum)
+            : this.assertDualAuthorizedBinding(routing.binding_id, bindingEpochNum);
+      } catch (err) {
+        throw new RelayE2eeV2Error(
+          "authority_rejected",
+          err instanceof Error ? err.message : "Binding authorization failed.",
+          4409,
+        );
+      }
+      if (bindingCtx.local.workspace_id.toLowerCase() !== routing.workspace_id) {
+        throw new RelayE2eeV2Error(
+          "routing_mismatch",
+          "Relay v2 session workspace_id does not match live binding workspace.",
+          4403,
+        );
+      }
+    }
+
+    const expectedClassicalLen =
+      liveKey.pq_v2.suite === "ecdsa-p256+ml-dsa-65" ? PQ_P256_PUBLIC_KEY_BYTES : PQ_ED25519_PUBLIC_KEY_BYTES;
+    const classicalPublicKey = pqDecodeBase64Url(liveKey.pq_v2.classical_public_key, {
+      exactBytes: expectedClassicalLen,
+      fieldName: "classical_public_key",
+    });
+    const mlDsa65PublicKey = pqDecodeBase64Url(liveKey.pq_v2.ml_dsa_65_public_key, {
+      exactBytes: PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
+      fieldName: "ml_dsa_65_public_key",
+    });
+
+    return {
+      pinnedOwnerPublicKey: {
+        suite: liveKey.pq_v2.suite,
+        classicalPublicKey,
+        mlDsa65PublicKey,
+      },
+      expectedOwnerFingerprintSha384: liveKey.pq_v2.hybrid_fingerprint_sha384,
+      allowExistingEd25519OwnerProfile: liveKey.pq_v2.suite === "ed25519+ml-dsa-65",
+      trustSource,
+    };
+  }
+
+  private emitRelayV2ClosedEvents(
+    closedList: ReadonlyArray<{
+      readonly sessionId: string;
+      readonly bindingId: string;
+      readonly bindingEpoch: number;
+      readonly reason: string;
+    }>,
+  ): void {
+    for (const item of closedList) {
+      this.emitOutbound({
+        lane: "control",
+        frame: {
+          type: "relay_v2_session_closed",
+          session_id: item.sessionId,
+          binding_id: item.bindingId,
+          binding_epoch: item.bindingEpoch,
+          reason: item.reason,
+        },
+      });
+    }
+  }
+
+  private encryptAndEmitInnerForV2Session(
+    entry: BrokerRelayE2eeV2ManagedEntry,
+    inner: RelayV2InnerOwnerMessage,
+  ): Promise<void> {
+    const manager = this.relayE2eeV2Manager;
+    if (!manager || entry.session.isClosed || !entry.session.isEstablished) {
+      return Promise.resolve();
+    }
+    const plaintext = encodeRelayV2InnerOwnerMessage(inner);
+    return entry.session
+      .encryptApplicationPayload(plaintext, {
+        beforeEncrypt: () => {
+          this.validateRelayE2eeV2Authority(
+            entry.session.routing,
+            entry.trustSource,
+            entry.pinnedOwnerFingerprintSha384,
+          );
+        },
+      })
+      .then((records) => {
+        for (const rec of records) {
+          this.validateRelayE2eeV2Authority(
+            entry.session.routing,
+            entry.trustSource,
+            entry.pinnedOwnerFingerprintSha384,
+          );
+          this.emitOutbound({
+            lane: "owner_v2",
+            frame: {
+              type: "relay_v2_wire_frame",
+              binding_id: entry.session.routing.binding_id,
+              binding_epoch: Number(entry.session.routing.binding_epoch),
+              session_id: entry.session.sessionId,
+              wire_frame: rec.wireFrame,
+            },
+          });
+        }
+      })
+      .catch((err) => {
+        const reason = err instanceof RelayE2eeV2Error ? err.code : "v2_encrypt_failed";
+        if (manager.closeSession(entry.session.sessionId, reason)) {
+          this.emitRelayV2ClosedEvents([
+            {
+              sessionId: entry.session.sessionId,
+              bindingId: entry.session.routing.binding_id,
+              bindingEpoch: Number(entry.session.routing.binding_epoch),
+              reason,
+            },
+          ]);
+        }
+      });
+  }
+
+  private encryptAndEmitOwnerFrameForV2Sessions(frame: BrokerOwnerFrame): void {
+    const manager = this.relayE2eeV2Manager;
+    if (!manager) return;
+    const sessions = manager.getActiveEntriesForBinding(frame.binding_id, frame.binding_epoch);
+    if (sessions.length === 0) return;
+
+    let inner: RelayV2InnerOwnerMessage;
+    if (frame.type === "hello_ack") {
+      const helloId =
+        typeof frame.hello_id === "string" && frame.hello_id.length > 0 ? frame.hello_id : undefined;
+      inner = {
+        kind: "hello_ack",
+        ...(helloId !== undefined ? { hello_id: helloId } : {}),
+        payload: {
+          binding_id: frame.binding_id,
+          binding_epoch: frame.binding_epoch,
+          ...(frame.native_thread_session ? { native_thread_session: true } : {}),
+          engine_seq: frame.engine_seq,
+          broker_time_ms: frame.broker_time_ms,
+          timestamp: frame.timestamp,
+          ...(helloId !== undefined ? { hello_id: helloId, request_id: helloId } : {}),
+        },
+      };
+    } else {
+      const isNativeSnapshot =
+        frame.type === "orchestration_v2_schedules_snapshot" ||
+        ((frame.type === "orchestration_v2_shell_item" || frame.type === "orchestration_v2_thread_item") &&
+          frame.item.kind === "snapshot");
+      const wireType =
+        frame.type === "pending_request_resolved"
+          ? "PendingRequestResolved"
+          : isNativeSnapshot
+            ? "ThreadSnapshot"
+            : "ThreadDelta";
+      inner = {
+        kind: "owner_event",
+        wire_type: wireType,
+        payload: frame as unknown as Record<string, unknown>,
+      };
+    }
+
+    for (const entry of sessions) {
+      void this.encryptAndEmitInnerForV2Session(entry, inner);
+    }
+  }
+
+  sweepRelayE2eeV2Sessions(): number {
+    if (!this.relayE2eeV2Manager) return 0;
+    const closed = this.relayE2eeV2Manager.sweep((entry) => {
+      try {
+        this.validateRelayE2eeV2Authority(
+          entry.session.routing,
+          entry.trustSource,
+          entry.pinnedOwnerFingerprintSha384,
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (closed.length > 0) {
+      this.emitRelayV2ClosedEvents(closed);
+    }
+    return closed.length;
+  }
+
+  closeRelayE2eeV2Session(sessionId: string, reason = "session_closed"): boolean {
+    if (!this.relayE2eeV2Manager) return false;
+    const entry = this.relayE2eeV2Manager.getEntry(sessionId);
+    if (!entry) return false;
+    const closed = this.relayE2eeV2Manager.closeSession(sessionId, reason);
+    if (closed) {
+      this.emitRelayV2ClosedEvents([
+        {
+          sessionId,
+          bindingId: entry.session.routing.binding_id,
+          bindingEpoch: Number(entry.session.routing.binding_epoch),
+          reason,
+        },
+      ]);
+    }
+    return closed;
+  }
+
+  isRelayE2eeV2Required(): boolean {
+    return this.requireRelayE2eeV2;
+  }
+
+  getRelayE2eeV2Stats(): {
+    readonly enabled: boolean;
+    readonly inFlightCount: number;
+    readonly pendingCount: number;
+    readonly activeCount: number;
+    readonly pendingSessionIds: readonly string[];
+    readonly activeSessionIds: readonly string[];
+  } {
+    if (!this.relayE2eeV2Manager) {
+      return {
+        enabled: false,
+        inFlightCount: 0,
+        pendingCount: 0,
+        activeCount: 0,
+        pendingSessionIds: [],
+        activeSessionIds: [],
+      };
+    }
+    this.sweepRelayE2eeV2Sessions();
+    return {
+      enabled: true,
+      ...this.relayE2eeV2Manager.getStats(),
+    };
+  }
+
+  /**
+   * Accept an inbound `RelayHelloV2` from a client, verify pinned owner hybrid signature + live
+   * authority, encapsulate via X-Wing draft-11, sign `RelayHelloAckV2`, and return `server_hello`
+   * + encrypted `server_finished` (`seq = 0`, plaintext = `th`).
+   */
+  async handleRelayHelloV2(
+    rawHello: unknown,
+    options?: { readonly trustSource?: OwnerRequestTrustSource },
+  ): Promise<{
+    readonly session_id: string;
+    readonly binding_id: string;
+    readonly binding_epoch: number;
+    readonly server_hello: RelayServerHelloV2WireFrame;
+    readonly server_finished: RelayRecordV2WireFrame;
+  }> {
+    if (!this.relayE2eeV2Manager) {
+      throw new HostBrokerError("relay_e2ee_v2_disabled", "Relay E2EE v2 is disabled on this host.", 403);
+    }
+    const trustSource: OwnerRequestTrustSource = options?.trustSource ?? "bridge";
+    const pqV2 = this._identityPqV2 ?? (await this.ensureHostIdentityPqV2());
+    const hostSigner = createHostHybridSignerV2({ identity: this._identity, pqV2 });
+    try {
+      const accepted = await this.relayE2eeV2Manager.acceptClientHelloV2({
+        rawHello,
+        authorizeHello: (decoded: DecodedRelayClientHelloV2) =>
+          this.validateRelayE2eeV2Authority(decoded.routing, trustSource),
+        hostSigner,
+      });
+      return {
+        session_id: accepted.sessionId,
+        binding_id: accepted.entry.session.routing.binding_id,
+        binding_epoch: Number(accepted.entry.session.routing.binding_epoch),
+        server_hello: accepted.serverHello,
+        server_finished: accepted.serverFinished,
+      };
+    } catch (err) {
+      if (err instanceof RelayE2eeV2Error) {
+        throw new HostBrokerError(`relay_e2ee_v2_${err.code}`, err.message, err.closeCode === 4401 ? 401 : 403);
+      }
+      throw err;
+    } finally {
+      hostSigner.destroy();
+    }
+  }
+
+  /**
+   * Process an inbound `RelayRecordV2` (Client Finished `seq = 0` or encrypted owner application
+   * message). Re-checks live authority before and after decryption, re-verifies inner command
+   * signatures/replay/binding/runtime authorization inside Broker, and emits encrypted replies
+   * strictly in FIFO `seq` order over `owner_v2`.
+   */
+  async handleRelayRecordV2(
+    rawRecord: unknown,
+    options?: { readonly trustSource?: OwnerRequestTrustSource; readonly desktopAuthorized?: boolean },
+  ): Promise<{
+    readonly handled: true;
+    readonly kind: "finished" | "chunk_part" | "dispatched";
+    readonly session_id: string;
+  }> {
+    if (!this.relayE2eeV2Manager) {
+      throw new HostBrokerError("relay_e2ee_v2_disabled", "Relay E2EE v2 is disabled on this host.", 403);
+    }
+    const trustSource: OwnerRequestTrustSource = options?.trustSource ?? "bridge";
+    const desktopAuthorized = options?.desktopAuthorized === true;
+
+    let handledEntry: BrokerRelayE2eeV2ManagedEntry;
+    let decrypted: Awaited<ReturnType<BrokerRelayE2eeV2Manager["handleInboundRecordV2"]>>["result"];
+    try {
+      const out = await this.relayE2eeV2Manager.handleInboundRecordV2({
+        rawRecord,
+        revalidateAuthority: (entry) => {
+          if (entry.trustSource !== trustSource) {
+            throw new RelayE2eeV2Error("authority_rejected", "Relay v2 trust source mismatch.", 4403);
+          }
+          this.validateRelayE2eeV2Authority(
+            entry.session.routing,
+            entry.trustSource,
+            entry.pinnedOwnerFingerprintSha384,
+          );
+        },
+      });
+      handledEntry = out.entry;
+      decrypted = out.result;
+    } catch (err) {
+      this.sweepRelayE2eeV2Sessions();
+      if (err instanceof RelayE2eeV2Error) {
+        throw new HostBrokerError(`relay_e2ee_v2_${err.code}`, err.message, err.closeCode === 4401 ? 401 : 403);
+      }
+      throw err;
+    }
+
+    if (decrypted.kind === "finished") {
+      return { handled: true, kind: "finished", session_id: handledEntry.session.sessionId };
+    }
+    if (decrypted.kind === "chunk_part") {
+      return { handled: true, kind: "chunk_part", session_id: handledEntry.session.sessionId };
+    }
+
+    let inner: RelayV2InnerOwnerMessage;
+    try {
+      inner = decodeRelayV2InnerOwnerMessage(decrypted.plaintextBytes);
+    } catch (err) {
+      this.closeRelayE2eeV2Session(handledEntry.session.sessionId, "invalid_inner_message");
+      throw new HostBrokerError(
+        "relay_e2ee_v2_invalid_inner_message",
+        err instanceof Error ? err.message : "Invalid decrypted RelayRecordV2 message.",
+        400,
+      );
+    } finally {
+      pqZeroBytes(decrypted.plaintextBytes);
+    }
+
+    // Re-check live authority right before dispatching decrypted inner action.
+    try {
+      this.validateRelayE2eeV2Authority(
+        handledEntry.session.routing,
+        handledEntry.trustSource,
+        handledEntry.pinnedOwnerFingerprintSha384,
+      );
+    } catch (err) {
+      this.closeRelayE2eeV2Session(handledEntry.session.sessionId, "authority_rejected");
+      throw new HostBrokerError(
+        "relay_e2ee_v2_authority_rejected",
+        err instanceof Error ? err.message : "Live authority revoked before dispatch.",
+        403,
+      );
+    }
+
+    const sessionBindingId = handledEntry.session.routing.binding_id;
+    const sessionBindingEpoch = Number(handledEntry.session.routing.binding_epoch);
+    const sessionClientKeyId = handledEntry.session.routing.client_key_id;
+
+    if (inner.kind === "hello") {
+      if (
+        inner.binding_id.toLowerCase() !== sessionBindingId ||
+        inner.binding_epoch !== sessionBindingEpoch
+      ) {
+        this.closeRelayE2eeV2Session(handledEntry.session.sessionId, "routing_mismatch");
+        throw new HostBrokerError("relay_e2ee_v2_routing_mismatch", "Inner hello binding does not match v2 session.", 403);
+      }
+      const res = await this.handleViewerHello(
+        {
+          binding_id: sessionBindingId,
+          binding_epoch: sessionBindingEpoch,
+          ...(typeof inner.since_seq === "number" ? { since_seq: inner.since_seq } : {}),
+          ...(inner.request_snapshot === true ? { request_snapshot: true } : {}),
+          ...(typeof inner.hello_id === "string" && inner.hello_id.length > 0 ? { hello_id: inner.hello_id } : {}),
+          ...(typeof inner.thread_id === "string" && inner.thread_id.length > 0 ? { thread_id: inner.thread_id } : {}),
+        },
+        { trustSource },
+      );
+      if (!res.hello_ack_emitted) {
+        const ackHelloId = res.hello_id ?? inner.hello_id;
+        await this.encryptAndEmitInnerForV2Session(handledEntry, {
+          kind: "hello_ack",
+          ...(ackHelloId !== undefined ? { hello_id: ackHelloId } : {}),
+          payload: {
+            binding_id: res.binding_id,
+            binding_epoch: res.binding_epoch,
+            engine_seq: res.engine_seq,
+            broker_time_ms: res.broker_time_ms,
+            timestamp: res.timestamp,
+            ...(ackHelloId !== undefined ? { hello_id: ackHelloId, request_id: ackHelloId } : {}),
+          },
+        });
+      }
+      return { handled: true, kind: "dispatched", session_id: handledEntry.session.sessionId };
+    }
+
+    if (inner.kind === "owner_command") {
+      const env = inner.envelope;
+      const commandId = typeof env?.command_id === "string" && env.command_id.length > 0 ? env.command_id : undefined;
+      try {
+        if (!env || typeof env !== "object" || Array.isArray(env)) {
+          throw new HostBrokerError("invalid_command_envelope", "Encrypted owner_command missing envelope object.", 400);
+        }
+        const envBindingId = typeof env.binding_id === "string" ? env.binding_id.toLowerCase() : "";
+        const envBindingEpoch =
+          typeof env.binding_epoch === "string" ? Number(env.binding_epoch) : Number(env.binding_epoch);
+        const envKeyId = typeof env.key_id === "string" ? env.key_id : "";
+        if (
+          envBindingId !== sessionBindingId ||
+          envBindingEpoch !== sessionBindingEpoch ||
+          envKeyId !== sessionClientKeyId
+        ) {
+          throw new HostBrokerError(
+            "relay_e2ee_v2_command_binding_mismatch",
+            "Inner OwnerCommand binding or key_id does not match authenticated Relay E2EE v2 session.",
+            403,
+          );
+        }
+        const ack =
+          env.v === 2
+            ? await this.handleRemoteOwnerCommandV2(env, { trustSource, desktopAuthorized })
+            : await this.handleRemoteOwnerCommand(env, { trustSource, desktopAuthorized });
+        await this.encryptAndEmitInnerForV2Session(handledEntry, {
+          kind: "command_ack",
+          payload: {
+            ...(commandId !== undefined ? { command_id: commandId, request_id: commandId } : {}),
+            ok: true,
+            ack,
+          },
+        });
+      } catch (err) {
+        const code = err instanceof HostBrokerError ? err.code : "broker_rejected";
+        const httpStatus = err instanceof HostBrokerError ? err.httpStatus : 403;
+        await this.encryptAndEmitInnerForV2Session(handledEntry, {
+          kind: "command_ack",
+          payload: {
+            ...(commandId !== undefined ? { command_id: commandId, request_id: commandId } : {}),
+            ok: false,
+            error: { code, httpStatus, message: err instanceof Error ? err.message : String(err) },
+          },
+        });
+      }
+      return { handled: true, kind: "dispatched", session_id: handledEntry.session.sessionId };
+    }
+
+    if (inner.kind === "dm_image_chunk") {
+      const chunk = inner.chunk as unknown as DmImageChunkInput;
+      const streamId = typeof chunk?.chunk_id === "string" ? chunk.chunk_id : "";
+      const reqId = inner.request_id ?? (streamId || undefined);
+      try {
+        if (
+          !chunk ||
+          typeof chunk.binding_id !== "string" ||
+          chunk.binding_id.toLowerCase() !== sessionBindingId ||
+          chunk.binding_epoch !== sessionBindingEpoch
+        ) {
+          throw new HostBrokerError(
+            "relay_e2ee_v2_routing_mismatch",
+            "Encrypted dm_image_chunk binding does not match active v2 session.",
+            403,
+          );
+        }
+        const result = await this.handleDmImageChunk(chunk, { trustSource });
+        await this.encryptAndEmitInnerForV2Session(handledEntry, {
+          kind: "chunk_ack",
+          payload: {
+            ...(reqId !== undefined ? { request_id: reqId } : {}),
+            stream_id: streamId,
+            chunk_index: chunk.chunk_index,
+            complete: result.complete,
+            ...(result.attachment !== undefined ? { attachment: result.attachment } : {}),
+          },
+        });
+      } catch (err) {
+        const code = err instanceof HostBrokerError ? err.code : "upload_rejected";
+        const httpStatus = err instanceof HostBrokerError ? err.httpStatus : 403;
+        await this.encryptAndEmitInnerForV2Session(handledEntry, {
+          kind: "command_ack",
+          payload: {
+            ...(streamId ? { command_id: streamId, upload_id: streamId, stream_id: streamId } : {}),
+            ...(reqId !== undefined ? { request_id: reqId } : {}),
+            ok: false,
+            error: { code, httpStatus, message: err instanceof Error ? err.message : String(err) },
+          },
+        });
+      }
+      return { handled: true, kind: "dispatched", session_id: handledEntry.session.sessionId };
+    }
+
+    // kind === "chunk_ack": acknowledged cleanly.
+    return { handled: true, kind: "dispatched", session_id: handledEntry.session.sessionId };
+  }
+
   constructor(options: HostBrokerOptions) {
     this.embeddedWorkspace = options.embeddedWorkspace;
     this.stateDir = ensureBrokerStateDir(options.stateDir);
@@ -1397,7 +2039,24 @@ export class HostBroker {
     this.secretReplyV2RotationWindowMs = options.secretReplyV2RotationWindowMs;
     this.secretReplyV2RetiredGraceMs = options.secretReplyV2RetiredGraceMs;
     this.secretReplyV2SingleUseTtlMs = options.secretReplyV2SingleUseTtlMs;
+    this.requireRelayE2eeV2 = options.requireRelayE2eeV2 === true;
+    this.enableRelayE2eeV2 = options.enableRelayE2eeV2 === true || this.requireRelayE2eeV2;
+    this.suppressPlaintextOwnerEventsWhenV2Active =
+      options.suppressPlaintextOwnerEventsWhenV2Active ?? this.enableRelayE2eeV2;
     this.nowMs = options.nowMs ?? (() => Date.now());
+    this.relayE2eeV2Manager = this.enableRelayE2eeV2
+      ? new BrokerRelayE2eeV2Manager({
+          ...(options.relayE2eeV2Limits ? { limits: options.relayE2eeV2Limits } : {}),
+          ...(options.relayE2eeV2MaxPendingHandshakes !== undefined
+            ? { maxPendingHandshakes: options.relayE2eeV2MaxPendingHandshakes }
+            : {}),
+          ...(options.relayE2eeV2MaxActiveSessions !== undefined
+            ? { maxActiveSessions: options.relayE2eeV2MaxActiveSessions }
+            : {}),
+          nowMs: this.nowMs,
+          provider: this.pqProvider,
+        })
+      : null;
     this.liveDelegatedGrantStatusChecker = options.liveDelegatedGrantStatusChecker ?? null;
     this.requestProducerTicketRefresh = options.requestProducerTicketRefresh ??
       (options.embeddedWorkspace ? () => this.refreshEmbeddedProducerTicket() : null);
@@ -1539,6 +2198,16 @@ export class HostBroker {
   }
 
   private emitOutbound(event: BrokerOutboundEvent): void {
+    if (event.lane === "owner" && this.relayE2eeV2Manager) {
+      if (this.relayE2eeV2Manager.hasActiveSessionForBinding(event.frame.binding_id, event.frame.binding_epoch)) {
+        this.encryptAndEmitOwnerFrameForV2Sessions(event.frame);
+        if (this.suppressPlaintextOwnerEventsWhenV2Active || this.requireRelayE2eeV2) {
+          return;
+        }
+      } else if (this.requireRelayE2eeV2) {
+        return;
+      }
+    }
     if (event.lane === "delegated_lead") {
       const expected = {
         grantId: event.frame.grant_id,
@@ -1634,6 +2303,80 @@ export class HostBroker {
       const state = this.runtimeStates.get(id);
       return state !== undefined && !state.fenced;
     });
+  }
+
+  /**
+   * Authoritative live broker lookup for provider MCP credential issuance:
+   * resolves ONLY committed, non-quarantined, unfenced live bindings for `rawThreadId`
+   * with exact `(binding_id, binding_epoch, workspace_id)`. Never promotes rows from
+   * `stagedUnfinalizedBindings` or raw `bindings.json`.
+   */
+  resolveCommittedLiveThreadBinding(rawThreadId: string): {
+    readonly owner_user_id: string | null;
+    readonly device_id: string;
+    readonly device_generation: number;
+    readonly binding: {
+      readonly binding_id: string;
+      readonly binding_epoch: number;
+      readonly workspace_id: string;
+      readonly principal_id: string;
+      readonly engine_thread_id: string;
+    } | null;
+    readonly error_code?:
+      | "thread_binding_missing"
+      | "thread_binding_unfinalized"
+      | "thread_binding_fenced"
+      | "thread_binding_ambiguous";
+  } {
+    const base = {
+      owner_user_id: this.ownerUserId,
+      device_id: this.identity.deviceId,
+      device_generation: this.identity.deviceGeneration,
+    };
+    const threadId = typeof rawThreadId === "string" ? rawThreadId.trim() : "";
+    if (!threadId) {
+      return { ...base, binding: null, error_code: "thread_binding_missing" };
+    }
+
+    const liveCommitted: LocalBindingRecord[] = [];
+    let sawFenced = false;
+    for (const record of this.localBindings.values()) {
+      if (record.engine_thread_id !== threadId) continue;
+      if (this.stagedUnfinalizedBindings.has(record.binding_id)) continue;
+      const state = this.runtimeStates.get(record.binding_id);
+      if (!state || state.fenced || this.replayStore.isBindingFenced(record.binding_id)) {
+        sawFenced = true;
+        continue;
+      }
+      liveCommitted.push(record);
+    }
+
+    if (liveCommitted.length > 1) {
+      return { ...base, binding: null, error_code: "thread_binding_ambiguous" };
+    }
+    if (liveCommitted.length === 1) {
+      const matched = liveCommitted[0]!;
+      return {
+        ...base,
+        binding: {
+          binding_id: matched.binding_id,
+          binding_epoch: matched.binding_epoch,
+          workspace_id: matched.workspace_id,
+          principal_id: matched.principal_id,
+          engine_thread_id: matched.engine_thread_id!,
+        },
+      };
+    }
+
+    for (const staged of this.stagedUnfinalizedBindings.values()) {
+      if (staged.engine_thread_id === threadId) {
+        return { ...base, binding: null, error_code: "thread_binding_unfinalized" };
+      }
+    }
+    if (sawFenced) {
+      return { ...base, binding: null, error_code: "thread_binding_fenced" };
+    }
+    return { ...base, binding: null, error_code: "thread_binding_missing" };
   }
 
   hasFreshProducerTicket(): boolean {
@@ -2116,6 +2859,7 @@ export class HostBroker {
     if (!existing) return false;
     this.trustedControlKeys.delete(keyId);
     this.persistTrustedControlKeys();
+    this.sweepRelayE2eeV2Sessions();
     return true;
   }
 
@@ -2529,6 +3273,7 @@ export class HostBroker {
     writePrivateBrokerJsonSync(join(this.stateDir, "device_identity.json"), pending);
     this._identity = pending;
     this.pendingIdentityRotation = null;
+    this.sweepRelayE2eeV2Sessions();
     try {
       unlinkSync(pendingPath);
     } catch {
@@ -2598,6 +3343,7 @@ export class HostBroker {
     } else {
       this.uploadReassembler.clearBinding(bindingId);
     }
+    this.sweepRelayE2eeV2Sessions();
 
     // Wait for any in-flight `new_thread` wake launch on this binding to settle so its returned
     // threadId is included in `listWakeThreadIdsForBinding()` and cannot escape provider drain.
@@ -2879,6 +3625,7 @@ export class HostBroker {
     }
     for (const finish of this.ticketRefreshWaiters) finish();
     this.currentTicketAuthorizedBindings = nextAuthorized;
+    this.sweepRelayE2eeV2Sessions();
 
     // Tear down any binding subscription no longer authorized (unless held by a local owner.sock session).
     for (const [bindingId, state] of this.runtimeStates.entries()) {
@@ -8995,6 +9742,9 @@ export class HostBroker {
     this.devicePendingUploads.clear();
     this.hostRedactor.clear();
     this.secretReplyV2Manager?.destroyAll();
+    if (this.relayE2eeV2Manager) {
+      this.relayE2eeV2Manager.closeAll("broker_shutdown");
+    }
     this.localOwnerSubscribers.clear();
     this.stopDelegatedRevalidationTimer();
     void this.terminateAllDelegatedSessions("broker_shutdown");

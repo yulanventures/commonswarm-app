@@ -19,3 +19,4 @@ export * from "./lib/work-log-model.ts";
 export * from "./push-wake.ts";
 export * from "./secure-control-key-store.ts";
 export * from "./secure-storage.ts";
+export * from "./vault-v2.ts";

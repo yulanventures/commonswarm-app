@@ -62,6 +62,26 @@ import {
   type ThreadSnapshot,
   type WorkspaceStatusRelayTicketResponse,
 } from "./types.ts";
+import {
+  pqZeroBytes,
+  webCryptoPqProvider,
+  type OwnerCommandV2Carrier,
+} from "./pq-crypto.ts";
+import {
+  RELAY_E2EE_V2_CAPABILITY,
+  RELAY_E2EE_V2_MAX_DM_IMAGE_RAW_BYTES_PER_CHUNK,
+  RelayE2eeV2Error,
+  completeRelayServerHelloV2,
+  createRelayClientHelloV2,
+  decodeRelayV2InnerOwnerMessage,
+  destroyRelayClientPendingState,
+  encodeRelayV2InnerOwnerMessage,
+  type RelayClientHandshakePendingState,
+  type RelayE2eeV2ClientConfig,
+  type RelayE2eeV2Session,
+  type RelayE2eeV2SessionStats,
+  type RelayV2InnerOwnerMessage,
+} from "./relay-e2ee-v2.ts";
 
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
@@ -219,6 +239,11 @@ export interface RelaySessionClientOptions {
   readonly onFenced?: (detail: { readonly closeCode: number; readonly reason: string }) => void;
   readonly onProtocolDiagnostic?: (diagnostic: ProtocolDiagnosticEvent) => void;
   readonly onError?: (error: SessionClientError) => void;
+  /**
+   * Optional dark opt-in Relay E2EE v2 session configuration (Owner lane only).
+   * When omitted, `RelaySessionClient` runs existing v1 framing with zero behavior change.
+   */
+  readonly relayE2eeV2?: RelayE2eeV2ClientConfig;
 }
 
 /**
@@ -538,6 +563,7 @@ export class RelaySessionClient {
   private readonly nowMs: () => number;
   private readonly random: () => number;
   private readonly allowInsecureLoopbackForTests: boolean;
+  private readonly relayE2eeV2: RelayE2eeV2ClientConfig | null;
   private readonly callbacks: Pick<
     RelaySessionClientOptions,
     | "onStateChange"
@@ -577,6 +603,13 @@ export class RelaySessionClient {
   private readonly pendingCommands = new Map<string, PendingCommandEntry>();
   private readonly inboundStreams = new Map<string, ActiveInboundChunkStream>();
   private readonly outboundChunkWaiters = new Map<string, Map<number, OutboundChunkWaiter>>();
+  private v2PendingHandshake: RelayClientHandshakePendingState | null = null;
+  private v2Session: RelayE2eeV2Session | null = null;
+  private v2HandshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private v2RekeyResolve: ((sessionId: string) => void) | null = null;
+  private v2RekeyReject: ((err: SessionClientError) => void) | null = null;
+  private readonly v2SeenServerRandoms = new Set<string>();
+  private v2InboundChain: Promise<void> = Promise.resolve();
 
   constructor(options: RelaySessionClientOptions) {
     const allowLoopback = options.allowInsecureLoopbackForTests === true;
@@ -624,6 +657,7 @@ export class RelaySessionClient {
     this.getHelloSinceSeq = options.getHelloSinceSeq;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.random = options.random ?? Math.random;
+    this.relayE2eeV2 = options.target.lane === "owner" ? (options.relayE2eeV2 ?? null) : null;
     this.callbacks = {
       onStateChange: options.onStateChange,
       onHelloSent: options.onHelloSent,
@@ -649,6 +683,195 @@ export class RelaySessionClient {
 
   getActiveTicket(): RelayTicketResponse | null {
     return this.activeTicket;
+  }
+
+  getRelayE2eeV2SessionStats(): RelayE2eeV2SessionStats | null {
+    return this.v2Session ? this.v2Session.getStats() : null;
+  }
+
+  private clearV2HandshakeTimer(): void {
+    if (this.v2HandshakeTimer !== null) {
+      clearTimeout(this.v2HandshakeTimer);
+      this.v2HandshakeTimer = null;
+    }
+  }
+
+  private clearV2Session(reason: string): void {
+    this.clearV2HandshakeTimer();
+    if (this.v2PendingHandshake) {
+      destroyRelayClientPendingState(this.v2PendingHandshake);
+      this.v2PendingHandshake = null;
+    }
+    if (this.v2Session) {
+      this.v2Session.close(reason);
+      this.v2Session = null;
+    }
+    if (this.v2RekeyReject) {
+      const rejectRekey = this.v2RekeyReject;
+      this.v2RekeyResolve = null;
+      this.v2RekeyReject = null;
+      rejectRekey(new SessionClientError("transport_closed", `Relay E2EE v2 rekey aborted (${reason}).`));
+    }
+  }
+
+  private assertV2LiveAuthority(): void {
+    if (!this.isContextCurrent()) {
+      throw new RelayE2eeV2Error("authority_rejected", "PinnedAccountContext is no longer current.", 4403);
+    }
+    if (this.relayE2eeV2?.checkLiveAuthority && !this.relayE2eeV2.checkLiveAuthority()) {
+      throw new RelayE2eeV2Error("authority_rejected", "Live owner authority check failed.", 4403);
+    }
+  }
+
+  private failClosedV2(err: unknown, wsOverride?: RelayWebSocketLike | null): void {
+    const closeCode = err instanceof RelayE2eeV2Error ? err.closeCode : 1008;
+    const reason = err instanceof RelayE2eeV2Error ? err.code : "relay_e2ee_v2_failed";
+    const message = err instanceof Error ? err.message : "Relay E2EE v2 session failed closed.";
+    const clientCode =
+      reason === "handshake_timeout"
+        ? "auth_timeout"
+        : reason === "authority_rejected" || reason === "pin_mismatch"
+          ? "forbidden"
+          : "auth_failed";
+    const sessionErr = new SessionClientError(clientCode, message);
+    this.clearV2Session(reason);
+    const socket = wsOverride ?? this.ws;
+    if (this.pendingAuthReject) {
+      const rejectAuth = this.pendingAuthReject;
+      this.pendingAuthResolve = null;
+      this.pendingAuthReject = null;
+      rejectAuth(sessionErr);
+    } else {
+      this.callbacks.onError?.(sessionErr);
+    }
+    if (socket) {
+      try {
+        socket.close(closeCode, reason);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async startV2Handshake(ws: RelayWebSocketLike): Promise<void> {
+    const cfg = this.relayE2eeV2;
+    const ticket = this.activeTicket;
+    if (!cfg || !ticket || ticket.lane !== "owner" || this.ws !== ws) {
+      return;
+    }
+    try {
+      this.assertV2LiveAuthority();
+      const pqProvider = cfg.pqProvider ?? webCryptoPqProvider;
+      const { serializedJson, pendingState } = await createRelayClientHelloV2(
+        {
+          owner_user_id: this.pinned.userId,
+          workspace_id: cfg.workspaceId,
+          device_id: ticket.device_id,
+          device_generation: ticket.device_generation,
+          control_key_epoch: ticket.control_key_epoch,
+          binding_id: ticket.binding_id,
+          binding_epoch: ticket.binding_epoch,
+          device_key_id: cfg.deviceKeyId,
+          signer: cfg.ownerSigner,
+          limits: cfg.limits,
+          nowMs: this.nowMs(),
+        },
+        pqProvider,
+      );
+      if (this.ws !== ws || this.disposed) {
+        destroyRelayClientPendingState(pendingState);
+        return;
+      }
+      this.assertV2LiveAuthority();
+      if (this.v2PendingHandshake) {
+        destroyRelayClientPendingState(this.v2PendingHandshake);
+      }
+      this.v2PendingHandshake = pendingState;
+      this.clearV2HandshakeTimer();
+      this.v2HandshakeTimer = setTimeout(() => {
+        if (this.ws === ws && this.v2PendingHandshake === pendingState && (!this.v2Session || !this.v2Session.isEstablished)) {
+          this.failClosedV2(
+            new RelayE2eeV2Error("handshake_timeout", "Relay E2EE v2 handshake exceeded 5-second deadline."),
+            ws,
+          );
+        }
+      }, pendingState.limits.handshakeTimeoutMs);
+      ws.send(serializedJson);
+    } catch (err) {
+      this.failClosedV2(err, ws);
+    }
+  }
+
+  /**
+   * Establish a fresh Relay E2EE v2 session with new ephemeral X-Wing keys on the active socket
+   * and recover state via a fresh encrypted snapshot (zero old-session ring replay).
+   */
+  async rekeyRelayE2eeV2Session(): Promise<string> {
+    this.assertContextCurrent();
+    if (!this.relayE2eeV2) {
+      throw new SessionClientError("invalid_request", "Relay E2EE v2 is not enabled on this client.");
+    }
+    if (!this.ws || this.state !== "connected") {
+      throw new SessionClientError("transport_closed", "Cannot rekey Relay E2EE v2 while disconnected.");
+    }
+    const ws = this.ws;
+    this.clearV2Session("rekey_initiated");
+    return new Promise<string>((resolve, reject) => {
+      this.v2RekeyResolve = resolve;
+      this.v2RekeyReject = reject;
+      void this.startV2Handshake(ws);
+    });
+  }
+
+  private async sendV2EncryptedInner(inner: RelayV2InnerOwnerMessage): Promise<void> {
+    this.assertContextCurrent();
+    if (!this.relayE2eeV2) {
+      throw new SessionClientError("invalid_request", "Relay E2EE v2 is not enabled.");
+    }
+    if (!this.ws || this.state !== "connected" || !this.v2Session || !this.v2Session.isEstablished) {
+      throw new SessionClientError("transport_closed", "Relay E2EE v2 session is not established.");
+    }
+    const ws = this.ws;
+    const session = this.v2Session;
+    const plaintext = encodeRelayV2InnerOwnerMessage(inner);
+    let records;
+    try {
+      records = await session.encryptApplicationPayload(plaintext, {
+        beforeEncrypt: () => this.assertV2LiveAuthority(),
+      });
+    } catch (err) {
+      if (err instanceof RelayE2eeV2Error && err.code === "rekey_required") {
+        const stats = session.getStats();
+        const reason = stats.rekeyReason ?? "session_age_exceeded";
+        this.relayE2eeV2.onRekeyRequired?.({ sessionId: session.sessionId, reason });
+        this.clearV2Session(`rekey_required:${reason}`);
+        throw new SessionClientError(
+          "transport_closed",
+          `Relay E2EE v2 session requires fresh rekey (${reason}).`,
+        );
+      }
+      if (err instanceof RelayE2eeV2Error) {
+        this.failClosedV2(err, ws);
+        throw new SessionClientError(
+          err.code === "oversize_frame" || err.code === "oversize_payload" || err.code === "oversize_chunk"
+            ? "frame_too_large"
+            : "forbidden",
+          err.message,
+        );
+      }
+      throw err;
+    } finally {
+      pqZeroBytes(plaintext);
+    }
+
+    this.assertContextCurrent();
+    if (this.ws !== ws || this.v2Session !== session || session.isClosed) {
+      throw new SessionClientError("transport_closed", "Relay E2EE v2 session closed before send.");
+    }
+    this.assertV2LiveAuthority();
+    for (const rec of records) {
+      ws.send(rec.serializedJson);
+    }
   }
 
   getStats(): RelayClientStats {
@@ -743,6 +966,7 @@ export class RelaySessionClient {
   private teardownImmediate(code: "stale_context" | "disposed", message: string): void {
     this.disposed = true;
     this.clearTimers();
+    this.clearV2Session(code);
     this.activeAbortController?.abort();
     this.activeAbortController = null;
     this.activeTicket = null;
@@ -776,6 +1000,7 @@ export class RelaySessionClient {
   disconnect(reason = "idle_disconnect"): void {
     if (this.disposed) return;
     this.clearTimers();
+    this.clearV2Session(reason);
     this.activeAbortController?.abort();
     this.activeAbortController = null;
     this.activeTicket = null;
@@ -931,6 +1156,7 @@ export class RelaySessionClient {
     assertSafeRelayUrlForApiOrigin(this.relayUrl, this.apiOrigin, this.allowInsecureLoopbackForTests);
     const localOnly = opts?.localOnly === true;
     if (this.ws) {
+      this.clearV2Session("replacing_socket");
       try {
         this.ws.close(RELAY_CLOSE_NORMAL, "replacing_socket");
       } catch {
@@ -1049,6 +1275,7 @@ export class RelaySessionClient {
         if (this.ws !== ws) return;
         this.ws = null;
         this.clearTimers();
+        this.clearV2Session("transport_closed");
         this.activeTicket = null;
         this.localDirectActive = false;
         const closeCode = typeof event.code === "number" ? event.code : 1006;
@@ -1290,6 +1517,23 @@ export class RelaySessionClient {
       bindingEpoch: this.activeTicket.binding_epoch,
       sinceSeq: resolvedSinceSeq,
     });
+    if (this.relayE2eeV2) {
+      const ticket = this.activeTicket;
+      void this.sendV2EncryptedInner({
+        kind: "hello",
+        binding_id: ticket.binding_id,
+        binding_epoch: ticket.binding_epoch,
+        since_seq: resolvedSinceSeq,
+        request_snapshot: opts?.requestSnapshot ?? true,
+        hello_id: helloId,
+        ...(opts?.threadId ? { thread_id: opts.threadId } : {}),
+      }).catch((err) => {
+        if (err instanceof SessionClientError) {
+          this.callbacks.onError?.(err);
+        }
+      });
+      return helloId;
+    }
     this.sendRawFrame({
       type: "hello",
       lane: "owner",
@@ -1338,7 +1582,7 @@ export class RelaySessionClient {
    * Send a cryptographically signed `OwnerCommand` over the Owner lane and await `CommandAck`.
    */
   async sendOwnerCommand(
-    signedEnvelope: OutgoingOwnerCommand,
+    signedEnvelope: OutgoingOwnerCommand | OwnerCommandV2Carrier,
     options?: { readonly timeoutMs?: number },
   ): Promise<CommandAckResult> {
     this.assertContextCurrent();
@@ -1355,6 +1599,38 @@ export class RelaySessionClient {
     }
     const commandId = signedEnvelope.command_id;
     const timeoutMs = options?.timeoutMs ?? this.commandTimeoutMs;
+
+    if (this.relayE2eeV2) {
+      return new Promise<CommandAckResult>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (this.pendingCommands.delete(commandId)) {
+            reject(new SessionClientError("command_timeout", `OwnerCommand "${commandId}" timed out.`));
+          }
+        }, timeoutMs);
+
+        this.pendingCommands.set(commandId, {
+          commandId,
+          resolve,
+          reject,
+          timer,
+        });
+
+        void this.sendV2EncryptedInner({
+          kind: "owner_command",
+          envelope: signedEnvelope as unknown as Record<string, unknown>,
+          ...(signInDesktop ? { desktop_owner_command: true } : {}),
+        }).catch((err) => {
+          if (this.pendingCommands.delete(commandId)) {
+            clearTimeout(timer);
+            reject(
+              err instanceof SessionClientError
+                ? err
+                : new SessionClientError("network_error", err instanceof Error ? err.message : "Failed to send encrypted command."),
+            );
+          }
+        });
+      });
+    }
 
     const frame = {
       type: signInDesktop ? "DesktopOwnerCommand" : "OwnerCommand",
@@ -1416,7 +1692,7 @@ export class RelaySessionClient {
         readonly sha256_total: string;
         readonly file_name?: string;
       }>,
-    ) => Promise<OutgoingOwnerCommand>;
+    ) => Promise<OutgoingOwnerCommand | OwnerCommandV2Carrier>;
     readonly chunkAckTimeoutMs?: number;
   }): Promise<OwnerDmImageUploadResult> {
     this.assertContextCurrent();
@@ -1460,7 +1736,10 @@ export class RelaySessionClient {
       throw new SessionClientError("transport_closed", "Relay closed before image chunk streaming began.");
     }
 
-    const totalChunks = Math.max(1, Math.ceil(params.bytes.byteLength / MAX_RAW_BYTES_PER_DM_IMAGE_CHUNK));
+    const rawChunkCap = this.relayE2eeV2
+      ? RELAY_E2EE_V2_MAX_DM_IMAGE_RAW_BYTES_PER_CHUNK
+      : MAX_RAW_BYTES_PER_DM_IMAGE_CHUNK;
+    const totalChunks = Math.max(1, Math.ceil(params.bytes.byteLength / rawChunkCap));
     const ackTimeoutMs = params.chunkAckTimeoutMs ?? this.chunkAckTimeoutMs;
     const waiters = new Map<number, OutboundChunkWaiter>();
     this.outboundChunkWaiters.set(uploadId, waiters);
@@ -1503,10 +1782,69 @@ export class RelaySessionClient {
 
             const chunkIndex = nextIndex;
             nextIndex += 1;
-            const start = chunkIndex * MAX_RAW_BYTES_PER_DM_IMAGE_CHUNK;
-            const end = Math.min(params.bytes.byteLength, start + MAX_RAW_BYTES_PER_DM_IMAGE_CHUNK);
+            const start = chunkIndex * rawChunkCap;
+            const end = Math.min(params.bytes.byteLength, start + rawChunkCap);
             const slice = params.bytes.subarray(start, end);
             const payloadBase64 = encodeBase64(slice);
+
+            const timer = setTimeout(() => {
+              waiters.delete(chunkIndex);
+              failAll(
+                new SessionClientError("command_timeout", `ChunkAck timed out for stream ${uploadId}#${chunkIndex}.`),
+              );
+            }, ackTimeoutMs);
+
+            waiters.set(chunkIndex, {
+              chunkIndex,
+              resolve: () => {
+                clearTimeout(timer);
+                waiters.delete(chunkIndex);
+                ackedCount += 1;
+                this.ackedChunks += 1;
+                pump();
+              },
+              reject: (err) => {
+                clearTimeout(timer);
+                waiters.delete(chunkIndex);
+                failAll(err);
+              },
+              timer,
+            });
+
+            if (waiters.size > this.peakUnackedChunks) {
+              this.peakUnackedChunks = waiters.size;
+            }
+
+            if (this.relayE2eeV2) {
+              this.sentChunks += 1;
+              void this.sendV2EncryptedInner({
+                kind: "dm_image_chunk",
+                request_id: uploadId,
+                chunk: {
+                  type: "chunk_frame",
+                  chunk_id: uploadId,
+                  binding_id: ticket.binding_id,
+                  binding_epoch: ticket.binding_epoch,
+                  payload_kind: "dm_image_upload",
+                  chunk_index: chunkIndex,
+                  total_chunks: totalChunks,
+                  total_bytes: params.bytes.byteLength,
+                  total_sha256: sha256Total,
+                  data_base64: payloadBase64,
+                },
+              }).catch((err) => {
+                failAll(
+                  err instanceof SessionClientError
+                    ? err
+                    : new SessionClientError(
+                        "network_error",
+                        err instanceof Error ? err.message : "Failed to send encrypted upload chunk.",
+                      ),
+                );
+              });
+              continue;
+            }
+
             const dmImageChunk = {
               type: "dm_image_chunk" as const,
               upload_id: uploadId,
@@ -1544,34 +1882,6 @@ export class RelaySessionClient {
             if (utf8ByteLength(serialized) > MAX_WS_FRAME_BYTES) {
               failAll(new SessionClientError("frame_too_large", "ChunkFrame exceeds 64 KiB WebSocket frame cap."));
               return;
-            }
-
-            const timer = setTimeout(() => {
-              waiters.delete(chunkIndex);
-              failAll(
-                new SessionClientError("command_timeout", `ChunkAck timed out for stream ${uploadId}#${chunkIndex}.`),
-              );
-            }, ackTimeoutMs);
-
-            waiters.set(chunkIndex, {
-              chunkIndex,
-              resolve: () => {
-                clearTimeout(timer);
-                waiters.delete(chunkIndex);
-                ackedCount += 1;
-                this.ackedChunks += 1;
-                pump();
-              },
-              reject: (err) => {
-                clearTimeout(timer);
-                waiters.delete(chunkIndex);
-                failAll(err);
-              },
-              timer,
-            });
-
-            if (waiters.size > this.peakUnackedChunks) {
-              this.peakUnackedChunks = waiters.size;
             }
 
             try {
@@ -1650,6 +1960,25 @@ export class RelaySessionClient {
 
     if (type === "auth_ok") {
       if (this.state === "authenticating") {
+        if (this.relayE2eeV2 && this.target.lane === "owner") {
+          if (
+            Array.isArray(msg.capabilities) &&
+            !msg.capabilities.includes(RELAY_E2EE_V2_CAPABILITY)
+          ) {
+            this.failClosedV2(
+              new RelayE2eeV2Error(
+                "protocol_downgrade_refused",
+                "Relay does not advertise relay_e2ee_v2 capability; refusing plaintext downgrade.",
+              ),
+              this.ws,
+            );
+            return;
+          }
+          if (this.ws) {
+            void this.startV2Handshake(this.ws);
+          }
+          return;
+        }
         this.reconnectAttempts = 0;
         this.setState("connected");
         this.scheduleReauth();
@@ -1676,6 +2005,7 @@ export class RelaySessionClient {
         `Relay error: ${code}`,
       );
       if (this.state === "authenticating" && this.pendingAuthReject) {
+        this.clearV2Session(`relay_error:${code}`);
         this.pendingAuthReject(new SessionClientError("auth_failed", `Relay auth error: ${code}`));
       } else {
         this.callbacks.onError?.(err);
@@ -1707,6 +2037,13 @@ export class RelaySessionClient {
       });
       const mappedCode = errKind === "binding_offline" ? "binding_offline" : "host_offline";
       const deliveryErr = new SessionClientError(mappedCode, `Relay delivery failed: ${errKind}`);
+      if (this.relayE2eeV2 && this.state === "authenticating" && this.pendingAuthReject) {
+        this.clearV2Session(mappedCode);
+        const rejectAuth = this.pendingAuthReject;
+        this.pendingAuthResolve = null;
+        this.pendingAuthReject = null;
+        rejectAuth(deliveryErr);
+      }
       for (const [id, entry] of this.pendingCommands) {
         clearTimeout(entry.timer);
         this.pendingCommands.delete(id);
@@ -1724,6 +2061,31 @@ export class RelaySessionClient {
     if (msg.lane !== "owner") return;
     const ticket = this.activeTicket;
     if (!ticket || ticket.lane !== "owner") return;
+
+    if (this.relayE2eeV2) {
+      if (type === "RelayHelloAckV2" || type === "RelayRecordV2") {
+        const currentWs = this.ws;
+        if (!currentWs) return;
+        this.enqueueV2InboundFrame(currentWs, type, text);
+        return;
+      }
+      // When Relay E2EE v2 is active, NEVER process plaintext v1 owner frames.
+      // Ignore any stale pre-handshake v1 ring-buffer replay; fail closed on post-handshake downgrade.
+      if (this.v2Session?.isEstablished) {
+        this.failClosedV2(
+          new RelayE2eeV2Error(
+            "protocol_downgrade_refused",
+            `Refused plaintext v1 owner frame "${type}" on an established Relay E2EE v2 session.`,
+          ),
+          this.ws,
+        );
+      }
+      return;
+    }
+
+    if (type === "RelayHelloAckV2" || type === "RelayRecordV2") {
+      return;
+    }
 
     if (
       typeof msg.device_id !== "string" ||
@@ -2118,6 +2480,193 @@ export class RelaySessionClient {
     }
     if (innerType === "thread_delta" || source === "delta") {
       this.callbacks.onThreadDelta?.(envelope as unknown as ThreadDelta);
+    }
+  }
+
+  private enqueueV2InboundFrame(
+    ws: RelayWebSocketLike,
+    type: "RelayHelloAckV2" | "RelayRecordV2",
+    rawText: string,
+  ): void {
+    this.v2InboundChain = this.v2InboundChain
+      .then(() => this.processV2InboundFrame(ws, type, rawText))
+      .catch(() => undefined);
+  }
+
+  private async processV2InboundFrame(
+    ws: RelayWebSocketLike,
+    type: "RelayHelloAckV2" | "RelayRecordV2",
+    rawText: string,
+  ): Promise<void> {
+    if (this.disposed || this.ws !== ws || !this.relayE2eeV2) return;
+    const cfg = this.relayE2eeV2;
+    const ticket = this.activeTicket;
+    if (!ticket || ticket.lane !== "owner") return;
+
+    try {
+      this.assertV2LiveAuthority();
+
+      if (type === "RelayHelloAckV2") {
+        const pending = this.v2PendingHandshake;
+        if (!pending) {
+          throw new RelayE2eeV2Error("invalid_wire_frame", "Unexpected RelayHelloAckV2 without pending handshake.");
+        }
+        const pqProvider = cfg.pqProvider ?? webCryptoPqProvider;
+        const session = await completeRelayServerHelloV2(
+          {
+            pendingState: pending,
+            rawServerHello: rawText,
+            pinnedHostPublicKey: cfg.pinnedHostPublicKey,
+            expectedHostFingerprintSha384: cfg.expectedHostFingerprintSha384,
+            seenServerRandoms: this.v2SeenServerRandoms,
+            nowMs: this.nowMs,
+          },
+          pqProvider,
+        );
+        if (this.ws !== ws || this.disposed) {
+          session.close("socket_replaced");
+          return;
+        }
+        this.assertV2LiveAuthority();
+        this.v2PendingHandshake = null;
+        this.v2Session = session;
+        return;
+      }
+
+      // type === "RelayRecordV2"
+      const session = this.v2Session;
+      if (!session) {
+        throw new RelayE2eeV2Error(
+          "pre_finished_record",
+          "Received RelayRecordV2 before RelayHelloAckV2 completed.",
+        );
+      }
+      const decrypted = await session.decryptRecord(rawText, {
+        authorizeBeforeDecrypt: () => this.assertV2LiveAuthority(),
+        authorizeAfterDecrypt: () => this.assertV2LiveAuthority(),
+      });
+      if (this.ws !== ws || this.disposed || this.v2Session !== session) {
+        if (decrypted.kind === "app") pqZeroBytes(decrypted.plaintextBytes);
+        return;
+      }
+
+      if (decrypted.kind === "finished") {
+        this.clearV2HandshakeTimer();
+        const clientFinished = await session.buildFinishedRecord();
+        if (this.ws !== ws || this.disposed || this.v2Session !== session) {
+          return;
+        }
+        this.assertV2LiveAuthority();
+        ws.send(clientFinished.serializedJson);
+
+        const isRekey = this.v2RekeyResolve !== null;
+        if (this.state === "authenticating") {
+          this.reconnectAttempts = 0;
+          this.setState("connected");
+          this.scheduleReauth();
+        }
+        cfg.onSessionEstablished?.({
+          sessionId: session.sessionId,
+          deviceId: ticket.device_id,
+          bindingId: ticket.binding_id,
+        });
+        if (this.sendHelloOnConnect || isRekey) {
+          try {
+            // Always request a fresh encrypted snapshot after connect, reconnect, or rekey
+            // (zero old-session ring replay).
+            this.sendHello(undefined, { requestSnapshot: true });
+          } catch {
+            // Best-effort encrypted hello after mutual Finished.
+          }
+        }
+        if (this.pendingAuthResolve) {
+          const resolveAuth = this.pendingAuthResolve;
+          this.pendingAuthResolve = null;
+          this.pendingAuthReject = null;
+          resolveAuth();
+        }
+        if (this.v2RekeyResolve) {
+          const resolveRekey = this.v2RekeyResolve;
+          this.v2RekeyResolve = null;
+          this.v2RekeyReject = null;
+          resolveRekey(session.sessionId);
+        }
+        return;
+      }
+
+      if (decrypted.kind === "chunk_part") {
+        return;
+      }
+
+      let inner: RelayV2InnerOwnerMessage;
+      try {
+        inner = decodeRelayV2InnerOwnerMessage(decrypted.plaintextBytes);
+      } finally {
+        pqZeroBytes(decrypted.plaintextBytes);
+      }
+
+      this.assertV2LiveAuthority();
+      if (this.ws !== ws || this.disposed || this.v2Session !== session) return;
+
+      switch (inner.kind) {
+        case "hello_ack": {
+          const payloadObj =
+            inner.payload && typeof inner.payload === "object" && !Array.isArray(inner.payload)
+              ? inner.payload
+              : {};
+          const helloId =
+            typeof inner.hello_id === "string" && inner.hello_id.length > 0
+              ? inner.hello_id
+              : typeof payloadObj.hello_id === "string" && payloadObj.hello_id.length > 0
+                ? payloadObj.hello_id
+                : typeof payloadObj.request_id === "string" && payloadObj.request_id.length > 0
+                  ? payloadObj.request_id
+                  : undefined;
+          this.callbacks.onHelloAck?.(payloadObj, {
+            deviceId: ticket.device_id,
+            deviceGeneration: ticket.device_generation,
+            bindingId: ticket.binding_id,
+            bindingEpoch: ticket.binding_epoch,
+            ...(helloId !== undefined ? { helloId } : {}),
+          });
+          return;
+        }
+        case "command_ack": {
+          this.handleInboundCommandAck(inner.payload);
+          return;
+        }
+        case "chunk_ack": {
+          this.handleInboundChunkAck(inner.payload);
+          return;
+        }
+        case "owner_event": {
+          const payloadObj =
+            inner.payload && typeof inner.payload === "object" && !Array.isArray(inner.payload)
+              ? inner.payload
+              : null;
+          if (!payloadObj) return;
+          if (inner.wire_type === "PendingRequestResolved") {
+            this.callbacks.onPendingRequestResolved?.(payloadObj as unknown as PendingRequestResolved);
+            return;
+          }
+          this.dispatchInboundOwnerPayload(
+            payloadObj,
+            inner.wire_type === "ThreadSnapshot" ? "snapshot" : "delta",
+          );
+          return;
+        }
+        default:
+          return;
+      }
+    } catch (err) {
+      if (err instanceof RelayE2eeV2Error && err.code === "rekey_required" && this.v2Session) {
+        const stats = this.v2Session.getStats();
+        cfg.onRekeyRequired?.({
+          sessionId: this.v2Session.sessionId,
+          reason: stats.rekeyReason ?? "session_age_exceeded",
+        });
+      }
+      this.failClosedV2(err, ws);
     }
   }
 }

@@ -184,6 +184,49 @@ export function createSupabaseFileStorage(
       }
     },
 
+    async putObjectBytes(path, bytes, contentType = "application/octet-stream") {
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const response = await fetchFn(
+        `${base}/object/${FILE_BUCKET}/${path}`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${serviceKey}`,
+            apikey: serviceKey,
+            "content-type": contentType,
+            "x-upsert": "false",
+          },
+          body: copy,
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`storage object put failed: ${response.status}`);
+      }
+    },
+
+    async getObjectBytes(path) {
+      const response = await fetchFn(
+        `${base}/object/authenticated/${FILE_BUCKET}/${path}`,
+        {
+          headers: {
+            authorization: `Bearer ${serviceKey}`,
+            apikey: serviceKey,
+            "accept-encoding": "identity",
+          },
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (response.status === 404 || response.status === 400) {
+        return null;
+      }
+      if (!response.ok) {
+        throw new Error(`storage object get failed: ${response.status}`);
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    },
+
     async signDownload(path, filename, expiresInSeconds) {
       // Storage-layer privacy boundary: never sign a download URL for an unpromoted staged path.
       if (isStagedStoragePath(path)) {

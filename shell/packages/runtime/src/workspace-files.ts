@@ -248,6 +248,7 @@ export function fileVersionCommitCommand(input: {
   readonly fileId: string;
   readonly versionId: string;
   readonly sha256?: string | null;
+  readonly plaintextBytesB64?: string;
 }): Record<string, unknown> {
   if (!isWorkspaceFileUuid(input.fileId)) {
     throw new Error("file_version_commit requires a valid file_id UUID.");
@@ -264,6 +265,7 @@ export function fileVersionCommitCommand(input: {
     file_id: input.fileId.toLowerCase(),
     version_id: input.versionId.toLowerCase(),
     ...(sha !== null ? { sha256: sha } : {}),
+    ...(input.plaintextBytesB64 !== undefined ? { plaintext_bytes_b64: input.plaintextBytesB64 } : {}),
   };
 }
 

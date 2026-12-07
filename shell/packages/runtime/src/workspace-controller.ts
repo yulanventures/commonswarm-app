@@ -2015,13 +2015,23 @@ export class WorkspaceController {
       if (!pinned.isCurrent(workspaceId)) {
         throw new StaleContextError("Download cancelled because account or workspace changed.");
       }
+      const contentWarning = asString(res.content_warning, FILE_CONTENT_WARNING);
+      if (
+        res.download_mode === "encrypted_v2_decrypted" ||
+        (res.download_path === null && typeof res.content_b64 === "string")
+      ) {
+        const bytes = decodeRuntimeBase64Bounded(res.content_b64, CHAT_ATTACHMENT_MAX_BYTES);
+        const blob = new Blob([bytes], {
+          type: asString(res.content_type, "application/octet-stream"),
+        });
+        throw new EncryptedV2DownloadBlobFallback(blob, contentWarning);
+      }
       const downloadPath = typeof res.download_path === "string" ? res.download_path : "";
       resolveSafeStorageUrl("https://storage.local", downloadPath);
       const resolvedUrl = this.connection.resolveStorageUrl(downloadPath);
       if (!resolvedUrl) {
         throw new Error("This transport does not expose direct storage URL resolution.");
       }
-      const contentWarning = asString(res.content_warning, FILE_CONTENT_WARNING);
       const ttlSeconds =
         typeof res.download_url_expires_in_seconds === "number" &&
         Number.isFinite(res.download_url_expires_in_seconds) &&
@@ -2066,7 +2076,14 @@ export class WorkspaceController {
     signal?: AbortSignal,
   ): Promise<AttachmentMediaResult> {
     if (this.connection.supportsStorageUrlResolution()) {
-      return await this.resolveAttachmentDownloadUrl(input, signal);
+      try {
+        return await this.resolveAttachmentDownloadUrl(input, signal);
+      } catch (error) {
+        if (error instanceof EncryptedV2DownloadBlobFallback) {
+          return { blob: error.blob, contentWarning: error.contentWarning };
+        }
+        throw error;
+      }
     }
     return await this.loadAttachmentBlob(input, signal);
   }
@@ -2106,9 +2123,19 @@ export class WorkspaceController {
       if (!pinned.isCurrent(workspaceId)) {
         throw new StaleContextError("Download cancelled because account or workspace changed.");
       }
+      const contentWarning = asString(res.content_warning, FILE_CONTENT_WARNING);
+      if (
+        res.download_mode === "encrypted_v2_decrypted" ||
+        (res.download_path === null && typeof res.content_b64 === "string")
+      ) {
+        const bytes = decodeRuntimeBase64Bounded(res.content_b64, CHAT_ATTACHMENT_MAX_BYTES);
+        const blob = new Blob([bytes], {
+          type: asString(res.content_type, "application/octet-stream"),
+        });
+        return { blob, contentWarning };
+      }
       const downloadPath = typeof res.download_path === "string" ? res.download_path : "";
       resolveSafeStorageUrl("https://storage.local", downloadPath);
-      const contentWarning = asString(res.content_warning, FILE_CONTENT_WARNING);
       const blob = await this.connection.downloadStorageBytes(
         pinned,
         { workspaceId, downloadPath, maxBytes: CHAT_ATTACHMENT_MAX_BYTES },
@@ -3529,11 +3556,14 @@ export class WorkspaceController {
       });
       if (!pinned.isCurrent(workspaceId)) return { status: "cancelled" };
 
+      const isEncryptedV2Upload = created.upload_mode === "encrypted_v2";
       const uploadPath = typeof created.upload_path === "string" ? created.upload_path : "";
-      try {
-        resolveSafeStorageUrl("https://storage.local", uploadPath);
-      } catch {
-        return { status: "refused", message: `Could not start upload for ${validated.name}.` };
+      if (!isEncryptedV2Upload) {
+        try {
+          resolveSafeStorageUrl("https://storage.local", uploadPath);
+        } catch {
+          return { status: "refused", message: `Could not start upload for ${validated.name}.` };
+        }
       }
       // Uploading a new version of an existing name reuses the existing server file_id.
       const serverFileId =
@@ -3548,22 +3578,24 @@ export class WorkspaceController {
         return { status: "refused", message: `Could not start upload for ${validated.name}.` };
       }
 
-      options.onProgress?.(`Uploading ${validated.name}…`);
-      const putRes = await this.connection.uploadStorageBytes(pinned, {
-        workspaceId,
-        uploadPath,
-        contentType: validated.contentType,
-        body: file,
-      });
-      if (!pinned.isCurrent(workspaceId)) return { status: "cancelled" };
-      if (!putRes.ok) {
-        return {
-          status: "refused",
-          message:
-            putRes.status === 413
-              ? `${validated.name} is larger than the ${CHAT_ATTACHMENT_MAX_BYTES / 1024 / 1024} MB file limit.`
-              : "File upload failed.",
-        };
+      if (!isEncryptedV2Upload) {
+        options.onProgress?.(`Uploading ${validated.name}…`);
+        const putRes = await this.connection.uploadStorageBytes(pinned, {
+          workspaceId,
+          uploadPath,
+          contentType: validated.contentType,
+          body: file,
+        });
+        if (!pinned.isCurrent(workspaceId)) return { status: "cancelled" };
+        if (!putRes.ok) {
+          return {
+            status: "refused",
+            message:
+              putRes.status === 413
+                ? `${validated.name} is larger than the ${CHAT_ATTACHMENT_MAX_BYTES / 1024 / 1024} MB file limit.`
+                : "File upload failed.",
+          };
+        }
       }
 
       const buffer = await file.arrayBuffer();
@@ -3571,6 +3603,9 @@ export class WorkspaceController {
       const digest = await globalThis.crypto.subtle.digest("SHA-256", buffer);
       if (!pinned.isCurrent(workspaceId)) return { status: "cancelled" };
       const sha256 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      const plaintextBytesB64 = isEncryptedV2Upload
+        ? encodeRuntimeBytesBase64(new Uint8Array(buffer))
+        : undefined;
 
       options.onProgress?.(`Finishing ${validated.name}…`);
       const committed = await this.connection.command<Record<string, unknown>>(pinned, {
@@ -3580,6 +3615,7 @@ export class WorkspaceController {
           fileId: serverFileId,
           versionId: serverVersionId,
           sha256,
+          ...(plaintextBytesB64 !== undefined ? { plaintextBytesB64 } : {}),
         }),
       });
       if (!pinned.isCurrent(workspaceId)) return { status: "cancelled" };
@@ -3680,4 +3716,48 @@ export class WorkspaceController {
     this.unsubConnection();
     this.listeners.clear();
   }
+}
+
+class EncryptedV2DownloadBlobFallback extends Error {
+  constructor(
+    readonly blob: Blob,
+    readonly contentWarning: string,
+  ) {
+    super("v2 encrypted file download returned decrypted blob");
+  }
+}
+
+const RUNTIME_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function encodeRuntimeBytesBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    bin += String.fromCharCode(...slice);
+  }
+  return btoa(bin);
+}
+
+function decodeRuntimeBase64Bounded(input: unknown, maxBytes: number): Uint8Array<ArrayBuffer> {
+  if (typeof input !== "string") {
+    throw new Error("Encrypted v2 download response is missing content_b64.");
+  }
+  const maxEncodedLen = Math.ceil(maxBytes / 3) * 4;
+  if (
+    input.length > maxEncodedLen ||
+    input.length % 4 !== 0 ||
+    !RUNTIME_BASE64_RE.test(input)
+  ) {
+    throw new Error("Encrypted v2 download response carried malformed content_b64.");
+  }
+  const bin = atob(input);
+  if (bin.length > maxBytes) {
+    throw new Error("Encrypted v2 download exceeded the maximum file size.");
+  }
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
 }

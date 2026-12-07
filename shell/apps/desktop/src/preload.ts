@@ -11,6 +11,10 @@ import type {
   ShellAuthProvider,
   ShellSignInPurpose,
 } from "../../../packages/contracts/src/index.ts";
+import type {
+  McpConnectorView,
+  McpToolGrantMode,
+} from "../../../packages/upstream-orchestration/src/index.ts";
 import { DESKTOP_EVENT_CHANNELS, DESKTOP_IPC_CHANNELS } from "./constants.ts";
 import type {
   DesktopAuthStateSnapshot,
@@ -133,6 +137,75 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
     provider: string;
     cwd?: string;
   }): Promise<DesktopIpcResult<LaunchNativeLocalAgentResult>>;
+  mcpListConnectors(input: {
+    context: DesktopAuthoritativeClaim;
+  }): Promise<DesktopIpcResult<{ readonly connectors: readonly McpConnectorView[] }>>;
+  mcpUpsertRemote(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId?: string;
+    name: string;
+    label?: string;
+    endpointUrl: string;
+    issuer: string;
+    resource?: string;
+    scopes?: readonly string[];
+    presetId?: string;
+  }): Promise<DesktopIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpUpsertStdio(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId?: string;
+    name: string;
+    label?: string;
+    executablePath: string;
+    executableSha256?: string;
+    argv: readonly string[];
+    cwd: string;
+    env?: Readonly<Record<string, string>>;
+  }): Promise<DesktopIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpSetEnabled(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId: string;
+    enabled: boolean;
+  }): Promise<DesktopIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpRemoveConnector(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId: string;
+  }): Promise<DesktopIpcResult<{ readonly removed: boolean }>>;
+  mcpSetToolGrant(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId: string;
+    toolName: string;
+    mode: McpToolGrantMode;
+  }): Promise<DesktopIpcResult<{ readonly connector: McpConnectorView }>>;
+  mcpApproveToolCall(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId: string;
+    toolName: string;
+    arguments: Record<string, unknown>;
+    ttlMs?: number;
+  }): Promise<DesktopIpcResult<{ readonly approvalId: string; readonly expiresAtMs: number }>>;
+  mcpStartSignIn(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId: string;
+    authorizationEndpoint?: string;
+    tokenEndpoint?: string;
+    clientId?: string;
+    scopes?: readonly string[];
+  }): Promise<DesktopIpcResult<{
+    readonly started: true;
+    readonly connectorId: string;
+    readonly connectorLabel: string;
+    readonly issuer: string;
+    readonly resource: string;
+    readonly scopes: readonly string[];
+    readonly redirectUri: string;
+    readonly stateExpiresAtMs: number;
+    readonly launchTarget: "system_browser";
+  }>>;
+  mcpRevokeSignIn(input: {
+    context: DesktopAuthoritativeClaim;
+    connectorId: string;
+  }): Promise<DesktopIpcResult<{ readonly revoked: boolean; readonly connector: McpConnectorView | null }>>;
   getPrefs(): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   setPrefs(patch: Partial<DesktopUiPrefs>): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
@@ -224,6 +297,42 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     launchNativeAgent: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT, input) as Promise<
         DesktopIpcResult<LaunchNativeLocalAgentResult>
+      >,
+    mcpListConnectors: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_LIST_CONNECTORS, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpListConnectors"]
+      >,
+    mcpUpsertRemote: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_UPSERT_REMOTE, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpUpsertRemote"]
+      >,
+    mcpUpsertStdio: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_UPSERT_STDIO, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpUpsertStdio"]
+      >,
+    mcpSetEnabled: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_SET_ENABLED, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpSetEnabled"]
+      >,
+    mcpRemoveConnector: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_REMOVE_CONNECTOR, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpRemoveConnector"]
+      >,
+    mcpSetToolGrant: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_SET_TOOL_GRANT, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpSetToolGrant"]
+      >,
+    mcpApproveToolCall: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_APPROVE_TOOL_CALL, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpApproveToolCall"]
+      >,
+    mcpStartSignIn: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_START_SIGN_IN, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpStartSignIn"]
+      >,
+    mcpRevokeSignIn: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_REVOKE_SIGN_IN, input) as ReturnType<
+        CommonSwarmDesktopBridge["mcpRevokeSignIn"]
       >,
     getPrefs: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_GET) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     setPrefs: (patch) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_SET, patch) as Promise<DesktopIpcResult<DesktopUiPrefs>>,

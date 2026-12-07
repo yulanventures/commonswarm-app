@@ -1287,6 +1287,30 @@ export async function signHostDeviceAttestationV2(params: {
   }
 }
 
+export function createHostHybridSignerV2(params: {
+  readonly identity: Pick<HostDeviceIdentity, "identityPrivEd25519Jwk">;
+  readonly pqV2: Pick<HostDeviceIdentityPqV2, "identityKeyId" | "identityPrivMlDsa65">;
+}): {
+  readonly deviceKeyId: string;
+  readonly signClassical: (message: Uint8Array) => Uint8Array;
+  readonly mlDsa65SecretKey: Uint8Array<ArrayBuffer>;
+  readonly destroy: () => void;
+} {
+  const edPriv = createPrivateKey({ key: params.identity.identityPrivEd25519Jwk, format: "jwk" });
+  const dsaPriv = pqDecodeBase64Url(params.pqV2.identityPrivMlDsa65, {
+    exactBytes: PQ_ML_DSA_65_SECRET_KEY_BYTES,
+    fieldName: "identityPrivMlDsa65",
+  });
+  return {
+    deviceKeyId: params.pqV2.identityKeyId,
+    signClassical: (msg: Uint8Array) => new Uint8Array(sign(null, msg, edPriv)),
+    mlDsa65SecretKey: dsaPriv,
+    destroy: () => {
+      pqZeroBytes(dsaPriv);
+    },
+  };
+}
+
 export interface HybridControlKeyPairV2 extends OwnerControlKeyPair {
   readonly role: "owner" | "delegated";
   readonly suite: PqSigSuiteV2;

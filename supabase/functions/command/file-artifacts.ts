@@ -35,6 +35,21 @@ import {
   parseOptionalChannelTarget,
   planFileVersionWindow,
 } from "../_shared/protocol.js";
+import {
+  computeFileNameBlindIndexV2,
+  decryptFileDerivativeObjectForCommandV2,
+  decryptFileNameForCommandV2,
+  encryptFileDerivativeObjectV2,
+  fileV2ChunkStoragePath,
+  isFamilyV2WriteActive,
+  maybePrepareFileCreateV2,
+  resolveCommandEdgeCloudEncryptionRuntime,
+  type CommandEdgeCloudEncryptionRuntime,
+} from "./cloud-encryption-v2.ts";
+import type {
+  CloudFileManifestV2,
+  CloudFileObjectKindV2,
+} from "../_shared/cloud-record-v2.ts";
 
 type Sql = postgres.TransactionSql<Record<string, unknown>>;
 
@@ -255,12 +270,20 @@ export interface FileVersionCommitCommand {
   file_id: string;
   version_id: string;
   sha256: string | null;
+  /** Optional base64-encoded file bytes for dark v2 encrypted ingest (never stored plaintext). */
+  plaintext_bytes_b64?: string | null;
+  /** Optional base64-encoded preview derivative bytes (encrypted under its own per-object DEK). */
+  preview_bytes_b64?: string | null;
+  /** Optional extracted text derivative (encrypted under its own per-object DEK). */
+  extracted_text?: string | null;
 }
 
 export interface FileDownloadUrlCommand {
   kind: typeof FILE_DOWNLOAD_URL_KIND;
   file_id: string;
   version_n: number | null;
+  /** Optional object kind for v2 encrypted files/derivatives ("original" | "preview" | "extracted_text"). */
+  object_kind?: CloudFileObjectKindV2 | null;
 }
 
 export interface FileTombstoneCommand {
@@ -369,15 +392,27 @@ export function validateFileCommand(
   }
   if (cmd.kind === FILE_VERSION_COMMIT_KIND) {
     const sha = Object.hasOwn(cmd, "sha256") ? cmd.sha256 : null;
+    const hasPlaintextB64 = Object.hasOwn(cmd, "plaintext_bytes_b64");
+    const hasPreviewB64 = Object.hasOwn(cmd, "preview_bytes_b64");
+    const hasExtractedText = Object.hasOwn(cmd, "extracted_text");
+    const plaintextB64 = hasPlaintextB64 ? cmd.plaintext_bytes_b64 : undefined;
+    const previewB64 = hasPreviewB64 ? cmd.preview_bytes_b64 : undefined;
+    const extractedText = hasExtractedText ? cmd.extracted_text : undefined;
     const valid = exactKeys(cmd, [
       "kind",
       "file_id",
       "version_id",
       ...(Object.hasOwn(cmd, "sha256") ? ["sha256"] : []),
+      ...(hasPlaintextB64 ? ["plaintext_bytes_b64"] : []),
+      ...(hasPreviewB64 ? ["preview_bytes_b64"] : []),
+      ...(hasExtractedText ? ["extracted_text"] : []),
     ]) &&
       typeof cmd.file_id === "string" && UUID_RE.test(cmd.file_id) &&
       typeof cmd.version_id === "string" && UUID_RE.test(cmd.version_id) &&
-      (sha === null || (typeof sha === "string" && SHA256_RE.test(sha)));
+      (sha === null || (typeof sha === "string" && SHA256_RE.test(sha))) &&
+      (!hasPlaintextB64 || plaintextB64 === null || typeof plaintextB64 === "string") &&
+      (!hasPreviewB64 || previewB64 === null || typeof previewB64 === "string") &&
+      (!hasExtractedText || extractedText === null || typeof extractedText === "string");
     if (!valid) {
       return {
         ok: false,
@@ -392,20 +427,29 @@ export function validateFileCommand(
         file_id: (cmd.file_id as string).toLowerCase(),
         version_id: (cmd.version_id as string).toLowerCase(),
         sha256: sha as string | null,
+        ...(hasPlaintextB64 ? { plaintext_bytes_b64: plaintextB64 as string | null } : {}),
+        ...(hasPreviewB64 ? { preview_bytes_b64: previewB64 as string | null } : {}),
+        ...(hasExtractedText ? { extracted_text: extractedText as string | null } : {}),
       },
     };
   }
   if (cmd.kind === FILE_DOWNLOAD_URL_KIND) {
     const version = Object.hasOwn(cmd, "version_n") ? cmd.version_n : null;
+    const hasObjectKind = Object.hasOwn(cmd, "object_kind");
+    const objectKind = hasObjectKind ? cmd.object_kind : undefined;
+    const validObjectKind = !hasObjectKind || objectKind === null ||
+      objectKind === "original" || objectKind === "preview" || objectKind === "extracted_text";
     const valid = exactKeys(cmd, [
       "kind",
       "file_id",
       ...(Object.hasOwn(cmd, "version_n") ? ["version_n"] : []),
+      ...(hasObjectKind ? ["object_kind"] : []),
     ]) &&
       typeof cmd.file_id === "string" && UUID_RE.test(cmd.file_id) &&
       (version === null ||
         (typeof version === "number" && Number.isInteger(version) &&
-          version >= 1));
+          version >= 1)) &&
+      validObjectKind;
     if (!valid) {
       return {
         ok: false,
@@ -419,6 +463,7 @@ export function validateFileCommand(
         kind: FILE_DOWNLOAD_URL_KIND,
         file_id: (cmd.file_id as string).toLowerCase(),
         version_n: version as number | null,
+        ...(hasObjectKind ? { object_kind: objectKind as CloudFileObjectKindV2 | null } : {}),
       },
     };
   }
@@ -732,6 +777,61 @@ export interface FileStorage {
    * path that was never written, and the drain still has to retire it.
    */
   removeObjects(paths: readonly string[]): Promise<void>;
+  /** Optional v2 encrypted object storage write (upsert OFF for immutable ciphertext chunks). */
+  putObjectBytes?(path: string, bytes: Uint8Array, contentType?: string): Promise<void>;
+  /** Optional v2 encrypted object storage read (returns null when absent). */
+  getObjectBytes?(path: string): Promise<Uint8Array | null>;
+}
+
+const BASE64_STD_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeStrictBase64Bounded(input: string, maxBytes: number): Uint8Array<ArrayBuffer> | null {
+  if (input.length === 0) return new Uint8Array(new ArrayBuffer(0));
+  if (input.length % 4 !== 0 || !BASE64_STD_RE.test(input)) return null;
+  const maxEncodedLen = Math.ceil(maxBytes / 3) * 4;
+  if (input.length > maxEncodedLen) return null;
+  try {
+    const bin = atob(input);
+    if (bin.length > maxBytes) return null;
+    const out = new Uint8Array(new ArrayBuffer(bin.length));
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function encodeStandardBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    bin += String.fromCharCode(...slice);
+  }
+  return btoa(bin);
+}
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  copy.set(bytes);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", copy);
+  const arr = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < arr.length; i += 1) {
+    hex += arr[i]!.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function resolveDefaultFileEncRuntime(
+  override?: CommandEdgeCloudEncryptionRuntime,
+): CommandEdgeCloudEncryptionRuntime {
+  if (override !== undefined) return override;
+  return resolveCommandEdgeCloudEncryptionRuntime((name) =>
+    typeof Deno !== "undefined" ? Deno.env.get(name) : undefined
+  );
 }
 
 export type VerifiedStorageObject =
@@ -762,6 +862,7 @@ export async function fileVersionCreate(
   cmd: FileVersionCreateCommand,
   storage: FileStorage,
   ledgerRecheck: LedgerRecheck,
+  cloudEncRuntime?: CommandEdgeCloudEncryptionRuntime,
 ): Promise<FileOutcome<Record<string, unknown>>> {
   if (cmd.declared_size_bytes > FILE_MAX_VERSION_BYTES) {
     const mb = Math.round(cmd.declared_size_bytes / 1024 / 1024);
@@ -909,6 +1010,12 @@ export async function fileVersionCreate(
     );
   }
 
+  const fileEncRuntime = resolveDefaultFileEncRuntime(cloudEncRuntime);
+  const filesV2Active = await isFamilyV2WriteActive(fileEncRuntime, tx, workspaceId, "files");
+  const nameBlindIndexLookup = filesV2Active
+    ? await computeFileNameBlindIndexV2(fileEncRuntime, tx, workspaceId, cmd.name)
+    : null;
+
   const existing = await tx<
     {
       file_id: string;
@@ -942,7 +1049,10 @@ export async function fileVersionCreate(
       ) AS in_flight_version_count
     FROM swarm.files AS f
     WHERE f.workspace_id = ${workspaceId}::uuid
-      AND lower(f.name) = lower(${cmd.name})
+      AND (
+        lower(f.name) = lower(${cmd.name})
+        OR (${nameBlindIndexLookup}::text IS NOT NULL AND f.name_blind_index_v2 = ${nameBlindIndexLookup}::text)
+      )
       -- A purged file (tombstone window ended, bytes claimed) releases its
       -- name; the row itself stays for audit. Item 6 of the S2 verify round.
       AND f.purged_at IS NULL
@@ -1078,12 +1188,26 @@ export async function fileVersionCreate(
   const storagePath = `${workspaceId}/${fileId}/${versionN}`;
 
   if (file === undefined) {
+    const preparedFileV2 = await maybePrepareFileCreateV2(
+      fileEncRuntime,
+      tx,
+      workspaceId,
+      fileId,
+      { name: cmd.name, computeBlindIndex: true },
+    );
     await tx`
       INSERT INTO swarm.files (
-        file_id, workspace_id, channel_id, name, created_by_kind, created_by
+        file_id, workspace_id, channel_id, name, created_by_kind, created_by,
+        name_blind_index_v2, content_encryption_version, content_data_revision, content_ciphertext_v2
       ) VALUES (
-        ${fileId}::uuid, ${workspaceId}::uuid, ${targetChannelId}::uuid, ${cmd.name},
-        ${actor.kind}, ${actor.id}::uuid
+        ${fileId}::uuid, ${workspaceId}::uuid, ${targetChannelId}::uuid, ${preparedFileV2.name},
+        ${actor.kind}, ${actor.id}::uuid,
+        ${preparedFileV2.nameBlindIndexV2},
+        ${preparedFileV2.contentEncryptionVersion}::smallint,
+        ${preparedFileV2.contentDataRevision}::bigint,
+        ${preparedFileV2.contentCiphertextV2
+          ? tx.json(preparedFileV2.contentCiphertextV2 as unknown as postgres.JSONValue)
+          : null}::jsonb
       )
     `;
   }
@@ -1091,6 +1215,45 @@ export async function fileVersionCreate(
    * released with this transaction, and current_version does not move until
    * commit, so the create-time check alone cannot decide a race between two
    * writers who both read the same version. Commit re-checks this value. */
+  if (filesV2Active) {
+    const pendingManifestV2 = {
+      v: 2,
+      state: "pending_upload",
+      encrypted_object_prefix: storagePath,
+    };
+    await tx`
+      INSERT INTO swarm.file_versions (
+        version_id, file_id, workspace_id, version_n, state,
+        size_bytes, content_type, storage_path, uploaded_by_kind, uploaded_by,
+        if_version, content_encryption_version, content_data_revision, content_manifest_v2
+      ) VALUES (
+        ${cmd.version_id}::uuid, ${fileId}::uuid, ${workspaceId}::uuid,
+        ${versionN}, 'pending', ${cmd.declared_size_bytes}, ${cmd.content_type},
+        ${storagePath}, ${actor.kind}, ${actor.id}::uuid,
+        ${cmd.if_version}, 2::smallint, 1::bigint,
+        ${tx.json(pendingManifestV2 as unknown as postgres.JSONValue)}::jsonb
+      )
+    `;
+    return {
+      ok: true,
+      auditChannelId: targetChannelId,
+      body: {
+        file_id: fileId,
+        version_id: cmd.version_id,
+        version_n: versionN,
+        name: cmd.name,
+        ...artifactScopeProvenance(targetChannelId, targetChannelSlug),
+        content_encryption_version: 2,
+        upload_mode: "encrypted_v2",
+        upload_path: null,
+        upload_token: null,
+        upload_expires_in_seconds: 7200,
+        commit_deadline_note:
+          "Submit file bytes (and optional preview/extracted_text derivatives) via file_version_commit; direct raw storage upload is disabled when workspace v2 encryption is active.",
+      },
+    };
+  }
+
   await tx`
     INSERT INTO swarm.file_versions (
       version_id, file_id, workspace_id, version_n, state,
@@ -1131,6 +1294,7 @@ export async function fileVersionCommit(
   cmd: FileVersionCommitCommand,
   storage: FileStorage,
   ledgerRecheck: LedgerRecheck,
+  cloudEncRuntime?: CommandEdgeCloudEncryptionRuntime,
 ): Promise<FileOutcome<Record<string, unknown>>> {
   // Peek immutable scope (`files_fixed_scope` forbids mutating `channel_id`) BEFORE
   // taking any row lock on `swarm.files`, so Section 3.3 lock order holds strictly:
@@ -1265,12 +1429,20 @@ export async function fileVersionCommit(
       name: string;
       if_version: number | null;
       current_version: number;
+      content_encryption_version: number;
+      file_enc_version: number;
+      file_data_revision: string | number;
+      file_ciphertext_v2: Record<string, unknown> | null;
     }[]
   >`
     SELECT
       v.version_id, v.version_n, v.state, v.size_bytes::text,
       v.storage_path, v.uploaded_by, v.uploaded_by_kind, f.name,
-      v.if_version, f.current_version
+      v.if_version, f.current_version,
+      v.content_encryption_version,
+      f.content_encryption_version AS file_enc_version,
+      f.content_data_revision AS file_data_revision,
+      f.content_ciphertext_v2 AS file_ciphertext_v2
     FROM swarm.file_versions AS v
     JOIN swarm.files AS f
       ON f.file_id = v.file_id AND f.workspace_id = v.workspace_id
@@ -1359,6 +1531,295 @@ export async function fileVersionCommit(
       );
     }
   }
+
+  // Dark v2 encrypted file upload + derivative commit path: never reads or stores
+  // plaintext bytes in object storage; encrypts original + optional preview/extracted_text
+  // via encryptFileDerivativeObjectV2 and persists authenticated manifests on file_versions.
+  if (Number(version.content_encryption_version) === 2) {
+    const fileEncRuntime = resolveDefaultFileEncRuntime(cloudEncRuntime);
+    if (!fileEncRuntime.writeV2Enabled || !fileEncRuntime.kekProvider) {
+      return refuse(
+        503,
+        "encrypted_v2_write_unavailable",
+        "workspace v2 encrypted file commit requires active v2 write configuration and cloud KEK",
+        "v2 write unavailable",
+        undefined,
+        targetChannelId,
+      );
+    }
+    if (!storage.putObjectBytes) {
+      return refuse(
+        503,
+        "encrypted_v2_storage_unavailable",
+        "object storage adapter does not support v2 encrypted chunk writes",
+        "v2 storage unavailable",
+        undefined,
+        targetChannelId,
+      );
+    }
+    if (typeof cmd.plaintext_bytes_b64 !== "string") {
+      return refuse(
+        400,
+        "encrypted_v2_bytes_required",
+        "v2 encrypted file commit requires plaintext_bytes_b64; direct raw storage upload is disabled",
+        "missing v2 bytes",
+        undefined,
+        targetChannelId,
+      );
+    }
+    const plaintextBytes = decodeStrictBase64Bounded(cmd.plaintext_bytes_b64, FILE_MAX_VERSION_BYTES);
+    if (plaintextBytes === null) {
+      return refuse(
+        400,
+        "invalid_encrypted_v2_payload",
+        "plaintext_bytes_b64 is malformed or exceeds the per-file size limit",
+        "invalid v2 payload",
+        undefined,
+        targetChannelId,
+      );
+    }
+    const measuredV2 = plaintextBytes.byteLength;
+    if (measuredV2 > Number(version.size_bytes)) {
+      return refuse(
+        409,
+        "file_size_exceeds_declaration",
+        `the uploaded object is ${measuredV2} bytes; the version declared ${version.size_bytes} - the declaration gated the quota, so the larger object is refused`,
+        "measured size over declaration",
+        undefined,
+        targetChannelId,
+      );
+    }
+    const verifiedSha256 = await sha256HexBytes(plaintextBytes);
+    if (cmd.sha256 !== null && cmd.sha256 !== verifiedSha256) {
+      return refuse(
+        409,
+        "file_sha256_mismatch",
+        "declared sha256 does not match uploaded bytes",
+        "sha256 mismatch",
+        undefined,
+        targetChannelId,
+      );
+    }
+    let previewBytes: Uint8Array<ArrayBuffer> | null = null;
+    if (typeof cmd.preview_bytes_b64 === "string") {
+      previewBytes = decodeStrictBase64Bounded(cmd.preview_bytes_b64, FILE_MAX_VERSION_BYTES);
+      if (previewBytes === null) {
+        return refuse(
+          400,
+          "invalid_encrypted_v2_payload",
+          "preview_bytes_b64 is malformed or exceeds the per-file size limit",
+          "invalid v2 preview payload",
+          undefined,
+          targetChannelId,
+        );
+      }
+    }
+    let extractedTextBytes: Uint8Array<ArrayBuffer> | null = null;
+    if (typeof cmd.extracted_text === "string") {
+      const encoded = new TextEncoder().encode(cmd.extracted_text);
+      if (encoded.byteLength > FILE_MAX_VERSION_BYTES) {
+        return refuse(
+          413,
+          "file_too_large",
+          "extracted_text derivative exceeds the per-file size limit",
+          "extracted text too large",
+          undefined,
+          targetChannelId,
+        );
+      }
+      extractedTextBytes = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+      extractedTextBytes.set(encoded);
+    }
+
+    const resolvedFileName = Number(version.file_enc_version) === 2
+      ? await decryptFileNameForCommandV2({
+        runtime: fileEncRuntime,
+        tx,
+        workspaceId,
+        fileId: cmd.file_id,
+        dataRevision: version.file_data_revision,
+        contentCiphertextV2: version.file_ciphertext_v2,
+      })
+      : version.name;
+
+    const liveVersions = await tx<{ version_n: number }[]>`
+      SELECT version_n FROM swarm.file_versions
+      WHERE file_id = ${cmd.file_id}::uuid
+        AND workspace_id = ${workspaceId}::uuid
+        AND state = 'live'
+      ORDER BY version_n ASC
+    `;
+    const windowPlan = planFileVersionWindow(resolvedFileName, liveVersions.length, 0);
+    const liveAfterPlannedRetirement = liveVersions.length - windowPlan.retireOnCommitCount;
+    if (liveAfterPlannedRetirement >= FILE_MAX_VERSIONS_PER_NAME) {
+      return refuse(
+        409,
+        "file_version_cap",
+        windowPlan.brainTopic
+          ? "the oldest live topic version could not be retired; nothing was committed"
+          : `this name already has ${FILE_MAX_VERSIONS_PER_NAME} live versions; the commit is refused`,
+        "per-name version cap at commit",
+        resolvedFileName,
+        targetChannelId,
+      );
+    }
+
+    const originalEnc = await encryptFileDerivativeObjectV2({
+      runtime: fileEncRuntime,
+      tx,
+      identity: {
+        workspace_id: workspaceId,
+        file_id: cmd.file_id,
+        version_id: cmd.version_id,
+        object_kind: "original",
+      },
+      plaintextBytes,
+      filename: resolvedFileName,
+    });
+    const derivedManifests: Record<string, CloudFileManifestV2> = {};
+    const chunkWrites: Array<{ path: string; bytes: Uint8Array }> = [];
+    for (let i = 0; i < originalEnc.encryptedChunks.length; i += 1) {
+      chunkWrites.push({
+        path: fileV2ChunkStoragePath(version.storage_path, "original", i),
+        bytes: originalEnc.encryptedChunks[i]!,
+      });
+    }
+    if (previewBytes !== null) {
+      const previewEnc = await encryptFileDerivativeObjectV2({
+        runtime: fileEncRuntime,
+        tx,
+        identity: {
+          workspace_id: workspaceId,
+          file_id: cmd.file_id,
+          version_id: cmd.version_id,
+          object_kind: "preview",
+        },
+        plaintextBytes: previewBytes,
+      });
+      derivedManifests.preview = previewEnc.manifest;
+      for (let i = 0; i < previewEnc.encryptedChunks.length; i += 1) {
+        chunkWrites.push({
+          path: fileV2ChunkStoragePath(version.storage_path, "preview", i),
+          bytes: previewEnc.encryptedChunks[i]!,
+        });
+      }
+    }
+    if (extractedTextBytes !== null) {
+      const extractedEnc = await encryptFileDerivativeObjectV2({
+        runtime: fileEncRuntime,
+        tx,
+        identity: {
+          workspace_id: workspaceId,
+          file_id: cmd.file_id,
+          version_id: cmd.version_id,
+          object_kind: "extracted_text",
+        },
+        plaintextBytes: extractedTextBytes,
+      });
+      derivedManifests.extracted_text = extractedEnc.manifest;
+      for (let i = 0; i < extractedEnc.encryptedChunks.length; i += 1) {
+        chunkWrites.push({
+          path: fileV2ChunkStoragePath(version.storage_path, "extracted_text", i),
+          bytes: extractedEnc.encryptedChunks[i]!,
+        });
+      }
+    }
+
+    const writtenChunkPaths: string[] = [];
+    try {
+      for (const cw of chunkWrites) {
+        await storage.putObjectBytes(cw.path, cw.bytes, "application/octet-stream");
+        writtenChunkPaths.push(cw.path);
+      }
+      const hasDerived = Object.keys(derivedManifests).length > 0;
+      const committed = await tx<{ version_id: string }[]>`
+        UPDATE swarm.file_versions
+        SET state = 'live',
+            size_bytes = ${measuredV2},
+            sha256 = ${verifiedSha256},
+            committed_at = statement_timestamp(),
+            content_encryption_version = 2::smallint,
+            content_data_revision = content_data_revision + 1,
+            content_manifest_v2 = ${tx.json(originalEnc.manifest as unknown as postgres.JSONValue)}::jsonb,
+            derived_ciphertext_v2 = ${hasDerived
+              ? tx.json(derivedManifests as unknown as postgres.JSONValue)
+              : null}::jsonb
+        WHERE version_id = ${cmd.version_id}::uuid
+          AND file_id = ${cmd.file_id}::uuid
+          AND workspace_id = ${workspaceId}::uuid
+          AND state = 'pending'
+          AND uploaded_by = ${actor.id}::uuid
+          AND uploaded_by_kind = ${actor.kind}
+        RETURNING version_id
+      `;
+      if (committed.length === 0) {
+        if (writtenChunkPaths.length > 0) {
+          await storage.removeObjects(writtenChunkPaths).catch(() => {});
+        }
+        return refuse(
+          409,
+          "file_commit_conflict",
+          "the commit predicate no longer matches this version; nothing was changed",
+          "commit predicate mismatch",
+          resolvedFileName,
+          targetChannelId,
+        );
+      }
+      let retiredVersionNumbers: number[] = [];
+      if (windowPlan.brainTopic && windowPlan.retireOnCommitCount > 0) {
+        const retired = await tx<{ version_n: number }[]>`
+          UPDATE swarm.file_versions
+          SET state = 'retired', retired_at = statement_timestamp()
+          WHERE version_id IN (
+            SELECT version_id
+            FROM swarm.file_versions
+            WHERE file_id = ${cmd.file_id}::uuid
+              AND workspace_id = ${workspaceId}::uuid
+              AND state = 'live'
+            ORDER BY version_n ASC
+            LIMIT ${windowPlan.retireOnCommitCount}
+          )
+          RETURNING version_n
+        `;
+        if (retired.length !== windowPlan.retireOnCommitCount) {
+          throw new Error("brain version retirement count changed under the file lock");
+        }
+        retiredVersionNumbers = retired.map((row) => row.version_n).sort((a, b) => a - b);
+      }
+      await tx`
+        UPDATE swarm.files
+        SET current_version = GREATEST(current_version, ${version.version_n})
+        WHERE file_id = ${cmd.file_id}::uuid
+          AND workspace_id = ${workspaceId}::uuid
+      `;
+      return {
+        ok: true,
+        auditChannelId: targetChannelId,
+        body: {
+          file_id: cmd.file_id,
+          version_id: cmd.version_id,
+          version_n: version.version_n,
+          name: resolvedFileName,
+          ...artifactScopeProvenance(targetChannelId, targetChannelSlug),
+          size_bytes: measuredV2,
+          sha256: verifiedSha256,
+          sha256_note: "server-verified on encrypted v2 ingest",
+          content_encryption_version: 2,
+          encrypted_derivatives: Object.keys(derivedManifests),
+          reference: `file:${cmd.file_id}@v${version.version_n}`,
+          ...(retiredVersionNumbers.length === 0
+            ? {}
+            : { retired_version_n: retiredVersionNumbers[0] }),
+        },
+      };
+    } catch (error) {
+      if (writtenChunkPaths.length > 0) {
+        await storage.removeObjects(writtenChunkPaths).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
   // What is bound where: the signed upload URL itself binds neither size nor digest.
   // The storage bucket's 25 MiB limit provides the outer maximum bound at upload time.
   // Measured size vs declaration is enforced here at commit: refuses an object larger
@@ -1499,11 +1960,18 @@ export async function fileDownloadUrl(
   cmd: FileDownloadUrlCommand,
   storage: FileStorage,
   actor?: FileActor,
+  cloudEncRuntime?: CommandEdgeCloudEncryptionRuntime,
+  options?: {
+    readonly onUnwrapDek?: (workspaceId: string, keyVersion: bigint) => void;
+    /** Optional exact receipt pin used by replay rehydration so an unpinned latest download never substitutes a newer version. */
+    readonly pinnedVersionId?: string;
+    readonly pinnedVersionN?: number;
+  },
 ): Promise<FileOutcome<Record<string, unknown>>> {
   // A Lists & docs row refuses before any version join or signed URL, including
   // a tombstoned or versionless row the join would otherwise report as missing.
   // Also peeks immutable `channel_id` so Section 3.3 shared scope fence runs
-  // before any download signing.
+  // before any download signing or v2 DEK unwrap.
   const managedRows = await tx<{ household_managed: boolean; channel_id?: string | null }[]>`
     SELECT household_managed, channel_id FROM swarm.files
     WHERE file_id = ${cmd.file_id}::uuid
@@ -1542,10 +2010,13 @@ export async function fileDownloadUrl(
     targetChannelId = fence.channel.channel_id;
     targetChannelSlug = fence.channel.slug;
   }
+  const pinnedVersionId = options?.pinnedVersionId ?? null;
+  const pinnedVersionN = options?.pinnedVersionN ?? null;
   // ★R1 compound key. Tombstoned files refuse new URLs (outstanding ones die
   // on their own 5-minute clock, which the tombstone response says).
   const rows = await tx<
     {
+      version_id: string;
       version_n: number;
       storage_path: string;
       content_type: string;
@@ -1555,10 +2026,22 @@ export async function fileDownloadUrl(
       version_state: string;
       live_version_count: string;
       retired_version_count: string;
+      content_encryption_version: number;
+      content_manifest_v2: CloudFileManifestV2 | null;
+      derived_ciphertext_v2: Record<string, CloudFileManifestV2> | null;
+      file_enc_version: number;
+      file_data_revision: string | number;
+      file_ciphertext_v2: Record<string, unknown> | null;
     }[]
   >`
-    SELECT v.version_n, v.storage_path, v.content_type, v.size_bytes::text,
+    SELECT v.version_id, v.version_n, v.storage_path, v.content_type, v.size_bytes::text,
            f.name, f.tombstoned_at, v.state AS version_state,
+           v.content_encryption_version,
+           v.content_manifest_v2,
+           v.derived_ciphertext_v2,
+           f.content_encryption_version AS file_enc_version,
+           f.content_data_revision AS file_data_revision,
+           f.content_ciphertext_v2 AS file_ciphertext_v2,
            (
              SELECT count(*)::text FROM swarm.file_versions AS live
              WHERE live.file_id = f.file_id
@@ -1578,17 +2061,23 @@ export async function fileDownloadUrl(
       AND f.workspace_id = ${workspaceId}::uuid
       AND v.state IN ('live', 'retired')
       AND (
-        (${cmd.version_n}::integer IS NULL AND v.version_n = f.current_version)
-        OR v.version_n = ${cmd.version_n}::integer
+        (
+          ${pinnedVersionId}::uuid IS NOT NULL
+          AND v.version_id = ${pinnedVersionId}::uuid
+          AND v.version_n = ${pinnedVersionN}::integer
+        )
+        OR (
+          ${pinnedVersionId}::uuid IS NULL
+          AND (
+            (${cmd.version_n}::integer IS NULL AND v.version_n = f.current_version)
+            OR v.version_n = ${cmd.version_n}::integer
+          )
+        )
       )
     LIMIT 1
   `;
   const version = rows[0];
-  if (
-    version === undefined ||
-    (version.version_state === "retired" &&
-      (cmd.version_n === null || !isBrainFileArtifactName(version.name)))
-  ) {
+  if (version === undefined) {
     return refuse(
       404,
       "file_not_found",
@@ -1614,6 +2103,159 @@ export async function fileDownloadUrl(
       "forbidden",
       "staged attachments cannot be downloaded until published",
       "staged download refused",
+      undefined,
+      targetChannelId,
+    );
+  }
+
+  const objectKind: CloudFileObjectKindV2 = cmd.object_kind ?? "original";
+  if (Number(version.content_encryption_version) === 2) {
+    // Never mint a raw direct storage signed URL for v2-encrypted chunks: object storage
+    // holds only ciphertext chunks, and decryption must happen in Edge memory strictly
+    // after the workspace/channel ACL checks above.
+    const fileEncRuntime = resolveDefaultFileEncRuntime(cloudEncRuntime);
+    if (!fileEncRuntime.readV2Enabled || !fileEncRuntime.kekProvider) {
+      return refuse(
+        503,
+        "encrypted_file_v2_read_unavailable",
+        "this file version is v2-encrypted and cannot be served without active v2 decryption runtime",
+        "v2 read unavailable",
+        undefined,
+        targetChannelId,
+      );
+    }
+    if (!storage.getObjectBytes) {
+      return refuse(
+        503,
+        "encrypted_file_v2_storage_unavailable",
+        "object storage adapter does not support v2 encrypted chunk reads",
+        "v2 storage read unavailable",
+        undefined,
+        targetChannelId,
+      );
+    }
+    const manifest = objectKind === "original"
+      ? version.content_manifest_v2
+      : (version.derived_ciphertext_v2?.[objectKind] ?? null);
+    if (!manifest || manifest.v !== 2 || !Number.isInteger(manifest.chunk_count) || manifest.chunk_count < 1) {
+      return refuse(
+        404,
+        "file_derivative_not_found",
+        `no encrypted v2 ${objectKind} object exists for this file version`,
+        "v2 manifest missing",
+        undefined,
+        targetChannelId,
+      );
+    }
+    if (version.version_state === "retired" && cmd.version_n === null) {
+      return refuse(
+        404,
+        "file_not_found",
+        "no live version of that file exists in this workspace",
+        "retired version unavailable for unpinned download",
+        undefined,
+        targetChannelId,
+      );
+    }
+    const resolvedFileName = Number(version.file_enc_version) === 2
+      ? await decryptFileNameForCommandV2({
+        runtime: fileEncRuntime,
+        tx,
+        workspaceId,
+        fileId: cmd.file_id,
+        dataRevision: version.file_data_revision,
+        contentCiphertextV2: version.file_ciphertext_v2,
+        onUnwrapDek: options?.onUnwrapDek,
+      })
+      : version.name;
+    if (
+      version.version_state === "retired" &&
+      !isBrainFileArtifactName(resolvedFileName)
+    ) {
+      return refuse(
+        404,
+        "file_not_found",
+        "no live version of that file exists in this workspace",
+        "compound key miss or no live version",
+        undefined,
+        targetChannelId,
+      );
+    }
+    const encryptedChunks: Uint8Array[] = [];
+    for (let i = 0; i < manifest.chunk_count; i += 1) {
+      const chunkBytes = await storage.getObjectBytes(
+        fileV2ChunkStoragePath(version.storage_path, objectKind, i),
+      );
+      if (chunkBytes === null) {
+        return refuse(
+          404,
+          "file_bytes_missing",
+          `encrypted chunk ${i} is missing from object storage`,
+          "v2 chunk missing",
+          undefined,
+          targetChannelId,
+        );
+      }
+      encryptedChunks.push(chunkBytes);
+    }
+    const decrypted = await decryptFileDerivativeObjectForCommandV2({
+      runtime: fileEncRuntime,
+      tx,
+      identity: {
+        workspace_id: workspaceId,
+        file_id: cmd.file_id,
+        version_id: version.version_id,
+        object_kind: objectKind,
+      },
+      manifest,
+      encryptedChunks,
+      onUnwrapDek: options?.onUnwrapDek,
+    });
+    return {
+      ok: true,
+      auditChannelId: targetChannelId,
+      body: {
+        file_id: cmd.file_id,
+        version_id: version.version_id,
+        version_n: version.version_n,
+        version_state: version.version_state,
+        live_version_count: Number(version.live_version_count),
+        retired_version_count: Number(version.retired_version_count),
+        name: resolvedFileName,
+        ...artifactScopeProvenance(targetChannelId, targetChannelSlug),
+        size_bytes: decrypted.plaintextBytes.byteLength,
+        content_type: objectKind === "extracted_text"
+          ? "text/plain; charset=utf-8"
+          : version.content_type,
+        content_encryption_version: 2,
+        object_kind: objectKind,
+        download_mode: "encrypted_v2_decrypted",
+        download_path: null,
+        content_b64: encodeStandardBase64(decrypted.plaintextBytes),
+        content_warning: FILE_CONTENT_WARNING,
+      },
+    };
+  }
+
+  if (
+    version.version_state === "retired" &&
+    (cmd.version_n === null || !isBrainFileArtifactName(version.name))
+  ) {
+    return refuse(
+      404,
+      "file_not_found",
+      "no live version of that file exists in this workspace",
+      "compound key miss or no live version",
+      undefined,
+      targetChannelId,
+    );
+  }
+  if (objectKind !== "original") {
+    return refuse(
+      404,
+      "file_derivative_not_found",
+      `no ${objectKind} derivative exists for this v1 file version`,
+      "v1 derivative unsupported",
       undefined,
       targetChannelId,
     );
@@ -1663,12 +2305,70 @@ export type StoredFileReplayOutcome =
     };
   };
 
+export function isV2StoredFileReceipt(
+  stored: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!stored || typeof stored !== "object") return false;
+  return (
+    stored.v2_ledger_receipt === true ||
+    Number(stored.content_encryption_version) === 2 ||
+    stored.upload_mode === "encrypted_v2" ||
+    stored.download_mode === "encrypted_v2_decrypted" ||
+    typeof stored.content_b64 === "string"
+  );
+}
+
+/**
+ * Strips decrypted file/derivative bytes (`content_b64`) and plaintext filenames (`name`)
+ * before persisting any v2 file command receipt into `swarm.idempotency_keys.response`.
+ *
+ * Security invariant: `swarm.idempotency_keys.response` stores ONLY an opaque, versioned
+ * metadata receipt for v2 encrypted files (`v2_ledger_receipt: true`, `v2_receipt_version: 1`).
+ * Authorized replays re-verify live workspace/channel ACLs first and rehydrate decrypted
+ * filename/bytes on demand inside `reauthorizeStoredFileReplay`.
+ */
+export function sanitizeFileResponseForLedger(
+  command: FileCommand,
+  response: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isV2StoredFileReceipt(response)) {
+    return response;
+  }
+  const fileId =
+    typeof response.file_id === "string" && UUID_RE.test(response.file_id)
+      ? response.file_id.toLowerCase()
+      : command.kind !== ATTACHMENT_STAGE_CREATE_KIND
+      ? command.file_id
+      : null;
+  const opaqueName = fileId !== null ? `enc-v2-${fileId}` : "[encrypted:v2]";
+  const receipt: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(response)) {
+    if (key === "content_b64") continue;
+    if (key === "name") {
+      receipt.name = opaqueName;
+      continue;
+    }
+    receipt[key] = value;
+  }
+  receipt.v2_ledger_receipt = true;
+  receipt.v2_receipt_version = 1;
+  receipt.content_encryption_version = 2;
+  if (command.kind === FILE_DOWNLOAD_URL_KIND && receipt.object_kind === undefined) {
+    receipt.object_kind = command.object_kind ?? "original";
+  }
+  return receipt;
+}
+
 /**
  * Reauthorizes a cached idempotency replay of any `FILE_COMMAND_KINDS` command
  * under the Section 3.3 shared channel scope fence (`acquireChannelScopeFence`)
  * so a caller removed via `channel_member_remove`, `channel_leave`, or
  * `open -> private` can NEVER recover a stored download URL, upload URL/token,
  * or channel-scoped file metadata from `swarm.idempotency_keys`.
+ *
+ * For v2 encrypted file receipts (`v2_ledger_receipt: true`), live workspace and
+ * channel ACLs are verified strictly BEFORE rehydrating decrypted filenames or
+ * encrypted chunk payloads on demand from `swarm.files` / object storage.
  *
  * Shared across the main pre-dispatch idempotency check, the file-branch
  * `preDispatch` check, and concurrent lock-race `outcome.ok === "replay"`.
@@ -1679,6 +2379,9 @@ export async function reauthorizeStoredFileReplay(
   command: FileCommand,
   actor: FileActor | null,
   stored: Record<string, unknown>,
+  storage?: FileStorage,
+  cloudEncRuntime?: CommandEdgeCloudEncryptionRuntime,
+  options?: { readonly onUnwrapDek?: (workspaceId: string, keyVersion: bigint) => void },
 ): Promise<StoredFileReplayOutcome> {
   const storedChannelId =
     typeof stored.channel_id === "string" && UUID_RE.test(stored.channel_id)
@@ -1776,68 +2479,302 @@ export async function reauthorizeStoredFileReplay(
     }
   }
 
-  if (targetChannelId === null) {
-    return { ok: true, channelId: null, body: stored };
-  }
+  let authorizedBody: Record<string, unknown> = stored;
+  let resolvedChannelId: string | null = null;
 
-  const fence = actor === null
-    ? { ok: false as const, reason: "not_found" as const }
-    : await acquireChannelScopeFence(
-      tx,
-      workspaceId,
-      targetChannelId,
-      actor,
-      { requireUnarchived: false },
-    );
+  if (targetChannelId !== null) {
+    const fence = actor === null
+      ? { ok: false as const, reason: "not_found" as const }
+      : await acquireChannelScopeFence(
+        tx,
+        workspaceId,
+        targetChannelId,
+        actor,
+        { requireUnarchived: false },
+      );
 
-  if (!fence.ok) {
-    if (command.kind === FILE_VERSION_CREATE_KIND) {
+    if (!fence.ok) {
+      if (command.kind === FILE_VERSION_CREATE_KIND) {
+        return {
+          ok: false,
+          channelId: targetChannelId,
+          reason: "channel access denied on file_version_create replay",
+          refusal: {
+            status: 404,
+            error: "channel_not_found",
+            message: "There is no channel with that name or id in this workspace.",
+          },
+        };
+      }
+      if (command.kind === ATTACHMENT_STAGE_CREATE_KIND) {
+        return {
+          ok: false,
+          channelId: targetChannelId,
+          reason: "channel access denied on attachment_stage_create replay",
+          refusal: {
+            status: 404,
+            error: "conversation_not_found",
+            message: "That channel is not available in this workspace.",
+          },
+        };
+      }
       return {
         ok: false,
         channelId: targetChannelId,
-        reason: "channel access denied on file_version_create replay",
+        reason: `channel access denied on ${command.kind} replay`,
         refusal: {
           status: 404,
-          error: "channel_not_found",
-          message: "There is no channel with that name or id in this workspace.",
+          error: "file_not_found",
+          message: command.kind === FILE_DOWNLOAD_URL_KIND
+            ? "no live version of that file exists in this workspace"
+            : "no such file in this workspace",
         },
       };
     }
-    if (command.kind === ATTACHMENT_STAGE_CREATE_KIND) {
-      return {
-        ok: false,
-        channelId: targetChannelId,
-        reason: "channel access denied on attachment_stage_create replay",
-        refusal: {
-          status: 404,
-          error: "conversation_not_found",
-          message: "That channel is not available in this workspace.",
-        },
-      };
-    }
-    return {
-      ok: false,
-      channelId: targetChannelId,
-      reason: `channel access denied on ${command.kind} replay`,
-      refusal: {
-        status: 404,
-        error: "file_not_found",
-        message: command.kind === FILE_DOWNLOAD_URL_KIND
-          ? "no live version of that file exists in this workspace"
-          : "no such file in this workspace",
-      },
-    };
-  }
 
-  return {
-    ok: true,
-    channelId: fence.channel.channel_id,
-    body: {
+    resolvedChannelId = fence.channel.channel_id;
+    authorizedBody = {
       ...stored,
       scope: "channel",
       channel_id: fence.channel.channel_id,
       channel_slug: fence.channel.slug,
-    },
+    };
+  }
+
+  if (!isV2StoredFileReceipt(authorizedBody)) {
+    return {
+      ok: true,
+      channelId: resolvedChannelId,
+      body: authorizedBody,
+    };
+  }
+
+  // v2 encrypted file receipt: enforce live workspace membership strictly BEFORE
+  // touching object storage or unwrapping any DEK to rehydrate decrypted filename/bytes.
+  if (actor === null) {
+    return {
+      ok: false,
+      channelId: resolvedChannelId,
+      reason: "missing actor on v2 file replay",
+      refusal: {
+        status: 403,
+        error: "forbidden",
+        message: "access denied",
+      },
+    };
+  }
+  const workspaceAuthorized = actor.kind === "user"
+    ? (await tx<{ ok: boolean }[]>`
+        SELECT swarm.is_member(${workspaceId}::uuid, ${actor.id}::uuid) AS ok
+      `)[0]?.ok === true
+    : (await tx<{ ok: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1
+          FROM swarm.agent_principals AS p
+          JOIN swarm.agent_workspace_memberships AS am USING (principal_id, owner_user_id)
+          WHERE am.workspace_id = ${workspaceId}::uuid
+            AND p.principal_id = ${actor.id}::uuid
+            AND p.revoked_at IS NULL
+            AND am.revoked_at IS NULL
+        ) AS ok
+      `)[0]?.ok === true;
+  if (!workspaceAuthorized) {
+    return {
+      ok: false,
+      channelId: resolvedChannelId,
+      reason: "workspace access denied on v2 file replay",
+      refusal: {
+        status: 403,
+        error: "forbidden",
+        message: "access denied",
+      },
+    };
+  }
+
+  // Strip internal ledger receipt flags from wire replay body.
+  const cleanBody: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(authorizedBody)) {
+    if (key === "v2_ledger_receipt" || key === "v2_receipt_version") continue;
+    cleanBody[key] = value;
+  }
+
+  const fileEncRuntime = resolveDefaultFileEncRuntime(cloudEncRuntime);
+
+  if (command.kind === FILE_DOWNLOAD_URL_KIND) {
+    if (!storage) {
+      return {
+        ok: false,
+        channelId: resolvedChannelId,
+        reason: "v2 storage unavailable on download replay",
+        refusal: {
+          status: 503,
+          error: "encrypted_file_v2_storage_unavailable",
+          message: "object storage adapter is unavailable to rehydrate v2 download replay",
+        },
+      };
+    }
+    // Bind rehydration strictly to the receipt's exact (file_id, version_id, version_n,
+    // object_kind) while preserving the original command's unpinned vs explicit retirement
+    // policy so an unpinned latest-download replay NEVER substitutes a newer version.
+    const receiptFileId =
+      typeof cleanBody.file_id === "string" && UUID_RE.test(cleanBody.file_id)
+        ? cleanBody.file_id.toLowerCase()
+        : null;
+    const receiptVersionId =
+      typeof cleanBody.version_id === "string" && UUID_RE.test(cleanBody.version_id)
+        ? cleanBody.version_id.toLowerCase()
+        : null;
+    const receiptVersionN =
+      typeof cleanBody.version_n === "number" &&
+      Number.isInteger(cleanBody.version_n) &&
+      cleanBody.version_n >= 1
+        ? cleanBody.version_n
+        : null;
+    const receiptObjectKind: CloudFileObjectKindV2 | null =
+      cleanBody.object_kind === "original" ||
+      cleanBody.object_kind === "preview" ||
+      cleanBody.object_kind === "extracted_text"
+        ? cleanBody.object_kind
+        : (command.object_kind ?? "original");
+    if (
+      receiptFileId === null ||
+      receiptVersionId === null ||
+      receiptVersionN === null ||
+      receiptFileId !== command.file_id
+    ) {
+      return {
+        ok: false,
+        channelId: resolvedChannelId,
+        reason: "malformed v2 download ledger receipt identity",
+        refusal: {
+          status: 409,
+          error: "invalid_v2_ledger_receipt",
+          message: "stored v2 download receipt is missing bound version identity",
+        },
+      };
+    }
+    const freshDownload = await fileDownloadUrl(
+      tx,
+      workspaceId,
+      {
+        kind: FILE_DOWNLOAD_URL_KIND,
+        file_id: receiptFileId,
+        version_n: command.version_n,
+        object_kind: receiptObjectKind,
+      },
+      storage,
+      actor,
+      fileEncRuntime,
+      {
+        ...options,
+        pinnedVersionId: receiptVersionId,
+        pinnedVersionN: receiptVersionN,
+      },
+    );
+    if (freshDownload.ok !== true) {
+      if (freshDownload.ok === "replay") {
+        return {
+          ok: false,
+          channelId: resolvedChannelId,
+          reason: "unexpected nested replay during v2 download rehydration",
+          refusal: {
+            status: 500,
+            error: "internal_error",
+            message: "could not rehydrate download replay",
+          },
+        };
+      }
+      return {
+        ok: false,
+        channelId: resolvedChannelId,
+        reason: freshDownload.refusal.reason,
+        refusal: {
+          status: freshDownload.refusal.status,
+          error: freshDownload.refusal.error,
+          message: freshDownload.refusal.message,
+        },
+      };
+    }
+    if (
+      freshDownload.body.file_id !== receiptFileId ||
+      freshDownload.body.version_id !== receiptVersionId ||
+      freshDownload.body.version_n !== receiptVersionN ||
+      freshDownload.body.object_kind !== receiptObjectKind
+    ) {
+      return {
+        ok: false,
+        channelId: resolvedChannelId,
+        reason: "rehydrated v2 download identity drifted from ledger receipt",
+        refusal: {
+          status: 409,
+          error: "v2_replay_identity_mismatch",
+          message: "rehydrated file version does not match stored receipt identity",
+        },
+      };
+    }
+    return {
+      ok: true,
+      channelId: resolvedChannelId,
+      body: {
+        ...cleanBody,
+        ...freshDownload.body,
+      },
+    };
+  }
+
+  if (
+    command.kind === FILE_VERSION_CREATE_KIND ||
+    command.kind === FILE_VERSION_COMMIT_KIND ||
+    command.kind === FILE_TOMBSTONE_KIND ||
+    command.kind === FILE_RESTORE_KIND
+  ) {
+    const fileId =
+      typeof cleanBody.file_id === "string" && UUID_RE.test(cleanBody.file_id)
+        ? cleanBody.file_id
+        : command.file_id;
+    const fileRows = await tx<{
+      name: string;
+      content_encryption_version: number;
+      content_data_revision: string | number;
+      content_ciphertext_v2: Record<string, unknown> | null;
+    }[]>`
+      SELECT name, content_encryption_version, content_data_revision, content_ciphertext_v2
+      FROM swarm.files
+      WHERE workspace_id = ${workspaceId}::uuid
+        AND file_id = ${fileId}::uuid
+      LIMIT 1
+    `;
+    const fileRow = fileRows[0];
+    if (fileRow && Number(fileRow.content_encryption_version) === 2) {
+      if (!fileEncRuntime.readV2Enabled || !fileEncRuntime.kekProvider) {
+        return {
+          ok: false,
+          channelId: resolvedChannelId,
+          reason: "v2 read unavailable on file replay",
+          refusal: {
+            status: 503,
+            error: "encrypted_file_v2_read_unavailable",
+            message: "v2 decryption runtime is unavailable to rehydrate file replay",
+          },
+        };
+      }
+      const decryptedName = await decryptFileNameForCommandV2({
+        runtime: fileEncRuntime,
+        tx,
+        workspaceId,
+        fileId,
+        dataRevision: fileRow.content_data_revision,
+        contentCiphertextV2: fileRow.content_ciphertext_v2,
+        onUnwrapDek: options?.onUnwrapDek,
+      });
+      cleanBody.name = decryptedName;
+    }
+  }
+
+  return {
+    ok: true,
+    channelId: resolvedChannelId,
+    body: cleanBody,
   };
 }
 
@@ -2947,12 +3884,59 @@ export async function promoteStagedAttachments(
     });
   }
 
-  // Phase 3: all validations and DB caps passed; copy verified immutable staged objects into
-  // their unique per-attempt live workspace paths, recording each destination key BEFORE
-  // calling copyObject so a lost/timed-out copy response is still durably queued on rollback.
-  for (const planned of plannedItems) {
-    options?.onAttemptedLivePath?.(planned.liveStoragePath);
-    await storage.copyObject(planned.item.row.storage_path, planned.liveStoragePath);
+  // Phase 3: all validations and DB caps passed; either encrypt staged bytes under v2
+  // (when dark v2 files encryption is active) or copy verified immutable staged objects
+  // into their unique per-attempt live workspace paths, recording each destination key
+  // BEFORE writing so a lost/timed-out write is still durably queued on rollback.
+  const fileEncRuntime = resolveDefaultFileEncRuntime();
+  const filesV2Active = await isFamilyV2WriteActive(fileEncRuntime, tx, workspaceId, "files");
+  const v2ManifestByVersionId = new Map<string, CloudFileManifestV2>();
+
+  if (filesV2Active) {
+    if (!storage.getObjectBytes || !storage.putObjectBytes) {
+      return {
+        ok: false,
+        status: 503,
+        error: "encrypted_v2_storage_unavailable",
+        reason: "v2 storage unavailable for staged promotion",
+        message: "Encrypted v2 storage operations are unavailable. Nothing was posted.",
+      };
+    }
+    for (const planned of plannedItems) {
+      const stagedBytes = await storage.getObjectBytes(planned.item.row.storage_path);
+      if (stagedBytes === null) {
+        return {
+          ok: false,
+          status: 409,
+          error: "staged_attachment_missing",
+          reason: "staged bytes missing during v2 promotion",
+          message: "Staged attachment bytes are missing. Nothing was posted.",
+        };
+      }
+      const enc = await encryptFileDerivativeObjectV2({
+        runtime: fileEncRuntime,
+        tx,
+        identity: {
+          workspace_id: workspaceId,
+          file_id: planned.fileId,
+          version_id: planned.versionId,
+          object_kind: "original",
+        },
+        plaintextBytes: stagedBytes,
+        filename: planned.item.row.name,
+      });
+      for (let i = 0; i < enc.encryptedChunks.length; i += 1) {
+        const chunkPath = fileV2ChunkStoragePath(planned.liveStoragePath, "original", i);
+        options?.onAttemptedLivePath?.(chunkPath);
+        await storage.putObjectBytes(chunkPath, enc.encryptedChunks[i]!, "application/octet-stream");
+      }
+      v2ManifestByVersionId.set(planned.versionId, enc.manifest);
+    }
+  } else {
+    for (const planned of plannedItems) {
+      options?.onAttemptedLivePath?.(planned.liveStoragePath);
+      await storage.copyObject(planned.item.row.storage_path, planned.liveStoragePath);
+    }
   }
 
   const promoted: PromotedSignalAttachment[] = [];
@@ -2961,12 +3945,26 @@ export async function promoteStagedAttachments(
   for (const planned of plannedItems) {
     const { item, fileId, versionId, versionN, liveStoragePath, insertNewFileRow } = planned;
     if (insertNewFileRow) {
+      const preparedFileV2 = await maybePrepareFileCreateV2(
+        fileEncRuntime,
+        tx,
+        workspaceId,
+        fileId,
+        { name: item.row.name, computeBlindIndex: true },
+      );
       await tx`
         INSERT INTO swarm.files (
-          file_id, workspace_id, channel_id, name, created_by_kind, created_by, current_version
+          file_id, workspace_id, channel_id, name, created_by_kind, created_by, current_version,
+          name_blind_index_v2, content_encryption_version, content_data_revision, content_ciphertext_v2
         ) VALUES (
-          ${fileId}::uuid, ${workspaceId}::uuid, ${targetChannelId}::uuid, ${item.row.name},
-          ${actor.kind}, ${actor.id}::uuid, ${versionN}
+          ${fileId}::uuid, ${workspaceId}::uuid, ${targetChannelId}::uuid, ${preparedFileV2.name},
+          ${actor.kind}, ${actor.id}::uuid, ${versionN},
+          ${preparedFileV2.nameBlindIndexV2},
+          ${preparedFileV2.contentEncryptionVersion}::smallint,
+          ${preparedFileV2.contentDataRevision}::bigint,
+          ${preparedFileV2.contentCiphertextV2
+            ? tx.json(preparedFileV2.contentCiphertextV2 as unknown as postgres.JSONValue)
+            : null}::jsonb
         )
       `;
     } else {
@@ -2978,16 +3976,21 @@ export async function promoteStagedAttachments(
       `;
     }
 
+    const v2Manifest = v2ManifestByVersionId.get(versionId) ?? null;
     await tx`
       INSERT INTO swarm.file_versions (
         version_id, file_id, workspace_id, version_n, state,
         size_bytes, sha256, content_type, storage_path,
-        uploaded_by_kind, uploaded_by, committed_at
+        uploaded_by_kind, uploaded_by, committed_at,
+        content_encryption_version, content_data_revision, content_manifest_v2
       ) VALUES (
         ${versionId}::uuid, ${fileId}::uuid, ${workspaceId}::uuid,
         ${versionN}, 'live', ${item.size}, ${item.sha256},
         ${item.row.content_type}, ${liveStoragePath},
-        ${actor.kind}, ${actor.id}::uuid, statement_timestamp()
+        ${actor.kind}, ${actor.id}::uuid, statement_timestamp(),
+        ${v2Manifest ? 2 : 1}::smallint,
+        ${v2Manifest ? 1 : 0}::bigint,
+        ${v2Manifest ? tx.json(v2Manifest as unknown as postgres.JSONValue) : null}::jsonb
       )
     `;
 
@@ -3018,7 +4021,7 @@ export async function promoteStagedAttachments(
     promoted.push({
       file_id: fileId,
       version_n: versionN,
-      name: item.row.name,
+      name: v2Manifest ? `enc-v2-${fileId}` : item.row.name,
       content_type: item.row.content_type,
       size_bytes: item.size,
     });

@@ -304,6 +304,7 @@ export class BoundedSendQueue {
     readonly isChunk: boolean;
     readonly chunkKey?: string;
     readonly delegated?: DelegatedQueueMeta;
+    readonly v2SessionId?: string;
   }> = [];
   private queuedBytesCount = 0;
   private readonly inFlightChunks = new Map<string, DelegatedQueueMeta | undefined>();
@@ -332,7 +333,13 @@ export class BoundedSendQueue {
     return this.inFlightChunks.has(chunkKey);
   }
 
-  enqueue(frame: string, isChunk = false, chunkKey?: string, delegated?: DelegatedQueueMeta): void {
+  enqueue(
+    frame: string,
+    isChunk = false,
+    chunkKey?: string,
+    delegated?: DelegatedQueueMeta,
+    v2SessionId?: string,
+  ): void {
     const bytes = assertWsFrameWithinLimit(frame);
     if (this.queuedBytesCount + bytes > this.maxQueueBytes) {
       throw new FramingLimitError(
@@ -347,8 +354,25 @@ export class BoundedSendQueue {
       isChunk,
       ...(chunkKey !== undefined ? { chunkKey } : {}),
       ...(delegated !== undefined ? { delegated } : {}),
+      ...(v2SessionId !== undefined ? { v2SessionId } : {}),
     });
     this.queuedBytesCount += bytes;
+  }
+
+  /**
+   * Reclaim queued bytes for a closed or revoked Relay E2EE v2 session before transmit.
+   */
+  purgeV2Session(sessionId: string): number {
+    let removed = 0;
+    for (let i = this.items.length - 1; i >= 0; i -= 1) {
+      const item = this.items[i]!;
+      if (item.v2SessionId === sessionId) {
+        this.items.splice(i, 1);
+        this.queuedBytesCount -= item.bytes;
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   /**

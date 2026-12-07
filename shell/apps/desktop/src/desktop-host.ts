@@ -18,12 +18,33 @@ import type { ProjectProviderEvent } from "../../../packages/contracts/src/proje
 import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "../../../../src/host/broker/desktop-provider-access.js";
 import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
 import { setProjectProviderOverride } from "../../../../src/host/engine-adapter/project-provider-config.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import type { ProviderMcpIssuancePipeConfig } from "../../../../src/host/engine-adapter/embedded-launcher.js";
+import { validateLocalOwnerManagementHttpRequest } from "../../../../src/host/provider-mcp/transport.js";
+import {
+  HostMcpGatewayService,
+  type DestinationPolicy,
+  type McpConnectorConfig,
+  type McpManagementActor,
+  type McpScopeBinding,
+  type PinnedHttpsTransportFn,
+  type ScopedProviderSession,
+} from "../../../../src/host/mcp-gateway/index.js";
+import type {
+  McpConnectorView,
+  McpToolGrantMode,
+} from "../../../packages/upstream-orchestration/src/index.ts";
 import { openLocalProject, readLocalEngineProjects } from "../../../../src/host/engine-adapter/local-project.js";
 import { enableLocalProjectProvider } from "../../../../src/host/engine-adapter/local-provider-settings.js";
 import { readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
-import { resolveHostStatePaths } from "../../../../src/host/cli/state.js";
+import {
+  readHostEnrollmentFile,
+  readHostIdentityFile,
+  resolveHostStatePaths,
+} from "../../../../src/host/cli/state.js";
 import { inspectDesktopProjectFolder, readDesktopProjectFolder, rememberDesktopProjectFolder } from "../../../../src/host/broker/desktop-project-folders.js";
 import { InstallationControlKeys } from "./installation-control-key.js";
 import {
@@ -33,6 +54,7 @@ import {
   type EnvironmentTransportPort,
   type ExclusiveLockPort,
   type GoTrueAuthPort,
+  type KeyValueStoragePort,
   type PinnedAccountContext,
   type PublicShellConfig,
   type ShellAccountRecord,
@@ -93,6 +115,11 @@ import {
   type ElectronSafeStoragePort,
 } from "./safe-storage.ts";
 import {
+  DesktopLocalVaultV2StorageAdapter,
+  type DesktopAppKeyHandlePort,
+} from "./vault-v2.ts";
+import { LOCAL_VAULT_V2_SCHEMAS } from "../../../../src/host/broker/local-vault-v2.js";
+import {
   DesktopSessionTransportManager,
   type DesktopRemoteWebSocketFactory,
   type DesktopSessionEvent,
@@ -145,10 +172,30 @@ export type DesktopIpcResult<T = unknown> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: SanitizedIpcError };
 
+export interface DesktopHostVaultV2Options {
+  readonly enabled: boolean;
+  readonly appKeyHandle?: DesktopAppKeyHandlePort | null;
+  readonly provisionedUnlockKey?: Uint8Array | null;
+  readonly provisionedHandleId?: string;
+  readonly vaultId?: string;
+  readonly fileName?: string;
+  readonly installationKeyFileName?: string;
+  readonly migrateLegacyV1?: boolean;
+}
+
+export interface DesktopHostVaultV2Status {
+  readonly enabled: boolean;
+  readonly locked: boolean;
+  readonly migratedCredentialsFromV1: boolean;
+  readonly migratedInstallationKeysFromV1: boolean;
+  readonly activeKeyVersion: string | null;
+}
+
 export interface DesktopHostOptions {
   readonly config: { apiUrl?: unknown; anonKey?: unknown; mcpOrigin?: unknown };
   readonly configOptions?: ValidatePublicShellConfigOptions;
   readonly safeStorage: ElectronSafeStoragePort;
+  readonly vaultV2?: DesktopHostVaultV2Options;
   readonly dataDir: string;
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
@@ -180,6 +227,10 @@ export interface DesktopHostOptions {
   readonly transport?: EnvironmentTransportPort;
   readonly locks?: ExclusiveLockPort;
   readonly now?: () => number;
+  readonly mcpGatewayAllowedWorkspaceRoots?: readonly string[];
+  readonly mcpGatewayDestinationPolicy?: DestinationPolicy;
+  readonly mcpGatewayTransport?: PinnedHttpsTransportFn;
+  readonly mcpGatewaySandboxBinaryOverride?: string;
 }
 
 export class DesktopHost {
@@ -189,8 +240,11 @@ export class DesktopHost {
   readonly connection: ShellConnectionManager;
   readonly sessionTransport: DesktopSessionTransportManager;
   readonly embeddedHost: EmbeddedHostSupervisor | null;
-  readonly credentials: EncryptedDesktopCredentialStore;
+  readonly credentials: KeyValueStoragePort & { wipeAll(): void };
   readonly prefs: DesktopPrefsStore;
+  readonly mcpGateway: HostMcpGatewayService;
+  private readonly credentialsVaultV2: DesktopLocalVaultV2StorageAdapter | null;
+  private readonly installationKeysVaultV2: DesktopLocalVaultV2StorageAdapter | null;
 
   private readonly autoStartEmbeddedHost: boolean;
   private readonly onboardingBrokerIpc: BrokerOwnerIpcPort | undefined;
@@ -215,12 +269,34 @@ export class DesktopHost {
     readonly handle: EphemeralLoopbackHandle;
     attemptId: string | null;
   } | null = null;
+  private activeMcpOAuthLoopback: {
+    readonly handle: EphemeralLoopbackHandle;
+    readonly connectorId: string;
+  } | null = null;
+  private providerMcpIssuanceBridge: {
+    readonly endpoint: string;
+    readonly authToken: string;
+    readonly close: () => Promise<void>;
+  } | null = null;
+  private readonly authorizedThreadBindings = new Map<
+    string,
+    {
+      readonly ownerUserId: string;
+      readonly deviceId: string;
+      readonly deviceGeneration: number;
+      readonly workspaceId: string;
+      readonly bindingId?: string;
+      readonly bindingEpoch?: number;
+    }
+  >();
+  private readonly mcpSessionId: string;
   private providerSession?: {
     id: string; abort: AbortController; deviceId: string; deviceGeneration: number;
     projectId: string; keyId: string | null; root: string | null; pinned: PinnedAccountContext;
   };
   private readonly onProjectProviders: DesktopHostOptions["onProjectProviders"];
   private readonly unsubAccounts: () => void;
+  private readonly unsubEmbeddedHostStatus: (() => void) | null = null;
 
   constructor(options: DesktopHostOptions) {
     this.config = validatePublicShellConfig(options.config, options.configOptions);
@@ -250,19 +326,99 @@ export class DesktopHost {
     this.pickProjectDirectory = options.pickProjectDirectory;
     this.confirmLocalHostAction = options.confirmLocalHostAction ?? (async () => false);
 
-    // Fails closed immediately if safeStorage is unavailable or weak (e.g. Linux basic_text).
-    this.credentials = new EncryptedDesktopCredentialStore({
-      safeStorage: options.safeStorage,
-      dataDir: options.dataDir,
-      platform: options.platform,
-    });
-    this.installationKeys = new InstallationControlKeys(new EncryptedDesktopCredentialStore({
-      safeStorage: options.safeStorage,
-      dataDir: options.dataDir,
-      platform: options.platform,
-      fileName: "installation-control.vault.json",
-    }), this.config.apiUrl);
+    // Opt-in PQC Slice D 256-bit local vault v2 for both credentials and installation keys.
+    // Remains strictly locked until `initializeVaultV2()` unlocks/migrates with an approved
+    // non-synced app key handle or separately provisioned 256-bit high-entropy unlock key.
+    if (options.vaultV2?.enabled) {
+      this.credentialsVaultV2 = new DesktopLocalVaultV2StorageAdapter({
+        dataDir: options.dataDir,
+        vaultId: options.vaultV2.vaultId ?? "commonswarm-desktop-credentials-v2",
+        schema: LOCAL_VAULT_V2_SCHEMAS.credentials,
+        fileName: options.vaultV2.fileName ?? "credentials.vault.v2.json",
+        legacyFileName: "credentials.vault.json",
+        appKeyHandle: options.vaultV2.appKeyHandle,
+        provisionedUnlockKey: options.vaultV2.provisionedUnlockKey,
+        provisionedHandleId: options.vaultV2.provisionedHandleId,
+        legacySafeStorage: options.safeStorage,
+        platform: options.platform,
+        migrateLegacyV1: options.vaultV2.migrateLegacyV1,
+      });
+      this.installationKeysVaultV2 = new DesktopLocalVaultV2StorageAdapter({
+        dataDir: options.dataDir,
+        vaultId: `${options.vaultV2.vaultId ?? "commonswarm-desktop-credentials-v2"}:installation`,
+        schema: LOCAL_VAULT_V2_SCHEMAS.controlKey,
+        fileName: options.vaultV2.installationKeyFileName ?? "installation-control.vault.v2.json",
+        legacyFileName: "installation-control.vault.json",
+        appKeyHandle: options.vaultV2.appKeyHandle,
+        provisionedUnlockKey: options.vaultV2.provisionedUnlockKey,
+        provisionedHandleId: options.vaultV2.provisionedHandleId,
+        legacySafeStorage: options.safeStorage,
+        platform: options.platform,
+        migrateLegacyV1: options.vaultV2.migrateLegacyV1,
+      });
+      this.credentials = this.credentialsVaultV2;
+      this.installationKeys = new InstallationControlKeys(this.installationKeysVaultV2, this.config.apiUrl);
+    } else {
+      this.credentialsVaultV2 = null;
+      this.installationKeysVaultV2 = null;
+      // Fails closed immediately if safeStorage is unavailable or weak (e.g. Linux basic_text).
+      this.credentials = new EncryptedDesktopCredentialStore({
+        safeStorage: options.safeStorage,
+        dataDir: options.dataDir,
+        platform: options.platform,
+      });
+      this.installationKeys = new InstallationControlKeys(new EncryptedDesktopCredentialStore({
+        safeStorage: options.safeStorage,
+        dataDir: options.dataDir,
+        platform: options.platform,
+        fileName: "installation-control.vault.json",
+      }), this.config.apiUrl);
+    }
     this.prefs = new DesktopPrefsStore(options.dataDir);
+    this.mcpSessionId = `desktop_mcp_${randomUUID().replaceAll("-", "")}`;
+
+    const mcpMasterStore = new EncryptedDesktopCredentialStore({
+      safeStorage: options.safeStorage,
+      dataDir: options.dataDir,
+      platform: options.platform,
+      fileName: "mcp-gateway-master.vault.json",
+    });
+    const storedMasterB64 = mcpMasterStore.getItem("mcp_gateway_master_key_v1");
+    let mcpMasterKey: Buffer;
+    if (storedMasterB64) {
+      const decoded = Buffer.from(storedMasterB64, "base64url");
+      if (decoded.byteLength !== 32) {
+        mcpMasterKey = randomBytes(32);
+        mcpMasterStore.setItem("mcp_gateway_master_key_v1", mcpMasterKey.toString("base64url"));
+      } else {
+        mcpMasterKey = decoded;
+      }
+    } else {
+      mcpMasterKey = randomBytes(32);
+      mcpMasterStore.setItem("mcp_gateway_master_key_v1", mcpMasterKey.toString("base64url"));
+    }
+
+    this.mcpGateway = new HostMcpGatewayService({
+      stateDir: join(options.dataDir, "mcp-gateway"),
+      vaultMasterKey: mcpMasterKey,
+      // Default strictly to NO roots (never options.dataDir); derive approved roots from
+      // current host-owner workspace policy and explicitly exclude all private state dirs.
+      allowedWorkspaceRoots: options.mcpGatewayAllowedWorkspaceRoots
+        ? [...options.mcpGatewayAllowedWorkspaceRoots]
+        : [],
+      allowedWorkspaceRootsResolver: () => this.resolveApprovedMcpWorkspaceRoots(),
+      excludedPrivateRoots: [
+        options.dataDir,
+        join(options.dataDir, "mcp-gateway"),
+        ...(this.embeddedHost?.stateDir ? [this.embeddedHost.stateDir] : []),
+      ],
+      verifyLiveProviderSessionAuthority: (session) => this.verifyLiveProviderMcpSessionAuthority(session),
+      ...(options.mcpGatewayDestinationPolicy ? { destinationPolicy: options.mcpGatewayDestinationPolicy } : {}),
+      ...(options.mcpGatewayTransport ? { transport: options.mcpGatewayTransport } : {}),
+      ...(options.now ? { nowMs: options.now } : {}),
+      platform: this.platform,
+      ...(options.mcpGatewaySandboxBinaryOverride ? { sandboxBinaryOverride: options.mcpGatewaySandboxBinaryOverride } : {}),
+    });
 
     const staticCallbacks: string[] = [DESKTOP_CUSTOM_CALLBACK_URL];
     if (this.claimedHttpsCallbackUrl) {
@@ -319,8 +475,791 @@ export class DesktopHost {
     });
     this.unsubAccounts = this.accounts.onChange(() => {
       this.closeProviderSession();
+      void this.fenceMcpGatewayOnContextChange().catch(() => {});
       this.onStateChanged?.(this.getAuthStateSnapshot());
     });
+    if (this.embeddedHost && typeof this.embeddedHost.setProviderMcpIssuer === "function") {
+      this.embeddedHost.setProviderMcpIssuer(() => this.ensureProviderMcpIssuanceBridge());
+    }
+    if (this.embeddedHost && typeof this.embeddedHost.addStatusListener === "function") {
+      this.unsubEmbeddedHostStatus = this.embeddedHost.addStatusListener(() => {
+        void this.fenceMcpGatewayOnContextChange().catch(() => {});
+      });
+    }
+  }
+
+  private readEmbeddedHostStatus(): DesktopLocalHostStatus | null {
+    if (!this.embeddedHost || typeof this.embeddedHost.getStatus !== "function") {
+      return null;
+    }
+    return this.embeddedHost.getStatus();
+  }
+
+  /**
+   * Verify live local host owner, deviceId, and deviceGeneration against BOTH the
+   * running supervisor status AND the persisted host identity/enrollment files on disk.
+   * Never synthesizes fallback identities or generations; returns `null` (fail-closed)
+   * on missing owner, unavailable/stopped status, or stale/mismatched generation.
+   */
+  private resolveVerifiedHostIdentity(expectedOwnerUserId: string): {
+    readonly stateDir: string;
+    readonly ownerUserId: string;
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+  } | null {
+    const stateDir = this.embeddedHost?.stateDir;
+    if (!stateDir) return null;
+    const status = this.readEmbeddedHostStatus();
+    if (!status || status.state !== "running") return null;
+    const expectedOwner = expectedOwnerUserId.trim().toLowerCase();
+    const statusOwner = typeof status.ownerUserId === "string" ? status.ownerUserId.trim().toLowerCase() : "";
+    const statusDeviceId = typeof status.deviceId === "string" ? status.deviceId.trim().toLowerCase() : "";
+    const statusGen = status.deviceGeneration;
+    if (
+      !expectedOwner ||
+      !statusOwner ||
+      statusOwner !== expectedOwner ||
+      !statusDeviceId ||
+      typeof statusGen !== "number" ||
+      !Number.isSafeInteger(statusGen) ||
+      statusGen < 1
+    ) {
+      return null;
+    }
+    try {
+      const paths = resolveHostStatePaths(stateDir);
+      const identity = readHostIdentityFile(paths);
+      const enrollment = readHostEnrollmentFile(paths);
+      if (!identity || !enrollment) return null;
+      if (
+        enrollment.owner_user_id.trim().toLowerCase() !== expectedOwner ||
+        identity.deviceId.trim().toLowerCase() !== statusDeviceId ||
+        enrollment.device_id.trim().toLowerCase() !== statusDeviceId ||
+        identity.deviceGeneration !== statusGen ||
+        enrollment.device_generation !== statusGen
+      ) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    return {
+      stateDir,
+      ownerUserId: statusOwner,
+      deviceId: statusDeviceId,
+      deviceGeneration: statusGen,
+    };
+  }
+
+  /**
+   * Derive approved stdio workspace roots strictly from the current host-owner's
+   * validated `policy.json` (`allowed_workspace_roots`), returning `[]` whenever
+   * owner, running host status, deviceId, or deviceGeneration is unverified or stale.
+   */
+  private resolveApprovedMcpWorkspaceRoots(): readonly string[] {
+    const active = this.accounts.getActiveAccount();
+    if (!active) return [];
+    const verified = this.resolveVerifiedHostIdentity(active.userId);
+    if (!verified) return [];
+    try {
+      const policy = validateHostPolicy(
+        readPrivateBrokerJsonSync(resolveHostStatePaths(verified.stateDir).policyPath),
+      );
+      return [...policy.allowed_workspace_roots];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Start (or return) the loopback-only authenticated provider MCP issuance bridge
+   * passed to the packaged `commonswarm-engine` over private inherited pipe FD 4.
+   * Every provider launched by the packaged engine obtains its scoped MCP endpoint
+   * and Bearer token directly from THIS `DesktopHost.mcpGateway` policy instance.
+   */
+  async ensureProviderMcpIssuanceBridge(): Promise<ProviderMcpIssuancePipeConfig> {
+    if (this.providerMcpIssuanceBridge) {
+      return {
+        endpoint: this.providerMcpIssuanceBridge.endpoint,
+        authToken: this.providerMcpIssuanceBridge.authToken,
+      };
+    }
+    const authToken = randomBytes(32).toString("base64url");
+    const expectedAuthBuf = Buffer.from(`Bearer ${authToken}`, "utf8");
+    const server = createHttpServer(async (req, res) => {
+      const sendJson = (status: number, body: unknown) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(status, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          connection: "close",
+        });
+        res.end(JSON.stringify(body));
+      };
+      const localPort = (server.address() as AddressInfo | null)?.port ?? 0;
+      const ingressCheck = validateLocalOwnerManagementHttpRequest({
+        remoteAddress: req.socket.remoteAddress,
+        localPort,
+        headers: req.headers,
+      });
+      if (!ingressCheck.ok || req.headers.origin !== undefined) {
+        sendJson(403, { error: "forbidden_ingress" });
+        return;
+      }
+      if (req.method !== "POST") {
+        sendJson(405, { error: "method_not_allowed" });
+        return;
+      }
+      const rawAuth = req.headersDistinct.authorization;
+      const suppliedAuth = rawAuth && rawAuth.length === 1 ? rawAuth[0] ?? "" : "";
+      const suppliedBuf = Buffer.from(suppliedAuth, "utf8");
+      if (
+        suppliedBuf.length !== expectedAuthBuf.length ||
+        !timingSafeEqual(suppliedBuf, expectedAuthBuf)
+      ) {
+        sendJson(401, { error: "unauthorized" });
+        return;
+      }
+      if (
+        req.url !== "/internal/provider-mcp/issue" &&
+        req.url !== "/internal/provider-mcp/revoke"
+      ) {
+        sendJson(404, { error: "not_found" });
+        return;
+      }
+
+      const MAX_BODY = 16 * 1024;
+      let rawBody: string;
+      try {
+        rawBody = await new Promise<string>((resolveBody, rejectBody) => {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          req.on("data", (chunk: Buffer) => {
+            total += chunk.byteLength;
+            if (total > MAX_BODY) {
+              req.destroy();
+              rejectBody(new Error("payload_too_large"));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          req.on("error", rejectBody);
+          req.on("end", () => resolveBody(Buffer.concat(chunks).toString("utf8")));
+        });
+      } catch {
+        sendJson(413, { error: "payload_too_large" });
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody || "{}");
+      } catch {
+        sendJson(400, { error: "invalid_json" });
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        sendJson(400, { error: "invalid_payload" });
+        return;
+      }
+      const payload = parsed as Record<string, unknown>;
+
+      if (req.url === "/internal/provider-mcp/revoke") {
+        const threadId = typeof payload.threadId === "string" && payload.threadId.trim()
+          ? payload.threadId.trim()
+          : undefined;
+        const providerSessionId =
+          typeof payload.providerSessionId === "string" && payload.providerSessionId.trim()
+            ? payload.providerSessionId.trim()
+            : undefined;
+        const all = payload.all === true;
+        const revoked = this.mcpGateway.revokeProviderTokensByMatch({
+          ...(threadId ? { threadId } : {}),
+          ...(providerSessionId ? { providerSessionId } : {}),
+          ...(all ? { all: true } : {}),
+        });
+        sendJson(200, { ok: true, revoked });
+        return;
+      }
+
+      const threadId = typeof payload.threadId === "string" ? payload.threadId.trim() : "";
+      const providerSessionId =
+        typeof payload.providerSessionId === "string" && payload.providerSessionId.trim()
+          ? payload.providerSessionId.trim()
+          : undefined;
+      if (!threadId || threadId.length > 256) {
+        sendJson(400, { error: "invalid_thread_id" });
+        return;
+      }
+      try {
+        const pinned = this.accounts.pinContext();
+        if (!pinned || !pinned.workspaceId) {
+          sendJson(403, { error: "host_identity_unverified", message: "Active owner account and workspace required." });
+          return;
+        }
+        const issued = await this.issueScopedProviderMcpSession(pinned, threadId, {
+          ...(providerSessionId ? { providerSessionId } : {}),
+        });
+        sendJson(200, {
+          endpoint: issued.endpoint,
+          authorizationHeader: `Bearer ${issued.token}`,
+          expiresAtMs: issued.expiresAtMs,
+        });
+      } catch (err) {
+        const code = err instanceof DesktopIpcSecurityError ? err.code : "issuance_denied";
+        const message = err instanceof Error ? err.message : "Provider credential issuance denied.";
+        sendJson(403, { error: code, message });
+      }
+    });
+    server.on("connect", (_req, sock) => sock.destroy());
+    server.on("upgrade", (_req, sock) => sock.destroy());
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", rejectListen);
+        resolveListen();
+      });
+    });
+    server.unref();
+    const { port } = server.address() as AddressInfo;
+    const endpoint = `http://127.0.0.1:${port}/internal/provider-mcp/issue`;
+    this.providerMcpIssuanceBridge = {
+      endpoint,
+      authToken,
+      close: () =>
+        new Promise<void>((resolveClose, rejectClose) => {
+          server.close((err) => (err ? rejectClose(err) : resolveClose()));
+          server.closeAllConnections();
+        }),
+    };
+    return { endpoint, authToken };
+  }
+
+  private async stopProviderMcpIssuanceBridge(): Promise<void> {
+    const active = this.providerMcpIssuanceBridge;
+    this.providerMcpIssuanceBridge = null;
+    if (active) {
+      await active.close();
+    }
+  }
+
+  /**
+   * Bind an authorized provider thread to its exact verified `(ownerUserId, deviceId,
+   * deviceGeneration, workspaceId)` scope (plus optional `bindingId`/`bindingEpoch`) at
+   * launch time. Issuance ALWAYS still verifies against the live broker over authenticated
+   * owner IPC so quarantined, unfinalized, or fenced bindings are never authorized.
+   */
+  bindAuthorizedProviderThread(
+    pinned: PinnedAccountContext,
+    threadId: string,
+    options?: { readonly workspaceId?: string; readonly bindingId?: string; readonly bindingEpoch?: number },
+  ): McpScopeBinding {
+    const normalizedThreadId = threadId.trim();
+    if (!normalizedThreadId || normalizedThreadId.length > 256) {
+      throw new DesktopIpcSecurityError("invalid_payload", "A valid threadId is required for provider thread binding.");
+    }
+    const targetWorkspaceId = (options?.workspaceId ?? pinned.workspaceId ?? "").trim();
+    if (!targetWorkspaceId) {
+      throw new DesktopIpcSecurityError("invalid_payload", "A workspaceId is required for provider thread binding.");
+    }
+    assertPinnedContextCurrent(pinned, targetWorkspaceId);
+    const verified = this.resolveVerifiedHostIdentity(pinned.userId);
+    if (!verified) {
+      throw new DesktopIpcSecurityError(
+        "host_identity_unverified",
+        "Local host owner, device, and generation must be verified before binding a provider thread.",
+      );
+    }
+    const normalizedWorkspaceId = targetWorkspaceId.toLowerCase();
+    const normalizedBindingId = options?.bindingId?.trim().toLowerCase() || undefined;
+    const bindingEpoch =
+      typeof options?.bindingEpoch === "number" && Number.isSafeInteger(options.bindingEpoch) && options.bindingEpoch >= 1
+        ? options.bindingEpoch
+        : undefined;
+    const existing = this.authorizedThreadBindings.get(normalizedThreadId);
+    if (
+      existing &&
+      (existing.ownerUserId !== verified.ownerUserId ||
+        existing.deviceId !== verified.deviceId ||
+        existing.deviceGeneration !== verified.deviceGeneration ||
+        existing.workspaceId !== normalizedWorkspaceId ||
+        existing.bindingId !== normalizedBindingId ||
+        existing.bindingEpoch !== bindingEpoch)
+    ) {
+      this.mcpGateway.revokeProviderTokensByMatch({ threadId: normalizedThreadId });
+    }
+    const binding = {
+      ownerUserId: verified.ownerUserId,
+      deviceId: verified.deviceId,
+      deviceGeneration: verified.deviceGeneration,
+      workspaceId: normalizedWorkspaceId,
+      ...(normalizedBindingId ? { bindingId: normalizedBindingId } : {}),
+      ...(bindingEpoch !== undefined ? { bindingEpoch } : {}),
+    };
+    this.authorizedThreadBindings.set(normalizedThreadId, binding);
+    return {
+      ownerUserId: binding.ownerUserId,
+      deviceId: binding.deviceId,
+      deviceGeneration: binding.deviceGeneration,
+      workspaceId: binding.workspaceId,
+    };
+  }
+
+  unbindAuthorizedProviderThread(threadId: string): boolean {
+    const normalizedThreadId = threadId.trim();
+    if (!normalizedThreadId) return false;
+    const removed = this.authorizedThreadBindings.delete(normalizedThreadId);
+    this.mcpGateway.revokeProviderTokensByMatch({ threadId: normalizedThreadId });
+    return removed;
+  }
+
+  /**
+   * Resolve and verify the exact committed, unfenced live binding for `threadId` via
+   * authenticated local broker owner IPC (`resolve_live_thread_binding` over verified
+   * `owner.sock` with per-boot `owner_auth_token`). Never trusts raw `bindings.json`
+   * (which can contain quarantined unfinalized rows from an interrupted bind).
+   */
+  private async resolveAuthorizedThreadScope(
+    threadId: string,
+    verified: {
+      readonly stateDir: string;
+      readonly ownerUserId: string;
+      readonly deviceId: string;
+      readonly deviceGeneration: number;
+    },
+    expectedTransport?: {
+      readonly socketPath: string;
+      readonly ownerAuthToken: string | null;
+    },
+  ): Promise<{
+    readonly scope: McpScopeBinding;
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly socketPath: string;
+    readonly ownerAuthToken: string | null;
+  }> {
+    const normalizedThreadId = threadId.trim();
+    if (!normalizedThreadId) {
+      throw new DesktopIpcSecurityError("thread_binding_missing", "Provider threadId is required.");
+    }
+    const memBinding = this.authorizedThreadBindings.get(normalizedThreadId);
+    if (memBinding) {
+      if (
+        memBinding.ownerUserId !== verified.ownerUserId ||
+        memBinding.deviceId !== verified.deviceId ||
+        memBinding.deviceGeneration !== verified.deviceGeneration
+      ) {
+        throw new DesktopIpcSecurityError(
+          "thread_binding_mismatch",
+          "Authorized thread binding does not match the current verified owner, device, or generation.",
+        );
+      }
+    }
+
+    const host = this.embeddedHost;
+    const socketPath =
+      host && typeof host.getVerifiedOwnerSocketPath === "function"
+        ? host.getVerifiedOwnerSocketPath()
+        : null;
+    const ownerAuthToken =
+      host && typeof host.getOwnerAuthToken === "function"
+        ? host.getOwnerAuthToken()
+        : null;
+    const status = this.readEmbeddedHostStatus();
+    if (!socketPath || (status?.mode === "embedded" && !ownerAuthToken)) {
+      throw new DesktopIpcSecurityError(
+        "broker_unavailable",
+        "Verified local broker owner IPC is unavailable; refusing provider credential issuance.",
+      );
+    }
+    if (
+      expectedTransport &&
+      (socketPath !== expectedTransport.socketPath || ownerAuthToken !== expectedTransport.ownerAuthToken)
+    ) {
+      throw new DesktopIpcSecurityError(
+        "host_identity_changed",
+        "Local broker owner IPC transport changed before provider credential issuance.",
+      );
+    }
+
+    const brokerIpc = this.onboardingBrokerIpc ?? defaultBrokerOwnerIpcPort;
+    if (typeof brokerIpc.resolveLiveThreadBinding !== "function") {
+      throw new DesktopIpcSecurityError(
+        "broker_unavailable",
+        "Local broker owner IPC does not support live thread binding verification.",
+      );
+    }
+
+    let resolution;
+    try {
+      resolution = await brokerIpc.resolveLiveThreadBinding(socketPath, ownerAuthToken, normalizedThreadId);
+    } catch {
+      throw new DesktopIpcSecurityError(
+        "broker_unavailable",
+        "Failed to verify live committed thread binding over authenticated local broker IPC.",
+      );
+    }
+
+    const brokerOwner = typeof resolution?.owner_user_id === "string" ? resolution.owner_user_id.trim().toLowerCase() : "";
+    const brokerDeviceId = typeof resolution?.device_id === "string" ? resolution.device_id.trim().toLowerCase() : "";
+    const brokerGen = resolution?.device_generation;
+    if (
+      !brokerOwner ||
+      brokerOwner !== verified.ownerUserId ||
+      !brokerDeviceId ||
+      brokerDeviceId !== verified.deviceId ||
+      typeof brokerGen !== "number" ||
+      !Number.isSafeInteger(brokerGen) ||
+      brokerGen !== verified.deviceGeneration
+    ) {
+      throw new DesktopIpcSecurityError(
+        "thread_binding_mismatch",
+        "Live broker owner, device, or generation does not match verified Desktop host identity.",
+      );
+    }
+
+    const liveBinding = resolution.binding;
+    if (!liveBinding) {
+      const code = resolution.error_code ?? "thread_binding_missing";
+      throw new DesktopIpcSecurityError(
+        code,
+        `Live broker refused provider thread binding (${code}); refusing credential issuance.`,
+      );
+    }
+
+    const bindingId = typeof liveBinding.binding_id === "string" ? liveBinding.binding_id.trim().toLowerCase() : "";
+    const bindingEpoch = liveBinding.binding_epoch;
+    const liveWorkspaceId = typeof liveBinding.workspace_id === "string" ? liveBinding.workspace_id.trim().toLowerCase() : "";
+    const liveThreadId = typeof liveBinding.engine_thread_id === "string" ? liveBinding.engine_thread_id.trim() : "";
+    if (
+      !bindingId ||
+      typeof bindingEpoch !== "number" ||
+      !Number.isSafeInteger(bindingEpoch) ||
+      bindingEpoch < 1 ||
+      !liveWorkspaceId ||
+      liveThreadId !== normalizedThreadId
+    ) {
+      throw new DesktopIpcSecurityError(
+        "thread_binding_mismatch",
+        "Live broker returned an invalid thread binding identity or epoch.",
+      );
+    }
+
+    if (memBinding) {
+      if (
+        memBinding.workspaceId !== liveWorkspaceId ||
+        (memBinding.bindingId !== undefined && memBinding.bindingId !== bindingId) ||
+        (memBinding.bindingEpoch !== undefined && memBinding.bindingEpoch !== bindingEpoch)
+      ) {
+        throw new DesktopIpcSecurityError(
+          "thread_binding_mismatch",
+          "Authorized desktop thread launch binding disagrees with live broker binding identity or epoch.",
+        );
+      }
+    }
+
+    return {
+      scope: {
+        ownerUserId: verified.ownerUserId,
+        deviceId: verified.deviceId,
+        deviceGeneration: verified.deviceGeneration,
+        workspaceId: liveWorkspaceId,
+      },
+      bindingId,
+      bindingEpoch,
+      socketPath,
+      ownerAuthToken,
+    };
+  }
+
+  /**
+   * Live broker binding-authority check invoked by `HostMcpGatewayService` before
+   * `tools/list`, before `tools/call`, and again after async upstream/stdio work
+   * before releasing results. Enforces exact `(ownerUserId, deviceId, deviceGeneration,
+   * workspaceId, bindingId, bindingEpoch)` continuity against authenticated `owner.sock` IPC.
+   */
+  private async verifyLiveProviderMcpSessionAuthority(session: ScopedProviderSession): Promise<boolean> {
+    if (
+      !session.bindingId ||
+      typeof session.bindingEpoch !== "number" ||
+      !Number.isSafeInteger(session.bindingEpoch) ||
+      session.bindingEpoch < 1 ||
+      !session.threadId.trim()
+    ) {
+      return false;
+    }
+    const active = this.accounts.getActiveAccount();
+    const activeWorkspaceId = this.accounts.getActiveWorkspaceId()?.trim().toLowerCase() ?? "";
+    if (
+      !active ||
+      active.userId.trim().toLowerCase() !== session.scope.ownerUserId ||
+      !activeWorkspaceId ||
+      activeWorkspaceId !== session.scope.workspaceId
+    ) {
+      return false;
+    }
+    const verified = this.resolveVerifiedHostIdentity(active.userId);
+    if (
+      !verified ||
+      verified.ownerUserId !== session.scope.ownerUserId ||
+      verified.deviceId !== session.scope.deviceId ||
+      verified.deviceGeneration !== session.scope.deviceGeneration
+    ) {
+      return false;
+    }
+    try {
+      const live = await this.resolveAuthorizedThreadScope(session.threadId, verified);
+      return (
+        live.scope.ownerUserId === session.scope.ownerUserId &&
+        live.scope.deviceId === session.scope.deviceId &&
+        live.scope.deviceGeneration === session.scope.deviceGeneration &&
+        live.scope.workspaceId === session.scope.workspaceId &&
+        live.bindingId === session.bindingId &&
+        live.bindingEpoch === session.bindingEpoch
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Issue a live scoped provider MCP session bound to the thread's live committed,
+   * unfenced broker binding `(ownerUserId, deviceId, deviceGeneration, workspaceId,
+   * bindingId, bindingEpoch)` and pointing at THIS `DesktopHost.mcpGateway`'s trusted
+   * `startProviderMcpTransport` endpoint. Verifies via authenticated broker IPC BOTH
+   * before and after bridge startup before minting any token.
+   */
+  async issueScopedProviderMcpSession(
+    pinned: PinnedAccountContext,
+    threadId: string,
+    options?: number | { readonly ttlMs?: number; readonly providerSessionId?: string },
+  ): Promise<{
+    readonly endpoint: string;
+    readonly token: string;
+    readonly scope: McpScopeBinding;
+    readonly threadId: string;
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly expiresAtMs: number;
+  }> {
+    assertPinnedContextCurrent(pinned);
+    if (!pinned.workspaceId) {
+      throw new DesktopIpcSecurityError("invalid_payload", "Select a workspace before issuing provider MCP credentials.");
+    }
+    const activeWorkspaceId = pinned.workspaceId.trim().toLowerCase();
+    const before = this.resolveVerifiedHostIdentity(pinned.userId);
+    if (!before) {
+      throw new DesktopIpcSecurityError(
+        "host_identity_unverified",
+        "Local host owner, device, and generation must be verified before issuing provider MCP credentials.",
+      );
+    }
+    const beforeResolved = await this.resolveAuthorizedThreadScope(threadId, before);
+    assertPinnedContextCurrent(pinned);
+    if (beforeResolved.scope.workspaceId !== activeWorkspaceId) {
+      throw new DesktopIpcSecurityError(
+        "thread_workspace_mismatch",
+        "Provider thread is bound to a different workspace than the active Desktop workspace.",
+      );
+    }
+
+    const { endpoint } = await this.mcpGateway.startTrustedProviderMcpBridge();
+    // Recheck pinned context, live device identity/generation, and live committed broker binding
+    // (including exact bindingId & bindingEpoch) AFTER async bridge startup.
+    assertPinnedContextCurrent(pinned);
+    const after = this.resolveVerifiedHostIdentity(pinned.userId);
+    if (
+      !after ||
+      after.ownerUserId !== before.ownerUserId ||
+      after.deviceId !== before.deviceId ||
+      after.deviceGeneration !== before.deviceGeneration
+    ) {
+      await this.fenceMcpGatewayOnContextChange();
+      throw new DesktopIpcSecurityError(
+        "host_identity_changed",
+        "Local host owner, device, or generation changed before provider MCP credential issuance.",
+      );
+    }
+    const afterResolved = await this.resolveAuthorizedThreadScope(threadId, after, {
+      socketPath: beforeResolved.socketPath,
+      ownerAuthToken: beforeResolved.ownerAuthToken,
+    });
+    assertPinnedContextCurrent(pinned);
+    if (
+      afterResolved.scope.workspaceId !== beforeResolved.scope.workspaceId ||
+      afterResolved.scope.workspaceId !== activeWorkspaceId ||
+      afterResolved.bindingId !== beforeResolved.bindingId ||
+      afterResolved.bindingEpoch !== beforeResolved.bindingEpoch
+    ) {
+      await this.fenceMcpGatewayOnContextChange();
+      throw new DesktopIpcSecurityError(
+        "thread_binding_changed",
+        "Live committed provider thread binding or epoch changed before provider MCP credential issuance.",
+      );
+    }
+    const ttlMs = typeof options === "number" ? options : options?.ttlMs;
+    const providerSessionId = typeof options === "object" ? options.providerSessionId : undefined;
+    this.mcpGateway.setActiveContextScope(afterResolved.scope);
+    const session = this.mcpGateway.issueScopedProviderToken({
+      scope: afterResolved.scope,
+      threadId: threadId.trim(),
+      bindingId: afterResolved.bindingId,
+      bindingEpoch: afterResolved.bindingEpoch,
+      ...(providerSessionId ? { providerSessionId } : {}),
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
+    });
+    return {
+      endpoint,
+      token: session.token,
+      scope: session.scope,
+      threadId: session.threadId,
+      bindingId: afterResolved.bindingId,
+      bindingEpoch: afterResolved.bindingEpoch,
+      expiresAtMs: session.expiresAtMs,
+    };
+  }
+
+  private resolveMcpScope(pinned: PinnedAccountContext): McpScopeBinding {
+    if (!pinned.workspaceId) {
+      throw new DesktopIpcSecurityError("invalid_payload", "Select a workspace before managing connectors.");
+    }
+    const verified = this.resolveVerifiedHostIdentity(pinned.userId);
+    if (!verified) {
+      throw new DesktopIpcSecurityError(
+        "host_identity_unverified",
+        "Local host owner, device, and generation must be verified before managing connectors.",
+      );
+    }
+    return {
+      ownerUserId: verified.ownerUserId,
+      deviceId: verified.deviceId,
+      deviceGeneration: verified.deviceGeneration,
+      workspaceId: pinned.workspaceId,
+    };
+  }
+
+  private buildLocalMcpActor(
+    pinned: PinnedAccountContext,
+    options: { readonly trustedOwnerInteraction?: boolean; readonly localNativeOwnerConfirmed?: boolean } = {},
+  ): McpManagementActor {
+    const scope = this.resolveMcpScope(pinned);
+    return {
+      kind: "local_owner",
+      trustSource: "local_owner_ipc",
+      ownerUserId: scope.ownerUserId,
+      deviceId: scope.deviceId,
+      deviceGeneration: scope.deviceGeneration,
+      workspaceId: scope.workspaceId,
+      sessionId: this.mcpSessionId,
+      trustedOwnerInteraction: Boolean(options.trustedOwnerInteraction),
+      localNativeOwnerConfirmed: Boolean(options.localNativeOwnerConfirmed),
+    };
+  }
+
+  private projectMcpConnectorView(scope: McpScopeBinding, connector: McpConnectorConfig): McpConnectorView {
+    const tokenSummary =
+      connector.transport === "https"
+        ? this.mcpGateway.vault.getSummary(scope, connector.connectorId)
+        : null;
+    const discovered = this.mcpGateway.policyEngine.getDiscoveredTools(connector.connectorId);
+    const tools = discovered.map((tool) => {
+      const grant = this.mcpGateway.policyEngine.getToolGrant(scope, connector.connectorId, tool.toolName);
+      const effectiveGrant: McpToolGrantMode =
+        grant && grant.revokedAtMs === undefined && grant.schemaRevision === tool.schemaRevision
+          ? grant.state
+          : "denied";
+      return {
+        toolName: tool.toolName,
+        title: tool.title,
+        description: tool.description,
+        schemaRevision: tool.schemaRevision,
+        sensitiveEffect: tool.sensitiveEffect,
+        grant: effectiveGrant,
+      };
+    });
+    if (connector.transport === "https") {
+      return {
+        connectorId: connector.connectorId,
+        name: connector.name,
+        label: connector.label,
+        transport: "https",
+        endpointUrl: connector.endpointUrl,
+        issuer: connector.issuer,
+        resource: connector.resource,
+        enabled: connector.enabled,
+        authenticated: Boolean(tokenSummary?.authenticated),
+        scopes: connector.scopes,
+        tools,
+      };
+    }
+    return {
+      connectorId: connector.connectorId,
+      name: connector.name,
+      label: connector.label,
+      transport: "stdio",
+      executablePath: connector.executablePath,
+      cwd: connector.cwd,
+      enabled: connector.enabled,
+      authenticated: true,
+      scopes: [],
+      tools,
+    };
+  }
+
+  private resolveConnectorOAuthEndpoints(
+    connector: Extract<McpConnectorConfig, { transport: "https" }>,
+    overrides: { readonly authorizationEndpoint?: string; readonly tokenEndpoint?: string; readonly clientId?: string },
+  ): { readonly authorizationEndpoint: string; readonly tokenEndpoint: string; readonly clientId: string } {
+    const presetEndpoints: Record<string, { auth: string; token: string; clientId: string }> = {
+      github: {
+        auth: "https://github.com/login/oauth/authorize",
+        token: "https://github.com/login/oauth/access_token",
+        clientId: "commonswarm-desktop-github",
+      },
+      linear: {
+        auth: "https://linear.app/oauth/authorize",
+        token: "https://linear.app/oauth/token",
+        clientId: "commonswarm-desktop-linear",
+      },
+    };
+    const presetMatch = connector.presetId ? presetEndpoints[connector.presetId] : undefined;
+    const baseIssuer = connector.issuer.replace(/\/+$/, "");
+    return {
+      authorizationEndpoint: overrides.authorizationEndpoint?.trim() || presetMatch?.auth || `${baseIssuer}/authorize`,
+      tokenEndpoint: overrides.tokenEndpoint?.trim() || presetMatch?.token || `${baseIssuer}/token`,
+      clientId: overrides.clientId?.trim() || connector.clientId || presetMatch?.clientId || `commonswarm-desktop-${connector.name}`,
+    };
+  }
+
+  private async closeActiveMcpOAuthLoopback(): Promise<void> {
+    const active = this.activeMcpOAuthLoopback;
+    this.activeMcpOAuthLoopback = null;
+    if (active) {
+      await active.handle.close();
+    }
+  }
+
+  private async fenceMcpGatewayOnContextChange(): Promise<void> {
+    const active = this.accounts.getActiveAccount();
+    const activeWorkspaceId = this.accounts.getActiveWorkspaceId();
+    const verified = active && activeWorkspaceId ? this.resolveVerifiedHostIdentity(active.userId) : null;
+    if (active && activeWorkspaceId && verified) {
+      this.mcpGateway.setActiveContextScope({
+        ownerUserId: verified.ownerUserId,
+        deviceId: verified.deviceId,
+        deviceGeneration: verified.deviceGeneration,
+        workspaceId: activeWorkspaceId,
+      });
+    } else {
+      // Signed out, no workspace selected, or host identity unverified: fence every active scope immediately.
+      this.mcpGateway.setActiveContextScope({
+        ownerUserId: "__unverified__",
+        deviceId: "__none__",
+        deviceGeneration: 1,
+        workspaceId: "__none__",
+      });
+    }
+    await this.closeActiveMcpOAuthLoopback();
   }
 
   private closeProviderSession() {
@@ -473,6 +1412,7 @@ export class DesktopHost {
 
   async initialize(): Promise<DesktopAuthStateSnapshot> {
     await this.accounts.restorePersistedAccount();
+    await this.mcpGateway.startTrustedProviderMcpBridge();
     if (this.embeddedHost && this.autoStartEmbeddedHost) {
       await this.embeddedHost.start();
     }
@@ -778,6 +1718,7 @@ export class DesktopHost {
           await this.connection.disconnect("account_switch");
           assertPinnedContextCurrent(pinned);
           await this.accounts.switchAccount(obj.targetLoginId, { expectedContext: pinned });
+          await this.fenceMcpGatewayOnContextChange();
           return { ok: true, data: stripSecretsFromIpcResponse(this.getAuthStateSnapshot()) };
         }
 
@@ -792,6 +1733,13 @@ export class DesktopHost {
           await this.connection.disconnect("sign_out");
           assertPinnedContextCurrent(pinned);
           const signOutResult = await this.accounts.signOut(targetLoginId, { expectedContext: pinned });
+          for (const [tid, binding] of this.authorizedThreadBindings.entries()) {
+            if (binding.ownerUserId === pinned.userId.trim().toLowerCase()) {
+              this.authorizedThreadBindings.delete(tid);
+              this.mcpGateway.revokeProviderTokensByMatch({ threadId: tid });
+            }
+          }
+          await this.fenceMcpGatewayOnContextChange();
           await this.clearCachePartition?.();
           return {
             ok: true,
@@ -823,6 +1771,9 @@ export class DesktopHost {
             assertPinnedContextCurrent(pinned);
           }
           const signOutAllResult = await this.accounts.signOutAll(pinned ? { expectedContext: pinned } : undefined);
+          this.authorizedThreadBindings.clear();
+          this.mcpGateway.revokeProviderTokensByMatch({ all: true });
+          await this.fenceMcpGatewayOnContextChange();
           await this.clearCachePartition?.();
           return {
             ok: true,
@@ -847,6 +1798,7 @@ export class DesktopHost {
           await this.connection.disconnect("workspace_switch");
           assertPinnedContextCurrent(pinned);
           this.accounts.setActiveWorkspace(obj.workspaceId, { expectedContext: pinned });
+          await this.fenceMcpGatewayOnContextChange();
           return { ok: true, data: stripSecretsFromIpcResponse(this.getAuthStateSnapshot()) };
         }
 
@@ -1214,6 +2166,395 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(result) };
         }
 
+        case DESKTOP_IPC_CHANNELS.MCP_LIST_CONNECTORS: {
+          const obj = assertStrictPayloadObject(rawPayload, new Set(["context"]), "mcp:listConnectors");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          const actor = this.buildLocalMcpActor(pinned);
+          const connectors = this.mcpGateway
+            .listConnectors(actor)
+            .map((entry) => this.projectMcpConnectorView(scope, entry.connector));
+          return { ok: true, data: stripSecretsFromIpcResponse({ connectors }) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_UPSERT_REMOTE: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId", "name", "label", "endpointUrl", "issuer", "resource", "scopes", "presetId"]),
+            "mcp:upsertRemote",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (typeof obj.name !== "string" || typeof obj.endpointUrl !== "string" || typeof obj.issuer !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "name, endpointUrl, and issuer are required strings.");
+          }
+          const scopes = Array.isArray(obj.scopes) ? obj.scopes.filter((s): s is string => typeof s === "string") : [];
+          const actor = this.buildLocalMcpActor(pinned);
+          const created = this.mcpGateway.upsertRemoteConnector(actor, {
+            ...(typeof obj.connectorId === "string" && obj.connectorId.trim() ? { connectorId: obj.connectorId.trim() } : {}),
+            name: obj.name,
+            ...(typeof obj.label === "string" ? { label: obj.label } : {}),
+            endpointUrl: obj.endpointUrl,
+            issuer: obj.issuer,
+            ...(typeof obj.resource === "string" && obj.resource.trim() ? { resource: obj.resource.trim() } : {}),
+            scopes,
+            ...(typeof obj.presetId === "string" && obj.presetId.trim() ? { presetId: obj.presetId.trim() } : {}),
+          });
+          return {
+            ok: true,
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, created) }),
+          };
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_UPSERT_STDIO: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId", "name", "label", "executablePath", "executableSha256", "argv", "cwd", "env"]),
+            "mcp:upsertStdio",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (typeof obj.name !== "string" || typeof obj.executablePath !== "string" || typeof obj.cwd !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "name, executablePath, and cwd are required strings.");
+          }
+          const argv = Array.isArray(obj.argv) ? obj.argv.filter((a): a is string => typeof a === "string") : [];
+          const env: Record<string, string> = {};
+          if (obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)) {
+            for (const [k, v] of Object.entries(obj.env as Record<string, unknown>)) {
+              if (typeof v === "string") env[k] = v;
+            }
+          }
+          // Gate 12: Require real native main-process OS confirmation before saving any local stdio connector.
+          const confirmed = await this.confirmLocalHostAction({
+            kind: "mcp_stdio_connector",
+            action: "add_or_update",
+            userId: pinned.userId,
+            workspaceId: scope.workspaceId,
+            name: obj.name.trim(),
+            executablePath: obj.executablePath.trim(),
+            argv,
+            cwd: obj.cwd.trim(),
+          });
+          assertPinnedContextCurrent(pinned);
+          const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmed });
+          const created = this.mcpGateway.upsertStdioConnector(actor, {
+            ...(typeof obj.connectorId === "string" && obj.connectorId.trim() ? { connectorId: obj.connectorId.trim() } : {}),
+            name: obj.name,
+            ...(typeof obj.label === "string" ? { label: obj.label } : {}),
+            executablePath: obj.executablePath,
+            ...(typeof obj.executableSha256 === "string" && obj.executableSha256.trim()
+              ? { executableSha256: obj.executableSha256.trim() }
+              : {}),
+            argv,
+            cwd: obj.cwd,
+            env,
+          });
+          return {
+            ok: true,
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, created) }),
+          };
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_SET_ENABLED: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId", "enabled"]),
+            "mcp:setEnabled",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (typeof obj.connectorId !== "string" || typeof obj.enabled !== "boolean") {
+            throw new DesktopIpcSecurityError("invalid_payload", "connectorId and boolean enabled are required.");
+          }
+          const existing = this.mcpGateway
+            .listConnectors(this.buildLocalMcpActor(pinned))
+            .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
+          let confirmedStdio = false;
+          if (existing?.transport === "stdio" && obj.enabled) {
+            confirmedStdio = await this.confirmLocalHostAction({
+              kind: "mcp_stdio_connector",
+              action: "enable",
+              userId: pinned.userId,
+              workspaceId: scope.workspaceId,
+              name: existing.name,
+              executablePath: existing.executablePath,
+              argv: existing.argv,
+              cwd: existing.cwd,
+            });
+            assertPinnedContextCurrent(pinned);
+          }
+          const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
+          const updated = this.mcpGateway.setConnectorEnabled(actor, obj.connectorId, obj.enabled);
+          return {
+            ok: true,
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, updated) }),
+          };
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_REMOVE_CONNECTOR: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId"]),
+            "mcp:removeConnector",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (typeof obj.connectorId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "connectorId is required.");
+          }
+          const existing = this.mcpGateway
+            .listConnectors(this.buildLocalMcpActor(pinned))
+            .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
+          let confirmedStdio = false;
+          if (existing?.transport === "stdio") {
+            confirmedStdio = await this.confirmLocalHostAction({
+              kind: "mcp_stdio_connector",
+              action: "remove",
+              userId: pinned.userId,
+              workspaceId: scope.workspaceId,
+              name: existing.name,
+              executablePath: existing.executablePath,
+              argv: existing.argv,
+              cwd: existing.cwd,
+            });
+            assertPinnedContextCurrent(pinned);
+          }
+          if (this.activeMcpOAuthLoopback?.connectorId === obj.connectorId) {
+            await this.closeActiveMcpOAuthLoopback();
+          }
+          const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
+          const removed = this.mcpGateway.removeConnector(actor, obj.connectorId);
+          return { ok: true, data: { removed } };
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_SET_TOOL_GRANT: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId", "toolName", "mode"]),
+            "mcp:setToolGrant",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (
+            typeof obj.connectorId !== "string" ||
+            typeof obj.toolName !== "string" ||
+            (obj.mode !== "denied" && obj.mode !== "ask" && obj.mode !== "allowed")
+          ) {
+            throw new DesktopIpcSecurityError("invalid_payload", "connectorId, toolName, and valid grant mode are required.");
+          }
+          const existing = this.mcpGateway
+            .listConnectors(this.buildLocalMcpActor(pinned))
+            .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
+          let confirmedStdio = false;
+          if (existing?.transport === "stdio" && obj.mode !== "denied") {
+            confirmedStdio = await this.confirmLocalHostAction({
+              kind: "mcp_stdio_connector",
+              action: "enable",
+              userId: pinned.userId,
+              workspaceId: scope.workspaceId,
+              name: existing.name,
+              executablePath: existing.executablePath,
+              argv: existing.argv,
+              cwd: existing.cwd,
+            });
+            assertPinnedContextCurrent(pinned);
+          }
+          const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
+          this.mcpGateway.setToolGrant(actor, obj.connectorId, obj.toolName, obj.mode);
+          const refreshed = this.mcpGateway
+            .listConnectors(this.buildLocalMcpActor(pinned))
+            .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
+          if (!refreshed) {
+            throw new DesktopIpcSecurityError("connector_not_found", "Connector not found after grant update.");
+          }
+          return {
+            ok: true,
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, refreshed) }),
+          };
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_APPROVE_TOOL_CALL: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId", "toolName", "arguments", "ttlMs"]),
+            "mcp:approveToolCall",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (typeof obj.connectorId !== "string" || typeof obj.toolName !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "connectorId and toolName are required.");
+          }
+          if (!obj.arguments || typeof obj.arguments !== "object" || Array.isArray(obj.arguments)) {
+            throw new DesktopIpcSecurityError("invalid_payload", "arguments must be a JSON object.");
+          }
+          const existing = this.mcpGateway
+            .listConnectors(this.buildLocalMcpActor(pinned))
+            .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
+          let confirmedStdio = false;
+          if (existing?.transport === "stdio") {
+            confirmedStdio = await this.confirmLocalHostAction({
+              kind: "mcp_stdio_connector",
+              action: "enable",
+              userId: pinned.userId,
+              workspaceId: scope.workspaceId,
+              name: existing.name,
+              executablePath: existing.executablePath,
+              argv: existing.argv,
+              cwd: existing.cwd,
+            });
+            assertPinnedContextCurrent(pinned);
+          }
+          const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
+          const approval = this.mcpGateway.approveToolCall(actor, {
+            connectorId: obj.connectorId,
+            toolName: obj.toolName,
+            arguments: obj.arguments as Record<string, unknown>,
+            ...(typeof obj.ttlMs === "number" && Number.isFinite(obj.ttlMs) ? { ttlMs: obj.ttlMs } : {}),
+          });
+          return {
+            ok: true,
+            data: stripSecretsFromIpcResponse({
+              approvalId: approval.approvalId,
+              expiresAtMs: approval.expiresAtMs,
+            }),
+          };
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_START_SIGN_IN: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId", "authorizationEndpoint", "tokenEndpoint", "clientId", "scopes"]),
+            "mcp:startSignIn",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (typeof obj.connectorId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "connectorId is required.");
+          }
+          const listed = this.mcpGateway
+            .listConnectors(this.buildLocalMcpActor(pinned))
+            .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
+          if (!listed || listed.transport !== "https") {
+            throw new DesktopIpcSecurityError("connector_not_found", "Remote HTTPS connector not found.");
+          }
+          const endpoints = this.resolveConnectorOAuthEndpoints(listed, {
+            ...(typeof obj.authorizationEndpoint === "string" ? { authorizationEndpoint: obj.authorizationEndpoint } : {}),
+            ...(typeof obj.tokenEndpoint === "string" ? { tokenEndpoint: obj.tokenEndpoint } : {}),
+            ...(typeof obj.clientId === "string" ? { clientId: obj.clientId } : {}),
+          });
+          const scopes = Array.isArray(obj.scopes)
+            ? obj.scopes.filter((s): s is string => typeof s === "string")
+            : listed.scopes;
+
+          await this.closeActiveMcpOAuthLoopback();
+          let loopbackHandle: EphemeralLoopbackHandle | null = null;
+          loopbackHandle = await startEphemeralLoopbackCallbackServer({
+            timeoutMs: SIGN_IN_ATTEMPT_TTL_MS,
+            onCallbackUrl: async (rawCallbackUrl) => {
+              const parsed = new URL(rawCallbackUrl);
+              const code = parsed.searchParams.get("code") ?? "";
+              const state = parsed.searchParams.get("state") ?? "";
+              const iss = parsed.searchParams.get("iss") ?? undefined;
+              const liveActive = this.accounts.getActiveAccount();
+              const liveWorkspaceId = this.accounts.getActiveWorkspaceId();
+              if (!liveActive || !liveWorkspaceId) {
+                throw new Error("No active signed-in workspace for OAuth callback.");
+              }
+              const liveVerified = this.resolveVerifiedHostIdentity(liveActive.userId);
+              if (!liveVerified) {
+                throw new Error("Local host identity is not verified for OAuth callback.");
+              }
+              const liveScope: McpScopeBinding = {
+                ownerUserId: liveVerified.ownerUserId,
+                deviceId: liveVerified.deviceId,
+                deviceGeneration: liveVerified.deviceGeneration,
+                workspaceId: liveWorkspaceId,
+              };
+              await this.mcpGateway.completeOAuthCallback({
+                state,
+                code,
+                redirectUri: loopbackHandle!.callbackUrl,
+                ...(iss ? { iss } : {}),
+                activeScope: liveScope,
+                activeSessionId: this.mcpSessionId,
+              });
+              if (this.activeMcpOAuthLoopback?.handle === loopbackHandle) {
+                this.activeMcpOAuthLoopback = null;
+              }
+            },
+          });
+          this.activeMcpOAuthLoopback = { handle: loopbackHandle, connectorId: listed.connectorId };
+
+          try {
+            const actor = this.buildLocalMcpActor(pinned, { trustedOwnerInteraction: true });
+            const card = this.mcpGateway.startOAuthSignIn(actor, {
+              connectorId: listed.connectorId,
+              authorizationEndpoint: endpoints.authorizationEndpoint,
+              tokenEndpoint: endpoints.tokenEndpoint,
+              clientId: endpoints.clientId,
+              redirectUri: loopbackHandle.callbackUrl,
+              scopes,
+            });
+            await this.openExternal(card.authorizationUrl);
+            return {
+              ok: true,
+              data: stripSecretsFromIpcResponse({
+                started: true as const,
+                connectorId: card.connectorId,
+                connectorLabel: card.connectorLabel,
+                issuer: card.issuer,
+                resource: card.resource,
+                scopes: card.scopes,
+                redirectUri: card.redirectUri,
+                stateExpiresAtMs: card.stateExpiresAtMs,
+                launchTarget: card.launchTarget,
+              }),
+            };
+          } catch (err) {
+            await this.closeActiveMcpOAuthLoopback();
+            throw err;
+          }
+        }
+
+        case DESKTOP_IPC_CHANNELS.MCP_REVOKE_SIGN_IN: {
+          const obj = assertStrictPayloadObject(
+            rawPayload,
+            new Set(["context", "connectorId"]),
+            "mcp:revokeSignIn",
+          );
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          const scope = this.resolveMcpScope(pinned);
+          this.mcpGateway.setActiveContextScope(scope);
+          if (typeof obj.connectorId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "connectorId is required.");
+          }
+          if (this.activeMcpOAuthLoopback?.connectorId === obj.connectorId) {
+            await this.closeActiveMcpOAuthLoopback();
+          }
+          const actor = this.buildLocalMcpActor(pinned);
+          const revoked = this.mcpGateway.revokeConnectorTokens(actor, obj.connectorId);
+          let updatedView: McpConnectorView | null = null;
+          const existing = this.mcpGateway
+            .listConnectors(actor)
+            .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
+          if (existing) {
+            const disabled = this.mcpGateway.setConnectorEnabled(actor, obj.connectorId, false);
+            updatedView = this.projectMcpConnectorView(scope, disabled);
+          }
+          return {
+            ok: true,
+            data: stripSecretsFromIpcResponse({ revoked, connector: updatedView }),
+          };
+        }
+
         case DESKTOP_IPC_CHANNELS.PREFS_GET: {
           const prefs: DesktopUiPrefs = this.prefs.read();
           return { ok: true, data: prefs };
@@ -1270,13 +2611,65 @@ export class DesktopHost {
     }
   }
 
+  getVaultV2Status(): DesktopHostVaultV2Status {
+    if (!this.credentialsVaultV2 || !this.installationKeysVaultV2) {
+      return {
+        enabled: false,
+        locked: false,
+        migratedCredentialsFromV1: false,
+        migratedInstallationKeysFromV1: false,
+        activeKeyVersion: null,
+      };
+    }
+    const locked = this.credentialsVaultV2.isLocked() || this.installationKeysVaultV2.isLocked();
+    return {
+      enabled: true,
+      locked,
+      migratedCredentialsFromV1: this.credentialsVaultV2.wasMigratedFromV1(),
+      migratedInstallationKeysFromV1: this.installationKeysVaultV2.wasMigratedFromV1(),
+      activeKeyVersion: locked ? null : this.credentialsVaultV2.getActiveKeyVersion().toString(10),
+    };
+  }
+
+  /**
+   * Startup/migration and restart unlock entrypoint for opt-in `DesktopLocalVaultV2`.
+   * Migrates legacy v1 vaults atomically in-process with verified readback before legacy
+   * removal; remains strictly locked on missing, weak, or unavailable key handles.
+   */
+  async initializeVaultV2(): Promise<DesktopHostVaultV2Status> {
+    if (!this.credentialsVaultV2 || !this.installationKeysVaultV2) {
+      return this.getVaultV2Status();
+    }
+    try {
+      await this.credentialsVaultV2.initializeOrMigrate();
+      await this.installationKeysVaultV2.initializeOrMigrate();
+      return this.getVaultV2Status();
+    } catch (err) {
+      this.credentialsVaultV2.lock();
+      this.installationKeysVaultV2.lock();
+      throw err;
+    }
+  }
+
+  async flushVaultV2(): Promise<void> {
+    await this.credentialsVaultV2?.flushPendingWrites();
+    await this.installationKeysVaultV2?.flushPendingWrites();
+  }
+
   async destroy(): Promise<void> {
     this.unsubAccounts();
+    this.unsubEmbeddedHostStatus?.();
+    this.authorizedThreadBindings.clear();
     this.closeProviderSession();
     this.sessionTransport.closeAll("desktop_shutdown");
     await this.closeActiveLoopback();
+    await this.fenceMcpGatewayOnContextChange();
+    await this.stopProviderMcpIssuanceBridge();
+    await this.mcpGateway.stopTrustedProviderMcpBridge();
     await this.connection.disconnect("desktop_shutdown");
     await this.embeddedHost?.stop();
     this.accounts.destroy();
+    await this.credentialsVaultV2?.destroy();
+    await this.installationKeysVaultV2?.destroy();
   }
 }

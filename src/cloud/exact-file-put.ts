@@ -179,6 +179,7 @@ export async function executeExactPut(prepared: PreparedPut): Promise<PutResult>
     }));
     const replayedResult = await onceRetried(() => fileVersionCommit({ ...send, commandId: record.commit_command_id }, {
       fileId: created.file_id, versionId: created.version_id, sha256: record.sha256,
+      ...(created.upload_mode === "encrypted_v2" ? { plaintextBytes: input.bytes } : {}),
     }));
     return {
       result: replayedResult,
@@ -196,25 +197,33 @@ export async function executeExactPut(prepared: PreparedPut): Promise<PutResult>
     ...(record.channel_id ? { channelId: record.channel_id } : {}),
   }));
   await phase(prepared, "created");
-  // Persist before sending: a killed process cannot know whether Storage wrote
-  // the object. Only a later attempt may let a refused PUT reach the commit.
-  await phase(prepared, "putting");
-  let attempted = false;
-  await onceRetried(async () => {
-    const replayedPut = priorPut || attempted;
-    attempted = true;
-    try {
-      return await putObject(input.target, created.upload_path, input.bytes, prepared.contentType, input.fetcher, true);
-    } catch (error) {
-      if (replayedPut && error instanceof FileTransportError) return "already_exists";
-      throw error;
+  const encryptedV2Upload = created.upload_mode === "encrypted_v2";
+  if (!encryptedV2Upload) {
+    if (typeof created.upload_path !== "string" || created.upload_path.length === 0) {
+      throw new FileTransportError("the server returned no upload_path for this file version");
     }
-  });
+    // Persist before sending: a killed process cannot know whether Storage wrote
+    // the object. Only a later attempt may let a refused PUT reach the commit.
+    await phase(prepared, "putting");
+    const uploadPath = created.upload_path;
+    let attempted = false;
+    await onceRetried(async () => {
+      const replayedPut = priorPut || attempted;
+      attempted = true;
+      try {
+        return await putObject(input.target, uploadPath, input.bytes, prepared.contentType, input.fetcher, true);
+      } catch (error) {
+        if (replayedPut && error instanceof FileTransportError) return "already_exists";
+        throw error;
+      }
+    });
+  }
   await phase(prepared, "uploaded");
   let result: FileVersionCommitResult;
   try {
     result = await onceRetried(() => fileVersionCommit({ ...send, commandId: record.commit_command_id }, {
       fileId: created.file_id, versionId: created.version_id, sha256: record.sha256,
+      ...(encryptedV2Upload ? { plaintextBytes: input.bytes } : {}),
     }));
   } catch (error) {
     if (error instanceof FileCommandRefused && TERMINAL_COMMIT_CODES.has(error.code)) {

@@ -127,6 +127,12 @@ export interface DesktopSessionTransportOptions {
    * connect with omitted `Origin` header + standard `cs-relay-v1` first-frame auth).
    */
   readonly useBearerAuthHeaderOnUpgrade?: boolean;
+  /**
+   * Optional dark opt-in flag enabling PQC Slice B Owner Relay E2EE v2 frames
+   * (`RelayHelloV2`, `RelayHelloAckV2`, `RelayRecordV2`) across both remote WS and local UDS.
+   * Defaults to false so existing v1 behavior is unchanged.
+   */
+  readonly enableRelayE2eeV2?: boolean;
   readonly onSessionEvent?: (event: DesktopSessionEvent) => void;
   readonly nowMs?: () => number;
 }
@@ -136,6 +142,7 @@ const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const CONTROL_OUTBOUND_TYPES = new Set(["auth", "reauth", "ping"]);
 const OWNER_OUTBOUND_TYPES = new Set(["DesktopOwnerCommand", "OwnerCommand", "ChunkFrame", "ChunkAck", "hello"]);
+const OWNER_V2_OUTBOUND_TYPES = new Set(["RelayHelloV2", "RelayRecordV2"]);
 const CONTROL_INBOUND_TYPES = new Set(["auth_ok", "reauth_ok", "pong", "ping", "error"]);
 const OWNER_INBOUND_TYPES = new Set([
   "delivery_error",
@@ -147,6 +154,7 @@ const OWNER_INBOUND_TYPES = new Set([
   "ChunkAck",
   "ChunkFrame",
 ]);
+const OWNER_V2_INBOUND_TYPES = new Set(["RelayHelloAckV2", "RelayRecordV2"]);
 
 const DEFAULT_MAX_CONCURRENT_SESSIONS = 32;
 const DEFAULT_LOCAL_BROKER_TIMEOUT_MS = 1_500;
@@ -178,6 +186,7 @@ export function validateDesktopSessionFrame(
   rawJson: string,
   direction: "outbound" | "inbound",
   lane: DesktopSessionLane,
+  options?: { readonly enableRelayE2eeV2?: boolean },
 ): Record<string, unknown> {
   if (typeof rawJson !== "string" || rawJson.length === 0) {
     throw new DesktopIpcSecurityError("invalid_session_frame", "Session frame must be a non-empty JSON string.");
@@ -237,6 +246,21 @@ export function validateDesktopSessionFrame(
       return parsed;
     }
 
+    if (lane === "owner" && options?.enableRelayE2eeV2 === true && OWNER_V2_OUTBOUND_TYPES.has(type)) {
+      if (parsed.v !== 2 || parsed.lane !== "owner") {
+        throw new DesktopIpcSecurityError("invalid_session_frame", "Owner v2 frame must declare v: 2 and lane: owner.");
+      }
+      if (type === "RelayRecordV2") {
+        if (
+          typeof parsed.ciphertext !== "string" ||
+          Buffer.byteLength(parsed.ciphertext, "utf8") > MAX_LOGICAL_CHUNK_BYTES
+        ) {
+          throw new DesktopIpcSecurityError("invalid_session_frame", "Outbound RelayRecordV2 exceeds 48 KiB payload cap.");
+        }
+      }
+      return parsed;
+    }
+
     throw new DesktopIpcSecurityError(
       "forbidden_session_frame",
       `Outbound frame type "${type}" is not permitted on ${lane} lane.`,
@@ -263,6 +287,20 @@ export function validateDesktopSessionFrame(
         Buffer.byteLength(parsed.payload, "utf8") > MAX_LOGICAL_CHUNK_BYTES
       ) {
         throw new DesktopIpcSecurityError("invalid_session_frame", "Inbound ChunkFrame exceeds 48 KiB ceiling.");
+      }
+    }
+    return parsed;
+  }
+  if (options?.enableRelayE2eeV2 === true && OWNER_V2_INBOUND_TYPES.has(type)) {
+    if (parsed.v !== 2 || parsed.lane !== "owner") {
+      throw new DesktopIpcSecurityError("invalid_session_frame", "Inbound owner v2 frame must declare v: 2 and lane: owner.");
+    }
+    if (type === "RelayRecordV2") {
+      if (
+        typeof parsed.ciphertext !== "string" ||
+        Buffer.byteLength(parsed.ciphertext, "utf8") > MAX_LOGICAL_CHUNK_BYTES
+      ) {
+        throw new DesktopIpcSecurityError("invalid_session_frame", "Inbound RelayRecordV2 exceeds 48 KiB payload cap.");
       }
     }
     return parsed;
@@ -773,6 +811,7 @@ export class DesktopSessionTransportManager {
   private readonly maxConcurrentSessions: number;
   private readonly remoteWebSocketFactory: DesktopRemoteWebSocketFactory;
   private readonly useBearerAuthHeaderOnUpgrade: boolean;
+  private readonly enableRelayE2eeV2: boolean;
   private readonly onSessionEvent: ((event: DesktopSessionEvent) => void) | null;
   private readonly nowMs: () => number;
 
@@ -796,6 +835,7 @@ export class DesktopSessionTransportManager {
     this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_SESSIONS);
     this.remoteWebSocketFactory = options.remoteWebSocketFactory ?? defaultMainWebSocketFactory;
     this.useBearerAuthHeaderOnUpgrade = options.useBearerAuthHeaderOnUpgrade === true;
+    this.enableRelayE2eeV2 = options.enableRelayE2eeV2 === true;
     this.onSessionEvent = options.onSessionEvent ?? null;
     this.nowMs = options.nowMs ?? (() => Date.now());
   }
@@ -930,7 +970,9 @@ export class DesktopSessionTransportManager {
       session.close(RELAY_CLOSE_NORMAL, "stale_context", true);
       throw new DesktopIpcSecurityError("stale_context", "Session socket context is stale.");
     }
-    const validatedFrame = validateDesktopSessionFrame(frameJson, "outbound", session.lane);
+    const validatedFrame = validateDesktopSessionFrame(frameJson, "outbound", session.lane, {
+      enableRelayE2eeV2: this.enableRelayE2eeV2,
+    });
     if (validatedFrame.type === "DesktopOwnerCommand" && session.transportKind !== "local_broker_uds") {
       throw new DesktopIpcSecurityError("forbidden_session_frame", "Installation commands require the local owner socket.");
     }
@@ -1057,8 +1099,19 @@ export class DesktopSessionTransportManager {
     const emitValidatedToRenderer = (frameObj: Record<string, unknown>) => {
       if (!sessionRef || !this.isSessionContextCurrent(sessionRef)) return;
       const serialized = JSON.stringify(frameObj);
-      validateDesktopSessionFrame(serialized, "inbound", "owner");
+      validateDesktopSessionFrame(serialized, "inbound", "owner", {
+        enableRelayE2eeV2: this.enableRelayE2eeV2,
+      });
       this.emit({ sessionId, kind: "message", data: serialized });
+    };
+    let udsV2SendChain: Promise<void> = Promise.resolve();
+    const runUdsV2Serialized = (fn: () => Promise<void>): Promise<void> => {
+      const task = udsV2SendChain.then(fn, fn);
+      udsV2SendChain = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task;
     };
 
     const managed: ManagedSession = {
@@ -1085,8 +1138,42 @@ export class DesktopSessionTransportManager {
             protocol: RELAY_PROTOCOL,
             role: "viewer",
             lane: "owner",
+            ...(this.enableRelayE2eeV2 ? { capabilities: ["relay_e2ee_v2"] } : {}),
             expires_at_ms: now + 60_000,
             server_time_ms: now,
+          });
+          return;
+        }
+        if (type === "RelayHelloV2") {
+          await runUdsV2Serialized(async () => {
+            try {
+              const accepted = await udsConn.call<{
+                readonly session_id: string;
+                readonly server_hello: Record<string, unknown>;
+                readonly server_finished: Record<string, unknown>;
+              }>("relay_v2_hello", { frame }, this.localBrokerConnectTimeoutMs);
+              emitValidatedToRenderer(accepted.server_hello);
+              emitValidatedToRenderer(accepted.server_finished);
+            } catch (err) {
+              const code = (err as { code?: string })?.code ?? "relay_e2ee_v2_failed";
+              emitValidatedToRenderer({ type: "error", code });
+              managed.close(1008, code, true);
+            }
+          });
+          return;
+        }
+        if (type === "RelayRecordV2") {
+          await runUdsV2Serialized(async () => {
+            try {
+              await udsConn.call("relay_v2_record", {
+                frame,
+                ...(ownerToken ? { owner_auth_token: ownerToken } : {}),
+              });
+            } catch (err) {
+              const code = (err as { code?: string })?.code ?? "relay_e2ee_v2_failed";
+              emitValidatedToRenderer({ type: "error", code });
+              managed.close(1008, code, true);
+            }
           });
           return;
         }
@@ -1442,6 +1529,23 @@ export class DesktopSessionTransportManager {
       return;
     }
 
+    if (brokerEvent.lane === "control" && frame.type === "relay_v2_session_closed") {
+      if (this.enableRelayE2eeV2) {
+        const reason = typeof frame.reason === "string" && frame.reason.length > 0 ? frame.reason : "v2_session_closed";
+        session.close(RELAY_CLOSE_FENCED, reason, true);
+      }
+      return;
+    }
+
+    if (brokerEvent.lane === "owner_v2" && frame.type === "relay_v2_wire_frame") {
+      if (this.enableRelayE2eeV2 && isPlainRecord(frame.wire_frame)) {
+        const serialized = JSON.stringify(frame.wire_frame);
+        validateDesktopSessionFrame(serialized, "inbound", "owner", { enableRelayE2eeV2: true });
+        this.emit({ sessionId: session.sessionId, kind: "message", data: serialized });
+      }
+      return;
+    }
+
     if (brokerEvent.lane !== "owner") return;
     if (session.targetBindingId) {
       if (session.targetBindingId === "-") {
@@ -1609,7 +1713,9 @@ export class DesktopSessionTransportManager {
                 : null;
         if (rawText === null) return;
         try {
-          validateDesktopSessionFrame(rawText, "inbound", request.lane);
+          validateDesktopSessionFrame(rawText, "inbound", request.lane, {
+            enableRelayE2eeV2: this.enableRelayE2eeV2,
+          });
         } catch (err) {
           this.emit({
             sessionId,

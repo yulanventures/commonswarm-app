@@ -933,6 +933,11 @@ export async function verifyReadinessAndExchangeOnSingleConnection(
   }
 }
 
+export interface ProviderMcpIssuancePipeConfig {
+  readonly endpoint: string;
+  readonly authToken: string;
+}
+
 export interface SpawnBundledEngineOptions {
   readonly workspaceDir?: string;
   readonly nodeExecPath: string;
@@ -943,6 +948,7 @@ export interface SpawnBundledEngineOptions {
   readonly readinessSecret: string;
   readonly bootstrapSecret?: string;
   readonly bootstrapToken?: string;
+  readonly providerMcpIssuance?: ProviderMcpIssuancePipeConfig;
   readonly nowMs?: number;
   readonly parentEnv?: NodeJS.ProcessEnv | Record<string, string | undefined>;
   readonly userHome?: string;
@@ -955,7 +961,11 @@ export interface BundledEngineSpawnSpec {
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly bootstrapEnvelopeJson: string;
+  readonly providerMcpIssuanceJson?: string;
 }
+
+const PROVIDER_MCP_ISSUANCE_ENDPOINT_RE = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/internal\/provider-mcp\/issue$/;
+const PROVIDER_MCP_ISSUANCE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 
 export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOptions, "spawnFn">): BundledEngineSpawnSpec {
   if (!isAbsolute(options.engineEntryPath) || /[\x00-\x1f\x7f]/.test(options.engineEntryPath)) {
@@ -986,6 +996,37 @@ export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOpti
       "reused_bootstrap_secret",
       "Readiness secret must be distinct from the bootstrap credential.",
     );
+  }
+
+  let providerMcpIssuanceJson: string | undefined;
+  if (options.providerMcpIssuance) {
+    const endpoint = options.providerMcpIssuance.endpoint.trim();
+    const authToken = options.providerMcpIssuance.authToken.trim();
+    const epMatch = PROVIDER_MCP_ISSUANCE_ENDPOINT_RE.exec(endpoint);
+    const epPort = epMatch ? Number(epMatch[1]) : NaN;
+    if (!epMatch || !Number.isInteger(epPort) || epPort < 1024 || epPort > 65535) {
+      throw new EmbeddedEngineError(
+        "invalid_provider_mcp_issuance",
+        "Provider MCP issuance endpoint must be a loopback /internal/provider-mcp/issue URL.",
+      );
+    }
+    if (!PROVIDER_MCP_ISSUANCE_TOKEN_RE.test(authToken)) {
+      throw new EmbeddedEngineError(
+        "invalid_provider_mcp_issuance",
+        "Provider MCP issuance authToken must be 32-128 base64url characters.",
+      );
+    }
+    if (
+      authToken === options.readinessSecret ||
+      authToken === bootstrapToken ||
+      (bootstrapSecret !== undefined && authToken === bootstrapSecret)
+    ) {
+      throw new EmbeddedEngineError(
+        "reused_bootstrap_secret",
+        "Provider MCP issuance authToken must be distinct from readiness and bootstrap credentials.",
+      );
+    }
+    providerMcpIssuanceJson = JSON.stringify({ endpoint, authToken });
   }
 
   const scrubbed = buildScrubbedEngineEnv(options.parentEnv ?? process.env, {
@@ -1031,12 +1072,14 @@ export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOpti
     args,
     env: Object.freeze(scrubbed),
     bootstrapEnvelopeJson,
+    ...(providerMcpIssuanceJson ? { providerMcpIssuanceJson } : {}),
   };
 }
 
 /**
  * Spawn the bundled `commonswarm-engine` child process and deliver its per-boot
- * readiness + bootstrap secrets exclusively through inherited pipe FD 3.
+ * readiness + bootstrap secrets exclusively through inherited pipe FD 3 (and optional
+ * host MCP gateway issuance credentials exclusively through inherited pipe FD 4).
  */
 export function spawnBundledEngine(options: SpawnBundledEngineOptions): {
   readonly child: ChildProcess;
@@ -1051,10 +1094,13 @@ export function spawnBundledEngine(options: SpawnBundledEngineOptions): {
   }
   const spec = buildBundledEngineSpawnSpec(options);
   const spawnFn = options.spawnFn ?? spawn;
+  const stdio: Array<"ignore" | "pipe"> = spec.providerMcpIssuanceJson
+    ? ["ignore", "ignore", "pipe", "pipe", "pipe"]
+    : ["ignore", "ignore", "pipe", "pipe"];
   const child = spawnFn(spec.command, [...spec.args], {
     env: { ...spec.env },
     cwd: options.workspaceDir,
-    stdio: ["ignore", "ignore", "pipe", "pipe"],
+    stdio,
   });
   const fd3 = child.stdio[3] as Writable | null | undefined;
   if (!fd3 || typeof fd3.end !== "function") {
@@ -1072,6 +1118,24 @@ export function spawnBundledEngine(options: SpawnBundledEngineOptions): {
     // Handled via child exit / readiness verification.
   });
   fd3.end(`${spec.bootstrapEnvelopeJson}\n`, "utf8");
+  if (spec.providerMcpIssuanceJson) {
+    const fd4 = child.stdio[4] as Writable | null | undefined;
+    if (!fd4 || typeof fd4.end !== "function") {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      throw new EmbeddedEngineError(
+        "provider_mcp_pipe_unavailable",
+        "Engine child process did not expose inherited provider MCP issuance pipe FD 4.",
+      );
+    }
+    fd4.on("error", () => {
+      // Handled via child exit / readiness verification.
+    });
+    fd4.end(`${spec.providerMcpIssuanceJson}\n`, "utf8");
+  }
   return { child, spec };
 }
 

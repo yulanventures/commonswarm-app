@@ -307,6 +307,9 @@ export class RelayBridge {
   private readonly maxPendingChunks = 320; // > 10 MiB at 36 KiB raw per chunk
   private readonly fencedDelegatedSessionIds = new Set<string>();
   private readonly maxFencedDelegatedSessions = 2048;
+  private readonly v2InboundChains = new Map<string, Promise<void>>();
+  private readonly closedV2Sessions = new Set<string>();
+  private readonly maxClosedV2Sessions = 2048;
 
   private state: BridgeConnectionState = "stopped";
   private ws: RelayWebSocketLike | null = null;
@@ -409,6 +412,8 @@ export class RelayBridge {
     this.pendingChunks.length = 0;
     this.delegatedSendQueue.clear();
     this.pendingDelegatedChunks.length = 0;
+    this.v2InboundChains.clear();
+    this.closedV2Sessions.clear();
     await this.closeRemoteDelegatedSessions();
     this.broker.close();
   }
@@ -533,6 +538,8 @@ export class RelayBridge {
           this.pendingChunks.length = 0;
           this.delegatedSendQueue.clear();
           this.pendingDelegatedChunks.length = 0;
+          this.v2InboundChains.clear();
+          this.closedV2Sessions.clear();
           void this.closeRemoteDelegatedSessions();
           if (!this.stopped) {
             this.lastError = `Relay closed (${event.code ?? 1006}${event.reason ? `: ${event.reason}` : ""})`;
@@ -782,6 +789,17 @@ export class RelayBridge {
         void this.refreshProducerTicketNow();
         return;
       }
+      if (event.frame.type === "relay_v2_session_closed") {
+        const sid = event.frame.session_id;
+        if (this.closedV2Sessions.size >= this.maxClosedV2Sessions) {
+          const oldest = this.closedV2Sessions.values().next().value;
+          if (oldest !== undefined) this.closedV2Sessions.delete(oldest);
+        }
+        this.closedV2Sessions.add(sid);
+        this.v2InboundChains.delete(sid);
+        this.sendQueue.purgeV2Session(sid);
+        return;
+      }
       if (event.frame.type === "fence_delegated_grant") {
         this.recordFencedDelegatedSessionIds(event.frame.session_ids);
         for (const session of this.remoteDelegatedSessions.values()) {
@@ -832,6 +850,19 @@ export class RelayBridge {
       // Exact 6-key flat `agent_status_beacon` accepted by `services/host-relay`.
       const serialized = JSON.stringify(validated);
       this.enqueueAndDrain(serialized, false);
+      return;
+    }
+
+    if (event.lane === "owner_v2") {
+      const sid = event.frame.session_id;
+      if (this.closedV2Sessions.has(sid)) {
+        return;
+      }
+      const serialized = JSON.stringify(event.frame.wire_frame);
+      if (Buffer.byteLength(serialized, "utf8") > MAX_WS_FRAME_BYTES) {
+        return;
+      }
+      this.enqueueAndDrain(serialized, false, undefined, undefined, sid);
       return;
     }
 
@@ -1106,13 +1137,17 @@ export class RelayBridge {
     isChunk: boolean,
     chunkKey?: string,
     delegated?: DelegatedQueueMeta,
+    v2SessionId?: string,
   ): void {
     if (delegated && !this.isDelegatedMetaSendable(delegated)) {
       return;
     }
+    if (v2SessionId !== undefined && this.closedV2Sessions.has(v2SessionId)) {
+      return;
+    }
     try {
       const queue = delegated ? this.delegatedSendQueue : this.sendQueue;
-      queue.enqueue(frame, isChunk, chunkKey, delegated);
+      queue.enqueue(frame, isChunk, chunkKey, delegated, v2SessionId);
       this.drainSendQueue();
     } catch (err) {
       if (err instanceof FramingLimitError) {
@@ -1302,6 +1337,62 @@ export class RelayBridge {
       }
       case "ping": {
         this.enqueueAndDrain(JSON.stringify({ type: "pong" }), false);
+        return;
+      }
+      case "RelayHelloV2": {
+        const sid = typeof msg.session_id === "string" ? msg.session_id : "";
+        if (!sid) return;
+        const prev = this.v2InboundChains.get(sid) ?? Promise.resolve();
+        const next = prev
+          .then(async () => {
+            if (this.ws !== sourceWs || this.state !== "connected") return;
+            try {
+              const accepted = await this.broker.call<{
+                readonly session_id: string;
+                readonly server_hello: Record<string, unknown>;
+                readonly server_finished: Record<string, unknown>;
+              }>("relay_v2_hello", { frame: msg });
+              if (this.ws !== sourceWs || this.state !== "connected" || this.closedV2Sessions.has(sid)) {
+                return;
+              }
+              const helloJson = JSON.stringify(accepted.server_hello);
+              const finJson = JSON.stringify(accepted.server_finished);
+              assertWsFrameWithinLimit(helloJson);
+              assertWsFrameWithinLimit(finJson);
+              this.enqueueAndDrain(helloJson, false, undefined, undefined, accepted.session_id);
+              this.enqueueAndDrain(finJson, false, undefined, undefined, accepted.session_id);
+            } catch {
+              // Unauthorized or invalid RelayHelloV2 fails closed silently without leaking host state.
+            }
+          })
+          .finally(() => {
+            if (this.v2InboundChains.get(sid) === next) {
+              this.v2InboundChains.delete(sid);
+            }
+          });
+        this.v2InboundChains.set(sid, next);
+        return;
+      }
+      case "RelayRecordV2": {
+        const sid = typeof msg.session_id === "string" ? msg.session_id : "";
+        if (!sid || this.closedV2Sessions.has(sid)) return;
+        const prev = this.v2InboundChains.get(sid) ?? Promise.resolve();
+        const next = prev
+          .then(async () => {
+            if (this.ws !== sourceWs || this.state !== "connected" || this.closedV2Sessions.has(sid)) return;
+            try {
+              await this.broker.call("relay_v2_record", { frame: msg });
+            } catch {
+              // Fail-closed: Broker already closed the v2 session and emitted relay_v2_session_closed.
+              this.sendQueue.purgeV2Session(sid);
+            }
+          })
+          .finally(() => {
+            if (this.v2InboundChains.get(sid) === next) {
+              this.v2InboundChains.delete(sid);
+            }
+          });
+        this.v2InboundChains.set(sid, next);
         return;
       }
       case "hello": {

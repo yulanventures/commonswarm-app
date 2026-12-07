@@ -75,12 +75,16 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "dispatch_delegated_lead_command",
     "revalidate_delegated_lead_sessions",
     "hello",
+    "relay_v2_hello",
+    "relay_v2_record",
+    "relay_v2_close",
   ]),
 );
 
 export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "status",
+    "resolve_live_thread_binding",
     "subscribe_project_providers",
     "read_local_provider_usage",
     "update_policy",
@@ -95,11 +99,15 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "hello",
     "dispatch_owner_command",
     "upload_dm_image_chunk",
+    "relay_v2_hello",
+    "relay_v2_record",
+    "relay_v2_close",
   ]),
 );
 
 export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
+    "resolve_live_thread_binding",
     "subscribe_project_providers",
     "read_local_provider_usage",
     "update_policy",
@@ -240,6 +248,7 @@ export class BrokerIpcServer {
   private ownerServer: Server | null = null;
   private readonly bridgeSockets = new Set<Socket>();
   private readonly ownerSessionSockets = new Map<Socket, Map<string, string>>();
+  private readonly ownerV2SessionSockets = new Map<Socket, Set<string>>();
   private readonly providerSockets = new Map<Socket, () => void>();
   private readonly activeSockets = new Set<Socket>();
   private unsubscribeOutbound: (() => void) | null = null;
@@ -325,9 +334,13 @@ export class BrokerIpcServer {
                   workspaceId: event.frame.workspace_id,
                   leadPrincipalId: event.frame.lead_principal_id,
                 })
-              : event.frame.binding_id === "-"
-                ? this.broker.hasFreshProducerTicket()
-                : this.broker.isBindingCloudAuthorized(event.frame.binding_id);
+              : event.lane === "owner_v2"
+                ? event.frame.binding_id === "-"
+                  ? this.broker.hasFreshProducerTicket()
+                  : this.broker.isBindingCloudAuthorized(event.frame.binding_id)
+                : event.frame.binding_id === "-"
+                  ? this.broker.hasFreshProducerTicket()
+                  : this.broker.isBindingCloudAuthorized(event.frame.binding_id);
 
       if (allowBridge) {
         for (const socket of this.bridgeSockets) {
@@ -337,9 +350,16 @@ export class BrokerIpcServer {
         }
       }
 
-      // Forward owner-lane events (and matching binding fence notifications) ONLY to
-      // authenticated owner.sock sockets subscribed to that binding_id. Never push workspace beacons.
-      if (event.lane === "owner") {
+      // Forward owner-lane events (and matching binding fence / v2 notifications) ONLY to
+      // authenticated owner.sock sockets subscribed to that binding_id or v2 session_id.
+      if (event.lane === "owner_v2") {
+        const sid = event.frame.session_id;
+        for (const [socket, sessionIds] of this.ownerV2SessionSockets.entries()) {
+          if (!socket.destroyed && sessionIds.has(sid)) {
+            socket.write(encoded);
+          }
+        }
+      } else if (event.lane === "owner") {
         const targetBindingKey = event.frame.binding_id.toLowerCase();
         for (const [socket, subscribedBindings] of this.ownerSessionSockets.entries()) {
           if (!socket.destroyed && subscribedBindings.has(targetBindingKey)) {
@@ -353,6 +373,13 @@ export class BrokerIpcServer {
             socket.write(encoded);
           }
         }
+      } else if (event.lane === "control" && event.frame.type === "relay_v2_session_closed") {
+        const sid = event.frame.session_id;
+        for (const [socket, sessionIds] of this.ownerV2SessionSockets.entries()) {
+          if (sessionIds.delete(sid) && !socket.destroyed) {
+            socket.write(encoded);
+          }
+        }
       }
     });
   }
@@ -360,6 +387,13 @@ export class BrokerIpcServer {
   private cleanupOwnerSessionSocket(socket: Socket): void {
     this.providerSockets.get(socket)?.();
     this.providerSockets.delete(socket);
+    const v2Sessions = this.ownerV2SessionSockets.get(socket);
+    if (v2Sessions) {
+      this.ownerV2SessionSockets.delete(socket);
+      for (const sid of v2Sessions) {
+        this.broker.closeRelayE2eeV2Session(sid, "owner_uds_closed");
+      }
+    }
     const subs = this.ownerSessionSockets.get(socket);
     if (!subs) return;
     this.ownerSessionSockets.delete(socket);
@@ -509,6 +543,13 @@ export class BrokerIpcServer {
         switch (method) {
           case "hello":
             if (typeof params.binding_id === "string" && params.binding_id.length > 0) {
+              if (this.broker.isRelayE2eeV2Required()) {
+                throw new HostBrokerError(
+                  "relay_e2ee_v2_required",
+                  "Plaintext v1 owner hello is refused while requireRelayE2eeV2 is enabled.",
+                  403,
+                );
+              }
               const bindingEpoch =
                 typeof params.binding_epoch === "number"
                   ? params.binding_epoch
@@ -559,6 +600,13 @@ export class BrokerIpcServer {
             result = await this.broker.acceptProducerTicket(String(params.ticket ?? ""));
             break;
           case "dispatch_owner_command":
+            if (this.broker.isRelayE2eeV2Required()) {
+              throw new HostBrokerError(
+                "relay_e2ee_v2_required",
+                "Plaintext v1 owner command is refused while requireRelayE2eeV2 is enabled.",
+                403,
+              );
+            }
             result = await this.broker.handleRemoteOwnerCommand(params.envelope);
             break;
           case "dispatch_teammate_turn":
@@ -574,6 +622,13 @@ export class BrokerIpcServer {
             });
             break;
           case "upload_dm_image_chunk":
+            if (this.broker.isRelayE2eeV2Required()) {
+              throw new HostBrokerError(
+                "relay_e2ee_v2_required",
+                "Plaintext v1 DM image upload chunk is refused while requireRelayE2eeV2 is enabled.",
+                403,
+              );
+            }
             result = await this.broker.handleDmImageChunk(params.chunk as DmImageChunkInput);
             break;
           case "open_delegated_lead_session": {
@@ -626,11 +681,32 @@ export class BrokerIpcServer {
           case "revalidate_delegated_lead_sessions":
             result = await this.broker.revalidateActiveDelegatedSessions();
             break;
+          case "relay_v2_hello":
+            result = await this.broker.handleRelayHelloV2(params.frame, { trustSource: "bridge" });
+            break;
+          case "relay_v2_record":
+            result = await this.broker.handleRelayRecordV2(params.frame, { trustSource: "bridge" });
+            break;
+          case "relay_v2_close":
+            result = {
+              closed: this.broker.closeRelayE2eeV2Session(
+                String(params.session_id ?? ""),
+                typeof params.reason === "string" ? params.reason : "bridge_closed",
+              ),
+            };
+            break;
         }
       } else {
         switch (method) {
           case "hello":
             if (typeof params.binding_id === "string" && params.binding_id.length > 0) {
+              if (this.broker.isRelayE2eeV2Required()) {
+                throw new HostBrokerError(
+                  "relay_e2ee_v2_required",
+                  "Plaintext v1 owner hello is refused while requireRelayE2eeV2 is enabled.",
+                  403,
+                );
+              }
               const bindingId = params.binding_id;
               const bindingEpoch =
                 typeof params.binding_epoch === "number"
@@ -720,6 +796,43 @@ export class BrokerIpcServer {
               trustSource: "local_owner_ipc",
             });
             break;
+          case "relay_v2_hello": {
+            const accepted = await this.broker.handleRelayHelloV2(params.frame, { trustSource: "local_owner_ipc" });
+            let v2Set = this.ownerV2SessionSockets.get(socket);
+            if (!v2Set) {
+              v2Set = new Set<string>();
+              this.ownerV2SessionSockets.set(socket, v2Set);
+            }
+            v2Set.add(accepted.session_id);
+            const bindingKey = accepted.binding_id.toLowerCase();
+            let subs = this.ownerSessionSockets.get(socket);
+            if (!subs) {
+              subs = new Map<string, string>();
+              this.ownerSessionSockets.set(socket, subs);
+            }
+            if (!subs.has(bindingKey)) {
+              subs.set(bindingKey, accepted.binding_id);
+              this.broker.retainLocalOwnerBinding(accepted.binding_id);
+            }
+            result = accepted;
+            break;
+          }
+          case "relay_v2_record":
+            result = await this.broker.handleRelayRecordV2(params.frame, {
+              trustSource: "local_owner_ipc",
+              desktopAuthorized:
+                this.ownerAuthToken !== null && constantTimeAuthTokenEqual(this.ownerAuthToken, params.owner_auth_token),
+            });
+            break;
+          case "relay_v2_close":
+            this.ownerV2SessionSockets.get(socket)?.delete(String(params.session_id ?? ""));
+            result = {
+              closed: this.broker.closeRelayE2eeV2Session(
+                String(params.session_id ?? ""),
+                typeof params.reason === "string" ? params.reason : "owner_closed",
+              ),
+            };
+            break;
           case "read_local_provider_usage":
             if (!this.ownerAuthToken) throw new HostBrokerError("local_owner_required", "Desktop pairing is required.", 403);
             result = await this.broker.readLocalProviderUsage(params);
@@ -765,6 +878,11 @@ export class BrokerIpcServer {
               delegated_lead_keys: this.broker.getDelegatedLeadKeys(),
               active_delegated_session_ids: this.broker.getActiveDelegatedSessionIds(),
             };
+            break;
+          }
+          case "resolve_live_thread_binding": {
+            const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
+            result = this.broker.resolveCommittedLiveThreadBinding(threadId);
             break;
           }
           case "update_policy":

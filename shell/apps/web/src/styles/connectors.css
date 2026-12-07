@@ -1,0 +1,307 @@
+/*
+ * MCP Connectors settings, inline OAuth sign-in cards, and sandboxed MCP App frames.
+ * Every colour, radius, font size, family and spacing value comes from style.md tokens.
+ */
+
+[data-slot="connector-rows"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="connector-row"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 6px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="connector-row-top"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+[data-slot="connector-main"] {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+[data-slot="connector-head"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-slot="connector-label"] {
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+  line-height: var(--cs-text-sm--line-height);
+}
+
+[data-slot="connector-meta"] {
+  overflow: hidden;
+  color: var(--cs-color-ink-muted);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="connector-actions"] {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-slot="connector-tools"] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 6px 8px;
+  list-style: none;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-raised);
+}
+
+[data-slot="connector-tool-row"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 2px;
+}
+
+[data-slot="connector-tool-main"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+[data-slot="connector-tool-name"] {
+  color: var(--cs-color-ink);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="connector-quick-presets"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+[data-slot="mcp-dialog-tabs"] {
+  margin-bottom: 12px;
+}
+
+[data-slot="mcp-dialog-errors"] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--cs-color-approval-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="mcp-dialog-errors"] p {
+  margin: 0;
+}
+
+[data-slot="mcp-preset-list"] {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="mcp-preset-row"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="mcp-preset-main"] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+[data-slot="mcp-preset-label"] {
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-sm);
+  font-weight: 550;
+}
+
+[data-slot="mcp-preset-url"] {
+  overflow: hidden;
+  color: var(--cs-color-ink-muted);
+  font-family: var(--cs-font-mono);
+  font-size: var(--cs-text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="mcp-dialog-form"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+[data-slot="mcp-stdio-confirm"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--cs-color-ink);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="mcp-signin-card"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+}
+
+[data-slot="mcp-signin-head"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+[data-slot="mcp-signin-title-group"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--cs-color-ink-strong);
+}
+
+[data-slot="mcp-signin-title"] {
+  font-size: var(--cs-text-sm);
+  font-weight: 600;
+}
+
+[data-slot="mcp-signin-meta"] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+}
+
+[data-slot="mcp-signin-meta-row"] {
+  display: flex;
+  gap: 8px;
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="mcp-signin-meta-key"] {
+  min-width: 64px;
+  color: var(--cs-color-ink-muted);
+}
+
+[data-slot="mcp-signin-meta-val"] {
+  margin: 0;
+  overflow: hidden;
+  color: var(--cs-color-ink);
+  font-family: var(--cs-font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-slot="mcp-signin-error"] {
+  margin: 0;
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="mcp-signin-actions"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-slot="mcp-app-frame"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--cs-color-hairline);
+  border-radius: var(--cs-radius-card);
+  background: var(--cs-color-raised);
+}
+
+[data-slot="mcp-app-frame-bar"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--cs-color-hairline);
+}
+
+[data-slot="mcp-app-frame-label"] {
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 550;
+}
+
+[data-slot="mcp-app-frame-iframe"] {
+  width: 100%;
+  border: 0;
+  display: block;
+}
+
+[data-slot="mcp-app-frame-iframe"][data-height-bucket="xs"] {
+  height: 180px;
+}
+
+[data-slot="mcp-app-frame-iframe"][data-height-bucket="sm"] {
+  height: 320px;
+}
+
+[data-slot="mcp-app-frame-iframe"][data-height-bucket="md"] {
+  height: 520px;
+}
+
+[data-slot="mcp-app-frame-iframe"][data-height-bucket="lg"] {
+  height: 840px;
+}
+
+[data-slot="mcp-app-frame-iframe"][data-height-bucket="xl"] {
+  height: 1200px;
+}
+
+[data-slot="mcp-app-frame-error"] {
+  padding: 10px 12px;
+  border: 1px solid var(--cs-color-approval-border);
+  border-radius: var(--cs-radius-control);
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+}

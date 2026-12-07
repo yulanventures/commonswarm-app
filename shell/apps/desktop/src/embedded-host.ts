@@ -54,6 +54,7 @@ import {
   verifyBundledEngineDirectory,
   verifyEngineReadinessChallenge,
   verifyReadinessAndExchangeOnSingleConnection,
+  type ProviderMcpIssuancePipeConfig,
   type VerifiedEngineManifest,
 } from "../../../../src/host/engine-adapter/embedded-launcher.js";
 import {
@@ -563,6 +564,7 @@ export interface EmbeddedHostSupervisorOptions {
   readonly restartBaseDelayMs?: number;
   readonly allowReplaceOlderVersion?: boolean;
   readonly onStatusChanged?: (status: DesktopLocalHostStatus) => void;
+  readonly providerMcpIssuer?: () => Promise<ProviderMcpIssuancePipeConfig>;
   // Test / dependency injection seams (zero Electron binary download required in CI)
   readonly existsFn?: (path: string) => boolean;
   readonly readInstalledBrokerUidFn?: () => number | null;
@@ -627,6 +629,8 @@ export class EmbeddedHostSupervisor {
   private crashRestartCount = 0;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private opChain: Promise<unknown> = Promise.resolve();
+  private providerMcpIssuer: (() => Promise<ProviderMcpIssuancePipeConfig>) | null = null;
+  private readonly statusListeners = new Set<(status: DesktopLocalHostStatus) => void>();
 
   constructor(options: EmbeddedHostSupervisorOptions) {
     if (!isAbsolute(options.stateDir) || /[\x00-\x1f\x7f]/.test(options.stateDir)) {
@@ -635,6 +639,7 @@ export class EmbeddedHostSupervisor {
     this.stateDir = resolve(options.stateDir);
     this.appVersion = options.appVersion.trim() || "0.0.0";
     this.options = options;
+    this.providerMcpIssuer = options.providerMcpIssuer ?? null;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.isPidAlive = options.isPidAliveFn ?? defaultIsPidAlive;
     this.killPid = options.killPidFn ?? defaultKillPid;
@@ -645,6 +650,17 @@ export class EmbeddedHostSupervisor {
     this.shutdownGraceMs = options.shutdownGraceMs ?? 2_000;
     this.maxCrashRestarts = options.maxCrashRestarts ?? 3;
     this.restartBaseDelayMs = options.restartBaseDelayMs ?? 1_000;
+  }
+
+  setProviderMcpIssuer(issuer: (() => Promise<ProviderMcpIssuancePipeConfig>) | null): void {
+    this.providerMcpIssuer = issuer;
+  }
+
+  addStatusListener(listener: (status: DesktopLocalHostStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
   }
 
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -659,6 +675,13 @@ export class EmbeddedHostSupervisor {
   private emitStatus(): DesktopLocalHostStatus {
     const snap = this.getStatus();
     this.options.onStatusChanged?.(snap);
+    for (const listener of this.statusListeners) {
+      try {
+        listener(snap);
+      } catch {
+        // Ignore observer errors so status transitions never fail.
+      }
+    }
     return snap;
   }
 
@@ -1134,6 +1157,7 @@ export class EmbeddedHostSupervisor {
 
       const workspaceDir = assertClean0700Dir(join(canonicalStateDir, "Workspace"));
       const policy = ensureInitialHostPolicyFile(hostPaths).policy;
+      const providerMcpIssuance = this.providerMcpIssuer ? await this.providerMcpIssuer() : undefined;
       const { child: engineChild } = spawnBundledEngine({
         nodeExecPath,
         engineEntryPath: this.verifiedEngineManifest.entryPath,
@@ -1143,6 +1167,7 @@ export class EmbeddedHostSupervisor {
         port,
         readinessSecret,
         bootstrapSecret,
+        ...(providerMcpIssuance ? { providerMcpIssuance } : {}),
         nowMs: this.nowMs(),
         parentEnv: this.options.env ?? process.env,
         userHome: this.options.userHome ?? homedir(),

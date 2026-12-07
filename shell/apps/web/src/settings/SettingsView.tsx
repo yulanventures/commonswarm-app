@@ -20,6 +20,7 @@ import {
 import { useAppUpdates } from "../shell/AppUpdatesContext.tsx";
 import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
 import { useAppTheme } from "../theme/appearance.ts";
+import { ConnectorsSection, type ConnectorsSectionProps } from "./ConnectorsSection.tsx";
 import { HostPairingSection, type HostPairingControls } from "./HostPairingSection.tsx";
 
 import type { ProjectProviderSectionProps } from "./ProjectProviderSection.tsx";
@@ -36,6 +37,7 @@ export interface SettingsViewProps {
   /** Owner control-key enrollment and host Ed25519 SAS pinning controls. */
   readonly providerSettings?: ProjectProviderSectionProps;
   readonly hostPairing?: HostPairingControls | null;
+  readonly connectors?: ConnectorsSectionProps | null;
 }
 
 type SignOutConfirm =
@@ -55,6 +57,7 @@ export function SettingsView({
   onSignOutAll,
   onAddAccount,
   hostPairing = null,
+  connectors = null,
   providerSettings,
 }: SettingsViewProps) {
   const [confirm, setConfirm] = useState<SignOutConfirm | null>(null);
@@ -374,6 +377,7 @@ export function SettingsView({
         {providerSettings && <Suspense fallback={<p role="status">Loading providers…</p>}>
           <ProjectProviderSection {...providerSettings} />
         </Suspense>}
+        {connectors ? <ConnectorsSection {...connectors} /> : null}
         {hostPairing ? <HostPairingSection pairing={hostPairing} /> : null}
 
         <section data-slot="settings-section" aria-label="Version and updates">

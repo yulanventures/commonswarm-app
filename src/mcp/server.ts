@@ -64,6 +64,7 @@ import {
   FileCommandRefused,
   FileTransportError,
   fileDownloadUrl,
+  downloadFileGrantBytes,
   getObject,
   listFilesAsAgent,
   normalizeScopeProvenance,
@@ -346,7 +347,7 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
         if (topic === null) {
           throw new FileCommandRefused(404, "file_not_found", "Target file is not a Brain wiki topic.");
         }
-        const bytes = await getObject(target, grant.download_path, auth.fetcher);
+        const bytes = await downloadFileGrantBytes(target, grant, auth.fetcher);
         let content: string;
         try {
           content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);

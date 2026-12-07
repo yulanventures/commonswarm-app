@@ -8,6 +8,7 @@
 import {
   FileTransportError,
   absoluteStorageUrl,
+  downloadFileGrantBytes,
   fileDownloadUrl,
   normalizeScopeProvenance,
 } from "../cloud/files.js";
@@ -104,7 +105,9 @@ export async function mcpFileGet(input: McpFileGetInput): Promise<McpFileGetResu
     return { output: { ...meta, image: null, next_step: `This picture is larger than ${MCP_IMAGE_MAX_BYTES / (1024 * 1024)} MiB. ${download}` }, image: null };
   }
   // At most the declared size (already within the cap): a short read does not match; anything past it is never read.
-  const bytes = await readBounded(absoluteStorageUrl(input.target, grant.download_path), grant.size_bytes, input.fetcher);
+  const bytes = grant.download_mode === "encrypted_v2_decrypted" || (grant.download_path === null && typeof grant.content_b64 === "string")
+    ? await downloadFileGrantBytes(input.target, grant, input.fetcher)
+    : await readBounded(absoluteStorageUrl(input.target, grant.download_path ?? ""), grant.size_bytes, input.fetcher);
   if (bytes.length !== grant.size_bytes || !imageBytesMatch(grant.content_type, bytes)) {
     return { output: { ...meta, image: null, next_step: `This file's bytes do not match its declared picture type. ${download}` }, image: null };
   }

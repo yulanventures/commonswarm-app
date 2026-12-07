@@ -77,6 +77,11 @@ import {
   type MobileSecureStorePort,
 } from "./secure-storage.ts";
 import {
+  MobileLocalVaultV2StorageAdapter,
+  type MobileNativeVaultKeyHandlePort,
+  type MobileVaultPersistencePort,
+} from "./vault-v2.ts";
+import {
   SecureStoreControlKeyStore,
   enrollMobileOwnerControlKey,
   type NativeKeyHandleProvider,
@@ -120,10 +125,28 @@ export type MobileExpectedAccountContext =
       readonly viewGeneration?: number;
     };
 
+export interface MobileHostVaultV2Options {
+  readonly enabled: boolean;
+  readonly persistence: MobileVaultPersistencePort;
+  readonly nativeKeyHandle?: MobileNativeVaultKeyHandlePort | null;
+  readonly provisionedUnlockKey?: Uint8Array | null;
+  readonly provisionedHandleId?: string;
+  readonly vaultId?: string;
+  readonly migrateLegacyV1Keys?: readonly string[];
+}
+
+export interface MobileHostVaultV2Status {
+  readonly enabled: boolean;
+  readonly locked: boolean;
+  readonly migratedFromV1: boolean;
+  readonly activeKeyVersion: string | null;
+}
+
 export interface MobileHostOptions {
   readonly config: { apiUrl?: unknown; anonKey?: unknown; mcpOrigin?: unknown };
   readonly configOptions?: ValidatePublicShellConfigOptions;
   readonly secureStore: MobileSecureStorePort;
+  readonly vaultV2?: MobileHostVaultV2Options;
   readonly prefsStorage?: KeyValueStoragePort;
   readonly webBrowser: MobileWebBrowserPort;
   readonly supportsClaimedHttpsLinks?: boolean;
@@ -176,6 +199,7 @@ export interface MobilePushWakeOutcome {
 export class MobileHost {
   readonly config: PublicShellConfig;
   readonly credentials: MobileSecureCredentialStore;
+  readonly vaultV2Credentials: MobileLocalVaultV2StorageAdapter | null;
   readonly controlKeys: SecureStoreControlKeyStore;
   readonly agentDms: MobileAgentDmManager;
   readonly prefs: MobilePrefsStore;
@@ -216,6 +240,17 @@ export class MobileHost {
 
     // Fails closed immediately if OS Keychain / Keystore is unavailable.
     this.credentials = new MobileSecureCredentialStore(options.secureStore);
+    this.vaultV2Credentials = options.vaultV2?.enabled
+      ? new MobileLocalVaultV2StorageAdapter({
+          vaultId: options.vaultV2.vaultId ?? "commonswarm-mobile-credentials-v2",
+          persistence: options.vaultV2.persistence,
+          nativeKeyHandle: options.vaultV2.nativeKeyHandle,
+          provisionedUnlockKey: options.vaultV2.provisionedUnlockKey,
+          provisionedHandleId: options.vaultV2.provisionedHandleId,
+          legacyStore: this.credentials,
+          migrateLegacyV1Keys: options.vaultV2.migrateLegacyV1Keys,
+        })
+      : null;
     this.controlKeys =
       options.controlKeyStore ??
       new SecureStoreControlKeyStore({
@@ -243,7 +278,7 @@ export class MobileHost {
       config: this.config,
       configOptions: options.configOptions,
       goTrue,
-      storage: this.credentials,
+      storage: this.vaultV2Credentials ?? this.credentials,
       locks: options.locks ?? createInProcessLockPort(),
       registeredCallbackUrls: registeredCallbacks,
       now: options.now,
@@ -804,6 +839,47 @@ export class MobileHost {
     }
   }
 
+  getVaultV2Status(): MobileHostVaultV2Status {
+    if (!this.vaultV2Credentials) {
+      return {
+        enabled: false,
+        locked: false,
+        migratedFromV1: false,
+        activeKeyVersion: null,
+      };
+    }
+    const locked = this.vaultV2Credentials.isLocked();
+    return {
+      enabled: true,
+      locked,
+      migratedFromV1: this.vaultV2Credentials.wasMigratedFromV1(),
+      activeKeyVersion: locked ? null : this.vaultV2Credentials.vault.vault.getActiveKeyVersion().toString(10),
+    };
+  }
+
+  /**
+   * Startup/migration and restart unlock entrypoint for opt-in `MobileLocalVaultV2`.
+   * Migrates legacy v1 SecureStore slots atomically in-process with verified readback
+   * before deleting legacy slots; remains strictly locked on missing, synced, or
+   * unavailable native key handles.
+   */
+  async initializeVaultV2(): Promise<MobileHostVaultV2Status> {
+    if (!this.vaultV2Credentials) {
+      return this.getVaultV2Status();
+    }
+    try {
+      await this.vaultV2Credentials.initializeOrMigrate();
+      return this.getVaultV2Status();
+    } catch (err) {
+      this.vaultV2Credentials.lock();
+      throw err;
+    }
+  }
+
+  async flushVaultV2(): Promise<void> {
+    await this.vaultV2Credentials?.flushPendingWrites();
+  }
+
   async destroy(): Promise<void> {
     this.unsubAccounts();
     this.agentDms.disposeAll();
@@ -812,5 +888,6 @@ export class MobileHost {
     await this.connection.disconnect("mobile_shutdown");
     this.clearMemoryCachesCb?.();
     this.accounts.destroy();
+    await this.vaultV2Credentials?.destroy();
   }
 }

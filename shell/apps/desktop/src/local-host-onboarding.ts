@@ -53,6 +53,7 @@ import {
   deriveP256ControlKeyFingerprints,
 } from "../../../../src/host/cli/fingerprints.js";
 import {
+  type BrokerLiveThreadBindingResolution,
   type BrokerOwnerStatusResult,
   getBrokerOwnerStatus,
 } from "../../../../src/host/cli/owner-ipc.js";
@@ -211,6 +212,11 @@ export interface BrokerOwnerIpcPort {
     ownerAuthToken: string | null,
     binding: LocalBindingRecord,
   ): Promise<LocalBindingRecord>;
+  resolveLiveThreadBinding?(
+    socketPath: string,
+    ownerAuthToken: string | null,
+    threadId: string,
+  ): Promise<BrokerLiveThreadBindingResolution>;
 }
 
 async function callAuthenticatedOwnerSocket<TResult>(
@@ -318,6 +324,17 @@ export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({
       "add_local_binding",
       { binding },
     ),
+  resolveLiveThreadBinding: (
+    socketPath: string,
+    ownerAuthToken: string | null,
+    threadId: string,
+  ) =>
+    callAuthenticatedOwnerSocket<BrokerLiveThreadBindingResolution>(
+      socketPath,
+      ownerAuthToken,
+      "resolve_live_thread_binding",
+      { thread_id: threadId },
+    ),
 });
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -379,6 +396,16 @@ export type LocalHostConfirmationRequest =
       readonly allowedProviders: readonly string[];
       readonly maxRuntimeMode: string;
       readonly allowedWorkspaceRoots: readonly string[];
+    }
+  | {
+      readonly kind: "mcp_stdio_connector";
+      readonly action: "add_or_update" | "enable" | "remove";
+      readonly userId: string;
+      readonly workspaceId: string;
+      readonly name: string;
+      readonly executablePath: string;
+      readonly argv: readonly string[];
+      readonly cwd: string;
     };
 
 export type ConfirmLocalHostActionFn = (request: LocalHostConfirmationRequest) => Promise<boolean>;
@@ -459,6 +486,25 @@ export function formatLocalHostConfirmationDialog(
           `Workspace roots: ${request.allowedWorkspaceRoots.join(", ")}`,
         ].join("\n"),
         confirmButtonLabel: "Approve delegated key",
+      });
+    case "mcp_stdio_connector":
+      return Object.freeze({
+        title: "Confirm local MCP connector",
+        message:
+          request.action === "enable"
+            ? `Enable local sandboxed MCP connector "${request.name}"?`
+            : request.action === "remove"
+              ? `Remove local MCP connector "${request.name}"?`
+              : `Add local sandboxed MCP connector "${request.name}"?`,
+        detail: [
+          `Account: ${request.userId}`,
+          `Workspace: ${request.workspaceId}`,
+          `Executable: ${request.executablePath}`,
+          `Arguments: ${request.argv.length > 0 ? request.argv.join(" ") : "(none)"}`,
+          `Working directory: ${request.cwd}`,
+        ].join("\n"),
+        confirmButtonLabel:
+          request.action === "remove" ? "Remove connector" : "Confirm local connector",
       });
   }
 }

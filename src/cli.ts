@@ -243,6 +243,8 @@ import {
   onceRetried,
   putObject,
   resolveUniqueScopedFile,
+  FileTransportError,
+  downloadFileGrantBytes,
   sha256Hex,
   writeDestination,
   type ArtifactScopeFilter,
@@ -4146,9 +4148,16 @@ async function uploadSignalAttachments(
         },
       )
     );
-    await onceRetried(() =>
-      putObject(cloud, created.upload_path, attachment.bytes, attachment.contentType, selected.fetcher)
-    );
+    const encryptedV2Upload = created.upload_mode === "encrypted_v2";
+    if (!encryptedV2Upload) {
+      if (typeof created.upload_path !== "string" || created.upload_path.length === 0) {
+        throw new FileTransportError("the server returned no upload_path for this attachment");
+      }
+      const uploadPath = created.upload_path;
+      await onceRetried(() =>
+        putObject(cloud, uploadPath, attachment.bytes, attachment.contentType, selected.fetcher)
+      );
+    }
     const committed = await onceRetried(() =>
       fileVersionCommit(
         { ...send, commandId: attachment.commitCommandId },
@@ -4156,6 +4165,7 @@ async function uploadSignalAttachments(
           fileId: created.file_id,
           versionId: created.version_id,
           sha256: sha256Hex(attachment.bytes),
+          ...(encryptedV2Upload ? { plaintextBytes: attachment.bytes } : {}),
         },
       )
     );
@@ -11065,14 +11075,22 @@ async function uploadNamedFile(
       ...(channel === null ? {} : { channel }),
     })
   );
-  await onceRetried(() =>
-    putObject(context.cloud, created.upload_path, bytes, contentType, context.selected.fetcher)
-  );
+  const encryptedV2Upload = created.upload_mode === "encrypted_v2";
+  if (!encryptedV2Upload) {
+    if (typeof created.upload_path !== "string" || created.upload_path.length === 0) {
+      throw new FileTransportError("the server returned no upload_path for this file version");
+    }
+    const uploadPath = created.upload_path;
+    await onceRetried(() =>
+      putObject(context.cloud, uploadPath, bytes, contentType, context.selected.fetcher)
+    );
+  }
   return await onceRetried(() =>
     fileVersionCommit({ ...send, commandId: commitCommandId }, {
       fileId: created.file_id,
       versionId: created.version_id,
       sha256: sha256Hex(bytes),
+      ...(encryptedV2Upload ? { plaintextBytes: bytes } : {}),
     })
   );
 }
@@ -11180,7 +11198,7 @@ async function runFileGet(args: Arguments): Promise<void> {
   const grant = await fileDownloadUrl(send, { fileId, versionN });
   const destination = args.optional("out") ?? basename(grant.name);
   const bytes = await onceRetried(
-    (attempt) => getObject(context.cloud, grant.download_path, context.selected.fetcher ?? fetch, attempt),
+    (attempt) => downloadFileGrantBytes(context.cloud, grant, context.selected.fetcher ?? fetch, attempt),
     {},
   );
   writeDestination(destination, bytes, args.has("force"), writeFileSync);
@@ -11489,7 +11507,7 @@ async function runBrainGet(args: Arguments): Promise<void> {
   }, { fileId: row.file.file_id, versionN });
   const content = decodeBrainMarkdown(
     await onceRetried(
-      (attempt) => getObject(context.cloud, grant.download_path, context.selected.fetcher ?? fetch, attempt),
+      (attempt) => downloadFileGrantBytes(context.cloud, grant, context.selected.fetcher ?? fetch, attempt),
       {},
     ),
   );

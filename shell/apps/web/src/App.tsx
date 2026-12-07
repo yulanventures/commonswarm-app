@@ -72,7 +72,14 @@ import { LocalHostSetupDialog } from "./agents/LocalHostSetupDialog.tsx";
 import { AgentsView } from "./agents/AgentsView.tsx";
 import { supportsProjectProviders } from "./agents/desktop-onboarding.ts";
 import { SettingsView } from "./settings/SettingsView.tsx";
+import type { ConnectorsSectionProps } from "./settings/ConnectorsSection.tsx";
 import type { HostPairingControls } from "./settings/HostPairingSection.tsx";
+import type {
+  McpConnectorDraftInput,
+  McpConnectorPresetItem,
+  McpConnectorView,
+  McpToolGrantMode,
+} from "../../../packages/upstream-orchestration/src/index.ts";
 import { ListsAccessDialog } from "./components/ListsAccessDialog.tsx";
 import { WaitingView } from "./waiting/WaitingView.tsx";
 import { Button, KitProvider } from "./kit/index.ts";
@@ -1713,6 +1720,208 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       deviceId: localSettingsDevice.deviceId, deviceGeneration: localSettingsDevice.deviceGeneration, deviceLabel: localSettingsDevice.label,
       projects: settingsStore.getSnapshot().projects,
     } : undefined;
+  const [hostConnectors, setHostConnectors] = useState<readonly McpConnectorView[]>([]);
+  const hasDesktopMcpIpc =
+    desktopOnboardingBridge !== null &&
+    typeof desktopOnboardingBridge.mcpListConnectors === "function" &&
+    typeof desktopOnboardingBridge.mcpUpsertRemote === "function" &&
+    typeof desktopOnboardingBridge.mcpUpsertStdio === "function" &&
+    typeof desktopOnboardingBridge.mcpSetEnabled === "function" &&
+    typeof desktopOnboardingBridge.mcpRemoveConnector === "function" &&
+    typeof desktopOnboardingBridge.mcpSetToolGrant === "function" &&
+    typeof desktopOnboardingBridge.mcpStartSignIn === "function" &&
+    typeof desktopOnboardingBridge.mcpRevokeSignIn === "function";
+
+  const refreshHostConnectors = useCallback(async () => {
+    if (!hasDesktopMcpIpc || !desktopOnboardingBridge?.mcpListConnectors) {
+      setHostConnectors([]);
+      return;
+    }
+    const pinned = runtime.accounts.pinContext();
+    if (!pinned || !pinned.workspaceId) {
+      setHostConnectors([]);
+      return;
+    }
+    const res = await desktopOnboardingBridge.mcpListConnectors({
+      context: {
+        loginId: pinned.loginId,
+        workspaceId: pinned.workspaceId,
+        viewGeneration: pinned.viewGeneration,
+      },
+    });
+    if (!pinned.isCurrent(pinned.workspaceId)) return;
+    if (res.ok) {
+      setHostConnectors(res.data.connectors);
+    } else {
+      setHostConnectors([]);
+    }
+  }, [desktopOnboardingBridge, hasDesktopMcpIpc, runtime.accounts]);
+
+  useEffect(() => {
+    if (!hasDesktopMcpIpc || !state.activeAccount || !state.activeWorkspaceId) {
+      setHostConnectors([]);
+      return;
+    }
+    void refreshHostConnectors();
+  }, [hasDesktopMcpIpc, state.activeAccount?.loginId, state.activeWorkspaceId, refreshHostConnectors]);
+
+  const isLocalDesktopOwnerForConnectors =
+    hasDesktopMcpIpc &&
+    state.activeAccount?.userId !== undefined &&
+    localHostStatus !== null &&
+    localHostStatus.state === "running" &&
+    localHostStatus.ownerUserId !== null &&
+    localHostStatus.ownerUserId.toLowerCase() === state.activeAccount.userId.toLowerCase() &&
+    typeof localHostStatus.deviceId === "string" &&
+    localHostStatus.deviceId.length > 0 &&
+    typeof localHostStatus.deviceGeneration === "number" &&
+    localHostStatus.deviceGeneration >= 1;
+
+  const connectorsControls = useMemo<ConnectorsSectionProps | null>(() => {
+    if (!hasDesktopMcpIpc || !desktopOnboardingBridge || !state.activeAccount || !state.activeWorkspaceId) {
+      return null;
+    }
+    const requireClaim = () => {
+      const pinned = runtime.accounts.pinContext();
+      if (!pinned || !pinned.workspaceId) {
+        throw new Error("Select an active signed-in workspace first.");
+      }
+      return {
+        pinned,
+        context: {
+          loginId: pinned.loginId,
+          workspaceId: pinned.workspaceId,
+          viewGeneration: pinned.viewGeneration,
+        },
+      };
+    };
+    const unwrapIpc = <T,>(
+      res: { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: { readonly message: string } },
+    ): T => {
+      if (!res.ok) throw new Error(res.error.message);
+      return res.data;
+    };
+    return {
+      connectors: hostConnectors,
+      isLocalDesktopOwner: isLocalDesktopOwnerForConnectors,
+      onAddPreset: async (preset: McpConnectorPresetItem) => {
+        const { context } = requireClaim();
+        unwrapIpc(
+          await desktopOnboardingBridge.mcpUpsertRemote!({
+            context,
+            name: preset.name,
+            label: preset.label,
+            endpointUrl: preset.endpointUrl,
+            issuer: preset.issuer,
+            resource: preset.resource,
+            scopes: preset.defaultScopes,
+            presetId: preset.presetId,
+          }),
+        );
+        await refreshHostConnectors();
+      },
+      onAddCustom: async (draft: McpConnectorDraftInput) => {
+        const { context } = requireClaim();
+        if (draft.transport === "https") {
+          unwrapIpc(
+            await desktopOnboardingBridge.mcpUpsertRemote!({
+              context,
+              name: draft.name.trim(),
+              label: (draft.label ?? draft.name).trim(),
+              endpointUrl: draft.endpointUrl?.trim() ?? "",
+              issuer: (draft.issuer ?? draft.endpointUrl ?? "").trim(),
+              resource: (draft.resource ?? draft.endpointUrl ?? "").trim(),
+              scopes: (draft.scopesText ?? "").split(/\s+/).filter(Boolean),
+            }),
+          );
+        } else {
+          const argv = (draft.argvText ?? "")
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+          const env: Record<string, string> = {};
+          for (const entry of draft.envEntries ?? []) {
+            if (entry.name.trim()) env[entry.name.trim()] = entry.value;
+          }
+          unwrapIpc(
+            await desktopOnboardingBridge.mcpUpsertStdio!({
+              context,
+              name: draft.name.trim(),
+              label: (draft.label ?? draft.name).trim(),
+              executablePath: draft.executablePath?.trim() ?? "",
+              argv,
+              cwd: draft.cwd?.trim() ?? "",
+              env,
+            }),
+          );
+        }
+        await refreshHostConnectors();
+      },
+      onToggleConnector: async (connectorId: string, enabled: boolean) => {
+        const { context } = requireClaim();
+        unwrapIpc(
+          await desktopOnboardingBridge.mcpSetEnabled!({
+            context,
+            connectorId,
+            enabled,
+          }),
+        );
+        await refreshHostConnectors();
+      },
+      onStartSignIn: async (connectorId: string) => {
+        const { context } = requireClaim();
+        unwrapIpc(
+          await desktopOnboardingBridge.mcpStartSignIn!({
+            context,
+            connectorId,
+          }),
+        );
+        await refreshHostConnectors();
+      },
+      onRevokeSignIn: async (connectorId: string) => {
+        const { context } = requireClaim();
+        unwrapIpc(
+          await desktopOnboardingBridge.mcpRevokeSignIn!({
+            context,
+            connectorId,
+          }),
+        );
+        await refreshHostConnectors();
+      },
+      onRemoveConnector: async (connectorId: string) => {
+        const { context } = requireClaim();
+        unwrapIpc(
+          await desktopOnboardingBridge.mcpRemoveConnector!({
+            context,
+            connectorId,
+          }),
+        );
+        await refreshHostConnectors();
+      },
+      onSetToolGrant: async (connectorId: string, toolName: string, mode: McpToolGrantMode) => {
+        const { context } = requireClaim();
+        unwrapIpc(
+          await desktopOnboardingBridge.mcpSetToolGrant!({
+            context,
+            connectorId,
+            toolName,
+            mode,
+          }),
+        );
+        await refreshHostConnectors();
+      },
+    };
+  }, [
+    hasDesktopMcpIpc,
+    desktopOnboardingBridge,
+    state.activeAccount,
+    state.activeWorkspaceId,
+    hostConnectors,
+    isLocalDesktopOwnerForConnectors,
+    runtime.accounts,
+    refreshHostConnectors,
+  ]);
+
   const hostPairingControls = useMemo<HostPairingControls | null>(() => {
     if (!sessionRegistry) return null;
     const clientKind = isDesktopShell ? "desktop" : "web";
@@ -2287,6 +2496,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             }}
             {...(onAddAccount ? { onAddAccount } : {})}
             providerSettings={providerSettings}
+            connectors={connectorsControls}
             hostPairing={hostPairingControls}
           />
         ) : null}

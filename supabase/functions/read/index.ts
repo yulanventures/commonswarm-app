@@ -74,6 +74,12 @@ import {
   type HostedSeatCapability,
   type ResolvedHostedSeat,
 } from "../_shared/hosted-seat-auth.ts";
+import {
+  hydrateAuthorizedMemoryGetPayloadV2,
+  hydrateAuthorizedMemorySearchPayloadV2,
+  hydrateAuthorizedTableRowsV2,
+  resolveReadEdgeCloudEncryptionRuntime,
+} from "./cloud-encryption-v2.ts";
 
 const AGENT_TOKEN_RE = /^swm_agt_[A-Za-z0-9_-]{43}$/;
 const UUID_RE =
@@ -350,7 +356,20 @@ async function channelMessages(tx: Sql, workspaceId: string, input: ChannelMessa
   if (page.error === "channel_not_found") {
     return { status: 404, body: { error: "channel_not_found", message: "There is no channel with that name in this workspace." } };
   }
-  return { status: 200, body: boundChannelPage(page, input.max_bytes ?? CHANNEL_PAGE_MAX_BYTES) };
+  let hydratedPage = page;
+  if (cloudEncryptionV2ReadRuntime.enabled && Array.isArray(page.messages)) {
+    const hydratedMessages = await hydrateAuthorizedTableRowsV2({
+      runtime: cloudEncryptionV2ReadRuntime,
+      tx,
+      workspaceId,
+      table: "swarm.signals",
+      rows: page.messages as Array<Record<string, unknown>>,
+      idKey: "signal_id",
+      encryptedColumns: ["body", "about"],
+    });
+    hydratedPage = { ...page, messages: hydratedMessages };
+  }
+  return { status: 200, body: boundChannelPage(hydratedPage, input.max_bytes ?? CHANNEL_PAGE_MAX_BYTES) };
 }
 
 /**
@@ -387,6 +406,8 @@ const brainMemoryEnabled = Deno.env.get("SWARM_BRAIN_MEMORY") === "1";
 /** Seat admin: off when unset; the status read then answers {enabled:false} only. */
 const seatAdminEnabled = Deno.env.get("SWARM_SEAT_ADMIN") === "1";
 const brainMemoryHostedEnabled = brainMemoryEnabled && Deno.env.get("SWARM_BRAIN_MEMORY_HOSTED") === "1";
+/** PQC Slice D dark opt-in version-aware cloud content decryption (off by default). */
+const cloudEncryptionV2ReadRuntime = resolveReadEdgeCloudEncryptionRuntime((name) => Deno.env.get(name));
 const MEMORY_QUERY_MAX = 200;
 const CHANNEL_NOT_FOUND_READ_BODY = {
   error: "channel_not_found",
@@ -489,7 +510,16 @@ async function memoryRead(
     if (!row?.result) {
       return { status: 404, body: { error: "not_found", message: "No active memory in this workspace has that id." } };
     }
-    return { status: 200, body: annotateMemoryReadBody("memory_get", row.result) };
+    const hydratedMemory = cloudEncryptionV2ReadRuntime.enabled
+      ? await hydrateAuthorizedMemoryGetPayloadV2({
+          runtime: cloudEncryptionV2ReadRuntime,
+          tx,
+          workspaceId,
+          memoryId: input.memory_id,
+          payload: row.result,
+        })
+      : row.result;
+    return { status: 200, body: annotateMemoryReadBody("memory_get", hydratedMemory) };
   }
   const resolved = await resolveReadableChannelFilter(tx, workspaceId, {
     channel: input.channel ?? null,
@@ -499,10 +529,11 @@ async function memoryRead(
     return { status: 404, body: CHANNEL_NOT_FOUND_READ_BODY };
   }
   const scope: ArtifactReadScope = input.scope ?? "merged";
+  const sqlQueryParam = cloudEncryptionV2ReadRuntime.enabled ? null : input.query;
   const [row] = await tx<{ result: Record<string, unknown> | null }[]>`
     SELECT swarm_read.memory_search(
       ${workspaceId}::uuid,
-      ${input.query},
+      ${sqlQueryParam},
       ${input.limit},
       ${resolved.channelId}::uuid,
       ${scope}
@@ -513,7 +544,16 @@ async function memoryRead(
   if (row.result.error === "channel_not_found") {
     return { status: 404, body: CHANNEL_NOT_FOUND_READ_BODY };
   }
-  return { status: 200, body: annotateMemoryReadBody("memory_search", row.result) };
+  const hydratedSearch = cloudEncryptionV2ReadRuntime.enabled
+    ? await hydrateAuthorizedMemorySearchPayloadV2({
+        runtime: cloudEncryptionV2ReadRuntime,
+        tx,
+        workspaceId,
+        query: input.query,
+        payload: row.result,
+      })
+    : row.result;
+  return { status: 200, body: annotateMemoryReadBody("memory_search", hydratedSearch) };
 }
 
 /**
@@ -1765,8 +1805,19 @@ async function handle(
           )
         ORDER BY lower(name) ASC, channel_id NULLS FIRST, file_id ASC
       `;
+      const hydratedFiles = cloudEncryptionV2ReadRuntime.enabled
+        ? await hydrateAuthorizedTableRowsV2({
+            runtime: cloudEncryptionV2ReadRuntime,
+            tx,
+            workspaceId: body.workspace_id,
+            table: "swarm.files",
+            rows: files,
+            idKey: "file_id",
+            encryptedColumns: ["name"],
+          })
+        : files;
       return json(200, {
-        files,
+        files: hydratedFiles,
         sha256_note: "unverified client attestation",
         // ★R8: the list is agent-facing too.
         content_warning: FILE_CONTENT_WARNING,
@@ -2257,7 +2308,18 @@ async function handle(
     const openSystemAlertRows = hasMoreOpenSystemAlerts
       ? rawOpenSystemAlertRows.slice(0, body.limit)
       : rawOpenSystemAlertRows;
-    const withReactions = reactionRows.length === 0 ? rows : mergeSignalPages(rows, reactionRows, orderAsc, body.limit);
+    const hydratedRows = cloudEncryptionV2ReadRuntime.enabled
+      ? await hydrateAuthorizedTableRowsV2({
+          runtime: cloudEncryptionV2ReadRuntime,
+          tx,
+          workspaceId: body.workspace_id,
+          table: "swarm.signals",
+          rows,
+          idKey: "id",
+          encryptedColumns: ["body", "about"],
+        })
+      : rows;
+    const withReactions = reactionRows.length === 0 ? hydratedRows : mergeSignalPages(hydratedRows, reactionRows, orderAsc, body.limit);
     const mergedSignals = systemAlertRows.length === 0
       ? withReactions
       : mergeSignalPages(withReactions, systemAlertRows, orderAsc, body.limit);
@@ -2750,9 +2812,20 @@ async function hostedFileList(
     LIMIT ${limit + 1}
   `;
   const page = rows.slice(0, limit);
+  const hydratedPage = cloudEncryptionV2ReadRuntime.enabled
+    ? await hydrateAuthorizedTableRowsV2({
+        runtime: cloudEncryptionV2ReadRuntime,
+        tx,
+        workspaceId: seat.workspace_id,
+        table: "swarm.files",
+        rows: page,
+        idKey: "file_id",
+        encryptedColumns: ["name"],
+      })
+    : page;
   return { status: 200, body: {
     context,
-    files: page,
+    files: hydratedPage,
     next_offset: rows.length > limit ? offset + limit : null,
     content_warning: FILE_CONTENT_WARNING,
   } };
