@@ -493,6 +493,10 @@ export class MobileAgentDmManager {
     return this.hostShells.get(deviceId.trim().toLowerCase())?.store ?? null;
   }
 
+  listOpenHostShellDeviceIds(): readonly string[] {
+    return Object.freeze([...this.hostShells.keys()]);
+  }
+
   acquireHostShell(device: HostDeviceDescriptor, workspaceId: string): HostDeviceShellStore | null {
     const pinned = this.getPinnedContext();
     if (!pinned || !pinned.isCurrent(workspaceId)) return null;

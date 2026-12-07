@@ -16,14 +16,17 @@ import {
   type DiffSyntaxTokenKind,
   type ParsedDiffFile,
 } from "../../lib/diff-parser.ts";
+import {
+  resolveMobileMonoFontFamily,
+  resolveMobileTextFontFamily,
+} from "../../lib/mobile-25-preferences.ts";
 import { AppSymbol } from "../../ui/AppSymbol.tsx";
 import { EmptyState, triggerHaptic } from "../../ui/Primitives.tsx";
+import { useOptionalMobileTheme } from "../../ui/ThemeContext.tsx";
 
-const MONO_FONT = Platform.select({
-  ios: "Menlo",
-  android: "monospace",
-  default: "monospace",
-});
+const DEFAULT_PLATFORM =
+  Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web";
+const MONO_FONT = resolveMobileMonoFontFamily("system", DEFAULT_PLATFORM);
 
 function isDarkPalette(palette: MobileThemePalette): boolean {
   return palette.canvas.toLowerCase().startsWith("#0") || palette.canvas.toLowerCase().startsWith("#1");
@@ -65,6 +68,14 @@ export function AgentDiffViewer({
   palette,
   initialFocusedFilePath = null,
 }: AgentDiffViewerProps): React.ReactElement {
+  const theme = useOptionalMobileTheme();
+  const textFontFamily =
+    theme?.textFontFamily ?? resolveMobileTextFontFamily("system", DEFAULT_PLATFORM);
+  const monoFontFamily =
+    theme?.monoFontFamily ?? resolveMobileMonoFontFamily("system", DEFAULT_PLATFORM);
+  const codeFontSize = theme?.typography.codeSurface.fontSize ?? 11.5;
+  const codeLineHeight = theme?.typography.codeSurface.rowHeight ?? 19;
+  const lineNumberFontSize = theme?.typography.codeSurface.lineNumberFontSize ?? 10.5;
   const doc = useMemo(
     () => parseUnifiedDiffHunks(diffHunks, { orderForReview: true }),
     [diffHunks],
@@ -129,16 +140,16 @@ export function AgentDiffViewer({
       >
         <View style={styles.summaryStats}>
           <AppSymbol name="diff" size={15} color={palette.secondary} />
-          <Text style={[styles.summaryLabel, { color: palette.ink }]}>
+          <Text style={[styles.summaryLabel, { color: palette.ink, fontFamily: textFontFamily }]}>
             {doc.fileCount} {doc.fileCount === 1 ? "file" : "files"}
           </Text>
           <View style={[styles.statPill, { backgroundColor: palette.workingSurface }]}>
-            <Text style={[styles.statText, { color: palette.workingInk }]}>
+            <Text style={[styles.statText, { color: palette.workingInk, fontFamily: monoFontFamily }]}>
               +{doc.totalAdded}
             </Text>
           </View>
           <View style={[styles.statPill, { backgroundColor: palette.dangerSurface }]}>
-            <Text style={[styles.statText, { color: palette.dangerInk }]}>
+            <Text style={[styles.statText, { color: palette.dangerInk, fontFamily: monoFontFamily }]}>
               -{doc.totalRemoved}
             </Text>
           </View>
@@ -211,14 +222,14 @@ export function AgentDiffViewer({
               <View style={styles.fileNameStack}>
                 <Text
                   numberOfLines={1}
-                  style={[styles.fileNameText, { color: palette.ink }]}
+                  style={[styles.fileNameText, { color: palette.ink, fontFamily: monoFontFamily }]}
                 >
                   {file.fileName}
                 </Text>
                 {file.directory ? (
                   <Text
                     numberOfLines={1}
-                    style={[styles.fileDirText, { color: palette.muted }]}
+                    style={[styles.fileDirText, { color: palette.muted, fontFamily: monoFontFamily }]}
                   >
                     {file.directory}
                   </Text>
@@ -285,7 +296,7 @@ export function AgentDiffViewer({
                       >
                         <Text
                           numberOfLines={1}
-                          style={[styles.hunkHeaderText, { color: palette.skyInk }]}
+                          style={[styles.hunkHeaderText, { color: palette.skyInk, fontFamily: monoFontFamily }]}
                         >
                           {hunk.header}
                         </Text>
@@ -322,7 +333,15 @@ export function AgentDiffViewer({
                                 style={[styles.codeLineRow, { backgroundColor: rowBg }]}
                               >
                                 <Text
-                                  style={[styles.lineNumGutter, { color: gutterColor }]}
+                                  style={[
+                                    styles.lineNumGutter,
+                                    {
+                                      color: gutterColor,
+                                      fontFamily: monoFontFamily,
+                                      fontSize: lineNumberFontSize,
+                                      lineHeight: codeLineHeight,
+                                    },
+                                  ]}
                                 >
                                   {line.oldLineNumber !== null
                                     ? String(line.oldLineNumber).padStart(3, " ")
@@ -332,17 +351,43 @@ export function AgentDiffViewer({
                                   style={[
                                     styles.lineNumGutter,
                                     styles.lineNumNew,
-                                    { color: gutterColor, borderRightColor: palette.hairline },
+                                    {
+                                      color: gutterColor,
+                                      borderRightColor: palette.hairline,
+                                      fontFamily: monoFontFamily,
+                                      fontSize: lineNumberFontSize,
+                                      lineHeight: codeLineHeight,
+                                    },
                                   ]}
                                 >
                                   {line.newLineNumber !== null
                                     ? String(line.newLineNumber).padStart(3, " ")
                                     : "   "}
                                 </Text>
-                                <Text style={[styles.linePrefix, { color: prefixColor }]}>
+                                <Text
+                                  style={[
+                                    styles.linePrefix,
+                                    {
+                                      color: prefixColor,
+                                      fontFamily: monoFontFamily,
+                                      fontSize: codeFontSize,
+                                      lineHeight: codeLineHeight,
+                                    },
+                                  ]}
+                                >
                                   {line.prefix || " "}
                                 </Text>
-                                <Text style={styles.codeText}>
+                                <Text
+                                  testID="diff-code-line-text"
+                                  style={[
+                                    styles.codeText,
+                                    {
+                                      fontFamily: monoFontFamily,
+                                      fontSize: codeFontSize,
+                                      lineHeight: codeLineHeight,
+                                    },
+                                  ]}
+                                >
                                   {line.tokens.length === 0 ? (
                                     <Text style={{ color: palette.ink }}> </Text>
                                   ) : (

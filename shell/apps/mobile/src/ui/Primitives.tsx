@@ -65,8 +65,8 @@ export function AppText({
   style,
   ...rest
 }: AppTextProps): React.ReactElement {
-  const { palette } = useMobileTheme();
-  const typo = MOBILE_TYPOGRAPHY[role];
+  const { palette, textFontFamily, monoFontFamily, scaleTextRole } = useMobileTheme();
+  const typo = scaleTextRole(role);
   const color =
     tone === "body"
       ? palette.body
@@ -95,7 +95,7 @@ export function AppText({
           lineHeight: typo.lineHeight,
           fontWeight: weight,
           color,
-          ...(mono ? { fontFamily: MONO_FONT } : {}),
+          fontFamily: mono ? monoFontFamily : textFontFamily,
         },
         style,
       ]}
@@ -127,7 +127,7 @@ export function Button({
   fullWidth = false,
   testID,
 }: ButtonProps): React.ReactElement {
-  const { palette } = useMobileTheme();
+  const { palette, textFontFamily } = useMobileTheme();
   const isDisabled = disabled || loading;
 
   const bg =
@@ -191,6 +191,7 @@ export function Button({
           color: fg,
           fontSize: size === "compact" ? 13 : 15,
           fontWeight: "600",
+          fontFamily: textFontFamily,
         }}
       >
         {label}
@@ -216,7 +217,7 @@ export function Chip({
   onPress,
   selected = false,
 }: ChipProps): React.ReactElement {
-  const { palette } = useMobileTheme();
+  const { palette, textFontFamily, monoFontFamily } = useMobileTheme();
   const bg = selected
     ? palette.accent
     : tone === "accent"
@@ -260,7 +261,7 @@ export function Chip({
         numberOfLines={1}
         style={[
           styles.chipText,
-          { color: fg, ...(mono ? { fontFamily: MONO_FONT } : {}) },
+          { color: fg, fontFamily: mono ? monoFontFamily : textFontFamily },
         ]}
       >
         {label}
@@ -423,6 +424,7 @@ export interface NavigationRowProps extends Omit<PressableProps, "children" | "s
   readonly showChevron?: boolean;
   readonly selected?: boolean;
   readonly isLast?: boolean;
+  readonly density?: "comfortable" | "compact";
   readonly style?: StyleProp<ViewStyle>;
   readonly titleStyle?: StyleProp<TextStyle>;
 }
@@ -436,12 +438,15 @@ export function NavigationRow({
   showChevron = true,
   selected = false,
   isLast = false,
+  density,
   style,
   titleStyle,
   onPress,
   ...rest
 }: NavigationRowProps): React.ReactElement {
-  const { palette } = useMobileTheme();
+  const { palette, threadRowPrefs } = useMobileTheme();
+  const effectiveDensity = density ?? threadRowPrefs.density;
+  const compactRow = effectiveDensity === "compact";
   return (
     <Pressable
       accessibilityRole="button"
@@ -453,6 +458,7 @@ export function NavigationRow({
       }}
       style={({ pressed }) => [
         styles.navRow,
+        compactRow ? styles.navRowCompact : null,
         {
           backgroundColor: pressed
             ? palette.subtle
@@ -503,7 +509,7 @@ export function SearchField({
   readonly placeholder?: string;
   readonly testID?: string;
 }): React.ReactElement {
-  const { palette } = useMobileTheme();
+  const { palette, textFontFamily } = useMobileTheme();
   return (
     <View
       style={[
@@ -525,7 +531,7 @@ export function SearchField({
         autoCorrect={false}
         returnKeyType="search"
         clearButtonMode="while-editing"
-        style={[styles.searchInput, { color: palette.ink }]}
+        style={[styles.searchInput, { color: palette.ink, fontFamily: textFontFamily }]}
       />
       {value.length > 0 && Platform.OS !== "ios" ? (
         <Pressable
@@ -787,6 +793,10 @@ const styles = StyleSheet.create({
     minHeight: 50,
     paddingHorizontal: 14,
     paddingVertical: 10,
+  },
+  navRowCompact: {
+    minHeight: 40,
+    paddingVertical: 6,
   },
   rowLeading: {
     alignItems: "center",

@@ -704,7 +704,7 @@ test("Slice 4d V8 compileCache & serverCompileCache stay under app-owned 0700 us
   const oldVersionParent = join(res1.directory, "..");
   const res2 = enableDesktopCompileCache({
     userDataDir: userData,
-    appVersion: "0.3.11",
+    appVersion: "0.3.12",
     processKind: "main",
     enableNodeCompileCache: () => {},
   });
@@ -757,7 +757,7 @@ test("Slice 4d V8 compileCache & serverCompileCache stay under app-owned 0700 us
   );
   const engineCacheDir = resolveVersionedCompileCacheDir({
     userDataDir: userData,
-    appVersion: "0.3.11",
+    appVersion: "0.3.12",
     processKind: "engine",
   });
   assert.equal(

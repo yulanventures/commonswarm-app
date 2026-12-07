@@ -28,6 +28,7 @@ import {
 import { formatRuntimeModeShortLabel } from "../../lib/work-log-model.ts";
 import { AppSymbol } from "../../ui/AppSymbol.tsx";
 import { triggerHaptic } from "../../ui/Primitives.tsx";
+import { MobileModelPicker } from "./MobileModelPicker.tsx";
 
 const MONO_FONT = Platform.select({
   ios: "Menlo",
@@ -644,44 +645,22 @@ export function LaunchHostThreadSheet({
               </View>
             ) : null}
 
-            {/* Provider & Model */}
+            {/* Provider & Model (Upgraded Search + Show More + Immediate Tap) */}
             {modelChoices.providers.length > 0 ? (
               <View style={styles.section}>
                 <Text style={[styles.sectionLabel, { color: palette.muted }]}>Model</Text>
-                <View style={styles.chipWrap}>
-                  {modelChoices.providers.flatMap((entry) =>
-                    (entry.models.length > 0 ? entry.models : [entry.provider]).map((model) => {
-                      const active =
-                        selectedProvider === entry.provider && selectedModel === model;
-                      return (
-                        <Pressable
-                          key={`${entry.provider}:${model}`}
-                          onPress={() => {
-                            triggerHaptic("selection");
-                            setSelectedProvider(entry.provider);
-                            setSelectedModel(model);
-                          }}
-                          style={[
-                            styles.miniChip,
-                            {
-                              borderColor: active ? palette.accent : palette.border,
-                              backgroundColor: active ? palette.accentSurface : palette.canvas,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.miniChipText,
-                              { color: active ? palette.accentInk : palette.ink },
-                            ]}
-                          >
-                            {entry.provider} / {model}
-                          </Text>
-                        </Pressable>
-                      );
-                    }),
-                  )}
-                </View>
+                <MobileModelPicker
+                  choices={modelChoices}
+                  activeSelection={initialModelSelection}
+                  activeProvider={selectedProvider || null}
+                  activeModel={selectedModel || null}
+                  palette={palette}
+                  testIDPrefix="launch-model-picker"
+                  onSelectModel={({ provider, model }) => {
+                    setSelectedProvider(provider);
+                    setSelectedModel(model);
+                  }}
+                />
               </View>
             ) : null}
 

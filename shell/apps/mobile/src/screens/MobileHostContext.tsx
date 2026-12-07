@@ -15,7 +15,11 @@ import type {
   MobileThreadHandoffOutcome,
   ThreadHandoffStage,
 } from "../lib/mobile-orchestration-model.ts";
-import type { MobileAuthStateSnapshot, MobileHost } from "../mobile-host.ts";
+import type {
+  MobileAuthStateSnapshot,
+  MobileHost,
+  MobileWarmResumeSummary,
+} from "../mobile-host.ts";
 
 export interface MobileHostContextValue {
   readonly host: MobileHost;
@@ -31,6 +35,8 @@ export interface MobileHostContextValue {
   readonly busyAuth: boolean;
   readonly authError: string | null;
   readonly clearAuthError: () => void;
+  readonly lastWarmResume?: MobileWarmResumeSummary | null;
+  readonly onWarmResume?: () => Promise<MobileWarmResumeSummary | null>;
   readonly onSignIn: (provider: ShellAuthProvider, purpose: ShellSignInPurpose) => Promise<void>;
   readonly onSwitchAccount: (loginId: string) => Promise<void>;
   readonly onSelectWorkspace: (workspaceId: string) => Promise<void>;

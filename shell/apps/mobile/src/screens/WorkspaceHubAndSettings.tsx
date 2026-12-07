@@ -1,7 +1,14 @@
 import React, { useState } from "react";
-import { Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, Switch, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { SHELL_OPEN_SOURCE_ATTRIBUTION } from "../../../../packages/contracts/src/index.ts";
+import {
+  MAX_BASE_FONT_SIZE,
+  MIN_BASE_FONT_SIZE,
+  MOBILE_MONO_FONT_OPTIONS,
+  MOBILE_TEXT_FONT_OPTIONS,
+  type MobileThreadRowDensity,
+} from "../lib/mobile-25-preferences.ts";
 import type { MobileThemePreference } from "../lib/mobile-theme.ts";
 import { AppSymbol } from "../ui/AppSymbol.tsx";
 import {
@@ -131,7 +138,18 @@ export function WorkspaceHubScreen({
 }
 
 export function SettingsScreen(): React.ReactElement {
-  const { palette, preference, setPreference } = useMobileTheme();
+  const {
+    palette,
+    preference,
+    setPreference,
+    appearanceSettings,
+    setTextFont,
+    setMonoFont,
+    setBaseFontSize,
+    threadRowPrefs,
+    setThreadRowDensity,
+    updateThreadRowPrefs,
+  } = useMobileTheme();
   const {
     authState,
     busyAuth,
@@ -148,6 +166,11 @@ export function SettingsScreen(): React.ReactElement {
     ["system", "System"],
     ["dark", "Dark"],
     ["light", "Light"],
+  ];
+
+  const densityOptions: ReadonlyArray<readonly [MobileThreadRowDensity, string]> = [
+    ["comfortable", "Comfortable"],
+    ["compact", "Compact"],
   ];
 
   return (
@@ -187,6 +210,218 @@ export function SettingsScreen(): React.ReactElement {
               </Pressable>
             );
           })}
+        </View>
+
+        <View style={[styles.settingGroup, { borderTopColor: palette.hairline }]}>
+          <AppText role="caption" weight="600" tone="muted">
+            Text font
+          </AppText>
+          <View style={styles.optionRow}>
+            {MOBILE_TEXT_FONT_OPTIONS.map((opt) => {
+              const active = appearanceSettings.textFont === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  testID={`font-text-option-${opt.id}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    setTextFont(opt.id);
+                  }}
+                  style={[
+                    styles.themeChip,
+                    {
+                      backgroundColor: active ? palette.accent : palette.subtle,
+                      borderColor: active ? palette.accent : palette.border,
+                    },
+                  ]}
+                >
+                  <AppText
+                    role="footnote"
+                    weight="600"
+                    style={{ color: active ? palette.onAccent : palette.ink }}
+                  >
+                    {opt.label}
+                  </AppText>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <View style={[styles.settingGroup, { borderTopColor: palette.hairline }]}>
+          <AppText role="caption" weight="600" tone="muted">
+            Monospace font
+          </AppText>
+          <View style={styles.optionRow}>
+            {MOBILE_MONO_FONT_OPTIONS.map((opt) => {
+              const active = appearanceSettings.monoFont === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  testID={`font-mono-option-${opt.id}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    setMonoFont(opt.id);
+                  }}
+                  style={[
+                    styles.themeChip,
+                    {
+                      backgroundColor: active ? palette.accent : palette.subtle,
+                      borderColor: active ? palette.accent : palette.border,
+                    },
+                  ]}
+                >
+                  <AppText
+                    role="footnote"
+                    weight="600"
+                    mono
+                    style={{ color: active ? palette.onAccent : palette.ink }}
+                  >
+                    {opt.label}
+                  </AppText>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <View style={[styles.switchRow, { borderTopColor: palette.hairline }]}>
+          <AppText role="body" weight="500">
+            Text size
+          </AppText>
+          <View style={styles.stepperRow}>
+            <Pressable
+              testID="font-size-dec"
+              accessibilityRole="button"
+              accessibilityLabel="Decrease text size"
+              disabled={appearanceSettings.baseFontSize <= MIN_BASE_FONT_SIZE}
+              onPress={() => {
+                triggerHaptic("selection");
+                setBaseFontSize(appearanceSettings.baseFontSize - 1);
+              }}
+              style={[
+                styles.stepperBtn,
+                {
+                  backgroundColor: palette.subtle,
+                  borderColor: palette.border,
+                  opacity: appearanceSettings.baseFontSize <= MIN_BASE_FONT_SIZE ? 0.45 : 1,
+                },
+              ]}
+            >
+              <AppText role="footnote" weight="700">
+                -
+              </AppText>
+            </Pressable>
+            <AppText testID="font-size-value" role="footnote" weight="600" mono>
+              {`${appearanceSettings.baseFontSize}px`}
+            </AppText>
+            <Pressable
+              testID="font-size-inc"
+              accessibilityRole="button"
+              accessibilityLabel="Increase text size"
+              disabled={appearanceSettings.baseFontSize >= MAX_BASE_FONT_SIZE}
+              onPress={() => {
+                triggerHaptic("selection");
+                setBaseFontSize(appearanceSettings.baseFontSize + 1);
+              }}
+              style={[
+                styles.stepperBtn,
+                {
+                  backgroundColor: palette.subtle,
+                  borderColor: palette.border,
+                  opacity: appearanceSettings.baseFontSize >= MAX_BASE_FONT_SIZE ? 0.45 : 1,
+                },
+              ]}
+            >
+              <AppText role="footnote" weight="700">
+                +
+              </AppText>
+            </Pressable>
+          </View>
+        </View>
+      </ListSection>
+
+      <ListSection title="Thread Rows">
+        <View style={styles.themeRow}>
+          {densityOptions.map(([value, label]) => {
+            const active = threadRowPrefs.density === value;
+            return (
+              <Pressable
+                key={value}
+                testID={`row-density-${value}`}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setThreadRowDensity(value);
+                }}
+                style={[
+                  styles.themeChip,
+                  {
+                    backgroundColor: active ? palette.accent : palette.subtle,
+                    borderColor: active ? palette.accent : palette.border,
+                  },
+                ]}
+              >
+                <AppText
+                  role="footnote"
+                  weight="600"
+                  style={{ color: active ? palette.onAccent : palette.ink }}
+                >
+                  {label}
+                </AppText>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <View style={[styles.switchRow, { borderTopColor: palette.hairline }]}>
+          <AppText role="body" weight="500">
+            Status
+          </AppText>
+          <Switch
+            testID="row-toggle-status"
+            value={threadRowPrefs.showStatus}
+            onValueChange={(next) => updateThreadRowPrefs({ showStatus: next })}
+            trackColor={{ false: palette.subtle, true: palette.accent }}
+          />
+        </View>
+        <View style={[styles.switchRow, { borderTopColor: palette.hairline }]}>
+          <AppText role="body" weight="500">
+            Branch
+          </AppText>
+          <Switch
+            testID="row-toggle-branch"
+            value={threadRowPrefs.showBranch}
+            onValueChange={(next) => updateThreadRowPrefs({ showBranch: next })}
+            trackColor={{ false: palette.subtle, true: palette.accent }}
+          />
+        </View>
+        <View style={[styles.switchRow, { borderTopColor: palette.hairline }]}>
+          <AppText role="body" weight="500">
+            Timestamp
+          </AppText>
+          <Switch
+            testID="row-toggle-timestamp"
+            value={threadRowPrefs.showTimestamp}
+            onValueChange={(next) => updateThreadRowPrefs({ showTimestamp: next })}
+            trackColor={{ false: palette.subtle, true: palette.accent }}
+          />
+        </View>
+        <View style={[styles.switchRow, { borderTopColor: palette.hairline }]}>
+          <AppText role="body" weight="500">
+            Shelves
+          </AppText>
+          <Switch
+            testID="row-toggle-shelves"
+            value={threadRowPrefs.showShelves}
+            onValueChange={(next) => updateThreadRowPrefs({ showShelves: next })}
+            trackColor={{ false: palette.subtle, true: palette.accent }}
+          />
         </View>
       </ListSection>
 
@@ -394,6 +629,37 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 44,
     borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  settingGroup: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  optionRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  switchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  stepperRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  stepperBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 9,
     borderWidth: StyleSheet.hairlineWidth * 2,
     alignItems: "center",
     justifyContent: "center",

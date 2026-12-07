@@ -10,15 +10,18 @@ import {
 } from "react-native";
 import type { QueuedTurn } from "../../../../../packages/session-client/src/index.ts";
 import type { MobileThemePalette } from "../../constants.ts";
+import {
+  resolveMobileMonoFontFamily,
+  resolveMobileTextFontFamily,
+} from "../../lib/mobile-25-preferences.ts";
 import type { MobileComposerToolbarState } from "../../lib/work-log-model.ts";
 import { AppSymbol } from "../../ui/AppSymbol.tsx";
 import { triggerHaptic } from "../../ui/Primitives.tsx";
+import { useOptionalMobileTheme } from "../../ui/ThemeContext.tsx";
 
-const MONO_FONT = Platform.select({
-  ios: "Menlo",
-  android: "monospace",
-  default: "monospace",
-});
+const DEFAULT_PLATFORM =
+  Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web";
+const MONO_FONT = resolveMobileMonoFontFamily("system", DEFAULT_PLATFORM);
 
 export interface AgentComposerProps {
   readonly destinationKey: string;
@@ -67,6 +70,11 @@ export function AgentComposer({
   onInterrupt,
   palette,
 }: AgentComposerProps): React.ReactElement {
+  const theme = useOptionalMobileTheme();
+  const textFontFamily =
+    theme?.textFontFamily ?? resolveMobileTextFontFamily("system", DEFAULT_PLATFORM);
+  const monoFontFamily =
+    theme?.monoFontFamily ?? resolveMobileMonoFontFamily("system", DEFAULT_PLATFORM);
   const hasDraft = text.trim().length > 0;
   const primaryDisabled = sending || !toolbar.canSend || !hasDraft;
   const steerDisabled = sending || !toolbar.canSteer || !hasDraft;
@@ -149,13 +157,13 @@ export function AgentComposer({
                       <View
                         style={[styles.queueIndexPill, { backgroundColor: palette.subtle }]}
                       >
-                        <Text style={[styles.queueIndexText, { color: palette.muted }]}>
+                        <Text style={[styles.queueIndexText, { color: palette.muted, fontFamily: monoFontFamily }]}>
                           Q{idx + 1}
                         </Text>
                       </View>
                       <Text
                         numberOfLines={2}
-                        style={[styles.queueText, { color: palette.ink }]}
+                        style={[styles.queueText, { color: palette.ink, fontFamily: textFontFamily }]}
                       >
                         {qt.text}
                       </Text>
@@ -253,7 +261,7 @@ export function AgentComposer({
               <AppSymbol name="sparkles" size={12} color={palette.accentInk} />
               <Text
                 numberOfLines={1}
-                style={[styles.toolbarChipText, { color: palette.ink }]}
+                style={[styles.toolbarChipText, { color: palette.ink, fontFamily: monoFontFamily }]}
               >
                 {toolbar.modelChipLabel}
               </Text>
@@ -282,7 +290,7 @@ export function AgentComposer({
               ]}
             >
               <AppSymbol name="shield" size={12} color={palette.secondary} />
-              <Text style={[styles.toolbarChipText, { color: palette.secondary }]}>
+              <Text style={[styles.toolbarChipText, { color: palette.secondary, fontFamily: monoFontFamily }]}>
                 {toolbar.runtimeModeLabel}
               </Text>
             </Pressable>
@@ -298,7 +306,7 @@ export function AgentComposer({
               <AppSymbol name="gitBranch" size={12} color={palette.muted} />
               <Text
                 numberOfLines={1}
-                style={[styles.toolbarChipText, { color: palette.muted, maxWidth: 110 }]}
+                style={[styles.toolbarChipText, { color: palette.muted, maxWidth: 110, fontFamily: monoFontFamily }]}
               >
                 {activeBranch}
               </Text>
@@ -348,7 +356,7 @@ export function AgentComposer({
                 : "Message agent"
           }
           placeholderTextColor={palette.muted}
-          style={[styles.input, { color: palette.ink }]}
+          style={[styles.input, { color: palette.ink, fontFamily: textFontFamily }]}
         />
 
         <View style={styles.actionsRow}>

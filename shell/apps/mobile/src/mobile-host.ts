@@ -92,6 +92,19 @@ import {
   type MobileAgentBindingResolver,
 } from "./mobile-agent-dm-manager.ts";
 import {
+  createHostEnvironmentStabilityTracker,
+  reconcileHostDirectorySnapshot,
+  reconcileHostThreadListSnapshot,
+  reconcilePinnedHostSnapshot,
+  runBoundedHostReconnectBatch,
+  type BoundedHostReconnectBatchResult,
+  type HostEnvironmentStabilitySnapshot,
+} from "./lib/host-fleet-model.ts";
+import {
+  createMobileNetworkState,
+  type MobileNetworkAdapter,
+} from "./kit/upstream-mobile.ts";
+import {
   openAuthenticatedMobileMcpSignIn,
   resolveAuthenticatedMobileMcpSignIn,
   type McpConnectorView,
@@ -113,6 +126,7 @@ import {
   revokeClientControlKey,
   unpinHostDeviceIdentity,
   type HostDeviceDescriptor,
+  type HostThreadSummary,
   type OwnerControlKeyMetadata,
   type OwnerControlKeysFetchResult,
   type OwnerHostDirectoryFetchResult,
@@ -197,6 +211,8 @@ export interface MobileHostOptions {
   readonly enableStatusBeacons?: boolean;
   readonly allowInsecureLoopbackRelayForTests?: boolean;
   readonly mcpConnectorAuthority?: MobileMcpConnectorAuthorityPort | null;
+  readonly networkAdapter?: MobileNetworkAdapter;
+  readonly warmResumeHostTimeoutMs?: number;
   readonly now?: () => number;
 }
 
@@ -220,6 +236,41 @@ export interface MobilePushWakeOutcome {
   readonly wake: OpaqueWakeSignal;
   readonly fetched: boolean;
   readonly reason?: "unauthenticated" | "non_active_workspace" | "stale_context";
+}
+
+export interface MobileWarmResumeSummary {
+  readonly status: "resumed" | "offline" | "unauthenticated" | "stale_context";
+  readonly contextFenceKey: string | null;
+  readonly coalesced: boolean;
+  readonly networkOnline: boolean;
+  readonly directoryRebuilt: boolean;
+  readonly pinnedRebuilt: boolean;
+  readonly environmentsRebuilt: boolean;
+  readonly threadListsRebuilt: number;
+  readonly wokenRowIds: readonly string[];
+  readonly devices: readonly HostDeviceDescriptor[];
+  readonly pinnedHosts: readonly PinnedHostIdentity[];
+  readonly threadsByDevice: Readonly<Record<string, readonly HostThreadSummary[]>>;
+  readonly reconnectBatch: BoundedHostReconnectBatchResult | null;
+  readonly elapsedMs: number;
+}
+
+export interface MobileWarmResumeOptions {
+  readonly hostTimeoutMs?: number;
+  readonly targetDeviceIds?: readonly string[];
+  readonly reconnectHost?: (deviceId: string) => Promise<void>;
+  readonly readHostThreads?: (deviceId: string) => readonly HostThreadSummary[] | null;
+}
+
+function createDefaultMobileNetworkAdapter(): MobileNetworkAdapter {
+  return {
+    getNetworkState: async () => ({
+      isConnected: true,
+      isInternetReachable: true,
+    }),
+    addNetworkStateListener: () => ({ remove() {} }),
+    addAppStateListener: () => ({ remove() {} }),
+  };
 }
 
 export class MobileHost {
@@ -246,9 +297,19 @@ export class MobileHost {
   private readonly agentDmFetch: typeof globalThis.fetch | undefined;
   private readonly pairingCryptoProvider: SessionCryptoProvider;
   private readonly mcpConnectorAuthority: MobileMcpConnectorAuthorityPort | null;
+  private readonly networkState: ReturnType<typeof createMobileNetworkState>;
+  private readonly warmResumeHostTimeoutMs: number;
+  private readonly environmentTracker = createHostEnvironmentStabilityTracker();
   private readonly nowMs: () => number;
   private readonly unsubAccounts: () => void;
   private lastObservedContextKey = "";
+  private cachedWarmResumeFenceKey: string | null = null;
+  private cachedDirectoryDevices: readonly HostDeviceDescriptor[] = Object.freeze([]);
+  private cachedPinnedHosts: readonly PinnedHostIdentity[] = Object.freeze([]);
+  private cachedThreadsByDevice = new Map<string, readonly HostThreadSummary[]>();
+  private inFlightWarmResume: Promise<MobileWarmResumeSummary> | null = null;
+  private inFlightWarmResumeFenceKey: string | null = null;
+  private lastWarmResumeSummary: MobileWarmResumeSummary | null = null;
 
   constructor(options: MobileHostOptions) {
     this.config = validatePublicShellConfig(options.config, options.configOptions);
@@ -264,6 +325,10 @@ export class MobileHost {
     this.enableStatusBeacons = options.enableStatusBeacons === true;
     this.agentDmFetch = options.agentDmFetch;
     this.mcpConnectorAuthority = options.mcpConnectorAuthority ?? null;
+    this.networkState = createMobileNetworkState(
+      options.networkAdapter ?? createDefaultMobileNetworkAdapter(),
+    );
+    this.warmResumeHostTimeoutMs = options.warmResumeHostTimeoutMs ?? 2500;
     this.nowMs = options.now ?? (() => Date.now());
 
     // Fails closed immediately if OS Keychain / Keystore is unavailable.
@@ -357,6 +422,12 @@ export class MobileHost {
       if (this.lastObservedContextKey && this.lastObservedContextKey !== contextKey) {
         this.agentDms.disposeAll();
         this.controlKeys.clearInMemoryHandles();
+        this.clearWarmResumeCache();
+      } else if (
+        this.cachedWarmResumeFenceKey !== null &&
+        this.cachedWarmResumeFenceKey !== contextKey
+      ) {
+        this.clearWarmResumeCache();
       }
       this.lastObservedContextKey = contextKey;
       if (this.enableStatusBeacons && snap.activeAccount && snap.activeWorkspaceId) {
@@ -1294,8 +1365,292 @@ export class MobileHost {
     await this.vaultV2Credentials?.flushPendingWrites();
   }
 
+  private currentWarmResumeFenceKey(pinned?: PinnedAccountContext | null): string | null {
+    const ctx = pinned === undefined ? this.accounts.pinContext() : pinned;
+    if (!ctx) return null;
+    return `${ctx.loginId}:${ctx.workspaceId ?? ""}:${ctx.viewGeneration}`;
+  }
+
+  private clearWarmResumeCache(): void {
+    this.cachedWarmResumeFenceKey = null;
+    this.cachedDirectoryDevices = Object.freeze([]);
+    this.cachedPinnedHosts = Object.freeze([]);
+    this.cachedThreadsByDevice.clear();
+    this.inFlightWarmResume = null;
+    this.inFlightWarmResumeFenceKey = null;
+    this.lastWarmResumeSummary = null;
+  }
+
+  /**
+   * Fast warm resume after a dropped connection or foreground return:
+   * 1. Coalesces concurrent callers within the same pinned context onto a single in-flight network
+   *    state read and host refresh.
+   * 2. Short-circuits immediately when OS network state reports offline.
+   * 3. Uses bounded per-host reconnect timeouts so an offline host never blocks healthy hosts.
+   * 4. Reconciles host directory (including all security/PQ fields), environment configs
+   *    (`createThreadListEnvironmentsAtom`), and per-host thread lists via shallow equality so
+   *    idle hosts with unchanged state skip rebuilding thread-list arrays and avoid waking rows.
+   * 5. Strictly fences cached summaries and in-flight joins to the pinned login/workspace/view
+   *    generation so switching contexts or signing out never exposes prior context data.
+   */
+  async resumeAfterDrop(
+    options: MobileWarmResumeOptions = {},
+  ): Promise<MobileWarmResumeSummary> {
+    const pinnedAtEntry = this.accounts.pinContext();
+    const fenceAtEntry = this.currentWarmResumeFenceKey(pinnedAtEntry);
+
+    if (
+      fenceAtEntry !== null &&
+      this.inFlightWarmResume !== null &&
+      this.inFlightWarmResumeFenceKey === fenceAtEntry
+    ) {
+      const shared = await this.inFlightWarmResume;
+      if (!pinnedAtEntry?.isCurrent(pinnedAtEntry.workspaceId)) {
+        return Object.freeze({
+          status: "stale_context",
+          contextFenceKey: null,
+          coalesced: true,
+          networkOnline: shared.networkOnline,
+          directoryRebuilt: false,
+          pinnedRebuilt: false,
+          environmentsRebuilt: false,
+          threadListsRebuilt: 0,
+          wokenRowIds: Object.freeze([]),
+          devices: Object.freeze([]),
+          pinnedHosts: Object.freeze([]),
+          threadsByDevice: Object.freeze({}),
+          reconnectBatch: null,
+          elapsedMs: shared.elapsedMs,
+        });
+      }
+      return Object.freeze({ ...shared, coalesced: true });
+    }
+
+    const startedMs = this.nowMs();
+    const run = (async (): Promise<MobileWarmResumeSummary> => {
+      const pinned = pinnedAtEntry;
+      const fenceKey = fenceAtEntry;
+      if (!pinned || !fenceKey) {
+        this.clearWarmResumeCache();
+        return Object.freeze({
+          status: "unauthenticated",
+          contextFenceKey: null,
+          coalesced: false,
+          networkOnline: false,
+          directoryRebuilt: false,
+          pinnedRebuilt: false,
+          environmentsRebuilt: false,
+          threadListsRebuilt: 0,
+          wokenRowIds: Object.freeze([]),
+          devices: Object.freeze([]),
+          pinnedHosts: Object.freeze([]),
+          threadsByDevice: Object.freeze({}),
+          reconnectBatch: null,
+          elapsedMs: Math.max(0, this.nowMs() - startedMs),
+        });
+      }
+
+      if (this.cachedWarmResumeFenceKey !== fenceKey) {
+        this.cachedWarmResumeFenceKey = fenceKey;
+        this.cachedDirectoryDevices = Object.freeze([]);
+        this.cachedPinnedHosts = Object.freeze([]);
+        this.cachedThreadsByDevice.clear();
+        this.lastWarmResumeSummary = null;
+      }
+
+      const staleSummary = (networkOnline: boolean): MobileWarmResumeSummary =>
+        Object.freeze({
+          status: "stale_context",
+          contextFenceKey: null,
+          coalesced: false,
+          networkOnline,
+          directoryRebuilt: false,
+          pinnedRebuilt: false,
+          environmentsRebuilt: false,
+          threadListsRebuilt: 0,
+          wokenRowIds: Object.freeze([]),
+          devices: Object.freeze([]),
+          pinnedHosts: Object.freeze([]),
+          threadsByDevice: Object.freeze({}),
+          reconnectBatch: null,
+          elapsedMs: Math.max(0, this.nowMs() - startedMs),
+        });
+
+      const netState = await this.networkState.readNetworkState();
+      if (!pinned.isCurrent(pinned.workspaceId) || this.currentWarmResumeFenceKey() !== fenceKey) {
+        return staleSummary(netState.isConnected !== false);
+      }
+
+      if (netState.isConnected === false) {
+        const offlineSummary: MobileWarmResumeSummary = Object.freeze({
+          status: "offline",
+          contextFenceKey: fenceKey,
+          coalesced: false,
+          networkOnline: false,
+          directoryRebuilt: false,
+          pinnedRebuilt: false,
+          environmentsRebuilt: false,
+          threadListsRebuilt: 0,
+          wokenRowIds: Object.freeze([]),
+          devices:
+            this.cachedWarmResumeFenceKey === fenceKey
+              ? this.cachedDirectoryDevices
+              : Object.freeze([]),
+          pinnedHosts:
+            this.cachedWarmResumeFenceKey === fenceKey
+              ? this.cachedPinnedHosts
+              : Object.freeze([]),
+          threadsByDevice:
+            this.cachedWarmResumeFenceKey === fenceKey
+              ? Object.freeze(Object.fromEntries(this.cachedThreadsByDevice))
+              : Object.freeze({}),
+          reconnectBatch: null,
+          elapsedMs: Math.max(0, this.nowMs() - startedMs),
+        });
+        this.lastWarmResumeSummary = offlineSummary;
+        return offlineSummary;
+      }
+
+      const [dirRes, nextPins] = await Promise.all([
+        this.fetchHostDirectory(),
+        this.listPinnedHosts({ expectedContext: pinned }),
+      ]);
+      if (!pinned.isCurrent(pinned.workspaceId) || this.currentWarmResumeFenceKey() !== fenceKey) {
+        return staleSummary(true);
+      }
+
+      const nextDevices =
+        dirRes.kind === "ok" ? dirRes.directory.devices : this.cachedDirectoryDevices;
+      const dirReconciled = reconcileHostDirectorySnapshot(this.cachedDirectoryDevices, nextDevices);
+      const pinReconciled = reconcilePinnedHostSnapshot(this.cachedPinnedHosts, nextPins);
+      this.cachedWarmResumeFenceKey = fenceKey;
+      this.cachedDirectoryDevices = dirReconciled.devices;
+      this.cachedPinnedHosts = pinReconciled.pinnedHosts;
+
+      const deviceIds =
+        options.targetDeviceIds ?? this.agentDms.listOpenHostShellDeviceIds();
+      const timeoutMs = options.hostTimeoutMs ?? this.warmResumeHostTimeoutMs;
+
+      const reconnectBatch =
+        deviceIds.length > 0
+          ? await runBoundedHostReconnectBatch({
+              deviceIds,
+              timeoutMs,
+              nowMs: this.nowMs,
+              reconnectHost: async (deviceId) => {
+                if (options.reconnectHost) {
+                  await options.reconnectHost(deviceId);
+                  return;
+                }
+                const shellStore = this.agentDms.getHostShellStore(deviceId);
+                if (!shellStore) return;
+                const snap = shellStore.getSnapshot();
+                if (!snap.connected || !snap.hostOnline) {
+                  await shellStore.connect();
+                }
+              },
+            })
+          : null;
+
+      if (!pinned.isCurrent(pinned.workspaceId) || this.currentWarmResumeFenceKey() !== fenceKey) {
+        return staleSummary(true);
+      }
+
+      // Reconcile environment stability via mirrored `createThreadListEnvironmentsAtom`
+      const reconnectedSet = new Set(reconnectBatch?.reconnectedIds ?? []);
+      const envSnapshots: HostEnvironmentStabilitySnapshot[] = this.cachedDirectoryDevices.map(
+        (dev) => {
+          const rawProviders = dev.capabilities?.providers;
+          const providers = Array.isArray(rawProviders)
+            ? rawProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+            : [];
+          const shell = this.agentDms.getHostShellStore(dev.deviceId);
+          const connected =
+            reconnectedSet.has(dev.deviceId) ||
+            reconnectedSet.has(dev.deviceId.toLowerCase()) ||
+            Boolean(shell?.getSnapshot().connected && shell?.getSnapshot().hostOnline);
+          return {
+            deviceId: dev.deviceId,
+            providers,
+            connected,
+          };
+        },
+      );
+      const envReconciled = this.environmentTracker.reconcile(envSnapshots);
+
+      // Reconcile per-host thread summaries with shallow equality so idle hosts skip row wakes
+      let threadListsRebuilt = 0;
+      const wokenRowIds: string[] = [];
+      const devicesToCheck = new Set<string>([
+        ...deviceIds.map((id) => id.toLowerCase()),
+        ...this.agentDms.listOpenHostShellDeviceIds(),
+      ]);
+      for (const devId of devicesToCheck) {
+        const nextThreads =
+          options.readHostThreads?.(devId) ??
+          this.agentDms.getHostShellStore(devId)?.getSnapshot().threads ??
+          null;
+        if (!nextThreads) continue;
+        const priorThreads = this.cachedThreadsByDevice.get(devId);
+        if (!priorThreads) {
+          this.cachedThreadsByDevice.set(devId, nextThreads);
+          continue;
+        }
+        const reconciled = reconcileHostThreadListSnapshot(priorThreads, nextThreads);
+        this.cachedThreadsByDevice.set(devId, reconciled.threads);
+        if (reconciled.rebuilt) {
+          threadListsRebuilt += 1;
+          wokenRowIds.push(...reconciled.wokenRowIds);
+        }
+      }
+
+      const summary: MobileWarmResumeSummary = Object.freeze({
+        status: "resumed",
+        contextFenceKey: fenceKey,
+        coalesced: false,
+        networkOnline: true,
+        directoryRebuilt: dirReconciled.rebuilt,
+        pinnedRebuilt: pinReconciled.rebuilt,
+        environmentsRebuilt: envReconciled.rebuilt,
+        threadListsRebuilt,
+        wokenRowIds: Object.freeze(wokenRowIds),
+        devices: this.cachedDirectoryDevices,
+        pinnedHosts: this.cachedPinnedHosts,
+        threadsByDevice: Object.freeze(Object.fromEntries(this.cachedThreadsByDevice)),
+        reconnectBatch,
+        elapsedMs: Math.max(0, this.nowMs() - startedMs),
+      });
+      this.lastWarmResumeSummary = summary;
+      return summary;
+    })().finally(() => {
+      if (this.inFlightWarmResume === run) {
+        this.inFlightWarmResume = null;
+        this.inFlightWarmResumeFenceKey = null;
+      }
+    });
+
+    if (fenceAtEntry !== null) {
+      this.inFlightWarmResume = run;
+      this.inFlightWarmResumeFenceKey = fenceAtEntry;
+    }
+    return run;
+  }
+
+  getLastWarmResumeSummary(): MobileWarmResumeSummary | null {
+    const currentFence = this.currentWarmResumeFenceKey();
+    if (!currentFence || !this.lastWarmResumeSummary) {
+      return null;
+    }
+    if (this.lastWarmResumeSummary.contextFenceKey !== currentFence) {
+      return null;
+    }
+    return this.lastWarmResumeSummary;
+  }
+
   async destroy(): Promise<void> {
     this.unsubAccounts();
+    this.clearWarmResumeCache();
+    this.environmentTracker.dispose();
     this.agentDms.disposeAll();
     this.controlKeys.clearInMemoryHandles();
     this._controller?.destroy();

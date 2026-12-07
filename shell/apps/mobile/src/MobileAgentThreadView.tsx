@@ -80,11 +80,18 @@ import { AgentComposer } from "./components/agent/AgentComposer.tsx";
 import { AgentDiffViewer } from "./components/agent/AgentDiffViewer.tsx";
 import { AgentPlanCard, AgentWorkLog } from "./components/agent/AgentWorkLog.tsx";
 import { LaunchHostThreadSheet } from "./components/agent/LaunchHostThreadSheet.tsx";
+import { MobileModelPicker } from "./components/agent/MobileModelPicker.tsx";
 import {
   MobileThreadHandoffBanner,
   MobileThreadHandoffSheet,
 } from "./components/agent/MobileThreadHandoff.tsx";
 import type { MobileThemePalette } from "./constants.ts";
+import {
+  DEFAULT_MOBILE_THREAD_ROW_PREFERENCES,
+  resolveMobileMonoFontFamily,
+  resolveMobileTextFontFamily,
+  resolveMobileThreadRowPresentation,
+} from "./lib/mobile-25-preferences.ts";
 import {
   applyContextFencedHandoffAction,
   buildMobileHandoffTargets,
@@ -120,6 +127,10 @@ import {
 } from "./lib/work-log-model.ts";
 import { AppSymbol } from "./ui/AppSymbol.tsx";
 import { EmptyState, triggerHaptic } from "./ui/Primitives.tsx";
+import { useOptionalMobileTheme } from "./ui/ThemeContext.tsx";
+
+const DEFAULT_THREAD_PLATFORM =
+  Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web";
 
 type MobileThreadTab = "thread" | "diffs" | "subagents" | "prs";
 
@@ -768,6 +779,15 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   } = props;
 
   const effectiveContextFenceKey = propContextFenceKey ?? conversation.conversationId;
+  const mobileTheme = useOptionalMobileTheme();
+  const textFontFamily =
+    mobileTheme?.textFontFamily ??
+    resolveMobileTextFontFamily("system", DEFAULT_THREAD_PLATFORM);
+  const monoFontFamily =
+    mobileTheme?.monoFontFamily ??
+    resolveMobileMonoFontFamily("system", DEFAULT_THREAD_PLATFORM);
+  const scaledBodyRole = mobileTheme?.scaleTextRole("body") ?? { fontSize: 15, lineHeight: 22 };
+  const threadRowPrefs = mobileTheme?.threadRowPrefs ?? DEFAULT_MOBILE_THREAD_ROW_PREFERENCES;
 
   const bindingState = useSyncExternalStore(
     store ? store.subscribe : NOOP_SUBSCRIBE,
@@ -1761,10 +1781,27 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                     { borderColor: palette.hairline, backgroundColor: palette.raised },
                   ]}
                 >
-                  <Text style={[styles.roleLabel, { color: palette.muted }]}>
+                  <Text
+                    style={[
+                      styles.roleLabel,
+                      { color: palette.muted, fontFamily: textFontFamily },
+                    ]}
+                  >
                     {sig.author.displayName}
                   </Text>
-                  <Text style={[styles.bodyText, { color: palette.ink }]}>{sig.body}</Text>
+                  <Text
+                    style={[
+                      styles.bodyText,
+                      {
+                        color: palette.ink,
+                        fontFamily: textFontFamily,
+                        fontSize: scaledBodyRole.fontSize,
+                        lineHeight: scaledBodyRole.lineHeight,
+                      },
+                    ]}
+                  >
+                    {sig.body}
+                  </Text>
                 </View>
               ))
             )}
@@ -1844,7 +1881,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                     <Text
                       style={[
                         styles.roleLabel,
-                        { color: isOwner ? palette.accentInk : palette.muted },
+                        { color: isOwner ? palette.accentInk : palette.muted, fontFamily: textFontFamily },
                       ]}
                     >
                       {speaker}
@@ -1860,7 +1897,19 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                       />
                     </Pressable>
                   </View>
-                  <Text selectable style={[styles.bodyText, { color: palette.ink }]}>
+                  <Text
+                    testID={`thread-item-text-${item.itemId}`}
+                    selectable
+                    style={[
+                      styles.bodyText,
+                      {
+                        color: palette.ink,
+                        fontFamily: textFontFamily,
+                        fontSize: scaledBodyRole.fontSize,
+                        lineHeight: scaledBodyRole.lineHeight,
+                      },
+                    ]}
+                  >
                     {item.text}
                   </Text>
                 </View>
@@ -2561,15 +2610,25 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                   .map((thread) => {
                     const isSelected =
                       viewingExternalHostThread && selectedHostThreadId === thread.threadId;
-                    const badge = thread.branch ?? formatMobileHostThreadKindBadge(thread.kind);
+                    const rowPres = resolveMobileThreadRowPresentation(threadRowPrefs, {
+                      hasBranch: Boolean(thread.branch),
+                      hasStatus: true,
+                      hasTimestamp: Boolean(thread.updatedAt),
+                    });
+                    const badge = rowPres.showBranchBadge
+                      ? (thread.branch ?? formatMobileHostThreadKindBadge(thread.kind))
+                      : null;
                     return (
                       <Pressable
                         key={thread.threadId}
+                        testID={`switcher-thread-row-${thread.threadId}`}
                         style={[
                           styles.drawerCard,
                           {
                             borderColor: isSelected ? palette.accent : palette.hairline,
                             backgroundColor: isSelected ? palette.selected : palette.canvas,
+                            minHeight: rowPres.minHeight,
+                            paddingVertical: rowPres.paddingVertical,
                           },
                         ]}
                         onPress={() => {
@@ -2577,27 +2636,41 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                         }}
                       >
                         <View style={styles.drawerCardRow}>
-                          <View
-                            style={[
-                              styles.statusDot,
-                              {
-                                backgroundColor: statusDotColor(
-                                  hostShellState?.mode ?? "live_owner",
-                                  thread.runState,
-                                  palette,
-                                ),
-                              },
-                            ]}
-                          />
+                          {rowPres.showStatusBadge ? (
+                            <View
+                              testID={`switcher-thread-status-${thread.threadId}`}
+                              style={[
+                                styles.statusDot,
+                                {
+                                  backgroundColor: statusDotColor(
+                                    hostShellState?.mode ?? "live_owner",
+                                    thread.runState,
+                                    palette,
+                                  ),
+                                },
+                              ]}
+                            />
+                          ) : null}
                           <Text
                             numberOfLines={1}
-                            style={[styles.cardTitle, { color: palette.ink, flex: 1 }]}
+                            style={[
+                              styles.cardTitle,
+                              { color: palette.ink, flex: 1, fontFamily: textFontFamily },
+                            ]}
                           >
                             {thread.title}
                           </Text>
                           {badge ? (
-                            <View style={[styles.badgePill, { backgroundColor: palette.subtle }]}>
-                              <Text style={[styles.monoBadgeText, { color: palette.muted }]}>
+                            <View
+                              testID={`switcher-thread-branch-${thread.threadId}`}
+                              style={[styles.badgePill, { backgroundColor: palette.subtle }]}
+                            >
+                              <Text
+                                style={[
+                                  styles.monoBadgeText,
+                                  { color: palette.muted, fontFamily: monoFontFamily },
+                                ]}
+                              >
                                 {badge}
                               </Text>
                             </View>
@@ -2714,58 +2787,34 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                 </Pressable>
               </View>
 
-              <ScrollView contentContainerStyle={styles.sectionStack}>
-                {modelChoices.providers.map((entry) => (
-                  <View key={entry.provider} style={styles.sectionStack}>
-                    <Text style={[styles.fieldLabel, { color: palette.muted }]}>
-                      {entry.provider}
-                    </Text>
-                    <View style={styles.optionWrap}>
-                      {(entry.models.length > 0
-                        ? entry.models
-                        : [state.modelSelection?.model ?? entry.provider]
-                      ).map((model) => {
-                        const selected =
-                          state.modelSelection?.provider === entry.provider &&
-                          state.modelSelection?.model === model;
-                        return (
-                          <Pressable
-                            key={`${entry.provider}:${model}`}
-                            style={[
-                              styles.optionChip,
-                              {
-                                borderColor: selected ? palette.accent : palette.border,
-                                backgroundColor: selected ? palette.accentSurface : palette.canvas,
-                              },
-                            ]}
-                            onPress={() => {
-                              void handleSwitchModel({ provider: entry.provider, model });
-                            }}
-                          >
-                            <Text
-                              style={[
-                                styles.optionChipText,
-                                { color: selected ? palette.accentInk : palette.ink },
-                              ]}
-                            >
-                              {model}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  </View>
-                ))}
+              <ScrollView contentContainerStyle={styles.sectionStack} keyboardShouldPersistTaps="handled">
+                <MobileModelPicker
+                  choices={modelChoices}
+                  activeSelection={state.modelSelection}
+                  palette={palette}
+                  testIDPrefix="model-picker"
+                  onSelectModel={({ provider, model }) => {
+                    void handleSwitchModel({ provider, model });
+                  }}
+                />
 
                 {modelChoices.runtimeModes.length > 0 ? (
                   <View style={styles.sectionStack}>
-                    <Text style={[styles.fieldLabel, { color: palette.muted }]}>Runtime Mode</Text>
+                    <Text
+                      style={[
+                        styles.fieldLabel,
+                        { color: palette.muted, fontFamily: textFontFamily },
+                      ]}
+                    >
+                      Runtime Mode
+                    </Text>
                     <View style={styles.optionWrap}>
                       {modelChoices.runtimeModes.map((mode) => {
                         const selected = state.modelSelection?.runtimeMode === mode;
                         return (
                           <Pressable
                             key={mode}
+                            testID={`runtime-mode-option-${mode}`}
                             style={[
                               styles.optionChip,
                               {
@@ -2780,7 +2829,10 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                             <Text
                               style={[
                                 styles.optionChipText,
-                                { color: selected ? palette.accentInk : palette.ink },
+                                {
+                                  color: selected ? palette.accentInk : palette.ink,
+                                  fontFamily: monoFontFamily,
+                                },
                               ]}
                             >
                               {formatRuntimeModeShortLabel(mode)}

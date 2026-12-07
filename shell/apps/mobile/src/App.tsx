@@ -10,7 +10,7 @@
  *   phone, persistent split workspace sidebar + detail pane on iPad/tablet.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, StatusBar, StyleSheet, View } from "react-native";
+import { ActivityIndicator, AppState, StatusBar, StyleSheet, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -24,6 +24,20 @@ import type {
   PinnedHostIdentity,
 } from "../../../packages/session-client/src/index.ts";
 import { buildMobileContextFenceKey } from "./lib/file-inspector-fence.ts";
+import {
+  createContextFencedWarmResumeState,
+  readContextFencedWarmResume,
+  reconcileHostDirectorySnapshot,
+  reconcilePinnedHostSnapshot,
+  writeContextFencedWarmResume,
+  type ContextFencedWarmResumeState,
+} from "./lib/host-fleet-model.ts";
+import {
+  normalizeMobileAppearanceSettings,
+  normalizeMobileThreadRowPreferences,
+  type MobileAppearanceSettings,
+  type MobileThreadRowPreferences,
+} from "./lib/mobile-25-preferences.ts";
 import type {
   MobileThreadHandoffOutcome,
   ThreadHandoffStage,
@@ -33,7 +47,12 @@ import {
   shouldEnablePreviewFixture,
 } from "./lib/preview-fixture.ts";
 import type { MobileThemePreference } from "./lib/mobile-theme.ts";
-import type { MobileAuthStateSnapshot, MobileHost, MobileLinkingPort } from "./mobile-host.ts";
+import type {
+  MobileAuthStateSnapshot,
+  MobileHost,
+  MobileLinkingPort,
+  MobileWarmResumeSummary,
+} from "./mobile-host.ts";
 import {
   createProductionLinkingPort,
   createProductionMobileHost,
@@ -76,14 +95,30 @@ function isDevRuntime(): boolean {
 function MobileAppInner({
   host: injectedHost,
   linking: injectedLinking,
-}: MobileAppProps): React.ReactElement {
-  const { palette, scheme, setPreference } = useMobileTheme();
+  activeHostRef,
+}: MobileAppProps & {
+  readonly activeHostRef: React.MutableRefObject<MobileHost | null>;
+}): React.ReactElement {
+  const {
+    palette,
+    scheme,
+    setPreference,
+    setTextFont,
+    setMonoFont,
+    setBaseFontSize,
+    setCodeFontSize,
+    setCodeWordBreak,
+    updateThreadRowPrefs,
+  } = useMobileTheme();
   const [host, setHost] = useState<MobileHost | null>(() => injectedHost ?? null);
   const [initError, setInitError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [busyAuth, setBusyAuth] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [fencedWarmResume, setFencedWarmResume] = useState<
+    ContextFencedWarmResumeState<MobileWarmResumeSummary>
+  >(() => createContextFencedWarmResumeState<MobileWarmResumeSummary>("", null));
 
   const linkingRef = useRef<MobileLinkingPort | null>(injectedLinking ?? null);
   if (!linkingRef.current) {
@@ -118,6 +153,30 @@ function MobileAppInner({
         if (savedPrefs.theme === "dark" || savedPrefs.theme === "light" || savedPrefs.theme === "system") {
           setPreference(savedPrefs.theme);
         }
+        const hydratedAppearance = normalizeMobileAppearanceSettings({
+          textFont: savedPrefs.textFont,
+          monoFont: savedPrefs.monoFont,
+          baseFontSize: savedPrefs.baseFontSize,
+          codeFontSize: savedPrefs.codeFontSize,
+          codeWordBreak: savedPrefs.codeWordBreak,
+        });
+        setTextFont(hydratedAppearance.textFont);
+        setMonoFont(hydratedAppearance.monoFont);
+        setBaseFontSize(hydratedAppearance.baseFontSize);
+        setCodeFontSize(hydratedAppearance.codeFontSize);
+        setCodeWordBreak(hydratedAppearance.codeWordBreak);
+
+        const hydratedRows = normalizeMobileThreadRowPreferences({
+          density: savedPrefs.threadRowDensity,
+          showStatus: savedPrefs.threadRowShowStatus,
+          showBranch: savedPrefs.threadRowShowBranch,
+          showTimestamp: savedPrefs.threadRowShowTimestamp,
+          showShelves: savedPrefs.threadRowShowShelves,
+          rowLayout: savedPrefs.threadRowLayout,
+        });
+        updateThreadRowPrefs(hydratedRows);
+
+        activeHostRef.current = resolvedHost;
         setHost(resolvedHost);
         setInitError(null);
         setReady(true);
@@ -133,9 +192,20 @@ function MobileAppInner({
     void boot();
     return () => {
       active = false;
+      activeHostRef.current = null;
       ownedHost?.destroy();
     };
-  }, [injectedHost, setPreference]);
+  }, [
+    injectedHost,
+    activeHostRef,
+    setPreference,
+    setTextFont,
+    setMonoFont,
+    setBaseFontSize,
+    setCodeFontSize,
+    setCodeWordBreak,
+    updateThreadRowPrefs,
+  ]);
 
   const [authState, setAuthState] = useState<MobileAuthStateSnapshot>(() =>
     host
@@ -358,6 +428,13 @@ function MobileAppInner({
     (controllerState?.waitingTodos.length ?? 0);
 
   const contextFenceKey = buildMobileContextFenceKey(authState);
+  const lastWarmResume = useMemo(
+    () =>
+      authState.activeAccount
+        ? readContextFencedWarmResume(fencedWarmResume, contextFenceKey)
+        : null,
+    [authState.activeAccount, fencedWarmResume, contextFenceKey],
+  );
 
   const [hostDevices, setHostDevices] = useState<readonly HostDeviceDescriptor[]>([]);
   const [pinnedHosts, setPinnedHosts] = useState<readonly PinnedHostIdentity[]>([]);
@@ -366,6 +443,7 @@ function MobileAppInner({
   useEffect(() => {
     setHostDevices([]);
     setPinnedHosts([]);
+    setFencedWarmResume(createContextFencedWarmResumeState<MobileWarmResumeSummary>(contextFenceKey, null));
     if (!host || !ready || !authState.activeAccount || !authState.activeWorkspaceId) return;
     let active = true;
     const expectedContext = {
@@ -381,8 +459,15 @@ function MobileAppInner({
       .then(([dirRes, pins]) => {
         if (!active) return;
         if (buildMobileContextFenceKey(host.getAuthStateSnapshot()) !== fenceAtStart) return;
-        setHostDevices(dirRes.kind === "ok" ? dirRes.directory.devices : []);
-        setPinnedHosts(pins);
+        const nextDevices = dirRes.kind === "ok" ? dirRes.directory.devices : [];
+        setHostDevices((prev) => {
+          const reconciled = reconcileHostDirectorySnapshot(prev, nextDevices);
+          return reconciled.rebuilt ? reconciled.devices : prev;
+        });
+        setPinnedHosts((prev) => {
+          const reconciled = reconcilePinnedHostSnapshot(prev, pins);
+          return reconciled.rebuilt ? reconciled.pinnedHosts : prev;
+        });
       })
       .catch(() => {
         if (!active) return;
@@ -393,6 +478,52 @@ function MobileAppInner({
       active = false;
     };
   }, [host, ready, contextFenceKey, authState.activeAccount, authState.activeWorkspaceId, authState.viewGeneration]);
+
+  const onWarmResume = useCallback(async (): Promise<MobileWarmResumeSummary | null> => {
+    if (!host || !ready || !authState.activeAccount || !authState.activeWorkspaceId) {
+      return null;
+    }
+    const fenceAtStart = contextFenceKey;
+    const summary = await host.resumeAfterDrop();
+    if (
+      buildMobileContextFenceKey(host.getAuthStateSnapshot()) !== fenceAtStart ||
+      summary.contextFenceKey !== fenceAtStart
+    ) {
+      return null;
+    }
+    setFencedWarmResume(writeContextFencedWarmResume(fenceAtStart, summary));
+    if (summary.status === "resumed") {
+      if (summary.directoryRebuilt) {
+        setHostDevices((prev) => {
+          const reconciled = reconcileHostDirectorySnapshot(prev, summary.devices);
+          return reconciled.rebuilt ? reconciled.devices : prev;
+        });
+      }
+      if (summary.pinnedRebuilt) {
+        setPinnedHosts((prev) => {
+          const reconciled = reconcilePinnedHostSnapshot(prev, summary.pinnedHosts);
+          return reconciled.rebuilt ? reconciled.pinnedHosts : prev;
+        });
+      }
+    }
+    return summary;
+  }, [host, ready, contextFenceKey, authState.activeAccount, authState.activeWorkspaceId]);
+
+  useEffect(() => {
+    if (!host || !ready || !authState.activeAccount) return;
+    if (typeof AppState?.addEventListener !== "function") return;
+    let lastState = AppState.currentState ?? "active";
+    const sub = AppState.addEventListener("change", (nextState) => {
+      const wasBackground = lastState === "background" || lastState === "inactive";
+      lastState = nextState;
+      if (wasBackground && nextState === "active") {
+        void onWarmResume();
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [host, ready, authState.activeAccount, onWarmResume]);
 
   const onLoadHandoffTargetProjects = useCallback(
     async (opts: {
@@ -455,6 +586,8 @@ function MobileAppInner({
       busyAuth,
       authError,
       clearAuthError: () => setAuthError(null),
+      lastWarmResume,
+      onWarmResume,
       onSignIn,
       onSwitchAccount,
       onSelectWorkspace,
@@ -480,6 +613,8 @@ function MobileAppInner({
     waitingBadgeCount,
     busyAuth,
     authError,
+    lastWarmResume,
+    onWarmResume,
     onSignIn,
     onSwitchAccount,
     onSelectWorkspace,
@@ -540,23 +675,56 @@ function MobileAppInner({
 }
 
 export function MobileApp(props: MobileAppProps): React.ReactElement {
-  const handlePreferenceChange = useCallback(
-    (next: MobileThemePreference) => {
-      try {
-        props.host?.prefs.write({ theme: next });
-      } catch {
-        // Ignore preference write failure if host is not yet mounted.
-      }
-    },
-    [props.host],
-  );
+  const activeHostRef = useRef<MobileHost | null>(props.host ?? null);
+  activeHostRef.current = props.host ?? activeHostRef.current;
+
+  const handlePreferenceChange = useCallback((next: MobileThemePreference) => {
+    try {
+      activeHostRef.current?.prefs.write({ theme: next });
+    } catch {
+      // Ignore preference write failure if host is not yet mounted.
+    }
+  }, []);
+
+  const handleAppearanceChange = useCallback((next: MobileAppearanceSettings) => {
+    try {
+      activeHostRef.current?.prefs.write({
+        textFont: next.textFont,
+        monoFont: next.monoFont,
+        baseFontSize: next.baseFontSize,
+        codeFontSize: next.codeFontSize,
+        codeWordBreak: next.codeWordBreak,
+      });
+    } catch {
+      // Ignore preference write failure if host is not yet mounted.
+    }
+  }, []);
+
+  const handleThreadRowPrefsChange = useCallback((next: MobileThreadRowPreferences) => {
+    try {
+      activeHostRef.current?.prefs.write({
+        threadRowDensity: next.density,
+        threadRowShowStatus: next.showStatus,
+        threadRowShowBranch: next.showBranch,
+        threadRowShowTimestamp: next.showTimestamp,
+        threadRowShowShelves: next.showShelves,
+        threadRowLayout: next.rowLayout,
+      });
+    } catch {
+      // Ignore preference write failure if host is not yet mounted.
+    }
+  }, []);
 
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
         <KeyboardProvider>
-          <MobileThemeProvider onPreferenceChange={handlePreferenceChange}>
-            <MobileAppInner {...props} />
+          <MobileThemeProvider
+            onPreferenceChange={handlePreferenceChange}
+            onAppearanceChange={handleAppearanceChange}
+            onThreadRowPrefsChange={handleThreadRowPrefsChange}
+          >
+            <MobileAppInner {...props} activeHostRef={activeHostRef} />
           </MobileThemeProvider>
         </KeyboardProvider>
       </SafeAreaProvider>

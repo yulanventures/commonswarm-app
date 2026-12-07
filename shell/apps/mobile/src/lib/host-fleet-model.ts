@@ -11,12 +11,20 @@ import {
   formatHostScheduleSummary,
   type DiffHunk,
   type HostDeviceDescriptor,
+  type HostDevicePqV2Descriptor,
   type HostDeviceShellStoreState,
   type HostScheduledTask,
+  type HostThreadSummary,
   type LinkedPr,
   type OwnerControlKeyMetadata,
   type PinnedHostIdentity,
+  type PinnedHostIdentityPqV2,
 } from "../../../../packages/session-client/src/index.ts";
+import {
+  createThreadListEnvironmentsAtom,
+  UpstreamAtom,
+  UpstreamAtomRegistry,
+} from "../kit/upstream-mobile.ts";
 import { sanitizeMobilePrUrl } from "../agent-dm-model.ts";
 import { parseUnifiedDiffHunks, type DiffLanguage } from "./diff-parser.ts";
 import { formatCompactTimestamp } from "./mobile-format.ts";
@@ -829,4 +837,420 @@ export async function executeTargetBoundConfirmation<T>(options: {
   }
   const value = await options.mutate();
   return Object.freeze({ status: "executed", value });
+}
+
+/* ---------------- Mobile 2.5 Fast Warm-Resume & Row Stabilization ---------------- */
+
+function hostThreadSummaryEqual(a: HostThreadSummary, b: HostThreadSummary): boolean {
+  if (a === b) return true;
+  return (
+    a.threadId === b.threadId &&
+    a.title === b.title &&
+    a.kind === b.kind &&
+    a.runState === b.runState &&
+    a.projectId === b.projectId &&
+    a.branch === b.branch &&
+    a.settled === b.settled &&
+    a.pinned === b.pinned &&
+    a.hasPendingRequest === b.hasPendingRequest &&
+    a.updatedAt === b.updatedAt &&
+    a.modelSelection?.provider === b.modelSelection?.provider &&
+    a.modelSelection?.model === b.modelSelection?.model &&
+    a.modelSelection?.runtimeMode === b.modelSelection?.runtimeMode
+  );
+}
+
+export interface HostThreadListReconcileResult {
+  readonly threads: readonly HostThreadSummary[];
+  readonly rebuilt: boolean;
+  readonly wokenRowIds: readonly string[];
+}
+
+/**
+ * Shallow-equality thread-list reconciler for fast warm resume:
+ * - When an idle host reconnects with unchanged thread summaries, returns the EXACT previous
+ *   array reference (`rebuilt: false`, `wokenRowIds: []`) so zero rows re-render or wake.
+ * - When only a subset of threads changed, preserves exact object references for unchanged rows
+ *   and reports only the changed or newly added row IDs in `wokenRowIds`.
+ */
+export function reconcileHostThreadListSnapshot(
+  previous: readonly HostThreadSummary[],
+  next: readonly HostThreadSummary[],
+): HostThreadListReconcileResult {
+  if (previous === next) {
+    return Object.freeze({ threads: previous, rebuilt: false, wokenRowIds: Object.freeze([]) });
+  }
+  if (
+    previous.length === next.length &&
+    previous.every((row, idx) => hostThreadSummaryEqual(row, next[idx]!))
+  ) {
+    return Object.freeze({ threads: previous, rebuilt: false, wokenRowIds: Object.freeze([]) });
+  }
+
+  const prevById = new Map<string, HostThreadSummary>();
+  for (const row of previous) {
+    prevById.set(row.threadId, row);
+  }
+
+  const stabilized: HostThreadSummary[] = [];
+  const woken: string[] = [];
+  for (const row of next) {
+    const prior = prevById.get(row.threadId);
+    if (prior && hostThreadSummaryEqual(prior, row)) {
+      stabilized.push(prior);
+    } else {
+      stabilized.push(row);
+      woken.push(row.threadId);
+    }
+  }
+
+  return Object.freeze({
+    threads: Object.freeze(stabilized),
+    rebuilt: true,
+    wokenRowIds: Object.freeze(woken),
+  });
+}
+
+function stableDeepEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth > 12) return false;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!stableDeepEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) return false;
+    if (!stableDeepEqual(recA[key], recB[key], depth + 1)) return false;
+  }
+  return true;
+}
+
+function hostDevicePqV2Equal(
+  a: HostDevicePqV2Descriptor | null | undefined,
+  b: HostDevicePqV2Descriptor | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a ?? null) === (b ?? null);
+  return (
+    a.v === b.v &&
+    a.suite === b.suite &&
+    a.identityKeyId === b.identityKeyId &&
+    a.identityMlDsa65Pk === b.identityMlDsa65Pk &&
+    a.kemKeyId === b.kemKeyId &&
+    a.xwingPk === b.xwingPk &&
+    a.hybridFingerprintSha384 === b.hybridFingerprintSha384 &&
+    stableDeepEqual(a.attestationCarrier ?? null, b.attestationCarrier ?? null) &&
+    stableDeepEqual(a.devicePublicBundleV2 ?? null, b.devicePublicBundleV2 ?? null)
+  );
+}
+
+function hostDeviceDescriptorEqual(a: HostDeviceDescriptor, b: HostDeviceDescriptor): boolean {
+  if (a === b) return true;
+  return (
+    a.deviceId === b.deviceId &&
+    a.deviceGeneration === b.deviceGeneration &&
+    a.ownerUserId === b.ownerUserId &&
+    a.label === b.label &&
+    a.identityPubEd25519 === b.identityPubEd25519 &&
+    a.secretBoxPubX25519 === b.secretBoxPubX25519 &&
+    a.secretBoxPubSig === b.secretBoxPubSig &&
+    a.controlKeyEpoch === b.controlKeyEpoch &&
+    (a.revokedAt ?? null) === (b.revokedAt ?? null) &&
+    a.lastSeenAt === b.lastSeenAt &&
+    (a.pqProtocolFloor ?? null) === (b.pqProtocolFloor ?? null) &&
+    hostDevicePqV2Equal(a.pqV2, b.pqV2) &&
+    stableDeepEqual(a.capabilities ?? null, b.capabilities ?? null)
+  );
+}
+
+export interface HostDirectoryReconcileResult {
+  readonly devices: readonly HostDeviceDescriptor[];
+  readonly rebuilt: boolean;
+}
+
+export function reconcileHostDirectorySnapshot(
+  previous: readonly HostDeviceDescriptor[],
+  next: readonly HostDeviceDescriptor[],
+): HostDirectoryReconcileResult {
+  if (previous === next) {
+    return Object.freeze({ devices: previous, rebuilt: false });
+  }
+  if (
+    previous.length === next.length &&
+    previous.every((dev, idx) => hostDeviceDescriptorEqual(dev, next[idx]!))
+  ) {
+    return Object.freeze({ devices: previous, rebuilt: false });
+  }
+  const prevById = new Map<string, HostDeviceDescriptor>();
+  for (const dev of previous) {
+    prevById.set(dev.deviceId.toLowerCase(), dev);
+  }
+  const merged = next.map((dev) => {
+    const prior = prevById.get(dev.deviceId.toLowerCase());
+    return prior && hostDeviceDescriptorEqual(prior, dev) ? prior : dev;
+  });
+  return Object.freeze({ devices: Object.freeze(merged), rebuilt: true });
+}
+
+function pinnedHostPqV2Equal(
+  a: PinnedHostIdentityPqV2 | null | undefined,
+  b: PinnedHostIdentityPqV2 | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a ?? null) === (b ?? null);
+  return (
+    a.suite === b.suite &&
+    a.identityKeyId === b.identityKeyId &&
+    a.identityClassicalPk === b.identityClassicalPk &&
+    a.identityMlDsa65Pk === b.identityMlDsa65Pk &&
+    a.kemKeyId === b.kemKeyId &&
+    a.xwingPk === b.xwingPk &&
+    a.hybridFingerprintSha384 === b.hybridFingerprintSha384 &&
+    a.hybridSasFingerprint === b.hybridSasFingerprint &&
+    a.controlKeyEpoch === b.controlKeyEpoch &&
+    a.attestedExpiresAtMs === b.attestedExpiresAtMs
+  );
+}
+
+function pinnedHostIdentityEqual(a: PinnedHostIdentity, b: PinnedHostIdentity): boolean {
+  if (a === b) return true;
+  return (
+    a.deviceId === b.deviceId &&
+    a.deviceGeneration === b.deviceGeneration &&
+    a.identityPubEd25519 === b.identityPubEd25519 &&
+    a.identityFingerprintSha256 === b.identityFingerprintSha256 &&
+    a.identitySasFingerprint === b.identitySasFingerprint &&
+    a.pinnedAt === b.pinnedAt &&
+    (a.protocolFloor ?? null) === (b.protocolFloor ?? null) &&
+    (a.legacyPin ?? false) === (b.legacyPin ?? false) &&
+    pinnedHostPqV2Equal(a.pqV2, b.pqV2)
+  );
+}
+
+export interface ContextFencedWarmResumeState<T> {
+  readonly contextFenceKey: string;
+  readonly summary: T | null;
+}
+
+export function createContextFencedWarmResumeState<T>(
+  contextFenceKey: string,
+  summary: T | null = null,
+): ContextFencedWarmResumeState<T> {
+  return Object.freeze({ contextFenceKey, summary });
+}
+
+export function writeContextFencedWarmResume<
+  T extends { readonly contextFenceKey?: string | null },
+>(
+  currentFenceKey: string,
+  summary: T | null,
+): ContextFencedWarmResumeState<T> {
+  if (!currentFenceKey || !summary) {
+    return Object.freeze({ contextFenceKey: currentFenceKey, summary: null });
+  }
+  if (summary.contextFenceKey !== undefined && summary.contextFenceKey !== currentFenceKey) {
+    return Object.freeze({ contextFenceKey: currentFenceKey, summary: null });
+  }
+  return Object.freeze({ contextFenceKey: currentFenceKey, summary });
+}
+
+export function readContextFencedWarmResume<
+  T extends { readonly contextFenceKey?: string | null },
+>(
+  state: ContextFencedWarmResumeState<T>,
+  currentFenceKey: string,
+): T | null {
+  if (!currentFenceKey || !state.summary) return null;
+  if (state.contextFenceKey !== currentFenceKey) return null;
+  if (
+    state.summary.contextFenceKey !== undefined &&
+    state.summary.contextFenceKey !== currentFenceKey
+  ) {
+    return null;
+  }
+  return state.summary;
+}
+
+export function reconcilePinnedHostSnapshot(
+  previous: readonly PinnedHostIdentity[],
+  next: readonly PinnedHostIdentity[],
+): { readonly pinnedHosts: readonly PinnedHostIdentity[]; readonly rebuilt: boolean } {
+  if (previous === next) {
+    return Object.freeze({ pinnedHosts: previous, rebuilt: false });
+  }
+  if (
+    previous.length === next.length &&
+    previous.every((pin, idx) => pinnedHostIdentityEqual(pin, next[idx]!))
+  ) {
+    return Object.freeze({ pinnedHosts: previous, rebuilt: false });
+  }
+  return Object.freeze({ pinnedHosts: next, rebuilt: true });
+}
+
+export interface HostEnvironmentStabilitySnapshot {
+  readonly deviceId: string;
+  readonly providers: readonly string[];
+  readonly connected: boolean;
+}
+
+export interface HostEnvironmentStabilityResult {
+  readonly rebuilt: boolean;
+  readonly snapshotRef: unknown;
+}
+
+/**
+ * Drives the verbatim mirrored upstream `createThreadListEnvironmentsAtom` (`threadListEnvironments.ts`)
+ * so idle host reconnects with unchanged provider/capability configs return the exact same
+ * environment reference (`rebuilt: false`) and avoid invalidating thread-list rows.
+ */
+export function createHostEnvironmentStabilityTracker() {
+  const registry = UpstreamAtomRegistry.make();
+  const configsAtom = UpstreamAtom.make<ReadonlyMap<string, unknown>>(new Map());
+  const connectedIdsAtom = UpstreamAtom.make<readonly string[]>([]);
+  const environmentsAtom = createThreadListEnvironmentsAtom(
+    configsAtom as never,
+    connectedIdsAtom as never,
+  );
+  let lastResult: unknown = null;
+
+  return {
+    reconcile(
+      hosts: readonly HostEnvironmentStabilitySnapshot[],
+    ): HostEnvironmentStabilityResult {
+      const nextConfigs = new Map<string, unknown>();
+      const connectedIds: string[] = [];
+
+      for (const host of hosts) {
+        const providers = host.providers.map((driver) => ({
+          instanceId: driver,
+          driver,
+          enabled: true,
+          displayName: HOST_PROVIDER_LABELS[driver] ?? driver,
+          accentColor: undefined,
+          iconUrl: undefined,
+        }));
+        nextConfigs.set(host.deviceId, {
+          environment: {
+            kind: "remote",
+            platform: {
+              machine: "server",
+            },
+            capabilities: {
+              threadAutoSettleOptOut: false,
+            },
+          },
+          settings: {
+            snoozePresets: undefined,
+          },
+          providers,
+        });
+        if (host.connected) {
+          connectedIds.push(host.deviceId);
+        }
+      }
+
+      registry.set(configsAtom, nextConfigs);
+      registry.set(connectedIdsAtom, connectedIds);
+      const nextResult = registry.get(environmentsAtom);
+      const rebuilt = lastResult !== null && nextResult !== lastResult;
+      lastResult = nextResult;
+      return Object.freeze({ rebuilt, snapshotRef: nextResult });
+    },
+    dispose(): void {
+      registry.dispose();
+    },
+  };
+}
+
+export interface BoundedHostReconnectEntryResult {
+  readonly deviceId: string;
+  readonly status: "reconnected" | "timed_out" | "failed";
+  readonly elapsedMs: number;
+  readonly error?: string;
+}
+
+export interface BoundedHostReconnectBatchResult {
+  readonly results: readonly BoundedHostReconnectEntryResult[];
+  readonly reconnectedIds: readonly string[];
+  readonly timedOutIds: readonly string[];
+  readonly failedIds: readonly string[];
+}
+
+/**
+ * Reconnect a set of hosts concurrently with strict per-host bounded timeouts so an offline
+ * or hanging host NEVER blocks warm resume of healthy hosts. Cleans up every timer cleanly.
+ */
+export async function runBoundedHostReconnectBatch(input: {
+  readonly deviceIds: readonly string[];
+  readonly reconnectHost: (deviceId: string) => Promise<void>;
+  readonly timeoutMs: number;
+  readonly nowMs?: () => number;
+}): Promise<BoundedHostReconnectBatchResult> {
+  const now = input.nowMs ?? (() => Date.now());
+  const timeoutMs = Math.max(10, Math.floor(input.timeoutMs));
+
+  const entries = await Promise.all(
+    input.deviceIds.map(async (deviceId): Promise<BoundedHostReconnectEntryResult> => {
+      const started = now();
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const outcome = await Promise.race<"ok" | "timeout">([
+          input.reconnectHost(deviceId).then(() => "ok" as const),
+          new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), timeoutMs);
+          }),
+        ]);
+        if (outcome === "timeout") {
+          return {
+            deviceId,
+            status: "timed_out",
+            elapsedMs: Math.max(0, now() - started),
+          };
+        }
+        return {
+          deviceId,
+          status: "reconnected",
+          elapsedMs: Math.max(0, now() - started),
+        };
+      } catch (err) {
+        return {
+          deviceId,
+          status: "failed",
+          elapsedMs: Math.max(0, now() - started),
+          error: err instanceof Error ? err.message : "Reconnect failed",
+        };
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+      }
+    }),
+  );
+
+  const reconnectedIds: string[] = [];
+  const timedOutIds: string[] = [];
+  const failedIds: string[] = [];
+  for (const entry of entries) {
+    if (entry.status === "reconnected") reconnectedIds.push(entry.deviceId);
+    else if (entry.status === "timed_out") timedOutIds.push(entry.deviceId);
+    else failedIds.push(entry.deviceId);
+  }
+
+  return Object.freeze({
+    results: Object.freeze(entries),
+    reconnectedIds: Object.freeze(reconnectedIds),
+    timedOutIds: Object.freeze(timedOutIds),
+    failedIds: Object.freeze(failedIds),
+  });
 }

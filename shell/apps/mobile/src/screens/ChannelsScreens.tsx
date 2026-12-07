@@ -53,7 +53,7 @@ export function ChannelsListScreen({
   createModalOpen = false,
   onCloseCreateModal,
 }: ChannelsListScreenProps): React.ReactElement {
-  const { palette } = useMobileTheme();
+  const { palette, textFontFamily, threadRowPrefs } = useMobileTheme();
   const { host, controllerState } = useMobileHost();
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -105,7 +105,7 @@ export function ChannelsListScreen({
       <LegendList
         data={channels as ChannelRecord[]}
         keyExtractor={(item) => item.channelId}
-        estimatedItemSize={54}
+        estimatedItemSize={threadRowPrefs.density === "compact" ? 44 : 54}
         recycleItems
         contentContainerStyle={styles.listContent}
         refreshControl={
@@ -156,6 +156,7 @@ export function ChannelsListScreen({
                 testID={`channel-row-${item.name}`}
                 title={item.name}
                 subtitle={item.archivedAt ? "Archived" : item.isPrivate ? "Private" : undefined}
+                density={threadRowPrefs.density}
                 leading={
                   <View style={[styles.channelIconBox, { backgroundColor: palette.subtle }]}>
                     <AppSymbol
@@ -214,7 +215,7 @@ export function ChannelsListScreen({
                   autoCapitalize="none"
                   autoCorrect={false}
                   autoFocus
-                  style={[styles.textInput, { color: palette.ink }]}
+                  style={[styles.textInput, { color: palette.ink, fontFamily: textFontFamily }]}
                 />
               </View>
               <View style={[styles.switchRow, { borderTopColor: palette.hairline }]}>
@@ -386,7 +387,7 @@ export function ComposerBar({
   busy = false,
   testID,
 }: ComposerBarProps): React.ReactElement {
-  const { palette } = useMobileTheme();
+  const { palette, textFontFamily } = useMobileTheme();
   const canSend = value.trim().length > 0 && !busy;
 
   return (
@@ -410,7 +411,7 @@ export function ComposerBar({
           placeholderTextColor={palette.muted}
           multiline
           maxLength={4000}
-          style={[styles.composerInput, { color: palette.ink }]}
+          style={[styles.composerInput, { color: palette.ink, fontFamily: textFontFamily }]}
         />
         <Pressable
           testID={testID ? `${testID}-send` : undefined}

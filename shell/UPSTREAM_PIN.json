@@ -1,8 +1,10 @@
 {
   "upstreamRepository": "pingdotgg/t3code",
-  "pinnedCommit": "d8e049f9ed80700dbe21eb33a4f3f4922148c6e0",
-  "pinnedDate": "2026-12-06",
+  "pinnedCommit": "1cf91f7c89ce7e3f444b3119dfeec6afc9f529b1",
+  "pinnedDate": "2026-12-07",
   "upstreamLicense": "MIT",
+  "upstreamLicenseBlob": "55ee675bb1de9e580b69f3dd68684df2a4dffba7",
+  "upstreamLicenseVerifiedAt": "2026-12-07",
   "copyrightHolder": "T3 Tools Inc.",
   "affiliationNotice": "CommonSwarm is an independent product and is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
   "strippedSurfaces": [

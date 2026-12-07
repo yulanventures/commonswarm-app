@@ -18,10 +18,17 @@ import {
   type MobileDmRouteResolution,
 } from "../agent-dm-model.ts";
 import {
+  partitionMobileConversationShelves,
+  resolveMobileThreadRowPresentation,
+  type MobileConversationShelfId,
+  type MobileThreadRowPreferences,
+} from "../lib/mobile-25-preferences.ts";
+import {
   filterConversations,
   formatCompactTimestamp,
 } from "../lib/mobile-format.ts";
 import { MOBILE_SHAPE } from "../lib/mobile-theme.ts";
+import type { AgentStatusBeacon } from "../../../../packages/session-client/src/index.ts";
 import { MobileAgentThreadView } from "../MobileAgentThreadView.tsx";
 import {
   AppText,
@@ -50,11 +57,145 @@ export interface DirectMessagesScreenProps {
   readonly onSelectConversation: (conversation: ConversationRecord) => void;
 }
 
+type DirectMessageListEntry =
+  | { readonly kind: "shelf"; readonly key: string; readonly shelfId: MobileConversationShelfId; readonly title: string }
+  | {
+      readonly kind: "conversation";
+      readonly key: string;
+      readonly item: ConversationRecord;
+      readonly isFirst: boolean;
+      readonly isLast: boolean;
+    };
+
+interface MemoizedDmRowProps {
+  readonly item: ConversationRecord;
+  readonly isSelected: boolean;
+  readonly isFirst: boolean;
+  readonly isLast: boolean;
+  readonly beacon: AgentStatusBeacon | undefined;
+  readonly threadRowPrefs: MobileThreadRowPreferences;
+  readonly onSelectConversation: (conversation: ConversationRecord) => void;
+}
+
+const MemoizedDmRow = React.memo(function MemoizedDmRow({
+  item,
+  isSelected,
+  isFirst,
+  isLast,
+  beacon,
+  threadRowPrefs,
+  onSelectConversation,
+}: MemoizedDmRowProps): React.ReactElement {
+  const { palette } = useMobileTheme();
+  const agentId = item.peerAgentId ?? item.soleActiveAgentId ?? null;
+  const isAgent = agentId !== null;
+  const presentation = resolveMobileThreadRowPresentation(threadRowPrefs, {
+    hasBranch: false,
+    hasStatus: beacon?.state === "waiting" || beacon?.state === "working" || beacon?.state === "ready",
+    hasTimestamp: Boolean(item.lastActivityAt),
+    hasProvider: isAgent,
+  });
+
+  const status: "working" | "needs_you" | "online" | "offline" | undefined =
+    presentation.showStatusBadge
+      ? beacon?.state === "working"
+        ? "working"
+        : beacon?.state === "waiting"
+          ? "needs_you"
+          : beacon?.state === "ready"
+            ? "online"
+            : isAgent
+              ? "offline"
+              : undefined
+      : undefined;
+
+  const subtitle =
+    presentation.density === "compact" && !presentation.showStatusBadge
+      ? undefined
+      : presentation.showStatusBadge && beacon?.state === "waiting"
+        ? "Waiting on you"
+        : presentation.showStatusBadge && beacon?.state === "working"
+          ? "Working"
+          : item.kind === "group_dm"
+            ? "Group"
+            : isAgent
+              ? "Agent"
+              : undefined;
+
+  const trailingNode =
+    (presentation.showStatusBadge && (beacon?.state === "waiting" || beacon?.state === "working")) ||
+    (presentation.showTimestamp && item.lastActivityAt) ? (
+      <View style={styles.dmTrailing}>
+        {presentation.showStatusBadge && beacon?.state === "waiting" ? (
+          <View testID={`dm-row-status-${item.conversationId}`}>
+            <Chip label="Waiting" tone="needsYou" />
+          </View>
+        ) : presentation.showStatusBadge && beacon?.state === "working" ? (
+          <View testID={`dm-row-status-${item.conversationId}`}>
+            <Chip label="Live" tone="working" />
+          </View>
+        ) : null}
+        {presentation.showTimestamp && item.lastActivityAt ? (
+          <AppText
+            testID={`dm-row-time-${item.conversationId}`}
+            role="micro"
+            tone="muted"
+          >
+            {formatCompactTimestamp(item.lastActivityAt)}
+          </AppText>
+        ) : null}
+      </View>
+    ) : undefined;
+
+  return (
+    <View
+      style={[
+        styles.groupedItem,
+        {
+          backgroundColor: palette.raised,
+          borderColor: palette.hairline,
+          borderTopLeftRadius: isFirst ? MOBILE_SHAPE.group.ios : 0,
+          borderTopRightRadius: isFirst ? MOBILE_SHAPE.group.ios : 0,
+          borderBottomLeftRadius: isLast ? MOBILE_SHAPE.group.ios : 0,
+          borderBottomRightRadius: isLast ? MOBILE_SHAPE.group.ios : 0,
+          borderTopWidth: isFirst ? StyleSheet.hairlineWidth : 0,
+          borderBottomWidth: isLast ? StyleSheet.hairlineWidth : 0,
+        },
+      ]}
+    >
+      <NavigationRow
+        testID={`dm-row-${item.conversationId}`}
+        title={item.title}
+        subtitle={subtitle}
+        density={presentation.density}
+        style={{
+          minHeight: presentation.minHeight,
+          paddingVertical: presentation.paddingVertical,
+        }}
+        leading={
+          <Avatar
+            name={item.title}
+            seed={agentId ?? item.conversationId}
+            size={presentation.density === "compact" ? 30 : 36}
+            isAgent={isAgent}
+            status={status}
+          />
+        }
+        trailing={trailingNode}
+        badgeCount={item.unreadCount ?? 0}
+        selected={isSelected}
+        isLast={isLast}
+        onPress={() => onSelectConversation(item)}
+      />
+    </View>
+  );
+});
+
 export function DirectMessagesScreen({
   selectedConversationId = null,
   onSelectConversation,
 }: DirectMessagesScreenProps): React.ReactElement {
-  const { palette } = useMobileTheme();
+  const { palette, threadRowPrefs } = useMobileTheme();
   const { host, controllerState, beaconsByPrincipal } = useMobileHost();
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -63,6 +204,36 @@ export function DirectMessagesScreen({
     () => filterConversations(controllerState.conversations, query),
     [controllerState.conversations, query],
   );
+
+  const listEntries = useMemo<readonly DirectMessageListEntry[]>(() => {
+    if (conversations.length === 0) return [];
+    const shelves = partitionMobileConversationShelves(
+      conversations,
+      beaconsByPrincipal,
+      threadRowPrefs.showShelves,
+    );
+    const entries: DirectMessageListEntry[] = [];
+    for (const shelf of shelves) {
+      if (threadRowPrefs.showShelves) {
+        entries.push({
+          kind: "shelf",
+          key: `shelf:${shelf.id}`,
+          shelfId: shelf.id,
+          title: shelf.title,
+        });
+      }
+      shelf.items.forEach((item, idx) => {
+        entries.push({
+          kind: "conversation",
+          key: item.conversationId,
+          item,
+          isFirst: idx === 0,
+          isLast: idx === shelf.items.length - 1,
+        });
+      });
+    }
+    return entries;
+  }, [conversations, beaconsByPrincipal, threadRowPrefs.showShelves]);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -76,9 +247,9 @@ export function DirectMessagesScreen({
   return (
     <View style={[styles.screen, { backgroundColor: palette.canvas }]}>
       <LegendList
-        data={conversations as ConversationRecord[]}
-        keyExtractor={(item) => item.conversationId}
-        estimatedItemSize={64}
+        data={listEntries as DirectMessageListEntry[]}
+        keyExtractor={(entry) => entry.key}
+        estimatedItemSize={threadRowPrefs.density === "compact" ? 48 : 64}
         recycleItems
         contentContainerStyle={styles.listContent}
         refreshControl={
@@ -104,83 +275,28 @@ export function DirectMessagesScreen({
             title={query ? "No matching messages" : "No direct messages"}
           />
         }
-        renderItem={({ item, index }) => {
-          const isSelected = selectedConversationId === item.conversationId;
-          const isFirst = index === 0;
-          const isLast = index === conversations.length - 1;
-          const agentId = item.peerAgentId ?? item.soleActiveAgentId ?? null;
-          const isAgent = agentId !== null;
+        renderItem={({ item: entry }) => {
+          if (entry.kind === "shelf") {
+            return (
+              <View testID={`dm-shelf-${entry.shelfId}`} style={styles.shelfHeader}>
+                <AppText role="caption" weight="600" tone="muted" style={{ letterSpacing: 0.4 }}>
+                  {entry.title.toUpperCase()}
+                </AppText>
+              </View>
+            );
+          }
+          const agentId = entry.item.peerAgentId ?? entry.item.soleActiveAgentId ?? null;
           const beacon = agentId ? beaconsByPrincipal[agentId.toLowerCase()] : undefined;
-          const status: "working" | "needs_you" | "online" | "offline" | undefined =
-            beacon?.state === "working"
-              ? "working"
-              : beacon?.state === "waiting"
-                ? "needs_you"
-                : beacon?.state === "ready"
-                  ? "online"
-                  : isAgent
-                    ? "offline"
-                    : undefined;
-          const subtitle =
-            beacon?.state === "waiting"
-              ? "Waiting on you"
-              : beacon?.state === "working"
-                ? "Working"
-                : item.kind === "group_dm"
-                  ? "Group"
-                  : isAgent
-                    ? "Agent"
-                    : undefined;
-
           return (
-            <View
-              style={[
-                styles.groupedItem,
-                {
-                  backgroundColor: palette.raised,
-                  borderColor: palette.hairline,
-                  borderTopLeftRadius: isFirst ? MOBILE_SHAPE.group.ios : 0,
-                  borderTopRightRadius: isFirst ? MOBILE_SHAPE.group.ios : 0,
-                  borderBottomLeftRadius: isLast ? MOBILE_SHAPE.group.ios : 0,
-                  borderBottomRightRadius: isLast ? MOBILE_SHAPE.group.ios : 0,
-                  borderTopWidth: isFirst ? StyleSheet.hairlineWidth : 0,
-                  borderBottomWidth: isLast ? StyleSheet.hairlineWidth : 0,
-                },
-              ]}
-            >
-              <NavigationRow
-                testID={`dm-row-${item.conversationId}`}
-                title={item.title}
-                subtitle={subtitle}
-                leading={
-                  <Avatar
-                    name={item.title}
-                    seed={agentId ?? item.conversationId}
-                    size={36}
-                    isAgent={isAgent}
-                    status={status}
-                  />
-                }
-                trailing={
-                  <View style={styles.dmTrailing}>
-                    {beacon?.state === "waiting" ? (
-                      <Chip label="Waiting" tone="needsYou" />
-                    ) : beacon?.state === "working" ? (
-                      <Chip label="Live" tone="working" />
-                    ) : null}
-                    {item.lastActivityAt ? (
-                      <AppText role="micro" tone="muted">
-                        {formatCompactTimestamp(item.lastActivityAt)}
-                      </AppText>
-                    ) : null}
-                  </View>
-                }
-                badgeCount={item.unreadCount ?? 0}
-                selected={isSelected}
-                isLast={isLast}
-                onPress={() => onSelectConversation(item)}
-              />
-            </View>
+            <MemoizedDmRow
+              item={entry.item}
+              isSelected={selectedConversationId === entry.item.conversationId}
+              isFirst={entry.isFirst}
+              isLast={entry.isLast}
+              beacon={beacon}
+              threadRowPrefs={threadRowPrefs}
+              onSelectConversation={onSelectConversation}
+            />
           );
         }}
       />
@@ -456,6 +572,11 @@ const styles = StyleSheet.create({
   },
   listHeader: {
     paddingVertical: 12,
+  },
+  shelfHeader: {
+    paddingTop: 12,
+    paddingBottom: 6,
+    paddingHorizontal: 6,
   },
   groupedItem: {
     overflow: "hidden",

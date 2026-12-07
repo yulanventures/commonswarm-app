@@ -121,3 +121,13 @@ export {
   type McpAppPermissions,
   type McpAppReference,
 } from "./generated/shared/mcpApp.ts";
+
+// Mobile 2.5 shared row layout, reconnect environments, and connectivity service
+export * from "./generated/client-runtime/threadRowLayout.ts";
+export * from "./generated/client-runtime/state/threadListEnvironments.ts";
+export * as Connectivity from "./generated/client-runtime/connection/connectivity.ts";
+export type { NetworkStatus } from "./generated/client-runtime/connection/model.ts";
+export {
+  Atom as UpstreamAtom,
+  AtomRegistry as UpstreamAtomRegistry,
+} from "effect/reactivity";

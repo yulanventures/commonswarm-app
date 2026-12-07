@@ -26,26 +26,48 @@ import {
   type ToolActivity,
 } from "../packages/session-client/src/index.ts";
 import {
+  DEFAULT_SIDEBAR_ROW_LAYOUT,
   EMPTY_V2_ITEM_SUPPORT,
   IDLE_THREAD_HANDOFF_STATE,
   INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE,
   MCP_CONNECTOR_PRESETS,
+  MOBILE_DEFAULT_STORED_LAYOUT,
+  MOBILE_TYPOGRAPHY,
+  SIDEBAR_ROW_ITEMS,
   THREAD_FEED_MAINTAIN_SCROLL_AT_END,
   buildPendingUserInputAnswers,
   compactEditorInsets,
+  createMobileNetworkState,
   createNativeReviewDiffSourceLoader,
+  createSwipeRowActivation,
+  createThreadListEnvironmentsAtom,
   derivePendingUserInputMaxHeight,
   isForegroundHandoffActive,
   mcpAppInlineHeight,
+  modelFavoriteKey,
+  modelMatchesCatalogQuery,
+  modelSelectionForPress,
+  moveSidebarRowToken,
   pastedTextDisposition,
   planThreadUndo,
+  rankComposerModelMentions,
+  rankModelPickerSearch,
+  resolveAppearance,
   resolveProviderInstanceDisplayName,
+  resolveSidebarRowLayout,
+  resolveSidebarRowLines,
   resolveThreadHistoryPrefetchDistance,
   resolveThreadTitleRename,
   resolveV2ItemSupport,
+  setSidebarRowLineKept,
+  setSidebarRowTokenForm,
+  storedSidebarRowLayout,
   togglePendingUserInputOptionSelection,
   transitionThreadHistoryAutoLoad,
+  visibleCatalogModels,
   wholeUploadPercent,
+  type ModelOption,
+  type ProviderGroup,
 } from "../apps/mobile/src/kit/upstream-mobile.ts";
 import { parseUnifiedDiffHunks } from "../apps/mobile/src/lib/diff-parser.ts";
 import {
@@ -1927,4 +1949,202 @@ test("Slice 5 preserves all CommonSwarm Mobile team surfaces, PQC crypto, and ze
       `${rel} must not contain forbidden credential scraping or diagnostic file writes`,
     );
   }
+});
+
+test("Slice 5b-1 mirrored Mobile 2.5 modules (pin 1cf91f7c89ce, model search, sheet state, row layout, warm resume network state, threadListEnvironments, appearance/fonts)", async () => {
+  // 1. Pin + MIT license lockstep proof
+  const pin = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_PIN.json"), "utf8")) as {
+    readonly pinnedCommit: string;
+    readonly upstreamLicense: string;
+    readonly upstreamLicenseBlob: string;
+  };
+  assert.equal(pin.pinnedCommit, "1cf91f7c89ce7e3f444b3119dfeec6afc9f529b1");
+  assert.equal(pin.upstreamLicense, "MIT");
+  assert.equal(pin.upstreamLicenseBlob, "55ee675bb1de9e580b69f3dd68684df2a4dffba7");
+
+  const mirrorResult = verifyMirror(SHELL_ROOT);
+  assert.deepEqual(mirrorResult.problems, []);
+  assert.ok(mirrorResult.mirrored >= 345, `expected >= 345 mirrored files, got ${mirrorResult.mirrored}`);
+  const genResult = verifyGeneratedOrchestration(SHELL_ROOT);
+  assert.deepEqual(genResult.problems, []);
+
+  // 2. Decomposed-accent model search (#50286) in modelSearch.ts and composerModelMentions.ts
+  const catalog = [
+    {
+      id: "cafe-pro",
+      name: "Caf\u00e9 Pro",
+      shortName: "Caf\u00e9",
+      providerDisplayName: "OpenAI",
+      driverKind: "codex",
+      isFavorite: false,
+    },
+    {
+      id: "gpt-5",
+      name: "GPT-5.4",
+      shortName: "GPT-5.4",
+      providerDisplayName: "OpenAI",
+      driverKind: "codex",
+      isFavorite: true,
+    },
+  ];
+  const accentedSearchHits = rankModelPickerSearch(catalog, "cafe\u0301", (m) => ({
+    name: m.name,
+    shortName: m.shortName,
+    providerDisplayName: m.providerDisplayName,
+    driverKind: m.driverKind,
+    isFavorite: m.isFavorite,
+  }));
+  assert.equal(accentedSearchHits.length, 1);
+  assert.equal(accentedSearchHits[0]?.id, "cafe-pro");
+
+  const mentionHits = rankComposerModelMentions(catalog, "cafe\u0301", (m) => ({
+    name: m.name,
+    shortName: m.shortName,
+    providerDisplayName: m.providerDisplayName,
+    driverKind: m.driverKind,
+    isFavorite: m.isFavorite,
+  }));
+  assert.equal(mentionHits.length, 1);
+  assert.equal(mentionHits[0]?.id, "cafe-pro");
+
+  // 3. Model picker Show More + immediate selection without Done button (#49312, #49794)
+  const makeOption = (overrides: Partial<ModelOption> & { readonly slug: string }): ModelOption => ({
+    key: `codex-default:${overrides.slug}`,
+    slug: overrides.slug,
+    label: overrides.label ?? overrides.slug,
+    subtitle: overrides.subtitle ?? "Codex",
+    providerKey: "codex-default",
+    providerLabel: "Codex",
+    providerDriver: "codex",
+    isDefault: false,
+    isLegacy: false,
+    capabilities: null,
+    selection: {
+      provider: "codex",
+      instanceId: "codex-default" as never,
+      model: overrides.slug,
+    } as never,
+    ...overrides,
+  });
+  const currentOpt = makeOption({ slug: "gpt-5.4", label: "GPT-5.4", isDefault: true });
+  const legacyOpt = makeOption({ slug: "gpt-4.1", label: "GPT-4.1 Legacy", isLegacy: true });
+  const unavailableOpt = makeOption({ slug: "locked-model", label: "Locked", isUnavailable: true });
+  const groups: readonly ProviderGroup[] = [
+    {
+      providerKey: "codex-default",
+      providerLabel: "Codex",
+      models: [currentOpt, legacyOpt, unavailableOpt],
+    },
+  ];
+  const favKey = modelFavoriteKey("codex-default" as never, "gpt-5.4");
+  assert.equal(favKey, "codex-default:gpt-5.4");
+  const folded = visibleCatalogModels({
+    models: groups[0]!.models,
+    providerLabel: "Codex",
+    query: "",
+    favoriteKeys: new Set(),
+    favoritesOnly: false,
+    showLegacy: false,
+    isDisplayed: (m) => m.key === currentOpt.key,
+  });
+  assert.equal(folded.some((m) => m.slug === "gpt-4.1"), false, "legacy models stay folded until Show More");
+  const expanded = visibleCatalogModels({
+    models: groups[0]!.models,
+    providerLabel: "Codex",
+    query: "",
+    favoriteKeys: new Set(),
+    favoritesOnly: false,
+    showLegacy: true,
+    isDisplayed: (m) => m.key === currentOpt.key,
+  });
+  assert.equal(expanded.some((m) => m.slug === "gpt-4.1"), true, "Show More reveals legacy models");
+  assert.equal(
+    modelMatchesCatalogQuery({ model: makeOption({ slug: "cafe", label: "Caf\u00e9" }), providerLabel: "Codex", query: "cafe\u0301" }),
+    true,
+  );
+  // Immediate selection returns pressed option when selectable and not already applied, null otherwise
+  assert.equal(
+    modelSelectionForPress({ pressed: legacyOpt, pressedIsApplied: false, providerGroups: groups })?.slug,
+    "gpt-4.1",
+  );
+  assert.equal(
+    modelSelectionForPress({ pressed: currentOpt, pressedIsApplied: true, providerGroups: groups }),
+    null,
+  );
+  assert.equal(
+    modelSelectionForPress({ pressed: unavailableOpt, pressedIsApplied: false, providerGroups: groups }),
+    null,
+  );
+
+  // 4. Shared thread row layout & detail preferences (#48707)
+  assert.ok(SIDEBAR_ROW_ITEMS.some((item) => item.id === "title"));
+  assert.ok(SIDEBAR_ROW_ITEMS.some((item) => item.id === "branch"));
+  const mobileLayout = resolveSidebarRowLayout(MOBILE_DEFAULT_STORED_LAYOUT);
+  assert.ok(mobileLayout.top.length > 0);
+  const compactBranch = setSidebarRowTokenForm(DEFAULT_SIDEBAR_ROW_LAYOUT, "branch", "compact");
+  const moved = moveSidebarRowToken(compactBranch, "branch", "bottom", 0);
+  const kept = setSidebarRowLineKept(moved, "bottom", true);
+  const roundTripped = resolveSidebarRowLayout(storedSidebarRowLayout(kept));
+  assert.equal(roundTripped.bottom.some((tok) => tok.id === "branch" && tok.form === "compact"), true);
+  const resolvedLines = resolveSidebarRowLines({
+    lines: {
+      top: roundTripped.top,
+      middle: roundTripped.middle,
+      bottom: roundTripped.bottom,
+    },
+    titleLine: "top",
+    keepLines: roundTripped.keepLines,
+    hasContent: (tok) => tok.id === "title" || tok.id === "branch" || tok.id === "time",
+  });
+  assert.ok(resolvedLines.top && resolvedLines.top.length > 0);
+  assert.ok(resolvedLines.bottom && resolvedLines.bottom.some((tok) => tok.id === "branch"));
+
+  // 5. Warm resume shared in-flight network state read (#49725)
+  let getCalls = 0;
+  let resolveNetworkRead!: (state: { readonly isConnected: boolean; readonly type: "WIFI" }) => void;
+  const networkState = createMobileNetworkState({
+    getNetworkState: () => {
+      getCalls += 1;
+      return new Promise((resolvePromise) => {
+        resolveNetworkRead = resolvePromise;
+      });
+    },
+    addNetworkStateListener: () => ({ remove: () => {} }),
+    addAppStateListener: () => ({ remove: () => {} }),
+  });
+  const firstRead = networkState.readNetworkState();
+  const secondRead = networkState.readNetworkState();
+  assert.equal(getCalls, 1, "concurrent warm-resume reads must share one in-flight getNetworkState() call");
+  resolveNetworkRead({ isConnected: true, type: "WIFI" });
+  const [r1, r2] = await Promise.all([firstRead, secondRead]);
+  assert.deepEqual(r1, { isConnected: true, type: "WIFI" });
+  assert.deepEqual(r2, r1);
+
+  // 6. Configurable typography / appearance preferences & fontFamilies mirror (#43840)
+  const appearance = resolveAppearance({
+    baseFontSize: MOBILE_TYPOGRAPHY.body.fontSize + 2,
+    terminalFontSize: null,
+    codeFontSize: 13,
+    codeWordBreak: true,
+  });
+  assert.equal(appearance.baseFontSize, MOBILE_TYPOGRAPHY.body.fontSize + 2);
+  assert.equal(appearance.codeFontSize, 13);
+  assert.equal(appearance.isCodeFontSizeCustom, true);
+  const fontFamiliesSrc = readFileSync(
+    join(SHELL_ROOT, "apps/mobile/upstream/src/lib/fontFamilies.ts"),
+    "utf8",
+  );
+  assert.match(fontFamiliesSrc, /DEFAULT_MOBILE_FONT_ID/);
+  assert.match(fontFamiliesSrc, /resolveFontFamilyVariables/);
+
+  // 7. threadListEnvironments + swipe-row-activation export sanity
+  assert.equal(typeof createThreadListEnvironmentsAtom, "function");
+  const swipe = createSwipeRowActivation();
+  swipe.activate(["row-1"]);
+  assert.equal(swipe.isActive("row-1"), true);
+  swipe.trackTouches(["touch-1"], ["touch-1"]);
+  swipe.activate(["row-2"]);
+  assert.equal(swipe.isActive("row-1"), true, "deferred while finger is active");
+  swipe.trackTouches([], []);
+  assert.equal(swipe.isActive("row-2"), true, "applies once finger lifts");
 });
