@@ -38,16 +38,21 @@ import {
   type LaunchAndBindAgentSubmitInput,
 } from "./agent-dm/LaunchHostThreadDialog.tsx";
 import {
+  AgentHostBadge,
   EMPTY_OWNER_HOST_DIRECTORY,
   OwnerSessionRegistry,
+  PendingAgentMoveBanner,
+  createAppAgentMoveService,
   executeClientThreadHandoffOverRelay,
   fetchOwnerHostDirectoryResult,
   fetchDesktopLocalDirectory,
   mergeOwnerWaitingItems,
   resolveAgentDmRoute,
+  resolveAgentHostLocation,
   resolveAgentLiveStatusTarget,
   resolveAgentStatusForWorkspace,
   resolveBindingForHostThread,
+  selectHandoffTargetHosts,
   type OwnerSessionRegistrySnapshot,
 } from "./agent-dm/index.ts";
 import { createBrowserRemoteAgentLaunchStorage, resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
@@ -629,6 +634,9 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     [runtime.accounts.sharedPersistenceAvailable],
   );
   const [launchJournalVersion, setLaunchJournalVersion] = useState(0);
+  const [moveJournalVersion, setMoveJournalVersion] = useState(0);
+  const [handoffOpenNonce, setHandoffOpenNonce] = useState(0);
+  const reconcilingAgentMovesRef = useRef<Set<string>>(new Set());
   const [launchDialogState, setLaunchDialogState] = useState<{
     readonly open: boolean;
     readonly deviceId: string | null;
@@ -714,6 +722,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             identityPubEd25519: null,
             identitySasFingerprint: null,
             approvedControlKeyIds: [],
+            maxRuntimeMode: null,
             installationKey: null,
           }
         : prev,
@@ -918,6 +927,38 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       openPalette: () => setPaletteOpen(true),
       createChannel: async (name) => {
         await runtime.controller.createChannel({ name });
+      },
+      openWorkspaceSettings: (workspaceId) => {
+        pendingWorkspaceRestoreRef.current = null;
+        setScopedDirectAgentId(null);
+        const loginId = runtime.accounts.getActiveAccount()?.loginId ?? null;
+        if (loginId) {
+          autoRestoredLoginRef.current = loginId;
+          runtime.lastView?.rememberWorkspace(loginId, workspaceId);
+        }
+        if (activeWorkspaceIdRef.current?.toLowerCase() === workspaceId.toLowerCase()) {
+          runtime.controller.setSection("settings");
+          return;
+        }
+        void runtime.controller.selectWorkspace(workspaceId, {
+          preferredSection: "settings",
+        });
+      },
+      renameWorkspace: async (workspaceId, name, expectedLoginId) => {
+        await runtime.controller.renameWorkspace(workspaceId, name, { expectedLoginId });
+      },
+      archiveWorkspace: async (workspaceId, expectedLoginId) => {
+        const loginId = expectedLoginId ?? runtime.accounts.getActiveAccount()?.loginId ?? null;
+        const result = await runtime.controller.archiveWorkspace(workspaceId, { expectedLoginId: loginId });
+        if (
+          result &&
+          runtime.accounts.getActiveAccount()?.loginId === result.loginId &&
+          runtime.accounts.getActiveWorkspaceId() === result.nextWorkspaceId &&
+          runtime.accounts.getViewGeneration() === result.destinationViewGeneration
+        ) {
+          autoRestoredLoginRef.current = result.loginId;
+          runtime.lastView?.rememberWorkspace(result.loginId, result.nextWorkspaceId);
+        }
       },
     }),
     [runtime, onSignOutError, setScopedDirectAgentId, setScopedChannelPaneTab],
@@ -1191,8 +1232,28 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     launchDialogTargetDevice?.deviceId,
   ]);
 
+  const handleConfigureLocalHostRuntimeLimit = useCallback(async () => {
+    if (!desktopOnboardingBridge?.configureLocalHostRuntimeLimit) return null;
+    const pinned = runtime.accounts.pinContext();
+    if (!pinned) {
+      throw new Error("Sign in as the owner of this host.");
+    }
+    const res = await desktopOnboardingBridge.configureLocalHostRuntimeLimit();
+    if (!pinned.isCurrent()) {
+      throw new Error("Account changed while updating the local host limit.");
+    }
+    if (!res.ok) {
+      throw new Error(res.error.message);
+    }
+    await refreshLocalHostStatus();
+    await refreshHostDirectoryRef.current?.();
+    await sessionRegistry?.refreshLocalSecurityState();
+    return res.data.maxRuntimeMode;
+  }, [desktopOnboardingBridge, runtime.accounts, refreshLocalHostStatus, sessionRegistry]);
+
   const localDialogDevice = localHostStatus?.mode === "embedded" && localHostStatus.state === "running" &&
-    localHostStatus.ownerUserId === state.activeAccount?.userId && localHostStatus.deviceId === launchDialogTargetDevice?.deviceId
+    localHostStatus.ownerUserId?.toLowerCase() === state.activeAccount?.userId?.toLowerCase() &&
+    localHostStatus.deviceId?.toLowerCase() === launchDialogTargetDevice?.deviceId?.toLowerCase()
     ? launchDialogTargetDevice : null;
   const handleLaunchAndBindAgent = useCallback(
     async (input: LaunchAndBindAgentSubmitInput) => {
@@ -1947,6 +2008,14 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           identityPubEd25519: localHostStatus.identityPubEd25519!,
           identitySasFingerprint: localHostStatus.identitySasFingerprint!,
           approvedControlKeyIds: localHostStatus.approvedControlKeyIds ?? [],
+          ...(localHostStatus.mode === "embedded"
+            ? {
+                maxRuntimeMode: localHostStatus.maxRuntimeMode ?? null,
+                ...(desktopOnboardingBridge.configureLocalHostRuntimeLimit
+                  ? { onConfigureRuntimeLimit: handleConfigureLocalHostRuntimeLimit }
+                  : {}),
+              }
+            : {}),
           onApproveKeyOnLocalHost: async (key: {
             readonly keyId: string;
             readonly publicKeyP256: string;
@@ -2038,11 +2107,161 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     state.activeAccount?.userId,
     runtime.accounts,
     refreshLocalHostStatus,
+    handleConfigureLocalHostRuntimeLimit,
     registrySnapshot.localControlKey,
     registrySnapshot.localControlKeyLoaded,
     registrySnapshot.devices,
     registrySnapshot.pinnedHostFingerprints,
   ]);
+
+  const hostShellStatesByDeviceId = useMemo(
+    () =>
+      sessionRegistry
+        ? Object.fromEntries(
+            sessionRegistry
+              .getAllHostShellStores()
+              .map((shell) => [shell.getSnapshot().device.deviceId.toLowerCase(), shell.getSnapshot()]),
+          )
+        : undefined,
+    [sessionRegistry, registrySnapshot],
+  );
+
+  const agentHostFor = useCallback(
+    (principalId: string) =>
+      resolveAgentHostLocation({
+        principalId,
+        viewerUserId: state.activeAccount?.userId ?? null,
+        workspaceId: state.activeWorkspaceId,
+        bindings: registrySnapshot.bindings,
+        devices: registrySnapshot.devices,
+        pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
+        hostShellStatesByDeviceId,
+        localHostDeviceId: embeddedDeviceId ?? null,
+      }),
+    [
+      state.activeAccount?.userId,
+      state.activeWorkspaceId,
+      registrySnapshot.bindings,
+      registrySnapshot.devices,
+      registrySnapshot.pinnedHostFingerprints,
+      hostShellStatesByDeviceId,
+      embeddedDeviceId,
+    ],
+  );
+
+  const activeStageHostLocation = useMemo(() => {
+    if (state.section !== "channels" || agentDmRoute.kind !== "owner_bound") return null;
+    return agentHostFor(agentDmRoute.agent.principalId);
+  }, [state.section, agentDmRoute, agentHostFor]);
+
+  const activeStageCanMoveHost = useMemo(() => {
+    if (!activeStageHostLocation) return false;
+    const targets = selectHandoffTargetHosts({
+      devices: registrySnapshot.devices,
+      viewerUserId: state.activeAccount?.userId ?? null,
+      sourceDeviceId: activeStageHostLocation.deviceId,
+      pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
+      hostShellStatesByDeviceId,
+    });
+    return targets.length > 0;
+  }, [
+    activeStageHostLocation,
+    registrySnapshot.devices,
+    registrySnapshot.pinnedHostFingerprints,
+    state.activeAccount?.userId,
+    hostShellStatesByDeviceId,
+  ]);
+
+  const activeStageHostMeta = activeStageHostLocation ? (
+    <AgentHostBadge
+      location={activeStageHostLocation}
+      canMove={activeStageCanMoveHost}
+      onMoveToAnotherComputer={
+        activeStageCanMoveHost ? () => setHandoffOpenNonce((n) => n + 1) : null
+      }
+      onOpenPairing={openHostPairing}
+    />
+  ) : null;
+
+  const fetchCurrentCloudBindingForMove = useCallback(
+    async (
+      workspaceId: string,
+      bindingId: string,
+      pinned: ReturnType<typeof runtime.accounts.pinContext>,
+    ) => {
+      if (!pinned || !pinned.isCurrent(workspaceId) || !sessionRegistry) return null;
+      await refreshHostDirectoryRef.current?.();
+      if (!pinned.isCurrent(workspaceId)) return null;
+      const targetKey = bindingId.trim().toLowerCase();
+      return (
+        sessionRegistry
+          .getSnapshot()
+          .bindings.find((b) => b.bindingId.trim().toLowerCase() === targetKey) ?? null
+      );
+    },
+    [sessionRegistry],
+  );
+
+  const onlineHostDeviceIdsKey = useMemo(() => {
+    if (!hostShellStatesByDeviceId) return "";
+    return Object.entries(hostShellStatesByDeviceId)
+      .filter(([, snap]) => Boolean(snap?.hostOnline))
+      .map(([id]) => id)
+      .sort()
+      .join(",");
+  }, [hostShellStatesByDeviceId]);
+
+  const appAgentMoveService = useMemo(
+    () =>
+      sessionRegistry
+        ? createAppAgentMoveService({
+            viewerUserId: state.activeAccount?.userId ?? null,
+            workspaceId: state.activeWorkspaceId,
+            originHash: runtime.accounts.originHash,
+            storage: remoteLaunchStorage,
+            devices: registrySnapshot.devices,
+            pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
+            commandPort: runtime.connection,
+            pinContext: () => runtime.accounts.pinContext(),
+            acquireHostShell: (deviceId) => sessionRegistry.acquireHostShell(deviceId),
+            getHostShellOnline: (deviceId) =>
+              sessionRegistry.getHostShellStore(deviceId)?.getSnapshot().hostOnline ?? null,
+            refreshDirectoryAndReadBinding: fetchCurrentCloudBindingForMove,
+            onAfterMutation: async (workspaceId, pinned) => {
+              if (!pinned || !pinned.isCurrent(workspaceId)) return;
+              await refreshHostDirectoryRef.current?.();
+              if (!pinned.isCurrent(workspaceId)) return;
+              await sessionRegistry.refreshLocalSecurityState();
+            },
+            onJournalChange: () => setMoveJournalVersion((v) => v + 1),
+            inFlightSet: reconcilingAgentMovesRef.current,
+            executeHandoff: executeClientThreadHandoffOverRelay,
+          })
+        : null,
+    [
+      sessionRegistry,
+      state.activeAccount?.userId,
+      state.activeWorkspaceId,
+      runtime.accounts,
+      runtime.connection,
+      remoteLaunchStorage,
+      registrySnapshot.devices,
+      registrySnapshot.pinnedHostFingerprints,
+      fetchCurrentCloudBindingForMove,
+    ],
+  );
+
+  // Automatic durable reconciliation on startup / host reconnect for pending agent-seat
+  // moves in `applying`, `moving_cloud`, or `binding_target`.
+  useEffect(() => {
+    if (!appAgentMoveService) return;
+    void appAgentMoveService.reconcilePendingMoves();
+  }, [appAgentMoveService, onlineHostDeviceIdsKey]);
+
+  const expiredAgentMoves = useMemo(
+    () => (appAgentMoveService ? appAgentMoveService.listExpiredMoves() : []),
+    [appAgentMoveService, moveJournalVersion],
+  );
 
   const localExecution = runtime.localExecution ?? null;
   const showLocalExecutionPane = Boolean(
@@ -2059,8 +2278,10 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         directAgent={directAgentHeader}
         liveOverview={liveOverview}
         agentStatusFor={agentStatusFor}
+        agentHostFor={agentHostFor}
         agentStatusActionFor={agentStatusActionFor}
         onOpenDirectAgent={openOwnerAgentDm}
+        stageMeta={activeStageHostMeta}
         channelLead={activeChannel && <ChannelLeadControl key={contextKey + activeChannel.channelId} channel={activeChannel}
           controller={runtime.controller} state={state} viewerRole={viewerRole} />}
         headerActions={
@@ -2176,11 +2397,29 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           </p>
         ) : null}
 
-        {state.section === "channels" ? (
+        {appAgentMoveService && expiredAgentMoves.length > 0 ? (
+          <PendingAgentMoveBanner
+            expiredMoves={expiredAgentMoves}
+            agentNameForPrincipal={(principalId) =>
+              state.roster.find((a) => a.principalId.toLowerCase() === principalId.toLowerCase())?.name ?? null
+            }
+            onCleanup={async (handoffId) => {
+              await appAgentMoveService.cleanupExpiredMove(handoffId);
+            }}
+          />
+        ) : null}
+
+        {state.workspaces.length === 0 &&
+        !state.activeWorkspaceId &&
+        !state.loading &&
+        state.section !== "settings" &&
+        state.section !== "invitations" ? (
+          <StageNotice title="No workspaces" />
+        ) : state.section === "channels" ? (
           agentDmRoute.kind === "owner_bound" && boundAgentStore ? (
             <Suspense fallback={<p role="status">Opening thread…</p>}>
               <AgentThreadView
-                key={`${contextKey}:${agentDmRoute.binding.bindingId}`}
+                key={`${contextKey}:${agentDmRoute.binding.bindingId}:${agentDmRoute.binding.bindingEpoch}`}
                 store={boundAgentStore}
                 hostShellStore={activeHostShellStore}
                 agent={agentDmRoute.agent}
@@ -2207,25 +2446,11 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                 peerDevices={registrySnapshot.devices}
                 pinnedHostFingerprints={registrySnapshot.pinnedHostFingerprints}
                 viewerUserId={state.activeAccount?.userId ?? null}
-                hostShellStatesByDeviceId={
-                  sessionRegistry
-                    ? Object.fromEntries(
-                        sessionRegistry
-                          .getAllHostShellStores()
-                          .map((shell) => [shell.getSnapshot().device.deviceId.toLowerCase(), shell.getSnapshot()]),
-                      )
-                    : undefined
-                }
+                hostShellStatesByDeviceId={hostShellStatesByDeviceId}
+                openHandoffRequestNonce={handoffOpenNonce}
                 onHandoffThread={
-                  sessionRegistry
-                    ? (request) =>
-                        executeClientThreadHandoffOverRelay({
-                          request,
-                          devices: registrySnapshot.devices,
-                          pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
-                          viewerUserId: state.activeAccount?.userId ?? null,
-                          acquireHostShell: (deviceId) => sessionRegistry.acquireHostShell(deviceId),
-                        })
+                  appAgentMoveService
+                    ? (request) => appAgentMoveService.startMove(request)
                     : null
                 }
                 onOpenHandedOffThread={({ deviceId, threadId }) => openHostScheduleThread(deviceId, threadId)}
@@ -2548,6 +2773,12 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       {sessionRegistry ? (
         <LaunchHostThreadDialog
           onPickProject={projectActions && projectActions.deviceId === localDialogDevice?.deviceId ? projectActions.pick : undefined}
+          localHostMaxRuntimeMode={localDialogDevice ? (localHostStatus?.maxRuntimeMode ?? null) : null}
+          onConfigureLocalHostRuntimeLimit={
+            localDialogDevice && desktopOnboardingBridge?.configureLocalHostRuntimeLimit
+              ? handleConfigureLocalHostRuntimeLimit
+              : undefined
+          }
           workspaceName={openWorkspace?.name ?? state.activeWorkspaceId ?? ""}
           channels={state.channels.filter((channel) => canManageChannelForViewer({
             channel, viewerUserId: state.activeAccount?.userId ?? null, viewerRole: launchViewerRole,

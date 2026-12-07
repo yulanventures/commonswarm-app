@@ -1,24 +1,25 @@
 import type { ComponentProps } from "react";
 import { cn } from "../kit/index.ts";
 
-/** CommonSwarm mark: three linked nodes. Drawn with currentColor on the surrounding fill. */
+/** CommonSwarm canonical junction-C mark matching commonswarm.com (`Wordmark.astro`). */
 export function SwarmMark({ className, ...props }: ComponentProps<"svg">) {
   return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={cn("size-5", className)} {...props}>
-      <path d="M6.5 6.5h11M7.4 8.2l3.6 8M16.6 8.2l-3.6 8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-      <circle cx="6" cy="6.5" r="3.5" fill="currentColor" />
-      <circle cx="18" cy="6.5" r="3.5" fill="currentColor" />
-      <circle cx="12" cy="18" r="3.5" fill="currentColor" />
+    <svg viewBox="0 0 32 32" fill="none" aria-hidden="true" className={cn("size-5", className)} {...props}>
+      <path d="M22.6 8.15a9.7 9.7 0 1 0 0 15.7" stroke="currentColor" strokeWidth="4.8" strokeLinecap="round" />
+      <rect x="18.35" y="11.4" width="9.2" height="9.2" rx="2.35" fill="var(--cs-color-accent)" />
     </svg>
   );
 }
 
-/** The mark on its amber tile, sized for the first slot of the workspace rail. */
+/** The canonical mark on its dark tile with subtle hairline edge, sized for the workspace rail. */
 export function SwarmTile({ className }: { readonly className?: string }) {
   return (
     <span
       data-slot="swarm-tile"
-      className={cn("inline-flex size-9 items-center justify-center rounded-panel bg-brand text-on-brand", className)}
+      className={cn(
+        "inline-flex size-9 items-center justify-center rounded-panel border border-hairline bg-ground text-ink",
+        className,
+      )}
     >
       <SwarmMark className="size-[22px]" />
     </span>

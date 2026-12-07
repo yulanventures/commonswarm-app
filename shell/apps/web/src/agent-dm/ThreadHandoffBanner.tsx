@@ -5,6 +5,7 @@ import { sanitizeDisplayText } from "./model.ts";
 
 export interface ThreadHandoffBannerProps {
   readonly handoff: ThreadHandoffClientState;
+  readonly warning?: string | null;
   readonly onOpenTarget?: ((target: { readonly deviceId: string; readonly threadId: string }) => void | Promise<void>) | null;
   readonly onRetry?: (() => void) | null;
   readonly onDismiss?: (() => void) | null;
@@ -23,6 +24,7 @@ function stageLabel(stage: "packing" | "transferring" | "applying"): string {
 
 export function ThreadHandoffBanner({
   handoff,
+  warning = null,
   onOpenTarget = null,
   onRetry = null,
   onDismiss = null,
@@ -51,7 +53,9 @@ export function ThreadHandoffBanner({
           <span data-slot="agent-handoff-banner-title">
             Continues on {sanitizeDisplayText(handoff.targetLabel)}
           </span>
-          <span data-slot="agent-handoff-banner-detail">Read-only here.</span>
+          <span data-slot="agent-handoff-banner-detail">
+            {warning ? sanitizeDisplayText(warning) : "Read-only here."}
+          </span>
         </div>
         {onOpenTarget ? (
           <div data-slot="agent-handoff-banner-actions">

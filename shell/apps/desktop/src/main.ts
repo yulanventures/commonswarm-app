@@ -21,9 +21,16 @@ import {
   type DesktopLocalHostStatus,
   type EmbeddedHostSupervisorOptions,
 } from "./embedded-host.ts";
-import { RUNTIME_MODES } from "../../../../src/host/engine-adapter/types.js";
-import { configureEmbeddedRuntimeLimit, formatLocalHostConfirmationDialog } from "./local-host-onboarding.ts";
-import { installDesktopApplicationMenu, type ElectronMenuLike } from "./desktop-menu.ts";
+import {
+  formatLocalHostConfirmationDialog,
+  formatRuntimeLimitDialogOptions,
+  resolveRuntimeLimitDialogSelection,
+} from "./local-host-onboarding.ts";
+import {
+  installDesktopApplicationMenu,
+  resolveDesktopMenuAppName,
+  type ElectronMenuLike,
+} from "./desktop-menu.ts";
 import { enableDesktopCompileCache } from "./compile-cache.ts";
 import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
 import type { DesktopPreviewManagerOptions } from "./preview-panel.ts";
@@ -38,10 +45,17 @@ import {
   type SessionHeadersReceiverLike,
   type WindowSecurityWebContentsLike,
 } from "./window-security.ts";
+import {
+  buildDesktopWindowChromeOptions,
+  createDesktopWindowChromeState,
+  resolveTrafficLightPosition,
+  type DesktopWindowChromeState,
+} from "./window-chrome.ts";
 
 export interface ElectronAppRuntimeLike {
   app: {
     getName?(): string;
+    setName?(name: string): void;
     setAppUserModelId?(id: string): void;
     setAsDefaultProtocolClient(scheme: string): boolean;
     requestSingleInstanceLock(): boolean;
@@ -89,16 +103,26 @@ export interface ElectronAppRuntimeLike {
   createBrowserWindow(options: {
     width: number;
     height: number;
+    minWidth?: number;
+    minHeight?: number;
+    backgroundColor?: string;
+    titleBarStyle?: "hiddenInset";
+    trafficLightPosition?: { readonly x: number; readonly y: number };
     webPreferences: ReturnType<typeof createHardenedWebPreferences>;
   }): {
     webContents: WindowSecurityWebContentsLike & {
       readonly mainFrame: IpcFrameLike;
       send(channel: string, data: unknown): void;
+      getZoomFactor?(): number;
+      on?(event: "zoom-changed", listener: () => void): void;
     };
     loadURL(url: string): Promise<void>;
     show?(): void;
     focus(): void;
     isDestroyed?(): boolean;
+    isFullScreen?(): boolean;
+    setWindowButtonPosition?(position: { readonly x: number; readonly y: number }): void;
+    on?(event: "enter-full-screen" | "leave-full-screen", listener: () => void): void;
   };
 }
 
@@ -143,6 +167,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     throw new Error("Another CommonSwarm Desktop instance is already running.");
   }
 
+  electron.app.setName?.("CommonSwarm");
   electron.app.setAppUserModelId?.(DESKTOP_APP_ID);
   electron.app.setAsDefaultProtocolClient(DESKTOP_CUSTOM_SCHEME);
 
@@ -156,6 +181,9 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
   let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
   let requestUpdateCheckInRenderer: (() => void) | null = null;
+  let refreshDesktopApplicationMenu: (() => void) | null = null;
+  const resolvedPlatform = electron.platform ?? process.platform;
+  let windowFullScreen = false;
   let shutdownStarted = false;
   let shutdownCompleted = false;
 
@@ -186,6 +214,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
             ...(typeof options.config.anonKey === "string" ? { anonKey: options.config.anonKey } : {}),
             onStatusChanged: (status) => {
               pushHostStatusToRenderer?.(status);
+              refreshDesktopApplicationMenu?.();
             },
           })
         : null;
@@ -243,7 +272,20 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       });
       return outcome?.response === 1;
     },
+    chooseLocalHostRuntimeLimit: async (current) => {
+      if (typeof electron.dialog.showMessageBox !== "function") {
+        throw new Error("The system runtime limit dialog is unavailable.");
+      }
+      const choice = await electron.dialog.showMessageBox(formatRuntimeLimitDialogOptions(current));
+      return resolveRuntimeLimitDialogSelection(choice?.response ?? 0);
+    },
+    onLocalHostStatusChanged: (status) => {
+      pushHostStatusToRenderer?.(status);
+      refreshDesktopApplicationMenu?.();
+    },
     getMainFrame: () => mainFrame,
+    getWindowChromeState: (): DesktopWindowChromeState =>
+      createDesktopWindowChromeState({ platform: resolvedPlatform, isFullScreen: windowFullScreen }),
     openExternal: (url) => electron.shell.openExternal(url),
     clearCachePartition: async () => {
       await Promise.allSettled([
@@ -329,10 +371,40 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       await host.initialize();
 
       const savedPrefs = host.prefs.read();
+      const windowChromeOptions = buildDesktopWindowChromeOptions({
+        platform: resolvedPlatform,
+        shouldUseDarkColors: true,
+      });
       const win = electron.createBrowserWindow({
         width: savedPrefs.windowBounds?.width ?? 1280,
         height: savedPrefs.windowBounds?.height ?? 840,
+        ...windowChromeOptions,
         webPreferences: createHardenedWebPreferences(options.preloadPath),
+      });
+      windowFullScreen = win.isFullScreen?.() === true;
+      const syncTrafficLights = () => {
+        if (resolvedPlatform !== "darwin" || win.isDestroyed?.() || windowFullScreen) return;
+        const zoom = typeof win.webContents.getZoomFactor === "function" ? win.webContents.getZoomFactor() : 1;
+        win.setWindowButtonPosition?.(resolveTrafficLightPosition(zoom));
+      };
+      const pushWindowChrome = () => {
+        if (win.isDestroyed?.()) return;
+        win.webContents.send(
+          DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED,
+          createDesktopWindowChromeState({ platform: resolvedPlatform, isFullScreen: windowFullScreen }),
+        );
+      };
+      win.on?.("enter-full-screen", () => {
+        windowFullScreen = true;
+        pushWindowChrome();
+      });
+      win.on?.("leave-full-screen", () => {
+        windowFullScreen = false;
+        syncTrafficLights();
+        pushWindowChrome();
+      });
+      win.webContents.on?.("zoom-changed", () => {
+        syncTrafficLights();
       });
       let lastActiveLoginId = host.getAuthStateSnapshot().activeAccount?.loginId ?? null;
       mainFrame = win.webContents.mainFrame;
@@ -365,38 +437,39 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         });
       };
 
-      installDesktopApplicationMenu(electron.menu, {
-        appName: electron.app.getName?.() || "CommonSwarm",
-        platform: electron.platform ?? process.platform,
-        ...(embeddedHost?.getStatus().mode === "embedded" && {
-          onConfigureHostRuntimeLimit: async () => {
-            if (!electron.dialog.showMessageBox) return;
-            try {
-              const pinned = host.accounts.pinContext();
-              if (!pinned) throw new Error("Sign in as the owner of this host.");
-              await configureEmbeddedRuntimeLimit(embeddedHost, pinned.userId, () => pinned.isCurrent(), async (current) => {
-                const choice = await electron.dialog.showMessageBox!({
-                  title: "Local Host Runtime Limit",
-                  message: "Choose the highest runtime mode this host allows",
-                  detail: `Current limit: ${current}. Full access lets an agent run commands with your user account's permissions.`,
-                  buttons: ["Cancel", ...RUNTIME_MODES],
-                  defaultId: 0, cancelId: 0, noLink: true,
-                });
-                return RUNTIME_MODES[choice.response - 1];
-              });
-            } catch (error) {
-              await electron.dialog.showMessageBox({
-                type: "error", title: "Local Host Runtime Limit",
-                message: error instanceof Error ? error.message : "Could not update the local host limit.",
-                buttons: ["OK"],
-              });
-            }
+      let menuHasRuntimeLimit: boolean | null = null;
+      refreshDesktopApplicationMenu = () => {
+        const hasRuntimeLimit = embeddedHost?.getStatus().mode === "embedded";
+        if (menuHasRuntimeLimit !== null && menuHasRuntimeLimit === hasRuntimeLimit) {
+          return;
+        }
+        menuHasRuntimeLimit = hasRuntimeLimit;
+        installDesktopApplicationMenu(electron.menu, {
+          appName: resolveDesktopMenuAppName(electron.app.getName?.()),
+          platform: resolvedPlatform,
+          ...(hasRuntimeLimit
+            ? {
+                onConfigureHostRuntimeLimit: async () => {
+                  if (!electron.dialog.showMessageBox) return;
+                  try {
+                    await host.configureLocalHostRuntimeLimit();
+                  } catch (error) {
+                    await electron.dialog.showMessageBox({
+                      type: "error",
+                      title: "Local Host Runtime Limit",
+                      message: error instanceof Error ? error.message : "Could not update the local host limit.",
+                      buttons: ["OK"],
+                    });
+                  }
+                },
+              }
+            : {}),
+          onCheckForUpdates: () => {
+            requestUpdateCheckInRenderer?.();
           },
-        }),
-        onCheckForUpdates: () => {
-          requestUpdateCheckInRenderer?.();
-        },
-      });
+        });
+      };
+      refreshDesktopApplicationMenu();
 
       installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
       await win.loadURL(appUrl);

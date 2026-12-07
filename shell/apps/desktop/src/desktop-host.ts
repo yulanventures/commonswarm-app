@@ -144,11 +144,15 @@ import {
   type DesktopSessionEvent,
 } from "./session-transport.ts";
 import { deriveHostIdentityFingerprints } from "../../../../src/host/cli/fingerprints.js";
+import { isRuntimeMode, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
 import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
 import {
   type BrokerOwnerIpcPort,
+  type ConfigureEmbeddedRuntimeLimitOptions,
+  type ConfigureEmbeddedRuntimeLimitResult,
   type ConfirmLocalHostActionFn,
   type DetectedLocalProvider,
+  configureEmbeddedRuntimeLimit,
   defaultBrokerOwnerIpcPort,
   detectInstalledLocalProviders,
   launchNativeLocalAgent,
@@ -156,6 +160,7 @@ import {
   setupEmbeddedLocalHost,
 } from "./local-host-onboarding.ts";
 import { isAllowedExternalUrl } from "./window-security.ts";
+import { createDesktopWindowChromeState, type DesktopWindowChromeState } from "./window-chrome.ts";
 import {
   DESKTOP_DOWNLOAD_PAGE_URL,
   DESKTOP_GITHUB_RELEASES_WEB_URL,
@@ -270,6 +275,7 @@ export interface DesktopHostOptions {
   readonly onStateChanged?: (snapshot: DesktopAuthStateSnapshot) => void;
   readonly onProjectProviders?: (event: ProjectProviderEvent) => void;
   readonly onSessionEvent?: (event: DesktopSessionEvent) => void;
+  readonly onLocalHostStatusChanged?: (status: DesktopLocalHostStatus) => void;
   readonly localBrokerSocketPath?: string | null;
   readonly localBrokerTrustedUid?: number | null;
   readonly embeddedHost?: EmbeddedHostSupervisor | null;
@@ -278,6 +284,8 @@ export interface DesktopHostOptions {
   readonly detectLocalProvidersFn?: () => readonly DetectedLocalProvider[];
   readonly pickProjectDirectory?: () => Promise<string | null>;
   readonly confirmLocalHostAction?: ConfirmLocalHostActionFn;
+  readonly chooseLocalHostRuntimeLimit?: (current: RuntimeMode) => Promise<RuntimeMode | undefined>;
+  readonly updateEmbeddedRuntimeLimitPolicy?: ConfigureEmbeddedRuntimeLimitOptions["updatePolicy"];
   readonly remoteSessionWebSocketFactory?: DesktopRemoteWebSocketFactory;
   readonly useBearerAuthHeaderOnUpgrade?: boolean;
   readonly allowInsecureLoopbackRelayForTests?: boolean;
@@ -302,6 +310,7 @@ export interface DesktopHostOptions {
   readonly updateStartupDelayMs?: number;
   readonly updatePollIntervalMs?: number;
   readonly allowTestUpdateDownloadUrl?: (url: string) => boolean;
+  readonly getWindowChromeState?: () => DesktopWindowChromeState;
 }
 
 export class DesktopHost {
@@ -326,7 +335,19 @@ export class DesktopHost {
   private readonly installationKeys: InstallationControlKeys;
   private readonly pickProjectDirectory: DesktopHostOptions["pickProjectDirectory"];
   private readonly confirmLocalHostAction: ConfirmLocalHostActionFn;
+  private readonly chooseLocalHostRuntimeLimit: ((current: RuntimeMode) => Promise<RuntimeMode | undefined>) | null;
+  private readonly updateEmbeddedRuntimeLimitPolicy: ConfigureEmbeddedRuntimeLimitOptions["updatePolicy"] | undefined;
+  private readonly onLocalHostStatusChanged: ((status: DesktopLocalHostStatus) => void) | null;
+  private activeConfigureRuntimeLimit: {
+    readonly loginId: string;
+    readonly userId: string;
+    readonly viewGeneration: number;
+    readonly socketPath: string;
+    readonly ownerAuthToken: string;
+    readonly promise: Promise<ConfigureEmbeddedRuntimeLimitResult>;
+  } | null = null;
   private readonly getMainFrame: () => IpcFrameLike | null;
+  private readonly getWindowChromeStateFn: (() => DesktopWindowChromeState) | null;
   private readonly openExternal: (url: string) => Promise<void> | void;
   private readonly clearCachePartition: (() => Promise<void> | void) | null;
   private readonly onStateChanged: ((snapshot: DesktopAuthStateSnapshot) => void) | null;
@@ -375,6 +396,7 @@ export class DesktopHost {
     this.trustedOrigins = new Set(options.trustedOrigins ?? [DESKTOP_APP_ORIGIN]);
     this.onProjectProviders = options.onProjectProviders;
     this.getMainFrame = options.getMainFrame;
+    this.getWindowChromeStateFn = options.getWindowChromeState ?? null;
     this.openExternal = options.openExternal;
     this.clearCachePartition = options.clearCachePartition ?? null;
     this.onStateChanged = options.onStateChanged ?? null;
@@ -416,6 +438,9 @@ export class DesktopHost {
     // Fail closed if no main-process confirmation dialog is wired.
     this.pickProjectDirectory = options.pickProjectDirectory;
     this.confirmLocalHostAction = options.confirmLocalHostAction ?? (async () => false);
+    this.chooseLocalHostRuntimeLimit = options.chooseLocalHostRuntimeLimit ?? null;
+    this.updateEmbeddedRuntimeLimitPolicy = options.updateEmbeddedRuntimeLimitPolicy;
+    this.onLocalHostStatusChanged = options.onLocalHostStatusChanged ?? null;
     this.systemPreferences = options.systemPreferences ?? null;
     this.previewPanel = new DesktopPreviewManager({
       dnsResolver: options.previewDnsResolver,
@@ -1563,6 +1588,7 @@ export class DesktopHost {
       identityPubEd25519: null,
       identitySasFingerprint: null,
       approvedControlKeyIds: Object.freeze([]),
+      maxRuntimeMode: null,
     });
   }
 
@@ -1622,8 +1648,108 @@ export class DesktopHost {
       identityPubEd25519: brokerStatus.identity_pubkey_ed25519,
       identitySasFingerprint: hostSas,
       approvedControlKeyIds,
+      maxRuntimeMode: isRuntimeMode(brokerStatus.policy?.max_runtime_mode)
+        ? brokerStatus.policy.max_runtime_mode
+        : null,
       installationKey: this.installationKeys.approvedMetadata(pinned.userId, brokerStatus),
     });
+  }
+
+  /**
+   * Opens the trusted main-process native OS dialog to update the embedded local host's
+   * `max_runtime_mode`. Parameterless and single-flight so a renderer can never supply
+   * a target mode, bypass human confirmation, stack concurrent OS dialogs, or join
+   * another account/host session's in-flight dialog.
+   */
+  async configureLocalHostRuntimeLimit(): Promise<ConfigureEmbeddedRuntimeLimitResult> {
+    if (!this.embeddedHost || this.embeddedHost.getStatus().mode !== "embedded") {
+      throw new DesktopIpcSecurityError("local_host_unavailable", "Start the embedded host first.");
+    }
+    if (!this.chooseLocalHostRuntimeLimit) {
+      throw new DesktopIpcSecurityError(
+        "local_host_unavailable",
+        "The system runtime limit dialog is unavailable.",
+      );
+    }
+    const pinned = this.accounts.pinContext();
+    if (!pinned) {
+      throw new DesktopIpcSecurityError("unauthenticated", "Sign in as the owner of this host.");
+    }
+    const socketPath = this.embeddedHost.getVerifiedOwnerSocketPath();
+    const ownerAuthToken = this.embeddedHost.getOwnerAuthToken();
+    if (!socketPath || !ownerAuthToken) {
+      throw new DesktopIpcSecurityError("local_host_unavailable", "Start the embedded host first.");
+    }
+
+    const assertCallerAndHostStillCurrent = () => {
+      if (
+        !pinned.isCurrent() ||
+        !this.embeddedHost ||
+        this.embeddedHost.getStatus().mode !== "embedded" ||
+        this.embeddedHost.getVerifiedOwnerSocketPath() !== socketPath ||
+        this.embeddedHost.getOwnerAuthToken() !== ownerAuthToken
+      ) {
+        throw new DesktopIpcSecurityError(
+          "stale_context",
+          "The account or host changed. Open the setting again.",
+        );
+      }
+    };
+
+    const active = this.activeConfigureRuntimeLimit;
+    if (active) {
+      if (
+        active.loginId !== pinned.loginId ||
+        active.userId.toLowerCase() !== pinned.userId.toLowerCase() ||
+        active.viewGeneration !== pinned.viewGeneration ||
+        active.socketPath !== socketPath ||
+        active.ownerAuthToken !== ownerAuthToken
+      ) {
+        throw new DesktopIpcSecurityError(
+          "stale_context",
+          "A runtime limit dialog is already open for another account or host session.",
+        );
+      }
+      const joined = await active.promise;
+      assertCallerAndHostStillCurrent();
+      return joined;
+    }
+
+    const run = (async (): Promise<ConfigureEmbeddedRuntimeLimitResult> => {
+      const result = await configureEmbeddedRuntimeLimit(
+        this.embeddedHost!,
+        pinned.userId,
+        () => pinned.isCurrent(),
+        this.chooseLocalHostRuntimeLimit!,
+        {
+          ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
+          ...(this.updateEmbeddedRuntimeLimitPolicy
+            ? { updatePolicy: this.updateEmbeddedRuntimeLimitPolicy }
+            : {}),
+        },
+      );
+      assertCallerAndHostStillCurrent();
+      if (result.changed) {
+        this.onLocalHostStatusChanged?.(this.getLocalHostStatus());
+      }
+      return Object.freeze(result);
+    })();
+    const entry = {
+      loginId: pinned.loginId,
+      userId: pinned.userId,
+      viewGeneration: pinned.viewGeneration,
+      socketPath,
+      ownerAuthToken,
+      promise: run,
+    };
+    this.activeConfigureRuntimeLimit = entry;
+    try {
+      return await run;
+    } finally {
+      if (this.activeConfigureRuntimeLimit === entry) {
+        this.activeConfigureRuntimeLimit = null;
+      }
+    }
   }
 
   getAuthStateSnapshot(): DesktopAuthStateSnapshot {
@@ -2006,6 +2132,14 @@ export class DesktopHost {
           const req = parseHostGetStatusPayload(rawPayload);
           const status = await this.getAuthorizedLocalHostStatus(req.context);
           return { ok: true, data: stripSecretsFromIpcResponse(status) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "host:configureRuntimeLimit");
+          }
+          const result = await this.configureLocalHostRuntimeLimit();
+          return { ok: true, data: stripSecretsFromIpcResponse(result) };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_READ_PROVIDER_USAGE:
@@ -3071,6 +3205,16 @@ export class DesktopHost {
           }
           await this.openExternal(obj.url.trim());
           return { ok: true, data: { opened: true } };
+        }
+
+        case DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "window:getChrome");
+          }
+          const chrome = this.getWindowChromeStateFn
+            ? this.getWindowChromeStateFn()
+            : createDesktopWindowChromeState({ platform: this.platform, isFullScreen: false });
+          return { ok: true, data: stripSecretsFromIpcResponse(chrome) };
         }
 
         default: {

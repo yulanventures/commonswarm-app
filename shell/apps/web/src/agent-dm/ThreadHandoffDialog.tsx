@@ -10,8 +10,15 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
+  MiddleTruncate,
+  PickerRowContent,
   Radio,
   RadioGroup,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
   Spinner,
   StatusPill,
 } from "../kit/index.ts";
@@ -21,6 +28,7 @@ export interface ThreadHandoffDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly options: readonly HandoffTargetHostOption[];
+  readonly mode?: "agent" | "thread";
   readonly loading?: boolean;
   readonly submitting?: boolean;
   readonly error?: string | null;
@@ -35,6 +43,7 @@ export function ThreadHandoffDialog({
   open,
   onOpenChange,
   options,
+  mode = "thread",
   loading = false,
   submitting = false,
   error = null,
@@ -76,6 +85,8 @@ export function ThreadHandoffDialog({
   }, [chosen]);
 
   const effectiveProjectId = chosen?.projectId ?? (pickedProjectId || null);
+  const selectedProjectChoice =
+    chosen?.projectChoices.find((choice) => choice.projectId === pickedProjectId) ?? null;
   const canSubmit =
     !submitting &&
     !loading &&
@@ -87,9 +98,13 @@ export function ThreadHandoffDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-lg" data-thread-handoff-dialog="">
         <DialogHeader>
-          <DialogTitle>Continue on another machine</DialogTitle>
+          <DialogTitle>
+            {mode === "agent" ? "Move agent to another computer" : "Continue on another machine"}
+          </DialogTitle>
           <DialogDescription>
-            Moves conversation, unpushed commits, and uncommitted changes over E2EE relay.
+            {mode === "agent"
+              ? "Moves conversation, git worktree state, and agent execution over E2EE relay."
+              : "Moves conversation, unpushed commits, and uncommitted changes over E2EE relay."}
           </DialogDescription>
         </DialogHeader>
 
@@ -137,7 +152,9 @@ export function ThreadHandoffDialog({
                   <span data-slot="agent-handoff-option-body">
                     <span data-slot="agent-handoff-option-head">
                       <MonitorUpIcon className="size-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
-                      <span data-slot="agent-handoff-option-label">{option.label}</span>
+                      <span data-slot="agent-handoff-option-label" className="min-w-0 flex-1">
+                        <MiddleTruncate value={option.label} />
+                      </span>
                       <StatusPill tone={option.online ? "working" : "idle"}>
                         {option.online ? "Online" : "Offline"}
                       </StatusPill>
@@ -156,22 +173,46 @@ export function ThreadHandoffDialog({
 
           {chosen && chosen.projectSelectionRequired && chosen.projectChoices.length > 0 ? (
             <div data-slot="agent-handoff-project-picker">
-              <label htmlFor="cs-handoff-project-select" data-slot="agent-handoff-project-label">
+              <span data-slot="agent-handoff-project-label">
                 Project on {chosen.label}
-              </label>
-              <select
-                id="cs-handoff-project-select"
-                data-slot="agent-handoff-project-select"
+              </span>
+              <Select
                 value={pickedProjectId}
                 disabled={submitting}
-                onChange={(event) => setPickedProjectId(event.currentTarget.value)}
+                onValueChange={(next) => {
+                  if (next) setPickedProjectId(next);
+                }}
               >
-                {chosen.projectChoices.map((choice) => (
-                  <option key={choice.projectId} value={choice.projectId}>
-                    {choice.workspaceRoot ? `${choice.title} (${choice.workspaceRoot})` : choice.title}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger
+                  aria-label={`Project on ${chosen.label}`}
+                  size="sm"
+                  data-slot="agent-handoff-project-select"
+                >
+                  <SelectValue>
+                    {selectedProjectChoice
+                      ? selectedProjectChoice.workspaceRoot
+                        ? `${selectedProjectChoice.title} (${selectedProjectChoice.workspaceRoot})`
+                        : selectedProjectChoice.title
+                      : "Select project…"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {chosen.projectChoices.map((choice) => (
+                    <SelectItem key={choice.projectId} value={choice.projectId}>
+                      <PickerRowContent
+                        title={choice.title}
+                        description={
+                          choice.workspaceRoot ? (
+                            <span className="text-xs text-muted-foreground">
+                              <MiddleTruncate value={choice.workspaceRoot} />
+                            </span>
+                          ) : undefined
+                        }
+                      />
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
             </div>
           ) : null}
 
@@ -206,8 +247,12 @@ export function ThreadHandoffDialog({
             {submitting
               ? "Moving…"
               : chosen
-                ? `Continue on ${chosen.label}`
-                : "Continue on machine"}
+                ? mode === "agent"
+                  ? `Move to ${chosen.label}`
+                  : `Continue on ${chosen.label}`
+                : mode === "agent"
+                  ? "Move agent"
+                  : "Continue on machine"}
           </Button>
         </DialogFooter>
       </DialogPopup>

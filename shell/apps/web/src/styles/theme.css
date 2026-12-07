@@ -1151,3 +1151,114 @@ button[data-slot="agent-status"][data-interactive]:focus-visible {
     bottom: 8px;
   }
 }
+
+/* ---- 8. Integrated macOS Desktop Chrome (`hiddenInset`) & Published Homepage Palette ---------- */
+
+/* Scoped strictly to macOS Electron (`data-desktop-chrome="macos-inset"`):
+   - Aligns dark & light desktop chrome surfaces with published commonswarm.com tokens.
+   - Integrates native macOS traffic lights into the 56px unified top bar with drag/no-drag regions.
+   - Collapses left traffic-light inset cleanly in macOS fullscreen (`data-desktop-fullscreen="true"`).
+   - Zero effect on regular web browsers (`/app`) where `data-desktop-chrome` is absent. */
+:root[data-desktop-chrome="macos-inset"],
+:root[data-desktop-chrome="macos-inset"] [data-app-sidebar] {
+  --cs-color-backdrop: var(--yv-chrome-ground);
+  --cs-color-ground: var(--yv-chrome-ground);
+  --cs-color-sidebar: var(--yv-chrome-sidebar);
+  --cs-color-raised: var(--yv-chrome-raised);
+  --cs-color-elevated: var(--yv-chrome-elevated);
+  --cs-color-popover: var(--yv-chrome-raised);
+  --cs-color-subtle: var(--yv-chrome-subtle);
+  --cs-color-active: var(--yv-chrome-active);
+  --cs-color-menu-active: var(--yv-chrome-menu-active);
+  --cs-color-hairline: var(--yv-chrome-hairline);
+  --cs-color-card-border: var(--yv-chrome-border);
+  --cs-color-border: var(--yv-chrome-border);
+  --cs-color-border-strong: var(--yv-chrome-border-strong);
+  --cs-color-ink: var(--yv-chrome-ink);
+  --cs-color-ink-body: var(--yv-chrome-ink-body);
+  --cs-color-ink-prose: var(--yv-chrome-ink-prose);
+  --cs-color-ink-strong: var(--yv-chrome-ink);
+  --cs-color-ink-secondary: var(--yv-chrome-ink-muted);
+  --cs-color-ink-muted: var(--yv-chrome-ink-muted);
+}
+
+:root[data-desktop-chrome="macos-inset"][data-theme="light"],
+:root[data-desktop-chrome="macos-inset"][data-theme="light"] [data-app-sidebar] {
+  --cs-color-ground: var(--yv-chrome-ground);
+  --cs-color-sidebar: var(--yv-chrome-sidebar);
+  --cs-color-raised: var(--yv-chrome-raised);
+  --cs-color-elevated: var(--yv-chrome-elevated);
+  --cs-color-popover: var(--yv-chrome-raised);
+  --cs-color-subtle: var(--yv-chrome-subtle);
+  --cs-color-active: var(--yv-chrome-active);
+  --cs-color-menu-active: var(--yv-chrome-menu-active);
+  --cs-color-hairline: var(--yv-chrome-hairline);
+  --cs-color-card-border: var(--yv-chrome-hairline);
+  --cs-color-border: var(--yv-chrome-border);
+  --cs-color-border-strong: var(--yv-chrome-border-strong);
+  --cs-color-ink: var(--yv-chrome-ink);
+  --cs-color-ink-body: var(--yv-chrome-ink-body);
+  --cs-color-ink-prose: var(--yv-chrome-ink-prose);
+  --cs-color-ink-strong: var(--yv-chrome-ink);
+  --cs-color-ink-secondary: var(--yv-chrome-ink-muted);
+  --cs-color-ink-muted: var(--yv-chrome-ink-muted);
+}
+
+:root[data-desktop-chrome="macos-inset"] [data-slot="desktop-sidebar-header"],
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+:root[data-desktop-chrome="macos-inset"] [data-slot="desktop-sidebar-header"] {
+  padding-left: 84px;
+  transition: padding-left var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+:root[data-desktop-chrome="macos-inset"][data-desktop-fullscreen="true"] [data-slot="desktop-sidebar-header"] {
+  padding-left: 12px;
+}
+
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"][data-sidebar-collapsed="true"] {
+  padding-left: 88px;
+  transition: padding-left var(--cs-duration-fast) var(--cs-ease-quiet);
+}
+
+:root[data-desktop-chrome="macos-inset"][data-desktop-fullscreen="true"] [data-slot="stage-header"][data-sidebar-collapsed="true"] {
+  padding-left: var(--cs-spacing-pad-header);
+}
+
+/* Narrow viewports (below md breakpoint where sidebar becomes an offcanvas drawer):
+   stage header reaches x=0, so reserve traffic-light space while windowed. */
+@media (max-width: 767px) {
+  :root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] {
+    padding-left: 84px;
+  }
+
+  :root[data-desktop-chrome="macos-inset"][data-desktop-fullscreen="true"] [data-slot="stage-header"] {
+    padding-left: 12px;
+  }
+}
+
+/* Interactive controls inside draggable headers must NEVER swallow clicks. */
+:root[data-desktop-chrome="macos-inset"] [data-slot="desktop-sidebar-header"] button,
+:root[data-desktop-chrome="macos-inset"] [data-slot="desktop-sidebar-header"] a,
+:root[data-desktop-chrome="macos-inset"] [data-slot="desktop-sidebar-header"] input,
+:root[data-desktop-chrome="macos-inset"] [data-slot="desktop-sidebar-header"] [role="button"],
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] button,
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] a,
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] input,
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] select,
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] [role="button"],
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header"] [role="tab"],
+:root[data-desktop-chrome="macos-inset"] [data-slot="stage-header-actions"],
+:root[data-desktop-chrome="macos-inset"] [data-slot="sidebar-rail"] {
+  -webkit-app-region: no-drag;
+}
+
+/* Keep the canonical brand tile obsidian-dark with white C + Alloy lime junction in both themes. */
+[data-slot="swarm-tile"] {
+  background: var(--yv-chrome-tile-bg);
+  color: var(--yv-chrome-tile-ink);
+  border-color: var(--yv-chrome-tile-border);
+}

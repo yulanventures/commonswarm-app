@@ -334,6 +334,82 @@ export function assertBrokerThreadHandoffApplyAuthority(
   return { expectedSourceTuple, authorizedSourceDevices };
 }
 
+/**
+ * Revalidate persisted `verified_source_provenance` from a completed `thread.handoff.apply`
+ * receipt against live authorized peer pins and the caller's requested context before disclosing
+ * any `launch_auth_token` or local `worktree_path` (on both fresh and cached `thread.handoff.status`).
+ *
+ * Fails closed on missing provenance, peer substitution, source revocation, source Ed25519 key
+ * rotation, or workspace mismatch.
+ */
+export function assertBrokerThreadHandoffApplyReceiptAuthorized(
+  ctx: BrokerHandoffAuthorityContext,
+  applyReceiptAck: Record<string, unknown>,
+  requested: {
+    readonly workspaceId: string;
+    readonly sourceDeviceId: string;
+    readonly sourceDeviceGeneration: number;
+  },
+): VerifiedHandoffPeerTuple {
+  ctx.assertLiveAuthority?.();
+  const prov = asRecord(applyReceiptAck.verified_source_provenance);
+  if (!prov) {
+    throw new ThreadHandoffBrokerError(
+      "unauthorized_host",
+      "Completed handoff apply receipt is missing verified source provenance.",
+      403,
+    );
+  }
+  const provDeviceId = typeof prov.source_device_id === "string" ? prov.source_device_id.trim() : "";
+  const provDeviceGeneration =
+    typeof prov.source_device_generation === "number" ? prov.source_device_generation : NaN;
+  const provPubEd25519 =
+    typeof prov.source_identity_pubkey_ed25519 === "string"
+      ? prov.source_identity_pubkey_ed25519.trim()
+      : "";
+  const provOwnerUserId = typeof prov.owner_user_id === "string" ? prov.owner_user_id.trim() : "";
+  const provWorkspaceId = typeof prov.workspace_id === "string" ? prov.workspace_id.trim() : "";
+
+  if (
+    !provDeviceId ||
+    !Number.isSafeInteger(provDeviceGeneration) ||
+    provDeviceGeneration < 1 ||
+    !provPubEd25519 ||
+    !provOwnerUserId ||
+    !provWorkspaceId
+  ) {
+    throw new ThreadHandoffBrokerError(
+      "unauthorized_host",
+      "Completed handoff apply receipt has incomplete verified source provenance.",
+      403,
+    );
+  }
+
+  if (
+    provWorkspaceId.toLowerCase() !== requested.workspaceId.trim().toLowerCase() ||
+    provWorkspaceId.toLowerCase() !== ctx.workspaceId.trim().toLowerCase() ||
+    provOwnerUserId.toLowerCase() !== ctx.ownerUserId.trim().toLowerCase() ||
+    provDeviceId.toLowerCase() !== requested.sourceDeviceId.trim().toLowerCase() ||
+    provDeviceGeneration !== requested.sourceDeviceGeneration
+  ) {
+    throw new ThreadHandoffBrokerError(
+      "unauthorized_host",
+      "Handoff status request does not match the original apply source host or workspace.",
+      403,
+    );
+  }
+
+  const persistedTuple: VerifiedHandoffPeerTuple = {
+    deviceId: provDeviceId,
+    deviceGeneration: provDeviceGeneration,
+    ownerUserId: provOwnerUserId,
+    workspaceId: provWorkspaceId,
+    identityPubEd25519: provPubEd25519,
+  };
+  assertExactLivePeerPin(ctx, persistedTuple, "source");
+  return persistedTuple;
+}
+
 function extractConversationFromProjection(projection: Record<string, unknown> | null): readonly HandoffConversationMessage[] {
   if (!projection) return [];
   const rawMessages = Array.isArray(projection.messages)
@@ -671,9 +747,20 @@ export async function handleBrokerThreadHandoffApply(
       command_id: ctx.commandId,
       handoff_id: applied.handoffId,
       thread_id: applied.targetThreadId,
+      ...(projectId ? { project_id: projectId } : {}),
+      provider: requestedProvider,
+      canonical_cwd: applied.worktreePath ?? canonicalRepoRoot,
+      effective_runtime_mode: effectiveMode,
       worktree_path: applied.worktreePath,
       branch: applied.branch,
       tip: applied.tip,
+      verified_source_provenance: {
+        source_device_id: expectedSourceTuple.deviceId,
+        source_device_generation: expectedSourceTuple.deviceGeneration,
+        source_identity_pubkey_ed25519: expectedSourceTuple.identityPubEd25519,
+        owner_user_id: expectedSourceTuple.ownerUserId,
+        workspace_id: expectedSourceTuple.workspaceId,
+      },
     };
   } catch (err) {
     if (err instanceof ThreadHandoffError) {

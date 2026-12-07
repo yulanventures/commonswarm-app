@@ -1036,6 +1036,79 @@ export class BrokerReplayStore {
   }
 
   /**
+   * Read-only lookup of a previously accepted `thread.handoff.apply` command receipt strictly
+   * scoped to `(keyId, deviceGeneration, commandId, command_kind='thread.handoff.apply')`.
+   */
+  getHandoffApplyCommandStatus(input: {
+    readonly keyId: string;
+    readonly deviceGeneration: number;
+    readonly commandId: string;
+  }):
+    | { readonly status: "not_found" }
+    | { readonly status: "in_flight" }
+    | { readonly status: "ambiguous" }
+    | { readonly status: "failed"; readonly code: string; readonly message: string }
+    | { readonly status: "completed"; readonly ack: Record<string, unknown> } {
+    const row = this.db
+      .prepare(
+        `SELECT status, ack_json
+           FROM accepted_commands
+          WHERE key_id = ?
+            AND device_generation = ?
+            AND command_id = ?
+            AND command_kind = 'thread.handoff.apply'`,
+      )
+      .get(input.keyId, input.deviceGeneration, input.commandId) as
+      | { readonly status?: string; readonly ack_json?: string }
+      | undefined;
+    if (!row || typeof row.status !== "string") {
+      return { status: "not_found" };
+    }
+    if (row.status === "pending") {
+      return { status: "in_flight" };
+    }
+    if (row.status === "ambiguous") {
+      return { status: "ambiguous" };
+    }
+    let parsed: Record<string, unknown> = {};
+    if (typeof row.ack_json === "string" && row.ack_json.length > 0) {
+      try {
+        const raw = JSON.parse(row.ack_json);
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>;
+        }
+      } catch {
+        parsed = {};
+      }
+    }
+    if (row.status === "failed") {
+      return {
+        status: "failed",
+        code: typeof parsed.code === "string" ? parsed.code : "command_failed",
+        message: typeof parsed.message === "string" ? parsed.message : "Previous handoff apply failed.",
+      };
+    }
+    if (row.status === "completed") {
+      return { status: "completed", ack: parsed };
+    }
+    return { status: "ambiguous" };
+  }
+
+  /**
+   * Fail-closed pre-flight capacity check for launch authorizations before executing side effects
+   * (such as importing a worktree or launching a thread on the Engine).
+   *
+   * Note: unresolved reservations are NEVER age-pruned, so capacity saturation depends solely
+   * on the current unresolved reservation count plus any in-flight handoff apply slots.
+   */
+  assertLaunchAuthorizationCapacity(reservedInFlight = 0): void {
+    const unresolvedCount = this.countUnresolvedLaunchReservations();
+    if (unresolvedCount + Math.max(0, reservedInFlight) >= MAX_PENDING_LAUNCH_AUTHORIZATIONS) {
+      throw new Error("launch_auth_capacity_exceeded");
+    }
+  }
+
+  /**
    * Persist a short-lived, single-use launch authorization bound to a specific newly-launched
    * Engine thread, owner control key, and host device generation.
    *

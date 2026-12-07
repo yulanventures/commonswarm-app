@@ -1,7 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect width="32" height="32" rx="7" fill="#D6F25C" />
-  <circle cx="11.5" cy="12" r="3" fill="#151B0A" />
-  <circle cx="20.5" cy="12" r="3" fill="#151B0A" />
-  <circle cx="16" cy="20.5" r="3" fill="#151B0A" />
-  <path d="M13.5 13.5L15 18M18.5 13.5L17 18M14 12H18" stroke="#151B0A" stroke-width="1.6" stroke-linecap="round" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="CommonSwarm"><title>CommonSwarm</title><rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="#0d0d0d" stroke="#222226"/><g transform="translate(4 4) scale(.75)"><path d="M22.6 8.15a9.7 9.7 0 1 0 0 15.7" fill="none" stroke="#fafafa" stroke-width="4.8" stroke-linecap="round"/><rect x="18.35" y="11.4" width="9.2" height="9.2" rx="2.35" fill="#d6f25c"/></g></svg>

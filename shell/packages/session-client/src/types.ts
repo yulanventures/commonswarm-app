@@ -24,6 +24,21 @@ export const RUNTIME_MODE_RANK: Readonly<Record<RuntimeMode, number>> = Object.f
   "full-access": 3,
 });
 
+export const RUNTIME_MODE_LABELS: Readonly<Record<RuntimeMode, string>> = Object.freeze({
+  "approval-required": "Ask permission",
+  "auto-accept-edits": "Auto-accept edits",
+  auto: "Auto",
+  "full-access": "Full access",
+});
+
+export function formatRuntimeModeLabel(mode: RuntimeMode): string {
+  return RUNTIME_MODE_LABELS[mode];
+}
+
+export function isRuntimeModeAboveLimit(requested: RuntimeMode, limit: RuntimeMode): boolean {
+  return RUNTIME_MODE_RANK[requested] > RUNTIME_MODE_RANK[limit];
+}
+
 export function isRuntimeMode(value: unknown): value is RuntimeMode {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(RUNTIME_MODE_RANK, value);
 }
@@ -62,6 +77,7 @@ export const OWNER_COMMAND_KINDS = [
   "thread.launch",
   "thread.handoff.pack",
   "thread.handoff.apply",
+  "thread.handoff.status",
   "binding.bind",
   "worktree.create",
   "schedule.upsert",
@@ -87,6 +103,7 @@ export const DEVICE_SCOPED_COMMAND_KINDS: ReadonlySet<OwnerCommandKind> = Object
     "thread.launch",
     "thread.handoff.pack",
     "thread.handoff.apply",
+    "thread.handoff.status",
     "binding.bind",
     "worktree.create",
     "orchestration.subscribeThread",

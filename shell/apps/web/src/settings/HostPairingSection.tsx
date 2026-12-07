@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import {
   formatHardenedHostPairCommand,
   formatHostPairCommand,
+  formatRuntimeModeLabel,
   HARDENED_HOST_STATUS_COMMAND,
   type CloudOwnerControlKeyDescriptor,
   type HostDeviceDescriptor,
@@ -13,6 +14,7 @@ import {
   type PinnedHostIdentity,
   type RegisterClientControlKeyResult,
   type RevokeClientControlKeyResult,
+  type RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
 import { isHostDeviceOnline, sanitizeDisplayText } from "../agent-dm/model.ts";
 import { Button, Input, StatusPill } from "../kit/index.ts";
@@ -23,7 +25,9 @@ export interface LocalHostPairingControls {
   readonly identityPubEd25519: string;
   readonly identitySasFingerprint: string;
   readonly approvedControlKeyIds: readonly string[];
+  readonly maxRuntimeMode?: RuntimeMode | null;
   readonly onApproveKeyOnLocalHost: (key: CloudOwnerControlKeyDescriptor) => Promise<void>;
+  readonly onConfigureRuntimeLimit?: () => Promise<RuntimeMode | null>;
 }
 
 export interface HostPairingControls {
@@ -205,6 +209,19 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
       await onUnpinHost(deviceId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not unpin host identity.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleConfigureLocalHostRuntimeLimit = async () => {
+    if (busyKey !== null || !localHostPairing?.onConfigureRuntimeLimit) return;
+    setBusyKey("runtime-limit");
+    setError(null);
+    try {
+      await localHostPairing.onConfigureRuntimeLimit();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update the local host limit.");
     } finally {
       setBusyKey(null);
     }
@@ -659,10 +676,27 @@ export function HostPairingSection({ pairing }: { readonly pairing: HostPairingC
                       <span data-slot="account-meta" data-host-sas={idLower}>
                         {localHostSas ?? pinnedSas ?? device.deviceId}
                       </span>
+                      {isLocalHost && localHostPairing?.maxRuntimeMode ? (
+                        <span data-slot="account-meta" data-host-runtime-limit={idLower}>
+                          Runtime limit: {formatRuntimeModeLabel(localHostPairing.maxRuntimeMode)}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
 
                   <div data-slot="account-actions">
+                    {isLocalHost && localHostPairing?.onConfigureRuntimeLimit ? (
+                      <Button
+                        tone="secondary"
+                        size="xs"
+                        type="button"
+                        disabled={busy}
+                        data-host-change-runtime-limit={idLower}
+                        onClick={() => void handleConfigureLocalHostRuntimeLimit()}
+                      >
+                        {busyKey === "runtime-limit" ? "Opening…" : "Change host limit…"}
+                      </Button>
+                    ) : null}
                     {localHostSas ? (
                       <Button
                         tone="quiet"

@@ -37,6 +37,8 @@ import {
   type InvitationReviewHost,
 } from "../../../packages/runtime/src/index.ts";
 import {
+  clearAgentMoveJournalForAccount,
+  clearAllAgentMoveJournals,
   clearAllRemoteAgentLaunchJournals,
   clearRemoteAgentLaunchJournalForAccount,
   type RemoteAgentLaunchStorage,
@@ -357,11 +359,13 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     await controlKeyLifecycle.signOutAccount(loginId);
     if (targetAccount) {
       clearRemoteAgentLaunchJournalForAccount(launchJournalStorage, accounts.originHash, targetAccount.userId);
+      clearAgentMoveJournalForAccount(launchJournalStorage, accounts.originHash, targetAccount.userId);
     }
   };
   const signOutAllAccounts = async (): Promise<void> => {
     await controlKeyLifecycle.signOutAllAccounts();
     clearAllRemoteAgentLaunchJournals(launchJournalStorage);
+    clearAllAgentMoveJournals(launchJournalStorage);
   };
 
   let realtime: SupabaseMemberRealtimeClient | undefined;

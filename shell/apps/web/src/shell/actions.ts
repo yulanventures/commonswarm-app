@@ -12,6 +12,9 @@ export interface ShellActions {
   readonly signOut: () => void;
   readonly openPalette: () => void;
   readonly createChannel: (name: string) => Promise<void>;
+  readonly openWorkspaceSettings?: (workspaceId: string) => void;
+  readonly renameWorkspace?: (workspaceId: string, name: string, expectedLoginId?: string) => Promise<void>;
+  readonly archiveWorkspace?: (workspaceId: string, expectedLoginId?: string) => Promise<void>;
 }
 
 export const SECTION_TITLES: Record<ShellWorkspaceSection, string> = {

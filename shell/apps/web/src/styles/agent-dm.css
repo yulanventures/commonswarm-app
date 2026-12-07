@@ -1286,6 +1286,34 @@ a[data-slot="agent-pr-chip"]:focus-visible {
   flex-shrink: 0;
 }
 
+[data-slot="host-launch-limit-row"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--cs-color-ink-tertiary);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="host-launch-limit-notice"],
+[data-slot="host-launch-error-callout"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--cs-color-border-subtle);
+  border-radius: var(--cs-radius-sm);
+  background: var(--cs-color-needs-you-surface);
+  color: var(--cs-color-needs-you-ink);
+  font-size: var(--cs-text-xs);
+}
+
+[data-slot="host-launch-error-callout"] [data-slot="host-schedules-error"] {
+  margin: 0;
+  flex: 1 1 auto;
+}
+
 /* ---- Right Panel Tabs, Thread Details, Plan, Checkpoints & Activity ---- */
 
 [data-slot="agent-inspector-tabs"] {

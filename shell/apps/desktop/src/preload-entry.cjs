@@ -21,6 +21,7 @@ const CHANNELS = Object.freeze({
   SESSION_SEND: "commonswarm:session:send",
   SESSION_CLOSE: "commonswarm:session:close",
   HOST_GET_STATUS: "commonswarm:host:getStatus",
+  HOST_CONFIGURE_RUNTIME_LIMIT: "commonswarm:host:configureRuntimeLimit",
   HOST_READ_PROVIDER_USAGE: "commonswarm:host:readProviderUsage",
   HOST_OPEN_PROJECT_PROVIDERS: "commonswarm:host:openProjectProviders",
   HOST_CLOSE_PROJECT_PROVIDERS: "commonswarm:host:closeProjectProviders",
@@ -66,6 +67,7 @@ const CHANNELS = Object.freeze({
   APP_DOWNLOAD_UPDATE: "commonswarm:app:downloadUpdate",
   APP_INSTALL_UPDATE: "commonswarm:app:installUpdate",
   APP_OPEN_UPDATE_URL: "commonswarm:app:openUpdateUrl",
+  WINDOW_GET_CHROME: "commonswarm:window:getChrome",
 });
 
 const STATE_CHANGED_EVENT = "commonswarm:event:stateChanged";
@@ -73,6 +75,7 @@ const SESSION_EVENT = "commonswarm:event:sessionEvent";
 const HOST_STATUS_CHANGED_EVENT = "commonswarm:event:hostStatusChanged";
 const CHECK_UPDATES_REQUESTED_EVENT = "commonswarm:event:checkUpdatesRequested";
 const UPDATE_STATE_CHANGED_EVENT = "commonswarm:event:updateStateChanged";
+const WINDOW_CHROME_CHANGED_EVENT = "commonswarm:event:windowChromeChanged";
 
 function buildBridge(ipcRenderer) {
   return Object.freeze({
@@ -98,6 +101,7 @@ function buildBridge(ipcRenderer) {
       return () => ipcRenderer.removeListener(SESSION_EVENT, wrapped);
     },
     getLocalHostStatus: (input) => ipcRenderer.invoke(CHANNELS.HOST_GET_STATUS, input),
+    configureLocalHostRuntimeLimit: () => ipcRenderer.invoke(CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT),
     onLocalHostStatusChanged: (listener) => {
       const wrapped = (_event, data) => {
         listener(data);
@@ -155,6 +159,7 @@ function buildBridge(ipcRenderer) {
     downloadUpdate: () => ipcRenderer.invoke(CHANNELS.APP_DOWNLOAD_UPDATE),
     installUpdate: (input) => ipcRenderer.invoke(CHANNELS.APP_INSTALL_UPDATE, input),
     openUpdateUrl: (url) => ipcRenderer.invoke(CHANNELS.APP_OPEN_UPDATE_URL, { url }),
+    getWindowChrome: () => ipcRenderer.invoke(CHANNELS.WINDOW_GET_CHROME),
     onCheckForUpdatesRequested: (listener) => {
       const wrapped = (_event, data) => {
         listener(data);
@@ -168,6 +173,13 @@ function buildBridge(ipcRenderer) {
       };
       ipcRenderer.on(UPDATE_STATE_CHANGED_EVENT, wrapped);
       return () => ipcRenderer.removeListener(UPDATE_STATE_CHANGED_EVENT, wrapped);
+    },
+    onWindowChromeChanged: (listener) => {
+      const wrapped = (_event, data) => {
+        listener(data);
+      };
+      ipcRenderer.on(WINDOW_CHROME_CHANGED_EVENT, wrapped);
+      return () => ipcRenderer.removeListener(WINDOW_CHROME_CHANGED_EVENT, wrapped);
     },
     onStateChanged: (listener) => {
       const wrapped = (_event, data) => {
@@ -191,5 +203,6 @@ module.exports = {
   HOST_STATUS_CHANGED_EVENT,
   CHECK_UPDATES_REQUESTED_EVENT,
   UPDATE_STATE_CHANGED_EVENT,
+  WINDOW_CHROME_CHANGED_EVENT,
   buildBridge,
 };

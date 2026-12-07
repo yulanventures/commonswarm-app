@@ -39,7 +39,7 @@ import {
 } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import type { RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
+import { RUNTIME_MODES, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
 import { generateHostDeviceIdentity } from "../../../../src/host/broker/crypto.js";
 import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
 import {
@@ -252,30 +252,111 @@ async function callAuthenticatedOwnerSocket<TResult>(
   }
 }
 
-/** Main-process native menu action. Only the embedded host's verified socket and
+const RUNTIME_MODE_DIALOG_LABELS: Readonly<Record<RuntimeMode, string>> = Object.freeze({
+  "approval-required": "Ask permission",
+  "auto-accept-edits": "Auto-accept edits",
+  auto: "Auto",
+  "full-access": "Full access",
+});
+
+export interface ConfigureEmbeddedRuntimeLimitResult {
+  readonly changed: boolean;
+  readonly previousMaxRuntimeMode: RuntimeMode;
+  readonly maxRuntimeMode: RuntimeMode;
+}
+
+export interface RuntimeLimitDialogOptions {
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+  readonly buttons: string[];
+  readonly defaultId: number;
+  readonly cancelId: number;
+  readonly noLink: true;
+}
+
+export function formatRuntimeLimitDialogOptions(current: RuntimeMode): RuntimeLimitDialogOptions {
+  return {
+    title: "Local Host Runtime Limit",
+    message: "Choose the highest runtime mode this host allows",
+    detail: `Current limit: ${RUNTIME_MODE_DIALOG_LABELS[current]}. Full access lets an agent run commands with your user account's permissions.`,
+    buttons: ["Cancel", ...RUNTIME_MODES.map((mode) => RUNTIME_MODE_DIALOG_LABELS[mode])],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+}
+
+export function resolveRuntimeLimitDialogSelection(responseIndex: number): RuntimeMode | undefined {
+  if (!Number.isInteger(responseIndex) || responseIndex < 1 || responseIndex > RUNTIME_MODES.length) {
+    return undefined;
+  }
+  return RUNTIME_MODES[responseIndex - 1];
+}
+
+export interface ConfigureEmbeddedRuntimeLimitOptions {
+  readonly brokerIpc?: Pick<BrokerOwnerIpcPort, "getStatus">;
+  readonly updatePolicy?: (
+    socketPath: string,
+    ownerAuthToken: string,
+    params: { readonly max_runtime_mode: RuntimeMode; readonly expected_max_runtime_mode: RuntimeMode },
+  ) => Promise<unknown>;
+}
+
+/** Main-process native dialog action. Only the embedded host's verified socket and
  * per-boot owner token may change its policy. */
 export async function configureEmbeddedRuntimeLimit(
   host: Pick<EmbeddedHostSupervisor, "getVerifiedOwnerSocketPath" | "getOwnerAuthToken">,
   userId: string,
   isCurrent: () => boolean,
   choose: (current: RuntimeMode) => Promise<RuntimeMode | undefined>,
-): Promise<void> {
+  options: ConfigureEmbeddedRuntimeLimitOptions = {},
+): Promise<ConfigureEmbeddedRuntimeLimitResult> {
   const socket = host.getVerifiedOwnerSocketPath();
   const token = host.getOwnerAuthToken();
   if (!socket || !token) throw new Error("Start the embedded host first.");
-  const status = await defaultBrokerOwnerIpcPort.getStatus(socket);
-  if (status.owner_user_id?.toLowerCase() !== userId.toLowerCase() || !isCurrent()) {
+  const brokerIpc = options.brokerIpc ?? defaultBrokerOwnerIpcPort;
+  const status = await brokerIpc.getStatus(socket);
+  if (
+    status.owner_user_id?.toLowerCase() !== userId.toLowerCase() ||
+    !isCurrent() ||
+    host.getVerifiedOwnerSocketPath() !== socket ||
+    host.getOwnerAuthToken() !== token
+  ) {
     throw new Error("Sign in as the owner of this host.");
   }
   const current = status.policy.max_runtime_mode;
   const next = await choose(current);
-  if (!next || current === next) return;
+  // Revalidate caller context and verified host identity before returning ANY mode-bearing
+  // result (including cancel/unchanged branches) or mutating policy.
   if (!isCurrent() || host.getVerifiedOwnerSocketPath() !== socket || host.getOwnerAuthToken() !== token) {
     throw new Error("The account or host changed. Open the setting again.");
   }
-  await callAuthenticatedOwnerSocket(socket, token, "update_policy", {
-    max_runtime_mode: next, expected_max_runtime_mode: current,
+  if (!next || current === next) {
+    return {
+      changed: false,
+      previousMaxRuntimeMode: current,
+      maxRuntimeMode: current,
+    };
+  }
+  const updatePolicy =
+    options.updatePolicy ??
+    ((socketPath, ownerAuthToken, params) =>
+      callAuthenticatedOwnerSocket(socketPath, ownerAuthToken, "update_policy", params));
+  await updatePolicy(socket, token, {
+    max_runtime_mode: next,
+    expected_max_runtime_mode: current,
   });
+  // Post-update disclosure fence: revalidate caller context and host identity after broker
+  // acknowledgement before returning previousMaxRuntimeMode/maxRuntimeMode.
+  if (!isCurrent() || host.getVerifiedOwnerSocketPath() !== socket || host.getOwnerAuthToken() !== token) {
+    throw new Error("The account or host changed. Open the setting again.");
+  }
+  return {
+    changed: true,
+    previousMaxRuntimeMode: current,
+    maxRuntimeMode: next,
+  };
 }
 
 export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({

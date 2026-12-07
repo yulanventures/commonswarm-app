@@ -84,11 +84,13 @@ import type { DesktopDeviceBridgePort } from "./DevicePanel.tsx";
 import { InspectorPane } from "./InspectorPane.tsx";
 import type { DesktopPreviewBridgePort } from "./PreviewPanel.tsx";
 import { LaunchHostThreadDialog } from "./LaunchHostThreadDialog.tsx";
+import { AgentHostBadge } from "./AgentHostBadge.tsx";
 import { ThreadHandoffBanner } from "./ThreadHandoffBanner.tsx";
 import { ThreadHandoffDialog } from "./ThreadHandoffDialog.tsx";
 import {
   createThreadHandoffId,
   selectHandoffTargetHosts,
+  type AgentHostLocation,
   type HandoffTargetHostOption,
   type ThreadHandoffCompletion,
   type ThreadHandoffStartRequest,
@@ -146,6 +148,8 @@ export interface AgentThreadViewProps {
   readonly hostShellStatesByDeviceId?: Readonly<Record<string, HostDeviceShellStoreState | null | undefined>>;
   readonly onHandoffThread?: ((request: ThreadHandoffStartRequest) => Promise<ThreadHandoffCompletion>) | null;
   readonly onOpenHandedOffThread?: ((target: { readonly deviceId: string; readonly threadId: string }) => void | Promise<void>) | null;
+  /** Monotonic nonce incremented by the stage header host badge to open the move dialog. */
+  readonly openHandoffRequestNonce?: number;
   /** Optional pending MCP connector OAuth sign-in notices triggered during this thread. */
   readonly mcpSignInNotices?: readonly McpSignInNoticeView[];
   readonly onLaunchMcpSignIn?: ((notice: McpSignInNoticeView) => void | Promise<void>) | null;
@@ -412,6 +416,7 @@ export function AgentThreadView({
   hostShellStatesByDeviceId,
   onHandoffThread = null,
   onOpenHandedOffThread = null,
+  openHandoffRequestNonce = 0,
   mcpSignInNotices = [],
   onLaunchMcpSignIn = null,
   onDismissMcpSignIn = null,
@@ -433,6 +438,7 @@ export function AgentThreadView({
   const [handoffDialogOpen, setHandoffDialogOpen] = useState(false);
   const [handoffState, setHandoffState] = useState<ThreadHandoffClientState>(IDLE_THREAD_HANDOFF_STATE);
   const [handoffDialogError, setHandoffDialogError] = useState<string | null>(null);
+  const [handoffWarning, setHandoffWarning] = useState<string | null>(null);
   const [renamingThread, setRenamingThread] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [threadActionBusy, setThreadActionBusy] = useState(false);
@@ -993,6 +999,12 @@ export function AgentThreadView({
       sourceRepoName,
     ],
   );
+  const canMoveOwnedAgentSeat = Boolean(
+    !viewingExternalHostThread &&
+      bindingState.binding &&
+      viewerUserId &&
+      bindingState.binding.ownerUserId.toLowerCase() === viewerUserId.toLowerCase(),
+  );
   const handoffClosesComposer = threadHandoffClosesComposer(handoffState);
   const canContinueOnAnotherMachine = Boolean(
     isLive &&
@@ -1004,6 +1016,51 @@ export function AgentThreadView({
       handoffTargetOptions.length > 0,
   );
 
+  const lastHandledHandoffNonceRef = useRef(openHandoffRequestNonce);
+  useEffect(() => {
+    if (openHandoffRequestNonce <= lastHandledHandoffNonceRef.current) return;
+    lastHandledHandoffNonceRef.current = openHandoffRequestNonce;
+    if (!canContinueOnAnotherMachine) return;
+    setHandoffDialogError(null);
+    setHandoffDialogOpen(true);
+  }, [openHandoffRequestNonce, canContinueOnAnotherMachine]);
+
+  const activeHostLocation: AgentHostLocation | null = useMemo(() => {
+    const activeDev = device ?? state.device;
+    const activeBinding = bindingState.binding;
+    if (
+      !activeDev ||
+      !activeBinding ||
+      !viewerUserId ||
+      activeBinding.ownerUserId.toLowerCase() !== viewerUserId.toLowerCase() ||
+      activeDev.ownerUserId.toLowerCase() !== viewerUserId.toLowerCase()
+    ) {
+      return null;
+    }
+    const devKey = activeDev.deviceId.toLowerCase();
+    return {
+      deviceId: activeDev.deviceId,
+      deviceGeneration: activeDev.deviceGeneration,
+      label: hostLabel,
+      online: state.mode === "live_owner",
+      isLocalMac: Boolean(localHostDeviceId && localHostDeviceId.toLowerCase() === devKey),
+      sasFingerprint: hostSasFingerprint ?? pinnedHostFingerprints?.[devKey] ?? null,
+      bindingId: activeBinding.bindingId,
+      bindingEpoch: activeBinding.bindingEpoch,
+      ownedByViewer: true,
+    };
+  }, [
+    device,
+    state.device,
+    state.mode,
+    bindingState.binding,
+    viewerUserId,
+    hostLabel,
+    localHostDeviceId,
+    hostSasFingerprint,
+    pinnedHostFingerprints,
+  ]);
+
   const handleConfirmHandoff = useCallback(
     async (selection: { readonly option: HandoffTargetHostOption; readonly projectId: string | null }) => {
       if (!effectiveSourceDeviceId || !effectiveSourceThreadId || !workspaceId) return;
@@ -1014,6 +1071,7 @@ export function AgentThreadView({
       const captured = readNavToken();
       const handoffId = createThreadHandoffId();
       setHandoffDialogError(null);
+      setHandoffWarning(null);
       setHandoffDialogOpen(false);
       setHandoffState((prev) =>
         reduceThreadHandoffClientState(prev, {
@@ -1034,6 +1092,16 @@ export function AgentThreadView({
           targetDeviceGeneration: selection.option.deviceGeneration,
           targetLabel: selection.option.label,
           targetProjectId: selection.projectId,
+          ...(canMoveOwnedAgentSeat && bindingState.binding
+            ? {
+                rebindAgentSeat: {
+                  bindingId: bindingState.binding.bindingId,
+                  expectedBindingEpoch: bindingState.binding.bindingEpoch,
+                  principalId: agent.principalId,
+                  engineEnvId: bindingState.binding.engineEnvId || "local",
+                },
+              }
+            : {}),
           onStage: (stage) => {
             if (!canCommitPostActionNavigation(captured, readNavToken())) return;
             setHandoffState((prev) => reduceThreadHandoffClientState(prev, { type: "stage", handoffId, stage }));
@@ -1049,6 +1117,9 @@ export function AgentThreadView({
             ...(result.branch !== undefined ? { branch: result.branch } : {}),
           }),
         );
+        if (result.rebindWarning) {
+          setHandoffWarning(result.rebindWarning);
+        }
       } catch (err) {
         if (!canCommitPostActionNavigation(captured, readNavToken())) return;
         const message = err instanceof Error ? sanitizeDisplayText(err.message) : "Could not move thread.";
@@ -1061,7 +1132,16 @@ export function AgentThreadView({
         );
       }
     },
-    [effectiveSourceDeviceId, effectiveSourceThreadId, workspaceId, onHandoffThread, readNavToken],
+    [
+      effectiveSourceDeviceId,
+      effectiveSourceThreadId,
+      workspaceId,
+      onHandoffThread,
+      readNavToken,
+      canMoveOwnedAgentSeat,
+      bindingState.binding,
+      agent.principalId,
+    ],
   );
 
   const handleCancelOfflineTurn = useCallback((commandId: string) => {
@@ -1246,7 +1326,22 @@ export function AgentThreadView({
       <div data-slot="agent-dm-main" className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div data-slot="agent-dm-bar">
           <div data-slot="agent-dm-bar-meta">
-            {state.mode === "live_owner" ? (
+            {activeHostLocation ? (
+              <AgentHostBadge
+                compact
+                location={activeHostLocation}
+                canMove={canContinueOnAnotherMachine}
+                onMoveToAnotherComputer={
+                  canContinueOnAnotherMachine
+                    ? () => {
+                        setHandoffDialogError(null);
+                        setHandoffDialogOpen(true);
+                      }
+                    : null
+                }
+                onOpenPairing={onOpenPairing}
+              />
+            ) : state.mode === "live_owner" ? (
               <StatusPill tone="working" data-agent-connection="live_owner">
                 Live · {hostLabel}
               </StatusPill>
@@ -1345,7 +1440,7 @@ export function AgentThreadView({
                         setHandoffDialogOpen(true);
                       }}
                     >
-                      Continue on another machine
+                      {canMoveOwnedAgentSeat ? "Move to another computer…" : "Continue on another machine"}
                     </MenuItem>
                   ) : null}
                   <MenuItem onClick={() => void handlePinActiveThread(!(activeSwitcherThread?.pinned ?? false))}>
@@ -1498,16 +1593,21 @@ export function AgentThreadView({
 
         <ThreadHandoffBanner
           handoff={handoffState}
+          warning={handoffWarning}
           onOpenTarget={onOpenHandedOffThread}
           onRetry={
             canContinueOnAnotherMachine
               ? () => {
                   setHandoffDialogError(null);
+                  setHandoffWarning(null);
                   setHandoffDialogOpen(true);
                 }
               : null
           }
-          onDismiss={() => setHandoffState((prev) => reduceThreadHandoffClientState(prev, { type: "dismiss" }))}
+          onDismiss={() => {
+            setHandoffWarning(null);
+            setHandoffState((prev) => reduceThreadHandoffClientState(prev, { type: "dismiss" }));
+          }}
         />
 
         <div
@@ -1890,6 +1990,7 @@ export function AgentThreadView({
         open={handoffDialogOpen}
         onOpenChange={setHandoffDialogOpen}
         options={handoffTargetOptions}
+        mode={canMoveOwnedAgentSeat ? "agent" : "thread"}
         submitting={handoffState.state === "departing"}
         error={handoffDialogError}
         onOpenPairing={onOpenPairing}

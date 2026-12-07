@@ -6,7 +6,8 @@ import {
   type ShellAccountRecord,
   type ShellAuthProvider,
 } from "../../../../packages/contracts/src/index.ts";
-import { Avatar, Button } from "../kit/index.ts";
+import { formatRuntimeModeLabel } from "../../../../packages/session-client/src/index.ts";
+import { Avatar, Button, SettingsGroup } from "../kit/index.ts";
 import {
   EXTERNAL_LINK_REL,
   EXTERNAL_LINK_TARGET,
@@ -134,6 +135,20 @@ export function SettingsView({
     } catch (err) {
       setConfirm(null);
       setError(err instanceof Error ? err.message : "Could not sign out all accounts.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleConfigureLocalHostRuntimeLimit = async () => {
+    const configure = hostPairing?.localHostPairing?.onConfigureRuntimeLimit;
+    if (!configure || busyKey !== null) return;
+    setBusyKey("host:runtime-limit");
+    setError(null);
+    try {
+      await configure();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update the local host limit.");
     } finally {
       setBusyKey(null);
     }
@@ -387,6 +402,41 @@ export function SettingsView({
           <ProjectProviderSection {...providerSettings} />
         </Suspense>}
         {connectors ? <ConnectorsSection {...connectors} /> : null}
+        {hostPairing?.localHostPairing?.onConfigureRuntimeLimit ? (
+          <section data-slot="settings-section" aria-label="Local host">
+            <div data-slot="settings-section-head">
+              <h3 data-slot="settings-heading">Local host</h3>
+            </div>
+            <SettingsGroup>
+              <div
+                data-slot="settings-row"
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="text-sm font-medium text-foreground">Runtime limit</div>
+                  <div
+                    className="text-xs text-muted-foreground"
+                    data-settings-host-runtime-limit=""
+                  >
+                    {hostPairing.localHostPairing.maxRuntimeMode
+                      ? `Allows up to ${formatRuntimeModeLabel(hostPairing.localHostPairing.maxRuntimeMode)}`
+                      : "Unavailable"}
+                  </div>
+                </div>
+                <Button
+                  tone="secondary"
+                  size="xs"
+                  type="button"
+                  disabled={busy}
+                  data-settings-change-host-limit=""
+                  onClick={() => void handleConfigureLocalHostRuntimeLimit()}
+                >
+                  {busyKey === "host:runtime-limit" ? "Opening…" : "Change host limit…"}
+                </Button>
+              </div>
+            </SettingsGroup>
+          </section>
+        ) : null}
         {hostPairing ? <HostPairingSection pairing={hostPairing} /> : null}
 
         <section data-slot="settings-section" aria-label="Version and updates">

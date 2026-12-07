@@ -109,6 +109,7 @@ export interface DesktopLocalHostStatus {
   readonly identityPubEd25519?: string | null;
   readonly identitySasFingerprint?: string | null;
   readonly approvedControlKeyIds?: readonly string[];
+  readonly maxRuntimeMode?: import("../../../../src/host/engine-adapter/types.js").RuntimeMode | null;
 }
 
 export interface ResolvedDesktopHostMode {
@@ -708,6 +709,7 @@ export class EmbeddedHostSupervisor {
       identityPubEd25519: null,
       identitySasFingerprint: null,
       approvedControlKeyIds: Object.freeze([]),
+      maxRuntimeMode: null,
     });
   }
 

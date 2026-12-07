@@ -28,6 +28,7 @@ import type { DesktopLocalHostStatus } from "./embedded-host.ts";
 import type { DesktopAppInfo, DesktopUpdateCheckResult } from "./desktop-updates.ts";
 import type { DesktopUpdateActionResult, DesktopUpdateState } from "./desktop-update-machine.ts";
 import type {
+  ConfigureEmbeddedRuntimeLimitResult,
   DetectedLocalProvider,
   LaunchNativeLocalAgentResult,
   PairLocalHostControlKeyResult,
@@ -45,6 +46,7 @@ import type {
   SimulatorPlatform,
 } from "./device-panel.ts";
 import type { DesktopPermissionsSnapshot, MacOsPermissionKind } from "./macos-permissions.ts";
+import type { DesktopWindowChromeState } from "./window-chrome.ts";
 
 export interface ElectronPreloadBindings {
   contextBridge: {
@@ -118,6 +120,7 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   getLocalHostStatus(input?: {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopIpcResult<DesktopLocalHostStatus>>;
+  configureLocalHostRuntimeLimit(): Promise<DesktopIpcResult<ConfigureEmbeddedRuntimeLimitResult>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
   enableLocalProvider(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>>;
@@ -308,8 +311,10 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
     readonly expectedVersion?: string;
   }): Promise<DesktopIpcResult<DesktopUpdateActionResult>>;
   openUpdateUrl(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
+  getWindowChrome(): Promise<DesktopIpcResult<DesktopWindowChromeState>>;
   onCheckForUpdatesRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onUpdateStateChanged(listener: (state: DesktopUpdateState) => void): () => void;
+  onWindowChromeChanged(listener: (state: DesktopWindowChromeState) => void): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
 }
 
@@ -360,6 +365,8 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     },
     getLocalHostStatus: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_GET_STATUS, input) as Promise<DesktopIpcResult<DesktopLocalHostStatus>>,
+    configureLocalHostRuntimeLimit: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT) as Promise<DesktopIpcResult<ConfigureEmbeddedRuntimeLimitResult>>,
     onLocalHostStatusChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {
         listener(data as DesktopLocalHostStatus);
@@ -509,6 +516,8 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE, input) as Promise<DesktopIpcResult<DesktopUpdateActionResult>>,
     openUpdateUrl: (url) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
+    getWindowChrome: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME) as Promise<DesktopIpcResult<DesktopWindowChromeState>>,
     onCheckForUpdatesRequested: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {
         listener(data as { readonly source: string; readonly requestedAt: string });
@@ -522,6 +531,13 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       };
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, wrapped);
+    },
+    onWindowChromeChanged: (listener) => {
+      const wrapped = (_event: unknown, data: unknown) => {
+        listener(data as DesktopWindowChromeState);
+      };
+      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED, wrapped);
+      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED, wrapped);
     },
     onStateChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {

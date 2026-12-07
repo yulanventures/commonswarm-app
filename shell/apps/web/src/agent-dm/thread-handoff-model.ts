@@ -6,6 +6,7 @@
  * exposing any peer host as a handoff destination.
  */
 import type {
+  AgentThreadBindingDescriptor,
   HostDeviceDescriptor,
   HostDeviceShellStoreState,
   HostProjectSummary,
@@ -37,6 +38,25 @@ export interface HandoffTargetHostOption extends ThreadHandoffTargetOptionLike {
   readonly projectChoices: readonly HandoffProjectChoice[];
 }
 
+export interface AgentHostLocation {
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly label: string;
+  readonly online: boolean;
+  readonly isLocalMac: boolean;
+  readonly sasFingerprint: string | null;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly ownedByViewer: true;
+}
+
+export interface ThreadHandoffRebindRequest {
+  readonly bindingId: string;
+  readonly expectedBindingEpoch: number;
+  readonly principalId: string;
+  readonly engineEnvId?: string;
+}
+
 export interface ThreadHandoffStartRequest {
   readonly handoffId: string;
   readonly workspaceId: string;
@@ -46,7 +66,17 @@ export interface ThreadHandoffStartRequest {
   readonly targetDeviceGeneration: number;
   readonly targetLabel: string;
   readonly targetProjectId: string | null;
+  readonly rebindAgentSeat?: ThreadHandoffRebindRequest | null;
   readonly onStage?: (stage: ThreadHandoffStage) => void;
+}
+
+export interface ThreadHandoffReboundBinding {
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+  readonly engineProjectId: string;
+  readonly engineThreadId: string;
 }
 
 export interface ThreadHandoffCompletion {
@@ -54,6 +84,8 @@ export interface ThreadHandoffCompletion {
   readonly targetThreadId: string;
   readonly worktreePath?: string | null;
   readonly branch?: string | null;
+  readonly reboundBinding?: ThreadHandoffReboundBinding | null;
+  readonly rebindWarning?: string | null;
 }
 
 export interface SelectHandoffTargetHostsInput {
@@ -225,4 +257,71 @@ export function createThreadHandoffId(): string {
     return `hf_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
   }
   return `hf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * Resolves the host computer where an owner-bound workspace agent currently executes.
+ *
+ * Security invariant: strictly owner-only. Returns `null` when the viewer is signed out,
+ * when the agent is unbound/revoked, or when the binding/device belongs to another user.
+ */
+export function resolveAgentHostLocation(input: {
+  readonly principalId: string | null | undefined;
+  readonly viewerUserId: string | null | undefined;
+  readonly workspaceId: string | null | undefined;
+  readonly bindings: readonly AgentThreadBindingDescriptor[];
+  readonly devices: readonly HostDeviceDescriptor[];
+  readonly pinnedHostFingerprints?: Readonly<Record<string, string>>;
+  readonly hostShellStatesByDeviceId?: Readonly<Record<string, HostDeviceShellStoreState | null | undefined>>;
+  readonly localHostDeviceId?: string | null;
+  readonly nowMs?: number;
+}): AgentHostLocation | null {
+  const viewer = normalizeId(input.viewerUserId);
+  const principal = normalizeId(input.principalId);
+  const workspace = normalizeId(input.workspaceId);
+  if (!viewer || !principal || !workspace) return null;
+
+  const binding =
+    input.bindings.find(
+      (candidate) =>
+        !candidate.revokedAt &&
+        normalizeId(candidate.principalId) === principal &&
+        normalizeId(candidate.primaryWorkspaceId) === workspace &&
+        normalizeId(candidate.ownerUserId) === viewer,
+    ) ?? null;
+  if (!binding) return null;
+
+  const deviceKey = normalizeId(binding.deviceId);
+  const device =
+    input.devices.find(
+      (candidate) =>
+        !candidate.revokedAt &&
+        normalizeId(candidate.deviceId) === deviceKey &&
+        candidate.deviceGeneration === binding.deviceGeneration &&
+        normalizeId(candidate.ownerUserId) === viewer,
+    ) ?? null;
+  if (!device) return null;
+
+  const shell =
+    input.hostShellStatesByDeviceId?.[deviceKey] ??
+    input.hostShellStatesByDeviceId?.[device.deviceId] ??
+    null;
+  const online = shell ? shell.hostOnline : Boolean(device.lastSeenAt);
+  const sasFingerprint =
+    input.pinnedHostFingerprints?.[deviceKey] ??
+    input.pinnedHostFingerprints?.[device.deviceId] ??
+    null;
+  const localKey = normalizeId(input.localHostDeviceId);
+
+  return Object.freeze({
+    deviceId: device.deviceId,
+    deviceGeneration: device.deviceGeneration,
+    label: sanitizeDisplayText(device.label) || "Host",
+    online,
+    isLocalMac: Boolean(localKey && localKey === deviceKey),
+    sasFingerprint,
+    bindingId: binding.bindingId,
+    bindingEpoch: binding.bindingEpoch,
+    ownedByViewer: true,
+  });
 }

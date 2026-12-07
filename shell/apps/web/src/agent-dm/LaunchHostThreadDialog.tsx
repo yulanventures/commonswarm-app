@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   RUNTIME_MODES,
   describeRemoteAgentLaunchStage,
+  formatRuntimeModeLabel,
+  isRuntimeModeAboveLimit,
   type HostDeviceDescriptor,
   type HostDeviceShellStore,
   type HostDeviceShellStoreState,
@@ -25,9 +27,19 @@ import {
   DialogPopup,
   DialogTitle,
   Input,
+  PickerRowContent,
   RefreshIcon,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+  Textarea,
 } from "../kit/index.ts";
+import { isRuntimeModePolicyError } from "../agents/desktop-onboarding.ts";
 import { buildProviderSwitcherCatalog, sanitizeDisplayText } from "./model.ts";
+
+export { isRuntimeModePolicyError };
 
 export interface LaunchAndBindAgentSubmitInput {
   readonly agentName: string;
@@ -68,6 +80,10 @@ export interface LaunchHostThreadDialogProps {
   readonly pendingLaunches?: readonly RemoteAgentLaunchRecord[];
   readonly onResumePendingLaunch?: (record: RemoteAgentLaunchRecord, finishWithoutRemainingChannels?: boolean) => Promise<void>;
   readonly onCleanupPendingLaunch?: (record: RemoteAgentLaunchRecord) => Promise<void>;
+  /** Current max runtime mode for the local embedded host (omitted for remote/external hosts). */
+  readonly localHostMaxRuntimeMode?: RuntimeMode | null;
+  /** Opens the trusted native OS dialog to change the local embedded host runtime limit. */
+  readonly onConfigureLocalHostRuntimeLimit?: () => Promise<RuntimeMode | null>;
 }
 
 export function LaunchHostThreadDialog({
@@ -90,6 +106,8 @@ export function LaunchHostThreadDialog({
   pendingLaunches = [],
   onResumePendingLaunch,
   onCleanupPendingLaunch,
+  localHostMaxRuntimeMode = null,
+  onConfigureLocalHostRuntimeLimit,
 }: LaunchHostThreadDialogProps) {
   const [picked, setPicked] = useState<HostProjectSummary | null>(null);
   const [picking, setPicking] = useState(false);
@@ -131,8 +149,10 @@ export function LaunchHostThreadDialog({
   const [refsRefreshNonce, setRefsRefreshNonce] = useState(0);
   const [loadingRefs, setLoadingRefs] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [configuringLimit, setConfiguringLimit] = useState(false);
   const [pendingActionOpId, setPendingActionOpId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorIsRuntimeLimit, setErrorIsRuntimeLimit] = useState(false);
   const mountedRef = useRef(true);
   const openGenRef = useRef(0);
   const storeRef = useRef(hostShellStore);
@@ -171,7 +191,9 @@ export function LaunchHostThreadDialog({
     setTitle("");
     setPrompt("");
     setPendingActionOpId(null);
+    setConfiguringLimit(false);
     setError(null);
+    setErrorIsRuntimeLimit(false);
   }, [open, selectedDeviceId, defaultBindAsAgent, canBindAsAgent]);
 
   // Synchronize project/provider/model defaults as the selected host's projects hydrate.
@@ -262,7 +284,10 @@ export function LaunchHostThreadDialog({
 
   const providerModels = provider ? (catalog.modelsByProvider[provider] ?? []) : [];
   const runtimeChoices = catalog.runtimeModes.length > 0 ? catalog.runtimeModes : RUNTIME_MODES;
-  const busy = picking || submitting || pendingActionOpId !== null;
+  const exceedsLocalLimit = Boolean(
+    localHostMaxRuntimeMode && isRuntimeModeAboveLimit(runtimeMode, localHostMaxRuntimeMode),
+  );
+  const busy = picking || submitting || configuringLimit || pendingActionOpId !== null;
   const canSubmit =
     Boolean(hostShellStore && device && hostShellState?.device.deviceId === device.deviceId) &&
     Boolean(projectId) &&
@@ -271,11 +296,35 @@ export function LaunchHostThreadDialog({
     (!bindAsAgent || agentName.trim().length > 0) &&
     (strategy === "root" || (normalizedBranch.length > 0 && baseRef.trim().length > 0));
 
+  async function handleConfigureHostLimit() {
+    if (!onConfigureLocalHostRuntimeLimit || busy) return;
+    const gen = openGenRef.current;
+    setConfiguringLimit(true);
+    try {
+      const updatedLimit = await onConfigureLocalHostRuntimeLimit();
+      if (!mountedRef.current || gen !== openGenRef.current) return;
+      if (updatedLimit && errorIsRuntimeLimit && !isRuntimeModeAboveLimit(runtimeMode, updatedLimit)) {
+        setError(null);
+        setErrorIsRuntimeLimit(false);
+      }
+    } catch (err) {
+      if (mountedRef.current && gen === openGenRef.current) {
+        setError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not update the local host limit.");
+        setErrorIsRuntimeLimit(false);
+      }
+    } finally {
+      if (mountedRef.current && gen === openGenRef.current) {
+        setConfiguringLimit(false);
+      }
+    }
+  }
+
   async function pickProject() {
     if (!onPickProject || busy) return;
     const gen = openGenRef.current;
     setPicking(true);
     setError(null);
+    setErrorIsRuntimeLimit(false);
     try {
       const choice = await onPickProject();
       if (!mountedRef.current || gen !== openGenRef.current || !choice) return;
@@ -301,6 +350,7 @@ export function LaunchHostThreadDialog({
     setSubmitting(true);
     setEdited(false);
     setError(null);
+    setErrorIsRuntimeLimit(false);
     try {
       const workspaceStrategy: HostLaunchWorkspaceStrategy =
         strategy === "worktree"
@@ -371,6 +421,7 @@ export function LaunchHostThreadDialog({
         openGenRef.current === capturedOpenGen
       ) {
         setError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not start.");
+        setErrorIsRuntimeLimit(isRuntimeModePolicyError(err));
       }
     } finally {
       if (mountedRef.current) {
@@ -419,6 +470,19 @@ export function LaunchHostThreadDialog({
 
   const showDeviceSelect = Boolean(devices && devices.length > 0 && onSelectDeviceId);
   const dialogHeading = bindAsAgent ? "New agent" : "New thread";
+  const markFormEdited = () => {
+    setError(null);
+    setErrorIsRuntimeLimit(false);
+    setEdited(true);
+  };
+  const selectedDeviceLabel = device ? sanitizeDisplayText(device.label) : "Select host…";
+  const selectedProjectLabel = selectedProject
+    ? sanitizeDisplayText(selectedProject.workspaceRoot || selectedProject.title)
+    : hostShellState?.hostOnline
+      ? "No projects"
+      : "Connecting…";
+  const selectedStrategyLabel = strategy === "worktree" ? "New worktree" : "Project root";
+  const selectedBaseRefLabel = baseRef.trim() ? sanitizeDisplayText(baseRef) : "Select base ref…";
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onOpenChange(false); else if (next) onOpenChange(true); }}>
@@ -430,7 +494,7 @@ export function LaunchHostThreadDialog({
           <form
             id="launch-host-thread-form"
             data-slot="host-launch-form"
-            onChange={() => { setError(null); setEdited(true); }}
+            onChange={() => { setError(null); setErrorIsRuntimeLimit(false); setEdited(true); }}
             onSubmit={(event) => {
               event.preventDefault();
               void handleSubmit();
@@ -498,20 +562,29 @@ export function LaunchHostThreadDialog({
             ) : null}
 
             {showDeviceSelect ? (
-              <select
-                aria-label="Device"
-                data-slot="host-schedule-select"
-                data-launch-device=""
-                value={device?.deviceId ?? ""}
-                disabled={busy}
-                onChange={(event) => onSelectDeviceId?.(event.currentTarget.value)}
-              >
-                {devices!.map((d) => (
-                  <option key={d.deviceId} value={d.deviceId}>
-                    {sanitizeDisplayText(d.label)}
-                  </option>
-                ))}
-              </select>
+              <div data-slot="host-launch-field">
+                <span>Host</span>
+                <Select
+                  value={device?.deviceId ?? ""}
+                  disabled={busy}
+                  onValueChange={(next) => {
+                    if (!next) return;
+                    markFormEdited();
+                    onSelectDeviceId?.(next);
+                  }}
+                >
+                  <SelectTrigger aria-label="Device" size="sm" data-launch-device="">
+                    <SelectValue>{selectedDeviceLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {devices!.map((d) => (
+                      <SelectItem key={d.deviceId} value={d.deviceId}>
+                        <PickerRowContent title={sanitizeDisplayText(d.label)} />
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
             ) : null}
 
             {canBindAsAgent && !defaultBindAsAgent ? (
@@ -565,48 +638,56 @@ export function LaunchHostThreadDialog({
             ) : null}
 
             <div data-slot="host-schedule-form-grid">
-              <label data-slot="host-launch-field">
-                Project / folder
-                <select
-                  aria-label="Project / folder"
-                  data-slot="host-schedule-select"
-                  data-launch-project=""
+              <div data-slot="host-launch-field">
+                <span>Project / folder</span>
+                <Select
                   value={projectId}
                   disabled={busy || projects.length === 0}
-                  onChange={(event) => {
-                    const nextId = event.currentTarget.value;
+                  onValueChange={(nextId) => {
+                    if (!nextId) return;
+                    markFormEdited();
                     setProjectId(nextId);
                     const nextProj = projects.find((p) => p.projectId === nextId);
                     setBaseRef(nextProj?.defaultBranch ?? "");
                     setSelectedRepoPaths(defaultRepoPathsForProject(nextProj));
                   }}
                 >
-                  {projects.length === 0 ? (
-                    <option value="">
-                      {hostShellState?.hostOnline ? "No projects" : "Connecting…"}
-                    </option>
-                  ) : null}
-                  {projects.map((p) => (
-                    <option key={p.projectId} value={p.projectId}>
-                      {sanitizeDisplayText(p.workspaceRoot || p.title)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label data-slot="host-launch-field">
-                Checkout
-                <select
-                  aria-label="Checkout"
-                  data-slot="host-schedule-select"
-                  data-launch-strategy=""
+                  <SelectTrigger aria-label="Project / folder" size="sm" data-launch-project="">
+                    <SelectValue>{selectedProjectLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {projects.map((p) => (
+                      <SelectItem key={p.projectId} value={p.projectId}>
+                        <PickerRowContent title={sanitizeDisplayText(p.workspaceRoot || p.title)} />
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
+              <div data-slot="host-launch-field">
+                <span>Checkout</span>
+                <Select
                   value={strategy}
                   disabled={busy}
-                  onChange={(event) => setStrategy(event.currentTarget.value === "worktree" ? "worktree" : "root")}
+                  onValueChange={(next) => {
+                    if (!next) return;
+                    markFormEdited();
+                    setStrategy(next === "worktree" ? "worktree" : "root");
+                  }}
                 >
-                  <option value="root">Project root</option>
-                  <option value="worktree">New worktree</option>
-                </select>
-              </label>
+                  <SelectTrigger aria-label="Checkout" size="sm" data-launch-strategy="">
+                    <SelectValue>{selectedStrategyLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="root">
+                      <PickerRowContent title="Project root" />
+                    </SelectItem>
+                    <SelectItem value="worktree">
+                      <PickerRowContent title="New worktree" />
+                    </SelectItem>
+                  </SelectPopup>
+                </Select>
+              </div>
             </div>
 
             {onPickProject ? (
@@ -637,24 +718,26 @@ export function LaunchHostThreadDialog({
                       />
                     ) : null}
                     <div className="flex min-w-0 items-center gap-1">
-                      <select
-                        aria-label="Base ref"
-                        data-slot="host-schedule-select"
-                        data-launch-base-ref=""
-                        className="min-w-0 flex-1"
+                      <Select
                         value={baseRef}
                         disabled={busy}
-                        onChange={(event) => setBaseRef(event.currentTarget.value)}
+                        onValueChange={(next) => {
+                          if (!next) return;
+                          markFormEdited();
+                          setBaseRef(next);
+                        }}
                       >
-                        <option value="" disabled>
-                          Select base ref…
-                        </option>
-                        {filteredRefs.map((ref) => (
-                          <option key={`${ref.kind}:${ref.name}`} value={ref.name}>
-                            {sanitizeDisplayText(ref.name)}
-                          </option>
-                        ))}
-                      </select>
+                        <SelectTrigger aria-label="Base ref" size="sm" className="min-w-0 flex-1" data-launch-base-ref="">
+                          <SelectValue>{selectedBaseRefLabel}</SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup>
+                          {filteredRefs.map((ref) => (
+                            <SelectItem key={`${ref.kind}:${ref.name}`} value={ref.name}>
+                              <PickerRowContent title={sanitizeDisplayText(ref.name)} />
+                            </SelectItem>
+                          ))}
+                        </SelectPopup>
+                      </Select>
                       <Button
                         iconOnly
                         size="xs"
@@ -725,64 +808,128 @@ export function LaunchHostThreadDialog({
 
             <div data-slot="host-schedule-form-grid">
               {catalog.providers.length > 0 ? (
-                <label data-slot="host-launch-field">
-                  Provider
-                  <select
-                    aria-label="Provider"
-                    data-slot="host-schedule-select"
+                <div data-slot="host-launch-field">
+                  <span>Provider</span>
+                  <Select
                     value={provider}
                     disabled={busy}
-                    onChange={(event) => {
-                      const nextProv = event.currentTarget.value;
+                    onValueChange={(nextProv) => {
+                      if (!nextProv) return;
+                      markFormEdited();
                       setProvider(nextProv);
                       setModel(catalog.modelsByProvider[nextProv]?.[0] ?? "");
                     }}
                   >
-                    {catalog.providers.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    <SelectTrigger aria-label="Provider" size="sm">
+                      <SelectValue>{provider}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {catalog.providers.map((p) => (
+                        <SelectItem key={p} value={p}>
+                          <PickerRowContent title={p} />
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
               ) : null}
 
               {providerModels.length > 0 ? (
-                <label data-slot="host-launch-field">
-                  Model
-                  <select
-                    aria-label="Model"
-                    data-slot="host-schedule-select"
+                <div data-slot="host-launch-field">
+                  <span>Model</span>
+                  <Select
                     value={model}
                     disabled={busy}
-                    onChange={(event) => setModel(event.currentTarget.value)}
+                    onValueChange={(nextModel) => {
+                      if (!nextModel) return;
+                      markFormEdited();
+                      setModel(nextModel);
+                    }}
                   >
-                    {providerModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    <SelectTrigger aria-label="Model" size="sm">
+                      <SelectValue>{model}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {providerModels.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          <PickerRowContent title={m} />
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
               ) : null}
 
-              <label data-slot="host-launch-field">
-                Runtime mode
-                <select
-                  aria-label="Runtime mode"
-                  data-slot="host-schedule-select"
+              <div data-slot="host-launch-field">
+                <span>Runtime mode</span>
+                <Select
                   value={runtimeMode}
                   disabled={busy}
-                  onChange={(event) => setRuntimeMode(event.currentTarget.value as RuntimeMode)}
+                  onValueChange={(nextMode) => {
+                    if (!nextMode) return;
+                    markFormEdited();
+                    setRuntimeMode(nextMode as RuntimeMode);
+                  }}
                 >
-                  {runtimeChoices.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {mode}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <SelectTrigger aria-label="Runtime mode" size="sm" data-launch-runtime-mode="">
+                    <SelectValue>{formatRuntimeModeLabel(runtimeMode)}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {runtimeChoices.map((mode) => {
+                      const aboveLimit = Boolean(
+                        localHostMaxRuntimeMode && isRuntimeModeAboveLimit(mode, localHostMaxRuntimeMode),
+                      );
+                      return (
+                        <SelectItem key={mode} value={mode}>
+                          <PickerRowContent
+                            title={formatRuntimeModeLabel(mode)}
+                            description={
+                              aboveLimit ? (
+                                <span className="text-xs text-muted-foreground">Above host limit</span>
+                              ) : undefined
+                            }
+                          />
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectPopup>
+                </Select>
+              </div>
             </div>
+
+            {onConfigureLocalHostRuntimeLimit && localHostMaxRuntimeMode && !(error && errorIsRuntimeLimit) ? (
+              exceedsLocalLimit ? (
+                <div data-slot="host-launch-limit-notice" role="status">
+                  <span>
+                    This Mac allows up to {formatRuntimeModeLabel(localHostMaxRuntimeMode)}.
+                  </span>
+                  <Button
+                    size="xs"
+                    tone="secondary"
+                    type="button"
+                    disabled={busy}
+                    data-launch-change-host-limit=""
+                    onClick={() => void handleConfigureHostLimit()}
+                  >
+                    {configuringLimit ? "Opening…" : "Change host limit…"}
+                  </Button>
+                </div>
+              ) : (
+                <div data-slot="host-launch-limit-row">
+                  <span>Host limit: {formatRuntimeModeLabel(localHostMaxRuntimeMode)}</span>
+                  <Button
+                    size="xs"
+                    tone="quiet"
+                    type="button"
+                    disabled={busy}
+                    data-launch-change-host-limit=""
+                    onClick={() => void handleConfigureHostLimit()}
+                  >
+                    {configuringLimit ? "Opening…" : "Change host limit…"}
+                  </Button>
+                </div>
+              )
+            ) : null}
 
             {!bindAsAgent ? (
               <Input
@@ -794,9 +941,9 @@ export function LaunchHostThreadDialog({
               />
             ) : null}
 
-            <textarea
+            <Textarea
               aria-label="Initial prompt"
-              data-slot="host-schedule-prompt"
+              size="sm"
               rows={3}
               placeholder="Prompt (optional)"
               value={prompt}
@@ -805,9 +952,25 @@ export function LaunchHostThreadDialog({
             />
 
             {error ? (
-              <p role="alert" data-slot="host-schedules-error">
-                {error}
-              </p>
+              errorIsRuntimeLimit && onConfigureLocalHostRuntimeLimit ? (
+                <div role="alert" data-slot="host-launch-error-callout">
+                  <p data-slot="host-schedules-error">{error}</p>
+                  <Button
+                    size="xs"
+                    tone="secondary"
+                    type="button"
+                    disabled={busy}
+                    data-launch-error-change-host-limit=""
+                    onClick={() => void handleConfigureHostLimit()}
+                  >
+                    {configuringLimit ? "Opening…" : "Change host limit…"}
+                  </Button>
+                </div>
+              ) : (
+                <p role="alert" data-slot="host-schedules-error">
+                  {error}
+                </p>
+              )
             ) : null}
           </form>
         </DialogPanel>

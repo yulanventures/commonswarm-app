@@ -39,6 +39,20 @@ export {
 } from "./badge.tsx";
 export { NavList, NavRow, NavSection, type NavRowProps } from "./nav.tsx";
 export {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "~/components/ui/alert-dialog";
+export {
+  ANCHORED_COPY_TOAST_TIMEOUT_MS,
+  showAnchoredCopyErrorToast,
+} from "~/components/ui/anchoredCopyToast";
+export { anchoredToastManager } from "~/components/ui/toast";
+export {
   Dialog,
   DialogClose,
   DialogDescription,
@@ -117,6 +131,18 @@ export { Spinner } from "~/components/ui/spinner";
 export { SharedTooltipProvider, SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 export { ScrollArea } from "~/components/ui/scroll-area";
 export { SettingsGroup } from "~/components/settings/SettingsGroup";
+export {
+  Select,
+  SelectGroup,
+  SelectGroupLabel,
+  SelectItem,
+  SelectPopup,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
+export { PickerRowContent } from "~/components/ui/picker-row-content";
+export { Textarea, type TextareaProps } from "~/components/ui/textarea";
 export { Switch } from "~/components/ui/switch";
 export { Button as NativeButton } from "~/components/ui/button";
 // Diffs, files explorer, terminal, and utility pieces mirrored from upstream.

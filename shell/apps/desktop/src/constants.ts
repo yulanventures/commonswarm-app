@@ -30,6 +30,7 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   SESSION_SEND: "commonswarm:session:send",
   SESSION_CLOSE: "commonswarm:session:close",
   HOST_GET_STATUS: "commonswarm:host:getStatus",
+  HOST_CONFIGURE_RUNTIME_LIMIT: "commonswarm:host:configureRuntimeLimit",
   HOST_READ_PROVIDER_USAGE: "commonswarm:host:readProviderUsage",
   HOST_OPEN_PROJECT_PROVIDERS: "commonswarm:host:openProjectProviders",
   HOST_CLOSE_PROJECT_PROVIDERS: "commonswarm:host:closeProjectProviders",
@@ -75,6 +76,7 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   APP_DOWNLOAD_UPDATE: "commonswarm:app:downloadUpdate",
   APP_INSTALL_UPDATE: "commonswarm:app:installUpdate",
   APP_OPEN_UPDATE_URL: "commonswarm:app:openUpdateUrl",
+  WINDOW_GET_CHROME: "commonswarm:window:getChrome",
 } as const);
 
 export type DesktopIpcChannel = (typeof DESKTOP_IPC_CHANNELS)[keyof typeof DESKTOP_IPC_CHANNELS];
@@ -87,4 +89,5 @@ export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   HOST_STATUS_CHANGED: "commonswarm:event:hostStatusChanged",
   CHECK_UPDATES_REQUESTED: "commonswarm:event:checkUpdatesRequested",
   UPDATE_STATE_CHANGED: "commonswarm:event:updateStateChanged",
+  WINDOW_CHROME_CHANGED: "commonswarm:event:windowChromeChanged",
 } as const);

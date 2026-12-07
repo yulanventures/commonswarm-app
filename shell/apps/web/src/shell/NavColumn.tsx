@@ -4,7 +4,9 @@ import {
   CircleDotIcon,
   FolderIcon,
   HashIcon,
+  LaptopIcon,
   LockIcon,
+  MonitorIcon,
   PlusIcon,
   SearchIcon,
   UserPlusIcon,
@@ -30,6 +32,7 @@ import {
   CountBadge,
   Kbd,
   LiveCount,
+  MiddleTruncate,
   NavList,
   NavRow,
   NavSection,
@@ -55,12 +58,20 @@ export interface NavColumnProps {
   readonly workingAgentCount: number;
   /** Live agent status resolver for 1:1 agent DMs in the sidebar. */
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
+  /** Host computer location resolver for owned agents in the sidebar. */
+  readonly agentHostFor?: (principalId: string) => {
+    readonly label: string;
+    readonly online: boolean;
+    readonly isLocalMac?: boolean;
+  } | null;
   /** Returns a click handler jumping to an agent's active live thread, or null to open the DM directly. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
   /** Opens (or creates) a direct conversation/thread with any active workspace agent. */
   readonly onOpenDirectAgent?: (principalId: string) => void;
   readonly connectionStatus: ConnectionStatus;
   readonly actions: ShellActions;
+  /** When true (macOS integrated top bar), AppShell renders the unified sidebar header above rail + nav. */
+  readonly hideHeader?: boolean;
 }
 
 const DESTINATIONS: ReadonlyArray<{
@@ -88,10 +99,12 @@ export function NavColumn(props: NavColumnProps) {
     invitationCount,
     workingAgentCount,
     agentStatusFor,
+    agentHostFor,
     agentStatusActionFor,
     onOpenDirectAgent,
     connectionStatus,
     actions,
+    hideHeader = false,
   } = props;
   const { isMobile, setOpenMobile } = useSidebar();
   const [creatingChannel, setCreatingChannel] = useState(false);
@@ -130,6 +143,8 @@ export function NavColumn(props: NavColumnProps) {
       item.principalId && item.status?.inlineLabel
         ? (agentStatusActionFor?.(item.principalId) ?? null)
         : null;
+    const hostLocation = item.principalId ? (agentHostFor?.(item.principalId) ?? null) : null;
+    const HostGlyph = hostLocation?.isLocalMac ? LaptopIcon : MonitorIcon;
 
     return (
       <NavRow
@@ -145,6 +160,19 @@ export function NavColumn(props: NavColumnProps) {
             status={item.status}
             cutout="sidebar"
           />
+        }
+        subtitle={
+          hostLocation ? (
+            <span
+              data-slot="sidebar-agent-host"
+              data-agent-host-label={hostLocation.label}
+              data-online={hostLocation.online ? "true" : "false"}
+              className="flex min-w-0 items-center gap-1 text-[11px] font-normal text-ink-muted"
+            >
+              <HostGlyph className="size-2.5 shrink-0 opacity-75" aria-hidden="true" />
+              <MiddleTruncate value={hostLocation.label} />
+            </span>
+          ) : undefined
         }
         trailing={
           item.unreadCount > 0 ? (
@@ -175,13 +203,15 @@ export function NavColumn(props: NavColumnProps) {
 
   return (
     <div data-slot="nav-column" className="flex min-w-0 flex-1 flex-col">
-      <header className="flex h-header shrink-0 items-center justify-between gap-2 border-hairline border-b pr-3 pl-4">
-        <h1 className="min-w-0 truncate font-semibold text-ink text-sm tracking-tight">{workspaceName}</h1>
-        <Button tone="quiet" size="xs" aria-label="Search" onClick={actions.openPalette} className="gap-1.5 px-1.5">
-          <SearchIcon />
-          <Kbd>⌘K</Kbd>
-        </Button>
-      </header>
+      {hideHeader ? null : (
+        <header className="flex h-header shrink-0 items-center justify-between gap-2 border-hairline border-b pr-3 pl-4">
+          <h1 className="min-w-0 truncate font-semibold text-ink text-sm tracking-tight">{workspaceName}</h1>
+          <Button tone="quiet" size="xs" aria-label="Search" onClick={actions.openPalette} className="gap-1.5 px-1.5">
+            <SearchIcon />
+            <Kbd>⌘K</Kbd>
+          </Button>
+        </header>
+      )}
 
       <SidebarContent>
         <NavList label="Workspace" className="pb-3">

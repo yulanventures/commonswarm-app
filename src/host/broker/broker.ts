@@ -207,6 +207,7 @@ import type { HandoffAuthorizedSourcePin } from "../engine-adapter/thread-handof
 import {
   ThreadHandoffBrokerError,
   assertBrokerThreadHandoffApplyAuthority,
+  assertBrokerThreadHandoffApplyReceiptAuthorized,
   assertBrokerThreadHandoffPackAuthority,
   cloneAuthorizedHandoffPeerHosts,
   handleBrokerThreadHandoffApply,
@@ -874,6 +875,7 @@ export class HostBroker {
   private readonly relayE2eeV2Manager: BrokerRelayE2eeV2Manager | null;
   private pendingIdentityRotation: HostDeviceIdentity | null = null;
   private readonly inFlightWakeLaunchesByBinding = new Map<string, Set<Promise<unknown>>>();
+  private inFlightHandoffLaunchAuths = 0;
   private readonly engineAdapter: EngineAdapter;
   private relayTicketVerifyJwks: RelayVerifyJwks;
   private readonly reloadRelayVerifyJwks: (() => RelayVerifyJwks | null) | null;
@@ -967,8 +969,16 @@ export class HostBroker {
     commandKind: string,
     payload: Record<string, unknown>,
     assertLiveAuthority?: () => void,
+    replayMeta?: {
+      readonly keyId: string;
+      readonly cachedAck: Record<string, unknown>;
+    },
   ): void {
-    if (commandKind !== "thread.handoff.pack" && commandKind !== "thread.handoff.apply") {
+    if (
+      commandKind !== "thread.handoff.pack" &&
+      commandKind !== "thread.handoff.apply" &&
+      commandKind !== "thread.handoff.status"
+    ) {
       return;
     }
     assertLiveAuthority?.();
@@ -990,8 +1000,41 @@ export class HostBroker {
     try {
       if (commandKind === "thread.handoff.pack") {
         assertBrokerThreadHandoffPackAuthority(authCtx, payload);
-      } else {
+      } else if (commandKind === "thread.handoff.apply") {
         assertBrokerThreadHandoffApplyAuthority(authCtx, payload);
+      } else {
+        const { sourceDeviceId, sourceDeviceGeneration } = this.assertHandoffStatusSourceAuthorized(
+          workspaceId,
+          payload,
+        );
+        if (replayMeta && replayMeta.cachedAck.status === "completed") {
+          const applyCommandId =
+            typeof payload.apply_command_id === "string" ? payload.apply_command_id.trim() : "";
+          const handoffId = typeof payload.handoff_id === "string" ? payload.handoff_id.trim() : "";
+          const applyReceipt = applyCommandId
+            ? this.replayStore.getHandoffApplyCommandStatus({
+                keyId: replayMeta.keyId,
+                deviceGeneration: this.identity.deviceGeneration,
+                commandId: applyCommandId,
+              })
+            : { status: "not_found" as const };
+          if (
+            applyReceipt.status !== "completed" ||
+            (typeof applyReceipt.ack.handoff_id === "string" ? applyReceipt.ack.handoff_id.trim() : "") !==
+              handoffId
+          ) {
+            throw new HostBrokerError(
+              "unauthorized_host",
+              "Original handoff apply receipt is no longer available to verify status disclosure.",
+              403,
+            );
+          }
+          assertBrokerThreadHandoffApplyReceiptAuthorized(authCtx, applyReceipt.ack, {
+            workspaceId,
+            sourceDeviceId,
+            sourceDeviceGeneration,
+          });
+        }
       }
     } catch (err) {
       if (err instanceof ThreadHandoffBrokerError) {
@@ -999,6 +1042,41 @@ export class HostBroker {
       }
       throw err;
     }
+  }
+
+  private assertHandoffStatusSourceAuthorized(
+    workspaceId: string,
+    payload: Record<string, unknown>,
+  ): { readonly sourceDeviceId: string; readonly sourceDeviceGeneration: number } {
+    const sourceDeviceId =
+      typeof payload.source_device_id === "string" ? payload.source_device_id.trim() : "";
+    const sourceDeviceGeneration =
+      typeof payload.source_device_generation === "number" ? payload.source_device_generation : NaN;
+    if (!sourceDeviceId || !Number.isSafeInteger(sourceDeviceGeneration) || sourceDeviceGeneration < 1) {
+      throw new HostBrokerError(
+        "invalid_handoff_request",
+        "thread.handoff.status requires source_device_id and source_device_generation.",
+        400,
+      );
+    }
+    const peers = this.getLiveAuthorizedHandoffPeerHosts();
+    const wsKey = workspaceId.trim().toLowerCase();
+    const devKey = sourceDeviceId.toLowerCase();
+    const matched = peers.find(
+      (pin) =>
+        pin.deviceId.trim().toLowerCase() === devKey &&
+        pin.deviceGeneration === sourceDeviceGeneration &&
+        pin.ownerUserId.trim().toLowerCase() === this.ownerUserId.trim().toLowerCase() &&
+        pin.workspaceIds.some((w) => w.trim().toLowerCase() === wsKey),
+    );
+    if (!matched) {
+      throw new HostBrokerError(
+        "unauthorized_host",
+        "Source host is not an authorized peer for this workspace.",
+        403,
+      );
+    }
+    return { sourceDeviceId, sourceDeviceGeneration };
   }
 
   setAuthorizedHandoffPeerHosts(pins: readonly HandoffAuthorizedSourcePin[]): void {
@@ -5561,6 +5639,7 @@ export class HostBroker {
           envelope.command_kind,
           payload,
           revalidateV1HandoffAuthority,
+          { keyId: envelope.key_id, cachedAck: replay.cachedAck },
         );
         return nativeRead ? execute() : replay.cachedAck;
       }
@@ -6003,6 +6082,7 @@ export class HostBroker {
           envelope.command_kind,
           payload,
           revalidateV2HandoffAuthority,
+          { keyId: envelope.key_id, cachedAck: replay.cachedAck },
         );
         return nativeRead ? execute() : replay.cachedAck;
       }
@@ -7728,12 +7808,18 @@ export class HostBroker {
         const effectiveMode = minRuntimeMode(requestedMode, this.policy.max_runtime_mode);
 
         if (payload.require_runtime_mode === true && requestedMode !== effectiveMode) {
+          const modeLabel: Record<RuntimeMode, string> = {
+            "approval-required": "Ask permission",
+            "auto-accept-edits": "Auto-accept edits",
+            auto: "Auto",
+            "full-access": "Full access",
+          };
           const instructions = localWorkspace
-            ? "To change the limit, open Local Host Runtime Limit in the desktop app menu."
+            ? "Use Change host limit or open CommonSwarm > Local Host Runtime Limit… in the menu bar."
             : "To change the limit, update max_runtime_mode in the target host's policy.json and restart the host.";
           throw new HostBrokerError(
             "runtime_mode_exceeds_policy",
-            `This host allows up to ${effectiveMode}. ${instructions}`,
+            `This host allows up to ${modeLabel[effectiveMode]}. ${instructions}`,
             403,
           );
         }
@@ -8425,6 +8511,90 @@ export class HostBroker {
         return { ok: true, command_id: envelope.command_id, repo_path: canonicalRepo, engine: engineResult };
       }
 
+      case "thread.handoff.status": {
+        this.assertDeviceScopedEnvelope(envelope, bindingContext, "thread.handoff.status");
+        assertLiveHandoffAuthority?.();
+        this.assertLiveHandoffTicketFresh();
+        const workspaceId = typeof payload.workspace_id === "string" ? payload.workspace_id.trim() : "";
+        const applyCommandId =
+          typeof payload.apply_command_id === "string" ? payload.apply_command_id.trim() : "";
+        const handoffId = typeof payload.handoff_id === "string" ? payload.handoff_id.trim() : "";
+        if (!workspaceId || !applyCommandId || !handoffId) {
+          throw new HostBrokerError(
+            "invalid_handoff_request",
+            "thread.handoff.status requires workspace_id, apply_command_id, and handoff_id.",
+            400,
+          );
+        }
+        const { sourceDeviceId, sourceDeviceGeneration } = this.assertHandoffStatusSourceAuthorized(
+          workspaceId,
+          payload,
+        );
+        const receipt = this.replayStore.getHandoffApplyCommandStatus({
+          keyId: envelope.key_id,
+          deviceGeneration: this.identity.deviceGeneration,
+          commandId: applyCommandId,
+        });
+        if (receipt.status === "completed") {
+          const ack = receipt.ack;
+          const ackHandoffId = typeof ack.handoff_id === "string" ? ack.handoff_id.trim() : "";
+          if (ackHandoffId !== handoffId) {
+            return { ok: true, status: "not_found", apply_command_id: applyCommandId };
+          }
+          const authCtx = {
+            workspaceId,
+            ownerUserId: this.ownerUserId,
+            identity: this.identity,
+            getAuthorizedPeerHosts: () => this.getLiveAuthorizedHandoffPeerHosts(),
+            assertLiveAuthority: () => {
+              assertLiveHandoffAuthority?.();
+              this.assertLiveHandoffTicketFresh();
+            },
+          };
+          try {
+            assertBrokerThreadHandoffApplyReceiptAuthorized(authCtx, ack, {
+              workspaceId,
+              sourceDeviceId,
+              sourceDeviceGeneration,
+            });
+          } catch (err) {
+            if (err instanceof ThreadHandoffBrokerError) {
+              throw new HostBrokerError(err.code, err.message, err.httpStatus);
+            }
+            throw err;
+          }
+          return {
+            ok: true,
+            status: "completed",
+            apply_command_id: applyCommandId,
+            handoff_id: ackHandoffId,
+            thread_id: typeof ack.thread_id === "string" ? ack.thread_id : null,
+            project_id: typeof ack.project_id === "string" ? ack.project_id : null,
+            worktree_path: typeof ack.worktree_path === "string" ? ack.worktree_path : null,
+            branch: typeof ack.branch === "string" ? ack.branch : null,
+            tip: typeof ack.tip === "string" ? ack.tip : null,
+            launch_auth_token:
+              typeof ack.launch_auth_token === "string" ? ack.launch_auth_token : null,
+            launch_auth_expires_at:
+              typeof ack.launch_auth_expires_at === "string" ? ack.launch_auth_expires_at : null,
+          };
+        }
+        if (receipt.status === "failed") {
+          return {
+            ok: true,
+            status: "failed",
+            apply_command_id: applyCommandId,
+            code: receipt.code,
+            message: receipt.message,
+          };
+        }
+        return {
+          ok: true,
+          status: receipt.status,
+          apply_command_id: applyCommandId,
+        };
+      }
+
       case "thread.handoff.pack":
       case "thread.handoff.apply": {
         this.assertDeviceScopedEnvelope(envelope, bindingContext, envelope.command_kind);
@@ -8464,9 +8634,97 @@ export class HostBroker {
           },
         };
         try {
-          return envelope.command_kind === "thread.handoff.pack"
-            ? await handleBrokerThreadHandoffPack(handoffCtx, payload)
-            : await handleBrokerThreadHandoffApply(handoffCtx, payload);
+          if (envelope.command_kind === "thread.handoff.pack") {
+            return await handleBrokerThreadHandoffPack(handoffCtx, payload);
+          }
+          const canMintLaunchAuth = Boolean(localWorkspace) || this.policy.allow_remote_launch;
+          let reservedInFlightSlot = false;
+          if (canMintLaunchAuth) {
+            try {
+              this.replayStore.assertLaunchAuthorizationCapacity(this.inFlightHandoffLaunchAuths);
+            } catch (err) {
+              if (err instanceof Error && err.message === "launch_auth_capacity_exceeded") {
+                throw new HostBrokerError(
+                  "launch_auth_capacity_exceeded",
+                  "Host has reached the maximum number of unresolved bind reservations; recover or clean up pending binds before moving threads.",
+                  503,
+                );
+              }
+              throw err;
+            }
+            this.inFlightHandoffLaunchAuths += 1;
+            reservedInFlightSlot = true;
+          }
+          try {
+            const applied = await handleBrokerThreadHandoffApply(handoffCtx, payload);
+            const appliedThreadId =
+              typeof applied.thread_id === "string" && applied.thread_id.trim().length > 0
+                ? applied.thread_id.trim()
+                : "";
+            let launchAuthToken: string | undefined;
+            let launchAuthExpiresAt: string | undefined;
+            let launchAuthError: string | undefined;
+            if (appliedThreadId && canMintLaunchAuth) {
+              const createdAtMs = this.nowMs();
+              const expiresAtMs = createdAtMs + LAUNCH_AUTH_TTL_MS;
+              const candidateToken = randomBytes(32).toString("hex");
+              const candidateExpiresAt = new Date(expiresAtMs).toISOString();
+              const appliedProjectId = typeof applied.project_id === "string" ? applied.project_id.trim() : "";
+              const appliedProvider =
+                typeof applied.provider === "string" && applied.provider.trim().length > 0
+                  ? applied.provider.trim()
+                  : (this.policy.allowed_providers[0] ?? "");
+              const appliedCwd =
+                typeof applied.canonical_cwd === "string" && applied.canonical_cwd.trim().length > 0
+                  ? applied.canonical_cwd.trim()
+                  : (typeof applied.worktree_path === "string" ? applied.worktree_path.trim() : "");
+              const appliedMode: RuntimeMode = isRuntimeMode(applied.effective_runtime_mode)
+                ? applied.effective_runtime_mode
+                : this.policy.max_runtime_mode;
+              const hasWorktree =
+                typeof applied.worktree_path === "string" && applied.worktree_path.trim().length > 0;
+              handoffCtx.assertLiveAuthority();
+              try {
+                this.replayStore.recordLaunchAuthorization({
+                  launchToken: candidateToken,
+                  threadId: appliedThreadId,
+                  ownerKeyId: envelope.key_id,
+                  deviceGeneration: this.identity.deviceGeneration,
+                  launchCommandId: envelope.command_id,
+                  projectId: appliedProjectId,
+                  provider: appliedProvider,
+                  canonicalCwd: appliedCwd,
+                  workspaceStrategyType: hasWorktree ? "worktree" : "root",
+                  verifiedRepoPaths: [],
+                  ownerRuntimeMode: appliedMode,
+                  createdAtMs,
+                  expiresAtMs,
+                });
+                launchAuthToken = candidateToken;
+                launchAuthExpiresAt = candidateExpiresAt;
+              } catch (err) {
+                if (err instanceof Error && err.message === "launch_auth_capacity_exceeded") {
+                  // A concurrent reservation saturated capacity after import already succeeded:
+                  // preserve the completed import receipt under envelope.command_id without
+                  // issuing a launch token so the client will not mutate cloud state.
+                  launchAuthError = "launch_auth_capacity_exceeded";
+                } else {
+                  throw err;
+                }
+              }
+            }
+            return {
+              ...applied,
+              ...(launchAuthToken
+                ? { launch_auth_token: launchAuthToken, launch_auth_expires_at: launchAuthExpiresAt }
+                : {}),
+              ...(launchAuthError ? { launch_auth_error: launchAuthError } : {}),
+            };
+          } finally {
+            if (reservedInFlightSlot) {
+              this.inFlightHandoffLaunchAuths = Math.max(0, this.inFlightHandoffLaunchAuths - 1);
+            }
+          }
         } catch (err) {
           if (err instanceof ThreadHandoffBrokerError) {
             throw new HostBrokerError(err.code, err.message, err.httpStatus);

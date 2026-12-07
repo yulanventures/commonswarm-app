@@ -11,6 +11,7 @@ import {
   type ControlKeyStore,
   type OwnerControlKeyMetadata,
   type PinnedHostIdentity,
+  type RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
 import type {
   McpConnectorView,
@@ -37,6 +38,21 @@ export interface DesktopLocalHostStatusSnapshot {
   readonly identityPubEd25519?: string | null;
   readonly identitySasFingerprint?: string | null;
   readonly approvedControlKeyIds?: readonly string[];
+  readonly maxRuntimeMode?: RuntimeMode | null;
+}
+
+export interface ConfigureLocalHostRuntimeLimitResult {
+  readonly changed: boolean;
+  readonly previousMaxRuntimeMode: RuntimeMode;
+  readonly maxRuntimeMode: RuntimeMode;
+}
+
+export function isRuntimeModePolicyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { readonly code?: unknown }).code;
+  if (code === "runtime_mode_exceeds_policy") return true;
+  const message = (err as { readonly message?: unknown }).message;
+  return typeof message === "string" && /this host allows up to/i.test(message);
 }
 
 export interface DetectedLocalProviderInfo {
@@ -86,6 +102,7 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
   getLocalHostStatus(input?: {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
+  configureLocalHostRuntimeLimit?(): Promise<DesktopOnboardingIpcResult<ConfigureLocalHostRuntimeLimitResult>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatusSnapshot) => void): () => void;
   enableLocalProvider?(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopOnboardingIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<

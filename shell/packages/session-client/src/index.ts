@@ -12,4 +12,5 @@ export * from "./host-thread-drafts.ts";
 export * from "./agent-thread-store.ts";
 export * from "./host-device-shell-store.ts";
 export * from "./remote-agent-launch.ts";
+export * from "./agent-move-journal.ts";
 export * from "./workspace-status-store.ts";

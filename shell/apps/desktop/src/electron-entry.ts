@@ -207,6 +207,11 @@ interface DynamicElectronModule {
   BrowserWindow: new (options: {
     width: number;
     height: number;
+    minWidth?: number;
+    minHeight?: number;
+    backgroundColor?: string;
+    titleBarStyle?: "hiddenInset";
+    trafficLightPosition?: { readonly x: number; readonly y: number };
     webPreferences: unknown;
   }) => ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]> & {
     contentView?: {

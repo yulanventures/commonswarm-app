@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import type { ShellAuthProvider } from "../../../../packages/contracts/src/index.ts";
 import { Button, TooltipProvider } from "../kit/index.ts";
+import { useDesktopChrome } from "./desktop-chrome.ts";
 import { GitHubMark, GoogleMark, SwarmTile } from "./marks.tsx";
 import { RailVersionUpdates } from "./RailVersionUpdates.tsx";
 
@@ -25,6 +26,7 @@ export function AuthScreen({
   desktopOAuthPending = null,
   onSubmitManualCallback,
 }: AuthScreenProps) {
+  const desktopChrome = useDesktopChrome();
   const [manualCallbackUrl, setManualCallbackUrl] = useState("");
   const [submittingManual, setSubmittingManual] = useState(false);
 
@@ -46,20 +48,42 @@ export function AuthScreen({
   return (
     <TooltipProvider>
       <div data-slot="auth-screen" className="flex h-svh min-h-0 bg-ground">
-        <div className="hidden w-rail shrink-0 flex-col items-center justify-between border-hairline border-r bg-sidebar pt-2.5 pb-1 md:flex">
-          <div aria-hidden="true">
-            <SwarmTile />
+        {desktopChrome.active ? (
+          <div className="hidden w-sidebar shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
+            <header
+              data-slot="desktop-sidebar-header"
+              className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-3"
+            >
+              <span className="truncate font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
+            </header>
+            <div className="flex min-h-0 flex-1">
+              <div className="flex w-rail shrink-0 flex-col items-center justify-between border-hairline border-r pt-2.5 pb-1">
+                <div aria-hidden="true">
+                  <SwarmTile />
+                </div>
+                <RailVersionUpdates />
+              </div>
+              <div aria-hidden="true" className="flex min-w-0 flex-1 flex-col" />
+            </div>
           </div>
-          <RailVersionUpdates />
-        </div>
-      <div aria-hidden="true" className="hidden w-nav shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
-        <div className="flex h-header items-center border-hairline border-b pl-4">
-          <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
-        </div>
-      </div>
+        ) : (
+          <>
+            <div className="hidden w-rail shrink-0 flex-col items-center justify-between border-hairline border-r bg-sidebar pt-2.5 pb-1 md:flex">
+              <div aria-hidden="true">
+                <SwarmTile />
+              </div>
+              <RailVersionUpdates />
+            </div>
+            <div aria-hidden="true" className="hidden w-nav shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
+              <div className="flex h-header items-center border-hairline border-b pl-4">
+                <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
+              </div>
+            </div>
+          </>
+        )}
 
       <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header">
+        <header data-slot="stage-header" className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header">
           <SwarmTile className="size-7 rounded-row md:hidden [&>svg]:size-[18px]" />
           <span className="font-semibold text-ink text-lg tracking-tight md:hidden">CommonSwarm</span>
         </header>
@@ -130,9 +154,14 @@ export function AuthScreen({
 
 /** Full-frame notice for states where the shell cannot start (framed, unconfigured). */
 export function SystemNotice({ message }: { readonly message: string }) {
+  const desktopChrome = useDesktopChrome();
   return (
     <div data-slot="system-notice" className="flex h-svh min-h-0 flex-col bg-ground">
-      <header className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header">
+      <header
+        data-slot="stage-header"
+        data-sidebar-collapsed={desktopChrome.active ? "true" : undefined}
+        className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header"
+      >
         <SwarmTile className="size-7 rounded-row [&>svg]:size-[18px]" />
         <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
       </header>

@@ -2704,6 +2704,7 @@ export class HostDeviceShellStore {
    * and decrypts with its own private X25519 key (which never leaves Target Host).
    */
   async applyThreadHandoff(opts: {
+    readonly commandId?: string;
     readonly envelope: Readonly<Record<string, unknown>>;
     readonly projectId?: string | null;
     readonly cwd?: string;
@@ -2712,20 +2713,27 @@ export class HostDeviceShellStore {
   }): Promise<{
     readonly handoffId: string;
     readonly threadId: string;
+    readonly projectId: string | null;
+    readonly launchAuthToken: string | null;
+    readonly launchAuthExpiresAt: string | null;
     readonly worktreePath: string | null;
     readonly branch: string | null;
     readonly tip: string | null;
     readonly ack: CommandAckResult;
   }> {
     this.assertPinnedCurrent();
-    const ack = await this.sendSignedDeviceCommand("thread.handoff.apply", {
-      workspace_id: this.expectedWorkspaceId,
-      envelope: opts.envelope,
-      ...(opts.projectId ? { project_id: opts.projectId } : {}),
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      ...(opts.provider ? { provider: opts.provider } : {}),
-      ...(opts.runtimeMode ? { runtime_mode: opts.runtimeMode } : {}),
-    });
+    const ack = await this.sendSignedDeviceCommand(
+      "thread.handoff.apply",
+      {
+        workspace_id: this.expectedWorkspaceId,
+        envelope: opts.envelope,
+        ...(opts.projectId ? { project_id: opts.projectId } : {}),
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.provider ? { provider: opts.provider } : {}),
+        ...(opts.runtimeMode ? { runtime_mode: opts.runtimeMode } : {}),
+      },
+      { ...(opts.commandId ? { commandId: opts.commandId } : {}) },
+    );
     const threadId = typeof ack.ack.thread_id === "string" ? ack.ack.thread_id.trim() : "";
     if (!threadId) {
       throw new SessionClientError("command_rejected", "Target host did not return the continued thread ID.", 502);
@@ -2733,11 +2741,93 @@ export class HostDeviceShellStore {
     return {
       handoffId: typeof ack.ack.handoff_id === "string" ? ack.ack.handoff_id : "",
       threadId,
+      projectId: typeof ack.ack.project_id === "string" && ack.ack.project_id.trim().length > 0
+        ? ack.ack.project_id.trim()
+        : (opts.projectId?.trim() || null),
+      launchAuthToken: typeof ack.ack.launch_auth_token === "string" && ack.ack.launch_auth_token.trim().length > 0
+        ? ack.ack.launch_auth_token.trim()
+        : null,
+      launchAuthExpiresAt: typeof ack.ack.launch_auth_expires_at === "string" && ack.ack.launch_auth_expires_at.trim().length > 0
+        ? ack.ack.launch_auth_expires_at.trim()
+        : null,
       worktreePath: typeof ack.ack.worktree_path === "string" ? ack.ack.worktree_path : null,
       branch: typeof ack.ack.branch === "string" ? ack.ack.branch : null,
       tip: typeof ack.ack.tip === "string" ? ack.ack.tip : null,
       ack,
     };
+  }
+
+  /**
+   * Read-only owner-signed lookup of a prior `thread.handoff.apply` command receipt on this host,
+   * used to reconcile lost apply replies across renderer restarts without triggering a second import.
+   */
+  async getThreadHandoffApplyStatus(opts: {
+    readonly applyCommandId: string;
+    readonly handoffId: string;
+    readonly sourceDeviceId: string;
+    readonly sourceDeviceGeneration: number;
+  }): Promise<
+    | { readonly status: "not_found" | "in_flight" | "ambiguous" }
+    | { readonly status: "failed"; readonly code: string; readonly message: string }
+    | {
+        readonly status: "completed";
+        readonly handoffId: string;
+        readonly threadId: string;
+        readonly projectId: string | null;
+        readonly launchAuthToken: string | null;
+        readonly launchAuthExpiresAt: string | null;
+        readonly worktreePath: string | null;
+        readonly branch: string | null;
+        readonly tip: string | null;
+      }
+  > {
+    this.assertPinnedCurrent();
+    const ack = await this.sendSignedDeviceCommand("thread.handoff.status", {
+      workspace_id: this.expectedWorkspaceId,
+      apply_command_id: opts.applyCommandId,
+      handoff_id: opts.handoffId,
+      source_device_id: opts.sourceDeviceId,
+      source_device_generation: opts.sourceDeviceGeneration,
+    });
+    const status = typeof ack.ack.status === "string" ? ack.ack.status.trim() : "ambiguous";
+    if (status === "completed") {
+      const threadId = typeof ack.ack.thread_id === "string" ? ack.ack.thread_id.trim() : "";
+      if (!threadId) {
+        return { status: "ambiguous" };
+      }
+      return {
+        status: "completed",
+        handoffId: typeof ack.ack.handoff_id === "string" ? ack.ack.handoff_id : opts.handoffId,
+        threadId,
+        projectId:
+          typeof ack.ack.project_id === "string" && ack.ack.project_id.trim().length > 0
+            ? ack.ack.project_id.trim()
+            : null,
+        launchAuthToken:
+          typeof ack.ack.launch_auth_token === "string" && ack.ack.launch_auth_token.trim().length > 0
+            ? ack.ack.launch_auth_token.trim()
+            : null,
+        launchAuthExpiresAt:
+          typeof ack.ack.launch_auth_expires_at === "string" &&
+          ack.ack.launch_auth_expires_at.trim().length > 0
+            ? ack.ack.launch_auth_expires_at.trim()
+            : null,
+        worktreePath: typeof ack.ack.worktree_path === "string" ? ack.ack.worktree_path : null,
+        branch: typeof ack.ack.branch === "string" ? ack.ack.branch : null,
+        tip: typeof ack.ack.tip === "string" ? ack.ack.tip : null,
+      };
+    }
+    if (status === "failed") {
+      return {
+        status: "failed",
+        code: typeof ack.ack.code === "string" ? ack.ack.code : "command_failed",
+        message: typeof ack.ack.message === "string" ? ack.ack.message : "Previous handoff apply failed.",
+      };
+    }
+    if (status === "not_found" || status === "in_flight") {
+      return { status };
+    }
+    return { status: "ambiguous" };
   }
 
   dispose(): void {

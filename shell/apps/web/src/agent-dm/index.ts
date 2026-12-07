@@ -1,19 +1,42 @@
 export { AgentThreadView, type AgentThreadViewProps } from "./AgentThreadView.tsx";
+export { AgentHostBadge, type AgentHostBadgeProps } from "./AgentHostBadge.tsx";
+export {
+  PendingAgentMoveBanner,
+  type PendingAgentMoveBannerProps,
+} from "./PendingAgentMoveBanner.tsx";
+export {
+  createAppAgentMoveService,
+  type AppAgentMoveCommandPort,
+  type AppAgentMoveService,
+  type CreateAppAgentMoveServiceInput,
+} from "./app-agent-move.ts";
 export { ThreadHandoffDialog, type ThreadHandoffDialogProps } from "./ThreadHandoffDialog.tsx";
 export { ThreadHandoffBanner, type ThreadHandoffBannerProps } from "./ThreadHandoffBanner.tsx";
 export {
   createThreadHandoffId,
+  resolveAgentHostLocation,
   selectHandoffTargetHosts,
+  type AgentHostLocation,
   type HandoffProjectChoice,
   type HandoffTargetHostOption,
   type SelectHandoffTargetHostsInput,
   type ThreadHandoffCompletion,
+  type ThreadHandoffRebindRequest,
+  type ThreadHandoffReboundBinding,
   type ThreadHandoffStartRequest,
 } from "./thread-handoff-model.ts";
 export {
+  cleanupAbandonedAgentMove,
   executeClientThreadHandoffOverRelay,
+  reconcilePendingAgentMove,
+  type AgentMoveJournalConfig,
+  type CleanupAbandonedAgentMoveInput,
+  type CleanupAbandonedAgentMoveResult,
   type ExecuteClientThreadHandoffOverRelayInput,
   type HandoffShellPort,
+  type MoveCloudAgentBindingInput,
+  type ReconcilePendingAgentMoveInput,
+  type UnbindCloudAgentBindingInput,
 } from "./thread-handoff-coordinator.ts";
 export { AgentComposer, type AgentComposerProps, type StagedOwnerDmImage } from "./AgentComposer.tsx";
 export { DiffViewer, type DiffViewerProps } from "./DiffViewer.tsx";

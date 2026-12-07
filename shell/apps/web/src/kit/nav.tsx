@@ -118,11 +118,12 @@ export interface NavRowProps extends Omit<ComponentProps<typeof SidebarMenuButto
   /** Unread rows carry ink weight so they stand out from read rows without a colour change. */
   readonly unread?: boolean;
   readonly leading?: ReactNode;
+  readonly subtitle?: ReactNode;
   readonly trailing?: ReactNode;
   readonly children: ReactNode;
 }
 
-export function NavRow({ active = false, unread = false, leading, trailing, className, children, ...props }: NavRowProps) {
+export function NavRow({ active = false, unread = false, leading, subtitle, trailing, className, children, ...props }: NavRowProps) {
   const glide = use(GlideContext);
   const rowRef = useRef<HTMLButtonElement>(null);
 
@@ -141,8 +142,9 @@ export function NavRow({ active = false, unread = false, leading, trailing, clas
         data-nav-row=""
         data-unread={unread || undefined}
         className={cn(
-          "relative z-1 h-row-md gap-2 rounded-row px-2 font-normal text-ink-secondary text-row",
-          "pointer-coarse:h-row-xl",
+          "relative z-1 gap-2 rounded-row px-2 font-normal text-ink-secondary text-row",
+          subtitle ? "h-auto min-h-row-md py-1" : "h-row-md",
+          "pointer-coarse:min-h-row-xl",
           "hover:bg-subtle hover:text-ink-strong active:bg-active",
           "data-[active=true]:bg-transparent data-[active=true]:font-medium data-[active=true]:text-ink",
           "data-[unread=true]:font-semibold data-[unread=true]:text-ink",
@@ -155,7 +157,14 @@ export function NavRow({ active = false, unread = false, leading, trailing, clas
             {leading}
           </span>
         ) : null}
-        <span className="min-w-0 flex-1 truncate">{children}</span>
+        {subtitle ? (
+          <span className="flex min-w-0 flex-1 flex-col leading-tight">
+            <span className="truncate">{children}</span>
+            {subtitle}
+          </span>
+        ) : (
+          <span className="min-w-0 flex-1 truncate">{children}</span>
+        )}
         {trailing}
       </SidebarMenuButton>
     </SidebarMenuItem>

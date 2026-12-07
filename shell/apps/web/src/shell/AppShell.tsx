@@ -1,4 +1,4 @@
-import { HashIcon, LockIcon } from "lucide-react";
+import { HashIcon, LockIcon, SearchIcon } from "lucide-react";
 import { useState, type CSSProperties, type ReactNode } from "react";
 import {
   computeWaitingCount,
@@ -10,6 +10,8 @@ import {
 import {
   AgentStatusInline,
   Avatar,
+  Button,
+  Kbd,
   Sidebar,
   SidebarInset,
   SidebarProvider,
@@ -17,8 +19,10 @@ import {
   SidebarTrigger,
   TooltipProvider,
   readStoredWidth,
+  useSidebar,
 } from "../kit/index.ts";
 import { SECTION_TITLES, type ShellActions } from "./actions.ts";
+import { useDesktopChrome } from "./desktop-chrome.ts";
 import { NavColumn } from "./NavColumn.tsx";
 import { PhoneTabBar } from "./PhoneTabBar.tsx";
 import { WorkspaceRail } from "./WorkspaceRail.tsx";
@@ -36,10 +40,18 @@ export interface AppShellProps {
   readonly liveOverview?: WorkspaceOverview | null;
   /** Live agent status resolver for sidebar DM rows and DM stage header. */
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
+  /** Host computer location resolver for owned agents in sidebar DM rows. */
+  readonly agentHostFor?: (principalId: string) => {
+    readonly label: string;
+    readonly online: boolean;
+    readonly isLocalMac?: boolean;
+  } | null;
   /** Returns a click handler jumping straight to an agent's active live thread, or null. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
   /** Opens (or creates) a direct conversation/thread with any active workspace agent. */
   readonly onOpenDirectAgent?: (principalId: string) => void;
+  /** Prominent metadata chip shown right beside the stage title (e.g. owned agent host location). */
+  readonly stageMeta?: ReactNode;
   /** Controls at the right end of the stage header. */
   readonly channelLead?: ReactNode;
   readonly headerActions?: ReactNode;
@@ -101,12 +113,51 @@ function placeTitle(
   return { glyph: null, title: SECTION_TITLES.channels, agentStatus: null };
 }
 
+function AppStageHeader(props: {
+  readonly place: { readonly glyph: ReactNode; readonly title: string; readonly agentStatus: AgentStatusIndicator | null };
+  readonly stageMeta?: ReactNode;
+  readonly channelLead?: ReactNode;
+  readonly headerActions?: ReactNode;
+  readonly macosInset: boolean;
+}) {
+  const { place, stageMeta, channelLead, headerActions, macosInset } = props;
+  const { open, isMobile } = useSidebar();
+  const sidebarCollapsedOnDesktop = macosInset && !isMobile && !open;
+
+  return (
+    <header
+      data-slot="stage-header"
+      data-sidebar-collapsed={sidebarCollapsedOnDesktop ? "true" : undefined}
+      className="flex h-header shrink-0 items-center gap-2 border-hairline border-b px-3 md:px-pad-header"
+    >
+      <SidebarTrigger
+        className={sidebarCollapsedOnDesktop ? "-ml-1 text-ink-secondary" : "-ml-1 text-ink-secondary md:hidden"}
+        aria-label="Open navigation"
+      />
+      {/* Focusable from code, so a page can move focus here when the control that had it is gone. */}
+      <h2 tabIndex={-1} data-stage-title="" className="flex min-w-0 items-center gap-2 font-semibold text-ink text-lg tracking-tight md:text-sm">
+        {place.glyph}
+        <span className="truncate">{place.title}</span>
+        <AgentStatusInline status={place.agentStatus} />
+      </h2>
+      {stageMeta}
+      {channelLead}
+      {headerActions ? (
+        <div data-slot="stage-header-actions" className="ml-auto flex items-center gap-1.5">
+          {headerActions}
+        </div>
+      ) : null}
+    </header>
+  );
+}
+
 /**
  * App frame: workspace rail and navigation column inside one upstream sidebar, then the stage.
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentStatusActionFor, onOpenDirectAgent, channelLead, headerActions, aside, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentStatusActionFor, onOpenDirectAgent, stageMeta, channelLead, headerActions, aside, children }: AppShellProps) {
+  const desktopChrome = useDesktopChrome();
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
     const stored = readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_RESIZE);
@@ -148,6 +199,21 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
           collapsible="offcanvas"
           resizable={SIDEBAR_RESIZE}
         >
+          {desktopChrome.active ? (
+            <header
+              data-slot="desktop-sidebar-header"
+              className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-3"
+            >
+              <SidebarTrigger className="shrink-0 text-ink-secondary" aria-label="Toggle sidebar" />
+              <h1 className="min-w-0 flex-1 truncate font-semibold text-ink text-sm tracking-tight">
+                {workspace?.name ?? "CommonSwarm"}
+              </h1>
+              <Button tone="quiet" size="xs" aria-label="Search" onClick={actions.openPalette} className="shrink-0 gap-1.5 px-1.5">
+                <SearchIcon />
+                <Kbd>⌘K</Kbd>
+              </Button>
+            </header>
+          ) : null}
           <div className="flex min-h-0 flex-1">
             <WorkspaceRail
               workspaces={state.workspaces}
@@ -158,6 +224,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
             />
             <NavColumn
               workspaceName={workspace?.name ?? "CommonSwarm"}
+              hideHeader={desktopChrome.active}
               section={state.section}
               channels={state.channels}
               conversations={state.conversations}
@@ -169,6 +236,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               // A count is shown only while overview or Stage 2 live beacons are fresh.
               workingAgentCount={liveWorkingAgents}
               {...(agentStatusFor ? { agentStatusFor } : {})}
+              {...(agentHostFor ? { agentHostFor } : {})}
               {...(agentStatusActionFor ? { agentStatusActionFor } : {})}
               {...(onOpenDirectAgent ? { onOpenDirectAgent } : {})}
               connectionStatus={state.connectionStatus}
@@ -179,20 +247,13 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
         </Sidebar>
 
         <SidebarInset className="h-svh min-h-0">
-          <header
-            data-slot="stage-header"
-            className="flex h-header shrink-0 items-center gap-2 border-hairline border-b px-3 md:px-pad-header"
-          >
-            <SidebarTrigger className="-ml-1 text-ink-secondary md:hidden" aria-label="Open navigation" />
-            {/* Focusable from code, so a page can move focus here when the control that had it is gone. */}
-            <h2 tabIndex={-1} data-stage-title="" className="flex min-w-0 items-center gap-2 font-semibold text-ink text-lg tracking-tight md:text-sm">
-              {place.glyph}
-              <span className="truncate">{place.title}</span>
-              <AgentStatusInline status={place.agentStatus} />
-            </h2>
-            {channelLead}
-            {headerActions ? <div className="ml-auto flex items-center gap-1.5">{headerActions}</div> : null}
-          </header>
+          <AppStageHeader
+            place={place}
+            stageMeta={stageMeta}
+            channelLead={channelLead}
+            headerActions={headerActions}
+            macosInset={desktopChrome.active}
+          />
 
           <div className="relative flex min-h-0 min-w-0 flex-1">
             <div data-slot="stage-body" className="cs-legacy flex min-h-0 min-w-0 flex-1 flex-col">

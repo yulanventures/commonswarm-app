@@ -568,6 +568,48 @@ export class HouseholdRefusedError extends Error {
   }
 }
 
+export const WORKSPACE_NAME_MAX_LENGTH = 80;
+
+export function normalizeWorkspaceNameInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Enter a workspace name.");
+  }
+  if (trimmed.length > WORKSPACE_NAME_MAX_LENGTH) {
+    throw new Error(`Workspace name must be ${WORKSPACE_NAME_MAX_LENGTH} characters or fewer.`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error("Workspace name contains invalid control characters.");
+  }
+  return trimmed;
+}
+
+export function canRenameWorkspace(workspace: Pick<WorkspaceSummary, "role">): boolean {
+  return workspace.role === "owner" || workspace.role === "admin";
+}
+
+export function canArchiveWorkspace(workspace: Pick<WorkspaceSummary, "role">): boolean {
+  return workspace.role === "owner";
+}
+
+export function resolveNextWorkspaceAfterArchive(
+  workspaces: readonly WorkspaceSummary[],
+  archivedWorkspaceId: string,
+  previousWorkspaceId: string | null,
+): string | null {
+  const remaining = workspaces.filter(
+    (workspace) => !workspace.archivedAt && workspace.workspaceId !== archivedWorkspaceId,
+  );
+  if (
+    previousWorkspaceId &&
+    previousWorkspaceId !== archivedWorkspaceId &&
+    remaining.some((workspace) => workspace.workspaceId === previousWorkspaceId)
+  ) {
+    return previousWorkspaceId;
+  }
+  return remaining[0]?.workspaceId ?? null;
+}
+
 function workspacesFrom(res: Record<string, unknown>): WorkspaceSummary[] {
   return asArray(res.workspaces ?? res.items)
     .map((w): WorkspaceSummary | null => {
@@ -916,7 +958,11 @@ export class WorkspaceController {
     try {
       const wsRes = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" }, signal);
       if (!pinned.isCurrent()) return;
-      this.patch({ workspaces: workspacesFrom(wsRes), loading: false, authRecoveryRequired: false });
+      this.patch({
+        workspaces: workspacesFrom(wsRes).filter((workspace) => !workspace.archivedAt),
+        loading: false,
+        authRecoveryRequired: false,
+      });
     } catch (error) {
       this.handleError(error, pinned);
     }
@@ -934,7 +980,7 @@ export class WorkspaceController {
     try {
       const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" });
       if (this.state.activeAccount?.loginId !== login) return;
-      this.patch({ workspaces: workspacesFrom(res) });
+      this.patch({ workspaces: workspacesFrom(res).filter((workspace) => !workspace.archivedAt) });
     } catch (error) {
       this.handleBackgroundError(error, pinned, this.state.activeWorkspaceId);
     }
@@ -2174,6 +2220,197 @@ export class WorkspaceController {
     const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
     this.patch({ channels: this.preserveChannelMetadata(channels), conversations });
     return channels.find((channel) => channel.slug === slug) ?? null;
+  }
+
+  /**
+   * Renames a workspace via `rename_workspace` (Owner/Admin) under strict active-workspace
+   * fencing, refreshes the workspace list, and restores the user's prior workspace if a
+   * non-active tile was renamed.
+   */
+  async renameWorkspace(
+    workspaceId: string,
+    rawName: string,
+    options: { readonly expectedLoginId?: string | null } = {},
+  ): Promise<WorkspaceSummary | null> {
+    const trimmed = normalizeWorkspaceNameInput(rawName);
+    const activeAccount = this.state.activeAccount;
+    if (!activeAccount) {
+      throw new Error("Sign in first.");
+    }
+    if (options.expectedLoginId && activeAccount.loginId !== options.expectedLoginId) {
+      throw new StaleContextError("Account changed before renaming workspace.");
+    }
+    const target = this.state.workspaces.find((workspace) => workspace.workspaceId === workspaceId) ?? null;
+    if (!target || target.archivedAt) {
+      throw new Error("Workspace is no longer available.");
+    }
+    if (!canRenameWorkspace(target)) {
+      throw new Error("Only workspace owners and admins can rename this workspace.");
+    }
+
+    const previousWorkspaceId = this.state.activeWorkspaceId;
+    const previousSection = this.state.section;
+    const previousFeed = this.state.activeFeed;
+    const switchedForCommand = previousWorkspaceId !== workspaceId;
+    if (switchedForCommand) {
+      this.accounts.setActiveWorkspace(workspaceId);
+    }
+    const pinned = this.requirePinned(workspaceId);
+
+    try {
+      await this.connection.command<Record<string, unknown>>(pinned, {
+        commandId: this.generateId(),
+        workspaceId,
+        command: { kind: "rename_workspace", name: trimmed },
+      });
+    } catch (error) {
+      if (switchedForCommand && previousWorkspaceId && pinned.isCurrent(workspaceId)) {
+        void this.selectWorkspace(previousWorkspaceId, {
+          preferredSection: previousSection,
+          preferredFeed: previousFeed,
+        });
+      }
+      throw error;
+    }
+
+    if (!pinned.isCurrent(workspaceId)) return null;
+
+    let nextWorkspaces: WorkspaceSummary[];
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" });
+      if (!pinned.isCurrent(workspaceId)) return null;
+      nextWorkspaces = workspacesFrom(res).filter((workspace) => !workspace.archivedAt);
+    } catch {
+      if (!pinned.isCurrent(workspaceId)) return null;
+      nextWorkspaces = this.state.workspaces.map((workspace) =>
+        workspace.workspaceId === workspaceId ? { ...workspace, name: trimmed } : workspace,
+      );
+    }
+
+    this.patch({ workspaces: nextWorkspaces });
+    const updated = nextWorkspaces.find((workspace) => workspace.workspaceId === workspaceId) ?? null;
+
+    if (switchedForCommand) {
+      if (
+        previousWorkspaceId &&
+        nextWorkspaces.some((workspace) => workspace.workspaceId === previousWorkspaceId)
+      ) {
+        await this.selectWorkspace(previousWorkspaceId, {
+          preferredSection: previousSection,
+          preferredFeed: previousFeed,
+        });
+      } else if (nextWorkspaces.some((workspace) => workspace.workspaceId === workspaceId)) {
+        await this.selectWorkspace(workspaceId);
+      }
+    }
+
+    return updated;
+  }
+
+  /**
+   * Archives (closes) a workspace via `archive_workspace` (Owner-only) under strict
+   * active-workspace fencing, removes it from the workspace list, and switches cleanly to
+   * a remaining workspace (or clears the active workspace when closing the last one).
+   */
+  async archiveWorkspace(
+    workspaceId: string,
+    options: { readonly expectedLoginId?: string | null } = {},
+  ): Promise<{
+    readonly archivedWorkspaceId: string;
+    readonly nextWorkspaceId: string | null;
+    readonly loginId: string;
+    readonly destinationViewGeneration: number | null;
+  } | null> {
+    const activeAccount = this.state.activeAccount;
+    if (!activeAccount) {
+      throw new Error("Sign in first.");
+    }
+    if (options.expectedLoginId && activeAccount.loginId !== options.expectedLoginId) {
+      throw new StaleContextError("Account changed before closing workspace.");
+    }
+    const target = this.state.workspaces.find((workspace) => workspace.workspaceId === workspaceId) ?? null;
+    if (!target || target.archivedAt) {
+      throw new Error("Workspace is no longer available.");
+    }
+    if (!canArchiveWorkspace(target)) {
+      throw new Error("Only a workspace owner can close this workspace.");
+    }
+
+    const previousWorkspaceId = this.state.activeWorkspaceId;
+    const previousSection = this.state.section;
+    const previousFeed = this.state.activeFeed;
+    const switchedForCommand = previousWorkspaceId !== workspaceId;
+    if (switchedForCommand) {
+      this.accounts.setActiveWorkspace(workspaceId);
+    }
+    const pinned = this.requirePinned(workspaceId);
+
+    try {
+      await this.connection.command<Record<string, unknown>>(pinned, {
+        commandId: this.generateId(),
+        workspaceId,
+        command: { kind: "archive_workspace" },
+      });
+    } catch (error) {
+      if (switchedForCommand && previousWorkspaceId && pinned.isCurrent(workspaceId)) {
+        void this.selectWorkspace(previousWorkspaceId, {
+          preferredSection: previousSection,
+          preferredFeed: previousFeed,
+        });
+      }
+      throw error;
+    }
+
+    if (!pinned.isCurrent(workspaceId)) return null;
+
+    let remaining: WorkspaceSummary[];
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" });
+      if (!pinned.isCurrent(workspaceId)) return null;
+      remaining = workspacesFrom(res).filter(
+        (workspace) => !workspace.archivedAt && workspace.workspaceId !== workspaceId,
+      );
+    } catch {
+      if (!pinned.isCurrent(workspaceId)) return null;
+      remaining = this.state.workspaces.filter(
+        (workspace) => !workspace.archivedAt && workspace.workspaceId !== workspaceId,
+      );
+    }
+
+    const nextWorkspaceId = resolveNextWorkspaceAfterArchive(remaining, workspaceId, previousWorkspaceId);
+    this.patch({ workspaces: remaining });
+
+    if (nextWorkspaceId) {
+      const selectPromise = this.selectWorkspace(
+        nextWorkspaceId,
+        nextWorkspaceId === previousWorkspaceId
+          ? { preferredSection: previousSection, preferredFeed: previousFeed }
+          : {},
+      );
+      const destinationPinned = this.accounts.pinContext();
+      await selectPromise;
+      if (!destinationPinned || !destinationPinned.isCurrent(nextWorkspaceId)) {
+        return null;
+      }
+      return {
+        archivedWorkspaceId: workspaceId,
+        nextWorkspaceId,
+        loginId: destinationPinned.loginId,
+        destinationViewGeneration: destinationPinned.viewGeneration,
+      };
+    }
+
+    this.accounts.setActiveWorkspace(null);
+    const clearedPinned = this.accounts.pinContext();
+    if (!clearedPinned || clearedPinned.loginId !== pinned.loginId || !clearedPinned.isCurrent(null)) {
+      return null;
+    }
+    return {
+      archivedWorkspaceId: workspaceId,
+      nextWorkspaceId: null,
+      loginId: clearedPinned.loginId,
+      destinationViewGeneration: clearedPinned.viewGeneration,
+    };
   }
 
   /**

@@ -26,10 +26,18 @@ export interface BuildDesktopMenuOptions {
   readonly onConfigureHostRuntimeLimit?: () => void;
 }
 
+export function resolveDesktopMenuAppName(appName?: string | null): string {
+  const trimmed = typeof appName === "string" ? appName.trim() : "";
+  if (!trimmed || trimmed === "Electron" || trimmed === "@commonswarm/shell-desktop") {
+    return "CommonSwarm";
+  }
+  return trimmed;
+}
+
 export function buildDesktopApplicationMenuTemplate(
   options: BuildDesktopMenuOptions,
 ): readonly DesktopMenuItemTemplate[] {
-  const appName = options.appName?.trim() || "CommonSwarm";
+  const appName = resolveDesktopMenuAppName(options.appName);
   const platform = options.platform ?? process.platform;
   const checkUpdatesItem: DesktopMenuItemTemplate = {
     label: "Check for Updates…",
