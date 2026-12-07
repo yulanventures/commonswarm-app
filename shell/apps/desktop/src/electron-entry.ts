@@ -17,7 +17,11 @@ import {
   type ValidatePublicShellConfigOptions,
 } from "../../../packages/contracts/src/index.ts";
 import { DESKTOP_APP_ORIGIN } from "./constants.ts";
+import { applyLinuxSecretStorageSwitch } from "./linux-secret-storage.ts";
+import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
 import { startDesktopApplication, type ElectronAppRuntimeLike } from "./main.ts";
+import type { PreviewGuestViewLike, PreviewGuestWebPreferences } from "./preview-panel.ts";
+import { DesktopPrefsStore } from "./safe-storage.ts";
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -196,14 +200,24 @@ export async function resolveAppProtocolAsset(input: {
 interface DynamicElectronModule {
   app: ElectronAppRuntimeLike["app"] & {
     whenReady(): Promise<void>;
+    commandLine?: {
+      appendSwitch(switchName: string, value?: string): void;
+    };
   };
   BrowserWindow: new (options: {
     width: number;
     height: number;
     webPreferences: unknown;
-  }) => ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]>;
+  }) => ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]> & {
+    contentView?: {
+      addChildView?(view: unknown): void;
+      removeChildView?(view: unknown): void;
+    };
+  };
+  WebContentsView?: new (options: { webPreferences: PreviewGuestWebPreferences }) => PreviewGuestViewLike;
   ipcMain: ElectronAppRuntimeLike["ipcMain"];
   safeStorage: ElectronAppRuntimeLike["safeStorage"];
+  systemPreferences?: ElectronSystemPreferencesPort;
   session: {
     defaultSession: ElectronAppRuntimeLike["session"];
   };
@@ -282,6 +296,24 @@ export async function launchElectronDesktop(options: {
     });
   const electronMod = await loadElectron();
 
+  // Select a protected Linux secret-storage backend before app.whenReady() so Chromium
+  // never degrades to basic_text on minimal or unrecognized desktop environments.
+  let savedLinuxPasswordStore: unknown;
+  try {
+    const earlyUserData = electronMod.app.getPath?.("userData");
+    if (earlyUserData) {
+      savedLinuxPasswordStore = new DesktopPrefsStore(join(earlyUserData, "commonswarm-shell-v1")).read().linuxPasswordStore;
+    }
+  } catch {
+    // Fall back to default "auto" Linux secret-storage resolution.
+  }
+  applyLinuxSecretStorageSwitch({
+    platform: process.platform,
+    env,
+    preference: savedLinuxPasswordStore,
+    appendSwitch: electronMod.app.commandLine?.appendSwitch?.bind(electronMod.app.commandLine),
+  });
+
   if (typeof electronMod.protocol?.registerSchemesAsPrivileged === "function") {
     try {
       electronMod.protocol.registerSchemesAsPrivileged([
@@ -320,6 +352,13 @@ export async function launchElectronDesktop(options: {
     });
   });
 
+  let activeMainWindow: ReturnType<DynamicElectronModule["BrowserWindow"]["prototype"]["constructor"]> & {
+    contentView?: {
+      addChildView?(view: unknown): void;
+      removeChildView?(view: unknown): void;
+    };
+  } | null = null;
+
   const runtime: ElectronAppRuntimeLike = {
     app: electronMod.app,
     ...(electronMod.Menu ? { menu: electronMod.Menu } : {}),
@@ -329,8 +368,39 @@ export async function launchElectronDesktop(options: {
     shell: electronMod.shell,
     dialog: electronMod.dialog,
     safeStorage: electronMod.safeStorage,
+    ...(electronMod.systemPreferences ? { systemPreferences: electronMod.systemPreferences } : {}),
+    ...(typeof electronMod.WebContentsView === "function"
+      ? {
+          createPreviewGuestView: ({ webPreferences }) => {
+            const view = new electronMod.WebContentsView!({ webPreferences });
+            const ownerWindow = activeMainWindow;
+            try {
+              ownerWindow?.contentView?.addChildView?.(view);
+            } catch {
+              // Best-effort attach on Electron runtimes without contentView.
+            }
+            const origDestroy = view.destroy?.bind(view);
+            return {
+              webContents: view.webContents,
+              setBounds: (bounds) => view.setBounds?.(bounds),
+              destroy: () => {
+                try {
+                  ownerWindow?.contentView?.removeChildView?.(view);
+                } catch {
+                  // Ignore if window already closed.
+                }
+                origDestroy?.();
+              },
+            };
+          },
+        }
+      : {}),
     session: electronMod.session.defaultSession,
-    createBrowserWindow: (opts) => new electronMod.BrowserWindow(opts),
+    createBrowserWindow: (opts) => {
+      const win = new electronMod.BrowserWindow(opts);
+      activeMainWindow = win;
+      return win;
+    },
   };
 
   const sameDirWorker = resolve(here, "embedded-host-worker.js");

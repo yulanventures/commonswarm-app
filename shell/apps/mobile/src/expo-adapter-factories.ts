@@ -267,20 +267,31 @@ export interface ExpoProductionHostDependencies {
   readonly secureStore: ExpoSecureStoreModuleLike;
   readonly webBrowser: ExpoWebBrowserModuleLike;
   readonly nativeControlKeyModule?: CommonSwarmControlKeyNativeModule | OptionalNativeModuleLoader | null;
+  /**
+   * Strictly dark/opt-in PQC Slice D/E1 app-owned 256-bit local vault v2 configuration.
+   * When omitted or `enabled !== true`, Mobile remains on legacy v1 SecureStore with zero
+   * behavior change.
+   */
+  readonly vaultV2?: MobileHostOptions["vaultV2"];
 }
 
 /**
  * Pure Expo-SDK-injected implementation of `createProductionMobileHost()` enforcing
  * `requireNativeKeyHandle: true` and wiring the fail-closed `NativeKeyHandleProvider`,
- * `MobileSecureStorePort`, `MobileWebBrowserPort`, production binding resolver, and Stage 2 beacons.
+ * `MobileSecureStorePort`, `MobileWebBrowserPort`, production binding resolver, Stage 2 beacons,
+ * and optional strictly dark opt-in `vaultV2` configuration.
  */
 export function createExpoProductionMobileHost(
   deps: ExpoProductionHostDependencies,
   overrides: Partial<MobileHostOptions> = {},
 ): MobileHost {
   const config = overrides.config ?? resolveExpoPublicConfig(deps.constants, deps.env ?? {}, overrides.configOptions);
+  const candidateVaultV2 = overrides.vaultV2 !== undefined ? overrides.vaultV2 : deps.vaultV2;
+  const resolvedVaultV2 = candidateVaultV2?.enabled === true ? candidateVaultV2 : undefined;
+  const { vaultV2: _ignoredVaultV2, ...restOverrides } = overrides;
   const host = new MobileHost({
-    ...overrides,
+    ...restOverrides,
+    ...(resolvedVaultV2 ? { vaultV2: resolvedVaultV2 } : {}),
     config,
     secureStore: overrides.secureStore ?? createExpoSecureStorePort(deps.secureStore),
     webBrowser: overrides.webBrowser ?? createExpoWebBrowserPort(deps.webBrowser),
@@ -305,4 +316,19 @@ export function createExpoProductionMobileHost(
     );
   }
   return host;
+}
+
+/**
+ * Production startup entrypoint for an Expo `MobileHost`. When dark opt-in `vaultV2` is
+ * enabled, initializes/migrates the v2 vault strictly BEFORE `host.initialize()` so any
+ * missing/weak handle or migration readback failure fails closed with the vault locked and
+ * legacy v1 entries preserved intact.
+ */
+export async function initializeExpoProductionMobileHost(
+  host: MobileHost,
+): Promise<Awaited<ReturnType<MobileHost["initialize"]>>> {
+  if (host.getVaultV2Status().enabled) {
+    await host.initializeVaultV2();
+  }
+  return await host.initialize();
 }

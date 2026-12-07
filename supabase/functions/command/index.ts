@@ -32,6 +32,7 @@ import {
   REGISTRATION_TOKEN_ALREADY_USED,
 } from "./registration-conflicts.ts";
 import { withDatabaseTls } from "../_shared/database-options.ts";
+import { getEdgePqDsa65Backend } from "../_shared/pq-dsa-backend.ts";
 import { H0_REGISTRATION_NAME_MAX, H0_REQUEST_ID_RE } from "../../../src/h0/verbs.ts";
 import {
   MEMORY_EXISTS_CONFLICT_MESSAGE,
@@ -17923,6 +17924,7 @@ async function handleTransaction(
         body,
         auth,
         ignoredIdentity,
+        pqDsaBackend: getEdgePqDsa65Backend(),
         insertAudit: async (audit) => {
           await insertAudit(tx, { ...audit, auth });
         },

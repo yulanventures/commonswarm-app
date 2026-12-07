@@ -73,6 +73,10 @@ export const FIXED_MIRROR_ROOTS = Object.freeze([
     local: "apps/web/upstream/src/",
   }),
   Object.freeze({
+    upstream: "apps/mobile/src/",
+    local: "apps/mobile/upstream/src/",
+  }),
+  Object.freeze({
     upstream: "packages/contracts/src/",
     local: "packages/upstream-orchestration/upstream/contracts/",
   }),

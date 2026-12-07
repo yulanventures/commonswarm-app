@@ -13,7 +13,7 @@
  */
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -689,7 +689,7 @@ test("HostBroker + HostDeviceShellStore worktree launch requires baseRef, forwar
       branch: "feat/tracked-repos",
       baseRef: "origin/main",
       startFromOrigin: true,
-      repositories: [{ path: resolve(apiDir) }, { path: resolve(webDir) }],
+      repositories: [{ path: await realpath(apiDir) }, { path: await realpath(webDir) }],
     });
 
     // 3. switchProvider sends canonical upstream array options through HostBroker to EngineAdapter.

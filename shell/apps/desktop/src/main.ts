@@ -22,6 +22,9 @@ import {
 import { RUNTIME_MODES } from "../../../../src/host/engine-adapter/types.js";
 import { configureEmbeddedRuntimeLimit, formatLocalHostConfirmationDialog } from "./local-host-onboarding.ts";
 import { installDesktopApplicationMenu, type ElectronMenuLike } from "./desktop-menu.ts";
+import { enableDesktopCompileCache } from "./compile-cache.ts";
+import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
+import type { DesktopPreviewManagerOptions } from "./preview-panel.ts";
 import type { IpcEventLike, IpcFrameLike } from "./ipc-guard.ts";
 import {
   createHardenedWebPreferences,
@@ -71,6 +74,8 @@ export interface ElectronAppRuntimeLike {
     }): Promise<{ readonly response: number }>;
   };
   safeStorage: DesktopHostOptions["safeStorage"];
+  systemPreferences?: ElectronSystemPreferencesPort | null;
+  createPreviewGuestView?: DesktopPreviewManagerOptions["createGuestView"];
   session: SessionHeadersReceiverLike & {
     clearStorageData(): Promise<void>;
     clearCache(): Promise<void>;
@@ -92,7 +97,7 @@ export interface ElectronAppRuntimeLike {
   };
 }
 
-export async function startDesktopApplication(options: {
+export interface DesktopApplicationOptions {
   readonly electron: ElectronAppRuntimeLike;
   readonly config: DesktopHostOptions["config"];
   readonly configOptions?: DesktopHostOptions["configOptions"];
@@ -110,7 +115,22 @@ export async function startDesktopApplication(options: {
     readonly stateDir?: string;
     readonly appVersion?: string;
   };
-}): Promise<{ host: DesktopHost }> {
+  /**
+   * Strictly dark/opt-in PQC Slice D/E1 app-owned 256-bit local vault v2 configuration.
+   * When omitted or `enabled !== true`, Desktop remains on legacy v1 storage with zero
+   * behavior change. When enabled, `start()` runs `host.initializeVaultV2()` BEFORE
+   * `host.initialize()` and fails closed (leaving the vault locked and legacy secrets
+   * intact) if the key handle is missing/weak or migration readback fails.
+   */
+  readonly vaultV2?: DesktopHostOptions["vaultV2"];
+}
+
+export interface DesktopMainHandle {
+  readonly host: DesktopHost;
+  start(): Promise<{ host: DesktopHost }>;
+}
+
+export function createDesktopMain(options: DesktopApplicationOptions): DesktopMainHandle {
   const { electron } = options;
   if (!electron.app.requestSingleInstanceLock()) {
     electron.app.quit();
@@ -138,6 +158,13 @@ export async function startDesktopApplication(options: {
       : (options.embeddedHostOptions?.engineDir ?? null);
 
   const userDataDir = electron.app.getPath("userData");
+  enableDesktopCompileCache({
+    userDataDir,
+    appVersion: resolvedAppVersion ?? "0.0.0",
+    processKind: "main",
+    platform: electron.platform,
+    arch: electron.arch,
+  });
   const embeddedHost =
     options.embeddedHost !== undefined
       ? options.embeddedHost
@@ -154,10 +181,14 @@ export async function startDesktopApplication(options: {
           })
         : null;
 
+  const vaultV2Enabled = options.vaultV2?.enabled === true;
   const host = new DesktopHost({
     config: options.config,
     configOptions: options.configOptions,
     safeStorage: electron.safeStorage,
+    ...(vaultV2Enabled && options.vaultV2 ? { vaultV2: options.vaultV2 } : {}),
+    ...(electron.systemPreferences ? { systemPreferences: electron.systemPreferences } : {}),
+    ...(electron.createPreviewGuestView ? { createPreviewGuestView: electron.createPreviewGuestView } : {}),
     dataDir: join(userDataDir, "commonswarm-shell-v1"),
     platform: electron.platform,
     arch: electron.arch,
@@ -268,75 +299,90 @@ export async function startDesktopApplication(options: {
     });
   });
 
-  await host.initialize();
+  return {
+    host,
+    async start(): Promise<{ host: DesktopHost }> {
+      if (vaultV2Enabled) {
+        await host.initializeVaultV2();
+      }
+      await host.initialize();
 
-  const savedPrefs = host.prefs.read();
-  const win = electron.createBrowserWindow({
-    width: savedPrefs.windowBounds?.width ?? 1280,
-    height: savedPrefs.windowBounds?.height ?? 840,
-    webPreferences: createHardenedWebPreferences(options.preloadPath),
-  });
-  let lastActiveLoginId = host.getAuthStateSnapshot().activeAccount?.loginId ?? null;
-  mainFrame = win.webContents.mainFrame;
-  pushStateToRenderer = (data) => {
-    win.webContents.send(DESKTOP_EVENT_CHANNELS.STATE_CHANGED, data);
-    const nextLoginId =
-      (data as { activeAccount?: { loginId?: string | null } | null } | null)?.activeAccount?.loginId ?? null;
-    if (nextLoginId && nextLoginId !== lastActiveLoginId) {
-      win.focus();
-    }
-    lastActiveLoginId = nextLoginId;
-  };
-  pushProjectProviders = (data) => {
-    if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, data);
-  };
-  pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
-  pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
-  requestUpdateCheckInRenderer = () => {
-    if (win.isDestroyed?.()) return;
-    win.show?.();
-    win.focus();
-    win.webContents.send(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, {
-      source: "menu",
-      requestedAt: new Date().toISOString(),
-    });
-  };
-
-  installDesktopApplicationMenu(electron.menu, {
-    appName: electron.app.getName?.() || "CommonSwarm",
-    platform: electron.platform ?? process.platform,
-    ...(embeddedHost?.getStatus().mode === "embedded" && {
-      onConfigureHostRuntimeLimit: async () => {
-        if (!electron.dialog.showMessageBox) return;
-        try {
-          const pinned = host.accounts.pinContext();
-          if (!pinned) throw new Error("Sign in as the owner of this host.");
-          await configureEmbeddedRuntimeLimit(embeddedHost, pinned.userId, () => pinned.isCurrent(), async (current) => {
-            const choice = await electron.dialog.showMessageBox!({
-              title: "Local Host Runtime Limit",
-              message: "Choose the highest runtime mode this host allows",
-              detail: `Current limit: ${current}. Full access lets an agent run commands with your user account's permissions.`,
-              buttons: ["Cancel", ...RUNTIME_MODES],
-              defaultId: 0, cancelId: 0, noLink: true,
-            });
-            return RUNTIME_MODES[choice.response - 1];
-          });
-        } catch (error) {
-          await electron.dialog.showMessageBox({
-            type: "error", title: "Local Host Runtime Limit",
-            message: error instanceof Error ? error.message : "Could not update the local host limit.",
-            buttons: ["OK"],
-          });
+      const savedPrefs = host.prefs.read();
+      const win = electron.createBrowserWindow({
+        width: savedPrefs.windowBounds?.width ?? 1280,
+        height: savedPrefs.windowBounds?.height ?? 840,
+        webPreferences: createHardenedWebPreferences(options.preloadPath),
+      });
+      let lastActiveLoginId = host.getAuthStateSnapshot().activeAccount?.loginId ?? null;
+      mainFrame = win.webContents.mainFrame;
+      pushStateToRenderer = (data) => {
+        win.webContents.send(DESKTOP_EVENT_CHANNELS.STATE_CHANGED, data);
+        const nextLoginId =
+          (data as { activeAccount?: { loginId?: string | null } | null } | null)?.activeAccount?.loginId ?? null;
+        if (nextLoginId && nextLoginId !== lastActiveLoginId) {
+          win.focus();
         }
-      },
-    }),
-    onCheckForUpdates: () => {
-      requestUpdateCheckInRenderer?.();
+        lastActiveLoginId = nextLoginId;
+      };
+      pushProjectProviders = (data) => {
+        if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, data);
+      };
+      pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
+      pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
+      requestUpdateCheckInRenderer = () => {
+        if (win.isDestroyed?.()) return;
+        win.show?.();
+        win.focus();
+        win.webContents.send(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, {
+          source: "menu",
+          requestedAt: new Date().toISOString(),
+        });
+      };
+
+      installDesktopApplicationMenu(electron.menu, {
+        appName: electron.app.getName?.() || "CommonSwarm",
+        platform: electron.platform ?? process.platform,
+        ...(embeddedHost?.getStatus().mode === "embedded" && {
+          onConfigureHostRuntimeLimit: async () => {
+            if (!electron.dialog.showMessageBox) return;
+            try {
+              const pinned = host.accounts.pinContext();
+              if (!pinned) throw new Error("Sign in as the owner of this host.");
+              await configureEmbeddedRuntimeLimit(embeddedHost, pinned.userId, () => pinned.isCurrent(), async (current) => {
+                const choice = await electron.dialog.showMessageBox!({
+                  title: "Local Host Runtime Limit",
+                  message: "Choose the highest runtime mode this host allows",
+                  detail: `Current limit: ${current}. Full access lets an agent run commands with your user account's permissions.`,
+                  buttons: ["Cancel", ...RUNTIME_MODES],
+                  defaultId: 0, cancelId: 0, noLink: true,
+                });
+                return RUNTIME_MODES[choice.response - 1];
+              });
+            } catch (error) {
+              await electron.dialog.showMessageBox({
+                type: "error", title: "Local Host Runtime Limit",
+                message: error instanceof Error ? error.message : "Could not update the local host limit.",
+                buttons: ["OK"],
+              });
+            }
+          },
+        }),
+        onCheckForUpdates: () => {
+          requestUpdateCheckInRenderer?.();
+        },
+      });
+
+      installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
+      await win.loadURL(appUrl);
+
+      return { host };
     },
-  });
+  };
+}
 
-  installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
-  await win.loadURL(appUrl);
-
-  return { host };
+export async function startDesktopApplication(
+  options: DesktopApplicationOptions,
+): Promise<{ host: DesktopHost }> {
+  const main = createDesktopMain(options);
+  return await main.start();
 }

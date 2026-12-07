@@ -90,3 +90,34 @@ export {
   resetCreditChoices,
   formatResetsIn,
 } from "./generated/shared/usageLimitsCopy.ts";
+
+// Mobile + shared thread UX: item support, pending user input, history auto-load, undo, paste, upload, provider badges, MCP app helpers
+export * from "./generated/client-runtime/textPaste.ts";
+export * from "./generated/client-runtime/uploadProgress.ts";
+export * from "./generated/client-runtime/state/itemSupport.ts";
+export * from "./generated/client-runtime/state/pendingUserInput.ts";
+export * from "./generated/client-runtime/state/providerInstanceDisplay.ts";
+export * from "./generated/client-runtime/state/threadHistoryAutoLoad.ts";
+export * from "./generated/client-runtime/state/threadRetention.ts";
+export {
+  cancelledOnDevice,
+  executeThreadUndo,
+  planThreadUndo,
+  restoresAfterDeviceCancel,
+  type ThreadUndoPlan,
+  type ThreadUndoStep,
+} from "./generated/client-runtime/state/threadUndo.ts";
+export {
+  MCP_APP_DEFAULT_HEIGHT,
+  MCP_APP_MAX_HEIGHT,
+  clampMcpAppHeight,
+  mcpAppContentSecurityPolicy,
+  mcpAppFileName,
+  mcpAppReferencesEqual,
+  readMcpAppCsp,
+  readMcpAppPermissions,
+  readMcpAppReference,
+  type McpAppCsp,
+  type McpAppPermissions,
+  type McpAppReference,
+} from "./generated/shared/mcpApp.ts";

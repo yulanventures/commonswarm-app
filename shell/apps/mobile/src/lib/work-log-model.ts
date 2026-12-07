@@ -11,6 +11,11 @@ import type {
   ToolActivity,
 } from "../../../../packages/session-client/src/index.ts";
 import { getMobileComposerCapabilities } from "../agent-dm-model.ts";
+import {
+  commandDisplayText,
+  commandProgramName,
+  formatMcpToolDisplay,
+} from "../kit/upstream-mobile.ts";
 
 export type WorkLogCategory = "command" | "edit" | "search" | "read" | "plan" | "other";
 
@@ -22,6 +27,8 @@ export interface MobileWorkLogEntry {
   readonly title: string;
   readonly subtitle: string | null;
   readonly command: string | null;
+  readonly displayCommand: string | null;
+  readonly programName: string | null;
   readonly bodyText: string | null;
   readonly exitCode: number | null;
   readonly expandable: boolean;
@@ -107,6 +114,23 @@ export function classifyToolCategory(toolKind: string): WorkLogCategory {
 export function formatToolKindLabel(toolKind: string): string {
   const clean = toolKind.trim();
   if (!clean) return "Tool";
+  if (clean.startsWith("mcp__")) {
+    const rest = clean.slice("mcp__".length);
+    const sep = rest.indexOf("__");
+    if (sep > 0) {
+      const server = rest.slice(0, sep).replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      const tool = rest.slice(sep + 2).replace(/[_-]+/g, " ");
+      return formatMcpToolDisplay(server, tool).summary;
+    }
+  } else if (clean.startsWith("mcp:")) {
+    const rest = clean.slice("mcp:".length);
+    const sep = rest.indexOf("/");
+    if (sep > 0) {
+      const server = rest.slice(0, sep).replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      const tool = rest.slice(sep + 1).replace(/[_-]+/g, " ");
+      return formatMcpToolDisplay(server, tool).summary;
+    }
+  }
   return clean
     .replace(/[_-]+/g, " ")
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
@@ -127,6 +151,8 @@ export function buildWorkLogViewModel(
 
     const category = classifyToolCategory(act.toolKind);
     const command = act.command?.trim() || null;
+    const displayCommand = command ? commandDisplayText(command) : null;
+    const programName = command ? commandProgramName(command) : null;
     const bodyText = act.output ?? act.detail ?? null;
     const rawSummary = act.summary?.trim() || null;
     let summary = rawSummary;
@@ -162,6 +188,8 @@ export function buildWorkLogViewModel(
         title,
         subtitle,
         command,
+        displayCommand,
+        programName,
         bodyText,
         exitCode: typeof act.exitCode === "number" ? act.exitCode : null,
         expandable,

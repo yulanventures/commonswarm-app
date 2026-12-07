@@ -37,6 +37,13 @@ import type {
   DesktopSessionOpenRequest,
   DesktopSessionOpenResult,
 } from "./session-transport.ts";
+import type { PreviewBounds, PreviewTabSummary } from "./preview-panel.ts";
+import type {
+  AttachedDeviceSession,
+  SimulatorDeviceSummary,
+  SimulatorPlatform,
+} from "./device-panel.ts";
+import type { DesktopPermissionsSnapshot, MacOsPermissionKind } from "./macos-permissions.ts";
 
 export interface ElectronPreloadBindings {
   contextBridge: {
@@ -206,6 +213,89 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
     context: DesktopAuthoritativeClaim;
     connectorId: string;
   }): Promise<DesktopIpcResult<{ readonly revoked: boolean; readonly connector: McpConnectorView | null }>>;
+  previewListTabs(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId?: string;
+  }): Promise<DesktopIpcResult<{ readonly tabs: readonly PreviewTabSummary[] }>>;
+  previewOpenTab(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId: string;
+    url: string;
+    title?: string;
+    bounds?: PreviewBounds;
+  }): Promise<DesktopIpcResult<{ readonly tab: PreviewTabSummary }>>;
+  previewNavigateTab(input: {
+    context: DesktopAuthoritativeClaim;
+    tabId: string;
+    url: string;
+  }): Promise<DesktopIpcResult<{ readonly tab: PreviewTabSummary }>>;
+  previewReloadTab(input: {
+    context: DesktopAuthoritativeClaim;
+    tabId: string;
+  }): Promise<DesktopIpcResult<{ readonly tab: PreviewTabSummary }>>;
+  previewSetBounds(input: {
+    context: DesktopAuthoritativeClaim;
+    tabId: string;
+    bounds: PreviewBounds;
+  }): Promise<DesktopIpcResult<{ readonly tab: PreviewTabSummary }>>;
+  previewCloseTab(input: {
+    context: DesktopAuthoritativeClaim;
+    tabId: string;
+  }): Promise<DesktopIpcResult<{ readonly closed: boolean }>>;
+  previewCloseThread(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId: string;
+  }): Promise<DesktopIpcResult<{ readonly closedCount: number }>>;
+  deviceList(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId?: string;
+  }): Promise<DesktopIpcResult<{
+    readonly devices: readonly SimulatorDeviceSummary[];
+    readonly sessions: readonly AttachedDeviceSession[];
+  }>>;
+  deviceOpen(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId: string;
+    deviceId: string;
+    platform: SimulatorPlatform;
+    name?: string;
+    userInitiated: true;
+  }): Promise<DesktopIpcResult<{ readonly session: AttachedDeviceSession }>>;
+  deviceOpenUrl(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId: string;
+    deviceId: string;
+    platform: SimulatorPlatform;
+    url: string;
+    userInitiated: true;
+  }): Promise<DesktopIpcResult<{ readonly opened: true; readonly url: string }>>;
+  deviceScreenshot(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId: string;
+    deviceId: string;
+    platform: SimulatorPlatform;
+    userInitiated: true;
+  }): Promise<DesktopIpcResult<{ readonly mimeType: "image/png"; readonly dataUrl: string; readonly byteLength: number }>>;
+  deviceClose(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId: string;
+    sessionId?: string;
+    deviceId?: string;
+    platform?: SimulatorPlatform;
+    shutdown?: boolean;
+    userInitiated?: boolean;
+  }): Promise<DesktopIpcResult<{ readonly closed: boolean; readonly shutdownExecuted: boolean }>>;
+  deviceCloseThread(input: {
+    context: DesktopAuthoritativeClaim;
+    threadId: string;
+  }): Promise<DesktopIpcResult<{ readonly closedCount: number }>>;
+  getPermissionsStatus(): Promise<DesktopIpcResult<DesktopPermissionsSnapshot>>;
+  requestPermission(input: {
+    kind: MacOsPermissionKind;
+  }): Promise<DesktopIpcResult<{ readonly granted: boolean; readonly snapshot: DesktopPermissionsSnapshot }>>;
+  openPermissionSettings(input: {
+    kind: MacOsPermissionKind;
+  }): Promise<DesktopIpcResult<{ readonly opened: boolean; readonly url: string | null }>>;
   getPrefs(): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   setPrefs(patch: Partial<DesktopUiPrefs>): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
@@ -333,6 +423,70 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     mcpRevokeSignIn: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.MCP_REVOKE_SIGN_IN, input) as ReturnType<
         CommonSwarmDesktopBridge["mcpRevokeSignIn"]
+      >,
+    previewListTabs: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_LIST, input) as ReturnType<
+        CommonSwarmDesktopBridge["previewListTabs"]
+      >,
+    previewOpenTab: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_OPEN, input) as ReturnType<
+        CommonSwarmDesktopBridge["previewOpenTab"]
+      >,
+    previewNavigateTab: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_NAVIGATE, input) as ReturnType<
+        CommonSwarmDesktopBridge["previewNavigateTab"]
+      >,
+    previewReloadTab: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_RELOAD, input) as ReturnType<
+        CommonSwarmDesktopBridge["previewReloadTab"]
+      >,
+    previewSetBounds: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_SET_BOUNDS, input) as ReturnType<
+        CommonSwarmDesktopBridge["previewSetBounds"]
+      >,
+    previewCloseTab: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_CLOSE, input) as ReturnType<
+        CommonSwarmDesktopBridge["previewCloseTab"]
+      >,
+    previewCloseThread: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_CLOSE_THREAD, input) as ReturnType<
+        CommonSwarmDesktopBridge["previewCloseThread"]
+      >,
+    deviceList: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_LIST, input) as ReturnType<
+        CommonSwarmDesktopBridge["deviceList"]
+      >,
+    deviceOpen: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_OPEN, input) as ReturnType<
+        CommonSwarmDesktopBridge["deviceOpen"]
+      >,
+    deviceOpenUrl: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_OPEN_URL, input) as ReturnType<
+        CommonSwarmDesktopBridge["deviceOpenUrl"]
+      >,
+    deviceScreenshot: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_SCREENSHOT, input) as ReturnType<
+        CommonSwarmDesktopBridge["deviceScreenshot"]
+      >,
+    deviceClose: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_CLOSE, input) as ReturnType<
+        CommonSwarmDesktopBridge["deviceClose"]
+      >,
+    deviceCloseThread: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_CLOSE_THREAD, input) as ReturnType<
+        CommonSwarmDesktopBridge["deviceCloseThread"]
+      >,
+    getPermissionsStatus: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PERMISSIONS_GET_STATUS) as ReturnType<
+        CommonSwarmDesktopBridge["getPermissionsStatus"]
+      >,
+    requestPermission: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PERMISSIONS_REQUEST, input) as ReturnType<
+        CommonSwarmDesktopBridge["requestPermission"]
+      >,
+    openPermissionSettings: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PERMISSIONS_OPEN_SETTINGS, input) as ReturnType<
+        CommonSwarmDesktopBridge["openPermissionSettings"]
       >,
     getPrefs: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_GET) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     setPrefs: (patch) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_SET, patch) as Promise<DesktopIpcResult<DesktopUiPrefs>>,

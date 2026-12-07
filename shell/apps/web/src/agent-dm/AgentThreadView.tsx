@@ -80,7 +80,9 @@ import { useBoundComposer } from "./native/use-bound-composer.ts";
 import { AgentComposer, type StagedOwnerDmImage } from "./AgentComposer.tsx";
 import { ThreadTimeline } from "./native/ThreadTimeline.tsx";
 import { ThreadDetailsPanel } from "./native/ThreadDetailsPanel.tsx";
+import type { DesktopDeviceBridgePort } from "./DevicePanel.tsx";
 import { InspectorPane } from "./InspectorPane.tsx";
+import type { DesktopPreviewBridgePort } from "./PreviewPanel.tsx";
 import { LaunchHostThreadDialog } from "./LaunchHostThreadDialog.tsx";
 import { ThreadHandoffBanner } from "./ThreadHandoffBanner.tsx";
 import { ThreadHandoffDialog } from "./ThreadHandoffDialog.tsx";
@@ -1762,64 +1764,114 @@ export function AgentThreadView({
         ) : null}
       </div>
 
-      {inspectorOpen && !legacyComposer ? (
-        <ThreadDetailsPanel projection={native.projection} readDiff={native.actions?.readDiff} readOutput={native.actions?.readOutput}
-          checkpointOrdinal={checkpointSelection?.threadId === native.projection?.thread.id ? checkpointSelection?.ordinal : undefined} tab={inspectorTab}
-          select={tab => { setInspectorTab(tab); writeAgentInspectorTab(tab); }} close={() => setInspectorOpen(false)}/>
-      ) : inspectorOpen ? (
-        <InspectorPane
-          details={threadDetails}
-          workLog={workLog}
-          subagents={state.subagents}
-          diffHunks={state.diffHunks}
-          linkedPrs={state.linkedPrs}
-          canMutate={isLive}
-          activeTab={inspectorTab}
-          onSelectTab={(tab) => {
-            setInspectorTab(tab);
-            writeAgentInspectorTab(tab);
-          }}
-          markdownContext={markdownContext}
-          onOpenBrainTopic={onOpenBrainTopic}
-          threadActions={{
-            busy: threadActionBusy,
-            canFork: Boolean(hostShellStore),
-            canHandoff: canContinueOnAnotherMachine,
-            canArchive: viewingExternalHostThread,
-            onRename: () => {
-              setRenameDraft(activeSwitcherThread?.title ?? agent.name);
-              setRenamingThread(true);
-            },
-            onFork: handleForkActiveThread,
-            onHandoff: () => {
-              setHandoffDialogError(null);
-              setHandoffDialogOpen(true);
-            },
-            onTogglePin: () => handlePinActiveThread(!(activeSwitcherThread?.pinned ?? false)),
-            onToggleSettle: () => handleSettleActiveThread(!(activeSwitcherThread?.settled ?? false)),
-            onArchive: handleArchiveActiveThread,
-          }}
-          onLoadTurnItem={handleLoadTurnItem}
-          onOpenSubagentThread={hostShellStore ? handleOpenSubagentThread : null}
-          onTogglePrWatch={async (pr, watching) => {
-            if (externalTargetThreadId && hostShellStore) {
-              if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
-              await hostShellStore.setPullRequestWatch(pr, watching, { threadId: externalTargetThreadId });
-            } else {
-              await store.setPullRequestWatch(pr, watching);
-            }
-          }}
-          onCancelSubagent={async (subagentId) => {
-            if (externalTargetThreadId && hostShellStore) {
-              if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
-              await hostShellStore.cancelSubagent(subagentId, { threadId: externalTargetThreadId });
-            } else {
-              await store.cancelSubagent(subagentId);
-            }
-          }}
-          onClose={() => setInspectorOpen(false)}
-        />
-      ) : null}
+      {(() => {
+        const pinnedCtx = pinContext?.() ?? null;
+        const desktopApi =
+          typeof window !== "undefined"
+            ? (window as { commonswarmDesktop?: Partial<DesktopPreviewBridgePort & DesktopDeviceBridgePort> }).commonswarmDesktop
+            : undefined;
+        const activeThreadIdForPanels =
+          native.projection?.thread.id ?? externalTargetThreadId ?? bindingState.binding?.engineThreadId ?? agent.principalId;
+        const desktopPanels =
+          pinnedCtx &&
+          desktopApi &&
+          typeof desktopApi.previewOpenTab === "function" &&
+          typeof desktopApi.previewListTabs === "function" &&
+          typeof desktopApi.previewNavigateTab === "function" &&
+          typeof desktopApi.previewReloadTab === "function" &&
+          typeof desktopApi.previewCloseTab === "function" &&
+          typeof desktopApi.previewCloseThread === "function" &&
+          typeof desktopApi.deviceList === "function" &&
+          typeof desktopApi.deviceOpen === "function" &&
+          typeof desktopApi.deviceScreenshot === "function" &&
+          typeof desktopApi.deviceClose === "function" &&
+          typeof desktopApi.deviceCloseThread === "function"
+            ? {
+                threadId: activeThreadIdForPanels,
+                context: {
+                  loginId: pinnedCtx.loginId,
+                  workspaceId: pinnedCtx.workspaceId,
+                  viewGeneration: pinnedCtx.viewGeneration,
+                },
+                bridge: desktopApi as DesktopPreviewBridgePort & DesktopDeviceBridgePort,
+              }
+            : null;
+        if (inspectorOpen && !legacyComposer) {
+          return (
+            <ThreadDetailsPanel
+              projection={native.projection}
+              readDiff={native.actions?.readDiff}
+              readOutput={native.actions?.readOutput}
+              checkpointOrdinal={checkpointSelection?.threadId === native.projection?.thread.id ? checkpointSelection?.ordinal : undefined}
+              tab={inspectorTab}
+              select={(tab) => {
+                setInspectorTab(tab);
+                writeAgentInspectorTab(tab);
+              }}
+              desktopPanels={desktopPanels}
+              close={() => setInspectorOpen(false)}
+            />
+          );
+        }
+        if (inspectorOpen) {
+          return (
+            <InspectorPane
+              details={threadDetails}
+              workLog={workLog}
+              subagents={state.subagents}
+              diffHunks={state.diffHunks}
+              linkedPrs={state.linkedPrs}
+              canMutate={isLive}
+              activeTab={inspectorTab}
+              onSelectTab={(tab) => {
+                setInspectorTab(tab);
+                writeAgentInspectorTab(tab);
+              }}
+              markdownContext={markdownContext}
+              onOpenBrainTopic={onOpenBrainTopic}
+              threadActions={{
+                busy: threadActionBusy,
+                canFork: Boolean(hostShellStore),
+                canHandoff: canContinueOnAnotherMachine,
+                canArchive: viewingExternalHostThread,
+                onRename: () => {
+                  setRenameDraft(activeSwitcherThread?.title ?? agent.name);
+                  setRenamingThread(true);
+                },
+                onFork: handleForkActiveThread,
+                onHandoff: () => {
+                  setHandoffDialogError(null);
+                  setHandoffDialogOpen(true);
+                },
+                onTogglePin: () => handlePinActiveThread(!(activeSwitcherThread?.pinned ?? false)),
+                onToggleSettle: () => handleSettleActiveThread(!(activeSwitcherThread?.settled ?? false)),
+                onArchive: handleArchiveActiveThread,
+              }}
+              onLoadTurnItem={handleLoadTurnItem}
+              onOpenSubagentThread={hostShellStore ? handleOpenSubagentThread : null}
+              onTogglePrWatch={async (pr, watching) => {
+                if (externalTargetThreadId && hostShellStore) {
+                  if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
+                  await hostShellStore.setPullRequestWatch(pr, watching, { threadId: externalTargetThreadId });
+                } else {
+                  await store.setPullRequestWatch(pr, watching);
+                }
+              }}
+              onCancelSubagent={async (subagentId) => {
+                if (externalTargetThreadId && hostShellStore) {
+                  if (!isHostThreadDestinationAligned(hostShellStore.getSnapshot(), externalTargetThreadId)) return;
+                  await hostShellStore.cancelSubagent(subagentId, { threadId: externalTargetThreadId });
+                } else {
+                  await store.cancelSubagent(subagentId);
+                }
+              }}
+              desktopPanels={desktopPanels}
+              onClose={() => setInspectorOpen(false)}
+            />
+          );
+        }
+        return null;
+      })()}
 
       {hostShellStore ? (
         <LaunchHostThreadDialog

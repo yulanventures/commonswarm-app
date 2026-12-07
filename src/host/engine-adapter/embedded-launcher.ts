@@ -949,6 +949,8 @@ export interface SpawnBundledEngineOptions {
   readonly bootstrapSecret?: string;
   readonly bootstrapToken?: string;
   readonly providerMcpIssuance?: ProviderMcpIssuancePipeConfig;
+  /** Optional app-owned version-scoped 0700 V8 compile cache dir passed as NODE_COMPILE_CACHE. */
+  readonly compileCacheDir?: string;
   readonly nowMs?: number;
   readonly parentEnv?: NodeJS.ProcessEnv | Record<string, string | undefined>;
   readonly userHome?: string;
@@ -1035,6 +1037,19 @@ export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOpti
   });
   if (options.runAsNode !== false) {
     scrubbed.ELECTRON_RUN_AS_NODE = "1";
+  }
+  if (options.compileCacheDir) {
+    const cacheDir = options.compileCacheDir.trim();
+    if (isAbsolute(cacheDir) && !/[\x00-\x1f\x7f]/.test(cacheDir)) {
+      try {
+        const st = lstatSync(cacheDir);
+        if (!st.isSymbolicLink() && st.isDirectory()) {
+          scrubbed.NODE_COMPILE_CACHE = cacheDir;
+        }
+      } catch {
+        // Clean fail-open fallback if compile cache dir is missing or inaccessible.
+      }
+    }
   }
 
   const args = [

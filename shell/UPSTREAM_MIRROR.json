@@ -8,6 +8,11 @@
       "shims": "apps/web/src/upstream-shims/"
     },
     {
+      "upstream": "apps/mobile/src/",
+      "local": "apps/mobile/upstream/src/",
+      "shims": "apps/mobile/src/upstream-shims/"
+    },
+    {
       "upstream": "packages/contracts/src/",
       "local": "packages/upstream-orchestration/upstream/contracts/",
       "shims": "packages/upstream-orchestration/src/shims/contracts/"
@@ -24,6 +29,40 @@
     }
   ],
   "mirrored": {
+    "apps/mobile/src/features/devices/shakeDetector.ts": "6363e2815c151946ca96489584bc98ded46c1bf5",
+    "apps/mobile/src/features/diffs/nativeReviewDiffSource.ts": "4d73a7cda5c3c98b6d8a7ce506ab583c9ae11061",
+    "apps/mobile/src/features/diffs/nativeReviewDiffTypes.ts": "6d0427c26229527e7828626dca52ef1c89e7cd0f",
+    "apps/mobile/src/features/home/fab-scroll.ts": "6a44489d2d3454b2b003e8e12e68d7f6a5d73b9b",
+    "apps/mobile/src/features/home/thread-dismissal.ts": "56f79782e0b32163c71597cdd54482f361828aac",
+    "apps/mobile/src/features/terminal/terminalPreferences.ts": "330a31d5f237a8614e5d00b11dd858341cccbfc4",
+    "apps/mobile/src/features/threads/compactEditorInsets.ts": "46cb521b9b3081a8fc564270e22a051ebefe6591",
+    "apps/mobile/src/features/threads/customSnoozeDate.ts": "3a66464428b858659a66d1f10df231c8adae00bd",
+    "apps/mobile/src/features/threads/markdownImageSize.ts": "c01f85ca464ea7101f510227217c4a65e1c7dce2",
+    "apps/mobile/src/features/threads/mcpAppSizing.ts": "36036f885d95ce39e9b12768663f802f9e1eff62",
+    "apps/mobile/src/features/threads/pendingUserInputLayout.ts": "9d99f3849fb545c02f8424d151eb9d3e0b9ea696",
+    "apps/mobile/src/features/threads/projectThreadCreationValidation.ts": "611175ba335778ab9aa52afece46b9f9c5a2b1ba",
+    "apps/mobile/src/features/threads/thread-route-state.ts": "e237d9bf699372508b53189545c5208fae2d8b7e",
+    "apps/mobile/src/features/threads/thread-title-rename.ts": "23f3e449eff2ec56938680cab911838781f1c82a",
+    "apps/mobile/src/features/threads/threadDragGap.ts": "3f0ff26be3895720fc66c7796875e1e9260768b0",
+    "apps/mobile/src/features/threads/threadFeedEndFollow.ts": "d4f42c2b2e6e6ce2d51d3a630361bd5f8ba92e0a",
+    "apps/mobile/src/lib/androidControlSizing.ts": "f3ce8eeb7cc5bce8dbd5c0228f0fcea9bcdaf1a6",
+    "apps/mobile/src/lib/androidNavigationStyle.ts": "018c9b93685fdf5107550a07c46bdd91ce19e057",
+    "apps/mobile/src/lib/appearancePreferences.ts": "6a7485e07c722c4aaae294da9f39b729e054cd51",
+    "apps/mobile/src/lib/base64.ts": "640e2260be4b397bec68ed2a1eb1afdc1fbab1ec",
+    "apps/mobile/src/lib/coalescedRun.ts": "72a32cc6865bd63d2a526de4edd43697e6989839",
+    "apps/mobile/src/lib/composerAttachmentFiles.ts": "31d59932df4c686509f737e581dd19a604e6d148",
+    "apps/mobile/src/lib/composerEnterBehavior.ts": "b4805ff310a400109269b0bcd3a5e1769707a0de",
+    "apps/mobile/src/lib/device-type.ts": "e84f294bfcf488e1aede1e95ab930ff70304082f",
+    "apps/mobile/src/lib/foreground-handoff.ts": "28591f37b65dee56ac6f711f01b7254fbb71ecfb",
+    "apps/mobile/src/lib/layout.ts": "f71512c51488c3010da0bc333c03fa1f9d8220b7",
+    "apps/mobile/src/lib/layoutMetrics.ts": "d65dc9cb3e635832f35ae54c3bee4e58256ac8a0",
+    "apps/mobile/src/lib/menu-placement.ts": "eb7262a41eaa697f1b028ad898838bc803010b55",
+    "apps/mobile/src/lib/reserved-regions.ts": "29cad48e8c3795bdac86cd711e365ab7119df5f5",
+    "apps/mobile/src/lib/typography.ts": "e3ecad78bfb1e0ad6c22dc18ae5f1389aaddac6b",
+    "apps/mobile/src/state/composerDraftOperations.ts": "aeac12d4c344f400a8b81007653400a2512f8750",
+    "apps/mobile/src/state/new-task-draft-key.ts": "f11843de7e55a9bfdb50dab2af2370651e1a3ea6",
+    "apps/mobile/src/state/queued-edit-draft-key.ts": "ad12a3046629e7220fc4b00357ba1dfe160b9460",
+    "apps/mobile/src/state/thread-git-target.ts": "67667c3f6978f0f7ad30910bcada563186d978e1",
     "apps/web/src/components/chat/ComposerControl.tsx": "9c1e92d93641fe72f955127a8059c65161a55060",
     "apps/web/src/components/chat/ComposerSurface.tsx": "6a07e240b95561a6688bec54b6f2e0f00a0efe14",
     "apps/web/src/components/chat/DiffStatLabel.tsx": "23b7d287beb84f35854d5b8e115a4fec992b281f",
@@ -52,6 +91,7 @@
     "apps/web/src/components/chat/TimelineWorkGroupRows.logic.ts": "712eed0063c30eeed5c0014f5f01301ea14e90de",
     "apps/web/src/components/chat/useTallEnoughToFold.ts": "946d9cdd99943744af9dd9714a311e296e7fbc66",
     "apps/web/src/components/chat/WorkLog.tsx": "10689de62422e60906801ea65da94559687ad128",
+    "apps/web/src/components/device/deviceFrameLayout.ts": "d7023f05d4ba301d19c5012a335cccb49469ccd2",
     "apps/web/src/components/DiffFilePathCopyButton.tsx": "1c69e458232dc22fbbbc1991f79639092d1320f5",
     "apps/web/src/components/DiffPanelShell.tsx": "effdb04b9f06ad1dc1b42af45becab025b4ace72",
     "apps/web/src/components/diffs/commentSubmitShortcut.ts": "2b45b9d6a92e62c68946bc0f5b338bff889575f5",
@@ -69,6 +109,8 @@
     "apps/web/src/components/files/ProjectFilePicker.logic.ts": "f43f9e265dbaa171f6b404a370c1e9efad174092",
     "apps/web/src/components/issue/IssueListFilterPickers.logic.ts": "859ba367fbf966fb5c01fcff1099788b8ddf1c2b",
     "apps/web/src/components/McpServerIcon.tsx": "a96cdf89291f0bce8d26c74a9ddf492d3469337a",
+    "apps/web/src/components/preview/errorCodeMessages.ts": "d5dcf871385c71df0583faa21cb397ab2a0b4e45",
+    "apps/web/src/components/preview/previewConstants.ts": "d92bb3b4afd6ed640016c8ca464db61f0a94c291",
     "apps/web/src/components/preview/RightPanelResizeHandle.tsx": "616adf12a29e5191eb7fc227a34757b14c9a90f3",
     "apps/web/src/components/pullRequest/ChangeBreakdownGrid.tsx": "d9501b6bbf88d6c6c85ee77b14501ea6f14424a8",
     "apps/web/src/components/pullRequest/guide/GuideExcerpt.logic.ts": "993af0b9585e50696cb5f6e82dcecadd5f00da06",
@@ -186,16 +228,24 @@
     "packages/client-runtime/src/scheduledTaskTimeZone.ts": "9321ab11acbe8217e910c5cb71b57e8ac4ebc0d3",
     "packages/client-runtime/src/scheduledTaskWebhook.ts": "d8246aba6b628b74652afe30d80e7d1c09007ffa",
     "packages/client-runtime/src/scheduledTaskWorktree.ts": "6005973448ebbdd15df4b29b8e69a00545bf6591",
+    "packages/client-runtime/src/state/itemSupport.ts": "6d5b22ac31e5b2bc074c32d69b291a0f20571e1d",
     "packages/client-runtime/src/state/mcpGatewayRevision.ts": "8c50bd7d1613ef18cbeaef5b44bff4d2fa71e4cf",
     "packages/client-runtime/src/state/orchestrationV2Projection.ts": "76f5bb8dfde0173c611fdb9a85eb71e06c80d9a6",
+    "packages/client-runtime/src/state/pendingUserInput.ts": "b1d0de07f208c7edbe57f5cc0cf9717c5aae6915",
+    "packages/client-runtime/src/state/providerInstanceDisplay.ts": "adacb733b460ba144539c561e309c682156cd70c",
     "packages/client-runtime/src/state/sameData.ts": "cd01880fc100024318de1d2676f8af9ad292ad8d",
     "packages/client-runtime/src/state/shellReducer.ts": "68c2c2721e173beb7a8cf25765a67a88662b3e3f",
     "packages/client-runtime/src/state/subagentRuntime.ts": "9755dde6308cb93c7b951cc31de17287811062cc",
     "packages/client-runtime/src/state/terminalOutput.ts": "f075c77b0ad03f96c0de0365d8594421a2a15dda",
     "packages/client-runtime/src/state/terminalSession.ts": "44d6f9697ea2a28a49d33f1e213a0e1866220ea8",
+    "packages/client-runtime/src/state/threadHistoryAutoLoad.ts": "4994a5361ac2dd6263738538c3e3b5db116b0f82",
+    "packages/client-runtime/src/state/threadRetention.ts": "3f2b8a6fd0166a79ba64137773a57767e5346944",
+    "packages/client-runtime/src/state/threadUndo.ts": "0f373a70de77cd479397d5bfe705f44ad12217da",
     "packages/client-runtime/src/state/vcsRef.ts": "203f59234e80781b7483fa057d230b03780bc174",
     "packages/client-runtime/src/t3ToolSummary.ts": "49176f4ec6cc2ea2d45e6e3f042e4ab7f1b25f7d",
+    "packages/client-runtime/src/textPaste.ts": "59a6182034572dd1bb0c1dfb018939a604a197f2",
     "packages/client-runtime/src/turnFoldReplies.ts": "0ea59c050b749a72505ea68ec689a0c129d60a61",
+    "packages/client-runtime/src/uploadProgress.ts": "215d1e2a36e3893454bdc919432ef2798d8f157a",
     "packages/client-runtime/src/userMessage.ts": "4e206e08f8afafd658643a8ff862557f1c9ae085",
     "packages/client-runtime/src/work-log/commandLabel.ts": "0634bb1579ae6f8f4d3fbfe270dec32df164fbae",
     "packages/client-runtime/src/work-log/itemDetail.ts": "dd242b8f9c16dea52f6385b08d0ff41e32d5171e",
@@ -319,6 +369,14 @@
     "packages/shared/src/video.ts": "7e66fe8b8bf1a001dfb12aa8ccf21eb8d6810a0e"
   },
   "shimmed": {
+    "apps/mobile/src/App.tsx": {
+      "upstreamBlob": "ff809e84178f1f8c4f15d059f1c76c9484d33507",
+      "why": "CommonSwarm owns the mobile entry root to enforce non-synced device-only native control keys, MobileLocalVaultV2, contextFenceKey isolation, fail-closed E2EE relay, and the 5-tab team navigation without third-party auth SDKs or hosted relay."
+    },
+    "apps/mobile/src/features/diffs/nativeReviewDiffTrace.ts": {
+      "upstreamBlob": "c7f39b051d23faf13f6aad1e078666d34e6018eb",
+      "why": "No-op diagnostic shim avoiding expo-file-system dependency and preventing diagnostic file writes on mobile devices."
+    },
     "apps/web/src/components/chat/tablePng.ts": {
       "upstreamBlob": "fad5808b38200daea14334c36f270b4506a419f8",
       "why": "Stubs optional PNG canvas export on MarkdownTable to avoid pulling HEIC/image compression workers; Markdown, CSV, HTML, and Chat table copies work natively."
@@ -614,6 +672,16 @@
         "from": "\"@pierre/diffs/types\"",
         "to": "\"@pierre/diffs\""
       }
+    ],
+    "apps/mobile/src/features/diffs/nativeReviewDiffSource.ts": [
+      {
+        "from": "\"./nativeReviewDiffTypes\"",
+        "to": "\"../../../../upstream/src/features/diffs/nativeReviewDiffTypes.ts\""
+      },
+      {
+        "from": "\"./nativeReviewDiffTrace\"",
+        "to": "\"../../../upstream-shims/features/diffs/nativeReviewDiffTrace.ts\""
+      }
     ]
   },
   "orchestrationCommentRewrites": [
@@ -691,5 +759,14 @@
     "@t3tools/client-runtime/clock": "packages/upstream-orchestration/src/generated/client-runtime/clock.ts",
     "@t3tools/client-runtime/diff-count": "packages/upstream-orchestration/src/generated/client-runtime/diffCount.ts",
     "@t3tools/client-runtime/review-guide-tour": "packages/upstream-orchestration/src/generated/client-runtime/reviewGuideTour.ts"
+  },
+  "mobileGeneratedFiles": [
+    "apps/mobile/src/features/diffs/nativeReviewDiffSource.ts",
+    "apps/mobile/src/features/threads/mcpAppSizing.ts"
+  ],
+  "mobileWorkspaceRewrites": {
+    "@t3tools/contracts": "packages/upstream-orchestration/src/generated/contracts/index.ts",
+    "@t3tools/shared/": "packages/upstream-orchestration/src/generated/shared/",
+    "@t3tools/client-runtime/": "packages/upstream-orchestration/src/generated/client-runtime/"
   }
 }

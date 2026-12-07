@@ -726,6 +726,451 @@ export function createSymmetricCloudKekProvider(options: {
   };
 }
 
+export interface CloudKekRingEntry {
+  readonly kekId: string;
+  readonly kekBytes: Uint8Array;
+  readonly status?: "active" | "decrypt_only";
+}
+
+export interface MultiKekRingCloudKekProviderOptions {
+  readonly activeKekId: string;
+  readonly entries: readonly CloudKekRingEntry[];
+}
+
+const CLOUD_KEK_RING_MAX_ENTRIES = 32;
+
+/**
+ * Versioned multi-KEK ring provider:
+ * - Wraps new workspace DEKs strictly under `activeKekId`.
+ * - Unwraps historical and active workspace DEKs strictly by the record's `wrapped.kek_id`,
+ *   binding `(kek_id, workspace_id, key_version)` in HKDF-SHA-384 + AES-256-GCM AAD.
+ * - Fails closed (`kek_unavailable` / `auth_failed`) on unknown/missing `kek_id`, tampered
+ *   ciphertext/nonce, or after `destroy()` zeroes every KEK buffer in memory.
+ */
+export function createMultiKekRingCloudKekProvider(
+  options: MultiKekRingCloudKekProviderOptions,
+): CloudKekProvider {
+  const activeKekId = requireNonEmptyBoundedUtf8(options.activeKekId, "activeKekId");
+  if (!Array.isArray(options.entries) || options.entries.length < 1 || options.entries.length > CLOUD_KEK_RING_MAX_ENTRIES) {
+    throw new CloudRecordV2Error(
+      "kek_unavailable",
+      `KEK ring must contain between 1 and ${CLOUD_KEK_RING_MAX_ENTRIES} entries.`,
+    );
+  }
+
+  const ring = new Map<string, Uint8Array<ArrayBuffer>>();
+  let destroyed = false;
+  let activeFound = false;
+
+  try {
+    for (const entry of options.entries) {
+      const entryId = requireNonEmptyBoundedUtf8(entry.kekId, "kekId");
+      if (ring.has(entryId)) {
+        throw new CloudRecordV2Error("kek_unavailable", `Duplicate kek_id "${entryId}" in KEK ring.`);
+      }
+      if (entry.status !== undefined && entry.status !== "active" && entry.status !== "decrypt_only") {
+        throw new CloudRecordV2Error("kek_unavailable", `Invalid KEK ring status for "${entryId}".`);
+      }
+      if (entry.status === "active" && entryId !== activeKekId) {
+        throw new CloudRecordV2Error(
+          "kek_unavailable",
+          `KEK ring entry "${entryId}" is marked active but activeKekId is "${activeKekId}".`,
+        );
+      }
+      if (entryId === activeKekId) {
+        if (entry.status === "decrypt_only") {
+          throw new CloudRecordV2Error(
+            "kek_unavailable",
+            `Active kek_id "${activeKekId}" cannot have status decrypt_only.`,
+          );
+        }
+        activeFound = true;
+      }
+      if (!(entry.kekBytes instanceof Uint8Array) || entry.kekBytes.byteLength !== CLOUD_AES_256_KEY_BYTES) {
+        throw new CloudRecordV2Error("kek_unavailable", `KEK "${entryId}" must be exactly 32 bytes (256 bits).`);
+      }
+      const copy = toArrayBufferBytes(entry.kekBytes);
+      if (isAllZeroBytes(copy)) {
+        zeroCloudBytes(copy);
+        throw new CloudRecordV2Error("kek_unavailable", `KEK "${entryId}" must not be all-zero.`);
+      }
+      ring.set(entryId, copy);
+    }
+
+    if (!activeFound) {
+      throw new CloudRecordV2Error(
+        "kek_unavailable",
+        `Active kek_id "${activeKekId}" was not found in KEK ring.`,
+      );
+    }
+  } catch (err) {
+    for (const key of ring.values()) {
+      zeroCloudBytes(key);
+    }
+    ring.clear();
+    throw err;
+  }
+
+  const requireKekById = (kekId: string): Uint8Array<ArrayBuffer> => {
+    if (destroyed) {
+      throw new CloudRecordV2Error("kek_unavailable", "KEK ring has been destroyed or is unavailable.");
+    }
+    const key = ring.get(kekId);
+    if (!key) {
+      throw new CloudRecordV2Error("kek_unavailable", `Unknown or unavailable kek_id "${kekId}".`);
+    }
+    return key;
+  };
+
+  return {
+    kekId: activeKekId,
+    async wrapWorkspaceDek(params) {
+      const kek = requireKekById(activeKekId);
+      const workspaceId = requireNonEmptyBoundedUtf8(params.workspaceId, "workspaceId");
+      if (params.keyVersion < 1n) {
+        throw new CloudRecordV2Error("invalid_field", "keyVersion must be >= 1.");
+      }
+      if (!(params.dekBytes instanceof Uint8Array) || params.dekBytes.byteLength !== CLOUD_AES_256_KEY_BYTES) {
+        throw new CloudRecordV2Error("invalid_field", "Workspace DEK must be 32 bytes.");
+      }
+      const aad = buildWorkspaceDekWrapAad({ kekId: activeKekId, workspaceId, keyVersion: params.keyVersion });
+      const th = await sha384(aad);
+      const wrapKey = await deriveKeyK(CLOUD_DEK_WRAP_KDF_LABEL_V2, th, kek, CLOUD_AES_256_KEY_BYTES);
+      const nonce = randomBytes(CLOUD_AES_256_NONCE_BYTES);
+      const dekCopy = toArrayBufferBytes(params.dekBytes);
+      try {
+        const ct = await aes256GcmEncrypt(wrapKey, nonce, dekCopy, aad);
+        return {
+          workspace_id: workspaceId,
+          key_version: params.keyVersion.toString(10),
+          kek_id: activeKekId,
+          wrap_alg: CLOUD_DEK_WRAP_ALG_V2,
+          wrap_nonce: encodeCloudBase64Url(nonce),
+          wrapped_dek: encodeCloudBase64Url(ct),
+        };
+      } finally {
+        zeroCloudBytes(wrapKey, dekCopy);
+      }
+    },
+    async unwrapWorkspaceDek(params) {
+      const workspaceId = requireNonEmptyBoundedUtf8(params.workspaceId, "workspaceId");
+      if (params.keyVersion < 1n) {
+        throw new CloudRecordV2Error("invalid_field", "keyVersion must be >= 1.");
+      }
+      const w = params.wrapped;
+      if (
+        w.workspace_id !== workspaceId ||
+        w.key_version !== params.keyVersion.toString(10) ||
+        w.wrap_alg !== CLOUD_DEK_WRAP_ALG_V2
+      ) {
+        throw new CloudRecordV2Error("aad_mismatch", "Wrapped workspace DEK metadata mismatch.");
+      }
+      const selectedKekId = requireNonEmptyBoundedUtf8(w.kek_id, "kek_id");
+      const kek = requireKekById(selectedKekId);
+      const nonce = decodeCloudBase64Url(w.wrap_nonce, {
+        exactBytes: CLOUD_AES_256_NONCE_BYTES,
+        fieldName: "wrap_nonce",
+      });
+      const ct = decodeCloudBase64Url(w.wrapped_dek, {
+        exactBytes: CLOUD_AES_256_KEY_BYTES + CLOUD_AES_256_TAG_BYTES,
+        fieldName: "wrapped_dek",
+      });
+      const aad = buildWorkspaceDekWrapAad({ kekId: selectedKekId, workspaceId, keyVersion: params.keyVersion });
+      const th = await sha384(aad);
+      const wrapKey = await deriveKeyK(CLOUD_DEK_WRAP_KDF_LABEL_V2, th, kek, CLOUD_AES_256_KEY_BYTES);
+      try {
+        const dek = await aes256GcmDecrypt(wrapKey, nonce, ct, aad);
+        if (dek.byteLength !== CLOUD_AES_256_KEY_BYTES || isAllZeroBytes(dek)) {
+          zeroCloudBytes(dek);
+          throw new CloudRecordV2Error("auth_failed", "Unwrapped workspace DEK is invalid.");
+        }
+        return dek;
+      } finally {
+        zeroCloudBytes(wrapKey);
+      }
+    },
+    destroy() {
+      destroyed = true;
+      for (const key of ring.values()) {
+        zeroCloudBytes(key);
+      }
+      ring.clear();
+    },
+  };
+}
+
+export interface RemoteKmsCloudKekProviderOptions {
+  readonly kmsUrl: string;
+  readonly authToken: string;
+  readonly activeKekId: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly allowInsecureLoopback?: boolean;
+}
+
+const CLOUD_KMS_DEFAULT_TIMEOUT_MS = 5_000;
+const CLOUD_KMS_MAX_RESPONSE_BYTES = 16 * 1024;
+const CLOUD_KMS_TOKEN_INVALID_RE = /[\s\u0000-\u001f\u007f]/;
+const KMS_WRAP_RESPONSE_KEYS = new Set([
+  "v",
+  "kek_id",
+  "workspace_id",
+  "key_version",
+  "wrap_alg",
+  "wrap_nonce",
+  "wrapped_dek",
+]);
+const KMS_UNWRAP_RESPONSE_KEYS = new Set([
+  "v",
+  "kek_id",
+  "workspace_id",
+  "key_version",
+  "dek_b64url",
+]);
+
+function isCloudKmsLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "localhost" || lower === "::1" || lower === "[::1]";
+}
+
+function normalizeRemoteKmsBaseUrl(rawUrl: string, allowInsecureLoopback: boolean): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) {
+    throw new CloudRecordV2Error("kek_unavailable", "Invalid cloud KMS URL.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CloudRecordV2Error("kek_unavailable", "Malformed cloud KMS URL.");
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") {
+    throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS URL must not contain credentials, query, or fragment.");
+  }
+  const allowed =
+    parsed.protocol === "https:" ||
+    (parsed.protocol === "http:" && allowInsecureLoopback && isCloudKmsLoopbackHost(parsed.hostname));
+  if (!allowed) {
+    throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS URL must use HTTPS.");
+  }
+  return parsed.toString().replace(/\/+$/u, "");
+}
+
+async function readBoundedKmsJson(response: Response): Promise<unknown> {
+  if (!response.body) {
+    const text = await response.text();
+    if (textEncoder.encode(text).byteLength > CLOUD_KMS_MAX_RESPONSE_BYTES) {
+      throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS response exceeded size limit.");
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS returned invalid JSON.");
+    }
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > CLOUD_KMS_MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS response exceeded size limit.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(textDecoder.decode(merged));
+  } catch {
+    throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS returned invalid JSON.");
+  }
+}
+
+/**
+ * Pluggable external KMS/HSM `CloudKekProvider` adapter.
+ *
+ * Security invariants:
+ * - Zero raw KEK bytes ever enter Edge worker memory.
+ * - Uses narrow authenticated POST RPC (`/wrap-dek` and `/unwrap-dek`) keyed strictly
+ *   by `(kek_id, workspace_id, key_version)`.
+ * - Enforces HTTPS (loopback HTTP allowed only when `allowInsecureLoopback` is set for tests),
+ *   bounded response sizes, strict canonical base64url + exact byte lengths, and fail-closed
+ *   refusal on HTTP error, timeout, tamper, or unexpected field echo.
+ */
+export function createRemoteKmsCloudKekProvider(
+  options: RemoteKmsCloudKekProviderOptions,
+): CloudKekProvider {
+  const activeKekId = requireNonEmptyBoundedUtf8(options.activeKekId, "activeKekId");
+  const baseUrl = normalizeRemoteKmsBaseUrl(options.kmsUrl, options.allowInsecureLoopback === true);
+  const authToken = options.authToken.trim();
+  if (authToken.length === 0 || CLOUD_KMS_TOKEN_INVALID_RE.test(authToken)) {
+    throw new CloudRecordV2Error("kek_unavailable", "Invalid cloud KMS auth token.");
+  }
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    throw new CloudRecordV2Error("kek_unavailable", "Fetch implementation is unavailable for cloud KMS.");
+  }
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isSafeInteger(options.timeoutMs) && options.timeoutMs >= 100
+      ? options.timeoutMs
+      : CLOUD_KMS_DEFAULT_TIMEOUT_MS;
+  let destroyed = false;
+
+  async function callKms(path: "/wrap-dek" | "/unwrap-dek", payload: Record<string, unknown>): Promise<unknown> {
+    if (destroyed) {
+      throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS provider has been destroyed.");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl(`${baseUrl}${path}`, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (response.redirected || (response.status >= 300 && response.status < 400)) {
+        throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS redirect refused.");
+      }
+      if (!response.ok) {
+        if (path === "/unwrap-dek" && (response.status === 400 || response.status === 422)) {
+          throw new CloudRecordV2Error("auth_failed", `Cloud KMS rejected wrapped DEK (HTTP ${response.status}).`);
+        }
+        throw new CloudRecordV2Error("kek_unavailable", `Cloud KMS request failed (HTTP ${response.status}).`);
+      }
+      return await readBoundedKmsJson(response);
+    } catch (err) {
+      if (err instanceof CloudRecordV2Error) throw err;
+      throw new CloudRecordV2Error("kek_unavailable", "Cloud KMS request failed or timed out.");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    kekId: activeKekId,
+    async wrapWorkspaceDek(params) {
+      const workspaceId = requireNonEmptyBoundedUtf8(params.workspaceId, "workspaceId");
+      if (params.keyVersion < 1n) {
+        throw new CloudRecordV2Error("invalid_field", "keyVersion must be >= 1.");
+      }
+      if (!(params.dekBytes instanceof Uint8Array) || params.dekBytes.byteLength !== CLOUD_AES_256_KEY_BYTES) {
+        throw new CloudRecordV2Error("invalid_field", "Workspace DEK must be 32 bytes.");
+      }
+      const dekCopy = toArrayBufferBytes(params.dekBytes);
+      try {
+        const raw = await callKms("/wrap-dek", {
+          v: CLOUD_RECORD_PROTOCOL_VERSION_V2,
+          kek_id: activeKekId,
+          workspace_id: workspaceId,
+          key_version: params.keyVersion.toString(10),
+          wrap_alg: CLOUD_DEK_WRAP_ALG_V2,
+          dek_b64url: encodeCloudBase64Url(dekCopy),
+        });
+        const obj = assertStrictObject(raw, KMS_WRAP_RESPONSE_KEYS, KMS_WRAP_RESPONSE_KEYS);
+        if (
+          obj.v !== CLOUD_RECORD_PROTOCOL_VERSION_V2 ||
+          obj.kek_id !== activeKekId ||
+          obj.workspace_id !== workspaceId ||
+          obj.key_version !== params.keyVersion.toString(10) ||
+          obj.wrap_alg !== CLOUD_DEK_WRAP_ALG_V2
+        ) {
+          throw new CloudRecordV2Error("aad_mismatch", "Cloud KMS wrap response metadata mismatch.");
+        }
+        const nonce = decodeCloudBase64Url(obj.wrap_nonce, {
+          exactBytes: CLOUD_AES_256_NONCE_BYTES,
+          fieldName: "wrap_nonce",
+        });
+        const wrapped = decodeCloudBase64Url(obj.wrapped_dek, {
+          exactBytes: CLOUD_AES_256_KEY_BYTES + CLOUD_AES_256_TAG_BYTES,
+          fieldName: "wrapped_dek",
+        });
+        return {
+          workspace_id: workspaceId,
+          key_version: params.keyVersion.toString(10),
+          kek_id: activeKekId,
+          wrap_alg: CLOUD_DEK_WRAP_ALG_V2,
+          wrap_nonce: encodeCloudBase64Url(nonce),
+          wrapped_dek: encodeCloudBase64Url(wrapped),
+        };
+      } finally {
+        zeroCloudBytes(dekCopy);
+      }
+    },
+    async unwrapWorkspaceDek(params) {
+      const workspaceId = requireNonEmptyBoundedUtf8(params.workspaceId, "workspaceId");
+      if (params.keyVersion < 1n) {
+        throw new CloudRecordV2Error("invalid_field", "keyVersion must be >= 1.");
+      }
+      const w = params.wrapped;
+      if (
+        w.workspace_id !== workspaceId ||
+        w.key_version !== params.keyVersion.toString(10) ||
+        w.wrap_alg !== CLOUD_DEK_WRAP_ALG_V2
+      ) {
+        throw new CloudRecordV2Error("aad_mismatch", "Wrapped workspace DEK metadata mismatch.");
+      }
+      const selectedKekId = requireNonEmptyBoundedUtf8(w.kek_id, "kek_id");
+      decodeCloudBase64Url(w.wrap_nonce, {
+        exactBytes: CLOUD_AES_256_NONCE_BYTES,
+        fieldName: "wrap_nonce",
+      });
+      decodeCloudBase64Url(w.wrapped_dek, {
+        exactBytes: CLOUD_AES_256_KEY_BYTES + CLOUD_AES_256_TAG_BYTES,
+        fieldName: "wrapped_dek",
+      });
+      const raw = await callKms("/unwrap-dek", {
+        v: CLOUD_RECORD_PROTOCOL_VERSION_V2,
+        kek_id: selectedKekId,
+        workspace_id: workspaceId,
+        key_version: params.keyVersion.toString(10),
+        wrap_alg: CLOUD_DEK_WRAP_ALG_V2,
+        wrap_nonce: w.wrap_nonce,
+        wrapped_dek: w.wrapped_dek,
+      });
+      const obj = assertStrictObject(raw, KMS_UNWRAP_RESPONSE_KEYS, KMS_UNWRAP_RESPONSE_KEYS);
+      if (
+        obj.v !== CLOUD_RECORD_PROTOCOL_VERSION_V2 ||
+        obj.kek_id !== selectedKekId ||
+        obj.workspace_id !== workspaceId ||
+        obj.key_version !== params.keyVersion.toString(10)
+      ) {
+        throw new CloudRecordV2Error("aad_mismatch", "Cloud KMS unwrap response metadata mismatch.");
+      }
+      const dek = decodeCloudBase64Url(obj.dek_b64url, {
+        exactBytes: CLOUD_AES_256_KEY_BYTES,
+        fieldName: "dek_b64url",
+      });
+      if (isAllZeroBytes(dek)) {
+        zeroCloudBytes(dek);
+        throw new CloudRecordV2Error("auth_failed", "Cloud KMS returned invalid all-zero workspace DEK.");
+      }
+      return dek;
+    },
+    destroy() {
+      destroyed = true;
+    },
+  };
+}
+
 /* ---------------- Per-Workspace Wrapped DEK Ring & Write-Counter Enforcement ---------------- */
 
 export interface WrappedWorkspaceDekStore {
@@ -1716,40 +2161,166 @@ export async function computeWorkspaceBlindIndexV2(
 
 /* ---------------- Dark Feature Flags, ACL-Before-Decryption Gate & Version-Aware Reader ---------------- */
 
+export const SWARM_CLOUD_ENCRYPTION_V2_READ_ENV = "SWARM_CLOUD_ENCRYPTION_V2_READ" as const;
+export const SWARM_CLOUD_ENCRYPTION_V2_WRITE_ENV = "SWARM_CLOUD_ENCRYPTION_V2_WRITE" as const;
+export const SWARM_CLOUD_KEK_ID_ENV = "SWARM_CLOUD_KEK_ID" as const;
+export const SWARM_CLOUD_KEK_B64URL_ENV = "SWARM_CLOUD_KEK_B64URL" as const;
+export const SWARM_CLOUD_KEK_RING_JSON_ENV = "SWARM_CLOUD_KEK_RING_JSON" as const;
+export const SWARM_CLOUD_KMS_URL_ENV = "SWARM_CLOUD_KMS_URL" as const;
+export const SWARM_CLOUD_KMS_AUTH_TOKEN_ENV = "SWARM_CLOUD_KMS_AUTH_TOKEN" as const;
+
+export type CloudKekCustodyMode = "none" | "single_kek" | "kek_ring" | "kms";
+
 export interface CloudEncryptionV2FeatureFlags {
   /** Transparent version-aware v1+v2 reader enabled (default false / dark). */
   readonly readV2Enabled: boolean;
   /** Opt-in dark ciphertext writes enabled (default false / dark). */
   readonly writeV2Enabled: boolean;
   readonly kekId: string | null;
+  readonly custodyMode: CloudKekCustodyMode;
+}
+
+export interface ResolveCloudEncryptionV2EnvOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly allowInsecureLoopback?: boolean;
+}
+
+const KEK_RING_DOC_ALLOWED_KEYS = new Set(["v", "active_kek_id", "keks"]);
+const KEK_RING_ENTRY_ALLOWED_KEYS = new Set(["kek_id", "kek_b64url", "status"]);
+const KEK_RING_ENTRY_REQUIRED_KEYS = new Set(["kek_id", "kek_b64url"]);
+
+function parseCloudKekRingJson(
+  rawJson: string,
+  expectedActiveKekId: string | null,
+): { readonly activeKekId: string; readonly provider: CloudKekProvider } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new CloudRecordV2Error("kek_unavailable", "SWARM_CLOUD_KEK_RING_JSON is not valid JSON.");
+  }
+  const doc = assertStrictObject(parsed, KEK_RING_DOC_ALLOWED_KEYS, KEK_RING_DOC_ALLOWED_KEYS);
+  if (doc.v !== CLOUD_RECORD_PROTOCOL_VERSION_V2) {
+    throw new CloudRecordV2Error("kek_unavailable", "SWARM_CLOUD_KEK_RING_JSON version must be 2.");
+  }
+  const activeKekId = requireNonEmptyBoundedUtf8(doc.active_kek_id, "active_kek_id");
+  if (expectedActiveKekId !== null && expectedActiveKekId !== activeKekId) {
+    throw new CloudRecordV2Error(
+      "kek_unavailable",
+      "SWARM_CLOUD_KEK_ID does not match active_kek_id in SWARM_CLOUD_KEK_RING_JSON.",
+    );
+  }
+  if (!Array.isArray(doc.keks) || doc.keks.length < 1 || doc.keks.length > CLOUD_KEK_RING_MAX_ENTRIES) {
+    throw new CloudRecordV2Error("kek_unavailable", "SWARM_CLOUD_KEK_RING_JSON keks array is invalid.");
+  }
+  const decodedBuffers: Uint8Array[] = [];
+  try {
+    const entries: CloudKekRingEntry[] = [];
+    for (const rawEntry of doc.keks) {
+      const obj = assertStrictObject(rawEntry, KEK_RING_ENTRY_ALLOWED_KEYS, KEK_RING_ENTRY_REQUIRED_KEYS);
+      const kekId = requireNonEmptyBoundedUtf8(obj.kek_id, "kek_id");
+      const status = obj.status === undefined ? undefined : obj.status;
+      if (status !== undefined && status !== "active" && status !== "decrypt_only") {
+        throw new CloudRecordV2Error("kek_unavailable", `Invalid KEK ring entry status for "${kekId}".`);
+      }
+      const kekBytes = decodeCloudBase64Url(obj.kek_b64url, {
+        exactBytes: CLOUD_AES_256_KEY_BYTES,
+        fieldName: `SWARM_CLOUD_KEK_RING_JSON[${kekId}]`,
+      });
+      decodedBuffers.push(kekBytes);
+      entries.push({ kekId, kekBytes, ...(status !== undefined ? { status } : {}) });
+    }
+    return {
+      activeKekId,
+      provider: createMultiKekRingCloudKekProvider({ activeKekId, entries }),
+    };
+  } finally {
+    zeroCloudBytes(...decodedBuffers);
+  }
 }
 
 export function resolveCloudEncryptionV2ConfigFromEnv(
   getEnv: (name: string) => string | undefined,
+  options?: ResolveCloudEncryptionV2EnvOptions,
 ): {
   readonly flags: CloudEncryptionV2FeatureFlags;
   readonly kekProvider: CloudKekProvider | null;
 } {
-  const readV2Enabled = getEnv("SWARM_CLOUD_ENCRYPTION_V2_READ") === "1";
-  const writeV2Enabled = getEnv("SWARM_CLOUD_ENCRYPTION_V2_WRITE") === "1";
-  const kekId = getEnv("SWARM_CLOUD_KEK_ID")?.trim() || null;
-  const kekB64 = getEnv("SWARM_CLOUD_KEK_B64URL")?.trim() || null;
+  const readV2Enabled = getEnv(SWARM_CLOUD_ENCRYPTION_V2_READ_ENV) === "1";
+  const writeV2Enabled = getEnv(SWARM_CLOUD_ENCRYPTION_V2_WRITE_ENV) === "1";
+  const envKekId = getEnv(SWARM_CLOUD_KEK_ID_ENV)?.trim() || null;
+  const kekB64 = getEnv(SWARM_CLOUD_KEK_B64URL_ENV)?.trim() || null;
+  const kekRingJson = getEnv(SWARM_CLOUD_KEK_RING_JSON_ENV)?.trim() || null;
+  const kmsUrl = getEnv(SWARM_CLOUD_KMS_URL_ENV)?.trim() || null;
+  const kmsAuthToken = getEnv(SWARM_CLOUD_KMS_AUTH_TOKEN_ENV)?.trim() || null;
 
-  let kekProvider: CloudKekProvider | null = null;
-  if (kekId && kekB64) {
-    const kekBytes = decodeCloudBase64Url(kekB64, {
+  const hasKms = kmsUrl !== null || kmsAuthToken !== null;
+  const hasRing = kekRingJson !== null;
+  const hasSingle = kekB64 !== null;
+  const configuredSources = (hasKms ? 1 : 0) + (hasRing ? 1 : 0) + (hasSingle ? 1 : 0);
+
+  if (configuredSources > 1) {
+    throw new CloudRecordV2Error(
+      "kek_unavailable",
+      "Conflicting cloud KEK custody configuration: configure exactly one of KMS, KEK ring, or single KEK.",
+    );
+  }
+
+  if (hasKms) {
+    if (!kmsUrl || !kmsAuthToken || !envKekId) {
+      throw new CloudRecordV2Error(
+        "kek_unavailable",
+        "Cloud KMS custody requires SWARM_CLOUD_KMS_URL, SWARM_CLOUD_KMS_AUTH_TOKEN, and SWARM_CLOUD_KEK_ID.",
+      );
+    }
+    const kekProvider = createRemoteKmsCloudKekProvider({
+      kmsUrl,
+      authToken: kmsAuthToken,
+      activeKekId: envKekId,
+      fetchImpl: options?.fetchImpl,
+      timeoutMs: options?.timeoutMs,
+      allowInsecureLoopback: options?.allowInsecureLoopback ?? (getEnv("SWARM_ENV") === "test"),
+    });
+    return {
+      flags: { readV2Enabled, writeV2Enabled, kekId: envKekId, custodyMode: "kms" },
+      kekProvider,
+    };
+  }
+
+  if (hasRing) {
+    const parsedRing = parseCloudKekRingJson(kekRingJson!, envKekId);
+    return {
+      flags: { readV2Enabled, writeV2Enabled, kekId: parsedRing.activeKekId, custodyMode: "kek_ring" },
+      kekProvider: parsedRing.provider,
+    };
+  }
+
+  if (hasSingle) {
+    if (!envKekId) {
+      throw new CloudRecordV2Error(
+        "kek_unavailable",
+        "SWARM_CLOUD_KEK_B64URL requires SWARM_CLOUD_KEK_ID.",
+      );
+    }
+    const kekBytes = decodeCloudBase64Url(kekB64!, {
       exactBytes: CLOUD_AES_256_KEY_BYTES,
-      fieldName: "SWARM_CLOUD_KEK_B64URL",
+      fieldName: SWARM_CLOUD_KEK_B64URL_ENV,
     });
     try {
-      kekProvider = createSymmetricCloudKekProvider({ kekId, kekBytes });
+      const kekProvider = createSymmetricCloudKekProvider({ kekId: envKekId, kekBytes });
+      return {
+        flags: { readV2Enabled, writeV2Enabled, kekId: envKekId, custodyMode: "single_kek" },
+        kekProvider,
+      };
     } finally {
       zeroCloudBytes(kekBytes);
     }
   }
+
   return {
-    flags: { readV2Enabled, writeV2Enabled, kekId },
-    kekProvider,
+    flags: { readV2Enabled, writeV2Enabled, kekId: envKekId, custodyMode: "none" },
+    kekProvider: null,
   };
 }
 

@@ -48,7 +48,10 @@ import {
   type StatusTone,
 } from "../kit/index.ts";
 import { EXTERNAL_LINK_REL, EXTERNAL_LINK_TARGET, handleExternalLinkClick } from "../shell/external-link.ts";
+import type { DesktopAuthoritativeClaim } from "../desktop-bridge.ts";
+import { DevicePanel, type DesktopDeviceBridgePort } from "./DevicePanel.tsx";
 import { DiffViewer } from "./DiffViewer.tsx";
+import { PreviewPanel, type DesktopPreviewBridgePort } from "./PreviewPanel.tsx";
 import {
   filterWorkLogItems,
   formatHostThreadKindBadge,
@@ -220,6 +223,11 @@ export interface InspectorPaneProps {
     pr: Pick<LinkedPr, "host" | "repository" | "number"> & { readonly url?: string },
     watching: boolean,
   ) => Promise<void>) | null;
+  readonly desktopPanels?: {
+    readonly threadId: string;
+    readonly context: DesktopAuthoritativeClaim;
+    readonly bridge: DesktopPreviewBridgePort & DesktopDeviceBridgePort;
+  } | null;
   readonly onClose: () => void;
 }
 
@@ -253,6 +261,7 @@ export function InspectorPane({
   onCancelSubagent,
   onOpenSubagentThread = null,
   onTogglePrWatch = null,
+  desktopPanels = null,
   onClose,
 }: InspectorPaneProps) {
   const [uncontrolledTab, setUncontrolledTab] = useState<AgentInspectorTab>(() => readAgentInspectorTab());
@@ -789,6 +798,25 @@ export function InspectorPane({
                   ))}
                 </ul>
               </InspectorSection>
+            ) : null}
+
+            {desktopPanels ? (
+              <>
+                <InspectorSection title="Preview" defaultOpen={false}>
+                  <PreviewPanel
+                    threadId={desktopPanels.threadId}
+                    context={desktopPanels.context}
+                    bridge={desktopPanels.bridge}
+                  />
+                </InspectorSection>
+                <InspectorSection title="Devices" defaultOpen={false}>
+                  <DevicePanel
+                    threadId={desktopPanels.threadId}
+                    context={desktopPanels.context}
+                    bridge={desktopPanels.bridge}
+                  />
+                </InspectorSection>
+              </>
             ) : null}
           </div>
         ) : null}

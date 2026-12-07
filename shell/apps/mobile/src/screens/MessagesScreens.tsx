@@ -203,8 +203,12 @@ export function ConversationScreen({
     authState,
     contextFenceKey,
     controllerState,
+    hostDevices,
+    pinnedHosts,
     knownBrainTopics,
     onOpenExternalUrl,
+    onLoadHandoffTargetProjects,
+    onRequestThreadHandoff,
     onJumpToBrainTopic,
   } = useMobileHost();
 
@@ -337,6 +341,12 @@ export function ConversationScreen({
 
   // Bound owner agents route directly to the live encrypted MobileAgentThreadView.
   if (resolvedRoute.showOwnerControls) {
+    const sourceDeviceId = activeSession?.device?.deviceId ?? null;
+    const sourceThreadId =
+      activeSession?.hostShellStore?.getSnapshot().activeThreadId ??
+      activeSession?.store?.getSnapshot().binding?.inboxThreadId ??
+      activeSession?.store?.getSnapshot().binding?.engineThreadId ??
+      null;
     return (
       <SafeAreaView
         edges={navigation ? ["top"] : []}
@@ -350,6 +360,24 @@ export function ConversationScreen({
           contextFenceKey={contextFenceKey}
           pinnedHost={activeSession?.pinnedHost ?? null}
           device={activeSession?.device ?? null}
+          hostDevices={hostDevices}
+          pinnedHosts={pinnedHosts}
+          activeOwnerUserId={authState.activeAccount?.userId ?? null}
+          onLoadHandoffTargetProjects={onLoadHandoffTargetProjects}
+          onRequestThreadHandoff={
+            sourceDeviceId && sourceThreadId
+              ? (req) =>
+                  onRequestThreadHandoff({
+                    sourceDeviceId,
+                    sourceThreadId,
+                    targetDeviceId: req.targetDeviceId,
+                    targetDeviceGeneration: req.targetDeviceGeneration,
+                    targetProjectId: req.targetProjectId,
+                    handoffId: req.handoffId,
+                    onStage: req.onStage,
+                  })
+              : null
+          }
           localOfflineQueue={activeSession?.localOfflineQueue ?? []}
           asyncSignals={asyncSignals}
           palette={palette}

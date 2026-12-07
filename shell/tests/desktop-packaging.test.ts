@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -125,6 +125,17 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
     }),
   ).sort();
   assert.deepEqual(cjsMethods, tsMethods);
+
+  // 6. Packaged Electron launch verifier EXPECTED_BRIDGE_METHODS stays in exact-set lockstep
+  const verifierSrc = await readFile(join(DESKTOP_ROOT, "scripts/verify-packaged-electron.mjs"), "utf8");
+  const expectedBlockMatch = verifierSrc.match(/const\s+EXPECTED_BRIDGE_METHODS\s*=\s*\[([\s\S]*?)\];/);
+  assert.ok(expectedBlockMatch, "verify-packaged-electron.mjs must declare EXPECTED_BRIDGE_METHODS");
+  const verifierMethods = Array.from(expectedBlockMatch[1]!.matchAll(/"([^"]+)"/g), (m) => m[1]!);
+  assert.deepEqual(
+    verifierMethods,
+    tsMethods,
+    "verify-packaged-electron.mjs EXPECTED_BRIDGE_METHODS must exactly match sorted preload methods",
+  );
 });
 
 test("Phase C desktop notarize hook: no-op when disabled/non-darwin, fail-closed on missing creds, path confinement, and secret redaction", async (t) => {
@@ -313,8 +324,8 @@ test("Phase C reproducible unsigned desktop build & package launches via compile
     PACKAGED_WEB_DIST_DIR: string;
     PACKAGED_PRELOAD_PATH: string;
   };
-  assert.equal(compiledEntry.PACKAGED_WEB_DIST_DIR, packaged.webDistDir);
-  assert.equal(compiledEntry.PACKAGED_PRELOAD_PATH, packaged.preloadPath);
+  assert.equal(await realpath(compiledEntry.PACKAGED_WEB_DIST_DIR), await realpath(packaged.webDistDir));
+  assert.equal(await realpath(compiledEntry.PACKAGED_PRELOAD_PATH), await realpath(packaged.preloadPath));
 
   const userDataDir = join(outDir, "userdata");
   await mkdir(userDataDir, { recursive: true });
@@ -394,7 +405,8 @@ test("Phase C reproducible unsigned desktop build & package launches via compile
 
   // 3. Verify packaged renderer (`web-dist/index.html` + built JS asset) loads over `app://commonswarm`
   assert.equal(loadedUrl, "app://commonswarm/index.html");
-  assert.equal(capturedPreloadPath, packaged.preloadPath);
+  assert.ok(capturedPreloadPath !== null);
+  assert.equal(await realpath(capturedPreloadPath), await realpath(packaged.preloadPath));
   assert.ok(appProtocolHandler !== null);
   const htmlRes = await (appProtocolHandler as (req: { method: string; url: string }) => Promise<Response>)({
     method: "GET",

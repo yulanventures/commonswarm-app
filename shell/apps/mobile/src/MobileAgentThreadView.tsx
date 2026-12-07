@@ -23,6 +23,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import * as Clipboard from "expo-clipboard";
@@ -79,7 +80,26 @@ import { AgentComposer } from "./components/agent/AgentComposer.tsx";
 import { AgentDiffViewer } from "./components/agent/AgentDiffViewer.tsx";
 import { AgentPlanCard, AgentWorkLog } from "./components/agent/AgentWorkLog.tsx";
 import { LaunchHostThreadSheet } from "./components/agent/LaunchHostThreadSheet.tsx";
+import {
+  MobileThreadHandoffBanner,
+  MobileThreadHandoffSheet,
+} from "./components/agent/MobileThreadHandoff.tsx";
 import type { MobileThemePalette } from "./constants.ts";
+import {
+  applyContextFencedHandoffAction,
+  buildMobileHandoffTargets,
+  createContextFencedHandoffState,
+  deriveMobilePendingPromptHeight,
+  executeMobileThreadHandoff,
+  hasEligibleMobileHandoffAction,
+  reconcileContextFencedHandoffState,
+  threadHandoffClosesComposer,
+  threadHandoffSendBlockReason,
+  type ContextFencedHandoffState,
+  type MobileThreadHandoffHandler,
+  type MobileThreadHandoffTargetProjectsLoader,
+  type ThreadHandoffClientState,
+} from "./lib/mobile-orchestration-model.ts";
 import {
   clearContextFencedDraft,
   createContextFencedDraftState,
@@ -689,6 +709,14 @@ export interface MobileAgentThreadViewProps {
   readonly initialSelectedHostThreadId?: string | null;
   readonly pinnedHost: PinnedHostIdentity | null;
   readonly device: HostDeviceDescriptor | null;
+  readonly hostDevices?: readonly HostDeviceDescriptor[];
+  readonly pinnedHosts?: readonly PinnedHostIdentity[];
+  readonly activeOwnerUserId?: string | null;
+  readonly handoffState?: ThreadHandoffClientState | null;
+  readonly onLoadHandoffTargetProjects?: MobileThreadHandoffTargetProjectsLoader | null;
+  readonly onRequestThreadHandoff?: MobileThreadHandoffHandler | null;
+  readonly onOpenHandoffTarget?: (targetThreadId: string, targetDeviceId: string) => void;
+  readonly onDismissHandoffFailure?: () => void;
   readonly localOfflineQueue: readonly OfflineQueuedOwnerTurn[];
   readonly asyncSignals: readonly SignalRecord[];
   readonly palette: MobileThemePalette;
@@ -721,6 +749,14 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     initialSelectedHostThreadId = null,
     pinnedHost,
     device,
+    hostDevices = [],
+    pinnedHosts = [],
+    activeOwnerUserId = null,
+    handoffState = null,
+    onLoadHandoffTargetProjects = null,
+    onRequestThreadHandoff = null,
+    onOpenHandoffTarget,
+    onDismissHandoffFailure,
     localOfflineQueue,
     asyncSignals,
     palette,
@@ -763,6 +799,19 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   const [fencedDraftState, setFencedDraftState] = useState<ContextFencedComposerDraftState>(() =>
     createContextFencedDraftState(effectiveContextFenceKey),
   );
+  const [fencedHandoffState, setFencedHandoffState] = useState<ContextFencedHandoffState>(() =>
+    createContextFencedHandoffState(effectiveContextFenceKey),
+  );
+  const reconciledHandoffState = useMemo(
+    () => reconcileContextFencedHandoffState(fencedHandoffState, effectiveContextFenceKey),
+    [fencedHandoffState, effectiveContextFenceKey],
+  );
+  const contextFenceRef = useRef(effectiveContextFenceKey);
+  contextFenceRef.current = effectiveContextFenceKey;
+  const fencedHandoffRef = useRef(reconciledHandoffState);
+  fencedHandoffRef.current = reconciledHandoffState;
+  const [handoffBusy, setHandoffBusy] = useState<boolean>(false);
+  const { height: windowHeight } = useWindowDimensions();
   const [sending, setSending] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedItemId, setCopiedItemId] = useState<string | null>(null);
@@ -783,6 +832,8 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
     setActiveTab("thread");
     setFocusedDiffFilePath(null);
     setFencedDraftState(createContextFencedDraftState(effectiveContextFenceKey));
+    setFencedHandoffState(createContextFencedHandoffState(effectiveContextFenceKey));
+    setHandoffBusy(false);
     setActionError(null);
     setEditingQueueId(null);
     setEditingQueueText("");
@@ -933,7 +984,7 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
   const diffSummary = useMemo(() => summarizeDiffHunks(state.diffHunks), [state.diffHunks]);
   const safeLinkedPrs = useMemo(() => filterSafeLinkedPrs(state.linkedPrs), [state.linkedPrs]);
   const modelChoices = useMemo(() => extractOwnerModelChoices(state), [state]);
-  const toolbarState = useMemo(
+  const baseToolbarState = useMemo(
     () =>
       deriveComposerToolbarState({
         isOwnerLane,
@@ -942,6 +993,47 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
         hasSwitchableModelChoices: modelChoices.hasSwitchableChoices,
       }),
     [isOwnerLane, state, hostThreadAligned, modelChoices.hasSwitchableChoices],
+  );
+  const effectiveHandoff = handoffState ?? reconciledHandoffState.handoff;
+  const effectiveOwnerId = activeOwnerUserId ?? effectiveDevice?.ownerUserId ?? null;
+  const handoffTargets = useMemo(
+    () =>
+      buildMobileHandoffTargets({
+        devices: hostDevices,
+        currentDeviceId: effectiveDevice?.deviceId,
+        ownerUserId: effectiveOwnerId,
+        pinnedHosts,
+      }),
+    [hostDevices, effectiveDevice?.deviceId, effectiveOwnerId, pinnedHosts],
+  );
+  const canStartMobileHandoff = hasEligibleMobileHandoffAction({
+    targets: handoffTargets,
+    handoff: effectiveHandoff,
+    onRequestThreadHandoff,
+    onLoadTargetProjects: onLoadHandoffTargetProjects,
+  });
+  const handoffLockReason = threadHandoffSendBlockReason(effectiveHandoff);
+  const toolbarState = useMemo(
+    () =>
+      threadHandoffClosesComposer(effectiveHandoff)
+        ? {
+            ...baseToolbarState,
+            canSend: false,
+            canSteer: false,
+            disabledReason: handoffLockReason ?? baseToolbarState.disabledReason,
+          }
+        : baseToolbarState,
+    [baseToolbarState, effectiveHandoff, handoffLockReason],
+  );
+  const pendingDockMaxHeight = useMemo(
+    () =>
+      deriveMobilePendingPromptHeight({
+        windowHeight: windowHeight > 0 ? windowHeight : 844,
+        keyboardHeight: 0,
+        navigationHeaderHeight: 112,
+        composerOverlapHeight: 108,
+      }),
+    [windowHeight],
   );
   const offlineEntries = useMemo(
     () =>
@@ -2162,7 +2254,11 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
           testID="agent-pending-prompt-dock"
           style={[
             styles.pendingDock,
-            { backgroundColor: palette.canvas, borderTopColor: palette.hairline },
+            {
+              backgroundColor: palette.canvas,
+              borderTopColor: palette.hairline,
+              maxHeight: pendingDockMaxHeight,
+            },
           ]}
         >
           <ScrollView
@@ -2277,6 +2373,21 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
         </View>
       ) : null}
 
+      {/* Inline Thread Handoff Banner */}
+      {isOwnerLane && effectiveHandoff.state !== "idle" ? (
+        <MobileThreadHandoffBanner
+          handoff={effectiveHandoff}
+          palette={palette}
+          onOpenTarget={onOpenHandoffTarget}
+          onDismissFailure={() => {
+            setFencedHandoffState((prev) =>
+              applyContextFencedHandoffAction(prev, effectiveContextFenceKey, { type: "dismiss" }),
+            );
+            onDismissHandoffFailure?.();
+          }}
+        />
+      ) : null}
+
       {/* Rich Native Bottom Composer + ComposerToolbar */}
       <AgentComposer
         destinationKey={composerDestinationKey}
@@ -2318,6 +2429,48 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
       />
 
       {/* Native 1:Many Host Thread Switcher Sheet */}
+      {isOwnerLane && canStartMobileHandoff ? (
+        <MobileThreadHandoffSheet
+          visible={reconciledHandoffState.sheetOpen}
+          contextFenceKey={effectiveContextFenceKey}
+          targets={handoffTargets}
+          busy={handoffBusy}
+          palette={palette}
+          onLoadTargetProjects={onLoadHandoffTargetProjects}
+          onClose={() =>
+            setFencedHandoffState((prev) => ({ ...prev, sheetOpen: false }))
+          }
+          onConfirm={async (target, targetProjectId) => {
+            if (!onRequestThreadHandoff) return;
+            const fenceAtStart = contextFenceRef.current;
+            const handoffId = `handoff-${Date.now()}`;
+            setHandoffBusy(true);
+            try {
+              await executeMobileThreadHandoff({
+                target,
+                targetProjectId,
+                handoffId,
+                fenceAtStart,
+                getCurrentFenceKey: () => contextFenceRef.current,
+                getCurrentState: () => fencedHandoffRef.current,
+                updateState: (updater) => {
+                  setFencedHandoffState((prev) => {
+                    const next = updater(prev);
+                    fencedHandoffRef.current = next;
+                    return next;
+                  });
+                },
+                onRequestThreadHandoff,
+              });
+            } finally {
+              if (contextFenceRef.current === fenceAtStart) {
+                setHandoffBusy(false);
+              }
+            }
+          }}
+        />
+      ) : null}
+
       {showHostThreadSwitcher && hostShellStore ? (
         <Modal
           visible={threadPickerOpen}
@@ -2481,6 +2634,19 @@ export function MobileAgentThreadView(props: MobileAgentThreadViewProps): React.
                         {activeSwitcherThread?.settled ? "Reopen" : "Settle"}
                       </Text>
                     </Pressable>
+                    {canStartMobileHandoff ? (
+                      <Pressable
+                        testID="mobile-thread-open-handoff"
+                        disabled={threadActionBusy}
+                        style={[styles.smallCancelButton, { borderColor: palette.border }]}
+                        onPress={() => {
+                          setThreadPickerOpen(false);
+                          setFencedHandoffState((prev) => ({ ...prev, sheetOpen: true }));
+                        }}
+                      >
+                        <Text style={[styles.smallCancelText, { color: palette.ink }]}>Move</Text>
+                      </Pressable>
+                    ) : null}
                     {viewingExternalHostThread ? (
                       <Pressable
                         disabled={threadActionBusy}

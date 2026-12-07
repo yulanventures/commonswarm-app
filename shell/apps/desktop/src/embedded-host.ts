@@ -45,6 +45,7 @@ import { openLocalOwnerSession } from "../../../../src/host/engine-adapter/local
 import type { EngineTransport } from "../../../../src/host/engine-adapter/client.js";
 import { homedir } from "node:os";
 import { repairLegacyRelayUrl } from "./embedded-relay.js";
+import { enableDesktopCompileCache } from "./compile-cache.ts";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -1158,6 +1159,15 @@ export class EmbeddedHostSupervisor {
       const workspaceDir = assertClean0700Dir(join(canonicalStateDir, "Workspace"));
       const policy = ensureInitialHostPolicyFile(hostPaths).policy;
       const providerMcpIssuance = this.providerMcpIssuer ? await this.providerMcpIssuer() : undefined;
+      const engineCompileCache = enableDesktopCompileCache({
+        userDataDir: canonicalStateDir,
+        appVersion: this.appVersion,
+        processKind: "engine",
+        preparedResourcesDir: this.options.engineDir ? dirname(this.options.engineDir) : null,
+        env: this.options.env ?? process.env,
+        // Child receives the versioned 0700 directory via NODE_COMPILE_CACHE rather than enabling in parent.
+        enableNodeCompileCache: () => {},
+      });
       const { child: engineChild } = spawnBundledEngine({
         nodeExecPath,
         engineEntryPath: this.verifiedEngineManifest.entryPath,
@@ -1168,6 +1178,9 @@ export class EmbeddedHostSupervisor {
         readinessSecret,
         bootstrapSecret,
         ...(providerMcpIssuance ? { providerMcpIssuance } : {}),
+        ...(engineCompileCache.enabled && engineCompileCache.directory
+          ? { compileCacheDir: engineCompileCache.directory }
+          : {}),
         nowMs: this.nowMs(),
         parentEnv: this.options.env ?? process.env,
         userHome: this.options.userHome ?? homedir(),

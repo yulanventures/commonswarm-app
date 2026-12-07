@@ -15,6 +15,9 @@ import {
   WorkLogButton,
 } from "../../kit/index.ts";
 import { EXTERNAL_LINK_REL, EXTERNAL_LINK_TARGET, handleExternalLinkClick } from "../../shell/external-link.ts";
+import type { DesktopAuthoritativeClaim } from "../../desktop-bridge.ts";
+import { DevicePanel, type DesktopDeviceBridgePort } from "../DevicePanel.tsx";
+import { PreviewPanel, type DesktopPreviewBridgePort } from "../PreviewPanel.tsx";
 import { ToolOutput, ToolRow } from "./ThreadTimeline.tsx";
 import { deriveStatePatchFromNativeProjection } from "../../../../../packages/session-client/src/index.ts";
 import { type AgentInspectorTab, normalizeLinkedPrs, projectToolActivitiesToWorkLog } from "../model.ts";
@@ -22,7 +25,7 @@ import { type AgentInspectorTab, normalizeLinkedPrs, projectToolActivitiesToWork
 const ThreadChanges = lazy(() => import("./ThreadChanges.tsx"));
 
 export function ThreadDetailsPanel(
-  { projection, readDiff, readOutput, checkpointOrdinal, tab, select, close }: {
+  { projection, readDiff, readOutput, checkpointOrdinal, tab, select, close, desktopPanels = null }: {
     projection?: Projection;
     checkpointOrdinal?: number;
     readOutput?: (id: string) => Promise<string>;
@@ -30,6 +33,11 @@ export function ThreadDetailsPanel(
     tab: AgentInspectorTab;
     select: (tab: AgentInspectorTab) => void;
     close: () => void;
+    desktopPanels?: {
+      readonly threadId: string;
+      readonly context: DesktopAuthoritativeClaim;
+      readonly bridge: DesktopPreviewBridgePort & DesktopDeviceBridgePort;
+    } | null;
   },
 ) {
   const state = useMemo(() => projection && deriveStatePatchFromNativeProjection(projection, ""), [
@@ -122,6 +130,28 @@ export function ThreadDetailsPanel(
                   />
                 ))}
               </ThreadDetailsSection>
+              {desktopPanels ? (
+                <>
+                  <ThreadDetailsSection headingId="native-desktop-preview" title="Preview">
+                    <div className="px-2.5">
+                      <PreviewPanel
+                        threadId={desktopPanels.threadId}
+                        context={desktopPanels.context}
+                        bridge={desktopPanels.bridge}
+                      />
+                    </div>
+                  </ThreadDetailsSection>
+                  <ThreadDetailsSection headingId="native-desktop-devices" title="Devices">
+                    <div className="px-2.5">
+                      <DevicePanel
+                        threadId={desktopPanels.threadId}
+                        context={desktopPanels.context}
+                        bridge={desktopPanels.bridge}
+                      />
+                    </div>
+                  </ThreadDetailsSection>
+                </>
+              ) : null}
             </div>
           )
           : tab === "activity"

@@ -15,6 +15,7 @@ import { gitBlobSha, localPathFor, verifyMirror } from "../scripts/upstream-mirr
 
 const SHELL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB = join(SHELL_ROOT, "apps/web");
+const MOBILE = join(SHELL_ROOT, "apps/mobile");
 const ORCH_PKG = join(SHELL_ROOT, "packages/upstream-orchestration");
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -34,6 +35,8 @@ function tempShell(t: { after: (fn: () => void) => void }): string {
   }
   cpSync(join(WEB, "upstream"), join(dir, "apps/web/upstream"), { recursive: true });
   cpSync(join(WEB, "src/upstream-shims"), join(dir, "apps/web/src/upstream-shims"), { recursive: true });
+  cpSync(join(MOBILE, "upstream"), join(dir, "apps/mobile/upstream"), { recursive: true });
+  cpSync(join(MOBILE, "src/upstream-shims"), join(dir, "apps/mobile/src/upstream-shims"), { recursive: true });
   cpSync(join(ORCH_PKG, "upstream"), join(dir, "packages/upstream-orchestration/upstream"), { recursive: true });
   cpSync(join(ORCH_PKG, "src/shims"), join(dir, "packages/upstream-orchestration/src/shims"), { recursive: true });
   return dir;
@@ -118,6 +121,27 @@ test("fork boundary: app code reaches mirrored upstream modules only through the
     if (/from\s+["']~\//.test(readFileSync(file, "utf8"))) offenders.push(rel);
   }
   assert.deepEqual(offenders, [], "import mirrored modules from src/kit, not through ~/");
+
+  const mobileOffenders: string[] = [];
+  for (const file of walk(join(MOBILE, "src"))) {
+    const rel = relative(join(MOBILE, "src"), file);
+    if (
+      !/\.tsx?$/.test(rel) ||
+      rel.startsWith("kit/") ||
+      rel.startsWith("upstream-shims/") ||
+      rel.startsWith("upstream-generated/")
+    ) {
+      continue;
+    }
+    if (/from\s+["'][^"']*\/upstream\/src\//.test(readFileSync(file, "utf8"))) {
+      mobileOffenders.push(rel);
+    }
+  }
+  assert.deepEqual(
+    mobileOffenders,
+    [],
+    "mobile app code must import mirrored upstream modules through src/kit/upstream-mobile.ts",
+  );
 });
 
 test("style tokens: tokens.css is generated from style.md and is current", () => {

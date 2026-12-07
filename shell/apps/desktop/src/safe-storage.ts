@@ -14,6 +14,11 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { KeyValueStoragePort } from "../../../packages/contracts/src/index.ts";
+import {
+  DEFAULT_LINUX_PASSWORD_STORE,
+  normalizeLinuxPasswordStorePreference,
+  type LinuxPasswordStorePreference,
+} from "./linux-secret-storage.ts";
 
 export interface ElectronSafeStoragePort {
   isEncryptionAvailable(): boolean;
@@ -178,10 +183,11 @@ export interface DesktopUiPrefs {
     readonly width: number;
     readonly height: number;
   };
+  readonly linuxPasswordStore?: LinuxPasswordStorePreference;
 }
 
 const DEFAULT_PREFS: DesktopUiPrefs = Object.freeze({ theme: "system" });
-const ALLOWED_PREF_KEYS = new Set(["theme", "windowBounds"]);
+const ALLOWED_PREF_KEYS = new Set(["theme", "windowBounds", "linuxPasswordStore"]);
 
 /**
  * Non-secret UI preferences store (strictly rejects credential/token keys).
@@ -204,9 +210,16 @@ export class DesktopPrefsStore {
           : null;
       const width = typeof bounds?.width === "number" && bounds.width >= 400 && bounds.width <= 8192 ? Math.floor(bounds.width) : null;
       const height = typeof bounds?.height === "number" && bounds.height >= 300 && bounds.height <= 8192 ? Math.floor(bounds.height) : null;
+      const linuxPasswordStore =
+        parsed.linuxPasswordStore !== undefined
+          ? normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore)
+          : undefined;
       return {
         theme,
         ...(width && height ? { windowBounds: { width, height } } : {}),
+        ...(linuxPasswordStore && linuxPasswordStore !== DEFAULT_LINUX_PASSWORD_STORE
+          ? { linuxPasswordStore }
+          : {}),
       };
     } catch {
       return { ...DEFAULT_PREFS };
@@ -223,6 +236,10 @@ export class DesktopPrefsStore {
       }
     }
     const current = this.read();
+    const nextLinuxStore =
+      patch.linuxPasswordStore !== undefined
+        ? normalizeLinuxPasswordStorePreference(patch.linuxPasswordStore)
+        : current.linuxPasswordStore;
     const next: DesktopUiPrefs = {
       theme: patch.theme === "light" || patch.theme === "dark" || patch.theme === "system" ? patch.theme : current.theme,
       ...(patch.windowBounds !== undefined
@@ -245,6 +262,9 @@ export class DesktopPrefsStore {
         : current.windowBounds
           ? { windowBounds: current.windowBounds }
           : {}),
+      ...(nextLinuxStore && nextLinuxStore !== DEFAULT_LINUX_PASSWORD_STORE
+        ? { linuxPasswordStore: nextLinuxStore }
+        : {}),
     };
     writeFileAtomic0600(this.prefsPath, JSON.stringify(next, null, 2));
     return next;

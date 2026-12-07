@@ -50,7 +50,11 @@ export function RosterAndHostsScreen({
     contextFenceKey,
     controllerState,
     beaconsByPrincipal,
+    hostDevices,
+    pinnedHosts,
     onOpenExternalUrl,
+    onLoadHandoffTargetProjects,
+    onRequestThreadHandoff,
     onJumpToConversation,
   } = useMobileHost();
   const [refreshing, setRefreshing] = useState(false);
@@ -375,6 +379,21 @@ export function RosterAndHostsScreen({
               initialSelectedHostThreadId={launchSession.launchedThreadId}
               pinnedHost={launchSession.pinnedHost}
               device={launchSession.device}
+              hostDevices={hostDevices}
+              pinnedHosts={pinnedHosts}
+              activeOwnerUserId={authState.activeAccount?.userId ?? null}
+              onLoadHandoffTargetProjects={onLoadHandoffTargetProjects}
+              onRequestThreadHandoff={(req) =>
+                onRequestThreadHandoff({
+                  sourceDeviceId: launchSession.device.deviceId,
+                  sourceThreadId: launchSession.launchedThreadId!,
+                  targetDeviceId: req.targetDeviceId,
+                  targetDeviceGeneration: req.targetDeviceGeneration,
+                  targetProjectId: req.targetProjectId,
+                  handoffId: req.handoffId,
+                  onStage: req.onStage,
+                })
+              }
               localOfflineQueue={[]}
               asyncSignals={[]}
               palette={palette}

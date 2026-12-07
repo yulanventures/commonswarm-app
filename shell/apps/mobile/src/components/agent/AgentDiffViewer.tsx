@@ -65,7 +65,10 @@ export function AgentDiffViewer({
   palette,
   initialFocusedFilePath = null,
 }: AgentDiffViewerProps): React.ReactElement {
-  const doc = useMemo(() => parseUnifiedDiffHunks(diffHunks), [diffHunks]);
+  const doc = useMemo(
+    () => parseUnifiedDiffHunks(diffHunks, { orderForReview: true }),
+    [diffHunks],
+  );
   const dark = useMemo(() => isDarkPalette(palette), [palette]);
 
   const [expandedPaths, setExpandedPaths] = useState<Readonly<Record<string, boolean>>>({});

@@ -15,6 +15,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2.110.8";
 import postgres from "npm:postgres@3.4.9";
 import { withDatabaseTls } from "../_shared/database-options.ts";
+import { getEdgePqDsa65Backend } from "../_shared/pq-dsa-backend.ts";
 import {
   createRelayAuthHandler,
   type DelegatedLeadTicketContextResult,
@@ -221,20 +222,25 @@ const store: RelayAuthStore = {
   },
 };
 
-const handler = createRelayAuthHandler({
+export const pqDsaBackend = getEdgePqDsa65Backend();
+
+export const handleRequest = createRelayAuthHandler({
   getEnv: (name) => Deno.env.get(name),
   verifyGoTrueUser: verifyGoTrueUserLive,
   store,
+  pqDsaBackend,
 });
 
-Deno.serve((request) =>
-  handler(request).catch(() =>
-    new Response(JSON.stringify({ error: "internal_error" }), {
-      status: 500,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-      },
-    })
-  )
-);
+if (import.meta.main) {
+  Deno.serve((request) =>
+    handleRequest(request).catch(() =>
+      new Response(JSON.stringify({ error: "internal_error" }), {
+        status: 500,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      })
+    )
+  );
+}

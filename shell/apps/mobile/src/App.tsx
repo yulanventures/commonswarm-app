@@ -19,7 +19,15 @@ import type {
   ShellSignInPurpose,
 } from "../../../packages/contracts/src/index.ts";
 import type { WorkspaceControllerState } from "../../../packages/runtime/src/index.ts";
+import type {
+  HostDeviceDescriptor,
+  PinnedHostIdentity,
+} from "../../../packages/session-client/src/index.ts";
 import { buildMobileContextFenceKey } from "./lib/file-inspector-fence.ts";
+import type {
+  MobileThreadHandoffOutcome,
+  ThreadHandoffStage,
+} from "./lib/mobile-orchestration-model.ts";
 import {
   createPreviewMobileHost,
   shouldEnablePreviewFixture,
@@ -351,6 +359,86 @@ function MobileAppInner({
 
   const contextFenceKey = buildMobileContextFenceKey(authState);
 
+  const [hostDevices, setHostDevices] = useState<readonly HostDeviceDescriptor[]>([]);
+  const [pinnedHosts, setPinnedHosts] = useState<readonly PinnedHostIdentity[]>([]);
+
+  // Load authenticated host directory and locally pinned hosts strictly fenced to contextFenceKey.
+  useEffect(() => {
+    setHostDevices([]);
+    setPinnedHosts([]);
+    if (!host || !ready || !authState.activeAccount || !authState.activeWorkspaceId) return;
+    let active = true;
+    const expectedContext = {
+      loginId: authState.activeAccount.loginId,
+      workspaceId: authState.activeWorkspaceId,
+      viewGeneration: authState.viewGeneration,
+    };
+    const fenceAtStart = contextFenceKey;
+    void Promise.all([
+      host.fetchHostDirectory(),
+      host.listPinnedHosts({ expectedContext }),
+    ])
+      .then(([dirRes, pins]) => {
+        if (!active) return;
+        if (buildMobileContextFenceKey(host.getAuthStateSnapshot()) !== fenceAtStart) return;
+        setHostDevices(dirRes.kind === "ok" ? dirRes.directory.devices : []);
+        setPinnedHosts(pins);
+      })
+      .catch(() => {
+        if (!active) return;
+        setHostDevices([]);
+        setPinnedHosts([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [host, ready, contextFenceKey, authState.activeAccount, authState.activeWorkspaceId, authState.viewGeneration]);
+
+  const onLoadHandoffTargetProjects = useCallback(
+    async (opts: {
+      readonly targetDeviceId: string;
+      readonly targetDeviceGeneration: number;
+    }) => {
+      if (!host || !authState.activeAccount || !authState.activeWorkspaceId) {
+        return [];
+      }
+      return host.listTargetHostProjects({
+        expectedContext: {
+          loginId: authState.activeAccount.loginId,
+          workspaceId: authState.activeWorkspaceId,
+          viewGeneration: authState.viewGeneration,
+        },
+        ...opts,
+      });
+    },
+    [host, authState.activeAccount, authState.activeWorkspaceId, authState.viewGeneration],
+  );
+
+  const onRequestThreadHandoff = useCallback(
+    async (opts: {
+      readonly sourceDeviceId: string;
+      readonly sourceThreadId: string;
+      readonly targetDeviceId: string;
+      readonly targetDeviceGeneration: number;
+      readonly targetProjectId: string;
+      readonly handoffId: string;
+      readonly onStage?: (stage: ThreadHandoffStage) => void;
+    }): Promise<MobileThreadHandoffOutcome> => {
+      if (!host || !authState.activeAccount || !authState.activeWorkspaceId) {
+        return { ok: false, error: "Not signed into an active workspace." };
+      }
+      return host.requestThreadHandoff({
+        expectedContext: {
+          loginId: authState.activeAccount.loginId,
+          workspaceId: authState.activeWorkspaceId,
+          viewGeneration: authState.viewGeneration,
+        },
+        ...opts,
+      });
+    },
+    [host, authState.activeAccount, authState.activeWorkspaceId, authState.viewGeneration],
+  );
+
   const hostContextValue = useMemo<MobileHostContextValue | null>(() => {
     if (!host || !controllerState) return null;
     return {
@@ -360,6 +448,8 @@ function MobileAppInner({
       controllerState,
       engineWaitingItems,
       beaconsByPrincipal: agentDmSnapshot?.statusBeacons ?? {},
+      hostDevices,
+      pinnedHosts,
       knownBrainTopics,
       waitingBadgeCount,
       busyAuth,
@@ -372,6 +462,8 @@ function MobileAppInner({
       onSignOutAll,
       onOpenWorkspaceSwitcher: () => setSwitcherOpen(true),
       onOpenExternalUrl,
+      onLoadHandoffTargetProjects,
+      onRequestThreadHandoff,
       onJumpToBrainTopic,
       onJumpToConversation,
     };
@@ -382,6 +474,8 @@ function MobileAppInner({
     contextFenceKey,
     engineWaitingItems,
     agentDmSnapshot?.statusBeacons,
+    hostDevices,
+    pinnedHosts,
     knownBrainTopics,
     waitingBadgeCount,
     busyAuth,
@@ -392,6 +486,8 @@ function MobileAppInner({
     onSignOut,
     onSignOutAll,
     onOpenExternalUrl,
+    onLoadHandoffTargetProjects,
+    onRequestThreadHandoff,
     onJumpToBrainTopic,
     onJumpToConversation,
   ]);

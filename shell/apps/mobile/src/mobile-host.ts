@@ -92,6 +92,19 @@ import {
   type MobileAgentBindingResolver,
 } from "./mobile-agent-dm-manager.ts";
 import {
+  openAuthenticatedMobileMcpSignIn,
+  resolveAuthenticatedMobileMcpSignIn,
+  type McpConnectorView,
+  type McpSignInNoticeView,
+  type MobileHandoffTargetProject,
+  type MobileMcpHostSnapshot,
+  type MobileMcpHostTransaction,
+  type MobileMcpScopeIdentity,
+  type MobileMcpSignInVerificationResult,
+  type MobileThreadHandoffOutcome,
+  type ThreadHandoffStage,
+} from "./lib/mobile-orchestration-model.ts";
+import {
   fetchOwnerControlKeysResult,
   fetchOwnerHostDirectoryResult,
   pinHostDeviceIdentity,
@@ -142,6 +155,18 @@ export interface MobileHostVaultV2Status {
   readonly activeKeyVersion: string | null;
 }
 
+export interface MobileMcpConnectorAuthorityPort {
+  getSnapshot(scope: MobileMcpScopeIdentity): {
+    readonly connectors: readonly McpConnectorView[];
+    readonly signInNotices: readonly McpSignInNoticeView[];
+  };
+  resolveIssuedTransaction(
+    noticeId: string,
+    connectorId: string,
+    scope: MobileMcpScopeIdentity,
+  ): MobileMcpHostTransaction | null;
+}
+
 export interface MobileHostOptions {
   readonly config: { apiUrl?: unknown; anonKey?: unknown; mcpOrigin?: unknown };
   readonly configOptions?: ValidatePublicShellConfigOptions;
@@ -171,6 +196,7 @@ export interface MobileHostOptions {
   readonly agentDmMaxActiveSessions?: number;
   readonly enableStatusBeacons?: boolean;
   readonly allowInsecureLoopbackRelayForTests?: boolean;
+  readonly mcpConnectorAuthority?: MobileMcpConnectorAuthorityPort | null;
   readonly now?: () => number;
 }
 
@@ -219,6 +245,7 @@ export class MobileHost {
   private readonly enableStatusBeacons: boolean;
   private readonly agentDmFetch: typeof globalThis.fetch | undefined;
   private readonly pairingCryptoProvider: SessionCryptoProvider;
+  private readonly mcpConnectorAuthority: MobileMcpConnectorAuthorityPort | null;
   private readonly nowMs: () => number;
   private readonly unsubAccounts: () => void;
   private lastObservedContextKey = "";
@@ -236,6 +263,7 @@ export class MobileHost {
     this.onStateChanged = options.onStateChanged ?? null;
     this.enableStatusBeacons = options.enableStatusBeacons === true;
     this.agentDmFetch = options.agentDmFetch;
+    this.mcpConnectorAuthority = options.mcpConnectorAuthority ?? null;
     this.nowMs = options.now ?? (() => Date.now());
 
     // Fails closed immediately if OS Keychain / Keystore is unavailable.
@@ -784,6 +812,392 @@ export class MobileHost {
     });
     if (pinned.isCurrent(pinned.workspaceId)) {
       await this.agentDms.refreshAllPinnedHosts();
+    }
+  }
+
+  getActiveMcpScope(): MobileMcpScopeIdentity | null {
+    const pinned = this.accounts.pinContext();
+    if (!pinned || !pinned.workspaceId) return null;
+    return Object.freeze({
+      loginId: pinned.loginId,
+      userId: pinned.userId,
+      workspaceId: pinned.workspaceId,
+      viewGeneration: pinned.viewGeneration,
+    });
+  }
+
+  /**
+   * Read authenticated host MCP connectors and scoped sign-in notices bound strictly to the
+   * active `(loginId, userId, workspaceId, viewGeneration)` scope. Returns empty lists when
+   * no host connector authority is attached or context does not match.
+   */
+  getMcpConnectorSnapshot(
+    options?: { readonly expectedContext?: MobileExpectedAccountContext },
+  ): MobileMcpHostSnapshot | null {
+    let pinned: PinnedAccountContext | null;
+    if (options?.expectedContext) {
+      try {
+        pinned = this.resolveExpectedPinnedContext(options.expectedContext);
+      } catch {
+        return null;
+      }
+    } else {
+      pinned = this.accounts.pinContext();
+    }
+    if (!pinned || !pinned.workspaceId) return null;
+    const scope: MobileMcpScopeIdentity = Object.freeze({
+      loginId: pinned.loginId,
+      userId: pinned.userId,
+      workspaceId: pinned.workspaceId,
+      viewGeneration: pinned.viewGeneration,
+    });
+    const contextFenceKey = `${scope.loginId}:${scope.workspaceId}:${scope.viewGeneration}`;
+    if (!this.mcpConnectorAuthority) {
+      return Object.freeze({
+        scope,
+        contextFenceKey,
+        connectors: Object.freeze([]),
+        signInNotices: Object.freeze([]),
+      });
+    }
+    const raw = this.mcpConnectorAuthority.getSnapshot(scope);
+    if (!pinned.isCurrent(pinned.workspaceId)) return null;
+    return Object.freeze({
+      scope,
+      contextFenceKey,
+      connectors: Object.freeze([...raw.connectors]),
+      signInNotices: Object.freeze([...raw.signInNotices]),
+    });
+  }
+
+  /**
+   * Verify a scoped MCP Sign-In notice strictly against authenticated `MobileHost` state
+   * (active account/workspace/generation, configured HTTPS connector endpoint/issuer, and
+   * exact host-issued OAuth transaction URL and expiry).
+   */
+  resolveAuthenticatedMcpSignIn(opts: {
+    readonly expectedContext?: MobileExpectedAccountContext;
+    readonly noticeId: string;
+    readonly connectorId: string;
+    readonly callerAuthorizationUrl?: string | null;
+  }): MobileMcpSignInVerificationResult {
+    const snapshot = this.getMcpConnectorSnapshot({
+      ...(opts.expectedContext ? { expectedContext: opts.expectedContext } : {}),
+    });
+    if (!snapshot || !this.mcpConnectorAuthority) {
+      return Object.freeze({
+        ok: false as const,
+        reason: "Authenticated host connector authority is unavailable for this account/workspace.",
+      });
+    }
+    const authority = this.mcpConnectorAuthority;
+    return resolveAuthenticatedMobileMcpSignIn({
+      noticeId: opts.noticeId,
+      connectorId: opts.connectorId,
+      expectedScope: snapshot.scope,
+      currentScope: this.getActiveMcpScope(),
+      connectors: snapshot.connectors,
+      resolveHostIssuedTransaction: (noticeId, connectorId, scope) =>
+        authority.resolveIssuedTransaction(noticeId, connectorId, scope),
+      callerAuthorizationUrl: opts.callerAuthorizationUrl,
+      nowMs: this.nowMs(),
+    });
+  }
+
+  /**
+   * Open a host-verified MCP connector Sign-In URL via `openExternal`, re-verifying active
+   * account/workspace/generation and host-issued transaction immediately before launch.
+   * Any mismatched URL, stale/expired notice, or context switch causes ZERO opens.
+   */
+  async openAuthenticatedMcpSignIn(
+    opts: {
+      readonly expectedContext?: MobileExpectedAccountContext;
+      readonly noticeId: string;
+      readonly connectorId: string;
+      readonly callerAuthorizationUrl?: string | null;
+    },
+    openExternal: (safeUrl: string) => Promise<void> | void,
+  ): Promise<MobileMcpSignInVerificationResult> {
+    const snapshot = this.getMcpConnectorSnapshot({
+      ...(opts.expectedContext ? { expectedContext: opts.expectedContext } : {}),
+    });
+    if (!snapshot || !this.mcpConnectorAuthority) {
+      return Object.freeze({
+        ok: false as const,
+        reason: "Authenticated host connector authority is unavailable for this account/workspace.",
+      });
+    }
+    const authority = this.mcpConnectorAuthority;
+    return openAuthenticatedMobileMcpSignIn(
+      {
+        noticeId: opts.noticeId,
+        connectorId: opts.connectorId,
+        expectedScope: snapshot.scope,
+        currentScope: this.getActiveMcpScope(),
+        getCurrentScope: () => this.getActiveMcpScope(),
+        connectors: snapshot.connectors,
+        resolveHostIssuedTransaction: (noticeId, connectorId, scope) =>
+          authority.resolveIssuedTransaction(noticeId, connectorId, scope),
+        callerAuthorizationUrl: opts.callerAuthorizationUrl,
+        nowMs: this.nowMs(),
+      },
+      openExternal,
+    );
+  }
+
+  /**
+   * Load permitted destination projects from a same-owner, exact-generation locally pinned
+   * target host shell. Fails closed (empty list) on stale context, unpinned host, key drift,
+   * or any generation mismatch (older or newer than the local pin).
+   */
+  async listTargetHostProjects(opts: {
+    readonly expectedContext?: MobileExpectedAccountContext;
+    readonly targetDeviceId: string;
+    readonly targetDeviceGeneration: number;
+  }): Promise<readonly MobileHandoffTargetProject[]> {
+    let pinned: PinnedAccountContext;
+    try {
+      pinned = this.resolveExpectedPinnedContext(opts.expectedContext);
+    } catch {
+      return Object.freeze([]);
+    }
+    if (!pinned.workspaceId) return Object.freeze([]);
+    const targetId = opts.targetDeviceId.trim();
+    if (!targetId) return Object.freeze([]);
+
+    const [dirResult, pinnedHosts] = await Promise.all([
+      this.fetchHostDirectory(),
+      this.listPinnedHosts({ expectedContext: pinned }),
+    ]);
+    if (!pinned.isCurrent(pinned.workspaceId) || dirResult.kind !== "ok") {
+      return Object.freeze([]);
+    }
+    const targetDevice = dirResult.directory.devices.find((d) => d.deviceId === targetId) ?? null;
+    if (!targetDevice || targetDevice.revokedAt) return Object.freeze([]);
+    if (targetDevice.ownerUserId !== pinned.userId) return Object.freeze([]);
+    if (targetDevice.deviceGeneration !== opts.targetDeviceGeneration) return Object.freeze([]);
+    const targetPin = pinnedHosts.find((p) => p.deviceId === targetDevice.deviceId) ?? null;
+    if (
+      !targetPin ||
+      targetPin.identityPubEd25519 !== targetDevice.identityPubEd25519 ||
+      targetDevice.deviceGeneration !== targetPin.deviceGeneration
+    ) {
+      return Object.freeze([]);
+    }
+    if (
+      !targetDevice.identityPubEd25519.trim() ||
+      !targetDevice.secretBoxPubX25519.trim() ||
+      !targetDevice.secretBoxPubSig.trim()
+    ) {
+      return Object.freeze([]);
+    }
+
+    const targetShell = this.agentDms.acquireHostShell(targetDevice, pinned.workspaceId);
+    if (!targetShell) return Object.freeze([]);
+    try {
+      let projects = targetShell.getSnapshot().projects;
+      if (
+        projects.length === 0 &&
+        typeof targetShell.connect === "function" &&
+        targetShell.getRelayClient?.().getState() === "idle"
+      ) {
+        await targetShell.connect();
+        projects = targetShell.getSnapshot().projects;
+      }
+      if (!pinned.isCurrent(pinned.workspaceId)) {
+        return Object.freeze([]);
+      }
+      return Object.freeze(
+        projects
+          .filter((p) => typeof p.projectId === "string" && p.projectId.trim().length > 0)
+          .map((p) =>
+            Object.freeze({
+              projectId: p.projectId.trim(),
+              title: p.title?.trim() || p.projectId.trim(),
+              workspaceRoot: p.workspaceRoot ?? null,
+              defaultBranch: p.defaultBranch ?? null,
+            }),
+          ),
+      );
+    } catch {
+      return Object.freeze([]);
+    } finally {
+      this.agentDms.releaseHostShell(targetDevice.deviceId);
+    }
+  }
+
+  /**
+   * Execute an authenticated, same-owner, exact-generation pinned E2EE thread handoff
+   * (`thread.handoff.pack` on source host -> `thread.handoff.apply` on target host)
+   * strictly fenced to `expectedContext`, exact `(targetDeviceId, targetDeviceGeneration)`,
+   * and a permitted destination `targetProjectId` verified on target host BEFORE packing.
+   */
+  async requestThreadHandoff(opts: {
+    readonly expectedContext?: MobileExpectedAccountContext;
+    readonly sourceDeviceId: string;
+    readonly sourceThreadId: string;
+    readonly targetDeviceId: string;
+    readonly targetDeviceGeneration: number;
+    readonly targetProjectId: string;
+    readonly handoffId?: string;
+    readonly onStage?: (stage: ThreadHandoffStage) => void;
+  }): Promise<MobileThreadHandoffOutcome> {
+    let pinned: PinnedAccountContext;
+    try {
+      pinned = this.resolveExpectedPinnedContext(opts.expectedContext);
+    } catch (err) {
+      return Object.freeze({
+        ok: false as const,
+        error: err instanceof Error ? err.message : "Account or workspace context is stale.",
+      });
+    }
+    if (!pinned.workspaceId) {
+      return Object.freeze({ ok: false as const, error: "No active workspace selected." });
+    }
+    const sourceId = opts.sourceDeviceId.trim();
+    const targetId = opts.targetDeviceId.trim();
+    const threadId = opts.sourceThreadId.trim();
+    const targetProjectId = opts.targetProjectId?.trim() || "";
+    if (!sourceId || !targetId || !threadId || sourceId === targetId) {
+      return Object.freeze({ ok: false as const, error: "Invalid handoff source or target." });
+    }
+    if (!targetProjectId) {
+      return Object.freeze({
+        ok: false as const,
+        error: "Select a permitted destination project on the target host.",
+      });
+    }
+
+    const [dirResult, pinnedHosts] = await Promise.all([
+      this.fetchHostDirectory(),
+      this.listPinnedHosts({ expectedContext: pinned }),
+    ]);
+    if (!pinned.isCurrent(pinned.workspaceId)) {
+      return Object.freeze({ ok: false as const, error: "Context switched before handoff started." });
+    }
+    if (dirResult.kind !== "ok") {
+      return Object.freeze({
+        ok: false as const,
+        error:
+          "message" in dirResult && typeof dirResult.message === "string" && dirResult.message
+            ? dirResult.message
+            : "Unable to load workspace host directory.",
+      });
+    }
+
+    const sourceDevice = dirResult.directory.devices.find((d) => d.deviceId === sourceId) ?? null;
+    const targetDevice = dirResult.directory.devices.find((d) => d.deviceId === targetId) ?? null;
+    if (!sourceDevice || !targetDevice) {
+      return Object.freeze({ ok: false as const, error: "Source or target host was not found." });
+    }
+    if (sourceDevice.revokedAt || targetDevice.revokedAt) {
+      return Object.freeze({ ok: false as const, error: "Cannot hand off with a revoked host." });
+    }
+    if (sourceDevice.ownerUserId !== pinned.userId || targetDevice.ownerUserId !== pinned.userId) {
+      return Object.freeze({
+        ok: false as const,
+        error: "Thread handoff is permitted only between hosts owned by the signed-in owner.",
+      });
+    }
+    if (targetDevice.deviceGeneration !== opts.targetDeviceGeneration) {
+      return Object.freeze({
+        ok: false as const,
+        error: "Target host generation changed; re-verify target host before retrying.",
+      });
+    }
+    const targetPin = pinnedHosts.find((p) => p.deviceId === targetDevice.deviceId) ?? null;
+    if (
+      !targetPin ||
+      targetPin.identityPubEd25519 !== targetDevice.identityPubEd25519 ||
+      targetDevice.deviceGeneration !== targetPin.deviceGeneration
+    ) {
+      return Object.freeze({
+        ok: false as const,
+        error: "Target host identity or generation does not match local pin; re-pin required.",
+      });
+    }
+    if (
+      !targetDevice.identityPubEd25519.trim() ||
+      !targetDevice.secretBoxPubX25519.trim() ||
+      !targetDevice.secretBoxPubSig.trim()
+    ) {
+      return Object.freeze({
+        ok: false as const,
+        error: "Target host lacks attested E2EE handoff keys.",
+      });
+    }
+
+    const sourceShell = this.agentDms.acquireHostShell(sourceDevice, pinned.workspaceId);
+    const targetShell = this.agentDms.acquireHostShell(targetDevice, pinned.workspaceId);
+    if (!sourceShell || !targetShell) {
+      if (sourceShell) this.agentDms.releaseHostShell(sourceDevice.deviceId);
+      if (targetShell) this.agentDms.releaseHostShell(targetDevice.deviceId);
+      return Object.freeze({
+        ok: false as const,
+        error: "Unable to open authenticated relay sessions for source and target hosts.",
+      });
+    }
+
+    const handoffId = opts.handoffId?.trim() || `handoff-${this.nowMs()}`;
+    try {
+      if (!pinned.isCurrent(pinned.workspaceId)) {
+        return Object.freeze({ ok: false as const, error: "Context switched before pack." });
+      }
+      let targetProjects = targetShell.getSnapshot().projects;
+      if (
+        targetProjects.length === 0 &&
+        typeof targetShell.connect === "function" &&
+        targetShell.getRelayClient?.().getState() === "idle"
+      ) {
+        await targetShell.connect();
+        targetProjects = targetShell.getSnapshot().projects;
+      }
+      if (!pinned.isCurrent(pinned.workspaceId)) {
+        return Object.freeze({ ok: false as const, error: "Context switched before pack." });
+      }
+      const permittedProject =
+        targetProjects.find((p) => p.projectId.trim() === targetProjectId) ?? null;
+      if (!permittedProject) {
+        return Object.freeze({
+          ok: false as const,
+          error: "Selected destination project is not permitted on the target host.",
+        });
+      }
+      opts.onStage?.("packing");
+      const packed = await sourceShell.packThreadHandoff({
+        handoffId,
+        threadId,
+        targetDevice,
+      });
+      if (!pinned.isCurrent(pinned.workspaceId)) {
+        return Object.freeze({ ok: false as const, error: "Context switched during pack." });
+      }
+      opts.onStage?.("transferring");
+      opts.onStage?.("applying");
+      const applied = await targetShell.applyThreadHandoff({
+        envelope: packed.envelope,
+        projectId: permittedProject.projectId.trim(),
+      });
+      if (!pinned.isCurrent(pinned.workspaceId)) {
+        return Object.freeze({ ok: false as const, error: "Context switched during apply." });
+      }
+      return Object.freeze({
+        ok: true as const,
+        handoffId: applied.handoffId || packed.handoffId || handoffId,
+        targetDeviceId: targetDevice.deviceId,
+        targetDeviceGeneration: targetDevice.deviceGeneration,
+        targetThreadId: applied.threadId,
+        worktreePath: applied.worktreePath,
+        branch: applied.branch,
+      });
+    } catch (err) {
+      return Object.freeze({
+        ok: false as const,
+        error: err instanceof Error ? err.message : "Thread handoff failed.",
+      });
+    } finally {
+      this.agentDms.releaseHostShell(sourceDevice.deviceId);
+      this.agentDms.releaseHostShell(targetDevice.deviceId);
     }
   }
 

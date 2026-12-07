@@ -34,6 +34,11 @@ export const FIXED_MIRROR_ROOTS = Object.freeze([
     shims: "apps/web/src/upstream-shims/",
   }),
   Object.freeze({
+    upstream: "apps/mobile/src/",
+    local: "apps/mobile/upstream/src/",
+    shims: "apps/mobile/src/upstream-shims/",
+  }),
+  Object.freeze({
     upstream: "packages/contracts/src/",
     local: "packages/upstream-orchestration/upstream/contracts/",
     shims: "packages/upstream-orchestration/src/shims/contracts/",

@@ -6,6 +6,7 @@
  * Android views render crisp syntax-tinted diffs at 60fps.
  */
 import type { DiffHunk } from "../../../../packages/session-client/src/index.ts";
+import { orderDiffFilesForReview } from "../kit/upstream-mobile.ts";
 
 export type DiffLanguage =
   | "ts"
@@ -311,8 +312,19 @@ const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/;
 
 export function parseUnifiedDiffHunks(
   diffHunks: readonly DiffHunk[],
-  maxLinesPerFile = DEFAULT_MAX_LINES_PER_FILE,
+  maxLinesPerFileOrOptions:
+    | number
+    | {
+        readonly maxLinesPerFile?: number;
+        readonly orderForReview?: boolean;
+      } = DEFAULT_MAX_LINES_PER_FILE,
 ): ParsedDiffDocument {
+  const maxLinesPerFile =
+    typeof maxLinesPerFileOrOptions === "number"
+      ? maxLinesPerFileOrOptions
+      : (maxLinesPerFileOrOptions.maxLinesPerFile ?? DEFAULT_MAX_LINES_PER_FILE);
+  const orderForReview =
+    typeof maxLinesPerFileOrOptions === "object" && maxLinesPerFileOrOptions.orderForReview === true;
   let totalAdded = 0;
   let totalRemoved = 0;
   const files: ParsedDiffFile[] = [];
@@ -483,10 +495,26 @@ export function parseUnifiedDiffHunks(
     );
   }
 
+  const orderedFiles =
+    orderForReview && files.length > 1
+      ? orderDiffFilesForReview(
+          files.map((file) => ({
+            file,
+            additionLines: file.hunks.flatMap((h) =>
+              h.lines.filter((l) => l.kind === "add").map((l) => l.content),
+            ),
+            deletionLines: file.hunks.flatMap((h) =>
+              h.lines.filter((l) => l.kind === "del").map((l) => l.content),
+            ),
+          })),
+          (item) => item.file.filePath,
+        ).map((item) => item.file)
+      : files;
+
   return Object.freeze({
-    fileCount: files.length,
+    fileCount: orderedFiles.length,
     totalAdded,
     totalRemoved,
-    files: Object.freeze(files),
+    files: Object.freeze(orderedFiles),
   });
 }

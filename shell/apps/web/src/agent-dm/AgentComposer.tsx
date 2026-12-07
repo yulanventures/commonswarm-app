@@ -39,6 +39,7 @@ import {
 
 import { ComposerPromptEditorTiptap } from "./native/ComposerPromptEditorTiptap.tsx";
 import { ComposerPrimaryActions } from "./native/ComposerPrimaryActions.tsx";
+import { ComposerVoiceButton } from "./ComposerVoiceButton.tsx";
 import { resolveComposerDispatchMode } from "./native/composer-dispatch.ts";
 
 export type StagedOwnerDmImage = HostComposerStagedImage;
@@ -718,6 +719,14 @@ export function AgentComposer({
             </div>
 
             <div data-slot="agent-composer-actions">
+              <ComposerVoiceButton
+                scopeKey={destinationKey}
+                disabled={sending || (!isLive && !isOfflineBound)}
+                onAppendTranscript={(chunk) => {
+                  const nextText = draft.trim().length > 0 ? `${draft.trimEnd()} ${chunk}` : chunk;
+                  updateDraft(destinationKey, nextText);
+                }}
+              />
               <TooltipProvider>
                 <SharedTooltipProvider>
                   <ComposerPrimaryActions

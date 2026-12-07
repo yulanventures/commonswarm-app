@@ -250,12 +250,54 @@ export function renderGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {
     outputs.set(generatedRel, header + text);
   }
 
+  const mobileGeneratedFiles = Array.isArray(manifest.mobileGeneratedFiles)
+    ? [...manifest.mobileGeneratedFiles].sort()
+    : [];
+  for (const upstreamPath of mobileGeneratedFiles) {
+    if (!upstreamPath.startsWith("apps/mobile/src/")) {
+      throw new Error(`mobileGeneratedFiles entry must live under apps/mobile/src/: ${upstreamPath}`);
+    }
+    if (!Object.hasOwn(manifest.mirrored, upstreamPath)) {
+      throw new Error(`mobileGeneratedFiles entry is not declared in mirrored: ${upstreamPath}`);
+    }
+    const localMirror = localPathFor(manifest, upstreamPath);
+    let text = readFileSync(join(shellRoot, localMirror), "utf8");
+
+    const fileBrandRewrites = brandRewrites[upstreamPath] ?? [];
+    for (const { from, to } of fileBrandRewrites) {
+      if (!text.includes(from)) {
+        throw new Error(`Stale brand rewrite for ${upstreamPath}: ${JSON.stringify(from)} not found.`);
+      }
+      text = text.replaceAll(from, to);
+    }
+
+    const generatedRel = `apps/mobile/src/upstream-generated/${upstreamPath.slice("apps/mobile/src/".length)}`;
+
+    const fileImportRewrites = importRewrites[upstreamPath] ?? [];
+    for (const { from, to } of fileImportRewrites) {
+      if (!text.includes(from)) {
+        throw new Error(`Stale import rewrite for ${upstreamPath}: ${JSON.stringify(from)} not found.`);
+      }
+      text = text.replaceAll(from, to);
+    }
+
+    text = rewriteOrchestrationWorkspaceImports(text, generatedRel, manifest.mobileWorkspaceRewrites);
+
+    for (const { from, to } of commentRewrites) {
+      text = text.replaceAll(from, to);
+    }
+
+    const header = `// GENERATED from byte-identical upstream mirror (${upstreamPath}); do not hand-edit.\n`;
+    outputs.set(generatedRel, header + text);
+  }
+
   return outputs;
 }
 
 const GENERATED_ROOTS = Object.freeze([
   "packages/upstream-orchestration/src/generated",
   "apps/web/src/upstream-generated",
+  "apps/mobile/src/upstream-generated",
 ]);
 
 export function writeGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {

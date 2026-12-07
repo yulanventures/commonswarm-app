@@ -869,6 +869,73 @@ export async function signGrantStatusAuthorityV2Edge(params: {
   };
 }
 
+export async function verifyGrantStatusAuthorityV2Edge(params: {
+  readonly status: GrantStatusAuthorityPayloadV2;
+  readonly expected_iat_sec: number;
+  readonly expected_exp_sec: number;
+  readonly attestation: unknown;
+  readonly pinnedRoots: PqAuthorityRootPinSet;
+  readonly pqDsaBackend?: PqDsa65Backend;
+  readonly nowSec?: number;
+}): Promise<{ readonly ok: true; readonly rootId: string } | { readonly ok: false; readonly reason: string }> {
+  if (!params.pqDsaBackend) {
+    return { ok: false, reason: "pq_authority_unavailable" };
+  }
+  const parsed = parseAuthorityAttestationEdge(params.attestation);
+  if (!parsed) {
+    return { ok: false, reason: "invalid_pq_authority_attestation" };
+  }
+  const expectedIat = normalizeU64(params.expected_iat_sec);
+  const expectedExp = normalizeU64(params.expected_exp_sec);
+  if (expectedIat === null || expectedExp === null) {
+    return { ok: false, reason: "invalid_pq_authority_timestamps" };
+  }
+  if (parsed.issued_at_sec !== expectedIat || parsed.expires_at_sec !== expectedExp) {
+    return { ok: false, reason: "pq_authority_time_mismatch" };
+  }
+  if (params.nowSec !== undefined) {
+    const now = normalizeU64(Math.floor(params.nowSec));
+    if (now === null || now >= parsed.expires_at_sec) {
+      return { ok: false, reason: "pq_authority_expired" };
+    }
+  }
+  const pin = params.pinnedRoots.roots.find((r) => r.root_id === parsed.root_id);
+  if (!pin) {
+    return { ok: false, reason: "unknown_pq_authority_root" };
+  }
+  if (pin.suite !== parsed.suite) {
+    return { ok: false, reason: "pq_authority_suite_mismatch" };
+  }
+  const edPk = decodeBase64UrlEdge(pin.ed25519_pk, PQ_ED25519_PUBLIC_KEY_BYTES);
+  const dsaPk = decodeBase64UrlEdge(pin.ml_dsa_65_pk, PQ_ML_DSA_65_PUBLIC_KEY_BYTES);
+  if (!edPk || !dsaPk) {
+    return { ok: false, reason: "invalid_pq_authority_root_key" };
+  }
+  let preimage: Uint8Array<ArrayBuffer>;
+  try {
+    preimage = await buildGrantStatusAuthorityV2PreimageEdge({
+      root_id: parsed.root_id,
+      suite: parsed.suite,
+      issued_at_sec: parsed.issued_at_sec,
+      expires_at_sec: parsed.expires_at_sec,
+      status: params.status,
+    });
+  } catch {
+    return { ok: false, reason: "invalid_pq_authority_preimage" };
+  }
+  try {
+    const edKey = await crypto.subtle.importKey("raw", edPk, "Ed25519", false, ["verify"]);
+    const edOk = await crypto.subtle.verify("Ed25519", edKey, parsed.classicalSig, preimage);
+    const pqOk = await params.pqDsaBackend.verify(parsed.mlDsaSig, preimage, dsaPk);
+    if (!edOk || !pqOk) {
+      return { ok: false, reason: "invalid_pq_authority_signature" };
+    }
+    return { ok: true, rootId: pin.root_id };
+  } catch {
+    return { ok: false, reason: "pq_authority_verification_error" };
+  }
+}
+
 /**
  * Verify a v2 host device attestation (`commonswarm-device-pq-v2`) server-side.
  * Enforces host role (`ed25519+ml-dsa-65`), exact key binding against classical Ed25519 key,

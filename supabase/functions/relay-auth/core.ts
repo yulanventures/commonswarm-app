@@ -8,14 +8,20 @@
 import { presentsAdminCredential } from "../_shared/admin-credential-boundary.ts";
 import { readBoundedJson } from "../_shared/bounded-json.ts";
 import {
+  type GrantStatusAuthorityPayloadV2,
   type LoadedPqAuthoritySigningKey,
   type PqAuthorityAttestationV2Carrier,
   type PqAuthorityRootPin,
   type PqAuthorityRootPinSet,
   type PqDsa65Backend,
+  buildGrantStatusAuthorityV2PreimageEdge,
+  buildRelayTicketAuthorityV2PreimageEdge,
+  encodeBase64UrlEdge,
   loadPqAuthoritySigningKey,
   signGrantStatusAuthorityV2Edge,
   signRelayTicketAuthorityV2Edge,
+  validatePqAuthorityRootPinSetEdge,
+  verifyGrantStatusAuthorityV2Edge,
   verifyRelayTicketAuthorityV2Edge,
 } from "../_shared/pq-authority.ts";
 import {
@@ -40,6 +46,13 @@ export const RELAY_PQ_AUTHORITY_SIGNING_KEY_ENV =
   "RELAY_PQ_AUTHORITY_SIGNING_KEY";
 export const RELAY_PQ_AUTHORITY_VERIFY_ROOTS_ENV =
   "RELAY_PQ_AUTHORITY_VERIFY_ROOTS";
+export const RELAY_PQ_AUTHORITY_SIGNER_URL_ENV =
+  "RELAY_PQ_AUTHORITY_SIGNER_URL";
+export const RELAY_PQ_AUTHORITY_SIGNER_AUTH_TOKEN_ENV =
+  "RELAY_PQ_AUTHORITY_SIGNER_AUTH_TOKEN";
+export const RELAY_PQ_AUTHORITY_SIGNER_ROOT_ID_ENV =
+  "RELAY_PQ_AUTHORITY_SIGNER_ROOT_ID";
+export const RELAY_PQ_AUTHORITY_SIGNER_TIMEOUT_MS = 5_000;
 export const RELAY_AUTH_MAX_BODY_BYTES = 16 * 1024;
 export const JWKS_CACHE_CONTROL = "public, max-age=300";
 
@@ -308,6 +321,33 @@ export interface RelayAuthStore {
   ): Promise<HostDelegatedGrantStatusResult | null>;
 }
 
+export interface PqAuthoritySignerPort {
+  readonly mode: "remote_isolated" | "local_rehearsal";
+  readonly activeRootId: string;
+  readonly verifyRoots: readonly PqAuthorityRootPin[];
+  signRelayTicketAttestation(params: {
+    readonly ticket_jwt: string;
+    readonly issued_at_sec: number;
+    readonly expires_at_sec: number;
+  }): Promise<PqAuthorityAttestationV2Carrier>;
+  signGrantStatusAttestation(params: {
+    readonly issued_at_sec: number;
+    readonly expires_at_sec: number;
+    readonly status: GrantStatusAuthorityPayloadV2;
+  }): Promise<PqAuthorityAttestationV2Carrier>;
+}
+
+export interface RemotePqAuthoritySignerOptions {
+  readonly signerUrl: string;
+  readonly authToken: string;
+  readonly activeRootId: string;
+  readonly verifyRoots: readonly PqAuthorityRootPin[];
+  readonly pqDsaBackend: PqDsa65Backend;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly allowInsecureLoopback?: boolean;
+}
+
 export interface RelayAuthHandlerDeps {
   getEnv(name: string): string | undefined;
   verifyGoTrueUser(accessToken: string): Promise<GoTrueUserVerificationResult>;
@@ -315,6 +355,8 @@ export interface RelayAuthHandlerDeps {
   nowMs?: () => number;
   randomUuid?: () => string;
   pqDsaBackend?: PqDsa65Backend;
+  pqAuthoritySigner?: PqAuthoritySignerPort;
+  fetchImpl?: typeof fetch;
 }
 
 export function encodeBase64Url(bytes: Uint8Array): string {
@@ -1230,6 +1272,392 @@ class BoundedNonceReplayCache {
   }
 }
 
+const SIGNER_AUTH_TOKEN_INVALID_RE = /[\s\u0000-\u001f\u007f]/;
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1" || normalized === "[::1]";
+}
+
+function validateRemotePqAuthoritySignerUrl(
+  rawUrl: string,
+  allowInsecureLoopback: boolean,
+): { readonly ok: true; readonly url: string } | { readonly ok: false; readonly reason: string } {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) {
+    return { ok: false, reason: "invalid_pq_authority_signer_url" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "invalid_pq_authority_signer_url" };
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") {
+    return { ok: false, reason: "invalid_pq_authority_signer_url" };
+  }
+  if (parsed.protocol === "https:") {
+    return { ok: true, url: parsed.toString() };
+  }
+  if (parsed.protocol === "http:" && allowInsecureLoopback && isLoopbackHost(parsed.hostname)) {
+    return { ok: true, url: parsed.toString() };
+  }
+  return { ok: false, reason: "insecure_pq_authority_signer_url" };
+}
+
+function createLocalPqAuthoritySigner(params: {
+  readonly signing: LoadedPqAuthoritySigningKey;
+  readonly verifyRoots: readonly PqAuthorityRootPin[];
+  readonly pqDsaBackend: PqDsa65Backend;
+}): PqAuthoritySignerPort {
+  return {
+    mode: "local_rehearsal",
+    activeRootId: params.signing.root_id,
+    verifyRoots: params.verifyRoots,
+    async signRelayTicketAttestation(input) {
+      return await signRelayTicketAuthorityV2Edge({
+        signing: params.signing,
+        ticket_jwt: input.ticket_jwt,
+        issued_at_sec: input.issued_at_sec,
+        expires_at_sec: input.expires_at_sec,
+        pqDsaBackend: params.pqDsaBackend,
+      });
+    },
+    async signGrantStatusAttestation(input) {
+      return await signGrantStatusAuthorityV2Edge({
+        signing: params.signing,
+        issued_at_sec: input.issued_at_sec,
+        expires_at_sec: input.expires_at_sec,
+        status: input.status,
+        pqDsaBackend: params.pqDsaBackend,
+      });
+    },
+  };
+}
+
+/**
+ * Isolated external PQ authority signer adapter for production deployments where
+ * authority root private keys (Ed25519 + ML-DSA-65) remain completely outside the
+ * Edge worker process.
+ *
+ * Security invariants:
+ * - Zero authority private key bytes ever enter Edge worker memory.
+ * - Authenticates over HTTPS (or loopback HTTP only when `allowInsecureLoopback` is
+ *   explicitly enabled for local tests) using a bearer token.
+ * - Verifies EVERY returned Ed25519 + ML-DSA-65 attestation against the pinned
+ *   `activeRootId` in `verifyRoots` before returning; fails closed on any HTTP error,
+ *   timeout, malformed body, root mismatch, or signature mismatch.
+ */
+export function createRemotePqAuthoritySigner(
+  options: RemotePqAuthoritySignerOptions,
+): PqAuthoritySignerPort {
+  const urlCheck = validateRemotePqAuthoritySignerUrl(
+    options.signerUrl,
+    options.allowInsecureLoopback === true,
+  );
+  if (!urlCheck.ok) {
+    throw new Error(urlCheck.reason);
+  }
+  const signerUrl = urlCheck.url;
+  const authToken = options.authToken.trim();
+  if (authToken.length === 0 || SIGNER_AUTH_TOKEN_INVALID_RE.test(authToken)) {
+    throw new Error("invalid_pq_authority_signer_auth_token");
+  }
+  const activePin = options.verifyRoots.find((r) => r.root_id === options.activeRootId);
+  if (!activePin) {
+    throw new Error("unknown_pq_authority_signer_root_id");
+  }
+  const activePinSet: PqAuthorityRootPinSet = {
+    v: 2,
+    roots: [activePin],
+  };
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    throw new Error("pq_authority_signer_fetch_unavailable");
+  }
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isSafeInteger(options.timeoutMs) && options.timeoutMs >= 100
+      ? options.timeoutMs
+      : RELAY_PQ_AUTHORITY_SIGNER_TIMEOUT_MS;
+
+  async function readBoundedResponseJson(response: Response, maxBytes: number): Promise<unknown> {
+    if (!response.body) {
+      const text = await response.text();
+      if (textEncoder.encode(text).byteLength > maxBytes) {
+        throw new Error("pq_authority_signer_oversize_response");
+      }
+      return JSON.parse(text);
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error("pq_authority_signer_oversize_response");
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return JSON.parse(textDecoder.decode(merged));
+  }
+
+  async function requestRemoteAttestation(payload: {
+    readonly kind: "relay_ticket" | "grant_status";
+    readonly issued_at_sec: number;
+    readonly expires_at_sec: number;
+    readonly preimage: Uint8Array<ArrayBuffer>;
+  }): Promise<unknown> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl(signerUrl, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        },
+        body: JSON.stringify({
+          v: 2,
+          kind: payload.kind,
+          root_id: activePin!.root_id,
+          suite: activePin!.suite,
+          issued_at_sec: String(payload.issued_at_sec),
+          expires_at_sec: String(payload.expires_at_sec),
+          preimage_b64url: encodeBase64UrlEdge(payload.preimage),
+        }),
+        signal: controller.signal,
+      });
+      if (response.redirected || (response.status >= 300 && response.status < 400)) {
+        throw new Error("pq_authority_signer_redirect_refused");
+      }
+      if (!response.ok) {
+        throw new Error(`pq_authority_signer_http_${response.status}`);
+      }
+      return await readBoundedResponseJson(response, RELAY_AUTH_MAX_BODY_BYTES);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    mode: "remote_isolated",
+    activeRootId: activePin.root_id,
+    verifyRoots: options.verifyRoots,
+    async signRelayTicketAttestation(input) {
+      const preimage = buildRelayTicketAuthorityV2PreimageEdge({
+        root_id: activePin.root_id,
+        suite: activePin.suite,
+        ticket_jwt: input.ticket_jwt,
+        issued_at_sec: BigInt(input.issued_at_sec),
+        expires_at_sec: BigInt(input.expires_at_sec),
+      });
+      const candidate = await requestRemoteAttestation({
+        kind: "relay_ticket",
+        issued_at_sec: input.issued_at_sec,
+        expires_at_sec: input.expires_at_sec,
+        preimage,
+      });
+      const verified = await verifyRelayTicketAuthorityV2Edge({
+        ticket_jwt: input.ticket_jwt,
+        expected_iat_sec: input.issued_at_sec,
+        expected_exp_sec: input.expires_at_sec,
+        attestation: candidate,
+        pinnedRoots: activePinSet,
+        pqDsaBackend: options.pqDsaBackend,
+      });
+      if (!verified.ok || verified.rootId !== activePin.root_id) {
+        throw new Error(
+          `pq_authority_remote_verification_failed:${verified.ok ? "root_id_mismatch" : verified.reason}`,
+        );
+      }
+      return candidate as PqAuthorityAttestationV2Carrier;
+    },
+    async signGrantStatusAttestation(input) {
+      const preimage = await buildGrantStatusAuthorityV2PreimageEdge({
+        root_id: activePin.root_id,
+        suite: activePin.suite,
+        issued_at_sec: BigInt(input.issued_at_sec),
+        expires_at_sec: BigInt(input.expires_at_sec),
+        status: input.status,
+      });
+      const candidate = await requestRemoteAttestation({
+        kind: "grant_status",
+        issued_at_sec: input.issued_at_sec,
+        expires_at_sec: input.expires_at_sec,
+        preimage,
+      });
+      const verified = await verifyGrantStatusAuthorityV2Edge({
+        status: input.status,
+        expected_iat_sec: input.issued_at_sec,
+        expected_exp_sec: input.expires_at_sec,
+        attestation: candidate,
+        pinnedRoots: activePinSet,
+        pqDsaBackend: options.pqDsaBackend,
+      });
+      if (!verified.ok || verified.rootId !== activePin.root_id) {
+        throw new Error(
+          `pq_authority_remote_verification_failed:${verified.ok ? "root_id_mismatch" : verified.reason}`,
+        );
+      }
+      return candidate as PqAuthorityAttestationV2Carrier;
+    },
+  };
+}
+
+type PqAuthorityLoadState =
+  | { readonly ok: true; readonly configured: false }
+  | {
+    readonly ok: true;
+    readonly configured: true;
+    readonly signer: PqAuthoritySignerPort;
+    readonly verifyRoots: readonly PqAuthorityRootPin[];
+  }
+  | { readonly ok: false; readonly reason: string };
+
+async function loadPqAuthorityStateFromConfig(params: {
+  readonly signingKeyJson: string | undefined;
+  readonly verifyRootsJson: string | undefined;
+  readonly signerUrl: string | undefined;
+  readonly signerAuthToken: string | undefined;
+  readonly signerRootId: string | undefined;
+  readonly allowInsecureLoopback: boolean;
+  readonly pqDsaBackend?: PqDsa65Backend;
+  readonly injectedSigner?: PqAuthoritySignerPort;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<PqAuthorityLoadState> {
+  if (params.injectedSigner) {
+    if (!params.pqDsaBackend) {
+      return { ok: false, reason: "pq_authority_backend_unavailable" };
+    }
+    const validated = await validatePqAuthorityRootPinSetEdge({
+      v: 2,
+      roots: [...params.injectedSigner.verifyRoots],
+    });
+    if (!validated.ok) {
+      return { ok: false, reason: validated.reason };
+    }
+    if (!validated.pinSet.roots.some((r) => r.root_id === params.injectedSigner!.activeRootId)) {
+      return { ok: false, reason: "unknown_pq_authority_signer_root_id" };
+    }
+    return {
+      ok: true,
+      configured: true,
+      signer: params.injectedSigner,
+      verifyRoots: validated.pinSet.roots,
+    };
+  }
+
+  const rawSigning = (params.signingKeyJson ?? "").trim();
+  const rawVerify = (params.verifyRootsJson ?? "").trim();
+  const rawSignerUrl = (params.signerUrl ?? "").trim();
+  const rawSignerToken = (params.signerAuthToken ?? "").trim();
+  const rawSignerRootId = (params.signerRootId ?? "").trim();
+
+  const hasLocalKey = rawSigning.length > 0;
+  const hasRemoteConfig =
+    rawSignerUrl.length > 0 || rawSignerToken.length > 0 || rawSignerRootId.length > 0;
+
+  if (hasLocalKey && hasRemoteConfig) {
+    return { ok: false, reason: "conflicting_pq_authority_signer_config" };
+  }
+
+  if (hasRemoteConfig) {
+    if (!params.pqDsaBackend) {
+      return { ok: false, reason: "pq_authority_backend_unavailable" };
+    }
+    if (rawSignerUrl.length === 0) {
+      return { ok: false, reason: "missing_pq_authority_signer_url" };
+    }
+    if (rawSignerToken.length === 0) {
+      return { ok: false, reason: "missing_pq_authority_signer_auth_token" };
+    }
+    if (rawVerify.length === 0) {
+      return { ok: false, reason: "missing_pq_authority_verify_roots" };
+    }
+    let parsedVerify: unknown;
+    try {
+      parsedVerify = JSON.parse(rawVerify);
+    } catch {
+      return { ok: false, reason: "malformed_pq_authority_verify_roots_json" };
+    }
+    const validatedSet = await validatePqAuthorityRootPinSetEdge(parsedVerify);
+    if (!validatedSet.ok) {
+      return { ok: false, reason: validatedSet.reason };
+    }
+    let activeRootId = rawSignerRootId;
+    if (activeRootId.length === 0) {
+      if (validatedSet.pinSet.roots.length !== 1) {
+        return { ok: false, reason: "ambiguous_pq_authority_signer_root_id" };
+      }
+      activeRootId = validatedSet.pinSet.roots[0]!.root_id;
+    }
+    try {
+      const signer = createRemotePqAuthoritySigner({
+        signerUrl: rawSignerUrl,
+        authToken: rawSignerToken,
+        activeRootId,
+        verifyRoots: validatedSet.pinSet.roots,
+        pqDsaBackend: params.pqDsaBackend,
+        fetchImpl: params.fetchImpl,
+        allowInsecureLoopback: params.allowInsecureLoopback,
+      });
+      return {
+        ok: true,
+        configured: true,
+        signer,
+        verifyRoots: validatedSet.pinSet.roots,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : "invalid_pq_authority_signer_config",
+      };
+    }
+  }
+
+  if (hasLocalKey) {
+    const loaded = await loadPqAuthoritySigningKey({
+      signingKeyJson: rawSigning,
+      verifyRootsJson: rawVerify,
+      pqDsaBackend: params.pqDsaBackend,
+    });
+    if (!loaded.ok) return loaded;
+    if (!loaded.configured) return { ok: true, configured: false };
+    return {
+      ok: true,
+      configured: true,
+      signer: createLocalPqAuthoritySigner({
+        signing: loaded.signing,
+        verifyRoots: loaded.verifyRoots,
+        pqDsaBackend: params.pqDsaBackend!,
+      }),
+      verifyRoots: loaded.verifyRoots,
+    };
+  }
+
+  if (rawVerify.length > 0) {
+    return { ok: false, reason: "pq_authority_signer_unconfigured" };
+  }
+
+  return { ok: true, configured: false };
+}
+
 export function createRelayAuthHandler(
   deps: RelayAuthHandlerDeps,
 ): (request: Request) => Promise<Response> {
@@ -1239,7 +1667,6 @@ export function createRelayAuthHandler(
 
   let cachedKeySignature: string | null = null;
   let cachedKeyPromise: Promise<RelayKeyLoadResult> | null = null;
-  type PqAuthorityLoadState = Awaited<ReturnType<typeof loadPqAuthoritySigningKey>>;
   let cachedPqSignature: string | null = null;
   let cachedPqPromise: Promise<PqAuthorityLoadState> | null = null;
 
@@ -1266,17 +1693,32 @@ export function createRelayAuthHandler(
   function resolvePqAuthority(): Promise<PqAuthorityLoadState> {
     const pqSigningRaw = deps.getEnv(RELAY_PQ_AUTHORITY_SIGNING_KEY_ENV);
     const pqVerifyRaw = deps.getEnv(RELAY_PQ_AUTHORITY_VERIFY_ROOTS_ENV);
+    const pqSignerUrl = deps.getEnv(RELAY_PQ_AUTHORITY_SIGNER_URL_ENV);
+    const pqSignerAuthToken = deps.getEnv(RELAY_PQ_AUTHORITY_SIGNER_AUTH_TOKEN_ENV);
+    const pqSignerRootId = deps.getEnv(RELAY_PQ_AUTHORITY_SIGNER_ROOT_ID_ENV);
+    const allowInsecureLoopback = deps.getEnv("SWARM_ENV") === "test";
     const signature = JSON.stringify([
       pqSigningRaw ?? "",
       pqVerifyRaw ?? "",
+      pqSignerUrl ?? "",
+      pqSignerAuthToken ?? "",
+      pqSignerRootId ?? "",
+      allowInsecureLoopback ? "1" : "0",
       deps.pqDsaBackend !== undefined ? "1" : "0",
+      deps.pqAuthoritySigner !== undefined ? deps.pqAuthoritySigner.activeRootId : "",
     ]);
     if (cachedPqSignature !== signature || cachedPqPromise === null) {
       cachedPqSignature = signature;
-      cachedPqPromise = loadPqAuthoritySigningKey({
+      cachedPqPromise = loadPqAuthorityStateFromConfig({
         signingKeyJson: pqSigningRaw,
         verifyRootsJson: pqVerifyRaw,
+        signerUrl: pqSignerUrl,
+        signerAuthToken: pqSignerAuthToken,
+        signerRootId: pqSignerRootId,
+        allowInsecureLoopback,
         pqDsaBackend: deps.pqDsaBackend,
+        injectedSigner: deps.pqAuthoritySigner,
+        fetchImpl: deps.fetchImpl,
       });
     }
     return cachedPqPromise;
@@ -1287,17 +1729,75 @@ export function createRelayAuthHandler(
     ticket: string;
     iat: number;
     exp: number;
-  }): Promise<PqAuthorityAttestationV2Carrier | undefined> {
-    if (!params.pqState.ok || !params.pqState.configured || !deps.pqDsaBackend) {
-      return undefined;
+  }): Promise<
+    | { readonly ok: true; readonly attestation: PqAuthorityAttestationV2Carrier | undefined }
+    | { readonly ok: false }
+  > {
+    if (!params.pqState.ok || !params.pqState.configured) {
+      return { ok: true, attestation: undefined };
     }
-    return await signRelayTicketAuthorityV2Edge({
-      signing: params.pqState.signing,
-      ticket_jwt: params.ticket,
-      issued_at_sec: params.iat,
-      expires_at_sec: params.exp,
-      pqDsaBackend: deps.pqDsaBackend,
-    });
+    if (!deps.pqDsaBackend) {
+      return { ok: false };
+    }
+    try {
+      const attestation = await params.pqState.signer.signRelayTicketAttestation({
+        ticket_jwt: params.ticket,
+        issued_at_sec: params.iat,
+        expires_at_sec: params.exp,
+      });
+      const verified = await verifyRelayTicketAuthorityV2Edge({
+        ticket_jwt: params.ticket,
+        expected_iat_sec: params.iat,
+        expected_exp_sec: params.exp,
+        attestation,
+        pinnedRoots: { v: 2, roots: params.pqState.verifyRoots },
+        pqDsaBackend: deps.pqDsaBackend,
+      });
+      if (!verified.ok || verified.rootId !== params.pqState.signer.activeRootId) {
+        return { ok: false };
+      }
+      return { ok: true, attestation };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async function maybeSignGrantStatusPqAuthority(params: {
+    pqState: PqAuthorityLoadState;
+    iat: number;
+    exp: number;
+    status: GrantStatusAuthorityPayloadV2;
+  }): Promise<
+    | { readonly ok: true; readonly attestation: PqAuthorityAttestationV2Carrier | undefined }
+    | { readonly ok: false }
+  > {
+    if (!params.pqState.ok || !params.pqState.configured) {
+      return { ok: true, attestation: undefined };
+    }
+    if (!deps.pqDsaBackend) {
+      return { ok: false };
+    }
+    try {
+      const attestation = await params.pqState.signer.signGrantStatusAttestation({
+        issued_at_sec: params.iat,
+        expires_at_sec: params.exp,
+        status: params.status,
+      });
+      const verified = await verifyGrantStatusAuthorityV2Edge({
+        status: params.status,
+        expected_iat_sec: params.iat,
+        expected_exp_sec: params.exp,
+        attestation,
+        pinnedRoots: { v: 2, roots: params.pqState.verifyRoots },
+        pqDsaBackend: deps.pqDsaBackend,
+      });
+      if (!verified.ok || verified.rootId !== params.pqState.signer.activeRootId) {
+        return { ok: false };
+      }
+      return { ok: true, attestation };
+    } catch {
+      return { ok: false };
+    }
   }
 
   async function handleInner(request: Request): Promise<Response> {
@@ -1480,15 +1980,18 @@ export function createRelayAuthHandler(
       };
 
       const ticket = await signRelayTicket(claims, keyResult.keys);
-      const pqAuthority = await maybeSignTicketPqAuthority({
+      const pqSignResult = await maybeSignTicketPqAuthority({
         pqState: pqResult,
         ticket,
         iat: claims.iat,
         exp: claims.exp,
       });
+      if (!pqSignResult.ok) {
+        return jsonNoStore(503, { error: "pq_authority_unavailable" });
+      }
       return jsonNoStore(200, {
         ticket,
-        ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
+        ...(pqSignResult.attestation !== undefined ? { pq_authority: pqSignResult.attestation } : {}),
         role: "producer",
         device_id: claims.device_id,
         device_generation: claims.device_generation,
@@ -1613,24 +2116,24 @@ export function createRelayAuthHandler(
       const checkedAt = new Date(currentMs).toISOString();
       if (!ctx.active) {
         const reason = typeof ctx.reason === "string" && ctx.reason.length > 0 ? ctx.reason : "inactive";
-        const pqAuthority = pqResult.configured && deps.pqDsaBackend
-          ? await signGrantStatusAuthorityV2Edge({
-              signing: pqResult.signing,
-              issued_at_sec: nowSec,
-              expires_at_sec: nowSec + RELAY_TICKET_TTL_SECONDS,
-              status: {
-                device_id: ctx.device_id.toLowerCase(),
-                device_generation: ctx.device_generation,
-                grant_id: normalizedGrantId,
-                control_key_epoch: ctx.control_key_epoch,
-                active: false,
-                reason,
-                checked_at: checkedAt,
-                request_nonce: body.nonce,
-              },
-              pqDsaBackend: deps.pqDsaBackend,
-            })
-          : undefined;
+        const pqSignResult = await maybeSignGrantStatusPqAuthority({
+          pqState: pqResult,
+          iat: nowSec,
+          exp: nowSec + RELAY_TICKET_TTL_SECONDS,
+          status: {
+            device_id: ctx.device_id.toLowerCase(),
+            device_generation: ctx.device_generation,
+            grant_id: normalizedGrantId,
+            control_key_epoch: ctx.control_key_epoch,
+            active: false,
+            reason,
+            checked_at: checkedAt,
+            request_nonce: body.nonce,
+          },
+        });
+        if (!pqSignResult.ok) {
+          return jsonNoStore(503, { error: "pq_authority_unavailable" });
+        }
         return jsonNoStore(200, {
           active: false,
           reason,
@@ -1638,7 +2141,9 @@ export function createRelayAuthHandler(
           device_generation: ctx.device_generation,
           control_key_epoch: ctx.control_key_epoch,
           checked_at: checkedAt,
-          ...(pqAuthority !== undefined ? { request_nonce: body.nonce, pq_authority: pqAuthority } : {}),
+          ...(pqSignResult.attestation !== undefined
+            ? { request_nonce: body.nonce, pq_authority: pqSignResult.attestation }
+            : {}),
         });
       }
 
@@ -1652,24 +2157,24 @@ export function createRelayAuthHandler(
         return jsonNoStore(503, { error: "temporarily_unavailable" });
       }
 
-      const pqAuthority = pqResult.configured && deps.pqDsaBackend
-        ? await signGrantStatusAuthorityV2Edge({
-            signing: pqResult.signing,
-            issued_at_sec: nowSec,
-            expires_at_sec: nowSec + RELAY_TICKET_TTL_SECONDS,
-            status: {
-              device_id: ctx.device_id.toLowerCase(),
-              device_generation: ctx.device_generation,
-              grant_id: normalizedGrantId,
-              control_key_epoch: ctx.control_key_epoch,
-              active: true,
-              checked_at: checkedAt,
-              request_nonce: body.nonce,
-              grant,
-            },
-            pqDsaBackend: deps.pqDsaBackend,
-          })
-        : undefined;
+      const pqSignResult = await maybeSignGrantStatusPqAuthority({
+        pqState: pqResult,
+        iat: nowSec,
+        exp: nowSec + RELAY_TICKET_TTL_SECONDS,
+        status: {
+          device_id: ctx.device_id.toLowerCase(),
+          device_generation: ctx.device_generation,
+          grant_id: normalizedGrantId,
+          control_key_epoch: ctx.control_key_epoch,
+          active: true,
+          checked_at: checkedAt,
+          request_nonce: body.nonce,
+          grant,
+        },
+      });
+      if (!pqSignResult.ok) {
+        return jsonNoStore(503, { error: "pq_authority_unavailable" });
+      }
 
       return jsonNoStore(200, {
         active: true,
@@ -1678,7 +2183,9 @@ export function createRelayAuthHandler(
         control_key_epoch: ctx.control_key_epoch,
         checked_at: checkedAt,
         grant,
-        ...(pqAuthority !== undefined ? { request_nonce: body.nonce, pq_authority: pqAuthority } : {}),
+        ...(pqSignResult.attestation !== undefined
+          ? { request_nonce: body.nonce, pq_authority: pqSignResult.attestation }
+          : {}),
       });
     }
 
@@ -1801,15 +2308,18 @@ export function createRelayAuthHandler(
         };
 
         const ticket = await signRelayTicket(claims, keyResult.keys);
-        const pqAuthority = await maybeSignTicketPqAuthority({
+        const pqSignResult = await maybeSignTicketPqAuthority({
           pqState: pqResult,
           ticket,
           iat: claims.iat,
           exp: claims.exp,
         });
+        if (!pqSignResult.ok) {
+          return jsonNoStore(503, { error: "pq_authority_unavailable" });
+        }
         return jsonNoStore(200, {
           ticket,
-          ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
+          ...(pqSignResult.attestation !== undefined ? { pq_authority: pqSignResult.attestation } : {}),
           role: "viewer",
           lane: "owner",
           device_id: claims.device_id,
@@ -1888,15 +2398,18 @@ export function createRelayAuthHandler(
         };
 
         const ticket = await signRelayTicket(claims, keyResult.keys);
-        const pqAuthority = await maybeSignTicketPqAuthority({
+        const pqSignResult = await maybeSignTicketPqAuthority({
           pqState: pqResult,
           ticket,
           iat: claims.iat,
           exp: claims.exp,
         });
+        if (!pqSignResult.ok) {
+          return jsonNoStore(503, { error: "pq_authority_unavailable" });
+        }
         return jsonNoStore(200, {
           ticket,
-          ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
+          ...(pqSignResult.attestation !== undefined ? { pq_authority: pqSignResult.attestation } : {}),
           role: "viewer",
           lane: "workspace_status",
           workspace_id: workspaceId,
@@ -1986,15 +2499,18 @@ export function createRelayAuthHandler(
         };
 
         const ticket = await signRelayTicket(claims, keyResult.keys);
-        const pqAuthority = await maybeSignTicketPqAuthority({
+        const pqSignResult = await maybeSignTicketPqAuthority({
           pqState: pqResult,
           ticket,
           iat: claims.iat,
           exp: claims.exp,
         });
+        if (!pqSignResult.ok) {
+          return jsonNoStore(503, { error: "pq_authority_unavailable" });
+        }
         return jsonNoStore(200, {
           ticket,
-          ...(pqAuthority !== undefined ? { pq_authority: pqAuthority } : {}),
+          ...(pqSignResult.attestation !== undefined ? { pq_authority: pqSignResult.attestation } : {}),
           role: "viewer",
           lane: "delegated_lead",
           grant_id: claims.grant_id,

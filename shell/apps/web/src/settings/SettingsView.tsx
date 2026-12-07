@@ -21,6 +21,7 @@ import { useAppUpdates } from "../shell/AppUpdatesContext.tsx";
 import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
 import { useAppTheme } from "../theme/appearance.ts";
 import { ConnectorsSection, type ConnectorsSectionProps } from "./ConnectorsSection.tsx";
+import { DesktopPermissionsSection } from "./DesktopPermissionsSection.tsx";
 import { HostPairingSection, type HostPairingControls } from "./HostPairingSection.tsx";
 
 import type { ProjectProviderSectionProps } from "./ProjectProviderSection.tsx";
@@ -472,6 +473,8 @@ export function SettingsView({
             ) : null}
           </div>
         </section>
+
+        <DesktopPermissionsSection />
 
         <section data-slot="settings-section" aria-label="Open source notices">
           <div data-slot="settings-section-head">

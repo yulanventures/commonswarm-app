@@ -5,6 +5,7 @@
     "noUncheckedIndexedAccess": true
   },
   "imports": {
-    "postgres": "npm:postgres@3.4.9"
+    "postgres": "npm:postgres@3.4.9",
+    "@noble/post-quantum/ml-dsa.js": "npm:@noble/post-quantum@0.7.0/ml-dsa.js"
   }
 }
