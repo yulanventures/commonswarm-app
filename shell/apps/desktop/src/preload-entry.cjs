@@ -62,6 +62,9 @@ const CHANNELS = Object.freeze({
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
   APP_GET_INFO: "commonswarm:app:getInfo",
   APP_CHECK_UPDATES: "commonswarm:app:checkUpdates",
+  APP_GET_UPDATE_STATE: "commonswarm:app:getUpdateState",
+  APP_DOWNLOAD_UPDATE: "commonswarm:app:downloadUpdate",
+  APP_INSTALL_UPDATE: "commonswarm:app:installUpdate",
   APP_OPEN_UPDATE_URL: "commonswarm:app:openUpdateUrl",
 });
 
@@ -69,6 +72,7 @@ const STATE_CHANGED_EVENT = "commonswarm:event:stateChanged";
 const SESSION_EVENT = "commonswarm:event:sessionEvent";
 const HOST_STATUS_CHANGED_EVENT = "commonswarm:event:hostStatusChanged";
 const CHECK_UPDATES_REQUESTED_EVENT = "commonswarm:event:checkUpdatesRequested";
+const UPDATE_STATE_CHANGED_EVENT = "commonswarm:event:updateStateChanged";
 
 function buildBridge(ipcRenderer) {
   return Object.freeze({
@@ -147,6 +151,9 @@ function buildBridge(ipcRenderer) {
     openExternal: (url) => ipcRenderer.invoke(CHANNELS.SHELL_OPEN_EXTERNAL, { url }),
     getAppInfo: () => ipcRenderer.invoke(CHANNELS.APP_GET_INFO),
     checkForUpdates: () => ipcRenderer.invoke(CHANNELS.APP_CHECK_UPDATES),
+    getUpdateState: () => ipcRenderer.invoke(CHANNELS.APP_GET_UPDATE_STATE),
+    downloadUpdate: () => ipcRenderer.invoke(CHANNELS.APP_DOWNLOAD_UPDATE),
+    installUpdate: (input) => ipcRenderer.invoke(CHANNELS.APP_INSTALL_UPDATE, input),
     openUpdateUrl: (url) => ipcRenderer.invoke(CHANNELS.APP_OPEN_UPDATE_URL, { url }),
     onCheckForUpdatesRequested: (listener) => {
       const wrapped = (_event, data) => {
@@ -154,6 +161,13 @@ function buildBridge(ipcRenderer) {
       };
       ipcRenderer.on(CHECK_UPDATES_REQUESTED_EVENT, wrapped);
       return () => ipcRenderer.removeListener(CHECK_UPDATES_REQUESTED_EVENT, wrapped);
+    },
+    onUpdateStateChanged: (listener) => {
+      const wrapped = (_event, data) => {
+        listener(data);
+      };
+      ipcRenderer.on(UPDATE_STATE_CHANGED_EVENT, wrapped);
+      return () => ipcRenderer.removeListener(UPDATE_STATE_CHANGED_EVENT, wrapped);
     },
     onStateChanged: (listener) => {
       const wrapped = (_event, data) => {
@@ -176,5 +190,6 @@ module.exports = {
   SESSION_EVENT,
   HOST_STATUS_CHANGED_EVENT,
   CHECK_UPDATES_REQUESTED_EVENT,
+  UPDATE_STATE_CHANGED_EVENT,
   buildBridge,
 };

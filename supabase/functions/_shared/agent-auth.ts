@@ -101,16 +101,43 @@ export async function recheckLocalCredential(
   allowedNewApproval: AllowedNewHouseholdApproval | null = null,
 ): Promise<AgentAuthRow | null> {
   if (!plan.locked) throw new LocalAuthDiscoveryChanged();
-  const current = await plan.rediscover();
   const initial = plan.snapshot;
+  const initialTodoBindings = initial.todoBindings ?? [];
+  const initialTodoPrincipals = sortedIds(
+    initialTodoBindings.flatMap(t => [t.assignee_principal, t.offer_principal]),
+  );
+  const targetWorkspaceLockedForUpdate = plan.targetWorkspace !== undefined
+    && plan.workspaces.some(w => w.id === plan.targetWorkspace && w.mode === 'update');
+  const current = await plan.rediscover(
+    targetWorkspaceLockedForUpdate && initialTodoPrincipals.length > 0
+      ? { retainedTodoPrincipals: initialTodoPrincipals }
+      : undefined,
+  );
   for (const key of ['objectStreams', 'todoStreams'] as const) {
     const oldRows = initial[key] ?? [], newRows = current[key] ?? [];
     if (oldRows.some(row => !newRows.some(r => r.workspace === row.workspace && r.stream === row.stream))
       || newRows.some(row => !oldRows.some(r => r.workspace === row.workspace && r.stream === row.stream)
         && !plan.workspaces.some(w => w.id === row.workspace && w.mode === 'update'))) throw new LocalAuthDiscoveryChanged();
   }
-  if ((current.todoBindings ?? []).some(t => [t.assignee_principal, t.offer_principal].some(id =>
-      id !== null && !initial.bindings.some(b => b.principal_id === id)))) throw new LocalAuthDiscoveryChanged();
+  const currentTodoBindings = current.todoBindings ?? [];
+  if (initialTodoBindings.length !== currentTodoBindings.length) {
+    throw new LocalAuthDiscoveryChanged();
+  }
+  const todoBindingsChanged = initialTodoBindings.some((row, i) =>
+    row.assignee_principal !== currentTodoBindings[i]?.assignee_principal
+    || row.offer_principal !== currentTodoBindings[i]?.offer_principal);
+  if (todoBindingsChanged && !targetWorkspaceLockedForUpdate) {
+    throw new LocalAuthDiscoveryChanged();
+  }
+  if (currentTodoBindings.some(t =>
+    (t.assignee_principal !== null
+      && !initial.bindings.some(b => b.principal_id === t.assignee_principal)
+      && !initialTodoBindings.some(initRow => initRow.assignee_principal === t.assignee_principal))
+    || (t.offer_principal !== null
+      && !initial.bindings.some(b => b.principal_id === t.offer_principal)
+      && !initialTodoBindings.some(initRow => initRow.offer_principal === t.offer_principal)))) {
+    throw new LocalAuthDiscoveryChanged();
+  }
 
   let normalizedApprovals = current.approvals;
   let normalizedRestrictions = current.restrictions;
@@ -775,10 +802,16 @@ interface LocalPlanSnapshot {
   routeStreams?: {id:string;workspace:string;kind:string;repo:string|null}[];
   restrictions?: {grant:string;workspace:string;principal:string}[];
 }
+export interface LocalAuthRediscoverOptions {
+  /** Initial to-do principals retained across owned to-do writes under a workspace UPDATE lock
+   * so post-write recheck keeps verifying their locked auth closure even after an offer or
+   * assignment column is cleared or replaced by this transaction. */
+  readonly retainedTodoPrincipals?: readonly string[];
+}
 /** No arbitrary table or SQL string. More caller phases must be added explicitly. */
 export interface LocalAuthLockPlan {
   readonly snapshot: LocalPlanSnapshot;
-  readonly rediscover: () => Promise<LocalPlanSnapshot>;
+  readonly rediscover: (options?: LocalAuthRediscoverOptions) => Promise<LocalPlanSnapshot>;
   readonly workspaces: LocalRowLock[];
   readonly principalMode: LocalLockMode;
   readonly sessionMode: LocalLockMode;
@@ -1034,7 +1067,7 @@ export async function planLocalOperation(tx: Sql, options: {
       return null;
     }
   }
-  const discover = async (): Promise<LocalPlanSnapshot> => {
+  const discover = async (rediscoverOptions?: LocalAuthRediscoverOptions): Promise<LocalPlanSnapshot> => {
     const exact = options.hash ? await discoverLocalCredential(tx, options.hash) : null;
     const joins: typeof joinRows = options.join
       ? await tx`SELECT * FROM swarm.discover_local_join_ids(${options.join.hash},${options.join.attempt}::uuid)` : [];
@@ -1065,7 +1098,10 @@ export async function planLocalOperation(tx: Sql, options: {
     const todoBindings=workspace && options.todo ? await tx<{assignee_principal:string|null;offer_principal:string|null}[]>`
       SELECT assignee_principal,offer_principal FROM swarm.household_todos
       WHERE workspace_id=${workspace}::uuid AND todo_id=${options.todo}::uuid` : [];
-    const todoPrincipals=sortedIds(todoBindings.flatMap(t=>[t.assignee_principal,t.offer_principal]));
+    const todoPrincipals=workspace && options.todo ? sortedIds([
+      ...todoBindings.flatMap(t=>[t.assignee_principal,t.offer_principal]),
+      ...(rediscoverOptions?.retainedTodoPrincipals ?? []),
+    ]) : [];
     if (workspace && todoPrincipals.length) {
       const extra=await discoverLocalTargets(tx,workspace,{principals:todoPrincipals,tokens:[]});
       bindings=[...new Map([...bindings,...extra].map(r=>[JSON.stringify([r.token_id,r.principal_id,r.renewal_grant_id,r.token_parent_admin_grant_id]),r])).values()];

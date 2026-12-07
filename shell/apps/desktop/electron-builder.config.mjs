@@ -81,6 +81,10 @@ export function buildElectronBuilderConfig(env = process.env) {
           target: "dmg",
           arch: ["arm64", "x64"],
         },
+        {
+          target: "zip",
+          arch: ["arm64", "x64"],
+        },
       ],
     },
     dmg: {

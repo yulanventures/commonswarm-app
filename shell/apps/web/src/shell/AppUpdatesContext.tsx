@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import {
   applyDesktopAppInfo,
   applyDesktopUpdateCheckResult,
+  applyDesktopUpdateState,
   checkWebBuildUpdate,
   createInitialAppUpdatesState,
   detectDesktopUpdatesBridge,
@@ -18,6 +19,8 @@ export interface AppUpdatesContextValue {
   readonly popoverOpen: boolean;
   readonly setPopoverOpen: (open: boolean) => void;
   readonly checkForUpdates: () => Promise<void>;
+  readonly downloadDesktopUpdate: () => Promise<void>;
+  readonly installDesktopUpdate: () => Promise<void>;
   readonly reloadWebApp: () => void;
 }
 
@@ -38,6 +41,8 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
   );
   const [popoverOpen, setPopoverOpen] = useState(false);
   const inFlightRef = useRef<Promise<void> | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -47,7 +52,7 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
     };
   }, []);
 
-  // Load installed Desktop + bundled engine metadata once on mount (pure local IPC, zero network).
+  // Load installed Desktop + bundled engine metadata and current updater state on mount (pure local IPC).
   useEffect(() => {
     if (!bridge) return;
     let active = true;
@@ -58,8 +63,28 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
         setState((prev) => applyDesktopAppInfo(prev, res.data));
       })
       .catch(() => {});
+
+    if (typeof bridge.getUpdateState === "function") {
+      void bridge
+        .getUpdateState()
+        .then((res) => {
+          if (!active || !mountedRef.current || !res.ok) return;
+          setState((prev) => applyDesktopUpdateState(prev, res.data));
+        })
+        .catch(() => {});
+    }
+
+    const unsub =
+      typeof bridge.onUpdateStateChanged === "function"
+        ? bridge.onUpdateStateChanged((next) => {
+            if (!active || !mountedRef.current) return;
+            setState((prev) => applyDesktopUpdateState(prev, next));
+          })
+        : null;
+
     return () => {
       active = false;
+      unsub?.();
     };
   }, [bridge]);
 
@@ -70,7 +95,7 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
     }
 
     const run = (async () => {
-      if (mountedRef.current) {
+      if (mountedRef.current && stateRef.current.status !== "downloading") {
         setState((prev) => Object.freeze({ ...prev, status: "checking", errorMessage: null }));
       }
       if (bridge) {
@@ -78,6 +103,13 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
           const res = await bridge.checkForUpdates();
           if (!mountedRef.current) return;
           if (res.ok) {
+            if (typeof bridge.getUpdateState === "function") {
+              const latestState = await bridge.getUpdateState().catch(() => null);
+              if (mountedRef.current && latestState?.ok) {
+                setState((prev) => applyDesktopUpdateState(prev, latestState.data));
+                return;
+              }
+            }
             setState((prev) => applyDesktopUpdateCheckResult(prev, res.data));
           } else {
             setState((prev) =>
@@ -85,6 +117,8 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
                 ...prev,
                 status: "error",
                 checkedAt: new Date().toISOString(),
+                errorContext: "check",
+                canRetry: true,
                 errorMessage: res.error.message || "Could not check for updates.",
               }),
             );
@@ -96,6 +130,8 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
               ...prev,
               status: "error",
               checkedAt: new Date().toISOString(),
+              errorContext: "check",
+              canRetry: true,
               errorMessage: "Could not check for updates.",
             }),
           );
@@ -136,6 +172,69 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
     await run;
   }, [bridge]);
 
+  const downloadDesktopUpdate = useCallback(async () => {
+    if (!bridge || typeof bridge.downloadUpdate !== "function") return;
+    try {
+      const res = await bridge.downloadUpdate();
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setState((prev) => applyDesktopUpdateState(prev, res.data.state));
+      } else {
+        setState((prev) =>
+          Object.freeze({
+            ...prev,
+            status: prev.latestVersion ? "update_available" : "error",
+            errorContext: "download",
+            canRetry: prev.latestVersion !== null,
+            errorMessage: res.error.message || "Could not download update.",
+          }),
+        );
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      setState((prev) =>
+        Object.freeze({
+          ...prev,
+          status: prev.latestVersion ? "update_available" : "error",
+          errorContext: "download",
+          canRetry: prev.latestVersion !== null,
+          errorMessage: "Could not download update.",
+        }),
+      );
+    }
+  }, [bridge]);
+
+  const installDesktopUpdate = useCallback(async () => {
+    if (!bridge || typeof bridge.installUpdate !== "function") return;
+    const expectedVersion = stateRef.current.downloadedVersion ?? undefined;
+    try {
+      const res = await bridge.installUpdate(expectedVersion ? { expectedVersion } : undefined);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setState((prev) => applyDesktopUpdateState(prev, res.data.state));
+      } else {
+        setState((prev) =>
+          Object.freeze({
+            ...prev,
+            errorContext: "install",
+            canRetry: true,
+            errorMessage: res.error.message || "Could not restart to install update.",
+          }),
+        );
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      setState((prev) =>
+        Object.freeze({
+          ...prev,
+          errorContext: "install",
+          canRetry: true,
+          errorMessage: "Could not restart to install update.",
+        }),
+      );
+    }
+  }, [bridge]);
+
   // Wire native macOS / Desktop menu "CommonSwarm -> Check for Updates…" to the exact same flow.
   useEffect(() => {
     if (!bridge) return;
@@ -162,9 +261,11 @@ export function AppUpdatesProvider({ children, bridgeOverride }: AppUpdatesProvi
       popoverOpen,
       setPopoverOpen,
       checkForUpdates,
+      downloadDesktopUpdate,
+      installDesktopUpdate,
       reloadWebApp,
     }),
-    [state, bridge, popoverOpen, checkForUpdates, reloadWebApp],
+    [state, bridge, popoverOpen, checkForUpdates, downloadDesktopUpdate, installDesktopUpdate, reloadWebApp],
   );
 
   return <AppUpdatesContext.Provider value={value}>{children}</AppUpdatesContext.Provider>;
@@ -176,6 +277,8 @@ const FALLBACK_CONTEXT: AppUpdatesContextValue = {
   popoverOpen: false,
   setPopoverOpen: () => {},
   checkForUpdates: async () => {},
+  downloadDesktopUpdate: async () => {},
+  installDesktopUpdate: async () => {},
   reloadWebApp: () => {},
 };
 

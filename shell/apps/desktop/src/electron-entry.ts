@@ -223,6 +223,7 @@ interface DynamicElectronModule {
   };
   shell: ElectronAppRuntimeLike["shell"];
   dialog: ElectronAppRuntimeLike["dialog"];
+  autoUpdater?: ElectronAppRuntimeLike["autoUpdater"];
   Menu?: ElectronAppRuntimeLike["menu"];
   protocol: {
     registerSchemesAsPrivileged(
@@ -361,6 +362,7 @@ export async function launchElectronDesktop(options: {
 
   const runtime: ElectronAppRuntimeLike = {
     app: electronMod.app,
+    ...(electronMod.autoUpdater ? { autoUpdater: electronMod.autoUpdater } : {}),
     ...(electronMod.Menu ? { menu: electronMod.Menu } : {}),
     platform: process.platform,
     arch: process.arch,
@@ -428,6 +430,7 @@ export async function launchElectronDesktop(options: {
     preloadPath,
     claimedHttpsCallbackUrl: env.CS_DESKTOP_CLAIMED_CALLBACK_URL?.trim() || null,
     engineDir: resolvedEngineDir,
+    disableAutoUpdate: env.CS_DESKTOP_DISABLE_AUTO_UPDATE === "1",
     ...(options.disableEmbeddedHost
       ? {}
       : {

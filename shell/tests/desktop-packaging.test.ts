@@ -60,6 +60,20 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
   assert.equal(unsigned.mac.hardenedRuntime, false);
   assert.equal(unsigned.mac.notarize, false);
   assert.equal(unsigned.dmg.sign, false);
+  assert.ok(
+    unsigned.mac.target.some(
+      (t: { target: string; arch: string[] }) =>
+        t.target === "dmg" && t.arch.includes("arm64") && t.arch.includes("x64"),
+    ),
+    "mac target must include dmg for arm64 and x64",
+  );
+  assert.ok(
+    unsigned.mac.target.some(
+      (t: { target: string; arch: string[] }) =>
+        t.target === "zip" && t.arch.includes("arm64") && t.arch.includes("x64"),
+    ),
+    "mac target must include zip for Squirrel.Mac in-app auto-updates",
+  );
   assert.deepEqual(unsigned.protocols, [{ name: "CommonSwarm", schemes: ["commonswarm"] }]);
   assert.ok(unsigned.linux.target.some((t: { target: string }) => t.target === "AppImage"));
   assert.ok(unsigned.linux.target.some((t: { target: string }) => t.target === "tar.gz"));
@@ -105,11 +119,13 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
     CHANNELS: Record<string, string>;
     STATE_CHANGED_EVENT: string;
     CHECK_UPDATES_REQUESTED_EVENT: string;
+    UPDATE_STATE_CHANGED_EVENT: string;
     buildBridge: (ipc: unknown) => Record<string, unknown>;
   };
   assert.deepEqual(cjsPreload.CHANNELS, DESKTOP_IPC_CHANNELS);
   assert.equal(cjsPreload.STATE_CHANGED_EVENT, DESKTOP_EVENT_CHANNELS.STATE_CHANGED);
   assert.equal(cjsPreload.CHECK_UPDATES_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED);
+  assert.equal(cjsPreload.UPDATE_STATE_CHANGED_EVENT, DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED);
   const tsMethods = Object.keys(
     createDesktopPreloadApi({
       invoke: async () => ({}),

@@ -1,11 +1,16 @@
 import type { ProviderUsageBridge } from "../../../../packages/contracts/src/project-providers.ts";
 /**
- * Browser-safe version display and update-check helpers for CommonSwarm Web and Desktop.
+ * Browser-safe version display and combined Web/Desktop update helpers for CommonSwarm.
+ *
+ * Desktop update action resolution is adapted from the MIT-licensed desktop update logic
+ * in the pinned upstream repository (see `shell/THIRD_PARTY_NOTICES.md`).
  *
  * Security invariants:
  * - Zero `node:*` or Electron main-process imports.
- * - On Desktop, all update checks and external update-URL launches go strictly through
- *   main-process IPC (`getAppInfo`, `checkForUpdates`, `openUpdateUrl`, `onCheckForUpdatesRequested`).
+ * - On Desktop, all update checks, in-app macOS downloads/installs, and external update-URL
+ *   launches go strictly through main-process IPC (`getAppInfo`, `checkForUpdates`,
+ *   `getUpdateState`, `downloadUpdate`, `installUpdate`, `openUpdateUrl`,
+ *   `onCheckForUpdatesRequested`, `onUpdateStateChanged`).
  * - Both main process and renderer enforce the exact same fail-closed allowlist permitting ONLY
  *   `https://github.com/yulanventures/commonswarm-app/releases/...` or
  *   `https://commonswarm.com/download`.
@@ -48,9 +53,52 @@ export interface DesktopUpdateCheckSnapshot {
   readonly downloadUrl: string;
   readonly releaseUrl: string;
   readonly assetName: string | null;
+  readonly zipAssetName?: string | null;
   readonly arch: string;
   readonly checkedAt: string;
   readonly errorMessage: string | null;
+}
+
+export type DesktopUpdateMachineStatus =
+  | "disabled"
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "downloading"
+  | "downloaded"
+  | "error";
+
+export type DesktopUpdateErrorContextSnapshot = "check" | "download" | "install" | null;
+
+export interface DesktopUpdateStateSnapshot {
+  readonly enabled: boolean;
+  readonly nativeUpdaterSupported: boolean;
+  readonly canAutoInstall: boolean;
+  readonly status: DesktopUpdateMachineStatus;
+  readonly currentVersion: string;
+  readonly hostArch: string;
+  readonly appArch: string;
+  readonly runningUnderArm64Translation: boolean;
+  readonly availableVersion: string | null;
+  readonly downloadedVersion: string | null;
+  readonly notAppliedVersion: string | null;
+  readonly downloadPercent: number | null;
+  readonly checkedAt: string | null;
+  readonly message: string | null;
+  readonly errorContext: DesktopUpdateErrorContextSnapshot;
+  readonly canRetry: boolean;
+  readonly releaseTag: string | null;
+  readonly releaseUrl: string;
+  readonly downloadUrl: string;
+  readonly assetName: string | null;
+  readonly zipAssetName: string | null;
+}
+
+export interface DesktopUpdateActionResultSnapshot {
+  readonly accepted: boolean;
+  readonly completed: boolean;
+  readonly state: DesktopUpdateStateSnapshot;
 }
 
 export type DesktopUpdatesIpcResult<T> =
@@ -60,13 +108,28 @@ export type DesktopUpdatesIpcResult<T> =
 export interface DesktopUpdatesBridgeLike extends Partial<ProviderUsageBridge> {
   getAppInfo(): Promise<DesktopUpdatesIpcResult<DesktopAppInfoSnapshot>>;
   checkForUpdates(): Promise<DesktopUpdatesIpcResult<DesktopUpdateCheckSnapshot>>;
+  getUpdateState?(): Promise<DesktopUpdatesIpcResult<DesktopUpdateStateSnapshot>>;
+  downloadUpdate?(): Promise<DesktopUpdatesIpcResult<DesktopUpdateActionResultSnapshot>>;
+  installUpdate?(input?: {
+    readonly expectedVersion?: string;
+  }): Promise<DesktopUpdatesIpcResult<DesktopUpdateActionResultSnapshot>>;
   openUpdateUrl(url: string): Promise<DesktopUpdatesIpcResult<{ readonly opened: boolean }>>;
   onCheckForUpdatesRequested(
     listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
   ): () => void;
+  onUpdateStateChanged?(listener: (state: DesktopUpdateStateSnapshot) => void): () => void;
 }
 
-export type AppUpdateStatus = "idle" | "checking" | "up_to_date" | "update_available" | "error";
+export type AppUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "update_available"
+  | "downloading"
+  | "downloaded"
+  | "error";
+
+export type DesktopUpdatePrimaryAction = "download" | "install" | "external" | "none";
 
 export interface AppUpdatesViewState {
   readonly runtime: "desktop" | "web";
@@ -76,11 +139,29 @@ export interface AppUpdatesViewState {
   readonly arch: string | null;
   readonly status: AppUpdateStatus;
   readonly latestVersion: string | null;
+  readonly downloadedVersion: string | null;
+  readonly notAppliedVersion: string | null;
+  readonly nativeUpdaterSupported: boolean;
+  readonly canAutoInstall: boolean;
+  readonly downloadPercent: number | null;
+  readonly errorContext: DesktopUpdateErrorContextSnapshot;
+  readonly canRetry: boolean;
+  readonly runningUnderArm64Translation: boolean;
   readonly downloadUrl: string | null;
   readonly releaseUrl: string | null;
   readonly assetName: string | null;
   readonly checkedAt: string | null;
   readonly errorMessage: string | null;
+}
+
+export interface DesktopUpdateNoticeModel {
+  readonly dismissKey: string;
+  readonly text: string;
+  readonly primaryAction: DesktopUpdatePrimaryAction;
+  readonly primaryLabel: string | null;
+  readonly busy: boolean;
+  readonly dismissible: boolean;
+  readonly downloadUrl: string | null;
 }
 
 export function resolveBuildAppVersion(override?: string | null): string {
@@ -219,6 +300,14 @@ export function createInitialAppUpdatesState(options: {
     arch: null,
     status: "idle",
     latestVersion: null,
+    downloadedVersion: null,
+    notAppliedVersion: null,
+    nativeUpdaterSupported: false,
+    canAutoInstall: false,
+    downloadPercent: null,
+    errorContext: null,
+    canRetry: false,
+    runningUnderArm64Translation: false,
     downloadUrl: options.runtime === "desktop" ? DESKTOP_DOWNLOAD_PAGE_URL : null,
     releaseUrl: options.runtime === "desktop" ? DESKTOP_RELEASES_WEB_URL : null,
     assetName: null,
@@ -239,10 +328,86 @@ export function applyDesktopAppInfo(
     engineCommit: formatEngineCommitShort(info.engineCommit),
     arch: typeof info.arch === "string" && info.arch.trim().length > 0 ? info.arch.trim() : current.arch,
     downloadUrl:
-      current.status === "update_available" && current.downloadUrl
+      (current.status === "update_available" || current.status === "downloading" || current.status === "downloaded") &&
+      current.downloadUrl
         ? sanitizeUpdateExternalUrl(current.downloadUrl)
         : sanitizeUpdateExternalUrl(info.downloadPageUrl, DESKTOP_DOWNLOAD_PAGE_URL),
     releaseUrl: sanitizeUpdateExternalUrl(info.releasesUrl, DESKTOP_RELEASES_WEB_URL),
+  });
+}
+
+function mapMachineStatus(status: DesktopUpdateMachineStatus): AppUpdateStatus {
+  switch (status) {
+    case "checking":
+      return "checking";
+    case "up-to-date":
+      return "up_to_date";
+    case "available":
+      return "update_available";
+    case "downloading":
+      return "downloading";
+    case "downloaded":
+      return "downloaded";
+    case "error":
+      return "error";
+    default:
+      return "idle";
+  }
+}
+
+export function applyDesktopUpdateState(
+  current: AppUpdatesViewState,
+  updateState: DesktopUpdateStateSnapshot,
+): AppUpdatesViewState {
+  const status = mapMachineStatus(updateState.status);
+  const availableVersion =
+    updateState.availableVersion && SEMVER_RE.test(updateState.availableVersion)
+      ? updateState.availableVersion
+      : null;
+  const downloadedVersion =
+    updateState.downloadedVersion && SEMVER_RE.test(updateState.downloadedVersion)
+      ? updateState.downloadedVersion
+      : null;
+  const notAppliedVersion =
+    updateState.notAppliedVersion && SEMVER_RE.test(updateState.notAppliedVersion)
+      ? updateState.notAppliedVersion
+      : null;
+  const downloadPercent =
+    typeof updateState.downloadPercent === "number" && Number.isFinite(updateState.downloadPercent)
+      ? Math.max(0, Math.min(100, Math.round(updateState.downloadPercent)))
+      : null;
+  const errorMessage =
+    typeof updateState.message === "string" && updateState.message.trim().length > 0
+      ? updateState.message.trim()
+      : null;
+  return Object.freeze({
+    ...current,
+    runtime: "desktop",
+    appVersion: resolveBuildAppVersion(updateState.currentVersion || current.appVersion),
+    arch:
+      typeof updateState.appArch === "string" && updateState.appArch.trim().length > 0
+        ? updateState.appArch.trim()
+        : current.arch,
+    status,
+    latestVersion: downloadedVersion ?? availableVersion,
+    downloadedVersion,
+    notAppliedVersion,
+    nativeUpdaterSupported: updateState.nativeUpdaterSupported === true,
+    canAutoInstall: updateState.canAutoInstall === true,
+    downloadPercent,
+    errorContext: updateState.errorContext ?? null,
+    canRetry: updateState.canRetry === true,
+    runningUnderArm64Translation: updateState.runningUnderArm64Translation === true,
+    downloadUrl: sanitizeUpdateExternalUrl(updateState.downloadUrl, DESKTOP_DOWNLOAD_PAGE_URL),
+    releaseUrl: sanitizeUpdateExternalUrl(updateState.releaseUrl, DESKTOP_RELEASES_WEB_URL),
+    assetName: typeof updateState.assetName === "string" && updateState.assetName.length > 0 ? updateState.assetName : null,
+    checkedAt: typeof updateState.checkedAt === "string" ? updateState.checkedAt : current.checkedAt,
+    errorMessage:
+      status === "error" ||
+      updateState.errorContext !== null ||
+      (status === "update_available" && updateState.canAutoInstall !== true && errorMessage !== null)
+        ? errorMessage
+        : null,
   });
 }
 
@@ -250,19 +415,139 @@ export function applyDesktopUpdateCheckResult(
   current: AppUpdatesViewState,
   result: DesktopUpdateCheckSnapshot,
 ): AppUpdatesViewState {
+  // Preserve already-downloaded update when a background check reports an error or no newer build.
+  if (current.downloadedVersion && (result.status === "error" || result.status === "up_to_date")) {
+    return Object.freeze({
+      ...current,
+      checkedAt: typeof result.checkedAt === "string" ? result.checkedAt : current.checkedAt,
+    });
+  }
+  const latestVersion = result.latestVersion && SEMVER_RE.test(result.latestVersion) ? result.latestVersion : null;
+  const preserveDownloaded =
+    result.status === "update_available" && latestVersion !== null && current.downloadedVersion === latestVersion;
   return Object.freeze({
     ...current,
     runtime: "desktop",
     appVersion: resolveBuildAppVersion(result.currentVersion || current.appVersion),
     arch: typeof result.arch === "string" && result.arch.trim().length > 0 ? result.arch.trim() : current.arch,
-    status: result.status,
-    latestVersion: result.latestVersion && SEMVER_RE.test(result.latestVersion) ? result.latestVersion : null,
+    status: preserveDownloaded ? "downloaded" : result.status,
+    latestVersion,
+    downloadedVersion: preserveDownloaded ? current.downloadedVersion : null,
+    downloadPercent: preserveDownloaded ? 100 : null,
     downloadUrl: sanitizeUpdateExternalUrl(result.downloadUrl, DESKTOP_DOWNLOAD_PAGE_URL),
     releaseUrl: sanitizeUpdateExternalUrl(result.releaseUrl, DESKTOP_RELEASES_WEB_URL),
     assetName: typeof result.assetName === "string" && result.assetName.length > 0 ? result.assetName : null,
     checkedAt: typeof result.checkedAt === "string" ? result.checkedAt : null,
+    errorContext: result.status === "error" ? "check" : null,
+    canRetry: result.status === "error" || preserveDownloaded,
     errorMessage: result.status === "error" ? (result.errorMessage || "Could not check for updates.") : null,
   });
+}
+
+export function resolveDesktopUpdateAction(state: AppUpdatesViewState): DesktopUpdatePrimaryAction {
+  if (state.runtime !== "desktop") return "none";
+  if (
+    state.downloadedVersion &&
+    (state.status === "downloaded" ||
+      (state.status === "error" && (state.errorContext === null || state.errorContext === "install")))
+  ) {
+    return "install";
+  }
+  if (state.status === "update_available" || (state.status === "error" && state.errorContext === "download" && state.latestVersion)) {
+    if (state.canAutoInstall && state.nativeUpdaterSupported) {
+      return "download";
+    }
+    if (state.downloadUrl && isAllowedUpdateExternalUrl(state.downloadUrl)) {
+      return "external";
+    }
+  }
+  return "none";
+}
+
+export function canCheckAppUpdates(state: AppUpdatesViewState): boolean {
+  return state.status !== "checking" && state.status !== "downloading";
+}
+
+export function resolveDesktopUpdateNotice(state: AppUpdatesViewState): DesktopUpdateNoticeModel | null {
+  if (state.runtime !== "desktop") return null;
+
+  if (state.status === "downloading") {
+    const ver = state.latestVersion ? ` v${state.latestVersion}` : "";
+    const pct = state.downloadPercent !== null ? ` (${state.downloadPercent}%)` : "";
+    return {
+      dismissKey: `desktop:downloading:${state.latestVersion ?? "latest"}`,
+      text: `Downloading CommonSwarm${ver}${pct}`,
+      primaryAction: "none",
+      primaryLabel: null,
+      busy: true,
+      dismissible: false,
+      downloadUrl: null,
+    };
+  }
+
+  const action = resolveDesktopUpdateAction(state);
+  if (action === "install") {
+    const version = state.downloadedVersion ?? state.latestVersion;
+    const isInstallError = state.errorContext === "install";
+    const text = isInstallError
+      ? state.errorMessage || "Could not restart to install update."
+      : version
+        ? `CommonSwarm v${version} is ready`
+        : "CommonSwarm update is ready";
+    return {
+      dismissKey: `desktop:downloaded:${version ?? "latest"}`,
+      text,
+      primaryAction: "install",
+      primaryLabel: isInstallError ? "Retry restart" : "Restart to update",
+      busy: false,
+      dismissible: true,
+      downloadUrl: null,
+    };
+  }
+
+  if (action === "download") {
+    const version = state.latestVersion;
+    const isDownloadError = state.errorContext === "download";
+    const notApplied = Boolean(version && state.notAppliedVersion === version);
+    const text = isDownloadError
+      ? state.errorMessage || "Update download failed."
+      : notApplied
+        ? `CommonSwarm v${version} did not apply`
+        : version
+          ? `CommonSwarm v${version} is available`
+          : "CommonSwarm update is available";
+    return {
+      dismissKey: `desktop:available:${version ?? "latest"}`,
+      text,
+      primaryAction: "download",
+      primaryLabel: isDownloadError || notApplied ? "Retry" : "Update",
+      busy: false,
+      dismissible: true,
+      downloadUrl: null,
+    };
+  }
+
+  if (action === "external") {
+    const version = state.latestVersion;
+    const safeUrl = state.downloadUrl && isAllowedUpdateExternalUrl(state.downloadUrl) ? state.downloadUrl : null;
+    if (!safeUrl) return null;
+    const text = state.errorMessage
+      ? state.errorMessage
+      : version
+        ? `CommonSwarm v${version} is available`
+        : "CommonSwarm update is available";
+    return {
+      dismissKey: `desktop:external:${version ?? "latest"}`,
+      text,
+      primaryAction: "external",
+      primaryLabel: "Download",
+      busy: false,
+      dismissible: true,
+      downloadUrl: safeUrl,
+    };
+  }
+
+  return null;
 }
 
 export async function checkWebBuildUpdate(options: {

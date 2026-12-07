@@ -12,10 +12,12 @@ import {
   EXTERNAL_LINK_TARGET,
 } from "../shell/external-link.ts";
 import {
+  canCheckAppUpdates,
   formatArchLabel,
   formatCompactVersion,
   handleUpdateExternalLinkClick,
   isAllowedUpdateExternalUrl,
+  resolveDesktopUpdateAction,
 } from "../shell/app-version-updates.ts";
 import { useAppUpdates } from "../shell/AppUpdatesContext.tsx";
 import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
@@ -138,10 +140,16 @@ export function SettingsView({
   };
 
   const [theme, setTheme] = useAppTheme();
-  const { state: updates, checkForUpdates, reloadWebApp } = useAppUpdates();
+  const { state: updates, checkForUpdates, downloadDesktopUpdate, installDesktopUpdate, reloadWebApp } = useAppUpdates();
   const busy = busyKey !== null;
+  const canCheckUpdates = canCheckAppUpdates(updates);
   const checkingUpdates = updates.status === "checking";
-  const updateAvailable = updates.status === "update_available";
+  const downloadingUpdates = updates.status === "downloading";
+  const updateAction = resolveDesktopUpdateAction(updates);
+  const updateAvailable =
+    updates.status === "update_available" ||
+    updates.status === "downloading" ||
+    updates.status === "downloaded";
   const compactVersion = formatCompactVersion(updates.appVersion);
   const archLabel = formatArchLabel(updates.arch);
   const safeDownloadUrl =
@@ -387,7 +395,7 @@ export function SettingsView({
             <Button
               tone="secondary"
               size="xs"
-              disabled={checkingUpdates}
+              disabled={!canCheckUpdates}
               data-settings-check-updates=""
               onClick={() => void checkForUpdates()}
             >
@@ -403,7 +411,9 @@ export function SettingsView({
                 <dd data-slot="updates-meta-value">
                   <span>{compactVersion}</span>
                   {updates.runtime === "desktop" && archLabel ? (
-                    <span data-slot="updates-meta-arch">{archLabel}</span>
+                    <span data-slot="updates-meta-arch">
+                      {updates.runningUnderArm64Translation ? `${archLabel} (Rosetta)` : archLabel}
+                    </span>
                   ) : null}
                 </dd>
               </div>
@@ -427,12 +437,12 @@ export function SettingsView({
                 <span
                   data-slot="updates-status-pill"
                   data-tone={
-                    updateAvailable
-                      ? "accent"
-                      : updates.status === "up_to_date"
-                        ? "working"
-                        : updates.status === "error"
-                          ? "danger"
+                    updates.status === "error" || updates.errorContext !== null
+                      ? "danger"
+                      : updateAvailable
+                        ? "accent"
+                        : updates.status === "up_to_date"
+                          ? "working"
                           : "neutral"
                   }
                 >
@@ -440,13 +450,52 @@ export function SettingsView({
                     ? "Checking…"
                     : updates.status === "up_to_date"
                       ? "Up to date"
-                      : updates.status === "update_available"
-                        ? updates.latestVersion
-                          ? `v${updates.latestVersion} available`
-                          : "Update available"
-                        : updates.errorMessage || "Could not check for updates."}
+                      : updates.status === "downloading"
+                        ? updates.downloadPercent !== null
+                          ? `Downloading ${updates.downloadPercent}%`
+                          : "Downloading…"
+                        : updates.status === "downloaded"
+                          ? updates.downloadedVersion
+                            ? `v${updates.downloadedVersion} ready`
+                            : "Ready to restart"
+                          : updates.status === "update_available"
+                            ? updates.latestVersion && updates.notAppliedVersion === updates.latestVersion
+                              ? `v${updates.latestVersion} did not apply`
+                              : updates.latestVersion
+                                ? `v${updates.latestVersion} available`
+                                : "Update available"
+                            : updates.errorMessage || "Could not check for updates."}
                 </span>
-                {updates.runtime === "desktop" && updateAvailable && safeDownloadUrl ? (
+                {updates.runtime === "desktop" && updateAction === "install" ? (
+                  <Button
+                    tone="primary"
+                    size="xs"
+                    data-settings-install-update=""
+                    onClick={() => void installDesktopUpdate()}
+                  >
+                    {updates.errorContext === "install" ? "Retry restart" : "Restart to update"}
+                  </Button>
+                ) : null}
+                {updates.runtime === "desktop" && updateAction === "download" ? (
+                  <Button
+                    tone="primary"
+                    size="xs"
+                    data-settings-download-update=""
+                    onClick={() => void downloadDesktopUpdate()}
+                  >
+                    {updates.errorContext === "download"
+                      ? "Retry download"
+                      : updates.latestVersion
+                        ? `Update to v${updates.latestVersion}`
+                        : "Download update"}
+                  </Button>
+                ) : null}
+                {updates.runtime === "desktop" && downloadingUpdates ? (
+                  <Button tone="primary" size="xs" disabled>
+                    {updates.downloadPercent !== null ? `Downloading ${updates.downloadPercent}%` : "Downloading…"}
+                  </Button>
+                ) : null}
+                {updates.runtime === "desktop" && updateAction === "external" && safeDownloadUrl ? (
                   <a
                     href={safeDownloadUrl}
                     target={EXTERNAL_LINK_TARGET}
@@ -464,12 +513,17 @@ export function SettingsView({
                     </span>
                   </a>
                 ) : null}
-                {updates.runtime === "web" && updateAvailable ? (
+                {updates.runtime === "web" && updates.status === "update_available" ? (
                   <Button tone="primary" size="xs" onClick={reloadWebApp}>
                     Reload
                   </Button>
                 ) : null}
               </div>
+            ) : null}
+            {updates.errorMessage && updates.status !== "error" ? (
+              <p role="alert" data-slot="updates-error">
+                {updates.errorMessage}
+              </p>
             ) : null}
           </div>
         </section>

@@ -39,6 +39,11 @@ pinned commit. `UPSTREAM_MIRROR.json` lists each one with its upstream blob id, 
 `node scripts/upstream-mirror.mjs verify` checks them. They are distributed under the upstream MIT
 License above.
 
+The desktop update state machine (`apps/desktop/src/desktop-update-machine.ts`) and desktop update
+action resolver (`apps/web/src/shell/app-version-updates.ts`) are adapted from the MIT-licensed
+`apps/desktop/src/updates/updateMachine.ts` and `apps/web/src/components/desktopUpdate.logic.ts`
+modules in `pingdotgg/t3code` at the pinned commit above.
+
 ## Component sources and patterns
 
 - **shadcn/ui** (MIT, Copyright (c) 2023 shadcn). The card parts in `apps/web/src/kit/card.tsx`

@@ -26,6 +26,7 @@ import type { DesktopAuthoritativeClaim } from "./ipc-guard.ts";
 import type { DesktopUiPrefs } from "./safe-storage.ts";
 import type { DesktopLocalHostStatus } from "./embedded-host.ts";
 import type { DesktopAppInfo, DesktopUpdateCheckResult } from "./desktop-updates.ts";
+import type { DesktopUpdateActionResult, DesktopUpdateState } from "./desktop-update-machine.ts";
 import type {
   DetectedLocalProvider,
   LaunchNativeLocalAgentResult,
@@ -301,8 +302,14 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
   getAppInfo(): Promise<DesktopIpcResult<DesktopAppInfo>>;
   checkForUpdates(): Promise<DesktopIpcResult<DesktopUpdateCheckResult>>;
+  getUpdateState(): Promise<DesktopIpcResult<DesktopUpdateState>>;
+  downloadUpdate(): Promise<DesktopIpcResult<DesktopUpdateActionResult>>;
+  installUpdate(input?: {
+    readonly expectedVersion?: string;
+  }): Promise<DesktopIpcResult<DesktopUpdateActionResult>>;
   openUpdateUrl(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
   onCheckForUpdatesRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
+  onUpdateStateChanged(listener: (state: DesktopUpdateState) => void): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
 }
 
@@ -494,6 +501,12 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_INFO) as Promise<DesktopIpcResult<DesktopAppInfo>>,
     checkForUpdates: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES) as Promise<DesktopIpcResult<DesktopUpdateCheckResult>>,
+    getUpdateState: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_UPDATE_STATE) as Promise<DesktopIpcResult<DesktopUpdateState>>,
+    downloadUpdate: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE) as Promise<DesktopIpcResult<DesktopUpdateActionResult>>,
+    installUpdate: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE, input) as Promise<DesktopIpcResult<DesktopUpdateActionResult>>,
     openUpdateUrl: (url) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
     onCheckForUpdatesRequested: (listener) => {
@@ -502,6 +515,13 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       };
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
+    },
+    onUpdateStateChanged: (listener) => {
+      const wrapped = (_event: unknown, data: unknown) => {
+        listener(data as DesktopUpdateState);
+      };
+      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, wrapped);
+      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, wrapped);
     },
     onStateChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {

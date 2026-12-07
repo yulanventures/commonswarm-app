@@ -728,26 +728,26 @@ test("Mobile 2.5 fast warm resume: coalesced concurrent reads, zero idle row wak
 });
 
 /* ============================================================================
- * 5. Desktop Version Bump 0.3.12 Lockstep Check
+ * 5. Desktop Version Lockstep Check
  * ============================================================================ */
 
-test("Desktop version bump 0.3.12 is synchronized across package.json and packaged smoke verifiers", () => {
+test("Desktop version is synchronized across package.json and packaged smoke verifiers", () => {
   const pkg = JSON.parse(
     readFileSync(join(SHELL_ROOT, "apps/desktop/package.json"), "utf8"),
   ) as { version: string };
-  assert.equal(pkg.version, "0.3.12");
+  assert.match(pkg.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
 
   const onboardingScript = readFileSync(
     join(SHELL_ROOT, "apps/desktop/scripts/verify-local-onboarding.mjs"),
     "utf8",
   );
-  assert.ok(onboardingScript.includes('appVersion: "0.3.12"'));
+  assert.ok(onboardingScript.includes(`appVersion: "${pkg.version}"`));
 
   const workerScript = readFileSync(
     join(SHELL_ROOT, "apps/desktop/scripts/verify-packaged-worker.mjs"),
     "utf8",
   );
-  assert.ok(workerScript.includes('options.appVersion ?? "0.3.12"'));
+  assert.ok(workerScript.includes(`options.appVersion ?? "${pkg.version}"`));
 });
 
 /* ============================================================================

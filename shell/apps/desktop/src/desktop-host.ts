@@ -159,13 +159,16 @@ import { isAllowedExternalUrl } from "./window-security.ts";
 import {
   DESKTOP_DOWNLOAD_PAGE_URL,
   DESKTOP_GITHUB_RELEASES_WEB_URL,
-  checkDesktopUpdates,
+  DesktopAutoUpdaterController,
   isAllowedDesktopUpdateUrl,
   normalizeDesktopVersion,
+  parseSemver,
   readBundledEngineSummary,
   type DesktopAppInfo,
   type DesktopUpdateCheckResult,
+  type ElectronAutoUpdaterPort,
 } from "./desktop-updates.ts";
+import type { DesktopUpdateActionResult, DesktopUpdateState } from "./desktop-update-machine.ts";
 
 declare const __COSWARM_VERSION__: string;
 
@@ -290,6 +293,15 @@ export interface DesktopHostOptions {
   readonly previewDnsResolver?: PreviewDnsResolver | null;
   readonly createPreviewGuestView?: DesktopPreviewManagerOptions["createGuestView"];
   readonly deviceCommandRunner?: DeviceCommandRunner;
+  readonly isPackaged?: boolean;
+  readonly runningUnderArm64Translation?: boolean;
+  readonly disableAutoUpdate?: boolean;
+  readonly autoUpdater?: ElectronAutoUpdaterPort | null;
+  readonly prepareForUpdateInstall?: () => Promise<void>;
+  readonly onUpdateStateChanged?: (state: DesktopUpdateState) => void;
+  readonly updateStartupDelayMs?: number;
+  readonly updatePollIntervalMs?: number;
+  readonly allowTestUpdateDownloadUrl?: (url: string) => boolean;
 }
 
 export class DesktopHost {
@@ -324,9 +336,7 @@ export class DesktopHost {
   private readonly platform: NodeJS.Platform;
   private readonly arch: string;
   private readonly engineDir: string | null;
-  private readonly checkUpdatesFn: (() => Promise<DesktopUpdateCheckResult>) | null;
-  private readonly updateFetchFn: typeof fetch | undefined;
-  private inFlightUpdateCheck: Promise<DesktopUpdateCheckResult> | null = null;
+  readonly updater: DesktopAutoUpdaterController;
   private activeLoopback: {
     readonly handle: EphemeralLoopbackHandle;
     attemptId: string | null;
@@ -379,8 +389,27 @@ export class DesktopHost {
         this.embeddedHost?.appVersion ??
         (typeof __COSWARM_VERSION__ === "string" ? __COSWARM_VERSION__ : "0.0.0"),
     );
-    this.checkUpdatesFn = options.checkUpdatesFn ?? null;
-    this.updateFetchFn = options.updateFetchFn;
+    this.updater = new DesktopAutoUpdaterController({
+      currentVersion: this.appVersion,
+      platform: this.platform,
+      arch: this.arch,
+      isPackaged: options.isPackaged === true,
+      runningUnderArm64Translation: options.runningUnderArm64Translation === true,
+      dataDir: options.dataDir,
+      disableAutoUpdate: options.disableAutoUpdate === true,
+      autoUpdater: options.autoUpdater ?? null,
+      ...(options.updateFetchFn ? { fetchFn: options.updateFetchFn } : {}),
+      ...(options.checkUpdatesFn ? { checkUpdatesFn: options.checkUpdatesFn } : {}),
+      prepareForInstall:
+        options.prepareForUpdateInstall ??
+        (async () => {
+          await this.destroy({ forUpdateInstall: true });
+        }),
+      ...(options.onUpdateStateChanged ? { onStateChanged: options.onUpdateStateChanged } : {}),
+      ...(options.updateStartupDelayMs !== undefined ? { startupDelayMs: options.updateStartupDelayMs } : {}),
+      ...(options.updatePollIntervalMs !== undefined ? { pollIntervalMs: options.updatePollIntervalMs } : {}),
+      ...(options.allowTestUpdateDownloadUrl ? { allowTestDownloadUrl: options.allowTestUpdateDownloadUrl } : {}),
+    });
     this.autoStartEmbeddedHost = options.autoStartEmbeddedHost ?? true;
     this.onboardingBrokerIpc = options.onboardingBrokerIpc;
     this.detectLocalProvidersFn = options.detectLocalProvidersFn ?? (() => detectInstalledLocalProviders());
@@ -1627,26 +1656,24 @@ export class DesktopHost {
     });
   }
 
+  getUpdateState(): DesktopUpdateState {
+    return this.updater.getState();
+  }
+
+  startAutoUpdater(): void {
+    this.updater.startBackgroundPolling();
+  }
+
   async checkForUpdates(): Promise<DesktopUpdateCheckResult> {
-    if (this.inFlightUpdateCheck) {
-      return await this.inFlightUpdateCheck;
-    }
-    const info = this.getAppInfo();
-    const run = (
-      this.checkUpdatesFn
-        ? this.checkUpdatesFn()
-        : checkDesktopUpdates({
-            currentVersion: info.appVersion,
-            arch: info.arch,
-            ...(this.updateFetchFn ? { fetchFn: this.updateFetchFn } : {}),
-          })
-    ).finally(() => {
-      if (this.inFlightUpdateCheck === run) {
-        this.inFlightUpdateCheck = null;
-      }
-    });
-    this.inFlightUpdateCheck = run;
-    return await run;
+    return await this.updater.checkForUpdates();
+  }
+
+  async downloadUpdate(): Promise<DesktopUpdateActionResult> {
+    return await this.updater.downloadUpdate();
+  }
+
+  async installUpdate(expectedVersion?: string): Promise<DesktopUpdateActionResult> {
+    return await this.updater.installUpdate(expectedVersion);
   }
 
   private async closeActiveLoopback(): Promise<void> {
@@ -3001,6 +3028,39 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(result) };
         }
 
+        case DESKTOP_IPC_CHANNELS.APP_GET_UPDATE_STATE: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "app:getUpdateState");
+          }
+          return { ok: true, data: stripSecretsFromIpcResponse(this.getUpdateState()) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "app:downloadUpdate");
+          }
+          const result = await this.downloadUpdate();
+          return { ok: true, data: stripSecretsFromIpcResponse(result) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE: {
+          let expectedVersion: string | undefined;
+          if (rawPayload !== undefined) {
+            const obj = assertStrictPayloadObject(rawPayload, new Set(["expectedVersion"]), "app:installUpdate");
+            if (obj.expectedVersion !== undefined) {
+              if (typeof obj.expectedVersion !== "string" || !parseSemver(obj.expectedVersion)) {
+                throw new DesktopIpcSecurityError(
+                  "invalid_update_version",
+                  "Update expectedVersion must be a valid semantic version.",
+                );
+              }
+              expectedVersion = obj.expectedVersion.trim();
+            }
+          }
+          const result = await this.installUpdate(expectedVersion);
+          return { ok: true, data: stripSecretsFromIpcResponse(result) };
+        }
+
         case DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL: {
           const obj = assertStrictPayloadObject(rawPayload, new Set(["url"]), "app:openUpdateUrl");
           if (typeof obj.url !== "string" || !isAllowedDesktopUpdateUrl(obj.url)) {
@@ -3067,7 +3127,12 @@ export class DesktopHost {
     await this.installationKeysVaultV2?.flushPendingWrites();
   }
 
-  async destroy(): Promise<void> {
+  async destroy(options?: { readonly forUpdateInstall?: boolean }): Promise<void> {
+    if (options?.forUpdateInstall) {
+      this.updater.stopBackgroundPolling();
+    } else {
+      await this.updater.destroy();
+    }
     this.unsubAccounts();
     this.unsubEmbeddedHostStatus?.();
     this.authorizedThreadBindings.clear();

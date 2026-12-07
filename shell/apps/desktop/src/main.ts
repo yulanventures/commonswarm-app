@@ -14,6 +14,8 @@ import {
   type DesktopIpcChannel,
 } from "./constants.ts";
 import { DesktopHost, type DesktopHostOptions } from "./desktop-host.ts";
+import type { ElectronAutoUpdaterPort } from "./desktop-updates.ts";
+import type { DesktopUpdateState } from "./desktop-update-machine.ts";
 import {
   EmbeddedHostSupervisor,
   type DesktopLocalHostStatus,
@@ -45,11 +47,14 @@ export interface ElectronAppRuntimeLike {
     requestSingleInstanceLock(): boolean;
     getPath(name: "userData"): string;
     getVersion?(): string;
+    readonly isPackaged?: boolean;
+    readonly runningUnderARM64Translation?: boolean;
     quit(): void;
     on(event: "open-url", listener: (event: { preventDefault(): void }, url: string) => void): void;
     on(event: "second-instance", listener: (_event: unknown, argv: string[]) => void): void;
     on(event: "before-quit", listener: (event?: { preventDefault?(): void }) => void): void;
   };
+  autoUpdater?: ElectronAutoUpdaterPort | null;
   menu?: ElectronMenuLike;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -107,6 +112,7 @@ export interface DesktopApplicationOptions {
   readonly appVersion?: string;
   readonly engineDir?: string | null;
   readonly updateFetchFn?: typeof fetch;
+  readonly disableAutoUpdate?: boolean;
   readonly embeddedHost?: EmbeddedHostSupervisor | null;
   readonly embeddedHostOptions?: Omit<
     EmbeddedHostSupervisorOptions,
@@ -148,7 +154,10 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let pushProjectProviders: ((data: unknown) => void) | null = null;
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
+  let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
   let requestUpdateCheckInRenderer: (() => void) | null = null;
+  let shutdownStarted = false;
+  let shutdownCompleted = false;
 
   const resolvedAppVersion =
     options.appVersion ?? options.embeddedHostOptions?.appVersion ?? electron.app.getVersion?.();
@@ -192,6 +201,20 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     dataDir: join(userDataDir, "commonswarm-shell-v1"),
     platform: electron.platform,
     arch: electron.arch,
+    isPackaged: electron.app.isPackaged === true,
+    runningUnderArm64Translation: electron.app.runningUnderARM64Translation === true,
+    disableAutoUpdate: options.disableAutoUpdate === true,
+    autoUpdater: electron.autoUpdater ?? null,
+    prepareForUpdateInstall: async () => {
+      if (!shutdownStarted) {
+        shutdownStarted = true;
+        await host.destroy({ forUpdateInstall: true });
+      }
+      shutdownCompleted = true;
+    },
+    onUpdateStateChanged: (state) => {
+      pushUpdateStateToRenderer?.(state);
+    },
     ...(resolvedAppVersion ? { appVersion: resolvedAppVersion } : {}),
     engineDir: resolvedEngineDir,
     ...(options.updateFetchFn ? { updateFetchFn: options.updateFetchFn } : {}),
@@ -282,8 +305,6 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     if (deepLink) handleDeepLink(deepLink);
   });
 
-  let shutdownStarted = false;
-  let shutdownCompleted = false;
   electron.app.on("before-quit", (event) => {
     if (shutdownCompleted) return;
     if (event && typeof event.preventDefault === "function") {
@@ -329,6 +350,11 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       };
       pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
       pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
+      pushUpdateStateToRenderer = (state) => {
+        if (!win.isDestroyed?.()) {
+          win.webContents.send(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, state);
+        }
+      };
       requestUpdateCheckInRenderer = () => {
         if (win.isDestroyed?.()) return;
         win.show?.();
@@ -374,6 +400,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
 
       installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
       await win.loadURL(appUrl);
+      host.startAutoUpdater();
 
       return { host };
     },

@@ -71,6 +71,9 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
   APP_GET_INFO: "commonswarm:app:getInfo",
   APP_CHECK_UPDATES: "commonswarm:app:checkUpdates",
+  APP_GET_UPDATE_STATE: "commonswarm:app:getUpdateState",
+  APP_DOWNLOAD_UPDATE: "commonswarm:app:downloadUpdate",
+  APP_INSTALL_UPDATE: "commonswarm:app:installUpdate",
   APP_OPEN_UPDATE_URL: "commonswarm:app:openUpdateUrl",
 } as const);
 
@@ -83,4 +86,5 @@ export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   PROJECT_PROVIDERS: "commonswarm:event:projectProviders",
   HOST_STATUS_CHANGED: "commonswarm:event:hostStatusChanged",
   CHECK_UPDATES_REQUESTED: "commonswarm:event:checkUpdatesRequested",
+  UPDATE_STATE_CHANGED: "commonswarm:event:updateStateChanged",
 } as const);

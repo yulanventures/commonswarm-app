@@ -6,23 +6,39 @@ import {
   EXTERNAL_LINK_TARGET,
 } from "./external-link.ts";
 import {
+  canCheckAppUpdates,
   formatArchLabel,
   formatCompactVersion,
   handleUpdateExternalLinkClick,
   isAllowedUpdateExternalUrl,
+  resolveDesktopUpdateAction,
+  type AppUpdatesViewState,
 } from "./app-version-updates.ts";
 import { useAppUpdates } from "./AppUpdatesContext.tsx";
 
-function statusLabel(status: ReturnType<typeof useAppUpdates>["state"]["status"], latestVersion: string | null): string | null {
-  switch (status) {
+function statusLabel(state: AppUpdatesViewState): string | null {
+  switch (state.status) {
     case "checking":
       return "Checking…";
     case "up_to_date":
       return "Up to date";
     case "update_available":
-      return latestVersion ? `v${latestVersion} available` : "Update available";
+      if (state.latestVersion && state.notAppliedVersion === state.latestVersion) {
+        return `v${state.latestVersion} did not apply`;
+      }
+      return state.latestVersion ? `v${state.latestVersion} available` : "Update available";
+    case "downloading":
+      return state.downloadPercent !== null
+        ? `Downloading ${state.downloadPercent}%`
+        : "Downloading…";
+    case "downloaded":
+      return state.downloadedVersion ? `v${state.downloadedVersion} ready` : "Ready to restart";
     case "error":
-      return "Check failed";
+      return state.errorContext === "download"
+        ? "Download failed"
+        : state.errorContext === "install"
+          ? "Restart failed"
+          : "Check failed";
     default:
       return null;
   }
@@ -30,25 +46,45 @@ function statusLabel(status: ReturnType<typeof useAppUpdates>["state"]["status"]
 
 /**
  * Quiet bottom-left rail footer stacked vertically above the user avatar:
- * - Icon-only "Check for updates" button (with hover tooltip and subtle accent dot when an update is available)
- * - Compact version indicator (`v0.3.5`)
+ * - Icon-only "Check for updates" button (with hover tooltip and subtle accent dot when an update is available/ready)
+ * - Compact version indicator (`v0.3.12`)
  * Both share one calm popover that also responds to the macOS App Menu "Check for Updates…" command.
  */
 export function RailVersionUpdates() {
-  const { state, popoverOpen, setPopoverOpen, checkForUpdates, reloadWebApp } = useAppUpdates();
+  const {
+    state,
+    popoverOpen,
+    setPopoverOpen,
+    checkForUpdates,
+    downloadDesktopUpdate,
+    installDesktopUpdate,
+    reloadWebApp,
+  } = useAppUpdates();
   const compactVersion = formatCompactVersion(state.appVersion);
   const archLabel = formatArchLabel(state.arch);
   const checking = state.status === "checking";
-  const updateAvailable = state.status === "update_available";
+  const downloading = state.status === "downloading";
+  const updateAction = resolveDesktopUpdateAction(state);
+  const updateAvailable =
+    state.status === "update_available" ||
+    state.status === "downloading" ||
+    state.status === "downloaded";
   const safeDownloadUrl =
     state.downloadUrl && isAllowedUpdateExternalUrl(state.downloadUrl) ? state.downloadUrl : null;
-  const badge = statusLabel(state.status, state.latestVersion);
+  const badge = statusLabel(state);
 
-  const checkTooltip = updateAvailable && state.latestVersion
-    ? `Update available (v${state.latestVersion})`
-    : updateAvailable
-      ? "Update available"
-      : "Check for updates";
+  const checkTooltip =
+    state.status === "downloaded" && state.downloadedVersion
+      ? `Restart to update (v${state.downloadedVersion})`
+      : state.status === "downloading"
+        ? state.downloadPercent !== null
+          ? `Downloading update (${state.downloadPercent}%)`
+          : "Downloading update"
+        : state.status === "update_available" && state.latestVersion
+          ? `Update available (v${state.latestVersion})`
+          : updateAvailable
+            ? "Update available"
+            : "Check for updates";
 
   const versionTooltip =
     state.runtime === "desktop" && state.engineCommit
@@ -68,14 +104,14 @@ export function RailVersionUpdates() {
       data-update-status={state.status}
       aria-label={checkTooltip}
       onClick={() => {
-        if (!popoverOpen && (state.status === "idle" || state.status === "error")) {
+        if (!popoverOpen && (state.status === "idle" || (state.status === "error" && state.errorContext === "check"))) {
           void checkForUpdates();
         }
       }}
       className="relative flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-subtle hover:text-ink data-popup-open:bg-subtle data-popup-open:text-ink pointer-coarse:size-touch"
     >
       <RefreshCwIcon
-        className={checking ? "size-3.5 animate-spin motion-reduce:animate-none" : "size-3.5"}
+        className={checking || downloading ? "size-3.5 animate-spin motion-reduce:animate-none" : "size-3.5"}
         aria-hidden="true"
       />
       {updateAvailable ? <span data-slot="rail-update-dot" aria-hidden="true" /> : null}
@@ -109,12 +145,12 @@ export function RailVersionUpdates() {
                 <span
                   data-slot="updates-status-pill"
                   data-tone={
-                    updateAvailable
-                      ? "accent"
-                      : state.status === "up_to_date"
-                        ? "working"
-                        : state.status === "error"
-                          ? "danger"
+                    state.status === "error" || state.errorContext !== null
+                      ? "danger"
+                      : updateAvailable
+                        ? "accent"
+                        : state.status === "up_to_date"
+                          ? "working"
                           : "neutral"
                   }
                 >
@@ -129,7 +165,9 @@ export function RailVersionUpdates() {
                 <dd data-slot="updates-meta-value">
                   <span>{compactVersion}</span>
                   {state.runtime === "desktop" && archLabel ? (
-                    <span data-slot="updates-meta-arch">{archLabel}</span>
+                    <span data-slot="updates-meta-arch">
+                      {state.runningUnderArm64Translation ? `${archLabel} (Rosetta)` : archLabel}
+                    </span>
                   ) : null}
                 </dd>
               </div>
@@ -145,14 +183,43 @@ export function RailVersionUpdates() {
 
             {popoverOpen && state.runtime === "desktop" && <LocalProviderVersions />}
 
-            {state.status === "error" && state.errorMessage ? (
+            {state.errorMessage ? (
               <p role="alert" data-slot="updates-error">
                 {state.errorMessage}
               </p>
             ) : null}
 
             <div data-slot="updates-actions">
-              {state.runtime === "desktop" && updateAvailable && safeDownloadUrl ? (
+              {state.runtime === "desktop" && updateAction === "install" ? (
+                <Button
+                  tone="primary"
+                  size="xs"
+                  data-updates-install-now=""
+                  onClick={() => void installDesktopUpdate()}
+                >
+                  {state.errorContext === "install" ? "Retry restart" : "Restart to update"}
+                </Button>
+              ) : null}
+              {state.runtime === "desktop" && updateAction === "download" ? (
+                <Button
+                  tone="primary"
+                  size="xs"
+                  data-updates-download-now=""
+                  onClick={() => void downloadDesktopUpdate()}
+                >
+                  {state.errorContext === "download"
+                    ? "Retry download"
+                    : state.latestVersion
+                      ? `Update to v${state.latestVersion}`
+                      : "Download update"}
+                </Button>
+              ) : null}
+              {state.runtime === "desktop" && downloading ? (
+                <Button tone="primary" size="xs" disabled>
+                  {state.downloadPercent !== null ? `Downloading ${state.downloadPercent}%` : "Downloading…"}
+                </Button>
+              ) : null}
+              {state.runtime === "desktop" && updateAction === "external" && safeDownloadUrl ? (
                 <a
                   href={safeDownloadUrl}
                   target={EXTERNAL_LINK_TARGET}
@@ -168,7 +235,7 @@ export function RailVersionUpdates() {
                   </span>
                 </a>
               ) : null}
-              {state.runtime === "web" && updateAvailable ? (
+              {state.runtime === "web" && state.status === "update_available" ? (
                 <Button tone="primary" size="xs" onClick={reloadWebApp}>
                   Reload
                 </Button>
@@ -176,7 +243,7 @@ export function RailVersionUpdates() {
               <Button
                 tone={updateAvailable ? "quiet" : "secondary"}
                 size="xs"
-                disabled={checking}
+                disabled={!canCheckAppUpdates(state)}
                 data-updates-check-now=""
                 onClick={() => void checkForUpdates()}
               >
