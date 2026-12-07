@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -284,12 +284,19 @@ test("canonical Mac app icon (.icns), synced web/site icons, and scoped macOS ch
   assert.ok(statSync(icnsPath).size > 10_000, "icon.icns should contain multi-resolution iconset images");
 
   const canonicalPath = "M22.6 8.15a9.7 9.7 0 1 0 0 15.7";
-  for (const relPath of [
+  const sitePublicDir = join(REPO_ROOT, "site/public");
+  const iconRelPaths = [
     "shell/apps/web/public/favicon.svg",
-    "site/public/favicon.svg",
-    "site/public/brand/app-icon.svg",
-    "site/public/brand/mark.svg",
-  ]) {
+    // The public OSS desktop mirror intentionally omits site/.
+    ...(existsSync(sitePublicDir)
+      ? [
+          "site/public/favicon.svg",
+          "site/public/brand/app-icon.svg",
+          "site/public/brand/mark.svg",
+        ]
+      : []),
+  ];
+  for (const relPath of iconRelPaths) {
     const svg = readFileSync(join(REPO_ROOT, relPath), "utf8");
     assert.ok(svg.includes(canonicalPath), `${relPath} must use canonical junction-C path`);
     assert.match(svg, /#d6f25c/i, `${relPath} must use Alloy lime #d6f25c`);
