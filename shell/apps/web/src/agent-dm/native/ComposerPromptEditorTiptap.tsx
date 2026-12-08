@@ -1,11 +1,10 @@
 // Scoped fork of the pinned editor's literal-text mode. See shell/UPSTREAM_PIN.json.
-import { Extension, type JSONContent } from "@tiptap/core";
+import { Extension, type Editor as TiptapEditor, type JSONContent } from "@tiptap/core";
 import { Paragraph } from "@tiptap/extension-paragraph";
 import StarterKit from "@tiptap/starter-kit";
 import { EditorContent, useEditor } from "@tiptap/react";
-import { useImperativeHandle, useLayoutEffect, useRef, type ClipboardEventHandler, type Ref } from "react";
-import { ComposerTextDirectionExtension } from "./composer-text-direction.ts";
-import { COMPOSER_UNDO_GROUP_DELAY, groupUndoByChangeKind, type ComposerChangeKind } from "./composer-undo-grouping.ts";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, type ClipboardEventHandler, type Ref } from "react";
+import { ComposerTextDirectionExtension, COMPOSER_UNDO_GROUP_DELAY, groupUndoByChangeKind, type ComposerChangeKind } from "../../kit/index.ts";
 
 const ComposerUndoGroupingExtension = Extension.create<
   Record<string, never>,
@@ -50,6 +49,64 @@ const extensions = [
   ComposerTextDirectionExtension,
 ];
 
+function installSteadyIdleCaret(editor: TiptapEditor) {
+  if (typeof CSS === "undefined" || !CSS.supports?.("caret-animation", "manual")) return;
+  const { view } = editor;
+  const controller = new AbortController();
+  const idleDelayMs = 15_000;
+  let timer: number | undefined;
+  let activeUntil = 0;
+
+  const clearIdle = () => {
+    window.clearTimeout(timer);
+    timer = undefined;
+    view.dom.removeAttribute("data-idle-caret");
+  };
+
+  const settle = () => {
+    const remaining = activeUntil - performance.now();
+    if (remaining > 0) {
+      timer = window.setTimeout(settle, remaining);
+      return;
+    }
+    timer = undefined;
+    if (view.hasFocus() && !view.composing) {
+      view.dom.setAttribute("data-idle-caret", "");
+    }
+  };
+
+  const wake = () => {
+    activeUntil = performance.now() + idleDelayMs;
+    if (timer !== undefined) return;
+    view.dom.removeAttribute("data-idle-caret");
+    timer = window.setTimeout(settle, idleDelayMs);
+  };
+
+  const onSelectionUpdate = () => {
+    if (view.hasFocus()) wake();
+  };
+
+  for (const eventType of [
+    "focus",
+    "keydown",
+    "pointerdown",
+    "beforeinput",
+    "compositionstart",
+    "compositionend",
+  ]) {
+    view.dom.addEventListener(eventType, wake, { signal: controller.signal });
+  }
+  view.dom.addEventListener("blur", clearIdle, { signal: controller.signal });
+  editor.on("selectionUpdate", onSelectionUpdate);
+  if (view.hasFocus()) wake();
+
+  return () => {
+    controller.abort();
+    editor.off("selectionUpdate", onSelectionUpdate);
+    clearIdle();
+  };
+}
+
 function docFromText(value: string): JSONContent {
   return { type: "doc", content: value.split("\n").map(line => ({
     type: "paragraph", ...(line ? { content: [{ type: "text", text: line }] } : {}),
@@ -74,7 +131,7 @@ export function ComposerPromptEditorTiptap(props: {
     editorProps: {
       attributes: { "data-testid": "composer-editor", "data-slot": "composer-input", role: "textbox",
         "aria-multiline": "true", "aria-label": props.ariaLabel, "aria-placeholder": props.placeholder,
-        "data-destination-key": props.draftKey, class: "composer-tiptap overflow-y-auto whitespace-pre-wrap wrap-break-word" },
+        "data-destination-key": props.draftKey, class: "composer-tiptap data-idle-caret:[caret-animation:manual] overflow-y-auto whitespace-pre-wrap wrap-break-word" },
       handleKeyDown(view, event) {
         if (view.composing || event.isComposing || event.keyCode === 229) return false;
         return latest.current.onKeyDown(event);
@@ -84,6 +141,9 @@ export function ComposerPromptEditorTiptap(props: {
       latest.current.onChange(editor.state.doc.textBetween(0, editor.state.doc.content.size, "\n", "\n"));
     },
   }, [props.draftKey]);
+  useEffect(() => {
+    if (editor) return installSteadyIdleCaret(editor);
+  }, [editor]);
   useImperativeHandle(props.editorRef, () => ({ focus: () => { editor?.commands.focus(); } }), [editor]);
   useLayoutEffect(() => {
     if (!editor) return;
@@ -98,6 +158,6 @@ export function ComposerPromptEditorTiptap(props: {
   return <div className="relative grid grid-cols-[minmax(0,1fr)]" onPasteCapture={props.onPaste}>
     <EditorContent editor={editor} className="col-start-1 row-start-1" />
     {!props.value && <div aria-hidden="true" data-slot="agent-prompt-placeholder"
-      className="pointer-events-none col-start-1 row-start-1">{props.placeholder}</div>}
+      dir="auto" className="pointer-events-none col-start-1 row-start-1 text-start">{props.placeholder}</div>}
   </div>;
 }

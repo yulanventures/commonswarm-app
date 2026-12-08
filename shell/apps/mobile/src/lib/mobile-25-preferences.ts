@@ -26,7 +26,8 @@ import {
   MOBILE_TYPOGRAPHY,
   SIDEBAR_ROW_ITEMS,
   modelFavoriteKey,
-  modelSelectionForPress,
+  pendingModelAfterPress,
+  canCommitPendingModel,
   moveSidebarRowToken,
   normalizeBaseFontSize,
   rankModelPickerSearch,
@@ -628,7 +629,7 @@ export function filterMobileModelPickerGroups(input: {
 }
 
 /**
- * Resolve immediate model press selection via mirrored `modelSelectionForPress` (`#49794`):
+ * Resolve the shell picker selection with the upstream pending model and availability checks. It
  * applies immediately on tap without an extra Done button, returning `null` if already applied
  * or unavailable/hidden.
  */
@@ -641,12 +642,12 @@ export function resolveImmediateMobileModelPress(input: {
   const pressedIsApplied =
     input.activeProvider === input.pressed.providerKey &&
     input.activeModel === input.pressed.slug;
-  const resolved = modelSelectionForPress({
+  const resolved = pendingModelAfterPress({
+    current: null,
     pressed: input.pressed,
     pressedIsApplied,
-    providerGroups: input.providerGroups,
   });
-  if (!resolved) return null;
+  if (!resolved || !canCommitPendingModel(resolved, input.providerGroups)) return null;
   return {
     provider: resolved.providerKey,
     model: resolved.slug,

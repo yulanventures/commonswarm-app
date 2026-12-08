@@ -46,7 +46,8 @@ import {
   mcpAppInlineHeight,
   modelFavoriteKey,
   modelMatchesCatalogQuery,
-  modelSelectionForPress,
+  pendingModelAfterPress,
+  canCommitPendingModel,
   moveSidebarRowToken,
   pastedTextDisposition,
   planThreadUndo,
@@ -1951,14 +1952,14 @@ test("Slice 5 preserves all CommonSwarm Mobile team surfaces, PQC crypto, and ze
   }
 });
 
-test("Slice 5b-1 mirrored Mobile 2.5 modules (pin 1cf91f7c89ce, model search, sheet state, row layout, warm resume network state, threadListEnvironments, appearance/fonts)", async () => {
+test("Slice 5b-1 mirrored Mobile 2.5 modules (model search, sheet state, row layout, warm resume network state, threadListEnvironments, appearance/fonts)", async () => {
   // 1. Pin + MIT license lockstep proof
   const pin = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_PIN.json"), "utf8")) as {
     readonly pinnedCommit: string;
     readonly upstreamLicense: string;
     readonly upstreamLicenseBlob: string;
   };
-  assert.equal(pin.pinnedCommit, "1cf91f7c89ce7e3f444b3119dfeec6afc9f529b1");
+  assert.equal(pin.pinnedCommit, JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8")).pinnedCommit);
   assert.equal(pin.upstreamLicense, "MIT");
   assert.equal(pin.upstreamLicenseBlob, "55ee675bb1de9e580b69f3dd68684df2a4dffba7");
 
@@ -2062,18 +2063,18 @@ test("Slice 5b-1 mirrored Mobile 2.5 modules (pin 1cf91f7c89ce, model search, sh
     modelMatchesCatalogQuery({ model: makeOption({ slug: "cafe", label: "Caf\u00e9" }), providerLabel: "Codex", query: "cafe\u0301" }),
     true,
   );
-  // Immediate selection returns pressed option when selectable and not already applied, null otherwise
+  // Tapping the applied model clears a pending pick. Unavailable models cannot commit.
   assert.equal(
-    modelSelectionForPress({ pressed: legacyOpt, pressedIsApplied: false, providerGroups: groups })?.slug,
+    pendingModelAfterPress({ current: null, pressed: legacyOpt, pressedIsApplied: false })?.slug,
     "gpt-4.1",
   );
   assert.equal(
-    modelSelectionForPress({ pressed: currentOpt, pressedIsApplied: true, providerGroups: groups }),
+    pendingModelAfterPress({ current: legacyOpt, pressed: currentOpt, pressedIsApplied: true }),
     null,
   );
   assert.equal(
-    modelSelectionForPress({ pressed: unavailableOpt, pressedIsApplied: false, providerGroups: groups }),
-    null,
+    canCommitPendingModel(unavailableOpt, groups),
+    false,
   );
 
   // 4. Shared thread row layout & detail preferences (#48707)

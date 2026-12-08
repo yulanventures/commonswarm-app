@@ -408,7 +408,7 @@ test("Slice 2 mirrored terminal, git ref, media path, and generated web runtime 
   const {
     WORKTREE_BRANCH_PREFIX,
     deriveLocalBranchNameFromRemoteRef,
-    foldRefSearchText,
+    refSearchMatches,
     formatFilePathForClipboard,
     getTerminalLabel,
     isTemporaryWorktreeBranch,
@@ -434,7 +434,8 @@ test("Slice 2 mirrored terminal, git ref, media path, and generated web runtime 
   assert.equal(WORKTREE_BRANCH_PREFIX, "cs");
   assert.equal(sanitizeNewRefName("  feat/my slice 2  "), "feat/my-slice-2");
   assert.equal(deriveLocalBranchNameFromRemoteRef("origin/release/v2"), "release/v2");
-  assert.equal(foldRefSearchText("Feat/My-Branch"), foldRefSearchText("feat/my-branch"));
+  assert.ok(refSearchMatches("Feat/My-Branch", "my-branch"));
+  assert.ok(refSearchMatches("fix/café", "cafe\u0301"));
   assert.equal(isTemporaryWorktreeBranch("cs/a1b2c3d4"), true);
   assert.equal(isTemporaryWorktreeBranch("feat/real-branch"), false);
 
@@ -927,4 +928,32 @@ test("Slice 3 mirrored chat/markdown, PR, review guide, issue, and usage modules
       `expected superseded ${name} to be deleted`,
     );
   }
+});
+
+test("a connected repository replaces only its own cached offline pull requests", async () => {
+  const { DEFAULT_PR_LIST_CONTROLS, filterPullRequestList, pullRequestListCoveredRepositories } =
+    await import("../packages/upstream-orchestration/src/client-runtime.ts");
+  const { ProjectId } = await import("../packages/upstream-orchestration/src/generated/contracts/baseSchemas.ts");
+  const { SourceControlProviderKind } = await import("../packages/upstream-orchestration/src/generated/contracts/sourceControl.ts");
+  const projectId = ProjectId.make("project");
+  const provider = SourceControlProviderKind.make("gitlab");
+  const connected = new Set(["online"]);
+  const coverage = pullRequestListCoveredRepositories([{
+    environmentId: "online",
+    head: {
+      providers: [{ host: "altssh.gitlab.com", kind: provider, searchesOnHost: true, projectCount: 1, configured: true, detail: null }],
+      errors: [],
+      viewers: {},
+    },
+  }], [{ id: projectId, environmentId: "online", repositoryIdentity: { canonicalKey: "altssh.gitlab.com/group/project" } }], connected);
+  const cached = {
+    environmentId: "offline", projectId, projectTitle: "Project", provider, host: "gitlab.com",
+    repository: "project", number: 1, title: "Review", state: "open", author: null,
+    baseBranch: "main", headBranch: "patch", labels: [], isDraft: false, mergeability: "unknown",
+    viewerReviewRequested: false, additions: 0, deletions: 0,
+    createdAt: "2026-12-08T00:00:00Z", updatedAt: "2026-12-08T00:00:00Z",
+    url: "https://gitlab.com/group/project/-/merge_requests/1",
+  } as const;
+  const other = { ...cached, url: "https://gitlab.com/other/project/-/merge_requests/2", number: 2 };
+  assert.deepEqual(filterPullRequestList([cached, other], DEFAULT_PR_LIST_CONTROLS, {}, "", new Set(), connected, coverage), [other]);
 });

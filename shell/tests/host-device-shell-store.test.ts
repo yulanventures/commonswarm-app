@@ -21,7 +21,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { createDefaultHostPolicy, type HostPolicy } from "../../src/host/broker/policy.ts";
 import { randomUUID } from "node:crypto";
@@ -1366,6 +1366,30 @@ test("native bound client reaches the pinned engine through owner IPC and the We
   const { exerciseBoundThread, verifyBoundThreadReconnect } = await import("../apps/web/test/bound-thread-client.ts");
   const { startRelayServer } = await import("../../services/host-relay/src/server.ts");
   const { RelayBridge } = await import("../../src/host/bridge/relay-bridge.ts");
+  // Start the same FD 4 issuer as Desktop. It grants a provider session only
+  // after the broker below has enrolled the device and committed the binding.
+  const { DesktopHost } = await import("../apps/desktop/src/desktop-host.ts");
+  const dataDir = await mkdtemp(join(tmpdir(), "cs-bound-desktop-"));
+  const ownerAuthToken = randomUUID();
+  let connectedHost: Awaited<ReturnType<typeof connectLocalShell>> | undefined;
+  const desktop = new DesktopHost({
+    config: { apiUrl: API_URL, anonKey: `test.${Buffer.from(JSON.stringify({ role: "anon" })).toString("base64url")}.test` },
+    dataDir, platform: "darwin",
+    safeStorage: { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(value), decryptString: value => value.toString() },
+    openExternal: () => {}, getMainFrame: () => null, autoStartEmbeddedHost: false,
+    embeddedHost: {
+      get stateDir() { return connectedHost && dirname(connectedHost.ownerSock); },
+      getStatus: () => connectedHost && ({ mode: "embedded", state: "running", ownerUserId: OWNER_ID,
+        deviceId: connectedHost.broker.identity.deviceId, deviceGeneration: connectedHost.broker.identity.deviceGeneration }),
+      getOwnerAuthToken: () => ownerAuthToken,
+      getVerifiedOwnerSocketPath: () => connectedHost?.ownerSock ?? null,
+      getBundledEngineManifest: () => null, stop: async () => {},
+    } as unknown as import("../apps/desktop/src/embedded-host.ts").EmbeddedHostSupervisor,
+  });
+  t.after(async () => { await desktop.destroy(); await rm(dataDir, { recursive: true, force: true }); });
+  await desktop.accounts.commitSignedInSession({ accessToken: randomUUID(), refreshToken: randomUUID(),
+    expiresAt: Date.now() / 1000 + 3600, user: { id: OWNER_ID, email: null, displayName: "Owner" } });
+  desktop.accounts.setActiveWorkspace(WS_ID);
   await withBundledEngine(process.env.CS_TEST_ENGINE_DIR!, async ({ adapter, projectId, workspaceRoot }) => {
     // Keep a real Codex CLI turn open on a loopback model endpoint while testing queue and interrupt.
     const { createServer } = await import("node:http");
@@ -1418,9 +1442,10 @@ test("native bound client reaches the pinned engine through owner IPC and the We
     ].join("\n"));
     const bridgeAuthToken = randomUUID();
     const host = await connectLocalShell(t, adapter, { bridgeAuthToken,
-      providerOwner: { embeddedWorkspace: workspaceRoot, ownerAuthToken: randomUUID() },
+      providerOwner: { embeddedWorkspace: workspaceRoot, ownerAuthToken },
       initialPolicy: { ...createDefaultHostPolicy(), allowed_providers: ["codex", "claudeAgent"], allowed_workspace_roots: [workspaceRoot],
         max_runtime_mode: "full-access", allow_remote_launch: true } });
+    connectedHost = host;
     const { broker, localDevice: device, pinned, keyStore, relayKey, keyId } = host;
     const remoteKeyId = randomUUID();
     const remoteKey = await generateOwnerControlKeyPair(remoteKeyId);
@@ -1614,7 +1639,7 @@ test("native bound client reaches the pinned engine through owner IPC and the We
         } finally { store.dispose(); }
       }
     } finally { await bridge.stop(); await relay.close(); }
-  });
+  }, undefined, await desktop.ensureProviderMcpIssuanceBridge());
 });
 
 test("signed local launches and turns survive the bundled engine contract", {

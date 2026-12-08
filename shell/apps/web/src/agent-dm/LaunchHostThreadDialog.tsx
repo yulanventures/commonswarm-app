@@ -15,7 +15,7 @@ import {
   type RuntimeMode,
 } from "../../../../packages/session-client/src/index.ts";
 import {
-  foldRefSearchText,
+  refSearchMatches,
   sanitizeNewRefName,
 } from "../../../../packages/upstream-orchestration/src/client-runtime.ts";
 import {
@@ -301,9 +301,7 @@ export function LaunchHostThreadDialog({
   }, [open, strategy, selectedProject, hostShellState?.hostOnline, hostShellStore, refsRefreshNonce]);
 
   const filteredRefs = useMemo(() => {
-    const foldedQuery = foldRefSearchText(refQuery);
-    if (!foldedQuery) return refs;
-    return refs.filter((ref) => foldRefSearchText(ref.name).includes(foldedQuery));
+    return refQuery ? refs.filter((ref) => refSearchMatches(ref.name, refQuery)) : refs;
   }, [refs, refQuery]);
 
   const normalizedBranch = useMemo(() => sanitizeNewRefName(branch), [branch]);

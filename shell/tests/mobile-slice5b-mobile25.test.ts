@@ -511,7 +511,7 @@ test("Mobile 2.5 model picker: decomposed-accent search, Show more legacy foldin
   });
   assert.equal(legacySearch.groups[0]!.visibleModels[0]!.slug, "gpt-4o");
 
-  // 4. Immediate tap selection via mirrored modelSelectionForPress (#49794) without Done button
+  // 4. Immediate tap selection uses the current catalog without a Done button
   const activeOption = groups[0]!.models[0]!; // openai / gpt-5.4 (already active)
   const targetOption = groups[1]!.models[0]!; // gemini / gemini-3.1-pro
   assert.equal(

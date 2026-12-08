@@ -138,6 +138,8 @@ export {
   type ResolvedDetailPaneConfig,
 } from "./detail-pane-width.ts";
 // Chat pieces mirrored from upstream.
+export { ComposerTextDirectionExtension } from "~/composer-text-direction";
+export { COMPOSER_UNDO_GROUP_DELAY, groupUndoByChangeKind, type ComposerChangeKind } from "~/composer-undo-grouping";
 export { ComposerControl, ComposerControlIcon } from "~/components/chat/ComposerControl";
 export { ComposerSurface, composerMainSurfaceClassName } from "./composer-surface.tsx";
 export { TimelineSystemDivider } from "~/components/chat/TimelineSystemDivider";

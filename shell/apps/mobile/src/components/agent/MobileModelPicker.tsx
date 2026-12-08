@@ -3,7 +3,7 @@
  * and `LaunchHostThreadSheet`:
  * - Decomposed/accented model search via mirrored `modelSearch.ts` (`rankModelPickerSearch`)
  * - "Show more" legacy/secondary folding via mirrored `thread-settings-sheet-state.ts` (`visibleCatalogModels`)
- * - Immediate selection on tap without an extra Done button via mirrored `modelSelectionForPress`
+ * - Immediate selection on tap without an extra Done button with the upstream catalog availability check
  *
  * Pure UI component: zero external network requests, zero helper text or taglines.
  */
