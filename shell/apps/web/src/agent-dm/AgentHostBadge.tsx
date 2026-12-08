@@ -71,7 +71,7 @@ export function AgentHostBadge({
         align="start"
         side="bottom"
         sideOffset={6}
-        className="w-72 p-3"
+        className="w-72 max-w-[calc(100vw-16px)] p-3"
         data-agent-host-popover=""
       >
         <div className="flex flex-col gap-2.5">

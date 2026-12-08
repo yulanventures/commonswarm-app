@@ -363,9 +363,10 @@
   background: var(--cs-color-accent);
 }
 
+[data-updates-popover],
 [data-slot="updates-popover"] {
-  min-width: 248px;
-  max-width: 300px;
+  min-width: min(248px, calc(100vw - 16px));
+  max-width: min(300px, calc(100vw - 16px));
 }
 
 [data-slot="updates-popover-body"] {

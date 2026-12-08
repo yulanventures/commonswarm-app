@@ -77,12 +77,10 @@ export {
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
-  MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
   MenuSeparator,
   MenuSub,
-  MenuSubPopup,
   MenuSubTrigger,
   MenuShortcut,
   MenuTrigger,
@@ -90,9 +88,17 @@ export {
 export {
   Popover,
   PopoverClose,
-  PopoverPopup,
   PopoverTrigger,
 } from "~/components/ui/popover";
+export {
+  MenuPopup,
+  MenuSubPopup,
+  PopoverPopup,
+  VIEWPORT_COLLISION_AVOIDANCE,
+  type MenuPopupProps,
+  type MenuSubPopupProps,
+  type PopoverPopupProps,
+} from "./overlays.tsx";
 export { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "~/components/ui/tooltip";
 export { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 export { Kbd, KbdGroup } from "~/components/ui/kbd";

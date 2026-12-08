@@ -133,8 +133,7 @@ export function RailVersionUpdates() {
           align="end"
           sideOffset={10}
           padding="compact"
-          className="max-h-[75dvh] overflow-y-auto"
-          data-slot="updates-popover"
+          data-updates-popover=""
           aria-label="Version and updates"
           touchBackdrop
         >

@@ -7,11 +7,12 @@
   padding: 0;
   gap: 0;
   overflow: hidden;
-  max-width: var(--cs-spacing-dialog);
+  max-width: min(var(--cs-spacing-dialog), calc(100vw - 16px));
 }
 
 [data-slot="palette-search"] {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 10px;
   padding: 6px 14px;
@@ -53,10 +54,13 @@
 
 [data-slot="palette-list"] {
   display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
   flex-direction: column;
   gap: 6px;
-  max-height: 380px;
+  max-height: min(380px, 100%);
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px;
 }
 

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "../kit/index.ts";
 import { UPDATE_NOTICE_TEXT, UPDATE_POLL_MS, buildFromUrls, createUpdateWatcher, type UpdateWatcher } from "./app-update.ts";
 import {
@@ -32,6 +33,11 @@ function writeDismissedDesktopKey(key: string): void {
   } catch {
     // In-memory dismissal still applies.
   }
+}
+
+function renderToViewportLayer(node: ReactNode): ReactNode {
+  if (typeof document === "undefined" || !document.body) return node;
+  return createPortal(node, document.body);
 }
 
 /**
@@ -110,46 +116,48 @@ export function UpdateNotice() {
     return (
       <>
         <p className="sr-only" role="status" aria-live="polite">{desktopNotice.text}</p>
-        <aside data-slot="update-notice" data-update-runtime="desktop" aria-label={desktopNotice.text}>
-          <p data-slot="update-notice-text">{desktopNotice.text}</p>
-          <div data-slot="update-notice-actions">
-            {desktopNotice.dismissible ? (
-              <Button
-                tone="quiet"
-                size="sm"
-                onClick={() => {
-                  writeDismissedDesktopKey(desktopNotice.dismissKey);
-                  setDismissedDesktopKey(desktopNotice.dismissKey);
-                }}
-              >
-                Not now
-              </Button>
-            ) : null}
-            {desktopNotice.primaryAction === "download" && desktopNotice.primaryLabel ? (
-              <Button tone="primary" size="sm" onClick={() => void downloadDesktopUpdate()}>
-                {desktopNotice.primaryLabel}
-              </Button>
-            ) : null}
-            {desktopNotice.primaryAction === "install" && desktopNotice.primaryLabel ? (
-              <Button tone="primary" size="sm" onClick={() => void installDesktopUpdate()}>
-                {desktopNotice.primaryLabel}
-              </Button>
-            ) : null}
-            {desktopNotice.primaryAction === "external" && desktopNotice.primaryLabel && desktopNotice.downloadUrl ? (
-              <a
-                href={desktopNotice.downloadUrl}
-                target={EXTERNAL_LINK_TARGET}
-                rel={EXTERNAL_LINK_REL}
-                data-slot="updates-download-link"
-                onClick={(event) => {
-                  handleUpdateExternalLinkClick(event, desktopNotice.downloadUrl);
-                }}
-              >
-                {desktopNotice.primaryLabel}
-              </a>
-            ) : null}
-          </div>
-        </aside>
+        {renderToViewportLayer(
+          <aside data-slot="update-notice" data-update-runtime="desktop" aria-label={desktopNotice.text}>
+            <p data-slot="update-notice-text">{desktopNotice.text}</p>
+            <div data-slot="update-notice-actions">
+              {desktopNotice.dismissible ? (
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  onClick={() => {
+                    writeDismissedDesktopKey(desktopNotice.dismissKey);
+                    setDismissedDesktopKey(desktopNotice.dismissKey);
+                  }}
+                >
+                  Not now
+                </Button>
+              ) : null}
+              {desktopNotice.primaryAction === "download" && desktopNotice.primaryLabel ? (
+                <Button tone="primary" size="sm" onClick={() => void downloadDesktopUpdate()}>
+                  {desktopNotice.primaryLabel}
+                </Button>
+              ) : null}
+              {desktopNotice.primaryAction === "install" && desktopNotice.primaryLabel ? (
+                <Button tone="primary" size="sm" onClick={() => void installDesktopUpdate()}>
+                  {desktopNotice.primaryLabel}
+                </Button>
+              ) : null}
+              {desktopNotice.primaryAction === "external" && desktopNotice.primaryLabel && desktopNotice.downloadUrl ? (
+                <a
+                  href={desktopNotice.downloadUrl}
+                  target={EXTERNAL_LINK_TARGET}
+                  rel={EXTERNAL_LINK_REL}
+                  data-slot="updates-download-link"
+                  onClick={(event) => {
+                    handleUpdateExternalLinkClick(event, desktopNotice.downloadUrl);
+                  }}
+                >
+                  {desktopNotice.primaryLabel}
+                </a>
+              ) : null}
+            </div>
+          </aside>,
+        )}
       </>
     );
   }
@@ -158,15 +166,17 @@ export function UpdateNotice() {
     <>
       {/* Always present, so the words are announced once when they appear. */}
       <p className="sr-only" role="status" aria-live="polite">{showWebNotice ? UPDATE_NOTICE_TEXT : ""}</p>
-      {showWebNotice ? (
-        <aside data-slot="update-notice" data-update-runtime="web" aria-label={UPDATE_NOTICE_TEXT}>
-          <p data-slot="update-notice-text">{UPDATE_NOTICE_TEXT}</p>
-          <div data-slot="update-notice-actions">
-            <Button tone="quiet" size="sm" onClick={() => watcher.current?.dismiss()}>Not now</Button>
-            <Button tone="primary" size="sm" onClick={() => window.location.reload()}>Update</Button>
-          </div>
-        </aside>
-      ) : null}
+      {showWebNotice
+        ? renderToViewportLayer(
+            <aside data-slot="update-notice" data-update-runtime="web" aria-label={UPDATE_NOTICE_TEXT}>
+              <p data-slot="update-notice-text">{UPDATE_NOTICE_TEXT}</p>
+              <div data-slot="update-notice-actions">
+                <Button tone="quiet" size="sm" onClick={() => watcher.current?.dismiss()}>Not now</Button>
+                <Button tone="primary" size="sm" onClick={() => window.location.reload()}>Update</Button>
+              </div>
+            </aside>,
+          )
+        : null}
     </>
   );
 }

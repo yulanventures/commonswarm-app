@@ -45,7 +45,7 @@ export function LocalProviderVersions() {
 function UsageMeters() {
   const rows = useLocalProviderUsage();
   const installed = rows?.filter(p => p.installed || p.windows.length);
-  return <div data-slot="updates-popover-body" className="min-w-60">
+  return <div data-slot="updates-popover-body" className="min-w-[min(15rem,calc(100vw-32px))]">
     <h3 data-slot="updates-popover-title">Provider usage</h3>
     {installed?.length ? installed.map((p, i) => <section key={i} className="grid gap-2 border-t border-hairline pt-2">
       <h4 className="text-xs font-semibold text-ink">{LOCAL_PROVIDER_NAMES[p.driver]}</h4>
@@ -95,7 +95,7 @@ export function RailUsagePopover() {
       </TooltipTrigger>
       <TooltipPopup side="right" sideOffset={10}>Provider usage</TooltipPopup>
     </Tooltip>
-    <PopoverPopup className="max-h-[75dvh] overflow-y-auto" side="right" align="end" sideOffset={10} padding="compact" aria-label="Provider usage" touchBackdrop>
+    <PopoverPopup side="right" align="end" sideOffset={10} padding="compact" data-usage-popover="" aria-label="Provider usage" touchBackdrop>
       {open && <UsageMeters />}
     </PopoverPopup>
   </Popover>;
