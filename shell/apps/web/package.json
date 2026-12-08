@@ -4,12 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build && node ../../scripts/check-built-output.mjs dist",
+    "dev": "node ../../scripts/build-upstream-orchestration.mjs && vite",
+    "build": "node ../../scripts/build-upstream-orchestration.mjs && tsc --noEmit && vite build && node ../../scripts/check-built-output.mjs dist",
     "preview": "vite preview",
     "serve:staging": "node --import tsx server.ts",
-    "typecheck": "tsc --noEmit",
-    "build:capture": "SHELL_CAPTURE=1 vite build"
+    "typecheck": "node ../../scripts/build-upstream-orchestration.mjs && tsc --noEmit",
+    "build:capture": "node ../../scripts/build-upstream-orchestration.mjs && SHELL_CAPTURE=1 vite build"
   },
   "dependencies": {
     "@base-ui/react": "1.9.0",

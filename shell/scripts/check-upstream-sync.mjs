@@ -63,9 +63,11 @@ export function summarizeUpstreamComparison(pin, comparison, mirror = null) {
   const { candidateFiles, strippedFiles } = classifyUpstreamFiles(comparison?.files ?? []);
   const changed = new Set((comparison?.files ?? []).map((f) => (typeof f === "string" ? f : String(f?.filename ?? ""))));
   const mirroredChanged = Object.keys(mirror?.mirrored ?? {}).filter((path) => changed.has(path)).sort();
+  const wrappedChanged = Object.keys(mirror?.wrapped ?? {}).filter((path) => changed.has(path)).sort();
   const shimmedChanged = Object.keys(mirror?.shimmed ?? {}).filter((path) => changed.has(path)).sort();
   return {
     mirroredChanged,
+    wrappedChanged,
     shimmedChanged,
     upstreamRepository: pin.upstreamRepository,
     pinnedCommit: pin.pinnedCommit,
@@ -130,9 +132,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       `Files: ${report.candidateFiles.length} safe candidate(s), ${report.strippedFiles.length} touching stripped surfaces (must NOT import).`,
     );
     console.log(
-      `Mirror: ${report.mirroredChanged.length} mirrored file(s) changed upstream (re-sync), ${report.shimmedChanged.length} shimmed file(s) changed (review the shim).`,
+      `Mirror: ${report.mirroredChanged.length} mirrored file(s) changed upstream (re-sync), ${report.wrappedChanged.length} wrapped file(s) changed (review the wrapper), ${report.shimmedChanged.length} shimmed file(s) changed (review the shim).`,
     );
     for (const p of report.mirroredChanged) console.log(`  ~ ${p}`);
+    for (const p of report.wrappedChanged) console.log(`  ^ ${p}`);
     for (const p of report.shimmedChanged) console.log(`  ! ${p}`);
     for (const c of report.commits.slice(0, 20)) {
       console.log(`  - ${c.sha} ${c.subject}`);

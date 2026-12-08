@@ -24,6 +24,10 @@
         "./src/upstream-shims/*",
         "./src/upstream-generated/*",
         "./upstream/src/*"
+      ],
+      "~upstream/*": [
+        "./src/upstream-generated/*",
+        "./upstream/src/*"
       ]
     },
     "rootDirs": [

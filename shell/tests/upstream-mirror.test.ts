@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+// @ts-expect-error plain ESM scripts without type declarations
+import { applyBrandRewrites, compileBrandRewriteRules } from "../scripts/brand-rewrites.mjs";
 // @ts-expect-error plain ESM scripts without type declarations
 import { parseStyleTokens, renderTokensCss } from "../scripts/build-style-tokens.mjs";
 // @ts-expect-error plain ESM scripts without type declarations
@@ -11,7 +14,8 @@ import { verifyGeneratedOrchestration } from "../scripts/build-upstream-orchestr
 // @ts-expect-error plain ESM scripts without type declarations
 import { summarizeUpstreamComparison } from "../scripts/check-upstream-sync.mjs";
 // @ts-expect-error plain ESM scripts without type declarations
-import { gitBlobSha, localPathFor, verifyMirror } from "../scripts/upstream-mirror.mjs";
+import { gitBlobSha, localPathFor, syncMirror, updatePinMetadata, verifyMirror } from "../scripts/upstream-mirror.mjs";
+import { upstreamOverlayPlugin } from "../apps/web/vite/upstream-overlay.ts";
 
 const SHELL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB = join(SHELL_ROOT, "apps/web");
@@ -96,6 +100,11 @@ test("fork boundary: the pin, the mirror manifest and the tsconfig overlay agree
     "./src/upstream-generated/*",
     "./upstream/src/*",
   ]);
+  // Wrapper shims import stock originals through ~upstream/* (skipping shim root).
+  assert.deepEqual(tsconfig.compilerOptions.paths["~upstream/*"], [
+    "./src/upstream-generated/*",
+    "./upstream/src/*",
+  ]);
   assert.deepEqual(tsconfig.compilerOptions.rootDirs, [
     "./src/upstream-shims",
     "./src/upstream-generated",
@@ -118,7 +127,7 @@ test("fork boundary: app code reaches mirrored upstream modules only through the
     ) {
       continue;
     }
-    if (/from\s+["']~\//.test(readFileSync(file, "utf8"))) offenders.push(rel);
+    if (/from\s+["']~(?:upstream)?\//.test(readFileSync(file, "utf8"))) offenders.push(rel);
   }
   assert.deepEqual(offenders, [], "import mirrored modules from src/kit, not through ~/");
 
@@ -182,34 +191,253 @@ test("style tokens: the theme sheet maps brand lime to the call-to-action, never
   assert.doesNotMatch(theme, /:root\.dark/);
 });
 
-test("built output: the capture harness is opt-in, the build runs the output check, and the storage event rewrite is declared", () => {
+test("built output: the capture harness is opt-in, the build runs the output check, and pattern brand rewrites transform mirrored keys while leaving forbidden schemes untouched", () => {
   const manifest = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8"));
-  const rewrite = manifest.brandRewrites["apps/web/src/hooks/useLocalStorage.ts"][0];
-  assert.ok(readFileSync(join(WEB, "upstream/src/hooks/useLocalStorage.ts"), "utf8").includes(rewrite.from));
-  assert.equal(rewrite.to, "commonswarm:local_storage_change");
+  const viteRules = compileBrandRewriteRules(manifest.brandRewriteRules, "vite");
+  const localStorageMirror = readFileSync(join(WEB, "upstream/src/hooks/useLocalStorage.ts"), "utf8");
+  const transformed = applyBrandRewrites(localStorageMirror, "apps/web/src/hooks/useLocalStorage.ts", {
+    fileRewrites: manifest.brandRewrites["apps/web/src/hooks/useLocalStorage.ts"] ?? [],
+    patternRules: viteRules,
+  });
+  assert.equal(transformed.changed, true);
+  assert.ok(transformed.code.includes("commonswarm:local_storage_change"));
+  assert.ok(!transformed.code.includes(["t3", "code:local_storage_change"].join("")));
+
+  // Forbidden URL schemes (e.g. upstream deep-link protocol) MUST NOT be silently rewritten
+  // by global pattern rules so hygiene checks still catch them fail-closed.
+  const schemeLiteral = `${["t3", "code"].join("")}://auth`;
+  const schemeResult = applyBrandRewrites(`const u = "${schemeLiteral}";`, "synthetic.ts", {
+    patternRules: viteRules,
+  });
+  assert.equal(schemeResult.code.includes(schemeLiteral), true);
+
+  // Per-file fail-closed rewrites still throw if their expected text disappears.
+  assert.throws(
+    () =>
+      applyBrandRewrites("export const ok = 1;\n", "synthetic.ts", {
+        fileRewrites: [{ from: "missing-literal", to: "replacement" }],
+      }),
+    /Stale brand rewrite/,
+  );
+
+  // Vite overlay plugin resolves ~upstream/* only from inside shimRoot and transforms mirrors via brandRewriteRules.
+  const plugin = upstreamOverlayPlugin(SHELL_ROOT);
+  const resolveId = plugin.resolveId as (source: string, importer?: string) => string | null;
+  const transform = plugin.transform as (code: string, id: string) => { code: string; map: null } | null;
+  const shimImporter = join(WEB, "src/upstream-shims/components/ui/toast.tsx");
+  const appImporter = join(WEB, "src/App.tsx");
+  const resolvedMirror = resolveId("~upstream/hooks/useLocalStorage.ts", shimImporter);
+  assert.equal(resolvedMirror, join(WEB, "upstream/src/hooks/useLocalStorage.ts"));
+  const resolvedGenerated = resolveId("~upstream/filePathDisplay.ts", shimImporter);
+  assert.equal(resolvedGenerated, join(WEB, "src/upstream-generated/filePathDisplay.ts"));
+  assert.throws(() => resolveId("~upstream/hooks/useLocalStorage.ts", appImporter), /restricted to/);
+  const viteTransformed = transform(localStorageMirror, join(WEB, "upstream/src/hooks/useLocalStorage.ts"));
+  assert.ok(viteTransformed && viteTransformed.code.includes("commonswarm:local_storage_change"));
 
   const viteConfig = readFileSync(join(WEB, "vite.config.ts"), "utf8");
   assert.match(viteConfig, /process\.env\.SHELL_CAPTURE === "1"/);
   assert.match(JSON.parse(readFileSync(join(WEB, "package.json"), "utf8")).scripts.build, /check-built-output\.mjs dist$/);
 });
 
-test("upstream sync report names mirrored files to re-sync and shimmed files to review", () => {
+test("fork boundary: wrapped manifest class hash-checks stock originals, requires wrapper shims, and rejects overlaps", (t) => {
+  const dir = tempShell(t);
+  const manifestPath = join(dir, "UPSTREAM_MIRROR.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+
+  // Move one mirrored file into wrapped and provide its wrapper shim.
+  const wrappedPath = "apps/web/src/components/ui/badge.tsx";
+  const originalBlob = manifest.mirrored[wrappedPath];
+  assert.ok(originalBlob);
+  delete manifest.mirrored[wrappedPath];
+  manifest.wrapped[wrappedPath] = {
+    upstreamBlob: originalBlob,
+    why: "Wraps stock badge to attach harness styling tokens while importing ~upstream original.",
+  };
+  const wrapperShim = join(dir, localPathFor(manifest, wrappedPath, "shims"));
+  mkdirSync(dirname(wrapperShim), { recursive: true });
+  writeFileSync(wrapperShim, 'export * from "~upstream/components/ui/badge.tsx";\n');
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+  const okRes = verifyMirror(dir);
+  assert.deepEqual(okRes.problems, []);
+  assert.equal(okRes.wrapped, 1);
+
+  // Editing the wrapped original or removing the wrapper shim or overlapping with shimmed must fail.
+  const originalFile = join(dir, localPathFor(manifest, wrappedPath, "local"));
+  writeFileSync(originalFile, `${readFileSync(originalFile, "utf8")}\n// bad local edit\n`);
+  rmSync(wrapperShim);
+  manifest.shimmed[wrappedPath] = { upstreamBlob: originalBlob, why: "illegal overlap test" };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+  const badRes = verifyMirror(dir);
+  assert.equal(badRes.ok, false);
+  assert.ok(badRes.problems.some((p: string) => p.startsWith("edited wrapped original: apps/web/upstream/src/components/ui/badge.tsx")));
+  assert.ok(badRes.problems.some((p: string) => p === "missing wrapper shim: apps/web/src/upstream-shims/components/ui/badge.tsx"));
+  assert.ok(badRes.problems.some((p: string) => p === "path is both wrapped and shimmed: apps/web/src/components/ui/badge.tsx"));
+});
+
+test("syncMirror --advance updates wrapped originals, reports wrapped/shim drift, and updates all pin metadata files in lockstep", (t) => {
+  const work = mkdtempSync(join(tmpdir(), "commonswarm-sync-advance-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const fakeRepo = join(work, "repo");
+  const fakeShell = join(fakeRepo, "shell");
+  const fakeUpstream = join(work, "upstream");
+  mkdirSync(join(fakeShell, "packages/contracts/src"), { recursive: true });
+  mkdirSync(join(fakeShell, "apps/web/upstream/src/components/ui"), { recursive: true });
+  mkdirSync(join(fakeShell, "apps/web/src/upstream-shims/components/ui"), { recursive: true });
+  mkdirSync(join(fakeRepo, "deploy/host-engine"), { recursive: true });
+  mkdirSync(join(fakeRepo, "scripts"), { recursive: true });
+
+  // Copy real pin metadata templates into synthetic repo.
+  for (const file of ["UPSTREAM_PIN.json", "THIRD_PARTY_NOTICES.md", "packages/contracts/src/attribution.ts"]) {
+    cpSync(join(SHELL_ROOT, file), join(fakeShell, file));
+  }
+  cpSync(join(SHELL_ROOT, "../deploy/host-engine/engine-pin.json"), join(fakeRepo, "deploy/host-engine/engine-pin.json"));
+  cpSync(join(SHELL_ROOT, "../scripts/build-commonswarm-engine.mjs"), join(fakeRepo, "scripts/build-commonswarm-engine.mjs"));
+
+  // Build synthetic upstream git repository with LICENSE + 1 mirrored + 1 wrapped + 1 shimmed file.
+  mkdirSync(join(fakeUpstream, "apps/web/src/components/ui"), { recursive: true });
+  const realPin = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_PIN.json"), "utf8"));
+  const noticesText = readFileSync(join(SHELL_ROOT, "THIRD_PARTY_NOTICES.md"), "utf8");
+  const licenseStart = noticesText.indexOf("MIT License\n");
+  assert.ok(licenseStart >= 0);
+  const licenseText = `${noticesText.slice(licenseStart).split("\n\n---")[0]!}\n`;
+  // Seed UPSTREAM_PIN.json's upstreamLicenseBlob to match our synthetic LICENSE file.
+  const synthLicenseBlob = gitBlobSha(Buffer.from(licenseText));
+  realPin.upstreamLicenseBlob = synthLicenseBlob;
+  writeFileSync(join(fakeShell, "UPSTREAM_PIN.json"), `${JSON.stringify(realPin, null, 2)}\n`);
+  writeFileSync(join(fakeUpstream, "LICENSE"), licenseText);
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/a.ts"), "export const a = 1;\n");
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/wrap.ts"), "export const wrap = 1;\n");
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/shim.ts"), "export const shim = 1;\n");
+
+  const runGit = (args: string[], envExtra: Record<string, string> = {}) =>
+    execFileSync("git", ["-C", fakeUpstream, ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Upstream",
+        GIT_AUTHOR_EMAIL: "upstream@example.com",
+        GIT_COMMITTER_NAME: "Upstream",
+        GIT_COMMITTER_EMAIL: "upstream@example.com",
+        GIT_AUTHOR_DATE: "2026-12-09T12:00:00Z",
+        GIT_COMMITTER_DATE: "2026-12-09T12:00:00Z",
+        ...envExtra,
+      },
+    }).trim();
+
+  runGit(["init", "-b", "main", "-q"]);
+  runGit(["add", "-A"]);
+  runGit(["-c", "commit.gpgsign=false", "commit", "-qm", "v1"]);
+  const v1Head = runGit(["rev-parse", "HEAD"]);
+  const v1A = gitBlobSha(Buffer.from("export const a = 1;\n"));
+  const v1Wrap = gitBlobSha(Buffer.from("export const wrap = 1;\n"));
+  const v1Shim = gitBlobSha(Buffer.from("export const shim = 1;\n"));
+
+  // Seed manifest & files at v1.
+  const baseManifest = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8"));
+  const synthManifest = {
+    upstreamRepository: baseManifest.upstreamRepository,
+    pinnedCommit: v1Head,
+    roots: baseManifest.roots,
+    mirrored: { "apps/web/src/components/ui/a.ts": v1A },
+    wrapped: {
+      "apps/web/src/components/ui/wrap.ts": {
+        upstreamBlob: v1Wrap,
+        why: "Wrapper shim importing stock original via ~upstream.",
+      },
+    },
+    shimmed: {
+      "apps/web/src/components/ui/shim.ts": {
+        upstreamBlob: v1Shim,
+        why: "Full shim replacement for test.",
+      },
+    },
+    moduleShims: {},
+  };
+  writeFileSync(join(fakeShell, "UPSTREAM_MIRROR.json"), `${JSON.stringify(synthManifest, null, 2)}\n`);
+  updatePinMetadata(fakeShell, { pinnedCommit: v1Head, pinnedDate: "2026-12-09", upstreamLicenseBlob: synthLicenseBlob });
+  writeFileSync(join(fakeShell, "apps/web/upstream/src/components/ui/a.ts"), "export const a = 1;\n");
+  writeFileSync(join(fakeShell, "apps/web/upstream/src/components/ui/wrap.ts"), "export const wrap = 1;\n");
+  writeFileSync(join(fakeShell, "apps/web/src/upstream-shims/components/ui/wrap.ts"), 'export * from "~upstream/components/ui/wrap.ts";\n');
+  writeFileSync(join(fakeShell, "apps/web/src/upstream-shims/components/ui/shim.ts"), "export const shim = 99;\n");
+  assert.deepEqual(verifyMirror(fakeShell).problems, []);
+
+  // Advance upstream to v2, changing all three files.
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/a.ts"), "export const a = 2;\n");
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/wrap.ts"), "export const wrap = 2;\n");
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/shim.ts"), "export const shim = 2;\n");
+  runGit(["add", "-A"]);
+  runGit(["-c", "commit.gpgsign=false", "commit", "-qm", "v2"], {
+    GIT_AUTHOR_DATE: "2026-12-10T12:00:00Z",
+    GIT_COMMITTER_DATE: "2026-12-10T12:00:00Z",
+  });
+  const v2Head = runGit(["rev-parse", "HEAD"]);
+
+  // Without --advance, sync refuses.
+  assert.throws(() => syncMirror(fakeShell, { from: fakeUpstream, advance: false }), /pass --advance/);
+
+  // With --advance, sync updates mirrored, wrapped, shimmed blobs AND all 5 pin metadata files.
+  const syncRes = syncMirror(fakeShell, { from: fakeUpstream, advance: true });
+  assert.equal(syncRes.pinnedCommit, v2Head);
+  assert.deepEqual(syncRes.changed, ["apps/web/src/components/ui/a.ts"]);
+  assert.deepEqual(syncRes.wrappedDrift, ["apps/web/src/components/ui/wrap.ts"]);
+  assert.deepEqual(syncRes.shimDrift, ["apps/web/src/components/ui/shim.ts"]);
+  assert.deepEqual(syncRes.pinUpdatedFiles, [
+    "shell/UPSTREAM_PIN.json",
+    "shell/THIRD_PARTY_NOTICES.md",
+    "shell/packages/contracts/src/attribution.ts",
+    "deploy/host-engine/engine-pin.json",
+    "scripts/build-commonswarm-engine.mjs",
+  ]);
+  assert.equal(syncRes.missingOverlayPatch, `deploy/host-engine/${v2Head}.patch`);
+  assert.deepEqual(verifyMirror(fakeShell).problems, []);
+  assert.equal(readFileSync(join(fakeShell, "apps/web/upstream/src/components/ui/wrap.ts"), "utf8"), "export const wrap = 2;\n");
+  assert.match(readFileSync(join(fakeShell, "THIRD_PARTY_NOTICES.md"), "utf8"), new RegExp(`commit \`${v2Head}\`, 2026-12-10`));
+  assert.match(readFileSync(join(fakeShell, "packages/contracts/src/attribution.ts"), "utf8"), new RegExp(`upstreamPinnedCommit: "${v2Head}"`));
+  assert.match(readFileSync(join(fakeShell, "packages/contracts/src/attribution.ts"), "utf8"), new RegExp(`pinned at ${v2Head}`));
+  const updatedEnginePin = JSON.parse(readFileSync(join(fakeRepo, "deploy/host-engine/engine-pin.json"), "utf8"));
+  assert.equal(updatedEnginePin.pinnedCommit, v2Head);
+  assert.equal(updatedEnginePin.pinnedDate, "2026-12-10");
+  assert.equal(updatedEnginePin.providerMcpOverlayCommit, v2Head);
+  assert.match(readFileSync(join(fakeRepo, "scripts/build-commonswarm-engine.mjs"), "utf8"), new RegExp(`pinned \`${v2Head}\``));
+
+  // If upstream LICENSE changes, sync --advance fails closed.
+  writeFileSync(join(fakeUpstream, "LICENSE"), "Modified license\n");
+  runGit(["add", "LICENSE"]);
+  runGit(["-c", "commit.gpgsign=false", "commit", "-qm", "license change"]);
+  assert.throws(() => syncMirror(fakeShell, { from: fakeUpstream, advance: true }), /LICENSE blob changed/);
+});
+
+test("upstream sync report names mirrored files to re-sync, wrapped files to review, and shimmed files to review", () => {
   const manifest = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8"));
   const pin = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_PIN.json"), "utf8"));
+  const manifestWithWrapped = {
+    ...manifest,
+    wrapped: {
+      "apps/web/src/components/AppSidebarLayout.tsx": {
+        upstreamBlob: "a".repeat(40),
+        why: "Wrapped layout test entry",
+      },
+    },
+  };
   const report = summarizeUpstreamComparison(
     pin,
     {
-      ahead_by: 2,
+      ahead_by: 3,
       status: "ahead",
       commits: [],
       files: [
         { filename: "apps/web/src/components/ui/button.tsx" },
+        { filename: "apps/web/src/components/AppSidebarLayout.tsx" },
         { filename: "apps/web/src/lib/utils.ts" },
         { filename: "apps/server/src/main.ts" },
       ],
     },
-    manifest,
+    manifestWithWrapped,
   );
   assert.deepEqual(report.mirroredChanged, ["apps/web/src/components/ui/button.tsx"]);
+  assert.deepEqual(report.wrappedChanged, ["apps/web/src/components/AppSidebarLayout.tsx"]);
   assert.deepEqual(report.shimmedChanged, ["apps/web/src/lib/utils.ts"]);
 });

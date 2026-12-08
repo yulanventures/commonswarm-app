@@ -1,14 +1,18 @@
 /**
  * Resolves imports for the byte-identical upstream mirror (`upstream/src`).
  *
- * Mirrored files import each other through `~/…` and relative paths. Each lookup tries
- * CommonSwarm's shim root first and the mirror second, so a module the shell implements
- * itself replaces the upstream one without editing any mirrored file. TypeScript applies
- * the same rule through `paths` and `rootDirs` in tsconfig.json.
+ * Mirrored files import each other through `~/...` and relative paths. Each lookup tries
+ * CommonSwarm's shim root first, generated workspace-rewritten mirrors second, and the raw
+ * mirror third, so a module the shell implements itself replaces the upstream one without
+ * editing any mirrored file. TypeScript applies the same rule through `paths` and `rootDirs`
+ * in tsconfig.json.
  *
- * `brandRewrites` in UPSTREAM_MIRROR.json lists upstream runtime strings that carry the
- * upstream name (storage and event keys). They are replaced at build time; a rewrite whose
- * text is gone from the mirrored file fails the build so it cannot go stale silently.
+ * Wrapper shims (declared under `wrapped` in UPSTREAM_MIRROR.json) can import the stock
+ * original via `~upstream/...` (which skips the shim root and resolves generated -> mirror)
+ * or via a relative path leaving the shim root. Non-shim files are refused `~upstream/...`.
+ *
+ * `brandRewriteRules` (global pattern rules) and `brandRewrites` (narrow per-file fail-closed
+ * literal overrides) in UPSTREAM_MIRROR.json rewrite upstream runtime strings at build time.
  *
  * `outputCssRewrites` replaces the `url(...)` value of a named custom property in the built CSS.
  * The mirrored stylesheet is inlined by the CSS toolchain, so this runs on the final asset.
@@ -16,11 +20,18 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Plugin } from "vite";
+import {
+  applyBrandRewrites,
+  compileBrandRewriteRules,
+  type BrandRewriteRuleSpec,
+  type FileBrandRewriteSpec,
+} from "../../../scripts/brand-rewrites.mjs";
 
 interface MirrorManifest {
   readonly roots: ReadonlyArray<{ readonly upstream: string; readonly local: string; readonly shims: string }>;
   readonly moduleShims: Readonly<Record<string, { readonly local: string }>>;
-  readonly brandRewrites?: Readonly<Record<string, ReadonlyArray<{ readonly from: string; readonly to: string }>>>;
+  readonly brandRewriteRules?: ReadonlyArray<BrandRewriteRuleSpec>;
+  readonly brandRewrites?: Readonly<Record<string, ReadonlyArray<FileBrandRewriteSpec>>>;
   readonly outputCssRewrites?: ReadonlyArray<{ readonly property: string; readonly to: string }>;
 }
 
@@ -51,6 +62,7 @@ export function upstreamOverlayPlugin(shellRoot: string): Plugin {
   const moduleShims = new Map(
     Object.entries(manifest.moduleShims).map(([specifier, shim]) => [specifier, resolve(shellRoot, shim.local)]),
   );
+  const patternRules = compileBrandRewriteRules(manifest.brandRewriteRules, "vite");
   const rewrites = new Map(
     Object.entries(manifest.brandRewrites ?? {})
       .filter(([upstreamPath]) => upstreamPath.startsWith(root.upstream))
@@ -68,6 +80,17 @@ export function upstreamOverlayPlugin(shellRoot: string): Plugin {
       const moduleShim = moduleShims.get(source);
       if (moduleShim) return moduleShim;
 
+      if (source.startsWith("~upstream/")) {
+        const from = importer ? importer.split("?")[0]! : "";
+        if (!inside(from, shimRoot)) {
+          throw new Error(
+            `~upstream/* imports are restricted to ${root.shims} (importer: ${from ? relative(shellRoot, from) : "<entry>"}).`,
+          );
+        }
+        const target = source.slice("~upstream/".length);
+        return probe(join(generatedRoot, target)) ?? probe(join(mirrorRoot, target));
+      }
+
       let overlayPath: string | null = null;
       if (source.startsWith("~/")) {
         overlayPath = source.slice(2);
@@ -83,16 +106,13 @@ export function upstreamOverlayPlugin(shellRoot: string): Plugin {
       return probe(join(shimRoot, overlayPath)) ?? probe(join(generatedRoot, overlayPath)) ?? probe(join(mirrorRoot, overlayPath));
     },
     transform(code, id) {
-      const list = rewrites.get(id.split("?")[0]!);
-      if (!list) return null;
-      let out = code;
-      for (const { from, to } of list) {
-        if (!out.includes(from)) {
-          throw new Error(`Stale brand rewrite for ${relative(shellRoot, id)}: "${from}" is no longer in the mirrored file.`);
-        }
-        out = out.replaceAll(from, to);
-      }
-      return { code: out, map: null };
+      const cleanId = id.split("?")[0]!;
+      if (!inside(cleanId, mirrorRoot)) return null;
+      const result = applyBrandRewrites(code, relative(shellRoot, cleanId), {
+        fileRewrites: rewrites.get(cleanId) ?? [],
+        patternRules,
+      });
+      return result.changed ? { code: result.code, map: null } : null;
     },
     generateBundle(_options, bundle) {
       for (const { property, to } of manifest.outputCssRewrites ?? []) {

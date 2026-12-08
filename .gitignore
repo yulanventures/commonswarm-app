@@ -10,3 +10,6 @@ build/
 .expo/
 .turbo/
 coverage/
+shell/packages/upstream-orchestration/src/generated/
+shell/apps/web/src/upstream-generated/
+shell/apps/mobile/src/upstream-generated/

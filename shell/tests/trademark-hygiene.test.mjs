@@ -168,6 +168,49 @@ test("mirror exemption covers upstream's own names in mirrored source and proven
   }
 });
 
+test("mirror exemption covers hash-verified wrapped originals but never wrapper shims or generated files", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "commonswarm-hygiene-wrapped-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const file of ["UPSTREAM_PIN.json", "UPSTREAM_MIRROR.json", "THIRD_PARTY_NOTICES.md"]) {
+    cpSync(join(SHELL_ROOT, file), join(dir, file));
+  }
+  mkdirSync(join(dir, "packages/contracts/src"), { recursive: true });
+  cpSync(join(SHELL_ROOT, "packages/contracts/src/attribution.ts"), join(dir, "packages/contracts/src/attribution.ts"));
+  mkdirSync(join(dir, "apps/web/upstream/src/components/ui"), { recursive: true });
+  mkdirSync(join(dir, "apps/web/src/upstream-shims/components/ui"), { recursive: true });
+  mkdirSync(join(dir, "packages/upstream-orchestration/src/generated/contracts"), { recursive: true });
+
+  const stockOriginalPath = join(SHELL_ROOT, "apps/web/upstream/src/components/ui/open-popups.tsx");
+  const stockBytes = readFileSync(stockOriginalPath);
+  const manifest = JSON.parse(readFileSync(join(dir, "UPSTREAM_MIRROR.json"), "utf8"));
+  const originalBlob = manifest.mirrored["apps/web/src/components/ui/open-popups.tsx"];
+  delete manifest.mirrored["apps/web/src/components/ui/open-popups.tsx"];
+  manifest.wrapped["apps/web/src/components/ui/open-popups.tsx"] = {
+    upstreamBlob: originalBlob,
+    why: "Test wrapped original hygiene exemption.",
+  };
+  writeFileSync(join(dir, "UPSTREAM_MIRROR.json"), JSON.stringify(manifest));
+  writeFileSync(join(dir, "apps/web/upstream/src/components/ui/open-popups.tsx"), stockBytes);
+  writeFileSync(
+    join(dir, "apps/web/src/upstream-shims/components/ui/open-popups.tsx"),
+    'export * from "~upstream/components/ui/open-popups.tsx";\n',
+  );
+  assert.deepEqual(checkShellTrademarkHygiene(dir).violations, []);
+
+  // A wrapper shim or generated file with upstream env/brand tokens MUST fail closed.
+  writeFileSync(
+    join(dir, "apps/web/src/upstream-shims/components/ui/open-popups.tsx"),
+    'export const leaked = "T3CODE_FEATURE_FLAGS";\n',
+  );
+  writeFileSync(
+    join(dir, "packages/upstream-orchestration/src/generated/contracts/leaked.ts"),
+    'export const leaked = "T3CODE_TELEMETRY_ENABLED";\n',
+  );
+  const rules = checkShellTrademarkHygiene(dir).violations.map((v) => `${v.file}: ${v.rule}`);
+  assert.ok(rules.includes("apps/web/src/upstream-shims/components/ui/open-popups.tsx: T3CODE_ env prefix"));
+  assert.ok(rules.includes("packages/upstream-orchestration/src/generated/contracts/leaked.ts: T3CODE_ env prefix"));
+});
+
 test("built output may carry the attribution text and no other upstream name, and never the capture harness", (t) => {
   const dist = mkdtempSync(join(tmpdir(), "commonswarm-hygiene-dist-"));
   t.after(() => rmSync(dist, { recursive: true, force: true }));

@@ -5,10 +5,10 @@
   "type": "module",
   "main": "index.ts",
   "scripts": {
-    "start": "expo start",
-    "export:ios": "expo export --platform ios",
-    "export:android": "expo export --platform android",
-    "typecheck": "tsc --noEmit"
+    "start": "node ../../scripts/build-upstream-orchestration.mjs && expo start",
+    "export:ios": "node ../../scripts/build-upstream-orchestration.mjs && expo export --platform ios",
+    "export:android": "node ../../scripts/build-upstream-orchestration.mjs && expo export --platform android",
+    "typecheck": "node ../../scripts/build-upstream-orchestration.mjs && tsc --noEmit"
   },
   "dependencies": {
     "@expo/ui": "~58.0.30",

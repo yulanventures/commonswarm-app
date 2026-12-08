@@ -56,12 +56,21 @@ export function isProvenanceDocument(rel) {
 }
 
 /**
- * Byte-identical upstream files keep upstream's own comments and import specifiers, so the
- * project name, repository slug, companion tunnel name, and package scope are expected there.
- * Everything else stays forbidden, and what reaches users is checked again in the built output
- * (and in generated runtime modules, which receive ZERO exemptions).
+ * Byte-identical upstream files keep upstream's own comments, env-name references, and import
+ * specifiers, so the project name, repository slug, companion tunnel name, package scope, and
+ * upstream env prefix are expected there. Everything else (Clerk, managedRelay, wordmarks,
+ * domains, URL schemes, bundle IDs) stays strictly forbidden even in mirrors, and what reaches
+ * users is checked again in the built output (and in generated runtime modules, which receive
+ * ZERO exemptions).
  */
-const MIRROR_SOURCE_RULES = new Set(["T3 Code brand", "T3 Connect brand", "t3code identifier", "@t3tools scope"]);
+const MIRROR_SOURCE_RULES = new Set([
+  "T3 Code brand",
+  "T3 Connect brand",
+  "T3 Tools brand",
+  "t3code identifier",
+  "@t3tools scope",
+  "T3CODE_ env prefix",
+]);
 
 /**
  * The fixed mirror roots. They are fixed here and never read from the manifest, so a manifest edit
@@ -96,13 +105,29 @@ function gitBlobSha(bytes) {
   return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-/** Upstream path to recorded blob id for every declared mirror file, or an empty map. */
+/** Upstream path to recorded blob id for every declared mirrored or wrapped file, or an empty map. */
 function loadDeclaredMirrorBlobs(shellRoot) {
   try {
     const manifest = JSON.parse(readFileSync(join(shellRoot, "UPSTREAM_MIRROR.json"), "utf8"));
+    const blobs = new Map();
     const mirrored = manifest?.mirrored;
-    if (mirrored === null || typeof mirrored !== "object" || Array.isArray(mirrored)) return new Map();
-    return new Map(Object.entries(mirrored).filter(([, blob]) => typeof blob === "string" && /^[0-9a-f]{40}$/.test(blob)));
+    if (mirrored && typeof mirrored === "object" && !Array.isArray(mirrored)) {
+      for (const [upstreamPath, blob] of Object.entries(mirrored)) {
+        if (typeof blob === "string" && /^[0-9a-f]{40}$/.test(blob)) {
+          blobs.set(upstreamPath, blob);
+        }
+      }
+    }
+    const wrapped = manifest?.wrapped;
+    if (wrapped && typeof wrapped === "object" && !Array.isArray(wrapped)) {
+      for (const [upstreamPath, entry] of Object.entries(wrapped)) {
+        const blob = entry?.upstreamBlob;
+        if (typeof blob === "string" && /^[0-9a-f]{40}$/.test(blob)) {
+          blobs.set(upstreamPath, blob);
+        }
+      }
+    }
+    return blobs;
   } catch {
     return new Map();
   }

@@ -317,10 +317,13 @@
     "packages/contracts/src/relayClient.ts": "c28f56ce80d6aeb759d60dbb2028804ec063c601",
     "packages/contracts/src/relayHostRequests.ts": "f3233614762beb4bd484a318bcd97c349ef272fb",
     "packages/contracts/src/remoteAccess.ts": "e3de3c29e122fea00f09354d5e3a267817271632",
+    "packages/contracts/src/resourceTelemetry.ts": "e579b4798ca80e409027f07a584de26665ccaf71",
     "packages/contracts/src/review.ts": "38890472a149711dfaa2717c3d9cd57d73a1dbb5",
     "packages/contracts/src/rpc.ts": "7c623ba9ff4b46651c003f1ac462795a5e3c7cb0",
     "packages/contracts/src/scheduledTask.ts": "7fb686afb3f09f04c46a8f3c57a6777eee3c32bd",
+    "packages/contracts/src/secretReference.ts": "4e03f8a6756881fe235fdfdeaaba728b4477d1e4",
     "packages/contracts/src/secretRequest.ts": "699f85992d8ab9a0f586b6d05aeb8869c3b5de5e",
+    "packages/contracts/src/server.ts": "46a1f5039bd2b71c80223c44c7fd93f1d76d5deb",
     "packages/contracts/src/settings.ts": "52704c90a87e9effbd43fa14ae8ab15f3fa3e44f",
     "packages/contracts/src/settingsSecretValue.ts": "f644c9b2d298a1e12a99fd93f618f58639fba2e4",
     "packages/contracts/src/sourceControl.ts": "fc09267f1c4a9c372d1bb742094846377e6b65ae",
@@ -366,6 +369,7 @@
     "packages/shared/src/pullRequestComposerTrigger.ts": "499a0fdc776d0178f50c7c4fb883bfb271386bb8",
     "packages/shared/src/searchRanking.ts": "4d0c0c072e6995039951b0d71474bd0ec43e60f6",
     "packages/shared/src/String.ts": "f5501e32bb424ee9bc30deb96b7cf84df10f8a08",
+    "packages/shared/src/t3McpToolPresentation.ts": "4c075903a56d2a0c94eb8ed61be5c5877f5ab171",
     "packages/shared/src/terminalLabels.ts": "876dfc96b5e4b7c378c572153f26723cd5626cc8",
     "packages/shared/src/terminalLabelsCopy.ts": "eaf7b685ca6191c7131b26044dd44f050d7da9f8",
     "packages/shared/src/textDirection.ts": "a4223cedfa769f30ef801940c3495ba7ee61c217",
@@ -381,6 +385,7 @@
     "packages/shared/src/usageMerge.ts": "7dc9eba5d7751e2a58e96d9d310784fa39f9c295",
     "packages/shared/src/video.ts": "7e66fe8b8bf1a001dfb12aa8ccf21eb8d6810a0e"
   },
+  "wrapped": {},
   "shimmed": {
     "apps/mobile/src/App.tsx": {
       "upstreamBlob": "01172459917473514528c39bcf9d876a80e922e9",
@@ -462,6 +467,10 @@
       "upstreamBlob": "1b7768893e3b93fa4a3bac6ae23d634478ec8dc8",
       "why": "The scoped owner transport replaces the upstream network implementation. Native session service and RPC client types retain the pinned interface."
     },
+    "packages/client-runtime/src/sourceControlClients.ts": {
+      "upstreamBlob": "0634bca3c5a36b419fde4cbe2ef7efba919fe3ff",
+      "why": "PR list coverage needs repository URL identity only. Provider discovery, account credentials and sign-in stay outside the shell."
+    },
     "packages/client-runtime/src/state/models.ts": {
       "upstreamBlob": "384cef2f7115c8714fe71c89f6e96c19d70dcc01",
       "why": "Supplies minimal EnvironmentThreadShell and PendingSubagentRequest shapes for verbatim mirrored threadSettled.ts without pulling upstream environment stores."
@@ -470,18 +479,6 @@
       "upstreamBlob": "4929bf8d8b2b107ab56b814460f120a3a891a3e0",
       "why": "Upstream threadPullRequests binds source-control registries; CommonSwarm provides a pure Hermes-safe applyThreadPullRequestLinkUpdate shim."
     },
-    "packages/contracts/src/resourceTelemetry.ts": {
-      "upstreamBlob": "e579b4798ca80e409027f07a584de26665ccaf71",
-      "why": "Resource monitor declarations omit vendor-specific launch environment fields. No monitor or telemetry transport is registered."
-    },
-    "packages/contracts/src/secretReference.ts": {
-      "upstreamBlob": "4e03f8a6756881fe235fdfdeaaba728b4477d1e4",
-      "why": "Identical schema without the upstream vendor-name example comment flagged by OSS export hygiene."
-    },
-    "packages/contracts/src/server.ts": {
-      "upstreamBlob": "46a1f5039bd2b71c80223c44c7fd93f1d76d5deb",
-      "why": "The config and event schemas keep their pinned definitions. Omit the upstream launch environment variable comment."
-    },
     "packages/shared/src/connectAuth.ts": {
       "upstreamBlob": "41a31a14b64ec5fb83531e811cdc3c6d2993cb4f",
       "why": "Upstream connectAuth holds Clerk OAuth and hosted T3 Connect URLs; CommonSwarm supplies only DEFAULT_HOSTED_APP_URL for threadLinks."
@@ -489,14 +486,6 @@
     "packages/shared/src/hostClassification.ts": {
       "upstreamBlob": "a9951a869d332697a79ceafb40adb9ad9c1e9adf",
       "why": "Identical host and IP classification semantics storing RFC 6762 private TLD labels without leading-dot literals so the OSS export forbidden-hostname audit stays clean."
-    },
-    "packages/shared/src/t3McpToolPresentation.ts": {
-      "upstreamBlob": "4c075903a56d2a0c94eb8ed61be5c5877f5ab171",
-      "why": "Identical MCP tool presentation table without the upstream vendor-brand comment and server alias flagged by trademark hygiene."
-    },
-    "packages/client-runtime/src/sourceControlClients.ts": {
-      "upstreamBlob": "0634bca3c5a36b419fde4cbe2ef7efba919fe3ff",
-      "why": "PR list coverage needs repository URL identity only. Provider discovery, account credentials and sign-in stay outside the shell."
     }
   },
   "moduleShims": {
@@ -505,73 +494,66 @@
       "why": "Upstream translation runtime fetches from a hosted service; CommonSwarm ships English strings in place."
     }
   },
+  "brandRewriteRules": [
+    {
+      "pattern": "\\bt3code(\\.|-(?!\\s)|:(?!//))",
+      "flags": "g",
+      "to": "commonswarm$1"
+    },
+    {
+      "pattern": "\\bt3-syntax-",
+      "flags": "g",
+      "to": "cs-syntax-"
+    },
+    {
+      "pattern": "\\bt3-light\\b",
+      "flags": "g",
+      "to": "commonswarm-light"
+    },
+    {
+      "pattern": "muted T3 blue",
+      "flags": "g",
+      "to": "muted accent blue"
+    },
+    {
+      "pattern": "\\bT3\\s+Connect\\b",
+      "flags": "g",
+      "to": "remote host tunnel"
+    },
+    {
+      "pattern": "\\bT3\\s+Code\\b",
+      "flags": "g",
+      "to": "CommonSwarm"
+    },
+    {
+      "pattern": "oxlint-disable-next-line t3code/",
+      "flags": "g",
+      "to": "oxlint-disable-next-line upstream/"
+    },
+    {
+      "pattern": "\"@t3tools/(?:client-runtime|contracts)/",
+      "flags": "g",
+      "to": "\"@commonswarm/upstream-orchestration/",
+      "scope": "generated"
+    },
+    {
+      "pattern": "@t3tools/shared/",
+      "flags": "g",
+      "to": "shared/",
+      "scope": "generated"
+    },
+    {
+      "pattern": "@t3tools/contracts",
+      "flags": "g",
+      "to": "contracts",
+      "scope": "generated"
+    }
+  ],
   "brandRewrites": {
-    "apps/web/src/components/diffs/useHideTestFiles.ts": [
-      {
-        "from": "t3code.diffHideTestFiles",
-        "to": "commonswarm.diffHideTestFiles"
-      }
-    ],
-    "apps/web/src/components/files/FileExplorerPane.tsx": [
-      {
-        "from": "t3code.fileExplorerWidth",
-        "to": "commonswarm.fileExplorerWidth"
-      }
-    ],
-    "apps/web/src/components/files/fileTreeExpansion.ts": [
-      {
-        "from": "t3code.fileTreeExpandedDirectories",
-        "to": "commonswarm.fileTreeExpandedDirectories"
-      }
-    ],
-    "apps/web/src/hooks/useLocalStorage.ts": [
-      {
-        "from": "t3code:local_storage_change",
-        "to": "commonswarm:local_storage_change"
-      }
-    ],
-    "apps/web/src/lib/diffRendering.ts": [
-      {
-        "from": "t3-syntax-",
-        "to": "cs-syntax-"
-      },
-      {
-        "from": "t3-light",
-        "to": "commonswarm-light"
-      },
-      {
-        "from": "muted T3 blue",
-        "to": "muted accent blue"
-      }
-    ],
-    "apps/web/src/lib/readableSyntaxTheme.ts": [
-      {
-        "from": "t3-light",
-        "to": "commonswarm-light"
-      }
-    ],
-    "packages/client-runtime/src/connection/connectivity.ts": [
-      {
-        "from": "\"@t3tools/client-runtime/connection/connectivity\"",
-        "to": "\"@commonswarm/upstream-orchestration/connection/connectivity\""
-      }
-    ],
     "packages/client-runtime/src/userMessage.ts": [
       {
         "from": "\"t3code\"",
         "to": "\"system\""
-      }
-    ],
-    "packages/contracts/src/agentTools.ts": [
-      {
-        "from": "is reserved for T3 Code.",
-        "to": "is reserved for CommonSwarm."
-      }
-    ],
-    "packages/contracts/src/auth.ts": [
-      {
-        "from": "\"t3code-peer-link\"",
-        "to": "\"commonswarm-peer-link\""
       }
     ],
     "packages/contracts/src/guestShare.ts": [
@@ -594,20 +576,31 @@
         "to": "[CommonSwarm: this message came through host orchestration tools, not from the user typing in this chat.]"
       }
     ],
-    "packages/contracts/src/pullRequest.ts": [
+    "packages/contracts/src/resourceTelemetry.ts": [
       {
-        "from": "No project in T3 Code is on ",
-        "to": "No project in CommonSwarm is on "
+        "from": "  T3CODE_TELEMETRY_ENABLED: Schema.optionalKey(Schema.NullOr(Schema.String)),\n",
+        "to": ""
       },
       {
-        "from": " is not a project in T3 Code.",
-        "to": " is not a project in CommonSwarm."
+        "from": "  T3CODE_FEATURE_FLAGS: Schema.optionalKey(Schema.NullOr(Schema.String)),\n",
+        "to": ""
+      },
+      {
+        "from": "  T3CODE_RELEASE_BASE_URL: Schema.optionalKey(Schema.NullOr(Schema.String)),\n",
+        "to": ""
       }
     ],
-    "packages/contracts/src/relay.ts": [
+    "packages/contracts/src/secretReference.ts": [
       {
-        "from": "@t3tools/contracts/relay/",
-        "to": "@commonswarm/upstream-orchestration/relay/"
+        "pattern": "// Unlike provider slugs it may start with a digit, so a provider named \"[^\"]+\" fits\\.",
+        "flags": "g",
+        "to": "// Unlike provider slugs it may start with a digit, so numeric-prefixed provider names fit."
+      }
+    ],
+    "packages/contracts/src/server.ts": [
+      {
+        "from": "/** The boolean `T3CODE_FEATURE_FLAGS` a server started with. Unset flags are off. */",
+        "to": "/** The boolean feature flags a server started with. Unset flags are off. */"
       }
     ],
     "packages/shared/src/git.ts": [
@@ -624,10 +617,18 @@
         "to": "temporary cs/<hex> refs because an existing cs branch"
       }
     ],
-    "packages/shared/src/usageLimits.ts": [
+    "packages/shared/src/t3McpToolPresentation.ts": [
       {
-        "from": "in T3 Code.",
-        "to": "in CommonSwarm."
+        "from": "// Codex registers \"t3-code-direct\" for T3 tools kept out of Code Mode.",
+        "to": "// Codex registers \"t3-code-direct\" for host orchestration tools kept out of Code Mode."
+      },
+      {
+        "from": "  \"t3code\",",
+        "to": "  \"commonswarm\","
+      },
+      {
+        "from": "|t3code)",
+        "to": "|commonswarm)"
       }
     ]
   },
@@ -761,28 +762,6 @@
       }
     ]
   },
-  "orchestrationCommentRewrites": [
-    {
-      "from": "T3 Connect",
-      "to": "remote host tunnel"
-    },
-    {
-      "from": "T3 Code",
-      "to": "CommonSwarm"
-    },
-    {
-      "from": "@t3tools/shared/",
-      "to": "shared/"
-    },
-    {
-      "from": "@t3tools/contracts",
-      "to": "contracts"
-    },
-    {
-      "from": "oxlint-disable-next-line t3code/",
-      "to": "oxlint-disable-next-line upstream/"
-    }
-  ],
   "outputCssRewrites": [
     {
       "property": "--surface-grain",

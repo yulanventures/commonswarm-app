@@ -10,7 +10,7 @@
     "./desktop": "./src/desktop.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "node ../../scripts/build-upstream-orchestration.mjs && tsc --noEmit"
   },
   "dependencies": {
     "@pierre/diffs": "1.7.0-beta.4",

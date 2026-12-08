@@ -1,0 +1,4 @@
+# Deterministic upstream mirror generated trees (rebuilt by scripts/build-upstream-orchestration.mjs).
+packages/upstream-orchestration/src/generated/
+apps/web/src/upstream-generated/
+apps/mobile/src/upstream-generated/
