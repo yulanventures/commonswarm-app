@@ -152,7 +152,12 @@ import {
   DesktopSessionTransportManager,
   type DesktopRemoteWebSocketFactory,
   type DesktopSessionEvent,
+  type DesktopSessionOpenRequest,
 } from "./session-transport.ts";
+import {
+  DESKTOP_MAIN_AUTH_SENTINEL,
+  MAX_FIRST_AUTH_FRAME_BYTES,
+} from "../../../packages/session-client/src/types.ts";
 import { deriveHostIdentityFingerprints } from "../../../../src/host/cli/fingerprints.js";
 import { isRuntimeMode, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
 import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
@@ -165,9 +170,13 @@ import {
   configureEmbeddedRuntimeLimit,
   defaultBrokerOwnerIpcPort,
   detectInstalledLocalProviders,
+  isGenericHostLabel,
   launchNativeLocalAgent,
   pairLocalHostControlKey,
+  readDefaultComputerName,
+  resolveDistinctHostLabel,
   setupEmbeddedLocalHost,
+  syncGenericEmbeddedHostLabelIfNeeded,
 } from "./local-host-onboarding.ts";
 import { isAllowedExternalUrl } from "./window-security.ts";
 import { createDesktopWindowChromeState, type DesktopWindowChromeState } from "./window-chrome.ts";
@@ -297,6 +306,8 @@ export interface DesktopHostOptions {
   readonly chooseLocalHostRuntimeLimit?: (current: RuntimeMode) => Promise<RuntimeMode | undefined>;
   readonly updateEmbeddedRuntimeLimitPolicy?: ConfigureEmbeddedRuntimeLimitOptions["updatePolicy"];
   readonly remoteSessionWebSocketFactory?: DesktopRemoteWebSocketFactory;
+  readonly relayAuthFetchFn?: typeof fetch;
+  readonly relayAuthTimeoutMs?: number;
   readonly useBearerAuthHeaderOnUpgrade?: boolean;
   readonly allowInsecureLoopbackRelayForTests?: boolean;
   readonly goTrue?: GoTrueAuthPort;
@@ -329,7 +340,122 @@ const DEFAULT_DOWNLOAD_GRANT_TTL_SEC = 600;
 const MIN_DOWNLOAD_GRANT_TTL_SEC = 60;
 const MAX_DOWNLOAD_GRANT_TTL_SEC = 3600;
 const DEFAULT_UPLOAD_GRANT_TTL_SEC = 7200;
+const MAX_RELAY_AUTH_RESPONSE_BYTES = 16_384;
+const DEFAULT_RELAY_AUTH_TIMEOUT_MS = 15_000;
 const MAX_INLINE_DOWNLOAD_B64_CHARS = Math.ceil(CHAT_ATTACHMENT_MAX_BYTES / 3) * 4;
+
+/**
+ * Reads a `relay-auth` response body under a single end-to-end deadline and strict byte cap,
+ * initiating non-blocking stream cancellation on timeout or byte overrun so a stalled cancel
+ * promise can never wedge session-open or reauth capacity. Fails closed if no readable stream
+ * body is present (never buffers unboundedly via `response.text()`).
+ */
+async function readBoundedRelayAuthResponseText(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const cancelBodyDetached = () => {
+    try {
+      void response.body?.cancel().catch(() => {});
+    } catch {
+      // Ignore synchronous stream-lock cancel errors.
+    }
+  };
+
+  const declaredLength = response.headers?.get("content-length");
+  if (declaredLength !== null && declaredLength !== undefined && /^\d+$/.test(declaredLength.trim())) {
+    const parsedLen = Number(declaredLength.trim());
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      cancelBodyDetached();
+      throw new DesktopIpcSecurityError(
+        "relay_auth_response_too_large",
+        "relay-auth response exceeded maximum size.",
+        502,
+      );
+    }
+  }
+
+  if (!response.body || typeof response.body.getReader !== "function") {
+    throw new DesktopIpcSecurityError(
+      "relay_auth_unreadable_body",
+      "relay-auth response did not provide a readable stream.",
+      502,
+    );
+  }
+
+  const reader = response.body.getReader();
+  const cancelReaderDetached = () => {
+    try {
+      void reader.cancel().catch(() => {});
+    } catch {
+      // Ignore synchronous reader cancel errors.
+    }
+  };
+
+  let aborted = signal.aborted;
+  let rejectOnAbort: ((err: Error) => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectOnAbort = reject;
+  });
+  // Prevent unhandled rejection if abort fires after the final read settles.
+  abortPromise.catch(() => {});
+  const onAbort = () => {
+    aborted = true;
+    cancelReaderDetached();
+    rejectOnAbort?.(
+      new DesktopIpcSecurityError("relay_auth_timeout", "relay-auth request timed out or was cancelled.", 504),
+    );
+  };
+  if (aborted) {
+    cancelReaderDetached();
+    throw new DesktopIpcSecurityError("relay_auth_timeout", "relay-auth request timed out or was cancelled.", 504);
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const result = await Promise.race([reader.read(), abortPromise]);
+      if (aborted || signal.aborted) {
+        cancelReaderDetached();
+        throw new DesktopIpcSecurityError(
+          "relay_auth_timeout",
+          "relay-auth request timed out or was cancelled.",
+          504,
+        );
+      }
+      if (result.done) break;
+      const value = result.value;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          cancelReaderDetached();
+          throw new DesktopIpcSecurityError(
+            "relay_auth_response_too_large",
+            "relay-auth response exceeded maximum size.",
+            502,
+          );
+        }
+        chunks.push(value);
+      }
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder("utf-8", { fatal: false }).decode(combined);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if reader is already closed/cancelled.
+    }
+  }
+}
 const STORAGE_GRANT_COMMAND_KINDS = new Set([
   "file_download_url",
   "file_version_create",
@@ -415,7 +541,10 @@ export class DesktopHost {
     }
   >();
   private readonly nowMs: () => number;
+  private readonly relayAuthFetchFn: typeof fetch;
+  private readonly relayAuthTimeoutMs: number;
   private readonly storageGrants = new Map<string, DesktopStorageGrant>();
+  private readonly genericHostLabelSyncAttemptedFor = new Set<string>();
   private readonly mcpSessionId: string;
   private providerSession?: {
     id: string; abort: AbortController; deviceId: string; deviceGeneration: number;
@@ -429,6 +558,13 @@ export class DesktopHost {
     this.config = validatePublicShellConfig(options.config, options.configOptions);
     this.trustedOrigins = new Set(options.trustedOrigins ?? [DESKTOP_APP_ORIGIN]);
     this.nowMs = options.now ?? (() => Date.now());
+    this.relayAuthFetchFn = options.relayAuthFetchFn ?? globalThis.fetch.bind(globalThis);
+    this.relayAuthTimeoutMs =
+      typeof options.relayAuthTimeoutMs === "number" &&
+      Number.isFinite(options.relayAuthTimeoutMs) &&
+      options.relayAuthTimeoutMs >= 50
+        ? Math.floor(options.relayAuthTimeoutMs)
+        : DEFAULT_RELAY_AUTH_TIMEOUT_MS;
     this.onProjectProviders = options.onProjectProviders;
     this.getMainFrame = options.getMainFrame;
     this.getWindowChromeStateFn = options.getWindowChromeState ?? null;
@@ -662,6 +798,7 @@ export class DesktopHost {
         : {}),
       localBrokerTrustedUid: options.localBrokerTrustedUid,
       remoteWebSocketFactory: options.remoteSessionWebSocketFactory,
+      mintRelayTicket: (pinned, request, signal) => this.mintRelayTicketInMain(pinned, request, signal),
       useBearerAuthHeaderOnUpgrade: options.useBearerAuthHeaderOnUpgrade,
       onSessionEvent: (event) => {
         if (event.kind === "error") {
@@ -2138,6 +2275,7 @@ export class DesktopHost {
             ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
             ...(req.payload ? { payload: req.payload } : {}),
           });
+          assertPinnedContextCurrent(pinned, req.workspaceId);
           return { ok: true, data: stripSecretsFromIpcResponse(data) };
         }
 
@@ -2248,12 +2386,61 @@ export class DesktopHost {
           const providers = allowed && this.detectLocalProvidersFn()
             .filter((p) => p.installed && allowed.includes(p.engineProvider))
             .map((p) => p.engineProvider);
-          return { ok: true, data: host && { ...host, ...(providers ? { providers } : {}) } };
+          let localLabel: string | undefined;
+          if (host) {
+            const existingEnrollment = this.embeddedHost
+              ? readHostEnrollmentFile(resolveHostStatePaths(this.embeddedHost.stateDir))
+              : null;
+            localLabel = resolveDistinctHostLabel({
+              existingLabel: existingEnrollment?.label,
+              computerName: readDefaultComputerName(),
+            });
+            if (
+              this.embeddedHost &&
+              existingEnrollment &&
+              isGenericHostLabel(existingEnrollment.label) &&
+              !isGenericHostLabel(localLabel)
+            ) {
+              const syncKey = `${pinned.loginId}:${host.deviceId.toLowerCase()}`;
+              if (!this.genericHostLabelSyncAttemptedFor.has(syncKey)) {
+                this.genericHostLabelSyncAttemptedFor.add(syncKey);
+                void syncGenericEmbeddedHostLabelIfNeeded({
+                  stateDir: this.embeddedHost.stateDir,
+                  userId: pinned.userId,
+                  appVersion: this.appVersion,
+                  transport: {
+                    command: (commandReq) => this.connection.command(pinned, commandReq),
+                  },
+                  assertCurrent: () => assertPinnedContextCurrent(pinned),
+                  resolveComputerName: () => localLabel!,
+                  nowMs: this.nowMs,
+                }).catch(() => {
+                  // Best-effort label upgrade; retry on a future login if cloud is offline.
+                  this.genericHostLabelSyncAttemptedFor.delete(syncKey);
+                });
+              }
+            }
+          }
+          return {
+            ok: true,
+            data: host && {
+              ...host,
+              ...(localLabel ? { label: localLabel } : {}),
+              ...(providers ? { providers } : {}),
+            },
+          };
         }
 
         case DESKTOP_IPC_CHANNELS.SESSION_OPEN: {
           const req = parseSessionOpenPayload(rawPayload);
-          const expectedWorkspace = req.lane === "workspace_status" ? req.workspaceId : undefined;
+          if (req.lane === "workspace_status" && !req.workspaceId) {
+            throw new DesktopIpcSecurityError(
+              "invalid_payload",
+              "Workspace status session requires an active workspaceId.",
+              400,
+            );
+          }
+          const expectedWorkspace = req.lane === "workspace_status" ? req.workspaceId : req.workspaceId ?? undefined;
           const pinned = assertAuthoritativeState(this.accounts, req.context, expectedWorkspace);
           const opened = await this.sessionTransport.openSession(pinned, {
             lane: req.lane,
@@ -3476,6 +3663,188 @@ export class DesktopHost {
       code: sanitized.code,
       status: sanitized.status,
     });
+  }
+
+  /**
+   * Mints a short-lived ES256 Relay Ticket strictly inside Electron main so neither Supabase
+   * access tokens nor relay tickets ever cross IPC into the renderer process.
+   */
+  private async mintRelayTicketInMain(
+    pinned: PinnedAccountContext,
+    request: DesktopSessionOpenRequest,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const expectedWorkspace =
+      request.lane === "workspace_status" ? request.workspaceId : pinned.workspaceId ?? undefined;
+    assertPinnedContextCurrent(pinned, expectedWorkspace);
+
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+    let body: Record<string, string>;
+    let expectedBindingId: string | null = null;
+    let expectedDeviceId: string | null = null;
+    let expectedStatusWorkspaceId: string | null = null;
+
+    if (request.lane === "workspace_status") {
+      if (
+        typeof request.workspaceId !== "string" ||
+        !uuidRe.test(request.workspaceId) ||
+        !pinned.workspaceId ||
+        request.workspaceId.toLowerCase() !== pinned.workspaceId.toLowerCase()
+      ) {
+        throw new DesktopIpcSecurityError(
+          "invalid_payload",
+          "Workspace status relay auth requires the active workspace.",
+          400,
+        );
+      }
+      expectedStatusWorkspaceId = request.workspaceId.toLowerCase();
+      body = { lane: "workspace_status", workspace_id: expectedStatusWorkspaceId };
+    } else if (
+      typeof request.bindingId === "string" &&
+      request.bindingId !== "-" &&
+      uuidRe.test(request.bindingId)
+    ) {
+      expectedBindingId = request.bindingId.toLowerCase();
+      body = { lane: "owner", binding_id: expectedBindingId };
+    } else if (typeof request.deviceId === "string" && uuidRe.test(request.deviceId)) {
+      expectedDeviceId = request.deviceId.toLowerCase();
+      body = { lane: "owner", device_id: expectedDeviceId };
+    } else {
+      throw new DesktopIpcSecurityError(
+        "invalid_payload",
+        "Owner relay auth requires a valid bindingId or deviceId.",
+        400,
+      );
+    }
+
+    const accessToken = await this.accounts.getValidAccessToken(pinned, { signal });
+    assertPinnedContextCurrent(pinned, expectedWorkspace);
+    if (!accessToken || accessToken.trim().length === 0) {
+      throw new DesktopIpcSecurityError("unauthenticated", "Sign in to connect to the relay.", 401);
+    }
+
+    const endpoint = new URL("/functions/v1/relay-auth", this.config.apiUrl);
+    if (endpoint.search.length > 0 || endpoint.hash.length > 0) {
+      throw new DesktopIpcSecurityError("invalid_request", "relay-auth URL must not include query strings.", 400);
+    }
+
+    const timeoutController = new AbortController();
+    const timeoutId = setTimeout(() => timeoutController.abort(), this.relayAuthTimeoutMs);
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, timeoutController.signal])
+      : timeoutController.signal;
+
+    let jsonBody: Record<string, unknown> | null = null;
+    try {
+      let response: Response;
+      try {
+        response = await this.relayAuthFetchFn(endpoint.toString(), {
+          method: "POST",
+          redirect: "error",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            apikey: this.config.anonKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+          cache: "no-store",
+          signal: combinedSignal,
+        });
+      } catch {
+        assertPinnedContextCurrent(pinned, expectedWorkspace);
+        throw new DesktopIpcSecurityError("network_error", "Failed to contact relay-auth.", 502);
+      }
+
+      assertPinnedContextCurrent(pinned, expectedWorkspace);
+
+      if (
+        response.type === "opaqueredirect" ||
+        response.redirected ||
+        (response.status >= 300 && response.status < 400)
+      ) {
+        try {
+          void response.body?.cancel().catch(() => {});
+        } catch {
+          // Ignore synchronous cancel error.
+        }
+        throw new DesktopIpcSecurityError("relay_auth_redirect_blocked", "relay-auth redirects are forbidden.", 502);
+      }
+
+      if (!response.ok) {
+        try {
+          void response.body?.cancel().catch(() => {});
+        } catch {
+          // Ignore synchronous cancel error.
+        }
+        if (response.status === 401) {
+          throw new DesktopIpcSecurityError("unauthenticated", "Relay authentication failed (401).", 401);
+        }
+        if (response.status === 403) {
+          throw new DesktopIpcSecurityError("forbidden", "Relay access denied (403).", 403);
+        }
+        if (response.status === 404) {
+          throw new DesktopIpcSecurityError("not_found", "Relay target was not found (404).", 404);
+        }
+        throw new DesktopIpcSecurityError(
+          "relay_auth_failed",
+          `Relay authentication failed (HTTP ${response.status}).`,
+          response.status >= 400 && response.status < 600 ? response.status : 502,
+        );
+      }
+
+      const rawText = await readBoundedRelayAuthResponseText(
+        response,
+        MAX_RELAY_AUTH_RESPONSE_BYTES,
+        combinedSignal,
+      );
+      assertPinnedContextCurrent(pinned, expectedWorkspace);
+
+      try {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          jsonBody = parsed as Record<string, unknown>;
+        }
+      } catch {
+        jsonBody = null;
+      }
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    assertPinnedContextCurrent(pinned, expectedWorkspace);
+
+    const ticket = typeof jsonBody?.ticket === "string" ? jsonBody.ticket : "";
+    const lane = jsonBody?.lane;
+    if (
+      !ticket ||
+      ticket === DESKTOP_MAIN_AUTH_SENTINEL ||
+      Buffer.byteLength(ticket, "utf8") > MAX_FIRST_AUTH_FRAME_BYTES - 128 ||
+      lane !== request.lane
+    ) {
+      throw new DesktopIpcSecurityError("auth_failed", "relay-auth returned an invalid ticket payload.", 502);
+    }
+
+    if (expectedStatusWorkspaceId) {
+      const returnedWorkspace =
+        typeof jsonBody?.workspace_id === "string" ? jsonBody.workspace_id.toLowerCase() : "";
+      if (returnedWorkspace !== expectedStatusWorkspaceId) {
+        throw new DesktopIpcSecurityError("auth_failed", "relay-auth workspace_id mismatch.", 502);
+      }
+    } else if (expectedBindingId) {
+      const returnedBinding =
+        typeof jsonBody?.binding_id === "string" ? jsonBody.binding_id.toLowerCase() : "";
+      if (returnedBinding !== expectedBindingId) {
+        throw new DesktopIpcSecurityError("auth_failed", "relay-auth binding_id mismatch.", 502);
+      }
+    } else if (expectedDeviceId) {
+      const returnedDevice =
+        typeof jsonBody?.device_id === "string" ? jsonBody.device_id.toLowerCase() : "";
+      if (returnedDevice !== expectedDeviceId) {
+        throw new DesktopIpcSecurityError("auth_failed", "relay-auth device_id mismatch.", 502);
+      }
+    }
+
+    return ticket;
   }
 
   private pruneExpiredStorageGrants(now = this.nowMs()): void {

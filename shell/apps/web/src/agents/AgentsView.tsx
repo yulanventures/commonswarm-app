@@ -506,6 +506,9 @@ export function AgentsView(props: AgentsViewProps) {
                         aria-hidden="true"
                       />
                       <span data-slot="host-device-label">{deviceHeading}</span>
+                      {isLocal && deviceHeading !== "This Mac" ? (
+                        <span data-slot="host-device-badge" data-host-local-badge="">This Mac</span>
+                      ) : null}
                       {capabilities.platform ? (
                         <span data-slot="host-device-badge">{capabilities.platform}</span>
                       ) : null}

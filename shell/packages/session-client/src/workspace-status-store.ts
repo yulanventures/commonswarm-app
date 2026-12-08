@@ -42,6 +42,7 @@ export interface WorkspaceStatusBeaconStoreOptions {
   readonly getAccessToken: (pinned: PinnedAccountContext) => Promise<string>;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
+  readonly mainProcessAuth?: boolean;
   readonly allowInsecureLoopbackForTests?: boolean;
   readonly authTimeoutMs?: number;
   readonly reauthIntervalMs?: number;
@@ -113,6 +114,7 @@ export class WorkspaceStatusBeaconStore {
       getAccessToken: options.getAccessToken,
       fetchFn: options.fetchFn,
       webSocketFactory: options.webSocketFactory,
+      mainProcessAuth: options.mainProcessAuth,
       allowInsecureLoopbackForTests: options.allowInsecureLoopbackForTests,
       authTimeoutMs: options.authTimeoutMs,
       reauthIntervalMs: options.reauthIntervalMs,

@@ -51,7 +51,7 @@ export function LocalHostSetupDialog({
   onRefreshDirectory,
   onSetupComplete,
 }: LocalHostSetupDialogProps) {
-  const [hostLabel, setHostLabel] = useState("This Mac");
+  const [hostLabel, setHostLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<"idle" | "enrolling" | "finishing">("idle");
   const [error, setError] = useState<string | null>(null);
@@ -165,6 +165,7 @@ export function LocalHostSetupDialog({
               <span data-slot="local-host-setup-label">Host name</span>
               <Input
                 value={hostLabel}
+                placeholder="Mac name"
                 maxLength={80}
                 disabled={busy}
                 data-local-host-label=""

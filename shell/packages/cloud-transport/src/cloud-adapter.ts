@@ -304,7 +304,9 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       return viewResult as T;
     }
     if (
-      (request.resource === "my_owner_control_keys" || request.resource === "my_host_devices") &&
+      (request.resource === "my_owner_control_keys" ||
+        request.resource === "my_host_devices" ||
+        request.resource === "my_agent_thread_bindings") &&
       !request.workspaceId
     ) {
       const directoryResult = await this.callSwarmReadFunction(pinned, request.resource, {}, accessToken, signal);

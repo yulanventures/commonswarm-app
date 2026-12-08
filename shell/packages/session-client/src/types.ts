@@ -9,6 +9,12 @@
 export const SESSION_ENVELOPE_VERSION = 1 as const;
 export const ORCHESTRATION_V2_ENVELOPE_VERSION = 2 as const;
 
+/**
+ * Non-secret marker used by packaged Desktop renderer clients when Electron main owns
+ * `relay-auth` ticket minting and substitutes the real short-lived ticket strictly inside main.
+ */
+export const DESKTOP_MAIN_AUTH_SENTINEL = "desktop_main_auth" as const;
+
 /** Exact 5-value coarse status enum permitted on the Workspace status lane. */
 export const WORKSPACE_RUN_STATES = ["working", "waiting", "error", "ready", "offline"] as const;
 export type RunState = (typeof WORKSPACE_RUN_STATES)[number];

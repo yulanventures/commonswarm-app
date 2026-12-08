@@ -92,6 +92,7 @@ export const ALLOWED_DIAGNOSTIC_READ_RESOURCES: ReadonlySet<string> = new Set([
   "account_agents",
   "my_owner_control_keys",
   "my_host_devices",
+  "my_agent_thread_bindings",
   "home_overview",
   "agent_removal_scope",
   "decision_queue",

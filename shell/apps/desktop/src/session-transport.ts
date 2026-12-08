@@ -41,12 +41,15 @@ import {
   type RelayWebSocketLike,
 } from "../../../packages/session-client/src/relay-client.ts";
 import {
+  DESKTOP_MAIN_AUTH_SENTINEL,
   isInboundPolicy,
   MAX_FIRST_AUTH_FRAME_BYTES,
   MAX_LOGICAL_CHUNK_BYTES,
   MAX_RAW_BYTES_PER_BASE64_CHUNK,
   MAX_WS_FRAME_BYTES,
+  RELAY_CLOSE_AUTH_FAILED,
   RELAY_CLOSE_FENCED,
+  RELAY_CLOSE_FORBIDDEN,
   RELAY_CLOSE_NORMAL,
   RELAY_PROTOCOL,
 } from "../../../packages/session-client/src/types.ts";
@@ -104,6 +107,12 @@ export type DesktopRemoteWebSocketFactory = (
   },
 ) => RelayWebSocketLike;
 
+export type DesktopRelayTicketMinter = (
+  pinned: PinnedAccountContext,
+  request: DesktopSessionOpenRequest,
+  signal?: AbortSignal,
+) => Promise<string>;
+
 export interface DesktopSessionTransportOptions {
   readonly config: PublicShellConfig;
   readonly allowInsecureLoopbackForTests?: boolean;
@@ -111,6 +120,12 @@ export interface DesktopSessionTransportOptions {
   readonly localBrokerSocketPathResolver?: () => string | null;
   readonly installationKeys?: InstallationControlKeys;
   readonly getEmbeddedOwnerToken?: (owner: string, device: string, generation: number) => string | null;
+  /**
+   * Optional main-process `relay-auth` ticket minter. When configured, Electron main mints and
+   * injects short-lived relay tickets strictly inside main for remote WebSocket auth/reauth and
+   * refuses renderer-supplied raw tickets.
+   */
+  readonly mintRelayTicket?: DesktopRelayTicketMinter;
   /**
    * Optional explicitly pinned non-root Host Broker service UID (e.g. `_cs_broker` UID on
    * hardened 3-UID macOS/Linux hosts). When omitted, reads `CS_HOST_BROKER_UID` /
@@ -810,12 +825,14 @@ export class DesktopSessionTransportManager {
   private readonly localBrokerConnectTimeoutMs: number;
   private readonly maxConcurrentSessions: number;
   private readonly remoteWebSocketFactory: DesktopRemoteWebSocketFactory;
+  private readonly mintRelayTicket: DesktopRelayTicketMinter | null;
   private readonly useBearerAuthHeaderOnUpgrade: boolean;
   private readonly enableRelayE2eeV2: boolean;
   private readonly onSessionEvent: ((event: DesktopSessionEvent) => void) | null;
   private readonly nowMs: () => number;
 
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly pendingOpenAborts = new Set<AbortController>();
   private pendingSessionOpens = 0;
 
   constructor(options: DesktopSessionTransportOptions) {
@@ -834,6 +851,7 @@ export class DesktopSessionTransportManager {
     this.localBrokerConnectTimeoutMs = options.localBrokerConnectTimeoutMs ?? DEFAULT_LOCAL_BROKER_TIMEOUT_MS;
     this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_SESSIONS);
     this.remoteWebSocketFactory = options.remoteWebSocketFactory ?? defaultMainWebSocketFactory;
+    this.mintRelayTicket = options.mintRelayTicket ?? null;
     this.useBearerAuthHeaderOnUpgrade = options.useBearerAuthHeaderOnUpgrade === true;
     this.enableRelayE2eeV2 = options.enableRelayE2eeV2 === true;
     this.onSessionEvent = options.onSessionEvent ?? null;
@@ -938,6 +956,64 @@ export class DesktopSessionTransportManager {
         throw new DesktopIpcSecurityError("stale_context", "Pinned account context changed before opening relay socket.");
       }
 
+      let initialMintedTicket: string | undefined;
+      if (this.mintRelayTicket) {
+        if (request.lane === "workspace_status") {
+          if (
+            typeof request.workspaceId !== "string" ||
+            !UUID_RE.test(request.workspaceId) ||
+            !pinned.workspaceId ||
+            request.workspaceId.toLowerCase() !== pinned.workspaceId.toLowerCase()
+          ) {
+            throw new DesktopIpcSecurityError(
+              "invalid_payload",
+              "Workspace status relay session requires the active workspace.",
+              400,
+            );
+          }
+        } else {
+          const hasValidBinding =
+            typeof request.bindingId === "string" &&
+            request.bindingId !== "-" &&
+            UUID_RE.test(request.bindingId);
+          const hasValidDevice = typeof request.deviceId === "string" && UUID_RE.test(request.deviceId);
+          if (!hasValidBinding && !hasValidDevice) {
+            throw new DesktopIpcSecurityError(
+              "invalid_payload",
+              "Owner relay session requires a valid bindingId or deviceId.",
+              400,
+            );
+          }
+        }
+        const openAbort = new AbortController();
+        this.pendingOpenAborts.add(openAbort);
+        try {
+          const minted = await this.mintRelayTicket(pinned, request, openAbort.signal);
+          if (openAbort.signal.aborted || !pinned.isCurrent(expectedWorkspaceId)) {
+            throw new DesktopIpcSecurityError(
+              "stale_context",
+              "Pinned account context changed while minting relay ticket.",
+              409,
+            );
+          }
+          if (
+            typeof minted !== "string" ||
+            minted.length === 0 ||
+            minted === DESKTOP_MAIN_AUTH_SENTINEL ||
+            Buffer.byteLength(minted, "utf8") > MAX_FIRST_AUTH_FRAME_BYTES - 128
+          ) {
+            throw new DesktopIpcSecurityError(
+              "auth_failed",
+              "Main process did not receive a valid relay ticket.",
+              502,
+            );
+          }
+          initialMintedTicket = minted;
+        } finally {
+          this.pendingOpenAborts.delete(openAbort);
+        }
+      }
+
       // 2. Remote Cloud Relay native main-process WebSocket (omits browser `app://` Origin!).
       const remoteSession = this.createRemoteRelaySession(
         sessionId,
@@ -945,6 +1021,7 @@ export class DesktopSessionTransportManager {
         expectedWorkspaceId,
         request,
         validatedRelayUrl,
+        initialMintedTicket,
       );
       this.sessions.set(sessionId, remoteSession);
       return { sessionId, transportKind: "relay" };
@@ -987,6 +1064,11 @@ export class DesktopSessionTransportManager {
   }
 
   closeAll(reason = "context_reset"): void {
+    const aborts = [...this.pendingOpenAborts];
+    this.pendingOpenAborts.clear();
+    for (const controller of aborts) {
+      controller.abort();
+    }
     const all = [...this.sessions.values()];
     this.sessions.clear();
     for (const session of all) {
@@ -1664,9 +1746,13 @@ export class DesktopSessionTransportManager {
     expectedWorkspaceId: string | null | undefined,
     request: DesktopSessionOpenRequest,
     relayUrl: string,
+    initialMintedTicket?: string,
   ): ManagedSession {
     let ws: RelayWebSocketLike | null = null;
     let deferredOpenEmitted = false;
+    let pendingInitialTicket: string | null = initialMintedTicket ?? null;
+    let reauthInFlight = false;
+    const sessionAbort = new AbortController();
     const queuedBeforeOpen: string[] = [];
 
     const attachSocket = (socket: RelayWebSocketLike, sendInitialAuthFrame?: string) => {
@@ -1763,6 +1849,143 @@ export class DesktopSessionTransportManager {
           managed.close(RELAY_CLOSE_NORMAL, "stale_context", true);
           return;
         }
+        const sendOrQueue = (payload: string) => {
+          if (!ws) {
+            throw new DesktopIpcSecurityError("transport_closed", "Remote relay WebSocket is not open.");
+          }
+          if (ws.readyState === 0) {
+            if (queuedBeforeOpen.length >= MAX_QUEUED_PRE_OPEN_FRAMES) {
+              throw new DesktopIpcSecurityError(
+                "backpressure_exceeded",
+                "Too many frames queued before desktop relay socket opened.",
+              );
+            }
+            queuedBeforeOpen.push(payload);
+            return;
+          }
+          ws.send(payload);
+        };
+
+        if (this.mintRelayTicket) {
+          if (validatedFrame.type === "auth") {
+            if (validatedFrame.ticket !== DESKTOP_MAIN_AUTH_SENTINEL) {
+              throw new DesktopIpcSecurityError(
+                "forbidden_session_frame",
+                "Desktop relay sessions must use main-process authentication.",
+                403,
+              );
+            }
+            const realTicket = pendingInitialTicket;
+            pendingInitialTicket = null;
+            if (!realTicket) {
+              throw new DesktopIpcSecurityError(
+                "auth_failed",
+                "Relay ticket is unavailable or already consumed.",
+                401,
+              );
+            }
+            if (this.useBearerAuthHeaderOnUpgrade && ws === null) {
+              const socket = this.remoteWebSocketFactory(relayUrl, {
+                headers: Object.freeze({ Authorization: `Bearer ${realTicket}` }),
+              });
+              attachSocket(socket);
+              return;
+            }
+            const authJson = JSON.stringify({
+              type: "auth",
+              protocol: RELAY_PROTOCOL,
+              ticket: realTicket,
+            });
+            if (Buffer.byteLength(authJson, "utf8") > MAX_FIRST_AUTH_FRAME_BYTES) {
+              throw new DesktopIpcSecurityError("frame_too_large", "First-frame auth exceeds 4 KiB ceiling.");
+            }
+            sendOrQueue(authJson);
+            return;
+          }
+
+          if (validatedFrame.type === "reauth") {
+            if (validatedFrame.ticket !== DESKTOP_MAIN_AUTH_SENTINEL) {
+              throw new DesktopIpcSecurityError(
+                "forbidden_session_frame",
+                "Desktop relay sessions must use main-process authentication.",
+                403,
+              );
+            }
+            if (!ws) {
+              throw new DesktopIpcSecurityError("transport_closed", "Remote relay WebSocket is not open.");
+            }
+            if (reauthInFlight) {
+              throw new DesktopIpcSecurityError(
+                "reauth_in_progress",
+                "Relay re-authentication is already in progress.",
+                409,
+              );
+            }
+            reauthInFlight = true;
+            try {
+              const freshTicket = await this.mintRelayTicket(pinned, request, sessionAbort.signal);
+              if (sessionAbort.signal.aborted || managed.closed) {
+                return;
+              }
+              if (!this.isSessionContextCurrent(managed)) {
+                managed.close(RELAY_CLOSE_NORMAL, "stale_context", true);
+                return;
+              }
+              if (
+                typeof freshTicket !== "string" ||
+                freshTicket.length === 0 ||
+                freshTicket === DESKTOP_MAIN_AUTH_SENTINEL
+              ) {
+                throw new DesktopIpcSecurityError(
+                  "auth_failed",
+                  "Main process did not receive a valid relay ticket.",
+                  502,
+                );
+              }
+              const reauthJson = JSON.stringify({
+                type: "reauth",
+                ticket: freshTicket,
+              });
+              if (Buffer.byteLength(reauthJson, "utf8") > MAX_WS_FRAME_BYTES) {
+                throw new DesktopIpcSecurityError("frame_too_large", "Reauth frame exceeds 64 KiB cap.");
+              }
+              if (!ws) {
+                throw new DesktopIpcSecurityError("transport_closed", "Remote relay WebSocket closed during reauth.");
+              }
+              sendOrQueue(reauthJson);
+              return;
+            } catch (err) {
+              const status = (err as { status?: number } | null)?.status;
+              const code = (err as { code?: string } | null)?.code;
+              if (
+                !managed.closed &&
+                (status === 401 ||
+                  status === 403 ||
+                  status === 404 ||
+                  code === "unauthenticated" ||
+                  code === "forbidden" ||
+                  code === "not_found")
+              ) {
+                managed.close(
+                  status === 403 || code === "forbidden" ? RELAY_CLOSE_FORBIDDEN : RELAY_CLOSE_AUTH_FAILED,
+                  code ?? "auth_failed",
+                  true,
+                );
+              }
+              throw err;
+            } finally {
+              reauthInFlight = false;
+            }
+          }
+          if (pendingInitialTicket !== null) {
+            throw new DesktopIpcSecurityError(
+              "invalid_session_frame",
+              "First frame must be cs-relay-v1 auth.",
+              400,
+            );
+          }
+        }
+
         if (this.useBearerAuthHeaderOnUpgrade && ws === null) {
           if (validatedFrame.type !== "auth" || typeof validatedFrame.ticket !== "string") {
             throw new DesktopIpcSecurityError("invalid_session_frame", "First frame must be cs-relay-v1 auth.");
@@ -1773,21 +1996,13 @@ export class DesktopSessionTransportManager {
           attachSocket(socket);
           return;
         }
-        if (!ws) {
-          throw new DesktopIpcSecurityError("transport_closed", "Remote relay WebSocket is not open.");
-        }
-        if (ws.readyState === 0) {
-          if (queuedBeforeOpen.length >= MAX_QUEUED_PRE_OPEN_FRAMES) {
-            throw new DesktopIpcSecurityError("backpressure_exceeded", "Too many frames queued before desktop relay socket opened.");
-          }
-          queuedBeforeOpen.push(rawJson);
-          return;
-        }
-        ws.send(rawJson);
+        sendOrQueue(rawJson);
       },
       close: (code, reason, emitCloseEvent) => {
         if (managed.closed) return;
         managed.closed = true;
+        pendingInitialTicket = null;
+        sessionAbort.abort();
         this.sessions.delete(sessionId);
         const socket = ws;
         ws = null;

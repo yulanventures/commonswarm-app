@@ -70,21 +70,103 @@ export async function fetchOwnerHostDirectoryResult(
   }
 }
 
-/** Desktop credentials live in Electron main. Discover the host over the owner socket. */
+function isGenericHostDisplayLabel(label: string | null | undefined): boolean {
+  const normalized = (label ?? "").trim().toLowerCase();
+  return normalized.length === 0 || normalized === "this mac" || normalized === "local host" || normalized === "localhost";
+}
+
+/**
+ * Desktop credentials live in Electron main. When main-process cloud reads are available, fetch
+ * the full owner host directory (`my_host_devices` + `my_agent_thread_bindings`) through the
+ * authenticated main transport and overlay live local host capabilities (falling back to local
+ * owner-socket discovery only when cloud reads fail transiently).
+ */
 export async function fetchDesktopLocalDirectory(
   params: FetchOwnerHostDirectoryParams,
   store: ControlKeyStore,
+  desktop: DesktopSessionBridgeLike | null = detectDesktopSessionBridge(),
 ): Promise<OwnerHostDirectoryFetchResult> {
-  const bridge = detectDesktopSessionBridge();
   const { pinned } = params;
-  const workspace = pinned.workspaceId;
+  const workspace = params.expectedWorkspaceId === undefined ? pinned.workspaceId : params.expectedWorkspaceId;
   const current = () => !params.signal?.aborted && pinned.isCurrent(workspace);
-  if (!workspace || !current()) return { kind: "stale_context" };
+  if (!workspace || workspace !== pinned.workspaceId || !current()) return { kind: "stale_context" };
+
+  if (params.readOwnerDirectoryRpc) {
+    const cloud = await fetchCloudDirectory({
+      ...params,
+      expectedWorkspaceId: workspace,
+    });
+    if (!current()) return { kind: "stale_context" };
+    if (cloud.kind === "stale_context" || cloud.kind === "unauthenticated" || cloud.kind === "unsupported") {
+      return cloud;
+    }
+
+    let localResult: OwnerHostDirectoryFetchResult | null = null;
+    if (desktop?.discoverLocalHost) {
+      try {
+        const pins = await store.listPinnedHosts(resolveControlKeyScope(params.apiUrl, pinned.userId));
+        if (!current()) return { kind: "stale_context" };
+        if (pins.length > 0) {
+          localResult = await discoverDirectory(desktop, pinned, workspace, pins, current);
+          if (!current()) return { kind: "stale_context" };
+        }
+      } catch {
+        if (!current()) return { kind: "stale_context" };
+      }
+    }
+
+    if (cloud.kind === "transient_error") {
+      return localResult ?? cloud;
+    }
+
+    if (localResult?.kind === "stale_context") {
+      return { kind: "stale_context" };
+    }
+    const localDevice = localResult?.kind === "ok" ? localResult.directory.devices[0] ?? null : null;
+    if (!localDevice) {
+      return cloud;
+    }
+
+    const localIdLower = localDevice.deviceId.toLowerCase();
+    const localProviders = Array.isArray(localDevice.capabilities?.providers)
+      ? localDevice.capabilities.providers
+      : null;
+    const localLabelDistinct = !isGenericHostDisplayLabel(localDevice.label);
+    let overlaid = false;
+    const mergedDevices = cloud.directory.devices.map((device) => {
+      if (device.deviceId.toLowerCase() !== localIdLower) return device;
+      overlaid = true;
+      const nextLabel = isGenericHostDisplayLabel(device.label) && localLabelDistinct
+        ? localDevice.label
+        : device.label;
+      const nextCapabilities = localProviders
+        ? Object.freeze({ ...(device.capabilities ?? {}), providers: localProviders })
+        : device.capabilities;
+      return Object.freeze({
+        ...device,
+        label: nextLabel,
+        ...(nextCapabilities ? { capabilities: nextCapabilities } : {}),
+      });
+    });
+
+    if (!overlaid) {
+      return cloud;
+    }
+    return {
+      kind: "ok",
+      directory: Object.freeze({
+        devices: Object.freeze(mergedDevices),
+        bindings: cloud.directory.bindings,
+        hostFingerprints: cloud.directory.hostFingerprints,
+      }),
+    };
+  }
+
   try {
     const pins = await store.listPinnedHosts(resolveControlKeyScope(params.apiUrl, pinned.userId));
     if (!current()) return { kind: "stale_context" };
-    if (pins.length && bridge) {
-      const result = await discoverDirectory(bridge, pinned, workspace, pins, current);
+    if (pins.length && desktop) {
+      const result = await discoverDirectory(desktop, pinned, workspace, pins, current);
       if (result) return result;
     }
     return { kind: "ok", directory: { devices: [], bindings: [], hostFingerprints: {} } };
@@ -118,6 +200,10 @@ async function discoverDirectory(
     identityPubEd25519 === host.identityPubEd25519);
   if (!pin) return null;
 
+  const discoveredLabel = typeof host.label === "string" && host.label.trim().length > 0
+    ? host.label.trim()
+    : "This Mac";
+
   return {
     kind: "ok",
     directory: {
@@ -125,7 +211,7 @@ async function discoverDirectory(
         deviceId: host.deviceId,
         deviceGeneration: host.deviceGeneration,
         ownerUserId: pinned.userId,
-        label: "This Mac",
+        label: discoveredLabel,
         ...(host.providers ? { capabilities: { providers: host.providers } } : {}),
         identityPubEd25519: host.identityPubEd25519,
         // Older pins have no attestation. The session client's E2EE verification

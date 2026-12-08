@@ -74,6 +74,8 @@ export interface OwnerSessionRegistryOptions {
   readonly getAccessToken: (pinned: PinnedAccountContext) => Promise<string>;
   readonly controlKeyStore?: ControlKeyStore;
   readonly installationKey?: OwnerControlKeyMetadata | null;
+  readonly localDeviceId?: string | null;
+  readonly mainProcessAuth?: boolean;
   readonly signer?: OwnerControlKeySigner;
   readonly cryptoProvider?: SessionCryptoProvider;
   readonly fetchFn?: typeof globalThis.fetch;
@@ -138,6 +140,7 @@ export class OwnerSessionRegistry {
 
   private readonly options: OwnerSessionRegistryOptions;
   private readonly signer: HostDeviceShellStoreOptions["signer"];
+  private readonly localDeviceIdLower: string | null;
   private readonly controlKeyStore: ControlKeyStore;
   private readonly maxActiveSockets: number;
   private readonly reauthJitterMs: number;
@@ -166,6 +169,9 @@ export class OwnerSessionRegistry {
     this.options = options;
     this.signer = options.installationKey === undefined ? options.signer :
       options.installationKey && { keyId: options.installationKey.keyId, signInDesktop: true };
+    this.localDeviceIdLower = typeof options.localDeviceId === "string" && options.localDeviceId.trim().length > 0
+      ? options.localDeviceId.trim().toLowerCase()
+      : null;
     this.controlKeyStore = options.controlKeyStore ?? createBrowserControlKeyStore();
     this.maxActiveSockets = Math.max(1, options.maxActiveSockets ?? DEFAULT_MAX_ACTIVE_OWNER_SOCKETS);
     this.reauthJitterMs = Math.max(0, options.reauthJitterMs ?? DEFAULT_OWNER_REAUTH_JITTER_MS);
@@ -520,11 +526,12 @@ export class OwnerSessionRegistry {
     const scope = resolveControlKeyScope(this.options.apiUrl, this.options.pinned.userId);
     let nextLocalKey: OwnerControlKeyMetadata | null = null;
     try {
+      const storedKey = (await this.controlKeyStore.getControlKey(scope))?.metadata ?? null;
       nextLocalKey = this.options.installationKey === undefined
-        ? (await this.controlKeyStore.getControlKey(scope))?.metadata ?? null
-        : this.options.installationKey;
+        ? storedKey
+        : this.options.installationKey ?? storedKey;
     } catch {
-      nextLocalKey = null;
+      nextLocalKey = this.options.installationKey ?? null;
     }
     if (this.disposed || !this.options.pinned.isCurrent(this.workspaceId)) return;
 
@@ -729,10 +736,21 @@ export class OwnerSessionRegistry {
     void this.refreshLocalSecurityState(activeDevices);
   }
 
+  private signerForDevice(deviceId: string): HostDeviceShellStoreOptions["signer"] {
+    if (this.options.installationKey !== undefined) {
+      if (this.localDeviceIdLower && deviceId.trim().toLowerCase() === this.localDeviceIdLower) {
+        return this.signer;
+      }
+      return this.options.signer;
+    }
+    return this.signer;
+  }
+
   private createHostShellStore(
     device: HostDeviceDescriptor,
     initialThreadId?: string | null,
   ): HostDeviceShellStore {
+    const deviceSigner = this.signerForDevice(device.deviceId);
     const shellOptions: HostDeviceShellStoreOptions = {
       ...(this.options.prepareProvider ? { prepareProvider: this.options.prepareProvider } : {}),
       apiUrl: this.options.apiUrl,
@@ -745,10 +763,11 @@ export class OwnerSessionRegistry {
       ...(initialThreadId !== undefined ? { initialThreadId } : {}),
       getAccessToken: this.options.getAccessToken,
       controlKeyStore: this.controlKeyStore,
-      ...(this.signer !== undefined ? { signer: this.signer } : {}),
+      ...(deviceSigner !== undefined ? { signer: deviceSigner } : {}),
       ...(this.options.cryptoProvider ? { cryptoProvider: this.options.cryptoProvider } : {}),
       ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {}),
       ...(this.options.webSocketFactory ? { webSocketFactory: this.options.webSocketFactory } : {}),
+      ...(this.options.mainProcessAuth ? { mainProcessAuth: true } : {}),
       ...(this.options.allowInsecureLoopbackForTests ? { allowInsecureLoopbackForTests: true } : {}),
       reauthJitterMs: this.reauthJitterMs,
       ...(this.options.random ? { random: this.options.random } : {}),
@@ -761,6 +780,7 @@ export class OwnerSessionRegistry {
     binding: AgentThreadBindingDescriptor,
     device: HostDeviceDescriptor | null,
   ): AgentThreadStore {
+    const deviceSigner = this.signerForDevice(device?.deviceId ?? binding.deviceId);
     const storeOptions: AgentThreadStoreOptions = {
       negotiateNativeComposer: true,
       apiUrl: this.options.apiUrl,
@@ -772,10 +792,11 @@ export class OwnerSessionRegistry {
       device,
       getAccessToken: this.options.getAccessToken,
       controlKeyStore: this.controlKeyStore,
-      ...(this.signer !== undefined ? { signer: this.signer } : {}),
+      ...(deviceSigner !== undefined ? { signer: deviceSigner } : {}),
       ...(this.options.cryptoProvider ? { cryptoProvider: this.options.cryptoProvider } : {}),
       ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {}),
       ...(this.options.webSocketFactory ? { webSocketFactory: this.options.webSocketFactory } : {}),
+      ...(this.options.mainProcessAuth ? { mainProcessAuth: true } : {}),
       ...(this.options.allowInsecureLoopbackForTests ? { allowInsecureLoopbackForTests: true } : {}),
       reauthJitterMs: this.reauthJitterMs,
       ...(this.options.random ? { random: this.options.random } : {}),

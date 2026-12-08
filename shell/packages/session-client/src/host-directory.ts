@@ -215,12 +215,21 @@ export type OwnerHostDirectoryFetchResult =
   | { readonly kind: "transient_error"; readonly status?: number; readonly message: string }
   | { readonly kind: "stale_context" };
 
+export type OwnerDirectoryRpcName = "my_host_devices" | "my_agent_thread_bindings";
+
+export type OwnerDirectoryRpcReader = (
+  rpcName: OwnerDirectoryRpcName,
+  pinned: PinnedAccountContext,
+  signal?: AbortSignal,
+) => Promise<Record<string, unknown>>;
+
 export interface FetchOwnerHostDirectoryParams {
   readonly apiUrl: string;
   readonly anonKey: string;
   readonly pinned: PinnedAccountContext;
   readonly expectedWorkspaceId?: string | null;
   readonly getAccessToken: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
+  readonly readOwnerDirectoryRpc?: OwnerDirectoryRpcReader;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly cryptoProvider?: SessionCryptoProvider;
   readonly signal?: AbortSignal;
@@ -304,6 +313,56 @@ async function callSwarmReadRpc(params: {
   }
 }
 
+async function callSwarmReadViaReader(params: {
+  readonly rpcName: OwnerDirectoryRpcName;
+  readonly pinned: PinnedAccountContext;
+  readonly expectedWorkspaceId?: string | null;
+  readonly readOwnerDirectoryRpc: OwnerDirectoryRpcReader;
+  readonly signal?: AbortSignal;
+}): Promise<RpcCallResult | { readonly kind: "stale_context" }> {
+  try {
+    const parsed = await params.readOwnerDirectoryRpc(params.rpcName, params.pinned, params.signal);
+    if (!params.pinned.isCurrent(params.expectedWorkspaceId)) {
+      return { kind: "stale_context" };
+    }
+    if (!isRecord(parsed)) {
+      return {
+        kind: "transient_error",
+        message: `Directory RPC ${params.rpcName} returned a non-object JSON payload.`,
+      };
+    }
+    return { kind: "ok", data: parsed };
+  } catch (err) {
+    if (!params.pinned.isCurrent(params.expectedWorkspaceId)) {
+      return { kind: "stale_context" };
+    }
+    const status = (err as { httpStatus?: number; status?: number } | null)?.httpStatus ??
+      (err as { status?: number } | null)?.status;
+    const code = (err as { code?: string } | null)?.code;
+    const message = err instanceof Error ? err.message : `Directory RPC ${params.rpcName} failed.`;
+    if (status === 409 || code === "stale_context") {
+      return { kind: "stale_context" };
+    }
+    if (
+      status === 401 ||
+      status === 403 ||
+      code === "unauthenticated" ||
+      code === "auth_required" ||
+      code === "auth_expired"
+    ) {
+      return { kind: "unauthenticated", status: status ?? 401, message };
+    }
+    if (status === 404) {
+      return { kind: "unsupported", status: 404, message };
+    }
+    return {
+      kind: "transient_error",
+      ...(status !== undefined ? { status } : {}),
+      message,
+    };
+  }
+}
+
 /**
  * Fetch the owner's enrolled host devices and agent thread bindings with structured error
  * classification (`ok`, `unauthenticated`, `unsupported`, `transient_error`, `stale_context`).
@@ -317,6 +376,7 @@ export async function fetchOwnerHostDirectoryResult(
     pinned,
     expectedWorkspaceId,
     getAccessToken,
+    readOwnerDirectoryRpc,
     fetchFn = (input, init) => globalThis.fetch(input, init),
     cryptoProvider = webCryptoSessionProvider,
     signal,
@@ -326,50 +386,76 @@ export async function fetchOwnerHostDirectoryResult(
     return { kind: "stale_context" };
   }
 
-  let accessToken: string;
-  try {
-    accessToken = await getAccessToken(pinned, signal);
-  } catch (err) {
+  let devicesRes: RpcCallResult | { readonly kind: "stale_context" };
+  let bindingsRes: RpcCallResult | { readonly kind: "stale_context" };
+
+  if (readOwnerDirectoryRpc) {
+    [devicesRes, bindingsRes] = await Promise.all([
+      callSwarmReadViaReader({
+        rpcName: "my_host_devices",
+        pinned,
+        expectedWorkspaceId,
+        readOwnerDirectoryRpc,
+        signal,
+      }),
+      callSwarmReadViaReader({
+        rpcName: "my_agent_thread_bindings",
+        pinned,
+        expectedWorkspaceId,
+        readOwnerDirectoryRpc,
+        signal,
+      }),
+    ]);
+  } else {
+    let accessToken: string;
+    try {
+      accessToken = await getAccessToken(pinned, signal);
+    } catch (err) {
+      if (!pinned.isCurrent(expectedWorkspaceId)) {
+        return { kind: "stale_context" };
+      }
+      const status = (err as { httpStatus?: number; status?: number } | null)?.httpStatus ??
+        (err as { status?: number } | null)?.status;
+      const code = (err as { code?: string } | null)?.code;
+      const message = err instanceof Error ? err.message : "Failed to resolve access token.";
+      if (status === 401 || status === 403 || code === "unauthenticated" || code === "auth_required") {
+        return { kind: "unauthenticated", ...(status !== undefined ? { status } : {}), message };
+      }
+      return { kind: "transient_error", ...(status !== undefined ? { status } : {}), message };
+    }
+
     if (!pinned.isCurrent(expectedWorkspaceId)) {
       return { kind: "stale_context" };
     }
-    const status = (err as { httpStatus?: number; status?: number } | null)?.httpStatus ??
-      (err as { status?: number } | null)?.status;
-    const code = (err as { code?: string } | null)?.code;
-    const message = err instanceof Error ? err.message : "Failed to resolve access token.";
-    if (status === 401 || status === 403 || code === "unauthenticated" || code === "auth_required") {
-      return { kind: "unauthenticated", ...(status !== undefined ? { status } : {}), message };
+    if (!accessToken || accessToken.trim().length === 0) {
+      return { kind: "unauthenticated", status: 401, message: "Missing access token for host directory." };
     }
-    return { kind: "transient_error", ...(status !== undefined ? { status } : {}), message };
+
+    [devicesRes, bindingsRes] = await Promise.all([
+      callSwarmReadRpc({
+        apiUrl,
+        anonKey,
+        rpcName: "my_host_devices",
+        accessToken,
+        fetchFn,
+        signal,
+      }),
+      callSwarmReadRpc({
+        apiUrl,
+        anonKey,
+        rpcName: "my_agent_thread_bindings",
+        accessToken,
+        fetchFn,
+        signal,
+      }),
+    ]);
   }
 
   if (!pinned.isCurrent(expectedWorkspaceId)) {
     return { kind: "stale_context" };
   }
-  if (!accessToken || accessToken.trim().length === 0) {
-    return { kind: "unauthenticated", status: 401, message: "Missing access token for host directory." };
-  }
 
-  const [devicesRes, bindingsRes] = await Promise.all([
-    callSwarmReadRpc({
-      apiUrl,
-      anonKey,
-      rpcName: "my_host_devices",
-      accessToken,
-      fetchFn,
-      signal,
-    }),
-    callSwarmReadRpc({
-      apiUrl,
-      anonKey,
-      rpcName: "my_agent_thread_bindings",
-      accessToken,
-      fetchFn,
-      signal,
-    }),
-  ]);
-
-  if (!pinned.isCurrent(expectedWorkspaceId)) {
+  if (devicesRes.kind === "stale_context" || bindingsRes.kind === "stale_context") {
     return { kind: "stale_context" };
   }
 

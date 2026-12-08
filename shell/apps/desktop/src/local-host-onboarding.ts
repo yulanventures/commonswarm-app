@@ -23,6 +23,7 @@
  *   only and NEVER executes or spawns arbitrary user binaries.
  */
 import { deriveDefaultRelayUrl, repairLegacyRelayUrl } from "./embedded-relay.js";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   accessSync,
@@ -849,6 +850,182 @@ export interface SetupEmbeddedLocalHostResult {
   readonly status: DesktopLocalHostStatus;
 }
 
+const GENERIC_HOST_LABELS = new Set([
+  "",
+  "this mac",
+  "local host",
+  "localhost",
+  "mac",
+  "mac.lan",
+  "mac.local",
+]);
+
+let cachedMacComputerName: string | null | undefined;
+
+/** Sanitize a host computer label: strip control chars, collapse whitespace, cap at 80 chars. */
+export function sanitizeHostLabel(
+  raw: string | null | undefined,
+  options?: { readonly stripDomainSuffix?: boolean },
+): string {
+  if (typeof raw !== "string") return "";
+  let cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (options?.stripDomainSuffix) {
+    cleaned = cleaned.replace(/\.(?:local|lan|localdomain|home\.arpa)$/iu, "").trim();
+  }
+  return cleaned.slice(0, 80).trim();
+}
+
+export function isGenericHostLabel(label: string | null | undefined): boolean {
+  const normalized = sanitizeHostLabel(label, { stripDomainSuffix: true }).toLowerCase();
+  return GENERIC_HOST_LABELS.has(normalized);
+}
+
+function readSystemMacComputerName(): string | null {
+  if (cachedMacComputerName !== undefined) {
+    return cachedMacComputerName;
+  }
+  try {
+    const out = execFileSync("/usr/sbin/scutil", ["--get", "ComputerName"], {
+      encoding: "utf8",
+      timeout: 1_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const sanitized = sanitizeHostLabel(out);
+    cachedMacComputerName = sanitized.length > 0 ? sanitized : null;
+  } catch {
+    cachedMacComputerName = null;
+  }
+  return cachedMacComputerName;
+}
+
+/**
+ * Resolve a distinct, human-friendly default computer name (macOS ComputerName -> sanitized
+ * hostname -> "This Mac" fallback) so two Macs on the same account do not collide.
+ */
+export function readDefaultComputerName(options?: {
+  readonly platform?: NodeJS.Platform;
+  readonly readMacComputerName?: () => string | null;
+  readonly getHostname?: () => string;
+}): string {
+  const platform = options?.platform ?? process.platform;
+  if (platform === "darwin") {
+    const macName = sanitizeHostLabel(
+      options?.readMacComputerName ? options.readMacComputerName() : readSystemMacComputerName(),
+    );
+    if (macName && !isGenericHostLabel(macName)) {
+      return macName;
+    }
+  }
+  let rawHost = "";
+  try {
+    rawHost = options?.getHostname ? options.getHostname() : hostname();
+  } catch {
+    rawHost = "";
+  }
+  const hostLabel = sanitizeHostLabel(rawHost, { stripDomainSuffix: true });
+  if (hostLabel && !isGenericHostLabel(hostLabel)) {
+    return hostLabel;
+  }
+  return "This Mac";
+}
+
+/**
+ * Choose the host enrollment label: honor explicit custom labels and existing non-generic labels,
+ * upgrading blank or generic placeholders ("This Mac", "Local host") to a distinct computer name.
+ */
+export function resolveDistinctHostLabel(input: {
+  readonly requestedLabel?: string | null;
+  readonly existingLabel?: string | null;
+  readonly computerName?: string | null;
+  readonly hostName?: string | null;
+}): string {
+  const requested = sanitizeHostLabel(input.requestedLabel);
+  if (requested && !isGenericHostLabel(requested)) {
+    return requested;
+  }
+  const existing = sanitizeHostLabel(input.existingLabel);
+  if (existing && !isGenericHostLabel(existing)) {
+    return existing;
+  }
+  const computer = sanitizeHostLabel(input.computerName);
+  if (computer && !isGenericHostLabel(computer)) {
+    return computer;
+  }
+  const host = sanitizeHostLabel(input.hostName, { stripDomainSuffix: true });
+  if (host && !isGenericHostLabel(host)) {
+    return host;
+  }
+  return "This Mac";
+}
+
+export interface SyncGenericHostLabelOptions {
+  readonly stateDir: string;
+  readonly userId: string;
+  readonly appVersion: string;
+  readonly transport: Pick<OnboardingCommandPort, "command">;
+  readonly assertCurrent: () => void;
+  readonly resolveComputerName?: () => string;
+  readonly nowMs?: () => number;
+}
+
+/**
+ * Idempotently upgrades an existing local host enrollment whose label is a generic placeholder
+ * ("This Mac" / "Local host") to this machine's distinct computer name in both cloud and local
+ * `host_enrollment.json` without rotating `device_id`, `device_generation`, or identity/SAS pins.
+ */
+export async function syncGenericEmbeddedHostLabelIfNeeded(
+  options: SyncGenericHostLabelOptions,
+): Promise<{ readonly updated: boolean; readonly label: string | null }> {
+  options.assertCurrent();
+  const paths = ensureHostStateDir(options.stateDir);
+  const existingEnrollment = readHostEnrollmentFile(paths);
+  const identity = readHostIdentityFile(paths);
+  if (!existingEnrollment || !identity) {
+    return { updated: false, label: existingEnrollment?.label ?? null };
+  }
+  if (existingEnrollment.owner_user_id.toLowerCase() !== options.userId.toLowerCase()) {
+    return { updated: false, label: existingEnrollment.label };
+  }
+  if (existingEnrollment.device_id.toLowerCase() !== identity.deviceId.toLowerCase()) {
+    return { updated: false, label: existingEnrollment.label };
+  }
+  if (!isGenericHostLabel(existingEnrollment.label)) {
+    return { updated: false, label: existingEnrollment.label };
+  }
+  const nextLabel = sanitizeHostLabel(
+    options.resolveComputerName ? options.resolveComputerName() : readDefaultComputerName(),
+  );
+  if (!nextLabel || isGenericHostLabel(nextLabel)) {
+    return { updated: false, label: existingEnrollment.label };
+  }
+  options.assertCurrent();
+  await options.transport.command({
+    commandId: randomUUID(),
+    workspaceId: "account",
+    scope: "account",
+    command: {
+      kind: "enroll_host_device",
+      device_id: identity.deviceId,
+      label: nextLabel,
+      device_generation: identity.deviceGeneration,
+      identity_pubkey_ed25519: identity.identityPubEd25519,
+      secret_box_pubkey_x25519: identity.secretBoxPubX25519,
+      secret_box_pubkey_sig: identity.secretBoxPubSig,
+      engine_version: options.appVersion || existingEnrollment.engine_version,
+    },
+  });
+  options.assertCurrent();
+  writeHostEnrollmentFile(paths, {
+    ...existingEnrollment,
+    label: nextLabel,
+    updated_at: new Date((options.nowMs ?? (() => Date.now()))()).toISOString(),
+  });
+  return { updated: true, label: nextLabel };
+}
+
 /**
  * Enroll this Mac as a user-scoped Host Device, start the bundled engine + broker,
  * and cross-verify cloud identity against the live local `owner.sock`.
@@ -879,8 +1056,11 @@ export async function setupEmbeddedLocalHost(
   }
   const existingHostState = hasExistingHostIdentityOrEnrollment(paths);
   const pairingExisting = Boolean(existingEnrollment && options.pairDesktop);
-  const label = ((pairingExisting ? existingEnrollment?.label : options.label?.trim()) ||
-    existingEnrollment?.label || hostname() || "This Mac").slice(0, 80);
+  const label = resolveDistinctHostLabel({
+    requestedLabel: pairingExisting ? undefined : options.label,
+    existingLabel: existingEnrollment?.label,
+    computerName: readDefaultComputerName(),
+  });
 
   // Existing hosts must keep their persisted policy.json (never synthesize defaults on missing policy).
   // Only an explicit fresh enrollment defaults a missing policy.json to Auto.

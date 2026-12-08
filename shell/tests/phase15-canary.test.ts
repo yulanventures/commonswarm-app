@@ -1672,6 +1672,10 @@ test("P0-5: DesktopSessionTransportManager routes remote hosts via main without 
       subscribeWorkspaceSignals: async () => ({ unsubscribe() {} }),
     },
     localBrokerSocketPath: ownerSockPath,
+    relayAuthFetchFn: makeOwnerTicketFetch({
+      device_id: "30000000-0000-4000-8000-000000000099",
+      binding_id: "40000000-0000-4000-8000-000000000099",
+    }),
     remoteSessionWebSocketFactory: (url, opts) => {
       remoteDialedUrls.push({ url, headers: opts.headers });
       if (cloudRelayOffline) {
@@ -1831,8 +1835,10 @@ test("P0-5: DesktopSessionTransportManager routes remote hosts via main without 
     binding: makeBinding({ bindingId: REMOTE_BINDING, deviceId: REMOTE_DEVICE }),
     device: makeDevice(REMOTE_DEVICE),
     controlKeyStore: keyStore,
-    getAccessToken: async () => "desk-jwt",
-    fetchFn: makeOwnerTicketFetch({ device_id: REMOTE_DEVICE, binding_id: REMOTE_BINDING }),
+    getAccessToken: async () => {
+      throw new Error("Renderer must not request access tokens on Desktop remote relay.");
+    },
+    mainProcessAuth: true,
     webSocketFactory: wsFactory,
     reauthIntervalMs: 0,
     autoReconnect: false,

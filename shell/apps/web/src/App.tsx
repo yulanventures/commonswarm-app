@@ -508,12 +508,13 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     const allowInsecureLoopbackForTests = Boolean((import.meta.env as Record<string, unknown>).DEV);
     const getAccessToken = (ctx: typeof pinned) => runtime.accounts.getValidAccessToken(ctx);
 
-    const nextBeaconStore = runtime.desktopAuth ? null : new WorkspaceStatusBeaconStore({
+    const nextBeaconStore = new WorkspaceStatusBeaconStore({
       apiUrl: config.apiUrl,
       anonKey: config.anonKey,
       workspaceId,
       pinned,
       getAccessToken,
+      ...(runtime.desktopAuth ? { mainProcessAuth: true } : {}),
       ...(runtime.sessionWebSocketFactory ? { webSocketFactory: runtime.sessionWebSocketFactory } : {}),
       allowInsecureLoopbackForTests,
     });
@@ -530,6 +531,8 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         },
       } : {}),
       ...(embeddedInstallation ? { installationKey: installationKey ?? null } : {}),
+      ...(embeddedDeviceId ? { localDeviceId: embeddedDeviceId } : {}),
+      ...(runtime.desktopAuth ? { mainProcessAuth: true } : {}),
       apiUrl: config.apiUrl,
       anonKey: config.anonKey,
       workspaceId,
@@ -582,6 +585,12 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         pinned,
         expectedWorkspaceId: workspaceId,
         getAccessToken: (ctx, signal) => runtime.accounts.getValidAccessToken(ctx, { signal }),
+        ...(runtime.desktopAuth
+          ? {
+              readOwnerDirectoryRpc: (rpcName, ctx, signal) =>
+                runtime.connection.read<Record<string, unknown>>(ctx, { resource: rpcName }, signal),
+            }
+          : {}),
         signal: abortController.signal,
       }).then((result) => {
         if (

@@ -176,6 +176,7 @@ export interface HostDeviceShellStoreOptions {
   readonly requireSecretReplyV2?: boolean;
   readonly fetchFn?: typeof globalThis.fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
+  readonly mainProcessAuth?: boolean;
   readonly allowInsecureLoopbackForTests?: boolean;
   readonly authTimeoutMs?: number;
   readonly reauthIntervalMs?: number;
@@ -425,6 +426,7 @@ export class HostDeviceShellStore {
       getAccessToken: options.getAccessToken,
       fetchFn: options.fetchFn,
       webSocketFactory: options.webSocketFactory,
+      mainProcessAuth: options.mainProcessAuth,
       cryptoProvider: this.cryptoProvider,
       allowInsecureLoopbackForTests: options.allowInsecureLoopbackForTests,
       authTimeoutMs: options.authTimeoutMs,

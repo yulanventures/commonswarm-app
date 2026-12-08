@@ -1875,9 +1875,16 @@ export class WorkspaceController {
             item.uploaded = true;
           } else if (putRes.status === 413) {
             throw new ChatSendRefusedError(`${item.name} is larger than the 25 MB file limit.`);
+          } else if (putRes.status === 409) {
+            // A retry PUT can legitimately return 409 "already exists" if an earlier response was lost;
+            // proceed to post_signal which authoritatively verifies stored bytes and SHA-256.
+          } else {
+            const statusSuffix =
+              Number.isFinite(putRes.status) && putRes.status > 0 ? ` (HTTP ${putRes.status})` : "";
+            throw new ChatSendRefusedError(
+              `Could not upload ${item.name}${statusSuffix}. Retry uploading before posting.`,
+            );
           }
-          // A retry PUT can legitimately return "already exists" if an earlier response was lost;
-          // proceed to post_signal which authoritatively verifies stored bytes and SHA-256.
         }
         if (!item.sha256) {
           const buffer = await item.file.arrayBuffer();

@@ -32,6 +32,7 @@ import {
   DEFAULT_REAUTH_INTERVAL_MS,
   DEFAULT_RECONNECT_BASE_MS,
   DEFAULT_RECONNECT_MAX_MS,
+  DESKTOP_MAIN_AUTH_SENTINEL,
   MAX_DM_IMAGE_BYTES,
   MAX_FIRST_AUTH_FRAME_BYTES,
   MAX_INBOUND_REASSEMBLY_BYTES,
@@ -201,6 +202,11 @@ export interface RelaySessionClientOptions {
   readonly webSocketFactory?: RelayWebSocketFactory;
   readonly localBrokerTarget?: LocalBrokerDirectTarget;
   readonly preferLocalDirect?: boolean;
+  /**
+   * When true, Electron main mints and injects `relay-auth` tickets strictly inside the main
+   * process so zero Supabase access tokens or relay tickets ever cross IPC into the renderer.
+   */
+  readonly mainProcessAuth?: boolean;
   readonly cryptoProvider?: SessionCryptoProvider;
   readonly allowInsecureLoopbackForTests?: boolean;
   readonly authTimeoutMs?: number;
@@ -547,6 +553,7 @@ export class RelaySessionClient {
   private readonly webSocketFactory: RelayWebSocketFactory;
   private readonly localBrokerTarget: LocalBrokerDirectTarget | null;
   private readonly preferLocalDirect: boolean;
+  private readonly mainProcessAuth: boolean;
   private readonly cryptoProvider: SessionCryptoProvider;
   private readonly authTimeoutMs: number;
   private readonly reauthIntervalMs: number;
@@ -642,6 +649,7 @@ export class RelaySessionClient {
       : null;
     this.preferLocalDirect =
       options.preferLocalDirect ?? this.webSocketFactory.supportsLocalBrokerDirect === true;
+    this.mainProcessAuth = options.mainProcessAuth === true;
     this.cryptoProvider = options.cryptoProvider ?? webCryptoSessionProvider;
     this.authTimeoutMs = options.authTimeoutMs ?? UNAUTH_HANDSHAKE_TIMEOUT_MS;
     this.reauthIntervalMs = options.reauthIntervalMs ?? DEFAULT_REAUTH_INTERVAL_MS;
@@ -1140,7 +1148,29 @@ export class RelaySessionClient {
       }
     }
 
-    const ticketResponse = await this.mintRelayTicket();
+    const ticketResponse: RelayTicketResponse = this.mainProcessAuth
+      ? this.target.lane === "owner"
+        ? {
+            ticket: DESKTOP_MAIN_AUTH_SENTINEL,
+            role: "viewer",
+            lane: "owner",
+            device_id: this.localBrokerTarget?.deviceId ?? this.target.deviceId ?? "",
+            device_generation: this.localBrokerTarget?.deviceGeneration ?? 1,
+            binding_id: this.localBrokerTarget?.bindingId ?? this.target.bindingId ?? "-",
+            binding_epoch: this.localBrokerTarget?.bindingEpoch ?? (this.target.bindingId ? 1 : 0),
+            control_key_epoch: 1,
+            expires_at: new Date(this.nowMs() + 60_000).toISOString(),
+            ttl_seconds: 60,
+          }
+        : {
+            ticket: DESKTOP_MAIN_AUTH_SENTINEL,
+            role: "viewer",
+            lane: "workspace_status",
+            workspace_id: this.target.workspaceId.toLowerCase(),
+            expires_at: new Date(this.nowMs() + 60_000).toISOString(),
+            ttl_seconds: 60,
+          }
+      : await this.mintRelayTicket();
     this.assertContextCurrent();
     this.activeTicket = ticketResponse;
 
@@ -1391,6 +1421,21 @@ export class RelaySessionClient {
       ws.send(reauthFrame);
       this.scheduleReauth();
       return refreshedLocal;
+    }
+    if (this.mainProcessAuth && this.activeTicket) {
+      const refreshedMainAuth: RelayTicketResponse = {
+        ...this.activeTicket,
+        ticket: DESKTOP_MAIN_AUTH_SENTINEL,
+        expires_at: new Date(this.nowMs() + 60_000).toISOString(),
+      };
+      const reauthFrame = JSON.stringify({
+        type: "reauth",
+        ticket: DESKTOP_MAIN_AUTH_SENTINEL,
+      });
+      this.activeTicket = refreshedMainAuth;
+      ws.send(reauthFrame);
+      this.scheduleReauth();
+      return refreshedMainAuth;
     }
     let freshTicket: RelayTicketResponse;
     try {
