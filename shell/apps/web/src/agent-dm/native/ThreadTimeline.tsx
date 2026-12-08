@@ -13,13 +13,14 @@ import {
   WorkLogDetails,
   WorkLogList,
 } from "../../kit/index.ts";
-import { ChevronDown, ChevronRight, FileDiff, Terminal, Wrench } from "lucide-react";
+import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, FileDiff, Image as ImageIcon, Info, Terminal, Wrench } from "lucide-react";
 import type {
   OrchestrationV2ThreadProjection as Projection,
   OrchestrationV2TurnItem as Item,
 } from "../../../../../packages/upstream-orchestration/src/index.ts";
 import { createOrchestrationV2TurnItemVisibility } from "../../../../../packages/upstream-orchestration/src/index.ts";
 import { restoreSnapshotBodies } from "../../../../../packages/upstream-orchestration/src/generated/shared/orchestrationV2DedupedBodies.ts";
+import { classifyNativeTimelineItem, type NativeTimelineTone } from "./timeline-item-status.ts";
 
 type RenderText = (text: string) => ReactNode;
 
@@ -67,28 +68,50 @@ function MessageRow(
   );
 }
 
-export function ToolRow({ label, detail, icon, trailing, live }: {
+function formatAttachmentBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function toneStatusClass(tone: NativeTimelineTone): string {
+  if (tone === "error") return "text-danger font-medium";
+  if (tone === "warning") return "text-needs-you font-medium";
+  return "text-muted-foreground";
+}
+
+function toneIcon(tone: NativeTimelineTone, isNotice = false): ReactNode {
+  if (tone === "error") return <AlertCircle size={14} className="text-danger" aria-hidden="true" />;
+  if (tone === "warning") return <AlertTriangle size={14} className="text-needs-you" aria-hidden="true" />;
+  if (isNotice) return <Info size={14} aria-hidden="true" />;
+  return <Wrench size={14} aria-hidden="true" />;
+}
+
+export function ToolRow({ label, detail, icon, trailing, live, tone }: {
   label: string;
   detail?: ReactNode;
   icon?: ReactNode;
   trailing?: ReactNode;
   live?: boolean;
+  tone?: NativeTimelineTone;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <WorkLogBlock>
       <WorkLogList>
-        <WorkLogButton
-          label={label}
-          icon={icon ?? <Wrench size={14} />}
-          disabled={!detail}
-          aria-expanded={detail ? open : undefined}
-          onClick={() => setOpen((value) => !value)}
-          trailing={
-            <>{trailing}{detail && (open ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}</>
-          }
-        />
-        {open && detail && <WorkLogDetails followLive={live}>{detail}</WorkLogDetails>}
+        <div data-timeline-item-tone={tone ?? "neutral"}>
+          <WorkLogButton
+            label={label}
+            icon={icon ?? <Wrench size={14} />}
+            disabled={!detail}
+            aria-expanded={detail ? open : undefined}
+            onClick={() => setOpen((value) => !value)}
+            trailing={
+              <>{trailing}{detail && (open ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}</>
+            }
+          />
+          {open && detail && <WorkLogDetails followLive={live}>{detail}</WorkLogDetails>}
+        </div>
       </WorkLogList>
     </WorkLogBlock>
   );
@@ -113,12 +136,13 @@ export function ToolOutput({ id, read }: { id: string; read: ReadOutput }) {
 }
 
 function NativeItem(
-  { item, renderText, openDiff, cwd, readOutput }: {
+  { item, renderText, openDiff, cwd, readOutput, onOpenConnectors }: {
     item: Item;
     renderText: RenderText;
     openDiff: () => void;
     cwd?: string;
     readOutput: ReadOutput;
+    onOpenConnectors?: (() => void) | null;
   },
 ) {
   switch (item.type) {
@@ -165,11 +189,14 @@ function NativeItem(
       );
     case "reasoning":
       return <ToolRow label="Reasoning" detail={renderText(item.text)} live={item.streaming} />;
-    case "dynamic_tool":
+    case "dynamic_tool": {
+      const toolTone: NativeTimelineTone = item.status === "failed" ? "error" : "neutral";
       return (
         <ToolRow
           label={item.toolName ?? "Tool"}
-          trailing={<small>{item.status}</small>}
+          tone={toolTone}
+          icon={toolTone === "error" ? toneIcon("error") : undefined}
+          trailing={<small className={toneStatusClass(toolTone)}>{item.status === "failed" ? "Failed" : item.status}</small>}
           detail={item.output == null
             ? <ToolOutput id={item.id} read={readOutput} />
             : (
@@ -177,22 +204,66 @@ function NativeItem(
             )}
         />
       );
-    default:
+    }
+    case "system_notice":
+    case "error":
+    case "notification":
+    default: {
+      const classified = classifyNativeTimelineItem(item);
+      const isNoticeType = item.type === "system_notice" || item.type === "notification";
+      const hasDetail = Boolean(classified.detailText || classified.helperNote);
       return (
         <ToolRow
-          label={item.title ?? item.type.replaceAll("_", " ")}
-          trailing={<small>{item.status}</small>}
+          label={classified.label}
+          tone={classified.tone}
+          icon={toneIcon(classified.tone, isNoticeType)}
+          trailing={classified.statusLabel ? (
+            <small
+              data-slot="timeline-status-badge"
+              data-tone={classified.tone}
+              className={toneStatusClass(classified.tone)}
+            >
+              {classified.statusLabel}
+            </small>
+          ) : undefined}
+          detail={hasDetail ? (
+            <div className="space-y-2 text-xs">
+              {classified.detailText ? <pre className="whitespace-pre-wrap">{classified.detailText}</pre> : null}
+              {classified.helperNote ? (
+                <p className="text-muted-foreground" data-slot="timeline-helper-note">
+                  {classified.helperNote}
+                </p>
+              ) : null}
+              {classified.isMcpStartupFailure ? (
+                onOpenConnectors ? (
+                  <Button
+                    size="xs"
+                    tone="quiet"
+                    type="button"
+                    data-open-connectors=""
+                    onClick={onOpenConnectors}
+                  >
+                    Open Connectors
+                  </Button>
+                ) : (
+                  <p className="text-muted-foreground">Check MCP servers in Settings -&gt; Connectors.</p>
+                )
+              ) : null}
+            </div>
+          ) : undefined}
         />
       );
+    }
   }
 }
 
-export function ThreadTimeline({ projection, agent, renderText, openDiff, readOutput }: {
+export function ThreadTimeline({ projection, agent, renderText, openDiff, readOutput, onOpenConnectors }: {
   projection: Projection;
   readOutput: ReadOutput;
   agent: string;
   renderText: RenderText;
   openDiff: (ordinal?: number) => void;
+  onOpenConnectors?: (() => void) | null;
 }) {
   const restored = useMemo(() => restoreSnapshotBodies(projection), [projection]);
   const ordinals = new Map(restored.runs.map((run) => [run.id, run.ordinal]));
@@ -212,9 +283,25 @@ export function ThreadTimeline({ projection, agent, renderText, openDiff, readOu
         if (item.type === "user_message" || item.type === "assistant_message") {
           const user = item.type === "user_message";
           const text = item.text || messages.get(item.messageId)?.text || "";
+          const attachments = item.attachments ?? [];
           return (
             <MessageRow key={item.id} text={text} user={user} author={user ? "You" : agent}>
-              {renderText(text)}
+              {text ? renderText(text) : null}
+              {attachments.length > 0 ? (
+                <div className="mt-1.5 flex flex-wrap gap-1.5" data-slot="native-message-attachments">
+                  {attachments.map((att) => (
+                    <span
+                      key={att.id}
+                      data-slot="native-message-attachment-chip"
+                      className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/60 px-2 py-0.5 text-xs text-foreground"
+                    >
+                      <ImageIcon size={12} aria-hidden="true" />
+                      <span className="truncate max-w-48">{att.name}</span>
+                      <span className="text-muted-foreground">{formatAttachmentBytes(att.sizeBytes)}</span>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
             </MessageRow>
           );
         }
@@ -226,6 +313,7 @@ export function ThreadTimeline({ projection, agent, renderText, openDiff, readOu
             readOutput={readOutput}
             cwd={cwd}
             openDiff={() => openDiff(item.runId ? ordinals.get(item.runId) : undefined)}
+            onOpenConnectors={onOpenConnectors}
           />
         );
       })}

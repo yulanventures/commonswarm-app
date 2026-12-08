@@ -125,7 +125,7 @@ async function discoverDirectory(
         deviceId: host.deviceId,
         deviceGeneration: host.deviceGeneration,
         ownerUserId: pinned.userId,
-        label: "Local host",
+        label: "This Mac",
         ...(host.providers ? { capabilities: { providers: host.providers } } : {}),
         identityPubEd25519: host.identityPubEd25519,
         // Older pins have no attestation. The session client's E2EE verification

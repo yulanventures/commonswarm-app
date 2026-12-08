@@ -772,7 +772,10 @@ export function SettingsView({
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="text-sm font-medium text-foreground">
-                        {localDevice ? sanitizeDisplayText(localDevice.label) : "This Mac"}
+                        {(() => {
+                          const raw = localDevice ? sanitizeDisplayText(localDevice.label) : "";
+                          return !raw || raw.toLowerCase() === "local host" ? "This Mac" : raw;
+                        })()}
                       </div>
                       <div className="text-xs text-muted-foreground" data-settings-this-mac-detail="">
                         {thisMacPresence?.detail ?? (thisMacPresence ? thisMacPresence.label : "Connected")}
@@ -814,7 +817,7 @@ export function SettingsView({
                   className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                 >
                   <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="text-sm font-medium text-foreground">Local host</div>
+                    <div className="text-sm font-medium text-foreground">This Mac</div>
                     <div className="text-xs text-muted-foreground">Not set up yet</div>
                   </div>
                   <Button

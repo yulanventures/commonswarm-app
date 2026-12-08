@@ -797,9 +797,11 @@ export function sanitizeIpcError(error: unknown): SanitizedIpcError {
       ? (error as { code: string }).code
       : error instanceof Error && error.name === "CloudAuthExpiredError"
         ? "auth_expired"
-        : isTimeout
-          ? "request_timeout"
-          : "ipc_error";
+        : error instanceof Error && error.name === "StaleContextError"
+          ? "stale_context"
+          : isTimeout
+            ? "request_timeout"
+            : "ipc_error";
   const rawStatus =
     error && typeof error === "object" && "status" in error
       ? (error as { status?: unknown }).status

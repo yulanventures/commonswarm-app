@@ -1098,6 +1098,13 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     sectionKeepsOverviewLive(state.section) && !overviewFailed && isOverviewFresh(matchingOverview, statusNow)
       ? matchingOverview
       : null;
+  const activeRosterPrincipalIds = useMemo(
+    () =>
+      !state.listsLoaded || didNotLoad("roster")
+        ? null
+        : new Set(state.roster.map((agent) => agent.principalId.trim().toLowerCase())),
+    [state.listsLoaded, state.roster, state.failedReads],
+  );
   const ownerRunStates = useMemo(() => {
     const byPrincipal = new Map<string, AgentThreadStoreState["runState"]>();
     const ownerId = state.activeAccount?.userId.toLowerCase();
@@ -1106,29 +1113,38 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       const shell = store.getSnapshot();
       if (shell.device.ownerUserId.toLowerCase() !== ownerId || !shell.connected || !shell.hostOnline || !shell.shellSnapshot) continue;
       for (const thread of shell.threads) {
-        if (thread.boundPrincipalId) byPrincipal.set(thread.boundPrincipalId.toLowerCase(), thread.runState);
+        const key = thread.boundPrincipalId?.toLowerCase();
+        if (key && (!activeRosterPrincipalIds || activeRosterPrincipalIds.has(key))) {
+          byPrincipal.set(key, thread.runState);
+        }
       }
     }
     for (const store of sessionRegistry.getAllStores()) {
       const snapshot = store.getSnapshot();
-      if (snapshot.mode === "live_owner" && snapshot.connected && snapshot.hostOnline &&
-          snapshot.binding?.ownerUserId.toLowerCase() === ownerId) {
-        byPrincipal.set(snapshot.binding.principalId.toLowerCase(), snapshot.runState);
+      const key = snapshot.binding?.principalId.toLowerCase();
+      if (key && snapshot.mode === "live_owner" && snapshot.connected && snapshot.hostOnline &&
+          snapshot.binding?.ownerUserId.toLowerCase() === ownerId &&
+          (!activeRosterPrincipalIds || activeRosterPrincipalIds.has(key))) {
+        byPrincipal.set(key, snapshot.runState);
       }
     }
     return byPrincipal;
-  }, [sessionRegistry, registrySnapshot, state.activeWorkspaceId, state.activeAccount?.userId]);
+  }, [sessionRegistry, registrySnapshot, state.activeWorkspaceId, state.activeAccount?.userId, activeRosterPrincipalIds]);
   const agentStatusFor = useCallback(
-    (principalId: string) =>
-      resolveAgentStatusForWorkspace({
+    (principalId: string) => {
+      if (activeRosterPrincipalIds && !activeRosterPrincipalIds.has(principalId.trim().toLowerCase())) {
+        return null;
+      }
+      return resolveAgentStatusForWorkspace({
         workspaceId: state.activeWorkspaceId,
         liveOverview,
         beaconStore,
         principalId,
         nowMs: statusNow,
         ownerRunState: ownerRunStates.get(principalId.toLowerCase()),
-      }),
-    [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow, ownerRunStates],
+      });
+    },
+    [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow, ownerRunStates, activeRosterPrincipalIds],
   );
 
   // Keep OwnerSessionRegistry strictly synced with the active workspace's authoritative roster
@@ -2689,6 +2705,10 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                 }
                 hasLocalControlKey={hasLocalControlKey}
                 onOpenPairing={openHostPairing}
+                onOpenConnectors={() => {
+                  setScopedDirectAgentId(null);
+                  runtime.controller.setSection("settings");
+                }}
                 brainTopics={workspaceBaseBrainTopics}
                 onOpenBrainTopic={openBrainTopicFromOutsideChannel}
                 requestedHostThreadId={
@@ -2763,7 +2783,28 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             onRenameAgent={(id, name) => runtime.controller.renameAgent(id, name)}
             onReload={() => runtime.controller.refreshPeople()}
             workspaceName={state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null}
-            onBeginRemoval={(id) => runtime.controller.beginAgentRemoval(id)}
+            onBeginRemoval={(id) => {
+              const question = runtime.controller.beginAgentRemoval(id);
+              const targetRegistry = sessionRegistry;
+              const initiatingContextKey = activeContextKeyRef.current;
+              const targetLower = id.trim().toLowerCase();
+              return {
+                ...question,
+                remove: async (scope) => {
+                  await question.remove(scope);
+                  if (!question.isCurrent()) return;
+                  setOverlayState((current) =>
+                    current.contextKey === initiatingContextKey &&
+                    current.directAgentId?.trim().toLowerCase() === targetLower
+                      ? { ...current, directAgentId: null }
+                      : current,
+                  );
+                  targetRegistry?.evictPrincipal(id);
+                  void refreshHostDirectoryRef.current?.();
+                  void refreshOwnedWorkspaceCounts();
+                },
+              };
+            }}
             localHost={localHostStatus}
             onConnectLocalHost={sessionRegistry ? () => void openLocalAgent() : undefined}
             localProjects={projectActions}

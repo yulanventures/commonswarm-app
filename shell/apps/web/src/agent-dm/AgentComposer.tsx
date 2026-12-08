@@ -67,7 +67,11 @@ export interface AgentComposerProps {
   readonly onClearDraft?: (destinationKey: string) => void;
   readonly onSendTurn: (
     text: string,
-    opts?: { readonly attachments?: readonly string[]; readonly runtimeMode?: RuntimeMode },
+    opts?: {
+      readonly attachments?: readonly string[];
+      readonly stagedImages?: readonly StagedOwnerDmImage[];
+      readonly runtimeMode?: RuntimeMode;
+    },
   ) => Promise<void>;
   readonly onSteerTurn: (text: string) => Promise<void>;
   readonly onInterruptTurn: () => Promise<void>;
@@ -340,7 +344,9 @@ export function AgentComposer({
       } else {
         await onSendTurn(text, {
           runtimeMode: catalog.activeRuntimeMode,
-          ...(attachmentIds.length > 0 ? { attachments: attachmentIds } : {}),
+          ...(attachmentIds.length > 0
+            ? { attachments: attachmentIds, stagedImages: [...stagedImages] }
+            : {}),
         });
       }
       clearDraftForDestination(submitDestKey);

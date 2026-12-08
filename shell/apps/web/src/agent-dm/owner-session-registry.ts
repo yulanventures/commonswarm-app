@@ -571,6 +571,45 @@ export class OwnerSessionRegistry {
   }
 
   /**
+   * Immediately evict a removed agent's bindings and dispose its live `AgentThreadStore`
+   * instances before the next cloud host-directory round trip completes, so sidebar status
+   * and Agents views drop stale "Connected to host" state on the same tick.
+   */
+  evictPrincipal(principalId: string): void {
+    if (this.disposed) return;
+    const key = principalId.trim().toLowerCase();
+    if (!key) return;
+    let changed = this.rosterPrincipalIds.delete(key);
+    const nextBindings = this.bindings.filter((b) => b.principalId.trim().toLowerCase() !== key);
+    if (nextBindings.length !== this.bindings.length) {
+      changed = true;
+      const keptBindingIds = new Set(nextBindings.map((b) => b.bindingId.toLowerCase()));
+      for (const [id, entry] of [...this.stores.entries()]) {
+        if (!keptBindingIds.has(id)) {
+          entry.unsub();
+          entry.store.dispose();
+          this.stores.delete(id);
+        }
+      }
+      this.bindings = Object.freeze(nextBindings);
+    }
+    if (this.lastDirectory) {
+      const prunedDirBindings = this.lastDirectory.bindings.filter(
+        (b) => b.principalId.trim().toLowerCase() !== key,
+      );
+      if (prunedDirBindings.length !== this.lastDirectory.bindings.length) {
+        this.lastDirectory = {
+          ...this.lastDirectory,
+          bindings: prunedDirBindings,
+        };
+      }
+    }
+    if (changed) {
+      this.emit();
+    }
+  }
+
+  /**
    * Reconcile the owner's host devices and active workspace bindings, disposing stores for revoked
    * or removed bindings and creating/updating stores for live workspace bindings.
    */

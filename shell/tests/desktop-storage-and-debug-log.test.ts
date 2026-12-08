@@ -124,6 +124,7 @@ class TestGoTrueAuth implements GoTrueAuthPort {
 async function createAuthenticatedDesktopHarness(
   t: test.TestContext,
   transport: EnvironmentTransportPort,
+  options?: { readonly now?: () => number },
 ) {
   const dataDir = mkdtempSync(join(tmpdir(), "cs-desktop-storage-"));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
@@ -146,6 +147,7 @@ async function createAuthenticatedDesktopHarness(
     disableAutoUpdate: true,
     goTrue: new TestGoTrueAuth(),
     transport,
+    ...(options?.now ? { now: options.now } : {}),
     onStateChanged: (snap) => {
       for (const l of stateListeners) l(snap);
     },
@@ -372,19 +374,29 @@ test("Desktop IPC uploadStorageBytes & downloadStorageBytes work end-to-end for 
   assert.equal(downloaded.url, undefined, "Desktop download must never expose signed storage URL to renderer");
   assert.equal(await downloaded.blob.text(), "hello desktop files");
 
-  // 3. DesktopIpcTransportAdapter also supports uploadStorageBytes & downloadStorageBytes directly
+  // 3. DesktopIpcTransportAdapter supports uploadStorageBytes & downloadStorageBytes via issued desktop storage grants
   const ipcAdapter = new DesktopIpcTransportAdapter(preload);
   const pinned = desktopAccounts.pinContext()!;
+  const issuedUpload = await ipcAdapter.command<{ upload_path: string }>(pinned, {
+    commandId: "77777777-7777-4777-8777-777777777771",
+    workspaceId: WS_ID,
+    command: { kind: "file_version_create" },
+  });
   const directPut = await ipcAdapter.uploadStorageBytes(pinned, {
     workspaceId: WS_ID,
-    uploadPath: uploadPathFile,
+    uploadPath: issuedUpload.upload_path,
     contentType: "text/plain",
     body: new Blob(["direct-ipc-put"], { type: "text/plain" }),
   });
   assert.deepEqual(directPut, { ok: true, status: 200 });
+  const issuedDownload = await ipcAdapter.command<{ download_path: string }>(pinned, {
+    commandId: "77777777-7777-4777-8777-777777777772",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
   const directGet = await ipcAdapter.downloadStorageBytes(pinned, {
     workspaceId: WS_ID,
-    downloadPath: downloadPathFile,
+    downloadPath: issuedDownload.download_path,
     maxBytes: 1024,
   });
   assert.equal(await directGet.text(), "direct-ipc-put");
@@ -1136,4 +1148,550 @@ test("Debug log ring buffer uses strict trusted templates (zero JSON credentials
   const advPanelIdx = settingsSrc.indexOf("data-settings-advanced-panel");
   const copyBtnIdx = settingsSrc.indexOf("data-settings-copy-debug-log");
   assert.ok(advPanelIdx > 0 && copyBtnIdx > advPanelIdx, "Copy debug log in Settings must live inside the collapsed Advanced panel");
+});
+
+test("Desktop storage grants preserve real 3-part HS256 JWT signed URLs for upload, preview, and download while keeping JWTs out of IPC", async (t) => {
+  const WS_B = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const realUploadJwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1cmwiOiJzd2FybS1maWxlcy9maWxlLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwNzIwMH0.UploadSig0123456789_-abcdef";
+  const realChatJwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1cmwiOiJzd2FybS1maWxlcy9zdGFnZWQvY2hhdC0xIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDcyMDB9.ChatSig0123456789_-abcdef";
+  const realDownloadJwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1cmwiOiJzd2FybS1maWxlcy9maWxlLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMDYwMH0.DownloadSig0123456789_-abcdef";
+
+  const uploadPathFile = `/storage/v1/object/upload/sign/swarm-files/files/file-1?token=${realUploadJwt}`;
+  const uploadPathChat = `/storage/v1/object/upload/sign/swarm-files/staged/chat-1?token=${realChatJwt}`;
+  const downloadPathFile = `/storage/v1/object/sign/swarm-files/files/file-1?token=${realDownloadJwt}`;
+
+  let nowMs = 1_700_000_000_000;
+  const uploadedObjects = new Map<string, { contentType: string; bytes: Uint8Array }>();
+  const seenUploadPaths: string[] = [];
+  const seenDownloadPaths: string[] = [];
+
+  const mockCloudTransport: EnvironmentTransportPort = {
+    getCapabilities: () => ({
+      supportsCloudWorkspaces: true,
+      supportsRealtimeSignals: true,
+      supportsLocalWorktrees: false,
+      supportsInlineDiffs: false,
+      supportsTerminal: false,
+      supportsAcpProviders: false,
+    }),
+    connect: async () => {},
+    disconnect: async () => {},
+    read: async <T,>(_pinned: PinnedAccountContext, req: { readonly resource: string }): Promise<T> => {
+      if (req.resource === "workspaces") {
+        return {
+          workspaces: [
+            { workspace_id: WS_ID, name: "Home", slug: "home" },
+            { workspace_id: WS_B, name: "Other", slug: "other" },
+          ],
+        } as T;
+      }
+      if (req.resource === "conversations") {
+        return {
+          conversations: [
+            {
+              conversation_id: CH_ID,
+              kind: "public_channel",
+              channel_id: CH_ID,
+              slug: "engineering",
+              joined: true,
+              archived_at: null,
+              unread_count: 0,
+              members: [],
+            },
+          ],
+        } as T;
+      }
+      if (req.resource === "channels") {
+        return {
+          channels: [
+            {
+              channel_id: CH_ID,
+              slug: "engineering",
+              visibility: "public",
+              created_by_kind: "user",
+              created_by_principal: USER_ID,
+              archived_at: null,
+            },
+          ],
+        } as T;
+      }
+      if (req.resource === "channel_members") return { members: [] } as T;
+      if (req.resource === "conversation_history") return { messages: [], has_more: false } as T;
+      if (req.resource === "members") return { members: [] } as T;
+      if (req.resource === "roster") return { agents: [] } as T;
+      if (req.resource === "files") {
+        return {
+          files: [
+            {
+              file_id: FILE_ID,
+              workspace_id: WS_ID,
+              channel_id: null,
+              name: "preview.png",
+              content_type: "image/png",
+              size_bytes: 12,
+              current_version: 1,
+              committed_at: "2026-12-07T20:00:00Z",
+              created_at: "2026-12-07T20:00:00Z",
+            },
+          ],
+        } as T;
+      }
+      if (req.resource === "signals") return { signals: [] } as T;
+      if (req.resource === "decision_queue") {
+        return { queue: { workspace_id: WS_ID, generated_at: "2026-12-07T20:00:00Z", total: 0, truncated: false, asks: [] } } as T;
+      }
+      if (req.resource === "waiting_todos") return { queue: null } as T;
+      if (req.resource === "home_overview") return { workspaces: [] } as T;
+      return {} as T;
+    },
+    command: async <T,>(_pinned: PinnedAccountContext, req: { readonly command: Readonly<Record<string, unknown>> }): Promise<T> => {
+      const kind = req.command.kind;
+      if (kind === "attachment_stage_create") {
+        return {
+          status: "committed",
+          upload_id: req.command.upload_id,
+          upload_path: uploadPathChat,
+          upload_token: realChatJwt,
+        } as T;
+      }
+      if (kind === "post_signal") {
+        return {
+          status: "committed",
+          signal_id: "77777777-7777-4777-8777-777777777777",
+          seq: 1,
+          created_at: "2026-12-07T20:15:58Z",
+        } as T;
+      }
+      if (kind === "file_version_create") {
+        return {
+          status: "committed",
+          file_id: FILE_ID,
+          version_n: 1,
+          upload_path: uploadPathFile,
+          upload_token: realUploadJwt,
+        } as T;
+      }
+      if (kind === "file_version_commit") {
+        return { status: "committed", file_id: FILE_ID, version_n: 1 } as T;
+      }
+      if (kind === "file_download_url") {
+        return {
+          status: "committed",
+          download_path: downloadPathFile,
+          download_url_expires_in_seconds: 120,
+          content_warning: "Untrusted file bytes.",
+        } as T;
+      }
+      return { status: "committed" } as T;
+    },
+    uploadStorageBytes: async (_pinned: PinnedAccountContext, req: TransportStorageUploadRequest) => {
+      seenUploadPaths.push(req.uploadPath);
+      const token = new URL(req.uploadPath, "https://api.commonswarm.com").searchParams.get("token");
+      if (!token || token.includes("[redacted-jwt]") || token.split(".").length !== 3) {
+        return { ok: false, status: 400 };
+      }
+      const buf = new Uint8Array(await req.body.arrayBuffer());
+      uploadedObjects.set(req.uploadPath, { contentType: req.contentType, bytes: buf });
+      return { ok: true, status: 200 };
+    },
+    downloadStorageBytes: async (_pinned: PinnedAccountContext, req: TransportStorageDownloadRequest) => {
+      seenDownloadPaths.push(req.downloadPath);
+      const token = new URL(req.downloadPath, "https://api.commonswarm.com").searchParams.get("token");
+      if (!token || token.includes("[redacted-jwt]") || token.split(".").length !== 3) {
+        throw new Error("Storage download failed (HTTP 400).");
+      }
+      assert.equal(req.downloadPath, downloadPathFile);
+      const stored = uploadedObjects.get(uploadPathFile);
+      assert.ok(stored, "expected file to be uploaded before download");
+      return new Blob([new Uint8Array(stored.bytes)], { type: stored.contentType });
+    },
+    subscribeWorkspaceSignals: async () => ({ unsubscribe() {} }),
+  };
+
+  const { preload, desktopAccounts } = await createAuthenticatedDesktopHarness(t, mockCloudTransport, {
+    now: () => nowMs,
+  });
+
+  const syncedTransport = createSyncedDesktopTransport(preload, desktopAccounts);
+  const connection = new ShellConnectionManager({ transport: syncedTransport });
+  const controller = new WorkspaceController({
+    accounts: desktopAccounts.asShellAccountManager(),
+    connection,
+  });
+  t.after(() => controller.destroy());
+
+  await controller.selectWorkspace(WS_ID);
+  await controller.selectFeed({ kind: "channel", channelId: CH_ID });
+
+  // 1. Direct IPC check: command responses replace real JWT paths with opaque grants and strip upload_token.
+  const activeContext = {
+    loginId: desktopAccounts.getActiveAccount()!.loginId,
+    workspaceId: WS_ID,
+    viewGeneration: desktopAccounts.getViewGeneration(),
+  };
+  const uploadCmdRes = await preload.command({
+    context: activeContext,
+    commandId: "88888888-8888-4888-8888-888888888881",
+    workspaceId: WS_ID,
+    command: { kind: "file_version_create" },
+  });
+  assert.equal(uploadCmdRes.ok, true);
+  const uploadCmdJson = JSON.stringify(uploadCmdRes.data);
+  assert.equal(uploadCmdJson.includes(realUploadJwt), false, "raw upload JWT must never cross IPC");
+  assert.equal(uploadCmdJson.includes("[redacted-jwt]"), false, "upload grant handle must not be corrupted");
+  assert.equal(uploadCmdJson.includes("upload_token"), false, "upload_token must not cross IPC");
+  const uploadGrantHandle = (uploadCmdRes.data as { upload_path: string }).upload_path;
+  assert.match(uploadGrantHandle, /^\/storage\/v1\/desktop-grant\/upload\/[0-9a-f-]+$/i);
+
+  const downloadCmdRes = await preload.command({
+    context: activeContext,
+    commandId: "88888888-8888-4888-8888-888888888882",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
+  assert.equal(downloadCmdRes.ok, true);
+  const downloadCmdJson = JSON.stringify(downloadCmdRes.data);
+  assert.equal(downloadCmdJson.includes(realDownloadJwt), false, "raw download JWT must never cross IPC");
+  assert.equal(downloadCmdJson.includes("[redacted-jwt]"), false, "download grant handle must not be corrupted");
+  const downloadGrantHandle = (downloadCmdRes.data as { download_path: string }).download_path;
+  assert.match(downloadGrantHandle, /^\/storage\/v1\/desktop-grant\/download\/[0-9a-f-]+$/i);
+
+  // 2. End-to-end WorkspaceController upload, chat attachment, image preview, and download with real HS256 JWTs.
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 10, 20, 30, 40]);
+  const uploadResult = await controller.uploadWorkspaceFile(
+    new File([pngBytes], "preview.png", { type: "image/png" }),
+  );
+  assert.equal(uploadResult.status, "uploaded");
+  assert.equal(seenUploadPaths.at(-1), uploadPathFile);
+
+  const chatPrepared = prepareStagedAttachments(
+    [new File([pngBytes], "chat.png", { type: "image/png" })],
+    [],
+    () => "99999999-9999-4999-8999-999999999999",
+  );
+  const posted = await controller.postSignal({ body: "Check image", attachments: chatPrepared });
+  assert.equal(posted, true);
+  assert.equal(seenUploadPaths.at(-1), uploadPathChat);
+
+  const preview = await controller.loadAttachmentMedia({ fileId: FILE_ID, versionN: 1, purpose: "preview" });
+  assert.ok(preview.blob, "preview must return blob over Desktop IPC");
+  assert.deepEqual(new Uint8Array(await preview.blob.arrayBuffer()), pngBytes);
+  assert.equal(seenDownloadPaths.at(-1), downloadPathFile);
+
+  const download = await controller.loadAttachmentMedia({ fileId: FILE_ID, versionN: 1, purpose: "download" });
+  assert.ok(download.blob, "download must return blob over Desktop IPC");
+  assert.deepEqual(new Uint8Array(await download.blob.arrayBuffer()), pngBytes);
+
+  // 3. Grant security fencing: forged handle, wrong kind, cross-workspace, and expiry all fail closed with 403.
+  const networkCallsBeforeFencing = seenDownloadPaths.length + seenUploadPaths.length;
+
+  const forgedRes = await preload.downloadStorage({
+    context: activeContext,
+    workspaceId: WS_ID,
+    downloadPath: "/storage/v1/desktop-grant/download/00000000-0000-4000-8000-000000000000",
+  });
+  assert.equal(forgedRes.ok, false);
+  assert.equal(forgedRes.error?.code, "storage_grant_invalid");
+  assert.equal(forgedRes.error?.status, 403);
+
+  const wrongKindRes = await preload.downloadStorage({
+    context: activeContext,
+    workspaceId: WS_ID,
+    downloadPath: uploadGrantHandle,
+  });
+  assert.equal(wrongKindRes.ok, false);
+  assert.equal(wrongKindRes.error?.code, "storage_grant_invalid");
+  assert.equal(wrongKindRes.error?.status, 403);
+
+  const wrongKindUploadRes = await preload.uploadStorage({
+    context: activeContext,
+    workspaceId: WS_ID,
+    uploadPath: downloadGrantHandle,
+    contentType: "image/png",
+    bytes: pngBytes,
+  });
+  assert.equal(wrongKindUploadRes.ok, false);
+  assert.equal(wrongKindUploadRes.error?.code, "storage_grant_invalid");
+  assert.equal(wrongKindUploadRes.error?.status, 403);
+
+  // Cross-workspace reuse fails closed.
+  desktopAccounts.setActiveWorkspace(WS_B);
+  await desktopAccounts.waitForPendingSync();
+  const wsBContext = {
+    loginId: desktopAccounts.getActiveAccount()!.loginId,
+    workspaceId: WS_B,
+    viewGeneration: desktopAccounts.getViewGeneration(),
+  };
+  const crossWsRes = await preload.downloadStorage({
+    context: wsBContext,
+    workspaceId: WS_B,
+    downloadPath: downloadGrantHandle,
+  });
+  assert.equal(crossWsRes.ok, false);
+  assert.equal(crossWsRes.error?.code, "storage_grant_invalid");
+  assert.equal(crossWsRes.error?.status, 403);
+
+  // Switch back to WS_ID and advance clock past 120s TTL -> expired grant fails closed.
+  desktopAccounts.setActiveWorkspace(WS_ID);
+  await desktopAccounts.waitForPendingSync();
+  nowMs += 121_000;
+  const expiredRes = await preload.downloadStorage({
+    context: {
+      loginId: desktopAccounts.getActiveAccount()!.loginId,
+      workspaceId: WS_ID,
+      viewGeneration: desktopAccounts.getViewGeneration(),
+    },
+    workspaceId: WS_ID,
+    downloadPath: downloadGrantHandle,
+  });
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.error?.code, "storage_grant_invalid");
+  assert.equal(expiredRes.error?.status, 403);
+
+  assert.equal(
+    seenDownloadPaths.length + seenUploadPaths.length,
+    networkCallsBeforeFencing,
+    "rejected grant handles must never hit cloud storage transport",
+  );
+});
+
+test("Desktop storage commands reject account-scope cross-workspace requests, stale mid-flight disclosures, malformed responses, and direct non-grant signed paths", async (t) => {
+  const WS_B = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const realDownloadJwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1cmwiOiJzd2FybS1maWxlcy9maWxlLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMDYwMH0.DirectDownloadSig0123456789_-";
+  const realUploadJwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1cmwiOiJzd2FybS1maWxlcy9maWxlLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwNzIwMH0.DirectUploadSig0123456789_-";
+  const directDownloadSignedPath = `/storage/v1/object/sign/swarm-files/files/file-1?token=${realDownloadJwt}`;
+  const directUploadSignedPath = `/storage/v1/object/upload/sign/swarm-files/files/file-1?token=${realUploadJwt}`;
+
+  let commandCalls = 0;
+  let uploadStorageCalls = 0;
+  let downloadStorageCalls = 0;
+  let commandBehavior: (req: { readonly command: Readonly<Record<string, unknown>> }) => Promise<unknown> = async () => ({
+    status: "committed",
+  });
+
+  const mockCloudTransport: EnvironmentTransportPort = {
+    getCapabilities: () => ({
+      supportsCloudWorkspaces: true,
+      supportsRealtimeSignals: false,
+      supportsLocalWorktrees: false,
+      supportsInlineDiffs: false,
+      supportsTerminal: false,
+      supportsAcpProviders: false,
+    }),
+    connect: async () => {},
+    disconnect: async () => {},
+    read: async <T,>(): Promise<T> => ({} as T),
+    command: async <T,>(_pinned: PinnedAccountContext, req: { readonly command: Readonly<Record<string, unknown>> }): Promise<T> => {
+      commandCalls += 1;
+      return (await commandBehavior(req)) as T;
+    },
+    uploadStorageBytes: async () => {
+      uploadStorageCalls += 1;
+      return { ok: true, status: 200 };
+    },
+    downloadStorageBytes: async () => {
+      downloadStorageCalls += 1;
+      return new Blob([new Uint8Array([1, 2, 3])], { type: "application/octet-stream" });
+    },
+  };
+
+  const { preload, desktopAccounts } = await createAuthenticatedDesktopHarness(t, mockCloudTransport);
+  const wsAContext = () => ({
+    loginId: desktopAccounts.getActiveAccount()!.loginId,
+    workspaceId: WS_ID,
+    viewGeneration: desktopAccounts.getViewGeneration(),
+  });
+
+  // 1. Account-scope storage commands (including cross-workspace WS_B) fail closed before dispatch with zero command calls.
+  for (const kind of ["file_download_url", "file_version_create", "attachment_stage_create"] as const) {
+    const res = await preload.command({
+      context: wsAContext(),
+      commandId: `11111111-1111-4111-8111-11111111111${kind.length % 10}`,
+      workspaceId: WS_B,
+      scope: "account",
+      command: { kind, file_id: FILE_ID, version_n: 1 },
+    });
+    assert.equal(res.ok, false, `account-scope ${kind} must be rejected`);
+    assert.equal(res.error?.code, "invalid_payload");
+    assert.equal(res.error?.status, 400);
+  }
+  assert.equal(commandCalls, 0, "account-scope storage commands must never reach transport.command");
+
+  // 2. Direct same-origin signed paths without an issued desktop grant handle fail closed with zero storage calls.
+  const directDownloadRes = await preload.downloadStorage({
+    context: wsAContext(),
+    workspaceId: WS_ID,
+    downloadPath: directDownloadSignedPath,
+  });
+  assert.equal(directDownloadRes.ok, false);
+  assert.equal(directDownloadRes.error?.code, "storage_grant_invalid");
+  assert.equal(directDownloadRes.error?.status, 403);
+
+  const directUploadRes = await preload.uploadStorage({
+    context: wsAContext(),
+    workspaceId: WS_ID,
+    uploadPath: directUploadSignedPath,
+    contentType: "image/png",
+    bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+  });
+  assert.equal(directUploadRes.ok, false);
+  assert.equal(directUploadRes.error?.code, "storage_grant_invalid");
+  assert.equal(directUploadRes.error?.status, 403);
+  assert.equal(downloadStorageCalls, 0, "direct signed downloadPath must never hit downloadStorageBytes");
+  assert.equal(uploadStorageCalls, 0, "direct signed uploadPath must never hit uploadStorageBytes");
+
+  // 3. Mid-flight workspace switch while file_download_url (encrypted_v2_decrypted) is pending rejects with stale_context
+  //    and never discloses decrypted content_b64 to the new view.
+  let resolveInFlight!: (value: unknown) => void;
+  commandBehavior = () =>
+    new Promise((resolve) => {
+      resolveInFlight = resolve;
+    });
+  const pendingDownload = preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222221",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
+  // Switch workspace while the command is in flight.
+  desktopAccounts.setActiveWorkspace(WS_B);
+  await desktopAccounts.waitForPendingSync();
+  resolveInFlight({
+    status: "committed",
+    download_mode: "encrypted_v2_decrypted",
+    download_path: null,
+    content_b64: "c2VjcmV0LWZpbGUtYnl0ZXM=",
+    content_type: "text/plain",
+  });
+  const staleRes = await pendingDownload;
+  assert.equal(staleRes.ok, false, "stale mid-flight storage response must be rejected");
+  assert.equal(staleRes.error?.code, "stale_context");
+  assert.equal(JSON.stringify(staleRes).includes("c2VjcmV0LWZpbGUtYnl0ZXM="), false);
+
+  // Switch back to WS_ID for malformed storage response checks.
+  desktopAccounts.setActiveWorkspace(WS_ID);
+  await desktopAccounts.waitForPendingSync();
+
+  // 4. Malformed or unsafe server storage responses fail closed and never leak raw paths.
+  commandBehavior = async () => ({
+    status: "committed",
+    download_path: "/storage/v1/../../etc/passwd?token=secret",
+  });
+  const badPathRes = await preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222222",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
+  assert.equal(badPathRes.ok, false);
+  assert.equal(badPathRes.error?.code, "unsafe_storage_path");
+  assert.equal(badPathRes.error?.status, 502);
+
+  // Mixed encrypted_v2_decrypted + valid same-origin relative download_path + content_b64 fails closed (502, zero response data).
+  commandBehavior = async () => ({
+    status: "committed",
+    download_mode: "encrypted_v2_decrypted",
+    download_path: directDownloadSignedPath,
+    content_b64: "c2VjcmV0LWlubGluZS1wYXlsb2Fk",
+  });
+  const mixedModeRes = await preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222223",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
+  assert.equal(mixedModeRes.ok, false);
+  assert.equal(mixedModeRes.error?.code, "invalid_storage_response");
+  assert.equal(mixedModeRes.error?.status, 502);
+  assert.equal("data" in mixedModeRes ? mixedModeRes.data : undefined, undefined);
+  assert.equal(JSON.stringify(mixedModeRes).includes("c2VjcmV0LWlubGluZS1wYXlsb2Fk"), false);
+  assert.equal(JSON.stringify(mixedModeRes).includes("desktop-grant"), false);
+
+  // Mixed content_b64 + valid same-origin relative download_path (without download_mode) also fails closed (502).
+  commandBehavior = async () => ({
+    status: "committed",
+    download_path: directDownloadSignedPath,
+    content_b64: "c2VjcmV0LWlubGluZS1wYXlsb2Fk",
+  });
+  const mixedContentRes = await preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222225",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
+  assert.equal(mixedContentRes.ok, false);
+  assert.equal(mixedContentRes.error?.code, "invalid_storage_response");
+  assert.equal(mixedContentRes.error?.status, 502);
+  assert.equal("data" in mixedContentRes ? mixedContentRes.data : undefined, undefined);
+
+  // Inline encrypted_v2_decrypted with null path but missing content_b64 fails closed (502).
+  commandBehavior = async () => ({
+    status: "committed",
+    download_mode: "encrypted_v2_decrypted",
+    download_path: null,
+  });
+  const missingB64Res = await preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222226",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
+  assert.equal(missingB64Res.ok, false);
+  assert.equal(missingB64Res.error?.code, "invalid_storage_response");
+  assert.equal(missingB64Res.error?.status, 502);
+  assert.equal("data" in missingB64Res ? missingB64Res.data : undefined, undefined);
+
+  // Mixed encrypted_v2 upload_mode + valid same-origin relative upload_path fails closed (502, zero response data).
+  commandBehavior = async () => ({
+    status: "committed",
+    upload_mode: "encrypted_v2",
+    upload_path: directUploadSignedPath,
+  });
+  const mixedUploadRes = await preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222227",
+    workspaceId: WS_ID,
+    command: { kind: "file_version_create" },
+  });
+  assert.equal(mixedUploadRes.ok, false);
+  assert.equal(mixedUploadRes.error?.code, "invalid_storage_response");
+  assert.equal(mixedUploadRes.error?.status, 502);
+  assert.equal("data" in mixedUploadRes ? mixedUploadRes.data : undefined, undefined);
+
+  // Legitimate inline encrypted_v2_decrypted (download_path: null + bounded string content_b64) succeeds.
+  commandBehavior = async () => ({
+    status: "committed",
+    download_mode: "encrypted_v2_decrypted",
+    download_path: null,
+    content_b64: "aGVsbG8=",
+    content_type: "text/plain",
+  });
+  const validInlineRes = await preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222228",
+    workspaceId: WS_ID,
+    command: { kind: "file_download_url", file_id: FILE_ID, version_n: 1 },
+  });
+  assert.equal(validInlineRes.ok, true);
+  assert.equal((validInlineRes.data as { content_b64?: string }).content_b64, "aGVsbG8=");
+
+  // Non-object storage response fails closed.
+  commandBehavior = async () => "unexpected-string";
+  const nonObjRes = await preload.command({
+    context: wsAContext(),
+    commandId: "22222222-2222-4222-8222-222222222224",
+    workspaceId: WS_ID,
+    command: { kind: "file_version_create" },
+  });
+  assert.equal(nonObjRes.ok, false);
+  assert.equal(nonObjRes.error?.code, "invalid_storage_response");
+  assert.equal(nonObjRes.error?.status, 502);
+
+  assert.equal(downloadStorageCalls, 0);
+  assert.equal(uploadStorageCalls, 0);
 });

@@ -285,7 +285,11 @@ export function resolveSidebarDirectMessages(params: {
   for (const conv of otherConversations) {
     const peerAgentId = conv.peerAgentId ?? null;
     const peerUserId = conv.peerUserId ?? null;
-    const status = peerAgentId ? (params.agentStatusFor?.(peerAgentId) ?? null) : null;
+    // Only agents on the live workspace roster carry live host/beacon status.
+    const status =
+      peerAgentId && activeAgentsById.has(peerAgentId.toLowerCase())
+        ? (params.agentStatusFor?.(peerAgentId) ?? null)
+        : null;
     const needsAttention = conv.unreadCount > 0 || statusNeedsAttention(status);
     const entityKind: SidebarEntityKind =
       peerAgentId ? "agent" : conv.kind === "group_dm" ? "group" : "person";

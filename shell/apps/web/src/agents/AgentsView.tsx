@@ -485,6 +485,11 @@ export function AgentsView(props: AgentsViewProps) {
                 );
                 const shownProviders = capabilities.providers.slice(0, 4);
                 const extraProviders = capabilities.providers.length - shownProviders.length;
+                const rawDeviceLabel = sanitizeDisplayText(device.label);
+                const deviceHeading =
+                  isLocal && (!rawDeviceLabel || rawDeviceLabel.toLowerCase() === "local host")
+                    ? "This Mac"
+                    : rawDeviceLabel || "Host";
                 return (
                   <section
                     key={device.deviceId}
@@ -492,7 +497,7 @@ export function AgentsView(props: AgentsViewProps) {
                     data-device-id={device.deviceId}
                     data-online={online ? "true" : "false"}
                     data-host-presence={presence.kind}
-                    aria-label={sanitizeDisplayText(device.label)}
+                    aria-label={deviceHeading}
                   >
                     <h3 data-slot="host-device-head">
                       <span
@@ -500,7 +505,7 @@ export function AgentsView(props: AgentsViewProps) {
                         data-online={online ? "true" : "false"}
                         aria-hidden="true"
                       />
-                      <span data-slot="host-device-label">{sanitizeDisplayText(device.label)}</span>
+                      <span data-slot="host-device-label">{deviceHeading}</span>
                       {capabilities.platform ? (
                         <span data-slot="host-device-badge">{capabilities.platform}</span>
                       ) : null}

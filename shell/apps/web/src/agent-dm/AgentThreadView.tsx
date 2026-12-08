@@ -132,6 +132,8 @@ export interface AgentThreadViewProps {
   readonly hasLocalControlKey?: boolean;
   /** Navigates directly to Host & Control Key pairing in Settings. */
   readonly onOpenPairing?: (() => void) | null;
+  /** Navigates to Settings -> Connectors (e.g. from an MCP startup failure notice). */
+  readonly onOpenConnectors?: (() => void) | null;
   readonly brainTopics: readonly BrainTopicSummary[];
   readonly onOpenBrainTopic: (topic: string) => void;
   /** Optional host thread ID requested by global navigation (e.g. AgentsView host threads/schedules). */
@@ -403,6 +405,7 @@ export function AgentThreadView({
   hostSasFingerprint,
   hasLocalControlKey = true,
   onOpenPairing = null,
+  onOpenConnectors = null,
   brainTopics,
   onOpenBrainTopic,
   requestedHostThreadId = null,
@@ -930,7 +933,11 @@ export function AgentThreadView({
   const handleSendTurn = useCallback(
     async (
       text: string,
-      opts?: { readonly attachments?: readonly string[]; readonly runtimeMode?: RuntimeMode },
+      opts?: {
+        readonly attachments?: readonly string[];
+        readonly stagedImages?: readonly StagedOwnerDmImage[];
+        readonly runtimeMode?: RuntimeMode;
+      },
     ) => {
       const handoffBlock = threadHandoffSendBlockReason(handoffState);
       if (handoffBlock !== null) {
@@ -1643,6 +1650,7 @@ export function AgentThreadView({
 
             {!legacyComposer ? native.projection && native.actions ? (
               <ThreadTimeline readOutput={native.actions.readOutput} projection={native.projection} agent={agent.name}
+                onOpenConnectors={onOpenConnectors}
                 renderText={text => <Markdown text={text} context={markdownContext} mentions={null} onOpenTopic={onOpenBrainTopic}/>}
                 openDiff={ordinal => {
                   setCheckpointSelection({ threadId: native.projection!.thread.id, ordinal });
@@ -1755,7 +1763,7 @@ export function AgentThreadView({
           runState={state.runState}
           isLive={isLive && !handoffClosesComposer && (legacyComposer || !!native.actions)}
           isOfflineBound={isOfflineBound && !handoffClosesComposer && legacyComposer}
-          attachmentsAvailable={legacyComposer}
+          attachmentsAvailable={legacyComposer || bindingState.nativeThreadSessionAvailable === true}
           modelSelection={currentModel}
           device={device ?? state.device}
           projectCatalog={native.catalog}

@@ -19,6 +19,7 @@
  *   cleared atomically on `PendingRequestResolved` regardless of which UI surface resolved it.
  */
 import type { PinnedAccountContext } from "../../runtime/src/account-manager.ts";
+import type { HostComposerStagedImage } from "./host-thread-drafts.ts";
 import {
   applyOrchestrationV2ProjectionEvent,
   type OrchestrationV2DomainEvent,
@@ -152,6 +153,7 @@ export interface SendTurnOptions {
   readonly runtimeMode?: RuntimeMode;
   readonly commandId?: string;
   readonly attachments?: readonly string[];
+  readonly stagedImages?: readonly HostComposerStagedImage[];
 }
 
 export interface SendTurnResult {
@@ -1773,7 +1775,9 @@ export class AgentThreadStore {
       fileName,
       signInitCommand: async (initPayload) => {
         const signed = await this.buildAndSignBindingCommand("attachment.upload.init", { ...initPayload });
-        this.assertLegacyComposerAvailable();
+        if (client !== this.requireLiveRelayClient()) {
+          throw new SessionClientError("stale_context", "The thread session changed.");
+        }
         return signed;
       },
     });

@@ -3113,8 +3113,32 @@ export class WorkspaceController {
       remove: async (scope) => {
         await this.connection.command(pinned, { commandId, workspaceId, command: removalCommand(scope, principalId) });
         if (!pinned.isCurrent(workspaceId)) return;
-        // Its old messages keep its name; it is off the roster.
-        this.patch({ roster: this.state.roster.filter((agent) => agent.principalId !== principalId) });
+        const idLower = principalId.toLowerCase();
+        const removedConversationIds = new Set(
+          this.state.conversations
+            .filter((conv) => conv.kind === "dm" && conv.peerAgentId?.toLowerCase() === idLower)
+            .map((conv) => conv.conversationId),
+        );
+        const nextConversations =
+          removedConversationIds.size > 0
+            ? this.state.conversations.filter((conv) => !removedConversationIds.has(conv.conversationId))
+            : this.state.conversations;
+        const activeFeedRemoved =
+          this.state.activeFeed?.kind === "conversation" &&
+          removedConversationIds.has(this.state.activeFeed.conversationId);
+        let nextOverview = this.state.overview;
+        if (nextOverview && idLower in nextOverview.agents) {
+          const nextAgents = { ...nextOverview.agents };
+          delete nextAgents[idLower];
+          nextOverview = { ...nextOverview, agents: nextAgents };
+        }
+        // Its old messages keep its name; it is off the roster and sidebar DM list immediately.
+        this.patch({
+          roster: this.state.roster.filter((agent) => agent.principalId.toLowerCase() !== idLower),
+          conversations: nextConversations,
+          ...(activeFeedRemoved ? { activeFeed: null, messages: [] } : {}),
+          overview: nextOverview,
+        });
       },
       outcome: async () => {
         // This one agent's row, asked for by id, so the answer does not depend on how many rows

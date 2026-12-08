@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import type { AgentThreadStore, ModelSelection } from "../../../../../packages/session-client/src/index.ts";
 import * as Schema from "effect/Schema";
 import { ModelSelection as NativeModelSelection } from "../../../../../packages/upstream-orchestration/src/generated/contracts/modelSelection.ts";
+import type { ChatImageAttachment } from "../../../../../packages/upstream-orchestration/src/generated/contracts/chatAttachment.ts";
 import { CommandId, MessageId, RunId, ThreadId, TurnItemId } from "../../../../../packages/upstream-orchestration/src/generated/contracts/baseSchemas.ts";
 import type { RpcSession } from "../../../../../packages/upstream-orchestration/src/shims/client-runtime/rpc/session.ts";
 import { boundThreadSession } from "./thread-rpc-session.ts";
@@ -28,10 +29,10 @@ function composerActions(session: RpcSession, store: AgentThreadStore, id: strin
     readDiff(fromTurnCount: number, toTurnCount: number) {
       return Effect.runPromise(session.client["orchestration.getTurnDiff"]({ threadId, fromTurnCount, toTurnCount }));
     },
-    send(text: string, steer = false) {
+    send(text: string, steer = false, attachments: readonly ChatImageAttachment[] = []) {
       const queue = !steer && store.getSnapshot().activeRunId != null;
       return Effect.runPromise(dispatch({ type: "message.dispatch", commandId: commandId(), threadId,
-        messageId: MessageId.make(crypto.randomUUID()), text, attachments: [], createdBy: "user", creationSource: "web",
+        messageId: MessageId.make(crypto.randomUUID()), text, attachments: [...attachments], createdBy: "user", creationSource: "web",
         ...(steer ? { deliveryIntent: "steer" } : queue ? { explicitQueue: true } : {}),
         dispatchMode: steer ? { type: "steer_active", targetRunId: activeRun() } :
           { type: queue ? "queue_after_active" : "start_immediately" },

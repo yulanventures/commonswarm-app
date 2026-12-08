@@ -50,9 +50,11 @@ import { InstallationControlKeys } from "./installation-control-key.js";
 import {
   ALLOWED_DIAGNOSTIC_COMMAND_KINDS,
   ALLOWED_DIAGNOSTIC_READ_RESOURCES,
+  CHAT_ATTACHMENT_MAX_BYTES,
   DiagnosticLogBuffer,
   SIGN_IN_ATTEMPT_TTL_MS,
   formatDiagnosticLogText,
+  resolveSafeStorageUrl,
   validatePublicShellConfig,
   type DesktopDebugLogSnapshot,
   type DiagnosticCategory,
@@ -321,6 +323,27 @@ export interface DesktopHostOptions {
   readonly getWindowChromeState?: () => DesktopWindowChromeState;
 }
 
+const DESKTOP_STORAGE_GRANT_PREFIX = "/storage/v1/desktop-grant/";
+const MAX_DESKTOP_STORAGE_GRANTS = 512;
+const DEFAULT_DOWNLOAD_GRANT_TTL_SEC = 600;
+const MIN_DOWNLOAD_GRANT_TTL_SEC = 60;
+const MAX_DOWNLOAD_GRANT_TTL_SEC = 3600;
+const DEFAULT_UPLOAD_GRANT_TTL_SEC = 7200;
+const MAX_INLINE_DOWNLOAD_B64_CHARS = Math.ceil(CHAT_ATTACHMENT_MAX_BYTES / 3) * 4;
+const STORAGE_GRANT_COMMAND_KINDS = new Set([
+  "file_download_url",
+  "file_version_create",
+  "attachment_stage_create",
+]);
+
+interface DesktopStorageGrant {
+  readonly kind: "download" | "upload";
+  readonly loginId: string;
+  readonly workspaceId: string;
+  readonly realPath: string;
+  readonly expiresAtMs: number;
+}
+
 export class DesktopHost {
   readonly config: PublicShellConfig;
   readonly trustedOrigins: ReadonlySet<string>;
@@ -391,6 +414,8 @@ export class DesktopHost {
       readonly bindingEpoch?: number;
     }
   >();
+  private readonly nowMs: () => number;
+  private readonly storageGrants = new Map<string, DesktopStorageGrant>();
   private readonly mcpSessionId: string;
   private providerSession?: {
     id: string; abort: AbortController; deviceId: string; deviceGeneration: number;
@@ -403,6 +428,7 @@ export class DesktopHost {
   constructor(options: DesktopHostOptions) {
     this.config = validatePublicShellConfig(options.config, options.configOptions);
     this.trustedOrigins = new Set(options.trustedOrigins ?? [DESKTOP_APP_ORIGIN]);
+    this.nowMs = options.now ?? (() => Date.now());
     this.onProjectProviders = options.onProjectProviders;
     this.getMainFrame = options.getMainFrame;
     this.getWindowChromeStateFn = options.getWindowChromeState ?? null;
@@ -2034,6 +2060,7 @@ export class DesktopHost {
               this.mcpGateway.revokeProviderTokensByMatch({ threadId: tid });
             }
           }
+          this.revokeStorageGrantsForLogin(targetLoginId);
           await this.fenceMcpGatewayOnContextChange();
           await this.clearCachePartition?.();
           return {
@@ -2067,6 +2094,7 @@ export class DesktopHost {
           }
           const signOutAllResult = await this.accounts.signOutAll(pinned ? { expectedContext: pinned } : undefined);
           this.authorizedThreadBindings.clear();
+          this.storageGrants.clear();
           this.mcpGateway.revokeProviderTokensByMatch({ all: true });
           await this.fenceMcpGatewayOnContextChange();
           await this.clearCachePartition?.();
@@ -2115,7 +2143,20 @@ export class DesktopHost {
 
         case DESKTOP_IPC_CHANNELS.TRANSPORT_COMMAND: {
           const req = parseCommandPayload(rawPayload);
-          const expectedWorkspace = req.scope === "account" ? undefined : req.workspaceId;
+          const commandKind = typeof req.command.kind === "string" ? req.command.kind : "";
+          const isStorageGrantCommand = STORAGE_GRANT_COMMAND_KINDS.has(commandKind);
+          if (isStorageGrantCommand && (req.scope === "account" || !req.workspaceId)) {
+            throw new DesktopIpcSecurityError(
+              "invalid_payload",
+              "Storage commands require active workspace scope.",
+              400,
+            );
+          }
+          const expectedWorkspace = isStorageGrantCommand
+            ? req.workspaceId
+            : req.scope === "account"
+              ? undefined
+              : req.workspaceId;
           const pinned = assertAuthoritativeState(this.accounts, req.context, expectedWorkspace);
           const data = await this.connection.command(pinned, {
             commandId: req.commandId,
@@ -2123,19 +2164,36 @@ export class DesktopHost {
             ...(req.scope ? { scope: req.scope } : {}),
             command: req.command,
           });
-          if (req.command.kind === "revoke_owner_control_key" && typeof req.command.key_id === "string") {
+          if (isStorageGrantCommand) {
+            assertPinnedContextCurrent(pinned, req.workspaceId);
+          }
+          if (commandKind === "revoke_owner_control_key" && typeof req.command.key_id === "string") {
             this.installationKeys.forgetRevokedKey(pinned.userId, req.command.key_id);
           }
-          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+          const sanitizedData = isStorageGrantCommand
+            ? this.replaceCommandStoragePathsWithGrants(
+                commandKind,
+                pinned,
+                req.workspaceId,
+                data,
+              )
+            : data;
+          return { ok: true, data: stripSecretsFromIpcResponse(sanitizedData) };
         }
 
         case DESKTOP_IPC_CHANNELS.TRANSPORT_UPLOAD_STORAGE: {
           const req = parseUploadStoragePayload(rawPayload, this.config.apiUrl);
           const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
+          const resolvedUploadPath = this.resolveAuthorizedStoragePath(
+            "upload",
+            pinned.loginId,
+            req.workspaceId,
+            req.uploadPath,
+          );
           const body = new Blob([new Uint8Array(req.bytes)], { type: req.contentType });
           const res = await this.connection.uploadStorageBytes(pinned, {
             workspaceId: req.workspaceId,
-            uploadPath: req.uploadPath,
+            uploadPath: resolvedUploadPath,
             contentType: req.contentType,
             body,
           });
@@ -2152,9 +2210,15 @@ export class DesktopHost {
         case DESKTOP_IPC_CHANNELS.TRANSPORT_DOWNLOAD_STORAGE: {
           const req = parseDownloadStoragePayload(rawPayload, this.config.apiUrl);
           const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
+          const resolvedDownloadPath = this.resolveAuthorizedStoragePath(
+            "download",
+            pinned.loginId,
+            req.workspaceId,
+            req.downloadPath,
+          );
           const blob = await this.connection.downloadStorageBytes(pinned, {
             workspaceId: req.workspaceId,
-            downloadPath: req.downloadPath,
+            downloadPath: resolvedDownloadPath,
             maxBytes: req.maxBytes,
           });
           assertPinnedContextCurrent(pinned, req.workspaceId);
@@ -3414,6 +3478,173 @@ export class DesktopHost {
     });
   }
 
+  private pruneExpiredStorageGrants(now = this.nowMs()): void {
+    for (const [handle, grant] of this.storageGrants.entries()) {
+      if (grant.expiresAtMs <= now) {
+        this.storageGrants.delete(handle);
+      }
+    }
+  }
+
+  private revokeStorageGrantsForLogin(loginId: string): void {
+    for (const [handle, grant] of this.storageGrants.entries()) {
+      if (grant.loginId === loginId) {
+        this.storageGrants.delete(handle);
+      }
+    }
+  }
+
+  private issueStorageGrant(
+    kind: "download" | "upload",
+    loginId: string,
+    workspaceId: string,
+    realPath: string,
+    ttlSeconds: number,
+  ): string {
+    try {
+      resolveSafeStorageUrl(this.config.apiUrl, realPath);
+    } catch {
+      throw new DesktopIpcSecurityError(
+        "unsafe_storage_path",
+        `CommonSwarm did not receive a safe ${kind} path.`,
+        502,
+      );
+    }
+    const now = this.nowMs();
+    this.pruneExpiredStorageGrants(now);
+    while (this.storageGrants.size >= MAX_DESKTOP_STORAGE_GRANTS) {
+      const oldest = this.storageGrants.keys().next().value;
+      if (oldest === undefined) break;
+      this.storageGrants.delete(oldest);
+    }
+    const handle = `${DESKTOP_STORAGE_GRANT_PREFIX}${kind}/${randomUUID()}`;
+    this.storageGrants.set(handle, {
+      kind,
+      loginId,
+      workspaceId,
+      realPath,
+      expiresAtMs: now + ttlSeconds * 1000,
+    });
+    return handle;
+  }
+
+  private replaceCommandStoragePathsWithGrants(
+    commandKind: string,
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    data: unknown,
+  ): unknown {
+    assertPinnedContextCurrent(pinned, workspaceId);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new DesktopIpcSecurityError(
+        "invalid_storage_response",
+        "CommonSwarm did not receive a valid storage response.",
+        502,
+      );
+    }
+    const record = data as Record<string, unknown>;
+    if (commandKind === "file_download_url") {
+      const hasInlineMode = record.download_mode === "encrypted_v2_decrypted";
+      const hasInlineContent = record.content_b64 !== undefined && record.content_b64 !== null;
+      if (hasInlineMode || hasInlineContent) {
+        if (
+          record.download_path !== null ||
+          typeof record.content_b64 !== "string" ||
+          record.content_b64.length > MAX_INLINE_DOWNLOAD_B64_CHARS
+        ) {
+          throw new DesktopIpcSecurityError(
+            "invalid_storage_response",
+            "CommonSwarm did not receive a valid inline download response.",
+            502,
+          );
+        }
+        return record;
+      }
+      if (
+        typeof record.download_path !== "string" ||
+        !record.download_path.startsWith("/storage/v1/") ||
+        record.download_path.startsWith(DESKTOP_STORAGE_GRANT_PREFIX)
+      ) {
+        throw new DesktopIpcSecurityError(
+          "unsafe_storage_path",
+          "CommonSwarm did not receive a safe download path.",
+          502,
+        );
+      }
+      const rawTtl = record.download_url_expires_in_seconds;
+      const ttlSeconds =
+        typeof rawTtl === "number" && Number.isFinite(rawTtl) && rawTtl > 0
+          ? Math.min(MAX_DOWNLOAD_GRANT_TTL_SEC, Math.max(MIN_DOWNLOAD_GRANT_TTL_SEC, Math.floor(rawTtl)))
+          : DEFAULT_DOWNLOAD_GRANT_TTL_SEC;
+      const handle = this.issueStorageGrant("download", pinned.loginId, workspaceId, record.download_path, ttlSeconds);
+      return { ...record, download_path: handle };
+    }
+    if (commandKind === "file_version_create" || commandKind === "attachment_stage_create") {
+      if (record.upload_mode === "encrypted_v2") {
+        if (record.upload_path !== null && record.upload_path !== undefined) {
+          throw new DesktopIpcSecurityError(
+            "invalid_storage_response",
+            "CommonSwarm did not receive a valid inline upload response.",
+            502,
+          );
+        }
+        const next: Record<string, unknown> = { ...record };
+        delete next.upload_token;
+        return next;
+      }
+      if (
+        typeof record.upload_path !== "string" ||
+        !record.upload_path.startsWith("/storage/v1/") ||
+        record.upload_path.startsWith(DESKTOP_STORAGE_GRANT_PREFIX)
+      ) {
+        throw new DesktopIpcSecurityError(
+          "unsafe_storage_path",
+          "CommonSwarm did not receive a safe upload path.",
+          502,
+        );
+      }
+      const handle = this.issueStorageGrant(
+        "upload",
+        pinned.loginId,
+        workspaceId,
+        record.upload_path,
+        DEFAULT_UPLOAD_GRANT_TTL_SEC,
+      );
+      const next: Record<string, unknown> = { ...record, upload_path: handle };
+      delete next.upload_token;
+      return next;
+    }
+    return data;
+  }
+
+  private resolveAuthorizedStoragePath(
+    kind: "download" | "upload",
+    loginId: string,
+    workspaceId: string,
+    requestedPath: string,
+  ): string {
+    if (!requestedPath.startsWith(DESKTOP_STORAGE_GRANT_PREFIX)) {
+      throw new DesktopIpcSecurityError(
+        "storage_grant_invalid",
+        "Storage transfer requires an authorized desktop storage grant.",
+        403,
+      );
+    }
+    const now = this.nowMs();
+    const grant = this.storageGrants.get(requestedPath);
+    if (!grant) {
+      throw new DesktopIpcSecurityError("storage_grant_invalid", "Storage transfer grant is invalid or expired.", 403);
+    }
+    if (grant.expiresAtMs <= now) {
+      this.storageGrants.delete(requestedPath);
+      throw new DesktopIpcSecurityError("storage_grant_invalid", "Storage transfer grant is invalid or expired.", 403);
+    }
+    if (grant.kind !== kind || grant.loginId !== loginId || grant.workspaceId !== workspaceId) {
+      throw new DesktopIpcSecurityError("storage_grant_invalid", "Storage transfer grant is invalid or expired.", 403);
+    }
+    return grant.realPath;
+  }
+
   getVaultV2Status(): DesktopHostVaultV2Status {
     if (!this.credentialsVaultV2 || !this.installationKeysVaultV2) {
       return {
@@ -3468,6 +3699,7 @@ export class DesktopHost {
     this.unsubAccounts();
     this.unsubEmbeddedHostStatus?.();
     this.authorizedThreadBindings.clear();
+    this.storageGrants.clear();
     this.closeProviderSession();
     this.sessionTransport.closeAll("desktop_shutdown");
     await this.closeActiveLoopback();
