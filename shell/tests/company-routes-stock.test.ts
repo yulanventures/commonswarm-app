@@ -56,6 +56,11 @@ test("generated stock router renders company pages and discards view state on wo
         {
           name: "company-route-fixture",
           enforce: "pre",
+          transform(source: string, id: string) {
+            if (id !== join(web, "src/upstream-shims/components/AppSidebarLayout.tsx")) return;
+            // Chromium serves this fixture over HTTPS. Exercise the packaged branch.
+            return source.replace('window.location.protocol !== "app:" || window.location.host !== "commonswarm"', "false");
+          },
           load(id: string) {
             if (id === join(web, "src/upstream-shims/stock-entry.tsx")) {
               return `import ${JSON.stringify(join(web, "test/company/router.tsx"))};`;
@@ -105,12 +110,25 @@ test("generated stock router renders company pages and discards view state on wo
   }
   const matched = await page.evaluate(() => {
     const { matchRoute } = window as Window & { matchRoute: (path: string) => string };
-    return ["/draft/example", "/engine/thread", "/settings/providers"].map(matchRoute);
+    return [
+      "/draft/example", "/engine/thread", "/settings/providers", "/settings/tools",
+      "/settings/scheduled-tasks", "/settings/keybindings", "/settings/appearance", "/usage",
+      "/settings/workspace", "/settings/accounts", "/settings/hosts", "/settings/control-keys",
+    ].map(matchRoute);
   });
   assert.deepEqual(matched, [
     "/_chat/draft/$draftId",
     "/_chat/$environmentId/$threadId",
     "/_chat/settings/providers",
+    "/_chat/settings/tools",
+    "/_chat/settings/scheduled-tasks",
+    "/_chat/settings/keybindings",
+    "/_chat/settings/appearance",
+    "/_chat/usage",
+    "/_chat/settings/workspace",
+    "/_chat/settings/accounts",
+    "/_chat/settings/hosts",
+    "/_chat/settings/control-keys",
   ]);
   for (const [label, slot] of [
     ["Direct messages", "chat"],
@@ -133,110 +151,33 @@ test("generated stock router renders company pages and discards view state on wo
   await page.getByText("Other workspace file", { exact: true }).first().waitFor();
   assert.equal(await filter.inputValue(), "");
 
-  // H1 regression: stock user-text stores stay strictly memory-only and reset across account/workspace switches.
-  const isolation = await page.evaluate(() => {
-    window.localStorage.clear();
-    const { stockStores } = window as Window & {
-      stockStores: {
-        setStockDraftScope: (scope: string | undefined) => void;
-        useComposerDraftStore: {
-          getState: () => {
-            setPrompt: (target: { kind: "thread"; environmentId: string; threadId: string }, prompt: string) => void;
-            draftsByThreadKey: Record<string, { prompt?: string }>;
-          };
-        };
-        usePromptStashStore: {
-          getState: () => {
-            entries: ReadonlyArray<{ id: string; prompt: string }>;
-            stashEntry: (entry: {
-              id: string;
-              createdAt: string;
-              prompt: string;
-              attachments: [];
-              droppedImageNames: [];
-            }) => { full: boolean; written: boolean; durable: boolean };
-          };
-        };
-        useSearchQueryHistoryStore: {
-          getState: () => {
-            queries: ReadonlyArray<string>;
-            remember: (query: string) => void;
-          };
-        };
-        usePullRequestReviewStore: {
-          getState: () => {
-            commentBodies: Record<string, string>;
-            summaries: Record<string, string>;
-            setCommentBody: (key: string, body: string) => void;
-            setSummary: (key: string, body: string) => void;
-          };
-        };
-        writeTriageOutbox: (envId: string, threadId: string) => number;
-        readTriageOutboxCount: () => number;
-      };
-    };
+  // Populate all five stores, then exercise the workspace selector and sign-out.
+  const populate = () => page.evaluate(() =>
+    (window as Window & { populateStockStores: () => number[] }).populateStockStores());
+  const counts = () => page.evaluate(() =>
+    (window as Window & { inspectStockStores: () => number[] }).inspectStockStores());
+  assert.deepEqual(await populate(), [1, 1, 1, 1, 1, 1]);
+  await page.getByRole("combobox", { name: "Workspace" }).selectOption("ws-northwind");
+  await page.waitForFunction(() =>
+    (window as Window & { inspectStockStores: () => number[] }).inspectStockStores().every(count => count === 0));
+  assert.deepEqual(await counts(), [0, 0, 0, 0, 0, 0]);
 
-    stockStores.setStockDraftScope("acct-a:ws-1:env-a");
-    const stashed = stockStores.usePromptStashStore.getState().stashEntry({
-      id: "stash-a",
-      createdAt: "2026-12-08T00:00:00.000Z",
-      prompt: "Account A secret prompt",
-      attachments: [],
-      droppedImageNames: [],
-    });
-    stockStores.useSearchQueryHistoryStore.getState().remember("secret query A");
-    stockStores.usePullRequestReviewStore.getState().setCommentBody("pr-a", "Account A review note");
-    stockStores.usePullRequestReviewStore.getState().setSummary("pr-a", "Account A summary");
-    stockStores.useComposerDraftStore.getState().setPrompt(
-      { kind: "thread", environmentId: "env-a", threadId: "thr-a" },
-      "Account A draft text",
-    );
-    stockStores.writeTriageOutbox("env-a", "thr-a");
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await page.getByRole("heading", { name: "Workspace", exact: true }).waitFor();
+  await page.getByRole("textbox", { name: "Search settings" }).fill("pair");
+  await page.getByRole("link", { name: "Hosts & pairing" }).click();
+  await page.getByRole("heading", { name: "Hosts & pairing" }).waitFor();
 
-    const beforeSwitch = {
-      stashed,
-      stashCount: stockStores.usePromptStashStore.getState().entries.length,
-      searchCount: stockStores.useSearchQueryHistoryStore.getState().queries.length,
-      prBodyCount: Object.keys(stockStores.usePullRequestReviewStore.getState().commentBodies).length,
-      prSummaryCount: Object.keys(stockStores.usePullRequestReviewStore.getState().summaries).length,
-      draftCount: Object.keys(stockStores.useComposerDraftStore.getState().draftsByThreadKey).length,
-      outboxCount: stockStores.readTriageOutboxCount(),
-      localStorageKeys: Object.keys(window.localStorage),
-    };
-
-    stockStores.setStockDraftScope("acct-b:ws-2:env-b");
-    const afterAccountSwitch = {
-      stashEntries: stockStores.usePromptStashStore.getState().entries,
-      searchQueries: stockStores.useSearchQueryHistoryStore.getState().queries,
-      prCommentBodies: stockStores.usePullRequestReviewStore.getState().commentBodies,
-      prSummaries: stockStores.usePullRequestReviewStore.getState().summaries,
-      draftsByThreadKey: stockStores.useComposerDraftStore.getState().draftsByThreadKey,
-      outboxCount: stockStores.readTriageOutboxCount(),
-      localStorageKeys: Object.keys(window.localStorage),
-    };
-
-    stockStores.setStockDraftScope(undefined);
-    return {
-      beforeSwitch,
-      afterAccountSwitch,
-      finalLocalStorageKeys: Object.keys(window.localStorage),
-    };
-  });
-  assert.deepEqual(isolation.beforeSwitch.stashed, { full: false, written: true, durable: true });
-  assert.equal(isolation.beforeSwitch.stashCount, 1);
-  assert.equal(isolation.beforeSwitch.searchCount, 1);
-  assert.equal(isolation.beforeSwitch.prBodyCount, 1);
-  assert.equal(isolation.beforeSwitch.prSummaryCount, 1);
-  assert.equal(isolation.beforeSwitch.draftCount, 1);
-  assert.equal(isolation.beforeSwitch.outboxCount, 1);
-  assert.deepEqual(isolation.beforeSwitch.localStorageKeys, []);
-  assert.deepEqual(isolation.afterAccountSwitch.stashEntries, []);
-  assert.deepEqual(isolation.afterAccountSwitch.searchQueries, []);
-  assert.deepEqual(isolation.afterAccountSwitch.prCommentBodies, {});
-  assert.deepEqual(isolation.afterAccountSwitch.prSummaries, {});
-  assert.deepEqual(isolation.afterAccountSwitch.draftsByThreadKey, {});
-  assert.equal(isolation.afterAccountSwitch.outboxCount, 0);
-  assert.deepEqual(isolation.afterAccountSwitch.localStorageKeys, []);
-  assert.deepEqual(isolation.finalLocalStorageKeys, []);
+  await page.getByRole("link", { name: "Accounts", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  await settings.getByRole("heading", { name: "Accounts", exact: true }).waitFor();
+  assert.deepEqual(await populate(), [1, 1, 1, 1, 1, 1]);
+  await settings.getByRole("button", { name: "Sign out", exact: true }).first().click();
+  await settings.getByRole("button", { name: "Confirm sign out", exact: true }).click();
+  await page.getByRole("heading", { name: "Sign in", exact: true }).waitFor();
+  await page.waitForFunction(() =>
+    (window as Window & { inspectStockStores: () => number[] }).inspectStockStores().every(count => count === 0));
+  assert.deepEqual(await counts(), [0, 0, 0, 0, 0, 0]);
+  assert.equal(await page.evaluate(() => Object.values(window.localStorage).some(value => value.includes("scope-canary"))), false);
   assert.deepEqual(errors, []);
 });

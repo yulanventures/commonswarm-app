@@ -176,9 +176,9 @@ function ConnectedWorkspace({ runtime, children, desktopNavigation }: {
 
 export type LocalSeatThread = { readonly seatId: string; readonly threadId: string; readonly label: string };
 
-export function useCompanyScopeKey(): string {
+export function useCompanyScopeKey(environmentId: string | undefined): string {
   const { state } = useCompanyWorkspace();
-  return `${state.activeAccount?.loginId ?? ""}:${state.activeWorkspaceId ?? ""}`;
+  return JSON.stringify([state.activeAccount?.loginId ?? null, state.activeWorkspaceId, environmentId ?? null]);
 }
 
 export function useLocalSeatThreads(): readonly LocalSeatThread[] {
@@ -337,3 +337,6 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
     </>
   );
 }
+
+export { CompanySettingsPage } from "./CompanySettings.tsx";
+export { CompanyConnectors } from "./CompanyConnectors.tsx";

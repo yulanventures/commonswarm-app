@@ -1,4 +1,4 @@
-import { stockRecord, type StockBinding } from "../../../packages/contracts/src/stock-scope.js";
+import { sameStockBinding, stockRecord, type StockBinding } from "../../../packages/contracts/src/stock-scope.js";
 import type { HostBroker } from "../../../../src/host/broker/broker.js";
 /**
  * Main-process authoritative DesktopHost for CommonSwarm Desktop (Milestone A2).
@@ -904,6 +904,88 @@ export class DesktopHost {
     }, 9_000, signal);
   }
 
+  async authorizeStockSettings(pinned: PinnedAccountContext, scope: StockBinding, write: boolean, signal: AbortSignal) {
+    const host = this.embeddedHost;
+    const socket = host?.getVerifiedOwnerSocketPath();
+    const token = host?.getOwnerAuthToken();
+    if (!host || !socket || !token || !scope.keyId ||
+        (write && (!scope.canWrite || scope.role === "viewer"))) throw new Error("Stock settings are unavailable.");
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      if (!pinned.isCurrent(scope.workspaceId) || host.getVerifiedOwnerSocketPath() !== socket ||
+          host.getOwnerAuthToken() !== token) throw new Error("Stock settings authority changed.");
+    };
+    const cloud = await this.resolveStockBinding(pinned, scope.threadId, signal);
+    assertCurrent();
+    if (!cloud || !sameStockBinding(scope, cloud)) throw new Error("Stock settings authority changed.");
+    const access = await callAuthenticatedOwnerSocket<Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>>(
+      socket, token, "authorize_stock_settings", {
+        thread_id: scope.threadId, workspace_id: scope.workspaceId, binding_id: scope.bindingId,
+        binding_epoch: scope.epoch, key_id: scope.keyId, write,
+      }, 2_500, signal,
+    );
+    assertCurrent();
+    const local = authorizeDesktopProviderProject(host.stateDir, {
+      ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId: scope.keyId,
+    }, scope.projectId, access.workspaceRoot, scope.seatId);
+    if (local.workspaceRoot !== access.workspaceRoot ||
+        JSON.stringify(local.allowedProviders) !== JSON.stringify(access.allowedProviders)) {
+      throw new Error("Stock settings authority changed.");
+    }
+    return access;
+  }
+
+  async writeStockSchedule(
+    pinned: PinnedAccountContext, scope: StockBinding, method: string, input: Record<string, unknown>, signal: AbortSignal,
+  ) {
+    const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
+    const token = this.embeddedHost?.getOwnerAuthToken();
+    if (!socket || !token || !scope.keyId) throw new Error("Stock schedule is unavailable.");
+    await this.authorizeStockSettings(pinned, scope, true, signal);
+    signal.throwIfAborted();
+    if (this.embeddedHost?.getVerifiedOwnerSocketPath() !== socket || this.embeddedHost?.getOwnerAuthToken() !== token) {
+      throw new Error("Stock schedule authority changed.");
+    }
+    const result = await callAuthenticatedOwnerSocket<Record<string, unknown>>(socket, token, "dispatch_stock_schedule", {
+      thread_id: scope.threadId, workspace_id: scope.workspaceId, binding_id: scope.bindingId,
+      binding_epoch: scope.epoch, key_id: scope.keyId, method, input,
+    }, 9_000, signal);
+    await this.authorizeStockSettings(pinned, scope, true, signal);
+    return result;
+  }
+
+  async writeStockProviderOverride(
+    pinned: PinnedAccountContext, scope: StockBinding, provider: string, enabled: boolean | null, signal: AbortSignal,
+  ) {
+    const host = this.embeddedHost;
+    const keyId = scope.keyId;
+    const token = host?.getOwnerAuthToken();
+    if (!host || !token || !keyId) throw new Error("Stock settings are unavailable.");
+    const admitted = await this.authorizeStockSettings(pinned, scope, true, signal);
+    if (!admitted.projectSettingsAllowed) throw new Error("Project settings are shared by another workspace.");
+    const authorize = (root: string) => {
+      signal.throwIfAborted();
+      if (!pinned.isCurrent(scope.workspaceId) || host.getOwnerAuthToken() !== token) throw new Error("Stock settings authority changed.");
+      const live = authorizeDesktopProviderProject(host.stateDir, {
+        ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId,
+      }, scope.projectId, root, scope.seatId);
+      if (live.workspaceRoot !== admitted.workspaceRoot ||
+          JSON.stringify(live.allowedProviders) !== JSON.stringify(admitted.allowedProviders)) {
+        throw new Error("Stock settings authority changed.");
+      }
+      return live.allowedProviders;
+    };
+    await host.withOwnerEngineTransport(["orchestration:read", "settings:write"], transport =>
+      setProjectProviderOverride(transport, scope.projectId, provider, enabled, authorize, async () => {
+        const live = await this.authorizeStockSettings(pinned, scope, true, signal);
+        if (!live.projectSettingsAllowed) throw new Error("Stock settings authority changed.");
+        authorize(live.workspaceRoot);
+      }));
+    const live = await this.authorizeStockSettings(pinned, scope, true, signal);
+    if (!live.projectSettingsAllowed) throw new Error("Stock settings authority changed.");
+    authorize(live.workspaceRoot);
+  }
+
   async resolveStockBinding(
     pinned: PinnedAccountContext, threadId: string, signal: AbortSignal,
   ): Promise<StockBinding | null> {
@@ -1655,7 +1737,7 @@ export class DesktopHost {
     };
   }
 
-  private projectMcpConnectorView(scope: McpScopeBinding, connector: McpConnectorConfig): McpConnectorView {
+  private projectMcpConnectorView(scope: McpScopeBinding, connector: McpConnectorConfig, stock = false): McpConnectorView {
     const tokenSummary =
       connector.transport === "https"
         ? this.mcpGateway.vault.getSummary(scope, connector.connectorId)
@@ -1669,8 +1751,8 @@ export class DesktopHost {
           : "denied";
       return {
         toolName: tool.toolName,
-        title: tool.title,
-        description: tool.description,
+        title: stock ? tool.toolName : tool.title,
+        description: stock ? "" : tool.description,
         schemaRevision: tool.schemaRevision,
         sensitiveEffect: tool.sensitiveEffect,
         grant: effectiveGrant,
@@ -1682,9 +1764,9 @@ export class DesktopHost {
         name: connector.name,
         label: connector.label,
         transport: "https",
-        endpointUrl: connector.endpointUrl,
-        issuer: connector.issuer,
-        resource: connector.resource,
+        ...(stock ? { endpointUrl: new URL(connector.endpointUrl).origin } : {
+          endpointUrl: connector.endpointUrl, issuer: connector.issuer, resource: connector.resource,
+        }),
         enabled: connector.enabled,
         authenticated: Boolean(tokenSummary?.authenticated),
         scopes: connector.scopes,
@@ -1696,8 +1778,7 @@ export class DesktopHost {
       name: connector.name,
       label: connector.label,
       transport: "stdio",
-      executablePath: connector.executablePath,
-      cwd: connector.cwd,
+      ...(stock ? {} : { executablePath: connector.executablePath, cwd: connector.cwd }),
       enabled: connector.enabled,
       authenticated: true,
       scopes: [],
@@ -2253,6 +2334,10 @@ export class DesktopHost {
     channel: DesktopIpcChannel,
     event: IpcEventLike,
     rawPayload?: unknown,
+    stockConnectors?: {
+      readonly signal: AbortSignal;
+      readonly verify: (context: PinnedAccountContext, write: boolean, cwd?: string) => Promise<void>;
+    },
   ): Promise<DesktopIpcResult> {
     try {
       assertTrustedIpcSender(event, this.getMainFrame(), this.trustedOrigins);
@@ -2973,12 +3058,13 @@ export class DesktopHost {
         case DESKTOP_IPC_CHANNELS.MCP_LIST_CONNECTORS: {
           const obj = assertStrictPayloadObject(rawPayload, new Set(["context"]), "mcp:listConnectors");
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, false);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           const actor = this.buildLocalMcpActor(pinned);
           const connectors = this.mcpGateway
             .listConnectors(actor)
-            .map((entry) => this.projectMcpConnectorView(scope, entry.connector));
+            .map((entry) => this.projectMcpConnectorView(scope, entry.connector, Boolean(stockConnectors)));
           return { ok: true, data: stripSecretsFromIpcResponse({ connectors }) };
         }
 
@@ -2989,6 +3075,7 @@ export class DesktopHost {
             "mcp:upsertRemote",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (typeof obj.name !== "string" || typeof obj.endpointUrl !== "string" || typeof obj.issuer !== "string") {
@@ -3008,7 +3095,7 @@ export class DesktopHost {
           });
           return {
             ok: true,
-            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, created) }),
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, created, Boolean(stockConnectors)) }),
           };
         }
 
@@ -3019,6 +3106,7 @@ export class DesktopHost {
             "mcp:upsertStdio",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (typeof obj.name !== "string" || typeof obj.executablePath !== "string" || typeof obj.cwd !== "string") {
@@ -3031,6 +3119,7 @@ export class DesktopHost {
               if (typeof v === "string") env[k] = v;
             }
           }
+          await stockConnectors?.verify(pinned, true, obj.cwd);
           // Gate 12: Require real native main-process OS confirmation before saving any local stdio connector.
           const confirmed = await this.confirmLocalHostAction({
             kind: "mcp_stdio_connector",
@@ -3042,6 +3131,7 @@ export class DesktopHost {
             argv,
             cwd: obj.cwd.trim(),
           });
+          await stockConnectors?.verify(pinned, true, obj.cwd);
           assertPinnedContextCurrent(pinned);
           const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmed });
           const created = this.mcpGateway.upsertStdioConnector(actor, {
@@ -3058,7 +3148,7 @@ export class DesktopHost {
           });
           return {
             ok: true,
-            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, created) }),
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, created, Boolean(stockConnectors)) }),
           };
         }
 
@@ -3069,6 +3159,7 @@ export class DesktopHost {
             "mcp:setEnabled",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (typeof obj.connectorId !== "string" || typeof obj.enabled !== "boolean") {
@@ -3089,13 +3180,14 @@ export class DesktopHost {
               argv: existing.argv,
               cwd: existing.cwd,
             });
+            await stockConnectors?.verify(pinned, true, existing.cwd);
             assertPinnedContextCurrent(pinned);
           }
           const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
           const updated = this.mcpGateway.setConnectorEnabled(actor, obj.connectorId, obj.enabled);
           return {
             ok: true,
-            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, updated) }),
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, updated, Boolean(stockConnectors)) }),
           };
         }
 
@@ -3106,6 +3198,7 @@ export class DesktopHost {
             "mcp:removeConnector",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (typeof obj.connectorId !== "string") {
@@ -3126,10 +3219,12 @@ export class DesktopHost {
               argv: existing.argv,
               cwd: existing.cwd,
             });
+            await stockConnectors?.verify(pinned, true);
             assertPinnedContextCurrent(pinned);
           }
           if (this.activeMcpOAuthLoopback?.connectorId === obj.connectorId) {
             await this.closeActiveMcpOAuthLoopback();
+            await stockConnectors?.verify(pinned, true);
           }
           const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
           const removed = this.mcpGateway.removeConnector(actor, obj.connectorId);
@@ -3143,6 +3238,7 @@ export class DesktopHost {
             "mcp:setToolGrant",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (
@@ -3167,6 +3263,7 @@ export class DesktopHost {
               argv: existing.argv,
               cwd: existing.cwd,
             });
+            await stockConnectors?.verify(pinned, true, existing.cwd);
             assertPinnedContextCurrent(pinned);
           }
           const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
@@ -3179,7 +3276,7 @@ export class DesktopHost {
           }
           return {
             ok: true,
-            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, refreshed) }),
+            data: stripSecretsFromIpcResponse({ connector: this.projectMcpConnectorView(scope, refreshed, Boolean(stockConnectors)) }),
           };
         }
 
@@ -3190,6 +3287,7 @@ export class DesktopHost {
             "mcp:approveToolCall",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (typeof obj.connectorId !== "string" || typeof obj.toolName !== "string") {
@@ -3213,6 +3311,7 @@ export class DesktopHost {
               argv: existing.argv,
               cwd: existing.cwd,
             });
+            await stockConnectors?.verify(pinned, true, existing.cwd);
             assertPinnedContextCurrent(pinned);
           }
           const actor = this.buildLocalMcpActor(pinned, { localNativeOwnerConfirmed: confirmedStdio });
@@ -3238,6 +3337,7 @@ export class DesktopHost {
             "mcp:startSignIn",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (typeof obj.connectorId !== "string") {
@@ -3282,6 +3382,8 @@ export class DesktopHost {
                 deviceGeneration: liveVerified.deviceGeneration,
                 workspaceId: liveWorkspaceId,
               };
+              await stockConnectors?.verify(pinned, true);
+              assertPinnedContextCurrent(pinned);
               await this.mcpGateway.completeOAuthCallback({
                 state,
                 code,
@@ -3289,6 +3391,10 @@ export class DesktopHost {
                 ...(iss ? { iss } : {}),
                 activeScope: liveScope,
                 activeSessionId: this.mcpSessionId,
+                ...(stockConnectors ? {
+                  signal: stockConnectors.signal,
+                  beforePersist: () => stockConnectors.verify(pinned, true),
+                } : {}),
               });
               if (this.activeMcpOAuthLoopback?.handle === loopbackHandle) {
                 this.activeMcpOAuthLoopback = null;
@@ -3298,6 +3404,8 @@ export class DesktopHost {
           this.activeMcpOAuthLoopback = { handle: loopbackHandle, connectorId: listed.connectorId };
 
           try {
+            await stockConnectors?.verify(pinned, true);
+            assertPinnedContextCurrent(pinned);
             const actor = this.buildLocalMcpActor(pinned, { trustedOwnerInteraction: true });
             const card = this.mcpGateway.startOAuthSignIn(actor, {
               connectorId: listed.connectorId,
@@ -3308,16 +3416,17 @@ export class DesktopHost {
               scopes,
             });
             await this.openExternal(card.authorizationUrl);
+            await stockConnectors?.verify(pinned, true);
             return {
               ok: true,
               data: stripSecretsFromIpcResponse({
                 started: true as const,
                 connectorId: card.connectorId,
                 connectorLabel: card.connectorLabel,
-                issuer: card.issuer,
-                resource: card.resource,
+                issuer: stockConnectors ? new URL(card.issuer).origin : card.issuer,
+                resource: stockConnectors ? new URL(card.resource).origin : card.resource,
                 scopes: card.scopes,
-                redirectUri: card.redirectUri,
+                redirectUri: stockConnectors ? "" : card.redirectUri,
                 stateExpiresAtMs: card.stateExpiresAtMs,
                 launchTarget: card.launchTarget,
               }),
@@ -3335,6 +3444,7 @@ export class DesktopHost {
             "mcp:revokeSignIn",
           );
           const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
+          await stockConnectors?.verify(pinned, true);
           const scope = this.resolveMcpScope(pinned);
           this.mcpGateway.setActiveContextScope(scope);
           if (typeof obj.connectorId !== "string") {
@@ -3351,7 +3461,7 @@ export class DesktopHost {
             .find((c) => c.connector.connectorId === obj.connectorId)?.connector;
           if (existing) {
             const disabled = this.mcpGateway.setConnectorEnabled(actor, obj.connectorId, false);
-            updatedView = this.projectMcpConnectorView(scope, disabled);
+            updatedView = this.projectMcpConnectorView(scope, disabled, Boolean(stockConnectors));
           }
           return {
             ok: true,

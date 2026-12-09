@@ -55,7 +55,8 @@ function CompanyRail() {
             {label}
           </Link>
         ))}
-        <a href="/legacy/index.html">Hosts</a>
+        <Link to="/settings/workspace">Settings</Link>
+        <Link to="/usage">Usage</Link>
         {seats.length > 0 && (
           <select aria-label="Local seat" value={selection?.seatId ?? ""} onChange={(event) =>
             select(seats.find((seat) => seat.seatId === event.target.value))
@@ -75,13 +76,13 @@ function CompanyRail() {
 }
 
 function DesktopThreadLayout(props: ComponentProps<typeof StockLayout>) {
-  const companyScope = useCompanyScopeKey();
   const environmentId = useSyncExternalStore(subscribeStockEnvironment, readStockEnvironment);
   const pathname = useLocation({ select: (location) => location.pathname });
   const navigate = useNavigate();
   const matchingThread = pathname.split("/")[1] === environmentId;
-  const showPage = pathname.startsWith("/company/") || matchingThread;
-  const draftScope = `${companyScope}:${environmentId ?? "company"}`;
+  const showPage = pathname.startsWith("/company/") || pathname === "/settings" ||
+    pathname.startsWith("/settings/") || pathname === "/usage" || matchingThread;
+  const draftScope = useCompanyScopeKey(environmentId);
   useLayoutEffect(() => {
     setStockDraftScope(draftScope);
     return () => setStockDraftScope(undefined);

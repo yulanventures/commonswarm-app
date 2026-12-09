@@ -6,6 +6,7 @@ import { resetThreadTriageOutboxStore } from "../connection/threadTriageOutboxSt
 import { createMemoryStorage } from "../lib/storage";
 import { resetPromptStashStore } from "../promptStashStore";
 import { resetSearchQueryHistoryStore } from "../searchQueryHistoryStore";
+import { setStockSettingsScope } from "./stock-settings-storage";
 
 const persist = useComposerDraftStore.persist;
 const initial = useComposerDraftStore.getInitialState();
@@ -40,6 +41,7 @@ export function setStockDraftScope(scopeKey: string | undefined): void {
     memory.removeItem(`commonswarm:stock:draft:${previous}`);
   }
   resetScopedStockUserStores();
+  setStockSettingsScope(scopeKey);
   if (!memoryStorage || !noopStorage) return;
   const name = scopeKey ? `commonswarm:stock:draft:${scopeKey}` : "commonswarm:stock:draft:inactive";
   persist.setOptions({ name, storage: noopStorage });

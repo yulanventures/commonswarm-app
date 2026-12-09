@@ -332,6 +332,10 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     resolveBinding: (context, thread, signal) => host.resolveStockBinding(context, thread, signal),
     getLease: () => embeddedHost?.getStockEngineLease?.() ?? null,
     dispatchCommand: (scope, command, signal) => host.dispatchStockCommand(scope, command, signal),
+    authorizeSettings: (context, scope, write, signal) => host.authorizeStockSettings(context, scope, write, signal),
+    writeSchedule: (context, scope, method, input, signal) => host.writeStockSchedule(context, scope, method, input, signal),
+    writeProviderOverride: (context, scope, provider, enabled, signal) =>
+      host.writeStockProviderOverride(context, scope, provider, enabled, signal),
     acquireLease: () => embeddedHost?.acquireStockEngineLease?.() ?? Promise.resolve(null),
     watchBinding: (scope, signal, revoked) => host.watchStockBinding(scope, signal, revoked),
     send: (target, event) => target.send(DESKTOP_STOCK_EVENT, event),
@@ -346,7 +350,14 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   electron.session.on("will-download", (_event, item) => handleQuarantinedDownload(item));
 
   for (const channel of Object.values(DESKTOP_IPC_CHANNELS) as DesktopIpcChannel[]) {
-    electron.ipcMain.handle(channel, (event, payload) => host.handleIpc(channel, event, payload));
+    electron.ipcMain.handle(channel, (event, payload) => {
+      const url = event.senderFrame?.url;
+      // The packaged legacy document keeps its existing workspace gateway boundary.
+      const verifyConnectors = url && /^app:\/\/commonswarm\/(?!legacy\/)/.test(url)
+        ? stockBridge.connectorAuthorization()
+        : undefined;
+      return host.handleIpc(channel, event, payload, verifyConnectors);
+    });
   }
 
   const matchesAllowedDeepLink = (rawUrl: string): boolean => {

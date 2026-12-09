@@ -19,7 +19,7 @@
  * - Immediately cuts off locally removed bindings even if a compromised Bridge drops the
  *   outbound `fence_binding` frame.
  */
-import { stockCommand, stockCommandCanRun } from "./stock-commands.js";
+import { stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWrite } from "./stock-commands.js";
 import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "./desktop-provider-access.js";
 import { assertEmbeddedWorktreeDestination, readDesktopProjectFolder } from "./desktop-project-folders.js";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -2527,49 +2527,124 @@ export class HostBroker {
     };
   }
 
+  private stockBindingAccess(params: Record<string, unknown>, signal: AbortSignal, write: boolean) {
+    const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
+    const keyId = typeof params.key_id === "string" ? params.key_id : "";
+    signal.throwIfAborted();
+    const binding = this.resolveStockBinding(threadId);
+    if (!binding || (write && !binding.can_write) || binding.binding_id !== params.binding_id ||
+        binding.binding_epoch !== params.binding_epoch || binding.workspace_id !== params.workspace_id ||
+        !this.ownerUserId || binding.owner_user_id !== this.ownerUserId || !keyId) {
+      throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+    }
+    const key = this.trustedControlKeys.get(keyId);
+    const { local } = this.assertDualAuthorizedBinding(binding.binding_id, binding.binding_epoch);
+    if (!key || key.revoked_at || !local.workspace_root || !local.engine_project_id) {
+      throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+    }
+    let placement: { readonly workspaceRoot: string; readonly allowedProviders: readonly string[] };
+    try {
+      placement = authorizeDesktopProviderProject(
+        this.stateDir,
+        {
+          ownerUserId: this.ownerUserId,
+          deviceId: this.identity.deviceId,
+          deviceGeneration: this.identity.deviceGeneration,
+          keyId,
+        },
+        local.engine_project_id,
+        local.workspace_root,
+        local.principal_id,
+      );
+    } catch {
+      throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+    }
+    if (placement.workspaceRoot !== local.workspace_root) {
+      throw new HostBrokerError("stock_binding_unavailable", "The bound workspace directory changed.", 403);
+    }
+    return {
+      binding,
+      workspaceRoot: placement.workspaceRoot,
+      allowedProviders: placement.allowedProviders,
+    };
+  }
+
+  async authorizeStockSettings(params: Record<string, unknown>, signal: AbortSignal) {
+    const write = params.write === true;
+    const admitted = this.stockBindingAccess(params, signal, write);
+    const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+      "orchestration.getThreadProjection", { threadId: admitted.binding.engine_thread_id },
+    );
+    const confirmed = this.stockBindingAccess(params, signal, write);
+    const thread = asRecord(projection.thread);
+    if (JSON.stringify(admitted) !== JSON.stringify(confirmed) ||
+        thread?.id !== admitted.binding.engine_thread_id || thread.projectId !== admitted.binding.engine_project_id ||
+        (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot)) {
+      throw new HostBrokerError("stock_binding_unavailable", "Stock settings authority changed.", 403);
+    }
+    const shared = [...this.localBindings.values(), ...this.stagedUnfinalizedBindings.values()].some(row =>
+      row.engine_env_id === confirmed.binding.engine_env_id && row.engine_project_id === confirmed.binding.engine_project_id &&
+      row.workspace_id !== confirmed.binding.workspace_id);
+    return { workspaceRoot: confirmed.workspaceRoot, allowedProviders: confirmed.allowedProviders, projectSettingsAllowed: !shared };
+  }
+
+  dispatchStockSchedule(params: Record<string, unknown>, signal: AbortSignal) {
+    return this.runSerializedBindingOp(() => this.runSerializedScheduleOp(async () => {
+      const method = String(params.method);
+      const input = stockScheduleWrite(method, params.input);
+      const deny = () => new HostBrokerError("stock_schedule_unavailable", "Stock schedule operation is unavailable.", 403);
+      if (!input) throw deny();
+      const admitted = this.stockBindingAccess(params, signal, true);
+      const { binding, allowedProviders } = admitted;
+      const stockTarget = (raw: unknown) => stockScheduleTarget(raw, binding.engine_project_id, binding.engine_thread_id, allowedProviders);
+      await this.authorizeStockSettings({ ...params, write: true }, signal);
+      if (typeof input.id === "string") {
+        const stored = (await this.ensureLiveSchedulesSnapshotForPolicy()).get(input.id);
+        if (!stockTarget(stored)) throw deny();
+      }
+      let upsert: Record<string, unknown> | undefined;
+      if (method === "scheduledTasks.upsert") {
+        if (!stockTarget(input)) throw deny();
+        const model = asRecord(input.modelSelection);
+        if (!model || typeof model.model !== "string" || !model.model.trim() || model.model.length > 200) throw deny();
+        const runtimeMode = input.runtimeMode;
+        if (!isRuntimeMode(runtimeMode) || minRuntimeMode(runtimeMode, binding.runtime_ceiling) !== runtimeMode) throw deny();
+        // The engine cannot reauthorize a binding when an unattended task runs.
+        // Only persist a draft here; pause and delete are available for existing tasks.
+        upsert = {
+          title: input.title, prompt: input.prompt, enabled: false,
+          projectId: binding.engine_project_id, threadId: binding.engine_thread_id, threadMode: "continue",
+          workspaceStrategy: { type: "root" }, modelSelection: { instanceId: model.instanceId, model: model.model },
+          schedule: this.validateScheduleDefinition(input.schedule), interactionMode: input.interactionMode, runtimeMode,
+          ...(typeof input.id === "string" ? { id: input.id, requireExisting: true } : {}),
+          ...(typeof input.commandId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(input.commandId)
+            ? { commandId: input.commandId } : {}),
+        };
+      }
+      const confirm = () => {
+        if (JSON.stringify(this.stockBindingAccess(params, signal, true)) !== JSON.stringify(admitted)) throw deny();
+      };
+      confirm();
+      const raw = upsert ? await this.engineAdapter.upsertSchedule(upsert)
+        : method === "scheduledTasks.delete" ? await this.engineAdapter.deleteSchedule(input)
+        : await this.engineAdapter.toggleSchedule(input);
+      confirm();
+      if (method === "scheduledTasks.delete") {
+        if (raw.id !== input.id) throw deny();
+        this.schedulesState.lastRawTasksById?.delete(String(raw.id));
+        return { id: raw.id };
+      }
+      const task = stockTarget(raw.task);
+      if (!task || typeof task.id !== "string" || task.enabled !== false) throw deny();
+      this.schedulesState.lastRawTasksById?.set(task.id, task);
+      return this.sanitizeScheduledTasksPayload({ task });
+    }));
+  }
+
   dispatchStockCommand(params: Record<string, unknown>, signal: AbortSignal) {
     return this.runSerializedBindingOp(async () => {
       const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
-      const keyId = typeof params.key_id === "string" ? params.key_id : "";
-      const authorize = () => {
-        signal.throwIfAborted();
-        const binding = this.resolveStockBinding(threadId);
-        if (!binding?.can_write || binding.binding_id !== params.binding_id ||
-            binding.binding_epoch !== params.binding_epoch || binding.workspace_id !== params.workspace_id ||
-            !this.ownerUserId || binding.owner_user_id !== this.ownerUserId || !keyId) {
-          throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
-        }
-        const key = this.trustedControlKeys.get(keyId);
-        const { local } = this.assertDualAuthorizedBinding(binding.binding_id, binding.binding_epoch);
-        if (!key || key.revoked_at || !local.workspace_root || !local.engine_project_id) {
-          throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
-        }
-        let placement: { readonly workspaceRoot: string; readonly allowedProviders: readonly string[] };
-        try {
-          placement = authorizeDesktopProviderProject(
-            this.stateDir,
-            {
-              ownerUserId: this.ownerUserId,
-              deviceId: this.identity.deviceId,
-              deviceGeneration: this.identity.deviceGeneration,
-              keyId,
-            },
-            local.engine_project_id,
-            local.workspace_root,
-            local.principal_id,
-          );
-        } catch {
-          throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
-        }
-        if (placement.workspaceRoot !== local.workspace_root) {
-          throw new HostBrokerError("stock_binding_unavailable", "The bound workspace directory changed.", 403);
-        }
-        return {
-          binding,
-          workspaceRoot: placement.workspaceRoot,
-          allowedProviders: placement.allowedProviders,
-        };
-      };
+      const authorize = () => this.stockBindingAccess(params, signal, true);
       const admitted = authorize();
       const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true);
       if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);

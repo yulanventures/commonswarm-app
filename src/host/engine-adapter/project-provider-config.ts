@@ -152,11 +152,12 @@ export async function subscribeProjectProviders(
 }
 
 export async function setProjectProviderOverride(
-  transport: EngineTransport, projectId: string, provider: string, enabled: boolean | null, authorize: Authorize,
+  transport: EngineTransport, projectId: string, provider: string, enabled: boolean | null, authorize: Authorize, beforeWrite?: () => Promise<void>,
 ) {
   authorize(await engineProjectRoot(transport, projectId));
   const config = await transport.call<Config>("server.getConfig", {});
-  const selected = projectProviders(config, projectId, authorize(await engineProjectRoot(transport, projectId))).find(p => p.instanceId === provider);
+  const root = await engineProjectRoot(transport, projectId);
+  const selected = projectProviders(config, projectId, authorize(root)).find(p => p.instanceId === provider);
   if (!selected) throw new Error("This provider is unavailable for this project.");
   if (selected.projectEnabled === enabled) return;
   // Same merge semantics as the pinned ProviderSettingsPanel.logic. An empty
@@ -170,6 +171,8 @@ export async function setProjectProviderOverride(
   else delete instances[provider];
   const { providerInstances: _, ...rest } = project;
   const patch = Object.keys(rest).length || Object.keys(instances).length ? { ...rest, providerInstances: instances } : null;
+  await beforeWrite?.();
+  authorize(root);
   await transport.call("server.updateSettings", { patch: { projectSettingsOverrides: { [projectId]: patch } } });
   authorize(await engineProjectRoot(transport, projectId));
 }

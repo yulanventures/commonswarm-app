@@ -48,6 +48,52 @@ function probe(base: string): string | null {
   return null;
 }
 
+// These stock preferences may contain typed model names, imported themes, and
+// usage filters. Limit the replacement to the pinned storage call sites.
+const stockSettingsStorageSites: Readonly<Record<string, number>> = {
+  "components/settings/SettingsPanels.logic.ts": 2,
+  "hooks/useDefaultTheme.ts": 2,
+  "hooks/useLocalStorage.ts": 1,
+  "hooks/useTheme.ts": 13,
+  "themePalette.ts": 4,
+};
+
+function scopedSettingsSource(file: string, source: string): string {
+  const places = stockSettingsStorageSites[file];
+  if (places !== undefined) {
+    const pattern = /(?<![\w.])(?:window\.)?localStorage(?=\.(?:getItem|setItem|removeItem)\(|\s*: fallbackStorage)/g;
+    if ([...source.matchAll(pattern)].length !== places) throw new Error(`Review stock settings storage in ${file}`);
+    return 'import { stockSettingsStorage } from "~/lib/stock-settings-storage";\n' + source.replace(pattern, "stockSettingsStorage");
+  }
+  const replace = (from: string, to: string) => {
+    if (source.split(from).length !== 2) throw new Error(`Review stock settings lifecycle in ${file}`);
+    source = source.replace(from, to);
+  };
+  if (file === "localApi.ts") {
+    replace('        if (window.desktopBridge) {\n          return window.desktopBridge.getClientSettings();\n        }\n', "");
+    replace('        if (window.desktopBridge) {\n          return window.desktopBridge.setClientSettings(settings);\n        }\n', "");
+  }
+  if (file === "hooks/useSettings.ts") {
+    replace('function emitClientSettingsChange()', `subscribeStockSettingsReset(() => {
+  clientSettingsHydrationGeneration++;
+  clientSettingsHydrationPromise = null;
+  replaceClientSettingsSnapshot(DEFAULT_CLIENT_SETTINGS);
+  setClientSettingsHydrationStatus("pending");
+});
+
+function emitClientSettingsChange()`);
+    replace('function refreshClientSettingsFromOtherTab(): void {', 'function refreshClientSettingsFromOtherTab(): void {\n  const generation = stockSettingsGeneration();');
+    replace('    if (persistedSettings) {\n      replaceClientSettingsSnapshot', '    if (persistedSettings && generation === stockSettingsGeneration()) {\n      replaceClientSettingsSnapshot');
+    replace('  // Patches queued before hydration', '  const generation = stockSettingsGeneration();\n  // Patches queued before hydration');
+    replace('    // Also reapplies an optimistic patch', '    if (generation !== stockSettingsGeneration()) return;\n    // Also reapplies an optimistic patch');
+    replace('): Promise<ClientSettings> {\n  return enqueueClientSettingsPersistence', '): Promise<ClientSettings> {\n  const generation = stockSettingsGeneration();\n  return enqueueClientSettingsPersistence');
+    replace('    for (;;) {\n      const current = getClientSettingsSnapshot();', '    for (;;) {\n      if (generation !== stockSettingsGeneration()) return getClientSettingsSnapshot();\n      const current = getClientSettingsSnapshot();');
+    replace('      if (getClientSettingsSnapshot() === current)', '      if (generation !== stockSettingsGeneration()) return getClientSettingsSnapshot();\n      if (getClientSettingsSnapshot() === current)');
+    source = 'import { stockSettingsGeneration, subscribeStockSettingsReset } from "~/lib/stock-settings-storage";\n' + source;
+  }
+  return source;
+}
+
 export function upstreamOverlayPlugin(shellRoot: string, { stockEntry = false, worker = false } = {}): Plugin {
   const manifest = JSON.parse(readFileSync(join(shellRoot, "UPSTREAM_MIRROR.json"), "utf8")) as MirrorManifest;
   const root = manifest.roots.find((entry) => entry.upstream === "apps/web/src/");
@@ -184,11 +230,12 @@ export function upstreamOverlayPlugin(shellRoot: string, { stockEntry = false, w
       const wordmarkShim = cleanId === join(shimRoot, "components", ["T3", "Wordmark.tsx"].join(""));
       if (!inside(cleanId, mirrorRoot) && !inside(cleanId, shippingSource) && !pinnedPackage && !wordmarkShim) return null;
       if (isDeniedBrowserUrl(code)) throw new Error(`Denied service URL in ${relative(shellRoot, cleanId)}`);
-      const result = applyBrandRewrites(code, relative(shellRoot, cleanId), {
+      const source = stockEntry && inside(cleanId, mirrorRoot) ? scopedSettingsSource(relative(mirrorRoot, cleanId), code) : code;
+      const result = applyBrandRewrites(source, relative(shellRoot, cleanId), {
         fileRewrites: rewrites.get(cleanId.replace(shippingSource, mirrorRoot)) ?? [],
         patternRules: wordmarkShim ? [] : patternRules,
       });
-      return result.changed ? { code: result.code, map: null } : null;
+      return result.changed || source !== code ? { code: result.code, map: null } : null;
     },
     generateBundle(_options, bundle) {
       if (worker) return;

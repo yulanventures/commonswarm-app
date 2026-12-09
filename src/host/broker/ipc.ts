@@ -89,6 +89,8 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "resolve_stock_binding",
     "watch_stock_binding",
     "dispatch_stock_command",
+    "authorize_stock_settings",
+    "dispatch_stock_schedule",
     "commit_channel_wake_policy",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -118,6 +120,8 @@ export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "resolve_stock_binding",
     "watch_stock_binding",
     "dispatch_stock_command",
+    "authorize_stock_settings",
+    "dispatch_stock_schedule",
     "commit_channel_wake_policy",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -908,6 +912,8 @@ export class BrokerIpcServer {
             result = { watching: true };
             break;
           }
+          case "dispatch_stock_schedule":
+          case "authorize_stock_settings":
           case "dispatch_stock_command": {
             if (!this.ownerAuthToken) {
               throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
@@ -917,7 +923,11 @@ export class BrokerIpcServer {
             socket.once("close", abort);
             try {
               if (socket.destroyed) stop.abort();
-              result = await this.broker.dispatchStockCommand(params, stop.signal);
+              result = method === "authorize_stock_settings"
+                ? await this.broker.authorizeStockSettings(params, stop.signal)
+                : method === "dispatch_stock_schedule"
+                  ? await this.broker.dispatchStockSchedule(params, stop.signal)
+                  : await this.broker.dispatchStockCommand(params, stop.signal);
             } finally {
               socket.off("close", abort);
             }

@@ -673,6 +673,7 @@ export class HostMcpGatewayService {
     readonly activeScope: McpScopeBinding;
     readonly activeSessionId: string;
     readonly signal?: AbortSignal;
+    readonly beforePersist?: () => Promise<void>;
   }): Promise<McpRedactedTokenSummary> {
     if (this.activeContextScope && !sameScope(this.activeContextScope, input.activeScope)) {
       throw new McpGatewayError("oauth_account_switched", "Active context switched before OAuth callback completed.", 403);

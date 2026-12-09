@@ -276,7 +276,6 @@
     "apps/web/src/components/CommandPalettePortForwardItems.tsx": "5e50d841197b9f584b7b3d9f391389223a3b0ae0",
     "apps/web/src/components/CommandPaletteProjectItems.tsx": "50b1d188cc1a8e8e616dd7cf2a2546b2c80917fe",
     "apps/web/src/components/CommandPaletteResults.tsx": "1eda1de148ef540af64d2ea35f93bce183ab3438",
-    "apps/web/src/components/CommandPaletteSettingsItems.tsx": "f057a732c38f487d01158718027190f52e4b4a0c",
     "apps/web/src/components/CommandPaletteThemeItems.tsx": "55d6c03faed47b60d2ef90eb1f8ddc9e1c723f47",
     "apps/web/src/components/CommandPaletteThreadActions.tsx": "9ec0b1c569a0ed5d67f6b980ed9643768f3fd818",
     "apps/web/src/components/CommandPaletteThreadItems.tsx": "18835625a3f4e646de05133972b04154d2c778ea",
@@ -445,7 +444,6 @@
     "apps/web/src/components/chat/MarkdownThreadLink.tsx": "3e2fdc2847a471b4ccbdc112322968e32df92625",
     "apps/web/src/components/chat/McpServerIconsContext.tsx": "8f1b9798715cfd93616ff6154f9f34ab7a84db74",
     "apps/web/src/components/chat/McpSignInAction.tsx": "faadd7428b3851974318b18dc757d95b7f4c057e",
-    "apps/web/src/components/chat/McpSignInCard.tsx": "efef2af43a7956b1430811d92546d80e1bdf4895",
     "apps/web/src/components/chat/McpSignInDialog.tsx": "234931fa6664fd1fd31608868286de403f4c3d0f",
     "apps/web/src/components/chat/MessageCopyButton.tsx": "dfecca3b1e2a8971d28ee8217fbe919b59d95320",
     "apps/web/src/components/chat/MessagesTimeline.logic.ts": "b8e90ce413e46471d26a78d6c9cff117c67a4898",
@@ -1080,8 +1078,6 @@
     "apps/web/src/components/settings/SettingsPanels.tsx": "36fa88a046d9d72847e53c078345a6a5a3b093c2",
     "apps/web/src/components/settings/SettingsScopeContext.tsx": "3971599c235a06455a0f394cad5ec5208326d313",
     "apps/web/src/components/settings/SettingsScopeNotice.tsx": "b6638c1d63e255b1a9c1c41dc8bb9450292fa387",
-    "apps/web/src/components/settings/SettingsScopeSentence.tsx": "739b1a7d8667597a5979b073c21ff5db6f34aaca",
-    "apps/web/src/components/settings/SettingsSidebarNav.tsx": "70c0d9eb062dfab1e975fe19fd70c56fb3028605",
     "apps/web/src/components/settings/SidebarNavigationSettings.tsx": "b8ac011caf764e15fca3b8486469c811063b059a",
     "apps/web/src/components/settings/SidebarRowLayoutRow.tsx": "13bbeb53fdf1b9d09aaac67a548b1401d48a55a2",
     "apps/web/src/components/settings/SimlockDeviceHostEditor.tsx": "6b5182eb66963648621ce9a0f53f68954c90f961",
@@ -1114,7 +1110,6 @@
     "apps/web/src/components/settings/ThemeWireframe.tsx": "d600a7dcf2a3904a4dcc36891dfee9e3d043de5a",
     "apps/web/src/components/settings/ThreadDetailsItemsRow.tsx": "8da777c3e9bd1ee613faeb6efc742403194822d2",
     "apps/web/src/components/settings/ThreadTitleInstructionsSettings.tsx": "7b71d9ace99efb82f57af0b9ccb2bb4b5c9be08e",
-    "apps/web/src/components/settings/ToolsSettingsPanel.tsx": "71039092b5a12737823d504328eeaffb53fe665f",
     "apps/web/src/components/settings/TypographySettings.tsx": "880a065d9acf8c8f52db564e3ba63894b58bd034",
     "apps/web/src/components/settings/UpdateTrackSwitchDialog.tsx": "7ed72cfa3f02cda245671fa36b815c3bbc416dcb",
     "apps/web/src/components/settings/UsageProviderSettings.tsx": "e466c77762a9829fa8b227c1f7d1951c519dfb3d",
@@ -2303,6 +2298,26 @@
     "apps/web/src/components/AppSidebarLayout.tsx": {
       "upstreamBlob": "bf7f498a42668ecb35efaefac94e5d43d89c3d15",
       "why": "Mount the company navigation and workspace fence around the stock thread sidebar on Desktop."
+    },
+    "apps/web/src/components/CommandPaletteSettingsItems.tsx": {
+      "upstreamBlob": "f057a732c38f487d01158718027190f52e4b4a0c",
+      "why": "Find the company settings routes from the desktop command palette."
+    },
+    "apps/web/src/components/chat/McpSignInCard.tsx": {
+      "upstreamBlob": "efef2af43a7956b1430811d92546d80e1bdf4895",
+      "why": "Route sign-in notices to the workspace connector and its desktop environment."
+    },
+    "apps/web/src/components/settings/SettingsScopeSentence.tsx": {
+      "upstreamBlob": "739b1a7d8667597a5979b073c21ff5db6f34aaca",
+      "why": "Make company settings independent of engine scope selection."
+    },
+    "apps/web/src/components/settings/SettingsSidebarNav.tsx": {
+      "upstreamBlob": "70c0d9eb062dfab1e975fe19fd70c56fb3028605",
+      "why": "List and search company settings alongside the stock desktop settings."
+    },
+    "apps/web/src/components/settings/ToolsSettingsPanel.tsx": {
+      "upstreamBlob": "71039092b5a12737823d504328eeaffb53fe665f",
+      "why": "Manage workspace connectors through the CommonSwarm gateway on Desktop."
     },
     "apps/web/src/environments/primary/target.ts": {
       "upstreamBlob": "d6000b287c46fa3ea1b76eea347c0328f312a15e",

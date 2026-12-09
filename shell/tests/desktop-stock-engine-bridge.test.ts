@@ -211,7 +211,11 @@ async function engine(t: TestContext, options: { generation?: number; invalidPro
   };
 }
 
-function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: ConstructorParameters<typeof StockEngineBridge>[0]["dispatchCommand"]) {
+type BridgeOptions = ConstructorParameters<typeof StockEngineBridge>[0];
+
+function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: BridgeOptions["dispatchCommand"],
+  settings?: Pick<BridgeOptions, "authorizeSettings" | "writeProviderOverride" | "writeSchedule">,
+) {
   let lease = boot;
   let loginId = "login-a";
   let generation = 1;
@@ -219,7 +223,8 @@ function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: Const
   let scope: StockBinding | null = {
     ownerId: "owner", workspaceId, seatId: "seat-a", projectId: "project-a", threadId: "thread-a",
     engineId: "fixture-engine", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
-    ...(dispatchCommand ? { role: "owner", canWrite: true, runtimeCeiling: "approval-required", provider: "codex" } : { role: "viewer" }),
+    ...(dispatchCommand || settings ? { role: "owner", canWrite: true, runtimeCeiling: "approval-required", provider: "codex" } : { role: "viewer" }),
+    ...(settings ? { keyId: "local-key" } : {}),
   };
   const context = (): PinnedAccountContext => {
     const pinned = { loginId, workspaceId, viewGeneration: generation };
@@ -237,6 +242,7 @@ function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: Const
   const bridge = new StockEngineBridge({
     getWindow: () => window, getContext: context, getLease: () => lease, origins: new Set([root]),
     ...(dispatchCommand ? { dispatchCommand } : {}),
+    ...settings,
     resolveBinding: async (_pinned, thread) => scope?.threadId === thread ? scope : null,
     watchBinding: async (_scope, signal, revoke) => {
       revoked = revoke;
@@ -676,4 +682,79 @@ test("the stock renderer adapter uses preload for HTTP and RPC and keeps registr
   ui.revoke();
   assert.equal(readStockMarker(), null);
   assert.equal(socket.readyState, 3);
+});
+
+
+test("stock settings expose only authorized project overrides and bound non-webhook schedules", { timeout: 12_000 }, async t => {
+  const host = await engine(t);
+  const writes: Array<[string, boolean | null]> = [];
+  const ui = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => ({ allowedProviders: ["codex", "claudeAgent"] }),
+    writeProviderOverride: async (_context, _scope, provider, enabled) => { writes.push([provider, enabled]); },
+  });
+  const credentialCanary = "synthetic-settings-credential";
+  const { reference } = await ui.register();
+  const session = await ui.http(reference, "/api/auth/session");
+  assert.ok(JSON.parse(session.data.body).permissions.includes("settings:write"));
+  await ui.open(reference);
+  await ui.send(reference, 1, "subscribeServerConfig", {});
+  await host.send("1", [{ type: "snapshot", config: {
+    environment: { environmentId: "fixture-engine", platform: { os: "darwin", arch: "arm64" }, serverVersion: "1" },
+    providers: [],
+    settings: {
+      providerInstances: { codex: { environment: [{ key: "API_KEY", value: credentialCanary }] } },
+      mcpServers: { private: { transport: { type: "http", headers: { Authorization: credentialCanary } } } },
+      projectSettingsOverrides: {
+        "project-a": { providerInstances: { codex: { enabled: true, credential: credentialCanary }, claudeAgent: { enabled: false } } },
+        "project-b": { providerInstances: { codex: { enabled: true } } },
+      },
+    },
+  } }]);
+  const snapshot = (await ui.rpcReply(1)).values[0];
+  assert.deepEqual(snapshot.config.settings.projectSettingsOverrides, {
+    "project-a": { providerInstances: { codex: { enabled: true }, claudeAgent: { enabled: false } } },
+  });
+  assert.doesNotMatch(JSON.stringify(snapshot), new RegExp(credentialCanary));
+
+  const rejected = [
+    { mcpServers: { foreign: null } },
+    { projectSettingsOverrides: { "project-b": null } },
+    { projectSettingsOverrides: { "project-a": null } },
+    { projectSettingsOverrides: { "project-a": { providerInstances: {
+      codex: { enabled: false, token: credentialCanary }, claudeAgent: { enabled: false },
+    } } } },
+  ];
+  for (const [index, patch] of rejected.entries()) {
+    const id = 2 + index;
+    await ui.send(reference, id, "server.updateSettings", { patch });
+    assert.equal((await ui.rpcReply(id)).exit._tag, "Failure");
+  }
+  assert.deepEqual(writes, []);
+  await ui.send(reference, 6, "server.updateSettings", {
+    patch: { projectSettingsOverrides: { "project-a": {
+      providerInstances: { codex: { enabled: false }, claudeAgent: { enabled: false } },
+    } } },
+  });
+  const update = (await ui.rpcReply(6)).exit;
+  assert.equal(update._tag, "Success");
+  assert.deepEqual(writes, [["codex", false]]);
+  assert.deepEqual(update.value.projectSettingsOverrides["project-a"].providerInstances.claudeAgent, { enabled: false });
+  assert.ok(!host.requests.some(request => request.tag === "server.updateSettings"));
+
+  await ui.send(reference, 7, "scheduledTasks.subscribe", {});
+  const task = {
+    id: "task-a", projectId: "project-a", threadId: "thread-a", title: "Daily review", prompt: "Summarize changes",
+    enabled: false, workspaceStrategy: { type: "root" }, modelSelection: { instanceId: "codex", model: "model" },
+    schedule: { type: "interval", everyMs: 60000 }, lastRunError: credentialCanary,
+  };
+  await host.send("7", [{ tasks: [task, { ...task, id: "foreign-task", threadId: "thread-c" },
+    { ...task, id: "webhook-task", schedule: { type: "webhook", secret: credentialCanary } }], timeZone: "UTC" }]);
+  const schedules = (await ui.rpcReply(7)).values[0];
+  assert.deepEqual(schedules.tasks.map((row: { id: string }) => row.id), ["task-a"]);
+  assert.doesNotMatch(JSON.stringify(schedules), new RegExp(credentialCanary));
+  const verifyConnector = ui.bridge.connectorAuthorization().verify;
+  ui.revoke();
+  await assert.rejects(verifyConnector({
+    loginId: "login-a", workspaceId: "workspace-a", viewGeneration: 1, userId: "owner", isCurrent: () => true,
+  }, true));
 });

@@ -15,6 +15,8 @@ export async function bootstrapWebShell() {
   return {
     status: "ready",
     runtime: {
+      accounts: { switchAccount: async () => {} },
+      signOutAccount: async () => patch({ activeAccount: null, accounts: [] }),
       controller: {
         getState: () => state,
         subscribe: (notify: () => void) => {

@@ -101,3 +101,72 @@ export function stockCommandCanRun(command: Record<string, unknown>): boolean {
   return command.type === "message.dispatch" || command.type === "queue.resume" ||
     command.type === "queued-run.start" || command.type === "queued-message.promote-to-steer";
 }
+
+export function stockProviderOverride(
+  raw: unknown, projectId: string, previous: Readonly<Record<string, { enabled: boolean }>>,
+): { provider: string; enabled: boolean | null } | null {
+  const input = record(raw);
+  if (!input || Object.keys(input).some(key => !["patch", "sparseResult", "settingsDefaultsDigest"].includes(key))) return null;
+  const patch = record(input.patch);
+  const projects = record(patch?.projectSettingsOverrides);
+  if (!patch || Object.keys(patch).length !== 1 || !projects || Object.keys(projects).length !== 1 ||
+      !Object.hasOwn(projects, projectId)) return null;
+  const project = record(projects[projectId]);
+  if (projects[projectId] !== null && (!project || Object.keys(project).some(key => key !== "providerInstances"))) return null;
+  const next = record(project?.providerInstances) ?? {};
+  if (project?.providerInstances !== undefined && !record(project.providerInstances)) return null;
+  for (const [provider, entry] of Object.entries(next)) {
+    const value = record(entry);
+    if (!id(provider) || provider in Object.prototype || !value ||
+        Object.keys(value).length !== 1 || typeof value.enabled !== "boolean") return null;
+  }
+  const edits = [...new Set([...Object.keys(previous), ...Object.keys(next)])].flatMap(provider => {
+    const before = previous[provider]?.enabled;
+    const after = record(next[provider])?.enabled;
+    return before === after ? [] : [{ provider, enabled: typeof after === "boolean" ? after : null }];
+  });
+  return edits.length === 1 ? edits[0]! : null;
+}
+
+export function stockProjectProviderOverrides(
+  raw: unknown, projectId: string, allowed: readonly string[],
+): Record<string, { enabled: boolean }> {
+  const projects = record(raw);
+  const project = projects && Object.hasOwn(projects, projectId) ? record(projects[projectId]) : undefined;
+  const instances = record(project?.providerInstances) ?? {};
+  return Object.fromEntries(Object.entries(instances).flatMap(([provider, entry]) => {
+    const enabled = record(entry)?.enabled;
+    return id(provider) && !(provider in Object.prototype) && allowed.includes(provider) && typeof enabled === "boolean"
+      ? [[provider, { enabled }]] : [];
+  }));
+}
+
+export function stockScheduleTarget(
+  raw: unknown, projectId: string, threadId: string, allowed: readonly string[],
+): Record<string, unknown> | null {
+  const task = record(raw);
+  const model = record(task?.modelSelection);
+  const schedule = record(task?.schedule);
+  const strategy = record(task?.workspaceStrategy);
+  if (!task || task.projectId !== projectId || task.threadId !== threadId ||
+      (task.threadMode !== undefined && task.threadMode !== "continue") ||
+      typeof model?.instanceId !== "string" || !allowed.includes(model.instanceId) ||
+      !schedule || !["fixed_time", "interval", "once"].includes(String(schedule.type)) ||
+      strategy?.type !== "root" || strategy.branch !== undefined) return null;
+  return task;
+}
+
+export function stockScheduleWrite(method: string, raw: unknown): Record<string, unknown> | null {
+  const input = record(raw);
+  if (!input) return null;
+  if (method === "scheduledTasks.delete") return id(input.id) ? { id: input.id } : null;
+  if (method === "scheduledTasks.setEnabled") {
+    return id(input.id) && input.enabled === false ? { id: input.id, enabled: false } : null;
+  }
+  if (method !== "scheduledTasks.upsert" || input.enabled !== false || input.unbindThread === true ||
+      (input.id !== undefined && !id(input.id)) || !id(input.projectId) || !id(input.threadId) ||
+      !isRuntimeMode(input.runtimeMode) || (input.interactionMode !== "default" && input.interactionMode !== "plan") ||
+      typeof input.title !== "string" || !input.title.trim() || input.title.length > 200 ||
+      typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 64_000) return null;
+  return input;
+}

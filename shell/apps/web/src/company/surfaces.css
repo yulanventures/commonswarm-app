@@ -9,6 +9,8 @@
 @import "../styles/files.css";
 @import "../styles/brain.css";
 @import "../styles/channel-pane.css";
+@import "../styles/settings.css";
+@import "../styles/connectors.css";
 
 .company-stock-shell {
   height: 100dvh;

@@ -255,6 +255,7 @@ export class McpOAuthManager {
     readonly activeScope: McpScopeBinding;
     readonly activeSessionId: string;
     readonly signal?: AbortSignal;
+    readonly beforePersist?: () => Promise<void>;
   }): Promise<McpRedactedTokenSummary> {
     const state = (input.state ?? "").trim();
     const code = (input.code ?? "").trim();
@@ -391,6 +392,8 @@ export class McpOAuthManager {
       updatedAtMs: now,
     };
 
+    await input.beforePersist?.();
+    input.signal?.throwIfAborted();
     return this.vault.putCredentials(pending.scope, pending.connectorId, creds);
   }
 

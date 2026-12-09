@@ -1,4 +1,8 @@
-import { stockCommand } from "../../../../src/host/broker/stock-commands.js";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative } from "node:path";
+import { editStockKeybindings, stockKeybindingsResult } from "./stock-keybindings.ts";
+import type { KeybindingRule } from "../../../packages/upstream-orchestration/src/generated/contracts/keybindings.ts";
+import { stockCommand, stockProjectProviderOverrides, stockProviderOverride, stockScheduleTarget, stockScheduleWrite } from "../../../../src/host/broker/stock-commands.js";
 import { detectImageMimeFromMagicBytes } from "../../../../src/host/bridge/framing.js";
 import { connectStockEngine, requestStockEngine } from "./stock-engine-transport.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -48,6 +52,15 @@ export interface StockBridgeOptions {
   readonly getLease: () => StockEngineLease | null;
   readonly send: (target: StockWindow, event: StockSocketEvent) => void;
   readonly dispatchCommand?: (scope: StockBinding, command: StockRecord, signal: AbortSignal) => Promise<{ sequence: number }>;
+  readonly authorizeSettings?: (
+    context: PinnedAccountContext, scope: StockBinding, write: boolean, signal: AbortSignal,
+  ) => Promise<{ workspaceRoot?: string; allowedProviders: readonly string[]; projectSettingsAllowed?: boolean }>;
+  readonly writeSchedule?: (
+    context: PinnedAccountContext, scope: StockBinding, method: string, input: StockRecord, signal: AbortSignal,
+  ) => Promise<StockRecord>;
+  readonly writeProviderOverride?: (
+    context: PinnedAccountContext, scope: StockBinding, provider: string, enabled: boolean | null, signal: AbortSignal,
+  ) => Promise<void>;
   readonly acquireLease?: () => Promise<StockEngineLease | null>;
   readonly watchBinding?: (scope: StockBinding, signal: AbortSignal, revoked: () => void) => Promise<void>;
   readonly now?: () => number;
@@ -68,6 +81,9 @@ interface Registration {
   readonly cursors: Map<string, string>;
   readonly secretValues: Set<string>;
   admitted: boolean;
+  providerOverrides?: Record<string, { enabled: boolean }> | undefined;
+  settingsFingerprint?: string;
+  keybindings: readonly KeybindingRule[];
   readonly pending: Map<string, AbortController>;
   readonly sockets: Map<string, ActiveSocket>;
 }
@@ -216,7 +232,7 @@ export class StockEngineBridge {
           scope.seatId, scope.bindingId, scope.epoch, scope.engineId, scope.threadId, scope.role, scope.runtimeCeiling,
         ])).digest("hex").slice(0, 36),
         stop: new AbortController(), attachments: new Set(), cursors: new Map(),
-        secretValues: new Set([lease.token, lease.readinessSecret]), admitted: false, pending: new Map(), sockets: new Map(),
+        secretValues: new Set([lease.token, lease.readinessSecret]), admitted: false, keybindings: [], pending: new Map(), sockets: new Map(),
       };
       this.registration = registration;
       if (this.options.watchBinding) {
@@ -264,12 +280,46 @@ export class StockEngineBridge {
     return reject();
   }
 
+  private async authorizeSettings(r: Registration, write: boolean, signal: AbortSignal) {
+    if (!r.scope.keyId || (write && (!r.scope.canWrite || r.scope.role === "viewer"))) return reject();
+    const access = await this.options.authorizeSettings?.(r.context, r.scope, write, signal);
+    if (!access || !this.current(r) || signal.aborted) return reject();
+    const fingerprint = JSON.stringify(access);
+    if (r.settingsFingerprint && fingerprint !== r.settingsFingerprint) {
+      this.clear();
+      return reject();
+    }
+    r.settingsFingerprint = fingerprint;
+    return access;
+  }
+
+  connectorAuthorization() {
+    const r = this.registration;
+    return {
+      signal: r?.stop.signal ?? AbortSignal.abort(),
+      verify: async (context: PinnedAccountContext, write: boolean, cwd?: string): Promise<void> => {
+        if (!r?.admitted || r.context.loginId !== context.loginId ||
+            r.context.workspaceId !== context.workspaceId || r.context.viewGeneration !== context.viewGeneration ||
+            (write && r.scope.role !== "owner" && r.scope.role !== "admin")) return reject();
+        const signal = AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)]);
+        const access = await this.authorizeSettings(r, write, signal);
+        if (cwd !== undefined) {
+          if (!isAbsolute(cwd) || !access.workspaceRoot) return reject();
+          const path = relative(access.workspaceRoot, realpathSync(cwd));
+          if (path === ".." || path.startsWith("../") || isAbsolute(path)) return reject();
+        }
+      },
+    };
+  }
+
   private monitor(r: Registration) {
     const tick = async () => {
       this.handleChange();
       if (this.registration !== r) return;
       try {
-        await this.authorize(r, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)]));
+        const signal = AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)]);
+        if (r.settingsFingerprint) await this.authorizeSettings(r, false, signal);
+        else await this.authorize(r, signal);
         this.monitor(r);
       } catch {
         if (this.registration === r) this.clear();
@@ -292,6 +342,8 @@ export class StockEngineBridge {
     r.stop.abort();
     r.attachments.clear();
     r.cursors.clear();
+    r.keybindings = [];
+    r.providerOverrides = undefined;
     for (const id of r.sockets.keys()) this.close(r, id);
     r.secretValues.clear();
     this.emit(r, { id: r.id, kind: "reset", reconnect });
@@ -369,6 +421,10 @@ export class StockEngineBridge {
         const allowed = ["orchestration:read"];
         if (r.scope.canWrite && r.scope.role !== "viewer" && scopes.includes("orchestration:operate")) {
           allowed.push("orchestration:operate");
+          if (r.scope.keyId && this.options.authorizeSettings && this.options.writeProviderOverride) {
+            const access = await this.authorizeSettings(r, true, task.signal).catch(() => null);
+            if (access) allowed.push("settings:write");
+          }
         }
         data = {
           authenticated: true, auth: {
@@ -524,6 +580,74 @@ export class StockEngineBridge {
           }
           return;
         }
+        if ((frame.tag === "server.upsertKeybinding" || frame.tag === "server.removeKeybinding") &&
+            stockDisposition("rpc", frame.tag) === "scoped_write") {
+          try {
+            await this.authorizeSettings(r, true, task.signal);
+            if (r.sockets.get(id) !== socket) return;
+            const keybindings = editStockKeybindings(r.keybindings, frame.tag, frame.payload);
+            if (!keybindings) return this.failedRpc(r, id, requestId);
+            const { keybindings: resolved, issues } = stockKeybindingsResult(keybindings);
+            const value = this.clean(r, { keybindings: resolved, issues, overridesOnly: true });
+            if (!value || JSON.stringify(resolved) !== JSON.stringify(stockRecord(value)?.keybindings)) {
+              return this.failedRpc(r, id, requestId);
+            }
+            r.keybindings = keybindings;
+            this.finishRpc(r, id, requestId, value);
+          } catch {
+            if (r.sockets.get(id) === socket) this.failedRpc(r, id, requestId);
+          }
+          return;
+        }
+        if (frame.tag === "server.updateSettings" && stockDisposition("rpc", frame.tag) === "scoped_write") {
+          try {
+            const write = this.options.writeProviderOverride;
+            const edit = r.providerOverrides && stockProviderOverride(frame.payload, r.scope.projectId, r.providerOverrides);
+            if (!write || !edit) return this.failedRpc(r, id, requestId);
+            const access = await this.authorizeSettings(r, true, task.signal);
+            if (access.projectSettingsAllowed === false || !access.allowedProviders.includes(edit.provider) || r.sockets.get(id) !== socket) return this.failedRpc(r, id, requestId);
+            await write(r.context, r.scope, edit.provider, edit.enabled, task.signal);
+            const live = await this.authorizeSettings(r, true, task.signal);
+            if (r.sockets.get(id) !== socket) return;
+            if (live.projectSettingsAllowed === false || !live.allowedProviders.includes(edit.provider)) return this.failedRpc(r, id, requestId);
+            const next = { ...r.providerOverrides };
+            if (edit.enabled === null) delete next[edit.provider];
+            else next[edit.provider] = { enabled: edit.enabled };
+            r.providerOverrides = next;
+            this.finishRpc(r, id, requestId, this.settings(r, live.allowedProviders));
+          } catch {
+            if (r.sockets.get(id) === socket) this.failedRpc(r, id, requestId);
+          }
+          return;
+        }
+        if (frame.tag.startsWith("scheduledTasks.") && stockDisposition("rpc", frame.tag) === "scoped_write") {
+          try {
+            const input = stockScheduleWrite(frame.tag, frame.payload);
+            const write = this.options.writeSchedule;
+            if (!input || !write) return this.failedRpc(r, id, requestId);
+            await this.authorizeSettings(r, true, task.signal);
+            if (r.sockets.get(id) !== socket) return;
+            const result = await write(r.context, r.scope, frame.tag, input, task.signal);
+            const live = await this.authorizeSettings(r, true, task.signal);
+            if (r.sockets.get(id) !== socket) return;
+            const value = frame.tag === "scheduledTasks.delete"
+              ? result.id === input.id && this.clean(r, { id: result.id })
+              : this.schedules(r, { tasks: [result.task] }, live.allowedProviders)?.tasks;
+            if (!value || (Array.isArray(value) && !value[0])) return this.failedRpc(r, id, requestId);
+            this.finishRpc(r, id, requestId, Array.isArray(value) ? { task: value[0] } : value);
+          } catch {
+            if (r.sockets.get(id) === socket) this.failedRpc(r, id, requestId);
+          }
+          return;
+        }
+        if (frame.tag === "scheduledTasks.subscribe") {
+          try {
+            await this.authorizeSettings(r, false, task.signal);
+            if (r.sockets.get(id) !== socket) return;
+          } catch {
+            return this.failedRpc(r, id, requestId);
+          }
+        }
         const payload = frame.tag === "attachments.createUploadUrl" || frame.tag === "attachments.delete"
           ? this.attachmentInput(r, frame.tag, frame.payload)
           : scopedRpcInput(frame.tag, frame.payload, r.scope, (attachment) => r.attachments.has(attachment));
@@ -603,15 +727,33 @@ export class StockEngineBridge {
     };
   }
 
-  private serverConfig(r: Registration, raw: unknown): StockRecord | null {
+  private settings(r: Registration, providerIds: readonly string[] = []): StockRecord {
+    const providers = Object.fromEntries(Object.entries(r.providerOverrides ?? {}).filter(([id]) => providerIds.includes(id)));
+    return {
+      defaultRuntimeMode: r.scope.runtimeCeiling ?? "approval-required",
+      enableAgentBrowserAccess: false, enablePreviewTunnel: false, enableProviderUpdateChecks: false,
+      projectSettingsOverrides: Object.keys(providers).length ? { [r.scope.projectId]: { providerInstances: providers } } : {},
+    };
+  }
+
+  private serverConfig(r: Registration, raw: unknown, allowed?: readonly string[]): StockRecord | null {
     const event = stockRecord(raw);
     const type = event?.type;
     if (!event || typeof type !== "string" || stockDisposition("event", `server.ts:${type}`) !== "scoped_stream") return null;
     const config = stockRecord(type === "snapshot" ? event.config : event.payload);
     if (!config) return null;
+    if (allowed && (type === "snapshot" || type === "settingsUpdated")) {
+      r.providerOverrides = stockProjectProviderOverrides(stockRecord(config.settings)?.projectSettingsOverrides, r.scope.projectId, allowed);
+    }
+    if (type === "settingsUpdated") {
+      return allowed ? { version: 1, type, payload: { settings: this.settings(r, allowed) } } : null;
+    }
     const providers = Array.isArray(config.providers) ? config.providers.flatMap(rawProvider => {
       const provider = stockRecord(rawProvider);
-      if (!provider || provider.driver !== r.scope.provider) return [];
+      if (!provider || (allowed
+          ? typeof provider.driver !== "string" || typeof provider.instanceId !== "string" ||
+            !allowed.includes(provider.driver) || !allowed.includes(provider.instanceId)
+          : provider.driver !== r.scope.provider)) return [];
       const auth = stockRecord(provider.auth);
       const models = Array.isArray(provider.models) ? provider.models.flatMap(rawModel => {
         const model = stockRecord(rawModel);
@@ -636,16 +778,43 @@ export class StockEngineBridge {
       environment: {
         environmentId: r.environmentId, label: "Local", serverVersion: this.clean(r, environment.serverVersion),
         platform: { os: this.clean(r, platform.os), arch: this.clean(r, platform.arch) },
-        orchestrationProtocolVersion: 2, capabilities: this.capabilities(r, environment.capabilities),
+        orchestrationProtocolVersion: 2, capabilities: {
+          ...this.capabilities(r, environment.capabilities),
+          ...(allowed && stockRecord(environment.capabilities)?.projectProviderInstanceOverrides === true
+            ? { projectProviderInstanceOverrides: true } : {}),
+        },
       },
       auth: { policy: "desktop-managed-local", bootstrapMethods: [], sessionMethods: ["bearer-access-token"], sessionCookieName: "unused" },
-      cwd: "/", keybindingsConfigPath: "/", keybindings: [], issues: [], providers, availableEditors: [],
+      cwd: "/", keybindingsConfigPath: "/", ...stockKeybindingsResult(r.keybindings), providers, availableEditors: [],
       observability: { logsDirectoryPath: "/", localTracingEnabled: false, otlpTracesEnabled: false, otlpMetricsEnabled: false },
-      settings: {
-        defaultRuntimeMode: r.scope.runtimeCeiling ?? "approval-required",
-        enableAgentBrowserAccess: false, enablePreviewTunnel: false, enableProviderUpdateChecks: false,
-      },
+      settings: this.settings(r, allowed),
     } };
+  }
+
+  private schedules(r: Registration, value: unknown, allowed: readonly string[]): StockRecord | null {
+    const list = stockRecord(value);
+    if (!Array.isArray(list?.tasks)) return null;
+    const tasks = list.tasks.flatMap(raw => {
+      const task = stockScheduleTarget(raw, r.scope.projectId, r.scope.threadId, allowed);
+      if (!task) return [];
+      const model = stockRecord(task.modelSelection)!;
+      const schedule = stockRecord(task.schedule)!;
+      const clean = this.clean(r, {
+        id: task.id, projectId: task.projectId, threadId: task.threadId, title: task.title, prompt: task.prompt,
+        enabled: task.enabled, threadMode: task.threadMode,
+        schedule: {
+          type: schedule.type, everyMs: schedule.everyMs, timeOfDay: schedule.timeOfDay, weekdays: schedule.weekdays,
+          runAt: schedule.runAt,
+        },
+        modelSelection: { instanceId: model.instanceId, model: model.model },
+        workspaceStrategy: { type: "root" },
+        createdBy: task.createdBy, creationSource: task.creationSource, createdAt: task.createdAt, updatedAt: task.updatedAt,
+        runtimeMode: task.runtimeMode, interactionMode: task.interactionMode, nextRunAt: task.nextRunAt,
+        lastRunAt: task.lastRunAt, lastRunStatus: task.lastRunStatus, lastRunError: null, runCount: task.runCount,
+      });
+      return clean ? [clean] : [];
+    });
+    return { tasks, ...(typeof list.timeZone === "string" ? { timeZone: this.clean(r, list.timeZone) } : {}) };
   }
 
   private async receive(r: Registration, id: string, socket: ActiveSocket, text: string) {
@@ -667,9 +836,27 @@ export class StockEngineBridge {
       const clean = (value: unknown) => this.clean(r, value);
       if (frame._tag === "Chunk" && Array.isArray(frame.values) && !request.ackPending &&
           stockDisposition("subscription", request.method) === "scoped_stream") {
+        const settings = request.method === "scheduledTasks.subscribe" ||
+          (request.method === "subscribeServerConfig" && r.scope.keyId && this.options.authorizeSettings);
+        const access = settings ? await this.authorizeSettings(r, false, AbortSignal.any([
+          r.stop.signal, AbortSignal.timeout(DEADLINE),
+        ])).catch(() => null) : undefined;
+        if (settings && !access) {
+          r.providerOverrides = undefined;
+          if (request.method === "scheduledTasks.subscribe") {
+            socket.requests.delete(requestId);
+            socket.network.send(JSON.stringify({ _tag: "Interrupt", requestId }));
+            this.failedRpc(r, id, requestId);
+            continue;
+          }
+          if (request.sequence > 0) return this.close(r, id);
+        }
+        if (r.sockets.get(id) !== socket || socket.requests.get(requestId) !== request) continue;
         const values: StockRecord[] = [];
         for (const row of frame.values) {
-          const item = request.method === "subscribeServerConfig" ? this.serverConfig(r, row)
+          const item = request.method === "subscribeServerConfig" ? this.serverConfig(r, row,
+            access?.projectSettingsAllowed === false ? undefined : access?.allowedProviders)
+            : request.method === "scheduledTasks.subscribe" && access ? this.schedules(r, row, access.allowedProviders)
             : scopedStreamItem(request.method, row, r.scope, clean, request.sequence + 1);
           if (!item) continue;
           request.sequence++;
@@ -692,6 +879,7 @@ export class StockEngineBridge {
         let value: unknown;
         switch (request.method) {
           case "subscribeServerConfig":
+          case "scheduledTasks.subscribe":
           case "orchestration.subscribeShell":
           case "orchestration.subscribeThread":
             break;

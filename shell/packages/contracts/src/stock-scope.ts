@@ -99,6 +99,7 @@ export function scopedRpcInput(
   switch (method) {
     case "orchestration.subscribeShell":
     case "subscribeServerConfig":
+    case "scheduledTasks.subscribe":
       return {};
     case "orchestration.subscribeThread":
     case "orchestration.getThreadProjection":
@@ -211,6 +212,17 @@ const runFields = "id threadId ordinal providerInstanceId modelSelection provide
 
 function ownedContent(row: StockRecord, scope: StockBinding, clean: StockClean, kind: "message" | "item" | "run"): unknown {
   if (row.threadId !== scope.threadId || (row.senderThreadId != null && row.senderThreadId !== scope.threadId)) return undefined;
+  if (kind === "item" && row.type === "system_notice") {
+    const signIn = stockRecord(row.mcpSignIn);
+    if (stockDisposition("event", "orchestrationV2.ts:system_notice") !== "scoped_stream" ||
+        typeof signIn?.server !== "string" || !STOCK_ID.test(signIn.server)) return undefined;
+    const item = stockRecord(clean({
+      ...selectFields(row, itemFields), message: "Connector needs sign-in.",
+      mcpSignIn: { server: signIn.server, requested: true },
+    }));
+    if (!stockRecord(item?.mcpSignIn)?.server) return undefined;
+    return { ...item, providerThreadId: scope.threadId, providerTurnId: null, nativeItemRef: null, parentItemId: null };
+  }
   if (kind === "item" && row.type !== "user_message" && row.type !== "assistant_message") return undefined;
   const fields = selectFields(row, kind === "item" ? itemFields : kind === "message" ? messageFields : runFields);
   if (kind !== "run") fields.attachments = Array.isArray(row.attachments) ? row.attachments.flatMap((entry) => {

@@ -331,7 +331,9 @@ export function renderGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {
   }
 
   for (const upstreamPath of manifest.shippingWebFiles ?? []) {
-    if (!Object.hasOwn(manifest.mirrored, upstreamPath)) throw new Error(`Missing shipping mirror: ${upstreamPath}`);
+    if (!Object.hasOwn(manifest.mirrored, upstreamPath) && !Object.hasOwn(manifest.wrapped, upstreamPath)) {
+      throw new Error(`Missing shipping mirror: ${upstreamPath}`);
+    }
     const source = readFileSync(join(shellRoot, localPathFor(manifest, upstreamPath)), "utf8");
     outputs.set(`apps/web/src/upstream-shipping/${upstreamPath.slice("apps/web/src/".length)}`, source);
   }
