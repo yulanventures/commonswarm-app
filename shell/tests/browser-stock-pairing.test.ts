@@ -320,3 +320,25 @@ test("browser sign-out and scope changes clear all stock UI localStorage keys an
     assert.equal(/\blocalStorage\b/.test(transformed), false, `${rel} must not retain localStorage references`);
   }
 });
+
+test("web stock branding uses production CommonSwarm title instead of Development", async () => {
+  const { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } = await import("../apps/web/src/upstream-shims/branding.ts");
+  const { resolveServerBackedAppDisplayName, resolveWindowTitle } = await import("../apps/web/upstream/src/branding.logic.ts");
+  assert.equal(APP_BASE_NAME, "CommonSwarm");
+  assert.equal(APP_DISPLAY_NAME, "CommonSwarm");
+  assert.equal(APP_STAGE_LABEL, "Beta");
+  assert.doesNotMatch(APP_DISPLAY_NAME, /development/i);
+  assert.doesNotMatch(APP_STAGE_LABEL, /development/i);
+  const title = resolveWindowTitle({
+    appDisplayName: resolveServerBackedAppDisplayName({
+      baseName: APP_BASE_NAME,
+      fallbackDisplayName: APP_DISPLAY_NAME,
+      fallbackStageLabel: APP_STAGE_LABEL,
+      primaryServerVersion: null,
+    }),
+    projectTitle: null,
+    threadTitle: null,
+    desktop: false,
+  });
+  assert.equal(title, "CommonSwarm");
+});
