@@ -24,7 +24,7 @@ import {
 } from "../kit/index.ts";
 import { SECTION_TITLES, type ShellActions } from "./actions.ts";
 import { hasMacOSInset } from "./macos-inset.ts";
-import { NavColumn } from "./NavColumn.tsx";
+import { NavColumn, type NavColumnProps } from "./NavColumn.tsx";
 import { PhoneTabBar } from "./PhoneTabBar.tsx";
 import { WorkspaceRail } from "./WorkspaceRail.tsx";
 
@@ -71,6 +71,20 @@ export interface AppShellProps {
   readonly headerActions?: ReactNode;
   /** A second pane to the right of the stage, for local execution. */
   readonly aside?: ReactNode;
+  /** Hide the Invitations destination when the router does not expose it. */
+  readonly hideInvitations?: boolean;
+  /** Additional primary navigation items in the sidebar. */
+  readonly extraNavItems?: NavColumnProps["extraNavItems"];
+  /** Optional local and remote stock agent threads section in the sidebar. */
+  readonly stockThreadsSection?: ReactNode;
+  /** Optional footer slot content (for example the desktop update pill). */
+  readonly footerExtra?: ReactNode;
+  /** When true, children supply their own SidebarInset (stock thread views and route modals). */
+  readonly rawStage?: boolean;
+  /** Controls whether the left sidebar renders (false only on full-bleed welcome flows). */
+  readonly showSidebar?: boolean;
+  /** When true, actions.selectFeed navigates directly to the channel or DM route. */
+  readonly selectFeedOwnsNavigation?: boolean;
   readonly children: ReactNode;
 }
 
@@ -173,12 +187,16 @@ function AppStageHeader(props: {
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, hideInvitations = false, extraNavItems, stockThreadsSection, footerExtra, rawStage = false, showSidebar = true, selectFeedOwnsNavigation = false, children }: AppShellProps) {
   const macosInset = hasMacOSInset();
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
     const stored = readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_RESIZE);
-    return stored === null ? SHELL_GEOMETRY : ({ ...SHELL_GEOMETRY, "--sidebar-width": `${stored}px` } as CSSProperties);
+    return {
+      ...SHELL_GEOMETRY,
+      ...(stored === null ? {} : { "--sidebar-width": `${stored}px` }),
+      ...(macosInset ? { "--workspace-controls-left": "78px" } : {}),
+    } as CSSProperties;
   });
   const account = state.activeAccount;
   if (!account) return null;
@@ -208,9 +226,10 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
         storageKey={SIDEBAR_OPEN_KEY}
         data-app-shell=""
         data-panel-animations="true"
-        className="h-svh min-h-0"
+        className="h-dvh min-h-0 overflow-hidden"
         style={geometry}
       >
+        {showSidebar ? (
         <Sidebar
           aria-label="Navigation"
           collapsible="offcanvas"
@@ -242,6 +261,11 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
             <NavColumn
               workspaceName={workspace?.name ?? "CommonSwarm"}
               hideHeader={macosInset}
+              hideInvitations={hideInvitations}
+              extraNavItems={extraNavItems}
+              stockThreadsSection={stockThreadsSection}
+              footerExtra={footerExtra}
+              selectFeedOwnsNavigation={selectFeedOwnsNavigation}
               section={state.section}
               channels={state.channels}
               conversations={state.conversations}
@@ -270,8 +294,12 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
           </div>
           <SidebarRail />
         </Sidebar>
+        ) : null}
 
-        <SidebarInset className="h-svh min-h-0">
+        {rawStage ? (
+          children
+        ) : (
+        <SidebarInset className="h-dvh min-h-0 min-w-0 flex-1 overflow-hidden">
           <AppStageHeader
             place={place}
             stageMeta={stageMeta}
@@ -280,8 +308,8 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
             macosInset={macosInset}
           />
 
-          <div className="relative flex min-h-0 min-w-0 flex-1">
-            <div data-slot="stage-body" className="cs-legacy flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div data-slot="stage-body" className="cs-legacy flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               {state.error ? (
                 <div role="alert" data-slot="stage-alert" className="border-approval-border border-b bg-needs-you-surface px-pad-header py-2 text-needs-you-ink text-row">
                   {state.error}
@@ -294,6 +322,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
 
           <PhoneTabBar section={state.section} waitingCount={waitingCount} onSelect={actions.selectSection} />
         </SidebarInset>
+        )}
       </SidebarProvider>
     </TooltipProvider>
   );

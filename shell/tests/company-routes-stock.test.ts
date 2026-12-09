@@ -154,10 +154,10 @@ test("generated stock router renders company pages and discards view state on wo
 
     await setMessage(markdown, "foreign");
     assert.equal(await message.locator('[data-slot="mention"], [data-slot="brain-link"]').count(), 0);
-    await page.getByRole("combobox", { name: "Channel" }).selectOption("ch-hiring");
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^hiring\b/ }).click();
     await setMessage(markdown, "current", true);
     assert.deepEqual(await message.locator('[data-slot="mention"]').allTextContents(), ["@Reviewer"]);
-    await page.getByRole("combobox", { name: "Channel" }).selectOption("ch-launch");
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^launch-plan\b/ }).click();
 
     const deep = "> ".repeat(100) + "[safe](https://outside.test/deep)";
     await setMessage(prose + "\n\n" + deep);
@@ -200,9 +200,9 @@ test("generated stock router renders company pages and discards view state on wo
     await editor.press("Enter");
     await page.locator("[data-composer-copy-debug-log]").waitFor();
     assert.equal(await editor.innerText(), "clipboard plain text");
-    await page.getByRole("combobox", { name: "Channel" }).selectOption("ch-general");
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^general\b/ }).click();
     assert.equal((await page.getByRole("textbox", { name: "Message #general" }).innerText()).trim(), "");
-    await page.getByRole("combobox", { name: "Channel" }).selectOption("ch-launch");
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^launch-plan\b/ }).click();
     assert.equal(await editor.innerText(), "clipboard plain text");
   });
 
@@ -233,7 +233,7 @@ test("generated stock router renders company pages and discards view state on wo
     await find("launch-plan").waitFor();
     await find("billing-migration").click();
     await dialog.waitFor({ state: "hidden" });
-    assert.equal(await page.getByRole("combobox", { name: "Channel" }).inputValue(), "ch-billing");
+    assert.equal((await page.locator("[data-stage-title]").innerText()).trim(), "billing-migration");
 
     await open();
     const input = dialog.locator("input").first();
@@ -242,7 +242,7 @@ test("generated stock router renders company pages and discards view state on wo
     await input.fill("group dm");
     await find("Operations group").click();
     await page.waitForURL("**/company/dms");
-    await page.locator('[aria-label="Direct message"] option[value="dm-group"]:checked').waitFor({ state: "attached" });
+    await page.locator("[data-stage-title]", { hasText: "Operations group" }).waitFor();
 
     await open();
     await find("Harbor Labs").click();
@@ -276,39 +276,237 @@ test("generated stock router renders company pages and discards view state on wo
     "/_chat/settings/hosts",
     "/_chat/settings/control-keys",
   ]);
+  await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^Operations group\b/ }).click();
+  await page.locator('[data-slot="chat"]').first().waitFor();
+  assert.equal((await page.locator("[data-stage-title]").innerText()).trim(), "Operations group");
   for (const [label, slot] of [
-    ["Direct messages", "chat"],
-    ["To-dos", "waiting"],
-    ["Roster", "agents"],
+    ["Waiting on you", "waiting"],
+    ["Agents", "agents"],
     ["Brain", "brain"],
     ["Files", "files"],
   ]) {
-    await page.getByRole("link", { name: label, exact: true }).click();
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: new RegExp(`^${label}\\b`) }).click();
     await page.locator(`[data-slot="${slot}"]`).first().waitFor();
-    if (label === "Direct messages") {
-      assert.ok(await page.getByRole("combobox", { name: "Direct message" }).inputValue());
-    }
   }
   assert.equal(await page.locator("body").getAttribute("data-memories-refreshed"), "true");
   assert.equal(await page.locator("body").getAttribute("data-files-refreshed"), "true");
   const filter = page.getByPlaceholder("Filter files…");
   await filter.fill("private filter");
-  await page.getByRole("combobox", { name: "Workspace" }).selectOption("ws-harbor");
+  await page.locator('[data-slot="workspace-tile"][data-workspace-id="ws-harbor"]').click();
   await page.getByText("Other workspace file", { exact: true }).first().waitFor();
   assert.equal(await filter.inputValue(), "");
 
-  // Populate all five stores, then exercise the workspace selector and sign-out.
+  // Populate all five stores, then exercise the workspace rail and sign-out.
   const populate = () => page.evaluate(() =>
     (window as Window & { populateStockStores: () => number[] }).populateStockStores());
   const counts = () => page.evaluate(() =>
     (window as Window & { inspectStockStores: () => number[] }).inspectStockStores());
   assert.deepEqual(await populate(), [1, 1, 1, 1, 1, 1]);
-  await page.getByRole("combobox", { name: "Workspace" }).selectOption("ws-northwind");
+  await page.locator('[data-slot="workspace-tile"][data-workspace-id="ws-northwind"]').click();
   await page.waitForFunction(() =>
     (window as Window & { inspectStockStores: () => number[] }).inspectStockStores().every(count => count === 0));
   assert.deepEqual(await counts(), [0, 0, 0, 0, 0, 0]);
 
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await t.test("shell chrome geometry has zero raw selects, full stage width, unclipped composer, and macOS traffic-light clearance", async () => {
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^launch-plan\b/ }).click();
+    await page.locator('[data-slot="composer"]').waitFor();
+
+    const checkLayout = async (viewport: { width: number; height: number }, macosInset: boolean) => {
+      await page.setViewportSize(viewport);
+      const metrics = await page.evaluate((expectMacosInset) => {
+        const selects = document.querySelectorAll("select").length;
+        const rail = document.querySelector('[data-slot="workspace-rail"]')?.getBoundingClientRect();
+        const nav = document.querySelector('[data-slot="nav-column"]')?.getBoundingClientRect();
+        const stage = document.querySelector('[data-slot="stage-body"]')?.getBoundingClientRect();
+        const header = document.querySelector('[data-slot="stage-header"]')?.getBoundingClientRect();
+        const composer = document.querySelector('[data-slot="composer"]')?.getBoundingClientRect();
+        const desktopHeader = document.querySelector('[data-slot="desktop-sidebar-header"]');
+        const desktopHeaderMinLeft = desktopHeader
+          ? Math.min(
+              ...Array.from(desktopHeader.querySelectorAll("button, h1, a, input")).map(
+                (el) => el.getBoundingClientRect().left,
+              ),
+            )
+          : null;
+        const bg = getComputedStyle(document.body).backgroundColor;
+        return {
+          selects,
+          railWidth: rail?.width ?? 0,
+          navWidth: nav?.width ?? 0,
+          stageLeft: stage?.left ?? 0,
+          stageRight: stage?.right ?? 0,
+          stageWidth: stage?.width ?? 0,
+          stageBottom: stage?.bottom ?? 0,
+          headerBottom: header?.bottom ?? 0,
+          composerTop: composer?.top ?? 0,
+          composerBottom: composer?.bottom ?? 0,
+          composerHeight: composer?.height ?? 0,
+          desktopHeaderMinLeft,
+          desktopChrome: document.documentElement.dataset.desktopChrome ?? null,
+          expectMacosInset,
+          bg,
+        };
+      }, macosInset);
+      assert.equal(metrics.selects, 0, "main shell chrome must not render raw <select> controls");
+      assert.ok(metrics.railWidth >= 48, `expected workspace rail >= 48px, got ${metrics.railWidth}`);
+      assert.ok(metrics.navWidth >= 200, `expected nav column >= 200px, got ${metrics.navWidth}`);
+      assert.ok(metrics.stageRight >= viewport.width - 2, `stage must fill right edge (${metrics.stageRight} vs ${viewport.width})`);
+      assert.ok(
+        metrics.stageWidth >= viewport.width - (metrics.railWidth + metrics.navWidth) - 8,
+        `stage must fill remaining width (${metrics.stageWidth})`,
+      );
+      assert.ok(metrics.composerHeight >= 40, `composer must be visible (${metrics.composerHeight})`);
+      assert.ok(metrics.composerTop >= metrics.headerBottom, `composer must sit below stage header`);
+      assert.ok(
+        metrics.composerBottom <= viewport.height + 1,
+        `composer must not clip below viewport (${metrics.composerBottom} > ${viewport.height})`,
+      );
+      if (macosInset) {
+        assert.equal(metrics.desktopChrome, "macos-inset");
+        assert.ok(
+          metrics.desktopHeaderMinLeft !== null && metrics.desktopHeaderMinLeft >= 78,
+          `macOS sidebar header controls must clear traffic lights (>= 78px, got ${metrics.desktopHeaderMinLeft})`,
+        );
+      }
+      return metrics;
+    };
+
+    // Explicitly verify both Dark and Light themes apply cleanly and change document background.
+    await page.evaluate(() => {
+      document.documentElement.setAttribute("data-theme", "dark");
+    });
+    await page.waitForFunction(() => getComputedStyle(document.body).backgroundColor === "rgb(11, 12, 15)");
+    const darkMetrics = await checkLayout({ width: 1440, height: 900 }, false);
+    assert.equal(darkMetrics.bg, "rgb(11, 12, 15)");
+    await checkLayout({ width: 1280, height: 800 }, false);
+
+    await page.evaluate(() => {
+      document.documentElement.setAttribute("data-theme", "light");
+    });
+    await page.waitForFunction(() => getComputedStyle(document.body).backgroundColor === "rgb(250, 251, 253)");
+    const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    assert.equal(lightBg, "rgb(250, 251, 253)");
+    await page.evaluate(() => {
+      document.documentElement.setAttribute("data-theme", "dark");
+    });
+    await page.waitForFunction(() => getComputedStyle(document.body).backgroundColor === "rgb(11, 12, 15)");
+
+    // Verify macOS Desktop hiddenInset mode clears traffic lights (x: 0..78) with zero overlap.
+    const macContext = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+    t.after(() => macContext.close());
+    const macPage = await macContext.newPage();
+    macPage.setDefaultTimeout(8_000);
+    await macPage.addInitScript(`(() => {
+      const unsub = () => () => {};
+      const noop = () => Promise.resolve();
+      const none = () => Promise.resolve(null);
+      const empty = () => Promise.resolve([]);
+      const no = () => Promise.resolve(false);
+      Object.defineProperty(window, "desktopBridge", {
+        configurable: true,
+        value: {
+          isCustomFrontend: () => false,
+          connectConfig: null,
+          getAppBranding: () => ({ baseName: "CommonSwarm", stageLabel: "Beta", displayName: "CommonSwarm" }),
+          getRelayTelemetryEnabled: () => false,
+          getPathForFile: () => "",
+          getClientPlatform: () => "darwin",
+          setNotificationBadge: noop,
+          onNotificationBadgeClear: unsub,
+          onTrackpadScrollBegin: unsub,
+          onTrackpadScrollEnd: unsub,
+          revealWindow: noop,
+          getSystemLocale: () => "en-US",
+          getPreferredSystemLanguages: () => ["en-US"],
+          getLocalEnvironmentBootstraps: () => [],
+          getLocalEnvironmentEnabled: () => false,
+          getClientSettings: none,
+          getConnectionCatalog: none,
+          setConnectionCatalog: no,
+          discoverSshHosts: empty,
+          onSshPasswordPrompt: unsub,
+          onSshPasswordPromptSettled: unsub,
+          getAdvertisedEndpoints: empty,
+          setTheme: noop,
+          showContextMenu: none,
+          openExternal: no,
+          readMedia: none,
+          openSystemSettings: no,
+          checkSystemPermission: no,
+          probeRemoteEditors: empty,
+          onMenuAction: unsub,
+          onSnapShotEvent: unsub,
+          onQuitShortcut: unsub,
+          getWindowFullscreenState: () => false,
+          onWindowFullscreenStateChange: unsub,
+          getWindowZoomFactor: () => 1,
+          getUpdateState: () => Promise.resolve({
+            enabled: true,
+            status: "idle",
+            currentVersion: "0.3.23",
+            availableVersion: null,
+            downloadedVersion: null,
+            downloadPercent: null,
+            checkedAt: null,
+            message: null,
+            errorContext: null,
+            canRetry: false,
+            releaseNotes: [],
+            channel: "latest",
+          }),
+          setUpdateChannel: noop,
+          checkForUpdate: noop,
+          downloadUpdate: noop,
+          installUpdate: noop,
+          onUpdateState: unsub,
+          cliCommand: { getState: () => Promise.resolve({ supported: false, installedPath: null, launcherPath: null, onPath: false }) },
+          webLinks: { setReady: noop, onOpen: unsub },
+          appActivation: { setReady: noop, complete: noop, onRequest: unsub },
+        },
+      });
+    })();`);
+    await macPage.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== "https://company.test") return route.abort();
+      const file = route.request().isNavigationRequest()
+        ? join(outDir, "index.html")
+        : resolve(outDir, "." + url.pathname);
+      if (!file.startsWith(outDir + sep)) return route.abort();
+      try {
+        await route.fulfill({ body: await readFile(file), contentType: types[extname(file)] });
+      } catch {
+        await route.fulfill({ status: 404 });
+      }
+    });
+    await macPage.goto("https://company.test/company/channels");
+    await macPage.locator('[data-slot="composer"]').waitFor();
+    for (const vp of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }]) {
+      await macPage.setViewportSize(vp);
+      const macMetrics = await macPage.evaluate(() => {
+        const header = document.querySelector('[data-slot="desktop-sidebar-header"]');
+        const minLeft = header
+          ? Math.min(...Array.from(header.querySelectorAll("button, h1")).map((el) => el.getBoundingClientRect().left))
+          : 0;
+        const stage = document.querySelector('[data-slot="stage-body"]')?.getBoundingClientRect();
+        const composer = document.querySelector('[data-slot="composer"]')?.getBoundingClientRect();
+        return {
+          chrome: document.documentElement.dataset.desktopChrome,
+          minLeft,
+          stageRight: stage?.right ?? 0,
+          composerBottom: composer?.bottom ?? 0,
+          composerHeight: composer?.height ?? 0,
+          selects: document.querySelectorAll("select").length,
+        };
+      });
+      assert.equal(macMetrics.chrome, "macos-inset");
+      assert.equal(macMetrics.selects, 0);
+      assert.ok(macMetrics.minLeft >= 78, `macOS inset controls must clear 78px traffic lights (got ${macMetrics.minLeft})`);
+      assert.ok(macMetrics.stageRight >= vp.width - 2, `macOS stage must fill viewport width (${macMetrics.stageRight} vs ${vp.width})`);
+      assert.ok(macMetrics.composerHeight >= 40 && macMetrics.composerBottom <= vp.height + 1, `macOS composer must not clip (${macMetrics.composerBottom} vs ${vp.height})`);
+    }
+  });
+
+  await page.locator('[data-slot="nav-column"]').getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("heading", { name: "Workspace", exact: true }).waitFor();
   await page.getByRole("textbox", { name: "Search settings" }).fill("pair");
   await page.getByRole("link", { name: "Hosts & pairing" }).click();

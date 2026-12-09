@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckIcon, CopyIcon, LogOutIcon, PencilIcon, SettingsIcon, Trash2Icon } from "lucide-react";
+import { BarChart3Icon, CheckIcon, CopyIcon, LogOutIcon, PencilIcon, SettingsIcon, Trash2Icon } from "lucide-react";
 import type { ShellAccountRecord, WorkspaceSummary } from "../../../../packages/contracts/src/index.ts";
 import {
   WORKSPACE_NAME_MAX_LENGTH,
@@ -471,6 +471,12 @@ export function WorkspaceRail({ workspaces, activeWorkspaceId, accounts, activeA
             </MenuRadioGroup>
           </MenuGroup>
           <MenuSeparator />
+          {actions.openUsage ? (
+            <MenuItem onClick={actions.openUsage}>
+              <BarChart3Icon />
+              Usage
+            </MenuItem>
+          ) : null}
           <MenuItem onClick={() => actions.selectSection("settings")}>
             <SettingsIcon />
             Settings

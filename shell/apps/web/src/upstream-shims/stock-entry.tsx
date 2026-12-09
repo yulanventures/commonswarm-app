@@ -1,5 +1,6 @@
 import "@fontsource-variable/inter";
-import "~/index.css";
+import { installStockThemeSync } from "../dark.ts";
+import "../styles/index.css";
 import { StrictMode } from "react";
 import { BrowserUpdateNotice } from "../shell/BrowserUpdateNotice.tsx";
 import { installMacOSInset } from "../shell/macos-inset.ts";
@@ -13,6 +14,7 @@ import { showBootError } from "~/lib/bootError";
 async function mount() {
   const element = document.getElementById("root");
   if (!element || window.self !== window.top) return;
+  installStockThemeSync();
   installMacOSInset();
   prepareCompanyLocation();
   const router = startAppServices();

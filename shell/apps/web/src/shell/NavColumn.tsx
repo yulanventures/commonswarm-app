@@ -13,7 +13,7 @@ import {
   SearchIcon,
   UserPlusIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type {
   ActiveFeedTarget,
   AgentSeatRecord,
@@ -98,6 +98,22 @@ export interface NavColumnProps {
   readonly actions: ShellActions;
   /** When true (macOS integrated top bar), AppShell renders the unified sidebar header above rail + nav. */
   readonly hideHeader?: boolean;
+  /** Hide the Invitations destination when the host router does not expose it. */
+  readonly hideInvitations?: boolean;
+  /** Additional primary navigation items (for example Usage and Settings in the stock shell). */
+  readonly extraNavItems?: ReadonlyArray<{
+    readonly key: string;
+    readonly label: string;
+    readonly active: boolean;
+    readonly icon: ReactNode;
+    readonly onSelect: () => void;
+  }>;
+  /** Optional section listing local and remote stock agent threads. */
+  readonly stockThreadsSection?: ReactNode;
+  /** Optional content rendered in the sidebar footer (for example the desktop update pill). */
+  readonly footerExtra?: ReactNode;
+  /** When true, actions.selectFeed navigates directly to the channel or DM route without calling selectSection first. */
+  readonly selectFeedOwnsNavigation?: boolean;
 }
 
 const DESTINATIONS: ReadonlyArray<{
@@ -139,9 +155,18 @@ export function NavColumn(props: NavColumnProps) {
     connectionStatus,
     actions,
     hideHeader = false,
+    hideInvitations = false,
+    extraNavItems,
+    stockThreadsSection,
+    footerExtra,
+    selectFeedOwnsNavigation = false,
   } = props;
   const { isMobile, setOpenMobile } = useSidebar();
   const [creatingChannel, setCreatingChannel] = useState(false);
+  const visibleChannels = channels.filter((channel) => !channel.archivedAt);
+  const visibleDestinations = hideInvitations
+    ? DESTINATIONS.filter((destination) => destination.section !== "invitations")
+    : DESTINATIONS;
 
   // Picking a place on a phone closes the drawer so the place is visible.
   const go = (run: () => void) => () => {
@@ -312,7 +337,7 @@ export function NavColumn(props: NavColumnProps) {
             return;
           }
           if (item.conversationId) {
-            actions.selectSection("channels");
+            if (!selectFeedOwnsNavigation) actions.selectSection("channels");
             actions.selectFeed({ kind: "conversation", conversationId: item.conversationId });
             return;
           }
@@ -341,7 +366,7 @@ export function NavColumn(props: NavColumnProps) {
       <SidebarContent>
         <NavList label="Workspace" className="pb-3">
           <NavSection>
-            {DESTINATIONS.map(({ section: target, label, icon: Icon }) => (
+            {visibleDestinations.map(({ section: target, label, icon: Icon }) => (
               <NavRow
                 key={target}
                 active={section === target}
@@ -360,6 +385,16 @@ export function NavColumn(props: NavColumnProps) {
                 {label}
               </NavRow>
             ))}
+            {extraNavItems?.map((item) => (
+              <NavRow
+                key={item.key}
+                active={item.active}
+                leading={item.icon}
+                onClick={go(item.onSelect)}
+              >
+                {item.label}
+              </NavRow>
+            ))}
           </NavSection>
 
           <NavSection
@@ -370,7 +405,7 @@ export function NavColumn(props: NavColumnProps) {
               </Button>
             }
           >
-            {channels.map((channel) => {
+            {visibleChannels.map((channel) => {
               const active = section === "channels" && activeFeed?.kind === "channel" && activeFeed.channelId === channel.channelId;
               const Glyph = channel.isPrivate ? LockIcon : HashIcon;
               return (
@@ -381,7 +416,7 @@ export function NavColumn(props: NavColumnProps) {
                   leading={<Glyph className="size-3.5" />}
                   trailing={<CountBadge count={channel.unreadCount} label={`${channel.unreadCount} unread`} />}
                   onClick={go(() => {
-                    actions.selectSection("channels");
+                    if (!selectFeedOwnsNavigation) actions.selectSection("channels");
                     actions.selectFeed({ kind: "channel", channelId: channel.channelId });
                   })}
                 >
@@ -470,14 +505,18 @@ export function NavColumn(props: NavColumnProps) {
               </>
             )}
           </NavSection>
+          {stockThreadsSection}
         </NavList>
       </SidebarContent>
 
-      {reconnecting || offline ? (
-        <SidebarFooter className="border-hairline border-t px-3 py-2.5">
-          <StatusPill tone={offline ? "needs-you" : "idle"} role="status" className="self-start">
-            {offline ? "Offline" : "Reconnecting"}
-          </StatusPill>
+      {reconnecting || offline || footerExtra ? (
+        <SidebarFooter className="border-hairline border-t px-3 py-2 empty:hidden">
+          {reconnecting || offline ? (
+            <StatusPill tone={offline ? "needs-you" : "idle"} role="status" className="self-start">
+              {offline ? "Offline" : "Reconnecting"}
+            </StatusPill>
+          ) : null}
+          {footerExtra}
         </SidebarFooter>
       ) : null}
 

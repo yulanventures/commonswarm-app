@@ -1,4 +1,6 @@
-import "~/index.css";
+import { installStockThemeSync } from "../../src/dark.ts";
+import "../../src/styles/index.css";
+import { installMacOSInset } from "../../src/shell/macos-inset.ts";
 import { createRoot } from "react-dom/client";
 import { createBrowserHistory, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
 import { CommandId, EnvironmentId, ThreadId } from "@stock/contracts";
@@ -16,11 +18,13 @@ import { usePullRequestReviewStore } from "~/components/pullRequest/pullRequestR
 import { browserThreadTriageOutboxStore } from "~/connection/threadTriageOutboxStore";
 
 // Supply the authenticated engine gate and mount the real desktop workspace lifecycle.
+installStockThemeSync();
+installMacOSInset();
 prepareCompanyLocation();
 routeTree.update({
   beforeLoad: () => ({ authGateState: { status: "authenticated" } }),
   component: () => (
-    <CommandPalette><AppSidebarLayout showSidebar={false}><Outlet /></AppSidebarLayout></CommandPalette>
+    <CommandPalette><AppSidebarLayout><Outlet /></AppSidebarLayout></CommandPalette>
   ),
 });
 const router = createRouter({ routeTree, history: createBrowserHistory() });

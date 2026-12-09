@@ -5,7 +5,9 @@ import { KitProvider, TooltipProvider } from "../kit/index.ts";
 import { useWorkspaceSession } from "./session.ts";
 import { useCompanyPaletteGroups as usePaletteGroups } from "./palette.ts";
 import { useCompanyPaletteRegistration } from "./palette-source.ts";
-import { AuthScreen, StageNotice } from "../shell/AuthScreen.tsx";
+import { AuthScreen, StageNotice, SystemNotice } from "../shell/AuthScreen.tsx";
+import { hasMacOSInset } from "../shell/macos-inset.ts";
+import { SwarmTile } from "../shell/marks.tsx";
 import { CompanyWorkspace, useCompanyWorkspace } from "./workspace.tsx";
 import { prepareCompanyLocation as prepareLocation, takeCompanyCallback } from "./callback.ts";
 import { CompanyChat } from "./CompanyChat.tsx";
@@ -29,18 +31,26 @@ export type CompanySurface = "channels" | "dms" | "todos" | "files" | "brain" | 
 let bootstrap: ReturnType<typeof bootstrapWebShell> | undefined;
 
 const DesktopCompanyContext = createContext(false);
+const CompanyAuthErrorContext = createContext<(message: string | null) => void>(() => {});
 
 export function useDesktopCompanyLayout(): boolean {
   return useContext(DesktopCompanyContext);
 }
 
-export function CompanyLayout({ children, desktopNavigation, updateControl }: {
+export function useCompanyAuthError(): (message: string | null) => void {
+  return useContext(CompanyAuthErrorContext);
+}
+
+export { useCompanyWorkspace };
+
+export function CompanyLayout({ children, desktopNavigation, desktopLayout, updateControl }: {
   readonly children: ReactNode;
   readonly desktopNavigation?: ReactNode;
+  readonly desktopLayout?: boolean;
   readonly updateControl?: ReactNode;
 }): ReactElement {
   const [runtime, setRuntime] = useState<WebShellRuntime | null>(null);
-  const [notice, setNotice] = useState("Loading workspace…");
+  const [notice, setNotice] = useState("Loading workspace...");
   useEffect(() => {
     let current = true;
     bootstrap ??= bootstrapWebShell({ capturedCallbackUrl: takeCompanyCallback() }).catch(
@@ -69,18 +79,29 @@ export function CompanyLayout({ children, desktopNavigation, updateControl }: {
     };
   }, []);
   return runtime ? (
-    <ConnectedWorkspace runtime={runtime} desktopNavigation={desktopNavigation} updateControl={updateControl}>{children}</ConnectedWorkspace>
+    <ConnectedWorkspace
+      runtime={runtime}
+      desktopLayout={Boolean(desktopLayout || desktopNavigation)}
+      desktopNavigation={desktopNavigation}
+      updateControl={updateControl}
+    >
+      {children}
+    </ConnectedWorkspace>
   ) : (
-    <StageNotice title={notice} />
+    <KitProvider>
+      <SystemNotice message={notice} />
+    </KitProvider>
   );
 }
 
-function ConnectedWorkspace({ runtime, children, desktopNavigation, updateControl }: {
+function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigation, updateControl }: {
   runtime: WebShellRuntime;
   children: ReactNode;
+  desktopLayout: boolean;
   desktopNavigation?: ReactNode;
   updateControl?: ReactNode;
 }) {
+  const macosInset = hasMacOSInset();
   const { state, signInProps, setAuthError } = useWorkspaceSession(runtime);
   useCompanyPaletteRegistration(state?.activeAccount && !state.authRecoveryRequired ? runtime.controller : null);
   const key = workspaceViewContextKey(state?.activeAccount?.loginId, state?.activeWorkspaceId);
@@ -110,53 +131,24 @@ function ConnectedWorkspace({ runtime, children, desktopNavigation, updateContro
       </KitProvider>
     );
   }
-  return (
-    <KitProvider>
-      <TooltipProvider>
-        <main className={desktopNavigation ? "company-stock-shell flex min-h-0 min-w-0 flex-1 flex-col" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
-          <div className={desktopNavigation ? "flex flex-wrap items-center gap-2 px-4 py-2" : "contents"}>
-          {desktopNavigation && (
-            <>
-              <select aria-label="Account" value={state.activeAccount.loginId}
-                onChange={(event) => void runtime.accounts.switchAccount(event.target.value)}>
-                {state.accounts.map((account) => (
-                  <option key={account.loginId} value={account.loginId}>{account.email ?? account.userId}</option>
-                ))}
-              </select>
-              <button type="button" onClick={() => void runtime.signOutAccount?.(state.activeAccount!.loginId)
-                .catch((error: unknown) => setAuthError(error instanceof Error ? error.message : String(error)))}>
-                Sign out
-              </button>
-            </>
-          )}
-          <select
-            aria-label="Workspace"
-            value={state.activeWorkspaceId ?? ""}
-            onChange={(event) => void runtime.controller.selectWorkspace(event.target.value)}
-          >
-            <option disabled value="">
-              Select a workspace
-            </option>
-            {state.workspaces.map((workspace) => (
-              <option key={workspace.workspaceId} value={workspace.workspaceId}>
-                {workspace.name}
-              </option>
-            ))}
-          </select>
-          </div>
-          {key && state.listsLoaded ? (
-            <CompanyWorkspace key={key} runtime={runtime} state={state}>
-              <DesktopCompanyContext.Provider value={Boolean(desktopNavigation)}>
-                {desktopNavigation}
-                {children}
-              </DesktopCompanyContext.Provider>
-            </CompanyWorkspace>
-          ) : (
+  if (!key || !state.listsLoaded) {
+    return (
+      <KitProvider>
+        <TooltipProvider>
+          <div data-slot="workspace-loading-shell" className="flex h-dvh min-h-0 flex-col bg-ground">
+            <header
+              data-slot="stage-header"
+              data-sidebar-collapsed={macosInset ? "true" : undefined}
+              className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header"
+            >
+              <SwarmTile className="size-7 rounded-row [&>svg]:size-[18px]" />
+              <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
+            </header>
             <StageNotice
               title={
                 state.error ??
                 (state.loading
-                  ? "Loading workspace…"
+                  ? "Loading workspace..."
                   : state.workspaces.length
                     ? "Select a workspace"
                     : "No workspaces")
@@ -173,8 +165,22 @@ function ConnectedWorkspace({ runtime, children, desktopNavigation, updateContro
                   : undefined
               }
             />
-          )}
-        </main>
+          </div>
+        </TooltipProvider>
+      </KitProvider>
+    );
+  }
+  return (
+    <KitProvider>
+      <TooltipProvider>
+        <CompanyAuthErrorContext.Provider value={setAuthError}>
+          <CompanyWorkspace key={key} runtime={runtime} state={state}>
+            <DesktopCompanyContext.Provider value={desktopLayout}>
+              {desktopNavigation}
+              {children}
+            </DesktopCompanyContext.Provider>
+          </CompanyWorkspace>
+        </CompanyAuthErrorContext.Provider>
       </TooltipProvider>
     </KitProvider>
   );
@@ -357,37 +363,28 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
     [controller, direct],
   );
   const first = choices[0]?.id;
+  const activeFeedIsNull = state.activeFeed === null;
   useEffect(() => {
-    if (!selected && first) select(first);
-  }, [selected, first, select]);
-  return (
-    <>
-      {choices.length > 0 && (
-        <select
-          aria-label={direct ? "Direct message" : "Channel"}
-          value={selected}
-          onChange={(event) => select(event.target.value)}
-        >
-          {choices.map((choice) => (
-            <option key={choice.id} value={choice.id}>
-              {choice.label}
-            </option>
-          ))}
-        </select>
-      )}
-      {selected ? (
-        <CompanyChat
-          channelPaneTab={tab}
-          onSelectChannelPaneTab={setTab}
-          onOpenBrainTopic={(target) => {
-            if (direct) navigate("brain");
-            return controller.openBrainTopic(target);
-          }}
-        />
-      ) : (
-        <StageNotice title={direct ? "No direct messages" : "No channels"} />
-      )}
-    </>
+    const liveFeed = controller.getState().activeFeed;
+    const liveSelected =
+      direct && liveFeed?.kind === "conversation"
+        ? liveFeed.conversationId
+        : !direct && liveFeed?.kind === "channel"
+          ? liveFeed.channelId
+          : "";
+    if (!liveSelected && first) select(first);
+  }, [controller, direct, first, activeFeedIsNull, select]);
+  return selected ? (
+    <CompanyChat
+      channelPaneTab={tab}
+      onSelectChannelPaneTab={setTab}
+      onOpenBrainTopic={(target) => {
+        if (direct) navigate("brain");
+        return controller.openBrainTopic(target);
+      }}
+    />
+  ) : (
+    <StageNotice title={direct ? "No direct messages" : "No channels"} />
   );
 }
 
