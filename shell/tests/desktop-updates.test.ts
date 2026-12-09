@@ -19,31 +19,14 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   DESKTOP_APP_ORIGIN,
-  DESKTOP_EVENT_CHANNELS,
   DESKTOP_IPC_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
 import {
   buildDesktopApplicationMenuTemplate,
-  installDesktopApplicationMenu,
   type DesktopMenuItemTemplate,
-} from "../apps/desktop/src/desktop-menu.ts";
+} from "../apps/desktop/src/upstream-shims/window/DesktopApplicationMenu.ts";
+import * as channel from "../apps/desktop/upstream/src/ipc/channels.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
-import {
-  createInitialDesktopUpdateState,
-  reduceDesktopUpdateStateOnCheckFailure,
-  reduceDesktopUpdateStateOnCheckStart,
-  reduceDesktopUpdateStateOnDownloadComplete,
-  reduceDesktopUpdateStateOnDownloadFailure,
-  reduceDesktopUpdateStateOnDownloadLost,
-  reduceDesktopUpdateStateOnDownloadProgress,
-  reduceDesktopUpdateStateOnDownloadStart,
-  reduceDesktopUpdateStateOnInstallFailure,
-  reduceDesktopUpdateStateOnNoUpdate,
-  reduceDesktopUpdateStateOnUpdateAvailable,
-  resolveNotAppliedInstallVersion,
-  shouldBroadcastDownloadProgress,
-  type DesktopUpdateState,
-} from "../apps/desktop/src/desktop-update-machine.ts";
 import {
   DESKTOP_DOWNLOAD_PAGE_URL,
   DESKTOP_GITHUB_RELEASES_API_URL,
@@ -68,23 +51,11 @@ import {
   resolveEffectiveTargetArch,
   resolveMacAppBundlePath,
   type ElectronAutoUpdaterPort,
+  type DesktopUpdateState,
 } from "../apps/desktop/src/desktop-updates.ts";
 import { startDesktopApplication, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
 import type { IpcFrameLike } from "../apps/desktop/src/ipc-guard.ts";
-import type { ElectronSafeStoragePort } from "../apps/desktop/src/safe-storage.ts";
-import {
-  applyDesktopAppInfo,
-  applyDesktopUpdateCheckResult,
-  applyDesktopUpdateState,
-  canCheckAppUpdates,
-  checkWebBuildUpdate,
-  createInitialAppUpdatesState,
-  handleUpdateExternalLinkClick,
-  isAllowedUpdateExternalUrl,
-  resolveDesktopUpdateAction,
-  resolveDesktopUpdateNotice,
-} from "../apps/web/src/shell/app-version-updates.ts";
-
+import type { ElectronSafeStoragePort } from "../apps/desktop/src/credential-vault.ts";
 function fakeJwt(payload: Record<string, unknown>): string {
   const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -130,7 +101,7 @@ test("desktop-updates: semver parsing, desktop-v* tag filtering, and architectur
   assert.equal(expectedMacDmgAssetName("0.3.6", "ia32"), null);
 });
 
-test("desktop-updates: fail-closed URL allowlist matches across main process and renderer", () => {
+test("desktop-updates: fails closed on non-release URLs", () => {
   const allowed = [
     "https://commonswarm.com/download",
     "https://github.com/yulanventures/commonswarm-app/releases",
@@ -140,7 +111,6 @@ test("desktop-updates: fail-closed URL allowlist matches across main process and
   ];
   for (const url of allowed) {
     assert.equal(isAllowedDesktopUpdateUrl(url), true, `main should allow ${url}`);
-    assert.equal(isAllowedUpdateExternalUrl(url), true, `renderer should allow ${url}`);
   }
 
   const forbidden = [
@@ -166,7 +136,6 @@ test("desktop-updates: fail-closed URL allowlist matches across main process and
   ];
   for (const url of forbidden) {
     assert.equal(isAllowedDesktopUpdateUrl(url), false, `main must reject ${url}`);
-    assert.equal(isAllowedUpdateExternalUrl(url), false, `renderer must reject ${url}`);
   }
 });
 
@@ -358,7 +327,7 @@ test("readBundledEngineSummary: reads valid manifest and refuses symlinks", (t) 
   assert.equal(readBundledEngineSummary(linkedEngineDir), null);
 });
 
-test("DesktopHost IPC: APP_GET_INFO, APP_CHECK_UPDATES single-flight, and fail-closed APP_OPEN_UPDATE_URL", async (t) => {
+test("Desktop host info reports the verified engine and release checks coalesce", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "cs-desktop-updates-ipc-"));
   const engineDir = mkdtempSync(join(tmpdir(), "cs-desktop-updates-engine-"));
   t.after(() => {
@@ -412,16 +381,10 @@ test("DesktopHost IPC: APP_GET_INFO, APP_CHECK_UPDATES single-flight, and fail-c
   });
   t.after(() => host.destroy());
 
-  // Untrusted frame rejected on all three channels
-  for (const ch of [
-    DESKTOP_IPC_CHANNELS.APP_GET_INFO,
-    DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES,
-    DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL,
-  ]) {
-    const res = await host.handleIpc(ch, { senderFrame: untrustedFrame }, ch === DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL ? { url: DESKTOP_DOWNLOAD_PAGE_URL } : undefined);
-    assert.equal(res.ok, false);
-    assert.equal(res.error.code, "untrusted_frame");
-  }
+  // App info remains restricted to the shell frame.
+  const forged = await host.handleIpc(DESKTOP_IPC_CHANNELS.APP_GET_INFO, { senderFrame: untrustedFrame });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.error.code, "untrusted_frame");
 
   // APP_GET_INFO returns version + bundled engine commit
   const infoRes = await host.handleIpc(DESKTOP_IPC_CHANNELS.APP_GET_INFO, { senderFrame: mainFrame });
@@ -431,57 +394,35 @@ test("DesktopHost IPC: APP_GET_INFO, APP_CHECK_UPDATES single-flight, and fail-c
   assert.equal((infoRes.data as { engineCommit: string }).engineCommit, commit);
   assert.equal((infoRes.data as { arch: string }).arch, "arm64");
 
-  // Concurrent APP_CHECK_UPDATES calls coalesce to one outbound fetch
-  const [c1, c2] = await Promise.all([
-    host.handleIpc(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES, { senderFrame: mainFrame }),
-    host.handleIpc(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES, { senderFrame: mainFrame }),
-  ]);
+  const [first, second] = await Promise.all([host.checkForUpdates(), host.checkForUpdates()]);
   assert.equal(fetchCount, 1);
-  assert.equal(c1.ok, true);
-  assert.equal(c2.ok, true);
-  assert.equal((c1.data as { status: string }).status, "update_available");
+  assert.equal(first.status, "update_available");
+  assert.deepEqual(first, second);
 
-  // APP_OPEN_UPDATE_URL fails closed on arbitrary https:// URLs
-  const badUrlRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL,
-    { senderFrame: mainFrame },
-    { url: "https://example.com/not-commonswarm.dmg" },
-  );
-  assert.equal(badUrlRes.ok, false);
-  assert.equal(badUrlRes.error.code, "invalid_update_url");
-  assert.equal(openedExternal.length, 0);
-
-  // APP_OPEN_UPDATE_URL opens allowlisted DMG URL
-  const goodUrl =
-    "https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.6/CommonSwarm-0.3.6-arm64.dmg";
-  const goodUrlRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL,
-    { senderFrame: mainFrame },
-    { url: goodUrl },
-  );
-  assert.equal(goodUrlRes.ok, true);
-  assert.deepEqual(openedExternal, [goodUrl]);
+  const fallback = await host.downloadUpdate();
+  assert.equal(fallback.completed, false);
+  assert.deepEqual(openedExternal, [
+    "https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.6/CommonSwarm-0.3.6-arm64.dmg",
+  ]);
 });
 
-test("macOS application menu wires CommonSwarm -> Check for Updates… to renderer event and window focus", async (t) => {
+test("macOS application menu wires CommonSwarm -> Check for Updates… to the stock update state and focuses the window", async (t) => {
   const darwinTemplate = buildDesktopApplicationMenuTemplate({
-    appName: "CommonSwarm",
     platform: "darwin",
     onCheckForUpdates: () => {},
   });
   const appSubmenu = darwinTemplate[0]?.submenu ?? [];
   assert.equal(darwinTemplate[0]?.label, "CommonSwarm");
   assert.ok(appSubmenu.some((item) => item.label === "Check for Updates…"));
-  assert.ok(darwinTemplate.some((item) => item.label === "Edit"));
-  assert.ok(darwinTemplate.some((item) => item.label === "View"));
-  assert.ok(darwinTemplate.some((item) => item.label === "Window"));
+  assert.ok(darwinTemplate.some((item) => item.role === "editMenu"));
+  assert.ok(darwinTemplate.some((item) => item.role === "viewMenu"));
+  assert.ok(darwinTemplate.some((item) => item.role === "windowMenu"));
 
   const linuxTemplate = buildDesktopApplicationMenuTemplate({
-    appName: "CommonSwarm",
     platform: "linux",
     onCheckForUpdates: () => {},
   });
-  const helpSubmenu = linuxTemplate.find((item) => item.label === "Help")?.submenu ?? [];
+  const helpSubmenu = linuxTemplate.find((item) => item.role === "help")?.submenu ?? [];
   assert.ok(helpSubmenu.some((item) => item.label === "Check for Updates…"));
 
   // End-to-end through startDesktopApplication
@@ -545,6 +486,7 @@ test("macOS application menu wires CommonSwarm -> Check for Updates… to render
     electron,
     config: { apiUrl: API_URL, anonKey: ANON_KEY, mcpOrigin: "https://mcp.commonswarm.com" },
     preloadPath: "/tmp/preload-entry.cjs",
+    updateFetchFn: async () => makeJsonResponse([]),
   });
   t.after(() => host.destroy());
 
@@ -554,121 +496,9 @@ test("macOS application menu wires CommonSwarm -> Check for Updates… to render
 
   assert.equal(showCalls, 1);
   assert.equal(focusCalls, 1);
-  assert.equal(sentEvents.length, 1);
-  assert.equal(sentEvents[0]!.channel, DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED);
-  assert.equal((sentEvents[0]!.data as { source: string }).source, "menu");
-
-  // installDesktopApplicationMenu no-ops safely when menuApi is omitted
-  assert.equal(installDesktopApplicationMenu(undefined, { onCheckForUpdates: () => {} }), false);
-});
-
-test("renderer app-version-updates: trusted external update clicks, state reducers, and web build check", async () => {
-  const opened: string[] = [];
-  const fakeWin = {
-    commonswarmDesktop: {
-      getAppInfo: async () => ({ ok: true, data: {} }),
-      checkForUpdates: async () => ({ ok: true, data: {} }),
-      openUpdateUrl: async (url: string) => {
-        opened.push(url);
-        return { ok: true, data: { opened: true } };
-      },
-      onCheckForUpdatesRequested: () => () => {},
-    },
-  };
-
-  const goodUrl =
-    "https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.6/CommonSwarm-0.3.6-arm64.dmg";
-
-  // Untrusted click rejected
-  let prevented = false;
-  assert.equal(
-    handleUpdateExternalLinkClick(
-      { isTrusted: false, button: 0, preventDefault: () => { prevented = true; } },
-      goodUrl,
-      { win: fakeWin },
-    ),
-    false,
-  );
-  assert.equal(prevented, false);
-  assert.equal(opened.length, 0);
-
-  // Non-allowlisted URL always calls preventDefault and never opens
-  prevented = false;
-  assert.equal(
-    handleUpdateExternalLinkClick(
-      { isTrusted: true, button: 0, preventDefault: () => { prevented = true; } },
-      "https://evil.example/CommonSwarm-0.3.6-arm64.dmg",
-      { win: fakeWin },
-    ),
-    false,
-  );
-  assert.equal(prevented, true);
-  assert.equal(opened.length, 0);
-
-  // Trusted primary click on allowlisted URL invokes openUpdateUrl once
-  prevented = false;
-  assert.equal(
-    handleUpdateExternalLinkClick(
-      { isTrusted: true, button: 0, preventDefault: () => { prevented = true; } },
-      goodUrl,
-      { win: fakeWin },
-    ),
-    true,
-  );
-  assert.equal(prevented, true);
-  assert.deepEqual(opened, [goodUrl]);
-
-  // State reducers sanitize output URLs and shorten commit SHA
-  const initial = createInitialAppUpdatesState({ runtime: "desktop", appVersion: "0.3.5" });
-  const withInfo = applyDesktopAppInfo(initial, {
-    appVersion: "0.3.5",
-    engineBundled: true,
-    engineCommit: "31d0c2fb51335ffd52a1d36fb2c1c6f3e4d404ea",
-    engineSha256: "a".repeat(64),
-    platform: "darwin",
-    arch: "arm64",
-    releasesUrl: DESKTOP_GITHUB_RELEASES_WEB_URL,
-    downloadPageUrl: DESKTOP_DOWNLOAD_PAGE_URL,
-  });
-  assert.equal(withInfo.engineCommit, "31d0c2fb5133");
-  const withUpdate = applyDesktopUpdateCheckResult(withInfo, {
-    status: "update_available",
-    currentVersion: "0.3.5",
-    latestVersion: "0.3.6",
-    releaseTag: "desktop-v0.3.6",
-    downloadUrl: "https://evil.example/spoof.dmg",
-    releaseUrl: "https://evil.example/spoof",
-    assetName: "CommonSwarm-0.3.6-arm64.dmg",
-    arch: "arm64",
-    checkedAt: "2026-12-05T13:30:00.000Z",
-    errorMessage: null,
-  });
-  assert.equal(withUpdate.downloadUrl, DESKTOP_DOWNLOAD_PAGE_URL);
-  assert.equal(withUpdate.releaseUrl, DESKTOP_GITHUB_RELEASES_WEB_URL);
-
-  // Web build update checker
-  const runningHtml = '<div id="root"></div><script src="/app/assets/index-AAA.js"></script>';
-  const newerHtml = '<div id="root"></div><script src="/app/assets/index-BBB.js"></script>';
-  const sameRes = await checkWebBuildUpdate({
-    base: "/app/",
-    runningAssets: "/app/assets/index-AAA.js",
-    fetchPage: async () => runningHtml,
-  });
-  assert.equal(sameRes.status, "up_to_date");
-
-  const newerRes = await checkWebBuildUpdate({
-    base: "/app/",
-    runningAssets: "/app/assets/index-AAA.js",
-    fetchPage: async () => newerHtml,
-  });
-  assert.equal(newerRes.status, "update_available");
-
-  const failRes = await checkWebBuildUpdate({
-    base: "/app/",
-    runningAssets: "/app/assets/index-AAA.js",
-    fetchPage: async () => "<html><body>Sign in</body></html>",
-  });
-  assert.equal(failRes.status, "error");
+  await host.checkForUpdates();
+  assert.ok(sentEvents.some((event) => event.channel === channel.UPDATE_STATE_CHANNEL &&
+    (event.data as DesktopUpdateState).status === "checking"));
 });
 
 function createFakeSquirrelAutoUpdater(options: {
@@ -736,118 +566,6 @@ function sendRawHttp(url: string, options: { method?: string; host?: string } = 
     req.end();
   });
 }
-
-test("desktop-update-machine: deterministic state transitions, progress throttling, install-record recovery, and Rosetta arm64 upgrade", async () => {
-  let state = createInitialDesktopUpdateState({
-    currentVersion: "0.3.12",
-    runtimeInfo: { hostArch: "arm64", appArch: "x64", runningUnderArm64Translation: true },
-    enabled: true,
-    nativeUpdaterSupported: true,
-    releaseUrl: DESKTOP_GITHUB_RELEASES_WEB_URL,
-    downloadUrl: DESKTOP_DOWNLOAD_PAGE_URL,
-  });
-  assert.equal(state.status, "idle");
-  assert.equal(state.runningUnderArm64Translation, true);
-
-  state = reduceDesktopUpdateStateOnCheckStart(state, "2026-12-07T15:00:00.000Z");
-  assert.equal(state.status, "checking");
-
-  state = reduceDesktopUpdateStateOnUpdateAvailable(
-    state,
-    {
-      version: "0.3.13",
-      releaseTag: "desktop-v0.3.13",
-      releaseUrl: "https://github.com/yulanventures/commonswarm-app/releases/tag/desktop-v0.3.13",
-      downloadUrl: "https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.13/CommonSwarm-0.3.13-arm64.dmg",
-      assetName: "CommonSwarm-0.3.13-arm64.dmg",
-      zipAssetName: "CommonSwarm-0.3.13-arm64-mac.zip",
-      canAutoInstall: true,
-    },
-    "2026-12-07T15:00:01.000Z",
-  );
-  assert.equal(state.status, "available");
-  assert.equal(state.availableVersion, "0.3.13");
-  assert.equal(state.canAutoInstall, true);
-
-  state = reduceDesktopUpdateStateOnDownloadStart(state);
-  assert.equal(state.status, "downloading");
-  assert.equal(state.downloadPercent, 0);
-  assert.equal(shouldBroadcastDownloadProgress(state, 5), false);
-  assert.equal(shouldBroadcastDownloadProgress(state, 10), true);
-
-  state = reduceDesktopUpdateStateOnDownloadProgress(state, 42);
-  assert.equal(state.downloadPercent, 42);
-  assert.equal(shouldBroadcastDownloadProgress(state, 49), false);
-  assert.equal(shouldBroadcastDownloadProgress(state, 50), true);
-  assert.equal(shouldBroadcastDownloadProgress(state, 100), true);
-
-  const failedDownload = reduceDesktopUpdateStateOnDownloadFailure(state, "Checksum mismatch");
-  assert.equal(failedDownload.status, "available");
-  assert.equal(failedDownload.errorContext, "download");
-  assert.equal(failedDownload.canRetry, true);
-
-  state = reduceDesktopUpdateStateOnDownloadComplete(state, "0.3.13");
-  assert.equal(state.status, "downloaded");
-  assert.equal(state.downloadedVersion, "0.3.13");
-  assert.equal(state.downloadPercent, 100);
-
-  // Check failure or no-update preserves already-downloaded build
-  const afterCheckFail = reduceDesktopUpdateStateOnCheckFailure(state, "offline", "2026-12-07T15:05:00.000Z");
-  assert.equal(afterCheckFail.status, "downloaded");
-  assert.equal(afterCheckFail.downloadedVersion, "0.3.13");
-
-  const afterNoUpdate = reduceDesktopUpdateStateOnNoUpdate(state, "2026-12-07T15:06:00.000Z");
-  assert.equal(afterNoUpdate.status, "downloaded");
-
-  const afterInstallFail = reduceDesktopUpdateStateOnInstallFailure(state, "macOS refused restart");
-  assert.equal(afterInstallFail.status, "downloaded");
-  assert.equal(afterInstallFail.errorContext, "install");
-  assert.equal(afterInstallFail.canRetry, true);
-
-  const afterLost = reduceDesktopUpdateStateOnDownloadLost(state);
-  assert.equal(afterLost.status, "available");
-  assert.equal(afterLost.downloadedVersion, null);
-
-  assert.equal(
-    resolveNotAppliedInstallVersion({ fromVersion: "0.3.12", targetVersion: "0.3.13" }, "0.3.12"),
-    "0.3.13",
-  );
-  assert.equal(
-    resolveNotAppliedInstallVersion({ fromVersion: "0.3.12", targetVersion: "0.3.13" }, "0.3.13"),
-    null,
-  );
-  assert.equal(resolveEffectiveTargetArch("x64", true), "arm64");
-  assert.equal(resolveEffectiveTargetArch("x64", false), "x64");
-
-  // Rosetta Intel install on 0.3.12 upgrades to native arm64 build when 0.3.12 arm64 zip is published
-  const rosettaRes = await checkDesktopUpdates({
-    currentVersion: "0.3.12",
-    arch: "x64",
-    runningUnderArm64Translation: true,
-    fetchFn: async () =>
-      makeJsonResponse([
-        {
-          tag_name: "desktop-v0.3.12",
-          draft: false,
-          prerelease: false,
-          html_url: "https://github.com/yulanventures/commonswarm-app/releases/tag/desktop-v0.3.12",
-          assets: [
-            {
-              name: "CommonSwarm-0.3.12-arm64-mac.zip",
-              browser_download_url:
-                "https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.12/CommonSwarm-0.3.12-arm64-mac.zip",
-              digest: `sha256:${"b".repeat(64)}`,
-              size: 12345,
-            },
-          ],
-        },
-      ]),
-  });
-  assert.equal(rosettaRes.status, "update_available");
-  assert.equal(rosettaRes.arch, "arm64");
-  assert.equal(rosettaRes.zipAssetName, "CommonSwarm-0.3.12-arm64-mac.zip");
-  assert.equal(rosettaRes.zipSha256, "b".repeat(64));
-});
 
 test("desktop-updates: strict .zip, SHA256SUMS.txt, redirect allowlists, and checksum parsing", () => {
   assert.equal(expectedMacZipAssetName("0.3.13", "arm64"), "CommonSwarm-0.3.13-arm64-mac.zip");
@@ -1326,7 +1044,7 @@ test("DesktopAutoUpdaterController: fails closed on missing/mismatched SHA-256, 
   }
 });
 
-test("main.ts + DesktopHost IPC: APP_GET_UPDATE_STATE, APP_DOWNLOAD_UPDATE, APP_INSTALL_UPDATE, and unblocked before-quit on install", async (t) => {
+test("Stock bridge downloads and installs verified updates and unblocks before-quit", async (t) => {
   const userDataDir = mkdtempSync(join(tmpdir(), "cs-main-updater-ipc-"));
   t.after(() => rmSync(userDataDir, { recursive: true, force: true }));
 
@@ -1419,128 +1137,31 @@ test("main.ts + DesktopHost IPC: APP_GET_UPDATE_STATE, APP_DOWNLOAD_UPDATE, APP_
   });
   t.after(() => host.destroy());
 
-  const invoke = async (channel: string, payload?: unknown) => {
-    const fn = handlers.get(channel);
-    assert.ok(fn, `missing handler for ${channel}`);
-    return (await fn({ sender: shellContents, senderFrame: mainFrame }, payload)) as { ok: boolean; data?: any; error?: { code: string } };
+  const invoke = async (name: string, ...args: unknown[]) => {
+    const fn = handlers.get(name);
+    assert.ok(fn, `missing handler for ${name}`);
+    return await fn({ sender: shellContents, senderFrame: mainFrame }, ...args) as any;
   };
 
-  // Strict IPC payload validation rejects unknown fields and bad expectedVersion
-  const badState = await invoke(DESKTOP_IPC_CHANNELS.APP_GET_UPDATE_STATE, { extra: 1 });
-  assert.equal(badState.ok, false);
-  const badDl = await invoke(DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE, { extra: 1 });
-  assert.equal(badDl.ok, false);
-  const badInstall = await invoke(DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE, { expectedVersion: "not-a-semver" });
-  assert.equal(badInstall.ok, false);
+  await assert.rejects(invoke(channel.UPDATE_GET_STATE_CHANNEL, { extra: 1 }), { code: "invalid_payload" });
+  await assert.rejects(invoke(channel.UPDATE_DOWNLOAD_CHANNEL, { extra: 1 }), { code: "invalid_payload" });
+  await assert.rejects(invoke(channel.UPDATE_INSTALL_CHANNEL, "not-a-semver"), { code: "invalid_update_version" });
 
-  const initialStateRes = await invoke(DESKTOP_IPC_CHANNELS.APP_GET_UPDATE_STATE);
-  assert.equal(initialStateRes.ok, true);
-  assert.equal(initialStateRes.data.nativeUpdaterSupported, true);
+  const initial = await invoke(channel.UPDATE_GET_STATE_CHANNEL);
+  assert.equal(initial.channel, "latest");
+  assert.equal(initial.currentVersion, "0.3.12");
+  assert.equal(initial.nativeUpdaterSupported, undefined);
 
-  await invoke(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES);
-  const dlRes = await invoke(DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE);
-  assert.equal(dlRes.ok, true);
-  assert.equal(dlRes.data.completed, true);
-  assert.equal(dlRes.data.state.status, "downloaded");
-  assert.ok(sentEvents.some((e) => e.channel === DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED));
+  await invoke(channel.UPDATE_CHECK_CHANNEL);
+  const downloaded = await invoke(channel.UPDATE_DOWNLOAD_CHANNEL);
+  assert.equal(downloaded.completed, true);
+  assert.equal(downloaded.state.status, "downloaded");
+  assert.ok(sentEvents.some((event) => event.channel === channel.UPDATE_STATE_CHANNEL));
 
-  const installRes = await invoke(DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE, { expectedVersion: "0.3.13" });
-  assert.equal(installRes.ok, true);
-  assert.equal(installRes.data.completed, true);
+  const installed = await invoke(channel.UPDATE_INSTALL_CHANNEL, "0.3.13");
+  assert.equal(installed.completed, true);
   assert.equal(squirrel.quitAndInstallCount, 1);
   assert.equal(beforeQuitPrevented, false, "before-quit must not call preventDefault after prepareForUpdateInstall");
-});
-
-test("renderer combined updater: applyDesktopUpdateState, resolveDesktopUpdateAction, and resolveDesktopUpdateNotice", () => {
-  const webState = createInitialAppUpdatesState({ runtime: "web", appVersion: "0.3.12" });
-  assert.equal(resolveDesktopUpdateAction(webState), "none");
-  assert.equal(resolveDesktopUpdateNotice(webState), null);
-
-  const desktopBase = createInitialAppUpdatesState({ runtime: "desktop", appVersion: "0.3.12" });
-  const baseMachine = {
-    enabled: true,
-    nativeUpdaterSupported: true,
-    canAutoInstall: true,
-    status: "available" as const,
-    currentVersion: "0.3.12",
-    hostArch: "arm64",
-    appArch: "arm64",
-    runningUnderArm64Translation: false,
-    availableVersion: "0.3.13",
-    downloadedVersion: null,
-    notAppliedVersion: null,
-    downloadPercent: null,
-    checkedAt: "2026-12-07T15:30:00.000Z",
-    message: null,
-    errorContext: null,
-    canRetry: false,
-    releaseTag: "desktop-v0.3.13",
-    releaseUrl: "https://github.com/yulanventures/commonswarm-app/releases/tag/desktop-v0.3.13",
-    downloadUrl: "https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.13/CommonSwarm-0.3.13-arm64.dmg",
-    assetName: "CommonSwarm-0.3.13-arm64.dmg",
-    zipAssetName: "CommonSwarm-0.3.13-arm64-mac.zip",
-  };
-
-  // 1. Available with native auto-install -> in-app "Update" action
-  const availableState = applyDesktopUpdateState(desktopBase, baseMachine);
-  assert.equal(resolveDesktopUpdateAction(availableState), "download");
-  assert.equal(canCheckAppUpdates(availableState), true);
-  const availNotice = resolveDesktopUpdateNotice(availableState);
-  assert.equal(availNotice?.primaryAction, "download");
-  assert.equal(availNotice?.primaryLabel, "Update");
-  assert.equal(availNotice?.text, "CommonSwarm v0.3.13 is available");
-
-  // 2. Downloading -> busy progress notice, check disabled
-  const downloadingState = applyDesktopUpdateState(availableState, {
-    ...baseMachine,
-    status: "downloading",
-    downloadPercent: 42,
-  });
-  assert.equal(canCheckAppUpdates(downloadingState), false);
-  const dlNotice = resolveDesktopUpdateNotice(downloadingState);
-  assert.equal(dlNotice?.busy, true);
-  assert.equal(dlNotice?.dismissible, false);
-  assert.equal(dlNotice?.text, "Downloading CommonSwarm v0.3.13 (42%)");
-
-  // 3. Downloaded -> "Restart to update"
-  const downloadedState = applyDesktopUpdateState(downloadingState, {
-    ...baseMachine,
-    status: "downloaded",
-    downloadedVersion: "0.3.13",
-    downloadPercent: 100,
-    canRetry: true,
-  });
-  assert.equal(resolveDesktopUpdateAction(downloadedState), "install");
-  const readyNotice = resolveDesktopUpdateNotice(downloadedState);
-  assert.equal(readyNotice?.primaryAction, "install");
-  assert.equal(readyNotice?.primaryLabel, "Restart to update");
-  assert.equal(readyNotice?.text, "CommonSwarm v0.3.13 is ready");
-
-  // 4. Install error -> "Retry restart"
-  const installErrState = applyDesktopUpdateState(downloadedState, {
-    ...baseMachine,
-    status: "downloaded",
-    downloadedVersion: "0.3.13",
-    downloadPercent: 100,
-    errorContext: "install",
-    message: "macOS refused restart",
-    canRetry: true,
-  });
-  const errNotice = resolveDesktopUpdateNotice(installErrState);
-  assert.equal(errNotice?.primaryAction, "install");
-  assert.equal(errNotice?.primaryLabel, "Retry restart");
-
-  // 5. Legacy DMG-only release (canAutoInstall: false) -> external allowlisted download fallback
-  const legacyState = applyDesktopUpdateState(desktopBase, {
-    ...baseMachine,
-    canAutoInstall: false,
-    zipAssetName: null,
-  });
-  assert.equal(resolveDesktopUpdateAction(legacyState), "external");
-  const legacyNotice = resolveDesktopUpdateNotice(legacyState);
-  assert.equal(legacyNotice?.primaryAction, "external");
-  assert.equal(legacyNotice?.primaryLabel, "Download");
-  assert.equal(legacyNotice?.downloadUrl, baseMachine.downloadUrl);
 });
 
 test("DesktopAutoUpdaterController: unlinked private fd defeats benign same-size path replacement before Squirrel handoff", async (t) => {
@@ -1846,7 +1467,7 @@ test("DesktopAutoUpdaterController: multi-chunk download avoids listener warning
   }
 });
 
-test("DesktopAutoUpdaterController + renderer: ad-hoc signing and Squirrel signature errors fall back cleanly to DMG download without Retry loops", async (t) => {
+test("DesktopAutoUpdaterController: ad-hoc signing and Squirrel signature errors fall back cleanly to DMG download without Retry loops", async (t) => {
   // 1. Codesign output & bundle-path parsing
   assert.equal(
     parseCodesignOutput(
@@ -1935,16 +1556,7 @@ test("DesktopAutoUpdaterController + renderer: ad-hoc signing and Squirrel signa
     assert.equal(zipFetchCount, 0);
     assert.equal(squirrel.checkCount, 0);
 
-    const viewState = applyDesktopUpdateState(
-      createInitialAppUpdatesState({ runtime: "desktop", appVersion: "0.3.12" }),
-      machineState,
-    );
-    assert.equal(resolveDesktopUpdateAction(viewState), "external");
-    const notice = resolveDesktopUpdateNotice(viewState);
-    assert.equal(notice?.primaryAction, "external");
-    assert.equal(notice?.primaryLabel, "Download");
-    assert.equal(notice?.downloadUrl, dmgUrl);
-    assert.equal(notice?.text, DESKTOP_SIGNING_REQUIRED_MESSAGE);
+
   }
 
   // 3. Reactive Squirrel.Mac signature rejection: downgrades cleanly to DMG fallback instead of looping on Retry
@@ -1996,15 +1608,6 @@ test("DesktopAutoUpdaterController + renderer: ad-hoc signing and Squirrel signa
     const secondDl = await controller.downloadUpdate();
     assert.equal(secondDl.accepted, false);
 
-    const viewState = applyDesktopUpdateState(
-      createInitialAppUpdatesState({ runtime: "desktop", appVersion: "0.3.12" }),
-      dl.state,
-    );
-    assert.equal(resolveDesktopUpdateAction(viewState), "external");
-    const notice = resolveDesktopUpdateNotice(viewState);
-    assert.equal(notice?.primaryAction, "external");
-    assert.equal(notice?.primaryLabel, "Download");
-    assert.equal(notice?.downloadUrl, dmgUrl);
-    assert.equal(notice?.text, DESKTOP_SIGNING_REQUIRED_MESSAGE);
+
   }
 });

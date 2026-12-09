@@ -20,7 +20,7 @@ import {
 import {
   EncryptedDesktopCredentialStore,
   type ElectronSafeStoragePort,
-} from "../apps/desktop/src/safe-storage.ts";
+} from "../apps/desktop/src/credential-vault.ts";
 import type { DesktopAppKeyHandlePort } from "../apps/desktop/src/vault-v2.ts";
 import { MOBILE_KEYCHAIN_ACCESSIBILITY } from "../apps/mobile/src/constants.ts";
 import {

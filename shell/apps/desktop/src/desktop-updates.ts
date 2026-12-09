@@ -53,12 +53,33 @@ import {
   reduceDesktopUpdateStateOnNoUpdate,
   reduceDesktopUpdateStateOnUpdateAvailable,
   resolveNotAppliedInstallVersion,
-  shouldBroadcastDownloadProgress,
-  type DesktopUpdateActionResult,
   type DesktopUpdateInstallRecord,
-  type DesktopUpdateRuntimeInfo,
-  type DesktopUpdateState,
-} from "./desktop-update-machine.ts";
+} from "../upstream/src/updates/updateMachine.ts";
+import type {
+  DesktopRuntimeArch,
+  DesktopUpdateState as StockUpdateState,
+} from "../../../packages/upstream-orchestration/src/generated/contracts/ipc.ts";
+
+// Keep installer metadata in main. The stock bridge exposes only the stock state.
+export interface DesktopUpdateState extends StockUpdateState {
+  readonly nativeUpdaterSupported: boolean;
+  readonly canAutoInstall: boolean;
+  readonly releaseTag: string | null;
+  readonly releaseUrl: string;
+  readonly downloadUrl: string;
+  readonly assetName: string | null;
+  readonly zipAssetName: string | null;
+}
+
+export interface DesktopUpdateActionResult {
+  readonly accepted: boolean;
+  readonly completed: boolean;
+  readonly state: DesktopUpdateState;
+}
+
+function runtimeArch(value: string): DesktopRuntimeArch {
+  return value === "arm64" || value === "x64" ? value : "other";
+}
 
 export const DESKTOP_GITHUB_RELEASES_API_URL =
   "https://api.github.com/repos/yulanventures/commonswarm-app/releases?per_page=20";
@@ -1008,31 +1029,24 @@ export class DesktopAutoUpdaterController {
       ? resolveNotAppliedInstallVersion(priorInstall, this.currentVersion)
       : null;
 
-    const runtimeInfo: DesktopUpdateRuntimeInfo = {
-      hostArch: this.hostArch,
-      appArch: this.appArch,
-      runningUnderArm64Translation: this.runningUnderArm64Translation,
-    };
-
-    const disabledReason = this.disableAutoUpdate
-      ? "Automatic updates are disabled."
-      : !this.isPackaged
-        ? "In-app updates require a packaged build."
-        : this.platform !== "darwin"
-          ? "In-app updates are currently supported on macOS."
-          : this.autoUpdater === null
-            ? "Native updater runtime is unavailable."
-            : null;
-
-    this.state = createInitialDesktopUpdateState({
-      currentVersion: this.currentVersion,
-      runtimeInfo,
-      enabled: !this.disableAutoUpdate,
+    const enabled = !this.disableAutoUpdate;
+    this.state = Object.freeze({
+      ...createInitialDesktopUpdateState(this.currentVersion, {
+        hostArch: runtimeArch(this.hostArch),
+        appArch: runtimeArch(this.appArch),
+        runningUnderArm64Translation: this.runningUnderArm64Translation,
+      }, "latest"),
+      enabled,
+      status: enabled ? "idle" : "disabled",
+      message: enabled ? null : "Automatic updates are disabled.",
       nativeUpdaterSupported: this.nativeUpdaterSupported,
+      canAutoInstall: false,
+      releaseTag: null,
       releaseUrl: DESKTOP_GITHUB_RELEASES_WEB_URL,
       downloadUrl: DESKTOP_DOWNLOAD_PAGE_URL,
-      disabledReason,
-      notAppliedVersion,
+      assetName: null,
+      zipAssetName: null,
+      ...(notAppliedVersion === null ? {} : { notAppliedVersion }),
     });
   }
 
@@ -1040,12 +1054,12 @@ export class DesktopAutoUpdaterController {
     return this.state;
   }
 
-  private setState(next: DesktopUpdateState): DesktopUpdateState {
-    this.state = next;
+  private setState(next: StockUpdateState & Partial<DesktopUpdateState>): DesktopUpdateState {
+    this.state = Object.freeze({ ...this.state, ...next });
     if (!this.destroyed) {
-      this.onStateChanged?.(next);
+      this.onStateChanged?.(this.state);
     }
-    return next;
+    return this.state;
   }
 
   /**
@@ -1157,34 +1171,30 @@ export class DesktopAutoUpdaterController {
                 }
               : null;
 
-          this.setState(
-            reduceDesktopUpdateStateOnUpdateAvailable(
-              this.state,
-              {
-                version: res.latestVersion,
-                releaseTag: res.releaseTag,
-                releaseUrl: res.releaseUrl,
-                downloadUrl: res.downloadUrl,
-                assetName: res.assetName,
-                zipAssetName: res.zipAssetName ?? null,
-                canAutoInstall,
-                message: blockedOnSigning ? DESKTOP_SIGNING_REQUIRED_MESSAGE : null,
-              },
-              res.checkedAt,
-            ),
-          );
-          return res;
-        }
-
-        this.pendingZip = null;
-        this.setState(
-          reduceDesktopUpdateStateOnNoUpdate(this.state, res.checkedAt, {
+          this.setState({
+            ...reduceDesktopUpdateStateOnUpdateAvailable(this.state, res.latestVersion, res.checkedAt),
             releaseTag: res.releaseTag,
             releaseUrl: res.releaseUrl,
             downloadUrl: res.downloadUrl,
             assetName: res.assetName,
-          }),
-        );
+            zipAssetName: res.zipAssetName,
+            canAutoInstall,
+            message: blockedOnSigning ? DESKTOP_SIGNING_REQUIRED_MESSAGE : null,
+          });
+          return res;
+        }
+
+        this.pendingZip = null;
+        const next = reduceDesktopUpdateStateOnNoUpdate(this.state, res.checkedAt);
+        this.setState(next.status === "downloaded" ? next : {
+          ...next,
+          canAutoInstall: false,
+          releaseTag: res.releaseTag ?? this.state.releaseTag,
+          releaseUrl: res.releaseUrl,
+          downloadUrl: res.downloadUrl,
+          assetName: res.assetName,
+          zipAssetName: null,
+        });
         return res;
       } catch (err) {
         const checkedAt = this.now().toISOString();
@@ -1303,7 +1313,7 @@ export class DesktopAutoUpdaterController {
             if (totalExpectedBytes && totalExpectedBytes > 0) {
               // Reserve 95-100% for macOS signature verification & Squirrel staging.
               const pct = Math.min(95, Math.floor((bytesWritten / totalExpectedBytes) * 95));
-              if (shouldBroadcastDownloadProgress(this.state, pct)) {
+              if (Math.floor(pct / 10) !== Math.floor((this.state.downloadPercent ?? 0) / 10) || pct === 100) {
                 this.setState(reduceDesktopUpdateStateOnDownloadProgress(this.state, pct));
               }
             }
@@ -1550,7 +1560,10 @@ export class DesktopAutoUpdaterController {
       }
       const message = requiresManualDownload ? DESKTOP_SIGNING_REQUIRED_MESSAGE : rawMessage;
       const next = this.setState(
-        reduceDesktopUpdateStateOnDownloadFailure(this.state, message, { requiresManualDownload }),
+        {
+          ...reduceDesktopUpdateStateOnDownloadFailure(this.state, message),
+          ...(requiresManualDownload ? { canAutoInstall: false, canRetry: false } : {}),
+        },
       );
       return Object.freeze({ accepted: true, completed: false, state: next });
     } finally {
@@ -1561,6 +1574,18 @@ export class DesktopAutoUpdaterController {
         this.activeAction = null;
       }
     }
+  }
+
+  private installFailure(message: string, manual: boolean): StockUpdateState & Partial<DesktopUpdateState> {
+    const next = reduceDesktopUpdateStateOnInstallFailure(this.state, message);
+    return manual ? {
+      ...next,
+      status: next.availableVersion ? "available" : "error",
+      downloadedVersion: null,
+      canAutoInstall: false,
+      downloadPercent: null,
+      canRetry: false,
+    } : next;
   }
 
   async installUpdate(expectedVersion?: string): Promise<DesktopUpdateActionResult> {
@@ -1614,7 +1639,7 @@ export class DesktopAutoUpdaterController {
           this.pendingZip = null;
         }
         const message = requiresManualDownload ? DESKTOP_SIGNING_REQUIRED_MESSAGE : rawMessage;
-        this.setState(reduceDesktopUpdateStateOnInstallFailure(this.state, message, { requiresManualDownload }));
+        this.setState(this.installFailure(message, requiresManualDownload));
       };
       this.activeSquirrelInstallErrorListener = onLateInstallError;
       updater.on("error", onLateInstallError);
@@ -1636,7 +1661,7 @@ export class DesktopAutoUpdaterController {
       }
       const message = requiresManualDownload ? DESKTOP_SIGNING_REQUIRED_MESSAGE : rawMessage;
       const next = this.setState(
-        reduceDesktopUpdateStateOnInstallFailure(this.state, message, { requiresManualDownload }),
+        this.installFailure(message, requiresManualDownload),
       );
       return Object.freeze({ accepted: true, completed: false, state: next });
     }

@@ -4,7 +4,6 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -33,12 +32,12 @@ import {
 } from "../packages/runtime/src/index.ts";
 import { DESKTOP_APP_ORIGIN, DESKTOP_EVENT_CHANNELS, DESKTOP_IPC_CHANNELS } from "../apps/desktop/src/constants.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
-import { buildDesktopApplicationMenuTemplate } from "../apps/desktop/src/desktop-menu.ts";
+import { buildDesktopApplicationMenuTemplate } from "../apps/desktop/src/upstream-shims/window/DesktopApplicationMenu.ts";
 import { sanitizeIpcError } from "../apps/desktop/src/ipc-guard.ts";
 import { createDesktopMain, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
 import { createDesktopPreloadApi } from "../apps/desktop/src/preload.ts";
 import { DesktopIpcTransportAdapter, DesktopIpcTransportError } from "../apps/desktop/src/renderer-transport.ts";
-import type { ElectronSafeStoragePort } from "../apps/desktop/src/safe-storage.ts";
+import type { ElectronSafeStoragePort } from "../apps/desktop/src/credential-vault.ts";
 import {
   DesktopAccountManagerAdapter,
   DesktopBridgeTransportError,
@@ -670,133 +669,119 @@ test("sanitizeIpcError preserves redacted status & detail, scrubs JSON credentia
   );
 });
 
-test("Preload boundary enforces storage upload/download shape, byte cap, and backing ArrayBuffer cap with zero invoke calls in both preload.ts and preload-entry.cjs", async () => {
-  const req = createRequire(import.meta.url);
-  const cjsPreload = req(join(process.cwd(), "shell/apps/desktop/src/preload-entry.cjs")) as {
-    buildBridge: (ipc: {
-      invoke: (channel: string, payload?: unknown) => Promise<unknown>;
-      on: () => void;
-      removeListener: () => void;
-    }) => {
-      uploadStorage: (input: unknown) => Promise<{ ok: boolean; error?: { code: string; status?: number } }>;
-      downloadStorage: (input: unknown) => Promise<{ ok: boolean; error?: { code: string; status?: number } }>;
-    };
-  };
-
+test("Preload boundary enforces storage upload/download shape, byte cap, and backing ArrayBuffer cap with zero invoke calls", async () => {
   const validContext = { loginId: "login-1", workspaceId: WS_ID, viewGeneration: 1 };
   const validUploadPath = "/storage/v1/object/upload/sign/swarm-files/a";
   const validDownloadPath = "/storage/v1/object/sign/swarm-files/a";
 
-  for (const impl of ["ts", "cjs"] as const) {
-    const invoked: Array<{ channel: string; payload: unknown }> = [];
-    const fakeIpc = {
-      invoke: async (channel: string, payload?: unknown) => {
-        invoked.push({ channel, payload });
-        return { ok: true, data: { ok: true, status: 200 } };
-      },
-      on: () => {},
-      removeListener: () => {},
-    };
-    const bridge = impl === "ts" ? createDesktopPreloadApi(fakeIpc) : cjsPreload.buildBridge(fakeIpc);
+  const invoked: Array<{ channel: string; payload: unknown }> = [];
+  const fakeIpc = {
+    invoke: async (channel: string, payload?: unknown) => {
+      invoked.push({ channel, payload });
+      return { ok: true, data: { ok: true, status: 200 } };
+    },
+    on: () => {},
+    removeListener: () => {},
+  };
+  const bridge = createDesktopPreloadApi(fakeIpc);
 
-    // 1. Oversized Uint8Array (> 25 MB) rejected before invoke
-    const overUint8 = await bridge.uploadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      uploadPath: validUploadPath,
-      contentType: "application/octet-stream",
-      bytes: new Uint8Array(CHAT_ATTACHMENT_MAX_BYTES + 1),
-    } as never);
-    assert.equal(overUint8.ok, false, `${impl}: oversized Uint8Array must fail`);
-    assert.equal(overUint8.error?.code, "file_too_large");
-    assert.equal(overUint8.error?.status, 413);
+  // 1. Oversized Uint8Array (> 25 MB) rejected before invoke
+  const overUint8 = await bridge.uploadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    uploadPath: validUploadPath,
+    contentType: "application/octet-stream",
+    bytes: new Uint8Array(CHAT_ATTACHMENT_MAX_BYTES + 1),
+  } as never);
+  assert.equal(overUint8.ok, false, `oversized Uint8Array must fail`);
+  assert.equal(overUint8.error?.code, "file_too_large");
+  assert.equal(overUint8.error?.status, 413);
 
-    // 2. Oversized ArrayBuffer (> 25 MB) rejected before invoke
-    const overAb = await bridge.uploadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      uploadPath: validUploadPath,
-      contentType: "application/octet-stream",
-      bytes: new ArrayBuffer(CHAT_ATTACHMENT_MAX_BYTES + 1),
-    } as never);
-    assert.equal(overAb.ok, false, `${impl}: oversized ArrayBuffer must fail`);
-    assert.equal(overAb.error?.code, "file_too_large");
+  // 2. Oversized ArrayBuffer (> 25 MB) rejected before invoke
+  const overAb = await bridge.uploadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    uploadPath: validUploadPath,
+    contentType: "application/octet-stream",
+    bytes: new ArrayBuffer(CHAT_ATTACHMENT_MAX_BYTES + 1),
+  } as never);
+  assert.equal(overAb.ok, false, `oversized ArrayBuffer must fail`);
+  assert.equal(overAb.error?.code, "file_too_large");
 
-    // 3. Small Uint8Array view backed by oversized ArrayBuffer (> 25 MB) rejected before invoke
-    const giantBacking = new ArrayBuffer(CHAT_ATTACHMENT_MAX_BYTES + 64);
-    const sneakySlice = new Uint8Array(giantBacking, 0, 16);
-    const overBacking = await bridge.uploadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      uploadPath: validUploadPath,
-      contentType: "application/octet-stream",
-      bytes: sneakySlice,
-    } as never);
-    assert.equal(overBacking.ok, false, `${impl}: oversized backing ArrayBuffer slice must fail`);
-    assert.equal(overBacking.error?.code, "file_too_large");
+  // 3. Small Uint8Array view backed by oversized ArrayBuffer (> 25 MB) rejected before invoke
+  const giantBacking = new ArrayBuffer(CHAT_ATTACHMENT_MAX_BYTES + 64);
+  const sneakySlice = new Uint8Array(giantBacking, 0, 16);
+  const overBacking = await bridge.uploadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    uploadPath: validUploadPath,
+    contentType: "application/octet-stream",
+    bytes: sneakySlice,
+  } as never);
+  assert.equal(overBacking.ok, false, `oversized backing ArrayBuffer slice must fail`);
+  assert.equal(overBacking.error?.code, "file_too_large");
 
-    // 4. Bad shape, credential fields, unsafe paths, CRLF contentType, and oversized maxBytes rejected before invoke
-    const badCred = await bridge.uploadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      uploadPath: validUploadPath,
-      contentType: "text/plain",
-      bytes: new Uint8Array([1, 2]),
-      accessToken: "secret",
-    } as never);
-    assert.equal(badCred.ok, false);
-    assert.equal(badCred.error?.code, "forbidden_credential_field");
+  // 4. Bad shape, credential fields, unsafe paths, CRLF contentType, and oversized maxBytes rejected before invoke
+  const badCred = await bridge.uploadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    uploadPath: validUploadPath,
+    contentType: "text/plain",
+    bytes: new Uint8Array([1, 2]),
+    accessToken: "secret",
+  } as never);
+  assert.equal(badCred.ok, false);
+  assert.equal(badCred.error?.code, "forbidden_credential_field");
 
-    const badPath = await bridge.uploadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      uploadPath: "https://evil.example/storage/v1/x",
-      contentType: "text/plain",
-      bytes: new Uint8Array([1]),
-    } as never);
-    assert.equal(badPath.ok, false);
-    assert.equal(badPath.error?.code, "unsafe_storage_path");
+  const badPath = await bridge.uploadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    uploadPath: "https://evil.example/storage/v1/x",
+    contentType: "text/plain",
+    bytes: new Uint8Array([1]),
+  } as never);
+  assert.equal(badPath.ok, false);
+  assert.equal(badPath.error?.code, "unsafe_storage_path");
 
-    const badCrlf = await bridge.uploadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      uploadPath: validUploadPath,
-      contentType: "text/plain\r\nX-Evil: 1",
-      bytes: new Uint8Array([1]),
-    } as never);
-    assert.equal(badCrlf.ok, false);
-    assert.equal(badCrlf.error?.code, "invalid_payload");
+  const badCrlf = await bridge.uploadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    uploadPath: validUploadPath,
+    contentType: "text/plain\r\nX-Evil: 1",
+    bytes: new Uint8Array([1]),
+  } as never);
+  assert.equal(badCrlf.ok, false);
+  assert.equal(badCrlf.error?.code, "invalid_payload");
 
-    const badDownMax = await bridge.downloadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      downloadPath: validDownloadPath,
-      maxBytes: CHAT_ATTACHMENT_MAX_BYTES + 1,
-    } as never);
-    assert.equal(badDownMax.ok, false);
-    assert.equal(badDownMax.error?.code, "invalid_payload");
+  const badDownMax = await bridge.downloadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    downloadPath: validDownloadPath,
+    maxBytes: CHAT_ATTACHMENT_MAX_BYTES + 1,
+  } as never);
+  assert.equal(badDownMax.ok, false);
+  assert.equal(badDownMax.error?.code, "invalid_payload");
 
-    assert.equal(invoked.length, 0, `${impl}: invalid/oversized preload calls must never reach ipcRenderer.invoke`);
+  assert.equal(invoked.length, 0, `invalid/oversized preload calls must never reach ipcRenderer.invoke`);
 
-    // 5. Valid bounded slice is normalized to an exact standalone Uint8Array before invoke
-    const boundedBacking = new ArrayBuffer(64);
-    const slice = new Uint8Array(boundedBacking, 16, 4);
-    slice.set([10, 20, 30, 40]);
-    const okRes = await bridge.uploadStorage({
-      context: validContext,
-      workspaceId: WS_ID,
-      uploadPath: validUploadPath,
-      contentType: "text/plain",
-      bytes: slice,
-    } as never);
-    assert.equal(okRes.ok, true);
-    assert.equal(invoked.length, 1);
-    const sentBytes = (invoked[0]!.payload as { bytes: Uint8Array }).bytes;
-    assert.equal(sentBytes.byteLength, 4);
-    assert.equal(sentBytes.byteOffset, 0);
-    assert.equal(sentBytes.buffer.byteLength, 4);
-    assert.deepEqual(Array.from(sentBytes), [10, 20, 30, 40]);
-  }
+  // 5. Valid bounded slice is normalized to an exact standalone Uint8Array before invoke
+  const boundedBacking = new ArrayBuffer(64);
+  const slice = new Uint8Array(boundedBacking, 16, 4);
+  slice.set([10, 20, 30, 40]);
+  const okRes = await bridge.uploadStorage({
+    context: validContext,
+    workspaceId: WS_ID,
+    uploadPath: validUploadPath,
+    contentType: "text/plain",
+    bytes: slice,
+  } as never);
+  assert.equal(okRes.ok, true);
+  assert.equal(invoked.length, 1);
+  const sentBytes = (invoked[0]!.payload as { bytes: Uint8Array }).bytes;
+  assert.equal(sentBytes.byteLength, 4);
+  assert.equal(sentBytes.byteOffset, 0);
+  assert.equal(sentBytes.buffer.byteLength, 4);
+  assert.deepEqual(Array.from(sentBytes), [10, 20, 30, 40]);
 });
 
 test("Debug log ring buffer uses strict trusted templates (zero JSON credentials, cookies, or private text), merges main+renderer logs, and wires Help menu & UI contracts", async (t) => {
@@ -1044,14 +1029,13 @@ test("Debug log ring buffer uses strict trusted templates (zero JSON credentials
   // 3. macOS and Linux/Windows Help menu includes "Copy Debug Log" and main.ts copies sanitized log + notifies renderer
   let macCopied = false;
   const macMenu = buildDesktopApplicationMenuTemplate({
-    appName: "CommonSwarm",
     platform: "darwin",
     onCheckForUpdates: () => {},
     onCopyDebugLog: () => {
       macCopied = true;
     },
   });
-  const macHelp = macMenu.find((item) => item.label === "Help");
+  const macHelp = macMenu.find((item) => item.role === "help");
   assert.ok(macHelp, "macOS menu must include Help menu");
   const macCopyItem = macHelp.submenu?.find((item) => item.label === "Copy Debug Log");
   assert.ok(macCopyItem && typeof macCopyItem.click === "function");
@@ -1059,18 +1043,17 @@ test("Debug log ring buffer uses strict trusted templates (zero JSON credentials
   assert.equal(macCopied, true);
 
   const linuxMenu = buildDesktopApplicationMenuTemplate({
-    appName: "CommonSwarm",
     platform: "linux",
     onCheckForUpdates: () => {},
     onCopyDebugLog: () => {},
   });
-  const linuxHelp = linuxMenu.find((item) => item.label === "Help");
+  const linuxHelp = linuxMenu.find((item) => item.role === "help");
   assert.ok(linuxHelp?.submenu?.some((item) => item.label === "Copy Debug Log"));
 
   // Exercise createDesktopMain menu click -> clipboard write + COPY_DEBUG_LOG_REQUESTED push
   const menuDir = mkdtempSync(join(tmpdir(), "cs-desktop-menu-debug-"));
   t.after(() => rmSync(menuDir, { recursive: true, force: true }));
-  let capturedTemplate: readonly { label?: string; submenu?: readonly { label?: string; click?: () => void }[] }[] = [];
+  let capturedTemplate: readonly { label?: string; role?: string; submenu?: readonly { label?: string; click?: () => void }[] }[] = [];
   let clipboardText = "";
   const sentEvents: Array<{ channel: string; data: unknown }> = [];
   const fakeRuntime: ElectronAppRuntimeLike = {
@@ -1131,7 +1114,7 @@ test("Debug log ring buffer uses strict trusted templates (zero JSON credentials
   });
   const started = await mainApp.start();
   t.after(() => started.host.destroy());
-  const helpMenu = capturedTemplate.find((m) => m.label === "Help");
+  const helpMenu = capturedTemplate.find((m) => m.role === "help");
   const copyDebugItem = helpMenu?.submenu?.find((i) => i.label === "Copy Debug Log");
   assert.ok(copyDebugItem?.click, "createDesktopMain must wire Help -> Copy Debug Log");
   copyDebugItem.click();

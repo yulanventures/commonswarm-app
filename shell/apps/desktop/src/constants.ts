@@ -62,26 +62,11 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   PREVIEW_SET_BOUNDS: "commonswarm:preview:setBounds",
   PREVIEW_CLOSE: "commonswarm:preview:close",
   PREVIEW_CLOSE_THREAD: "commonswarm:preview:closeThread",
-  DEVICE_LIST: "commonswarm:device:list",
-  DEVICE_OPEN: "commonswarm:device:open",
-  DEVICE_OPEN_URL: "commonswarm:device:openUrl",
-  DEVICE_SCREENSHOT: "commonswarm:device:screenshot",
-  DEVICE_CLOSE: "commonswarm:device:close",
-  DEVICE_CLOSE_THREAD: "commonswarm:device:closeThread",
-  PERMISSIONS_GET_STATUS: "commonswarm:permissions:getStatus",
-  PERMISSIONS_REQUEST: "commonswarm:permissions:request",
-  PERMISSIONS_OPEN_SETTINGS: "commonswarm:permissions:openSettings",
   PREFS_GET: "commonswarm:prefs:get",
   PREFS_SET: "commonswarm:prefs:set",
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
   APP_GET_INFO: "commonswarm:app:getInfo",
   APP_GET_DEBUG_LOG: "commonswarm:app:getDebugLog",
-  APP_CHECK_UPDATES: "commonswarm:app:checkUpdates",
-  APP_GET_UPDATE_STATE: "commonswarm:app:getUpdateState",
-  APP_DOWNLOAD_UPDATE: "commonswarm:app:downloadUpdate",
-  APP_INSTALL_UPDATE: "commonswarm:app:installUpdate",
-  APP_OPEN_UPDATE_URL: "commonswarm:app:openUpdateUrl",
-  WINDOW_GET_CHROME: "commonswarm:window:getChrome",
 } as const);
 
 export type DesktopIpcChannel = (typeof DESKTOP_IPC_CHANNELS)[keyof typeof DESKTOP_IPC_CHANNELS];
@@ -92,11 +77,8 @@ export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   SESSION_EVENT: "commonswarm:event:sessionEvent",
   PROJECT_PROVIDERS: "commonswarm:event:projectProviders",
   HOST_STATUS_CHANGED: "commonswarm:event:hostStatusChanged",
-  CHECK_UPDATES_REQUESTED: "commonswarm:event:checkUpdatesRequested",
   COPY_DEBUG_LOG_REQUESTED: "commonswarm:event:copyDebugLogRequested",
   SETUP_LOCAL_HOST_REQUESTED: "commonswarm:event:setupLocalHostRequested",
-  UPDATE_STATE_CHANGED: "commonswarm:event:updateStateChanged",
-  WINDOW_CHROME_CHANGED: "commonswarm:event:windowChromeChanged",
 } as const);
 
 export const DESKTOP_STOCK_CHANNELS = {

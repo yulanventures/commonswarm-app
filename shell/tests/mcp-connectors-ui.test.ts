@@ -47,7 +47,7 @@ import type { OrchestrationV2TurnItem } from "../packages/upstream-orchestration
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
 import { createDesktopPreloadApi } from "../apps/desktop/src/preload.ts";
-import type { ElectronSafeStoragePort } from "../apps/desktop/src/safe-storage.ts";
+import type { ElectronSafeStoragePort } from "../apps/desktop/src/credential-vault.ts";
 import type { GoTrueAuthPort, ShellSessionTokens } from "../packages/contracts/src/index.ts";
 
 test("Gate 17: opaque sandbox omits same-origin/navigation/popups/forms/downloads and default-deny CSP rejects unsafe origins", () => {

@@ -2991,6 +2991,20 @@
     }
   ],
   "brandRewrites": {
+    "apps/web/src/components/desktopUpdate.logic.ts": [
+      {
+        "from": "\"pingdotgg/t3code\"",
+        "to": "\"yulanventures/commonswarm-app\""
+      },
+      {
+        "from": "/tag/v${encodeURIComponent(normalizedVersion)}",
+        "to": "/tag/desktop-v${encodeURIComponent(normalizedVersion)}"
+      },
+      {
+        "from": " = import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY",
+        "to": " = undefined"
+      }
+    ],
     "apps/web/src/composerDraftStore.ts": [
       {
         "from": "const composerPersistStorage: PersistStorage<ComposerPersistState> = {",

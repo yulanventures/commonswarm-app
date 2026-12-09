@@ -439,13 +439,8 @@ test("channel wake quarantines terminal 403 errors, backs off transient errors, 
   );
   t.after(() => wake.stop());
 
-  const settle = async (force: boolean) => {
-    wake.refresh(force);
-    await delay(120);
-  };
-
   // Tick 1: forbidden binding returns 403 -> quarantined with exact error code; transient backs off; healthy provisions once.
-  await settle(false);
+  await wake.refresh(false);
   assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
   assert.equal(inspectCounts.get(transientBinding.binding_id), 1);
   assert.equal(inspectCounts.get(healthyBinding.binding_id), 2);
@@ -459,7 +454,7 @@ test("channel wake quarantines terminal 403 errors, backs off transient errors, 
   // - healthy runs 1 inspect (to transition ready: false -> true) with ZERO extra read/session calls!
   nowMs += 20_000;
   writeBridgeRunning();
-  await settle(false);
+  await wake.refresh(false);
   assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
   assert.equal(inspectCounts.get(transientBinding.binding_id), 1);
   assert.equal(inspectCounts.get(healthyBinding.binding_id), 3);
@@ -473,7 +468,7 @@ test("channel wake quarantines terminal 403 errors, backs off transient errors, 
   // - healthy is converged and within 60s inspect interval -> ZERO inspect, read, or session calls!
   nowMs += 20_000;
   writeBridgeRunning();
-  await settle(false);
+  await wake.refresh(false);
   assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
   assert.equal(inspectCounts.get(transientBinding.binding_id), 2);
   assert.equal(inspectCounts.get(healthyBinding.binding_id), 3);
@@ -482,7 +477,7 @@ test("channel wake quarantines terminal 403 errors, backs off transient errors, 
 
   // Even an explicit refresh (e.g. workspace switch) does NOT hammer the quarantined 403 binding,
   // and does NOT reprovision the healthy seat within the 5-minute window!
-  await settle(true);
+  await wake.refresh(true);
   assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
   assert.equal(inspectCounts.get(healthyBinding.binding_id), 4);
   assert.equal(cloudReadCalls, 1);
@@ -492,7 +487,7 @@ test("channel wake quarantines terminal 403 errors, backs off transient errors, 
   transientFails = false;
   nowMs += 65_000;
   writeBridgeRunning();
-  await settle(false);
+  await wake.refresh(false);
   assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
   assert.equal(inspectCounts.get(healthyBinding.binding_id), 5);
   assert.equal(cloudReadCalls, 1);
@@ -501,18 +496,18 @@ test("channel wake quarantines terminal 403 errors, backs off transient errors, 
   // Tick 5 (+5 minutes): healthy seat hits provisionRefreshIntervalMs and refreshes once cleanly.
   nowMs += 5 * 60_000;
   writeBridgeRunning();
-  await settle(false);
+  await wake.refresh(false);
   assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
   assert.equal(cloudReadCalls, 2);
   assert.equal(cloudSessionCalls, 2);
 
   // Bumping binding_epoch on the forbidden binding clears its quarantine automatically.
   await broker.addOrUpdateLocalBinding({ ...forbiddenBinding, binding_epoch: 2 });
-  await settle(false);
+  await wake.refresh(false);
   assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 2);
 
   // Channel removal drains the healthy seat immediately on refresh().
   healthyAdmitted = false;
-  await settle(true);
+  await wake.refresh(true);
   assert.ok(!readFileSync(join(wakeDir, "wake-seats.json"), "utf8").includes(healthyBinding.binding_id));
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,14 +29,12 @@ import {
   loadUpstreamPin,
   summarizeUpstreamComparison,
 } from "../scripts/check-upstream-sync.mjs";
-import { DESKTOP_IPC_CHANNELS, DESKTOP_EVENT_CHANNELS } from "../apps/desktop/src/constants.ts";
+import { DESKTOP_IPC_CHANNELS } from "../apps/desktop/src/constants.ts";
 import { launchElectronDesktop, resolveAppProtocolAsset } from "../apps/desktop/src/electron-entry.ts";
-import { createDesktopPreloadApi } from "../apps/desktop/src/preload.ts";
 import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
 
 const SHELL_ROOT = resolve(import.meta.dirname, "..");
 const DESKTOP_ROOT = resolve(SHELL_ROOT, "apps/desktop");
-const require = createRequire(import.meta.url);
 
 function fakeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
@@ -114,48 +112,7 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
     assert.equal(plist.includes(dangerous), false, `entitlements must never enable ${dangerous}`);
   }
 
-  // 5. CommonJS preload-entry.cjs stays in exact lockstep with constants.ts & preload.ts
-  const cjsPreload = require(join(DESKTOP_ROOT, "src/preload-entry.cjs")) as {
-    CHANNELS: Record<string, string>;
-    STATE_CHANGED_EVENT: string;
-    CHECK_UPDATES_REQUESTED_EVENT: string;
-    COPY_DEBUG_LOG_REQUESTED_EVENT: string;
-    SETUP_LOCAL_HOST_REQUESTED_EVENT: string;
-    UPDATE_STATE_CHANGED_EVENT: string;
-    buildBridge: (ipc: unknown) => Record<string, unknown>;
-  };
-  assert.deepEqual(cjsPreload.CHANNELS, DESKTOP_IPC_CHANNELS);
-  assert.equal(cjsPreload.STATE_CHANGED_EVENT, DESKTOP_EVENT_CHANNELS.STATE_CHANGED);
-  assert.equal(cjsPreload.CHECK_UPDATES_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED);
-  assert.equal(cjsPreload.COPY_DEBUG_LOG_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED);
-  assert.equal(cjsPreload.SETUP_LOCAL_HOST_REQUESTED_EVENT, DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED);
-  assert.equal(cjsPreload.UPDATE_STATE_CHANGED_EVENT, DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED);
-  const tsMethods = Object.keys(
-    createDesktopPreloadApi({
-      invoke: async () => ({}),
-      on: () => {},
-      removeListener: () => {},
-    }),
-  ).sort();
-  const cjsMethods = Object.keys(
-    cjsPreload.buildBridge({
-      invoke: async () => ({}),
-      on: () => {},
-      removeListener: () => {},
-    }),
-  ).sort();
-  assert.deepEqual(cjsMethods, tsMethods);
 
-  // 6. Packaged Electron launch verifier EXPECTED_BRIDGE_METHODS stays in exact-set lockstep
-  const verifierSrc = await readFile(join(DESKTOP_ROOT, "scripts/verify-packaged-electron.mjs"), "utf8");
-  const expectedBlockMatch = verifierSrc.match(/const\s+EXPECTED_BRIDGE_METHODS\s*=\s*\[([\s\S]*?)\];/);
-  assert.ok(expectedBlockMatch, "verify-packaged-electron.mjs must declare EXPECTED_BRIDGE_METHODS");
-  const verifierMethods = Array.from(expectedBlockMatch[1]!.matchAll(/"([^"]+)"/g), (m) => m[1]!);
-  assert.deepEqual(
-    verifierMethods,
-    tsMethods,
-    "verify-packaged-electron.mjs EXPECTED_BRIDGE_METHODS must exactly match sorted preload methods",
-  );
 });
 
 test("Phase C desktop notarize hook: no-op when disabled/non-darwin, fail-closed on missing creds, path confinement, and secret redaction", async (t) => {
@@ -453,26 +410,25 @@ test("Phase C reproducible unsigned desktop build & package launches via compile
   });
   assert.equal(jsRes.status, 200);
 
-  // 4. Verify packaged preload script (`dist/preload-entry.cjs`) exposes the exact allowlisted bridge
-  const packagedPreload = require(capturedPreloadPath!) as {
-    CHANNELS: Record<string, string>;
-    buildBridge: (ipc: {
-      invoke: (ch: string) => Promise<unknown>;
-      on: () => void;
-      removeListener: () => void;
-    }) => Record<string, (...args: unknown[]) => unknown>;
-  };
-  assert.deepEqual(packagedPreload.CHANNELS, DESKTOP_IPC_CHANNELS);
-  const bridge = packagedPreload.buildBridge({
-    invoke: async (ch: string) => {
-      invokedChannels.push(ch);
-      return { ok: true };
+  const exposed = new Map<string, Record<string, (...args: unknown[]) => unknown>>();
+  runInNewContext(await readFile(capturedPreloadPath!, "utf8"), {
+    process: { platform: process.platform },
+    require: (specifier: string) => {
+      assert.equal(specifier, "electron");
+      return {
+        contextBridge: { exposeInMainWorld: (name: string, api: never) => exposed.set(name, api) },
+        ipcRenderer: {
+          invoke: async (channel: string) => { invokedChannels.push(channel); },
+          on: () => {},
+          removeListener: () => {},
+        },
+      };
     },
-    on: () => {},
-    removeListener: () => {},
   });
-  await bridge.getCapabilities();
-  assert.deepEqual(invokedChannels, [DESKTOP_IPC_CHANNELS.TRANSPORT_CAPABILITIES]);
+  assert.deepEqual([...exposed.keys()].sort(), ["commonswarmDesktop", "commonswarmStock", "desktopBridge"]);
+  await exposed.get("commonswarmDesktop")!.getCapabilities!();
+  await exposed.get("desktopBridge")!.getUpdateState!();
+  assert.deepEqual(invokedChannels, [DESKTOP_IPC_CHANNELS.TRANSPORT_CAPABILITIES, "desktop:update-get-state"]);
 });
 
 test("Phase C desktop app://commonswarm protocol resolver enforces host, method, realpath confinement, CSP headers, and trademark hygiene", async (t) => {
@@ -1183,7 +1139,7 @@ test("Desktop runtime import gate rejects unresolved bare packages, missing rela
   //    missing relative import, forbidden electron import in worker, and missing worker entry.
   const validBaseFiles = {
     "package.json": JSON.stringify({ name: "commonswarm", main: "dist/electron-entry.js" }),
-    "dist/electron-entry.js": 'import { createRequire } from "node:module"; const req = createRequire(import.meta.url); req("electron");\n',
+    "dist/electron-entry.js": 'import { runInNewContext } from "node:vm"; const req = createRequire(import.meta.url); req("electron");\n',
     "dist/electron-main.js": 'export async function launchElectronDesktop() { return import("electron"); }\n',
     "dist/preload-entry.cjs": 'const { contextBridge } = require("electron"); module.exports = { contextBridge };\n',
     "dist/embedded-host-worker.js": 'import { DatabaseSync } from "node:sqlite"; export { DatabaseSync };\n',

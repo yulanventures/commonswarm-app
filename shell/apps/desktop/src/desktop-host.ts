@@ -130,24 +130,11 @@ import {
   EncryptedDesktopCredentialStore,
   type DesktopUiPrefs,
   type ElectronSafeStoragePort,
-} from "./safe-storage.ts";
+} from "./credential-vault.ts";
 import {
   DesktopLocalVaultV2StorageAdapter,
   type DesktopAppKeyHandlePort,
 } from "./vault-v2.ts";
-import {
-  DesktopDeviceManager,
-  assertValidSimulatorDeviceId,
-  assertValidSimulatorPlatform,
-  type DeviceCommandRunner,
-} from "./device-panel.ts";
-import {
-  getDesktopPermissionsSnapshot,
-  openMacOsPermissionSettings,
-  parseMacOsPermissionKind,
-  requestDesktopPermission,
-  type ElectronSystemPreferencesPort,
-} from "./macos-permissions.ts";
 import {
   DesktopPreviewManager,
   type DesktopPreviewManagerOptions,
@@ -188,20 +175,18 @@ import {
   syncGenericEmbeddedHostLabelIfNeeded,
 } from "./local-host-onboarding.ts";
 import { isAllowedExternalUrl } from "./window-security.ts";
-import { createDesktopWindowChromeState, type DesktopWindowChromeState } from "./window-chrome.ts";
 import {
   DESKTOP_DOWNLOAD_PAGE_URL,
   DESKTOP_GITHUB_RELEASES_WEB_URL,
   DesktopAutoUpdaterController,
   isAllowedDesktopUpdateUrl,
   normalizeDesktopVersion,
-  parseSemver,
   readBundledEngineSummary,
   type DesktopAppInfo,
   type DesktopUpdateCheckResult,
   type ElectronAutoUpdaterPort,
 } from "./desktop-updates.ts";
-import type { DesktopUpdateActionResult, DesktopUpdateState } from "./desktop-update-machine.ts";
+import type { DesktopUpdateActionResult, DesktopUpdateState } from "./desktop-updates.ts";
 
 declare const __COSWARM_VERSION__: string;
 
@@ -327,10 +312,8 @@ export interface DesktopHostOptions {
   readonly mcpGatewayDestinationPolicy?: DestinationPolicy;
   readonly mcpGatewayTransport?: PinnedHttpsTransportFn;
   readonly mcpGatewaySandboxBinaryOverride?: string;
-  readonly systemPreferences?: ElectronSystemPreferencesPort | null;
   readonly previewDnsResolver?: PreviewDnsResolver | null;
   readonly createPreviewGuestView?: DesktopPreviewManagerOptions["createGuestView"];
-  readonly deviceCommandRunner?: DeviceCommandRunner;
   readonly isPackaged?: boolean;
   readonly runningUnderArm64Translation?: boolean;
   readonly disableAutoUpdate?: boolean;
@@ -340,7 +323,6 @@ export interface DesktopHostOptions {
   readonly updateStartupDelayMs?: number;
   readonly updatePollIntervalMs?: number;
   readonly allowTestUpdateDownloadUrl?: (url: string) => boolean;
-  readonly getWindowChromeState?: () => DesktopWindowChromeState;
 }
 
 const DESKTOP_STORAGE_GRANT_PREFIX = "/storage/v1/desktop-grant/";
@@ -491,8 +473,6 @@ export class DesktopHost {
   readonly prefs: DesktopPrefsStore;
   readonly mcpGateway: HostMcpGatewayService;
   readonly previewPanel: DesktopPreviewManager;
-  readonly devicePanel: DesktopDeviceManager;
-  private readonly systemPreferences: ElectronSystemPreferencesPort | null;
   private readonly credentialsVaultV2: DesktopLocalVaultV2StorageAdapter | null;
   private readonly installationKeysVaultV2: DesktopLocalVaultV2StorageAdapter | null;
 
@@ -515,7 +495,6 @@ export class DesktopHost {
     readonly promise: Promise<ConfigureEmbeddedRuntimeLimitResult>;
   } | null = null;
   private readonly getMainFrame: () => IpcFrameLike | null;
-  private readonly getWindowChromeStateFn: (() => DesktopWindowChromeState) | null;
   private readonly openExternal: (url: string) => Promise<void> | void;
   private readonly clearCachePartition: (() => Promise<void> | void) | null;
   private readonly onStateChanged: ((snapshot: DesktopAuthStateSnapshot) => void) | null;
@@ -583,7 +562,6 @@ export class DesktopHost {
         : DEFAULT_RELAY_AUTH_TIMEOUT_MS;
     this.onProjectProviders = options.onProjectProviders;
     this.getMainFrame = options.getMainFrame;
-    this.getWindowChromeStateFn = options.getWindowChromeState ?? null;
     this.openExternal = options.openExternal;
     this.clearCachePartition = options.clearCachePartition ?? null;
     this.onStateChanged = options.onStateChanged ?? null;
@@ -643,34 +621,11 @@ export class DesktopHost {
     this.chooseLocalHostRuntimeLimit = options.chooseLocalHostRuntimeLimit ?? null;
     this.updateEmbeddedRuntimeLimitPolicy = options.updateEmbeddedRuntimeLimitPolicy;
     this.onLocalHostStatusChanged = options.onLocalHostStatusChanged ?? null;
-    this.systemPreferences = options.systemPreferences ?? null;
     this.previewPanel = new DesktopPreviewManager({
       dnsResolver: options.previewDnsResolver,
       createGuestView: options.createPreviewGuestView,
       nowMs: options.now,
     });
-    this.devicePanel = new DesktopDeviceManager({
-      dataDir: options.dataDir,
-      platform: this.platform,
-      runner: options.deviceCommandRunner,
-      nowMs: options.now,
-      verifyLiveBrokerAuthority: async ({ scope, threadId }) => {
-        const active = this.accounts.getActiveAccount();
-        const activeWorkspaceId = this.accounts.getActiveWorkspaceId();
-        if (!active || !activeWorkspaceId || active.loginId !== scope.loginId || activeWorkspaceId !== scope.workspaceId) {
-          return false;
-        }
-        const verified = this.resolveVerifiedHostIdentity(active.userId);
-        if (!verified) return false;
-        try {
-          const resolved = await this.resolveAuthorizedThreadScope(threadId, verified);
-          return resolved?.scope.workspaceId === activeWorkspaceId.trim().toLowerCase();
-        } catch {
-          return false;
-        }
-      },
-    });
-
     // Opt-in PQC Slice D 256-bit local vault v2 for both credentials and installation keys.
     // Remains strictly locked until `initializeVaultV2()` unlocks/migrates with an approved
     // non-synced app key handle or separately provisioned 256-bit high-entropy unlock key.
@@ -1377,7 +1332,6 @@ export class DesktopHost {
     const removed = this.authorizedThreadBindings.delete(normalizedThreadId);
     this.mcpGateway.revokeProviderTokensByMatch({ threadId: normalizedThreadId });
     void this.previewPanel.teardownThread(normalizedThreadId, "thread_unbound").catch(() => {});
-    this.devicePanel.teardownThread(normalizedThreadId);
     return removed;
   }
 
@@ -1841,9 +1795,10 @@ export class DesktopHost {
         workspaceId: "__none__",
       });
     }
-    await this.closeActiveMcpOAuthLoopback();
-    await this.previewPanel.teardownAll("context_changed");
-    this.devicePanel.teardownAll();
+    await Promise.all([
+      this.previewPanel.teardownAll("context_changed"),
+      this.closeActiveMcpOAuthLoopback(),
+    ]);
   }
 
   private closeProviderSession() {
@@ -2248,6 +2203,14 @@ export class DesktopHost {
   }
 
   async downloadUpdate(): Promise<DesktopUpdateActionResult> {
+    const state = this.getUpdateState();
+    if (state.enabled && state.status === "available" && state.availableVersion && !state.canAutoInstall) {
+      if (!isAllowedDesktopUpdateUrl(state.downloadUrl)) {
+        throw new DesktopIpcSecurityError("invalid_update_url", "The update installer URL is unavailable.");
+      }
+      await this.openExternal(state.downloadUrl);
+      return { accepted: false, completed: false, state };
+    }
     return await this.updater.downloadUpdate();
   }
 
@@ -3644,184 +3607,6 @@ export class DesktopHost {
           return { ok: true, data: { closedCount } };
         }
 
-        case DESKTOP_IPC_CHANNELS.DEVICE_LIST: {
-          const obj = assertStrictPayloadObject(rawPayload, new Set(["context", "threadId"]), "device:list");
-          const claim = parseAuthoritativeClaim(obj.context);
-          const pinned = assertAuthoritativeState(this.accounts, claim);
-          const threadId =
-            typeof obj.threadId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(obj.threadId.trim())
-              ? obj.threadId.trim()
-              : undefined;
-          const result = await this.devicePanel.listDevices({
-            scope: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
-            ...(threadId ? { threadId } : {}),
-            initiator: "local_owner",
-          });
-          assertPinnedContextCurrent(pinned);
-          return { ok: true, data: stripSecretsFromIpcResponse(result) };
-        }
-
-        case DESKTOP_IPC_CHANNELS.DEVICE_OPEN: {
-          const obj = assertStrictPayloadObject(
-            rawPayload,
-            new Set(["context", "threadId", "deviceId", "platform", "name", "userInitiated"]),
-            "device:open",
-          );
-          const claim = parseAuthoritativeClaim(obj.context);
-          const pinned = assertAuthoritativeState(this.accounts, claim);
-          if (obj.userInitiated !== true) {
-            throw new DesktopIpcSecurityError("unauthorized_initiator", "Device simulator launch requires an explicit local owner action.");
-          }
-          if (typeof obj.threadId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(obj.threadId.trim())) {
-            throw new DesktopIpcSecurityError("invalid_payload", "device:open requires a valid threadId.");
-          }
-          const deviceId = assertValidSimulatorDeviceId(obj.deviceId);
-          const platform = assertValidSimulatorPlatform(obj.platform);
-          const session = await this.devicePanel.openDevice({
-            scope: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
-            threadId: obj.threadId.trim(),
-            deviceId,
-            platform,
-            ...(typeof obj.name === "string" ? { name: obj.name } : {}),
-            initiator: "local_owner",
-          });
-          if (!pinned.isCurrent()) {
-            this.devicePanel.teardownThread(obj.threadId.trim());
-            throw new DesktopIpcSecurityError("stale_context", "Active account or workspace changed while opening device.");
-          }
-          return { ok: true, data: stripSecretsFromIpcResponse({ session }) };
-        }
-
-        case DESKTOP_IPC_CHANNELS.DEVICE_OPEN_URL: {
-          const obj = assertStrictPayloadObject(
-            rawPayload,
-            new Set(["context", "threadId", "deviceId", "platform", "url", "userInitiated"]),
-            "device:openUrl",
-          );
-          const claim = parseAuthoritativeClaim(obj.context);
-          const pinned = assertAuthoritativeState(this.accounts, claim);
-          if (obj.userInitiated !== true) {
-            throw new DesktopIpcSecurityError("unauthorized_initiator", "Opening a URL on a simulator requires an explicit local owner action.");
-          }
-          if (typeof obj.threadId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(obj.threadId.trim())) {
-            throw new DesktopIpcSecurityError("invalid_payload", "device:openUrl requires a valid threadId.");
-          }
-          if (typeof obj.url !== "string" || !obj.url.trim()) {
-            throw new DesktopIpcSecurityError("invalid_payload", "device:openUrl requires a url.");
-          }
-          const result = await this.devicePanel.openUrlOnDevice({
-            scope: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
-            threadId: obj.threadId.trim(),
-            deviceId: assertValidSimulatorDeviceId(obj.deviceId),
-            platform: assertValidSimulatorPlatform(obj.platform),
-            url: obj.url,
-            initiator: "local_owner",
-          });
-          assertPinnedContextCurrent(pinned);
-          return { ok: true, data: result };
-        }
-
-        case DESKTOP_IPC_CHANNELS.DEVICE_SCREENSHOT: {
-          const obj = assertStrictPayloadObject(
-            rawPayload,
-            new Set(["context", "threadId", "deviceId", "platform", "userInitiated"]),
-            "device:screenshot",
-          );
-          const claim = parseAuthoritativeClaim(obj.context);
-          const pinned = assertAuthoritativeState(this.accounts, claim);
-          if (obj.userInitiated !== true) {
-            throw new DesktopIpcSecurityError("unauthorized_initiator", "Device screenshot requires an explicit local owner action.");
-          }
-          if (typeof obj.threadId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(obj.threadId.trim())) {
-            throw new DesktopIpcSecurityError("invalid_payload", "device:screenshot requires a valid threadId.");
-          }
-          const shot = await this.devicePanel.captureScreenshot({
-            scope: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
-            threadId: obj.threadId.trim(),
-            deviceId: assertValidSimulatorDeviceId(obj.deviceId),
-            platform: assertValidSimulatorPlatform(obj.platform),
-            initiator: "local_owner",
-          });
-          assertPinnedContextCurrent(pinned);
-          return { ok: true, data: shot };
-        }
-
-        case DESKTOP_IPC_CHANNELS.DEVICE_CLOSE: {
-          const obj = assertStrictPayloadObject(
-            rawPayload,
-            new Set(["context", "threadId", "sessionId", "deviceId", "platform", "shutdown", "userInitiated"]),
-            "device:close",
-          );
-          const claim = parseAuthoritativeClaim(obj.context);
-          const pinned = assertAuthoritativeState(this.accounts, claim);
-          if (obj.shutdown === true && obj.userInitiated !== true) {
-            throw new DesktopIpcSecurityError("unauthorized_initiator", "Device shutdown requires an explicit local owner action.");
-          }
-          if (typeof obj.threadId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(obj.threadId.trim())) {
-            throw new DesktopIpcSecurityError("invalid_payload", "device:close requires a valid threadId.");
-          }
-          const result = await this.devicePanel.closeDeviceSession({
-            scope: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
-            threadId: obj.threadId.trim(),
-            ...(typeof obj.sessionId === "string" ? { sessionId: obj.sessionId } : {}),
-            ...(typeof obj.deviceId === "string" ? { deviceId: obj.deviceId } : {}),
-            ...(obj.platform !== undefined ? { platform: assertValidSimulatorPlatform(obj.platform) } : {}),
-            shutdown: obj.shutdown === true,
-            initiator: "local_owner",
-          });
-          return { ok: true, data: result };
-        }
-
-        case DESKTOP_IPC_CHANNELS.DEVICE_CLOSE_THREAD: {
-          const obj = assertStrictPayloadObject(rawPayload, new Set(["context", "threadId"]), "device:closeThread");
-          const claim = parseAuthoritativeClaim(obj.context);
-          assertAuthoritativeState(this.accounts, claim);
-          if (typeof obj.threadId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(obj.threadId.trim())) {
-            throw new DesktopIpcSecurityError("invalid_payload", "device:closeThread requires a valid threadId.");
-          }
-          const closedCount = this.devicePanel.teardownThread(obj.threadId.trim());
-          return { ok: true, data: { closedCount } };
-        }
-
-        case DESKTOP_IPC_CHANNELS.PERMISSIONS_GET_STATUS: {
-          if (rawPayload !== undefined) {
-            assertStrictPayloadObject(rawPayload, new Set(), "permissions:getStatus");
-          }
-          const snapshot = getDesktopPermissionsSnapshot({
-            platform: this.platform,
-            systemPreferences: this.systemPreferences,
-          });
-          return { ok: true, data: snapshot };
-        }
-
-        case DESKTOP_IPC_CHANNELS.PERMISSIONS_REQUEST: {
-          const obj = assertStrictPayloadObject(rawPayload, new Set(["kind"]), "permissions:request");
-          const kind = parseMacOsPermissionKind(obj.kind);
-          if (!kind) {
-            throw new DesktopIpcSecurityError("invalid_payload", 'Permission kind must be "microphone", "screen", or "folders".');
-          }
-          const result = await requestDesktopPermission({
-            kind,
-            platform: this.platform,
-            systemPreferences: this.systemPreferences,
-          });
-          return { ok: true, data: result };
-        }
-
-        case DESKTOP_IPC_CHANNELS.PERMISSIONS_OPEN_SETTINGS: {
-          const obj = assertStrictPayloadObject(rawPayload, new Set(["kind"]), "permissions:openSettings");
-          const kind = parseMacOsPermissionKind(obj.kind);
-          if (!kind) {
-            throw new DesktopIpcSecurityError("invalid_payload", 'Permission kind must be "microphone", "screen", or "folders".');
-          }
-          const result = await openMacOsPermissionSettings({
-            kind,
-            platform: this.platform,
-            openExternal: this.openExternal,
-          });
-          return { ok: true, data: result };
-        }
-
         case DESKTOP_IPC_CHANNELS.PREFS_GET: {
           const prefs: DesktopUiPrefs = this.prefs.read();
           return { ok: true, data: prefs };
@@ -3858,69 +3643,6 @@ export class DesktopHost {
             assertStrictPayloadObject(rawPayload, new Set(), "app:getDebugLog");
           }
           return { ok: true, data: stripSecretsFromIpcResponse(this.getDebugLogSnapshot()) };
-        }
-
-        case DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES: {
-          if (rawPayload !== undefined) {
-            assertStrictPayloadObject(rawPayload, new Set(), "app:checkUpdates");
-          }
-          const result = await this.checkForUpdates();
-          return { ok: true, data: stripSecretsFromIpcResponse(result) };
-        }
-
-        case DESKTOP_IPC_CHANNELS.APP_GET_UPDATE_STATE: {
-          if (rawPayload !== undefined) {
-            assertStrictPayloadObject(rawPayload, new Set(), "app:getUpdateState");
-          }
-          return { ok: true, data: stripSecretsFromIpcResponse(this.getUpdateState()) };
-        }
-
-        case DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE: {
-          if (rawPayload !== undefined) {
-            assertStrictPayloadObject(rawPayload, new Set(), "app:downloadUpdate");
-          }
-          const result = await this.downloadUpdate();
-          return { ok: true, data: stripSecretsFromIpcResponse(result) };
-        }
-
-        case DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE: {
-          let expectedVersion: string | undefined;
-          if (rawPayload !== undefined) {
-            const obj = assertStrictPayloadObject(rawPayload, new Set(["expectedVersion"]), "app:installUpdate");
-            if (obj.expectedVersion !== undefined) {
-              if (typeof obj.expectedVersion !== "string" || !parseSemver(obj.expectedVersion)) {
-                throw new DesktopIpcSecurityError(
-                  "invalid_update_version",
-                  "Update expectedVersion must be a valid semantic version.",
-                );
-              }
-              expectedVersion = obj.expectedVersion.trim();
-            }
-          }
-          const result = await this.installUpdate(expectedVersion);
-          return { ok: true, data: stripSecretsFromIpcResponse(result) };
-        }
-
-        case DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL: {
-          const obj = assertStrictPayloadObject(rawPayload, new Set(["url"]), "app:openUpdateUrl");
-          if (typeof obj.url !== "string" || !isAllowedDesktopUpdateUrl(obj.url)) {
-            throw new DesktopIpcSecurityError(
-              "invalid_update_url",
-              "Only official CommonSwarm release or download URLs may open from updates.",
-            );
-          }
-          await this.openExternal(obj.url.trim());
-          return { ok: true, data: { opened: true } };
-        }
-
-        case DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME: {
-          if (rawPayload !== undefined) {
-            assertStrictPayloadObject(rawPayload, new Set(), "window:getChrome");
-          }
-          const chrome = this.getWindowChromeStateFn
-            ? this.getWindowChromeStateFn()
-            : createDesktopWindowChromeState({ platform: this.platform, isFullScreen: false });
-          return { ok: true, data: stripSecretsFromIpcResponse(chrome) };
         }
 
         default: {

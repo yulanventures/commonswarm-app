@@ -9,7 +9,7 @@ import type { ProviderUsageBridge, ProjectProviderBridge, ProjectProviderEvent, 
  * Minimal sandboxed Electron preload bridge (`contextIsolation: true`, `sandbox: true`,
  * `nodeIntegration: false`).
  *
- * Exposes ONLY narrow typed IPC methods on `window.commonswarmDesktop` — NEVER exposes
+ * Exposes ONLY narrow typed IPC methods on `window.commonswarmDesktop`; never exposes
  * raw `ipcRenderer`, Node APIs, or credential material.
  */
 import {
@@ -32,10 +32,9 @@ import type {
   DesktopSignOutIpcData,
 } from "./desktop-host.ts";
 import type { DesktopAuthoritativeClaim } from "./ipc-guard.ts";
-import type { DesktopUiPrefs } from "./safe-storage.ts";
+import type { DesktopUiPrefs } from "./credential-vault.ts";
 import type { DesktopLocalHostStatus } from "./embedded-host.ts";
-import type { DesktopAppInfo, DesktopUpdateCheckResult } from "./desktop-updates.ts";
-import type { DesktopUpdateActionResult, DesktopUpdateState } from "./desktop-update-machine.ts";
+import type { DesktopAppInfo } from "./desktop-updates.ts";
 import type {
   ConfigureEmbeddedRuntimeLimitResult,
   DetectedLocalProvider,
@@ -48,15 +47,7 @@ import type {
   DesktopSessionOpenRequest,
   DesktopSessionOpenResult,
 } from "./session-transport.ts";
-import type { PreviewBounds, PreviewTabSummary } from "./preview-panel.ts";
-import type {
-  AttachedDeviceSession,
-  SimulatorDeviceSummary,
-  SimulatorPlatform,
-} from "./device-panel.ts";
-import type { DesktopPermissionsSnapshot, MacOsPermissionKind } from "./macos-permissions.ts";
-import type { DesktopWindowChromeState } from "./window-chrome.ts";
-
+import type { PreviewBounds, PreviewTabSummary } from "./upstream-shims/preview/Manager.ts";
 export interface ElectronPreloadBindings {
   webFrame?: { getZoomFactor(): number };
   contextBridge: {
@@ -280,74 +271,13 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
     context: DesktopAuthoritativeClaim;
     threadId: string;
   }): Promise<DesktopIpcResult<{ readonly closedCount: number }>>;
-  deviceList(input: {
-    context: DesktopAuthoritativeClaim;
-    threadId?: string;
-  }): Promise<DesktopIpcResult<{
-    readonly devices: readonly SimulatorDeviceSummary[];
-    readonly sessions: readonly AttachedDeviceSession[];
-  }>>;
-  deviceOpen(input: {
-    context: DesktopAuthoritativeClaim;
-    threadId: string;
-    deviceId: string;
-    platform: SimulatorPlatform;
-    name?: string;
-    userInitiated: true;
-  }): Promise<DesktopIpcResult<{ readonly session: AttachedDeviceSession }>>;
-  deviceOpenUrl(input: {
-    context: DesktopAuthoritativeClaim;
-    threadId: string;
-    deviceId: string;
-    platform: SimulatorPlatform;
-    url: string;
-    userInitiated: true;
-  }): Promise<DesktopIpcResult<{ readonly opened: true; readonly url: string }>>;
-  deviceScreenshot(input: {
-    context: DesktopAuthoritativeClaim;
-    threadId: string;
-    deviceId: string;
-    platform: SimulatorPlatform;
-    userInitiated: true;
-  }): Promise<DesktopIpcResult<{ readonly mimeType: "image/png"; readonly dataUrl: string; readonly byteLength: number }>>;
-  deviceClose(input: {
-    context: DesktopAuthoritativeClaim;
-    threadId: string;
-    sessionId?: string;
-    deviceId?: string;
-    platform?: SimulatorPlatform;
-    shutdown?: boolean;
-    userInitiated?: boolean;
-  }): Promise<DesktopIpcResult<{ readonly closed: boolean; readonly shutdownExecuted: boolean }>>;
-  deviceCloseThread(input: {
-    context: DesktopAuthoritativeClaim;
-    threadId: string;
-  }): Promise<DesktopIpcResult<{ readonly closedCount: number }>>;
-  getPermissionsStatus(): Promise<DesktopIpcResult<DesktopPermissionsSnapshot>>;
-  requestPermission(input: {
-    kind: MacOsPermissionKind;
-  }): Promise<DesktopIpcResult<{ readonly granted: boolean; readonly snapshot: DesktopPermissionsSnapshot }>>;
-  openPermissionSettings(input: {
-    kind: MacOsPermissionKind;
-  }): Promise<DesktopIpcResult<{ readonly opened: boolean; readonly url: string | null }>>;
   getPrefs(): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   setPrefs(patch: Partial<DesktopUiPrefs>): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
   getAppInfo(): Promise<DesktopIpcResult<DesktopAppInfo>>;
   getDebugLog(): Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>;
-  checkForUpdates(): Promise<DesktopIpcResult<DesktopUpdateCheckResult>>;
-  getUpdateState(): Promise<DesktopIpcResult<DesktopUpdateState>>;
-  downloadUpdate(): Promise<DesktopIpcResult<DesktopUpdateActionResult>>;
-  installUpdate(input?: {
-    readonly expectedVersion?: string;
-  }): Promise<DesktopIpcResult<DesktopUpdateActionResult>>;
-  openUpdateUrl(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
-  getWindowChrome(): Promise<DesktopIpcResult<DesktopWindowChromeState>>;
-  onCheckForUpdatesRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onCopyDebugLogRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onSetupLocalHostRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
-  onUpdateStateChanged(listener: (state: DesktopUpdateState) => void): () => void;
-  onWindowChromeChanged(listener: (state: DesktopWindowChromeState) => void): () => void;
   onStateChanged(listener: (snapshot: DesktopAuthStateSnapshot) => void): () => void;
 }
 
@@ -801,67 +731,12 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREVIEW_CLOSE_THREAD, input) as ReturnType<
         CommonSwarmDesktopBridge["previewCloseThread"]
       >,
-    deviceList: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_LIST, input) as ReturnType<
-        CommonSwarmDesktopBridge["deviceList"]
-      >,
-    deviceOpen: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_OPEN, input) as ReturnType<
-        CommonSwarmDesktopBridge["deviceOpen"]
-      >,
-    deviceOpenUrl: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_OPEN_URL, input) as ReturnType<
-        CommonSwarmDesktopBridge["deviceOpenUrl"]
-      >,
-    deviceScreenshot: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_SCREENSHOT, input) as ReturnType<
-        CommonSwarmDesktopBridge["deviceScreenshot"]
-      >,
-    deviceClose: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_CLOSE, input) as ReturnType<
-        CommonSwarmDesktopBridge["deviceClose"]
-      >,
-    deviceCloseThread: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.DEVICE_CLOSE_THREAD, input) as ReturnType<
-        CommonSwarmDesktopBridge["deviceCloseThread"]
-      >,
-    getPermissionsStatus: () =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PERMISSIONS_GET_STATUS) as ReturnType<
-        CommonSwarmDesktopBridge["getPermissionsStatus"]
-      >,
-    requestPermission: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PERMISSIONS_REQUEST, input) as ReturnType<
-        CommonSwarmDesktopBridge["requestPermission"]
-      >,
-    openPermissionSettings: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PERMISSIONS_OPEN_SETTINGS, input) as ReturnType<
-        CommonSwarmDesktopBridge["openPermissionSettings"]
-      >,
     getPrefs: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_GET) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     setPrefs: (patch) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_SET, patch) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     openExternal: (url) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.SHELL_OPEN_EXTERNAL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
     getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_INFO) as Promise<DesktopIpcResult<DesktopAppInfo>>,
     getDebugLog: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_DEBUG_LOG) as Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>,
-    checkForUpdates: () =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES) as Promise<DesktopIpcResult<DesktopUpdateCheckResult>>,
-    getUpdateState: () =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_UPDATE_STATE) as Promise<DesktopIpcResult<DesktopUpdateState>>,
-    downloadUpdate: () =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE) as Promise<DesktopIpcResult<DesktopUpdateActionResult>>,
-    installUpdate: (input) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE, input) as Promise<DesktopIpcResult<DesktopUpdateActionResult>>,
-    openUpdateUrl: (url) =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_OPEN_UPDATE_URL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
-    getWindowChrome: () =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME) as Promise<DesktopIpcResult<DesktopWindowChromeState>>,
-    onCheckForUpdatesRequested: (listener) => {
-      const wrapped = (_event: unknown, data: unknown) => {
-        listener(data as { readonly source: string; readonly requestedAt: string });
-      };
-      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
-      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, wrapped);
-    },
     onCopyDebugLogRequested: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {
         listener(data as { readonly source: string; readonly requestedAt: string });
@@ -875,20 +750,6 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       };
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED, wrapped);
-    },
-    onUpdateStateChanged: (listener) => {
-      const wrapped = (_event: unknown, data: unknown) => {
-        listener(data as DesktopUpdateState);
-      };
-      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, wrapped);
-      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, wrapped);
-    },
-    onWindowChromeChanged: (listener) => {
-      const wrapped = (_event: unknown, data: unknown) => {
-        listener(data as DesktopWindowChromeState);
-      };
-      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED, wrapped);
-      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED, wrapped);
     },
     onStateChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {

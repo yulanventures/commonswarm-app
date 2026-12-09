@@ -20,13 +20,12 @@ import {
   type ValidatePublicShellConfigOptions,
 } from "../../../packages/contracts/src/index.ts";
 import { DESKTOP_APP_ORIGIN } from "./constants.ts";
-import { applyLinuxSecretStorageSwitch } from "./linux-secret-storage.ts";
-import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
+import { normalizeLinuxPasswordStorePreference, resolveLinuxPasswordStoreSwitch } from "../upstream/src/linuxSecretStorage.ts";
 import { createDesktopMain, type ElectronAppRuntimeLike } from "./main.ts";
 import { STOCK_RESOURCE_PREFIX, STOCK_UPLOAD_PREFIX } from "../../../packages/contracts/src/stock-scope.ts";
 import type { StockEngineBridge } from "./stock-engine-bridge.ts";
-import type { PreviewGuestViewLike, PreviewGuestWebPreferences } from "./preview-panel.ts";
-import { DesktopPrefsStore } from "./safe-storage.ts";
+import type { PreviewGuestViewLike, PreviewGuestWebPreferences } from "./upstream-shims/preview/Manager.ts";
+import { DesktopPrefsStore } from "./credential-vault.ts";
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -228,7 +227,6 @@ interface DynamicElectronModule {
   WebContentsView?: new (options: { webPreferences: PreviewGuestWebPreferences }) => PreviewGuestViewLike;
   ipcMain: ElectronAppRuntimeLike["ipcMain"];
   safeStorage: ElectronAppRuntimeLike["safeStorage"];
-  systemPreferences?: ElectronSystemPreferencesPort;
   session: {
     defaultSession: ElectronAppRuntimeLike["session"] & {
       availableSpellCheckerLanguages?: string[];
@@ -318,7 +316,6 @@ export async function launchElectronDesktop(options: {
     }
   }
 
-
   const loadElectron =
     options.loadElectron ??
     (async () => {
@@ -339,12 +336,13 @@ export async function launchElectronDesktop(options: {
   } catch {
     // Fall back to default "auto" Linux secret-storage resolution.
   }
-  applyLinuxSecretStorageSwitch({
-    platform: process.platform,
-    env,
-    preference: savedLinuxPasswordStore,
-    appendSwitch: electronMod.app.commandLine?.appendSwitch?.bind(electronMod.app.commandLine),
-  });
+  if (process.platform === "linux") {
+    const passwordStore = resolveLinuxPasswordStoreSwitch({
+      preference: normalizeLinuxPasswordStorePreference(savedLinuxPasswordStore),
+      env,
+    });
+    if (passwordStore) electronMod.app.commandLine?.appendSwitch?.("password-store", passwordStore);
+  }
 
   if (typeof electronMod.protocol?.registerSchemesAsPrivileged === "function") {
     try {
@@ -459,7 +457,6 @@ export async function launchElectronDesktop(options: {
     ...(electronMod.clipboard ? { clipboard: electronMod.clipboard } : {}),
     dialog: electronMod.dialog,
     safeStorage: electronMod.safeStorage,
-    ...(electronMod.systemPreferences ? { systemPreferences: electronMod.systemPreferences } : {}),
     ...(typeof electronMod.WebContentsView === "function"
       ? {
           createPreviewGuestView: ({ webPreferences }) => {

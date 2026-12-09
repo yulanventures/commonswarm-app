@@ -1,32 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import test from "node:test";
-import { build as esbuild } from "esbuild";
+import { pathToFileURL } from "node:url";
 import { chromium, type Page } from "playwright-core";
 import { VIEWPORT_COLLISION_AVOIDANCE } from "../apps/web/src/kit/overlay-config.ts";
 
 const SHELL_ROOT = join(import.meta.dirname, "..");
-
-function findBuiltWebCss(): string {
-  const assetsDir = join(SHELL_ROOT, "apps/web/dist/assets");
-  const locate = () => {
-    if (!existsSync(assetsDir)) return null;
-    const match = readdirSync(assetsDir).find((file) => /^index-.*\.css$/.test(file));
-    return match ? join(assetsDir, match) : null;
-  };
-  let found = locate();
-  if (!found) {
-    execFileSync("pnpm", ["--dir", SHELL_ROOT, "--filter", "@commonswarm/shell-web", "run", "build"], {
-      stdio: "pipe",
-    });
-    found = locate();
-  }
-  assert.ok(found, "expected compiled web CSS bundle in shell/apps/web/dist/assets/");
-  return readFileSync(found, "utf8");
-}
 
 interface BoxMetrics {
   readonly left: number;
@@ -88,15 +70,13 @@ test("kit overlay wrapper defaults use flip+shift viewport collision avoidance",
   });
 });
 
-test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail menus, and tall dialogs stay inside compact and resized viewports", async (t) => {
-  const builtCss = findBuiltWebCss();
-  const workDir = mkdtempSync(join(tmpdir(), "cs-viewport-contain-"));
-  t.after(() => rmSync(workDir, { recursive: true, force: true }));
-
-  const entryPath = join(workDir, "entry.tsx");
-  writeFileSync(
-    entryPath,
-    `
+test("mounted Chromium verifies browser update notice, rail menus, and tall dialogs stay inside compact and resized viewports", async (t) => {
+  const web = resolve(SHELL_ROOT, "apps/web");
+  const outDir = mkdtempSync(join(tmpdir(), "cs-viewport-contain-"));
+  t.after(() => rmSync(outDir, { recursive: true, force: true }));
+  const fixture = `
+    import "~/index.css";
+    import "../styles/theme.css";
     import React, { useState } from "react";
     import { createRoot } from "react-dom/client";
     import {
@@ -121,119 +101,8 @@ test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail m
       KitProvider,
       TooltipProvider,
     } from ${JSON.stringify(join(SHELL_ROOT, "apps/web/src/kit/index.ts"))};
-    import { AppUpdatesProvider, ProviderUsageTarget } from ${JSON.stringify(join(SHELL_ROOT, "apps/web/src/shell/AppUpdatesContext.tsx"))};
     import { WorkspaceRail } from ${JSON.stringify(join(SHELL_ROOT, "apps/web/src/shell/WorkspaceRail.tsx"))};
-    import { UpdateNotice } from ${JSON.stringify(join(SHELL_ROOT, "apps/web/src/shell/UpdateNotice.tsx"))};
-
-    const nowIso = new Date(Date.now() + 3_600_000).toISOString();
-    const usageRows = [
-      {
-        driver: "codex",
-        installed: true,
-        enabled: true,
-        version: "0.42.0",
-        latestVersion: "0.43.0",
-        advisory: "behind_latest",
-        updateStatus: "idle",
-        meterStatus: "ok",
-        windows: [
-          { kind: "session", usedPercent: 34, resetsAt: nowIso },
-          { kind: "weekly", usedPercent: 62, resetsAt: nowIso },
-          { kind: "monthly", usedPercent: 48, resetsAt: nowIso },
-        ],
-      },
-      {
-        driver: "claudeAgent",
-        installed: true,
-        enabled: true,
-        version: "2.1.0",
-        latestVersion: "2.1.0",
-        advisory: "current",
-        updateStatus: "idle",
-        meterStatus: "ok",
-        windows: [
-          { kind: "session", usedPercent: 71, resetsAt: nowIso },
-          { kind: "weekly", usedPercent: 85, resetsAt: nowIso },
-          { kind: "monthly", usedPercent: 55, resetsAt: nowIso },
-        ],
-      },
-      {
-        driver: "gemini",
-        installed: true,
-        enabled: true,
-        version: "1.9.0",
-        latestVersion: "1.9.1",
-        advisory: "behind_latest",
-        updateStatus: "idle",
-        meterStatus: "ok",
-        windows: [
-          { kind: "session", usedPercent: 18, resetsAt: nowIso },
-          { kind: "weekly", usedPercent: 44, resetsAt: nowIso },
-        ],
-      },
-      {
-        driver: "muse",
-        installed: true,
-        enabled: true,
-        version: "0.9.4",
-        latestVersion: "0.9.4",
-        advisory: "current",
-        updateStatus: "idle",
-        meterStatus: "ok",
-        windows: [
-          { kind: "session", usedPercent: 22, resetsAt: nowIso },
-          { kind: "weekly", usedPercent: 51, resetsAt: nowIso },
-        ],
-      },
-    ];
-
-    const bridgeOverride = {
-      getAppInfo: async () => ({
-        ok: true,
-        data: {
-          version: "0.3.18",
-          platform: "darwin",
-          arch: "arm64",
-          isPackaged: true,
-          engineBundled: true,
-          engineCommit: "abc1234",
-          runningUnderArm64Translation: false,
-        },
-      }),
-      getUpdateState: async () => ({
-        ok: true,
-        data: {
-          status: "available",
-          currentVersion: "0.3.18",
-          availableVersion: "0.3.19",
-          downloadedVersion: null,
-          downloadPercent: null,
-          downloadUrl: "https://github.com/yulanventures/commonswarm-app/releases/tag/desktop-v0.3.19",
-          nativeUpdaterSupported: true,
-          canAutoInstall: true,
-          errorContext: null,
-          message: "Previous check timed out while contacting GitHub releases; click Update to retry.",
-          checkedAt: nowIso,
-          notAppliedVersion: null,
-        },
-      }),
-      checkUpdates: async () => ({ ok: true, data: {} }),
-      downloadUpdate: async () => ({ ok: true, data: {} }),
-      installUpdate: async () => ({ ok: true, data: {} }),
-      onUpdateStateChanged: () => () => {},
-      onCheckForUpdatesRequested: () => () => {},
-      readProviderUsage: async () => ({
-        ok: true,
-        data: usageRows,
-      }),
-    };
-
-    const usageTarget = {
-      context: { loginId: "login-1", workspaceId: "ws-1", viewGeneration: 1 },
-      deviceId: "dev-1",
-      deviceGeneration: 1,
-      projectId: "proj-1",
-    };
+    import { BrowserUpdateNotice } from ${JSON.stringify(join(SHELL_ROOT, "apps/web/src/shell/BrowserUpdateNotice.tsx"))};
 
     const workspaces = Array.from({ length: 12 }, (_, idx) => ({
       workspaceId: \`ws-\${idx + 1}\`,
@@ -272,8 +141,6 @@ test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail m
       const [cmdOpen, setCmdOpen] = useState(false);
       return (
         <KitProvider>
-          <AppUpdatesProvider bridgeOverride={bridgeOverride} activeAccountLoginId="login-1" activeWorkspaceId="ws-1">
-            <ProviderUsageTarget.Provider value={usageTarget}>
             <TooltipProvider>
               <div
                 data-testid="clipping-app-shell"
@@ -307,7 +174,7 @@ test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail m
                     </Button>
                   </div>
                 </main>
-                <UpdateNotice />
+                <BrowserUpdateNotice />
               </div>
 
               <Dialog open={tallDialogOpen} onOpenChange={setTallDialogOpen}>
@@ -371,76 +238,27 @@ test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail m
                 </CommandDialogPopup>
               </CommandDialog>
             </TooltipProvider>
-            </ProviderUsageTarget.Provider>
-          </AppUpdatesProvider>
         </KitProvider>
       );
     }
 
     createRoot(document.getElementById("root")!).render(<Harness />);
-    `,
-    "utf8",
-  );
-
-  const mirrorRoot = resolve(SHELL_ROOT, "apps/web/upstream/src");
-  const generatedRoot = resolve(SHELL_ROOT, "apps/web/src/upstream-generated");
-  const shimRoot = resolve(SHELL_ROOT, "apps/web/src/upstream-shims");
-  const probeOverlay = (base: string): string | null => {
-    for (const ext of ["", ".ts", ".tsx", "/index.ts", "/index.tsx"]) {
-      const candidate = base + ext;
-      if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
-    }
-    return null;
-  };
-  const inside = (file: string, dir: string) => file.startsWith(dir + sep);
-
-  const bundlePath = join(workDir, "bundle.js");
-  await esbuild({
-    entryPoints: [entryPath],
-    bundle: true,
-    format: "esm",
-    platform: "browser",
-    outfile: bundlePath,
-    jsx: "automatic",
-    tsconfig: join(SHELL_ROOT, "apps/web/tsconfig.json"),
-    nodePaths: [join(SHELL_ROOT, "apps/web/node_modules"), join(SHELL_ROOT, "node_modules")],
-    plugins: [
-      {
-        name: "commonswarm-upstream-overlay-test",
-        setup(build) {
-          build.onResolve({ filter: /\?worker$/ }, (args) => ({
-            path: args.path,
-            namespace: "vite-worker-stub",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "vite-worker-stub" }, () => ({
-            contents: "export default class WorkerStub { terminate() {} }",
-            loader: "js",
-          }));
-          build.onResolve({ filter: /.*/ }, (args) => {
-            if (args.path === "gt-react") {
-              return { path: resolve(SHELL_ROOT, "apps/web/src/upstream-shims/_modules/gt-react.tsx") };
-            }
-            let overlayPath: string | null = null;
-            if (args.path.startsWith("~/")) {
-              overlayPath = args.path.slice(2);
-            } else if (args.path.startsWith(".") && args.importer) {
-              const owner = [mirrorRoot, generatedRoot, shimRoot].find((dir) => inside(args.importer, dir));
-              if (owner) {
-                const rel = relative(owner, resolve(dirname(args.importer), args.path));
-                if (!rel.startsWith("..")) overlayPath = rel;
-              }
-            }
-            if (overlayPath === null) return null;
-            const resolved =
-              probeOverlay(join(shimRoot, overlayPath)) ??
-              probeOverlay(join(generatedRoot, overlayPath)) ??
-              probeOverlay(join(mirrorRoot, overlayPath));
-            return resolved ? { path: resolved } : null;
-          });
-        },
+  `;
+  const requireWeb = createRequire(join(web, "package.json"));
+  const { build } = await import(pathToFileURL(requireWeb.resolve("vite")).href);
+  await build({
+    root: web,
+    configFile: join(web, "vite.config.ts"),
+    base: "/",
+    logLevel: "error",
+    plugins: [{
+      name: "viewport-test-entry",
+      enforce: "pre",
+      load(id: string) {
+        if (id === join(web, "src/upstream-shims/stock-entry.tsx")) return fixture;
       },
-    ],
-    define: { "process.env.NODE_ENV": '"test"', "import.meta.env": "{}" },
+    }],
+    build: { outDir },
   });
 
   const browser = await chromium.launch({ headless: true });
@@ -449,16 +267,32 @@ test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail m
   const pageErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
-  await page.setContent(`<!doctype html><html><head><style>${builtCss}</style></head><body><div id="root"></div></body></html>`);
-  await page.addScriptTag({ path: bundlePath, type: "module" });
-  await page.waitForSelector('button[aria-label="Provider usage"]');
+  await page.route("https://app.example/**", async (route) => {
+    const asset = new URL(route.request().url()).pathname;
+    if (asset === "/") {
+      const index = readFileSync(join(outDir, "index.html"), "utf8");
+      const body = route.request().isNavigationRequest()
+        ? index
+        : index.replace(/(\/assets\/)[^"]+\.js/, "$1new-build.js");
+      await route.fulfill({ contentType: "text/html", body });
+      return;
+    }
+    const target = resolve(outDir, "." + asset);
+    if (!target.startsWith(outDir + sep)) return route.abort();
+    const types: Record<string, string> = { ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2" };
+    try {
+      await route.fulfill({ body: readFileSync(target), contentType: types[extname(target)] });
+    } catch {
+      await route.fulfill({ status: 404 });
+    }
+  });
+  await page.goto("https://app.example/");
 
-  // 1. UpdateNotice is portaled to document.body and contained across desktop and compact viewports.
+  // 1. BrowserUpdateNotice is portaled to document.body and contained across desktop and compact viewports.
   await page.waitForSelector('[data-slot="update-notice"]', { timeout: 4000 }).catch(async (err) => {
     const diag = await page.evaluate(() => ({
       bodyChildren: Array.from(document.body.children).map((c) => `${c.tagName}:${c.getAttribute("data-slot") || c.id}`),
       statusText: Array.from(document.querySelectorAll('[role="status"]')).map((n) => n.textContent),
-      updateBtn: document.querySelector('[data-slot="rail-update-button"]')?.getAttribute("data-update-status"),
     }));
     throw new Error(`${err.message} | pageErrors=${JSON.stringify(pageErrors)} | diag=${JSON.stringify(diag)}`);
   });
@@ -466,56 +300,8 @@ test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail m
     const el = document.querySelector('[data-slot="update-notice"]');
     return el?.parentElement === document.body;
   });
-  assert.equal(noticeParentIsBody, true, "UpdateNotice must portal to document.body outside clipping/transformed ancestors");
-  assertInsideViewport("UpdateNotice (1024x640)", await readBoxMetrics(page, '[data-slot="update-notice"]'));
-
-  // 2. Usage popup at 1024x640, then resized while open to 820x520 and 820x420.
-  await page.locator('button[aria-label="Provider usage"]').click();
-  await page.waitForSelector('[data-usage-popover=""]');
-  await page.waitForTimeout(80);
-  const usage1024 = await readBoxMetrics(page, '[data-usage-popover=""]');
-  assertInsideViewport("Usage popup (1024x640)", usage1024);
-
-  await page.setViewportSize({ width: 820, height: 520 });
-  await page.waitForTimeout(120);
-  const usage820 = await readBoxMetrics(page, '[data-usage-popover=""]');
-  assertInsideViewport("Usage popup resized while open (820x520)", usage820);
-
-  const usageScroll = await page.evaluate(() => {
-    const vp = document.querySelector('[data-usage-popover=""] [data-slot="popover-viewport"]');
-    if (!vp) return null;
-    return { scrollHeight: vp.scrollHeight, clientHeight: vp.clientHeight };
-  });
-  assert.ok(usageScroll && usageScroll.scrollHeight > usageScroll.clientHeight, "Usage popup must scroll internally when taller than viewport");
-
-  await page.setViewportSize({ width: 820, height: 420 });
-  await page.waitForTimeout(120);
-  assertInsideViewport("Usage popup resized while open (820x420)", await readBoxMetrics(page, '[data-usage-popover=""]'));
-
-  // Close Usage popup and reopen directly at 820x520.
-  await page.keyboard.press("Escape");
-  await page.setViewportSize({ width: 820, height: 520 });
-  await page.waitForTimeout(80);
-  await page.locator('button[aria-label="Provider usage"]').click();
-  await page.waitForSelector('[data-usage-popover=""]');
-  await page.waitForTimeout(80);
-  assertInsideViewport("Usage popup opened fresh (820x520)", await readBoxMetrics(page, '[data-usage-popover=""]'));
-  await page.keyboard.press("Escape");
-
-  // 3. Updater / Version popup at 820x520 and resized while open to 820x380.
-  await page.locator('[data-slot="rail-update-button"]').click();
-  await page.waitForSelector('[data-updates-popover=""]');
-  await page.waitForTimeout(80);
-  const updaterDataSlot = await page.evaluate(() =>
-    document.querySelector('[data-updates-popover=""]')?.getAttribute("data-slot"),
-  );
-  assert.equal(updaterDataSlot, "popover-popup", "RailVersionUpdates must preserve data-slot='popover-popup'");
-  assertInsideViewport("Updater popup (820x520)", await readBoxMetrics(page, '[data-updates-popover=""]'));
-
-  await page.setViewportSize({ width: 820, height: 380 });
-  await page.waitForTimeout(120);
-  assertInsideViewport("Updater popup resized while open (820x380)", await readBoxMetrics(page, '[data-updates-popover=""]'));
-  await page.keyboard.press("Escape");
+  assert.equal(noticeParentIsBody, true, "BrowserUpdateNotice must portal to document.body outside clipping/transformed ancestors");
+  assertInsideViewport("BrowserUpdateNotice (1024x640)", await readBoxMetrics(page, '[data-slot="update-notice"]'));
 
   // 4. Rail workspace context menu on bottom visible tile + Account menu (14 accounts) at 820x520 and resized to 820x360.
   await page.setViewportSize({ width: 820, height: 520 });
@@ -577,10 +363,10 @@ test("mounted Chromium verifies Usage popup, Updater popup, UpdateNotice, rail m
   assertInsideViewport("CommandDialogPopup (820x420)", await readBoxMetrics(page, '[data-tall-cmd=""]'));
   await page.keyboard.press("Escape");
 
-  // Also verify UpdateNotice at narrow 520x420 viewport.
+  // Also verify BrowserUpdateNotice at narrow 520x420 viewport.
   await page.setViewportSize({ width: 520, height: 420 });
   await page.waitForTimeout(80);
-  assertInsideViewport("UpdateNotice (520x420)", await readBoxMetrics(page, '[data-slot="update-notice"]'));
+  assertInsideViewport("BrowserUpdateNotice (520x420)", await readBoxMetrics(page, '[data-slot="update-notice"]'));
 
   assert.deepEqual(pageErrors, [], `unexpected browser page errors: ${pageErrors.join("; ")}`);
 });

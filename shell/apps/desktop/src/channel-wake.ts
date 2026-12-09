@@ -101,7 +101,7 @@ export class DesktopChannelWake {
   private readonly transientMaxBackoffMs: number;
   private readonly timer: ReturnType<typeof setInterval>;
   private stopped = false;
-  private scanning = false;
+  private scanning: Promise<void> | null = null;
 
   constructor(private readonly host: EmbeddedHostSupervisor, private readonly accounts: ShellAccountManager,
     private readonly connection: ShellConnectionManager, readonly target: CloudTarget,
@@ -165,7 +165,7 @@ export class DesktopChannelWake {
     return job;
   }
 
-  refresh(force = true): void {
+  async refresh(force = true): Promise<void> {
     if (this.stopped) return;
     const nextBoot = this.host.getOwnerAuthToken();
     if (nextBoot !== this.boot) {
@@ -187,9 +187,11 @@ export class DesktopChannelWake {
       this.loginId = account.loginId;
       this.clearCaches();
     }
-    if (this.scanning) return;
-    this.scanning = true;
-    void this.scan(dir, nextBoot, status.ownerUserId, force).catch(() => {}).finally(() => { this.scanning = false; });
+    this.scanning ??= this.scan(dir, nextBoot, status.ownerUserId, force)
+      .catch(() => {})
+      .finally(() => { this.scanning = null; });
+    await this.scanning;
+    await Promise.allSettled(this.pending.values());
   }
 
   private publish(dir: string): void {

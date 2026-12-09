@@ -3,7 +3,7 @@ import { BrokerIpcClient } from "../../src/host/broker/ipc.ts";
 import { normalizeHostVcsRefs } from "../packages/session-client/src/orchestration-v2-projection.ts";
 import { execFileSync } from "node:child_process";
 import { InstallationControlKeys } from "../apps/desktop/src/installation-control-key.ts";
-import { EncryptedDesktopCredentialStore } from "../apps/desktop/src/safe-storage.ts";
+import { EncryptedDesktopCredentialStore } from "../apps/desktop/src/credential-vault.ts";
 import { ensureHostStateDir, writeHostIdentityFile, writeHostEnrollmentFile } from "../../src/host/cli/state.ts";
 import { readLocalEngineProjects } from "../../src/host/engine-adapter/local-project.ts";
 import { localHostDiagnostic } from "../apps/web/src/agents/desktop-onboarding.ts";

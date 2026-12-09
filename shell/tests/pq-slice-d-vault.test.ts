@@ -18,7 +18,7 @@ import {
 import {
   EncryptedDesktopCredentialStore,
   type ElectronSafeStoragePort,
-} from "../apps/desktop/src/safe-storage.ts";
+} from "../apps/desktop/src/credential-vault.ts";
 import {
   DesktopHost,
 } from "../apps/desktop/src/desktop-host.ts";

@@ -39,12 +39,9 @@ pinned commit. `UPSTREAM_MIRROR.json` lists each one with its upstream blob id, 
 `node scripts/upstream-mirror.mjs verify` checks them. They are distributed under the upstream MIT
 License above.
 
-The desktop update state machine (`apps/desktop/src/desktop-update-machine.ts`) and desktop update
-action resolver (`apps/web/src/shell/app-version-updates.ts`) are adapted from the MIT-licensed
-`apps/desktop/src/updates/updateMachine.ts` and `apps/web/src/components/desktopUpdate.logic.ts`
-modules in `pingdotgg/t3code` at the pinned commit above. The macOS `hiddenInset` window chrome
-traffic-light centering and zoom-sync logic (`apps/desktop/src/window-chrome.ts`) is adapted from
-`apps/desktop/src/window/DesktopWindow.ts` in `pingdotgg/t3code` at the same pinned commit.
+The desktop uses the mirrored stock update reducers and sidebar update controls. The macOS
+traffic-light positioning in `apps/desktop/src/upstream-shims/window/DesktopWindow.ts` is adapted
+from the MIT-licensed `apps/desktop/src/window/DesktopWindow.ts` at the same pinned commit.
 
 ## Component sources and patterns
 

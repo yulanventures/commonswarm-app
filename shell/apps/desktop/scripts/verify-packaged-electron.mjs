@@ -19,7 +19,6 @@ import { join } from "node:path";
 
 const EXPECTED_BRIDGE_METHODS = [
   "beginOAuthSignIn",
-  "checkForUpdates",
   "closeLocalProject",
   "closeProjectProviders",
   "closeSessionSocket",
@@ -27,26 +26,15 @@ const EXPECTED_BRIDGE_METHODS = [
   "completeManualOAuthCallback",
   "configureLocalHostRuntimeLimit",
   "detectLocalProviders",
-  "deviceClose",
-  "deviceCloseThread",
-  "deviceList",
-  "deviceOpen",
-  "deviceOpenUrl",
-  "deviceScreenshot",
   "discoverLocalHost",
   "downloadStorage",
-  "downloadUpdate",
   "enableLocalProvider",
   "getAppInfo",
   "getAuthState",
   "getCapabilities",
   "getDebugLog",
   "getLocalHostStatus",
-  "getPermissionsStatus",
   "getPrefs",
-  "getUpdateState",
-  "getWindowChrome",
-  "installUpdate",
   "launchNativeAgent",
   "mcpApproveToolCall",
   "mcpListConnectors",
@@ -57,20 +45,15 @@ const EXPECTED_BRIDGE_METHODS = [
   "mcpStartSignIn",
   "mcpUpsertRemote",
   "mcpUpsertStdio",
-  "onCheckForUpdatesRequested",
   "onCopyDebugLogRequested",
   "onLocalHostStatusChanged",
   "onProjectProviders",
   "onSessionEvent",
   "onSetupLocalHostRequested",
   "onStateChanged",
-  "onUpdateStateChanged",
-  "onWindowChromeChanged",
   "openExternal",
-  "openPermissionSettings",
   "openProjectProviders",
   "openSessionSocket",
-  "openUpdateUrl",
   "pairLocalHost",
   "pairStockClient",
   "pickLocalProject",
@@ -84,7 +67,6 @@ const EXPECTED_BRIDGE_METHODS = [
   "read",
   "readProviderUsage",
   "renameLocalHost",
-  "requestPermission",
   "saveAttachment",
   "sendSessionFrame",
   "setActiveWorkspace",
@@ -251,7 +233,7 @@ async function main() {
             const caps = bridge ? await bridge.getCapabilities() : null;
             const authState = bridge ? await bridge.getAuthState() : null;
             const appInfo = bridge ? await bridge.getAppInfo() : null;
-            const rejectedUpdateUrl = bridge ? await bridge.openUpdateUrl("https://evil.example/CommonSwarm.dmg") : null;
+            const malformedUpdate = desktop ? await desktop.installUpdate("invalid-version").then(() => false, () => true) : null;
             return {
               readyState: document.readyState,
               href: window.location.href,
@@ -268,7 +250,7 @@ async function main() {
               caps,
               authStateOk: Boolean(authState && authState.ok),
               appInfo,
-              rejectedUpdateUrl,
+              malformedUpdate,
             };
           })()`,
         );
@@ -327,8 +309,7 @@ async function main() {
     assert.equal(inspection.authStateOk, true, "getAuthState IPC failed");
     assert.equal(inspection.appInfo?.ok, true, `getAppInfo IPC failed: ${JSON.stringify(inspection.appInfo)}`);
     assert.match(String(inspection.appInfo?.data?.appVersion ?? ""), /^\d+\.\d+\.\d+$/);
-    assert.equal(inspection.rejectedUpdateUrl?.ok, false, "openUpdateUrl must reject non-allowlisted URLs");
-    assert.equal(inspection.rejectedUpdateUrl?.error?.code, "invalid_update_url");
+    assert.equal(inspection.malformedUpdate, true, "Stock updater must reject an invalid install version");
     console.log("PACKAGED_ELECTRON_VERIFY_PASS");
   } catch (err) {
     console.error("PACKAGED_ELECTRON_LOGS:\n" + logs.join(""));

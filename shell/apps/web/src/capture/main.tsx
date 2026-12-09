@@ -18,7 +18,7 @@ import { CompanySettingsPage } from "../company/CompanySettings.tsx";
 import "../company/surfaces.css";
 import { createBrowserDraftStorage, type WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider } from "../kit/index.ts";
-import { UpdateNotice } from "../shell/UpdateNotice.tsx";
+import { BrowserUpdateNotice } from "../shell/BrowserUpdateNotice.tsx";
 import { AuthScreen } from "../shell/AuthScreen.tsx";
 import { FILE_CONTENT_WARNING, type ActiveFeedTarget, type SignalAuthor, type SignalRecord, type TodoItem, type TodoParty } from "../../../../packages/contracts/src/index.ts";
 import {
@@ -1378,8 +1378,7 @@ createRoot(root).render(
   <StrictMode>
     <KitProvider>
       {render ? render() : <p role="alert">Unknown capture state: {id}</p>}
-      {/* As in App: the update notice sits beside the app. */}
-      <UpdateNotice />
+      {window.location.protocol !== "app:" && <BrowserUpdateNotice />}
     </KitProvider>
   </StrictMode>,
 );

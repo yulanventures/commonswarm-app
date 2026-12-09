@@ -1,9 +1,21 @@
-import { browserImports, isDeniedBrowserImport, isDeniedBrowserUrl } from "./web-source-security.mjs";
+import { isDeniedDesktopDestination } from "./desktop-destinations.mjs";
+import { browserImports, isDeniedBrowserImport } from "./web-source-security.mjs";
 
 const DESKTOP_DENIED_PATH = /^(?:app\/(?:DesktopClerk|DesktopCustomFrontend|DesktopManagedPolicy|DesktopObservability)\.ts|electron\/(?:ElectronProtocol|FrontendServer)\.ts|i18n\/(?:messages|runtime)\.ts|telemetry\/|window\/DesktopFrontend|preview(?:\/|-)|preload\.ts$)/;
 const DENIED_PACKAGE = /^(?:@opentelemetry(?:\/(?!api(?:\/|$))|$)|@sentry(?:\/|$)|posthog(?:-|\/|$)|analytics-node(?:\/|$))/i;
 const DENIED_SERVICE_HOOK = /\b(?:CLERK_PUBLISHABLE_KEY|RELAY_TELEMETRY_URL|OTEL_EXPORTER_OTLP(?:_ENDPOINT)?)\b/i;
-const UPSTREAM_RELEASE_LINK = /https?:\/\/github\.com\/pingdotgg\/t3[c]ode\//i;
+const SOURCE_URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>\\]+/gi;
+
+function containsDeniedDestination(source) {
+  for (const [candidate] of source.replace(/^\s*\/\/[^\n]*/gm, "").matchAll(SOURCE_URL)) {
+    try {
+      if (isDeniedDesktopDestination(new URL(candidate))) return true;
+    } catch {
+      // Ignore tokens that do not parse as URL literals.
+    }
+  }
+  return false;
+}
 
 export function isDeniedDesktopMirrorFile(relativePath) {
   return DESKTOP_DENIED_PATH.test(relativePath);
@@ -15,7 +27,7 @@ export function isDeniedDesktopImport(specifier) {
 
 export function desktopSourceViolations(source) {
   const problems = [];
-  if (isDeniedBrowserUrl(source) || UPSTREAM_RELEASE_LINK.test(source)) {
+  if (containsDeniedDestination(source)) {
     problems.push("denied upstream service URL");
   }
   if (DENIED_SERVICE_HOOK.test(source)) problems.push("denied upstream service configuration");

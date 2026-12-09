@@ -42,8 +42,6 @@ import {
 } from "../kit/index.ts";
 import type { ShellActions } from "./actions.ts";
 import { copyTextToClipboard } from "./clipboard.ts";
-import { RailUsagePopover } from "./RailUsagePopover.tsx";
-import { RailVersionUpdates } from "./RailVersionUpdates.tsx";
 
 export interface WorkspaceRailProps {
   readonly workspaces: readonly WorkspaceSummary[];
@@ -448,8 +446,6 @@ export function WorkspaceRail({ workspaces, activeWorkspaceId, accounts, activeA
         </AlertDialogPopup>
       </AlertDialog>
 
-      <RailUsagePopover />
-      <RailVersionUpdates />
 
       <Menu>
         <MenuTrigger

@@ -1,41 +1,25 @@
 import type { DesktopUpdateState as StockUpdateState } from "../../../../packages/upstream-orchestration/src/generated/contracts/ipc.ts";
 import * as channel from "../../upstream/src/ipc/channels.ts";
-import { createInitialDesktopUpdateState } from "../../upstream/src/updates/updateMachine.ts";
 import { DESKTOP_IPC_CHANNELS, type DesktopIpcChannel } from "../constants.ts";
-import type { DesktopIpcResult } from "../desktop-host.ts";
-import type { DesktopUpdateActionResult, DesktopUpdateState } from "../desktop-update-machine.ts";
-import type { DesktopUpdateCheckResult } from "../desktop-updates.ts";
-import { assertShellIpcSender, assertStrictPayloadObject, DesktopIpcSecurityError, type IpcEventLike, type IpcFrameLike } from "../ipc-guard.ts";
+import type { DesktopHost, DesktopIpcResult } from "../desktop-host.ts";
+import type { DesktopUpdateActionResult, DesktopUpdateState } from "../desktop-updates.ts";
+import { parseSemver } from "../desktop-updates.ts";
+import { assertShellIpcSender, assertStrictPayloadObject, DesktopIpcSecurityError, sanitizeIpcError, stripSecretsFromIpcResponse, type IpcEventLike, type IpcFrameLike } from "../ipc-guard.ts";
 
 export const STOCK_UPDATE_EVENT = channel.UPDATE_STATE_CHANNEL;
 export const STOCK_FULLSCREEN_EVENT = channel.WINDOW_FULLSCREEN_STATE_CHANNEL;
 
-function arch(value: string): "arm64" | "x64" | "other" {
-  return value === "arm64" || value === "x64" ? value : "other";
-}
-
-export function stockUpdateState(state: DesktopUpdateState): StockUpdateState {
-  return {
-    ...createInitialDesktopUpdateState(state.currentVersion, {
-      appArch: arch(state.appArch),
-      hostArch: arch(state.hostArch),
-      runningUnderArm64Translation: state.runningUnderArm64Translation,
-    }, "latest"),
-    enabled: state.enabled,
-    status: state.status,
-    availableVersion: state.availableVersion,
-    downloadedVersion: state.downloadedVersion,
-    downloadPercent: state.downloadPercent,
-    checkedAt: state.checkedAt,
-    message: state.message,
-    errorContext: state.errorContext,
-    canRetry: state.canRetry,
-    ...(state.notAppliedVersion ? { notAppliedVersion: state.notAppliedVersion } : {}),
-  };
-}
-
-function noPayload(payload: unknown): void {
-  if (payload !== undefined) throw new DesktopIpcSecurityError("invalid_payload", "Unexpected Desktop bridge payload.");
+export function stockUpdateState({
+  nativeUpdaterSupported: _nativeUpdaterSupported,
+  canAutoInstall: _canAutoInstall,
+  releaseTag: _releaseTag,
+  releaseUrl: _releaseUrl,
+  downloadUrl: _downloadUrl,
+  assetName: _assetName,
+  zipAssetName: _zipAssetName,
+  ...state
+}: DesktopUpdateState): StockUpdateState {
+  return stripSecretsFromIpcResponse(state);
 }
 
 export function registerStockDesktopBridge(options: {
@@ -43,7 +27,7 @@ export function registerStockDesktopBridge(options: {
   getShell: () => { readonly mainFrame: IpcFrameLike } | null;
   origins: ReadonlySet<string>;
   dispatch: (channel: DesktopIpcChannel, event: IpcEventLike, payload?: unknown) => Promise<DesktopIpcResult>;
-  getUpdateState: () => DesktopUpdateState;
+  updater: Pick<DesktopHost, "getUpdateState" | "checkForUpdates" | "downloadUpdate" | "installUpdate">;
   revealWindow: () => void;
   pickFolder: () => Promise<string | null>;
 }): void {
@@ -54,7 +38,14 @@ export function registerStockDesktopBridge(options: {
   ) => options.handle(name, async (event, ...payload) => {
     assertShellIpcSender(event, options.getShell(), options.origins);
     if (payload.length > args) throw new DesktopIpcSecurityError("invalid_payload", "Unexpected Desktop bridge arguments.");
-    return handler(event, payload[0], payload[1]);
+    try {
+      return await handler(event, payload[0], payload[1]);
+    } catch (error) {
+      const safe = sanitizeIpcError(error instanceof DesktopIpcSecurityError
+        ? error
+        : new DesktopIpcSecurityError("ipc_error", "Desktop operation failed."));
+      throw new DesktopIpcSecurityError(safe.code, safe.message, safe.status);
+    }
   });
 
   const dispatch = async (name: DesktopIpcChannel, event: IpcEventLike, payload?: unknown): Promise<unknown> => {
@@ -80,27 +71,28 @@ export function registerStockDesktopBridge(options: {
     await dispatch(DESKTOP_IPC_CHANNELS.SHELL_OPEN_EXTERNAL, event, { url: payload });
     return true;
   });
-  register(channel.UPDATE_GET_STATE_CHANNEL, async (event) => {
-    const state = await dispatch(DESKTOP_IPC_CHANNELS.APP_GET_UPDATE_STATE, event) as DesktopUpdateState;
-    return stockUpdateState(state);
-  }, 0);
-  register(channel.UPDATE_CHECK_CHANNEL, async (event) => {
-    const result = await dispatch(DESKTOP_IPC_CHANNELS.APP_CHECK_UPDATES, event) as DesktopUpdateCheckResult;
-    return { checked: result.status !== "error", state: stockUpdateState(options.getUpdateState()) };
+  const { updater } = options;
+  register(channel.UPDATE_GET_STATE_CHANNEL, async () => stockUpdateState(updater.getUpdateState()), 0);
+  register(channel.UPDATE_CHECK_CHANNEL, async () => {
+    if (!updater.getUpdateState().enabled) return { checked: false, state: stockUpdateState(updater.getUpdateState()) };
+    const result = await updater.checkForUpdates();
+    return { checked: result.status !== "error", state: stockUpdateState(updater.getUpdateState()) };
   }, 0);
   register(channel.UPDATE_SET_CHANNEL_CHANNEL, async (_event, track, minimumVersion) => {
     if (track !== "latest" || minimumVersion !== undefined) {
       throw new DesktopIpcSecurityError("invalid_payload", "Only the stable CommonSwarm release channel is available.");
     }
-    return stockUpdateState(options.getUpdateState());
+    return stockUpdateState(updater.getUpdateState());
   }, 2);
-  const action = (method: typeof DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE | typeof DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE) =>
-    async (event: IpcEventLike, expectedVersion: unknown) => {
-      if (method === DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE) noPayload(expectedVersion);
-      const payload = expectedVersion === undefined ? undefined : { expectedVersion };
-      const result = await dispatch(method, event, payload) as DesktopUpdateActionResult;
-      return { ...result, state: stockUpdateState(result.state) };
-    };
-  register(channel.UPDATE_DOWNLOAD_CHANNEL, action(DESKTOP_IPC_CHANNELS.APP_DOWNLOAD_UPDATE), 0);
-  register(channel.UPDATE_INSTALL_CHANNEL, action(DESKTOP_IPC_CHANNELS.APP_INSTALL_UPDATE));
+  const actionResult = ({ state, ...result }: DesktopUpdateActionResult) => ({
+    ...result,
+    state: stockUpdateState(state),
+  });
+  register(channel.UPDATE_DOWNLOAD_CHANNEL, async () => actionResult(await updater.downloadUpdate()), 0);
+  register(channel.UPDATE_INSTALL_CHANNEL, async (_event, version) => {
+    if (version !== undefined && (typeof version !== "string" || !parseSemver(version))) {
+      throw new DesktopIpcSecurityError("invalid_update_version", "Expected a valid update version.");
+    }
+    return actionResult(await updater.installUpdate(version?.trim()));
+  });
 }

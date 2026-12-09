@@ -47,7 +47,7 @@ import {
 import {
   assertSafeStorageStrong,
   type ElectronSafeStoragePort,
-} from "./safe-storage.ts";
+} from "./credential-vault.ts";
 
 export { assertNoVaultSecretInIpcPayload };
 

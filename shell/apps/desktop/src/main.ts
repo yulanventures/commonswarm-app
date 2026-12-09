@@ -18,7 +18,7 @@ import {
 } from "./constants.ts";
 import { DesktopHost, type DesktopHostOptions } from "./upstream-shims/app/DesktopApp.ts";
 import type { ElectronAutoUpdaterPort } from "./upstream-shims/updates/DesktopUpdates.ts";
-import type { DesktopUpdateState } from "./desktop-update-machine.ts";
+import type { DesktopUpdateState } from "./desktop-updates.ts";
 import {
   EmbeddedHostSupervisor,
   type DesktopLocalHostStatus,
@@ -31,18 +31,15 @@ import {
 } from "./local-host-onboarding.ts";
 import {
   installDesktopApplicationMenu,
-  resolveDesktopMenuAppName,
   type ElectronMenuLike,
 } from "./upstream-shims/window/DesktopApplicationMenu.ts";
-import { enableDesktopCompileCache } from "./compile-cache.ts";
-import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
 import type { DesktopPreviewManagerOptions } from "./upstream-shims/preview/Manager.ts";
 import { ATTACHMENT_DOWNLOAD_CHANNEL } from "./upstream-shims/download-channels.ts";
 import { desktopBranding } from "./upstream-shims/app/DesktopAppIdentity.ts";
 import { desktopFolderDialogTitle } from "./upstream-shims/i18n/messages.ts";
 import { STOCK_FULLSCREEN_EVENT, STOCK_UPDATE_EVENT, registerStockDesktopBridge, stockUpdateState } from "./upstream-shims/stock-desktop.ts";
 import { DOWNLOAD_WARNING, ShellDownloads } from "./upstream-shims/downloads.ts";
-import { assertShellIpcSender, assertTrustedIpcSender, sanitizeIpcError, type IpcEventLike, type IpcFrameLike } from "./ipc-guard.ts";
+import { assertShellIpcSender, assertTrustedIpcSender, DesktopIpcSecurityError, sanitizeIpcError, type IpcEventLike, type IpcFrameLike } from "./ipc-guard.ts";
 import {
   deriveHttpAppPathPrefix,
   installSessionCspHeaders,
@@ -51,12 +48,10 @@ import {
   type WindowSecurityWebContentsLike,
 } from "./window-security.ts";
 import {
-  buildDesktopWindowChromeOptions,
+  desktopWindowOptions,
   createHardenedWebPreferences,
   installNavigationGuards,
-  createDesktopWindowChromeState,
   resolveTrafficLightPosition,
-  type DesktopWindowChromeState,
 } from "./upstream-shims/window/DesktopWindow.ts";
 
 export interface ElectronAppRuntimeLike {
@@ -102,7 +97,6 @@ export interface ElectronAppRuntimeLike {
     }): Promise<{ readonly response: number }>;
   };
   safeStorage: DesktopHostOptions["safeStorage"];
-  systemPreferences?: ElectronSystemPreferencesPort | null;
   createPreviewGuestView?: DesktopPreviewManagerOptions["createGuestView"];
   session: SessionHeadersReceiverLike & {
     clearStorageData(): Promise<void>;
@@ -197,7 +191,6 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
   let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
-  let requestUpdateCheckInRenderer: (() => void) | null = null;
   let requestCopyDebugLogInRenderer: (() => void) | null = null;
   let requestSetupLocalHostInRenderer: (() => void) | null = null;
   let refreshDesktopApplicationMenu: (() => void) | null = null;
@@ -216,13 +209,6 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
 
   const userDataDir = electron.app.getPath("userData");
   const downloadsDir = electron.app.getPath("downloads");
-  enableDesktopCompileCache({
-    userDataDir,
-    appVersion: resolvedAppVersion ?? "0.0.0",
-    processKind: "main",
-    platform: electron.platform,
-    arch: electron.arch,
-  });
   const embeddedHost =
     options.embeddedHost !== undefined
       ? options.embeddedHost
@@ -245,13 +231,36 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     const result = await electron.dialog.showOpenDialog({ title: desktopFolderDialogTitle, properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0] ?? null;
   };
+  async function checkForUpdatesFromMenu(): Promise<void> {
+    const dialog = electron.dialog.showMessageBox;
+    if (!host.getUpdateState().enabled) {
+      await dialog?.({ type: "info", message: "Updates are disabled.", buttons: ["OK"] });
+      return;
+    }
+    const check = await host.checkForUpdates();
+    const state = host.getUpdateState();
+    if (state.status === "available") {
+      const choice = await dialog?.({
+        type: "info",
+        message: `CommonSwarm ${state.availableVersion} is available.`,
+        buttons: ["Later", "Download"],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (choice?.response === 1 && state === host.getUpdateState()) await host.downloadUpdate();
+    } else if (check.status === "up_to_date" && state.status === "up-to-date") {
+      await dialog?.({ type: "info", message: "CommonSwarm is up to date.", buttons: ["OK"] });
+    } else if (check.status === "error") {
+      await dialog?.({ type: "warning", message: "Could not check for updates.", buttons: ["OK"] });
+    }
+  }
+
   const vaultV2Enabled = options.vaultV2?.enabled === true;
   const host = new DesktopHost({
     config: options.config,
     configOptions: options.configOptions,
     safeStorage: electron.safeStorage,
     ...(vaultV2Enabled && options.vaultV2 ? { vaultV2: options.vaultV2 } : {}),
-    ...(electron.systemPreferences ? { systemPreferences: electron.systemPreferences } : {}),
     ...(electron.createPreviewGuestView ? { createPreviewGuestView: electron.createPreviewGuestView } : {}),
     dataDir: join(userDataDir, "commonswarm-shell-v1"),
     platform: electron.platform,
@@ -307,8 +316,6 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       refreshDesktopApplicationMenu?.();
     },
     getMainFrame: () => stockWindow?.mainFrame ?? null,
-    getWindowChromeState: (): DesktopWindowChromeState =>
-      createDesktopWindowChromeState({ platform: resolvedPlatform, isFullScreen: windowFullScreen }),
     openExternal: (url) => electron.shell.openExternal(url),
     clearCachePartition: async () => {
       await Promise.allSettled([
@@ -357,23 +364,30 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   const downloads = new ShellDownloads(host.connection, host.config.apiUrl);
   let shellGeneration = 0;
   electron.ipcMain.handle(ATTACHMENT_DOWNLOAD_CHANNEL, async (event, ...args) => {
-    const window = downloadWindow;
-    assertShellIpcSender(event, window, host.trustedOrigins);
-    if (args.length !== 1) return false;
-    const context = host.accounts.pinContext();
-    if (!context) return false;
-    const generation = shellGeneration;
-    return downloads.save(window!, context, args[0], () => downloadWindow === window && shellGeneration === generation, async () => {
-      if (resolvedPlatform === "darwin") return true;
-      const response = await electron.dialog.showMessageBox?.({
-        type: "warning",
-        message: DOWNLOAD_WARNING,
-        buttons: ["Cancel", "Continue"],
-        defaultId: 0,
-        cancelId: 0,
+    try {
+      const window = downloadWindow;
+      assertShellIpcSender(event, window, host.trustedOrigins);
+      if (args.length !== 1) return false;
+      const context = host.accounts.pinContext();
+      if (!context) return false;
+      const generation = shellGeneration;
+      return await downloads.save(window!, context, args[0], () => downloadWindow === window && shellGeneration === generation, async () => {
+        if (resolvedPlatform === "darwin") return true;
+        const response = await electron.dialog.showMessageBox?.({
+          type: "warning",
+          message: DOWNLOAD_WARNING,
+          buttons: ["Cancel", "Continue"],
+          defaultId: 0,
+          cancelId: 0,
+        });
+        return response?.response === 1;
       });
-      return response?.response === 1;
-    });
+    } catch (error) {
+      const safe = sanitizeIpcError(error instanceof DesktopIpcSecurityError
+        ? error
+        : new DesktopIpcSecurityError("download_failed", "Could not prepare the attachment download."));
+      throw new DesktopIpcSecurityError(safe.code, safe.message, safe.status);
+    }
   });
   for (const [method, channel] of Object.entries(DESKTOP_STOCK_CHANNELS)) {
     electron.ipcMain.handle(channel, (event, payload) =>
@@ -407,7 +421,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     getShell: () => stockWindow,
     origins: host.trustedOrigins,
     dispatch: (channel, event, payload) => host.handleIpc(channel, event, payload, stockBridge.connectorAuthorization()),
-    getUpdateState: () => host.getUpdateState(),
+    updater: host,
     revealWindow: () => revealWindow(),
     pickFolder,
   });
@@ -476,14 +490,10 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       await host.initialize();
 
       const savedPrefs = host.prefs.read();
-      const windowChromeOptions = buildDesktopWindowChromeOptions({
-        platform: resolvedPlatform,
-        shouldUseDarkColors: true,
-      });
       const win = electron.createBrowserWindow({
         width: savedPrefs.windowBounds?.width ?? 1280,
         height: savedPrefs.windowBounds?.height ?? 840,
-        ...windowChromeOptions,
+        ...desktopWindowOptions(resolvedPlatform),
         webPreferences: createHardenedWebPreferences(options.preloadPath),
       });
       stockWindow = win.webContents;
@@ -522,10 +532,6 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       };
       const pushWindowChrome = () => {
         if (win.isDestroyed?.()) return;
-        win.webContents.send(
-          DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED,
-          createDesktopWindowChromeState({ platform: resolvedPlatform, isFullScreen: windowFullScreen }),
-        );
         win.webContents.send(STOCK_FULLSCREEN_EVENT, windowFullScreen);
       };
       win.on?.("enter-full-screen", () => {
@@ -557,18 +563,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
       pushUpdateStateToRenderer = (state) => {
         if (!win.isDestroyed?.()) {
-          win.webContents.send(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, state);
           win.webContents.send(STOCK_UPDATE_EVENT, stockUpdateState(state));
         }
-      };
-      requestUpdateCheckInRenderer = () => {
-        if (win.isDestroyed?.()) return;
-        win.show?.();
-        win.focus();
-        win.webContents.send(DESKTOP_EVENT_CHANNELS.CHECK_UPDATES_REQUESTED, {
-          source: "menu",
-          requestedAt: new Date().toISOString(),
-        });
       };
       requestCopyDebugLogInRenderer = () => {
         // Immediately copy the sanitized main-process log as a baseline even if renderer is busy,
@@ -602,7 +598,6 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         }
         menuHasRuntimeLimit = hasRuntimeLimit;
         installDesktopApplicationMenu(electron.menu, {
-          appName: resolveDesktopMenuAppName(electron.app.getName?.()),
           platform: resolvedPlatform,
           ...(hasRuntimeLimit
             ? {
@@ -640,7 +635,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
               }
             : {}),
           onCheckForUpdates: () => {
-            requestUpdateCheckInRenderer?.();
+            revealWindow();
+            void checkForUpdatesFromMenu().catch(() => {});
           },
           onCopyDebugLog: () => {
             requestCopyDebugLogInRenderer?.();
@@ -651,6 +647,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
 
       installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
       await win.loadURL(appUrl);
+      pushWindowChrome();
       host.startAutoUpdater();
 
       return { host };

@@ -4,7 +4,13 @@ import { applyBrandRewrites, compileBrandRewriteRules } from "../../../scripts/b
 import { desktopSourceViolations, isDeniedDesktopImport } from "../../../scripts/desktop-source-security.mjs";
 import { DESKTOP_MIRROR_ROOT, gitBlobSha, isDeniedMirrorPath, loadMirrorManifest, verifyMirror } from "../../../scripts/upstream-mirror.mjs";
 
-const SHIPPING_MODULES = new Set(["ipc/channels.ts", "updates/updateMachine.ts", "window/SpellCheckerLanguages.ts"]);
+const SHIPPING_MODULES = new Set([
+  "app/stdioErrors.ts",
+  "ipc/channels.ts",
+  "linuxSecretStorage.ts",
+  "updates/updateMachine.ts",
+  "window/SpellCheckerLanguages.ts",
+]);
 
 export function desktopOverlay(shellRoot) {
   const verification = verifyMirror(shellRoot);

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -12,8 +11,7 @@ import {
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import {
   buildDesktopApplicationMenuTemplate,
-  resolveDesktopMenuAppName,
-} from "../apps/desktop/src/desktop-menu.ts";
+} from "../apps/desktop/src/upstream-shims/window/DesktopApplicationMenu.ts";
 import {
   formatRuntimeLimitDialogOptions,
   resolveRuntimeLimitDialogSelection,
@@ -188,13 +186,8 @@ test("desktop menu: resolves CommonSwarm app name and refreshes Local Host Runti
   };
   assert.equal(desktopPkg.productName, "CommonSwarm");
 
-  assert.equal(resolveDesktopMenuAppName(""), "CommonSwarm");
-  assert.equal(resolveDesktopMenuAppName("Electron"), "CommonSwarm");
-  assert.equal(resolveDesktopMenuAppName("@commonswarm/shell-desktop"), "CommonSwarm");
-  assert.equal(resolveDesktopMenuAppName("CommonSwarm"), "CommonSwarm");
 
   const tpl = buildDesktopApplicationMenuTemplate({
-    appName: "@commonswarm/shell-desktop",
     platform: "darwin",
     onCheckForUpdates: () => {},
   });
@@ -437,7 +430,7 @@ test("HOST_CONFIGURE_RUNTIME_LIMIT: parameterless IPC rejects payloads, enforces
     viewGeneration: snap.viewGeneration,
   };
 
-  // 1. Preload strips any renderer-supplied arguments on both TS and CJS entrypoints.
+  // 1. Preload strips any renderer-supplied arguments at the sandboxed preload boundary.
   const invokedCalls: Array<{ channel: string; payload: unknown }> = [];
   const preloadApi = createDesktopPreloadApi({
     invoke: async (channel, payload) => {
@@ -451,30 +444,6 @@ test("HOST_CONFIGURE_RUNTIME_LIMIT: parameterless IPC rejects payloads, enforces
     maxRuntimeMode: "full-access",
   });
   assert.deepEqual(invokedCalls, [
-    { channel: DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT, payload: undefined },
-  ]);
-
-  const require = createRequire(import.meta.url);
-  const cjsPreload = require(join(SHELL_ROOT, "apps/desktop/src/preload-entry.cjs")) as {
-    CHANNELS: Record<string, string>;
-    buildBridge: (ipc: {
-      invoke: (channel: string, payload?: unknown) => Promise<unknown>;
-      on: () => void;
-      removeListener: () => void;
-    }) => Record<string, (...args: unknown[]) => Promise<unknown>>;
-  };
-  assert.equal(cjsPreload.CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT, DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT);
-  const cjsCalls: Array<{ channel: string; payload: unknown }> = [];
-  const cjsBridge = cjsPreload.buildBridge({
-    invoke: async (channel, payload) => {
-      cjsCalls.push({ channel, payload });
-      return { ok: true, data: null };
-    },
-    on: () => {},
-    removeListener: () => {},
-  });
-  await cjsBridge.configureLocalHostRuntimeLimit!({ maxRuntimeMode: "full-access" });
-  assert.deepEqual(cjsCalls, [
     { channel: DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT, payload: undefined },
   ]);
 

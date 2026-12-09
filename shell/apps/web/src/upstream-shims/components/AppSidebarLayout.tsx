@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { EnvironmentId, ThreadId } from "@stock/contracts";
 import { CompanyLayout, useCompanyScopeKey, useLocalSeatThreads, useStockRemoteDirectory, type LocalSeatThread } from "#company";
 import { AppSidebarLayout as StockLayout } from "~upstream/components/AppSidebarLayout";
+import { SidebarUpdatePill } from "~/components/sidebar/SidebarUpdatePill";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentThreadShells } from "~/state/threads";
 import {
@@ -21,7 +22,11 @@ function useBoundThreads(environmentId: string | undefined) {
   );
 }
 
-function CompanyRail() {
+function DesktopUpdateControl() {
+  return <ul className="flex items-center"><SidebarUpdatePill /></ul>;
+}
+
+function CompanyRail({ showSidebar }: { showSidebar?: boolean }) {
   const seats = useLocalSeatThreads();
   const navigate = useNavigate();
   const environmentId = useSyncExternalStore(subscribeStockEnvironment, readStockEnvironment);
@@ -93,6 +98,7 @@ function CompanyRail() {
         {remoteSelected?.presence === "connecting" && <span role="status">Connecting</span>}
         {remoteSelected?.presence === "offline" && <span role="status">Offline</span>}
         {failed && <span role="status">Local thread unavailable</span>}
+        {(showSidebar === false || (!environmentId && remote.length === 0)) && <DesktopUpdateControl />}
       </nav>
     </>
   );
@@ -127,7 +133,10 @@ function DesktopThreadLayout(props: ComponentProps<typeof StockLayout>) {
 
 export function AppSidebarLayout(props: ComponentProps<typeof StockLayout>) {
   return (
-    <CompanyLayout desktopNavigation={<CompanyRail />}>
+    <CompanyLayout
+      desktopNavigation={<CompanyRail showSidebar={props.showSidebar} />}
+      updateControl={<DesktopUpdateControl />}
+    >
       <DesktopThreadLayout {...props} />
     </CompanyLayout>
   );

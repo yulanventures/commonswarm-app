@@ -1,11 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import type { ShellAuthProvider } from "../../../../packages/contracts/src/index.ts";
 import { Button, TooltipProvider } from "../kit/index.ts";
-import { useDesktopChrome } from "./desktop-chrome.ts";
+import { hasMacOSInset } from "./macos-inset.ts";
 import { GitHubMark, GoogleMark, SwarmTile } from "./marks.tsx";
-import { RailVersionUpdates } from "./RailVersionUpdates.tsx";
 
 export interface AuthScreenProps {
+  readonly updateControl?: ReactNode;
   readonly error: string | null;
   readonly onSignIn: (provider: ShellAuthProvider) => void;
   readonly desktopOAuthPending?: {
@@ -25,8 +25,9 @@ export function AuthScreen({
   onSignIn,
   desktopOAuthPending = null,
   onSubmitManualCallback,
+  updateControl,
 }: AuthScreenProps) {
-  const desktopChrome = useDesktopChrome();
+  const macosInset = hasMacOSInset();
   const [manualCallbackUrl, setManualCallbackUrl] = useState("");
   const [submittingManual, setSubmittingManual] = useState(false);
 
@@ -48,7 +49,7 @@ export function AuthScreen({
   return (
     <TooltipProvider>
       <div data-slot="auth-screen" className="flex h-svh min-h-0 bg-ground">
-        {desktopChrome.active ? (
+        {macosInset ? (
           <div className="hidden w-sidebar shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
             <header
               data-slot="desktop-sidebar-header"
@@ -61,7 +62,7 @@ export function AuthScreen({
                 <div aria-hidden="true">
                   <SwarmTile />
                 </div>
-                <RailVersionUpdates />
+                {updateControl}
               </div>
               <div aria-hidden="true" className="flex min-w-0 flex-1 flex-col" />
             </div>
@@ -72,7 +73,7 @@ export function AuthScreen({
               <div aria-hidden="true">
                 <SwarmTile />
               </div>
-              <RailVersionUpdates />
+              {updateControl}
             </div>
             <div aria-hidden="true" className="hidden w-nav shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
               <div className="flex h-header items-center border-hairline border-b pl-4">
@@ -154,12 +155,12 @@ export function AuthScreen({
 
 /** Full-frame notice for states where the shell cannot start (framed, unconfigured). */
 export function SystemNotice({ message }: { readonly message: string }) {
-  const desktopChrome = useDesktopChrome();
+  const macosInset = hasMacOSInset();
   return (
     <div data-slot="system-notice" className="flex h-svh min-h-0 flex-col bg-ground">
       <header
         data-slot="stage-header"
-        data-sidebar-collapsed={desktopChrome.active ? "true" : undefined}
+        data-sidebar-collapsed={macosInset ? "true" : undefined}
         className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header"
       >
         <SwarmTile className="size-7 rounded-row [&>svg]:size-[18px]" />

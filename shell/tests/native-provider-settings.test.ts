@@ -16,7 +16,7 @@ import { openLocalProject } from "../../src/host/engine-adapter/local-project.ts
 import { withBundledEngine } from "../../tests/support/bundled-engine.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import { DESKTOP_APP_ORIGIN, DESKTOP_IPC_CHANNELS as IPC } from "../apps/desktop/src/constants.ts";
-import { EncryptedDesktopCredentialStore } from "../apps/desktop/src/safe-storage.ts";
+import { EncryptedDesktopCredentialStore } from "../apps/desktop/src/credential-vault.ts";
 import { InstallationControlKeys } from "../apps/desktop/src/installation-control-key.ts";
 import type { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
 import type { ProjectProviderEvent } from "../packages/contracts/src/project-providers.ts";
@@ -172,14 +172,12 @@ test("native project provider controls persist on the bundled engine through the
       await page.exposeFunction("probeHost", () => adapter.probe());
       await page.exposeFunction("readUsage", (input: unknown) => ipc(IPC.HOST_READ_PROVIDER_USAGE, input));
       await page.exposeFunction("appInfo", () => ipc(IPC.APP_GET_INFO, undefined));
-      await page.exposeFunction("checkUpdates", () => ipc(IPC.APP_CHECK_UPDATES, undefined));
       const fixture = { ...target, deviceLabel: "Local host", projects: [
         { projectId, workspaceRoot: projectRoot, title: "CommonSwarm" },
       ] };
       // Pass plain browser JavaScript: tsx's debug-name helpers do not exist in the renderer.
       await page.addInitScript({ content: `
-        window.commonswarmDesktop = { getAppInfo: window.appInfo, checkForUpdates: window.checkUpdates,
-          readProviderUsage: window.readUsage, openUpdateUrl() {}, onCheckForUpdatesRequested() { return () => {}; } };
+        window.commonswarmDesktop = { getAppInfo: window.appInfo, readProviderUsage: window.readUsage };
         const listeners = new Set();
         window.receiveProviders = event => listeners.forEach(listener => listener(event));
         window.providerCaptureSettings = {
@@ -197,21 +195,6 @@ test("native project provider controls persist on the bundled engine through the
       await toggle.waitFor();
       const versions = page.getByRole("region", { name: "Local provider CLIs" });
       await versions.getByText("Codex", {exact: true}).waitFor();
-      if (captureDir) {
-        await mkdir(captureDir, { recursive: true });
-        await page.getByRole("button", { name: "Provider usage", exact: true }).click();
-        const usage = page.getByRole("dialog", { name: "Provider usage" });
-        await usage.getByRole("heading", { name: "Codex" }).waitFor();
-        await page.evaluate(() => document.fonts.ready);
-        await page.screenshot({ path: join(captureDir, "rail-usage.png"), animations: "disabled" });
-        await page.keyboard.press("Escape");
-        await page.locator('[data-slot="rail-update-button"]').click();
-        const updates = page.getByRole("dialog", { name: "Version and updates" });
-        await updates.getByText(/^v?\d+\.\d+\.\d+$/).last().waitFor();
-        await updates.locator("dd").filter({ hasText: /\d+\.\d+\.\d+.*(Update|Up to date|Automatic checks off)/ }).waitFor();
-        await page.screenshot({ path: join(captureDir, "rail-updates.png"), animations: "disabled" });
-        await page.keyboard.press("Escape");
-      }
       const change = { ...target, sessionId, provider: "antigravity", enabled: true };
       const foreignFrame = await host.handleIpc(IPC.HOST_SET_PROJECT_PROVIDER, { senderFrame: { url: "https://remote.example" } }, change);
       assert.equal(foreignFrame.ok, false);

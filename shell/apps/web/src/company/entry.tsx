@@ -32,9 +32,10 @@ export function useDesktopCompanyLayout(): boolean {
   return useContext(DesktopCompanyContext);
 }
 
-export function CompanyLayout({ children, desktopNavigation }: {
+export function CompanyLayout({ children, desktopNavigation, updateControl }: {
   readonly children: ReactNode;
   readonly desktopNavigation?: ReactNode;
+  readonly updateControl?: ReactNode;
 }): ReactElement {
   const [runtime, setRuntime] = useState<WebShellRuntime | null>(null);
   const [notice, setNotice] = useState("Loading workspace…");
@@ -66,16 +67,17 @@ export function CompanyLayout({ children, desktopNavigation }: {
     };
   }, []);
   return runtime ? (
-    <ConnectedWorkspace runtime={runtime} desktopNavigation={desktopNavigation}>{children}</ConnectedWorkspace>
+    <ConnectedWorkspace runtime={runtime} desktopNavigation={desktopNavigation} updateControl={updateControl}>{children}</ConnectedWorkspace>
   ) : (
     <StageNotice title={notice} />
   );
 }
 
-function ConnectedWorkspace({ runtime, children, desktopNavigation }: {
+function ConnectedWorkspace({ runtime, children, desktopNavigation, updateControl }: {
   runtime: WebShellRuntime;
   children: ReactNode;
   desktopNavigation?: ReactNode;
+  updateControl?: ReactNode;
 }) {
   const { state, signInProps, setAuthError } = useWorkspaceSession(runtime);
   const key = workspaceViewContextKey(state?.activeAccount?.loginId, state?.activeWorkspaceId);
@@ -101,7 +103,7 @@ function ConnectedWorkspace({ runtime, children, desktopNavigation }: {
   if (!state?.activeAccount || state.authRecoveryRequired) {
     return (
       <KitProvider>
-        <AuthScreen {...signInProps} />
+        <AuthScreen {...signInProps} updateControl={updateControl} />
       </KitProvider>
     );
   }

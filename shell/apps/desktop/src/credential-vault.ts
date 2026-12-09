@@ -1,6 +1,6 @@
 /**
  * Main-process encrypted credential storage backed by Electron `safeStorage`
- * (macOS Keychain / Windows DPAPI / Linux Secret Service) — security review Criterion #1.
+ * (macOS Keychain / Windows DPAPI / Linux Secret Service) (security review Criterion #1).
  *
  * Fail-closed invariants:
  * - Rejects unavailable encryption (`!safeStorage.isEncryptionAvailable()`).
@@ -18,7 +18,7 @@ import {
   DEFAULT_LINUX_PASSWORD_STORE,
   normalizeLinuxPasswordStorePreference,
   type LinuxPasswordStorePreference,
-} from "./linux-secret-storage.ts";
+} from "../upstream/src/linuxSecretStorage.ts";
 
 export interface ElectronSafeStoragePort {
   isEncryptionAvailable(): boolean;

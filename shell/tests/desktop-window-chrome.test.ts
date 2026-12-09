@@ -1,33 +1,13 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   DESKTOP_APP_ORIGIN,
-  DESKTOP_EVENT_CHANNELS,
-  DESKTOP_IPC_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
 import { startDesktopApplication, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
-import { createDesktopPreloadApi } from "../apps/desktop/src/preload.ts";
-import {
-  DESKTOP_MIN_WINDOW_HEIGHT,
-  DESKTOP_MIN_WINDOW_WIDTH,
-  DESKTOP_WINDOW_BG_DARK,
-  DESKTOP_WINDOW_BG_LIGHT,
-  buildDesktopWindowChromeOptions,
-  createDesktopWindowChromeState,
-  resolveDesktopTitleBarStyle,
-  resolveTrafficLightPosition,
-  resolveWindowBackgroundColor,
-} from "../apps/desktop/src/window-chrome.ts";
-import {
-  MACOS_INSET_CHROME_ATTR,
-  applyDesktopChromeAttributes,
-  resolveDesktopChromeFromSnapshot,
-  resolveInitialDesktopChrome,
-} from "../apps/web/src/shell/desktop-chrome.ts";
+import { STOCK_FULLSCREEN_EVENT } from "../apps/desktop/src/upstream-shims/stock-desktop.ts";
 
 const SHELL_ROOT = resolve(import.meta.dirname, "..");
 const REPO_ROOT = resolve(SHELL_ROOT, "..");
@@ -42,41 +22,7 @@ function createFakeSafeStorage() {
   };
 }
 
-test("window-chrome: macOS hiddenInset options, zoom-aware traffic-light centering, and non-macOS defaults", () => {
-  assert.equal(resolveWindowBackgroundColor(true), DESKTOP_WINDOW_BG_DARK);
-  assert.equal(resolveWindowBackgroundColor(false), DESKTOP_WINDOW_BG_LIGHT);
-  assert.equal(resolveDesktopTitleBarStyle("darwin"), "hiddenInset");
-  assert.equal(resolveDesktopTitleBarStyle("linux"), "default");
-  assert.equal(resolveDesktopTitleBarStyle("win32"), "default");
-
-  assert.deepEqual(resolveTrafficLightPosition(1), { x: 16, y: 21 });
-  assert.deepEqual(resolveTrafficLightPosition(1.25), { x: 16, y: 28 });
-  assert.deepEqual(resolveTrafficLightPosition(0.75), { x: 16, y: 14 });
-  assert.deepEqual(resolveTrafficLightPosition(Number.NaN), { x: 16, y: 21 });
-  assert.deepEqual(resolveTrafficLightPosition(0), { x: 16, y: 21 });
-
-  const macDark = buildDesktopWindowChromeOptions({ platform: "darwin", shouldUseDarkColors: true });
-  assert.deepEqual(macDark, {
-    minWidth: DESKTOP_MIN_WINDOW_WIDTH,
-    minHeight: DESKTOP_MIN_WINDOW_HEIGHT,
-    backgroundColor: "#000000",
-    titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 16, y: 21 },
-  });
-
-  const linuxDark = buildDesktopWindowChromeOptions({ platform: "linux", shouldUseDarkColors: true });
-  assert.equal(linuxDark.backgroundColor, "#000000");
-  assert.equal("titleBarStyle" in linuxDark, false);
-  assert.equal("trafficLightPosition" in linuxDark, false);
-
-  assert.deepEqual(createDesktopWindowChromeState({ platform: "darwin", isFullScreen: true }), {
-    platform: "darwin",
-    titleBarStyle: "hiddenInset",
-    isFullScreen: true,
-  });
-});
-
-test("main.ts + DesktopHost: passes hiddenInset chrome, preserves hardened webPreferences, gates WINDOW_GET_CHROME, and tracks fullscreen + zoom", async (t) => {
+test("Desktop window uses stock fullscreen events, inset chrome and hardened preferences", async (t) => {
   const userDataDir = mkdtempSync(join(tmpdir(), "cs-desktop-chrome-main-"));
   t.after(() => rmSync(userDataDir, { recursive: true, force: true }));
 
@@ -155,55 +101,21 @@ test("main.ts + DesktopHost: passes hiddenInset chrome, preserves hardened webPr
   // 1. BrowserWindow options carry macOS hiddenInset + dark background + hardened webPreferences
   assert.ok(capturedWinOpts);
   assert.equal(capturedWinOpts.titleBarStyle, "hiddenInset");
-  assert.deepEqual(capturedWinOpts.trafficLightPosition, { x: 16, y: 21 });
+  assert.deepEqual(capturedWinOpts.trafficLightPosition, { x: 16, y: 19 });
   assert.equal(capturedWinOpts.backgroundColor, "#000000");
   const webPrefs = capturedWinOpts.webPreferences as Record<string, unknown>;
   assert.equal(webPrefs.nodeIntegration, false);
   assert.equal(webPrefs.contextIsolation, true);
   assert.equal(webPrefs.sandbox, true);
 
-  // 2. WINDOW_GET_CHROME IPC enforces trusted sender and strict empty payload
-  const initialChrome = await host.handleIpc(DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME, { senderFrame: mainFrame });
-  assert.equal(initialChrome.ok, true);
-  assert.deepEqual(initialChrome.data, {
-    platform: "darwin",
-    titleBarStyle: "hiddenInset",
-    isFullScreen: false,
-  });
-
-  const rejectedExtraPayload = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME,
-    { senderFrame: mainFrame },
-    { unexpected: true },
-  );
-  assert.equal(rejectedExtraPayload.ok, false);
-
-  const rejectedUntrusted = await host.handleIpc(DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME, {
-    senderFrame: { url: "https://evil.example/" },
-  });
-  assert.equal(rejectedUntrusted.ok, false);
-
   // 3. Zoom change while windowed re-centers traffic lights
   zoomFactor = 1.25;
   for (const fn of webListeners.get("zoom-changed") ?? []) fn();
-  assert.deepEqual(buttonPositions, [{ x: 16, y: 28 }]);
+  assert.deepEqual(buttonPositions, [{ x: 16, y: 26 }]);
 
   // 4. Entering fullscreen emits WINDOW_CHROME_CHANGED(isFullScreen: true) and suppresses button move on zoom
   for (const fn of winListeners.get("enter-full-screen") ?? []) fn();
-  const fsChrome = await host.handleIpc(DESKTOP_IPC_CHANNELS.WINDOW_GET_CHROME, { senderFrame: mainFrame });
-  assert.equal(fsChrome.ok, true);
-  assert.deepEqual(fsChrome.data, {
-    platform: "darwin",
-    titleBarStyle: "hiddenInset",
-    isFullScreen: true,
-  });
-  assert.ok(
-    sentEvents.some(
-      (evt) =>
-        evt.channel === DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED &&
-        (evt.data as { isFullScreen?: boolean }).isFullScreen === true,
-    ),
-  );
+  assert.ok(sentEvents.some((event) => event.channel === STOCK_FULLSCREEN_EVENT && event.data === true));
 
   zoomFactor = 1.5;
   for (const fn of webListeners.get("zoom-changed") ?? []) fn();
@@ -211,70 +123,8 @@ test("main.ts + DesktopHost: passes hiddenInset chrome, preserves hardened webPr
 
   // 5. Leaving fullscreen re-syncs traffic lights for current zoom and emits isFullScreen: false
   for (const fn of winListeners.get("leave-full-screen") ?? []) fn();
-  assert.deepEqual(buttonPositions[buttonPositions.length - 1], { x: 16, y: 35 });
-  assert.ok(
-    sentEvents.some(
-      (evt) =>
-        evt.channel === DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED &&
-        (evt.data as { isFullScreen?: boolean }).isFullScreen === false,
-    ),
-  );
-});
-
-test("preload lockstep + renderer desktop-chrome helper preserve zero web regression", () => {
-  const req = createRequire(import.meta.url);
-  const cjsPreload = req(join(SHELL_ROOT, "apps/desktop/src/preload-entry.cjs")) as {
-    buildBridge: (ipc: unknown) => Record<string, unknown>;
-  };
-  const fakeIpc = {
-    invoke: async () => ({ ok: true }),
-    on: () => {},
-    removeListener: () => {},
-  };
-  const tsApiKeys = Object.keys(createDesktopPreloadApi(fakeIpc)).sort();
-  const cjsApiKeys = Object.keys(cjsPreload.buildBridge(fakeIpc)).sort();
-  assert.deepEqual(cjsApiKeys, tsApiKeys);
-  assert.ok(tsApiKeys.includes("getWindowChrome"));
-  assert.ok(tsApiKeys.includes("onWindowChromeChanged"));
-
-  // Web browser (no bridge, no attribute) -> inactive and attributes removed
-  assert.deepEqual(resolveInitialDesktopChrome({ win: {}, nav: { platform: "MacIntel" }, doc: null }), {
-    active: false,
-    isFullScreen: false,
-  });
-  const attrs = new Map<string, string>();
-  const mockRoot = {
-    setAttribute: (k: string, v: string) => {
-      attrs.set(k, v);
-    },
-    removeAttribute: (k: string) => {
-      attrs.delete(k);
-    },
-  };
-  applyDesktopChromeAttributes({ active: true, isFullScreen: false }, mockRoot);
-  assert.equal(attrs.get("data-desktop-chrome"), MACOS_INSET_CHROME_ATTR);
-  assert.equal(attrs.get("data-desktop-fullscreen"), "false");
-
-  applyDesktopChromeAttributes({ active: true, isFullScreen: true }, mockRoot);
-  assert.equal(attrs.get("data-desktop-fullscreen"), "true");
-
-  applyDesktopChromeAttributes({ active: false, isFullScreen: false }, mockRoot);
-  assert.equal(attrs.has("data-desktop-chrome"), false);
-  assert.equal(attrs.has("data-desktop-fullscreen"), false);
-
-  // macOS Desktop bridge activates synchronously; Linux/Windows stay inactive
-  assert.deepEqual(
-    resolveInitialDesktopChrome({
-      win: { commonswarmDesktop: { getWindowChrome: async () => ({ ok: true }) } },
-      nav: { platform: "MacIntel" },
-      doc: null,
-    }),
-    { active: true, isFullScreen: false },
-  );
-  assert.deepEqual(
-    resolveDesktopChromeFromSnapshot({ platform: "linux", titleBarStyle: "default", isFullScreen: false }),
-    { active: false, isFullScreen: false },
-  );
+  assert.deepEqual(buttonPositions[buttonPositions.length - 1], { x: 16, y: 32 });
+  assert.ok(sentEvents.some((event) => event.channel === STOCK_FULLSCREEN_EVENT && event.data === false));
 });
 
 test("canonical Mac app icon (.icns), synced web/site icons, and scoped macOS chrome CSS match published homepage brand", () => {

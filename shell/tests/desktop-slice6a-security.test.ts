@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { build } from "esbuild";
+import { desktopOverlay } from "../apps/desktop/scripts/upstream-overlay.mjs";
+import { launchElectronDesktop } from "../apps/desktop/src/electron-entry.ts";
+import { gitBlobSha, loadMirrorManifest, localPathFor, verifyMirror } from "../scripts/upstream-mirror.mjs";
 import { DESKTOP_APP_ORIGIN, DESKTOP_IPC_CHANNELS } from "../apps/desktop/src/constants.ts";
 import { createDesktopMain, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
-import { exposeDesktopPreloadBridge } from "../apps/desktop/src/preload.ts";
+import { exposeDesktopPreloadBridge, type CommonSwarmDesktopBridge } from "../apps/desktop/src/preload.ts";
 import { ATTACHMENT_DOWNLOAD_CHANNEL } from "../apps/desktop/src/upstream-shims/download-channels.ts";
 import type { DownloadItemLike } from "../apps/desktop/src/window-security.ts";
 import { FILE_CONTENT_WARNING } from "../packages/contracts/src/index.ts";
@@ -121,6 +125,16 @@ test("Desktop bridges track the current shell and reject guests, subframes and f
   const payload = { fileId, versionN: 1, filename: "../unsafe/CON.txt" };
   await assert.rejects(() => save({ sender: {}, senderFrame: frame }, payload), { code: "untrusted_sender" });
   await assert.rejects(() => save({ sender: shell, senderFrame: frame }, { ...payload, url: "https://foreign.example" }), { code: "unknown_field" });
+  const command = app.host.connection.command;
+  app.host.connection.command = async () => {
+    throw Object.assign(new Error("ENOENT: /var/tmp/fixture-private/attachment"), { code: "ENOENT" });
+  };
+  await assert.rejects(() => save({ sender: shell, senderFrame: frame }, payload), {
+    code: "download_failed",
+    message: "Could not prepare the attachment download.",
+  });
+  assert.equal(downloadedUrl, null);
+  app.host.connection.command = command;
   assert.equal(await save({ sender: shell, senderFrame: frame }, payload), true);
   assert.ok(downloadedUrl);
   const url = downloadedUrl! as string;
@@ -164,4 +178,148 @@ test("runtime audit rejects a bundled denied dependency and destination", () => 
   assert.equal(result.ok, false);
   assert.ok(result.violations.some((line) => line.includes("forbidden_runtime_import")));
   assert.ok(result.violations.some((line) => line.includes("denied upstream service URL")));
+});
+
+test("Desktop overlay screens the raw source before it can rewrite a denied release URL", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "cs-desktop-overlay-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const manifest = loadMirrorManifest(join(import.meta.dirname, ".."));
+  const upstreamPath = "apps/desktop/src/ipc/channels.ts";
+  const upstreamUrl = "https://github.com/" + ["pingdotgg", ["t3", "code"].join(""), "releases"].join("/");
+  const allowedUrl = "https://github.com/yulanventures/commonswarm-app/releases";
+  const local = join(folder, localPathFor(manifest, upstreamPath));
+  const contents = (url: string) => Buffer.from(`export const releaseUrl = ${JSON.stringify(url)};\n`);
+  const clean = contents(allowedUrl);
+  const denied = contents(upstreamUrl);
+  mkdirSync(dirname(local), { recursive: true });
+  writeFileSync(local, clean);
+  writeFileSync(join(folder, "UPSTREAM_PIN.json"), JSON.stringify(manifest));
+  manifest.mirrored = { [upstreamPath]: gitBlobSha(clean) };
+  manifest.shimmed = {};
+  manifest.wrapped = {};
+  manifest.moduleShims = {};
+  manifest.brandRewrites = { [upstreamPath]: [{ from: upstreamUrl, to: allowedUrl }] };
+  writeFileSync(join(folder, "UPSTREAM_MIRROR.json"), JSON.stringify(manifest));
+
+  const overlay = desktopOverlay(folder);
+  const options = { bundle: true, write: false, format: "esm" as const, logLevel: "silent" as const, plugins: [overlay] };
+  assert.match((await build({ ...options, entryPoints: [local] })).outputFiles[0]!.text, /commonswarm-app/);
+  writeFileSync(local, denied);
+  await assert.rejects(build({ ...options, entryPoints: [local] }), /denied upstream service URL/);
+  writeFileSync(local, clean);
+
+  const deniedImport = ["@clerk", "electron"].join("/");
+  await assert.rejects(build({
+    ...options,
+    stdin: { contents: `import ${JSON.stringify(deniedImport)};`, resolveDir: folder },
+    external: [deniedImport],
+  }), /Denied Desktop dependency/);
+
+  const bucketD = "apps/desktop/src/preview/Manager.ts";
+  const forbidden = join(folder, localPathFor(manifest, bucketD));
+  mkdirSync(dirname(forbidden), { recursive: true });
+  writeFileSync(forbidden, clean);
+  manifest.mirrored[bucketD] = gitBlobSha(clean);
+  writeFileSync(join(folder, "UPSTREAM_MIRROR.json"), JSON.stringify(manifest));
+  assert.ok(verifyMirror(folder).problems.includes(`denied file in mirror manifest: ${bucketD}`));
+});
+
+test("Desktop default-session requests and startup configuration share the static destination deny policy", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "cs-desktop-destinations-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const anon = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.fixture";
+  const url = (...parts: string[]) => "https://" + parts.join(".");
+  const denied = [
+    url("relay", "t3", "codes"),
+    url("api", "t3", "tools"),
+    url("a", "clerk", "com"),
+    url("a", "clerk", "accounts", "dev"),
+    url("cdn", "gtx", "dev"),
+    url("a", "posthog", "com") + "./events",
+    "https://github.com/" + ["pingdotgg", ["t3", "code"].join(""), "releases"].join("/"),
+    "https://api.github.com/" + ["repos", "pingdotgg", ["t3", "code"].join(""), "releases"].join("/"),
+  ];
+  for (const destination of denied) {
+    const staticAudit = auditDesktopRuntimeFiles(new Set(["dist/electron-main.js"]), new Map([
+      ["dist/electron-main.js", `fetch(${JSON.stringify(destination)});`],
+    ]));
+    assert.ok(staticAudit.violations.some((line) => line.includes("denied upstream service URL")), destination);
+    await assert.rejects(launchElectronDesktop({
+      env: { PUBLIC_SUPABASE_ANON_KEY: anon, CS_DESKTOP_RELAY_URL: destination },
+      loadElectron: async () => { throw new Error("Reached Electron with a denied destination"); },
+    }), /Desktop configuration points to an unavailable service/);
+  }
+
+  type RequestFilter = (input: { url: string; method: string }, reply: (decision: { cancel: boolean }) => void) => void;
+  let filter: RequestFilter | undefined;
+  await launchElectronDesktop({
+    env: { PUBLIC_SUPABASE_ANON_KEY: anon, CS_DESKTOP_DISABLE_AUTO_UPDATE: "1" },
+    disableEmbeddedHost: true,
+    loadElectron: async () => ({
+      app: {
+        whenReady: async () => {},
+        setAsDefaultProtocolClient: () => true,
+        requestSingleInstanceLock: () => true,
+        getPath: () => folder,
+        on: () => {},
+        quit: () => {},
+      },
+      BrowserWindow: class {
+        webContents = { mainFrame: { url: DESKTOP_APP_ORIGIN }, on: () => {}, setWindowOpenHandler: () => {}, send: () => {} };
+        loadURL = async () => {};
+        focus = () => {};
+      },
+      ipcMain: { handle: () => {} },
+      protocol: { registerSchemesAsPrivileged: () => {}, handle: () => {} },
+      shell: { openExternal: async () => {} },
+      dialog: {},
+      safeStorage: { isEncryptionAvailable: () => true, encryptString: Buffer.from, decryptString: String },
+      session: { defaultSession: {
+        on: () => {},
+        clearStorageData: async () => {},
+        clearCache: async () => {},
+        webRequest: {
+          onBeforeRequest: (_options, listener) => { filter = listener; },
+          onHeadersReceived: () => {},
+        },
+      } },
+    }),
+  });
+  assert.ok(filter);
+  for (const destination of denied) {
+    let result;
+    filter({ url: destination, method: "GET" }, (decision) => { result = decision; });
+    assert.deepEqual(result, { cancel: true }, destination);
+  }
+  let result;
+  filter({ url: "https://api.commonswarm.com", method: "GET" }, (decision) => { result = decision; });
+  assert.deepEqual(result, { cancel: false });
+});
+
+test("Preload only invokes attachment saving during user activation", async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else Reflect.deleteProperty(globalThis, "navigator");
+  });
+  const activation = { isActive: false };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userActivation: activation } });
+  const calls: Array<[string, unknown]> = [];
+  let bridge: CommonSwarmDesktopBridge | undefined;
+  exposeDesktopPreloadBridge({
+    contextBridge: { exposeInMainWorld: (name, api) => {
+      if (name === "commonswarmDesktop") bridge = api as CommonSwarmDesktopBridge;
+    } },
+    ipcRenderer: {
+      invoke: async (name, input) => { calls.push([name, input]); return true; },
+      on: () => {},
+      removeListener: () => {},
+    },
+  });
+  const request = { fileId: "22222222-2222-4222-8222-222222222222", filename: "fixture.txt" };
+  assert.equal(await bridge!.saveAttachment(request), false);
+  assert.deepEqual(calls, []);
+  activation.isActive = true;
+  assert.equal(await bridge!.saveAttachment(request), true);
+  assert.deepEqual(calls, [[ATTACHMENT_DOWNLOAD_CHANNEL, request]]);
 });

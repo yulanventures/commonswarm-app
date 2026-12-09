@@ -23,7 +23,7 @@ import {
   useSidebar,
 } from "../kit/index.ts";
 import { SECTION_TITLES, type ShellActions } from "./actions.ts";
-import { useDesktopChrome } from "./desktop-chrome.ts";
+import { hasMacOSInset } from "./macos-inset.ts";
 import { NavColumn } from "./NavColumn.tsx";
 import { PhoneTabBar } from "./PhoneTabBar.tsx";
 import { WorkspaceRail } from "./WorkspaceRail.tsx";
@@ -174,7 +174,7 @@ function AppStageHeader(props: {
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
 export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, children }: AppShellProps) {
-  const desktopChrome = useDesktopChrome();
+  const macosInset = hasMacOSInset();
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
     const stored = readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_RESIZE);
@@ -216,7 +216,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
           collapsible="offcanvas"
           resizable={SIDEBAR_RESIZE}
         >
-          {desktopChrome.active ? (
+          {macosInset ? (
             <header
               data-slot="desktop-sidebar-header"
               className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-3"
@@ -241,7 +241,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
             />
             <NavColumn
               workspaceName={workspace?.name ?? "CommonSwarm"}
-              hideHeader={desktopChrome.active}
+              hideHeader={macosInset}
               section={state.section}
               channels={state.channels}
               conversations={state.conversations}
@@ -277,7 +277,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
             stageMeta={stageMeta}
             channelLead={channelLead}
             headerActions={headerActions}
-            macosInset={desktopChrome.active}
+            macosInset={macosInset}
           />
 
           <div className="relative flex min-h-0 min-w-0 flex-1">

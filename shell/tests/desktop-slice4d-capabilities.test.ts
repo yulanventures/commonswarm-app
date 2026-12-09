@@ -22,34 +22,11 @@ import {
   DESKTOP_APP_ORIGIN,
   DESKTOP_IPC_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
-import {
-  computePreparedServerRuntimeIdentity,
-  enableDesktopCompileCache,
-  resolveVersionedCompileCacheDir,
-  seedPreparedServerCompileCache,
-} from "../apps/desktop/src/compile-cache.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import {
-  DesktopDeviceManager,
-  DevicePanelSecurityError,
-  assertSafeDeviceOpenUrl,
-  assertValidSimulatorDeviceId,
-  parseAdbDevicesOutput,
-  parseSimctlDevicesJson,
-} from "../apps/desktop/src/device-panel.ts";
-import {
-  applyLinuxSecretStorageSwitch,
   normalizeLinuxPasswordStorePreference,
   resolveLinuxPasswordStoreSwitch,
-} from "../apps/desktop/src/linux-secret-storage.ts";
-import {
-  MACOS_PERMISSION_SETTINGS_URLS,
-  getDesktopPermissionsSnapshot,
-  isAllowedMacOsSettingsUrl,
-  openMacOsPermissionSettings,
-  parseMacOsPermissionKind,
-  requestDesktopPermission,
-} from "../apps/desktop/src/macos-permissions.ts";
+} from "../apps/desktop/upstream/src/linuxSecretStorage.ts";
 import {
   DesktopPreviewManager,
   PreviewSecurityError,
@@ -63,15 +40,13 @@ import {
   validatePreviewTargetUrl,
   verifyPreviewTargetWithDns,
   type PreviewGuestViewLike,
-} from "../apps/desktop/src/preview-panel.ts";
+} from "../apps/desktop/src/upstream-shims/preview/Manager.ts";
 import {
   DesktopPrefsStore,
   DesktopStorageSecurityError,
   assertSafeStorageStrong,
   type ElectronSafeStoragePort,
-} from "../apps/desktop/src/safe-storage.ts";
-import { fitDeviceFrame } from "../apps/web/upstream/src/components/device/deviceFrameLayout.ts";
-import { buildBundledEngineSpawnSpec } from "../../src/host/engine-adapter/embedded-launcher.js";
+} from "../apps/desktop/src/credential-vault.ts";
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -513,286 +488,7 @@ test("Slice 4d Preview guest isolation, redirect SSRF block, and automatic teard
   assert.equal(createdViews.length, 1, "A stale scope must never create a new guest.");
 });
 
-test("Slice 4d Device simulator panel enforces allowlisted argv, owner-initiated/broker gates, and teardown", async (t) => {
-  const root = makeTempDir("cs-slice4d-dev-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-
-  // Identifier & URL validation rejects flag injection and shell metacharacters
-  assert.throws(() => assertValidSimulatorDeviceId("--help"), DevicePanelSecurityError);
-  assert.throws(() => assertValidSimulatorDeviceId("-rf"), DevicePanelSecurityError);
-  assert.throws(() => assertValidSimulatorDeviceId("id;rm -rf /"), DevicePanelSecurityError);
-  assert.equal(assertValidSimulatorDeviceId("11111111-2222-3333-4444-555555555555"), "11111111-2222-3333-4444-555555555555");
-
-  assert.throws(() => assertSafeDeviceOpenUrl("file:///etc/passwd"), DevicePanelSecurityError);
-  assert.throws(() => assertSafeDeviceOpenUrl("https://example.com/?x=1;id"), DevicePanelSecurityError);
-  assert.equal(assertSafeDeviceOpenUrl("http://127.0.0.1:3000/app"), "http://127.0.0.1:3000/app");
-
-  // Direct remote_broker authority enforcement
-  let brokerAuthorized = false;
-  const manager = new DesktopDeviceManager({
-    dataDir: root,
-    platform: "darwin",
-    verifyLiveBrokerAuthority: async () => brokerAuthorized,
-    runner: async () => ({ stdout: '{"devices":{}}', stderr: "" }),
-  });
-  const scope = { loginId: "login-1", workspaceId: "ws-1", viewGeneration: 1 };
-  await assert.rejects(
-    () =>
-      manager.openDevice({
-        scope,
-        threadId: "thr-1",
-        deviceId: "SIM-1234",
-        platform: "ios",
-        initiator: "remote_broker",
-      }),
-    (err: unknown) => err instanceof DevicePanelSecurityError && err.code === "broker_authority_denied",
-  );
-  brokerAuthorized = true;
-  const remoteSession = await manager.openDevice({
-    scope,
-    threadId: "thr-1",
-    deviceId: "SIM-1234",
-    platform: "ios",
-    initiator: "remote_broker",
-  });
-  assert.equal(remoteSession.deviceId, "SIM-1234");
-  assert.equal(manager.teardownThread("thr-1"), 1);
-
-  // Full DesktopHost IPC integration with recorded allowlisted execFile args + PNG screenshot verification
-  const recordedCommands: Array<{ readonly binary: string; readonly args: readonly string[] }> = [];
-  const validPng = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    Buffer.from("fakepngpayload"),
-  ]);
-  const { host, mainFrame, signInAndSelectWorkspace } = makeSignedInDesktopHost({
-    dataDir: root,
-    platform: "darwin",
-    deviceCommandRunner: async (binary, args) => {
-      recordedCommands.push({ binary, args });
-      if (binary === "xcrun" && args[1] === "list") {
-        return {
-          stdout: JSON.stringify({
-            devices: {
-              "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
-                { udid: "SIM-IOS-01", name: "iPhone 16 Pro", state: "Shutdown", isAvailable: true },
-              ],
-            },
-          }),
-          stderr: "",
-        };
-      }
-      if (binary === "adb" && args[0] === "devices") {
-        return { stdout: "List of devices attached\nemulator-5554 device model:Pixel_8\n", stderr: "" };
-      }
-      if (binary === "xcrun" && args[1] === "io" && args[3] === "screenshot") {
-        const outFile = args[5]!;
-        writeFileSync(outFile, validPng);
-      }
-      return { stdout: "", stderr: "" };
-    },
-  });
-  t.after(() => host.destroy());
-
-  const ctx = await signInAndSelectWorkspace("ws-1");
-
-  // Missing userInitiated MUST be refused
-  const uninitiatedOpen = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.DEVICE_OPEN,
-    { senderFrame: mainFrame },
-    { context: ctx, threadId: "thr-dev-1", deviceId: "SIM-IOS-01", platform: "ios", userInitiated: false },
-  );
-  assert.equal(uninitiatedOpen.ok, false);
-
-  const listRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.DEVICE_LIST,
-    { senderFrame: mainFrame },
-    { context: ctx, threadId: "thr-dev-1" },
-  );
-  assert.equal(listRes.ok, true);
-  assert.equal((listRes.data as { devices: unknown[] }).devices.length, 2);
-
-  const openRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.DEVICE_OPEN,
-    { senderFrame: mainFrame },
-    { context: ctx, threadId: "thr-dev-1", deviceId: "SIM-IOS-01", platform: "ios", name: "iPhone 16 Pro", userInitiated: true },
-  );
-  assert.equal(openRes.ok, true);
-
-  const urlRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.DEVICE_OPEN_URL,
-    { senderFrame: mainFrame },
-    { context: ctx, threadId: "thr-dev-1", deviceId: "SIM-IOS-01", platform: "ios", url: "http://127.0.0.1:5173/", userInitiated: true },
-  );
-  assert.equal(urlRes.ok, true);
-
-  const shotRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.DEVICE_SCREENSHOT,
-    { senderFrame: mainFrame },
-    { context: ctx, threadId: "thr-dev-1", deviceId: "SIM-IOS-01", platform: "ios", userInitiated: true },
-  );
-  assert.equal(shotRes.ok, true);
-  assert.match((shotRes.data as { dataUrl: string }).dataUrl, /^data:image\/png;base64,/);
-
-  // Verify screenshot temp file was cleaned up
-  const shotCmd = recordedCommands.find((c) => c.binary === "xcrun" && c.args[3] === "screenshot");
-  assert.ok(shotCmd);
-  assert.equal(existsSync(shotCmd.args[5]!), false, "temporary screenshot file must be deleted after read");
-
-  // Workspace switch automatically tears down attached device sessions
-  await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.WORKSPACE_SET_ACTIVE,
-    { senderFrame: mainFrame },
-    { context: ctx, workspaceId: "ws-2" },
-  );
-  assert.equal(host.devicePanel.listAttachedSessions(ctx).length, 0);
-
-  // Mirrored upstream deviceFrameLayout aspect helper works cleanly
-  const dims = fitDeviceFrame(9 / 19.5, 400, 800, 16);
-  assert.ok(dims.width > 0 && dims.height > 0 && dims.width <= 384);
-  assert.equal(parseSimctlDevicesJson('{"devices":{}}').length, 0);
-  assert.equal(parseAdbDevicesOutput("List of devices attached\n").length, 0);
-});
-
-test("Slice 4d V8 compileCache & serverCompileCache stay under app-owned 0700 userData and refuse symlinks", (t) => {
-  const userData = makeTempDir("cs-slice4d-cache-");
-  const outsideDir = makeTempDir("cs-slice4d-outside-");
-  t.after(() => {
-    rmSync(userData, { recursive: true, force: true });
-    rmSync(outsideDir, { recursive: true, force: true });
-  });
-
-  // 1. Version-scoped 0700 directory inside app-owned userData (works under default macOS TMPDIR /var/folders -> /private/var)
-  let enabledDir: string | null = null;
-  const res1 = enableDesktopCompileCache({
-    userDataDir: userData,
-    appVersion: "0.3.10",
-    processKind: "main",
-    enableNodeCompileCache: (dir) => {
-      enabledDir = dir;
-    },
-  });
-  assert.equal(res1.enabled, true, res1.reason);
-  assert.ok(res1.directory && enabledDir === res1.directory);
-  const canonicalUserData = realpathSync(userData);
-  assert.equal(
-    res1.directory.startsWith(`${canonicalUserData}${sep}`),
-    true,
-    `Expected ${res1.directory} to reside inside canonical ${canonicalUserData}`,
-  );
-  assert.match(res1.directory, /compile-cache\/v-0\.3\.10-[a-f0-9]{16}\/main$/);
-  if (process.platform !== "win32") {
-    assert.equal(statSync(res1.directory).mode & 0o777, 0o700);
-  }
-
-  // 1b. Missing nested leaf under an un-canonicalized macOS ancestor resolves cleanly to canonical 0700 dir
-  const uncreatedLeaf = join(userData, "fresh-profile", "nested-userdata");
-  const nestedRes = enableDesktopCompileCache({
-    userDataDir: uncreatedLeaf,
-    appVersion: "0.3.10",
-    processKind: "main",
-    enableNodeCompileCache: () => {},
-  });
-  assert.equal(nestedRes.enabled, true, nestedRes.reason);
-  assert.ok(nestedRes.directory?.startsWith(`${canonicalUserData}${sep}`));
-
-  // 2. App version upgrade creates a fresh versioned directory and prunes the old version dir
-  const oldVersionParent = join(res1.directory, "..");
-  const res2 = enableDesktopCompileCache({
-    userDataDir: userData,
-    appVersion: "0.3.12",
-    processKind: "main",
-    enableNodeCompileCache: () => {},
-  });
-  assert.equal(res2.enabled, true, res2.reason);
-  assert.notEqual(res2.directory, res1.directory);
-  assert.equal(existsSync(oldVersionParent), false, "stale version compile-cache dir must be pruned on upgrade");
-
-  // 3. Symlink attacks at compile-cache OR at userDataDir leaf BOTH fail open cleanly (zero writes outside userData)
-  const symlinkUserData = makeTempDir("cs-slice4d-symlink-");
-  t.after(() => rmSync(symlinkUserData, { recursive: true, force: true }));
-  symlinkSync(outsideDir, join(symlinkUserData, "compile-cache"));
-  const symlinkRes = enableDesktopCompileCache({
-    userDataDir: symlinkUserData,
-    appVersion: "0.3.10",
-    processKind: "main",
-    enableNodeCompileCache: () => {
-      throw new Error("should not be called for symlinked cache dir");
-    },
-  });
-  assert.equal(symlinkRes.enabled, false);
-  assert.equal(symlinkRes.directory, null);
-
-  const symlinkLeafPath = join(userData, "symlinked-userdata-leaf");
-  symlinkSync(outsideDir, symlinkLeafPath);
-  const symlinkLeafRes = enableDesktopCompileCache({
-    userDataDir: symlinkLeafPath,
-    appVersion: "0.3.10",
-    processKind: "main",
-    enableNodeCompileCache: () => {
-      throw new Error("should not be called for symlinked userDataDir leaf");
-    },
-  });
-  assert.equal(symlinkLeafRes.enabled, false);
-  assert.equal(symlinkLeafRes.directory, null);
-
-  // 4. Prepared server compile-cache seeding validates manifest strictly and rejects path traversal
-  const resourcesDir = join(userData, "resources");
-  const preparedDir = join(resourcesDir, "server-compile-cache");
-  mkdirSync(preparedDir, { recursive: true });
-  writeFileSync(join(preparedDir, "deadbeef"), "bytecode", "utf8");
-  const runtime = computePreparedServerRuntimeIdentity();
-  writeFileSync(
-    join(preparedDir, "manifest.json"),
-    JSON.stringify({
-      format: 1,
-      runtime,
-      entries: [{ module: "app.asar/apps/server/dist/index.mjs", file: "deadbeef" }],
-    }),
-    "utf8",
-  );
-  const engineCacheDir = resolveVersionedCompileCacheDir({
-    userDataDir: userData,
-    appVersion: "0.3.12",
-    processKind: "engine",
-  });
-  assert.equal(
-    seedPreparedServerCompileCache({ preparedDir, activeDir: engineCacheDir, expectedRuntime: runtime }),
-    true,
-  );
-
-  // Tampered traversal manifest MUST fail closed
-  writeFileSync(
-    join(preparedDir, "manifest.json"),
-    JSON.stringify({
-      format: 1,
-      runtime,
-      entries: [{ module: "../../../etc/passwd", file: "deadbeef" }],
-    }),
-    "utf8",
-  );
-  assert.equal(
-    seedPreparedServerCompileCache({ preparedDir, activeDir: engineCacheDir, expectedRuntime: runtime }),
-    false,
-  );
-
-  // 5. buildBundledEngineSpawnSpec wires verified 0700 compileCacheDir into NODE_COMPILE_CACHE
-  const engineHome = join(userData, "engine-home");
-  const engineEntry = join(userData, "engine.mjs");
-  writeFileSync(engineEntry, "export {};\n", "utf8");
-  const spec = buildBundledEngineSpawnSpec({
-    nodeExecPath: process.execPath,
-    engineEntryPath: engineEntry,
-    engineHome,
-    userHome: join(userData, "user-home"),
-    port: 19_880,
-    readinessSecret: "r".repeat(64),
-    bootstrapSecret: "b".repeat(64),
-    compileCacheDir: engineCacheDir,
-  });
-  assert.equal(spec.env.NODE_COMPILE_CACHE, engineCacheDir);
-});
-
-test("Slice 4d macOS permissions UX & Linux secret storage parity preserve fail-closed vault invariants", async (t) => {
+test("Stock Linux secret storage preserves fail-closed vault invariants", async (t) => {
   const root = makeTempDir("cs-slice4d-perms-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -804,15 +500,6 @@ test("Slice 4d macOS permissions UX & Linux secret storage parity preserve fail-
   assert.equal(resolveLinuxPasswordStoreSwitch({ preference: "auto", env: { XDG_CURRENT_DESKTOP: "LXQt" } }), "gnome-libsecret");
   assert.equal(resolveLinuxPasswordStoreSwitch({ preference: "auto", env: { XDG_CURRENT_DESKTOP: "Hyprland" } }), "gnome-libsecret");
   assert.equal(resolveLinuxPasswordStoreSwitch({ preference: "kwallet6", env: { XDG_CURRENT_DESKTOP: "GNOME" } }), "kwallet6");
-
-  const switches: Array<[string, string | undefined]> = [];
-  applyLinuxSecretStorageSwitch({
-    platform: "linux",
-    env: { XDG_CURRENT_DESKTOP: "Hyprland" },
-    preference: "auto",
-    appendSwitch: (k, v) => switches.push([k, v]),
-  });
-  assert.deepEqual(switches, [["password-store", "gnome-libsecret"]]);
 
   // assertSafeStorageStrong STILL hard-rejects basic_text and unknown on Linux
   assert.throws(
@@ -835,73 +522,7 @@ test("Slice 4d macOS permissions UX & Linux secret storage parity preserve fail-
   assert.equal(prefs.write({ linuxPasswordStore: "basic_text" }).linuxPasswordStore, undefined);
   assert.throws(() => prefs.write({ accessToken: "secret" }), DesktopStorageSecurityError);
 
-  // macOS permissions: strictly mic / screen / folders ONLY (never FDA, Accessibility, Keychain, or browser profiles)
-  assert.equal(parseMacOsPermissionKind("microphone"), "microphone");
-  assert.equal(parseMacOsPermissionKind("screen"), "screen");
-  assert.equal(parseMacOsPermissionKind("folders"), "folders");
-  assert.equal(parseMacOsPermissionKind("full-disk-access"), null);
-  assert.equal(parseMacOsPermissionKind("accessibility"), null);
-  assert.equal(parseMacOsPermissionKind("keychain"), null);
-  assert.equal(isAllowedMacOsSettingsUrl(MACOS_PERMISSION_SETTINGS_URLS.microphone), true);
-  assert.equal(isAllowedMacOsSettingsUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"), false);
 
-  let micStatus = "not-determined";
-  const { host, mainFrame, openedUrls } = makeSignedInDesktopHost({
-    dataDir: root,
-    platform: "darwin",
-    systemPreferences: {
-      getMediaAccessStatus: (mediaType) => (mediaType === "microphone" ? micStatus : "denied"),
-      askForMediaAccess: async (mediaType) => {
-        if (mediaType === "microphone") {
-          micStatus = "granted";
-          return true;
-        }
-        return false;
-      },
-    },
-  });
-  t.after(() => host.destroy());
-
-  const statusRes = await host.handleIpc(DESKTOP_IPC_CHANNELS.PERMISSIONS_GET_STATUS, { senderFrame: mainFrame });
-  assert.equal(statusRes.ok, true);
-  assert.equal((statusRes.data as ReturnType<typeof getDesktopPermissionsSnapshot>).permissions.microphone.status, "not-determined");
-  assert.equal((statusRes.data as ReturnType<typeof getDesktopPermissionsSnapshot>).permissions.folders.status, "managed-by-picker");
-
-  const reqRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.PERMISSIONS_REQUEST,
-    { senderFrame: mainFrame },
-    { kind: "microphone" },
-  );
-  assert.equal(reqRes.ok, true);
-  assert.equal((reqRes.data as { granted: boolean }).granted, true);
-
-  const openSettingsRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.PERMISSIONS_OPEN_SETTINGS,
-    { senderFrame: mainFrame },
-    { kind: "screen" },
-  );
-  assert.equal(openSettingsRes.ok, true);
-  assert.equal(openedUrls.at(-1), MACOS_PERMISSION_SETTINGS_URLS.screen);
-
-  // Forbidden permission kind rejected over IPC
-  const badKindRes = await host.handleIpc(
-    DESKTOP_IPC_CHANNELS.PERMISSIONS_OPEN_SETTINGS,
-    { senderFrame: mainFrame },
-    { kind: "full-disk-access" },
-  );
-  assert.equal(badKindRes.ok, false);
-
-  // Direct helper on non-macOS returns cleanly without opening external URLs
-  const nonMacOpen = await openMacOsPermissionSettings({
-    kind: "microphone",
-    platform: "linux",
-    openExternal: () => {
-      throw new Error("should not open macOS Settings on Linux");
-    },
-  });
-  assert.equal(nonMacOpen.opened, false);
-  const directReq = await requestDesktopPermission({ kind: "folders", platform: "darwin" });
-  assert.equal(directReq.granted, false);
 });
 
 function findCachedElectronZip(): string | null {
@@ -1066,13 +687,13 @@ test("Slice 4d Preview connection-time enforcement blocks DNS rebinding, private
   }
   assert.ok(electronBin && existsSync(electronBin), "Electron binary must exist");
 
-  // Bundle the exact shell/apps/desktop/src/preview-panel.ts for real Electron main execution
+  // Bundle the exact shell/apps/desktop/src/upstream-shims/preview/Manager.ts for real Electron main execution
   const esbuildBin = join(import.meta.dirname, "../../node_modules/.bin/esbuild");
   const bundledPreviewPanel = join(electronWorkDir, "preview-panel.mjs");
   execFileSync(
     esbuildBin,
     [
-      join(import.meta.dirname, "../apps/desktop/src/preview-panel.ts"),
+      join(import.meta.dirname, "../apps/desktop/src/upstream-shims/preview/Manager.ts"),
       "--bundle",
       "--platform=node",
       "--format=esm",
@@ -1324,15 +945,8 @@ app.whenReady().then(async () => {
   );
 });
 
-test("Slice 4d Preview/Device/Permissions modules have zero forbidden Keychain/browser-profile reads or T3 strings", () => {
-  const newFiles = [
-    "apps/desktop/src/compile-cache.ts",
-    "apps/desktop/src/linux-secret-storage.ts",
-    "apps/desktop/src/macos-permissions.ts",
-    "apps/desktop/src/preview-panel.ts",
-    "apps/desktop/src/device-panel.ts",
-    "apps/web/src/settings/DesktopPermissionsSection.tsx",
-  ];
+test("Preview isolation excludes browser-profile and elevated permission access", () => {
+  const newFiles = ["apps/desktop/src/upstream-shims/preview/Manager.ts"];
   const shellRoot = join(import.meta.dirname, "..");
   for (const rel of newFiles) {
     const content = readFileSync(join(shellRoot, rel), "utf8");
