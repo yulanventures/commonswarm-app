@@ -13,6 +13,9 @@
  * - Sign-out and sign-out-all wipe credential slots, stop active loopback listeners,
  *   disconnect transport, and clear the Electron HTTP/storage cache partition.
  */
+import { DesktopChannelWake } from "./channel-wake.js";
+import { ChannelWakeMcp } from "./channel-wake-mcp.js";
+import { cloudTarget } from "../../../../src/cloud/config.js";
 import type { BrokerProviderUsageSnapshot } from "../../../../src/host/engine-adapter/provider-usage-types.js";
 import type { ProjectProviderEvent } from "../../../packages/contracts/src/project-providers.ts";
 import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "../../../../src/host/broker/desktop-provider-access.js";
@@ -99,6 +102,7 @@ import {
   parseHostGetStatusPayload,
   parseHostLaunchNativeAgentPayload,
   parseHostPairLocalPayload,
+  parseHostRenameLocalPayload,
   parseHostSetupLocalPayload,
   parseReadPayload,
   parseSessionClosePayload,
@@ -170,10 +174,11 @@ import {
   configureEmbeddedRuntimeLimit,
   defaultBrokerOwnerIpcPort,
   detectInstalledLocalProviders,
-  isGenericHostLabel,
   launchNativeLocalAgent,
   pairLocalHostControlKey,
+  isDeviceRevokedError,
   readDefaultComputerName,
+  renameEmbeddedLocalHost,
   resolveDistinctHostLabel,
   setupEmbeddedLocalHost,
   syncGenericEmbeddedHostLabelIfNeeded,
@@ -335,6 +340,7 @@ export interface DesktopHostOptions {
 }
 
 const DESKTOP_STORAGE_GRANT_PREFIX = "/storage/v1/desktop-grant/";
+const HOST_LABEL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_DESKTOP_STORAGE_GRANTS = 512;
 const DEFAULT_DOWNLOAD_GRANT_TTL_SEC = 600;
 const MIN_DOWNLOAD_GRANT_TTL_SEC = 60;
@@ -544,13 +550,18 @@ export class DesktopHost {
   private readonly relayAuthFetchFn: typeof fetch;
   private readonly relayAuthTimeoutMs: number;
   private readonly storageGrants = new Map<string, DesktopStorageGrant>();
-  private readonly genericHostLabelSyncAttemptedFor = new Set<string>();
+  /** Last label and removal check per login and device; repeats after `HOST_LABEL_SYNC_INTERVAL_MS`. */
+  private readonly genericHostLabelSyncAttemptedFor = new Map<string, number>();
+  /** Set only from an explicit server `device_revoked` answer for this Mac, scoped to one login. */
+  private localEnrollmentRevoked: { readonly loginId: string; readonly deviceId: string } | null = null;
   private readonly mcpSessionId: string;
   private providerSession?: {
     id: string; abort: AbortController; deviceId: string; deviceGeneration: number;
     projectId: string; keyId: string | null; root: string | null; pinned: PinnedAccountContext;
   };
   private readonly onProjectProviders: DesktopHostOptions["onProjectProviders"];
+  private readonly channelWake?: DesktopChannelWake;
+  private readonly channelWakeMcp?: ChannelWakeMcp;
   private readonly unsubAccounts: () => void;
   private readonly unsubEmbeddedHostStatus: (() => void) | null = null;
 
@@ -648,7 +659,7 @@ export class DesktopHost {
         if (!verified) return false;
         try {
           const resolved = await this.resolveAuthorizedThreadScope(threadId, verified);
-          return resolved.scope.workspaceId === activeWorkspaceId.trim().toLowerCase();
+          return resolved?.scope.workspaceId === activeWorkspaceId.trim().toLowerCase();
         } catch {
           return false;
         }
@@ -820,7 +831,14 @@ export class DesktopHost {
       },
       nowMs: options.now,
     });
+    if (this.embeddedHost?.getWakeStateDir) {
+      this.channelWake = new DesktopChannelWake(this.embeddedHost, this.accounts, this.connection,
+        cloudTarget(this.config.apiUrl, this.config.anonKey), this.confirmLocalHostAction);
+      this.channelWakeMcp = new ChannelWakeMcp(this.channelWake, this.embeddedHost,
+        owner => this.accounts.getAccounts().find(row => row.userId === owner)?.loginId);
+    }
     this.unsubAccounts = this.accounts.onChange(() => {
+      this.channelWake?.refresh();
       this.closeProviderSession();
       void this.fenceMcpGatewayOnContextChange().catch(() => {});
       this.onStateChanged?.(this.getAuthStateSnapshot());
@@ -830,6 +848,7 @@ export class DesktopHost {
     }
     if (this.embeddedHost && typeof this.embeddedHost.addStatusListener === "function") {
       this.unsubEmbeddedHostStatus = this.embeddedHost.addStatusListener((status) => {
+        this.channelWake?.refresh();
         if (status?.state === "error") {
           this.debugLog.record({
             level: "error",
@@ -1033,7 +1052,8 @@ export class DesktopHost {
           ...(providerSessionId ? { providerSessionId } : {}),
           ...(all ? { all: true } : {}),
         });
-        sendJson(200, { ok: true, revoked });
+        const wakeRevoked = this.channelWakeMcp?.revoke(threadId, providerSessionId, all) ?? 0;
+        sendJson(200, { ok: true, revoked: revoked + wakeRevoked });
         return;
       }
 
@@ -1047,15 +1067,20 @@ export class DesktopHost {
         return;
       }
       try {
+        const wake = await this.channelWakeMcp?.issue(threadId, providerSessionId);
+        if (wake) {
+          sendJson(200, { channelWakeOnly: true, endpoint: wake.endpoint, authorizationHeader: `Bearer ${wake.token}`, expiresAtMs: wake.expiresAtMs });
+          return;
+        }
         const pinned = this.accounts.pinContext();
-        if (!pinned || !pinned.workspaceId) {
-          sendJson(403, { error: "host_identity_unverified", message: "Active owner account and workspace required." });
+        if (!pinned) {
+          sendJson(403, { error: "host_identity_unverified", message: "Active owner account required." });
           return;
         }
         const issued = await this.issueScopedProviderMcpSession(pinned, threadId, {
           ...(providerSessionId ? { providerSessionId } : {}),
         });
-        sendJson(200, {
+        sendJson(200, issued === null ? { disposition: "owner_private" } : {
           endpoint: issued.endpoint,
           authorizationHeader: `Bearer ${issued.token}`,
           expiresAtMs: issued.expiresAtMs,
@@ -1194,7 +1219,7 @@ export class DesktopHost {
     readonly bindingEpoch: number;
     readonly socketPath: string;
     readonly ownerAuthToken: string | null;
-  }> {
+  } | null> {
     const normalizedThreadId = threadId.trim();
     if (!normalizedThreadId) {
       throw new DesktopIpcSecurityError("thread_binding_missing", "Provider threadId is required.");
@@ -1276,7 +1301,17 @@ export class DesktopHost {
     }
 
     const liveBinding = resolution.binding;
+    if (liveBinding && (resolution.private_thread !== undefined || resolution.error_code !== undefined)) {
+      throw new DesktopIpcSecurityError("thread_binding_ambiguous", "Broker returned conflicting thread authority.");
+    }
     if (!liveBinding) {
+      const privateThread = resolution.private_thread;
+      if (!memBinding && resolution.binding === null && resolution.error_code === undefined &&
+          privateThread?.engine_thread_id === normalizedThreadId &&
+          typeof privateThread.project_id === "string" && privateThread.project_id.trim() &&
+          typeof privateThread.canonical_root === "string" && privateThread.canonical_root.trim()) {
+        return null;
+      }
       const code = resolution.error_code ?? "thread_binding_missing";
       throw new DesktopIpcSecurityError(
         code,
@@ -1367,7 +1402,7 @@ export class DesktopHost {
     try {
       const live = await this.resolveAuthorizedThreadScope(session.threadId, verified);
       return (
-        live.scope.ownerUserId === session.scope.ownerUserId &&
+        live !== null && live.scope.ownerUserId === session.scope.ownerUserId &&
         live.scope.deviceId === session.scope.deviceId &&
         live.scope.deviceGeneration === session.scope.deviceGeneration &&
         live.scope.workspaceId === session.scope.workspaceId &&
@@ -1398,12 +1433,9 @@ export class DesktopHost {
     readonly bindingId: string;
     readonly bindingEpoch: number;
     readonly expiresAtMs: number;
-  }> {
+  } | null> {
     assertPinnedContextCurrent(pinned);
-    if (!pinned.workspaceId) {
-      throw new DesktopIpcSecurityError("invalid_payload", "Select a workspace before issuing provider MCP credentials.");
-    }
-    const activeWorkspaceId = pinned.workspaceId.trim().toLowerCase();
+    const activeWorkspaceId = pinned.workspaceId?.trim().toLowerCase();
     const before = this.resolveVerifiedHostIdentity(pinned.userId);
     if (!before) {
       throw new DesktopIpcSecurityError(
@@ -1413,6 +1445,14 @@ export class DesktopHost {
     }
     const beforeResolved = await this.resolveAuthorizedThreadScope(threadId, before);
     assertPinnedContextCurrent(pinned);
+    if (beforeResolved === null) {
+      const current = this.resolveVerifiedHostIdentity(pinned.userId);
+      if (!current || current.ownerUserId !== before.ownerUserId || current.deviceId !== before.deviceId ||
+          current.deviceGeneration !== before.deviceGeneration) {
+        throw new DesktopIpcSecurityError("host_identity_changed", "Local host identity changed during private thread verification.");
+      }
+      return null;
+    }
     if (beforeResolved.scope.workspaceId !== activeWorkspaceId) {
       throw new DesktopIpcSecurityError(
         "thread_workspace_mismatch",
@@ -1443,7 +1483,7 @@ export class DesktopHost {
     });
     assertPinnedContextCurrent(pinned);
     if (
-      afterResolved.scope.workspaceId !== beforeResolved.scope.workspaceId ||
+      !afterResolved || afterResolved.scope.workspaceId !== beforeResolved.scope.workspaceId ||
       afterResolved.scope.workspaceId !== activeWorkspaceId ||
       afterResolved.bindingId !== beforeResolved.bindingId ||
       afterResolved.bindingEpoch !== beforeResolved.bindingEpoch
@@ -1780,7 +1820,10 @@ export class DesktopHost {
 
   getLocalHostStatus(): DesktopLocalHostStatus {
     if (this.embeddedHost) {
-      return this.embeddedHost.getStatus();
+      const status = this.embeddedHost.getStatus();
+      return this.isLocalEnrollmentRevoked(status.deviceId)
+        ? Object.freeze({ ...status, enrollmentRevoked: true })
+        : status;
     }
     return Object.freeze({
       mode: "external",
@@ -1802,6 +1845,19 @@ export class DesktopHost {
       approvedControlKeyIds: Object.freeze([]),
       maxRuntimeMode: null,
     });
+  }
+
+  private isLocalEnrollmentRevoked(deviceId: string | null): boolean {
+    const revoked = this.localEnrollmentRevoked;
+    if (!revoked) return false;
+    const active = this.accounts.getActiveAccount();
+    if (!active || active.loginId !== revoked.loginId) return false;
+    return !deviceId || deviceId.toLowerCase() === revoked.deviceId;
+  }
+
+  private markLocalEnrollmentRevoked(loginId: string, deviceId: string): void {
+    this.localEnrollmentRevoked = { loginId, deviceId: deviceId.toLowerCase() };
+    this.onLocalHostStatusChanged?.(this.getLocalHostStatus());
   }
 
   /**
@@ -2393,30 +2449,33 @@ export class DesktopHost {
               : null;
             localLabel = resolveDistinctHostLabel({
               existingLabel: existingEnrollment?.label,
+              existingLabelSource: existingEnrollment?.label_source ?? null,
               computerName: readDefaultComputerName(),
             });
-            if (
-              this.embeddedHost &&
-              existingEnrollment &&
-              isGenericHostLabel(existingEnrollment.label) &&
-              !isGenericHostLabel(localLabel)
-            ) {
+            // Runs for every label source: a user label is kept, but the same check notices removal.
+            if (this.embeddedHost && existingEnrollment) {
               const syncKey = `${pinned.loginId}:${host.deviceId.toLowerCase()}`;
-              if (!this.genericHostLabelSyncAttemptedFor.has(syncKey)) {
-                this.genericHostLabelSyncAttemptedFor.add(syncKey);
+              const lastAttempt = this.genericHostLabelSyncAttemptedFor.get(syncKey);
+              const nowMs = this.nowMs();
+              if (lastAttempt === undefined || nowMs - lastAttempt >= HOST_LABEL_SYNC_INTERVAL_MS) {
+                this.genericHostLabelSyncAttemptedFor.set(syncKey, nowMs);
                 void syncGenericEmbeddedHostLabelIfNeeded({
                   stateDir: this.embeddedHost.stateDir,
                   userId: pinned.userId,
                   appVersion: this.appVersion,
                   transport: {
                     command: (commandReq) => this.connection.command(pinned, commandReq),
+                    read: (readReq) => this.connection.read(pinned, readReq),
                   },
                   assertCurrent: () => assertPinnedContextCurrent(pinned),
-                  resolveComputerName: () => localLabel!,
                   nowMs: this.nowMs,
+                }).then((result) => {
+                  if (result.revoked) {
+                    assertPinnedContextCurrent(pinned);
+                    this.markLocalEnrollmentRevoked(pinned.loginId, existingEnrollment.device_id);
+                  }
                 }).catch(() => {
-                  // Best-effort label upgrade; retry on a future login if cloud is offline.
-                  this.genericHostLabelSyncAttemptedFor.delete(syncKey);
+                  // Best effort; the next discover after the interval tries again.
                 });
               }
             }
@@ -2640,6 +2699,35 @@ export class DesktopHost {
           return { ok: true, data: { projectId: created.id, workspaceRoot: folder.root } };
         }
 
+        case DESKTOP_IPC_CHANNELS.HOST_RENAME_LOCAL: {
+          const req = parseHostRenameLocalPayload(rawPayload);
+          const pinned = assertAuthoritativeState(this.accounts, req.context);
+          if (!this.embeddedHost) {
+            throw new DesktopIpcSecurityError("local_host_unavailable", "Embedded host runtime is not configured.");
+          }
+          const stateDir = this.embeddedHost.stateDir;
+          try {
+            const renamed = await renameEmbeddedLocalHost({
+              stateDir,
+              userId: pinned.userId,
+              appVersion: this.appVersion,
+              label: req.label,
+              transport: { command: (input) => this.connection.command(pinned, input) },
+              assertCurrent: () => assertPinnedContextCurrent(pinned),
+              nowMs: this.nowMs,
+            });
+            assertPinnedContextCurrent(pinned);
+            return { ok: true, data: { label: renamed.label } };
+          } catch (error) {
+            if (isDeviceRevokedError(error)) {
+              assertPinnedContextCurrent(pinned);
+              const enrolled = readHostEnrollmentFile(resolveHostStatePaths(stateDir));
+              if (enrolled) this.markLocalEnrollmentRevoked(pinned.loginId, enrolled.device_id);
+            }
+            throw error;
+          }
+        }
+
         case DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL: {
           const req = parseHostSetupLocalPayload(rawPayload);
           const pinned = assertAuthoritativeState(this.accounts, req.context);
@@ -2647,11 +2735,17 @@ export class DesktopHost {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Embedded host runtime is not configured.");
           }
           const account = this.accounts.getActiveAccount();
-          const result = await setupEmbeddedLocalHost({
+          if (req.freshIdentity && !this.isLocalEnrollmentRevoked(null)) {
+            throw new DesktopIpcSecurityError("invalid_payload", "This Mac's host is not removed.", 409);
+          }
+          let result;
+          try {
+            result = await setupEmbeddedLocalHost({
             accountLabel: account?.email || account?.label,
             pairDesktop: true,
             confirmAction: this.confirmLocalHostAction,
             ...(req.label ? { label: req.label } : {}),
+            ...(req.freshIdentity ? { freshIdentity: true } : {}),
             userId: pinned.userId,
             apiUrl: this.config.apiUrl,
             embeddedHost: this.embeddedHost,
@@ -2661,8 +2755,19 @@ export class DesktopHost {
             },
             assertCurrent: () => assertPinnedContextCurrent(pinned),
             ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
-          });
+            });
+          } catch (error) {
+            if (isDeviceRevokedError(error)) {
+              assertPinnedContextCurrent(pinned);
+              const enrolled = readHostEnrollmentFile(resolveHostStatePaths(this.embeddedHost.stateDir));
+              if (enrolled) this.markLocalEnrollmentRevoked(pinned.loginId, enrolled.device_id);
+            }
+            throw error;
+          }
           assertPinnedContextCurrent(pinned);
+          if (this.localEnrollmentRevoked?.loginId === pinned.loginId) {
+            this.localEnrollmentRevoked = null;
+          }
           let key = this.installationKeys.getOrCreate(pinned.userId);
           const register = () => this.connection.command(pinned, {
             commandId: randomUUID(), workspaceId: "account", scope: "account",
@@ -4065,6 +4170,8 @@ export class DesktopHost {
     } else {
       await this.updater.destroy();
     }
+    this.channelWake?.stop();
+    await this.channelWakeMcp?.close();
     this.unsubAccounts();
     this.unsubEmbeddedHostStatus?.();
     this.authorizedThreadBindings.clear();

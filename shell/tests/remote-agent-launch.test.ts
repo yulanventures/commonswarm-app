@@ -447,6 +447,7 @@ for (const finishWithoutChannels of [true, false]) {
     const launches: LaunchHostThreadOptions[] = [];
     const channelIds = [crypto.randomUUID(), crypto.randomUUID()];
     const admissions: { id: string; commandId: string }[] = [];
+    let wakeAttempts = 0;
     let bound = 0;
     const hostPort: RemoteAgentLaunchHostPort = {
       async launchThread(opts) {
@@ -458,6 +459,12 @@ for (const finishWithoutChannels of [true, false]) {
         return { threadId: "updated", launchAuthToken: "f".repeat(64), launchAuthExpiresAt: null, cwd: "/repo",
           ack: { ok: true, commandId: opts.commandId!, ack: {} } };
       },
+      async confirmChannelWake(scope) {
+        assert.equal(scope.principalId, PRINCIPAL_A);
+        assert.equal(scope.workspaceId, WS_A);
+        if (!wakeAttempts++) throw new Error("host enrollment acknowledgement lost");
+        return { ok: true, commandId: "confirmed", ack: {} };
+      },
       async bindLaunchedThread(opts) {
         bound++;
         return { ok: true, commandId: opts.commandId!, ack: {} };
@@ -467,6 +474,11 @@ for (const finishWithoutChannels of [true, false]) {
       async command(_p, { commandId, command }) {
         if (command.kind === "create_agent_principal") return { principal_id: PRINCIPAL_A };
         if (command.kind === "bind_agent_thread") return { binding: { binding_id: command.binding_id, binding_epoch: 1 } };
+        if (command.kind === "reconcile_channel_wake_policy") {
+          assert.equal(command.action, "inspect");
+          assert.equal(command.principal_id, PRINCIPAL_A);
+          return { admitted: true };
+        }
         assert.equal(command.kind, "channel_member_add");
         admissions.push({ id: String(command.channel_id), commandId });
         if (admissions.length === 2) throw new Error("channel response lost");
@@ -483,8 +495,12 @@ for (const finishWithoutChannels of [true, false]) {
       ["codex", "updated-model", "full-access", "Hi"]);
     const pending = listRemoteAgentLaunchRecords(storage, { originHash: ORIGIN_HASH, userId: USER_A, deviceId: DEVICE_A });
     assert.equal(pending[0]!.stage, "adding_channels");
-    const result = await executeOrResumeRemoteAgentLaunch({ ...updated, resumeOperationId: pending[0]!.operationId,
-      finishWithoutRemainingChannels: finishWithoutChannels });
+    await assert.rejects(executeOrResumeRemoteAgentLaunch({ ...updated, resumeOperationId: pending[0]!.operationId,
+      finishWithoutRemainingChannels: finishWithoutChannels }), /acknowledgement lost/);
+    const [waiting] = listRemoteAgentLaunchRecords(storage, { originHash: ORIGIN_HASH, userId: USER_A, deviceId: DEVICE_A });
+    assert.equal(waiting?.stage, "enrolling_wake");
+    assert.equal(waiting?.bindingId, pending[0]!.bindingId);
+    const result = await executeOrResumeRemoteAgentLaunch({ ...updated, resumeOperationId: waiting!.operationId });
     assert.equal(result.principalId, PRINCIPAL_A);
     assert.equal(launches.length, 2);
     assert.equal(bound, 1);

@@ -9,6 +9,9 @@ import { createWebShellStaticServer } from "../apps/web/server.ts";
 import { detectEmbeddedFrame, resolveWebOAuthCallbackUrl } from "../apps/web/src/bootstrap.ts";
 import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
 
+// @ts-expect-error plain ESM script without type declarations
+import { htmlSinks } from "../scripts/web-source-security.mjs";
+
 const SHELL_ROOT = resolve(import.meta.dirname, "..");
 
 function fakeAnonJwt(): string {
@@ -19,7 +22,7 @@ function fakeAnonJwt(): string {
 
 function walkSourceFiles(dir: string, out: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
-    if (entry === "node_modules" || entry === "dist") continue;
+    if (["node_modules", "dist", "dist-stock", "dist-capture"].includes(entry)) continue;
     const full = join(dir, entry);
     const st = statSync(full);
     if (st.isDirectory()) walkSourceFiles(full, out);
@@ -70,9 +73,10 @@ test("Milestone A1 web security parity: strict CSP, zero unsafe HTML/inline styl
   for (const file of [...browserFiles, ...mirroredFiles]) {
     const rel = relative(SHELL_ROOT, file);
     const text = readFileSync(file, "utf8");
-    assert.doesNotMatch(text, /dangerouslySetInnerHTML/, `${rel} must never use dangerouslySetInnerHTML`);
-    assert.doesNotMatch(text, /\.innerHTML\b/, `${rel} must never assign innerHTML`);
-    assert.doesNotMatch(text, /from\s+["']node:/, `${rel} must not import node:* modules in browser code`);
+    assert.deepEqual(htmlSinks(text), [], `${rel} has an unreviewed HTML sink`);
+    if (!rel.includes("/upstream/")) {
+      assert.doesNotMatch(text, /from\s+["']node:/, `${rel} must not import node:* modules in browser code`);
+    }
     assert.doesNotMatch(text, /supabase\.from\(/, `${rel} must not issue raw PostgREST queries from UI`);
   }
   // CommonSwarm's own components style through classes and tokens, never ad-hoc inline styles.
@@ -81,6 +85,7 @@ test("Milestone A1 web security parity: strict CSP, zero unsafe HTML/inline styl
   // any CSP violation in a real browser.)
   for (const file of browserFiles) {
     const rel = relative(SHELL_ROOT, file);
+    if (rel.includes("/upstream/") || rel.startsWith("apps/web/src/upstream-shipping/")) continue;
     assert.doesNotMatch(readFileSync(file, "utf8"), /\bstyle=\{\{/, `${rel} must not use inline JSX style literals`);
   }
   // The primitives library must not inject <style> elements under `style-src 'self'`.

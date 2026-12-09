@@ -248,8 +248,9 @@ async function defaultPreExecutionAccessVerifier(input: {
   // When a delivery belongs to a specific channel, execute a live channel read check
   // before dispatching to Host Broker so mid-flight channel removal fails closed.
   if (typeof channelId === "string" && channelId.length > 0) {
+    const deliverySignalId = input.delivery.signal.reaction?.signal_id ?? input.delivery.signal.id;
     try {
-      await readAgentSignalPage(
+      const page = await readAgentSignalPage(
         input.target,
         {
           kind: "agent",
@@ -258,7 +259,7 @@ async function defaultPreExecutionAccessVerifier(input: {
         {
           workspaceId: input.seat.workspace_id,
           inbox: false,
-          channelId,
+          signalId: deliverySignalId,
           limit: 1,
         },
         {
@@ -266,7 +267,9 @@ async function defaultPreExecutionAccessVerifier(input: {
           ...(input.signal ? { signal: input.signal } : {}),
         },
       );
-      return { allowed: true };
+      return page.signals.some(row => row.id === deliverySignalId && row.channel_id === channelId)
+        ? { allowed: true }
+        : { allowed: false, reason: "channel_signal_unavailable" };
     } catch (error) {
       if (error instanceof SignalHttpError && (error.status === 403 || error.status === 404)) {
         return {
@@ -592,6 +595,14 @@ class SeatWakeWorker {
 
     let claimResult;
     try {
+      if (this.seat.channel_mentions_only) {
+        // A disconnected broker must not consume the cloud delivery retry budget.
+        await this.broker.call("verify_channel_wake_seat", {
+          binding_id: this.seat.binding_id, binding_epoch: this.seat.binding_epoch,
+          workspace_id: this.seat.workspace_id, principal_id: this.seat.principal_id,
+        });
+        if (!this.isLeaseActive(pollLeaseGen, controller.signal)) return 0;
+      }
       this.wakeHandle?.noteClaim(this.nowMs());
       claimResult = await this.deliveryClient.claimAgentInbox({
         workspaceId: this.seat.workspace_id,
@@ -600,6 +611,7 @@ class SeatWakeWorker {
         listenerInstanceId: this.listenerInstanceId,
         expectedPrincipalId: this.seat.principal_id,
         route: "listener",
+        ...(this.seat.channel_mentions_only ? { channelMentionsOnly: true } : {}),
       });
     } catch (error) {
       if (error instanceof DeliveryHttpError) {
@@ -651,6 +663,8 @@ class SeatWakeWorker {
   ): Promise<void> {
     const entries = this.journal.readEntries(this.seat.binding_id);
     for (const entry of entries) {
+      if (entry.binding_epoch !== this.seat.binding_epoch || entry.workspace_id !== this.seat.workspace_id ||
+          entry.principal_id !== this.seat.principal_id) continue;
       if (!this.isLeaseActive(expectedLeaseGen, expectedSignal)) return;
 
       if (entry.phase === "dispatched" || entry.phase === "terminal") {
@@ -807,6 +821,8 @@ class SeatWakeWorker {
     this.batchCounter += 1;
     const promptText = buildWakePrompt(this.seat, delivery, this.batchCounter);
     const wakeReq: WakeTurnRequest = {
+      signal_id: delivery.signal.id,
+      ...(delivery.signal.channel_id ? { channel_id: delivery.signal.channel_id } : {}),
       binding_id: this.seat.binding_id,
       binding_epoch: this.seat.binding_epoch,
       wake_id: wakeId,
@@ -833,7 +849,9 @@ class SeatWakeWorker {
       const code = extractBrokerErrorCode(error);
       const classification = classifyBrokerRefusal(code);
       this.lastError = error instanceof Error ? error.message : String(error);
-      if (classification.deterministic) {
+      const authorityPending = this.seat.channel_mentions_only &&
+        (code === "producer_ticket_expired" || code === "producer_ticket_missing" || code === "binding_not_authorized");
+      if (classification.deterministic && !authorityPending) {
         this.wakesRefusedPolicy += 1;
         const terminalEntry: WakeJournalEntry = {
           ...reservedEntry,
@@ -1043,6 +1061,7 @@ class SeatWakeWorker {
 export class HostWakeRouter {
   private readonly workers: SeatWakeWorker[] = [];
   private readonly workersByBinding = new Map<string, SeatWakeWorker>();
+  private readonly fencedEpochs = new Map<string, number>();
   private readonly drainedBindings = new Map<string, SeatDrainReceipt>();
   private readonly broker: BrokerBridgeTransport;
   private readonly journal: WakeRouterJournal;
@@ -1154,7 +1173,10 @@ export class HostWakeRouter {
     if (typeof this.broker.onEvent === "function") {
       this.unsubscribeBrokerEvents = this.broker.onEvent((event) => {
         if (event.lane === "control" && event.frame.type === "fence_binding") {
-          void this.stopSeatWithReceipt(event.frame.binding_id);
+          const key = event.frame.binding_id.toLowerCase();
+          const worker = this.workersByBinding.get(key);
+          if (worker) this.fencedEpochs.set(key, worker.seat.binding_epoch);
+          void this.stopSeatWithReceipt(key);
         }
       });
     }
@@ -1214,6 +1236,7 @@ export class HostWakeRouter {
     readonly retained: readonly string[];
     readonly drained: readonly SeatDrainReceipt[];
   }> {
+    nextSeats = nextSeats.filter(seat => seat.binding_epoch > (this.fencedEpochs.get(seat.binding_id.toLowerCase()) ?? 0));
     const nextByBinding = new Map<string, BridgeWakeSeatConfig>();
     for (const seat of nextSeats) {
       nextByBinding.set(seat.binding_id.toLowerCase(), seat);
@@ -1238,6 +1261,7 @@ export class HostWakeRouter {
         (desired.prompt_mode ?? "fixed_check") === (worker.seat.prompt_mode ?? "fixed_check") &&
         (desired.workspace_root ?? undefined) === (worker.seat.workspace_root ?? undefined) &&
         (desired.model ?? undefined) === (worker.seat.model ?? undefined) &&
+        Boolean(desired.channel_mentions_only) === Boolean(worker.seat.channel_mentions_only) &&
         Boolean(desired.take_over) === Boolean(worker.seat.take_over) &&
         worker.getStatus().state === "running";
       if (unchanged) {
@@ -1258,6 +1282,7 @@ export class HostWakeRouter {
     }
 
     const added: string[] = [];
+    const starting: Promise<void>[] = [];
     for (const seat of nextSeats) {
       const key = seat.binding_id.toLowerCase();
       if (this.workersByBinding.has(key)) continue;
@@ -1266,12 +1291,15 @@ export class HostWakeRouter {
       this.workersByBinding.set(key, worker);
       this.drainedBindings.delete(key);
       if (this.running) {
-        await worker.start();
+        starting.push(worker.start());
       }
       added.push(seat.binding_id);
     }
 
+    const results = await Promise.allSettled(starting);
     this.options.onStatusChanged?.();
+    const failure = results.find(result => result.status === "rejected");
+    if (failure && !this.allowPartialStart) throw failure.reason;
     return { added, removed, retained, drained };
   }
 

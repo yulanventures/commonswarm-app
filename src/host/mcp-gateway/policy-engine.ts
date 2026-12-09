@@ -92,6 +92,7 @@ export function sanitizeDiscoveredTool(input: {
   readonly description?: string;
   readonly inputSchema?: unknown;
   readonly sensitiveEffect?: boolean;
+  readonly directOnly?: boolean;
 }): McpDiscoveredTool {
   const toolName = (input.toolName ?? "").trim();
   if (!SAFE_TOOL_NAME_RE.test(toolName)) {
@@ -100,6 +101,7 @@ export function sanitizeDiscoveredTool(input: {
   const title = stripControlChars((input.title ?? toolName).trim()).slice(0, MAX_TOOL_TITLE_CHARS) || toolName;
   const description = stripControlChars((input.description ?? "").trim()).slice(0, MAX_TOOL_DESCRIPTION_CHARS);
   const sensitiveEffect = input.sensitiveEffect ?? true; // Default sensitive unless explicitly classified read-only
+  const directOnly = input.directOnly === true;
   const inputSchema = canonicalizeValue(input.inputSchema ?? {});
   const inputSchemaJson = JSON.stringify(inputSchema);
   const schemaRevision = computeToolSchemaRevision({
@@ -116,6 +118,7 @@ export function sanitizeDiscoveredTool(input: {
     inputSchemaJson,
     schemaRevision,
     sensitiveEffect,
+    ...(directOnly ? { directOnly: true } : {}),
     untrusted: true,
   });
 }
@@ -180,6 +183,7 @@ export class McpGatewayPolicyEngine {
       readonly description?: string;
       readonly inputSchema?: unknown;
       readonly sensitiveEffect?: boolean;
+      readonly directOnly?: boolean;
     }[],
   ): readonly McpDiscoveredTool[] {
     const map = new Map<string, McpDiscoveredTool>();

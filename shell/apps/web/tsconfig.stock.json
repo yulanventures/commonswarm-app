@@ -1,0 +1,35 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDirs": [
+      "./src/upstream-shims",
+      "./upstream/src",
+      "../../packages/upstream-orchestration/upstream",
+      "../../packages/upstream-orchestration/src/shims"
+    ],
+    "types": [
+      "vite/client",
+      "node"
+    ],
+    "noImplicitAny": true,
+    "lib": [
+      "ES2024",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "resolveJsonModule": true,
+    "typeRoots": [
+      "./node_modules/@types",
+      "./node_modules",
+      "../../../node_modules/@types"
+    ],
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true
+  },
+  "files": [
+    "src/upstream-shims/stock-entry.tsx",
+    "src/upstream-shims/stock-env.d.ts"
+  ],
+  "include": [],
+  "exclude": []
+}

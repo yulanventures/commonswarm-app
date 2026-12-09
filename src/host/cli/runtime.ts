@@ -55,6 +55,7 @@ import {
 import {
   type BridgeWakeSeatConfig,
   readBridgeWakeSeatsConfig,
+  writePrivateBridgeJsonSync,
 } from "../bridge/wake-journal.js";
 import { HostWakeRouter } from "../bridge/wake-router.js";
 import { type BrokerOutboundEvent, HostBroker, HostBrokerError } from "../broker/broker.js";
@@ -1140,6 +1141,7 @@ export async function syncHostJwksFile(options: SyncHostJwksFileOptions): Promis
 /* ---------------- Role 1: HostBrokerSupervisor (--role broker) ---------------- */
 
 export interface HostBrokerSupervisorOptions {
+  readonly verifiedCodexChannelWake?: boolean;
   readonly embeddedWorkspace?: string;
   readonly stateDir?: string;
   readonly apiUrl: string;
@@ -1535,6 +1537,7 @@ export class HostBrokerSupervisor {
     }
 
     const broker = new HostBroker({
+      verifiedCodexChannelWake: this.options.verifiedCodexChannelWake,
       embeddedWorkspace: this.options.embeddedWorkspace,
       stateDir: this.paths.stateDir,
       ownerUserId: this.ownerUserId,
@@ -1713,6 +1716,7 @@ export interface HostBridgeRunnerOptions {
   readonly wakeSeats?: readonly BridgeWakeSeatConfig[];
   readonly wakeStateDir?: string;
   readonly wakeHostLabel?: string;
+  readonly manageEmbeddedWakeSeats?: boolean;
   readonly fetcher?: typeof fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
   readonly allowInsecureLocalhostWsForTests?: boolean;
@@ -1865,14 +1869,12 @@ export class HostBridgeRunner {
       });
       await this.bridge.start();
 
-      const seats =
-        this.options.wakeSeats !== undefined
-          ? this.options.wakeSeats
-          : this.options.wakeSeatsFile
-            ? readBridgeWakeSeatsConfig(this.options.wakeSeatsFile)
-            : [];
-      if (seats.length > 0) {
-        await this.ensureWakeRouterWithSeats(seats);
+      if (this.options.manageEmbeddedWakeSeats) {
+        // Reconcile asynchronously so an offline seat cannot hold relay readiness open.
+        void this.reloadWakeSeats().catch(() => undefined);
+      } else {
+        const seats = this.readWakeSeats();
+        if (seats.length > 0) await this.ensureWakeRouterWithSeats(seats);
       }
 
       this.state = "running";
@@ -1891,6 +1893,14 @@ export class HostBridgeRunner {
       await this.stop().catch(() => undefined);
       throw error;
     }
+  }
+
+  private readWakeSeats(): readonly BridgeWakeSeatConfig[] {
+    if (this.options.wakeSeats) return this.options.wakeSeats;
+    if (!this.options.wakeSeatsFile) return [];
+    const embedded = this.options.manageEmbeddedWakeSeats === true;
+    const seats = readBridgeWakeSeatsConfig(this.options.wakeSeatsFile, embedded ? "embedded" : "strict");
+    return embedded ? seats.map(seat => ({ ...seat, channel_mentions_only: true, take_over: false })) : seats;
   }
 
   private async ensureWakeRouterWithSeats(seats: readonly BridgeWakeSeatConfig[]): Promise<void> {
@@ -1919,6 +1929,7 @@ export class HostBridgeRunner {
       },
       broker: this.bridgeTransport,
       seats,
+      allowPartialStart: this.options.manageEmbeddedWakeSeats,
       wakeStateDir,
       ...(this.options.wakeHostLabel ? { hostLabel: this.options.wakeHostLabel } : {}),
       fetcher: this.fetcher,
@@ -1937,15 +1948,11 @@ export class HostBridgeRunner {
   reloadWakeSeats(explicitSeats?: readonly BridgeWakeSeatConfig[]): Promise<PersistedBridgeRuntimeStatus> {
     const run = this.wakeReloadChain.then(async () => {
       try {
-        const nextSeats =
-          explicitSeats !== undefined
-            ? explicitSeats
-            : this.options.wakeSeatsFile
-              ? readBridgeWakeSeatsConfig(this.options.wakeSeatsFile)
-              : [];
+        if (this.state === "stopped") return this.getStatus();
+        const nextSeats = explicitSeats ?? this.readWakeSeats();
         if (this.wakeRouter) {
           await this.wakeRouter.reloadSeats(nextSeats);
-        } else if (nextSeats.length > 0) {
+        } else if (nextSeats.length > 0 || this.options.manageEmbeddedWakeSeats) {
           await this.ensureWakeRouterWithSeats(nextSeats);
         }
         this.lastWakeReloadAt = new Date(this.nowMs()).toISOString();
@@ -2007,7 +2014,8 @@ export class HostBridgeRunner {
   private persistStatus(): void {
     if (!this.bridgeStatusPath) return;
     try {
-      writeBridgeStatusFile(this.bridgeStatusPath, this.getStatus());
+      if (this.options.manageEmbeddedWakeSeats) writePrivateBridgeJsonSync(this.bridgeStatusPath, this.getStatus());
+      else writeBridgeStatusFile(this.bridgeStatusPath, this.getStatus());
     } catch {
       // Best-effort status file update; runtime continues safely.
     }
@@ -2022,6 +2030,8 @@ export class HostBridgeRunner {
       clearInterval(this.statusTimer);
       this.statusTimer = null;
     }
+    this.state = "stopped";
+    await this.wakeReloadChain;
     if (this.wakeRouter) {
       await this.wakeRouter.stop().catch(() => undefined);
       this.wakeRouter = null;

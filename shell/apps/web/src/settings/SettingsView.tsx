@@ -1,6 +1,6 @@
 import { LocalProviderVersions } from "../shell/RailUsagePopover.tsx";
 import { CheckIcon, CopyIcon, DownloadIcon } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   SHELL_OPEN_SOURCE_ATTRIBUTION,
   type ShellAccountRecord,
@@ -48,6 +48,7 @@ import { GitHubMark, GoogleMark } from "../shell/marks.tsx";
 import { useAppTheme } from "../theme/appearance.ts";
 import { copySanitizedDebugLog } from "../lib/debug-log.ts";
 import { ConnectorsSection, type ConnectorsSectionProps } from "./ConnectorsSection.tsx";
+import type { ConnectorFocusRequest, SettingsFocusSection } from "./connector-focus.ts";
 import { DesktopPermissionsSection } from "./DesktopPermissionsSection.tsx";
 import { HostPairingSection, type HostPairingControls } from "./HostPairingSection.tsx";
 
@@ -73,8 +74,12 @@ export interface SettingsViewProps {
   readonly accounts: readonly ShellAccountRecord[];
   readonly activeAccount: ShellAccountRecord | null;
   readonly workspaceSettings?: WorkspaceSettingsControls | null;
-  /** Optional focus target (e.g. `"workspace"` when opened from a workspace tile's context menu). */
-  readonly focusSection?: "workspace" | null;
+  /**
+   * Optional focus target: `"workspace"` when opened from a workspace tile's context menu,
+   * `"connectors"` when opened from an MCP failure, with the connector it names.
+   */
+  readonly focusSection?: SettingsFocusSection | null;
+  readonly focusConnector?: string | null;
   readonly focusNonce?: number;
   readonly onSwitchAccount?: (loginId: string) => Promise<void>;
   readonly onSignOutAccount?: (loginId: string) => Promise<void>;
@@ -100,6 +105,7 @@ export function SettingsView({
   activeAccount,
   workspaceSettings = null,
   focusSection = null,
+  focusConnector = null,
   focusNonce = 0,
   onSwitchAccount,
   onSignOutAccount,
@@ -187,6 +193,11 @@ export function SettingsView({
       workspaceSectionRef.current?.focus();
     }
   }, [focusSection, focusNonce, workspaceSettings]);
+
+  const connectorFocus = useMemo<ConnectorFocusRequest | null>(
+    () => (focusSection === "connectors" ? { connector: focusConnector, nonce: focusNonce } : null),
+    [focusSection, focusConnector, focusNonce],
+  );
 
   // Drop confirmation if the targeted account leaves the list.
   useEffect(() => {
@@ -843,7 +854,7 @@ export function SettingsView({
         ) : null}
 
         {hostPairing ? <HostPairingSection pairing={hostPairing} section="hosts" /> : null}
-        {connectors ? <ConnectorsSection {...connectors} /> : null}
+        {connectors ? <ConnectorsSection {...connectors} focus={connectorFocus} /> : null}
 
         <section data-slot="settings-section" aria-label="Version and updates">
           <div data-slot="settings-section-head">

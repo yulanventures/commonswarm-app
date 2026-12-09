@@ -1193,6 +1193,25 @@ function mapShellThreadStatus(rawStatus: unknown, hasPendingRequest: boolean): R
   return "ready";
 }
 
+function nonEmptyShellString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+/**
+ * The engine's reason for a thread's failed run, in the `{ code, message }` shape the thread
+ * view's banner reads. Null when the thread shell carries no reason.
+ */
+export function hostThreadRunError(
+  thread: Pick<HostThreadSummary, "lastError" | "lastErrorClass" | "lastErrorCode"> | null | undefined,
+): { readonly code: string; readonly message: string } | null {
+  const message = thread?.lastError ?? null;
+  if (!message) return null;
+  return Object.freeze({
+    code: thread?.lastErrorCode ?? thread?.lastErrorClass ?? "run_failed",
+    message,
+  });
+}
+
 function classifyHostThreadKind(
   threadRec: Record<string, unknown>,
   isInbox: boolean,
@@ -1377,6 +1396,9 @@ export function deriveHostProjectsAndThreads(
           rawThread.runtimeMode,
           rawThread.interactionMode,
         ),
+        lastError: nonEmptyShellString(rawThread.lastError),
+        lastErrorClass: nonEmptyShellString(rawThread.lastErrorClass),
+        lastErrorCode: nonEmptyShellString(rawThread.lastErrorCode),
       }),
     );
   }

@@ -15,7 +15,15 @@ import type {
   ThreadHandoffStage,
   ThreadHandoffTargetOptionLike,
 } from "../../../../packages/upstream-orchestration/src/index.ts";
-import { sanitizeDisplayText } from "./model.ts";
+import {
+  hostPairedFact,
+  resolveHostDevicePresence,
+  sanitizeDisplayText,
+  type HostDevicePresence,
+  type LocalHostRuntimePresence,
+} from "./model.ts";
+import type { HostBindingStatusInput } from "../../../../packages/runtime/src/index.ts";
+import { formatHostRowMeta, hostDisplayLabel, resolveHostDisplayLabels } from "./host-row-format.ts";
 
 export interface HandoffProjectChoice {
   readonly projectId: string;
@@ -29,6 +37,10 @@ export interface HandoffTargetHostOption extends ThreadHandoffTargetOptionLike {
   readonly label: string;
   readonly sasFingerprint: string | null;
   readonly online: boolean;
+  /** Shared host state (Connecting, Online, Offline, Not verified) from `resolveHostDevicePresence`. */
+  readonly presence: HostDevicePresence;
+  /** Non-secret row meta from the shared formatter (platform, added date, last seen). */
+  readonly meta: string;
   readonly pinned: boolean;
   readonly attested: boolean;
   readonly eligible: boolean;
@@ -43,6 +55,8 @@ export interface AgentHostLocation {
   readonly deviceGeneration: number;
   readonly label: string;
   readonly online: boolean;
+  /** Shared host state; the pill and sidebar render this instead of a two-state boolean. */
+  readonly presence: HostDevicePresence;
   readonly isLocalMac: boolean;
   readonly sasFingerprint: string | null;
   readonly bindingId: string;
@@ -97,6 +111,11 @@ export interface SelectHandoffTargetHostsInput {
   readonly sourceProjectTitle?: string | null;
   readonly sourceRepoName?: string | null;
   readonly requirePinnedIdentity?: boolean;
+  /** False until the host directory has loaded; every row reads Connecting until then. */
+  readonly directoryLoaded?: boolean;
+  /** True when rows are retained from an earlier directory answer; stale rows are never eligible. */
+  readonly directoryStale?: boolean;
+  readonly nowMs?: number;
 }
 
 function normalizeId(value: string | null | undefined): string {
@@ -191,6 +210,8 @@ export function selectHandoffTargetHosts(
   const requirePinned = input.requirePinnedIdentity ?? true;
   const pinnedMap = input.pinnedHostFingerprints ?? {};
   const shells = input.hostShellStatesByDeviceId ?? {};
+  const nowMs = input.nowMs ?? Date.now();
+  const displayLabels = resolveHostDisplayLabels(input.devices);
 
   const options: HandoffTargetHostOption[] = [];
   for (const device of input.devices) {
@@ -203,7 +224,15 @@ export function selectHandoffTargetHosts(
     const sasFingerprint = pinnedMap[deviceKey] ?? pinnedMap[device.deviceId] ?? null;
     const pinned = sasFingerprint !== null && sasFingerprint.trim().length > 0;
     const shell = shells[deviceKey] ?? shells[device.deviceId] ?? null;
-    const online = shell ? shell.hostOnline : Boolean(device.lastSeenAt);
+    const presence = resolveHostDevicePresence({
+      device,
+      nowMs,
+      shell,
+      loaded: input.directoryLoaded ?? true,
+      stale: input.directoryStale ?? false,
+      ...(requirePinned ? { verified: pinned } : {}),
+    });
+    const online = presence.kind === "online";
 
     let reason: string | null = null;
     let projectId: string | null = null;
@@ -213,7 +242,9 @@ export function selectHandoffTargetHosts(
     if (!attested) {
       reason = "Encryption key not attested";
     } else if (requirePinned && !pinned) {
-      reason = "Verify host fingerprint in Settings first";
+      reason = "Not verified";
+    } else if (presence.kind === "checking") {
+      reason = "Connecting";
     } else if (!online) {
       reason = "Host offline";
     } else if (shell && shell.projects.length > 0) {
@@ -231,9 +262,11 @@ export function selectHandoffTargetHosts(
       Object.freeze({
         deviceId: device.deviceId,
         deviceGeneration: device.deviceGeneration,
-        label: sanitizeDisplayText(device.label) || "Host",
+        label: hostDisplayLabel(device, displayLabels),
         sasFingerprint,
         online,
+        presence,
+        meta: formatHostRowMeta({ device, presence, nowMs }),
         pinned,
         attested,
         eligible,
@@ -272,11 +305,18 @@ export function resolveAgentHostLocation(input: {
   readonly bindings: readonly AgentThreadBindingDescriptor[];
   readonly devices: readonly HostDeviceDescriptor[];
   readonly pinnedHostFingerprints?: Readonly<Record<string, string>>;
+  /** Whether this client holds a registered key for remote hosts; `null` while unknown. */
+  readonly hasClientKey?: boolean | null;
   readonly hostShellStatesByDeviceId?: Readonly<Record<string, HostDeviceShellStoreState | null | undefined>>;
   readonly localHostDeviceId?: string | null;
   /** When true (only when caller verified principalId is in the active workspace roster), resolves shared-workspace bindings. */
   readonly allowSharedWorkspaceBindings?: boolean;
   readonly nowMs?: number;
+  /** False until the host directory (and, on Desktop, local status) has loaded. */
+  readonly directoryLoaded?: boolean;
+  readonly directoryStale?: boolean;
+  /** Local runtime readiness for this Mac's embedded host, when known. */
+  readonly localRuntime?: LocalHostRuntimePresence | null;
 }): AgentHostLocation | null {
   const viewer = normalizeId(input.viewerUserId);
   const principal = normalizeId(input.principalId);
@@ -318,22 +358,56 @@ export function resolveAgentHostLocation(input: {
     input.hostShellStatesByDeviceId?.[deviceKey] ??
     input.hostShellStatesByDeviceId?.[device.deviceId] ??
     null;
-  const online = shell ? shell.hostOnline : Boolean(device.lastSeenAt);
+  const localKey = normalizeId(input.localHostDeviceId);
+  const isLocalMac = Boolean(localKey && localKey === deviceKey);
+  const presenceInput = {
+    device,
+    nowMs: input.nowMs ?? Date.now(),
+    shell,
+    loaded: input.directoryLoaded ?? true,
+    stale: input.directoryStale ?? false,
+    isLocalHost: isLocalMac,
+    localRuntime: isLocalMac ? (input.localRuntime ?? null) : null,
+  };
+  // Reachability ignores pairing and verification; the shown presence surfaces both for remote hosts.
+  const reachability = resolveHostDevicePresence(presenceInput);
+  const online = reachability.reachable;
   const sasFingerprint =
     input.pinnedHostFingerprints?.[deviceKey] ??
     input.pinnedHostFingerprints?.[device.deviceId] ??
     null;
-  const localKey = normalizeId(input.localHostDeviceId);
+  const paired = isLocalMac ? undefined : hostPairedFact({ hasClientKey: input.hasClientKey ?? null, shell });
+  const verified = isLocalMac || input.pinnedHostFingerprints === undefined ? undefined : sasFingerprint !== null;
+  const presence =
+    paired === undefined && verified === undefined
+      ? reachability
+      : resolveHostDevicePresence({
+          ...presenceInput,
+          ...(paired !== undefined ? { paired } : {}),
+          ...(verified !== undefined ? { verified } : {}),
+        });
 
   return Object.freeze({
     deviceId: device.deviceId,
     deviceGeneration: device.deviceGeneration,
-    label: sanitizeDisplayText(device.label) || "Host",
+    label: hostDisplayLabel(device, resolveHostDisplayLabels(input.devices)),
     online,
-    isLocalMac: Boolean(localKey && localKey === deviceKey),
+    presence,
+    isLocalMac,
     sasFingerprint,
     bindingId: binding.bindingId,
     bindingEpoch: binding.bindingEpoch,
     ownedByViewer: true,
   });
+}
+
+/** A host-bound seat shows its host's presence, never the cloud wake key state. */
+export function hostBindingStatusOf(location: AgentHostLocation | null): HostBindingStatusInput | null {
+  if (!location) return null;
+  const { kind, detail } = location.presence;
+  return {
+    state: kind === "local_only" ? "online" : kind,
+    hostLabel: location.label,
+    lastSeenAgo: detail?.startsWith("last seen ") ? detail.slice("last seen ".length) : null,
+  };
 }

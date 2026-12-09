@@ -14,7 +14,7 @@ export interface AgentHostBadgeProps {
   readonly location: AgentHostLocation;
   readonly canMove?: boolean;
   readonly onMoveToAnotherComputer?: (() => void) | null;
-  readonly onOpenPairing?: (() => void) | null;
+  readonly onOpenPairing?: ((deviceId?: string) => void) | null;
   readonly compact?: boolean;
 }
 
@@ -33,6 +33,7 @@ export function AgentHostBadge({
   const showMoveAction = Boolean(location.ownedByViewer && canMove && onMoveToAnotherComputer);
   const showPairAction = Boolean(location.ownedByViewer && !canMove && onOpenPairing);
   const HostIcon = location.isLocalMac ? LaptopIcon : MonitorIcon;
+  const presence = location.presence;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -43,7 +44,8 @@ export function AgentHostBadge({
             data-slot="agent-host-pill"
             data-agent-host-device-id={location.deviceId}
             data-online={location.online ? "true" : "false"}
-            aria-label={`Running on ${location.label} (${location.online ? "online" : "offline"})`}
+            data-host-presence={presence.kind}
+            aria-label={`Running on ${location.label} (${presence.label})`}
             className={
               compact
                 ? "inline-flex max-w-44 min-w-0 cursor-pointer items-center gap-1.5 rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-xs text-ink-secondary transition-colors hover:bg-muted/70 hover:text-ink"
@@ -54,10 +56,13 @@ export function AgentHostBadge({
       >
         <span
           aria-hidden="true"
+          data-slot="agent-host-pill-dot"
           className={
-            location.online
+            presence.tone === "working"
               ? "size-1.5 shrink-0 rounded-full bg-working"
-              : "size-1.5 shrink-0 rounded-full bg-needs-you"
+              : presence.tone === "needs-you"
+                ? "size-1.5 shrink-0 rounded-full bg-needs-you"
+                : "size-1.5 shrink-0 rounded-full bg-muted-foreground"
           }
         />
         <HostIcon className="size-3 shrink-0 text-ink-muted" aria-hidden="true" />
@@ -87,15 +92,25 @@ export function AgentHostBadge({
                 ) : null}
               </div>
             </div>
-            <StatusPill tone={location.online ? "working" : "needs-you"}>
-              {location.online ? "Online" : "Offline"}
+            <StatusPill tone={presence.tone} data-host-presence={presence.kind}>
+              {presence.label}
             </StatusPill>
           </div>
 
-          {location.sasFingerprint ? (
-            <div className="rounded-md border border-border/60 bg-muted/30 px-2 py-1 font-mono text-[11px] text-ink-muted">
-              <MiddleTruncate value={location.sasFingerprint} />
-            </div>
+          {(presence.action === "pair" || presence.action === "verify") && onOpenPairing ? (
+            <Button
+              tone="primary"
+              size="xs"
+              type="button"
+              className="w-full justify-center"
+              data-agent-host-presence-action={presence.action}
+              onClick={() => {
+                setOpen(false);
+                onOpenPairing(location.deviceId);
+              }}
+            >
+              {presence.action === "pair" ? "Pair" : "Verify"}
+            </Button>
           ) : null}
 
           {showMoveAction ? (

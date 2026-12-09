@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fstatSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -22,7 +22,7 @@ import { AgentSessionManager } from "./session-manager.js";
 import { bindSessionProof } from "./session-proof.js";
 import { managedAckInput } from "./session-ack.js";
 import { parseSignalRecord, publicReplyThreadRoot, readAgentSignalDirectory, resolveSignalRecipient, signalAddressesAgent } from "./signals.js";
-import { assertProfileIdentity } from "./agent-check.js";
+import { assertProfileIdentity, checkChannelWakeSignal } from "./agent-check.js";
 import { boundProfileCommands } from "./agent-onboarding-contract.js";
 import { isReplyStatus, REPLY_STATUSES } from "./reply-status.js";
 import { ownerRelationLines } from "./owner-relation.js";
@@ -912,4 +912,19 @@ export async function serveAgentChannel(options: {
     } : b).catch(() => undefined);
     process.off("SIGTERM", stop); process.off("SIGINT", stop);
   }
+}
+
+/** The original mention determines the thread. The provider supplies only its answer. */
+export async function replyToChannelWake(input: Parameters<typeof checkChannelWakeSignal>[0], body: string) {
+  if (!body.trim() || body.length > SIGNAL_BODY_MAX) throw new Error("Invalid channel reply body.");
+  const signal = await checkChannelWakeSignal(input);
+  const commandId = "reply_" + createHash("sha256")
+    .update(JSON.stringify([input.workspaceId, input.principalId, signal.id])).digest("hex").slice(0, 32);
+  const result = await new ThinCommandClient(input.target, input.fetcher).sendSignal({
+    workspaceId: input.workspaceId, credential: input.credential, commandId,
+    command: { kind: "post_signal", signal_kind: "note", body, to_user_id: null, to_agent_principal_id: null,
+      in_reply_to: null, about: null, thread_root_id: signal.thread_root_id ?? signal.id },
+  });
+  if (result.response.status !== "accepted" || !result.response.signal?.id) throw new Error("The channel reply was not confirmed.");
+  return result.response.signal.id;
 }

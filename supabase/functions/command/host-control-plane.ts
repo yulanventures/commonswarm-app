@@ -56,6 +56,7 @@ export const HOST_CONTROL_PLANE_COMMAND_KINDS = [
   "register_owner_control_key",
   "revoke_owner_control_key",
   "bind_agent_thread",
+  "reconcile_channel_wake_policy",
   "move_agent_thread_binding",
   "unbind_agent_thread",
 ] as const;
@@ -896,6 +897,54 @@ export async function handleHostControlPlaneCommand(
         ignoredIdentity,
         insertAudit,
       );
+    case "reconcile_channel_wake_policy": {
+      const c = command!;
+      const ids = [c.binding_id, c.principal_id, c.workspace_id, c.device_id];
+      if (!ids.every(id => typeof id === "string" && UUID_RE.test(id)) ||
+          !isPositiveSafeInt(c.binding_epoch) || !isPositiveSafeInt(c.device_generation) ||
+          !["inspect", "commit"].includes(String(c.action)) ||
+          typeof c.engine_env_id !== "string" || typeof c.engine_project_id !== "string" ||
+          !(c.engine_thread_id === null || typeof c.engine_thread_id === "string") ||
+          (c.action === "commit" && !["workspace_untrusted", "owner_only"].includes(String(c.inbound_policy)))) {
+        return { status: 400, body: { error: "invalid_request" } };
+      }
+      const [bindingId, principalId, workspaceId, deviceId] = ids as [string, string, string, string];
+      const device = await verifyActiveHostDeviceOwned(tx, ownerUserId, deviceId, c.device_generation);
+      if (!device.ok) return { status: device.status, body: { error: device.error } };
+      const seat = await verifyActiveSeatAndWorkspaceOwned(tx, ownerUserId, principalId, workspaceId);
+      if (!seat.ok) return { status: 403, body: { error: seat.reason } };
+      const [placement] = await tx<{ inbound_policy: string; admitted: boolean }[]>`
+        SELECT b.inbound_policy, EXISTS (
+          SELECT 1 FROM swarm.channel_members AS m
+          JOIN swarm.channels AS ch USING (workspace_id, channel_id)
+          WHERE m.workspace_id = b.primary_workspace_id AND m.member_kind = 'agent'
+            AND m.agent_principal_id = b.principal_id AND ch.archived_at IS NULL
+            AND swarm.actor_can_access_channel(m.workspace_id, m.channel_id, 'agent', b.principal_id)
+        ) AS admitted
+        FROM swarm.agent_thread_bindings AS b
+        WHERE b.binding_id = ${bindingId}::uuid AND b.principal_id = ${principalId}::uuid
+          AND b.owner_user_id = ${ownerUserId}::uuid AND b.primary_workspace_id = ${workspaceId}::uuid
+          AND b.device_id = ${deviceId}::uuid AND b.device_generation = ${c.device_generation}::bigint
+          AND b.binding_epoch = ${c.binding_epoch}::bigint AND b.revoked_at IS NULL
+          AND b.engine_env_id = ${c.engine_env_id} AND b.engine_project_id = ${c.engine_project_id}
+          AND b.engine_thread_id IS NOT DISTINCT FROM ${c.engine_thread_id}::text
+        FOR UPDATE OF b
+      `;
+      if (!placement) return { status: 409, body: { error: "binding_changed" } };
+      let policy = placement.inbound_policy;
+      if (c.action === "commit") {
+        const desired = placement.admitted ? "workspace_untrusted" : "owner_only";
+        if (desired !== c.inbound_policy) return { status: 409, body: { error: "channel_admission_changed" } };
+        if (desired !== policy) {
+          await tx`SELECT set_config('swarm.channel_wake_binding', ${bindingId}, true)`;
+          await tx`UPDATE swarm.agent_thread_bindings SET inbound_policy = ${desired}
+                   WHERE binding_id = ${bindingId}::uuid`;
+          await insertAudit({ auth, commandKind: kind, workspaceId, outcome: "accepted", detail: ignoredIdentity });
+          policy = desired;
+        }
+      }
+      return { status: 200, body: { status: "accepted", ok: true, admitted: placement.admitted, inbound_policy: policy } };
+    }
     case "move_agent_thread_binding":
       return await handleMoveAgentThreadBinding(
         tx,

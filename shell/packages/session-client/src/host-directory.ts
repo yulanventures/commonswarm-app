@@ -121,6 +121,7 @@ export function parseHostDeviceRow(raw: unknown): HostDeviceDescriptor | null {
     secretBoxPubSig,
     controlKeyEpoch,
     lastSeenAt: readNullableString(raw.last_seen_at),
+    createdAt: readNullableString(raw.created_at),
     revokedAt: null,
     ...(capabilities ? { capabilities } : {}),
     ...(pqProtocolFloor !== undefined ? { pqProtocolFloor } : {}),
@@ -212,7 +213,17 @@ export type OwnerHostDirectoryFetchResult =
   | { readonly kind: "ok"; readonly directory: OwnerHostDirectory }
   | { readonly kind: "unauthenticated"; readonly status?: number; readonly message?: string }
   | { readonly kind: "unsupported"; readonly status?: number; readonly message?: string }
-  | { readonly kind: "transient_error"; readonly status?: number; readonly message: string }
+  | {
+      readonly kind: "transient_error";
+      readonly status?: number;
+      readonly message: string;
+      /**
+       * Verified local facts (for example the pinned local host found over its owner socket) gathered
+       * while the cloud directory was unreachable. Never authoritative: callers merge these onto
+       * retained rows and must not drop remote rows because they are absent here.
+       */
+      readonly localFacts?: OwnerHostDirectory;
+    }
   | { readonly kind: "stale_context" };
 
 export type OwnerDirectoryRpcName = "my_host_devices" | "my_agent_thread_bindings";

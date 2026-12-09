@@ -23,7 +23,6 @@
  *   only and NEVER executes or spawns arbitrary user binaries.
  */
 import { deriveDefaultRelayUrl, repairLegacyRelayUrl } from "./embedded-relay.js";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   accessSync,
@@ -41,7 +40,7 @@ import {
 import { homedir, hostname } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { RUNTIME_MODES, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
-import { generateHostDeviceIdentity } from "../../../../src/host/broker/crypto.js";
+import { generateHostDeviceIdentity, type HostDeviceIdentity } from "../../../../src/host/broker/crypto.js";
 import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
 import {
   BrokerPolicyError,
@@ -226,7 +225,7 @@ export interface BrokerOwnerIpcPort {
   ): Promise<BrokerLiveThreadBindingResolution>;
 }
 
-async function callAuthenticatedOwnerSocket<TResult>(
+export async function callAuthenticatedOwnerSocket<TResult>(
   socketPath: string,
   ownerAuthToken: string | null,
   method: string,
@@ -481,6 +480,7 @@ export type LocalHostConfirmationRequest =
       readonly clientKind: PairableClientKind;
       readonly clientKindAuthoritative: boolean;
     }
+  | { readonly kind: "enable_channel_wake"; readonly workspaceId: string; readonly principalId: string; readonly provider: string }
   | {
       readonly kind: "launch_native_agent";
       readonly userId: string;
@@ -568,6 +568,13 @@ export function formatLocalHostConfirmationDialog(
         confirmButtonLabel: "Approve on this Mac",
       });
     }
+    case "enable_channel_wake":
+      return {
+        title: "Allow channel mentions on this Mac?",
+        message: `Allow ${request.provider} to read and answer mentions for this agent?`,
+        detail: `Workspace: ${request.workspaceId}\nAgent: ${request.principalId}\nChannel turns run with approval required.`,
+        confirmButtonLabel: "Allow channel mentions",
+      };
     case "launch_native_agent":
       return Object.freeze({
         title: "Launch local agent",
@@ -828,6 +835,11 @@ export interface SetupEmbeddedLocalHostOptions {
   readonly label?: string;
   readonly accountLabel?: string;
   readonly pairDesktop?: boolean;
+  /**
+   * Set up again after removal. The server is asked first; only an explicit `device_revoked` for
+   * this device archives the old identity and enrolls a fresh one. `policy.json` is kept.
+   */
+  readonly freshIdentity?: boolean;
   readonly userId: string;
   readonly apiUrl: string;
   readonly defaultRelayUrl?: string | null;
@@ -850,87 +862,16 @@ export interface SetupEmbeddedLocalHostResult {
   readonly status: DesktopLocalHostStatus;
 }
 
-const GENERIC_HOST_LABELS = new Set([
-  "",
-  "this mac",
-  "local host",
-  "localhost",
-  "mac",
-  "mac.lan",
-  "mac.local",
-]);
+import {
+  classifyLegacyHostLabelSource,
+  isGenericHostLabel,
+  readDefaultComputerName,
+  sanitizeHostLabel,
+  type HostLabelSource,
+} from "../../../../src/host/cli/host-label.js";
 
-let cachedMacComputerName: string | null | undefined;
-
-/** Sanitize a host computer label: strip control chars, collapse whitespace, cap at 80 chars. */
-export function sanitizeHostLabel(
-  raw: string | null | undefined,
-  options?: { readonly stripDomainSuffix?: boolean },
-): string {
-  if (typeof raw !== "string") return "";
-  let cleaned = raw
-    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
-  if (options?.stripDomainSuffix) {
-    cleaned = cleaned.replace(/\.(?:local|lan|localdomain|home\.arpa)$/iu, "").trim();
-  }
-  return cleaned.slice(0, 80).trim();
-}
-
-export function isGenericHostLabel(label: string | null | undefined): boolean {
-  const normalized = sanitizeHostLabel(label, { stripDomainSuffix: true }).toLowerCase();
-  return GENERIC_HOST_LABELS.has(normalized);
-}
-
-function readSystemMacComputerName(): string | null {
-  if (cachedMacComputerName !== undefined) {
-    return cachedMacComputerName;
-  }
-  try {
-    const out = execFileSync("/usr/sbin/scutil", ["--get", "ComputerName"], {
-      encoding: "utf8",
-      timeout: 1_000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const sanitized = sanitizeHostLabel(out);
-    cachedMacComputerName = sanitized.length > 0 ? sanitized : null;
-  } catch {
-    cachedMacComputerName = null;
-  }
-  return cachedMacComputerName;
-}
-
-/**
- * Resolve a distinct, human-friendly default computer name (macOS ComputerName -> sanitized
- * hostname -> "This Mac" fallback) so two Macs on the same account do not collide.
- */
-export function readDefaultComputerName(options?: {
-  readonly platform?: NodeJS.Platform;
-  readonly readMacComputerName?: () => string | null;
-  readonly getHostname?: () => string;
-}): string {
-  const platform = options?.platform ?? process.platform;
-  if (platform === "darwin") {
-    const macName = sanitizeHostLabel(
-      options?.readMacComputerName ? options.readMacComputerName() : readSystemMacComputerName(),
-    );
-    if (macName && !isGenericHostLabel(macName)) {
-      return macName;
-    }
-  }
-  let rawHost = "";
-  try {
-    rawHost = options?.getHostname ? options.getHostname() : hostname();
-  } catch {
-    rawHost = "";
-  }
-  const hostLabel = sanitizeHostLabel(rawHost, { stripDomainSuffix: true });
-  if (hostLabel && !isGenericHostLabel(hostLabel)) {
-    return hostLabel;
-  }
-  return "This Mac";
-}
+export { classifyLegacyHostLabelSource, isGenericHostLabel, readDefaultComputerName, sanitizeHostLabel };
+export type { HostLabelSource };
 
 /**
  * Choose the host enrollment label: honor explicit custom labels and existing non-generic labels,
@@ -939,6 +880,8 @@ export function readDefaultComputerName(options?: {
 export function resolveDistinctHostLabel(input: {
   readonly requestedLabel?: string | null;
   readonly existingLabel?: string | null;
+  /** `auto` lets the current computer name replace the saved label; `user` keeps it. */
+  readonly existingLabelSource?: HostLabelSource | null;
   readonly computerName?: string | null;
   readonly hostName?: string | null;
 }): string {
@@ -947,7 +890,8 @@ export function resolveDistinctHostLabel(input: {
     return requested;
   }
   const existing = sanitizeHostLabel(input.existingLabel);
-  if (existing && !isGenericHostLabel(existing)) {
+  const computerFirst = input.existingLabelSource === "auto" && !isGenericHostLabel(input.computerName);
+  if (existing && !isGenericHostLabel(existing) && !computerFirst) {
     return existing;
   }
   const computer = sanitizeHostLabel(input.computerName);
@@ -965,20 +909,48 @@ export interface SyncGenericHostLabelOptions {
   readonly stateDir: string;
   readonly userId: string;
   readonly appVersion: string;
-  readonly transport: Pick<OnboardingCommandPort, "command">;
+  readonly transport: Pick<OnboardingCommandPort, "command"> & Partial<Pick<OnboardingCommandPort, "read">>;
   readonly assertCurrent: () => void;
   readonly resolveComputerName?: () => string;
+  readonly getHostname?: () => string;
   readonly nowMs?: () => number;
 }
 
+export interface SyncHostLabelResult {
+  readonly updated: boolean;
+  readonly label: string | null;
+  readonly labelSource?: HostLabelSource;
+  /** True only when the server explicitly refused this device with `device_revoked`. */
+  readonly revoked?: boolean;
+}
+
+/** True when a command failed because the server explicitly revoked this host device. */
+export function isDeviceRevokedError(err: unknown): boolean {
+  const rec = (err ?? {}) as { readonly code?: unknown; readonly serverCode?: unknown };
+  return rec.code === "device_revoked" || rec.serverCode === "device_revoked";
+}
+
+function readActiveOwnerDeviceRows(payload: Record<string, unknown>, userId: string): Record<string, unknown>[] {
+  const rows = Array.isArray(payload.devices) ? payload.devices : [];
+  return rows
+    .map(asRecord)
+    .filter((row): row is Record<string, unknown> => row !== null)
+    .filter((row) => !row.revoked_at && String(row.owner_user_id ?? "").toLowerCase() === userId.toLowerCase());
+}
+
 /**
- * Idempotently upgrades an existing local host enrollment whose label is a generic placeholder
- * ("This Mac" / "Local host") to this machine's distinct computer name in both cloud and local
- * `host_enrollment.json` without rotating `device_id`, `device_generation`, or identity/SAS pins.
+ * Keep the local host label truthful without rotating `device_id`, `device_generation`, or the
+ * identity key:
+ * - A label whose source is `auto` follows the macOS computer name; a `user` label never changes.
+ * - Enrollments saved before `label_source` existed are classified once (placeholder, equal to the
+ *   host name, or a duplicate of another active host of the same owner means auto) and the decision
+ *   is persisted to `host_enrollment.json`.
+ * - When the cloud directory no longer lists this device, one idempotent re-enroll asks the server
+ *   directly; only an explicit `device_revoked` answer is reported as `revoked`.
  */
 export async function syncGenericEmbeddedHostLabelIfNeeded(
   options: SyncGenericHostLabelOptions,
-): Promise<{ readonly updated: boolean; readonly label: string | null }> {
+): Promise<SyncHostLabelResult> {
   options.assertCurrent();
   const paths = ensureHostStateDir(options.stateDir);
   const existingEnrollment = readHostEnrollmentFile(paths);
@@ -992,38 +964,140 @@ export async function syncGenericEmbeddedHostLabelIfNeeded(
   if (existingEnrollment.device_id.toLowerCase() !== identity.deviceId.toLowerCase()) {
     return { updated: false, label: existingEnrollment.label };
   }
-  if (!isGenericHostLabel(existingEnrollment.label)) {
-    return { updated: false, label: existingEnrollment.label };
+
+  let otherActiveLabels: string[] = [];
+  let listedInCloud = true;
+  if (options.transport.read) {
+    const directory = await options.transport.read({ resource: "my_host_devices" });
+    options.assertCurrent();
+    const rows = readActiveOwnerDeviceRows(directory, options.userId);
+    const localId = identity.deviceId.toLowerCase();
+    listedInCloud = rows.some((row) => String(row.device_id ?? "").toLowerCase() === localId);
+    otherActiveLabels = rows
+      .filter((row) => String(row.device_id ?? "").toLowerCase() !== localId)
+      .map((row) => (typeof row.label === "string" ? row.label : ""))
+      .filter((label) => label.length > 0);
   }
-  const nextLabel = sanitizeHostLabel(
+
+  let hostName = "";
+  try {
+    hostName = options.getHostname ? options.getHostname() : hostname();
+  } catch {
+    hostName = "";
+  }
+  const labelSource: HostLabelSource =
+    existingEnrollment.label_source ??
+    classifyLegacyHostLabelSource({ label: existingEnrollment.label, hostName, otherActiveLabels });
+  const computerName = sanitizeHostLabel(
     options.resolveComputerName ? options.resolveComputerName() : readDefaultComputerName(),
   );
-  if (!nextLabel || isGenericHostLabel(nextLabel)) {
-    return { updated: false, label: existingEnrollment.label };
+  const nextLabel =
+    labelSource === "auto" && computerName && !isGenericHostLabel(computerName)
+      ? computerName
+      : existingEnrollment.label;
+  const labelChanges = nextLabel !== existingEnrollment.label;
+
+  if (!labelChanges && listedInCloud) {
+    if (existingEnrollment.label_source !== labelSource) {
+      writeHostEnrollmentFile(paths, { ...existingEnrollment, label_source: labelSource });
+    }
+    return { updated: false, label: existingEnrollment.label, labelSource };
   }
+
   options.assertCurrent();
-  await options.transport.command({
-    commandId: randomUUID(),
-    workspaceId: "account",
-    scope: "account",
-    command: {
-      kind: "enroll_host_device",
-      device_id: identity.deviceId,
-      label: nextLabel,
-      device_generation: identity.deviceGeneration,
-      identity_pubkey_ed25519: identity.identityPubEd25519,
-      secret_box_pubkey_x25519: identity.secretBoxPubX25519,
-      secret_box_pubkey_sig: identity.secretBoxPubSig,
-      engine_version: options.appVersion || existingEnrollment.engine_version,
-    },
-  });
+  try {
+    await options.transport.command({
+      commandId: randomUUID(),
+      workspaceId: "account",
+      scope: "account",
+      command: {
+        kind: "enroll_host_device",
+        device_id: identity.deviceId,
+        label: nextLabel,
+        device_generation: identity.deviceGeneration,
+        identity_pubkey_ed25519: identity.identityPubEd25519,
+        secret_box_pubkey_x25519: identity.secretBoxPubX25519,
+        secret_box_pubkey_sig: identity.secretBoxPubSig,
+        engine_version: options.appVersion || existingEnrollment.engine_version,
+      },
+    });
+  } catch (err) {
+    if (isDeviceRevokedError(err)) {
+      return { updated: false, label: existingEnrollment.label, labelSource, revoked: true };
+    }
+    throw err;
+  }
   options.assertCurrent();
   writeHostEnrollmentFile(paths, {
     ...existingEnrollment,
     label: nextLabel,
+    label_source: labelSource,
     updated_at: new Date((options.nowMs ?? (() => Date.now()))()).toISOString(),
   });
-  return { updated: true, label: nextLabel };
+  return { updated: labelChanges, label: nextLabel, labelSource };
+}
+
+export interface RenameEmbeddedLocalHostOptions {
+  readonly stateDir: string;
+  readonly userId: string;
+  readonly appVersion: string;
+  readonly label: string;
+  readonly transport: Pick<OnboardingCommandPort, "command">;
+  readonly assertCurrent: () => void;
+  readonly nowMs?: () => number;
+}
+
+/**
+ * Rename this Mac's host. Main supplies the identity; the caller supplies only the label. The label
+ * becomes `user` sourced, so it no longer follows the computer name.
+ */
+export async function renameEmbeddedLocalHost(
+  options: RenameEmbeddedLocalHostOptions,
+): Promise<{ readonly label: string }> {
+  options.assertCurrent();
+  const label = sanitizeHostLabel(options.label);
+  if (!label || isGenericHostLabel(label)) {
+    throw new LocalHostOnboardingError("invalid_label", "Enter a name for this Mac.");
+  }
+  const paths = ensureHostStateDir(options.stateDir);
+  const enrollment = readHostEnrollmentFile(paths);
+  const identity = readHostIdentityFile(paths);
+  if (!enrollment || !identity || enrollment.device_id.toLowerCase() !== identity.deviceId.toLowerCase()) {
+    throw new LocalHostOnboardingError("not_enrolled", "This Mac is not set up as a host.");
+  }
+  if (enrollment.owner_user_id.toLowerCase() !== options.userId.toLowerCase()) {
+    throw new LocalHostOnboardingError("account_mismatch", "This Mac's host belongs to a different account.");
+  }
+  try {
+    await options.transport.command({
+      commandId: randomUUID(),
+      workspaceId: "account",
+      scope: "account",
+      command: {
+        kind: "enroll_host_device",
+        device_id: identity.deviceId,
+        label,
+        device_generation: identity.deviceGeneration,
+        identity_pubkey_ed25519: identity.identityPubEd25519,
+        secret_box_pubkey_x25519: identity.secretBoxPubX25519,
+        secret_box_pubkey_sig: identity.secretBoxPubSig,
+        engine_version: options.appVersion || enrollment.engine_version,
+      },
+    });
+  } catch (err) {
+    if (isDeviceRevokedError(err)) {
+      throw new LocalHostOnboardingError("device_revoked", "This Mac was removed.");
+    }
+    throw err;
+  }
+  options.assertCurrent();
+  writeHostEnrollmentFile(paths, {
+    ...enrollment,
+    label,
+    label_source: "user",
+    updated_at: new Date((options.nowMs ?? (() => Date.now()))()).toISOString(),
+  });
+  return { label };
 }
 
 /**
@@ -1056,11 +1130,23 @@ export async function setupEmbeddedLocalHost(
   }
   const existingHostState = hasExistingHostIdentityOrEnrollment(paths);
   const pairingExisting = Boolean(existingEnrollment && options.pairDesktop);
+  const existingLabelSource: HostLabelSource | undefined = existingEnrollment
+    ? (existingEnrollment.label_source ??
+      classifyLegacyHostLabelSource({ label: existingEnrollment.label, hostName: safeHostname() }))
+    : undefined;
+  const requestedLabel = pairingExisting ? "" : sanitizeHostLabel(options.label);
+  const requestedByUser = Boolean(requestedLabel) && !isGenericHostLabel(requestedLabel);
   const label = resolveDistinctHostLabel({
     requestedLabel: pairingExisting ? undefined : options.label,
     existingLabel: existingEnrollment?.label,
+    existingLabelSource: existingLabelSource ?? null,
     computerName: readDefaultComputerName(),
   });
+  const labelSource: HostLabelSource =
+    requestedByUser ||
+    (existingLabelSource === "user" && label === sanitizeHostLabel(existingEnrollment?.label))
+      ? "user"
+      : "auto";
 
   // Existing hosts must keep their persisted policy.json (never synthesize defaults on missing policy).
   // Only an explicit fresh enrollment defaults a missing policy.json to Auto.
@@ -1138,10 +1224,47 @@ export async function setupEmbeddedLocalHost(
     identity = generateHostDeviceIdentity({ deviceGeneration: 1 });
     writeHostIdentityFile(paths, identity);
   }
+
+  const enrollIdentity = async (target: HostDeviceIdentity, enrollLabel: string) =>
+    options.transport.command({
+      commandId: randomUUID(),
+      workspaceId: "account",
+      scope: "account",
+      command: {
+        kind: "enroll_host_device",
+        device_id: target.deviceId,
+        label: enrollLabel,
+        device_generation: target.deviceGeneration,
+        identity_pubkey_ed25519: target.identityPubEd25519,
+        secret_box_pubkey_x25519: target.secretBoxPubX25519,
+        secret_box_pubkey_sig: target.secretBoxPubSig,
+        engine_version: initialStatus.appVersion,
+      },
+    });
+
+  // Set up again: ask the server about the current identity first (an idempotent re-enroll).
+  // Only an explicit `device_revoked` answer archives it and creates a fresh host identity.
+  let rotated = false;
+  let freshResponse: Record<string, unknown> | null = null;
+  if (options.freshIdentity && existingEnrollment) {
+    try {
+      freshResponse = await enrollIdentity(identity, label);
+    } catch (err) {
+      if (!isDeviceRevokedError(err)) throw err;
+      options.assertCurrent();
+      identity = await archiveRevokedHostIdentity(paths, options.embeddedHost, options.nowMs ?? Date.now);
+      rotated = true;
+      freshResponse = null;
+    }
+    options.assertCurrent();
+  }
+  const reuseExisting = pairingExisting && !rotated && freshResponse === null;
   const localFp = deriveHostIdentityFingerprints(identity.identityPubEd25519);
 
   let cloudDevice: Record<string, unknown> | null;
-  if (pairingExisting) {
+  if (freshResponse) {
+    cloudDevice = asRecord(freshResponse.device);
+  } else if (reuseExisting) {
     const directory = await options.transport.read({ resource: "my_host_devices" });
     options.assertCurrent();
     const id = identity.deviceId.toLowerCase();
@@ -1149,21 +1272,15 @@ export async function setupEmbeddedLocalHost(
       ? directory.devices.map(asRecord).find((row) => row?.device_id === id && !row.revoked_at) ?? null
       : null;
   } else {
-    const cloudResponse = await options.transport.command({
-      commandId: randomUUID(),
-      workspaceId: "account",
-      scope: "account",
-      command: {
-        kind: "enroll_host_device",
-        device_id: identity.deviceId,
-        label,
-        device_generation: identity.deviceGeneration,
-        identity_pubkey_ed25519: identity.identityPubEd25519,
-        secret_box_pubkey_x25519: identity.secretBoxPubX25519,
-        secret_box_pubkey_sig: identity.secretBoxPubSig,
-        engine_version: initialStatus.appVersion,
-      },
-    });
+    let cloudResponse: Record<string, unknown>;
+    try {
+      cloudResponse = await enrollIdentity(identity, label);
+    } catch (err) {
+      if (isDeviceRevokedError(err)) {
+        throw new LocalHostOnboardingError("device_revoked", "This Mac was removed.");
+      }
+      throw err;
+    }
     options.assertCurrent();
     cloudDevice = asRecord(cloudResponse.device);
   }
@@ -1173,7 +1290,7 @@ export async function setupEmbeddedLocalHost(
     typeof cloudDevice?.identity_pubkey_ed25519 === "string" ? cloudDevice.identity_pubkey_ed25519 : "";
   const cloudGeneration =
     typeof cloudDevice?.device_generation === "number" ? cloudDevice.device_generation : identity.deviceGeneration;
-  if (pairingExisting && (cloudDevice?.device_generation !== identity.deviceGeneration ||
+  if (reuseExisting && (cloudDevice?.device_generation !== identity.deviceGeneration ||
       existingEnrollment?.device_generation !== identity.deviceGeneration || existingEnrollment.device_id !== identity.deviceId)) {
     throw new LocalHostOnboardingError("device_generation_mismatch", "Local enrollment no longer matches this host generation.");
   }
@@ -1189,7 +1306,7 @@ export async function setupEmbeddedLocalHost(
     throw new LocalHostOnboardingError("identity_key_mismatch", "Cloud enrollment Ed25519 key does not match local host key.");
   }
 
-  if (!pairingExisting) {
+  if (!reuseExisting) {
     const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString();
     const relayUrl =
       (existingEnrollment && repairLegacyRelayUrl(options.apiUrl, existingEnrollment)) ??
@@ -1203,10 +1320,11 @@ export async function setupEmbeddedLocalHost(
       device_generation: cloudGeneration,
       owner_user_id: cloudOwnerUserId,
       label: cloudLabel,
+      label_source: labelSource,
       cloud_url: options.apiUrl,
       relay_url: relayUrl,
       engine_version: initialStatus.appVersion,
-      enrolled_at: existingEnrollment?.enrolled_at ?? nowIso,
+      enrolled_at: rotated ? nowIso : (existingEnrollment?.enrolled_at ?? nowIso),
       updated_at: nowIso,
     });
   }
@@ -1253,6 +1371,39 @@ export async function setupEmbeddedLocalHost(
     secretBoxPubSig: identity.secretBoxPubSig,
     status: startedStatus,
   });
+}
+
+function safeHostname(): string {
+  try {
+    return hostname();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Archive a revoked host identity beside the originals (`*.revoked-<time>`) and write a fresh one.
+ * Stops the embedded host first. `policy.json` and engine data stay in place.
+ */
+async function archiveRevokedHostIdentity(
+  paths: ReturnType<typeof ensureHostStateDir>,
+  embeddedHost: Pick<EmbeddedHostSupervisor, "stop">,
+  nowMs: () => number,
+): Promise<HostDeviceIdentity> {
+  await embeddedHost.stop();
+  const stamp = new Date(nowMs()).toISOString().replace(/[:.]/gu, "-");
+  for (const file of [
+    paths.identityPath,
+    paths.enrollmentPath,
+    paths.bindingsPath,
+    paths.trustedControlKeysPath,
+    paths.pendingReconciliationsPath,
+  ]) {
+    if (existsSync(file)) renameSync(file, `${file}.revoked-${stamp}`);
+  }
+  const identity = generateHostDeviceIdentity({ deviceGeneration: 1 });
+  writeHostIdentityFile(paths, identity);
+  return identity;
 }
 
 export interface PairLocalHostControlKeyOptions {

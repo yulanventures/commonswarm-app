@@ -493,14 +493,18 @@ export function parseSessionClosePayload(raw: unknown): {
 export interface ParsedHostSetupLocalPayload {
   readonly context: DesktopAuthoritativeClaim;
   readonly label?: string;
+  readonly freshIdentity?: true;
 }
 
 export function parseHostSetupLocalPayload(raw: unknown): ParsedHostSetupLocalPayload {
   const obj = assertStrictPayloadObject(
     raw,
-    new Set(["context", "label"]),
+    new Set(["context", "label", "freshIdentity"]),
     "host:setupLocal",
   );
+  if (obj.freshIdentity !== undefined && obj.freshIdentity !== true) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:setupLocal freshIdentity must be true when present.");
+  }
   const context = parseAuthoritativeClaim(obj.context);
   let label: string | undefined;
   if (obj.label !== undefined) {
@@ -509,7 +513,22 @@ export function parseHostSetupLocalPayload(raw: unknown): ParsedHostSetupLocalPa
     }
     label = obj.label.trim();
   }
-  return { context, ...(label ? { label } : {}) };
+  return { context, ...(label ? { label } : {}), ...(obj.freshIdentity === true ? { freshIdentity: true as const } : {}) };
+}
+
+export interface ParsedHostRenameLocalPayload {
+  readonly context: DesktopAuthoritativeClaim;
+  readonly label: string;
+}
+
+/** `host:renameLocal` carries only the new label; main supplies this Mac's identity. */
+export function parseHostRenameLocalPayload(raw: unknown): ParsedHostRenameLocalPayload {
+  const obj = assertStrictPayloadObject(raw, new Set(["context", "label"]), "host:renameLocal");
+  const context = parseAuthoritativeClaim(obj.context);
+  if (typeof obj.label !== "string" || obj.label.trim().length === 0 || obj.label.trim().length > 80) {
+    throw new DesktopIpcSecurityError("invalid_payload", "host:renameLocal label must be 1 to 80 characters.");
+  }
+  return { context, label: obj.label.trim() };
 }
 
 export type ParsedHostPairClientKind = "web" | "desktop" | "mobile" | "cli";

@@ -18,6 +18,7 @@ import {
   type AgentClock,
   type AgentGroup,
   type AgentStatusIndicator,
+  type HostBindingStatusInput,
   type WorkspaceOverview,
 } from "../../../../packages/runtime/src/index.ts";
 import {
@@ -35,6 +36,7 @@ import {
   type DiffHunk,
   type DmImageMime,
   type HostDeviceDescriptor,
+  type HostDeviceShellStoreState,
   type HostProjectSummary,
   type HostScheduledTask,
   type HostThreadKind,
@@ -47,6 +49,7 @@ import {
   type OwnerWaitingMirrorSource,
   type RuntimeMode,
   type ToolActivity,
+  type TurnItem,
   type WorkspaceStatusBeaconStore,
 } from "../../../../packages/session-client/src/index.ts";
 import {
@@ -1127,7 +1130,7 @@ export function buildNextModelSelection(
 
 /* ---------------- Multi-Host Device Grouping (`AgentsView`) ---------------- */
 
-export const HOST_ONLINE_MAX_AGE_MS = 90_000;
+export const HOST_ONLINE_MAX_AGE_MS = 150_000;
 
 export function isHostDeviceOnline(
   device: HostDeviceDescriptor,
@@ -1149,7 +1152,17 @@ export interface LocalHostRuntimePresence {
   readonly relayReady: boolean;
 }
 
-export type HostDevicePresenceKind = "online" | "local_only" | "starting" | "offline";
+export type HostDevicePresenceKind =
+  | "checking"
+  | "online"
+  | "local_only"
+  | "starting"
+  | "offline"
+  | "not_paired"
+  | "not_verified";
+
+/** One-click recovery offered beside a host state word. */
+export type HostDevicePresenceAction = "pair" | "verify" | "reconnect" | null;
 
 export interface HostDevicePresence {
   readonly kind: HostDevicePresenceKind;
@@ -1161,11 +1174,81 @@ export interface HostDevicePresence {
   readonly tone: "working" | "needs-you" | "idle";
   /** Optional concise distinction when local runtime and remote relay diverge. */
   readonly detail: string | null;
+  /** The one action that recovers this state, when one exists. */
+  readonly action?: HostDevicePresenceAction;
+}
+
+/** A connect attempt that has not answered within this window reads as Offline, never Connecting forever. */
+export const HOST_CONNECTING_MAX_MS = 20_000;
+
+/** Minimal host shell facts the presence resolver needs (structurally matches `HostDeviceShellStoreState`). */
+export interface HostShellPresenceInput {
+  readonly mode: "connecting" | "live_owner" | "offline_bound" | "async_fallback";
+  readonly hostOnline: boolean;
+  readonly lastError: { readonly code: string; readonly message: string } | null;
+  readonly connectingSinceMs?: number | null;
+}
+
+function presence(
+  kind: HostDevicePresenceKind,
+  label: string,
+  tone: HostDevicePresence["tone"],
+  reachable: boolean,
+  detail: string | null = null,
+  action: HostDevicePresenceAction = null,
+): HostDevicePresence {
+  return Object.freeze({ kind, reachable, label, tone, detail, action });
+}
+
+/** Compact relative age such as `just now`, `5 min ago`, `2 h ago`, `6 d ago`. */
+export function formatAgoShort(iso: string | null | undefined, nowMs: number): string | null {
+  if (!iso) return null;
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at) || !Number.isFinite(nowMs)) return null;
+  const sec = Math.max(0, Math.round((nowMs - at) / 1000));
+  if (sec < 60) return "just now";
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min} min ago`;
+  const hours = Math.round(min / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} d ago`;
+}
+
+function offlinePresence(device: HostDeviceDescriptor, nowMs: number): HostDevicePresence {
+  const ago = formatAgoShort(device.lastSeenAt, nowMs);
+  return presence("offline", "Offline", "idle", false, ago ? `last seen ${ago}` : null);
+}
+
+const UNPAIRED_HOST_ERROR_CODES: ReadonlySet<string> = new Set([
+  "untrusted_control_key",
+  "untrusted_pq_control_key",
+  "control_key_revoked",
+  "control_key_cloud_revoked",
+  "owner_auth_required",
+]);
+
+/**
+ * `false` only on a real fact: this client has no registered key for remote hosts, or the host
+ * shell reported an unapproved key. `undefined` when unknown, so presence falls back to the shell.
+ */
+export function hostPairedFact(input: {
+  readonly hasClientKey?: boolean | null;
+  readonly shell?: Pick<HostShellPresenceInput, "lastError"> | null;
+}): boolean | undefined {
+  if (input.hasClientKey === false) return false;
+  const code = input.shell?.lastError?.code;
+  if (code && UNPAIRED_HOST_ERROR_CODES.has(code)) return false;
+  return undefined;
 }
 
 /**
- * Single source of truth for host connectivity status across Agents and Settings so
- * This Mac never displays bare "Online" on one screen and "Offline" on another.
+ * Single source of truth for host connectivity status across Agents, Settings, the Move dialog,
+ * the header pill and the sidebar.
+ *
+ * Every host starts at `checking` (Connecting) until the directory and local status have loaded
+ * and its shell has answered. `offline` is returned only on a definite answer (`offline_bound`,
+ * a lapsed connect, or no shell and no recent cloud sighting). Optional `paired` / `verified`
+ * inputs surface `not_paired` (Pair) and `not_verified` (Verify) for remote hosts.
  */
 export function resolveHostDevicePresence(params: {
   readonly device: HostDeviceDescriptor;
@@ -1173,73 +1256,66 @@ export function resolveHostDevicePresence(params: {
   readonly hasLiveAgentBeacon?: boolean;
   readonly isLocalHost?: boolean;
   readonly localRuntime?: LocalHostRuntimePresence | null;
+  /** Host shell snapshot for this device; `undefined` means the caller does not track shells. */
+  readonly shell?: HostShellPresenceInput | null;
+  /** False until the host directory (and local status, on Desktop) has loaded. */
+  readonly loaded?: boolean;
+  /** True when the last directory refresh failed and this row is retained from an earlier answer. */
+  readonly stale?: boolean;
+  /** False when this client has no control key to sign host commands. */
+  readonly paired?: boolean;
+  /** False when this client has not verified (pinned) the host identity. */
+  readonly verified?: boolean;
 }): HostDevicePresence {
-  const { device, nowMs, hasLiveAgentBeacon = false, isLocalHost = false, localRuntime = null } = params;
-  if (device.revokedAt) {
-    return Object.freeze({
-      kind: "offline",
-      reachable: false,
-      label: "Offline",
-      tone: "idle",
-      detail: null,
-    });
-  }
-  const cloudOnline = isHostDeviceOnline(device, nowMs, hasLiveAgentBeacon);
+  const {
+    device,
+    nowMs,
+    hasLiveAgentBeacon = false,
+    isLocalHost = false,
+    localRuntime = null,
+    shell,
+    loaded = true,
+    stale = false,
+    paired,
+    verified,
+  } = params;
+  if (device.revokedAt) return offlinePresence(device, nowMs);
+  const cloudOnline = !stale && isHostDeviceOnline(device, nowMs, hasLiveAgentBeacon);
   if (isLocalHost && localRuntime) {
     if (localRuntime.state === "starting") {
-      return Object.freeze({
-        kind: "starting",
-        reachable: false,
-        label: "Starting...",
-        tone: "needs-you",
-        detail: null,
-      });
+      return presence("starting", "Starting...", "needs-you", false);
     }
     const localReady =
       localRuntime.state === "running" && localRuntime.brokerReady && localRuntime.engineReady;
     if (localReady) {
       const remoteReady = localRuntime.relayReady || cloudOnline;
-      if (remoteReady) {
-        return Object.freeze({
-          kind: "online",
-          reachable: true,
-          label: "Online",
-          tone: "working",
-          detail: null,
-        });
-      }
-      return Object.freeze({
-        kind: "local_only",
-        reachable: true,
-        label: "Online on this Mac",
-        tone: "working",
-        detail: "Remote relay disconnected",
-      });
+      if (remoteReady) return presence("online", "Online", "working", true);
+      return presence("local_only", "Online on this Mac", "working", true, "Remote relay disconnected", "reconnect");
     }
-    return Object.freeze({
-      kind: "offline",
-      reachable: false,
-      label: "Offline",
-      tone: "idle",
-      detail: null,
-    });
+    return offlinePresence(device, nowMs);
   }
-  if (cloudOnline) {
-    return Object.freeze({
-      kind: "online",
-      reachable: true,
-      label: "Online",
-      tone: "working",
-      detail: null,
-    });
+  if (!loaded) return presence("checking", "Connecting", "idle", false);
+  if (!isLocalHost && paired === false) return presence("not_paired", "Not paired", "needs-you", false, null, "pair");
+  if (!isLocalHost && verified === false) {
+    return presence("not_verified", "Not verified", "needs-you", false, null, "verify");
   }
-  return Object.freeze({
-    kind: "offline",
-    reachable: false,
-    label: "Offline",
-    tone: "idle",
-    detail: null,
-  });
+  if (shell) {
+    if (shell.hostOnline && !stale) return presence("online", "Online", "working", true);
+    if (shell.mode === "connecting" && !shell.lastError) {
+      const since = shell.connectingSinceMs;
+      if (since == null || !Number.isFinite(since) || nowMs - since < HOST_CONNECTING_MAX_MS) {
+        return presence("checking", "Connecting", "idle", false);
+      }
+    }
+    return offlinePresence(device, nowMs);
+  }
+  if (cloudOnline) return presence("online", "Online", "working", true);
+  return offlinePresence(device, nowMs);
+}
+
+/** True for presence states that may still change on their own (Remove stays disabled). */
+export function isHostPresenceLive(kind: HostDevicePresenceKind): boolean {
+  return kind === "online" || kind === "local_only" || kind === "starting" || kind === "checking";
 }
 
 export interface BoundAgentEntry {
@@ -1436,11 +1512,22 @@ export function resolveAgentStatusForWorkspace(params: {
   readonly nowMs: number;
   readonly clock?: AgentClock;
   readonly ownerRunState?: AgentThreadStoreState["runState"] | undefined;
+  /** Present when the seat is bound to an owner host; replaces cloud key states with host presence. */
+  readonly hostBinding?: HostBindingStatusInput | null;
 }): AgentStatusIndicator | null {
   const { workspaceId, liveOverview, beaconStore, principalId, nowMs, clock } = params;
   const beacon: AgentStatusBeacon | null =
     workspaceId && beaconStore ? beaconStore.getBeacon(workspaceId, principalId, nowMs) : null;
-  return agentStatusIndicator(liveOverview, principalId, nowMs, clock, undefined, beacon, params.ownerRunState);
+  return agentStatusIndicator(
+    liveOverview,
+    principalId,
+    nowMs,
+    clock,
+    undefined,
+    beacon,
+    params.ownerRunState,
+    params.hostBinding ?? null,
+  );
 }
 
 /* ---------------- Option 2: 1:Many Host Thread Switcher Presenter ---------------- */
@@ -1477,6 +1564,35 @@ export function selectHostSwitcherThreads(
     return b.updatedAt.localeCompare(a.updatedAt) || a.threadId.localeCompare(b.threadId);
   });
   return Object.freeze(ordered);
+}
+
+/**
+ * What the thread switcher can say about its list. `answered` only once the host has sent a
+ * shell snapshot, so an empty list means the host has no other threads. Before that the list
+ * is `loading`, or `failed` when the shell store holds an error.
+ */
+export type HostSwitcherListStatus = "answered" | "loading" | "failed";
+
+export function resolveHostSwitcherListStatus(
+  shell: Pick<HostDeviceShellStoreState, "shellSnapshot" | "lastError"> | null,
+): HostSwitcherListStatus {
+  if (shell?.shellSnapshot) return "answered";
+  if (shell?.lastError) return "failed";
+  return "loading";
+}
+
+/**
+ * The owner turn a failed run can be retried with: the last owner turn, and only while no
+ * agent reply follows it. A turn that failed before the engine echoed it is not in the list,
+ * so an older, answered turn is never resent in its place.
+ */
+export function selectRetryableOwnerTurnText(items: readonly TurnItem[]): string | null {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index]!;
+    if (item.role === "agent") return null;
+    if (item.role === "owner") return item.text.trim().length > 0 ? item.text : null;
+  }
+  return null;
 }
 
 /**

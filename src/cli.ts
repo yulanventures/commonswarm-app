@@ -281,7 +281,7 @@ import {
   credentialLineageKey,
 } from "./cloud/agent-credential.js";
 import {
-  AGENT_CREDENTIAL_MESSAGE,
+  agentCredentialArtifact, mintedExpiry,
   parseAgentCredentialInput,
   type AgentCredentialInput,
 } from "./cloud/agent-credential-input.js";
@@ -1384,37 +1384,6 @@ function stream(args: Arguments): StreamRoute {
   return repository
     ? { kind: "repo", repo_mapping_id: repository }
     : { kind: "workspace" };
-}
-
-/**
- * `expires_at` is OPTIONAL, and both halves of that matter.
- *
- * Optional because artifacts already in circulation have six keys and must keep working —
- * the reader below accepts either shape. Present, from now on, because renewal needs it:
- * without a stated expiry the CLI cannot tell whether a credential handed to it on stdin
- * has fifty-nine minutes left or one, and the only alternatives are to renew eagerly on
- * every first use — which SUPERSEDES a perfectly good credential and spends a successor to
- * learn a number the issuer already knew — or to renew on a 401, which means the person
- * watching sees a failure first. Stating it costs one field and removes both.
- */
-function agentCredentialArtifact(input: {
-  principalId: string;
-  tokenId: string;
-  runId: string;
-  token: string;
-  expiresAt?: number | null;
-}): Record<string, unknown> {
-  return {
-    message: AGENT_CREDENTIAL_MESSAGE,
-    status: "accepted",
-    principal_id: input.principalId,
-    token_id: input.tokenId,
-    run_id: input.runId,
-    agent_token: input.token,
-    ...(input.expiresAt === undefined || input.expiresAt === null
-      ? {}
-      : { expires_at: new Date(input.expiresAt).toISOString() }),
-  };
 }
 
 async function stdinCredential(): Promise<AgentCredentialInput> {
@@ -3295,29 +3264,6 @@ async function runTokenRevoke(args: Arguments): Promise<void> {
   } else {
     process.stdout.write(`${output.message}\n`);
   }
-}
-
-/**
- * The expiry the mint just recorded, so the artifact can state it and the agent's CLI can
- * renew on time instead of guessing. Read from the AgentTokenMinted event rather than a
- * top-level field, because that is where the reducer puts it; the top-level string is
- * accepted too since the renewal reply uses that shape.
- */
-function mintedExpiry(
-  response: ConnectCommandResult["response"],
-): number | null {
-  for (const raw of response.events ?? []) {
-    const event = raw as unknown as Record<string, unknown>;
-    if (event.type !== "AgentTokenMinted") continue;
-    const payload = event.payload as Record<string, unknown> | undefined;
-    const expires = payload?.expires_at;
-    if (typeof expires === "number" && Number.isFinite(expires)) return expires;
-  }
-  if (typeof response.expires_at === "string") {
-    const parsed = Date.parse(response.expires_at);
-    if (!Number.isNaN(parsed)) return parsed;
-  }
-  return null;
 }
 
 /**

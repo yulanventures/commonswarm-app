@@ -244,6 +244,16 @@ export interface AgentRemovalQuestion {
 export const WORKSPACE_LISTS = ["members", "roster", "todos", "files", "overview"] as const;
 export type WorkspaceListName = (typeof WORKSPACE_LISTS)[number];
 
+/** What an optimistic agent removal took out of the open workspace, and where each row was. */
+interface TakenOutAgent {
+  readonly idLower: string;
+  readonly roster: readonly { readonly index: number; readonly agent: AgentSeatRecord }[];
+  readonly conversations: readonly { readonly index: number; readonly conversation: ConversationRecord }[];
+  readonly overviewAgent?: WorkspaceOverview["agents"][string];
+  /** The agent's DM, when it was the open feed. */
+  readonly openFeed: Extract<ActiveFeedTarget, { kind: "conversation" }> | null;
+}
+
 export interface WorkspaceControllerState {
   readonly activeAccount: ShellAccountRecord | null;
   readonly accounts: readonly ShellAccountRecord[];
@@ -3118,34 +3128,20 @@ export class WorkspaceController {
       // The command is the one for the scope (`removalCommand`), so what is sent cannot do more
       // than what was read out. A refusal is thrown as the server gave it.
       remove: async (scope) => {
-        await this.connection.command(pinned, { commandId, workspaceId, command: removalCommand(scope, principalId) });
-        if (!pinned.isCurrent(workspaceId)) return;
-        const idLower = principalId.toLowerCase();
-        const removedConversationIds = new Set(
-          this.state.conversations
-            .filter((conv) => conv.kind === "dm" && conv.peerAgentId?.toLowerCase() === idLower)
-            .map((conv) => conv.conversationId),
-        );
-        const nextConversations =
-          removedConversationIds.size > 0
-            ? this.state.conversations.filter((conv) => !removedConversationIds.has(conv.conversationId))
-            : this.state.conversations;
-        const activeFeedRemoved =
-          this.state.activeFeed?.kind === "conversation" &&
-          removedConversationIds.has(this.state.activeFeed.conversationId);
-        let nextOverview = this.state.overview;
-        if (nextOverview && idLower in nextOverview.agents) {
-          const nextAgents = { ...nextOverview.agents };
-          delete nextAgents[idLower];
-          nextOverview = { ...nextOverview, agents: nextAgents };
+        // The agent leaves the roster, the sidebar DM list and the overview before the command
+        // is sent, so the screen does not wait for the server. A question that is no longer
+        // current takes nothing out: the connection refuses its command before sending it.
+        const taken = pinned.isCurrent(workspaceId) ? this.takeAgentOut(principalId) : null;
+        try {
+          await this.connection.command(pinned, { commandId, workspaceId, command: removalCommand(scope, principalId) });
+        } catch (error) {
+          // Refused, or the answer was lost: the rows come back, and the error goes on to the
+          // dialog as it was thrown. Never into another account or workspace.
+          if (taken && pinned.isCurrent(workspaceId)) this.putAgentBack(taken);
+          throw error;
         }
-        // Its old messages keep its name; it is off the roster and sidebar DM list immediately.
-        this.patch({
-          roster: this.state.roster.filter((agent) => agent.principalId.toLowerCase() !== idLower),
-          conversations: nextConversations,
-          ...(activeFeedRemoved ? { activeFeed: null, messages: [] } : {}),
-          overview: nextOverview,
-        });
+        // A roster or overview read that landed while the command was out may hold the row again.
+        if (pinned.isCurrent(workspaceId)) this.takeAgentOut(principalId);
       },
       outcome: async () => {
         // This one agent's row, asked for by id, so the answer does not depend on how many rows
@@ -3157,6 +3153,83 @@ export class WorkspaceController {
         return row ? (row.removed ? "removed" : "still_here") : "unknown";
       },
     };
+  }
+
+  /**
+   * Take an agent out of the open workspace's roster, sidebar DM list and overview, and close
+   * its DM if that is the open feed. Returns what was taken, with where it was, so a refused
+   * removal can put it back. Its old messages keep its name.
+   */
+  private takeAgentOut(principalId: string): TakenOutAgent {
+    const idLower = principalId.toLowerCase();
+    const isAgent = (agent: AgentSeatRecord) => agent.principalId.toLowerCase() === idLower;
+    const isAgentDm = (conv: ConversationRecord) => conv.kind === "dm" && conv.peerAgentId?.toLowerCase() === idLower;
+    const roster = this.state.roster.flatMap((agent, index) => (isAgent(agent) ? [{ index, agent }] : []));
+    const conversations = this.state.conversations.flatMap((conversation, index) =>
+      isAgentDm(conversation) ? [{ index, conversation }] : [],
+    );
+    const removedConversationIds = new Set(conversations.map((entry) => entry.conversation.conversationId));
+    const activeFeed = this.state.activeFeed;
+    const openFeed =
+      activeFeed?.kind === "conversation" && removedConversationIds.has(activeFeed.conversationId) ? activeFeed : null;
+    const overview = this.state.overview;
+    const hasOverviewAgent = overview !== null && idLower in overview.agents;
+    let nextOverview = overview;
+    if (overview && hasOverviewAgent) {
+      const nextAgents = { ...overview.agents };
+      delete nextAgents[idLower];
+      nextOverview = { ...overview, agents: nextAgents };
+    }
+    if (roster.length > 0 || conversations.length > 0 || hasOverviewAgent) {
+      this.patch({
+        roster: roster.length > 0 ? this.state.roster.filter((agent) => !isAgent(agent)) : this.state.roster,
+        conversations:
+          conversations.length > 0 ? this.state.conversations.filter((conv) => !isAgentDm(conv)) : this.state.conversations,
+        ...(openFeed ? { activeFeed: null } : {}),
+        overview: nextOverview,
+      });
+    }
+    return {
+      idLower,
+      roster,
+      conversations,
+      ...(overview && hasOverviewAgent ? { overviewAgent: overview.agents[idLower]! } : {}),
+      openFeed,
+    };
+  }
+
+  /**
+   * Put back what `takeAgentOut` took, each row where it was. Anything a read brought back in
+   * the meantime is left as that read gave it, and the DM is reopened only if no other feed
+   * was opened since.
+   */
+  private putAgentBack(taken: TakenOutAgent): void {
+    const roster = [...this.state.roster];
+    for (const { index, agent } of taken.roster) {
+      if (roster.some((row) => row.principalId.toLowerCase() === taken.idLower)) break;
+      roster.splice(Math.min(index, roster.length), 0, agent);
+    }
+    const conversations = [...this.state.conversations];
+    for (const { index, conversation } of taken.conversations) {
+      if (conversations.some((row) => row.conversationId === conversation.conversationId)) continue;
+      conversations.splice(Math.min(index, conversations.length), 0, conversation);
+    }
+    const overview = this.state.overview;
+    const nextOverview =
+      overview && taken.overviewAgent !== undefined && !(taken.idLower in overview.agents)
+        ? { ...overview, agents: { ...overview.agents, [taken.idLower]: taken.overviewAgent } }
+        : overview;
+    const openFeed = taken.openFeed;
+    const reopen =
+      openFeed !== null &&
+      this.state.activeFeed === null &&
+      conversations.some((row) => row.conversationId === openFeed.conversationId);
+    this.patch({
+      roster,
+      conversations,
+      overview: nextOverview,
+      ...(reopen ? { activeFeed: openFeed } : {}),
+    });
   }
 
   async revokeH0LinkJoin(credentialId: string): Promise<void> {

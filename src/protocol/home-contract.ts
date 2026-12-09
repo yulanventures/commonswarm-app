@@ -100,7 +100,7 @@ export interface AgentWorkFacts {
   token_id?: Uuid;
   connection_expires_at?: IsoTime | null;
   connection_expired_at?: IsoTime | null;
-  connection: 'live' | 'removed' | 'connection_off' | 'key_off' | 'key_ended' | 'paused';
+  connection: 'live' | 'host_bound' | 'removed' | 'connection_off' | 'key_off' | 'key_ended' | 'paused';
   last_activity_at: IsoTime | null;            // latest server-recorded action by this agent
   messages_waiting_since: IsoTime | null;
   messages_waiting_count?: number;

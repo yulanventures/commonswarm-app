@@ -237,7 +237,6 @@ test("desktop menu: resolves CommonSwarm app name and refreshes Local Host Runti
     ipcMain: { handle: () => {} },
     shell: { openExternal: async () => {} },
     dialog: {
-      showSaveDialog: async () => ({ canceled: true }),
       showMessageBox: async () => ({ response: 0 }),
     },
     safeStorage: createFakeSafeStorage(),
@@ -293,7 +292,6 @@ test("desktop menu: resolves CommonSwarm app name and refreshes Local Host Runti
         },
       },
       dialog: {
-        showSaveDialog: async () => ({ canceled: true }),
         showMessageBox: async (opts) => {
           embeddedDialogCalls.push(opts);
           return { response: 0 };
@@ -333,7 +331,6 @@ test("desktop menu: resolves CommonSwarm app name and refreshes Local Host Runti
         },
       },
       dialog: {
-        showSaveDialog: async () => ({ canceled: true }),
         showMessageBox: async (opts) => {
           unenrolledDialogCalls.push(opts);
           return { response: 0 };

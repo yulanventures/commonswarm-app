@@ -145,7 +145,12 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   setupLocalHost(input: {
     context: DesktopAuthoritativeClaim;
     label?: string;
+    freshIdentity?: true;
   }): Promise<DesktopIpcResult<SetupEmbeddedLocalHostResult & { pair: PairLocalHostControlKeyResult }>>;
+  renameLocalHost(input: {
+    context: DesktopAuthoritativeClaim;
+    label: string;
+  }): Promise<DesktopIpcResult<{ readonly label: string }>>;
   pairLocalHost(input: {
     context: DesktopAuthoritativeClaim;
     expectedDeviceId: string;
@@ -687,6 +692,10 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     setupLocalHost: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_SETUP_LOCAL, input) as Promise<
         DesktopIpcResult<SetupEmbeddedLocalHostResult & { pair: PairLocalHostControlKeyResult }>
+      >,
+    renameLocalHost: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_RENAME_LOCAL, input) as Promise<
+        DesktopIpcResult<{ readonly label: string }>
       >,
     pairLocalHost: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_PAIR_LOCAL, input) as Promise<

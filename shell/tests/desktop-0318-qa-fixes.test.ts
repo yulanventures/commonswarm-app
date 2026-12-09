@@ -300,6 +300,7 @@ test("classifyNativeTimelineItem never labels MCP startup failures or errors as 
   assert.equal(classifiedMcp.statusLabel, "Failed");
   assert.equal(classifiedMcp.tone, "warning");
   assert.equal(classifiedMcp.isMcpStartupFailure, true);
+  assert.equal(classifiedMcp.serverName, "t3-code-direct");
   assert.equal(classifiedMcp.detailText, "Connection refused on stdio transport.");
   assert.match(classifiedMcp.helperNote ?? "", /agent can still answer without it/i);
   assert.notEqual(classifiedMcp.statusLabel?.toLowerCase(), "completed");
@@ -696,13 +697,13 @@ test("mounted Chromium verifies ThreadTimeline MCP failure status, AgentComposer
     };
 
     function Harness() {
-      const [connectorsOpened, setConnectorsOpened] = useState(0);
+      const [connectorsOpened, setConnectorsOpened] = useState([]);
       const [sentPayloads, setSentPayloads] = useState([]);
       const [staged, setStaged] = useState([]);
       const [draft, setDraft] = useState("");
       return (
         <div>
-          <div data-testid="connectors-count">{connectorsOpened}</div>
+          <div data-testid="connectors-opened">{connectorsOpened.join(",")}</div>
           <div data-testid="sent-count">{sentPayloads.length}</div>
           <div data-testid="sent-json">{JSON.stringify(sentPayloads)}</div>
 
@@ -713,7 +714,7 @@ test("mounted Chromium verifies ThreadTimeline MCP failure status, AgentComposer
               readOutput={async () => ""}
               renderText={(text) => <span>{text}</span>}
               openDiff={() => {}}
-              onOpenConnectors={() => setConnectorsOpened((n) => n + 1)}
+              onOpenConnector={(name) => setConnectorsOpened((names) => [...names, name])}
             />
           </section>
 
@@ -870,13 +871,15 @@ test("mounted Chromium verifies ThreadTimeline MCP failure status, AgentComposer
   const badges = await page.locator('[data-slot="timeline-status-badge"]').allInnerTexts();
   assert.deepEqual(badges, ["Failed", "Failed"]);
 
-  // Click first MCP failure row to expand calm explanation + Open Connectors button.
+  // Click first MCP failure row to expand calm explanation. Both failing servers are built into
+  // the engine and have no Connectors row, so the row offers Copy details and no link.
   await page.getByRole("button", { name: /MCP server t3-code-direct failed to start/i }).click();
   await page.waitForSelector('[data-slot="timeline-helper-note"]');
   const helperText = await page.locator('[data-slot="timeline-helper-note"]').first().innerText();
   assert.match(helperText, /agent can still answer without it/i);
-  await page.locator('[data-open-connectors=""]').first().click();
-  assert.equal(await page.locator('[data-testid="connectors-count"]').innerText(), "1");
+  assert.equal(await page.locator('[data-copy-mcp-failure=""]').first().innerText(), "Copy details");
+  assert.equal(await page.locator("[data-open-connector]").count(), 0);
+  assert.equal(await page.locator('[data-testid="connectors-opened"]').innerText(), "");
 
   // Verify native image attachment chip renders for image-only user message.
   const attachmentChip = await page.locator('[data-slot="native-message-attachment-chip"]').innerText();

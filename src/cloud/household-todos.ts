@@ -146,7 +146,7 @@ function workStatus(value: unknown): HouseholdTodoQueue['status'] {
   const r = record(value), f = record(r.facts);
   return { work: choice(r.work, ['working', 'idle', 'disconnected']), facts: {
     transport: choice(f.transport, ['local', 'hosted_mcp']), turn_only: boolean(f.turn_only),
-    connection: choice(f.connection, ['live', 'removed', 'connection_off', 'key_off', 'key_ended', 'paused']),
+    connection: choice(f.connection, ['live', 'host_bound', 'removed', 'connection_off', 'key_off', 'key_ended', 'paused']),
     last_activity_at: nullable(f.last_activity_at, time), messages_waiting_since: nullable(f.messages_waiting_since, time),
     doing: nullable(f.doing, v => { const d = record(v); return { todo_id: id(d.todo_id), title: nullable(d.title, v => text(v, TODO_TITLE_LIMIT)), since: time(d.since) }; }),
     working_on: nullable(f.working_on, v => { const w = record(v); return { signal_id: id(w.signal_id), at: time(w.at), until: time(w.until) }; }),

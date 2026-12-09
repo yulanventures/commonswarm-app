@@ -9,6 +9,8 @@ export interface NativeTimelineItemPresentation {
   readonly detailText: string | null;
   readonly helperNote: string | null;
   readonly isMcpStartupFailure: boolean;
+  /** The MCP server an MCP failure names, when its text names one. */
+  readonly serverName: string | null;
 }
 
 const MCP_FAILURE_RE =
@@ -16,6 +18,41 @@ const MCP_FAILURE_RE =
 
 const GENERIC_FAILURE_RE =
   /\b(?:failed to start|could not start|startup failed|failed|error)\b/i;
+
+/** Engine MCP servers. They are not workspace connectors, so Settings has no row for them. */
+const BUILT_IN_MCP_SERVER_NAMES: ReadonlySet<string> = new Set(["t3-code", "t3-code-direct"]);
+
+const MCP_SERVER_NAME_RE = /\bmcp\s+(?:server|client(?:\s+for)?)\s+[`'"]?([a-z0-9][a-z0-9_.@/-]*)/i;
+
+/** Words that follow "MCP server" in a failure sentence that names no server. */
+const NOT_A_SERVER_NAME: ReadonlySet<string> = new Set([
+  "connection",
+  "could",
+  "did",
+  "disconnected",
+  "error",
+  "failed",
+  "has",
+  "is",
+  "not",
+  "startup",
+  "timed",
+  "unavailable",
+  "was",
+]);
+
+export function isBuiltInMcpServerName(serverName: string): boolean {
+  return BUILT_IN_MCP_SERVER_NAMES.has(serverName.trim().toLowerCase());
+}
+
+/** The server an MCP failure names ("MCP server linear failed to start"), title first. */
+export function parseMcpServerName(title?: string | null, detail?: string | null): string | null {
+  for (const text of [title, detail]) {
+    const name = MCP_SERVER_NAME_RE.exec(text ?? "")?.[1]?.replace(/[./-]+$/, "") ?? "";
+    if (name && !NOT_A_SERVER_NAME.has(name.toLowerCase())) return name;
+  }
+  return null;
+}
 
 export function isMcpStartupFailureText(title?: string | null, detail?: string | null): boolean {
   const combined = `${title ?? ""}\n${detail ?? ""}`;
@@ -52,6 +89,7 @@ function mcpFailurePresentation(label: string, detailText: string | null): Nativ
     detailText: detailText && detailText.trim() !== label.trim() ? detailText.trim() : null,
     helperNote: "This optional MCP server did not start. The agent can still answer without it.",
     isMcpStartupFailure: true,
+    serverName: parseMcpServerName(label, detailText),
   };
 }
 
@@ -77,6 +115,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
         detailText,
         helperNote: null,
         isMcpStartupFailure: false,
+        serverName: null,
       };
     }
     if (item.level === "warning" || GENERIC_FAILURE_RE.test(label)) {
@@ -87,6 +126,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
         detailText,
         helperNote: null,
         isMcpStartupFailure: false,
+        serverName: null,
       };
     }
     return {
@@ -96,6 +136,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
       detailText,
       helperNote: null,
       isMcpStartupFailure: false,
+      serverName: null,
     };
   }
 
@@ -119,6 +160,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
       detailText: parts.length > 0 ? parts.join("\n") : null,
       helperNote: null,
       isMcpStartupFailure: false,
+      serverName: null,
     };
   }
 
@@ -136,6 +178,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
         detailText: detail && detail !== summary ? detail : null,
         helperNote: null,
         isMcpStartupFailure: false,
+        serverName: null,
       };
     }
     if (item.outcome === "cancelled" || item.status === "cancelled") {
@@ -146,6 +189,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
         detailText: detail && detail !== summary ? detail : null,
         helperNote: null,
         isMcpStartupFailure: false,
+        serverName: null,
       };
     }
     if (item.outcome === "updated") {
@@ -156,6 +200,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
         detailText: detail && detail !== summary ? detail : null,
         helperNote: null,
         isMcpStartupFailure: false,
+        serverName: null,
       };
     }
     return {
@@ -165,6 +210,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
       detailText: detail && detail !== summary ? detail : null,
       helperNote: null,
       isMcpStartupFailure: false,
+      serverName: null,
     };
   }
 
@@ -180,6 +226,7 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
       detailText: null,
       helperNote: null,
       isMcpStartupFailure: false,
+      serverName: null,
     };
   }
   return {
@@ -189,5 +236,6 @@ export function classifyNativeTimelineItem(item: Item): NativeTimelineItemPresen
     detailText: null,
     helperNote: null,
     isMcpStartupFailure: false,
+    serverName: null,
   };
 }

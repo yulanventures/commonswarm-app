@@ -14,6 +14,7 @@ export { ThreadHandoffDialog, type ThreadHandoffDialogProps } from "./ThreadHand
 export { ThreadHandoffBanner, type ThreadHandoffBannerProps } from "./ThreadHandoffBanner.tsx";
 export {
   createThreadHandoffId,
+  hostBindingStatusOf,
   resolveAgentHostLocation,
   selectHandoffTargetHosts,
   type AgentHostLocation,

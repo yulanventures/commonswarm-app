@@ -1,1 +1,5 @@
 dist-capture
+
+/dist-stock/
+/src/upstream-shims/routeTree.gen.ts
+/tsconfig.stock.generated.json

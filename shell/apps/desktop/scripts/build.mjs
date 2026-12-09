@@ -76,15 +76,6 @@ if (isElectronRuntime) {
 }
 `;
 
-const WORKER_BUNDLE_ENTRY = `import { runEmbeddedHostWorker } from "./src/host/cli/embedded-worker.ts";
-
-runEmbeddedHostWorker().catch((err) => {
-  const msg = err instanceof Error ? err.message : String(err);
-  process.stderr.write(\`CommonSwarm embedded host worker failed: \${msg}\\n\`);
-  process.exit(1);
-});
-`;
-
 function resolveEsbuildBin(desktopRoot) {
   const candidates = [
     resolve(desktopRoot, "node_modules/.bin/esbuild"),
@@ -234,8 +225,7 @@ export async function buildDesktopMain(options = {}) {
       "--format=esm",
       "--platform=node",
       "--target=node22",
-      "--loader=ts",
-      "--sourcefile=embedded-worker-entry.ts",
+      join(repoRoot, "src/host/cli/embedded-worker-entry.ts"),
       "--external:node:*",
       "--define:__CS_BUNDLED_EMBEDDED_WORKER__=true",
       `--define:__COSWARM_VERSION__=${JSON.stringify(desktopVersion)}`,
@@ -243,8 +233,7 @@ export async function buildDesktopMain(options = {}) {
     ],
     {
       cwd: repoRoot,
-      input: WORKER_BUNDLE_ENTRY,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
       ...(options.env ? { env: options.env } : {}),
     },
   );

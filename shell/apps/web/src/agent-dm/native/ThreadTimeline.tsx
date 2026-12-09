@@ -20,7 +20,8 @@ import type {
 } from "../../../../../packages/upstream-orchestration/src/index.ts";
 import { createOrchestrationV2TurnItemVisibility } from "../../../../../packages/upstream-orchestration/src/index.ts";
 import { restoreSnapshotBodies } from "../../../../../packages/upstream-orchestration/src/generated/shared/orchestrationV2DedupedBodies.ts";
-import { classifyNativeTimelineItem, type NativeTimelineTone } from "./timeline-item-status.ts";
+import { copyTextToClipboard } from "../../shell/clipboard.ts";
+import { classifyNativeTimelineItem, isBuiltInMcpServerName, type NativeTimelineTone } from "./timeline-item-status.ts";
 
 type RenderText = (text: string) => ReactNode;
 
@@ -118,6 +119,46 @@ export function ToolRow({ label, detail, icon, trailing, live, tone }: {
 }
 
 type ReadOutput = (id: string) => Promise<string>;
+type OpenConnector = (serverName: string) => void;
+
+/**
+ * The one action under an MCP startup failure. A workspace connector links to its own row in
+ * Settings. A built-in engine server, or a failure that names no server, has no row to open,
+ * so the engine's reason can be copied instead.
+ */
+function McpFailureAction({ serverName, details, onOpenConnector }: {
+  serverName: string | null;
+  details: string;
+  onOpenConnector?: OpenConnector | null;
+}) {
+  const [copied, setCopied] = useState(false);
+  if (serverName && !isBuiltInMcpServerName(serverName) && onOpenConnector) {
+    return (
+      <Button
+        size="xs"
+        tone="quiet"
+        type="button"
+        data-open-connector={serverName}
+        onClick={() => onOpenConnector(serverName)}
+      >
+        Open {serverName}
+      </Button>
+    );
+  }
+  return (
+    <Button
+      size="xs"
+      tone="quiet"
+      type="button"
+      data-copy-mcp-failure=""
+      onClick={() => {
+        void copyTextToClipboard(details).then((ok) => setCopied(ok));
+      }}
+    >
+      {copied ? "Copied" : "Copy details"}
+    </Button>
+  );
+}
 
 export function ToolOutput({ id, read }: { id: string; read: ReadOutput }) {
   const [text, setText] = useState<string>();
@@ -136,13 +177,13 @@ export function ToolOutput({ id, read }: { id: string; read: ReadOutput }) {
 }
 
 function NativeItem(
-  { item, renderText, openDiff, cwd, readOutput, onOpenConnectors }: {
+  { item, renderText, openDiff, cwd, readOutput, onOpenConnector }: {
     item: Item;
     renderText: RenderText;
     openDiff: () => void;
     cwd?: string;
     readOutput: ReadOutput;
-    onOpenConnectors?: (() => void) | null;
+    onOpenConnector?: OpenConnector | null;
   },
 ) {
   switch (item.type) {
@@ -235,19 +276,11 @@ function NativeItem(
                 </p>
               ) : null}
               {classified.isMcpStartupFailure ? (
-                onOpenConnectors ? (
-                  <Button
-                    size="xs"
-                    tone="quiet"
-                    type="button"
-                    data-open-connectors=""
-                    onClick={onOpenConnectors}
-                  >
-                    Open Connectors
-                  </Button>
-                ) : (
-                  <p className="text-muted-foreground">Check MCP servers in Settings -&gt; Connectors.</p>
-                )
+                <McpFailureAction
+                  serverName={classified.serverName}
+                  details={[classified.label, classified.detailText].filter(Boolean).join("\n")}
+                  onOpenConnector={onOpenConnector}
+                />
               ) : null}
             </div>
           ) : undefined}
@@ -257,13 +290,13 @@ function NativeItem(
   }
 }
 
-export function ThreadTimeline({ projection, agent, renderText, openDiff, readOutput, onOpenConnectors }: {
+export function ThreadTimeline({ projection, agent, renderText, openDiff, readOutput, onOpenConnector }: {
   projection: Projection;
   readOutput: ReadOutput;
   agent: string;
   renderText: RenderText;
   openDiff: (ordinal?: number) => void;
-  onOpenConnectors?: (() => void) | null;
+  onOpenConnector?: OpenConnector | null;
 }) {
   const restored = useMemo(() => restoreSnapshotBodies(projection), [projection]);
   const ordinals = new Map(restored.runs.map((run) => [run.id, run.ordinal]));
@@ -313,7 +346,7 @@ export function ThreadTimeline({ projection, agent, renderText, openDiff, readOu
             readOutput={readOutput}
             cwd={cwd}
             openDiff={() => openDiff(item.runId ? ordinals.get(item.runId) : undefined)}
-            onOpenConnectors={onOpenConnectors}
+            onOpenConnector={onOpenConnector}
           />
         );
       })}

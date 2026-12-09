@@ -400,7 +400,7 @@ test("Phase C reproducible unsigned desktop build & package launches via compile
         },
       },
       shell: { openExternal: async () => {} },
-      dialog: { showSaveDialog: async () => ({ canceled: true }) },
+      dialog: {},
       BrowserWindow: class {
         webContents = {
           mainFrame: { url: "app://commonswarm/index.html", top: null as unknown },
@@ -577,7 +577,7 @@ test("Phase C desktop app://commonswarm protocol resolver enforces host, method,
         },
       },
       shell: { openExternal: async () => {} },
-      dialog: { showSaveDialog: async () => ({ canceled: true }) },
+      dialog: {},
       BrowserWindow: class {
         webContents = {
           mainFrame: { url: "app://commonswarm/index.html", top: null as unknown },
@@ -1016,7 +1016,7 @@ test("Phase C desktop bundled public-config.json rejects service_role at build t
           },
         },
         shell: { openExternal: async () => {} },
-        dialog: { showSaveDialog: async () => ({ canceled: true }) },
+        dialog: {},
         BrowserWindow: class {
           webContents = {
             mainFrame: { url: "app://commonswarm/index.html", top: null as unknown },

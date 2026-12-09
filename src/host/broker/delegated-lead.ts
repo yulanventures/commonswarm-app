@@ -79,6 +79,7 @@ export const OWNER_ONLY_FORBIDDEN_DELEGATED_ACTIONS: ReadonlySet<string> = Objec
     "terminal.exec",
     "provider.manage",
     "binding.bind",
+    "binding.channel_wake",
   ]),
 );
 

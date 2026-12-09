@@ -23,7 +23,7 @@
  *   the sandboxed renderer.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -40,7 +40,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { brokerEngineScopes } from "../../../../src/host/broker/policy.js";
+import { ensurePrivateBridgeDir, writePrivateBridgeJsonSync } from "../../../../src/host/bridge/wake-journal.js";
+import { brokerEngineScopes, CODEX_CHANNEL_WAKE_OVERLAY, CODEX_CHANNEL_WAKE_ENGINE } from "../../../../src/host/broker/policy.js";
 import { openLocalOwnerSession } from "../../../../src/host/engine-adapter/local-owner-session.js";
 import type { EngineTransport } from "../../../../src/host/engine-adapter/client.js";
 import { homedir } from "node:os";
@@ -110,6 +111,8 @@ export interface DesktopLocalHostStatus {
   readonly identitySasFingerprint?: string | null;
   readonly approvedControlKeyIds?: readonly string[];
   readonly maxRuntimeMode?: import("../../../../src/host/engine-adapter/types.js").RuntimeMode | null;
+  /** True only after the server explicitly answered `device_revoked` for this Mac's host identity. */
+  readonly enrollmentRevoked?: boolean;
 }
 
 export interface ResolvedDesktopHostMode {
@@ -743,6 +746,16 @@ export class EmbeddedHostSupervisor {
    * Per-boot protocol-level owner authorization token for privileged local broker mutations.
    * Strictly main-process internal — NEVER exposed over IPC or persisted on disk.
    */
+  private wakeStateDir: string | null = null;
+
+  getWakeStateDir(): string | null {
+    return this.state === "running" ? this.wakeStateDir : null;
+  }
+
+  reloadWakeSeats(): void {
+    if (this.state === "running") this.bridgeChild?.kill("SIGHUP");
+  }
+
   getOwnerAuthToken(): string | null {
     return this.mode === "embedded" && this.state === "running" ? this.ownerAuthToken : null;
   }
@@ -1239,6 +1252,8 @@ export class EmbeddedHostSupervisor {
       brokerChild.stdin?.end(
         `${JSON.stringify({
           role: "broker",
+          verifiedCodexChannelWake: this.verifiedEngineManifest.pinnedCommit === CODEX_CHANNEL_WAKE_ENGINE &&
+            this.verifiedEngineManifest.providerOverlaySha256 === CODEX_CHANNEL_WAKE_OVERLAY,
           stateDir: canonicalStateDir,
           apiUrl: this.options.apiUrl,
           ...(this.options.anonKey ? { anonKey: this.options.anonKey } : {}),
@@ -1261,6 +1276,13 @@ export class EmbeddedHostSupervisor {
 
       // 3. Spawn separate Bridge worker (receives ONLY bridge.sock + bridgeAuthToken + public relay/API config).
       if (relayUrl) {
+        const scope = createHash("sha256")
+          .update(JSON.stringify([enrollment.owner_user_id, identity.deviceId, identity.deviceGeneration]))
+          .digest("hex");
+        const bridgeRoot = ensurePrivateBridgeDir(canonicalStateDir + ".bridge");
+        const wakeStateDir = ensurePrivateBridgeDir(join(bridgeRoot, scope));
+        writePrivateBridgeJsonSync(join(wakeStateDir, "wake-seats.json"), { version: 1, seats: [] });
+        this.wakeStateDir = wakeStateDir;
         const bridgeEnv = buildScrubbedBridgeEnv(this.options.env ?? process.env);
         if (this.options.runAsNode !== false) {
           bridgeEnv.ELECTRON_RUN_AS_NODE = "1";
@@ -1276,6 +1298,8 @@ export class EmbeddedHostSupervisor {
         bridgeChild.stdin?.end(
           `${JSON.stringify({
             role: "bridge",
+            wakeStateDir,
+            wakeSeatsFile: join(wakeStateDir, "wake-seats.json"),
             bridgeSocketPath: brokerReady.bridgeSocketPath ?? hostPaths.bridgeSocketPath,
             bridgeAuthToken,
             apiUrl: this.options.apiUrl,
@@ -1342,6 +1366,7 @@ export class EmbeddedHostSupervisor {
     const broker = this.brokerChild;
     const engine = this.engineChild;
     this.bridgeChild = null;
+    this.wakeStateDir = null;
     this.brokerChild = null;
     this.engineChild = null;
     this.ownerEngineBoot = null;

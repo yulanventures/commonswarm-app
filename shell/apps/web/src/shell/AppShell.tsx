@@ -45,6 +45,7 @@ export interface AppShellProps {
   readonly agentHostFor?: (principalId: string) => {
     readonly label: string;
     readonly online: boolean;
+    readonly presence?: { readonly kind: string; readonly label: string };
     readonly isLocalMac?: boolean;
   } | null;
   /** Rich per-agent metadata resolver for "Agents and People" rows. */

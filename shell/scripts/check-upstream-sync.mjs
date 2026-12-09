@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkShellTrademarkHygiene } from "./check-trademark-hygiene.mjs";
+import { isDeniedMirrorPath } from "./upstream-mirror.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHELL_ROOT = resolve(SCRIPT_DIR, "..");
@@ -62,7 +63,11 @@ export function summarizeUpstreamComparison(pin, comparison, mirror = null) {
     : [];
   const { candidateFiles, strippedFiles } = classifyUpstreamFiles(comparison?.files ?? []);
   const changed = new Set((comparison?.files ?? []).map((f) => (typeof f === "string" ? f : String(f?.filename ?? ""))));
-  const mirroredChanged = Object.keys(mirror?.mirrored ?? {}).filter((path) => changed.has(path)).sort();
+  const mirroredChanged = [...changed].filter((path) =>
+    Object.hasOwn(mirror?.mirrored ?? {}, path) ||
+    (!Object.hasOwn(mirror?.wrapped ?? {}, path) && mirror?.roots?.some((root) =>
+      root.mode === "denylist" && path.startsWith(root.upstream) && !isDeniedMirrorPath(mirror, path))),
+  ).sort();
   const wrappedChanged = Object.keys(mirror?.wrapped ?? {}).filter((path) => changed.has(path)).sort();
   const shimmedChanged = Object.keys(mirror?.shimmed ?? {}).filter((path) => changed.has(path)).sort();
   return {

@@ -55,10 +55,14 @@ export function LocalHostSetupDialog({
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<"idle" | "enrolling" | "finishing">("idle");
   const [error, setError] = useState<string | null>(null);
-  const derivedReconnect = Boolean(status?.deviceId && status.ownerUserId && status.state !== "needs_setup");
+  const derivedReconnect = Boolean(
+    status?.deviceId && status.ownerUserId && status.state !== "needs_setup" && !status.enrollmentRevoked,
+  );
   // Pin setup vs reconnect mode when the dialog opens so mid-enrollment status updates
   // never switch the heading from "Set up this Mac" to "Connect this Mac" mid-flight.
   const [reconnectMode, setReconnectMode] = useState(derivedReconnect);
+  // A removed host gets a new identity; captured on open like `reconnectMode`.
+  const [freshIdentity, setFreshIdentity] = useState(status?.enrollmentRevoked === true);
   const action = reconnectMode ? "Connect this Mac" : "Set up this Mac";
   const openingRef = useRef(0);
 
@@ -72,6 +76,8 @@ export function LocalHostSetupDialog({
     }
     openingRef.current += 1;
     setReconnectMode(Boolean(status?.deviceId && status.ownerUserId && status.state !== "needs_setup"));
+    if (status?.enrollmentRevoked) setReconnectMode(false);
+    setFreshIdentity(status?.enrollmentRevoked === true);
     setPhase("idle");
     setError(null);
     // Intentionally capture mode on dialog open only, never mid-enrollment.
@@ -93,6 +99,7 @@ export function LocalHostSetupDialog({
       const setupRes = await bridge.setupLocalHost({
         context: claimOf(pinned),
         ...(!reconnectMode && hostLabel.trim() ? { label: hostLabel.trim() } : {}),
+        ...(freshIdentity ? { freshIdentity: true as const } : {}),
       });
       if (openingRef.current !== token) return;
       if (!pinned.isCurrent()) {

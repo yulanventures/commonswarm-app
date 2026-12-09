@@ -20,6 +20,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Plugin } from "vite";
+import { htmlSinks, isDeniedBrowserImport, isDeniedBrowserUrl } from "../../../scripts/web-source-security.mjs";
+import { isDeniedMirrorPath, localPathFor } from "../../../scripts/upstream-mirror.mjs";
 import {
   applyBrandRewrites,
   compileBrandRewriteRules,
@@ -32,6 +34,7 @@ interface MirrorManifest {
   readonly moduleShims: Readonly<Record<string, { readonly local: string }>>;
   readonly brandRewriteRules?: ReadonlyArray<BrandRewriteRuleSpec>;
   readonly brandRewrites?: Readonly<Record<string, ReadonlyArray<FileBrandRewriteSpec>>>;
+  readonly stockWorkspaceExports?: Readonly<Record<string, string>>;
   readonly outputCssRewrites?: ReadonlyArray<{ readonly property: string; readonly to: string }>;
 }
 
@@ -45,7 +48,7 @@ function probe(base: string): string | null {
   return null;
 }
 
-export function upstreamOverlayPlugin(shellRoot: string): Plugin {
+export function upstreamOverlayPlugin(shellRoot: string, { stockEntry = false, worker = false } = {}): Plugin {
   const manifest = JSON.parse(readFileSync(join(shellRoot, "UPSTREAM_MIRROR.json"), "utf8")) as MirrorManifest;
   const root = manifest.roots.find((entry) => entry.upstream === "apps/web/src/");
   if (
@@ -59,10 +62,18 @@ export function upstreamOverlayPlugin(shellRoot: string): Plugin {
   const mirrorRoot = resolve(shellRoot, root.local);
   const generatedRoot = resolve(shellRoot, "apps/web/src/upstream-generated");
   const shimRoot = resolve(shellRoot, root.shims);
+  const shippingSource = resolve(shellRoot, "apps/web/src/upstream-shipping");
+  const shippingRoot = resolve(shellRoot, "apps/web/src/shipping-overlay");
+  const overlayRoots = stockEntry ? [shimRoot, mirrorRoot] : [shippingRoot, shimRoot, generatedRoot, shippingSource, mirrorRoot];
+  const stockSourceRoots = manifest.roots.filter((entry) => entry.upstream !== "apps/mobile/src/");
+  const packageRoots = stockEntry ? manifest.roots.filter(({ upstream }) => upstream.startsWith("packages/")) : [];
+  const upstreamScope = ["@t3", "tools/"].join("");
   const moduleShims = new Map(
     Object.entries(manifest.moduleShims).map(([specifier, shim]) => [specifier, resolve(shellRoot, shim.local)]),
   );
-  const patternRules = compileBrandRewriteRules(manifest.brandRewriteRules, "vite");
+  const patternRules = [...compileBrandRewriteRules(manifest.brandRewriteRules, "vite"),
+    ...(stockEntry ? compileBrandRewriteRules(manifest.brandRewriteRules?.filter((rule) => rule.scope === "stock"), "stock") : []),
+  ];
   const rewrites = new Map(
     Object.entries(manifest.brandRewrites ?? {})
       .filter(([upstreamPath]) => upstreamPath.startsWith(root.upstream))
@@ -76,45 +87,111 @@ export function upstreamOverlayPlugin(shellRoot: string): Plugin {
   return {
     name: "commonswarm-upstream-overlay",
     enforce: "pre",
-    resolveId(source, importer) {
+    resolveId(rawSource, importer) {
+      const queryStart = rawSource.indexOf("?");
+      const source = queryStart === -1 ? rawSource : rawSource.slice(0, queryStart);
+      const from = importer?.split("?")[0] ?? "";
+      if (stockEntry && source.startsWith("node:") && !from.includes("/node_modules/")) throw new Error(`Node import in stock browser graph: ${source}`);
+      const query = queryStart === -1 ? "" : rawSource.slice(queryStart);
+      const addQuery = (path: string | null) => path === null ? null : path + query;
+      const overlay = (roots: string[], target: string) => {
+        if (target.startsWith("../") || target.startsWith("/")) return null;
+        for (const root of roots) {
+          const result = probe(join(root, target));
+          if (result) return addQuery(result);
+        }
+        return null;
+      };
       const moduleShim = moduleShims.get(source);
-      if (moduleShim) return moduleShim;
+      if (moduleShim) return addQuery(moduleShim);
+      if (isDeniedBrowserImport(source) || isDeniedBrowserUrl(source)) throw new Error(`Denied browser import: ${source}`);
+      if (stockEntry && (source === "effect" || source.startsWith("effect/"))) {
+        return this.resolve(`stock-effect${source.slice("effect".length)}${query}`, join(shimRoot, "stock-entry.tsx"));
+      }
+      if (stockEntry && source === "@zip.js/zip.js/index-native.cjs") {
+        return this.resolve(`@zip.js/zip.js/index-native.js${query}`, join(shimRoot, "stock-entry.tsx"));
+      }
+      if (stockEntry && source.startsWith("@pierre/diffs/utils/")) {
+        return this.resolve(`@pierre/diffs${query}`, join(shimRoot, "stock-entry.tsx"));
+      }
+      if (stockEntry && (source.startsWith(upstreamScope) || source.startsWith("@stock/"))) {
+        const spec = source.replace(/^@stock\//, upstreamScope);
+        const upstream = manifest.stockWorkspaceExports?.[spec];
+        if (!upstream) throw new Error(`Unmapped pinned workspace export ${source} from ${from}`);
+        const shim = probe(join(shellRoot, localPathFor(manifest, upstream, "shims")));
+        if (shim) return addQuery(shim);
+        if (isDeniedMirrorPath(manifest, upstream)) throw new Error(`Denied workspace module: ${source}`);
+        return addQuery(probe(join(shellRoot, localPathFor(manifest, upstream))));
+      }
+      if (stockEntry && source.startsWith(".") && importer) {
+        for (const root of packageRoots) {
+          const roots = [root.shims, root.local].map((path) => resolve(shellRoot, path));
+          const owner = roots.find((dir) => inside(from, dir));
+          if (owner) return overlay(roots, relative(owner, resolve(dirname(from), source)));
+        }
+      }
 
       if (source.startsWith("~upstream/")) {
-        const from = importer ? importer.split("?")[0]! : "";
         if (!inside(from, shimRoot)) {
           throw new Error(
             `~upstream/* imports are restricted to ${root.shims} (importer: ${from ? relative(shellRoot, from) : "<entry>"}).`,
           );
         }
         const target = source.slice("~upstream/".length);
-        return probe(join(generatedRoot, target)) ?? probe(join(mirrorRoot, target));
+        return overlay(stockEntry ? [mirrorRoot] : [generatedRoot, mirrorRoot], target);
       }
 
+      if (stockEntry && (source.endsWith("/CommonSwarmWordmark") || source === "~/components/CommonSwarmWordmark")) {
+        return join(shimRoot, "components", ["T3", "Wordmark.tsx"].join(""));
+      }
       let overlayPath: string | null = null;
       if (source.startsWith("~/")) {
         overlayPath = source.slice(2);
       } else if (source.startsWith(".") && importer) {
-        const from = importer.split("?")[0]!;
-        const owner = [mirrorRoot, generatedRoot, shimRoot].find((dir) => inside(from, dir));
+        const owner = overlayRoots.find((dir) => inside(from, dir));
         if (owner) {
           const rel = relative(owner, resolve(dirname(from), source));
           if (!rel.startsWith("..")) overlayPath = rel;
         }
       }
-      if (overlayPath === null) return null;
-      return probe(join(shimRoot, overlayPath)) ?? probe(join(generatedRoot, overlayPath)) ?? probe(join(mirrorRoot, overlayPath));
+      if (overlayPath === null) {
+        const fromStockPackage = packageRoots.some((root) => inside(from, resolve(shellRoot, root.local)) || inside(from, resolve(shellRoot, root.shims)));
+        if (fromStockPackage && !source.startsWith(".") && !source.startsWith("/") && !source.startsWith("\0")) {
+          return this.resolve(rawSource, join(shimRoot, "stock-entry.tsx"), { skipSelf: true });
+        }
+        return null;
+      }
+      return overlay(overlayRoots, overlayPath);
+    },
+    load(id) {
+      if (!stockEntry) return;
+      const file = id.split("?")[0]!;
+      for (const root of stockSourceRoots) {
+        const local = resolve(shellRoot, root.local);
+        if (inside(file, local) && isDeniedMirrorPath(manifest, root.upstream + relative(local, file))) {
+          throw new Error(`Denied upstream module: ${relative(shellRoot, file)}`);
+        }
+      }
     },
     transform(code, id) {
       const cleanId = id.split("?")[0]!;
-      if (!inside(cleanId, mirrorRoot)) return null;
+      const authored = stockEntry && inside(cleanId, shellRoot) && !cleanId.includes(`${sep}node_modules${sep}`);
+      if (authored && /\.[cm]?[jt]sx?$/.test(cleanId)) {
+        const sinks = htmlSinks(code);
+        if (sinks.length > 0) throw new Error(`Unreviewed HTML sink in ${relative(shellRoot, cleanId)}`);
+      }
+      const pinnedPackage = packageRoots.find((root) => inside(cleanId, resolve(shellRoot, root.local)));
+      const wordmarkShim = cleanId === join(shimRoot, "components", ["T3", "Wordmark.tsx"].join(""));
+      if (!inside(cleanId, mirrorRoot) && !inside(cleanId, shippingSource) && !pinnedPackage && !wordmarkShim) return null;
+      if (isDeniedBrowserUrl(code)) throw new Error(`Denied service URL in ${relative(shellRoot, cleanId)}`);
       const result = applyBrandRewrites(code, relative(shellRoot, cleanId), {
-        fileRewrites: rewrites.get(cleanId) ?? [],
-        patternRules,
+        fileRewrites: rewrites.get(cleanId.replace(shippingSource, mirrorRoot)) ?? [],
+        patternRules: wordmarkShim ? [] : patternRules,
       });
       return result.changed ? { code: result.code, map: null } : null;
     },
     generateBundle(_options, bundle) {
+      if (worker) return;
       for (const { property, to } of manifest.outputCssRewrites ?? []) {
         const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const pattern = new RegExp(`(${escaped}:\\s*)url\\((?:"[^"]*"|'[^']*'|[^)]*)\\)`, "g");

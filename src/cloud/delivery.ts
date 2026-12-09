@@ -191,6 +191,7 @@ export interface DeliveryClaimRequest {
   listenerInstanceId: string;
   expectedPrincipalId: string;
   route?: "channel" | "listener";
+  channelMentionsOnly?: boolean;
 }
 
 export interface DeliveryAckRequest {
@@ -900,6 +901,7 @@ export class DeliveryCommandClient {
       listener_instance_id: request.listenerInstanceId.toLowerCase(),
       limit: 1,
       ...(request.route === undefined ? {} : { route: request.route }),
+      ...(request.channelMentionsOnly ? { channel_mentions_only: true } : {}),
     }, "delivery claim");
     if (!response.ok) throw refusal(response, text);
     const parsed = parseClaimSuccess(

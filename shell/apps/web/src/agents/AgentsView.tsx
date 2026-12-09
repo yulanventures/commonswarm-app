@@ -81,7 +81,7 @@ export interface AgentsViewProps {
   /** False once local ControlKeyStore confirms this browser/desktop has no enrolled control key. */
   readonly hasLocalControlKey?: boolean;
   /** Opens Host & Control Key pairing in Settings. */
-  readonly onOpenPairing?: (() => void) | null;
+  readonly onOpenPairing?: ((deviceId?: string) => void) | null;
   /** Unified Stage 2 beacon + Stage 1 live status indicator resolver. */
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
   /** Returns a click handler jumping straight to an agent's active live thread (or DM), or null. */
@@ -370,6 +370,8 @@ export function AgentsView(props: AgentsViewProps) {
         setQuestion((current) => (mine(current) ? null : current));
         return void onReload().catch(() => {});
       }
+      // The row left the list while the request was out. Back now, its button is a new element.
+      if (!returnFocus.current?.isConnected) returnFocus.current = pageRef.current;
       setQuestion((current) => (mine(current) ? { ...current, busy: false, failed: settled.message, unknown: settled.unknown, doubted: current.doubted || settled.unknown } : current));
     }
   };
@@ -534,9 +536,9 @@ export function AgentsView(props: AgentsViewProps) {
                           size="xs"
                           type="button"
                           data-host-open-pairing={device.deviceId.toLowerCase()}
-                          onClick={onOpenPairing}
+                          onClick={() => onOpenPairing(device.deviceId)}
                         >
-                          {!hasLocalControlKey ? "Pair" : "Pin SAS"}
+                          {!hasLocalControlKey ? "Pair" : "Verify"}
                         </Button>
                       ) : null}
                       {showCardLaunchButton ? (

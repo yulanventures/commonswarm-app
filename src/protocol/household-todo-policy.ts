@@ -23,7 +23,7 @@ export type AgentWork = 'working' | 'idle' | 'disconnected';
 export interface AgentWorkFacts {
   transport: 'local' | 'hosted_mcp';
   turn_only: boolean;
-  connection: 'live' | 'removed' | 'key_off' | 'key_ended' | 'paused' | 'connection_off';
+  connection: 'live' | 'host_bound' | 'removed' | 'key_off' | 'key_ended' | 'paused' | 'connection_off';
   last_activity_at: string | null;
   messages_waiting_since: string | null;
   doing: { todo_id: string; title: string | null; since: string } | null;
@@ -31,7 +31,7 @@ export interface AgentWorkFacts {
 }
 
 export function agentWorkState(facts: AgentWorkFacts, now: number): AgentWork {
-  if (facts.connection !== 'live') return 'disconnected';
+  if (facts.connection !== 'live' && facts.connection !== 'host_bound') return 'disconnected';
   const activity = facts.last_activity_at === null ? NaN : Date.parse(facts.last_activity_at);
   const recent = Number.isFinite(now) && Number.isFinite(activity)
     && activity <= now && now - activity <= WORK_RECENT_MS;

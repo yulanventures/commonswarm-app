@@ -51,6 +51,78 @@ export interface AgentStatusIndicator {
   readonly inlineLabel: string | null;
   /** Authoritative tooltip / screen-reader sentence (+ Doing title if visible). */
   readonly detail: string;
+  /** Next step a host-bound seat offers when its host is not paired or not verified. */
+  readonly action?: "pair" | "verify" | null;
+}
+
+/**
+ * Host presence for a seat bound to an owner host. A host-bound seat takes its status from its
+ * host, never from the cloud wake key (`key_off` / `key_ended`).
+ */
+export interface HostBindingStatusInput {
+  readonly state: "checking" | "starting" | "online" | "offline" | "not_paired" | "not_verified";
+  readonly hostLabel: string;
+  readonly lastSeenAgo?: string | null;
+}
+
+function hostBoundIndicator(host: HostBindingStatusInput): AgentStatusIndicator {
+  switch (host.state) {
+    case "online":
+      return {
+        kind: "listening",
+        tone: "ready",
+        shape: "dot",
+        pulse: false,
+        attention: false,
+        inlineLabel: null,
+        detail: `Online on ${host.hostLabel}`,
+      };
+    case "checking":
+    case "starting":
+      return {
+        kind: "not_listening",
+        tone: "offline",
+        shape: "ring",
+        pulse: false,
+        attention: false,
+        inlineLabel: "Connecting",
+        detail: `Connecting to ${host.hostLabel}`,
+      };
+    case "not_paired":
+      return {
+        kind: "connection_off",
+        tone: "needs-you",
+        shape: "diamond",
+        pulse: false,
+        attention: true,
+        inlineLabel: "Not paired",
+        detail: `${host.hostLabel} is not paired`,
+        action: "pair",
+      };
+    case "not_verified":
+      return {
+        kind: "connection_off",
+        tone: "needs-you",
+        shape: "diamond",
+        pulse: false,
+        attention: true,
+        inlineLabel: "Not verified",
+        detail: `${host.hostLabel} is not verified`,
+        action: "verify",
+      };
+    case "offline":
+      return {
+        kind: "not_listening",
+        tone: "offline",
+        shape: "ring",
+        pulse: false,
+        attention: false,
+        inlineLabel: "Offline",
+        detail: host.lastSeenAgo
+          ? `${host.hostLabel} is offline, last seen ${host.lastSeenAgo}`
+          : `${host.hostLabel} is offline`,
+      };
+  }
 }
 
 function hostRunIndicator(
@@ -124,6 +196,7 @@ export function agentStatusIndicator(
   maxAgeMs: number = OVERVIEW_LIVE_MAX_AGE_MS,
   beacon?: AgentStatusBeacon | null,
   liveOwnerState?: AgentStatusBeacon["state"],
+  hostBinding?: HostBindingStatusInput | null,
 ): AgentStatusIndicator | null {
   if (!principalId) return null;
 
@@ -205,9 +278,19 @@ export function agentStatusIndicator(
         inlineLabel: "Paused",
         detail: status.line,
       };
-    case "connection_off":
     case "key_off":
     case "key_ended":
+      if (hostBinding) return hostBoundIndicator(hostBinding);
+      return {
+        kind: status.kind,
+        tone: "needs-you",
+        shape: "diamond",
+        pulse: false,
+        attention: true,
+        inlineLabel: "Offline",
+        detail: status.line,
+      };
+    case "connection_off":
       return {
         kind: status.kind,
         tone: "needs-you",

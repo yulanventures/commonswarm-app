@@ -69,7 +69,7 @@ export function McpAppFrame({
 
   const frameProof = useMemo(() => createFrameProof(), [frameSessionId, connectorId]);
 
-  const srcDoc = useMemo(() => {
+  const documentHtml = useMemo(() => {
     try {
       setBuildError(null);
       return buildSandboxedMcpAppDocument({ html, policy, frameProof });
@@ -79,8 +79,20 @@ export function McpAppFrame({
     }
   }, [html, policy, frameProof]);
 
+  const [frameDocument, setFrameDocument] = useState<{ html: string; url: string } | null>(null);
+  const frameUrl = frameDocument?.html === documentHtml ? frameDocument?.url : undefined;
   useEffect(() => {
-    if (!srcDoc) return;
+    if (!documentHtml) {
+      setFrameDocument(null);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([documentHtml], { type: "text/html" }));
+    setFrameDocument({ html: documentHtml, url });
+    return () => URL.revokeObjectURL(url);
+  }, [documentHtml]);
+
+  useEffect(() => {
+    if (!frameUrl) return;
     let activePort: MessagePort | null = null;
     let bridge: McpAppFrameBridge | null = null;
 
@@ -134,9 +146,9 @@ export function McpAppFrame({
       }
       bridge?.dispose();
     };
-  }, [srcDoc, frameSessionId, frameProof, connectorId, theme]);
+  }, [frameUrl, frameSessionId, frameProof, connectorId, theme]);
 
-  if (buildError || !srcDoc) {
+  if (buildError || !documentHtml) {
     return (
       <div data-slot="mcp-app-frame-error" role="alert">
         {buildError ?? "MCP App frame blocked."}
@@ -154,7 +166,7 @@ export function McpAppFrame({
         title={`${connectorLabel} app`}
         sandbox={MCP_APP_OPAQUE_SANDBOX}
         referrerPolicy="no-referrer"
-        srcDoc={srcDoc}
+        src={frameUrl}
         data-slot="mcp-app-frame-iframe"
         data-height-bucket={heightBucket}
       />

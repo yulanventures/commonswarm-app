@@ -7,7 +7,7 @@ import * as Stream from "effect/Stream";
 import { RpcClient, RpcClientError, RpcSerialization } from "effect/rpc";
 import { makeWsRpcProtocolClient } from "../../../../packages/upstream-orchestration/src/generated/client-runtime/rpc/protocol.ts";
 import { ConnectionBlockedError, ConnectionTransientError } from "../../../../packages/upstream-orchestration/src/generated/client-runtime/connection/model.ts";
-import { RpcSessionFactory } from "../../../../packages/upstream-orchestration/src/shims/client-runtime/rpc/session.ts";
+import { RpcSessionFactory } from "../../../../packages/upstream-orchestration/src/shipping-shims/client-runtime/rpc/session.ts";
 import { ServerConfig, type ServerConfigStreamEvent } from "../../../../packages/upstream-orchestration/src/generated/contracts/server.ts";
 import { ServerSettings } from "../../../../packages/upstream-orchestration/src/generated/contracts/settings.ts";
 

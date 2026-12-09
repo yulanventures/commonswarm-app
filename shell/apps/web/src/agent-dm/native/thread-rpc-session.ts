@@ -4,8 +4,12 @@ import { EnvironmentId } from "../../../../../packages/upstream-orchestration/sr
 import { PrimaryConnectionTarget } from "../../../../../packages/upstream-orchestration/src/generated/client-runtime/connection/model.ts";
 import { projectServerConfig } from "../../settings/native/project-settings-session.ts";
 import { configRpcSessionFactory } from "../../native/config-rpc-session.ts";
+import type { BoundThreadFailureStage } from "./bound-thread-failure.ts";
 
-export function boundThreadSession(store: AgentThreadStore) {
+/** Receives the raw cause and the stage; the caller maps it through the closed allowlist. */
+export type BoundThreadFailureReporter = (error: unknown, stage: BoundThreadFailureStage) => void;
+
+export function boundThreadSession(store: AgentThreadStore, reportFailure?: BoundThreadFailureReporter) {
   const { binding, device } = store.getSnapshot();
   if (!binding?.engineThreadId || !binding.engineProjectId || !device) throw new Error("Select a bound thread.");
   const threadId = binding.engineThreadId;
@@ -30,7 +34,11 @@ export function boundThreadSession(store: AgentThreadStore) {
       let active = true;
       const stop = store.subscribe(() => { if (!isLive()) onClose("Thread disconnected."); });
       void fetchConfig().then(config => { if (active) onConfig(config); },
-        error => { if (active) onClose("The host could not authorize this thread (" + (error?.code ?? error?.name ?? "disconnected") + ")."); });
+        error => {
+          if (!active) return;
+          reportFailure?.(error, "authorize");
+          onClose("The host could not authorize this thread.");
+        });
       return () => { active = false; stop(); };
     },
     async request(method, payload) {
@@ -75,8 +83,10 @@ export function boundThreadSession(store: AgentThreadStore) {
               synchronized = true;
             }
           }
-        } catch {
-          if (!closed) fail("The bound thread stream closed.");
+        } catch (error) {
+          if (closed) return;
+          reportFailure?.(error, "stream");
+          fail("The bound thread stream closed.");
         } finally {
           reading = false;
         }

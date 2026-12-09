@@ -1101,7 +1101,7 @@ test("Debug log ring buffer uses strict trusted templates (zero JSON credentials
         clipboardText = text;
       },
     },
-    dialog: { showSaveDialog: async () => ({ canceled: true }) },
+    dialog: {},
     safeStorage: fakeSafeStorage(),
     session: {
       webRequest: { onHeadersReceived: () => {} },

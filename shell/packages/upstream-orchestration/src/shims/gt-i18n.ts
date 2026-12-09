@@ -5,7 +5,7 @@
  */
 
 export type Msg = string;
-export type M = (input: string | Msg, _options?: unknown) => string;
+export type M = (input: string | Msg | undefined, _options?: unknown) => string;
 
 export function isMsg(value: unknown): value is Msg {
   return typeof value === "string";
@@ -85,4 +85,4 @@ export function select(
   return forms.other;
 }
 
-export const mFallback: M = (input) => String(input);
+export const mFallback: M = (input) => input ?? "";

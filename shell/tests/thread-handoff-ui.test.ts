@@ -138,7 +138,7 @@ test("Slice 4b UI model: selectHandoffTargetHosts enforces owner, attestation, p
 
   const unpinned = options.find((o) => o.deviceId === "dev-unpinned")!;
   assert.equal(unpinned.eligible, false);
-  assert.match(unpinned.reason ?? "", /Verify host fingerprint/i);
+  assert.match(unpinned.reason ?? "", /^Not verified$/);
 
   const unattested = options.find((o) => o.deviceId === "dev-unattested")!;
   assert.equal(unattested.eligible, false);

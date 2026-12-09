@@ -85,6 +85,7 @@ export const OWNER_COMMAND_KINDS = [
   "thread.handoff.apply",
   "thread.handoff.status",
   "binding.bind",
+  "binding.channel_wake",
   "worktree.create",
   "schedule.upsert",
   "schedule.toggle",
@@ -111,6 +112,7 @@ export const DEVICE_SCOPED_COMMAND_KINDS: ReadonlySet<OwnerCommandKind> = Object
     "thread.handoff.apply",
     "thread.handoff.status",
     "binding.bind",
+    "binding.channel_wake",
     "worktree.create",
     "orchestration.subscribeThread",
     "orchestration.unsubscribeThread",
@@ -566,6 +568,10 @@ export interface HostThreadSummary {
   readonly boundBindingId: string | null;
   readonly boundPrincipalId: string | null;
   readonly modelSelection: ModelSelection | null;
+  /** The engine's reason for the latest failed run, as the thread shell carries it. */
+  readonly lastError?: string | null;
+  readonly lastErrorClass?: string | null;
+  readonly lastErrorCode?: string | null;
 }
 
 /**
@@ -604,6 +610,8 @@ export interface HostDeviceDescriptor {
   readonly secretBoxPubSig: string;
   readonly controlKeyEpoch: number;
   readonly lastSeenAt: string | null;
+  /** Enrollment time from the cloud directory; drives duplicate-label order and row meta. */
+  readonly createdAt?: string | null;
   readonly revokedAt?: string | null;
   readonly capabilities?: Readonly<Record<string, unknown>>;
   readonly pqProtocolFloor?: 1 | 2;

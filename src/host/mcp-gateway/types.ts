@@ -260,7 +260,45 @@ export interface McpDiscoveredTool {
   readonly inputSchemaJson: string;
   readonly schemaRevision: string;
   readonly sensitiveEffect: boolean;
+  readonly directOnly?: boolean;
   readonly untrusted: true;
+}
+
+export interface McpStandardToolInputSchema {
+  readonly type: "object";
+  readonly properties?: Readonly<Record<string, Record<string, unknown>>>;
+  readonly required?: readonly string[];
+  readonly [key: string]: unknown;
+}
+
+export interface McpStandardToolDefinition {
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly inputSchema: McpStandardToolInputSchema;
+}
+
+export interface McpAdvertisedProviderTool {
+  readonly name: string;
+  readonly connectorId: string;
+  readonly connectorName: string;
+  readonly toolName: string;
+  readonly schemaRevision: string;
+  readonly sensitiveEffect: boolean;
+  readonly directOnly: boolean;
+  readonly tool: McpStandardToolDefinition;
+}
+
+export interface ProviderMcpServerRegistration {
+  readonly serverName: "t3-code" | "t3-code-direct";
+  readonly endpoint: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly toolNames: readonly string[];
+}
+
+export interface ProviderMcpRegistrationPlan {
+  readonly primary: ProviderMcpServerRegistration;
+  readonly direct?: ProviderMcpServerRegistration;
 }
 
 export type McpToolGrantState = "denied" | "ask" | "allowed";

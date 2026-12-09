@@ -64,10 +64,34 @@ export async function fetchOwnerHostDirectoryResult(
     const pins = await readPins(resolveControlKeyScope(params.apiUrl, pinned.userId));
     if (!current()) return { kind: "stale_context" };
     if (pins.length === 0) return cloud;
-    return await discoverDirectory(desktop, pinned, workspaceId, pins, current) ?? cloud;
+    return withLocalFacts(cloud, await discoverDirectory(desktop, pinned, workspaceId, pins, current));
   } catch {
     return current() ? cloud : { kind: "stale_context" };
   }
+}
+
+/**
+ * A transient cloud failure stays a transient failure: verified local facts ride along so the
+ * registry can merge them onto retained rows, but they never stand in for the full directory.
+ */
+function withLocalFacts(
+  cloud: Extract<OwnerHostDirectoryFetchResult, { kind: "transient_error" }>,
+  local: OwnerHostDirectoryFetchResult | null,
+): OwnerHostDirectoryFetchResult {
+  if (local?.kind === "stale_context") return local;
+  if (local?.kind !== "ok") return cloud;
+  return { ...cloud, localFacts: local.directory };
+}
+
+function sameHostIdentity(
+  a: { readonly deviceId: string; readonly deviceGeneration: number; readonly identityPubEd25519: string },
+  b: { readonly deviceId: string; readonly deviceGeneration: number; readonly identityPubEd25519: string },
+): boolean {
+  return (
+    a.deviceId.toLowerCase() === b.deviceId.toLowerCase() &&
+    a.deviceGeneration === b.deviceGeneration &&
+    a.identityPubEd25519 === b.identityPubEd25519
+  );
 }
 
 function isGenericHostDisplayLabel(label: string | null | undefined): boolean {
@@ -116,7 +140,7 @@ export async function fetchDesktopLocalDirectory(
     }
 
     if (cloud.kind === "transient_error") {
-      return localResult ?? cloud;
+      return withLocalFacts(cloud, localResult);
     }
 
     if (localResult?.kind === "stale_context") {
@@ -127,14 +151,13 @@ export async function fetchDesktopLocalDirectory(
       return cloud;
     }
 
-    const localIdLower = localDevice.deviceId.toLowerCase();
     const localProviders = Array.isArray(localDevice.capabilities?.providers)
       ? localDevice.capabilities.providers
       : null;
     const localLabelDistinct = !isGenericHostDisplayLabel(localDevice.label);
     let overlaid = false;
     const mergedDevices = cloud.directory.devices.map((device) => {
-      if (device.deviceId.toLowerCase() !== localIdLower) return device;
+      if (!sameHostIdentity(device, localDevice)) return device;
       overlaid = true;
       const nextLabel = isGenericHostDisplayLabel(device.label) && localLabelDistinct
         ? localDevice.label

@@ -21,63 +21,31 @@
         "./src/upstream-shims/_modules/gt-react.tsx"
       ],
       "~/*": [
+        "./src/shipping-overlay/*",
         "./src/upstream-shims/*",
         "./src/upstream-generated/*",
-        "./upstream/src/*"
+        "./src/upstream-shipping/*"
       ],
       "~upstream/*": [
         "./src/upstream-generated/*",
-        "./upstream/src/*"
+        "./src/upstream-shipping/*"
       ]
     },
     "rootDirs": [
+      "./src/shipping-overlay",
       "./src/upstream-shims",
       "./src/upstream-generated",
-      "./upstream/src"
+      "./src/upstream-shipping"
     ]
   },
   "include": [
     "src/**/*.ts",
-    "src/**/*.tsx",
-    "upstream/src/**/*.ts",
-    "upstream/src/**/*.tsx"
+    "src/**/*.tsx"
   ],
+  "files": ["src/upstream-shims/ambient.d.ts"],
   "exclude": [
-    "upstream/src/components/DiffFilePathCopyButton.tsx",
-    "upstream/src/components/DiffWorkerPoolProvider.tsx",
-    "upstream/src/components/chat/MarkdownCodeBlock.logic.ts",
-    "upstream/src/components/chat/McpAppFrame.tsx",
-    "upstream/src/components/chat/McpServerIconsContext.tsx",
-    "upstream/src/components/chat/McpSignInAction.tsx",
-    "upstream/src/components/chat/McpSignInCard.tsx",
-    "upstream/src/components/chat/McpSignInDialog.tsx",
-    "upstream/src/components/chat/ThreadDetailsTasks.tsx",
-    "upstream/src/components/settings/McpServerDialog.tsx",
-    "upstream/src/components/settings/mcpServerForm.logic.ts",
-    "upstream/src/components/chat/ThreadDetailsUsage.logic.ts",
-    "upstream/src/components/chat/TimelineV2EventRow.logic.ts",
-    "upstream/src/components/chat/TimelineWorkGroupRows.logic.ts",
-    "upstream/src/components/files/ProjectFilePicker.logic.ts",
-    "upstream/src/components/files/filePath.ts",
-    "upstream/src/components/files/filePreviewMode.ts",
-    "upstream/src/components/files/fileTreeExpansion.ts",
-    "upstream/src/components/pullRequest/ChangeBreakdownGrid.tsx",
-    "upstream/src/components/pullRequest/PullRequestBaseBranch.tsx",
-    "upstream/src/components/pullRequest/guide/GuideExcerpt.logic.ts",
-    "upstream/src/components/pullRequest/guide/GuideNotes.tsx",
-    "upstream/src/components/pullRequest/guide/GuideProse.tsx",
-    "upstream/src/components/pullRequest/guide/GuideRail.tsx",
-    "upstream/src/components/pullRequest/pullRequestDiff.logic.ts",
-    "upstream/src/components/pullRequest/pullRequestFilesViewed.logic.ts",
-    "upstream/src/components/pullRequest/pullRequestIcons.tsx",
-    "upstream/src/components/terminal/closingTerminals.ts",
-    "upstream/src/components/terminal/terminalInputWriter.ts",
-    "upstream/src/components/usage/usageBreakdown.ts",
-    "upstream/src/filePathDisplay.ts",
-    "upstream/src/lib/diffRendering.ts",
-    "upstream/src/lib/terminalContext.ts",
-    "upstream/src/markdown-links.ts",
-    "upstream/src/terminal-links.ts",
-    "upstream/src/textDirection.ts"
+    "src/upstream-shims",
+    "src/company-routes",
+    "src/upstream-shipping"
   ]
 }

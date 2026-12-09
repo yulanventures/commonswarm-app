@@ -8,8 +8,15 @@ import * as Schema from "effect/Schema";
 import { ModelSelection as NativeModelSelection } from "../../../../../packages/upstream-orchestration/src/generated/contracts/modelSelection.ts";
 import type { ChatImageAttachment } from "../../../../../packages/upstream-orchestration/src/generated/contracts/chatAttachment.ts";
 import { CommandId, MessageId, RunId, ThreadId, TurnItemId } from "../../../../../packages/upstream-orchestration/src/generated/contracts/baseSchemas.ts";
-import type { RpcSession } from "../../../../../packages/upstream-orchestration/src/shims/client-runtime/rpc/session.ts";
+import type { RpcSession } from "../../../../../packages/upstream-orchestration/src/shipping-shims/client-runtime/rpc/session.ts";
 import { boundThreadSession } from "./thread-rpc-session.ts";
+import {
+  boundThreadFailureLabel,
+  classifyBoundThreadFailure,
+  newBoundThreadCorrelationId,
+  type BoundThreadFailure,
+  type BoundThreadFailureStage,
+} from "./bound-thread-failure.ts";
 
 function composerActions(session: RpcSession, store: AgentThreadStore, id: string) {
   const threadId = ThreadId.make(id);
@@ -65,15 +72,22 @@ function composerActions(session: RpcSession, store: AgentThreadStore, id: strin
 export function useBoundComposer(store: AgentThreadStore, enabled: boolean) {
   const binding = store.getSnapshot().binding;
   const [connected, setConnected] = useState<{ binding: typeof binding; store: AgentThreadStore;
-    actions: ReturnType<typeof composerActions> | null; projection?: OrchestrationV2ThreadProjection; catalog?: Readonly<Record<string, readonly string[]>>; error?: string } | null>(null);
+    actions: ReturnType<typeof composerActions> | null; projection?: OrchestrationV2ThreadProjection; catalog?: Readonly<Record<string, readonly string[]>>; error?: string;
+    failure?: BoundThreadFailure } | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     setConnected(null);
     if (!enabled || !binding?.engineThreadId) return;
     const id = binding.engineThreadId;
     let active = true;
+    const startedAtMs = Date.now();
+    const correlationId = newBoundThreadCorrelationId();
+    let failure: BoundThreadFailure | null = null;
+    const reportFailure = (error: unknown, stage: BoundThreadFailureStage) => {
+      failure ??= classifyBoundThreadFailure(error, stage, Date.now() - startedAtMs, correlationId);
+    };
     const run = Effect.scoped(Effect.gen(function* () {
-      const session = yield* boundThreadSession(store);
+      const session = yield* boundThreadSession(store, reportFailure);
       const config = yield* session.initialConfig;
       const overrides = Object.entries(config.settings.projectSettingsOverrides).find(([key]) => key === binding.engineProjectId)?.[1];
       const catalog = Object.fromEntries(config.providers
@@ -93,12 +107,15 @@ export function useBoundComposer(store: AgentThreadStore, enabled: boolean) {
         }
       }));
       yield* Effect.raceFirst(session.closed, stream);
-    })).pipe(Effect.catch(() => Effect.sync(() => {
-      if (active) setConnected({ store, binding, actions: null, error: "Could not open this thread on the host." });
+    })).pipe(Effect.catch((error) => Effect.sync(() => {
+      if (!active) return;
+      const final = failure ?? classifyBoundThreadFailure(error, "connect", Date.now() - startedAtMs, correlationId);
+      setConnected({ store, binding, actions: null, error: boundThreadFailureLabel(final), failure: final });
     })));
     const fiber = Effect.runFork(run);
     return () => { active = false; Effect.runFork(Fiber.interrupt(fiber)); };
   }, [store, binding, enabled, attempt]);
   const current = enabled && connected?.binding === binding && connected.store === store ? connected : null;
-  return { projection: current?.projection, actions: current?.actions ?? null, catalog: current?.catalog, error: current?.error, reconnect: () => setAttempt(value => value + 1) };
+  return { projection: current?.projection, actions: current?.actions ?? null, catalog: current?.catalog, error: current?.error,
+    failure: current?.failure ?? null, reconnect: () => setAttempt(value => value + 1) };
 }

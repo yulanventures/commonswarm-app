@@ -1,5 +1,5 @@
 import { ExternalLinkIcon, PlusIcon, Trash2Icon } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   MCP_CONNECTOR_PRESETS,
   type McpConnectorDraftInput,
@@ -9,6 +9,11 @@ import {
 } from "../../../../packages/upstream-orchestration/src/index.ts";
 import { Button, StatusPill, Switch } from "../kit/index.ts";
 import { McpConnectorDialog } from "../mcp/McpConnectorDialog.tsx";
+import {
+  nextConnectorFocusStep,
+  resolveFocusedConnectorId,
+  type ConnectorFocusRequest,
+} from "./connector-focus.ts";
 
 export interface ConnectorsSectionProps {
   readonly connectors: readonly McpConnectorView[];
@@ -24,6 +29,8 @@ export interface ConnectorsSectionProps {
     toolName: string,
     mode: McpToolGrantMode,
   ) => void | Promise<void>;
+  /** Scrolls to and focuses one connector's row, or the heading when no row matches. */
+  readonly focus?: ConnectorFocusRequest | null;
 }
 
 export function ConnectorsSection({
@@ -36,10 +43,35 @@ export function ConnectorsSection({
   onRevokeSignIn,
   onRemoveConnector,
   onSetToolGrant,
+  focus = null,
 }: ConnectorsSectionProps) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const focusDoneRef = useRef<{ nonce: number; step: "heading" | "row" } | null>(null);
+  const focusedConnectorId = useMemo(
+    () => resolveFocusedConnectorId(connectors, focus?.connector ?? null),
+    [connectors, focus?.connector],
+  );
+
+  useEffect(() => {
+    const step = nextConnectorFocusStep(focusDoneRef.current, focus, focusedConnectorId);
+    if (!focus || !step) return;
+    // The row is found by comparing ids, never by putting the name into a selector.
+    const row =
+      step === "row"
+        ? Array.from(sectionRef.current?.querySelectorAll<HTMLElement>("[data-connector-id]") ?? []).find(
+            (candidate) => candidate.dataset.connectorId === focusedConnectorId,
+          )
+        : null;
+    const target = row ?? headingRef.current;
+    if (!target) return;
+    focusDoneRef.current = { nonce: focus.nonce, step: row ? "row" : "heading" };
+    target.scrollIntoView?.({ block: row ? "center" : "start" });
+    target.focus();
+  }, [focus, focusedConnectorId]);
 
   const installedNames = useMemo(
     () => new Set(connectors.map((c) => c.name)),
@@ -64,9 +96,9 @@ export function ConnectorsSection({
   };
 
   return (
-    <section data-slot="settings-section" aria-label="Connectors">
+    <section ref={sectionRef} data-slot="settings-section" aria-label="Connectors">
       <div data-slot="settings-section-head">
-        <h3 data-slot="settings-heading">
+        <h3 ref={headingRef} tabIndex={-1} data-slot="settings-heading">
           Connectors
           <span data-slot="settings-count">{connectors.length}</span>
         </h3>
@@ -96,6 +128,7 @@ export function ConnectorsSection({
               key={connector.connectorId}
               data-slot="connector-row"
               data-connector-id={connector.connectorId}
+              tabIndex={-1}
             >
               <div data-slot="connector-row-top">
                 <div data-slot="connector-main">

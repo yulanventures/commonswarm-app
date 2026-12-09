@@ -21,6 +21,7 @@ import {
   registerClientControlKey,
   resolveControlKeyScope,
   revokeClientControlKey,
+  revokeOwnerHostDevice,
   unpinHostDeviceIdentity,
   type AgentThreadBindingDescriptor,
   type AgentThreadStoreOptions,
@@ -29,6 +30,7 @@ import {
   type HostDeviceDescriptor,
   type HostDeviceShellStoreOptions,
   type OwnerControlKeyClientKind,
+  type OwnerAccountCommandPort,
   type OwnerControlKeyMetadata,
   type OwnerControlKeySigner,
   type OwnerControlKeysFetchResult,
@@ -37,6 +39,7 @@ import {
   type RegisterClientControlKeyResult,
   type RelayWebSocketFactory,
   type RevokeClientControlKeyResult,
+  type RevokeOwnerHostDeviceResult,
   type SessionCryptoProvider,
 } from "../../../../packages/session-client/src/index.ts";
 import {
@@ -44,6 +47,7 @@ import {
   type OwnerHostDirectory,
   type OwnerHostDirectoryFetchResult,
 } from "./host-directory.ts";
+import { resolveHostDevicePresence, isHostPresenceLive } from "./model.ts";
 
 export const DEFAULT_MAX_ACTIVE_OWNER_SOCKETS = 4;
 export const DEFAULT_OWNER_REAUTH_JITTER_MS = 4_000;
@@ -58,10 +62,19 @@ export interface OwnerSessionRegistrySnapshot {
   readonly localControlKey: OwnerControlKeyMetadata | null;
   /** True once the initial local ControlKeyStore read has settled. */
   readonly localControlKeyLoaded: boolean;
+  /**
+   * The client key this registry signs remote-host commands with. On Desktop this is the stored
+   * WebCrypto key, distinct from the local installation key shown as `localControlKey`.
+   */
+  readonly remoteControlKey: OwnerControlKeyMetadata | null;
   readonly waitingItems: readonly OwnerWaitingMirrorItem[];
+  /** True once any directory answer (authoritative or verified local facts) has been applied. */
+  readonly directoryLoaded: boolean;
   /** True when the most recent directory refresh failed transiently and cached stores were retained. */
   readonly directoryStale: boolean;
   readonly directoryError: string | null;
+  /** Every active binding the viewer owns across workspaces (Settings agent counts, Remove impact). */
+  readonly accountBindings: readonly AgentThreadBindingDescriptor[];
 }
 
 export interface OwnerSessionRegistryOptions {
@@ -72,6 +85,11 @@ export interface OwnerSessionRegistryOptions {
   readonly workspaceId: string;
   readonly pinned: PinnedAccountContext;
   readonly getAccessToken: (pinned: PinnedAccountContext) => Promise<string>;
+  /**
+   * Account-scoped command port for control-key registration and revocation. Desktop routes these
+   * through the main process so the renderer never needs a login credential.
+   */
+  readonly accountCommand?: OwnerAccountCommandPort;
   readonly controlKeyStore?: ControlKeyStore;
   readonly installationKey?: OwnerControlKeyMetadata | null;
   readonly localDeviceId?: string | null;
@@ -121,6 +139,53 @@ export function parseHostWaitingBindingId(
   return { deviceId, threadId };
 }
 
+function sameHostIdentity(a: HostDeviceDescriptor, b: HostDeviceDescriptor): boolean {
+  return (
+    a.deviceId.toLowerCase() === b.deviceId.toLowerCase() &&
+    a.deviceGeneration === b.deviceGeneration &&
+    a.identityPubEd25519 === b.identityPubEd25519
+  );
+}
+
+/**
+ * Overlay verified local facts onto a retained directory. Matching rows (same device, generation
+ * and identity key) take the local label and capabilities; local bindings for that host are added
+ * when absent. Nothing is removed: absence from local facts says nothing about remote hosts.
+ */
+export function mergeLocalFacts(retained: OwnerHostDirectory, local: OwnerHostDirectory): OwnerHostDirectory {
+  const localDevices = local.devices.filter((d) => !d.revokedAt);
+  const devices = retained.devices.map((device) => {
+    const match = localDevices.find((candidate) => sameHostIdentity(candidate, device));
+    if (!match) return device;
+    return Object.freeze({
+      ...device,
+      label: match.label || device.label,
+      ...(match.capabilities ? { capabilities: { ...(device.capabilities ?? {}), ...match.capabilities } } : {}),
+    });
+  });
+  const retainedIds = new Set(retained.devices.map((d) => d.deviceId.toLowerCase()));
+  for (const device of localDevices) {
+    if (!retainedIds.has(device.deviceId.toLowerCase())) devices.push(device);
+  }
+  const verifiedLocal = new Set(
+    devices
+      .filter((d) => localDevices.some((candidate) => sameHostIdentity(candidate, d)))
+      .map((d) => d.deviceId.toLowerCase()),
+  );
+  const bindingIds = new Set(retained.bindings.map((b) => b.bindingId.toLowerCase()));
+  const bindings = [
+    ...retained.bindings,
+    ...local.bindings.filter(
+      (b) => verifiedLocal.has(b.deviceId.toLowerCase()) && !bindingIds.has(b.bindingId.toLowerCase()),
+    ),
+  ];
+  return Object.freeze({
+    devices: Object.freeze(devices),
+    bindings: Object.freeze(bindings),
+    hostFingerprints: Object.freeze({ ...retained.hostFingerprints, ...local.hostFingerprints }),
+  });
+}
+
 interface ManagedBindingEntry {
   readonly store: AgentThreadStore;
   readonly unsub: () => void;
@@ -156,7 +221,10 @@ export class OwnerSessionRegistry {
   private rosterPrincipalIds = new Set<string>();
   private lastDirectory: OwnerHostDirectory | null = null;
   private localControlKey: OwnerControlKeyMetadata | null = null;
+  private remoteControlKey: OwnerControlKeyMetadata | null = null;
   private localControlKeyLoaded = false;
+  private directoryLoaded = false;
+  private accountBindings: readonly AgentThreadBindingDescriptor[] = Object.freeze([]);
   private directoryStale = false;
   private directoryError: string | null = null;
   private latestDirectorySeq = 0;
@@ -183,9 +251,12 @@ export class OwnerSessionRegistry {
       pinnedHostFingerprints: this.pinnedHostFingerprints,
       localControlKey: this.localControlKey,
       localControlKeyLoaded: this.localControlKeyLoaded,
+      remoteControlKey: this.remoteControlKey,
       waitingItems: Object.freeze([]),
+      directoryLoaded: false,
       directoryStale: false,
       directoryError: null,
+      accountBindings: this.accountBindings,
     });
     void this.refreshLocalSecurityState();
   }
@@ -220,9 +291,12 @@ export class OwnerSessionRegistry {
       pinnedHostFingerprints: this.pinnedHostFingerprints,
       localControlKey: this.localControlKey,
       localControlKeyLoaded: this.localControlKeyLoaded,
+      remoteControlKey: this.remoteControlKey,
       waitingItems,
+      directoryLoaded: this.directoryLoaded,
       directoryStale: this.directoryStale,
       directoryError: this.directoryError,
+      accountBindings: this.accountBindings,
     });
     for (const listener of this.listeners) {
       try {
@@ -475,6 +549,13 @@ export class OwnerSessionRegistry {
       case "transient_error": {
         this.directoryStale = true;
         this.directoryError = result.message;
+        if (result.localFacts) {
+          // Never drop retained remote rows on a cloud outage; merge verified local facts only.
+          this.syncDirectory(
+            this.lastDirectory ? mergeLocalFacts(this.lastDirectory, result.localFacts) : result.localFacts,
+          );
+          return true;
+        }
         this.emit();
         return true;
       }
@@ -504,7 +585,10 @@ export class OwnerSessionRegistry {
         this.lastDirectory = null;
         this.rosterPrincipalIds.clear();
         this.localControlKey = null;
+        this.remoteControlKey = null;
         this.localControlKeyLoaded = false;
+        this.directoryLoaded = false;
+        this.accountBindings = Object.freeze([]);
         this.emit();
         return true;
       }
@@ -525,8 +609,10 @@ export class OwnerSessionRegistry {
     if (this.disposed || !this.options.pinned.isCurrent(this.workspaceId)) return;
     const scope = resolveControlKeyScope(this.options.apiUrl, this.options.pinned.userId);
     let nextLocalKey: OwnerControlKeyMetadata | null = null;
+    let nextRemoteKey: OwnerControlKeyMetadata | null = null;
     try {
       const storedKey = (await this.controlKeyStore.getControlKey(scope))?.metadata ?? null;
+      nextRemoteKey = storedKey;
       nextLocalKey = this.options.installationKey === undefined
         ? storedKey
         : this.options.installationKey ?? storedKey;
@@ -553,6 +639,7 @@ export class OwnerSessionRegistry {
     }
     if (this.disposed || !this.options.pinned.isCurrent(this.workspaceId)) return;
     this.localControlKey = nextLocalKey;
+    this.remoteControlKey = nextRemoteKey;
     this.localControlKeyLoaded = true;
     this.pinnedHostFingerprints = Object.freeze(nextPinned);
     this.emit();
@@ -627,8 +714,12 @@ export class OwnerSessionRegistry {
     }
 
     this.lastDirectory = directory;
+    this.directoryLoaded = true;
     const viewerUserId = this.options.pinned.userId.trim().toLowerCase();
     const activeDevices = directory.devices.filter((d) => !d.revokedAt);
+    this.accountBindings = Object.freeze(
+      directory.bindings.filter((b) => !b.revokedAt && b.ownerUserId.toLowerCase() === viewerUserId),
+    );
     const workspaceBindings = directory.bindings.filter(
       (b) =>
         !b.revokedAt &&
@@ -971,6 +1062,7 @@ export class OwnerSessionRegistry {
       pinned: this.options.pinned,
       expectedWorkspaceId: this.workspaceId,
       getAccessToken: this.options.getAccessToken,
+      ...(this.options.accountCommand ? { accountCommand: this.options.accountCommand } : {}),
       controlKeyStore: this.controlKeyStore,
       clientKind: opts.clientKind,
       label: opts.label,
@@ -982,7 +1074,23 @@ export class OwnerSessionRegistry {
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
     await this.refreshLocalSecurityState();
+    this.reconnectRemoteHostShells();
     return result;
+  }
+
+  /**
+   * Restart remote host shells that are not live so they retry with the client key now in the
+   * store. The local host keeps its installation-key signer and is left alone.
+   */
+  reconnectRemoteHostShells(): void {
+    if (this.disposed || !this.options.pinned.isCurrent(this.workspaceId)) return;
+    for (const [deviceKey, entry] of this.hostShells) {
+      if (this.localDeviceIdLower && deviceKey === this.localDeviceIdLower) continue;
+      if (entry.store.getSnapshot().mode === "live_owner") continue;
+      entry.store.disconnect("control_key_changed");
+      void entry.store.connect().catch(() => undefined);
+    }
+    this.ensureAutoConnectedHostShells();
   }
 
   async revokeControlKey(keyId: string, signal?: AbortSignal): Promise<RevokeClientControlKeyResult> {
@@ -995,6 +1103,7 @@ export class OwnerSessionRegistry {
       pinned: this.options.pinned,
       expectedWorkspaceId: this.workspaceId,
       getAccessToken: this.options.getAccessToken,
+      ...(this.options.accountCommand ? { accountCommand: this.options.accountCommand } : {}),
       controlKeyStore: this.controlKeyStore,
       keyId,
       ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {}),
@@ -1002,6 +1111,62 @@ export class OwnerSessionRegistry {
       ...(signal ? { signal } : {}),
     });
     await this.refreshLocalSecurityState();
+    return result;
+  }
+
+  /**
+   * Permanently remove one of the owner's other hosts. Refused for this Mac and for any host that
+   * is Online or Connecting at the moment of the call, so a stale confirmation cannot remove a live
+   * machine. On success the row and its bindings leave the registry at once.
+   */
+  async removeHostDevice(deviceId: string, signal?: AbortSignal): Promise<RevokeOwnerHostDeviceResult> {
+    if (this.disposed || !this.options.pinned.isCurrent(this.workspaceId)) {
+      throw new SessionClientError("stale_context", "Session registry is no longer current.", 409);
+    }
+    const key = deviceId.trim().toLowerCase();
+    if (this.localDeviceIdLower && key === this.localDeviceIdLower) {
+      throw new SessionClientError("invalid_request", "This Mac cannot be removed here.", 400);
+    }
+    if (this.directoryStale || !this.lastDirectory) {
+      throw new SessionClientError(
+        "invalid_request",
+        "Host status is stale or unknown. Refresh hosts before removing.",
+        409,
+      );
+    }
+    const device = this.devices.find((d) => d.deviceId.toLowerCase() === key && !d.revokedAt) ?? null;
+    if (!device) {
+      throw new SessionClientError("not_found", "Host is not in the current directory.", 404);
+    }
+    const presence = resolveHostDevicePresence({
+      device,
+      nowMs: this.nowMs(),
+      shell: this.hostShells.get(key)?.store.getSnapshot() ?? null,
+      loaded: Boolean(this.lastDirectory),
+      stale: this.directoryStale,
+    });
+    if (isHostPresenceLive(presence.kind)) {
+      throw new SessionClientError("invalid_request", "Host is online.", 409);
+    }
+    const result = await revokeOwnerHostDevice({
+      apiUrl: this.options.apiUrl,
+      anonKey: this.options.anonKey,
+      pinned: this.options.pinned,
+      expectedWorkspaceId: this.workspaceId,
+      getAccessToken: this.options.getAccessToken,
+      ...(this.options.accountCommand ? { accountCommand: this.options.accountCommand } : {}),
+      deviceId: key,
+      ...(this.options.fetchFn ? { fetchFn: this.options.fetchFn } : {}),
+      ...(this.options.cryptoProvider ? { cryptoProvider: this.options.cryptoProvider } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!this.disposed && this.lastDirectory && this.options.pinned.isCurrent(this.workspaceId)) {
+      this.syncDirectory({
+        devices: this.lastDirectory.devices.filter((d) => d.deviceId.toLowerCase() !== key),
+        bindings: this.lastDirectory.bindings.filter((b) => b.deviceId.toLowerCase() !== key),
+        hostFingerprints: this.lastDirectory.hostFingerprints,
+      });
+    }
     return result;
   }
 
@@ -1062,7 +1227,10 @@ export class OwnerSessionRegistry {
     this.lastDirectory = null;
     this.rosterPrincipalIds.clear();
     this.localControlKey = null;
+    this.remoteControlKey = null;
     this.localControlKeyLoaded = false;
+    this.directoryLoaded = false;
+    this.accountBindings = Object.freeze([]);
     this.directoryStale = false;
     this.directoryError = null;
     this.snapshot = Object.freeze({
@@ -1072,9 +1240,12 @@ export class OwnerSessionRegistry {
       pinnedHostFingerprints: this.pinnedHostFingerprints,
       localControlKey: this.localControlKey,
       localControlKeyLoaded: this.localControlKeyLoaded,
+      remoteControlKey: this.remoteControlKey,
       waitingItems: Object.freeze([]),
+      directoryLoaded: false,
       directoryStale: false,
       directoryError: null,
+      accountBindings: this.accountBindings,
     });
     this.listeners.clear();
   }

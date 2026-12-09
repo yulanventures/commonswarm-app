@@ -309,6 +309,10 @@ export interface RelayAuthStore {
     deviceId: string,
     deviceGeneration: number,
   ): Promise<HostProducerContext | null>;
+  recordHostHeartbeat?(
+    deviceId: string,
+    deviceGeneration: number,
+  ): Promise<void>;
   getDelegatedLeadTicketContext?(
     grantId: string,
     deviceId: string,
@@ -1988,6 +1992,16 @@ export function createRelayAuthHandler(
       });
       if (!pqSignResult.ok) {
         return jsonNoStore(503, { error: "pq_authority_unavailable" });
+      }
+      if (deps.store.recordHostHeartbeat) {
+        try {
+          await deps.store.recordHostHeartbeat(
+            claims.device_id,
+            claims.device_generation,
+          );
+        } catch {
+          // Best-effort heartbeat; transient DB errors must not block ticket minting.
+        }
       }
       return jsonNoStore(200, {
         ticket,

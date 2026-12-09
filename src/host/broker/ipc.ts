@@ -66,6 +66,7 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "submit_producer_ticket",
     "dispatch_owner_command",
     "dispatch_teammate_turn",
+    "verify_channel_wake_seat",
     "dispatch_wake_turn",
     "reconcile_wake_turn",
     "upload_dm_image_chunk",
@@ -85,6 +86,9 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "status",
     "resolve_live_thread_binding",
+    "commit_channel_wake_policy",
+    "set_channel_wake_ready",
+    "resolve_channel_wake_thread",
     "subscribe_project_providers",
     "read_local_provider_usage",
     "update_policy",
@@ -108,6 +112,9 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "resolve_live_thread_binding",
+    "commit_channel_wake_policy",
+    "set_channel_wake_ready",
+    "resolve_channel_wake_thread",
     "subscribe_project_providers",
     "read_local_provider_usage",
     "update_policy",
@@ -612,6 +619,10 @@ export class BrokerIpcServer {
           case "dispatch_teammate_turn":
             result = await this.broker.handleTeammateTurn(params.turn as TeammateTurnRequest);
             break;
+          case "verify_channel_wake_seat":
+            this.broker.verifyChannelWakeSeat(params);
+            result = { ok: true };
+            break;
           case "dispatch_wake_turn":
             result = await this.broker.handleWakeTurn(params.wake as WakeTurnRequest);
             break;
@@ -874,6 +885,7 @@ export class BrokerIpcServer {
               policy: this.broker.getPolicy(),
               bindings: this.broker.getLocalBindings(),
               active_binding_ids: this.broker.getLocalActiveBindingIds(),
+              verified_channel_wake_providers: [...this.broker.verifiedChannelWakeProviders],
               trusted_control_keys: this.broker.getTrustedControlKeys(),
               delegated_lead_keys: this.broker.getDelegatedLeadKeys(),
               active_delegated_session_ids: this.broker.getActiveDelegatedSessionIds(),
@@ -885,6 +897,16 @@ export class BrokerIpcServer {
             result = this.broker.resolveCommittedLiveThreadBinding(threadId);
             break;
           }
+          case "resolve_channel_wake_thread":
+            result = { job: this.broker.resolveChannelWakeThread(String(params.thread_id ?? "")) };
+            break;
+          case "commit_channel_wake_policy":
+            result = await this.broker.commitChannelWakePolicy(params);
+            break;
+          case "set_channel_wake_ready":
+            this.broker.setChannelWakeReady(params);
+            result = { ok: true };
+            break;
           case "update_policy":
             if (params.max_runtime_mode !== undefined) {
               const policy = this.broker.getPolicy();

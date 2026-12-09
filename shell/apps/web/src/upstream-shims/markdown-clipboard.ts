@@ -123,3 +123,29 @@ export function serializeTableElementForChat(table: Element): {
     html: serializeTableElementToHtml(table),
   };
 }
+
+export function restorePastedMarkdownLinks(plain: string, _richText: string): string {
+  return plain;
+}
+
+export function serializeRenderedMarkdownFragment(container: Node): string {
+  return container.textContent ?? "";
+}
+
+export function serializeCodeBlockToMarkdown(source: string, language: string | null): string {
+  const length = Math.max(2, ...Array.from(source.matchAll(/`+/g), (match) => match[0].length));
+  const fence = "`".repeat(length + 1);
+  const tag = language && /^[\w+#.-]+$/.test(language) ? language : "";
+  return `${fence}${tag}\n${source}\n${fence}`;
+}
+
+export function mathWrapperOf(_element: Element | null): Element | null {
+  return null;
+}
+
+export interface MarkdownClipboardPayload { readonly text: string; readonly html: string }
+
+export function chatMarkdownClipboardPayload(selection: Selection): MarkdownClipboardPayload | null {
+  const text = selection.toString();
+  return text ? { text, html: "" } : null;
+}

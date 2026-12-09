@@ -54,10 +54,12 @@ import {
   formatProviderReadiness,
   mergeOwnerWaitingItems,
   resolveAgentDmRoute,
+  hostBindingStatusOf,
   resolveAgentHostLocation,
   resolveAgentLiveStatusTarget,
   resolveAgentStatusForWorkspace,
   resolveBindingForHostThread,
+  resolveHostDevicePresence,
   selectHandoffTargetHosts,
   selectHostThreadsForAgentBinding,
   type OwnerSessionRegistrySnapshot,
@@ -86,7 +88,10 @@ import { AgentsView } from "./agents/AgentsView.tsx";
 import { supportsProjectProviders } from "./agents/desktop-onboarding.ts";
 import { SettingsView, renameActiveSettingsWorkspace } from "./settings/SettingsView.tsx";
 import type { ConnectorsSectionProps } from "./settings/ConnectorsSection.tsx";
+import type { SettingsFocusSection } from "./settings/connector-focus.ts";
 import type { HostPairingControls } from "./settings/HostPairingSection.tsx";
+import { countAgentsByDevice } from "./agent-dm/host-row-format.ts";
+
 import type {
   McpConnectorDraftInput,
   McpConnectorPresetItem,
@@ -103,6 +108,8 @@ import { ChannelLeadControl } from "./shell/ChannelLeadControl.tsx";
 import { AppShell } from "./shell/AppShell.tsx";
 import { AuthScreen, StageNotice, SystemNotice } from "./shell/AuthScreen.tsx";
 
+const UUID_TEXT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 
 /** How often the open channel or direct message is checked for new messages. */
 const FEED_POLL_MS = 5000;
@@ -114,9 +121,12 @@ const EMPTY_REGISTRY_SNAPSHOT: OwnerSessionRegistrySnapshot = Object.freeze({
   pinnedHostFingerprints: Object.freeze({}),
   localControlKey: null,
   localControlKeyLoaded: false,
+  remoteControlKey: null,
   waitingItems: Object.freeze([]),
+  directoryLoaded: false,
   directoryStale: false,
   directoryError: null,
+  accountBindings: EMPTY_OWNER_HOST_DIRECTORY.bindings,
 });
 
 const NOOP_SUBSCRIBE = () => () => {};
@@ -532,7 +542,16 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       } : {}),
       ...(embeddedInstallation ? { installationKey: installationKey ?? null } : {}),
       ...(embeddedDeviceId ? { localDeviceId: embeddedDeviceId } : {}),
-      ...(runtime.desktopAuth ? { mainProcessAuth: true } : {}),
+      ...(runtime.desktopAuth ? {
+        mainProcessAuth: true,
+        // Main holds the login; the renderer sends account-scoped commands fenced on this exact context.
+        accountCommand: (command: Readonly<Record<string, unknown>>, opts: { readonly commandId: string; readonly signal?: AbortSignal }) =>
+          runtime.connection.command<Record<string, unknown>>(
+            pinned,
+            { commandId: opts.commandId, workspaceId: "account", scope: "account", command },
+            opts.signal,
+          ),
+      } : {}),
       apiUrl: config.apiUrl,
       anonKey: config.anonKey,
       workspaceId,
@@ -648,7 +667,11 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   const [ownedWorkspaceCounts, setOwnedWorkspaceCounts] = useState<Readonly<Record<string, number>>>({});
   const ownedWorkspaceCountsSeqRef = useRef(0);
   const [localHostSetupOpen, setLocalHostSetupOpen] = useState(false);
-  const [settingsFocus, setSettingsFocus] = useState<{ readonly section: "workspace"; readonly nonce: number } | null>(null);
+  const [settingsFocus, setSettingsFocus] = useState<{
+    readonly section: SettingsFocusSection;
+    readonly connector?: string | null;
+    readonly nonce: number;
+  } | null>(null);
   const [localProviderReadinessById, setLocalProviderReadinessById] = useState<Readonly<Record<string, ProviderReadinessInfo>>>({});
   const [localHostSetupDismissed, setLocalHostSetupDismissed] = useState(false);
   const remoteLaunchStorage = useMemo(
@@ -1139,6 +1162,75 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     }
     return byPrincipal;
   }, [sessionRegistry, registrySnapshot, state.activeWorkspaceId, state.activeAccount?.userId, activeRosterPrincipalIds]);
+  const hostShellStatesByDeviceId = useMemo(
+    () =>
+      sessionRegistry
+        ? Object.fromEntries(
+            sessionRegistry
+              .getAllHostShellStores()
+              .map((shell) => [shell.getSnapshot().device.deviceId.toLowerCase(), shell.getSnapshot()]),
+          )
+        : undefined,
+    [sessionRegistry, registrySnapshot],
+  );
+
+  const rosterPrincipalIds = useMemo(
+    () => new Set((didNotLoad("roster") ? [] : state.roster).map((agent) => agent.principalId.toLowerCase())),
+    [state.roster, state.failedReads],
+  );
+
+  // Remote hosts verify commands with this client's registered key; unknown until the store loads.
+  const hasRemoteClientKey = registrySnapshot.localControlKeyLoaded ? registrySnapshot.remoteControlKey !== null : null;
+  // Hosts read Connecting until the directory and (on Desktop) this Mac's local status have answered.
+  const hostPresenceLoaded = registrySnapshot.directoryLoaded && (!desktopOnboardingBridge || localHostStatus !== null);
+  const localHostRuntime = useMemo(
+    () =>
+      localHostStatus?.mode === "embedded"
+        ? {
+            state: localHostStatus.state,
+            brokerReady: localHostStatus.brokerReady,
+            engineReady: localHostStatus.engineReady,
+            relayReady: localHostStatus.relayReady,
+          }
+        : null,
+    [localHostStatus],
+  );
+
+  const agentHostFor = useCallback(
+    (principalId: string) =>
+      resolveAgentHostLocation({
+        principalId,
+        viewerUserId: state.activeAccount?.userId ?? null,
+        workspaceId: state.activeWorkspaceId,
+        bindings: registrySnapshot.bindings,
+        devices: registrySnapshot.devices,
+        pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
+        hostShellStatesByDeviceId,
+        localHostDeviceId: embeddedDeviceId ?? null,
+        allowSharedWorkspaceBindings: rosterPrincipalIds.has(principalId.trim().toLowerCase()),
+        directoryLoaded: hostPresenceLoaded,
+        directoryStale: registrySnapshot.directoryStale,
+        localRuntime: localHostRuntime,
+        hasClientKey: hasRemoteClientKey,
+        nowMs: statusNow,
+      }),
+    [
+      state.activeAccount?.userId,
+      state.activeWorkspaceId,
+      registrySnapshot.bindings,
+      registrySnapshot.devices,
+      registrySnapshot.pinnedHostFingerprints,
+      registrySnapshot.directoryStale,
+      hostShellStatesByDeviceId,
+      embeddedDeviceId,
+      rosterPrincipalIds,
+      hostPresenceLoaded,
+      localHostRuntime,
+      hasRemoteClientKey,
+      statusNow,
+    ],
+  );
+
   const agentStatusFor = useCallback(
     (principalId: string) => {
       if (activeRosterPrincipalIds && !activeRosterPrincipalIds.has(principalId.trim().toLowerCase())) {
@@ -1151,9 +1243,10 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         principalId,
         nowMs: statusNow,
         ownerRunState: ownerRunStates.get(principalId.toLowerCase()),
+        hostBinding: hostBindingStatusOf(agentHostFor(principalId)),
       });
     },
-    [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow, ownerRunStates, activeRosterPrincipalIds],
+    [state.activeWorkspaceId, liveOverview, beaconStore, beaconSnapshot, statusNow, ownerRunStates, activeRosterPrincipalIds, agentHostFor],
   );
 
   // Keep OwnerSessionRegistry strictly synced with the active workspace's authoritative roster
@@ -1881,11 +1974,27 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     />
   );
 
-  const openHostPairing = useCallback(() => {
+  const [hostVerifyFocus, setHostVerifyFocus] = useState<{ readonly deviceId: string; readonly nonce: number } | null>(null);
+  const openHostPairing = useCallback((deviceId?: unknown) => {
     setScopedDirectAgentId(null);
     setSettingsFocus(null);
+    // Callers may pass a click event; only a host device id string selects a row to verify.
+    setHostVerifyFocus((current) =>
+      typeof deviceId === "string" && UUID_TEXT_RE.test(deviceId)
+        ? { deviceId: deviceId.toLowerCase(), nonce: (current?.nonce ?? 0) + 1 }
+        : null,
+    );
     runtime.controller.setSection("settings");
   }, [runtime, setScopedDirectAgentId]);
+
+  const openConnector = useCallback(
+    (connector: string) => {
+      setScopedDirectAgentId(null);
+      setSettingsFocus((current) => ({ section: "connectors", connector, nonce: (current?.nonce ?? 0) + 1 }));
+      runtime.controller.setSection("settings");
+    },
+    [runtime, setScopedDirectAgentId],
+  );
 
   const isDesktopShell = typeof window !== "undefined" && "commonswarmDesktop" in window;
   const hasLocalControlKey = !registrySnapshot.localControlKeyLoaded || registrySnapshot.localControlKey !== null;
@@ -2124,6 +2233,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     refreshHostConnectors,
   ]);
 
+
   const hostPairingControls = useMemo<HostPairingControls | null>(() => {
     if (!sessionRegistry) return null;
     const clientKind = isDesktopShell ? "desktop" : "web";
@@ -2228,25 +2338,62 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           ...(opts.revokePrevious !== undefined ? { revokePrevious: opts.revokePrevious } : {}),
         }),
       onRevokeControlKey: async (keyId) => {
-        if (!runtime.desktopAuth) return sessionRegistry.revokeControlKey(keyId);
-        const pinned = runtime.accounts.pinContext();
-        if (!pinned) throw new Error("Sign in first.");
-        const result = await runtime.connection.command(pinned, {
-          commandId: crypto.randomUUID(), scope: "account", workspaceId: "account",
-          command: { kind: "revoke_owner_control_key", key_id: keyId },
-        });
+        const result = await sessionRegistry.revokeControlKey(keyId);
+        if (!runtime.desktopAuth) return result;
         await refreshLocalHostStatus();
-        return {
-          keyId, revokedAt: typeof result.revoked_at === "string" ? result.revoked_at : null,
-          alreadyRevoked: result.already_revoked === true,
-          controlKeyEpoch: typeof result.control_key_epoch === "number" ? result.control_key_epoch : 0,
-          clearedLocalKey: keyId === installationKey?.keyId,
-        };
+        return { ...result, clearedLocalKey: result.clearedLocalKey || keyId === installationKey?.keyId };
       },
       onPinHost: (deviceId, expectedSas) => sessionRegistry.pinHost(deviceId, expectedSas),
       onUnpinHost: (deviceId) => sessionRegistry.unpinHost(deviceId),
+      ...(isDesktopShell
+        ? {
+            remoteControlKey: registrySnapshot.remoteControlKey,
+            onEnrollRemoteClient: () =>
+              sessionRegistry.enrollLocalControlKey({ clientKind, label: "CommonSwarm Desktop (remote)" }),
+          }
+        : {}),
+      ...(hostShellStatesByDeviceId ? { hostShellStatesByDeviceId } : {}),
+      directoryLoaded: registrySnapshot.directoryLoaded,
+      directoryStale: registrySnapshot.directoryStale,
+      agentCountsByDeviceId: countAgentsByDevice(registrySnapshot.accountBindings),
+      onRemoveHost: async (deviceId) => {
+        try {
+          await sessionRegistry.removeHostDevice(deviceId);
+        } finally {
+          // A lost answer is not proof either way; read the directory again.
+          await refreshHostDirectoryRef.current?.();
+        }
+      },
+      ...(desktopOnboardingBridge?.renameLocalHost && localHostReady
+        ? {
+            onRenameLocalHost: async (label: string) => {
+              const pinned = runtime.accounts.pinContext();
+              if (!pinned) throw new Error("Sign in first.");
+              const res = await desktopOnboardingBridge.renameLocalHost!({
+                context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration },
+                label,
+              });
+              if (!pinned.isCurrent()) throw new Error("Account changed during rename.");
+              if (!res.ok) {
+                if (res.error.code === "device_revoked") await refreshLocalHostStatus();
+                throw new Error(res.error.message);
+              }
+              await refreshHostDirectoryRef.current?.();
+            },
+          }
+        : {}),
+      localHostRemoved: localHostStatus?.enrollmentRevoked === true,
+      verifyFocus: hostVerifyFocus,
+      hasRemoteClientKey,
     };
   }, [
+    hostShellStatesByDeviceId,
+    hostVerifyFocus,
+    hasRemoteClientKey,
+    registrySnapshot.remoteControlKey,
+    registrySnapshot.directoryLoaded,
+    registrySnapshot.directoryStale,
+    registrySnapshot.accountBindings,
     sessionRegistry,
     isDesktopShell,
     desktopOnboardingBridge,
@@ -2261,47 +2408,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     registrySnapshot.pinnedHostFingerprints,
   ]);
 
-  const hostShellStatesByDeviceId = useMemo(
-    () =>
-      sessionRegistry
-        ? Object.fromEntries(
-            sessionRegistry
-              .getAllHostShellStores()
-              .map((shell) => [shell.getSnapshot().device.deviceId.toLowerCase(), shell.getSnapshot()]),
-          )
-        : undefined,
-    [sessionRegistry, registrySnapshot],
-  );
 
-  const rosterPrincipalIds = useMemo(
-    () => new Set((didNotLoad("roster") ? [] : state.roster).map((agent) => agent.principalId.toLowerCase())),
-    [state.roster, state.failedReads],
-  );
-
-  const agentHostFor = useCallback(
-    (principalId: string) =>
-      resolveAgentHostLocation({
-        principalId,
-        viewerUserId: state.activeAccount?.userId ?? null,
-        workspaceId: state.activeWorkspaceId,
-        bindings: registrySnapshot.bindings,
-        devices: registrySnapshot.devices,
-        pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
-        hostShellStatesByDeviceId,
-        localHostDeviceId: embeddedDeviceId ?? null,
-        allowSharedWorkspaceBindings: rosterPrincipalIds.has(principalId.trim().toLowerCase()),
-      }),
-    [
-      state.activeAccount?.userId,
-      state.activeWorkspaceId,
-      registrySnapshot.bindings,
-      registrySnapshot.devices,
-      registrySnapshot.pinnedHostFingerprints,
-      hostShellStatesByDeviceId,
-      embeddedDeviceId,
-      rosterPrincipalIds,
-    ],
-  );
 
   const agentDetailFor = useCallback(
     (principalId: string): SidebarAgentRowDetail | null => {
@@ -2360,6 +2467,8 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
         agentKind: "thread",
         hostLabel: hostLocation.label,
         hostOnline: hostLocation.online,
+        hostPresenceKind: hostLocation.presence.kind,
+        hostPresenceLabel: hostLocation.presence.label,
         isLocalMac: hostLocation.isLocalMac,
         modelLabel,
         branchLabel: primaryThread?.branch ?? null,
@@ -2391,10 +2500,13 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       const localHost = embeddedDeviceId
         ? ownedHosts.find((d) => d.deviceId.toLowerCase() === embeddedDeviceId.toLowerCase()) ?? null
         : null;
-      const onlineHost = ownedHosts.find((d) => {
-        const snap = hostShellStatesByDeviceId?.[d.deviceId.toLowerCase()];
-        return snap ? snap.hostOnline : Boolean(d.lastSeenAt);
-      });
+      const onlineHost = ownedHosts.find((d) =>
+        resolveHostDevicePresence({
+          device: d,
+          nowMs: Date.now(),
+          shell: hostShellStatesByDeviceId?.[d.deviceId.toLowerCase()] ?? null,
+          stale: registrySnapshot.directoryStale,
+        }).kind === "online");
       const chosen = localHost ?? onlineHost ?? ownedHosts[0]!;
       setLaunchDialogState({ open: true, deviceId: chosen.deviceId, defaultBindAsAgent: true, contextKey });
       void refreshHostDirectoryRef.current?.();
@@ -2413,6 +2525,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   }, [
     state.activeAccount?.userId,
     registrySnapshot.devices,
+    registrySnapshot.directoryStale,
     embeddedDeviceId,
     hostShellStatesByDeviceId,
     contextKey,
@@ -2441,12 +2554,16 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       sourceDeviceId: activeStageHostLocation.deviceId,
       pinnedHostFingerprints: registrySnapshot.pinnedHostFingerprints,
       hostShellStatesByDeviceId,
+      directoryLoaded: registrySnapshot.directoryLoaded,
+      directoryStale: registrySnapshot.directoryStale,
     });
     return targets.length > 0;
   }, [
     activeStageHostLocation,
     registrySnapshot.devices,
     registrySnapshot.pinnedHostFingerprints,
+    registrySnapshot.directoryLoaded,
+    registrySnapshot.directoryStale,
     state.activeAccount?.userId,
     hostShellStatesByDeviceId,
   ]);
@@ -2714,10 +2831,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                 }
                 hasLocalControlKey={hasLocalControlKey}
                 onOpenPairing={openHostPairing}
-                onOpenConnectors={() => {
-                  setScopedDirectAgentId(null);
-                  runtime.controller.setSection("settings");
-                }}
+                onOpenConnector={connectorsControls ? openConnector : null}
                 brainTopics={workspaceBaseBrainTopics}
                 onOpenBrainTopic={openBrainTopicFromOutsideChannel}
                 requestedHostThreadId={
@@ -2800,15 +2914,25 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
               return {
                 ...question,
                 remove: async (scope) => {
-                  await question.remove(scope);
+                  // Its direct view and live session go at once, with its rows. A question that
+                  // is over touches nothing: it will send nothing either.
+                  if (question.isCurrent()) {
+                    setOverlayState((current) =>
+                      current.contextKey === initiatingContextKey &&
+                      current.directAgentId?.trim().toLowerCase() === targetLower
+                        ? { ...current, directAgentId: null }
+                        : current,
+                    );
+                    targetRegistry?.evictPrincipal(id);
+                  }
+                  try {
+                    await question.remove(scope);
+                  } catch (error) {
+                    // Its rows are back. Its host binding comes back with the directory.
+                    if (question.isCurrent()) void refreshHostDirectoryRef.current?.();
+                    throw error;
+                  }
                   if (!question.isCurrent()) return;
-                  setOverlayState((current) =>
-                    current.contextKey === initiatingContextKey &&
-                    current.directAgentId?.trim().toLowerCase() === targetLower
-                      ? { ...current, directAgentId: null }
-                      : current,
-                  );
-                  targetRegistry?.evictPrincipal(id);
                   void refreshHostDirectoryRef.current?.();
                   void refreshOwnedWorkspaceCounts();
                 },
@@ -3050,6 +3174,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
                 : null
             }
             focusSection={settingsFocus?.section ?? null}
+            focusConnector={settingsFocus?.connector ?? null}
             focusNonce={settingsFocus?.nonce ?? 0}
             providerSettings={providerSettings}
             connectors={connectorsControls}

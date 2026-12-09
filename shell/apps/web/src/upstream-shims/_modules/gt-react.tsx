@@ -23,7 +23,7 @@ export interface PluralForms {
 }
 
 export interface GTTranslator {
-  (message: string, variables?: unknown): string;
+  (message: string | undefined, variables?: unknown): string;
   (strings: TemplateStringsArray, ...expressions: readonly unknown[]): string;
   (options: MessageOptions): GTTranslator;
 }
@@ -57,13 +57,11 @@ export function part(strings: TemplateStringsArray, ...expressions: readonly unk
 export function plural(countInput: number | Readonly<Record<string, number>>, forms: PluralForms): string {
   const count = typeof countInput === "number" ? countInput : (Object.values(countInput)[0] ?? 0);
   const exactKey = `=${count}` as const;
-  if (Object.hasOwn(forms, exactKey) && forms[exactKey] !== undefined) {
-    return forms[exactKey]!;
-  }
-  if (count === 0 && forms.zero !== undefined) return forms.zero;
-  if (count === 1 && forms.one !== undefined) return forms.one;
+  if (Object.hasOwn(forms, exactKey) && forms[exactKey] !== undefined) return formatMessage(forms[exactKey]!, { count });
+  if (count === 0 && forms.zero !== undefined) return formatMessage(forms.zero, { count });
+  if (count === 1 && forms.one !== undefined) return formatMessage(forms.one, { count });
   if (count === 2 && forms.two !== undefined) return forms.two;
-  return forms.other;
+  return formatMessage(forms.other, { count });
 }
 
 export function select(
@@ -80,9 +78,10 @@ export function useLocale(): string {
 }
 
 const translate: GTTranslator = ((
-  first: string | TemplateStringsArray | MessageOptions,
+  first: string | TemplateStringsArray | MessageOptions | undefined,
   ...rest: unknown[]
 ): string | GTTranslator => {
+  if (first === undefined) return "";
   if (typeof first === "string") {
     return formatMessage(first, rest[0] as MessageVariables | undefined);
   }
@@ -112,4 +111,24 @@ export function msg(
 
 export function T({ children }: { readonly children?: ReactNode; readonly id?: string; readonly context?: string }) {
   return <>{children}</>;
+}
+
+export function Var({ children }: { readonly children?: ReactNode; readonly name?: string }) {
+  return <>{children}</>;
+}
+
+export function onCurrentMessagesChange(_callback: () => void): () => void { return () => {}; }
+export const mFallback = translate;
+export type M = GTTranslator;
+
+export const n = "{count}";
+
+export function ordinal(value: number | Readonly<Record<string, number>>, forms: PluralForms): string {
+  const count = typeof value === "number" ? value : (Object.values(value)[0] ?? 0);
+  const category = new Intl.PluralRules("en", { type: "ordinal" }).select(count);
+  return formatMessage(forms[category] ?? forms.other, { count });
+}
+
+export function Select({ children, value, ...forms }: { children?: ReactNode; value: string } & Record<string, ReactNode>) {
+  return <>{Object.hasOwn(forms, value) ? forms[value] : children}</>;
 }

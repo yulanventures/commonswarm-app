@@ -5,13 +5,16 @@
  */
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FIXED_MIRROR_ROOTS } from "./upstream-mirror.mjs";
+import { isDeniedBrowserUrl } from "./web-source-security.mjs";
+export { FIXED_MIRROR_ROOTS };
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHELL_ROOT = resolve(SCRIPT_DIR, "..");
 
-const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "dist-capture", "build", ".expo", ".turbo", "coverage"]);
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "dist-capture", "dist-stock", "build", ".expo", ".turbo", "coverage"]);
 
 /** Narrow allowlist for factual provenance/license notices and this guard script itself. */
 const ALLOWLISTED_FILES = new Set([
@@ -70,34 +73,15 @@ const MIRROR_SOURCE_RULES = new Set([
   "t3code identifier",
   "@t3tools scope",
   "T3CODE_ env prefix",
+  "T3Wordmark symbol",
+  "managedRelay symbol",
+  "t3ConnectState symbol",
 ]);
 
 /**
  * The fixed mirror roots. They are fixed here and never read from the manifest, so a manifest edit
  * cannot move or widen the exemption.
  */
-export const FIXED_MIRROR_ROOTS = Object.freeze([
-  Object.freeze({
-    upstream: "apps/web/src/",
-    local: "apps/web/upstream/src/",
-  }),
-  Object.freeze({
-    upstream: "apps/mobile/src/",
-    local: "apps/mobile/upstream/src/",
-  }),
-  Object.freeze({
-    upstream: "packages/contracts/src/",
-    local: "packages/upstream-orchestration/upstream/contracts/",
-  }),
-  Object.freeze({
-    upstream: "packages/client-runtime/src/",
-    local: "packages/upstream-orchestration/upstream/client-runtime/",
-  }),
-  Object.freeze({
-    upstream: "packages/shared/src/",
-    local: "packages/upstream-orchestration/upstream/shared/",
-  }),
-]);
 export const MIRROR_LOCAL_ROOT = FIXED_MIRROR_ROOTS[0].local;
 export const MIRROR_UPSTREAM_ROOT = FIXED_MIRROR_ROOTS[0].upstream;
 
@@ -139,6 +123,8 @@ function loadDeclaredMirrorBlobs(shellRoot) {
  * under any root is scanned with the full rule set.
  */
 function isVerifiedMirrorFile(rel, bytes, declaredBlobs) {
+  const shippingCopy = "apps/web/src/upstream-shipping/";
+  if (rel.startsWith(shippingCopy)) rel = MIRROR_LOCAL_ROOT + rel.slice(shippingCopy.length);
   const matchedRoot = FIXED_MIRROR_ROOTS.find((root) => rel.startsWith(root.local));
   if (!matchedRoot) return false;
   const upstreamPath = matchedRoot.upstream + rel.slice(matchedRoot.local.length);
@@ -268,7 +254,7 @@ export function checkShellTrademarkHygiene(rootDir = DEFAULT_SHELL_ROOT) {
       }
     }
 
-    if (ALLOWLISTED_FILES.has(rel)) continue;
+    if (ALLOWLISTED_FILES.has(rel) || rel === "apps/web/tsconfig.stock.generated.json") continue;
 
     // Service-role markers are forbidden across all non-test client sources
     const lines = text.split(/\r?\n/);
@@ -322,6 +308,13 @@ export function checkShellTrademarkHygiene(rootDir = DEFAULT_SHELL_ROOT) {
     for (let i = 0; i < lines.length; i += 1) {
       for (const rule of FORBIDDEN_PATTERNS) {
         if (permitted?.has(rule.name)) continue;
+        if (permitted && rule.name === "t3code:// scheme" && /^\s*\/\//.test(lines[i])) continue;
+        if (rel === "packages/upstream-orchestration/src/shims/client-runtime/relay/index.ts" &&
+            rule.name === "managedRelay symbol" &&
+            (lines[i] === "export { disabledAccountChanges as managedRelayAccountChanges, disconnectedSession as managedRelaySessionAtom };" ||
+             lines[i] === 'export { disabledRelayLayer } from "./managedRelay.ts";')) continue;
+        if (rel === "apps/web/src/upstream-shims/components/T3Wordmark.tsx" &&
+            rule.name === "T3Wordmark symbol" && lines[i] === "export { CommonSwarmWordmark as T3Wordmark };") continue;
         if (rule.re.test(lines[i])) {
           violations.push({ file: rel, rule: rule.name, line: i + 1 });
         }
@@ -372,6 +365,7 @@ export function checkBuiltOutputHygiene(distDir, allowedStrings = []) {
       if (rule.re.test(rawText)) violations.push({ file: rel, rule: rule.name, credential: true });
     }
 
+    if (isDeniedBrowserUrl(rawText)) violations.push({ file: rel, rule: "denied upstream service URL" });
     let text = rawText;
     for (const allowed of allowedStrings) text = text.split(allowed).join("");
     for (const rule of FORBIDDEN_PATTERNS) {
@@ -389,6 +383,9 @@ export function checkBuiltOutputHygiene(distDir, allowedStrings = []) {
           violations.push({ file: rel, rule: "CSS url() with no matching built file", index: match.index });
         }
       }
+    }
+    if (rel.endsWith(".html") && /data-shell-entry=["']stock["']/.test(text) && basename(absDist) !== "dist-stock") {
+      violations.push({ file: rel, rule: "stock entry in a release build" });
     }
     if (rel.endsWith(".html") && /capture/i.test(rel)) {
       violations.push({ file: rel, rule: "capture harness in a release build" });

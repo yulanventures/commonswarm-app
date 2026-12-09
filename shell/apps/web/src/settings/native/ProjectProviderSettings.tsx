@@ -8,7 +8,7 @@ import { EnvironmentId, ProjectId } from "../../../../../packages/upstream-orche
 import { ProviderInstanceId } from "../../../../../packages/upstream-orchestration/src/generated/contracts/providerInstance.ts";
 import type { ServerConfig } from "../../../../../packages/upstream-orchestration/src/generated/contracts/server.ts";
 import { PrimaryConnectionTarget } from "../../../../../packages/upstream-orchestration/src/generated/client-runtime/connection/model.ts";
-import type { RpcSession } from "../../../../../packages/upstream-orchestration/src/shims/client-runtime/rpc/session.ts";
+import type { RpcSession } from "../../../../../packages/upstream-orchestration/src/shipping-shims/client-runtime/rpc/session.ts";
 import { buildProviderInstanceOverridePatch } from "./provider-overrides.ts";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel.tsx";
 import { projectRpcSessionFactory } from "./provider-rpc-session.ts";

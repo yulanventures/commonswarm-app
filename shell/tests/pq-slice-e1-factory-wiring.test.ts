@@ -117,9 +117,7 @@ function createMockElectronRuntime(userDataDir: string): {
     shell: {
       openExternal: async () => {},
     },
-    dialog: {
-      showSaveDialog: async () => ({ canceled: true }),
-    },
+    dialog: {},
     safeStorage: createTestDesktopSafeStorage(),
     session: {
       webRequest: {

@@ -4,8 +4,10 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { CloudAuthExpiredError, CloudTransportAdapter, CloudTransportError } from "../packages/cloud-transport/src/index.ts";
+import type { EnvironmentTransportPort, PinnedAccountContext } from "../packages/contracts/src/index.ts";
+import { ShellAccountManager, ShellConnectionManager, WorkspaceController } from "../packages/runtime/src/index.ts";
 import { REMOVAL_REFUSED_STILL_HERE, REMOVAL_UNCONFIRMED, removalCommand, removalCopy, removalNeedsRoster, removalRefusal, removalScopeFrom, settleRemoval } from "../packages/runtime/src/agent-removal.ts";
 
 const WS = "10000000-0000-4000-8000-000000000001";
@@ -225,3 +227,150 @@ test("the roster can be asked for one agent's row, so the answer does not depend
   assert.equal(seen.length, 2);
 });
 
+
+/** A signed-in controller on one workspace with two agents, a DM with the first, and a command the test answers. */
+async function openRemovalWorkspace(t: TestContext) {
+  const OWNER = "00000000-0000-4000-8000-00000000000a";
+  const OTHER_WS = "10000000-0000-4000-8000-000000000002";
+  const OTHER_AGENT = "20000000-0000-4000-8000-000000000002";
+  const DM = "30000000-0000-4000-8000-000000000001";
+  const jwt = (role: string) => `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: OWNER, role, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+  const session = () => ({ accessToken: jwt("authenticated"), refreshToken: "refresh-token", expiresAt: Math.floor(Date.now() / 1000) + 3600, user: { id: OWNER, email: "owner@example.com", displayName: "The Owner" } });
+  const accounts = new ShellAccountManager({
+    config: { apiUrl: config.apiUrl, anonKey: jwt("anon") },
+    registeredCallbackUrls: ["https://commonswarm.com/app"],
+    goTrue: {
+      buildPkceAuthorizeUrl: (input) => `https://auth.example/authorize?state=${encodeURIComponent(input.state)}`,
+      exchangePkceCode: async () => session(),
+      refreshSession: async () => session(),
+      verifyUser: async () => session().user,
+      signOutLocal: async () => ({ revoked: true }),
+    },
+  });
+  t.after(() => accounts.destroy());
+  const { authorizeUrl } = await accounts.beginOAuthSignIn({ provider: "github", purpose: "signed-out", callbackUrl: "https://commonswarm.com/app" });
+  const oauthState = new URL(authorizeUrl).searchParams.get("state")!;
+  await accounts.completeOAuthCallback({ rawCallbackUrl: `https://commonswarm.com/app?code=removal-code&state=${encodeURIComponent(oauthState)}` });
+
+  // The command is answered by the test, so the state can be read while it is still out.
+  const sent: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
+  const agentRow = (id: string, name: string) => ({ principal_id: id, name, transport: "host", model: "codex", owner_user_id: OWNER });
+  const transport: EnvironmentTransportPort = {
+    getCapabilities: () => ({ supportsCloudWorkspaces: true, supportsRealtimeSignals: false, supportsLocalWorktrees: false, supportsInlineDiffs: false, supportsTerminal: false, supportsAcpProviders: false }),
+    connect: async () => {},
+    disconnect: async () => {},
+    read: async <T,>(_pinned: PinnedAccountContext, req: { readonly resource: string; readonly workspaceId?: string | null }): Promise<T> => {
+      const here = req.workspaceId !== OTHER_WS;
+      if (req.resource === "workspaces") return { workspaces: [{ workspace_id: WS, name: "Home", slug: "home" }, { workspace_id: OTHER_WS, name: "Other", slug: "other" }] } as T;
+      if (req.resource === "roster") return { agents: here ? [agentRow(AGENT, "Scout"), agentRow(OTHER_AGENT, "Builder")] : [] } as T;
+      if (req.resource === "conversations") {
+        return { conversations: here ? [{ conversation_id: DM, kind: "dm", title: "Scout", unread_count: 0, members: [{ kind: "user", id: OWNER, name: "The Owner", left_at: null }, { kind: "agent", id: AGENT, name: "Scout", left_at: null }] }] : [] } as T;
+      }
+      if (req.resource === "home_overview") {
+        const live = (id: string) => ({ principal_id: id, status: { work: "working", facts: { transport: "local" } } });
+        const workspace = (id: string, agents: unknown[]) => ({ workspace_id: id, people: [{ user_id: OWNER, agents }], needs_you: { asks: [], assigned: [], waiting: [] } });
+        return { viewer_user_id: OWNER, generated_at: "2026-12-08T10:00:00Z", workspaces: [workspace(WS, [live(AGENT), live(OTHER_AGENT)]), workspace(OTHER_WS, [])] } as T;
+      }
+      if (req.resource === "channels") return { channels: [] } as T;
+      if (req.resource === "members") return { members: [] } as T;
+      if (req.resource === "files") return { files: [] } as T;
+      if (req.resource === "conversation_history") return { messages: [], has_more: false } as T;
+      if (req.resource === "decision_queue") return { queue: { workspace_id: req.workspaceId ?? WS, total: 0, truncated: false, asks: [] } } as T;
+      if (req.resource === "waiting_todos") return { queue: null } as T;
+      return {} as T;
+    },
+    command: <T,>(): Promise<T> => new Promise<T>((resolve, reject) => sent.push({ resolve: () => resolve({ status: "committed" } as T), reject })),
+  };
+  const controller = new WorkspaceController({ accounts, connection: new ShellConnectionManager({ transport }) });
+  t.after(() => controller.destroy());
+  await controller.selectWorkspace(WS);
+  await controller.selectFeed({ kind: "conversation", conversationId: DM });
+
+  /** The four parts of the state a removal touches. */
+  const rows = () => {
+    const state = controller.getState();
+    return { roster: state.roster.map((agent) => agent.principalId), conversations: state.conversations.map((conv) => conv.conversationId), activeFeed: state.activeFeed, overview: Object.keys(state.overview?.agents ?? {}).sort() };
+  };
+  const pending = async () => {
+    for (let turn = 0; turn < 50 && sent.length === 0; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    assert.equal(sent.length, 1, "one command is out");
+    return sent.shift()!;
+  };
+  return { controller, rows, pending, OTHER_WS, OTHER_AGENT, DM };
+}
+
+test("a removal takes the agent's rows out before the server answers, and a refusal puts each one back", async (t) => {
+  const { controller, rows, pending, OTHER_AGENT, DM } = await openRemovalWorkspace(t);
+  const before = rows();
+  assert.deepEqual(before, { roster: [AGENT, OTHER_AGENT], conversations: [DM], activeFeed: { kind: "conversation", conversationId: DM }, overview: [AGENT, OTHER_AGENT].sort() });
+  const fullBefore = controller.getState();
+  const gone = { roster: [OTHER_AGENT], conversations: [], activeFeed: null, overview: [OTHER_AGENT] };
+
+  // Refused: out at once, back when the server says no, and the dialog gets the server's own error.
+  const refused = new CloudTransportError(403, "forbidden", "x");
+  const question = controller.beginAgentRemoval(AGENT);
+  const refusedPress = question.remove("workspace").then(() => null, (error: unknown) => error);
+  const refusedCommand = await pending();
+  assert.deepEqual(rows(), gone, "gone while the command is still out");
+  refusedCommand.reject(refused);
+  assert.equal(await refusedPress, refused, "the same error object reaches the dialog");
+  assert.deepEqual(rows(), before, "each row is back where it was");
+  assert.deepEqual(controller.getState().roster, fullBefore.roster);
+  assert.deepEqual(controller.getState().conversations, fullBefore.conversations);
+  assert.deepEqual(controller.getState().overview, fullBefore.overview);
+  assert.deepEqual(removalRefusal(refused), { decided: true, message: "The server refused to remove this agent. Nothing changed." });
+
+  // An answer nobody could read is put back the same way: it is not known to be removed.
+  const lost = new TypeError("Failed to fetch");
+  const lostPress = question.remove("workspace").then(() => null, (error: unknown) => error);
+  const lostCommand = await pending();
+  assert.deepEqual(rows(), gone);
+  lostCommand.reject(lost);
+  assert.equal(await lostPress, lost);
+  assert.deepEqual(rows(), before);
+
+  // A read that brought the row back while the command was out is not doubled by the restore.
+  const racedPress = question.remove("workspace").then(() => null, (error: unknown) => error);
+  const racedCommand = await pending();
+  await controller.refreshPeople();
+  assert.deepEqual(rows().roster, [AGENT, OTHER_AGENT], "the roster read answered with the row");
+  racedCommand.reject(refused);
+  assert.equal(await racedPress, refused);
+  assert.deepEqual(rows().roster, [AGENT, OTHER_AGENT], "one row, not two");
+  assert.deepEqual(rows().conversations, [DM]);
+
+  // Accepted: it stays out, also when a roster read landed with the row while the command was out.
+  const acceptedPress = question.remove("workspace");
+  const acceptedCommand = await pending();
+  assert.deepEqual(rows(), gone);
+  await controller.refreshPeople();
+  assert.deepEqual(rows().roster, [AGENT, OTHER_AGENT]);
+  acceptedCommand.resolve();
+  await acceptedPress;
+  assert.deepEqual(rows().roster, [OTHER_AGENT], "taken out again once the server accepted");
+  assert.deepEqual(rows().conversations, []);
+  assert.deepEqual(rows().overview, [OTHER_AGENT]);
+});
+
+test("a refusal that arrives after the person opened another workspace restores nothing there", async (t) => {
+  const { controller, rows, pending, OTHER_WS } = await openRemovalWorkspace(t);
+  const question = controller.beginAgentRemoval(AGENT);
+  const press = question.remove("permanent").then(() => null, (error: unknown) => error);
+  const command = await pending();
+  assert.equal(rows().roster.includes(AGENT), false);
+
+  await controller.selectWorkspace(OTHER_WS);
+  assert.equal(question.isCurrent(), false);
+  const elsewhere = rows();
+  assert.deepEqual(elsewhere.roster, [], "the other workspace has no agents");
+  command.reject(new CloudTransportError(403, "forbidden", "x"));
+  assert.ok((await press) instanceof Error, "the press still ends as not done");
+  assert.deepEqual(rows(), elsewhere, "nothing of the first workspace is written into the second");
+
+  // A question that is already over when pressed takes nothing out and sends nothing.
+  await controller.selectWorkspace(WS);
+  const back = rows();
+  assert.equal(back.roster.includes(AGENT), true, "the workspace is as the server has it");
+  await assert.rejects(question.remove("permanent"), (error: Error) => error.name === "StaleContextError");
+  assert.deepEqual(rows(), back);
+});

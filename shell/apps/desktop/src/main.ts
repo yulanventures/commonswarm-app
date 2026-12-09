@@ -83,7 +83,6 @@ export interface ElectronAppRuntimeLike {
   };
   dialog: {
     showOpenDialog?(options: { title: string; properties: ["openDirectory"] }): Promise<{ canceled: boolean; filePaths: string[] }>;
-    showSaveDialog(options: { title: string; defaultPath: string; message: string }): Promise<{ canceled: boolean; filePath?: string }>;
     showMessageBox?(options: {
       readonly type?: "none" | "info" | "error" | "question" | "warning";
       readonly title?: string;
@@ -308,9 +307,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   });
 
   installSessionCspHeaders(electron.session, host.config, host.trustedOrigins, navOptions);
-  electron.session.on("will-download", (_event, item) => {
-    void handleQuarantinedDownload(item, (opts) => electron.dialog.showSaveDialog(opts));
-  });
+  electron.session.on("will-download", (_event, item) => handleQuarantinedDownload(item));
 
   for (const channel of Object.values(DESKTOP_IPC_CHANNELS) as DesktopIpcChannel[]) {
     electron.ipcMain.handle(channel, (event, payload) => host.handleIpc(channel, event, payload));

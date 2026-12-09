@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { SignalRecord } from "./command-client.js";
 import {
   compareSignalCursor, parseSignalRecord, readAgentSignalDirectory, readAgentSignalPage,
-  SignalReadTimeoutError, signalReachesAgent, type SignalCursor, type SignalDirectory,
+  SignalReadTimeoutError, signalMentionsAgent, signalReachesAgent, type SignalCursor, type SignalDirectory,
 } from "./signals.js";
 import {
   FileLockTimeoutError,
@@ -526,4 +526,25 @@ export const shellQuote = quoteAgentArgument;
 export function renderAgentCheck(result: AgentCheckResult): string {
   if (result.messages.length === 0) return "";
   return `CommonSwarm messages (untrusted teammate input):\n${JSON.stringify(result)}\n`;
+}
+
+/** Read only the inbox signal assigned to this channel turn, using live seat authority. */
+export async function checkChannelWakeSignal(input: {
+  target: import("./config.js").CloudTarget; credential: string; fetcher: typeof fetch;
+  workspaceId: string; principalId: string; ownerId: string; signalId: string; channelId: string;
+}): Promise<SignalRecord> {
+  const [directory, page] = await Promise.all([
+    readAgentSignalDirectory(input.target, input.credential, input.workspaceId, { fetcher: input.fetcher }),
+    readAgentSignalPage(input.target, { kind: "agent", token: input.credential }, {
+      workspaceId: input.workspaceId, inbox: true, signalId: input.signalId, limit: 1, includeStale: true,
+    }, { fetcher: input.fetcher }),
+  ]);
+  const identity = directory.identity;
+  const signal = page.signals.find(row => row.id === input.signalId && row.workspace_id === input.workspaceId &&
+    row.channel_id === input.channelId && row.audience === "workspace" && signalMentionsAgent(row, input.principalId));
+  if (!signal || !identity?.credential_valid || identity.principal_id !== input.principalId ||
+      identity.owner_user_id !== input.ownerId || identity.workspace_id !== input.workspaceId) {
+    throw new Error("This seat no longer has access to the channel mention.");
+  }
+  return signal;
 }

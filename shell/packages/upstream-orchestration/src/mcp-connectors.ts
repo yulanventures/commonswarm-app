@@ -428,7 +428,7 @@ function escapeHtmlAttr(value: string): string {
 }
 
 /**
- * Wrap untrusted MCP App HTML in a hardened srcDoc document with default-deny CSP
+ * Wrap untrusted MCP App HTML in a hardened sandbox document with default-deny CSP
  * placed ahead of all executable content, `<base>` stripped, and a per-frame
  * MessageChannel handshake carrying `frameProof`.
  */

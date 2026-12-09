@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  statSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -443,6 +444,12 @@ if (role === "broker") {
   assert.equal(typeof brokerBoot.ownerAuthToken, "string");
   assert.equal(typeof brokerBoot.bridgeAuthToken, "string");
   assert.equal(bridgeBoot.bridgeAuthToken, brokerBoot.bridgeAuthToken);
+  const wakeDir = String(bridgeBoot.wakeStateDir);
+  const seatsPath = String(bridgeBoot.wakeSeatsFile);
+  assert.ok(!wakeDir.startsWith(String(brokerBoot.stateDir) + "/"));
+  assert.equal(statSync(wakeDir).mode & 0o777, 0o700);
+  assert.equal(statSync(seatsPath).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(seatsPath, "utf8")), { version: 1, seats: [] });
   assert.equal("engineToken" in bridgeBoot, false);
   assert.equal("ownerAuthToken" in bridgeBoot, false);
   assert.equal("stateDir" in bridgeBoot, false);

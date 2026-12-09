@@ -99,7 +99,7 @@ export class InstallationControlKeys {
     }
     const payload = JSON.parse(command.canonical_payload_utf8);
     if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
-        (command.command_kind === "binding.bind" && payload.workspace_id !== pinned.workspaceId)) {
+        ((command.command_kind === "binding.bind" || command.command_kind === "binding.channel_wake") && payload.workspace_id !== pinned.workspaceId)) {
       throw new DesktopIpcSecurityError("invalid_payload", "Invalid local owner command payload.");
     }
     const sequence = record.sequence + 1;

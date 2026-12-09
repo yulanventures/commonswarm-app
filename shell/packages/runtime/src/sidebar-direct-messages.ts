@@ -32,6 +32,9 @@ export interface SidebarAgentRowDetail {
   readonly agentKind: SidebarAgentKind;
   readonly hostLabel?: string | null;
   readonly hostOnline?: boolean;
+  /** Shared host state kind (`checking`, `online`, `offline`, ...) and its label, when known. */
+  readonly hostPresenceKind?: string;
+  readonly hostPresenceLabel?: string;
   readonly isLocalMac?: boolean;
   readonly modelLabel?: string | null;
   readonly branchLabel?: string | null;

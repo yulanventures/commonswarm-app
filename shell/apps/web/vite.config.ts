@@ -3,6 +3,8 @@ import { basename, resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv, transformWithOxc, type Plugin } from "vite";
+import { tanstackRouter } from "@tanstack/router-plugin/vite";
+import { stockRouterOptions } from "./vite/stock-routes.mjs";
 import { upstreamOverlayPlugin } from "./vite/upstream-overlay.ts";
 import {
   buildShellHttpSecurityHeaders,
@@ -13,6 +15,8 @@ const repoRoot = resolve(import.meta.dirname, "../../..");
 const shellRoot = resolve(import.meta.dirname, "../..");
 /** Screenshot harness entry. Built only when SHELL_CAPTURE=1; release builds never set it. */
 const captureBuild = process.env.SHELL_CAPTURE === "1";
+const stockEntry = process.env.SHELL_STOCK_ENTRY === "1";
+if (captureBuild && stockEntry) throw new Error("Choose either the capture entry or the stock entry.");
 const sharedSiteLibModules = new Set([
   resolve(repoRoot, "site/src/lib/brain-links.ts"),
   resolve(repoRoot, "site/src/lib/todo-offer-terms.ts"),
@@ -37,6 +41,7 @@ function resolveBasePath(): string {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*$/.test(raw)) {
     throw new Error(`Invalid PUBLIC_BASE_PATH: ${raw} (must start and end with "/", e.g. "/" or "/app/").`);
   }
+  if (stockEntry && raw !== "/") throw new Error("The stock entry uses a dedicated local origin at /.");
   return raw;
 }
 
@@ -50,7 +55,7 @@ function buildMetaCsp(apiOrigin: string, mcpOrigin: string): string {
     "style-src 'self'",
     "font-src 'self'",
     `img-src 'self' blob: data: ${api.origin}/storage/v1/object/sign/`,
-    `connect-src 'self' ${api.origin} ${wsProto}//${api.host} ${mcp.origin}`,
+    stockEntry ? "connect-src 'self'" : `connect-src 'self' ${api.origin} ${wsProto}//${api.host} ${mcp.origin}`,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
@@ -123,7 +128,9 @@ function commonSwarmWebHtmlPlugin(command: "build" | "serve", mode: string): Plu
     transformIndexHtml: {
       order: "pre",
       handler(html) {
-        let out = html;
+        let out = stockEntry
+          ? html.replace('/src/main.tsx', '/src/upstream-shims/stock-entry.tsx').replace('<body>', '<body data-shell-entry="stock">')
+          : html;
         const resolved = resolveBuildMeta(mode);
 
         if (command === "build") {
@@ -140,7 +147,7 @@ function commonSwarmWebHtmlPlugin(command: "build" | "serve", mode: string): Plu
           );
         }
 
-        if (resolved.runtimeConfig) {
+        if (resolved.runtimeConfig && !stockEntry) {
           const metaLines = [
             `    <meta name="commonswarm:url" content="${escapeHtmlAttr(resolved.runtimeConfig.url)}" />`,
             `    <meta name="commonswarm:anon-key" content="${escapeHtmlAttr(resolved.runtimeConfig.anonKey)}" />`,
@@ -157,6 +164,19 @@ function commonSwarmWebHtmlPlugin(command: "build" | "serve", mode: string): Plu
         return out;
       },
     },
+  };
+}
+
+function resolveStockProxy() {
+  const port = process.env.SHELL_STOCK_ENGINE_PORT;
+  if (!stockEntry || !port) return undefined;
+  if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+    throw new Error("SHELL_STOCK_ENGINE_PORT must be a valid loopback port.");
+  }
+  const target = `http://127.0.0.1:${Number(port)}`;
+  return {
+    "^/api(?:/|$)": { target },
+    "^/ws(?:/|$|\\?)": { target, ws: true },
   };
 }
 
@@ -222,12 +242,14 @@ export default defineConfig(({ command, mode }) => ({
     __COMMONSWARM_APP_VERSION__: JSON.stringify(resolveAppBuildVersion()),
   },
   plugins: [
-    upstreamOverlayPlugin(shellRoot),
+    upstreamOverlayPlugin(shellRoot, { stockEntry }),
+    ...(stockEntry ? [tanstackRouter(stockRouterOptions)] : []),
     sharedSiteLibPlugin(),
     commonSwarmWebHtmlPlugin(command, mode),
     tailwindcss(),
     react(),
   ],
+  ...(stockEntry ? { worker: { plugins: () => [upstreamOverlayPlugin(shellRoot, { stockEntry, worker: true })] } } : {}),
   envPrefix: ["PUBLIC_", "VITE_PUBLIC_"],
   resolve: {
     preserveSymlinks: false,
@@ -236,6 +258,7 @@ export default defineConfig(({ command, mode }) => ({
     host: "127.0.0.1",
     port: 4173,
     headers: resolveDevCspHeaders(),
+    proxy: resolveStockProxy(),
     fs: {
       allow: [repoRoot],
     },
@@ -244,11 +267,12 @@ export default defineConfig(({ command, mode }) => ({
     host: "127.0.0.1",
     port: 4173,
     headers: resolveDevCspHeaders(),
+    proxy: resolveStockProxy(),
   },
   build: {
     target: "es2022",
     sourcemap: false,
-    outDir: captureBuild ? "dist-capture" : "dist",
+    outDir: stockEntry ? "dist-stock" : captureBuild ? "dist-capture" : "dist",
     emptyOutDir: true,
     rollupOptions: {
       input: captureBuild

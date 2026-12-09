@@ -208,3 +208,40 @@ export function parseAgentCredentialInput(
     durable: true,
   };
 }
+
+export function agentCredentialArtifact(input: {
+  principalId: string;
+  tokenId: string;
+  runId: string;
+  token: string;
+  expiresAt?: number | null;
+}): Record<string, unknown> {
+  return {
+    message: AGENT_CREDENTIAL_MESSAGE,
+    status: "accepted",
+    principal_id: input.principalId,
+    token_id: input.tokenId,
+    run_id: input.runId,
+    agent_token: input.token,
+    ...(input.expiresAt === undefined || input.expiresAt === null
+      ? {}
+      : { expires_at: new Date(input.expiresAt).toISOString() }),
+  };
+}
+
+export function mintedExpiry(
+  response: { events?: readonly unknown[]; expires_at?: unknown },
+): number | null {
+  for (const raw of response.events ?? []) {
+    const event = raw as unknown as Record<string, unknown>;
+    if (event.type !== "AgentTokenMinted") continue;
+    const payload = event.payload as Record<string, unknown> | undefined;
+    const expires = payload?.expires_at;
+    if (typeof expires === "number" && Number.isFinite(expires)) return expires;
+  }
+  if (typeof response.expires_at === "string") {
+    const parsed = Date.parse(response.expires_at);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return null;
+}

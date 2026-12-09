@@ -4,7 +4,6 @@ import { defaultHandoffTarget } from "../../../../packages/upstream-orchestratio
 import {
   Button,
   Dialog,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -32,7 +31,8 @@ export interface ThreadHandoffDialogProps {
   readonly loading?: boolean;
   readonly submitting?: boolean;
   readonly error?: string | null;
-  readonly onOpenPairing?: (() => void) | null;
+  /** Opens Settings; receives the host's device ID when opened from a row's Verify action. */
+  readonly onOpenPairing?: ((deviceId?: string) => void) | null;
   readonly onConfirm: (selection: {
     readonly option: HandoffTargetHostOption;
     readonly projectId: string | null;
@@ -84,6 +84,9 @@ export function ThreadHandoffDialog({
     }
   }, [chosen]);
 
+  const eligibleOptions = useMemo(() => options.filter((option) => option.eligible), [options]);
+  const unavailableOptions = useMemo(() => options.filter((option) => !option.eligible), [options]);
+
   const effectiveProjectId = chosen?.projectId ?? (pickedProjectId || null);
   const selectedProjectChoice =
     chosen?.projectChoices.find((choice) => choice.projectId === pickedProjectId) ?? null;
@@ -101,11 +104,6 @@ export function ThreadHandoffDialog({
           <DialogTitle>
             {mode === "agent" ? "Move agent to another computer" : "Continue on another machine"}
           </DialogTitle>
-          <DialogDescription>
-            {mode === "agent"
-              ? "Moves conversation, git worktree state, and agent execution over E2EE relay."
-              : "Moves conversation, unpushed commits, and uncommitted changes over E2EE relay."}
-          </DialogDescription>
         </DialogHeader>
 
         <DialogPanel>
@@ -132,43 +130,62 @@ export function ThreadHandoffDialog({
               ) : null}
             </div>
           ) : (
-            <RadioGroup
-              aria-label="Destination machine"
-              value={chosen?.deviceId ?? ""}
-              onValueChange={(value) => setPickedDeviceId(String(value))}
-            >
-              {options.map((option) => (
-                <label
-                  key={option.deviceId}
-                  data-slot="agent-handoff-option"
-                  data-handoff-device-id={option.deviceId}
-                  data-disabled={!option.eligible ? "" : undefined}
+            <>
+              {eligibleOptions.length > 0 ? (
+                <RadioGroup
+                  aria-label="Destination machine"
+                  value={chosen?.deviceId ?? ""}
+                  onValueChange={(value) => setPickedDeviceId(String(value))}
                 >
-                  <Radio
-                    className="mt-0.5"
-                    value={option.deviceId}
-                    disabled={!option.eligible || submitting}
-                  />
-                  <span data-slot="agent-handoff-option-body">
-                    <span data-slot="agent-handoff-option-head">
-                      <MonitorUpIcon className="size-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
-                      <span data-slot="agent-handoff-option-label" className="min-w-0 flex-1">
-                        <MiddleTruncate value={option.label} />
-                      </span>
-                      <StatusPill tone={option.online ? "working" : "idle"}>
-                        {option.online ? "Online" : "Offline"}
-                      </StatusPill>
-                    </span>
-                    {option.sasFingerprint ? (
-                      <span data-slot="agent-handoff-option-meta">{option.sasFingerprint}</span>
-                    ) : null}
-                    {option.reason ? (
-                      <span data-slot="agent-handoff-option-reason">{option.reason}</span>
-                    ) : null}
-                  </span>
-                </label>
-              ))}
-            </RadioGroup>
+                  {eligibleOptions.map((option) => (
+                    <label
+                      key={option.deviceId}
+                      data-slot="agent-handoff-option"
+                      data-handoff-device-id={option.deviceId}
+                    >
+                      <Radio className="mt-0.5" value={option.deviceId} disabled={submitting} />
+                      <HandoffOptionBody option={option} />
+                    </label>
+                  ))}
+                </RadioGroup>
+              ) : null}
+              {unavailableOptions.length > 0 ? (
+                <details
+                  data-slot="agent-handoff-unavailable"
+                  open={eligibleOptions.length === 0 ? true : undefined}
+                >
+                  <summary data-slot="agent-handoff-unavailable-summary">
+                    {unavailableOptions.length} unavailable
+                  </summary>
+                  <ul data-slot="agent-handoff-unavailable-list">
+                    {unavailableOptions.map((option) => (
+                      <li
+                        key={option.deviceId}
+                        data-slot="agent-handoff-option"
+                        data-handoff-device-id={option.deviceId}
+                        data-unavailable=""
+                      >
+                        <HandoffOptionBody option={option} />
+                        {option.presence.action === "verify" && onOpenPairing ? (
+                          <Button
+                            tone="secondary"
+                            size="xs"
+                            type="button"
+                            data-handoff-verify={option.deviceId}
+                            onClick={() => {
+                              onOpenChange(false);
+                              onOpenPairing(option.deviceId);
+                            }}
+                          >
+                            Verify
+                          </Button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
+            </>
           )}
 
           {chosen && chosen.projectSelectionRequired && chosen.projectChoices.length > 0 ? (
@@ -257,5 +274,23 @@ export function ThreadHandoffDialog({
         </DialogFooter>
       </DialogPopup>
     </Dialog>
+  );
+}
+
+function HandoffOptionBody({ option }: { readonly option: HandoffTargetHostOption }) {
+  const stateWord = option.eligible ? option.presence.label : (option.reason ?? option.presence.label);
+  return (
+    <span data-slot="agent-handoff-option-body">
+      <span data-slot="agent-handoff-option-head">
+        <MonitorUpIcon className="size-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
+        <span data-slot="agent-handoff-option-label" className="min-w-0 flex-1">
+          <MiddleTruncate value={option.label} />
+        </span>
+        <StatusPill tone={option.eligible ? option.presence.tone : "idle"} data-host-presence={option.presence.kind}>
+          {option.reason === "Host offline" ? option.presence.label : stateWord}
+        </StatusPill>
+      </span>
+      {option.meta ? <span data-slot="agent-handoff-option-meta">{option.meta}</span> : null}
+    </span>
   );
 }

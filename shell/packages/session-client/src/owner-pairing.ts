@@ -97,12 +97,25 @@ export interface FetchOwnerControlKeysParams {
   readonly signal?: AbortSignal;
 }
 
+/**
+ * Account-scoped command port (`scope: "account"`). Desktop supplies one backed by the main process
+ * so registration needs no login credential in the renderer. It must refuse once `pinned` is no
+ * longer current and return the accepted command body.
+ */
+export type OwnerAccountCommandPort = (
+  command: Readonly<Record<string, unknown>>,
+  options: { readonly commandId: string; readonly signal?: AbortSignal },
+) => Promise<Record<string, unknown>>;
+
 export interface RegisterClientControlKeyParams {
   readonly apiUrl: string;
   readonly anonKey: string;
   readonly pinned: PinnedAccountContext;
   readonly expectedWorkspaceId?: string | null;
-  readonly getAccessToken: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
+  /** Required unless `accountCommand` is supplied. */
+  readonly getAccessToken?: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
+  /** When supplied, register/revoke commands go through this port and no access token is read. */
+  readonly accountCommand?: OwnerAccountCommandPort;
   readonly controlKeyStore: ControlKeyStore;
   readonly clientKind: OwnerControlKeyClientKind;
   readonly label: string;
@@ -137,7 +150,9 @@ export interface RevokeClientControlKeyParams {
   readonly anonKey: string;
   readonly pinned: PinnedAccountContext;
   readonly expectedWorkspaceId?: string | null;
-  readonly getAccessToken: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
+  /** Required unless `accountCommand` is supplied. */
+  readonly getAccessToken?: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
+  readonly accountCommand?: OwnerAccountCommandPort;
   readonly controlKeyStore: ControlKeyStore;
   readonly keyId: string;
   readonly fetchFn?: typeof globalThis.fetch;
@@ -493,6 +508,81 @@ async function postHostControlPlaneCommand(params: {
   return rec;
 }
 
+/** Map a port failure (for example a Desktop IPC error) onto the same codes the HTTP path raises. */
+function toAccountCommandError(err: unknown): SessionClientError {
+  if (err instanceof SessionClientError) return err;
+  const rec = (err ?? {}) as { readonly code?: unknown; readonly status?: unknown; readonly httpStatus?: unknown; readonly name?: unknown };
+  const code = typeof rec.code === "string" && rec.code.trim().length > 0 ? rec.code.trim() : undefined;
+  const rawStatus = typeof rec.status === "number" ? rec.status : typeof rec.httpStatus === "number" ? rec.httpStatus : undefined;
+  const message = err instanceof Error ? err.message : "Account command failed.";
+  if (code === "stale_context" || rec.name === "StaleContextError") {
+    return new SessionClientError("stale_context", "Account or workspace context changed during pairing operation.", 409);
+  }
+  if (rawStatus === 401 || code === "auth_expired" || code === "unauthenticated") {
+    return new SessionClientError("unauthenticated", message, 401, code);
+  }
+  if (rawStatus === 403) return new SessionClientError("forbidden", message, 403, code);
+  if (rawStatus === 404) return new SessionClientError("not_found", message, 404, code);
+  if (rawStatus !== undefined && rawStatus >= 400 && rawStatus < 500) {
+    return new SessionClientError("command_rejected", message, rawStatus, code);
+  }
+  if (rawStatus !== undefined && rawStatus >= 500) return new SessionClientError("unavailable", message, rawStatus, code);
+  return new SessionClientError("network_error", message, rawStatus, code);
+}
+
+type AccountCommandSender = (command: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+/**
+ * Resolve how control-plane commands are sent: through the injected account port (no token is ever
+ * read) or over HTTP with a freshly resolved access token. Both fence on `pinned`.
+ */
+async function resolveAccountCommandSender(params: {
+  readonly apiUrl: string;
+  readonly anonKey: string;
+  readonly pinned: PinnedAccountContext;
+  readonly expectedWorkspaceId?: string | null;
+  readonly getAccessToken?: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
+  readonly accountCommand?: OwnerAccountCommandPort;
+  readonly fetchFn: typeof globalThis.fetch;
+  readonly cryptoProvider: SessionCryptoProvider;
+  readonly signal?: AbortSignal;
+}): Promise<AccountCommandSender> {
+  const { pinned, expectedWorkspaceId, accountCommand, signal } = params;
+  if (accountCommand) {
+    return async (command) => {
+      assertPinnedCurrent(pinned, expectedWorkspaceId);
+      let body: Record<string, unknown>;
+      try {
+        body = await accountCommand(command, { commandId: params.cryptoProvider.randomUuid(), ...(signal ? { signal } : {}) });
+      } catch (err) {
+        assertPinnedCurrent(pinned, expectedWorkspaceId);
+        throw toAccountCommandError(err);
+      }
+      assertPinnedCurrent(pinned, expectedWorkspaceId);
+      return isRecord(body) ? body : {};
+    };
+  }
+  if (!params.getAccessToken) {
+    throw new SessionClientError("unauthenticated", "No account command path is available.", 401);
+  }
+  const accessToken = await resolveAccessTokenOrThrow({
+    pinned,
+    expectedWorkspaceId,
+    getAccessToken: params.getAccessToken,
+    signal,
+  });
+  return (command) =>
+    postHostControlPlaneCommand({
+      apiUrl: params.apiUrl,
+      anonKey: params.anonKey,
+      accessToken,
+      commandId: params.cryptoProvider.randomUuid(),
+      command,
+      fetchFn: params.fetchFn,
+      signal,
+    });
+}
+
 /**
  * Fetch the owner's cloud-registered ECDSA P-256 control keys (`swarm_read.my_owner_control_keys`),
  * verifying every key's SHA-256 & SAS strictly from raw public key bytes.
@@ -631,6 +721,7 @@ export async function registerClientControlKey(
     pinned,
     expectedWorkspaceId,
     getAccessToken,
+    accountCommand,
     controlKeyStore,
     clientKind,
     rotate = false,
@@ -645,11 +736,16 @@ export async function registerClientControlKey(
   assertPinnedCurrent(pinned, expectedWorkspaceId);
   const label = sanitizeControlKeyLabel(params.label, clientKind === "desktop" ? "Desktop" : clientKind === "mobile" ? "Mobile" : "Web browser");
   const scope = resolveControlKeyScope(apiUrl, pinned.userId);
-  const accessToken = await resolveAccessTokenOrThrow({
+  const sendCommand = await resolveAccountCommandSender({
+    apiUrl,
+    anonKey,
     pinned,
     expectedWorkspaceId,
-    getAccessToken,
-    signal,
+    ...(getAccessToken ? { getAccessToken } : {}),
+    ...(accountCommand ? { accountCommand } : {}),
+    fetchFn,
+    cryptoProvider,
+    ...(signal ? { signal } : {}),
   });
 
   const existingLocal = await controlKeyStore.getControlKey(scope);
@@ -661,21 +757,13 @@ export async function registerClientControlKey(
     effectiveClientKind: OwnerControlKeyClientKind,
     effectiveLabel: string,
   ): Promise<CloudOwnerControlKeyDescriptor> => {
-    const body = await postHostControlPlaneCommand({
-      apiUrl,
-      anonKey,
-      accessToken,
-      commandId: cryptoProvider.randomUuid(),
-      command: {
-        kind: "register_owner_control_key",
-        key_id: record.metadata.keyId.toLowerCase(),
-        client_kind: effectiveClientKind,
-        label: effectiveLabel,
-        public_key_p256: record.metadata.publicKeyP256,
-        fingerprint_sha256: record.metadata.fingerprintSha256,
-      },
-      fetchFn,
-      signal,
+    const body = await sendCommand({
+      kind: "register_owner_control_key",
+      key_id: record.metadata.keyId.toLowerCase(),
+      client_kind: effectiveClientKind,
+      label: effectiveLabel,
+      public_key_p256: record.metadata.publicKeyP256,
+      fingerprint_sha256: record.metadata.fingerprintSha256,
     });
     assertPinnedCurrent(pinned, expectedWorkspaceId);
     const parsed = await parseOwnerControlKeyRow(body.key, cryptoProvider);
@@ -782,17 +870,9 @@ export async function registerClientControlKey(
     pinned.isCurrent(expectedWorkspaceId)
   ) {
     try {
-      await postHostControlPlaneCommand({
-        apiUrl,
-        anonKey,
-        accessToken,
-        commandId: cryptoProvider.randomUuid(),
-        command: {
-          kind: "revoke_owner_control_key",
-          key_id: previousLocalKeyId,
-        },
-        fetchFn,
-        signal,
+      await sendCommand({
+        kind: "revoke_owner_control_key",
+        key_id: previousLocalKeyId,
       });
       previousRevokedKeyId = previousLocalKeyId;
     } catch {
@@ -822,6 +902,7 @@ export async function revokeClientControlKey(
     pinned,
     expectedWorkspaceId,
     getAccessToken,
+    accountCommand,
     controlKeyStore,
     fetchFn = (input, init) => globalThis.fetch(input, init),
     cryptoProvider = webCryptoSessionProvider,
@@ -834,24 +915,21 @@ export async function revokeClientControlKey(
     throw new SessionClientError("invalid_request", "Control key_id must be a valid UUID.", 400);
   }
 
-  const accessToken = await resolveAccessTokenOrThrow({
-    pinned,
-    expectedWorkspaceId,
-    getAccessToken,
-    signal,
-  });
-
-  const body = await postHostControlPlaneCommand({
+  const sendCommand = await resolveAccountCommandSender({
     apiUrl,
     anonKey,
-    accessToken,
-    commandId: cryptoProvider.randomUuid(),
-    command: {
-      kind: "revoke_owner_control_key",
-      key_id: cleanKeyId,
-    },
+    pinned,
+    expectedWorkspaceId,
+    ...(getAccessToken ? { getAccessToken } : {}),
+    ...(accountCommand ? { accountCommand } : {}),
     fetchFn,
-    signal,
+    cryptoProvider,
+    ...(signal ? { signal } : {}),
+  });
+
+  const body = await sendCommand({
+    kind: "revoke_owner_control_key",
+    key_id: cleanKeyId,
   });
 
   assertPinnedCurrent(pinned, expectedWorkspaceId);
@@ -874,6 +952,68 @@ export async function revokeClientControlKey(
     alreadyRevoked: body.already_revoked === true,
     controlKeyEpoch,
     clearedLocalKey,
+  });
+}
+
+export interface RevokeOwnerHostDeviceParams {
+  readonly apiUrl: string;
+  readonly anonKey: string;
+  readonly pinned: PinnedAccountContext;
+  readonly expectedWorkspaceId?: string | null;
+  readonly getAccessToken?: (pinned: PinnedAccountContext, signal?: AbortSignal) => Promise<string>;
+  readonly accountCommand?: OwnerAccountCommandPort;
+  readonly deviceId: string;
+  readonly fetchFn?: typeof globalThis.fetch;
+  readonly cryptoProvider?: SessionCryptoProvider;
+  readonly signal?: AbortSignal;
+}
+
+export interface RevokeOwnerHostDeviceResult {
+  readonly deviceId: string;
+  readonly revokedAt: string | null;
+  readonly alreadyRevoked: boolean;
+  readonly revokedBindingIds: readonly string[];
+}
+
+/**
+ * Permanently remove one of the owner's host devices (`revoke_host_device`). The server checks
+ * ownership and revokes the host's bindings in the same transaction; a removed device can never
+ * re-enroll under the same identity.
+ */
+export async function revokeOwnerHostDevice(
+  params: RevokeOwnerHostDeviceParams,
+): Promise<RevokeOwnerHostDeviceResult> {
+  const { pinned, expectedWorkspaceId } = params;
+  assertPinnedCurrent(pinned, expectedWorkspaceId);
+  const deviceId = typeof params.deviceId === "string" ? params.deviceId.trim().toLowerCase() : "";
+  if (!UUID_RE.test(deviceId)) {
+    throw new SessionClientError("invalid_request", "Host device_id must be a valid UUID.", 400);
+  }
+  const sendCommand = await resolveAccountCommandSender({
+    apiUrl: params.apiUrl,
+    anonKey: params.anonKey,
+    pinned,
+    expectedWorkspaceId,
+    ...(params.getAccessToken ? { getAccessToken: params.getAccessToken } : {}),
+    ...(params.accountCommand ? { accountCommand: params.accountCommand } : {}),
+    fetchFn: params.fetchFn ?? ((input, init) => globalThis.fetch(input, init)),
+    cryptoProvider: params.cryptoProvider ?? webCryptoSessionProvider,
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+  const body = await sendCommand({ kind: "revoke_host_device", device_id: deviceId });
+  const returnedId = typeof body.device_id === "string" ? body.device_id.toLowerCase() : deviceId;
+  if (returnedId !== deviceId) {
+    throw new SessionClientError("invalid_request", "Host removal response named a different device.", 502);
+  }
+  return Object.freeze({
+    deviceId,
+    revokedAt: typeof body.revoked_at === "string" ? body.revoked_at : null,
+    alreadyRevoked: body.already_revoked === true,
+    revokedBindingIds: Object.freeze(
+      Array.isArray(body.revoked_binding_ids)
+        ? body.revoked_binding_ids.filter((id): id is string => typeof id === "string").map((id) => id.toLowerCase())
+        : [],
+    ),
   });
 }
 

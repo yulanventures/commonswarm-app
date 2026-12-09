@@ -186,7 +186,7 @@ export interface PackagedProviderMcpSessionIssuer {
     readonly providerSessionId: string;
     readonly providerInstanceId: string;
     readonly fallbackAuthorizationHeader: string;
-  }) => Promise<{ readonly endpoint: string; readonly authorizationHeader: string }>;
+  }) => Promise<{ readonly endpoint: string; readonly authorizationHeader: string; readonly channelWakeOnly?: true } | null>;
   readonly revoke: (input: {
     readonly threadId?: string;
     readonly providerSessionId?: string;
@@ -304,6 +304,7 @@ export function createPackagedProviderMcpSessionIssuer(options: {
         throw new Error("Host MCP gateway returned non-object provider credential payload.");
       }
       const rec = parsed as Record<string, unknown>;
+      if (rec.disposition === "owner_private" && Object.keys(rec).length === 1) return null;
       const endpoint = typeof rec.endpoint === "string" ? rec.endpoint.trim() : "";
       const authorizationHeader =
         typeof rec.authorizationHeader === "string" ? rec.authorizationHeader.trim() : "";
@@ -315,7 +316,7 @@ export function createPackagedProviderMcpSessionIssuer(options: {
       if (!PROVIDER_MCP_AUTH_HEADER_RE.test(authorizationHeader)) {
         throw new Error("Host MCP gateway returned invalid provider MCP authorization header.");
       }
-      return { endpoint, authorizationHeader };
+      return { endpoint, authorizationHeader, ...(rec.channelWakeOnly === true ? { channelWakeOnly: true as const } : {}) };
     },
     revoke: async (input) => {
       try {
@@ -335,6 +336,25 @@ export function createPackagedProviderMcpSessionIssuer(options: {
       }
     },
   };
+}
+
+export const PROVIDER_MCP_DIRECT_TOOLS_HEADER = "t3-direct-tools";
+
+/**
+ * Validate the `t3-direct-tools` presentation-selector header.
+ * Only a single-valued `"1"` enables direct-only presentation filtering;
+ * any other value or multi-valued header is stripped.
+ */
+export function parseValidatedDirectToolsHeader(
+  value: string | readonly string[] | undefined,
+): "1" | undefined {
+  if (typeof value === "string") {
+    return value.trim() === "1" ? "1" : undefined;
+  }
+  if (Array.isArray(value) && value.length === 1 && typeof value[0] === "string") {
+    return value[0].trim() === "1" ? "1" : undefined;
+  }
+  return undefined;
 }
 
 // Preserve the native MCP transport, including streaming and tool discovery headers.
@@ -458,6 +478,18 @@ export async function startProviderMcpTransport(
         if (name === "x-commonswarm-provider-only") {
           delete normalized[name];
           delete headers[name];
+          continue;
+        }
+        if (name === PROVIDER_MCP_DIRECT_TOOLS_HEADER) {
+          const directSelector = parseValidatedDirectToolsHeader(values);
+          if (directSelector) {
+            normalized[name] = directSelector;
+            headers[name] = [directSelector];
+            rawHeaders.push(name, directSelector);
+          } else {
+            delete normalized[name];
+            delete headers[name];
+          }
           continue;
         }
         if (mcpHeaders.has(name)) {

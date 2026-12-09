@@ -77,14 +77,23 @@ node scripts/upstream-mirror.mjs sync --from <dir> --advance             # copy,
 node scripts/upstream-mirror.mjs verify
 ```
 
-`check-upstream-sync` lists mirrored files that changed (re-sync them) and shimmed files that
-changed (read the upstream change and update the shim if it matters). `sync --advance` also
-rewrites `UPSTREAM_PIN.json`; update the commit in `THIRD_PARTY_NOTICES.md` and
-`packages/contracts/src/attribution.ts` in the same change (a test holds them in lockstep).
+Web, orchestration and definition roots select files from the pinned tree after applying the
+manifest denylist. `sync --advance` copies eligible additions and updates the pin metadata.
+Review changes to wrapped and shimmed originals reported by sync. A new denied-module import
+or an HTML sink stops sync before it writes. Mobile still selects new files through `--add`.
 
-To take a new upstream file: `sync --from <dir> --add <upstream path>`, run the typecheck, and
-shim whatever it imports that the shell cannot carry. Prefer leaving a file out over shimming a
-store, the router or a brand asset into it.
+### Local stock renderer
+
+```bash
+SHELL_STOCK_ENTRY=1 pnpm --filter @commonswarm/shell-web run build
+SHELL_STOCK_ENTRY=1 SHELL_STOCK_ENGINE_PORT=<port> pnpm --filter @commonswarm/shell-web run preview
+```
+
+The flagged build uses its own `dist-stock` directory and root URL. The preview server binds to
+loopback and forwards engine API and WebSocket requests on the same origin to the configured
+loopback port. Use a pairing token issued by that engine at `/pair`. The router is generated from
+the pinned stock route files and the CommonSwarm routes. Production builds still use `dist`
+and the existing entry.
 
 ## Talking to the server
 

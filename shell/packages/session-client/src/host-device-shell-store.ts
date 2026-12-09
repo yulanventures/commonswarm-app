@@ -59,6 +59,7 @@ import { sealSecretBoxWithDowngradeGuard } from "./secret-reply-v2.ts";
 import {
   appendCommandOutputChunk,
   deriveHostProjectsAndThreads,
+  hostThreadRunError,
   deriveStatePatchFromNativeProjection,
   encodeModelOptionSelections,
   extractThreadSnapshotHistoryMeta,
@@ -155,6 +156,8 @@ export interface HostDeviceShellStoreState {
   readonly linkedPrs: readonly LinkedPr[];
   readonly hasMoreOnHost: boolean;
   readonly lastError: { readonly code: string; readonly message: string } | null;
+  /** Wall-clock ms when `mode` last entered `connecting`; null in any other mode. */
+  readonly connectingSinceMs?: number | null;
 }
 
 export interface HostDeviceShellStoreOptions {
@@ -408,6 +411,7 @@ export class HostDeviceShellStore {
       linkedPrs: Object.freeze([]),
       hasMoreOnHost: false,
       lastError: null,
+      connectingSinceMs: this.nowMs(),
     });
 
     this.relayClient = new RelaySessionClient({
@@ -523,7 +527,14 @@ export class HostDeviceShellStore {
   }
 
   private updateState(patch: Partial<HostDeviceShellStoreState>): void {
-    this.state = Object.freeze({ ...this.state, ...patch });
+    const next = { ...this.state, ...patch };
+    const connectingSinceMs =
+      next.mode !== "connecting"
+        ? null
+        : this.state.mode === "connecting" && this.state.connectingSinceMs != null
+          ? this.state.connectingSinceMs
+          : this.nowMs();
+    this.state = Object.freeze({ ...next, connectingSinceMs });
     this.emit();
   }
 
@@ -619,7 +630,12 @@ export class HostDeviceShellStore {
       subagents: this.state.subagents,
       linkedPrs: this.state.linkedPrs,
       hasMoreOnHost: this.state.hasMoreOnHost,
-      lastError: this.state.lastError,
+      // A connection fault comes first. Otherwise a failed run shows the engine's own reason.
+      lastError:
+        this.state.lastError ??
+        (this.state.runState === "error"
+          ? hostThreadRunError(this.state.threads.find((t) => t.threadId === activeThreadId))
+          : null),
       activeThreadId,
       nativeProjection: this.state.activeThreadProjection,
     });
@@ -2141,6 +2157,24 @@ export class HostDeviceShellStore {
       },
       { ...(opts.commandId ? { commandId: opts.commandId } : {}) },
     );
+  }
+
+  async confirmChannelWake(scope: {
+    bindingId: string; bindingEpoch: number; workspaceId: string; principalId: string;
+  }): Promise<CommandAckResult> {
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      try {
+        return await this.sendSignedDeviceCommand("binding.channel_wake", {
+          binding_id: scope.bindingId, binding_epoch: scope.bindingEpoch,
+          workspace_id: scope.workspaceId, principal_id: scope.principalId,
+        });
+      } catch (error) {
+        if (!(error instanceof SessionClientError) || error.serverCode !== "channel_wake_pending" ||
+            this.disposed || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 3_000));
+      }
+    }
   }
 
   async forkThread(opts?: ForkHostThreadOptions): Promise<{

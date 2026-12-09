@@ -30,6 +30,17 @@ import { ensureBrokerStateDir } from "./policy.js";
 export const IDEMPOTENCY_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const MAX_PENDING_LAUNCH_AUTHORIZATIONS = 256;
 
+export interface StoredChannelWakeJob {
+  thread_id: string;
+  binding_id: string;
+  binding_epoch: number;
+  device_generation: number;
+  principal_id: string;
+  workspace_id: string;
+  signal_id: string;
+  channel_id: string;
+}
+
 export type CommandDispatchStatus = "pending" | "completed" | "failed" | "ambiguous";
 
 export interface RecordedCommandError {
@@ -104,6 +115,17 @@ interface AcceptedCommandRow {
   readonly status: CommandDispatchStatus;
   readonly accepted_at_ms: number;
   readonly ack_json: string;
+}
+
+export interface OwnerThreadHost {
+  readonly ownerUserId: string;
+  readonly deviceId: string;
+  readonly deviceGeneration: number;
+}
+
+export interface OwnerThreadProject {
+  readonly project_id: string;
+  readonly canonical_root: string;
 }
 
 export interface StoredLaunchAuthorization {
@@ -197,6 +219,11 @@ export class BrokerReplayStore {
         ack_json TEXT NOT NULL,
         PRIMARY KEY (key_id, device_generation, command_id)
       );
+      CREATE TABLE IF NOT EXISTS channel_wake_threads (
+        thread_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL, binding_epoch INTEGER NOT NULL,
+        device_generation INTEGER NOT NULL, principal_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
+        signal_id TEXT NOT NULL, channel_id TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS wake_dispatches (
         binding_id TEXT NOT NULL,
         wake_id TEXT NOT NULL,
@@ -219,6 +246,15 @@ export class BrokerReplayStore {
         binding_id TEXT PRIMARY KEY,
         reason TEXT NOT NULL,
         fenced_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS owner_private_threads (
+        thread_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        device_generation INTEGER NOT NULL,
+        project_id TEXT NOT NULL,
+        canonical_root TEXT NOT NULL,
+        retired INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS pending_launch_authorizations (
         launch_token TEXT PRIMARY KEY,
@@ -808,6 +844,19 @@ export class BrokerReplayStore {
     return { kind: "reserved" };
   }
 
+  recordChannelWakeThread(job: StoredChannelWakeJob): void {
+    this.db.prepare(`INSERT INTO channel_wake_threads
+      (thread_id, binding_id, binding_epoch, device_generation, principal_id, workspace_id, signal_id, channel_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(job.thread_id, job.binding_id, job.binding_epoch, job.device_generation,
+        job.principal_id, job.workspace_id, job.signal_id, job.channel_id);
+  }
+
+  channelWakeForThread(threadId: string): StoredChannelWakeJob | undefined {
+    return this.db.prepare("SELECT * FROM channel_wake_threads WHERE thread_id = ?").get(threadId) as
+      StoredChannelWakeJob | undefined;
+  }
+
   completeWakeDispatch(params: {
     readonly bindingId: string;
     readonly wakeId: string;
@@ -878,9 +927,10 @@ export class BrokerReplayStore {
       .prepare(
         `SELECT DISTINCT chosen_thread_id
            FROM wake_dispatches
-          WHERE binding_id = ? AND chosen_thread_id IS NOT NULL AND chosen_thread_id != ''`,
+          WHERE binding_id = ? AND chosen_thread_id IS NOT NULL AND chosen_thread_id != ''
+          UNION SELECT thread_id FROM channel_wake_threads WHERE binding_id = ?`,
       )
-      .all(bindingId) as Array<{ chosen_thread_id?: string }>;
+      .all(bindingId, bindingId) as Array<{ chosen_thread_id?: string }>;
     return rows
       .map((r) => (typeof r.chosen_thread_id === "string" ? r.chosen_thread_id : ""))
       .filter((id) => id.length > 0);
@@ -1108,6 +1158,43 @@ export class BrokerReplayStore {
     }
   }
 
+  getPrivateThread(threadId: string, host: OwnerThreadHost): OwnerThreadProject | undefined {
+    return this.db.prepare(
+      `SELECT project_id, canonical_root FROM owner_private_threads
+       WHERE thread_id = ? AND owner_user_id = ? AND device_id = ? AND device_generation = ? AND retired = 0`,
+    ).get(threadId, host.ownerUserId, host.deviceId, host.deviceGeneration) as OwnerThreadProject | undefined;
+  }
+
+  recordPrivateThread(threadId: string, host: OwnerThreadHost, project: OwnerThreadProject): void {
+    // A signed send can confirm the same thread while its launch RPC is returning.
+    const existing = this.getPrivateThread(threadId, host);
+    if (existing?.project_id === project.project_id && existing.canonical_root === project.canonical_root) return;
+    this.db.prepare(
+      `INSERT INTO owner_private_threads (thread_id, owner_user_id, device_id, device_generation, project_id, canonical_root)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(threadId, host.ownerUserId, host.deviceId, host.deviceGeneration, project.project_id, project.canonical_root);
+  }
+
+  retirePrivateThread(threadId: string): void {
+    this.db.prepare("UPDATE owner_private_threads SET retired = 1 WHERE thread_id = ?").run(threadId);
+  }
+
+  hasPrivateThreadRecord(threadId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM owner_private_threads WHERE thread_id = ?").get(threadId);
+  }
+
+  legacyPrivateLaunches(deviceGeneration: number) {
+    return this.db.prepare(
+      `SELECT thread_id, project_id, canonical_cwd, owner_key_id FROM pending_launch_authorizations AS launch
+       WHERE device_generation = ? AND reserved_by_command_id IS NULL AND consumed_by_command_id IS NULL
+       AND EXISTS (SELECT 1 FROM accepted_commands AS command
+         WHERE command.command_kind = 'thread.launch' AND command.status = 'completed'
+           AND command.command_id = launch.launch_command_id AND command.key_id = launch.owner_key_id
+           AND command.device_generation = launch.device_generation)
+       AND NOT EXISTS (SELECT 1 FROM owner_private_threads WHERE thread_id = launch.thread_id)`,
+    ).all(deviceGeneration) as Array<{thread_id: string; project_id: string; canonical_cwd: string; owner_key_id: string}>;
+  }
+
   /**
    * Persist a short-lived, single-use launch authorization bound to a specific newly-launched
    * Engine thread, owner control key, and host device generation.
@@ -1122,6 +1209,7 @@ export class BrokerReplayStore {
       StoredLaunchAuthorization,
       "reservedByCommandId" | "reservedBindingId" | "consumedByCommandId" | "consumedAtMs"
     >,
+    privateLaunch?: { host: OwnerThreadHost; project: OwnerThreadProject },
   ): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1178,6 +1266,8 @@ export class BrokerReplayStore {
           record.createdAtMs,
           record.expiresAtMs,
         );
+
+      if (privateLaunch) this.recordPrivateThread(record.threadId, privateLaunch.host, privateLaunch.project);
 
       // Keep total rows bounded to MAX_PENDING_LAUNCH_AUTHORIZATIONS (256) by evicting ONLY
       // non-unresolved rows (`NOT (reserved_by_command_id IS NOT NULL AND consumed_by_command_id IS NULL)`).
@@ -1487,6 +1577,7 @@ export class BrokerReplayStore {
         )
         .run(JSON.stringify(params.ack), params.ownerKeyId, params.deviceGeneration, params.commandId);
 
+      this.retirePrivateThread(params.threadId);
       this.db.prepare("DELETE FROM fenced_bindings WHERE binding_id = ?").run(normalizedBindingId);
 
       this.db.exec("COMMIT");

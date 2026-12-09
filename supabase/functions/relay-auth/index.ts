@@ -6,7 +6,7 @@
  *
  * Security invariants:
  * - Connects to Postgres solely under `SET LOCAL ROLE swarm_read` with narrow
- *   SECURITY DEFINER RPCs; zero write privileges and zero service-role key.
+ *   SECURITY DEFINER RPCs; zero direct table write privileges and zero service-role key.
  * - Verifies human sessions live against GoTrue (`GET ${SUPABASE_URL}/auth/v1/user`).
  * - Boots cleanly even when signing keys are not yet provisioned; fails closed
  *   (503, Cache-Control: no-store) on every request when signing keys are missing
@@ -190,6 +190,18 @@ const store: RelayAuthStore = {
         ) AS ctx
       `;
       return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async recordHostHeartbeat(deviceId, deviceGeneration) {
+    await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      await tx`
+        SELECT swarm_read.relay_record_host_heartbeat(
+          ${deviceId}::uuid,
+          ${deviceGeneration}::bigint
+        )
+      `;
     });
   },
 

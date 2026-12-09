@@ -15,6 +15,7 @@ export const SEAT_WAKE_LEASE_STALE_MS = WAKE_LEASE_STALE_MS;
 
 export type SeatConnectionKind =
   | "live"
+  | "host_bound"
   | "removed"
   | "connection_off"
   | "key_off"
@@ -373,7 +374,7 @@ export function classifySeatStatus(input: SeatStatusInput, now = Date.now()): Se
   if (input.connection === "key_ended") {
     return build("key_ended", "Key ended", "diamond", true, lastActivityIso, lastActivityAgeMs);
   }
-  if (input.serverWork === "disconnected") {
+  if (input.serverWork === "disconnected" && input.connection !== "host_bound") {
     return build("connection_off", "Needs reconnecting", "diamond", true, lastActivityIso, lastActivityAgeMs);
   }
 

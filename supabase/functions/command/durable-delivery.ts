@@ -121,6 +121,7 @@ export interface ClaimAgentInboxCommand {
   listener_instance_id: string;
   limit: number;
   route?: "channel" | "listener";
+  channel_mentions_only?: boolean;
 }
 
 export interface AckAgentDeliveryCommand {
@@ -298,6 +299,7 @@ export async function claimAgentInbox(
     /** A channel listener re-takes its own outstanding lease (a restarted channel re-checks before it shows the
      *  message again); other routes never see a row they already hold. */
     reclaimOwnLeases?: boolean;
+    channelMentionsOnly?: boolean;
   },
 ): Promise<DeliveryClaimLedgerResponse | null> {
   const managed = args.managed === true;
@@ -468,6 +470,10 @@ export async function claimAgentInbox(
        AND s.workspace_id = d.workspace_id
       WHERE d.workspace_id = ${args.workspaceId}::uuid
         AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+        ${args.channelMentionsOnly ? tx`AND s.channel_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM swarm.signal_mentions m
+          WHERE m.workspace_id = d.workspace_id AND m.signal_id = s.id
+            AND m.mentioned_agent_principal_id = d.recipient_agent_principal_id)` : tx``}
         AND d.acked_at IS NULL
         AND (
           d.lease_id IS NULL

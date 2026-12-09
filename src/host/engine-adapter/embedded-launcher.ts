@@ -1155,6 +1155,7 @@ export function spawnBundledEngine(options: SpawnBundledEngineOptions): {
 }
 
 export interface VerifiedEngineManifest {
+  readonly providerOverlaySha256?: string;
   readonly pinnedCommit: string;
   readonly upstreamRepository: string;
   readonly artifactSha256: string;
@@ -1317,7 +1318,11 @@ export function verifyBundledEngineDirectory(options: {
     throw new EmbeddedEngineError("invalid_engine_entry", "Engine entry bundle/bin.mjs must resolve inside engineDir.");
   }
 
+  const receiptPath = "bundle/provider-mcp-build.json";
+  const overlay = allowedRelPaths.has(receiptPath)
+    ? JSON.parse(readFileSync(join(canonicalRoot, receiptPath), "utf8")).overlaySha256 : null;
   return {
+    ...(typeof overlay === "string" ? { providerOverlaySha256: overlay } : {}),
     pinnedCommit,
     upstreamRepository,
     artifactSha256,

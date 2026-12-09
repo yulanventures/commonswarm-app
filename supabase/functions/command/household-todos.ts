@@ -557,7 +557,11 @@ export function createHouseholdTodoStore({
             AND child.revoked_at IS NULL AND child.first_used_at IS NOT NULL))) AS renewal_live,
       coalesce((SELECT g.revoked_at IS NOT NULL FROM swarm.renewal_grants g WHERE g.renewal_grant_id=ANY(${familyIds}::uuid[]) AND g.principal_id=p.principal_id ORDER BY g.created_at DESC,g.renewal_grant_id LIMIT 1),
         (SELECT t.revoked_at IS NOT NULL FROM swarm.agent_tokens t WHERE t.token_id=ANY(${tokenIds}::uuid[]) AND t.principal_id=p.principal_id ORDER BY t.issued_at DESC,t.token_id LIMIT 1),false) AS key_off,
-      EXISTS (SELECT 1 FROM swarm.renewal_grants g WHERE g.renewal_grant_id=ANY(${familyIds}::uuid[]) AND g.principal_id=p.principal_id AND g.revoked_at IS NULL AND g.suspension_active) AS paused
+      EXISTS (SELECT 1 FROM swarm.renewal_grants g WHERE g.renewal_grant_id=ANY(${familyIds}::uuid[]) AND g.principal_id=p.principal_id AND g.revoked_at IS NULL AND g.suspension_active) AS paused,
+      EXISTS (SELECT 1 FROM swarm.agent_thread_bindings b JOIN swarm.devices d ON d.device_id=b.device_id
+        WHERE b.principal_id=p.principal_id AND b.owner_user_id=p.owner_user_id AND b.revoked_at IS NULL
+          AND d.device_kind='host' AND d.revoked_at IS NULL AND d.device_generation=b.device_generation
+          AND NOT EXISTS (SELECT 1 FROM swarm.revocation_tombstones rt WHERE rt.kind='device' AND rt.target_id=d.device_id)) AS host_bound
       FROM swarm.agent_principals p JOIN swarm.agent_workspace_memberships am ON am.principal_id=p.principal_id AND am.workspace_id=${workspaceId}::uuid WHERE p.principal_id=${principalId}::uuid`;
     if (!agent) return null;
     const callerKind = viewerIdentity.principal_id !== null ? 'agent' : 'user';
@@ -581,7 +585,7 @@ export function createHouseholdTodoStore({
     const doing = Object.values(current.todos).filter(t => t.state === 'doing' && t.assignee?.kind === 'agent' && t.assignee.id === principalId).sort((a,b) => a.state_at.localeCompare(b.state_at))[0];
     const live = agent.revoked_at === null && agent.member_live && (agent.transport === 'hosted_mcp' ? agent.hosted_live : agent.token_live || agent.renewal_live);
     const facts: AgentWorkFacts = { transport: agent.transport as 'local' | 'hosted_mcp', turn_only: Boolean(agent.turn_only),
-      connection: live ? 'live' : agent.revoked_at !== null || !agent.member_live ? 'removed' : agent.transport === 'hosted_mcp' ? 'connection_off' : agent.key_off ? 'key_off' : agent.paused ? 'paused' : 'key_ended',
+      connection: live ? 'live' : agent.revoked_at !== null || !agent.member_live ? 'removed' : agent.transport === 'hosted_mcp' ? 'connection_off' : agent.key_off ? 'key_off' : agent.paused ? 'paused' : agent.host_bound ? 'host_bound' : 'key_ended',
       last_activity_at: nullableIso(activity!.last_activity_at), messages_waiting_since: nullableIso(activity!.messages_waiting_since),
       doing: doing ? { todo_id: doing.todo_id, title: doing.title, since: doing.state_at } : null,
       working_on: claim ? { signal_id: String(claim.id), at: iso(claim.created_at), until: iso(claim.until) } : null };

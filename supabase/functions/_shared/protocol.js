@@ -4496,7 +4496,7 @@ var TODO_WORKSPACE_WRITE_HOURLY_LIMIT = HOUSEHOLD_WORKSPACE_WRITE_HOURLY_LIMIT;
 var WORK_RECENT_MS = 30 * 60 * 1e3;
 var TODO_DEFAULT_ACCEPTS_FROM = "owner";
 function agentWorkState(facts, now) {
-  if (facts.connection !== "live") return "disconnected";
+  if (facts.connection !== "live" && facts.connection !== "host_bound") return "disconnected";
   const activity = facts.last_activity_at === null ? NaN : Date.parse(facts.last_activity_at);
   const recent = Number.isFinite(now) && Number.isFinite(activity) && activity <= now && now - activity <= WORK_RECENT_MS;
   const claim = facts.working_on;
@@ -7087,7 +7087,7 @@ function classifySeatStatus(input, now = Date.now()) {
   if (input.connection === "key_ended") {
     return build("key_ended", "Key ended", "diamond", true, lastActivityIso, lastActivityAgeMs);
   }
-  if (input.serverWork === "disconnected") {
+  if (input.serverWork === "disconnected" && input.connection !== "host_bound") {
     return build("connection_off", "Needs reconnecting", "diamond", true, lastActivityIso, lastActivityAgeMs);
   }
   if (input.statusUnavailable === true) {

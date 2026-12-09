@@ -196,7 +196,7 @@ export function renderGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {
   /** @type {Map<string, string>} */
   const outputs = new Map();
 
-  for (const upstreamPath of Object.keys(manifest.mirrored).sort()) {
+  for (const upstreamPath of [...manifest.orchestrationGeneratedFiles].sort()) {
     const mapping = ORCHESTRATION_PREFIXES.find((p) => upstreamPath.startsWith(p.upstream));
     if (!mapping) continue;
 
@@ -253,7 +253,7 @@ export function renderGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {
     }
   }
 
-  for (const upstreamPath of Object.keys(manifest.shimmed ?? {}).sort()) {
+  for (const upstreamPath of [...(manifest.orchestrationGeneratedShims ?? Object.keys(manifest.shimmed)), ...Object.keys(manifest.shippingOrchestrationShims ?? {})].sort()) {
     for (const [prefix, genPrefix, shimPrefix] of [
       ["packages/contracts/src/", "packages/upstream-orchestration/src/generated/contracts/", "packages/upstream-orchestration/src/shims/contracts/"],
       ["packages/shared/src/", "packages/upstream-orchestration/src/generated/shared/", "packages/upstream-orchestration/src/shims/shared/"],
@@ -261,7 +261,8 @@ export function renderGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {
       if (!upstreamPath.startsWith(prefix)) continue;
       const relName = upstreamPath.slice(prefix.length);
       const generatedRel = `${genPrefix}${relName}`;
-      const shimTarget = toPosixRelativeImport(generatedRel, `${shimPrefix}${relName}`);
+      const selectedPrefix = Object.hasOwn(manifest.shippingOrchestrationShims ?? {}, upstreamPath) ? shimPrefix.replace("/shims/", "/shipping-shims/") : shimPrefix;
+      const shimTarget = toPosixRelativeImport(generatedRel, `${selectedPrefix}${relName}`);
       outputs.set(
         generatedRel,
         `// GENERATED shim re-export for ${upstreamPath}; do not hand-edit.\nexport * from ${JSON.stringify(shimTarget)};\n`,
@@ -328,12 +329,19 @@ export function renderGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {
     );
   }
 
+  for (const upstreamPath of manifest.shippingWebFiles ?? []) {
+    if (!Object.hasOwn(manifest.mirrored, upstreamPath)) throw new Error(`Missing shipping mirror: ${upstreamPath}`);
+    const source = readFileSync(join(shellRoot, localPathFor(manifest, upstreamPath)), "utf8");
+    outputs.set(`apps/web/src/upstream-shipping/${upstreamPath.slice("apps/web/src/".length)}`, source);
+  }
+
   return outputs;
 }
 
 export const GENERATED_ROOTS = Object.freeze([
   "packages/upstream-orchestration/src/generated",
   "apps/web/src/upstream-generated",
+  "apps/web/src/upstream-shipping",
   "apps/mobile/src/upstream-generated",
 ]);
 

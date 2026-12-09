@@ -118,9 +118,12 @@ test("renderer cold start discovers scoped bindings and opens an authenticated l
     assert.deepEqual(scope, { origin: apiUrl, userId: context.userId });
     return [pin];
   });
-  assert.equal(result.kind, "ok");
-  assert.deepEqual(result.directory.bindings.map((item) => item.bindingId), [bindingId]);
-  const [target] = result.directory.bindings;
+  // A cloud outage stays transient; the verified local host rides along as local facts.
+  assert.equal(result.kind, "transient_error");
+  assert.ok(result.kind === "transient_error" && result.localFacts);
+  const localFacts = result.kind === "transient_error" ? result.localFacts! : null;
+  assert.deepEqual(localFacts!.bindings.map((item) => item.bindingId), [bindingId]);
+  const [target] = localFacts!.bindings;
   assert.ok(target);
 
   const factory = createDesktopSessionWebSocketFactory(bridge, () => active ? context : null);

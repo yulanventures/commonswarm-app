@@ -154,6 +154,22 @@ button[data-slot="agent-chip"]:focus-visible {
   background: var(--cs-color-selected);
 }
 
+[data-slot="agent-thread-switcher-row"]:disabled {
+  background: transparent;
+  color: var(--cs-color-ink-muted);
+  cursor: default;
+}
+
+[data-slot="agent-thread-switcher-status"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+}
+
 [data-slot="agent-thread-switcher-dot"] {
   width: 7px;
   height: 7px;
@@ -1908,8 +1924,35 @@ a[data-slot="agent-pr-chip"]:focus-visible {
 
 [data-slot="agent-handoff-option-meta"] {
   color: var(--cs-color-ink-muted);
-  font-family: var(--app-font-mono);
   font-size: var(--cs-text-badge);
+}
+
+[data-slot="agent-handoff-unavailable"] {
+  margin-top: 10px;
+}
+
+[data-slot="agent-handoff-unavailable-summary"] {
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  cursor: pointer;
+}
+
+[data-slot="agent-handoff-unavailable-list"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-slot="agent-handoff-unavailable-list"] [data-slot="agent-handoff-option"] {
+  align-items: center;
+  cursor: default;
+}
+
+[data-slot="agent-handoff-unavailable-list"] [data-slot="agent-handoff-option-body"] {
+  opacity: 0.65;
 }
 
 [data-slot="agent-handoff-option-reason"] {
@@ -1938,4 +1981,18 @@ a[data-slot="agent-pr-chip"]:focus-visible {
   background: var(--cs-color-ground);
   color: var(--cs-color-ink);
   font-size: var(--cs-text-sm);
+}
+
+[data-slot="bound-thread-failure"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--cs-text-xs);
+  color: var(--cs-color-ink-secondary);
+}
+
+[data-slot="bound-thread-diagnostic"] {
+  color: var(--cs-color-ink-muted);
+  font-variant-numeric: tabular-nums;
 }

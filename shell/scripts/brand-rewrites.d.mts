@@ -2,7 +2,7 @@ export interface BrandRewriteRuleSpec {
   readonly pattern: string;
   readonly flags?: string;
   readonly to: string;
-  readonly scope?: "all" | "generated" | "vite";
+  readonly scope?: "all" | "generated" | "vite" | "stock";
 }
 
 export interface CompiledBrandRewriteRule {
@@ -14,7 +14,7 @@ export interface CompiledBrandRewriteRule {
 
 export function compileBrandRewriteRules(
   rawRules: ReadonlyArray<BrandRewriteRuleSpec> | undefined,
-  targetScope?: "generated" | "vite",
+  targetScope?: "generated" | "vite" | "stock",
 ): ReadonlyArray<CompiledBrandRewriteRule>;
 
 export type FileBrandRewriteSpec =

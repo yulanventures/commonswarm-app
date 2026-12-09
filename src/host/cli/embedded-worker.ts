@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { HostBridgeRunner, HostBrokerSupervisor } from "./runtime.js";
 
 export interface EmbeddedBrokerBootstrapPayload {
+  readonly verifiedCodexChannelWake?: boolean;
   readonly role: "broker";
   readonly stateDir: string;
   readonly apiUrl: string;
@@ -31,6 +32,8 @@ export interface EmbeddedBrokerBootstrapPayload {
 export interface EmbeddedBridgeBootstrapPayload {
   readonly role: "bridge";
   readonly bridgeSocketPath: string;
+  readonly wakeSeatsFile: string;
+  readonly wakeStateDir: string;
   readonly bridgeAuthToken: string;
   readonly apiUrl: string;
   readonly anonKey?: string;
@@ -126,6 +129,7 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
   if (payload.role === "broker") {
     const supervisor = new HostBrokerSupervisor({
       stateDir: payload.stateDir,
+      verifiedCodexChannelWake: payload.verifiedCodexChannelWake === true,
       embeddedWorkspace: join(payload.stateDir, "Workspace"),
       apiUrl: payload.apiUrl,
       ...(payload.anonKey ? { anonKey: payload.anonKey } : {}),
@@ -169,6 +173,10 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
 
   const runner = new HostBridgeRunner({
     bridgeSocketPath: payload.bridgeSocketPath,
+    wakeSeatsFile: payload.wakeSeatsFile,
+    wakeStateDir: payload.wakeStateDir,
+    bridgeStatusPath: join(payload.wakeStateDir, "bridge_status.json"),
+    manageEmbeddedWakeSeats: true,
     bridgeAuthToken: payload.bridgeAuthToken,
     apiUrl: payload.apiUrl,
     ...(payload.anonKey ? { anonKey: payload.anonKey } : {}),
@@ -177,9 +185,26 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
     hardened: false,
   });
 
+  let reloading = false;
+  let reloadPending = false;
+  const reload = () => {
+    if (shuttingDown) return;
+    if (reloading) { reloadPending = true; return; }
+    reloading = true;
+    void runner.reloadWakeSeats().catch(() => undefined).finally(() => {
+      reloading = false;
+      if (reloadPending) { reloadPending = false; reload(); }
+    });
+  };
+  const timer = setInterval(reload, 30_000);
+  timer.unref();
+  process.on("SIGHUP", reload);
+
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(timer);
+    process.off("SIGHUP", reload);
     await runner.stop().catch(() => undefined);
     process.exit(0);
   };

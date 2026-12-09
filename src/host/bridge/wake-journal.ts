@@ -43,6 +43,7 @@ export interface BridgeWakeSeatConfig {
   readonly wake_thread_mode: LocalBindingWakeThreadMode;
   readonly agent_token_file: string;
   readonly session_context_file?: string;
+  readonly channel_mentions_only?: boolean;
   readonly take_over?: boolean;
   readonly prompt_mode?: BridgeWakePromptMode;
   readonly workspace_root?: string;
@@ -161,7 +162,7 @@ function readPrivateBridgeFileUtf8(filePath: string, maxBytes: number, allowMiss
   }
 }
 
-function writePrivateBridgeJsonSync(filePath: string, data: unknown): void {
+export function writePrivateBridgeJsonSync(filePath: string, data: unknown): void {
   const dir = dirname(filePath);
   ensurePrivateBridgeDir(dir);
   const content = JSON.stringify(data, null, 2) + "\n";
@@ -177,6 +178,12 @@ function writePrivateBridgeJsonSync(filePath: string, data: unknown): void {
     fd = null;
     if (process.platform !== "win32") chmodSync(tmpPath, 0o600);
     renameSync(tmpPath, filePath);
+    if (process.platform !== "win32") {
+      fd = openSync(dir, fsConstants.O_RDONLY);
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = null;
+    }
   } catch (err) {
     if (fd !== null) {
       try {
@@ -291,8 +298,10 @@ export function readOrCreateBridgeHostId(wakeStateDir: string): string {
   return nextId;
 }
 
-export function readBridgeWakeSeatsConfig(filePath: string): readonly BridgeWakeSeatConfig[] {
-  const raw = readPrivateBridgeFileUtf8(filePath, MAX_WAKE_SEATS_BYTES, false);
+export function readBridgeWakeSeatsConfig(filePath: string, mode: "strict" | "embedded" = "strict"): readonly BridgeWakeSeatConfig[] {
+  const isolateSeats = mode === "embedded";
+  const raw = readPrivateBridgeFileUtf8(filePath, MAX_WAKE_SEATS_BYTES, isolateSeats);
+  if (raw === null) return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw ?? "");
@@ -308,8 +317,10 @@ export function readBridgeWakeSeatsConfig(filePath: string): readonly BridgeWake
   }
   const seats: BridgeWakeSeatConfig[] = [];
   const seenBindings = new Set<string>();
+  const duplicates = new Set<string>();
   for (const item of obj.seats) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
+      if (isolateSeats) continue;
       throw new BridgeWakeStorageError("invalid_wake_seats_config", "Each wake seat entry must be an object.");
     }
     const row = item as Record<string, unknown>;
@@ -337,12 +348,14 @@ export function readBridgeWakeSeatsConfig(filePath: string): readonly BridgeWake
       !isAbsolute(tokenFile) ||
       (sessionContextFile !== undefined && !isAbsolute(sessionContextFile))
     ) {
+      if (isolateSeats) continue;
       throw new BridgeWakeStorageError(
         "invalid_wake_seats_config",
         `Invalid wake seat entry for binding_id="${bindingId || "(missing)"}".`,
       );
     }
     if (seenBindings.has(bindingId)) {
+      if (isolateSeats) { duplicates.add(bindingId); continue; }
       throw new BridgeWakeStorageError(
         "duplicate_wake_seat_binding",
         `Duplicate wake seat config for binding_id="${bindingId}".`,
@@ -357,6 +370,7 @@ export function readBridgeWakeSeatsConfig(filePath: string): readonly BridgeWake
       wake_thread_mode: wakeMode,
       agent_token_file: tokenFile,
       ...(sessionContextFile !== undefined ? { session_context_file: sessionContextFile } : {}),
+      ...(row.channel_mentions_only === true ? { channel_mentions_only: true } : {}),
       ...(takeOver !== undefined ? { take_over: takeOver } : {}),
       prompt_mode: promptMode,
       ...(typeof row.workspace_root === "string" && row.workspace_root.trim().length > 0
@@ -365,7 +379,7 @@ export function readBridgeWakeSeatsConfig(filePath: string): readonly BridgeWake
       ...(typeof row.model === "string" && row.model.trim().length > 0 ? { model: row.model.trim() } : {}),
     });
   }
-  return seats;
+  return duplicates.size ? seats.filter(seat => !duplicates.has(seat.binding_id)) : seats;
 }
 
 export class WakeRouterJournal {

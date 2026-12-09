@@ -39,7 +39,8 @@ export type RemoteAgentLaunchStage =
   | "creating_seat"
   | "binding_cloud"
   | "binding_local"
-  | "adding_channels";
+  | "adding_channels"
+  | "enrolling_wake";
 
 export interface RemoteAgentLaunchStorage {
   getItem(key: string): string | null;
@@ -67,6 +68,7 @@ export interface RemoteAgentLaunchRecord {
   readonly runtimeMode: RuntimeMode | null;
   readonly launchOutcomeUnknown: boolean;
   readonly launchCommandId: string;
+  readonly channelAdmitted?: boolean;
   readonly channelAdmissions: readonly { readonly channelId: string; readonly commandId: string }[];
   readonly seatCommandId: string;
   readonly bindCommandId: string;
@@ -100,6 +102,7 @@ export interface RemoteAgentLaunchCommandPort {
 
 export interface RemoteAgentLaunchHostPort {
   launchThread(opts: LaunchHostThreadOptions): Promise<LaunchHostThreadResult>;
+  confirmChannelWake?(scope: { bindingId: string; bindingEpoch: number; principalId: string; workspaceId: string }): Promise<CommandAckResult>;
   bindLaunchedThread(opts: BindLaunchedHostThreadOptions): Promise<CommandAckResult>;
 }
 
@@ -251,7 +254,7 @@ function isValidStage(value: unknown): value is RemoteAgentLaunchStage {
     value === "creating_seat" ||
     value === "binding_cloud" ||
     value === "binding_local" ||
-    value === "adding_channels"
+    value === "adding_channels" || value === "enrolling_wake"
   );
 }
 
@@ -342,6 +345,7 @@ function parseStoredRecord(raw: unknown, expectedScope: RemoteAgentLaunchScope):
     launchOutcomeUnknown: typeof rec.launchOutcomeUnknown === "boolean" ? rec.launchOutcomeUnknown
       : !(typeof rec.lastError === "string" && /provider instance .+ is disabled for project/i.test(rec.lastError)),
     launchCommandId: rec.launchCommandId.toLowerCase(),
+    ...(typeof rec.channelAdmitted === "boolean" ? { channelAdmitted: rec.channelAdmitted } : {}),
     channelAdmissions,
     seatCommandId: rec.seatCommandId.toLowerCase(),
     bindCommandId: rec.bindCommandId.toLowerCase(),
@@ -513,6 +517,8 @@ export function describeRemoteAgentLaunchStage(record: RemoteAgentLaunchRecord):
       return "Creating agent seat";
     case "binding_cloud":
       return "Binding in cloud";
+    case "enrolling_wake":
+      return "Waiting for channel wake on the host";
     case "adding_channels":
       return "Adding agent to channels";
     case "binding_local":
@@ -677,6 +683,7 @@ export async function executeOrResumeRemoteAgentLaunch(
         workspaceStrategy,
         ...params,
         channelAdmissions: newAdmissions(),
+        channelAdmitted: false,
         launchOutcomeUnknown: false,
         launchCommandId: cryptoProvider.randomUuid().toLowerCase(),
         seatCommandId: cryptoProvider.randomUuid().toLowerCase(),
@@ -833,7 +840,7 @@ export async function executeOrResumeRemoteAgentLaunch(
     }
 
     // Step 4: Commit local binding on HostBroker with stable `localBindCommandId`.
-    if (record.stage !== "adding_channels") {
+    if (record.stage !== "adding_channels" && record.stage !== "enrolling_wake") {
       persistProgress({ stage: "binding_local", lastError: null });
       await input.hostPort.bindLaunchedThread({
         commandId: record.localBindCommandId,
@@ -863,7 +870,33 @@ export async function executeOrResumeRemoteAgentLaunch(
         }),
       });
       assertPinned(input.pinned, normalizedWorkspaceId);
-      persistProgress({ channelAdmissions: record.channelAdmissions.slice(1), lastError: null });
+      persistProgress({ channelAdmitted: true, channelAdmissions: record.channelAdmissions.slice(1), lastError: null });
+    }
+
+    // Older journals stored only outstanding admissions. A resumed enrollment can also
+    // outlive the last channel membership while the host is offline.
+    if (record.stage === "enrolling_wake" || (record.stage === "adding_channels" && record.channelAdmitted === undefined)) {
+      const state = asRecord(await input.commandPort.command(input.pinned, {
+        commandId: cryptoProvider.randomUuid(), workspaceId: "account", scope: "account",
+        command: { kind: "reconcile_channel_wake_policy", action: "inspect", binding_id: record.bindingId,
+          binding_epoch: record.bindingEpoch, device_generation: record.deviceGeneration, device_id: normalizedDeviceId,
+          workspace_id: normalizedWorkspaceId, principal_id: record.principalId, engine_env_id: "local",
+          engine_project_id: record.projectId, engine_thread_id: record.threadId },
+      }));
+      assertPinned(input.pinned, normalizedWorkspaceId);
+      if (typeof state?.admitted !== "boolean") throw new SessionClientError("command_rejected", "Could not verify channel membership.", 409);
+      persistProgress({ channelAdmitted: state.admitted });
+    }
+    if (record.channelAdmitted) {
+      persistProgress({ stage: "enrolling_wake", channelAdmissions: [], lastError: null });
+      if (!input.hostPort.confirmChannelWake) {
+        throw new SessionClientError("command_rejected", "Update the host to enable channel mentions.", 409);
+      }
+      await input.hostPort.confirmChannelWake({
+        bindingId: record.bindingId, bindingEpoch: record.bindingEpoch!, principalId: record.principalId!,
+        workspaceId: normalizedWorkspaceId,
+      });
+      assertPinned(input.pinned, normalizedWorkspaceId);
     }
 
     // Completed durably end-to-end: remove pending operation record.

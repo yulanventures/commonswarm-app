@@ -514,7 +514,7 @@ test("macOS application menu wires CommonSwarm -> Check for Updates… to render
     arch: "arm64",
     ipcMain: { handle: () => {} },
     shell: { openExternal: async () => {} },
-    dialog: { showSaveDialog: async () => ({ canceled: true }) },
+    dialog: {},
     safeStorage: createFakeSafeStorage(),
     session: {
       webRequest: { onHeadersReceived: () => {} },
@@ -1377,7 +1377,7 @@ test("main.ts + DesktopHost IPC: APP_GET_UPDATE_STATE, APP_DOWNLOAD_UPDATE, APP_
       },
     },
     shell: { openExternal: async () => {} },
-    dialog: { showSaveDialog: async () => ({ canceled: true }) },
+    dialog: {},
     safeStorage: createFakeSafeStorage(),
     session: {
       webRequest: { onHeadersReceived: () => {} },

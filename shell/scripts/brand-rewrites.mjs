@@ -10,13 +10,13 @@
  */
 
 const VALID_REGEX_FLAGS = /^[dgimsuvy]*$/;
-const VALID_SCOPES = new Set(["all", "generated", "vite"]);
+const VALID_SCOPES = new Set(["all", "generated", "vite", "stock"]);
 
 /**
  * Validate and compile `brandRewriteRules` from `UPSTREAM_MIRROR.json`.
  *
  * @param {ReadonlyArray<{ pattern: string; flags?: string; to: string; scope?: string }> | undefined} rawRules
- * @param {"generated" | "vite"} [targetScope]
+ * @param {"generated" | "vite" | "stock"} [targetScope]
  * @returns {ReadonlyArray<{ re: RegExp; to: string; pattern: string; scope: string }>}
  */
 export function compileBrandRewriteRules(rawRules, targetScope = "generated") {

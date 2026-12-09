@@ -201,29 +201,15 @@ export function installSessionCspHeaders(
 }
 
 export interface DownloadItemLike {
-  getFilename(): string;
-  setSavePath(path: string): void;
-  cancel(): void;
+  setSaveDialogOptions(options: { title: string; message: string }): void;
 }
 
 /**
- * Quarantined download handler: prompts the user with a native Save dialog carrying
- * `FILE_CONTENT_WARNING`, cancels if dismissed, and NEVER auto-opens or executes downloads.
+ * Runs synchronously inside `will-download`, the only point where Electron reads save options.
+ * Electron then shows its one save dialog carrying `FILE_CONTENT_WARNING`; cancelling that
+ * dialog cancels the download. No `defaultPath`: Electron fills in the last used folder (or
+ * Downloads) and a sanitized file name. Never auto-saves and never opens a download.
  */
-export async function handleQuarantinedDownload(
-  item: DownloadItemLike,
-  showSaveDialog: (opts: { title: string; defaultPath: string; message: string }) => Promise<{ canceled: boolean; filePath?: string }>,
-): Promise<{ saved: boolean; filePath?: string }> {
-  const safeName = item.getFilename().replace(/[/\\]/g, "_") || "download";
-  const result = await showSaveDialog({
-    title: "Save downloaded file",
-    defaultPath: safeName,
-    message: FILE_CONTENT_WARNING,
-  });
-  if (result.canceled || !result.filePath) {
-    item.cancel();
-    return { saved: false };
-  }
-  item.setSavePath(result.filePath);
-  return { saved: true, filePath: result.filePath };
+export function handleQuarantinedDownload(item: DownloadItemLike): void {
+  item.setSaveDialogOptions({ title: "Save downloaded file", message: FILE_CONTENT_WARNING });
 }

@@ -82,6 +82,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "previewSetBounds",
   "read",
   "readProviderUsage",
+  "renameLocalHost",
   "requestPermission",
   "sendSessionFrame",
   "setActiveWorkspace",

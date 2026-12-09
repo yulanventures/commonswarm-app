@@ -351,6 +351,42 @@
   padding-top: 8px;
 }
 
+[data-slot="pairing-steps"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
+  line-height: var(--cs-text-xs--line-height);
+}
+
+[data-slot="pairing-step"] {
+  display: list-item;
+}
+
+[data-slot="pairing-step"] > * {
+  vertical-align: middle;
+  margin-right: 6px;
+}
+
+[data-slot="pairing-step"][data-done="true"] {
+  color: var(--cs-color-ink-muted);
+}
+
+[data-slot="host-inactive"] {
+  margin-top: 8px;
+}
+
+[data-slot="host-inactive-summary"] {
+  cursor: pointer;
+  color: var(--cs-color-ink-muted);
+  font-size: var(--cs-text-xs);
+  font-weight: 500;
+  padding: 4px 0;
+}
+
 /* ---- Version & update controls (bottom-left rail popover + Settings) ------------------ */
 
 [data-slot="rail-update-dot"] {

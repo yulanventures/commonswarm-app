@@ -99,6 +99,8 @@ export interface SignalCursor {
 }
 
 export interface SignalQuery {
+  /** Exact signal to present after an inbox wake. */
+  signalId?: string;
   workspaceId: string;
   inbox: boolean;
   about?: string;
@@ -1268,6 +1270,7 @@ async function humanSignals(
     ].join(","),
   );
   url.searchParams.set("workspace_id", `eq.${query.workspaceId}`);
+  if (query.signalId) url.searchParams.set("id", `eq.${query.signalId}`);
   if (query.channelId !== undefined) {
     url.searchParams.set("channel_id", `eq.${query.channelId}`);
   } else if (query.unfiledOnly === true) {
@@ -1366,6 +1369,7 @@ async function agentSignalPage(
           resource: "signals",
           workspace_id: query.workspaceId,
           inbox: query.inbox,
+          ...(query.signalId ? { signal_id: query.signalId } : {}),
           about: query.about ?? null,
           kind: query.kind ?? null,
           in_reply_to: query.in_reply_to ?? null,

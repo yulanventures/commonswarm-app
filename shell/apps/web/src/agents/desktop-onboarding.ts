@@ -39,6 +39,7 @@ export interface DesktopLocalHostStatusSnapshot {
   readonly identitySasFingerprint?: string | null;
   readonly approvedControlKeyIds?: readonly string[];
   readonly maxRuntimeMode?: RuntimeMode | null;
+  readonly enrollmentRevoked?: boolean;
 }
 
 export interface ConfigureLocalHostRuntimeLimitResult {
@@ -116,7 +117,12 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
   setupLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly label?: string;
+    readonly freshIdentity?: true;
   }): Promise<DesktopOnboardingIpcResult<LocalHostSetupResult & { pair: LocalHostPairResult }>>;
+  renameLocalHost?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly label: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly label: string }>>;
   pairLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly expectedDeviceId: string;

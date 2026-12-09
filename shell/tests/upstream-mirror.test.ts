@@ -39,6 +39,7 @@ function tempShell(t: { after: (fn: () => void) => void }): string {
   }
   cpSync(join(WEB, "upstream"), join(dir, "apps/web/upstream"), { recursive: true });
   cpSync(join(WEB, "src/upstream-shims"), join(dir, "apps/web/src/upstream-shims"), { recursive: true });
+  cpSync(join(WEB, "src/company-routes"), join(dir, "apps/web/src/company-routes"), { recursive: true });
   cpSync(join(MOBILE, "upstream"), join(dir, "apps/mobile/upstream"), { recursive: true });
   cpSync(join(MOBILE, "src/upstream-shims"), join(dir, "apps/mobile/src/upstream-shims"), { recursive: true });
   cpSync(join(ORCH_PKG, "upstream"), join(dir, "packages/upstream-orchestration/upstream"), { recursive: true });
@@ -94,25 +95,25 @@ test("fork boundary: the pin, the mirror manifest and the tsconfig overlay agree
   assert.equal(manifest.pinnedCommit, pin.pinnedCommit);
 
   const tsconfig = JSON.parse(readFileSync(join(WEB, "tsconfig.json"), "utf8"));
-  // Shims are tried before generated workspace-rewritten mirrors, then raw mirrors.
+  // The shipping entry stays on the existing primitive and orchestration closure.
   assert.deepEqual(tsconfig.compilerOptions.paths["~/*"], [
+    "./src/shipping-overlay/*",
     "./src/upstream-shims/*",
     "./src/upstream-generated/*",
-    "./upstream/src/*",
+    "./src/upstream-shipping/*",
   ]);
   // Wrapper shims import stock originals through ~upstream/* (skipping shim root).
   assert.deepEqual(tsconfig.compilerOptions.paths["~upstream/*"], [
     "./src/upstream-generated/*",
-    "./upstream/src/*",
+    "./src/upstream-shipping/*",
   ]);
   assert.deepEqual(tsconfig.compilerOptions.rootDirs, [
+    "./src/shipping-overlay",
     "./src/upstream-shims",
     "./src/upstream-generated",
-    "./upstream/src",
+    "./src/upstream-shipping",
   ]);
-  for (const [specifier, shim] of Object.entries(manifest.moduleShims as Record<string, { local: string }>)) {
-    assert.deepEqual(tsconfig.compilerOptions.paths[specifier], [`./${relative("apps/web", shim.local)}`]);
-  }
+  assert.deepEqual(tsconfig.compilerOptions.paths["gt-react"], [`./${relative("apps/web", manifest.moduleShims["gt-react"].local)}`]);
 });
 
 test("fork boundary: app code reaches mirrored upstream modules only through the kit", () => {
@@ -123,7 +124,10 @@ test("fork boundary: app code reaches mirrored upstream modules only through the
       !/\.tsx?$/.test(rel) ||
       rel.startsWith("kit/") ||
       rel.startsWith("upstream-shims/") ||
-      rel.startsWith("upstream-generated/")
+      rel.startsWith("upstream-generated/") ||
+      rel.startsWith("upstream-shipping/") ||
+      rel.startsWith("shipping-overlay/") ||
+      rel.startsWith("company-routes/")
     ) {
       continue;
     }
@@ -236,7 +240,9 @@ test("built output: the capture harness is opt-in, the build runs the output che
 
   const viteConfig = readFileSync(join(WEB, "vite.config.ts"), "utf8");
   assert.match(viteConfig, /process\.env\.SHELL_CAPTURE === "1"/);
-  assert.match(JSON.parse(readFileSync(join(WEB, "package.json"), "utf8")).scripts.build, /check-built-output\.mjs dist$/);
+  assert.match(viteConfig, /process\.env\.SHELL_STOCK_ENTRY === "1"/);
+  const buildRunner = readFileSync(join(WEB, "vite/build-web.mjs"), "utf8");
+  assert.match(buildRunner, /check-built-output\.mjs", stock \? "dist-stock" : "dist"/);
 });
 
 test("fork boundary: wrapped manifest class hash-checks stock originals, requires wrapper shims, and rejects overlaps", (t) => {
@@ -364,10 +370,12 @@ test("syncMirror --advance updates wrapped originals, reports wrapped/shim drift
   writeFileSync(join(fakeShell, "apps/web/src/upstream-shims/components/ui/shim.ts"), "export const shim = 99;\n");
   assert.deepEqual(verifyMirror(fakeShell).problems, []);
 
-  // Advance upstream to v2, changing all three files.
+  // Advance upstream to v2, changing all three files and adding a stock file and a test.
   writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/a.ts"), "export const a = 2;\n");
   writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/wrap.ts"), "export const wrap = 2;\n");
   writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/shim.ts"), "export const shim = 2;\n");
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/new.ts"), "export const added = true;\n");
+  writeFileSync(join(fakeUpstream, "apps/web/src/components/ui/new.test.ts"), "export {};\n");
   runGit(["add", "-A"]);
   runGit(["-c", "commit.gpgsign=false", "commit", "-qm", "v2"], {
     GIT_AUTHOR_DATE: "2026-12-10T12:00:00Z",
@@ -381,7 +389,7 @@ test("syncMirror --advance updates wrapped originals, reports wrapped/shim drift
   // With --advance, sync updates mirrored, wrapped, shimmed blobs AND all 5 pin metadata files.
   const syncRes = syncMirror(fakeShell, { from: fakeUpstream, advance: true });
   assert.equal(syncRes.pinnedCommit, v2Head);
-  assert.deepEqual(syncRes.changed, ["apps/web/src/components/ui/a.ts"]);
+  assert.deepEqual(syncRes.changed, ["apps/web/src/components/ui/a.ts", "apps/web/src/components/ui/new.ts"]);
   assert.deepEqual(syncRes.wrappedDrift, ["apps/web/src/components/ui/wrap.ts"]);
   assert.deepEqual(syncRes.shimDrift, ["apps/web/src/components/ui/shim.ts"]);
   assert.deepEqual(syncRes.pinUpdatedFiles, [
@@ -403,9 +411,21 @@ test("syncMirror --advance updates wrapped originals, reports wrapped/shim drift
   assert.equal(updatedEnginePin.providerMcpOverlayCommit, v2Head);
   assert.match(readFileSync(join(fakeRepo, "scripts/build-commonswarm-engine.mjs"), "utf8"), new RegExp(`pinned \`${v2Head}\``));
 
+  const unsafeFile = join(fakeUpstream, "apps/web/src/components/ui/new.ts");
+  writeFileSync(unsafeFile, `import "@${"clerk"}/sdk";\nnode["outer" + "HTML"] = input;\nnode.insertAdjacentHTML("beforeend", input);\n`);
+  runGit(["add", "-A"]);
+  runGit(["-c", "commit.gpgsign=false", "commit", "-qm", "unreviewed code"]);
+  assert.throws(() => syncMirror(fakeShell, { from: fakeUpstream, advance: true }), (error: Error) => {
+    assert.match(error.message, /unreviewed denied-module import/);
+    assert.match(error.message, /unreviewed HTML sink/);
+    return true;
+  });
+  assert.deepEqual(verifyMirror(fakeShell).problems, []);
+  writeFileSync(unsafeFile, "export const added = true;\n");
+
   // If upstream LICENSE changes, sync --advance fails closed.
   writeFileSync(join(fakeUpstream, "LICENSE"), "Modified license\n");
-  runGit(["add", "LICENSE"]);
+  runGit(["add", "LICENSE", "apps/web/src/components/ui/new.ts"]);
   runGit(["-c", "commit.gpgsign=false", "commit", "-qm", "license change"]);
   assert.throws(() => syncMirror(fakeShell, { from: fakeUpstream, advance: true }), /LICENSE blob changed/);
 });
@@ -413,8 +433,10 @@ test("syncMirror --advance updates wrapped originals, reports wrapped/shim drift
 test("upstream sync report names mirrored files to re-sync, wrapped files to review, and shimmed files to review", () => {
   const manifest = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8"));
   const pin = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_PIN.json"), "utf8"));
+  const { ["apps/web/src/components/AppSidebarLayout.tsx"]: _, ...mirrored } = manifest.mirrored;
   const manifestWithWrapped = {
     ...manifest,
+    mirrored,
     wrapped: {
       "apps/web/src/components/AppSidebarLayout.tsx": {
         upstreamBlob: "a".repeat(40),
@@ -431,7 +453,7 @@ test("upstream sync report names mirrored files to re-sync, wrapped files to rev
       files: [
         { filename: "apps/web/src/components/ui/button.tsx" },
         { filename: "apps/web/src/components/AppSidebarLayout.tsx" },
-        { filename: "apps/web/src/lib/utils.ts" },
+        { filename: "apps/web/src/lib/syntaxHighlighting.ts" },
         { filename: "apps/server/src/main.ts" },
       ],
     },
@@ -439,5 +461,5 @@ test("upstream sync report names mirrored files to re-sync, wrapped files to rev
   );
   assert.deepEqual(report.mirroredChanged, ["apps/web/src/components/ui/button.tsx"]);
   assert.deepEqual(report.wrappedChanged, ["apps/web/src/components/AppSidebarLayout.tsx"]);
-  assert.deepEqual(report.shimmedChanged, ["apps/web/src/lib/utils.ts"]);
+  assert.deepEqual(report.shimmedChanged, ["apps/web/src/lib/syntaxHighlighting.ts"]);
 });

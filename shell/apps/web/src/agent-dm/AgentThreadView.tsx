@@ -77,6 +77,7 @@ import type { MarkdownContext } from "../chat/markdown-pipeline.ts";
 import { clockTime } from "../chat/timeline-model.ts";
 import { boundComposerMutations } from "./native/bound-composer-mutations.ts";
 import { useBoundComposer } from "./native/use-bound-composer.ts";
+import { BoundThreadFailureNotice } from "./native/BoundThreadFailureNotice.tsx";
 import { AgentComposer, type StagedOwnerDmImage } from "./AgentComposer.tsx";
 import { ThreadTimeline } from "./native/ThreadTimeline.tsx";
 import { ThreadDetailsPanel } from "./native/ThreadDetailsPanel.tsx";
@@ -111,8 +112,11 @@ import {
   projectToolActivitiesToWorkLog,
   readAgentInspectorTab,
   resolveAgentThreadPresentation,
+  resolveHostDevicePresence,
+  resolveHostSwitcherListStatus,
   sanitizeDisplayText,
   selectHostSwitcherThreads,
+  selectRetryableOwnerTurnText,
   writeAgentInspectorTab,
   type AgentInspectorTab,
   type ClientQueuedOwnerTurn,
@@ -132,8 +136,8 @@ export interface AgentThreadViewProps {
   readonly hasLocalControlKey?: boolean;
   /** Navigates directly to Host & Control Key pairing in Settings. */
   readonly onOpenPairing?: (() => void) | null;
-  /** Navigates to Settings -> Connectors (e.g. from an MCP startup failure notice). */
-  readonly onOpenConnectors?: (() => void) | null;
+  /** Opens Settings at the workspace connector an MCP failure names. */
+  readonly onOpenConnector?: ((serverName: string) => void) | null;
   readonly brainTopics: readonly BrainTopicSummary[];
   readonly onOpenBrainTopic: (topic: string) => void;
   /** Optional host thread ID requested by global navigation (e.g. AgentsView host threads/schedules). */
@@ -405,7 +409,7 @@ export function AgentThreadView({
   hostSasFingerprint,
   hasLocalControlKey = true,
   onOpenPairing = null,
-  onOpenConnectors = null,
+  onOpenConnector = null,
   brainTopics,
   onOpenBrainTopic,
   requestedHostThreadId = null,
@@ -447,6 +451,7 @@ export function AgentThreadView({
   const [renameDraft, setRenameDraft] = useState("");
   const [threadActionBusy, setThreadActionBusy] = useState(false);
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
+  const [retryingFailedTurn, setRetryingFailedTurn] = useState(false);
   const [scopedDrafts, setScopedDrafts] = useState<HostComposerDraftMap<StagedOwnerDmImage>>(
     createEmptyHostComposerDraftMap,
   );
@@ -532,6 +537,7 @@ export function AgentThreadView({
     () => selectHostSwitcherThreads(hostShellState?.threads ?? [], inboxThreadId),
     [hostShellState?.threads, inboxThreadId],
   );
+  const switcherListStatus = resolveHostSwitcherListStatus(hostShellState);
   const activeSwitcherThread = useMemo(() => {
     const targetId = viewingExternalHostThread ? selectedHostThreadId : inboxThreadId;
     if (!targetId) return null;
@@ -959,6 +965,24 @@ export function AgentThreadView({
     [handoffState, hostShellStore, externalTargetThreadId, bound],
   );
 
+  const retryTurnText = useMemo(() => selectRetryableOwnerTurnText(state.items), [state.items]);
+  const canRetryFailedTurn = state.runState === "error" && isLive && retryTurnText !== null;
+  const handleRetryFailedTurn = useCallback(async () => {
+    if (retryingFailedTurn || retryTurnText === null) return;
+    const captured = readNavToken();
+    setRetryingFailedTurn(true);
+    setThreadActionError(null);
+    try {
+      await handleSendTurn(retryTurnText, currentModel ? { runtimeMode: currentModel.runtimeMode } : undefined);
+    } catch (err) {
+      if (canCommitPostActionNavigation(captured, readNavToken())) {
+        setThreadActionError(err instanceof Error ? sanitizeDisplayText(err.message) : "Could not retry.");
+      }
+    } finally {
+      if (mountedRef.current) setRetryingFailedTurn(false);
+    }
+  }, [retryingFailedTurn, retryTurnText, readNavToken, handleSendTurn, currentModel]);
+
   const hostLabel = sanitizeDisplayText(device?.label ?? state.device?.label ?? "Host");
   const threadDetails = useMemo(
     () =>
@@ -1051,6 +1075,14 @@ export function AgentThreadView({
       deviceGeneration: activeDev.deviceGeneration,
       label: hostLabel,
       online: state.mode === "live_owner",
+      presence: resolveHostDevicePresence({
+        device: activeDev,
+        nowMs: Date.now(),
+        shell: { mode: state.mode, hostOnline: state.mode === "live_owner", lastError: state.lastError },
+        ...(pinnedHostFingerprints && !(localHostDeviceId && localHostDeviceId.toLowerCase() === devKey)
+          ? { verified: Boolean(pinnedHostFingerprints[devKey]) }
+          : {}),
+      }),
       isLocalMac: Boolean(localHostDeviceId && localHostDeviceId.toLowerCase() === devKey),
       sasFingerprint: hostSasFingerprint ?? pinnedHostFingerprints?.[devKey] ?? null,
       bindingId: activeBinding.bindingId,
@@ -1061,6 +1093,7 @@ export function AgentThreadView({
     device,
     state.device,
     state.mode,
+    state.lastError,
     bindingState.binding,
     viewerUserId,
     hostLabel,
@@ -1278,6 +1311,34 @@ export function AgentThreadView({
                 </button>
               );
             })}
+
+          {switcherListStatus === "loading" ? (
+            <button
+              type="button"
+              role="option"
+              aria-selected={false}
+              disabled
+              data-slot="agent-thread-switcher-row"
+              data-thread-switcher-loading=""
+            >
+              <span data-slot="agent-thread-switcher-title">Loading threads</span>
+            </button>
+          ) : switcherListStatus === "failed" ? (
+            <div role="alert" data-slot="agent-thread-switcher-status" data-thread-switcher-failed="">
+              <span data-slot="agent-thread-switcher-title">Could not load threads</span>
+              <Button
+                tone="quiet"
+                size="xs"
+                type="button"
+                data-thread-switcher-retry=""
+                onClick={() => {
+                  void hostShellStore.connect().catch(() => undefined);
+                }}
+              >
+                Retry
+              </Button>
+            </div>
+          ) : null}
 
           {canLaunchThread ? (
             <button
@@ -1596,6 +1657,18 @@ export function AgentThreadView({
           <div role="alert" data-slot="agent-error-banner">
             <AlertTriangleIcon className="size-3.5 shrink-0" aria-hidden="true" />
             <span>{sanitizeDisplayText(state.lastError.message)}</span>
+            {canRetryFailedTurn ? (
+              <Button
+                tone="secondary"
+                size="xs"
+                type="button"
+                disabled={retryingFailedTurn}
+                data-retry-failed-turn=""
+                onClick={() => void handleRetryFailedTurn()}
+              >
+                Retry
+              </Button>
+            ) : null}
           </div>
         ) : null}
 
@@ -1650,7 +1723,7 @@ export function AgentThreadView({
 
             {!legacyComposer ? native.projection && native.actions ? (
               <ThreadTimeline readOutput={native.actions.readOutput} projection={native.projection} agent={agent.name}
-                onOpenConnectors={onOpenConnectors}
+                onOpenConnector={onOpenConnector}
                 renderText={text => <Markdown text={text} context={markdownContext} mentions={null} onOpenTopic={onOpenBrainTopic}/>}
                 openDiff={ordinal => {
                   setCheckpointSelection({ threadId: native.projection!.thread.id, ordinal });
@@ -1755,7 +1828,7 @@ export function AgentThreadView({
           </div>
         </div>
 
-        {native.error && <p role="alert">{native.error} <button type="button" onClick={native.reconnect}>Reconnect</button></p>}
+        {native.error && <BoundThreadFailureNotice failure={native.failure} onReconnect={native.reconnect} onPair={onOpenPairing} />}
         <AgentComposer
           key={composerDestinationKey}
           destinationKey={composerDestinationKey}

@@ -5,8 +5,7 @@
  *   -> sanitize (hast-util-sanitize, GitHub-style schema) -> only absolute links kept
  *   -> mentions the message is known to carry, and Brain links, marked
  *
- * Message bodies are untrusted. Nothing here produces HTML strings and nothing downstream sets
- * innerHTML: the tree is rendered to React elements. Upstream parses with a WebAssembly parser,
+ * Message bodies are untrusted. The tree is rendered directly to React elements. Upstream parses with a WebAssembly parser,
  * which the shell's `script-src 'self'` does not allow, so the parse stage uses the public
  * unified packages. Rendering classes follow upstream's `.chat-markdown` stylesheet.
  */

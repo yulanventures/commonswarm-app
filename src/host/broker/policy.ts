@@ -65,6 +65,10 @@ export const MANDATORY_OWNER_ONLY_PROVIDERS: ReadonlySet<string> = Object.freeze
  */
 export const VERIFIED_UNTRUSTED_PROVIDERS: ReadonlySet<string> = Object.freeze(new Set<string>());
 
+// Recorded by the real Codex P4 witness on the pinned Desktop engine build.
+export const CODEX_CHANNEL_WAKE_OVERLAY = "7e0c8695cae507c8dbaa6cf315f31bb7300d7656597dfaaa746a9fde64efee16";
+export const CODEX_CHANNEL_WAKE_ENGINE = "2a3ba0c7b76c95857715f72f166f24ba1d4ea13b";
+
 export const DEFAULT_ALLOWED_PROVIDERS: readonly string[] = Object.freeze([
   "antigravity",
   "codex",
@@ -112,6 +116,7 @@ export interface HostPolicy {
 export type LocalBindingWakeThreadMode = "inbox" | "new_thread";
 
 export interface LocalBindingRecord {
+  readonly channel_wake_only?: boolean;
   readonly binding_id: string;
   readonly binding_epoch: number;
   readonly workspace_id: string;

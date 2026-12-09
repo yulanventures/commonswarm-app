@@ -5,6 +5,7 @@
  * `LOCAL_PEERCRED` / `SO_PEERCRED` inside `BrokerIpcServer`).
  */
 import {
+  type HostBroker,
   HostBrokerError,
   type PreparedHostIdentityRotation,
   type RemoveLocalBindingReceipt,
@@ -18,6 +19,7 @@ import type {
 } from "../broker/policy.js";
 
 export interface BrokerOwnerStatusResult {
+  readonly verified_channel_wake_providers?: readonly string[];
   readonly device_id: string;
   readonly device_generation: number;
   readonly owner_user_id?: string;
@@ -36,23 +38,7 @@ export interface BrokerOwnerStatusResult {
   readonly active_delegated_session_ids?: readonly string[];
 }
 
-export interface BrokerLiveThreadBindingResolution {
-  readonly owner_user_id: string | null;
-  readonly device_id: string;
-  readonly device_generation: number;
-  readonly binding: {
-    readonly binding_id: string;
-    readonly binding_epoch: number;
-    readonly workspace_id: string;
-    readonly principal_id: string;
-    readonly engine_thread_id: string;
-  } | null;
-  readonly error_code?:
-    | "thread_binding_missing"
-    | "thread_binding_unfinalized"
-    | "thread_binding_fenced"
-    | "thread_binding_ambiguous";
-}
+export type BrokerLiveThreadBindingResolution = ReturnType<HostBroker["resolveCommittedLiveThreadBinding"]>;
 
 export class BrokerOwnerUnavailableError extends Error {
   readonly code = "broker_unavailable";

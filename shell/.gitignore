@@ -2,3 +2,4 @@
 packages/upstream-orchestration/src/generated/
 apps/web/src/upstream-generated/
 apps/mobile/src/upstream-generated/
+apps/web/src/upstream-shipping/

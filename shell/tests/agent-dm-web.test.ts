@@ -72,11 +72,13 @@ import {
   parseHostDeviceRow,
 } from "../apps/web/src/agent-dm/host-directory.ts";
 import {
+  HOST_ONLINE_MAX_AGE_MS,
   buildNextModelSelection,
   buildProviderSwitcherCatalog,
   canSendLiveOwnerAction,
   drainClientOfflineQueue,
   groupAgentsByHostDevice,
+  isHostDeviceOnline,
   isOwnerLiveControlsVisible,
   mergeOfflineQueuedTurns,
   mergeOwnerWaitingItems,
@@ -86,10 +88,12 @@ import {
   resolveAgentDmRoute,
   resolveAgentStatusForWorkspace,
   resolveAgentThreadPresentation,
+  resolveHostSwitcherListStatus,
   safeLinkedPrUrl,
   sanitizeDisplayText,
   validateOwnerDmImageBytes,
   type ClientQueuedOwnerTurn,
+  selectRetryableOwnerTurnText,
 } from "../apps/web/src/agent-dm/model.ts";
 import { boundComposerMutations } from "../apps/web/src/agent-dm/native/bound-composer-mutations.ts";
 import { OwnerSessionRegistry } from "../apps/web/src/agent-dm/owner-session-registry.ts";
@@ -2515,4 +2519,67 @@ test("PR-P3-B (P1-3): Web AgentThreadView exposes 1:many host thread switcher fo
       isNewThreadPlacement: false,
     },
   );
+});
+
+test("HOST_ONLINE_MAX_AGE_MS widens host last_seen_at freshness to 150 s", () => {
+  assert.equal(HOST_ONLINE_MAX_AGE_MS, 150_000);
+  const host = generateHostDeviceIdentity({ deviceId: DEVICE_A, deviceGeneration: 1 });
+  const makeDevice = (lastSeenAt: string | null): HostDeviceDescriptor => ({
+    deviceId: DEVICE_A,
+    ownerUserId: OWNER_ID,
+    label: "Remote Mac",
+    deviceGeneration: 1,
+    identityPubkeyEd25519: host.identityPubEd25519,
+    secretBoxPubkeyX25519: host.secretBoxPubX25519,
+    secretBoxPubkeySig: host.secretBoxPubSig,
+    controlKeyEpoch: 1,
+    capabilities: { platform: "macOS" },
+    lastSeenAt,
+    revokedAt: null,
+  });
+
+  // 140 s and 150 s remain online (covering a 60 s heartbeat cadence with margin).
+  assert.equal(isHostDeviceOnline(makeDevice(new Date(NOW_MS - 140_000).toISOString()), NOW_MS), true);
+  assert.equal(isHostDeviceOnline(makeDevice(new Date(NOW_MS - 150_000).toISOString()), NOW_MS), true);
+  // 151 s falls offline when no live agent beacon is present.
+  assert.equal(isHostDeviceOnline(makeDevice(new Date(NOW_MS - 151_000).toISOString()), NOW_MS), false);
+  // Live agent beacon still keeps the host online past 150 s, unless revoked.
+  assert.equal(isHostDeviceOnline(makeDevice(new Date(NOW_MS - 151_000).toISOString()), NOW_MS, true), true);
+  assert.equal(
+    isHostDeviceOnline({ ...makeDevice(new Date(NOW_MS).toISOString()), revokedAt: new Date(NOW_MS).toISOString() }, NOW_MS, true),
+    false,
+  );
+});
+
+test("the thread switcher's list status and the turn a failed run can be retried with", () => {
+  // Answered only once the host sent a shell snapshot. Until then: failed if the shell store
+  // holds an error, loading otherwise. An empty list is "no other threads" only when answered.
+  const snapshot = { snapshotSequence: 1, projects: [], threads: [] } as never;
+  const error = { code: "relay_unreachable", message: "Relay unreachable." };
+  assert.equal(resolveHostSwitcherListStatus(null), "loading");
+  assert.equal(resolveHostSwitcherListStatus({ shellSnapshot: null, lastError: null }), "loading");
+  assert.equal(resolveHostSwitcherListStatus({ shellSnapshot: null, lastError: error }), "failed");
+  assert.equal(resolveHostSwitcherListStatus({ shellSnapshot: snapshot, lastError: null }), "answered");
+  assert.equal(resolveHostSwitcherListStatus({ shellSnapshot: snapshot, lastError: error }), "answered", "a list the host answered is still shown");
+
+  // The last owner turn, and only while no agent reply follows it: a turn that failed before
+  // the engine echoed it is not in the list, and an older answered turn is never resent for it.
+  const item = (role: "owner" | "teammate" | "agent" | "system", text: string, n: number) => ({ itemId: `i-${n}`, role, text, createdAt: `2026-12-08T10:0${n}:00.000Z` });
+  assert.equal(selectRetryableOwnerTurnText([]), null);
+  assert.equal(selectRetryableOwnerTurnText([item("owner", "Fix the build", 1)]), "Fix the build");
+  assert.equal(selectRetryableOwnerTurnText([item("owner", "First", 1), item("agent", "Done", 2), item("owner", "Second", 3)]), "Second");
+  assert.equal(selectRetryableOwnerTurnText([item("owner", "Fix the build", 1), item("system", "Run failed", 2)]), "Fix the build", "a system notice is not a reply");
+  assert.equal(selectRetryableOwnerTurnText([item("owner", "First", 1), item("agent", "Done", 2)]), null, "answered: nothing to resend");
+  assert.equal(selectRetryableOwnerTurnText([item("agent", "Hello", 1)]), null);
+  assert.equal(selectRetryableOwnerTurnText([item("owner", "   ", 1)]), null, "an image-only or blank turn is not resent as text");
+  assert.equal(selectRetryableOwnerTurnText([item("owner", "  keep spacing  ", 1)]), "  keep spacing  ", "the text is resent as it was sent");
+
+  // The view's wiring: Retry only for a failed run that can be sent to, and the switcher's
+  // status rows read the same rule.
+  const viewSrc = readFileSync(join(SHELL_ROOT, "apps/web/src/agent-dm/AgentThreadView.tsx"), "utf8");
+  assert.match(viewSrc, /const canRetryFailedTurn = state\.runState === "error" && isLive && retryTurnText !== null;/);
+  assert.match(viewSrc, /const switcherListStatus = resolveHostSwitcherListStatus\(hostShellState\);/);
+  assert.match(viewSrc, /switcherListStatus === "loading"[\s\S]{0,400}Loading threads/);
+  assert.match(viewSrc, /switcherListStatus === "failed"[\s\S]{0,700}Could not load threads[\s\S]{0,400}hostShellStore\.connect\(\)/);
+  assert.match(viewSrc, /<StatusPill tone="needs-you">Error<\/StatusPill>/, "the header pill stays Error");
 });

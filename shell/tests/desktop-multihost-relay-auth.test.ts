@@ -379,10 +379,13 @@ test("fetchDesktopLocalDirectory merges cloud multi-host directory with local pr
     store,
     bridge,
   );
-  assert.equal(offlineFallback.kind, "ok");
-  if (offlineFallback.kind !== "ok") throw new Error("expected offline fallback ok");
-  assert.equal(offlineFallback.directory.devices.length, 1);
-  assert.equal(offlineFallback.directory.devices[0]!.label, "Owner MacBook Pro");
+  // The outage stays transient so retained remote rows are never dropped; local facts ride along.
+  assert.equal(offlineFallback.kind, "transient_error");
+  if (offlineFallback.kind !== "transient_error" || !offlineFallback.localFacts) {
+    throw new Error("expected transient error with local facts");
+  }
+  assert.equal(offlineFallback.localFacts.devices.length, 1);
+  assert.equal(offlineFallback.localFacts.devices[0]!.label, "Owner MacBook Pro");
 
   // 4. 401 unauthenticated MUST NOT fall back to local discovery.
   const unauth = await fetchDesktopLocalDirectory(
@@ -857,18 +860,20 @@ test("Host label helpers produce distinct computer names and upgrade generic 'Th
   assert.equal(updatedEnrollment.device_id, identity.deviceId);
   assert.equal(updatedEnrollment.device_generation, 3);
 
-  // Second call is a no-op because label is no longer generic!
+  assert.equal(updatedEnrollment.label_source, "auto");
+
+  // Second call is a no-op while the computer name is unchanged.
   const second = await syncGenericEmbeddedHostLabelIfNeeded({
     stateDir,
     userId: USER_ID,
     appVersion: "0.3.19",
     transport: {
       command: async () => {
-        throw new Error("must not call enroll_host_device again for non-generic label");
+        throw new Error("must not call enroll_host_device again for an unchanged computer name");
       },
     },
     assertCurrent: () => {},
-    resolveComputerName: () => "Another Name",
+    resolveComputerName: () => "Yulan Mac mini",
   });
   assert.equal(second.updated, false);
   assert.equal(second.label, "Yulan Mac mini");

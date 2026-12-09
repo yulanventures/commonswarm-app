@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { hostname, homedir } from "node:os";
+import { defaultCliHostLabel } from "./host-label.js";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import {
@@ -146,7 +147,7 @@ export async function enrollHost(options: EnrollHostOptions): Promise<EnrollHost
 
   const hostFingerprints = deriveHostIdentityFingerprints(identity.identityPubEd25519);
   const existingEnrollment = readHostEnrollmentFile(paths);
-  const label = (options.label ?? existingEnrollment?.label ?? hostname() ?? "commonswarm-host")
+  const label = (options.label ?? existingEnrollment?.label ?? defaultCliHostLabel())
     .trim()
     .slice(0, 80);
 
@@ -175,6 +176,8 @@ export async function enrollHost(options: EnrollHostOptions): Promise<EnrollHost
     device_generation: cloudResult.device.device_generation,
     owner_user_id: cloudResult.device.owner_user_id,
     label: cloudResult.device.label,
+    label_source:
+      options.label !== undefined ? "user" : (existingEnrollment?.label_source ?? (existingEnrollment ? undefined : "auto")),
     cloud_url: options.client.target.url,
     relay_url: options.relayUrl ?? existingEnrollment?.relay_url ?? null,
     engine_version: options.engineVersion ?? existingEnrollment?.engine_version ?? null,
@@ -844,7 +847,7 @@ export async function rotateHostKeys(options: {
     const prepared = await prepareHostIdentityRotationViaBroker(effectiveOwnerSocket);
     const previousFp = deriveHostIdentityFingerprints(prepared.previous_identity_pubkey_ed25519);
     const nextFp = deriveHostIdentityFingerprints(prepared.identity_pubkey_ed25519);
-    const label = (options.label ?? hostname() ?? "commonswarm-host").trim().slice(0, 80);
+    const label = (options.label ?? defaultCliHostLabel()).trim().slice(0, 80);
 
     const cloudResult = await options.client.enrollHostDevice({
       device_id: prepared.device_id,
@@ -887,7 +890,7 @@ export async function rotateHostKeys(options: {
     deviceGeneration: nextGeneration,
   });
   const nextFp = deriveHostIdentityFingerprints(nextIdentity.identityPubEd25519);
-  const label = (options.label ?? enrollment?.label ?? hostname() ?? "commonswarm-host")
+  const label = (options.label ?? enrollment?.label ?? defaultCliHostLabel())
     .trim()
     .slice(0, 80);
 

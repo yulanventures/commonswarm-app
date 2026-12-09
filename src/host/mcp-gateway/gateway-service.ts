@@ -8,11 +8,21 @@
  * - Gate 12-14: Local native owner confirmation + pinned/sandboxed stdio execution.
  * - Gate 15-16: Default-deny connectors/tools, separated discovery, drift-invalidated approvals.
  */
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListToolsRequestSchema,
+  McpError,
+} from "@modelcontextprotocol/sdk/types.js";
+import {
+  PROVIDER_MCP_DIRECT_TOOLS_HEADER,
   isDeniedProviderMcpManagementMethod,
+  parseValidatedDirectToolsHeader,
   startProviderMcpTransport,
 } from "../provider-mcp/transport.js";
 import {
@@ -42,6 +52,7 @@ import {
   normalizeId,
   sameScope,
   type LocalStdioMcpConnectorConfig,
+  type McpAdvertisedProviderTool,
   type McpConnectorConfig,
   type McpConnectorPreset,
   type McpDiscoveredTool,
@@ -49,10 +60,12 @@ import {
   type McpOAuthSignInCard,
   type McpRedactedTokenSummary,
   type McpScopeBinding,
+  type McpStandardToolInputSchema,
   type McpToolApprovalRecord,
   type McpToolGrantRecord,
   type McpToolGrantState,
   type McpUntrustedToolResult,
+  type ProviderMcpRegistrationPlan,
   type RemoteHttpMcpConnectorConfig,
   type StdioSandboxKind,
 } from "./types.js";
@@ -109,6 +122,134 @@ function actorScopeOf(actor: Extract<McpManagementActor, { kind: "local_owner" }
     deviceGeneration: actor.deviceGeneration,
     workspaceId: normalizeId(actor.workspaceId),
   };
+}
+
+function scopeMapKey(scope: McpScopeBinding): string {
+  return [
+    normalizeId(scope.ownerUserId),
+    normalizeId(scope.deviceId),
+    String(scope.deviceGeneration),
+    normalizeId(scope.workspaceId),
+  ].join("|");
+}
+
+function strongTargetIdentitySuffix(connectorId: string, toolName: string): string {
+  return createHash("sha256")
+    .update(`${normalizeId(connectorId)}\0${toolName}`, "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function sanitizeConnectorSlug(raw: string): string {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (!cleaned) return "connector";
+  return /^[A-Za-z0-9]/.test(cleaned) ? cleaned.slice(0, 32) : `c-${cleaned.slice(0, 30)}`;
+}
+
+function sanitizeAdvertisedToolName(raw: string): string {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._:/-]/g, "_");
+  if (!cleaned) return "tool";
+  return /^[A-Za-z0-9]/.test(cleaned) ? cleaned : `t_${cleaned}`;
+}
+
+/**
+ * Deterministic, order-independent advertised MCP tool name bound to a fixed 128-bit
+ * SHA-256 identity over the full connector ID and raw tool name.
+ * Never emits bare tool names and always reserves the 33-char suffix before prefix truncation.
+ */
+export function buildStableAdvertisedToolName(
+  connector: Pick<McpConnectorConfig, "connectorId" | "name">,
+  rawToolName: string,
+): string {
+  const identityHash = strongTargetIdentitySuffix(connector.connectorId, rawToolName);
+  const connSlug = sanitizeConnectorSlug(connector.name);
+  const toolSlug = sanitizeAdvertisedToolName(rawToolName);
+  const maxPrefixLen = 128 - (1 + identityHash.length); // 95 chars
+  const prefix = sanitizeAdvertisedToolName(`${connSlug}__${toolSlug}`).slice(0, maxPrefixLen);
+  return `${prefix}_${identityHash}`;
+}
+
+/**
+ * Fail-closed collision filter for generated advertised tool identities.
+ * Never resolves collisions by catalog order: if two distinct targets produce the
+ * same generated advertised name, every colliding entry is rejected and excluded.
+ */
+export function rejectDuplicateAdvertisedIdentities<
+  T extends { readonly name: string; readonly connectorId: string; readonly toolName: string },
+>(candidates: readonly T[]): readonly T[] {
+  const counts = new Map<string, number>();
+  for (const item of candidates) {
+    counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
+  }
+  return Object.freeze(candidates.filter((item) => counts.get(item.name) === 1));
+}
+
+export function parseMcpToolInputSchema(inputSchemaJson: string): McpStandardToolInputSchema {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(inputSchemaJson);
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { type: "object", properties: {} };
+  }
+  const raw = parsed as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (key === "type") continue;
+    if (key === "properties") {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const sanitizedProps: Record<string, Record<string, unknown>> = {};
+        for (const [propName, propSchema] of Object.entries(value as Record<string, unknown>)) {
+          if (propName === "__proto__" || propName === "constructor" || propName === "prototype") continue;
+          if (propSchema && typeof propSchema === "object" && !Array.isArray(propSchema)) {
+            sanitizedProps[propName] = propSchema as Record<string, unknown>;
+          }
+        }
+        out.properties = sanitizedProps;
+      }
+      continue;
+    }
+    if (key === "required") {
+      if (Array.isArray(value)) {
+        out.required = value.filter((item): item is string => typeof item === "string");
+      }
+      continue;
+    }
+    out[key] = value;
+  }
+  out.type = "object";
+  if (!("properties" in out)) {
+    out.properties = {};
+  }
+  return out as McpStandardToolInputSchema;
+}
+
+function normalizeJsonAcceptHeader(req: IncomingMessage): void {
+  const current = typeof req.headers.accept === "string" ? req.headers.accept : "";
+  const lower = current.toLowerCase();
+  const alreadyBoth = lower.includes("application/json") && lower.includes("text/event-stream");
+  if (alreadyBoth) return;
+  const acceptsJson = !current.trim() || lower.includes("*/*") || lower.includes("application/json");
+  if (!acceptsJson) return;
+  const normalizedAccept = "application/json, text/event-stream";
+  req.headers.accept = normalizedAccept;
+  if (req.headersDistinct) {
+    req.headersDistinct.accept = [normalizedAccept];
+  }
+  if (Array.isArray(req.rawHeaders)) {
+    const nextRaw: string[] = [];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const key = req.rawHeaders[i] ?? "";
+      const val = req.rawHeaders[i + 1] ?? "";
+      if (key.toLowerCase() === "accept") continue;
+      nextRaw.push(key, val);
+    }
+    nextRaw.push("accept", normalizedAccept);
+    req.rawHeaders = nextRaw;
+  }
 }
 
 export class HostMcpGatewayService {
@@ -959,16 +1100,152 @@ export class HostMcpGatewayService {
     }
   }
 
+  /**
+   * Build the deterministic, collision-safe authorized provider tool catalog for `scope`
+   * and update the per-scope advertised-name map.
+   */
+  private buildScopeAdvertisedCatalog(scope: McpScopeBinding): {
+    readonly entries: readonly McpAdvertisedProviderTool[];
+    readonly byAdvertisedName: ReadonlyMap<string, McpAdvertisedProviderTool>;
+    readonly byTargetKey: ReadonlyMap<string, McpAdvertisedProviderTool>;
+  } {
+    const rawAuthorized: Array<{
+      readonly connector: McpConnectorConfig;
+      readonly tool: McpDiscoveredTool;
+    }> = [];
+    for (const connector of this.connectors.values()) {
+      if (!connector.enabled || !sameScope(connector.scope, scope)) continue;
+      for (const tool of this.policyEngine.getDiscoveredTools(connector.connectorId)) {
+        const grant = this.policyEngine.getToolGrant(scope, connector.connectorId, tool.toolName);
+        if (!grant || grant.revokedAtMs !== undefined || grant.state === "denied") continue;
+        if (grant.schemaRevision !== tool.schemaRevision) continue;
+        rawAuthorized.push({ connector, tool });
+      }
+    }
+
+    rawAuthorized.sort((a, b) => {
+      const nameCmp = a.connector.name.toLowerCase().localeCompare(b.connector.name.toLowerCase());
+      if (nameCmp !== 0) return nameCmp;
+      const idCmp = a.connector.connectorId.toLowerCase().localeCompare(b.connector.connectorId.toLowerCase());
+      if (idCmp !== 0) return idCmp;
+      return a.tool.toolName.localeCompare(b.tool.toolName);
+    });
+
+    const candidateEntries: McpAdvertisedProviderTool[] = [];
+
+    for (const { connector, tool } of rawAuthorized) {
+      const advertisedName = buildStableAdvertisedToolName(connector, tool.toolName);
+      const directOnly = tool.directOnly === true;
+      const inputSchema = parseMcpToolInputSchema(tool.inputSchemaJson);
+      const standardTool = Object.freeze({
+        name: advertisedName,
+        ...(tool.title ? { title: tool.title } : {}),
+        ...(tool.description ? { description: tool.description } : {}),
+        inputSchema,
+      });
+      candidateEntries.push(
+        Object.freeze({
+          name: advertisedName,
+          connectorId: connector.connectorId,
+          connectorName: connector.name,
+          toolName: tool.toolName,
+          schemaRevision: tool.schemaRevision,
+          sensitiveEffect: tool.sensitiveEffect,
+          directOnly,
+          tool: standardTool,
+        }),
+      );
+    }
+
+    const entries = rejectDuplicateAdvertisedIdentities(candidateEntries);
+    const byAdvertisedName = new Map<string, McpAdvertisedProviderTool>();
+    const byTargetKey = new Map<string, McpAdvertisedProviderTool>();
+    for (const entry of entries) {
+      byAdvertisedName.set(entry.name, entry);
+      byTargetKey.set(`${normalizeId(entry.connectorId)}|${entry.toolName}`, entry);
+    }
+
+    return {
+      entries,
+      byAdvertisedName,
+      byTargetKey,
+    };
+  }
+
+  /**
+   * List currently authorized provider MCP tools for `scope` as standard MCP `Tool` entries
+   * with stable connector-ID-bound advertised names. When `directOnly` is true, returns only the
+   * intentional direct-only subset; otherwise returns the standard non-direct subset.
+   */
+  listAuthorizedProviderTools(
+    scope: McpScopeBinding,
+    options?: { readonly directOnly?: boolean },
+  ): readonly McpAdvertisedProviderTool[] {
+    const wantDirectOnly = options?.directOnly === true;
+    const catalog = this.buildScopeAdvertisedCatalog(scope);
+    return Object.freeze(catalog.entries.filter((entry) => entry.directOnly === wantDirectOnly));
+  }
+
+  /**
+   * Build the Codex / provider MCP server registration plan for a scoped session.
+   * Omits the `t3-code-direct` registration whenever the intentional direct-only
+   * authorized subset for `scope` is empty.
+   */
+  buildProviderMcpRegistrationPlan(input: {
+    readonly scope: McpScopeBinding;
+    readonly endpoint: string;
+    readonly authorizationHeader: string;
+  }): ProviderMcpRegistrationPlan {
+    const standardTools = this.listAuthorizedProviderTools(input.scope, { directOnly: false });
+    const directTools = this.listAuthorizedProviderTools(input.scope, { directOnly: true });
+    return Object.freeze({
+      primary: Object.freeze({
+        serverName: "t3-code",
+        endpoint: input.endpoint,
+        headers: Object.freeze({ Authorization: input.authorizationHeader }),
+        toolNames: Object.freeze(standardTools.map((entry) => entry.name)),
+      }),
+      ...(directTools.length > 0
+        ? {
+            direct: Object.freeze({
+              serverName: "t3-code-direct",
+              endpoint: input.endpoint,
+              headers: Object.freeze({
+                Authorization: input.authorizationHeader,
+                [PROVIDER_MCP_DIRECT_TOOLS_HEADER]: "1",
+              }),
+              toolNames: Object.freeze(directTools.map((entry) => entry.name)),
+            }),
+          }
+        : {}),
+    });
+  }
+
+  private resolveAdvertisedToolForScope(
+    scope: McpScopeBinding,
+    advertisedName: string,
+    options?: { readonly directOnly?: boolean },
+  ): McpAdvertisedProviderTool | null {
+    const wantDirectOnly = options?.directOnly === true;
+    const catalog = this.buildScopeAdvertisedCatalog(scope);
+    const live = catalog.byAdvertisedName.get(advertisedName);
+    if (!live) {
+      return null;
+    }
+    return live.directOnly === wantDirectOnly ? live : null;
+  }
+
   private async handleTrustedProviderMcpHttpRequest(
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const sendJson = (status: number, body: unknown) => {
+    const sendJson = (status: number, body: unknown, extraHeaders: Record<string, string> = {}) => {
       if (res.writableEnded || res.destroyed) return;
       res.writeHead(status, {
         "content-type": "application/json",
         "cache-control": "no-store",
         connection: "close",
+        ...extraHeaders,
       });
       res.end(JSON.stringify(body));
     };
@@ -978,14 +1255,6 @@ export class HostMcpGatewayService {
         jsonrpc: "2.0",
         id: null,
         error: { code: -32001, message: "Trusted provider MCP dispatch required." },
-      });
-      return;
-    }
-    if (req.method !== "POST") {
-      sendJson(405, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32600, message: "Provider MCP calls require POST." },
       });
       return;
     }
@@ -1000,6 +1269,45 @@ export class HostMcpGatewayService {
         id: null,
         error: { code: -32001, message: "Scoped provider MCP token is invalid or revoked." },
       });
+      return;
+    }
+
+    const httpMethod = req.method ?? "";
+    if (httpMethod === "GET") {
+      sendJson(
+        405,
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32000, message: "Standalone SSE stream is not offered on this stateless MCP endpoint." },
+        },
+        { allow: "POST, DELETE" },
+      );
+      return;
+    }
+    if (httpMethod === "DELETE") {
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+      res.setHeader("cache-control", "no-store");
+      try {
+        await transport.handleRequest(req, res);
+      } finally {
+        await transport.close().catch(() => {});
+      }
+      return;
+    }
+    if (httpMethod !== "POST") {
+      sendJson(
+        405,
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Provider MCP calls require POST." },
+        },
+        { allow: "POST, DELETE" },
+      );
       return;
     }
 
@@ -1042,7 +1350,9 @@ export class HostMcpGatewayService {
       });
       return;
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const isNonEmptyArray = Array.isArray(parsed) && parsed.length > 0;
+    const isPlainObject = Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+    if (!isPlainObject && !isNonEmptyArray) {
       sendJson(400, {
         jsonrpc: "2.0",
         id: null,
@@ -1051,140 +1361,222 @@ export class HostMcpGatewayService {
       return;
     }
 
-    const msg = parsed as Record<string, unknown>;
-    const id = typeof msg.id === "string" || (typeof msg.id === "number" && Number.isFinite(msg.id)) ? msg.id : null;
-    const method = typeof msg.method === "string" ? msg.method.trim() : "";
-
-    if (!method || isDeniedProviderMcpManagementMethod(method)) {
-      sendJson(403, {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32601, message: `Method "${method}" is denied on the scoped provider MCP lane.` },
-      });
-      return;
-    }
-
-    if (method === "tools/list") {
-      // Recheck live broker binding authority after body read and right before disclosing tool catalog
-      const liveForList = await this.validateProviderTokenLive(providerToken);
-      if (!liveForList) {
-        sendJson(401, {
+    const incomingMessages = Array.isArray(parsed) ? parsed : [parsed];
+    const extraCallParamsById = new Map<
+      string | number,
+      { readonly connectorId?: string; readonly approvalId?: string }
+    >();
+    for (const item of incomingMessages) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        sendJson(400, {
           jsonrpc: "2.0",
-          id,
-          error: { code: -32001, message: "Scoped provider MCP binding is no longer authorized." },
+          id: null,
+          error: { code: -32600, message: "JSON-RPC payload must be an object." },
         });
         return;
       }
-      const tools: Array<{
-        readonly connectorId: string;
-        readonly connectorName: string;
-        readonly toolName: string;
-        readonly title: string;
-        readonly description: string;
-        readonly schemaRevision: string;
-        readonly sensitiveEffect: boolean;
-      }> = [];
-      for (const connector of this.connectors.values()) {
-        if (!connector.enabled || !sameScope(connector.scope, liveForList.scope)) continue;
-        for (const tool of this.policyEngine.getDiscoveredTools(connector.connectorId)) {
-          const grant = this.policyEngine.getToolGrant(liveForList.scope, connector.connectorId, tool.toolName);
-          if (!grant || grant.revokedAtMs !== undefined || grant.state === "denied") continue;
-          if (grant.schemaRevision !== tool.schemaRevision) continue;
-          tools.push({
-            connectorId: connector.connectorId,
-            connectorName: connector.name,
-            toolName: tool.toolName,
-            title: tool.title,
-            description: tool.description,
-            schemaRevision: tool.schemaRevision,
-            sensitiveEffect: tool.sensitiveEffect,
+      const msg = item as Record<string, unknown>;
+      const id = typeof msg.id === "string" || (typeof msg.id === "number" && Number.isFinite(msg.id)) ? msg.id : null;
+      const method = typeof msg.method === "string" ? msg.method.trim() : "";
+      if (method && isDeniedProviderMcpManagementMethod(method)) {
+        sendJson(403, {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method "${method}" is denied on the scoped provider MCP lane.` },
+        });
+        return;
+      }
+      if (method === "tools/call" && id !== null && msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)) {
+        const rawParams = msg.params as Record<string, unknown>;
+        const connectorId = typeof rawParams.connectorId === "string" && rawParams.connectorId.trim()
+          ? rawParams.connectorId.trim()
+          : undefined;
+        const meta =
+          rawParams._meta && typeof rawParams._meta === "object" && !Array.isArray(rawParams._meta)
+            ? (rawParams._meta as Record<string, unknown>)
+            : null;
+        const rawApprovalId =
+          typeof rawParams.approvalId === "string"
+            ? rawParams.approvalId.trim()
+            : typeof meta?.approvalId === "string"
+              ? meta.approvalId.trim()
+              : "";
+        const approvalId = rawApprovalId || undefined;
+        if (connectorId || approvalId) {
+          extraCallParamsById.set(id, {
+            ...(connectorId ? { connectorId } : {}),
+            ...(approvalId ? { approvalId } : {}),
           });
         }
       }
-      sendJson(200, { jsonrpc: "2.0", id, result: { tools } });
-      return;
     }
 
-    if (method !== "tools/call") {
-      sendJson(403, {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32601, message: `Method "${method}" is not permitted on the scoped provider MCP lane.` },
-      });
-      return;
-    }
+    const directOnlyRequested =
+      parseValidatedDirectToolsHeader(req.headers[PROVIDER_MCP_DIRECT_TOOLS_HEADER]) === "1";
 
-    const params =
-      msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)
-        ? (msg.params as Record<string, unknown>)
-        : null;
-    const connectorId = typeof params?.connectorId === "string" ? params.connectorId.trim() : "";
-    const toolName =
-      typeof params?.name === "string"
-        ? params.name.trim()
-        : typeof params?.toolName === "string"
-          ? params.toolName.trim()
-          : "";
-    const rawArgs = params?.arguments;
-    const approvalId = typeof params?.approvalId === "string" && params.approvalId.trim()
-      ? params.approvalId.trim()
-      : undefined;
-    if (!connectorId || !toolName) {
-      sendJson(400, {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32602, message: "tools/call requires connectorId and name." },
-      });
-      return;
-    }
-    if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
-      sendJson(400, {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32602, message: "tools/call arguments must be a JSON object." },
-      });
-      return;
-    }
+    normalizeJsonAcceptHeader(req);
 
-    const abortController = new AbortController();
-    const onClose = () => {
-      if (!res.writableEnded) {
-        abortController.abort(new Error("provider_client_disconnected"));
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    const mcpServer = new Server(
+      { name: "commonswarm-host-mcp-gateway", version: "1.0.0" },
+      { capabilities: { tools: { listChanged: false } } },
+    );
+
+    let gatewayHttpStatus: number | null = null;
+
+    mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
+      // Recheck live broker binding authority right before disclosing tool catalog
+      const liveForList = await this.validateProviderTokenLive(providerToken);
+      if (!liveForList) {
+        gatewayHttpStatus = 401;
+        throw new McpError(
+          -32001,
+          "Scoped provider MCP binding is no longer authorized.",
+          { code: "invalid_provider_token" },
+        );
       }
-    };
-    req.once("close", onClose);
-    res.once("close", onClose);
+      const advertised = this.listAuthorizedProviderTools(liveForList.scope, {
+        directOnly: directOnlyRequested,
+      });
+      return {
+        tools: advertised.map((entry) => entry.tool),
+      };
+    });
+
+    mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+      const liveForCall = await this.validateProviderTokenLive(providerToken);
+      if (!liveForCall) {
+        gatewayHttpStatus = 401;
+        throw new McpError(
+          -32001,
+          "Scoped provider MCP binding is no longer authorized.",
+          { code: "invalid_provider_token" },
+        );
+      }
+
+      const rawParams = request.params as Record<string, unknown>;
+      const extraCallParams = extraCallParamsById.get(extra.requestId);
+      const requestedName = typeof rawParams.name === "string" ? rawParams.name.trim() : "";
+      const explicitConnectorId = extraCallParams?.connectorId ?? "";
+      const rawArgs = rawParams.arguments;
+      const approvalId = extraCallParams?.approvalId;
+
+      if (!requestedName) {
+        throw new McpError(ErrorCode.InvalidParams, "tools/call requires tool name.");
+      }
+      if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
+        throw new McpError(ErrorCode.InvalidParams, "tools/call arguments must be a JSON object.");
+      }
+
+      const abortController = new AbortController();
+      const onDisconnect = () => {
+        if (!res.writableEnded) {
+          abortController.abort(new Error("provider_client_disconnected"));
+        }
+      };
+      const onExtraAbort = () => {
+        abortController.abort(extra.signal.reason ?? new Error("provider_request_aborted"));
+      };
+      res.once("close", onDisconnect);
+      extra.signal.addEventListener("abort", onExtraAbort, { once: true });
+
+      try {
+        let targetConnectorId: string;
+        let targetToolName: string;
+        if (explicitConnectorId) {
+          targetConnectorId = explicitConnectorId;
+          targetToolName = requestedName;
+          if (directOnlyRequested) {
+            const directCatalog = this.listAuthorizedProviderTools(liveForCall.scope, { directOnly: true });
+            const matchedDirect = directCatalog.find(
+              (entry) =>
+                normalizeId(entry.connectorId) === normalizeId(explicitConnectorId) &&
+                entry.toolName === requestedName,
+            );
+            if (!matchedDirect) {
+              throw new McpGatewayError(
+                "tool_denied",
+                `Tool "${requestedName}" is not in the direct-only tool subset for this scope.`,
+                403,
+              );
+            }
+          }
+        } else {
+          const resolved = this.resolveAdvertisedToolForScope(liveForCall.scope, requestedName, {
+            directOnly: directOnlyRequested,
+          });
+          if (!resolved) {
+            throw new McpGatewayError(
+              "tool_denied",
+              `Tool "${requestedName}" is not authorized in this scope.`,
+              403,
+            );
+          }
+          targetConnectorId = resolved.connectorId;
+          targetToolName = resolved.toolName;
+        }
+
+        const result = await this.invokeConnectorToolAsProvider({
+          providerToken,
+          trustedProviderDispatch: true,
+          method: "tools/call",
+          connectorId: targetConnectorId,
+          toolName: targetToolName,
+          arguments: (rawArgs ?? {}) as Record<string, unknown>,
+          ...(approvalId ? { approvalId } : {}),
+          signal: abortController.signal,
+        });
+        return {
+          content: result.content.map((item) => ({ type: item.type, text: item.text })),
+          isError: result.isError,
+        };
+      } catch (err) {
+        if (err instanceof McpGatewayError) {
+          gatewayHttpStatus = err.httpStatus;
+          throw new McpError(
+            err.httpStatus === 401 ? -32001 : -32003,
+            this.vault.redactText(err.message),
+            { code: err.code },
+          );
+        }
+        if (err instanceof McpError) {
+          throw err;
+        }
+        gatewayHttpStatus = 502;
+        const message = err instanceof Error ? this.vault.redactText(err.message) : "Tool invocation failed.";
+        throw new McpError(-32003, message);
+      } finally {
+        res.off("close", onDisconnect);
+        extra.signal.removeEventListener("abort", onExtraAbort);
+      }
+    });
+
+    const origWriteHead = res.writeHead.bind(res) as ServerResponse["writeHead"];
+    res.writeHead = ((statusCode: number, ...args: unknown[]) => {
+      const effectiveStatus = gatewayHttpStatus !== null && statusCode === 200 ? gatewayHttpStatus : statusCode;
+      return (origWriteHead as (...params: unknown[]) => ServerResponse)(effectiveStatus, ...args);
+    }) as ServerResponse["writeHead"];
+    res.setHeader("cache-control", "no-store");
 
     try {
-      const result = await this.invokeConnectorToolAsProvider({
-        providerToken,
-        trustedProviderDispatch: true,
-        method: "tools/call",
-        connectorId,
-        toolName,
-        arguments: (rawArgs ?? {}) as Record<string, unknown>,
-        ...(approvalId ? { approvalId } : {}),
-        signal: abortController.signal,
-      });
-      sendJson(200, { jsonrpc: "2.0", id, result });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, parsed);
     } catch (err) {
-      if (err instanceof McpGatewayError) {
-        sendJson(err.httpStatus, {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        sendJson(500, {
           jsonrpc: "2.0",
-          id,
-          error: { code: -32003, message: this.vault.redactText(err.message), data: { code: err.code } },
-        });
-      } else {
-        const message = err instanceof Error ? this.vault.redactText(err.message) : "Tool invocation failed.";
-        sendJson(502, {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32003, message },
+          id: null,
+          error: {
+            code: -32603,
+            message: err instanceof Error ? this.vault.redactText(err.message) : "Internal MCP gateway error.",
+          },
         });
       }
     } finally {
-      req.off("close", onClose);
-      res.off("close", onClose);
+      await mcpServer.close().catch(() => {});
     }
   }
 

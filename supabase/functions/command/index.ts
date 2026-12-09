@@ -2262,6 +2262,7 @@ function validateCommand(
       "listener_instance_id",
       ...optionalKeys,
       ...routeKeys,
+      ...(cmd.channel_mentions_only === true ? ["channel_mentions_only"] : []),
     ]) &&
       typeof cmd.listener_instance_id === "string" &&
       UUID_RE.test(cmd.listener_instance_id) &&
@@ -2272,6 +2273,7 @@ function validateCommand(
         ok: true,
         command: {
           kind: "claim_agent_inbox",
+          ...(cmd.channel_mentions_only === true ? { channel_mentions_only: true } : {}),
           listener_instance_id: (cmd.listener_instance_id as string)
             .toLowerCase(),
           limit: limit as number,
@@ -21622,6 +21624,7 @@ async function handleTransaction(
         managed: agent.managed_at != null,
         session: sessionProofParse.ok ? sessionProofParse.proof : null,
         reclaimOwnLeases: command.route === "channel",
+        channelMentionsOnly: command.channel_mentions_only === true,
       });
       if (ledger === null) {
         return { status: 403, body: { error: "delivery_unavailable" } };

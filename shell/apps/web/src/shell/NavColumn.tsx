@@ -75,6 +75,7 @@ export interface NavColumnProps {
   readonly agentHostFor?: (principalId: string) => {
     readonly label: string;
     readonly online: boolean;
+    readonly presence?: { readonly kind: string; readonly label: string };
     readonly isLocalMac?: boolean;
   } | null;
   /** Rich per-agent metadata resolver (thread vs MCP vs external, host, model, branch, sub-threads, shared workspaces). */
@@ -184,7 +185,14 @@ export function NavColumn(props: NavColumnProps) {
     const detail = item.agentDetail;
     const isAgent = item.entityKind === "agent";
     const hostLabel = detail?.hostLabel ?? fallbackHost?.label ?? null;
-    const hostOnline = detail?.hostLabel ? (detail.hostOnline ?? false) : (fallbackHost?.online ?? false);
+    // Every host reads Connecting until a definite answer; never default to Offline.
+    const hostPresenceKind = detail?.hostLabel
+      ? (detail.hostPresenceKind ?? (detail.hostOnline ? "online" : "checking"))
+      : (fallbackHost?.presence?.kind ?? (fallbackHost?.online ? "online" : "checking"));
+    const hostPresenceLabel = detail?.hostLabel
+      ? (detail.hostPresenceLabel ?? (detail.hostOnline ? "Online" : "Connecting"))
+      : (fallbackHost?.presence?.label ?? (fallbackHost?.online ? "Online" : "Connecting"));
+    const hostOnline = hostPresenceKind === "online" || hostPresenceKind === "local_only";
     const isLocalMac = detail?.hostLabel ? (detail.isLocalMac ?? false) : (fallbackHost?.isLocalMac ?? false);
     const effectiveAgentKind = detail?.agentKind ?? (hostLabel ? "thread" : item.transport === "hosted_mcp" ? "mcp" : "external");
     const HostGlyph = isLocalMac ? LaptopIcon : MonitorIcon;
@@ -206,7 +214,8 @@ export function NavColumn(props: NavColumnProps) {
             data-slot="sidebar-agent-host"
             data-agent-host-label={hostLabel}
             data-online={hostOnline ? "true" : "false"}
-            title={`${hostLabel} (${hostOnline ? "online" : "offline"})`}
+            data-host-presence={hostPresenceKind}
+            title={`${hostLabel} (${hostPresenceLabel})`}
             className="flex min-w-0 items-center gap-1"
           >
             <HostGlyph className="size-2.5 shrink-0 opacity-75" aria-hidden="true" />

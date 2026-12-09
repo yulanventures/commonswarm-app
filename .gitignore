@@ -12,4 +12,5 @@ build/
 coverage/
 shell/packages/upstream-orchestration/src/generated/
 shell/apps/web/src/upstream-generated/
+shell/apps/web/src/upstream-shipping/
 shell/apps/mobile/src/upstream-generated/

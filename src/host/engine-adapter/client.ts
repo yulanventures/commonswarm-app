@@ -1753,6 +1753,7 @@ export class EngineAdapter {
   }
 
   async launchThread(params: {
+    readonly threadId?: string;
     readonly commandId?: string;
     readonly projectId?: string;
     readonly title?: string;
@@ -1781,6 +1782,7 @@ export class EngineAdapter {
     };
     return this.invokeRpc<Record<string, unknown>>("orchestration.launchThread", {
       commandId,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
       projectId: params.projectId ?? params.cwd,
       title: params.title ?? "New thread",
       modelSelection: {

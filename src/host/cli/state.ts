@@ -82,6 +82,8 @@ export interface HostEnrollmentMetadata {
   readonly device_generation: number;
   readonly owner_user_id: string;
   readonly label: string;
+  /** Where `label` came from: `auto` follows the computer name, `user` was set by a person. Absent before 0.3.21. */
+  readonly label_source?: "auto" | "user";
   readonly cloud_url: string;
   readonly relay_url: string | null;
   readonly engine_version: string | null;
