@@ -231,6 +231,7 @@ export async function callAuthenticatedOwnerSocket<TResult>(
   method: string,
   params: Record<string, unknown>,
   timeoutMs = 5_000,
+  signal?: AbortSignal,
 ): Promise<TResult> {
   const client = new BrokerIpcClient(
     socketPath,
@@ -239,9 +240,13 @@ export async function callAuthenticatedOwnerSocket<TResult>(
       : undefined,
   );
   let timer: ReturnType<typeof setTimeout> | null = null;
+  const abort = () => client.close();
+  signal?.addEventListener("abort", abort, { once: true });
   try {
+    signal?.throwIfAborted();
     const work = (async () => {
       await client.connect();
+      signal?.throwIfAborted();
       return await client.call<TResult>(method, params);
     })();
     const timeout = new Promise<never>((_, rejectTimeout) => {
@@ -253,6 +258,7 @@ export async function callAuthenticatedOwnerSocket<TResult>(
     });
     return await Promise.race([work, timeout]);
   } finally {
+    signal?.removeEventListener("abort", abort);
     if (timer) clearTimeout(timer);
     client.close();
   }

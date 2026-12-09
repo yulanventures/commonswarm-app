@@ -19,7 +19,9 @@ import {
 import { DESKTOP_APP_ORIGIN } from "./constants.ts";
 import { applyLinuxSecretStorageSwitch } from "./linux-secret-storage.ts";
 import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
-import { startDesktopApplication, type ElectronAppRuntimeLike } from "./main.ts";
+import { createDesktopMain, type ElectronAppRuntimeLike } from "./main.ts";
+import { STOCK_RESOURCE_PREFIX, STOCK_UPLOAD_PREFIX } from "../../../packages/contracts/src/stock-scope.ts";
+import type { StockEngineBridge } from "./stock-engine-bridge.ts";
 import type { PreviewGuestViewLike, PreviewGuestWebPreferences } from "./preview-panel.ts";
 import { DesktopPrefsStore } from "./safe-storage.ts";
 
@@ -224,7 +226,16 @@ interface DynamicElectronModule {
   safeStorage: ElectronAppRuntimeLike["safeStorage"];
   systemPreferences?: ElectronSystemPreferencesPort;
   session: {
-    defaultSession: ElectronAppRuntimeLike["session"];
+    defaultSession: ElectronAppRuntimeLike["session"] & {
+      webRequest?: {
+        onBeforeRequest?(
+          filter: { urls: string[] },
+          listener: (details: {
+            url: string; method: string; webContents?: unknown; frame?: unknown; resourceType?: string;
+          }, callback: (decision: { cancel: boolean }) => void) => void,
+        ): void;
+      };
+    };
   };
   shell: ElectronAppRuntimeLike["shell"];
   clipboard?: ElectronAppRuntimeLike["clipboard"];
@@ -240,7 +251,7 @@ interface DynamicElectronModule {
     ): void;
     handle(
       scheme: string,
-      handler: (request: { method: string; url: string }) => Promise<Response>,
+      handler: (request: Request) => Promise<Response>,
     ): void;
   };
 }
@@ -346,7 +357,47 @@ export async function launchElectronDesktop(options: {
   const sameDirPreload = resolve(here, "preload-entry.cjs");
   const preloadPath = options.preloadPath ?? (existsSync(sameDirPreload) ? sameDirPreload : resolve(here, "..", "src", "preload-entry.cjs"));
 
+  let stockBridge: StockEngineBridge | undefined;
+  const resourceAdmissions = new Map<string, { count: number; expires: number }>();
+  const resourcePrefix = DESKTOP_APP_ORIGIN + STOCK_RESOURCE_PREFIX;
+  const uploadPrefix = DESKTOP_APP_ORIGIN + STOCK_UPLOAD_PREFIX;
+  const isScopedResource = (url: string) => url.startsWith(resourcePrefix) || url.startsWith(uploadPrefix);
+  const resourceFilter = electronMod.session.defaultSession.webRequest;
+  resourceFilter?.onBeforeRequest?.({ urls: ["<all_urls>"] }, (details, callback) => {
+    if (isScopedResource(details.url)) {
+      const allowedMethod = details.url.startsWith(uploadPrefix) ? details.method === "POST"
+        : details.method === "GET" || details.method === "HEAD";
+      const allowed = allowedMethod &&
+        details.resourceType !== "mainFrame" && details.resourceType !== "subFrame" &&
+        stockBridge?.allowsResourceRequest(details.url, details.webContents, details.frame) === true;
+      if (!allowed) { callback({ cancel: true }); return; }
+      const now = Date.now();
+      for (const [id, admission] of resourceAdmissions) {
+        if (admission.expires <= now) resourceAdmissions.delete(id);
+      }
+      const key = details.method + " " + details.url;
+      const count = resourceAdmissions.get(key)?.count ?? 0;
+      if (resourceAdmissions.size >= 128 || count >= 8) { callback({ cancel: true }); return; }
+      resourceAdmissions.set(key, { count: count + 1, expires: now + 2_000 });
+    } else if (details.webContents === activeMainWindow?.webContents) {
+      const url = new URL(details.url);
+      if (/^(?:https?|wss?):$/.test(url.protocol) &&
+          (/^(?:localhost\.?|127\.|\[)/i.test(url.hostname) || url.hostname === "0.0.0.0" ||
+            (url.hostname === "stock.invalid" || url.hostname.endsWith(".stock.invalid")))) {
+        callback({ cancel: true });
+        return;
+      }
+    }
+    callback({ cancel: false });
+  });
   electronMod.protocol.handle("app", async (request) => {
+    if (isScopedResource(request.url)) {
+      const key = request.method + " " + request.url;
+      const admission = resourceAdmissions.get(key);
+      if (!stockBridge || !admission || admission.expires <= Date.now()) return new Response(null, { status: 404 });
+      if (--admission.count === 0) resourceAdmissions.delete(key);
+      return request.url.startsWith(uploadPrefix) ? stockBridge.uploadResource(request) : stockBridge.readResource(request);
+    }
     const asset = await resolveAppProtocolAsset({
       method: request.method,
       url: request.url,
@@ -429,7 +480,7 @@ export async function launchElectronDesktop(options: {
         ? join(resourcesPath, "engine")
         : null;
 
-  await startDesktopApplication({
+  const main = createDesktopMain({
     electron: runtime,
     config: validatedConfig,
     configOptions: options.configOptions,
@@ -449,6 +500,8 @@ export async function launchElectronDesktop(options: {
           },
         }),
   });
+  stockBridge = main.stockBridge;
+  await main.start();
 }
 
 if (

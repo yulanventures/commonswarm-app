@@ -32,7 +32,6 @@ import {
   WorkspaceController,
   accountInvitationApi,
   createInvitationReviewHost,
-  scrubAuthCallbackUrl,
   type DraftStoragePort,
   type InvitationReviewHost,
 } from "../../../packages/runtime/src/index.ts";
@@ -49,6 +48,7 @@ import {
   createDesktopSessionWebSocketFactory,
   detectDesktopSessionBridge,
 } from "./agent-dm/desktop-session-socket.ts";
+import { scrubAuthCallbackUrlOnArrival } from "./lib/auth-callback.ts";
 import { createWebControlKeyLifecycle } from "./agent-dm/fenced-control-key-store.ts";
 import {
   DesktopAccountManagerAdapter,
@@ -63,6 +63,8 @@ import {
 const SHELL_CLIENT_VERSION = "0.1.0";
 
 export interface WebShellBootstrapOptions {
+  /** A router entry can scrub its URL before the workspace route mounts. Null means no callback. */
+  readonly capturedCallbackUrl?: string | null;
   /** Optional pre-configured Phase B local execution port (e.g. Desktop IPC or test adapter). */
   readonly localExecution?: LocalExecutionPort | null;
   /** Optional authenticated local `cswarm` daemon endpoint (`http://127.0.0.1:<port>/rpc` + token or custom RPC caller). */
@@ -140,18 +142,7 @@ export function resolveWebOAuthCallbackUrl(
   baseUrl: string = (import.meta.env as Record<string, string | undefined>).BASE_URL ?? "/",
 ): string {
   if (!loc) return "https://commonswarm.com/app";
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
-  if (normalizedBase.length > 0 && normalizedBase !== "/") {
-    if (
-      loc.pathname === normalizedBase ||
-      loc.pathname === `${normalizedBase}/` ||
-      loc.pathname === `${normalizedBase}/index.html` ||
-      loc.pathname === `${normalizedBase}/index.html/`
-    ) {
-      return `${loc.origin}${normalizedBase}`;
-    }
-  }
-  return `${loc.origin}${loc.pathname}`;
+  return `${loc.origin}${baseUrl.replace(/\/+$/, "") || "/"}`;
 }
 
 export function resolveH0LinkJoinEnabled(): boolean {
@@ -231,11 +222,9 @@ function createBrowserSessionStorage(): KeyValueStoragePort | null {
 
 export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}): Promise<WebShellBootstrapResult> {
   // Always scrub auth callback params synchronously BEFORE any async initialization or error return.
-  const rawHref = typeof window !== "undefined" ? window.location.href : null;
-  const scrubbed = rawHref ? scrubAuthCallbackUrl(rawHref) : null;
-  if (scrubbed?.hadAuthParams && typeof window !== "undefined") {
-    window.history.replaceState(null, "", scrubbed.cleanUrl);
-  }
+  const rawHref = options.capturedCallbackUrl === undefined
+    ? scrubAuthCallbackUrlOnArrival()
+    : options.capturedCallbackUrl;
 
   // Defense-in-depth against framing: never hydrate sessions or expose approval actions when framed.
   if (detectEmbeddedFrame()) {
@@ -290,7 +279,7 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
       },
     });
 
-    if (rawHref && scrubbed?.hadAuthParams) {
+    if (rawHref) {
       try {
         await accounts.completeOAuthCallback({
           rawCallbackUrl: rawHref,

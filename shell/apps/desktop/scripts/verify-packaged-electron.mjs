@@ -95,6 +95,8 @@ const EXPECTED_BRIDGE_METHODS = [
   "uploadStorage",
 ];
 
+const EXPECTED_STOCK_METHODS = ["cancel", "close", "http", "onEvent", "open", "register", "release", "send"];
+
 function fakeAnonJwt() {
   const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const p = Buffer.from(JSON.stringify({ role: "anon", ref: "commonswarm-dummy" })).toString("base64url");
@@ -220,7 +222,7 @@ async function main() {
   try {
     const target = await waitForPageTarget(port);
     console.log("PACKAGED_TARGET_URL:", target.url);
-    assert.equal(target.url, "app://commonswarm/index.html");
+    assert.match(target.url, /^app:\/\/commonswarm\/(?:index\.html|company\/channels)$/);
 
     // Wait for navigation commit and React mount inside #root.
     let inspection = null;
@@ -233,6 +235,9 @@ async function main() {
             const root = document.getElementById("root");
             const bridge = window.commonswarmDesktop;
             const bridgeKeys = bridge ? Object.keys(bridge).sort() : null;
+            const stock = window.commonswarmStock;
+            const stockKeys = stock ? Object.keys(stock).sort() : null;
+            const stockAdmission = stock ? await stock.register({ seatId: "smoke-seat", threadId: "smoke-thread" }) : null;
             const caps = bridge ? await bridge.getCapabilities() : null;
             const authState = bridge ? await bridge.getAuthState() : null;
             const appInfo = bridge ? await bridge.getAppInfo() : null;
@@ -242,7 +247,10 @@ async function main() {
               href: window.location.href,
               rootHtmlLen: root ? root.innerHTML.length : 0,
               rootText: root ? root.innerText.slice(0, 120) : "",
+              csp: document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content,
               bridgeKeys,
+              stockKeys,
+              stockAdmission,
               hasRequire: typeof window.require !== "undefined",
               hasProcess: typeof window.process !== "undefined",
               hasIpcRenderer: typeof window.ipcRenderer !== "undefined",
@@ -254,7 +262,8 @@ async function main() {
           })()`,
         );
         lastEvalError = null;
-        if (inspection && inspection.rootHtmlLen > 0 && inspection.bridgeKeys) break;
+        if (inspection?.rootText.includes("Continue with GitHub") &&
+            inspection.rootText.includes("Continue with Google") && inspection.bridgeKeys) break;
       } catch (err) {
         lastEvalError = err;
         // Re-fetch target in case navigation recreated the WebSocket target.
@@ -269,7 +278,15 @@ async function main() {
 
     console.log("PACKAGED_INSPECTION:", JSON.stringify(inspection));
     assert.ok(inspection, "CDP inspection returned null");
-    assert.equal(inspection.href, "app://commonswarm/index.html");
+    if (argv.includes("--expect-stock")) {
+      assert.equal(inspection.href, "app://commonswarm/company/channels");
+      for (const directive of ["script-src 'self'", "style-src 'self'", "frame-src 'none'"]) {
+        assert.ok(inspection.csp?.split(";").map(value => value.trim()).includes(directive));
+      }
+      assert.doesNotMatch(inspection.csp, /wasm-unsafe-eval/);
+    } else {
+      assert.match(inspection.href, /^app:\/\/commonswarm\/(?:index\.html|company\/channels)$/);
+    }
     assert.ok(inspection.rootHtmlLen > 0, "React renderer did not mount inside #root");
     assert.equal(
       inspection.rootText.includes("Missing PUBLIC_SUPABASE_URL"),
@@ -281,6 +298,9 @@ async function main() {
       `Expected AuthGate sign-in controls in mounted renderer, got: ${inspection.rootText}`,
     );
     assert.deepEqual(inspection.bridgeKeys, EXPECTED_BRIDGE_METHODS);
+    assert.deepEqual(inspection.stockKeys, EXPECTED_STOCK_METHODS);
+    assert.equal(inspection.stockAdmission?.ok, false);
+    assert.equal(inspection.stockAdmission?.error?.code, "stock_unavailable");
     assert.equal(inspection.hasRequire, false, "window.require must not be exposed");
     assert.equal(inspection.hasProcess, false, "window.process must not be exposed");
     assert.equal(inspection.hasIpcRenderer, false, "window.ipcRenderer must not be exposed");

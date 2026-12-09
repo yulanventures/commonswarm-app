@@ -46,7 +46,6 @@ import { joinAttemptMatch } from "../../../../../src/protocol/agent-join-match.t
 import { captureInvitations } from "./invitations.ts";
 import { SERVER_NAME_RULE, SERVER_NAME_TAKEN, nameWithinServerRule } from "./rename-script.ts";
 import { KitSheet } from "./KitSheet.tsx";
-import { LocalProjectsCapture } from "./LocalProjectsCapture.tsx";
 import { ProviderSettingsCapture } from "./ProviderSettingsCapture.tsx";
 import { AgentThreadLiveCapture, CAPTURE_ACTIONS } from "./AgentThreadLiveCapture.tsx";
 import {
@@ -1276,7 +1275,6 @@ const STATES: Record<string, () => ReactNode> = {
     activeFeed: { kind: "conversation", conversationId: "dm-builder" },
     signals: [SEED_STATE.signals[1]!, SEED_STATE.signals[7]!],
   }),
-  "local-projects-live": () => <LocalProjectsCapture actions={CAPTURE_ACTIONS} />,
   "provider-settings-live": () => <ProviderSettingsCapture actions={CAPTURE_ACTIONS} />,
   "agent-launch": () => <AgentThreadLiveCapture showLaunch />,
   "agent-thread-live": () => <AgentThreadLiveCapture />,

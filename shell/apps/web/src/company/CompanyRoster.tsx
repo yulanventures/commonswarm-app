@@ -1,0 +1,42 @@
+import { AgentsView, type AgentsViewProps } from "../agents/AgentsView.tsx";
+import { StageNotice } from "../shell/AuthScreen.tsx";
+import { useCompanyWorkspace } from "./workspace.tsx";
+
+type DirectoryActions = Omit<
+  AgentsViewProps,
+  | "roster"
+  | "members"
+  | "viewerUserId"
+  | "statusFailed"
+  | "onRetryStatus"
+  | "onRenameAgent"
+  | "onReload"
+  | "workspaceName"
+  | "onBeginRemoval"
+> &
+  Partial<Pick<AgentsViewProps, "onBeginRemoval">>;
+
+export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
+  const { runtime, state } = useCompanyWorkspace();
+  const retry = () => void runtime.controller.retryFailedReads();
+  if (!state.listsLoaded) return null;
+  if (state.failedReads.includes("roster"))
+    return <StageNotice title="Agents did not load" action={{ label: "Try again", onSelect: retry }} />;
+  return (
+    <AgentsView
+      roster={state.roster}
+      members={state.failedReads.includes("members") ? null : state.members}
+      overview={overview}
+      viewerUserId={state.activeAccount?.userId ?? null}
+      statusFailed={state.failedReads.includes("overview")}
+      onRetryStatus={retry}
+      onRenameAgent={(id, name) => runtime.controller.renameAgent(id, name)}
+      onReload={() => runtime.controller.refreshPeople()}
+      workspaceName={
+        state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null
+      }
+      onBeginRemoval={(id) => runtime.controller.beginAgentRemoval(id)}
+      {...actions}
+    />
+  );
+}

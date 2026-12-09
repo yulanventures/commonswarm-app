@@ -15,6 +15,10 @@
     "check:packaging": "node ../../scripts/build-upstream-orchestration.mjs && node scripts/package-unsigned.mjs"
   },
   "devDependencies": {
+    "@types/ws": "8.18.2",
     "typescript": "6.0.3"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
   }
 }

@@ -27,7 +27,6 @@ import {
   resolveHostDevicePresence,
   sanitizeDisplayText,
 } from "../agent-dm/model.ts";
-import { LocalProjectsSection, type LocalProjectActions } from "./LocalProjectsSection.tsx";
 import { localHostDiagnostic, type DesktopLocalHostStatusSnapshot } from "./desktop-onboarding.ts";
 import { HostSchedulesSection } from "./HostSchedulesSection.tsx";
 import { HostThreadsSection } from "./HostThreadsSection.tsx";
@@ -100,7 +99,6 @@ export interface AgentsViewProps {
   readonly onLaunchAgentOnHost?: (deviceId: string) => void;
   readonly localHost?: DesktopLocalHostStatusSnapshot | null;
   readonly onConnectLocalHost?: () => void;
-  readonly localProjects?: LocalProjectActions;
   /** Count of pending/incomplete remote agent launches per lowercase deviceId. */
   readonly pendingLaunchesByDevice?: Readonly<Record<string, number>>;
 }
@@ -598,9 +596,6 @@ export function AgentsView(props: AgentsViewProps) {
                       </ul>
                     ) : (
                       <p data-slot="host-device-empty">No bound agents</p>
-                    )}
-                    {props.localProjects?.deviceId === device.deviceId && acquireHostShell && releaseHostShell && (
-                      <LocalProjectsSection actions={props.localProjects} acquire={acquireHostShell} release={releaseHostShell} />
                     )}
                     {hasLocalControlKey && getHostShellStore && acquireHostShell && releaseHostShell ? (
                       <>

@@ -175,7 +175,7 @@ export function upstreamOverlayPlugin(shellRoot: string, { stockEntry = false, w
     },
     transform(code, id) {
       const cleanId = id.split("?")[0]!;
-      const authored = stockEntry && inside(cleanId, shellRoot) && !cleanId.includes(`${sep}node_modules${sep}`);
+      const authored = stockEntry && inside(cleanId, dirname(shellRoot)) && !cleanId.includes(`${sep}node_modules${sep}`);
       if (authored && /\.[cm]?[jt]sx?$/.test(cleanId)) {
         const sinks = htmlSinks(code);
         if (sinks.length > 0) throw new Error(`Unreviewed HTML sink in ${relative(shellRoot, cleanId)}`);

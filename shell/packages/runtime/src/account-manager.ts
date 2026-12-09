@@ -40,25 +40,16 @@ import {
   type ValidatePublicShellConfigOptions,
 } from "../../contracts/src/index.ts";
 
+import { scrubAuthCallbackUrl } from "./oauth-callback-url.ts";
+
 export { credentialGenerationKey, deploymentOriginHash, sessionIdFromAccessToken };
 export type { PinnedAccountContext };
+
+export { scrubAuthCallbackUrl, type ScrubbedCallbackUrl } from "./oauth-callback-url.ts";
 
 const FORBIDDEN_HASH_PARAMS = ["access_token", "refresh_token", "provider_token", "provider_refresh_token"] as const;
 const FORBIDDEN_QUERY_PARAMS = ["token_hash", "access_token", "refresh_token"] as const;
 const FORBIDDEN_CALLBACK_TYPES = new Set(["recovery", "email_change", "magiclink", "invite"]);
-const ALL_AUTH_CALLBACK_PARAMS = [
-  "code",
-  "state",
-  "error",
-  "error_description",
-  "error_code",
-  "token_hash",
-  "type",
-  "access_token",
-  "refresh_token",
-  "provider_token",
-  "provider_refresh_token",
-] as const;
 
 export class ShellAuthError extends Error {
   readonly code: string;
@@ -70,29 +61,6 @@ export class ShellAuthError extends Error {
   }
 }
 
-export interface ScrubbedCallbackUrl {
-  readonly cleanUrl: string;
-  readonly hadAuthParams: boolean;
-}
-
-/**
- * Synchronously remove all OAuth/GoTrue auth query params and URL hash fragments before app work.
- */
-export function scrubAuthCallbackUrl(rawUrl: string): ScrubbedCallbackUrl {
-  const parsed = new URL(rawUrl);
-  let hadAuthParams = false;
-  for (const param of ALL_AUTH_CALLBACK_PARAMS) {
-    if (parsed.searchParams.has(param)) {
-      hadAuthParams = true;
-      parsed.searchParams.delete(param);
-    }
-  }
-  if (parsed.hash && parsed.hash.length > 0) {
-    hadAuthParams = true;
-    parsed.hash = "";
-  }
-  return { cleanUrl: parsed.toString(), hadAuthParams };
-}
 
 const BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 

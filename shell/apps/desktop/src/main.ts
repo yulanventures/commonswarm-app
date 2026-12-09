@@ -1,3 +1,4 @@
+import { StockEngineBridge, type StockWindow } from "./stock-engine-bridge.ts";
 /**
  * Electron main process bootstrap wiring `DesktopHost`, single-instance protocol handling
  * (`commonswarm://auth/callback`), hardened BrowserWindow, CSP headers, and quarantined
@@ -11,6 +12,8 @@ import {
   DESKTOP_CUSTOM_SCHEME,
   DESKTOP_EVENT_CHANNELS,
   DESKTOP_IPC_CHANNELS,
+  DESKTOP_STOCK_CHANNELS,
+  DESKTOP_STOCK_EVENT,
   type DesktopIpcChannel,
 } from "./constants.ts";
 import { DesktopHost, type DesktopHostOptions } from "./desktop-host.ts";
@@ -34,7 +37,7 @@ import {
 import { enableDesktopCompileCache } from "./compile-cache.ts";
 import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
 import type { DesktopPreviewManagerOptions } from "./preview-panel.ts";
-import type { IpcEventLike, IpcFrameLike } from "./ipc-guard.ts";
+import { assertTrustedIpcSender, type IpcEventLike, type IpcFrameLike } from "./ipc-guard.ts";
 import {
   createHardenedWebPreferences,
   deriveHttpAppPathPrefix,
@@ -159,6 +162,7 @@ export interface DesktopApplicationOptions {
 
 export interface DesktopMainHandle {
   readonly host: DesktopHost;
+  readonly stockBridge: StockEngineBridge;
   start(): Promise<{ host: DesktopHost }>;
 }
 
@@ -177,6 +181,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   const appOrigin = new URL(appUrl).protocol === "app:" ? DESKTOP_APP_ORIGIN : new URL(appUrl).origin;
   const navOptions = { appPathPrefix: deriveHttpAppPathPrefix(appUrl) };
   let mainFrame: IpcFrameLike | null = null;
+  let stockWindow: StockWindow | null = null;
+  let stockView = "";
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
   let pushProjectProviders: ((data: unknown) => void) | null = null;
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
@@ -241,6 +247,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     prepareForUpdateInstall: async () => {
       if (!shutdownStarted) {
         shutdownStarted = true;
+        stockBridge.clear();
         await host.destroy({ forUpdateInstall: true });
       }
       shutdownCompleted = true;
@@ -298,6 +305,18 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       ]);
     },
     onStateChanged: (snapshot) => {
+      const view = JSON.stringify([snapshot.activeAccount?.loginId, snapshot.activeWorkspaceId, snapshot.viewGeneration]);
+      if (view !== stockView) {
+        stockView = view;
+        stockBridge.clear();
+        if (stockWindow) {
+          try {
+            const frame = stockWindow.mainFrame;
+            assertTrustedIpcSender({ senderFrame: frame }, frame, host.trustedOrigins);
+            stockWindow.send(DESKTOP_STOCK_EVENT, { id: "*", kind: "reset" });
+          } catch { /* The app frame navigated or closed. */ }
+        }
+      }
       pushStateToRenderer?.(snapshot);
     },
     onProjectProviders: (event) => pushProjectProviders?.(event),
@@ -305,6 +324,23 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       pushSessionEventToRenderer?.(event);
     },
   });
+
+  const stockBridge = new StockEngineBridge({
+    getWindow: () => stockWindow,
+    origins: host.trustedOrigins,
+    getContext: () => host.accounts.pinContext(),
+    resolveBinding: (context, thread, signal) => host.resolveStockBinding(context, thread, signal),
+    getLease: () => embeddedHost?.getStockEngineLease?.() ?? null,
+    dispatchCommand: (scope, command, signal) => host.dispatchStockCommand(scope, command, signal),
+    acquireLease: () => embeddedHost?.acquireStockEngineLease?.() ?? Promise.resolve(null),
+    watchBinding: (scope, signal, revoked) => host.watchStockBinding(scope, signal, revoked),
+    send: (target, event) => target.send(DESKTOP_STOCK_EVENT, event),
+  });
+  const stopWatchingStockHost = embeddedHost?.addStatusListener?.(() => stockBridge.handleChange());
+  for (const [method, channel] of Object.entries(DESKTOP_STOCK_CHANNELS)) {
+    electron.ipcMain.handle(channel, (event, payload) =>
+      stockBridge.invoke(method as keyof typeof DESKTOP_STOCK_CHANNELS, event, payload));
+  }
 
   installSessionCspHeaders(electron.session, host.config, host.trustedOrigins, navOptions);
   electron.session.on("will-download", (_event, item) => handleQuarantinedDownload(item));
@@ -356,6 +392,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     }
     if (shutdownStarted) return;
     shutdownStarted = true;
+    stockBridge.clear();
+    stopWatchingStockHost?.();
     void host.destroy().finally(() => {
       shutdownCompleted = true;
       if (event && typeof event.preventDefault === "function") {
@@ -366,6 +404,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
 
   return {
     host,
+    stockBridge,
     async start(): Promise<{ host: DesktopHost }> {
       if (vaultV2Enabled) {
         await host.initializeVaultV2();
@@ -382,6 +421,19 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         height: savedPrefs.windowBounds?.height ?? 840,
         ...windowChromeOptions,
         webPreferences: createHardenedWebPreferences(options.preloadPath),
+      });
+      stockWindow = win.webContents;
+      const onWindowEvent = win.webContents.on as ((event: string, listener: (...args: unknown[]) => void) => void) | undefined;
+      onWindowEvent?.call(win.webContents, "did-start-navigation", (_event, details, inPlace, isMainFrame) => {
+        const navigation = typeof details === "object" && details !== null ?
+          details as { isMainFrame?: boolean; isSameDocument?: boolean } : null;
+        if (navigation?.isMainFrame === true && navigation.isSameDocument !== true ||
+            isMainFrame === true && inPlace !== true) stockBridge.clear();
+      });
+      onWindowEvent?.call(win.webContents, "destroyed", () => {
+        stockWindow = null;
+        stopWatchingStockHost?.();
+        stockBridge.clear();
       });
       windowFullScreen = win.isFullScreen?.() === true;
       const syncTrafficLights = () => {

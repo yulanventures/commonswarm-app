@@ -19,6 +19,7 @@
  * - Immediately cuts off locally removed bindings even if a compromised Bridge drops the
  *   outbound `fence_binding` frame.
  */
+import { stockCommand, stockCommandCanRun } from "./stock-commands.js";
 import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "./desktop-provider-access.js";
 import { assertEmbeddedWorktreeDestination, readDesktopProjectFolder } from "./desktop-project-folders.js";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -2477,6 +2478,148 @@ export class HostBroker {
     });
   }
 
+  private readonly stockAuthorityListeners = new Set<() => void>();
+
+  watchStockBinding(threadId: string, bindingId: string, epoch: number, revoked: () => void): () => void {
+    const admitted = this.resolveStockBinding(threadId);
+    if (!admitted || admitted.binding_id !== bindingId || admitted.binding_epoch !== epoch) {
+      throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+    }
+    const fingerprint = JSON.stringify(admitted);
+    const check = () => {
+      try {
+        if (JSON.stringify(this.resolveStockBinding(threadId)) === fingerprint) return;
+      } catch {
+        // Expired or withdrawn producer authority also revokes the watch.
+      }
+      close();
+      revoked();
+    };
+    const timer = setInterval(check, 250);
+    timer.unref();
+    const close = () => {
+      clearInterval(timer);
+      this.stockAuthorityListeners.delete(check);
+    };
+    this.stockAuthorityListeners.add(check);
+    return close;
+  }
+
+  private checkStockBindingAuthority(): void {
+    for (const notify of this.stockAuthorityListeners) notify();
+  }
+
+  resolveStockBinding(threadId: string) {
+    const resolved = this.resolveCommittedLiveThreadBinding(threadId);
+    if (!resolved.binding || resolved.error_code) return null;
+    const { local } = this.assertDualAuthorizedBinding(resolved.binding.binding_id, resolved.binding.binding_epoch);
+    if (local.channel_wake_only || !local.engine_project_id || !local.engine_env_id) return null;
+    return {
+      ...resolved.binding,
+      owner_user_id: resolved.owner_user_id,
+      device_id: resolved.device_id,
+      device_generation: resolved.device_generation,
+      engine_project_id: local.engine_project_id,
+      engine_env_id: local.engine_env_id,
+      provider: local.provider,
+      can_write: this.policy.allowed_providers.includes(local.provider),
+      runtime_ceiling: minRuntimeMode(this.ownerRuntimeCeiling(local), local.owner_launch_runtime_mode ?? "auto"),
+    };
+  }
+
+  dispatchStockCommand(params: Record<string, unknown>, signal: AbortSignal) {
+    return this.runSerializedBindingOp(async () => {
+      const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
+      const keyId = typeof params.key_id === "string" ? params.key_id : "";
+      const authorize = () => {
+        signal.throwIfAborted();
+        const binding = this.resolveStockBinding(threadId);
+        if (!binding?.can_write || binding.binding_id !== params.binding_id ||
+            binding.binding_epoch !== params.binding_epoch || binding.workspace_id !== params.workspace_id ||
+            !this.ownerUserId || binding.owner_user_id !== this.ownerUserId || !keyId) {
+          throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+        }
+        const key = this.trustedControlKeys.get(keyId);
+        const { local } = this.assertDualAuthorizedBinding(binding.binding_id, binding.binding_epoch);
+        if (!key || key.revoked_at || !local.workspace_root || !local.engine_project_id) {
+          throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+        }
+        let placement: { readonly workspaceRoot: string; readonly allowedProviders: readonly string[] };
+        try {
+          placement = authorizeDesktopProviderProject(
+            this.stateDir,
+            {
+              ownerUserId: this.ownerUserId,
+              deviceId: this.identity.deviceId,
+              deviceGeneration: this.identity.deviceGeneration,
+              keyId,
+            },
+            local.engine_project_id,
+            local.workspace_root,
+            local.principal_id,
+          );
+        } catch {
+          throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+        }
+        if (placement.workspaceRoot !== local.workspace_root) {
+          throw new HostBrokerError("stock_binding_unavailable", "The bound workspace directory changed.", 403);
+        }
+        return {
+          binding,
+          workspaceRoot: placement.workspaceRoot,
+          allowedProviders: placement.allowedProviders,
+        };
+      };
+      const admitted = authorize();
+      const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true);
+      if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      const confirm = () => {
+        const current = authorize();
+        if (JSON.stringify(current) !== JSON.stringify(admitted)) {
+          throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority changed.", 403);
+        }
+        return current;
+      };
+      const targets = [command.runId, command.beforeRunId, command.queuedRunId, command.targetRunId,
+        asRecord(command.dispatchMode)?.targetRunId].filter((id): id is string => typeof id === "string");
+      const canRun = stockCommandCanRun(command);
+      const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+        "orchestration.getThreadProjection", { threadId },
+      );
+      confirm();
+      const thread = asRecord(projection.thread);
+      const runs = Array.isArray(projection.runs) ? projection.runs : [];
+      if (thread?.id !== threadId || thread.projectId !== admitted.binding.engine_project_id ||
+          (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot) ||
+          targets.some(
+            id => !runs.some(raw => {
+              const run = asRecord(raw);
+              return run?.id === id && run.threadId === threadId;
+            }),
+          )) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      if (canRun && !admitted.allowedProviders.includes(String(thread.providerInstanceId))) {
+        throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
+      }
+      if (canRun && (!isRuntimeMode(thread.runtimeMode) ||
+          minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling) !== thread.runtimeMode)) {
+        if (thread.activeRunId) {
+          throw new HostBrokerError("stock_command_unavailable", "Stop the active run before continuing.", 403);
+        }
+        await this.engineAdapter.dispatchCommand({
+          type: "thread.runtime-mode.set", commandId: randomUUID(), threadId,
+          runtimeMode: admitted.binding.runtime_ceiling,
+        });
+        confirm();
+      }
+      const result = await this.engineAdapter.dispatchCommand(command);
+      confirm();
+      if (typeof result.sequence !== "number" || !Number.isSafeInteger(result.sequence) || result.sequence < 0) {
+        throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      }
+      return { sequence: result.sequence };
+    });
+  }
+
   private privateThreadHost(): OwnerThreadHost {
     return {
       ownerUserId: this.ownerUserId,
@@ -3406,6 +3549,7 @@ export class HostBroker {
 
     if (existing && needsReset) {
       this.currentTicketAuthorizedBindings.delete(normalized.binding_id);
+      this.checkStockBindingAuthority();
       const oldState = this.runtimeStates.get(normalized.binding_id);
       if (oldState) {
         oldState.fenced = true;
@@ -3431,6 +3575,7 @@ export class HostBroker {
         state.sessionStateUnknown = true;
       }
     }
+    this.checkStockBindingAuthority();
     return normalized;
   }
 
@@ -3613,6 +3758,7 @@ export class HostBroker {
 
     this.currentTicketAuthorizedBindings.delete(bindingId);
     this.replayStore.markBindingFenced(existing.binding_id, reason, this.nowMs());
+    this.checkStockBindingAuthority();
     const state = this.runtimeStates.get(bindingId);
     if (state) {
       state.fenced = true;
@@ -3921,6 +4067,7 @@ export class HostBroker {
     }
     for (const finish of this.ticketRefreshWaiters) finish();
     this.currentTicketAuthorizedBindings = nextAuthorized;
+    this.checkStockBindingAuthority();
     this.sweepRelayE2eeV2Sessions();
 
     // Tear down any binding subscription no longer authorized (unless held by a local owner.sock session).
@@ -9453,6 +9600,13 @@ export class HostBroker {
     readonly engine: Record<string, unknown>;
   }> {
     const ctx = this.assertDualAuthorizedBinding(req.binding_id, req.binding_epoch);
+    if (ctx.local.channel_wake_only === true) {
+      throw new HostBrokerError(
+        "channel_wake_only",
+        "Channel wake bindings require dispatch_wake_turn.",
+        403,
+      );
+    }
     const boundThreadId = ctx.local.engine_thread_id;
     if (!boundThreadId) {
       throw new HostBrokerError(

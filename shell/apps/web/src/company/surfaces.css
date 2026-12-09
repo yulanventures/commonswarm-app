@@ -1,0 +1,24 @@
+@import "../../../../packages/ui/src/tokens.css";
+@import "../../../../packages/ui/src/yulan-palette.css";
+@import "../../../../packages/ui/src/yulan-tokens-style.css";
+@import "../styles/detail-pane.css";
+@import "../styles/chat.css";
+@import "../styles/agents.css";
+@import "../styles/lists.css";
+@import "../styles/waiting.css";
+@import "../styles/files.css";
+@import "../styles/brain.css";
+@import "../styles/channel-pane.css";
+
+.company-stock-shell {
+  height: 100dvh;
+}
+
+.company-stock-body > [data-slot="sidebar-wrapper"] {
+  height: 100%;
+}
+
+.company-stock-body [data-slot="sidebar-container"] {
+  position: absolute;
+  height: 100%;
+}

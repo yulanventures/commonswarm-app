@@ -16,6 +16,7 @@ export interface IpcFrameLike {
 }
 
 export interface IpcEventLike {
+  readonly sender?: unknown;
   readonly senderFrame: IpcFrameLike | null | undefined;
 }
 

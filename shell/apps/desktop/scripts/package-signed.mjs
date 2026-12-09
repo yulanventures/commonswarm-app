@@ -12,17 +12,16 @@
  * - Scopes signing/notarization credentials strictly to `electron-builder` and pipes+redacts both
  *   stdout and stderr before emitting or throwing.
  */
-import { execFileSync, spawnSync } from "node:child_process";
-import { cp, rm, stat } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildElectronBuilderConfig } from "../electron-builder.config.mjs";
 import { buildDesktopMain } from "./build.mjs";
+import { buildDesktopRenderer, stageDesktopRenderer } from "./web-renderer.mjs";
 import { stageBundledEngineArtifact } from "./stage-engine.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SHELL_ROOT = resolve(DESKTOP_ROOT, "../..");
-const WEB_ROOT = resolve(DESKTOP_ROOT, "../web");
 
 const COMPILE_ENV_EXACT_KEYS = new Set([
   "PATH",
@@ -161,7 +160,7 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const desktopRoot = options.desktopRoot ?? DESKTOP_ROOT;
-  const webDistSource = options.webDistSource ?? join(WEB_ROOT, "dist");
+  const webDistSource = options.webDistSource ?? null;
   const stdoutSink = options.stdout ?? process.stdout;
   const stderrSink = options.stderr ?? process.stderr;
   const validated = validateSignedMacReleaseEnv(env, platform);
@@ -169,19 +168,11 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
   const signingEnv = buildSigningEnv(env, compileEnv);
 
   try {
-    const hasPrebuiltWeb = await stat(join(webDistSource, "index.html"))
+    const hasPrebuiltWeb = webDistSource && await stat(join(webDistSource, "index.html"))
       .then((s) => s.isFile())
       .catch(() => false);
     if (!hasPrebuiltWeb) {
-      const buildWeb =
-        options.buildWeb ??
-        ((webEnv) =>
-          execFileSync("pnpm", ["--filter", "@commonswarm/shell-web", "run", "build"], {
-            cwd: SHELL_ROOT,
-            stdio: "pipe",
-            env: webEnv,
-          }));
-      await buildWeb(compileEnv);
+      await (options.buildWeb ?? buildDesktopRenderer)(compileEnv);
     }
 
     const requirePublicConfig = options.requirePublicConfig ?? true;
@@ -194,8 +185,7 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
       );
     }
     const webDistTarget = join(built.distDir, "web-dist");
-    await rm(webDistTarget, { recursive: true, force: true });
-    await cp(webDistSource, webDistTarget, { recursive: true });
+    await stageDesktopRenderer(webDistTarget, webDistSource);
 
     const engineDir =
       options.engineDir ?? (typeof env.CS_DESKTOP_ENGINE_DIR === "string" ? env.CS_DESKTOP_ENGINE_DIR.trim() : "");

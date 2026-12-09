@@ -1,11 +1,11 @@
-import { Connection, type ConnectionTarget } from "@t3tools/client-runtime/connection";
-import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
-import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
+import { Connection, type ConnectionTarget } from "@stock/client-runtime/connection";
+import type { ServerConfigSubscriptionOptions } from "@stock/client-runtime/state/server";
+import { ShellSnapshotLoader } from "@stock/client-runtime/state/shell";
 import {
   BoundedThreadSnapshotLoader,
   ThreadHistoryController,
-} from "@t3tools/client-runtime/state/threads";
-import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
+} from "@stock/client-runtime/state/threads";
+import { PullRequestDiffLoader } from "@stock/client-runtime/state/pull-requests";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Atom } from "effect/reactivity";
@@ -56,6 +56,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
       ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
+      directWebSocketHeaders: true,
       pingInterval: "10 seconds",
     }),
   ),

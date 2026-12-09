@@ -456,9 +456,27 @@ function buildBridge(ipcRenderer) {
   });
 }
 
+function buildStockBridge(ipc) {
+  return Object.freeze({
+    register: (input) => ipc.invoke("commonswarm:stock:register", input),
+    release: (input) => ipc.invoke("commonswarm:stock:release", input),
+    http: (input) => ipc.invoke("commonswarm:stock:http", input),
+    cancel: (input) => ipc.invoke("commonswarm:stock:cancel", input),
+    open: (input) => ipc.invoke("commonswarm:stock:open", input),
+    send: (input) => ipc.invoke("commonswarm:stock:send", input),
+    close: (input) => ipc.invoke("commonswarm:stock:close", input),
+    onEvent: (listener) => {
+      const forward = (_event, data) => listener(data);
+      ipc.on("commonswarm:event:stockSocket", forward);
+      return () => ipc.removeListener("commonswarm:event:stockSocket", forward);
+    },
+  });
+}
+
 if (typeof process !== "undefined" && process.versions && process.versions.electron) {
   const { contextBridge, ipcRenderer } = require("electron");
   contextBridge.exposeInMainWorld("commonswarmDesktop", buildBridge(ipcRenderer));
+  contextBridge.exposeInMainWorld("commonswarmStock", buildStockBridge(ipcRenderer));
 }
 
 module.exports = {
@@ -472,4 +490,5 @@ module.exports = {
   UPDATE_STATE_CHANGED_EVENT,
   WINDOW_CHROME_CHANGED_EVENT,
   buildBridge,
+  buildStockBridge,
 };

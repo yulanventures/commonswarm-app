@@ -183,6 +183,12 @@ test("Milestone A1 anti-framing HTTP witness: served web shell delivers frame-an
     resolveWebOAuthCallbackUrl({ origin: "https://commonswarm.com", pathname: "/app/index.html" }, "/app/"),
     "https://commonswarm.com/app",
   );
+  for (const route of ["/company/channels", "/company/todos"]) {
+    assert.equal(
+      resolveWebOAuthCallbackUrl({ origin: "https://shell.example.invalid", pathname: route }, "/"),
+      "https://shell.example.invalid/",
+    );
+  }
   assert.equal(
     resolveWebOAuthCallbackUrl({ origin: "https://shell.example.invalid", pathname: "/" }, "/"),
     "https://shell.example.invalid/",

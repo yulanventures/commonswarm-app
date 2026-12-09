@@ -204,6 +204,8 @@ export async function buildDesktopMain(options = {}) {
       "--target=node22",
       "--external:node:*",
       "--external:electron",
+      // The bundled WebSocket client loads Node built-ins from CommonJS.
+      '--banner:js=import { createRequire as createDesktopRequire } from "node:module"; const require = createDesktopRequire(import.meta.url);',
       `--define:__COSWARM_VERSION__=${JSON.stringify(desktopVersion)}`,
       `--outfile=${join(distDir, "electron-main.js")}`,
       join(desktopRoot, "src/electron-entry.ts"),

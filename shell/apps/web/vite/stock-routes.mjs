@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -23,11 +24,11 @@ export const stockRouterOptions = {
 
 function routeInventory() {
   const ids = new Set(["__root__"]);
-  const urls = new Set();
+  const urls = new Map();
   const bytes = new Map();
   for (const dir of [stock, company]) {
     for (const entry of readdirSync(resolve(web, dir), { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile() || !/\.tsx?$/.test(entry.name)) continue;
+      if (!entry.isFile() || entry.name.startsWith("-") || !/\.tsx?$/.test(entry.name)) continue;
       const full = resolve(entry.parentPath, entry.name);
       const source = readFileSync(full);
       bytes.set(full, createHash("sha256").update(source).digest("hex"));
@@ -35,11 +36,17 @@ function routeInventory() {
       const id = /createFileRoute\(\s*["']([^"']+)["']\s*,?\s*\)/.exec(source.toString())?.[1];
       if (!id || ids.has(id)) throw new Error(`Missing or duplicate route ID in ${relative(web, full)}`);
       ids.add(id);
-      const url = id.split("/").filter((part) => part && !part.startsWith("_")).join("/");
-      // Pathless layouts and their index routes intentionally share a URL.
       if (id.split("/").at(-1)?.startsWith("_")) continue;
-      if (urls.has(url)) throw new Error(`Duplicate route URL in ${relative(web, full)}`);
-      urls.add(url);
+      const url = id.split("/")
+        .filter((part) => part && !part.startsWith("_"))
+        .map((part) => part.startsWith("$") && part !== "$" ? ":param" : part)
+        .join("/");
+      const previous = urls.get(url);
+      // Only the layout and its own index may intentionally share a public URL.
+      if (previous && previous !== id + "/" && id !== previous + "/") {
+        throw new Error(`Duplicate route URL in ${relative(web, full)} (${previous}, ${id})`);
+      }
+      urls.set(url, id);
     }
   }
   return bytes;
@@ -67,6 +74,7 @@ function generateStockTypeConfig() {
     paths[spec.replace(prefix, "@stock/")] = targets;
   }
   for (const [spec, shim] of Object.entries(manifest.moduleShims)) paths[spec] = [`./${relative(web, resolve(shell, shim.local))}`];
+  paths["#company"] = ["./node_modules/.cache/company-types/entry.d.ts"];
   const effect = JSON.parse(readFileSync(resolve(web, "node_modules/stock-effect/package.json"), "utf8"));
   for (const [key, target] of Object.entries(effect.exports)) {
     if (typeof target !== "string" || !target.startsWith("./dist/")) continue;
@@ -103,4 +111,18 @@ function generateStockTypeConfig() {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   await generateStockRoutes();
   generateStockTypeConfig();
+  // Check the implementation in its own program, then emit just its React entry contract.
+  execFileSync(process.execPath, [resolve(web, "node_modules/typescript/bin/tsc"), "-p", "tsconfig.company.json"], { cwd: web, stdio: "inherit" });
+  const entry = resolve(web, "src/company/entry.tsx");
+  const declaration = ts.transpileDeclaration(readFileSync(entry, "utf8"), {
+    fileName: entry,
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX },
+    reportDiagnostics: true,
+  });
+  if (declaration.diagnostics?.length) {
+    throw new Error(declaration.diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")).join("\n"));
+  }
+  const out = resolve(web, "node_modules/.cache/company-types");
+  mkdirSync(out, { recursive: true });
+  writeFileSync(resolve(out, "entry.d.ts"), declaration.outputText);
 }

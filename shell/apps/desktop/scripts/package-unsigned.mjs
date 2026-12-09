@@ -20,28 +20,17 @@ import { buildElectronBuilderConfig } from "../electron-builder.config.mjs";
 import { auditPackedDesktopBundle } from "./after-pack.mjs";
 import { packDirectoryToAsar } from "./asar-util.mjs";
 import { buildDesktopMain } from "./build.mjs";
+import { buildDesktopRenderer, stageDesktopRenderer } from "./web-renderer.mjs";
 import { stageBundledEngineArtifact } from "./stage-engine.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SHELL_ROOT = resolve(DESKTOP_ROOT, "../..");
-const WEB_ROOT = resolve(DESKTOP_ROOT, "../web");
 
 export async function assembleUnsignedDesktopPackage(options = {}) {
   const desktopRoot = options.desktopRoot ?? DESKTOP_ROOT;
-  const webDistSource = options.webDistSource ?? join(WEB_ROOT, "dist");
+  const webDistSource = options.webDistSource ?? null;
   const releaseOutDir = options.outDir ?? join(desktopRoot, "build/release/unsigned-stage");
 
-  // 1. Ensure web renderer bundle is built unless caller provided an already-built webDistSource.
-  const hasPrebuiltWeb = await stat(join(webDistSource, "index.html")).then((s) => s.isFile()).catch(() => false);
-  if (!hasPrebuiltWeb) {
-    execFileSync("pnpm", ["--filter", "@commonswarm/shell-web", "run", "build"], {
-      cwd: SHELL_ROOT,
-      stdio: "pipe",
-      env: { ...process.env },
-    });
-  }
-
-  // 2. Compile desktop main entry (`dist/electron-entry.js`) and preload (`dist/preload-entry.cjs`).
+  // Compile desktop main entry (`dist/electron-entry.js`) and preload (`dist/preload-entry.cjs`).
   // Real Electron packaging (`--electron-builder`) MUST fail closed unless a validated role=anon
   // `dist/public-config.json` is bundled into `app.asar` so the packaged app cannot crash on boot.
   const requirePublicConfig = options.requirePublicConfig ?? Boolean(options.useElectronBuilder);
@@ -56,10 +45,16 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
     );
   }
 
+  // Ensure web renderer bundle is built unless caller provided an already-built webDistSource.
+  const hasPrebuiltWeb = webDistSource && await stat(join(webDistSource, "index.html")).then((s) => s.isFile()).catch(() => false);
+  if (!hasPrebuiltWeb) {
+    if (webDistSource) throw new Error("The provided Desktop renderer is missing index.html.");
+    buildDesktopRenderer(options.env ?? process.env);
+  }
+
   // Copy built renderer bundle cleanly into `shell/apps/desktop/dist/web-dist/`.
   const webDistTarget = join(built.distDir, "web-dist");
-  await rm(webDistTarget, { recursive: true, force: true });
-  await cp(webDistSource, webDistTarget, { recursive: true });
+  await stageDesktopRenderer(webDistTarget, webDistSource);
 
   // 3. Optionally verify & stage a pinned local engine artifact into extraResources/engine.
   const engineDir =

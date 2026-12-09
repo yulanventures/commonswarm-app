@@ -9,8 +9,10 @@ import { layerRemoteHttpClient } from "@stock/client-runtime/rpc";
 import * as PrimaryEnvironmentHttpClient from "../environments/primary/httpClient";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 
-const layerHttpClient = layerRemoteHttpClient((input, init) => globalThis.fetch(input, init));
-const layerRuntime = Layer.mergeAll(layerHttpClient, Socket.layerWebSocketConstructorGlobal, layerWebCrypto, disabledRelayLayer);
+import { stockFetch, stockSocket } from "./stock-ipc";
+
+const layerHttpClient = layerRemoteHttpClient(stockFetch);
+const layerRuntime = Layer.mergeAll(layerHttpClient, Layer.succeed(Socket.WebSocketConstructor, stockSocket), layerWebCrypto, disabledRelayLayer);
 export const runtime = ManagedRuntime.make(layerRuntime);
 export const layer = Layer.effectContext(runtime.contextEffect);
 

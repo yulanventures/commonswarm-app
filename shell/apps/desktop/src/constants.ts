@@ -97,3 +97,15 @@ export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   UPDATE_STATE_CHANGED: "commonswarm:event:updateStateChanged",
   WINDOW_CHROME_CHANGED: "commonswarm:event:windowChromeChanged",
 } as const);
+
+export const DESKTOP_STOCK_CHANNELS = {
+  register: "commonswarm:stock:register",
+  release: "commonswarm:stock:release",
+  http: "commonswarm:stock:http",
+  cancel: "commonswarm:stock:cancel",
+  open: "commonswarm:stock:open",
+  send: "commonswarm:stock:send",
+  closeFromRenderer: "commonswarm:stock:close",
+} as const;
+
+export const DESKTOP_STOCK_EVENT = "commonswarm:event:stockSocket";

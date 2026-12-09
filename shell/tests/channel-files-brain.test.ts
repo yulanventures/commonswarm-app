@@ -1688,10 +1688,6 @@ test("ChannelContextPane/App refresh files lazily on Brain/Files open and Compos
   const pane = readFileSync(new URL("../apps/web/src/chat/ChannelContextPane.tsx", import.meta.url), "utf8");
   assert.match(pane, /if \(activeTab !== "brain" && activeTab !== "files"\) return;\s*void onRefreshFiles\(\)/);
 
-  const app = readFileSync(new URL("../apps/web/src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /if \(state\.section === "files"\)\s*\{\s*void refreshFiles\(\)/);
-  assert.match(app, /else if \(state\.section === "brain"\)\s*\{\s*void refreshFiles\(\)/);
-
   const composer = readFileSync(new URL("../apps/web/src/chat/Composer.tsx", import.meta.url), "utf8");
   assert.ok(composer.includes("Loader2Icon"));
   assert.ok(composer.includes('data-sending={sending ? "" : undefined}'));

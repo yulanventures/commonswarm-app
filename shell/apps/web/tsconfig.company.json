@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/company/entry.tsx", "src/node-signals.d.ts"]
+}

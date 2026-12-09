@@ -86,6 +86,9 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "status",
     "resolve_live_thread_binding",
+    "resolve_stock_binding",
+    "watch_stock_binding",
+    "dispatch_stock_command",
     "commit_channel_wake_policy",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -112,6 +115,9 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "resolve_live_thread_binding",
+    "resolve_stock_binding",
+    "watch_stock_binding",
+    "dispatch_stock_command",
     "commit_channel_wake_policy",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -890,6 +896,38 @@ export class BrokerIpcServer {
               delegated_lead_keys: this.broker.getDelegatedLeadKeys(),
               active_delegated_session_ids: this.broker.getActiveDelegatedSessionIds(),
             };
+            break;
+          }
+          case "watch_stock_binding": {
+            if (!this.ownerAuthToken || typeof params.thread_id !== "string" || typeof params.binding_id !== "string" ||
+                typeof params.binding_epoch !== "number" || !Number.isSafeInteger(params.binding_epoch)) {
+              throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+            }
+            const stop = this.broker.watchStockBinding(params.thread_id, params.binding_id, params.binding_epoch, () => socket.destroy());
+            socket.once("close", stop);
+            result = { watching: true };
+            break;
+          }
+          case "dispatch_stock_command": {
+            if (!this.ownerAuthToken) {
+              throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+            }
+            const stop = new AbortController();
+            const abort = () => stop.abort();
+            socket.once("close", abort);
+            try {
+              if (socket.destroyed) stop.abort();
+              result = await this.broker.dispatchStockCommand(params, stop.signal);
+            } finally {
+              socket.off("close", abort);
+            }
+            break;
+          }
+          case "resolve_stock_binding": {
+            if (!this.ownerAuthToken) {
+              throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+            }
+            result = this.broker.resolveStockBinding(typeof params.thread_id === "string" ? params.thread_id : "");
             break;
           }
           case "resolve_live_thread_binding": {

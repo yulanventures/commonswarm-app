@@ -610,6 +610,8 @@ export class EmbeddedHostSupervisor {
   private activeOwnerSocketPath: string | null = null;
   // Only the main process retains the per-boot authority to request short-lived
   // proof-bound sessions. The relay, broker, and renderer never receive it.
+  private stockEngineLease: { port: number; token: string; expiresAt: number; generation: number; readinessSecret: string } | null = null;
+  private stockEngineGeneration = 0;
   private ownerEngineBoot: { port: number; readinessSecret: string; bootstrapSecret: string } | null = null;
   private ownerAuthToken: string | null = null;
   private bridgeAuthToken: string | null = null;
@@ -758,6 +760,25 @@ export class EmbeddedHostSupervisor {
 
   getOwnerAuthToken(): string | null {
     return this.mode === "embedded" && this.state === "running" ? this.ownerAuthToken : null;
+  }
+
+  getStockEngineLease() {
+    const child = this.engineChild;
+    const lease = this.stockEngineLease;
+    if (!child || child.exitCode !== null || child.signalCode !== null || !lease ||
+        this.state !== "running" || this.mode !== "embedded" || !this.brokerReady || lease.expiresAt <= this.nowMs()) return null;
+    return lease;
+  }
+
+  acquireStockEngineLease() {
+    return this.serialize(async () => {
+      if (this.stockEngineLease && this.stockEngineLease.expiresAt <= this.nowMs() &&
+          this.state === "running" && this.mode === "embedded") {
+        await this.stopUnlocked();
+        await this.startUnlocked();
+      }
+      return this.getStockEngineLease();
+    });
   }
 
   withOwnerEngineTransport<T>(
@@ -1231,6 +1252,12 @@ export class EmbeddedHostSupervisor {
             isChildAlive: () => engineChild.exitCode === null && engineChild.signalCode === null,
           });
       this.ownerEngineBoot = { port, readinessSecret, bootstrapSecret };
+      // Both readers share the one serialized boot exchange. A second desktop bearer exchange
+      // would revoke the broker's bearer. The lease stays within trusted host processes.
+      this.stockEngineLease = Object.freeze({
+        port, readinessSecret, token: exchanged.accessToken, expiresAt: this.nowMs() + exchanged.expiresInSec * 1000,
+        generation: ++this.stockEngineGeneration,
+      });
       this.engineReady = true;
 
       // 2. Spawn separate Broker worker with private stdin bootstrap (engine token + per-boot auth tokens).
@@ -1370,6 +1397,7 @@ export class EmbeddedHostSupervisor {
     this.brokerChild = null;
     this.engineChild = null;
     this.ownerEngineBoot = null;
+    this.stockEngineLease = null;
     this.ownerAuthToken = null;
     this.bridgeAuthToken = null;
     this.activeOwnerSocketPath = null;

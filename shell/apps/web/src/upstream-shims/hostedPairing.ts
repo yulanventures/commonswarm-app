@@ -1,7 +1,7 @@
 export type HostedAppChannel = "latest" | "nightly";
 export function configuredHostedAppUrl(): string { return window.location.origin; }
 export function isHostedStaticApp(url = new URL(window.location.href)): boolean {
-  return ["/connect", "/connect-agent", "/approve-agent"].includes(url.pathname);
+  return url.protocol === "app:" || url.protocol === "https:" || url.protocol === "http:";
 }
 export function hasHostedPairingRequest(_url?: URL): boolean { return false; }
 

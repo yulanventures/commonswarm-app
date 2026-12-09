@@ -1,3 +1,4 @@
+import { DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "./constants.ts";
 import type { ProviderUsageBridge, ProjectProviderBridge, ProjectProviderEvent, ProjectProviderResult } from "../../../packages/contracts/src/project-providers.ts";
 /**
  * Minimal sandboxed Electron preload bridge (`contextIsolation: true`, `sandbox: true`,
@@ -603,6 +604,23 @@ function normalizePreloadDownloadStorageInput(input: unknown):
   };
 }
 
+export function createStockPreloadApi(ipc: ElectronPreloadBindings["ipcRenderer"]) {
+  return Object.freeze({
+    register: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.register, input),
+    release: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.release, input),
+    http: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.http, input),
+    cancel: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.cancel, input),
+    open: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.open, input),
+    send: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.send, input),
+    close: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.closeFromRenderer, input),
+    onEvent: (listener: (data: unknown) => void) => {
+      const forward = (_event: unknown, data: unknown) => listener(data);
+      ipc.on(DESKTOP_STOCK_EVENT, forward);
+      return () => ipc.removeListener(DESKTOP_STOCK_EVENT, forward);
+    },
+  });
+}
+
 export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ipcRenderer"]): CommonSwarmDesktopBridge {
   const api: CommonSwarmDesktopBridge = {
     getAuthState: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.AUTH_GET_STATE) as Promise<DesktopIpcResult<DesktopAuthStateSnapshot>>,
@@ -871,4 +889,5 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
 
 export function exposeDesktopPreloadBridge(electron: ElectronPreloadBindings): void {
   electron.contextBridge.exposeInMainWorld("commonswarmDesktop", createDesktopPreloadApi(electron.ipcRenderer));
+  electron.contextBridge.exposeInMainWorld("commonswarmStock", createStockPreloadApi(electron.ipcRenderer));
 }

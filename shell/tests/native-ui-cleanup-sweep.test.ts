@@ -10,7 +10,6 @@ const SWEPT_FORM_FILES = [
   "apps/web/src/agents/HostSchedulesSection.tsx",
   "apps/web/src/chat/ChannelContextPane.tsx",
   "apps/web/src/components/BrainView.tsx",
-  "apps/web/src/components/LocalExecutionPane.tsx",
   "apps/web/src/settings/DesktopPermissionsSection.tsx",
   "apps/web/src/settings/ProjectProviderSection.tsx",
   "apps/web/src/waiting/WaitingView.tsx",

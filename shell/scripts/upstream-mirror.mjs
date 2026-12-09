@@ -260,7 +260,11 @@ export function verifyMirror(shellRoot = DEFAULT_SHELL_ROOT) {
   }
   for (const [upstreamPath, shim] of Object.entries(manifest.shimmed)) {
     const local = localPathFor(manifest, upstreamPath, "shims");
-    if (!shim?.generated && !existsSync(join(shellRoot, local))) problems.push(`missing shim: ${local}`);
+    const generatedRouteTree = shim?.generated === true && upstreamPath === "apps/web/src/routeTree.gen.ts";
+    if (shim?.generated === true && !generatedRouteTree) {
+      problems.push(`generated shim exemption is only allowed for apps/web/src/routeTree.gen.ts: ${upstreamPath}`);
+    }
+    if (!generatedRouteTree && !existsSync(join(shellRoot, local))) problems.push(`missing shim: ${local}`);
     if (!/^[0-9a-f]{40}$/.test(String(shim?.upstreamBlob ?? ""))) {
       problems.push(`shim has no recorded upstream blob: ${upstreamPath}`);
     }

@@ -250,6 +250,8 @@ test("fork boundary: wrapped manifest class hash-checks stock originals, require
   const manifestPath = join(dir, "UPSTREAM_MIRROR.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 
+  const previousWrappedCount = Object.keys(manifest.wrapped).length;
+
   // Move one mirrored file into wrapped and provide its wrapper shim.
   const wrappedPath = "apps/web/src/components/ui/badge.tsx";
   const originalBlob = manifest.mirrored[wrappedPath];
@@ -266,7 +268,7 @@ test("fork boundary: wrapped manifest class hash-checks stock originals, require
 
   const okRes = verifyMirror(dir);
   assert.deepEqual(okRes.problems, []);
-  assert.equal(okRes.wrapped, 1);
+  assert.equal(okRes.wrapped, previousWrappedCount + 1);
 
   // Editing the wrapped original or removing the wrapper shim or overlapping with shimmed must fail.
   const originalFile = join(dir, localPathFor(manifest, wrappedPath, "local"));
@@ -280,6 +282,24 @@ test("fork boundary: wrapped manifest class hash-checks stock originals, require
   assert.ok(badRes.problems.some((p: string) => p.startsWith("edited wrapped original: apps/web/upstream/src/components/ui/badge.tsx")));
   assert.ok(badRes.problems.some((p: string) => p === "missing wrapper shim: apps/web/src/upstream-shims/components/ui/badge.tsx"));
   assert.ok(badRes.problems.some((p: string) => p === "path is both wrapped and shimmed: apps/web/src/components/ui/badge.tsx"));
+});
+
+test("only the generated route tree can omit its shim file", (t) => {
+  const dir = tempShell(t);
+  const manifestPath = join(dir, "UPSTREAM_MIRROR.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const routeTree = "apps/web/src/routeTree.gen.ts";
+  const runtime = "apps/web/src/lib/runtime.ts";
+  rmSync(join(dir, localPathFor(manifest, routeTree, "shims")), { force: true });
+  assert.equal(verifyMirror(dir).ok, true);
+
+  manifest.shimmed[runtime].generated = true;
+  rmSync(join(dir, localPathFor(manifest, runtime, "shims")));
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  const result = verifyMirror(dir);
+  assert.equal(result.ok, false);
+  assert.ok(result.problems.includes(`generated shim exemption is only allowed for ${routeTree}: ${runtime}`));
+  assert.ok(result.problems.includes(`missing shim: ${localPathFor(manifest, runtime, "shims")}`));
 });
 
 test("syncMirror --advance updates wrapped originals, reports wrapped/shim drift, and updates all pin metadata files in lockstep", (t) => {

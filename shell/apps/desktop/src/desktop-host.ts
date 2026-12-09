@@ -1,3 +1,5 @@
+import { stockRecord, type StockBinding } from "../../../packages/contracts/src/stock-scope.js";
+import type { HostBroker } from "../../../../src/host/broker/broker.js";
 /**
  * Main-process authoritative DesktopHost for CommonSwarm Desktop (Milestone A2).
  *
@@ -48,6 +50,7 @@ import {
   readHostIdentityFile,
   resolveHostStatePaths,
 } from "../../../../src/host/cli/state.js";
+import type { BrokerOwnerStatusResult } from "../../../../src/host/cli/owner-ipc.js";
 import { inspectDesktopProjectFolder, readDesktopProjectFolder, rememberDesktopProjectFolder } from "../../../../src/host/broker/desktop-project-folders.js";
 import { InstallationControlKeys } from "./installation-control-key.js";
 import {
@@ -166,6 +169,7 @@ import { deriveHostIdentityFingerprints } from "../../../../src/host/cli/fingerp
 import { isRuntimeMode, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
 import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
 import {
+  callAuthenticatedOwnerSocket,
   type BrokerOwnerIpcPort,
   type ConfigureEmbeddedRuntimeLimitOptions,
   type ConfigureEmbeddedRuntimeLimitResult,
@@ -860,6 +864,104 @@ export class DesktopHost {
         void this.fenceMcpGatewayOnContextChange().catch(() => {});
       });
     }
+  }
+
+  async watchStockBinding(scope: StockBinding, signal: AbortSignal, revoked: () => void): Promise<void> {
+    const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
+    const token = this.embeddedHost?.getOwnerAuthToken();
+    if (!socket || !token || signal.aborted) throw new Error("Stock binding is unavailable.");
+    const client = new BrokerIpcClient(socket, {
+      authField: "owner_auth_token", authToken: token, onDisconnect: revoked,
+    });
+    const close = () => client.close();
+    signal.addEventListener("abort", close, { once: true });
+    const deadline = setTimeout(() => { close(); revoked(); }, 1_500);
+    deadline.unref();
+    try {
+      await client.connect();
+      if (signal.aborted) throw new Error();
+      await client.call("watch_stock_binding", {
+        thread_id: scope.threadId, binding_id: scope.bindingId, binding_epoch: scope.epoch,
+      });
+    } catch {
+      signal.removeEventListener("abort", close);
+      close();
+      throw new Error("Stock binding is unavailable.");
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  async dispatchStockCommand(scope: StockBinding, command: Record<string, unknown>, signal: AbortSignal) {
+    const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
+    const token = this.embeddedHost?.getOwnerAuthToken();
+    if (!socket || !token || !scope.canWrite || scope.role === "viewer" || !scope.keyId) {
+      throw new Error("Stock binding is unavailable.");
+    }
+    return callAuthenticatedOwnerSocket<{ sequence: number }>(socket, token, "dispatch_stock_command", {
+      thread_id: scope.threadId, workspace_id: scope.workspaceId,
+      binding_id: scope.bindingId, binding_epoch: scope.epoch, key_id: scope.keyId, command,
+    }, 9_000, signal);
+  }
+
+  async resolveStockBinding(
+    pinned: PinnedAccountContext, threadId: string, signal: AbortSignal,
+  ): Promise<StockBinding | null> {
+    const workspaceId = pinned.workspaceId;
+    const verified = this.resolveVerifiedHostIdentity(pinned.userId);
+    const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
+    const token = this.embeddedHost?.getOwnerAuthToken();
+    if (!workspaceId || !verified || !socket || !token || !pinned.isCurrent(workspaceId) || signal.aborted) return null;
+
+    const [binding, brokerStatus] = await Promise.all([
+      callAuthenticatedOwnerSocket<ReturnType<HostBroker["resolveStockBinding"]>>(
+        socket, token, "resolve_stock_binding", { thread_id: threadId }, 1_500,
+      ),
+      callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(
+        socket, token, "status", {}, 1_500,
+      ),
+    ]);
+    if (!binding || binding.owner_user_id !== verified.ownerUserId ||
+        binding.device_id !== verified.deviceId || binding.device_generation !== verified.deviceGeneration ||
+        binding.workspace_id !== workspaceId || binding.engine_thread_id !== threadId) return null;
+    const installationKey = this.installationKeys.approvedMetadata(pinned.userId, brokerStatus);
+    const [membership, roster, cloud] = await Promise.all([
+      this.connection.read(pinned, { resource: "members", workspaceId }, signal),
+      this.connection.read(pinned, { resource: "roster", workspaceId, payload: { principalId: binding.principal_id } }, signal),
+      this.connection.read(pinned, { resource: "my_agent_thread_bindings" }, signal),
+    ]);
+    const members = membership.members;
+    const seats = roster.agents;
+    if (!Array.isArray(members) || !Array.isArray(seats)) return null;
+    const member = members.map(stockRecord).find((row) => row?.user_id === pinned.userId && !row.revoked_at);
+    const seat = seats.map(stockRecord).find((row) => row?.principal_id === binding.principal_id &&
+      row.owner_user_id === pinned.userId && row.transport === "local" && !row.revoked_at);
+    const cloudBinding = Array.isArray(cloud.bindings) && cloud.bindings.map(stockRecord).some((row) =>
+      row?.binding_id === binding.binding_id && row.binding_epoch === binding.binding_epoch &&
+      row.primary_workspace_id === workspaceId && row.principal_id === binding.principal_id &&
+      row.owner_user_id === pinned.userId && row.device_id === binding.device_id &&
+      row.device_generation === binding.device_generation && row.engine_env_id === binding.engine_env_id &&
+      row.engine_project_id === binding.engine_project_id && row.engine_thread_id === threadId && !row.revoked_at,
+    );
+    const role = member?.role;
+    if (!cloudBinding || !seat || (role !== "owner" && role !== "admin" && role !== "member" && role !== "viewer") ||
+        signal.aborted || !pinned.isCurrent(workspaceId) || this.embeddedHost?.getOwnerAuthToken() !== token) return null;
+
+    // The binding could have changed while cloud membership was resolving.
+    const confirmed = await callAuthenticatedOwnerSocket<typeof binding>(
+      socket, token, "resolve_stock_binding", { thread_id: threadId }, 1_500,
+    );
+    if (signal.aborted || !pinned.isCurrent(workspaceId) || this.embeddedHost?.getOwnerAuthToken() !== token ||
+        JSON.stringify(confirmed) !== JSON.stringify(binding)) return null;
+    return {
+      ownerId: verified.ownerUserId, deviceId: verified.deviceId, deviceGeneration: verified.deviceGeneration,
+      workspaceId, seatId: binding.principal_id, bindingId: binding.binding_id, epoch: binding.binding_epoch,
+      engineId: binding.engine_env_id, projectId: binding.engine_project_id, threadId, role,
+      runtimeCeiling: binding.runtime_ceiling === "full-access" ? "auto" : binding.runtime_ceiling,
+      canWrite: binding.can_write && role !== "viewer" && Boolean(installationKey?.keyId),
+      ...(installationKey?.keyId ? { keyId: installationKey.keyId } : {}),
+      provider: binding.provider,
+    };
   }
 
   private readEmbeddedHostStatus(): DesktopLocalHostStatus | null {

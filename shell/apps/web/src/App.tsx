@@ -11,8 +11,6 @@ import {
   canManageChannelForViewer,
   canRenameWorkspace,
   isOverviewFresh,
-  listsAccessOffer,
-  listsRefusalTitle,
   readScopedWorkspaceOverlay,
   resolveInitialWorkspaceId,
   resolveNextCommittedOverlay,
@@ -65,15 +63,17 @@ import {
   type OwnerSessionRegistrySnapshot,
   type ProviderReadinessInfo,
 } from "./agent-dm/index.ts";
-import { createBrowserRemoteAgentLaunchStorage, resolveWebOAuthCallbackUrl, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
+import { createBrowserRemoteAgentLaunchStorage, type WebShellBootstrapResult, type WebShellRuntime } from "./bootstrap.ts";
 import type { ChannelContextTab, ChannelWaitingPaneData } from "./chat/ChannelContextPane.tsx";
-import { ChatView } from "./chat/ChatView.tsx";
+import { useWorkspaceSession } from "./company/session.ts";
+import { CompanyWorkspace } from "./company/workspace.tsx";
+import { CompanyChat } from "./company/CompanyChat.tsx";
 import { pruneRememberedTimelineScroll } from "./chat/Timeline.tsx";
-import { BrainView, type BrainTopicOpenTarget } from "./components/BrainView.tsx";
+import type { BrainTopicOpenTarget } from "./components/BrainView.tsx";
+import { CompanyBrain } from "./company/CompanyBrain.tsx";
 import { CommandPalette } from "./palette/CommandPalette.tsx";
-import { FilesView } from "./files/FilesView.tsx";
+import { CompanyFiles } from "./company/CompanyFiles.tsx";
 import { InvitationsView } from "./invitations/InvitationsView.tsx";
-import { LocalExecutionPane, hasAnyLocalExecutionCapability } from "./components/LocalExecutionPane.tsx";
 import { AddAgentDialog } from "./agents/AddAgentDialog.tsx";
 import type { LocalAcpAgentKind } from "./agents/acp-onboarding.ts";
 import {
@@ -84,7 +84,7 @@ import {
   type DesktopLocalHostStatusSnapshot,
 } from "./agents/desktop-onboarding.ts";
 import { LocalHostSetupDialog } from "./agents/LocalHostSetupDialog.tsx";
-import { AgentsView } from "./agents/AgentsView.tsx";
+import { CompanyRoster } from "./company/CompanyRoster.tsx";
 import { supportsProjectProviders } from "./agents/desktop-onboarding.ts";
 import { SettingsView, renameActiveSettingsWorkspace } from "./settings/SettingsView.tsx";
 import type { ConnectorsSectionProps } from "./settings/ConnectorsSection.tsx";
@@ -98,8 +98,7 @@ import type {
   McpConnectorView,
   McpToolGrantMode,
 } from "../../../packages/upstream-orchestration/src/index.ts";
-import { ListsAccessDialog } from "./components/ListsAccessDialog.tsx";
-import { WaitingView } from "./waiting/WaitingView.tsx";
+import { CompanyTodos } from "./company/CompanyTodos.tsx";
 import { Button, KitProvider } from "./kit/index.ts";
 import { UpdateNotice } from "./shell/UpdateNotice.tsx";
 import { AppUpdatesProvider, ProviderUsageTarget, useHasAppUpdatesProvider } from "./shell/AppUpdatesContext.tsx";
@@ -141,28 +140,7 @@ const AgentThreadView = lazy(() => import("./agent-dm/AgentThreadView.tsx").then
 
 export function App({ bootstrap }: AppProps) {
   const runtime = bootstrap.status === "ready" ? bootstrap.runtime : null;
-  const [authError, setAuthError] = useState<string | null>(runtime?.authCallbackError ?? null);
-  const [desktopOAuthPending, setDesktopOAuthPending] = useState<{
-    readonly provider: ShellAuthProvider;
-    readonly callbackMode: string;
-  } | null>(null);
-
-  const subscribeController = useCallback(
-    (onStoreChange: () => void) => (runtime ? runtime.controller.subscribe(onStoreChange) : () => {}),
-    [runtime],
-  );
-  const getControllerState = useCallback(() => (runtime ? runtime.controller.getState() : null), [runtime]);
-  const state = useSyncExternalStore(subscribeController, getControllerState);
-
-  useEffect(() => {
-    pruneRememberedTimelineScroll(new Set((state?.accounts ?? []).map((account) => account.loginId)));
-  }, [state?.accounts]);
-
-  useEffect(() => {
-    if (state?.activeAccount) {
-      setDesktopOAuthPending(null);
-    }
-  }, [state?.activeAccount?.loginId]);
+  const { state, setAuthError, startOAuth, signInProps } = useWorkspaceSession(runtime);
 
   if (bootstrap.status === "blocked_frame") {
     return <SystemNotice message="Framing is blocked. Open CommonSwarm directly in a top-level browser tab." />;
@@ -171,46 +149,6 @@ export function App({ bootstrap }: AppProps) {
     return <SystemNotice message="Missing PUBLIC_SUPABASE_URL or PUBLIC_SUPABASE_ANON_KEY." />;
   }
 
-  function startOAuth(provider: ShellAuthProvider) {
-    setAuthError(null);
-    const purpose = state!.activeAccount ? "add-account" : "signed-out";
-    if (runtime!.desktopAuth) {
-      void runtime!.desktopAuth
-        .beginOAuthSignIn({ provider, purpose })
-        .then(({ callbackMode }) => {
-          setDesktopOAuthPending({ provider, callbackMode });
-        })
-        .catch((err) => {
-          setDesktopOAuthPending(null);
-          setAuthError(err instanceof Error ? err.message : String(err));
-        });
-      return;
-    }
-    try {
-      const callbackUrl = resolveWebOAuthCallbackUrl();
-      const { authorizeUrl } = runtime!.accounts.beginOAuthSignIn({
-        provider,
-        purpose,
-        callbackUrl,
-      });
-      window.location.assign(authorizeUrl);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function completeManualDesktopCallback(callbackUrl: string): Promise<void> {
-    if (!runtime!.desktopAuth) return;
-    setAuthError(null);
-    try {
-      await runtime!.desktopAuth.completeManualCallback(callbackUrl);
-      setDesktopOAuthPending(null);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setAuthError(message);
-      throw err;
-    }
-  }
 
   return (
     <KitProvider>
@@ -224,12 +162,7 @@ export function App({ bootstrap }: AppProps) {
             onSignOutError={setAuthError}
           />
         ) : (
-          <AuthScreen
-            error={authError}
-            onSignIn={startOAuth}
-            desktopOAuthPending={desktopOAuthPending}
-            onSubmitManualCallback={runtime.desktopAuth ? completeManualDesktopCallback : undefined}
-          />
+          <AuthScreen {...signInProps} />
         )}
         <UpdateNotice />
       </AppUpdatesProvider>
@@ -248,14 +181,12 @@ export interface SignedInAppProps {
 /** The signed-in shell. Exported so the capture harness can mount it on seeded state. */
 export function SignedInApp(props: SignedInAppProps) {
   const hasUpdatesProvider = useHasAppUpdatesProvider();
-  if (!hasUpdatesProvider) {
-    return (
-      <AppUpdatesProvider>
-        <SignedInAppInner {...props} />
-      </AppUpdatesProvider>
-    );
-  }
-  return <SignedInAppInner {...props} />;
+  const app = (
+    <CompanyWorkspace runtime={props.runtime} state={props.state}>
+      <SignedInAppInner {...props} />
+    </CompanyWorkspace>
+  );
+  return hasUpdatesProvider ? app : <AppUpdatesProvider>{app}</AppUpdatesProvider>;
 }
 
 function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSignOutError }: SignedInAppProps) {
@@ -809,7 +740,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   const brainNewPageOpenerRef = useRef<(() => void) | null>(null);
   const [fileUploading, setFileUploading] = useState(false);
   /** Lists & docs access, opened during this stay: what was offered and whether the person was the owner then. */
-  const [listsAccessAt, setListsAccessAt] = useState<{ readonly n: number; readonly offer: "confirm" | "turn-on"; readonly owner: boolean } | null>(null);
   // The person's role here, from the members list. Not known until that list has been read.
   const viewerRole = state.failedReads.includes("members") ? undefined : state.members.find((member) => member.userId === state.activeAccount?.userId && member.revokedAt === null)?.role;
   const openWorkspace = state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId);
@@ -825,25 +755,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
       }
     }
   }, [launchDialogState.open, state.listsLoaded, launchViewerRole, runtime.controller]);
-
-  const listsOffer = listsAccessOffer(state.todosRefusal, viewerRole === undefined ? null : viewerRole === "owner", Boolean(openWorkspace?.archivedAt));
-  /**
-   * After Lists & docs access is confirmed, focus goes to the page's title: the notice whose
-   * button opened the dialog is gone. It is placed once both have happened, the list shown and the
-   * dialog fully closed (until then the dialog keeps focus inside it).
-   */
-  const focusTodos = useRef({ wanted: false, dialogClosed: false });
-  const todosShown = state.section === "todos" && !state.failedReads.includes("todos");
-  const placeTodosFocus = useCallback(() => {
-    const want = focusTodos.current;
-    const title = document.querySelector<HTMLElement>("[data-stage-title]");
-    if (!want.wanted || !want.dialogClosed || !title) return;
-    focusTodos.current = { wanted: false, dialogClosed: false };
-    title.focus();
-  }, []);
-  useEffect(() => {
-    if (todosShown) placeTodosFocus();
-  }, [todosShown, placeTodosFocus]);
 
   // Sections showing live agent statuses read the overview when opened and when the tab comes
   // back, without waiting for the timer below. Visibility return also ticks the freshness clock
@@ -1019,85 +930,12 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     [runtime, onSignOutError, setScopedDirectAgentId, setScopedChannelPaneTab],
   );
 
-  // A list that failed to load says so, with one way to try again. An empty list would say "none".
-  const retryLoad = {
-    label: "Try again",
-    onSelect: () => void runtime.controller.retryFailedReads(),
-  };
   const didNotLoad = (list: WorkspaceListName) => state.failedReads.includes(list);
 
   // Invitations to the signed-in person. Their count is the navigation's badge.
   const getInvitationCount = useCallback(() => runtime.invitations.getView().invitations.length, [runtime]);
   const invitationCount = useSyncExternalStore(runtime.invitations.subscribe, getInvitationCount);
   const refreshWorkspaces = useCallback(() => void runtime.controller.refreshWorkspaces(), [runtime]);
-  const readNewest = useCallback(() => {
-    if (document.visibilityState === "visible") void runtime.controller.markActiveRead();
-  }, [runtime]);
-  const loadAttachment = useCallback(
-    (
-      attachment: {
-        readonly fileId: string;
-        readonly versionN?: number | null;
-        readonly sizeBytes?: number;
-        readonly purpose?: "preview" | "download";
-        readonly forceFresh?: boolean;
-      },
-      signal?: AbortSignal,
-    ) => runtime.controller.loadAttachmentMedia(attachment, signal),
-    [runtime],
-  );
-  const uploadWorkspaceFile = useCallback(
-    (
-      file: File,
-      options?: { readonly channelId?: string | null; readonly onProgress?: (status: string) => void },
-    ) => runtime.controller.uploadWorkspaceFile(file, options),
-    [runtime],
-  );
-  const removeWorkspaceFile = useCallback(
-    (fileId: string) => runtime.controller.tombstoneWorkspaceFile(fileId),
-    [runtime],
-  );
-  const refreshFiles = useCallback(async () => {
-    await runtime.controller.refreshFiles();
-  }, [runtime]);
-  const refreshBrainMemories = useCallback(() => runtime.controller.refreshBrainMemories(), [runtime]);
-
-  // Refresh files (and Brain memories) lazily whenever navigating to top-level Brain or Files.
-  useEffect(() => {
-    if (!state.listsLoaded || !state.activeWorkspaceId) return;
-    if (state.section === "files") {
-      void refreshFiles().catch(() => {});
-    } else if (state.section === "brain") {
-      void refreshFiles().catch(() => {});
-      void refreshBrainMemories().catch(() => {});
-    }
-  }, [state.section, state.listsLoaded, state.activeWorkspaceId, refreshFiles, refreshBrainMemories]);
-  const loadChannelAccess = useCallback(
-    (channelId: string) => runtime.controller.loadChannelAccess(channelId),
-    [runtime],
-  );
-  const admitChannelMembers = useCallback(
-    (channelId: string, members: readonly { readonly kind: "user" | "agent"; readonly id: string }[]) =>
-      runtime.controller.admitChannelMembers(channelId, members),
-    [runtime],
-  );
-  const removeChannelMember = useCallback(
-    (channelId: string, member: { readonly kind: "user" | "agent"; readonly id: string }) =>
-      runtime.controller.removeChannelMember(channelId, member),
-    [runtime],
-  );
-  const closeBrainPage = useCallback(() => runtime.controller.closeBrainPage(), [runtime]);
-  const saveBrainTopic = useCallback(
-    (input: {
-      readonly fileId?: string | null;
-      readonly topic: string;
-      readonly title?: string;
-      readonly body: string;
-      readonly channelId?: string | null;
-      readonly ifVersion?: number | null;
-    }) => runtime.controller.saveBrainTopic(input),
-    [runtime],
-  );
   const openBrainTopicFromOutsideChannel = useCallback(
     (topic: string) => {
       runtime.controller.setSection("brain");
@@ -1105,11 +943,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
     },
     [runtime],
   );
-  const toggleReaction = useCallback(
-    (signalId: string, emoji: string) => runtime.controller.toggleReaction(signalId, emoji),
-    [runtime],
-  );
-
   // Live agent statuses combine Stage 2 live `AgentStatusBeacon` frames (<= 60s TTL) with Stage 1
   // `home_overview` fallback whenever beacons are absent, stale, or unavailable.
   const matchingOverview =
@@ -1919,58 +1752,14 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   );
 
   const chatView = (
-    <ChatView
+    <CompanyChat
       key={contextKey}
-      activeFeed={state.activeFeed}
-      channels={state.channels}
-      conversations={state.conversations}
-      signals={state.signals}
-      nextCursor={state.signalsNextCursor}
-      activeThreadRootId={state.activeThreadRootId}
-      brainTopics={state.brainTopics}
-      activeBrainPage={state.activeBrainPage}
-      brainMemories={state.brainMemories}
-      files={didNotLoad("files") ? [] : state.files}
-      channelMembersByChannel={state.channelMembersByChannel}
-      channelMembersLoaded={state.channelMembersLoaded}
       channelPaneTab={channelPaneTab}
       onSelectChannelPaneTab={setScopedChannelPaneTab}
       channelWaiting={channelWaitingData}
-      members={state.members}
-      agents={state.roster}
-      viewerUserId={state.activeAccount?.userId ?? null}
-      loginId={state.activeAccount?.loginId ?? null}
-      workspaceId={state.activeWorkspaceId}
-      draftStore={runtime.drafts}
-      // Read means seen: the tab is showing and the reader is at the newest message.
-      onReadNewest={readNewest}
-      onLoadMore={() => {
-        if (state.activeFeed && state.signalsNextCursor) {
-          void runtime.controller.selectFeed(state.activeFeed, state.signalsNextCursor);
-        }
-      }}
-      onPostSignal={async (input) => {
-        // False means nothing was sent. An accepted message resolves true even when it
-        // cannot be shown yet, so it is never offered for sending twice.
-        const sent = await runtime.controller.postSignal(input);
-        if (!sent) throw new Error("Message was not sent.");
-      }}
-      onLoadAttachment={loadAttachment}
-      onLoadFileBlob={loadAttachment}
-      onRefreshFiles={refreshFiles}
-      onUploadFile={uploadWorkspaceFile}
-      onRemoveFile={removeWorkspaceFile}
-      onToggleReaction={toggleReaction}
       agentStatusFor={agentStatusFor}
       agentStatusActionFor={agentStatusActionFor}
-      onSelectThread={(id) => runtime.controller.setActiveThreadRoot(id)}
       onOpenBrainTopic={handleChatOpenBrainTopic}
-      onCloseBrainPage={closeBrainPage}
-      onSaveBrainTopic={saveBrainTopic}
-      onRefreshBrainMemories={refreshBrainMemories}
-      onLoadChannelAccess={loadChannelAccess}
-      onAdmitChannelMembers={admitChannelMembers}
-      onRemoveChannelMember={removeChannelMember}
     />
   );
 
@@ -2660,10 +2449,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
   );
 
   const localExecution = runtime.localExecution ?? null;
-  const showLocalExecutionPane = Boolean(
-    localExecution && state.activeWorkspaceId && hasAnyLocalExecutionCapability(localExecution.getCapabilities()),
-  );
-
   return (
     <ProviderUsageTarget.Provider value={usageTarget}>
       <AppShell
@@ -2782,16 +2567,7 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             </Button>
           ) : undefined
         }
-        aside={
-          showLocalExecutionPane && localExecution && state.activeWorkspaceId ? (
-            <LocalExecutionPane
-              workspaceId={state.activeWorkspaceId}
-              activeThreadId={state.activeThreadRootId}
-              localExecution={localExecution}
-              pinContext={() => runtime.accounts.pinContext()}
-            />
-          ) : null
-        }
+
       >
         {signOutError ? (
           <p role="alert" data-slot="settings-error">
@@ -2819,7 +2595,13 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           <StageNotice title="No workspaces" />
         ) : state.section === "channels" ? (
           agentDmRoute.kind === "owner_bound" && boundAgentStore ? (
-            <Suspense fallback={<p role="status">Opening thread…</p>}>
+            runtime.desktopAuth && agentDmRoute.binding.deviceId === embeddedDeviceId &&
+            window.location.pathname === "/legacy/index.html" ? (
+              <StageNotice title="Local thread" action={{
+                label: "Open local threads",
+                onSelect: () => window.location.assign("/company/roster"),
+              }} />
+            ) : <Suspense fallback={<p role="status">Opening thread…</p>}>
               <AgentThreadView
                 key={`${contextKey}:${agentDmRoute.binding.bindingId}:${agentDmRoute.binding.bindingEpoch}`}
                 store={boundAgentStore}
@@ -2865,47 +2647,12 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           )
         ) : null}
 
-        {state.section === "brain" && state.listsLoaded && didNotLoad("files") ? (
-          <StageNotice title="Brain did not load" action={retryLoad} />
-        ) : null}
-        {state.section === "brain" && state.listsLoaded && !didNotLoad("files") ? (
-          <BrainView
-            key={contextKey}
-            topics={state.brainTopics}
-            activePage={state.activeBrainPage}
-            memories={state.brainMemories}
-            channels={state.channels}
-            members={didNotLoad("members") ? [] : state.members}
-            agents={didNotLoad("roster") ? [] : state.roster}
-            onRefresh={async () => {
-              await Promise.all([refreshFiles(), refreshBrainMemories()]);
-            }}
-            onOpenTopic={(target) => runtime.controller.openBrainTopic(target)}
-            onClosePage={closeBrainPage}
-            onSaveTopic={saveBrainTopic}
-            newPageOpenerRef={brainNewPageOpenerRef}
-          />
-        ) : null}
+        {state.section === "brain" ? <CompanyBrain key={contextKey} newPageOpenerRef={brainNewPageOpenerRef} /> : null}
 
-        {/* Who is here is the roster; what each is doing is the overview. A roster that did not
-            load is said; an overview that did not load leaves the rows saying so one by one. */}
-        {state.section === "roster" && state.listsLoaded && didNotLoad("roster") ? <StageNotice title="Agents did not load" action={retryLoad} /> : null}
-        {/* Until the open workspace's lists have been read, its roster is empty because nobody
-            has asked yet. "No agents here yet" would be a claim, so the page shows nothing. */}
-        {state.section === "roster" && state.listsLoaded && !didNotLoad("roster") ? (
-          <AgentsView
-            // One page per signed-in account and workspace. A rename half typed or a removal
-            // question left open does not carry over to another account or another workspace.
+        {state.section === "roster" ? (
+          <CompanyRoster
             key={contextKey}
-            roster={state.roster}
-            members={didNotLoad("members") ? null : state.members}
             overview={liveOverview}
-            viewerUserId={state.activeAccount?.userId ?? null}
-            statusFailed={overviewFailed}
-            onRetryStatus={retryLoad.onSelect}
-            onRenameAgent={(id, name) => runtime.controller.renameAgent(id, name)}
-            onReload={() => runtime.controller.refreshPeople()}
-            workspaceName={state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null}
             onBeginRemoval={(id) => {
               const question = runtime.controller.beginAgentRemoval(id);
               const targetRegistry = sessionRegistry;
@@ -2940,7 +2687,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
             }}
             localHost={localHostStatus}
             onConnectLocalHost={sessionRegistry ? () => void openLocalAgent() : undefined}
-            localProjects={projectActions}
             hostDevices={registrySnapshot.devices}
             agentBindings={registrySnapshot.bindings}
             hostFingerprints={registrySnapshot.hostFingerprints}
@@ -2969,64 +2715,9 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           />
         ) : null}
 
-        {state.section === "todos" &&
-        didNotLoad("todos") &&
-        ownerWaitingItems.length === 0 &&
-        state.waitingAsks.length === 0 &&
-        !state.waitingAsksFailed ? (
-          // The server refusing is an answer, so the page says what it is. Anything else is an
-          // outage, and the page offers to try again. When no open questions sit above it, the
-          // refusal or failure stays the sole stage notice (preserving focus and capture behavior).
-          state.todosRefusal ? (
-            <StageNotice
-              title={listsRefusalTitle(state.todosRefusal)}
-              action={
-                listsOffer
-                  ? {
-                      label: listsOffer === "turn-on" ? "Turn on Lists & docs" : "Confirm my access",
-                      onSelect: () => setListsAccessAt({ n: stay.current.n, offer: listsOffer, owner: viewerRole === "owner" }),
-                    }
-                  : undefined
-              }
-            />
-          ) : (
-            <StageNotice title="To-dos did not load" action={retryLoad} />
-          )
-        ) : null}
-        {state.section === "todos" &&
-        (!didNotLoad("todos") || ownerWaitingItems.length > 0 || state.waitingAsks.length > 0 || state.waitingAsksFailed) ? (
-          <WaitingView
+        {state.section === "todos" ? (
+          <CompanyTodos
             key={contextKey}
-            waitingAsks={state.waitingAsks}
-            waitingAsksTotal={state.waitingAsksTotal}
-            waitingAsksLoaded={state.waitingAsksLoaded}
-            waitingAsksFailed={state.waitingAsksFailed}
-            waitingAskChoices={state.waitingAskChoices}
-            waitingTodos={state.waitingTodos}
-            waitingTodosTotal={state.waitingTodosTotal}
-            waitingTodosLoaded={state.waitingTodosLoaded}
-            waitingTodosFailed={state.waitingTodosFailed}
-            todos={state.todos}
-            todosLoaded={state.listsLoaded}
-            todosFailed={didNotLoad("todos")}
-            listsNoticeTitle={didNotLoad("todos") && state.todosRefusal ? listsRefusalTitle(state.todosRefusal) : null}
-            listsNoticeAction={
-              didNotLoad("todos") && state.todosRefusal && listsOffer
-                ? {
-                    label: listsOffer === "turn-on" ? "Turn on Lists & docs" : "Confirm my access",
-                    onSelect: () => setListsAccessAt({ n: stay.current.n, offer: listsOffer, owner: viewerRole === "owner" }),
-                  }
-                : undefined
-            }
-            activeDetail={state.activeTodoDetail}
-            activeComments={state.activeTodoComments}
-            members={state.members}
-            agents={didNotLoad("roster") ? [] : state.roster}
-            channels={state.channels}
-            conversations={state.conversations}
-            brainTopics={workspaceBaseBrainTopics}
-            viewerUserId={state.activeAccount?.userId ?? null}
-            viewerRole={viewerRole ?? null}
             agentStatusFor={agentStatusFor}
             agentStatusActionFor={agentStatusActionFor}
             ownerWaitingItems={ownerWaitingItems}
@@ -3045,63 +2736,10 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
               void runtime.controller.selectFeed(target);
             }}
             onOpenBrainTopic={openBrainTopicFromOutsideChannel}
-            onRetryWaiting={() => runtime.controller.refreshWaiting()}
-            onRetryTodos={() => runtime.controller.retryFailedReads({ except: ["overview"] })}
-            onAnswerChoice={(signalId, multi, submission) =>
-              runtime.controller.answerChoice(signalId, multi, submission)
-            }
-            onAnswerPlainAsk={(signalId, bodyText) =>
-              runtime.controller.answerPlainAsk(signalId, bodyText)
-            }
-            onReadForAssignment={(todoId) => runtime.controller.readTodoDetail(todoId, false)}
-            onReadDetail={async (todoId) => {
-              await runtime.controller.readTodoDetail(todoId);
-            }}
-            onCloseDetail={() => runtime.controller.closeTodoDetail()}
-            onCreateTodo={(input) =>
-              runtime.controller.createTodo({
-                title: input.title,
-                ...(input.notes ? { notes: input.notes } : {}),
-                ...(input.kind ? { kind: input.kind } : {}),
-                ...(input.assignTo ? { assignTo: input.assignTo } : {}),
-                ...(input.placement ? { placement: input.placement } : {}),
-              })
-            }
-            onAssignTodo={(todo, input) => runtime.controller.assignTodo(todo, input)}
-            onStartTodo={(todo) => runtime.controller.startTodo(todo)}
-            onSetState={(todo, nextState) => runtime.controller.setTodoState(todo, nextState)}
-            onDecideApproval={(todo, decision, note) =>
-              runtime.controller.decideApproval(todo, decision, note)
-            }
-            onDecideApprovalEntry={(entry, decision, note) =>
-              runtime.controller.decideApprovalEntry(entry, decision, note)
-            }
-            onAnswerOffer={(todo, answer, fromDetail) =>
-              runtime.controller.answerOffer(todo, answer, { fromDetail })
-            }
-            onAnswerOfferEntry={(entry, answer, fromDetail) =>
-              runtime.controller.answerOfferEntry(entry, answer, { fromDetail })
-            }
-            onMarkWaitingTodoDone={(entry) => runtime.controller.markWaitingTodoDone(entry)}
           />
         ) : null}
 
-        {state.section === "files" && state.listsLoaded && didNotLoad("files") ? <StageNotice title="Files did not load" action={retryLoad} /> : null}
-        {state.section === "files" && state.listsLoaded && !didNotLoad("files") ? (
-          <FilesView
-            key={contextKey}
-            files={state.files}
-            channels={state.channels}
-            members={didNotLoad("members") ? [] : state.members}
-            agents={didNotLoad("roster") ? [] : state.roster}
-            onRefresh={refreshFiles}
-            onLoadFileBlob={loadAttachment}
-            onUploadFile={uploadWorkspaceFile}
-            onRemoveFile={removeWorkspaceFile}
-            uploadOpenerRef={fileUploadOpenerRef}
-            onUploadingChange={setFileUploading}
-          />
-        ) : null}
+        {state.section === "files" ? <CompanyFiles key={contextKey} uploadOpenerRef={fileUploadOpenerRef} onUploadingChange={setFileUploading} /> : null}
 
         {state.section === "invitations" ? (
           <InvitationsView
@@ -3182,26 +2820,6 @@ function SignedInAppInner({ runtime, state, onReauthenticate, onAddAccount, onSi
           />
         ) : null}
       </AppShell>
-
-      {/* Open only during the stay it was opened in. A change of account, workspace or section
-          closes it for good, and closed it keeps nothing. */}
-      {/* Open only during the stay it was opened in, like Add agent. */}
-      <ListsAccessDialog
-        open={listsAccessAt !== null && listsAccessAt.n === stay.current.n && state.section === "todos"}
-        offer={listsAccessAt?.offer ?? "confirm"}
-        owner={listsAccessAt?.owner ?? false}
-        onClose={() => setListsAccessAt(null)}
-        onBegin={() => runtime.controller.beginListsAccess()}
-        onClosedConfirmed={() => {
-          focusTodos.current = { ...focusTodos.current, dialogClosed: true };
-          placeTodosFocus();
-        }}
-        onConfirmed={() => {
-          focusTodos.current = { wanted: true, dialogClosed: false };
-          // The to-do list is read again. What agents are doing is read only on the Agents page.
-          return runtime.controller.retryFailedReads({ except: ["overview"] });
-        }}
-      />
 
       {desktopOnboardingBridge && runtime.config ? (
         <LocalHostSetupDialog

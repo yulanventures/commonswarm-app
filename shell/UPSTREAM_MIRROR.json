@@ -256,7 +256,6 @@
     "apps/web/src/components/AnimatedHeight.tsx": "a098851233a7214c16cb7c5390cf82259755d8e8",
     "apps/web/src/components/AnimatedWidth.tsx": "dd2bfce7f0afd47a61a8c62e710df2c6d5c58623",
     "apps/web/src/components/AppRouteModal.tsx": "78ade41790c2840ede00093f85e512ddc86d218b",
-    "apps/web/src/components/AppSidebarLayout.tsx": "bf7f498a42668ecb35efaefac94e5d43d89c3d15",
     "apps/web/src/components/BackgroundThreadAnnouncer.tsx": "649898cf2e5a5693a9562c7afe34a1a2f8ef979b",
     "apps/web/src/components/BranchPicker.tsx": "beb61b69e32e66106c45ec288b9d0807cad1b0be",
     "apps/web/src/components/BranchToolbar.logic.ts": "de9e0eb94c229e96714068f8ea85a3fb56b5475a",
@@ -957,7 +956,6 @@
     "apps/web/src/components/pullRequest/pullRequestMarkdown.logic.ts": "55914e0c14bcf98255e15918e50a08fa7771a16a",
     "apps/web/src/components/pullRequest/pullRequestPresentation.tsx": "20efc79078d39c018e3a3e59dd0909c122ae379e",
     "apps/web/src/components/pullRequest/pullRequestProjectAssignment.logic.ts": "f192776675a5c7ebd488d523993555bab1152160",
-    "apps/web/src/components/pullRequest/pullRequestReviewStore.ts": "8ff5458f95d8b637cf73b3da5016086a9aa5bd12",
     "apps/web/src/components/pullRequest/pullRequestSavedViews.ts": "2b5947c3a8a978dd78172e7a43e399c5885de1a5",
     "apps/web/src/components/pullRequest/pullRequestStackSnapshot.ts": "8a7e3cd8a6ab05f118ecdceced67e8bfe500690e",
     "apps/web/src/components/pullRequest/pullRequestSummaryScroll.logic.ts": "3d3019e17176901352856229e7d3bc24fec8f799",
@@ -1295,10 +1293,7 @@
     "apps/web/src/connection/clientMetadata.ts": "09cfca2207222cb090785755f2103eba6c7b3cc1",
     "apps/web/src/connection/desktopLocal.ts": "eb46a09ab3ac689ae395537f40ebddca6dbc3204",
     "apps/web/src/connection/onboarding.ts": "444214e0cfa4b2630ae9c5f85f51b40b2c8bf349",
-    "apps/web/src/connection/platform.ts": "76ec0168bd3fc339071024e5b05f4f00901f23ab",
-    "apps/web/src/connection/runtime.ts": "939370d6b7e41c44ab966129283b9c5adbf83c43",
     "apps/web/src/connection/storage.ts": "b2bdfc508d92b91c42c9062179b92cddc1ff94e2",
-    "apps/web/src/connection/threadTriageOutboxStore.ts": "2177ab3d441bf7b853cd990e437e78087f5ac8a7",
     "apps/web/src/connection/useDesktopLocalBootstraps.ts": "75c6904731ee6318f7042a9f58c35e5a3d944652",
     "apps/web/src/contextMenuFallback.ts": "7ac9dbec761701bdf03548d6cfbca0b116a2211b",
     "apps/web/src/contextMenuSource.ts": "8e959003d1418cacf9b7c717b69090bdd31d58e9",
@@ -1309,12 +1304,8 @@
     "apps/web/src/editorMenuIcons.tsx": "adbabbcabecb678602a374278f5df8788a9863df",
     "apps/web/src/editorPreferences.ts": "e222c3d58be96cd9b5f4793bac8ea0583393e5ce",
     "apps/web/src/env.ts": "be2a563d736bd66ee515922b2b5dbbe3cc3abad9",
-    "apps/web/src/environments/primary/auth.ts": "eea43577ff6dc39503c188aa4ad8f1cdccffe56c",
-    "apps/web/src/environments/primary/desktopAuth.ts": "325773d910d7543c0cf4fd5c80db9e907ffb7299",
     "apps/web/src/environments/primary/httpClient.ts": "b86a534c70bfff5ee917c49e4b948035bcd94b80",
-    "apps/web/src/environments/primary/httpLayer.ts": "e28ecdfb1515d8dc72be380064bc4de716f44bbd",
     "apps/web/src/environments/primary/index.ts": "b0c6ea3233d21a61c5e4dd3b8debebd36339ff85",
-    "apps/web/src/environments/primary/target.ts": "d6000b287c46fa3ea1b76eea347c0328f312a15e",
     "apps/web/src/epubPreviewMain.tsx": "8aa7804c1cc2314e41f901b0fc02e714b9ad7472",
     "apps/web/src/fileContextMenu.ts": "1dde4a4d976cbccdbd42aba187afc0265b1e3510",
     "apps/web/src/filePathDisplay.ts": "94f83ff65508a74f056fcdd644921fac97fd0ad5",
@@ -1499,7 +1490,6 @@
     "apps/web/src/projectIconOptions.ts": "c4c66ead205996880c6c036251371516c74256c2",
     "apps/web/src/projectIdentity.ts": "bd7a25cd0df850917c6ffd21d0f725441bf54053",
     "apps/web/src/projectScripts.ts": "09e3d67bf2083f3df20f3de0a3e24f0d2c347987",
-    "apps/web/src/promptStashStore.ts": "ee29c31cf3df447913ad00aa9d283f679371f36e",
     "apps/web/src/proposedPlan.ts": "f43af7974f40d53e1bb421023fb560ad905b14d8",
     "apps/web/src/providerAuthDelivery.ts": "badb844f9a924197a295bc6612d6bc137f550ece",
     "apps/web/src/providerInstances.ts": "dee7e78b8d6e66f66d5e125ada41023b4fdcecc4",
@@ -1557,7 +1547,6 @@
     "apps/web/src/routes/welcome.tsx": "b12f7e0e49604ccf2b72ef70b41dd7eac80c61ff",
     "apps/web/src/rpc/atomRegistry.ts": "8865e496a6ed1c19818412f80e0f99d09d20c8a8",
     "apps/web/src/rpc/requestLatencyState.ts": "c95ddae2afcde2b2994a45437a0120b60be9a44c",
-    "apps/web/src/searchQueryHistoryStore.ts": "613ce6172ad3a9ddda4549807f72864f2c3cac54",
     "apps/web/src/session-logic.ts": "0520f78b3cef55854e8000c33a705bc8c8aaf439",
     "apps/web/src/settleAndAdvance.ts": "fe9671eef2393f07d0ee587a13e790dd86f7cc5f",
     "apps/web/src/shortcutModifierState.ts": "70dee96ca5ddc8c1ade93f0af95b0110bb1bffd1",
@@ -2310,7 +2299,16 @@
     "packages/source-control-tanstack-source/src/shared/definition.ts": "f44f0598321f18b1a3c9b0e16c312421b71db4ad",
     "packages/source-control-tanstack-source/src/shared/icon.ts": "b497142e8b91ba95898e20879c64cfb2f6bab3ef"
   },
-  "wrapped": {},
+  "wrapped": {
+    "apps/web/src/components/AppSidebarLayout.tsx": {
+      "upstreamBlob": "bf7f498a42668ecb35efaefac94e5d43d89c3d15",
+      "why": "Mount the company navigation and workspace fence around the stock thread sidebar on Desktop."
+    },
+    "apps/web/src/environments/primary/target.ts": {
+      "upstreamBlob": "d6000b287c46fa3ea1b76eea347c0328f312a15e",
+      "why": "Replace desktop bootstrap addresses with the scoped local IPC origin."
+    }
+  },
   "shimmed": {
     "apps/mobile/src/App.tsx": {
       "upstreamBlob": "01172459917473514528c39bcf9d876a80e922e9",
@@ -2456,6 +2454,10 @@
       "upstreamBlob": "cf17d65a4940da1a8abc6fc1f8d93491027d0fd4",
       "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
     },
+    "apps/web/src/components/pullRequest/pullRequestReviewStore.ts": {
+      "upstreamBlob": "8ff5458f95d8b637cf73b3da5016086a9aa5bd12",
+      "why": "Keep pull request review comment drafts and summaries in session memory only and clear on account, workspace, or scoped environment change."
+    },
     "apps/web/src/components/settings/ChatGptWelcomeCoordinator.tsx": {
       "upstreamBlob": "4c54c063d0b7e8a39976086bf8badd62a3593b13",
       "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
@@ -2503,6 +2505,30 @@
     "apps/web/src/components/usage/UsageShareBar.tsx": {
       "upstreamBlob": "ba153e4e60a98e40da681871e80b325ad967b678",
       "why": "Preserves ShareSegment and UsageShareBar API using semantic meter elements with zero inline JSX style literals to preserve strict web security parity."
+    },
+    "apps/web/src/connection/platform.ts": {
+      "upstreamBlob": "76ec0168bd3fc339071024e5b05f4f00901f23ab",
+      "why": "Use only the host-managed stock IPC transport."
+    },
+    "apps/web/src/connection/runtime.ts": {
+      "upstreamBlob": "939370d6b7e41c44ab966129283b9c5adbf83c43",
+      "why": "Use only the host-managed stock IPC transport."
+    },
+    "apps/web/src/connection/threadTriageOutboxStore.ts": {
+      "upstreamBlob": "2177ab3d441bf7b853cd990e437e78087f5ac8a7",
+      "why": "Keep unsynced thread triage outbox entries in session memory only and clear on account, workspace, or scoped environment change."
+    },
+    "apps/web/src/environments/primary/auth.ts": {
+      "upstreamBlob": "eea43577ff6dc39503c188aa4ad8f1cdccffe56c",
+      "why": "Keep local engine authentication in the trusted Desktop process."
+    },
+    "apps/web/src/environments/primary/desktopAuth.ts": {
+      "upstreamBlob": "325773d910d7543c0cf4fd5c80db9e907ffb7299",
+      "why": "Use only the host-managed stock IPC transport."
+    },
+    "apps/web/src/environments/primary/httpLayer.ts": {
+      "upstreamBlob": "e28ecdfb1515d8dc72be380064bc4de716f44bbd",
+      "why": "Use only the host-managed stock IPC transport."
     },
     "apps/web/src/hostedPairing.ts": {
       "upstreamBlob": "6a0998e6b39d9fac532c439165c95fade4c15545",
@@ -2568,6 +2594,10 @@
       "upstreamBlob": "a8cb18fc7b60ba107960a4df8bf1303a66bc1e9e",
       "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
     },
+    "apps/web/src/promptStashStore.ts": {
+      "upstreamBlob": "ee29c31cf3df447913ad00aa9d283f679371f36e",
+      "why": "Keep stashed composer prompts and attachments in session memory only and clear on account, workspace, or scoped environment change."
+    },
     "apps/web/src/routes/approve-agent.tsx": {
       "upstreamBlob": "6ae008ca6c510aae1710bc04c3f881c63e3a8676",
       "why": "CommonSwarm owns this stock route ID and supplies either local pairing or an inert page.",
@@ -2597,6 +2627,10 @@
       "upstreamBlob": "adae0ab0915696172116e1cda060d39dfb71617e",
       "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy.",
       "generated": true
+    },
+    "apps/web/src/searchQueryHistoryStore.ts": {
+      "upstreamBlob": "613ce6172ad3a9ddda4549807f72864f2c3cac54",
+      "why": "Keep thread search query history in session memory only and clear on account, workspace, or scoped environment change."
     },
     "apps/web/src/speech/readAloudMath.ts": {
       "upstreamBlob": "f5a0b74543be74d9af9517b663078e141f8f048a",
@@ -2779,6 +2813,24 @@
     }
   ],
   "brandRewrites": {
+    "apps/web/src/composerDraftStore.ts": [
+      {
+        "from": "const composerPersistStorage: PersistStorage<ComposerPersistState> = {",
+        "to": "const composerPersistStorage: PersistStorage<ComposerPersistState> & { flush: () => void } = {\n  flush: () => composerDebouncedStorage.flush(),"
+      },
+      {
+        "from": "typeof localStorage !== \"undefined\" ? localStorage : createMemoryStorage();",
+        "to": "createMemoryStorage();"
+      },
+      {
+        "from": "import { getLocalStorageItem } from \"./hooks/useLocalStorage\";",
+        "to": ""
+      },
+      {
+        "from": "const persisted = getLocalStorageItem(\n      COMPOSER_DRAFT_STORAGE_KEY,\n      PersistedComposerDraftStoreStorage,\n    );",
+        "to": "const raw = composerDraftBaseStorage.getItem(useComposerDraftStore.persist.getOptions().name!);\n    const persisted = typeof raw === \"string\" ? Schema.decodeUnknownSync(Schema.fromJsonString(PersistedComposerDraftStoreStorage))(raw) : null;"
+      }
+    ],
     "packages/client-runtime/src/userMessage.ts": [
       {
         "from": "\"t3code\"",

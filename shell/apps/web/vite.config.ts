@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv, transformWithOxc, type Plugin } from "vite";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
+import { htmlSinks } from "../../scripts/web-source-security.mjs";
 import { stockRouterOptions } from "./vite/stock-routes.mjs";
 import { upstreamOverlayPlugin } from "./vite/upstream-overlay.ts";
 import {
@@ -55,7 +56,7 @@ function buildMetaCsp(apiOrigin: string, mcpOrigin: string): string {
     "style-src 'self'",
     "font-src 'self'",
     `img-src 'self' blob: data: ${api.origin}/storage/v1/object/sign/`,
-    stockEntry ? "connect-src 'self'" : `connect-src 'self' ${api.origin} ${wsProto}//${api.host} ${mcp.origin}`,
+    `connect-src 'self' ${api.origin} ${wsProto}//${api.host} ${mcp.origin}`,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
@@ -212,6 +213,7 @@ function sharedSiteLibPlugin(): Plugin {
       if (!id.startsWith("\0commonswarm-shared:")) return null;
       const realPath = id.slice("\0commonswarm-shared:".length);
       const source = readFileSync(realPath, "utf8");
+      if (stockEntry && htmlSinks(source).length) throw new Error(`Unreviewed HTML sink in ${basename(realPath)}`);
       const virtualPath = resolve(import.meta.dirname, "src", basename(realPath));
       const transformed = await transformWithOxc(source, virtualPath, {
         lang: "ts",
@@ -253,6 +255,7 @@ export default defineConfig(({ command, mode }) => ({
   envPrefix: ["PUBLIC_", "VITE_PUBLIC_"],
   resolve: {
     preserveSymlinks: false,
+    alias: { "#company": resolve(import.meta.dirname, "src/company/entry.tsx") },
   },
   server: {
     host: "127.0.0.1",

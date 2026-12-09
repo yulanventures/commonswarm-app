@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyInventory } from "./check-stock-protocol-inventory.mjs";
 import { applyBrandRewrites, compileBrandRewriteRules } from "./brand-rewrites.mjs";
 import { DEFAULT_SHELL_ROOT, loadMirrorManifest, localPathFor } from "./upstream-mirror.mjs";
 
@@ -396,6 +397,7 @@ export function verifyGeneratedOrchestration(shellRoot = DEFAULT_SHELL_ROOT) {
 }
 
 if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) {
+  verifyInventory();
   const mode = process.argv[2] ?? "build";
   if (mode === "verify") {
     const result = verifyGeneratedOrchestration();

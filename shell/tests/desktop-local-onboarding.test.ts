@@ -1687,16 +1687,6 @@ test("paired desktop can close and reopen a project after a cold engine and brok
         { encoding: "utf8" }).trim(), "review/cold-restart");
     }
   });
-  const capture = async (status: Awaited<ReturnType<DesktopHost["getAuthorizedLocalHostStatus"]>>) => {
-    const out = process.env.CS_TEST_PROJECT_SCREENSHOTS;
-    const executable = process.env.CS_TEST_ELECTRON;
-    if (out && executable) {
-      const { captureLocalProjects } = await import("./support/project-screenshots.ts");
-      await captureLocalProjects({ root, out, executable, projectId, threadId: launched.thread_id, projectRoot: project, status, refs,
-        read: action => supervisor.withOwnerEngineTransport(["orchestration:read"], action) });
-    }
-  };
-  await capture(await host.getAuthorizedLocalHostStatus(context));
   const close = (generation: number) => host.handleIpc(DESKTOP_IPC_CHANNELS.HOST_CLOSE_PROJECT, { senderFrame: frame },
     { context, deviceId, deviceGeneration: generation, projectId });
   assert.equal((await close(deviceGeneration + 1)).ok, false);
@@ -1704,7 +1694,6 @@ test("paired desktop can close and reopen a project after a cold engine and brok
   assert.ok((await list()).find(p => p.id === projectId)?.archivedAt);
   client.close();
   const stopped = await supervisor.stop();
-  await capture(stopped);
   assert.equal(localHostDiagnostic(stopped), "The local host is stopped.");
   assert.equal((await pick()).ok, false);
   const reconnected = await setupEmbeddedLocalHost({

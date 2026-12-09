@@ -49,8 +49,8 @@ import {
   ApprovalRequestCard,
   SecretRequestCard,
   UserInputRequestCard,
-  type EnrichedOwnerWaitingItem,
-} from "../agent-dm/index.ts";
+} from "../agent-dm/RequestCards.tsx";
+import type { EnrichedOwnerWaitingItem } from "../agent-dm/model.ts";
 import type { ApprovalDecision } from "../../../../packages/session-client/src/index.ts";
 import { Markdown } from "../chat/Markdown.tsx";
 import type { MarkdownContext } from "../chat/markdown-pipeline.ts";

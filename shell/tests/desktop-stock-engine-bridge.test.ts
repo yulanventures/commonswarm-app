@@ -1,0 +1,679 @@
+import assert from "node:assert/strict";
+import { ServerConfigStreamEvent } from "../packages/upstream-orchestration/src/generated/contracts/server.ts";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { once } from "node:events";
+import test, { type TestContext } from "node:test";
+
+import type { WebSocket, WebSocketServer } from "../apps/desktop/node_modules/@types/ws/index.d.ts";
+import { deriveDesktopReadinessProof } from "../../src/host/engine-adapter/embedded-launcher.ts";
+import type { PinnedAccountContext } from "../packages/contracts/src/index.ts";
+import type { StockBinding } from "../packages/contracts/src/stock-scope.ts";
+import {
+  StockEngineBridge, type StockEngineLease, type StockSocketEvent,
+} from "../apps/desktop/src/stock-engine-bridge.ts";
+import { createStockPreloadApi } from "../apps/desktop/src/preload.ts";
+import { DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "../apps/desktop/src/constants.ts";
+import {
+  OrchestrationV2ShellHttpSnapshot, OrchestrationV2ShellStreamItem,
+  OrchestrationV2ThreadBoundedSnapshot, OrchestrationV2ThreadStreamItem,
+} from "../packages/upstream-orchestration/src/generated/contracts/orchestrationV2.ts";
+
+import {
+  readStockEnvironment, readStockMarker, readStockSocketUrl, selectStockSeat, stockFetch, stockSocket,
+} from "../apps/web/src/upstream-shims/lib/stock-ipc.ts";
+
+const require = createRequire(new URL("../apps/desktop/package.json", import.meta.url));
+const { WebSocketServer: Server } = require("ws") as { WebSocketServer: typeof WebSocketServer };
+const upstreamRequire = createRequire(new URL("../packages/upstream-orchestration/package.json", import.meta.url));
+const { decodeUnknownSync } = await import(upstreamRequire.resolve("effect/Schema"));
+const token = "test-engine-bearer-canary-unique";
+const cookie = "test-engine-cookie-canary-unique";
+const proofSecret = "test-engine-readiness-canary-unique";
+const rendererToken = "test-renderer-token-unique";
+const rendererCookie = "test-renderer-cookie-unique";
+const attachmentA = "thread-a-12345678-1234-1234-1234-123456789abc";
+const attachmentB = "thread-b-12345678-1234-1234-1234-123456789abc";
+const attachmentC = "thread-c-12345678-1234-1234-1234-123456789abc";
+const root = "app://commonswarm";
+const date = "2026-12-08T00:00:00Z";
+const creation = { createdBy: "user", creationSource: "web" };
+const threadDefaults = {
+  ...creation, providerInstanceId: "local-provider", modelSelection: { instanceId: "local-provider", model: "model" },
+  runtimeMode: "approval-required", interactionMode: "default", branch: null, activeProviderThreadId: null,
+  latestRunId: null, activeRunId: null, status: "idle", latestUserMessageAt: null, hasActionableProposedPlan: false,
+  itemCount: 0, visibleItemCount: 0, createdAt: date, updatedAt: date, archivedAt: null, settledOverride: null, settledAt: null,
+  lastVisitedAt: null, deletedAt: null,
+};
+const threadRows = [
+  { ...threadDefaults, id: "thread-a", projectId: "project-a", title: "Authorized thread" },
+  { id: "thread-b", projectId: "project-b", title: "Workspace B private title" },
+  { id: "thread-c", projectId: "project-a", title: "Seat C private title" },
+  { id: "child-b", projectId: "project-a", title: "Child thread private title",
+    lineage: { parentThreadId: "thread-a", rootThreadId: "thread-a", relationshipToParent: "subagent" } },
+];
+const message = (threadId: string, text: string, id?: string) => ({
+  ...creation, id: threadId + "-message", threadId, text, runId: null, nodeId: null,
+  role: "assistant", streaming: false, createdAt: date, updatedAt: date,
+  attachments: id ? [{ id, type: "image", name: "asset.png", mimeType: "image/png", sizeBytes: 8 }] : [],
+});
+const messages = [
+  message("thread-a", "Scoped search text", attachmentA),
+  message("thread-b", "Workspace B private body", attachmentB),
+  message("thread-c", "Seat C private body", attachmentC),
+  message("child-b", "Child thread private body"),
+  message("thread-a", token),
+  message("thread-a", cookie),
+];
+const projects = [
+  { id: "project-a", title: "Allowed project", sharedSecret: token, defaultModelSelection: null, createdAt: date, updatedAt: date },
+  { id: "project-b", title: "Workspace B private project" },
+];
+const snapshot = { schemaVersion: 2, snapshotSequence: 187, threads: threadRows, archivedThreads: [threadRows[1]], projects };
+const projection = {
+  thread: threadRows[0], updatedAt: date,
+  messages,
+  visibleTurnItems: messages.map((row, position) => ({
+    position, sourceThreadId: row.threadId, visibility: "local", sourceItemId: row.id,
+    item: { ...row, type: "assistant_message", messageId: row.id, ordinal: position,
+      status: "completed", title: null, startedAt: null, completedAt: date },
+  })),
+};
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function engine(t: TestContext, options: { generation?: number; invalidProof?: boolean; closeProof?: boolean } = {}) {
+  const calls: Array<{ path: string; headers: Record<string, unknown>; body?: unknown }> = [];
+  const pending = deferred();
+  const aborted = deferred();
+  const streamCancelled = deferred();
+  const socketClosed = deferred();
+  let hold = false;
+  let resourceMode: "normal" | "stream" | "redirect" | "credential" = "normal";
+  const server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    const headers = { ...req.headers };
+    calls.push({ path: url.pathname, headers });
+    if (url.pathname.endsWith("/desktop-readiness")) {
+      if (options.closeProof) res.setHeader("connection", "close");
+      res.end(options.invalidProof ? "invalid proof" : deriveDesktopReadinessProof(proofSecret, url.searchParams.get("challenge")!));
+      return;
+    }
+    const data = () => {
+      if (url.pathname === "/api/auth/session") return { authenticated: true,
+        permissions: ["orchestration:read", "orchestration:operate"], sessionId: token };
+      if (url.pathname.endsWith("/environment")) return { environmentId: "fixture-engine", orchestrationProtocolVersion: 2,
+        serverVersion: "1.0.0", platform: { os: "darwin", arch: "arm64" }, credentials: token };
+      if (url.pathname === "/api/orchestration/shell") return snapshot;
+      if (url.pathname.endsWith("/history")) return { items: projection.visibleTurnItems, nextCursor: "next-page", hasMoreHistory: true };
+      return { snapshotSequence: 23, projection, hasMoreHistory: true, historyCursor: "private-cursor", accessToken: token };
+    };
+    res.setHeader("set-cookie", `engine=${cookie}; HttpOnly`);
+    res.setHeader("authorization", `Bearer ${token}`);
+    if (req.method === "POST" && url.pathname === "/api/attachments/upload/engine-signed-grant") {
+      const chunks: Buffer[] = [];
+      req.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      req.on("end", () => {
+        calls.findLast(call => call.path === url.pathname)!.body = Buffer.concat(chunks).toString("utf8");
+        res.writeHead(204).end();
+      });
+      return;
+    }
+    if (url.pathname.startsWith("/api/assets/")) {
+      if (resourceMode === "redirect") {
+        res.writeHead(302, { location: "http://127.0.0.1:1/redirected" }).end();
+        return;
+      }
+      res.setHeader("content-type", "image/png");
+      res.setHeader("content-disposition", 'inline; filename="../foreign.html"');
+      if (resourceMode === "credential") {
+        res.write(cookie.slice(0, 8));
+        setImmediate(() => res.end(cookie.slice(8)));
+        return;
+      }
+      if (resourceMode === "stream") {
+        res.on("close", () => streamCancelled.resolve());
+        res.write("abcdef");
+        return;
+      }
+      const range = req.headers.range;
+      if (range === "bytes=2-4") {
+        res.writeHead(206, { "content-range": "bytes 2-4/8", "content-length": "3" }).end("cde");
+      } else if (range) {
+        res.writeHead(416, { "content-range": "bytes */8" }).end();
+      } else {
+        res.setHeader("content-length", "8");
+        res.end(req.method === "HEAD" ? undefined : "abcdefgh");
+      }
+      return;
+    }
+    if (hold && url.pathname.endsWith("/bounded")) {
+      res.on("close", () => aborted.resolve());
+      pending.resolve();
+      return;
+    }
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(data()));
+  });
+  const ws = new Server({ noServer: true });
+  let upstream: WebSocket | undefined;
+  const requests: Array<{ id: string; tag: string; payload: unknown; headers: unknown }> = [];
+  const waiting = new Map<string, ReturnType<typeof deferred>>();
+  server.on("upgrade", (req, socket, head) => {
+    calls.push({ path: req.url!, headers: { ...req.headers } });
+    ws.handleUpgrade(req, socket, head, (connection) => {
+      upstream = connection;
+      connection.once("close", () => socketClosed.resolve());
+      connection.on("message", (bytes) => {
+        const request = JSON.parse(bytes.toString());
+        if (request._tag !== "Request") return;
+        requests.push(request);
+        waiting.get(request.id)?.resolve();
+        if (request.tag === "assets.createUrl") {
+          connection.send(JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success",
+            value: { relativeUrl: "/api/assets/engine-signed-grant/asset.png", expiresAt: Date.now() + 120_000, secret: token } } }));
+        } else if (request.tag === "attachments.createUploadUrl") {
+          connection.send(JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success",
+            value: { attachmentId: "upload-fixture", relativeUrl: "/api/attachments/upload/engine-signed-grant",
+              expiresAt: Date.now() + 120_000 } } }));
+        } else if (request.tag === "orchestration.getThreadProjection") {
+          connection.send(JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: projection } }));
+        }
+      });
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  t.after(() => { upstream?.terminate(); ws.close(); server.closeAllConnections(); server.close(); });
+  const lease: StockEngineLease = {
+    port: address.port, generation: options.generation ?? 1, token,
+    readinessSecret: proofSecret, expiresAt: Date.now() + 600_000,
+  };
+  return {
+    lease, calls, requests, pending, aborted, socketClosed, streamCancelled,
+    hold: () => { hold = true; },
+    resourceMode: (mode: typeof resourceMode) => { resourceMode = mode; },
+    send: async (requestId: string, values: unknown[]) => {
+      if (!requests.some((request) => request.id === requestId)) {
+        const ready = deferred();
+        waiting.set(requestId, ready);
+        await ready.promise;
+        waiting.delete(requestId);
+      }
+      upstream?.send(JSON.stringify({ _tag: "Chunk", requestId, values }));
+    },
+  };
+}
+
+function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: ConstructorParameters<typeof StockEngineBridge>[0]["dispatchCommand"]) {
+  let lease = boot;
+  let loginId = "login-a";
+  let generation = 1;
+  let workspaceId = "workspace-a";
+  let scope: StockBinding | null = {
+    ownerId: "owner", workspaceId, seatId: "seat-a", projectId: "project-a", threadId: "thread-a",
+    engineId: "fixture-engine", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
+    ...(dispatchCommand ? { role: "owner", canWrite: true, runtimeCeiling: "approval-required", provider: "codex" } : { role: "viewer" }),
+  };
+  const context = (): PinnedAccountContext => {
+    const pinned = { loginId, workspaceId, viewGeneration: generation };
+    return { ...pinned, userId: "owner", isCurrent: () =>
+      pinned.loginId === loginId && pinned.workspaceId === workspaceId && pinned.viewGeneration === generation };
+  };
+  const frame = { url: root + "/index.html" };
+  const window = { mainFrame: frame, send() {} };
+  const sender = { sender: window, senderFrame: frame };
+  const events: StockSocketEvent[] = [];
+  const listeners = new Set<(_event: unknown, data: unknown) => void>();
+  const replies: unknown[] = [];
+  let revoked: (() => void) | undefined;
+  let now = Date.now();
+  const bridge = new StockEngineBridge({
+    getWindow: () => window, getContext: context, getLease: () => lease, origins: new Set([root]),
+    ...(dispatchCommand ? { dispatchCommand } : {}),
+    resolveBinding: async (_pinned, thread) => scope?.threadId === thread ? scope : null,
+    watchBinding: async (_scope, signal, revoke) => {
+      revoked = revoke;
+      signal.addEventListener("abort", () => { if (revoked === revoke) revoked = undefined; }, { once: true });
+    },
+    send: (_window, event) => {
+      events.push(event);
+      for (const listener of listeners) listener({}, event);
+    },
+    now: () => now,
+  });
+  t.after(() => bridge.clear());
+  const ipc = createStockPreloadApi({
+    invoke: async (channel, payload) => {
+      const pair = Object.entries(DESKTOP_STOCK_CHANNELS).find(([, name]) => name === channel);
+      assert(pair);
+      const reply = await bridge.invoke(pair[0] as keyof typeof DESKTOP_STOCK_CHANNELS, sender, payload);
+      replies.push(reply);
+      return reply;
+    },
+    on: (channel, listener) => { assert.equal(channel, DESKTOP_STOCK_EVENT); listeners.add(listener); },
+    removeListener: (_channel, listener) => { listeners.delete(listener); },
+  });
+  const register = async () => {
+    const result = await ipc.register({ threadId: "thread-a", seatId: "seat-a" }) as {
+      ok: boolean; data: { reference: string; environmentId: string };
+    };
+    assert.equal(result.ok, true);
+    return result.data;
+  };
+  const http = (reference: string, path: string, extra: Record<string, unknown> = {}) =>
+    ipc.http({ reference, id: "request", segments: path.slice(1).split("/"), method: "GET", ...extra }) as Promise<{
+      ok: boolean; data: { status: number; headers: [string, string][]; body: string };
+    }>;
+  const event = async (predicate: (event: StockSocketEvent) => boolean, start = 0): Promise<StockSocketEvent> => {
+    const queued = events.slice(start).find(predicate);
+    if (queued) return queued;
+    const ready = deferred<StockSocketEvent>();
+    const remove = ipc.onEvent((value) => {
+      const event = value as StockSocketEvent;
+      if (predicate(event)) { remove(); ready.resolve(event); }
+    });
+    return ready.promise;
+  };
+  const open = async (reference: string) => {
+    assert.equal((await ipc.open({ reference, id: "socket", path: "ws", headers: [
+      ["Authorization", rendererToken], ["cookie", rendererCookie], ["Set-Cookie", rendererCookie],
+    ] }) as { ok: boolean }).ok, true);
+    await event((event) => event.kind === "open");
+  };
+  const send = (reference: string, id: number, tag: string, payload: unknown) =>
+    ipc.send({ reference, id: "socket", frame: JSON.stringify({ _tag: "Request", id: String(id), tag, payload,
+      headers: [["Authorization", rendererToken], ["Cookie", rendererCookie], ["Set-Cookie", rendererCookie]] }) });
+  const rpcReply = async (id: number) => {
+    const result = await event((event) => event.kind === "message" && JSON.parse(event.frame!).requestId === String(id));
+    return JSON.parse(result.frame!);
+  };
+  return { bridge, sender, frame, window, ipc, events, replies, register, http, open, send, rpcReply,
+    revoke: () => { scope = null; revoked?.(); },
+    restart: (replacement: StockEngineLease) => { lease = replacement; bridge.handleChange(); },
+    advance: (ms: number) => { now += ms; },
+    switchAccount: () => { loginId = "login-other"; generation++; bridge.handleChange(); },
+    switchWorkspace: () => { workspaceId = "workspace-b"; generation++; bridge.handleChange(); },
+    bumpGeneration: () => { generation++; bridge.handleChange(); },
+  };
+}
+
+test("unauthorized Desktop registrations cannot acquire an expired engine lease", async () => {
+  const frame = { url: root + "/index.html" };
+  const window = { mainFrame: frame, send() {} };
+  const context = { userId: "owner", loginId: "login", workspaceId: "workspace", viewGeneration: 1, isCurrent: () => true };
+  let acquisitions = 0;
+  const bridge = new StockEngineBridge({
+    getWindow: () => window, getContext: () => context, getLease: () => null, origins: new Set([root]),
+    acquireLease: async () => { acquisitions++; return null; }, send() {},
+    resolveBinding: async () => ({
+      ownerId: context.userId, workspaceId: context.workspaceId, seatId: "different-seat", threadId: "thread-a",
+      projectId: "project-a", engineId: "engine", deviceId: "device", deviceGeneration: 1,
+      bindingId: "binding", epoch: 1, role: "owner",
+    }),
+  });
+  const result = await bridge.invoke("register", { sender: window, senderFrame: frame }, { seatId: "seat-a", threadId: "thread-a" });
+  assert.equal(result.ok, false);
+  assert.equal(acquisitions, 0);
+});
+
+const noForeign = (data: unknown) => assert.doesNotMatch(JSON.stringify(data), /Workspace B|Seat C|Child thread|thread-b|thread-c|child-b|project-b|187/);
+const noSecrets = (data: unknown) => assert.doesNotMatch(JSON.stringify(data),
+  new RegExp([token, cookie, proofSecret, rendererToken, rendererCookie, "127\\.0\\.0\\.1", "engine-signed-grant"].join("|")));
+
+test("the IPC boundary filters shell, projection, search and bulk streams across workspaces, seats and children", { timeout: 12_000 }, async (t) => {
+  const host = await engine(t);
+  const ui = harness(t, host.lease);
+  const { reference } = await ui.register();
+  const session = await ui.http(reference, "/api/auth/session");
+  assert.equal(session.ok, true);
+  assert.deepEqual(JSON.parse(session.data.body).permissions, ["orchestration:read"]);
+  const shell = await ui.http(reference, "/api/orchestration/shell");
+  assert.equal(shell.ok, true);
+  const decodedShell = decodeUnknownSync(OrchestrationV2ShellHttpSnapshot)(JSON.parse(shell.data.body));
+  assert.deepEqual(decodedShell.threads.map((row: {id: string}) => row.id), ["thread-a"]);
+  noForeign(shell);
+  const detail = await ui.http(reference, "/api/orchestration/threads/thread-a/bounded", {
+    headers: [["Authorization", rendererToken], ["Cookie", rendererCookie], ["Set-Cookie", rendererCookie]],
+  });
+  assert.equal(detail.ok, true);
+  assert.equal(decodeUnknownSync(OrchestrationV2ThreadBoundedSnapshot)(JSON.parse(detail.data.body)).projection.thread.id, "thread-a");
+  assert.match(detail.data.body, /Scoped search text/);
+  noForeign(detail);
+  assert.deepEqual(detail.data.headers, [["content-type", "application/json"]]);
+  for (const thread of ["thread-b", "thread-c", "child-b"]) {
+    assert.equal((await ui.http(reference, `/api/orchestration/threads/${thread}/bounded`)).ok, false);
+  }
+  await ui.open(reference);
+  const denied = [
+    ["orchestration.searchThreads", { query: "private" }],
+    ["orchestration.searchThread", { threadId: "thread-b", query: "private" }],
+    ["orchestration.getThreadProjection", { threadId: "thread-c" }],
+    ["orchestration.subscribeThread", { threadId: "child-b" }],
+    ["orchestration.dispatchCommand", { threadId: "thread-a", type: "message.dispatch" }],
+    ["terminal.open", { threadId: "thread-a" }],
+    ["server.updateSettings", {}],
+    ["projects.searchContents", {}],
+    ["server.getHostResources", {}],
+    ["mcp.manage", {}],
+    ["unclassified.method", {}],
+    ["assets.createUrl", { resource: { _tag: "attachment", attachmentId: attachmentB } }],
+    ["assets.createUrl", { resource: { _tag: "attachment", attachmentId: attachmentC } }],
+  ] as const;
+  for (const [index, [method, input]] of denied.entries()) {
+    await ui.send(reference, index + 1, method, input);
+    assert.equal((await ui.rpcReply(index + 1)).exit._tag, "Failure", method);
+  }
+  assert.equal(host.requests.length, 0);
+  await ui.send(reference, 20, "orchestration.searchThread", { threadId: "thread-a", query: "private" });
+  assert.equal((await ui.rpcReply(20)).exit.value.totalMatches, 0);
+  await ui.send(reference, 21, "orchestration.searchThread", { threadId: "thread-a", query: "scoped search" });
+  assert.equal((await ui.rpcReply(21)).exit.value.totalMatches, 1);
+
+  await ui.send(reference, 22, "orchestration.subscribeShell", { afterSequence: 187 });
+  await host.send("22", [
+    { kind: "snapshot", snapshot },
+    { kind: "thread.updated", thread: threadRows[1] },
+    { kind: "thread.updated", thread: threadRows[0] },
+    { kind: "thread.updated", thread: threadRows[3] },
+    { kind: "unknown", snapshot },
+  ]);
+  const bulk = await ui.rpcReply(22);
+  assert.equal(bulk.values.length, 2);
+  assert.equal(decodeUnknownSync(OrchestrationV2ShellStreamItem)(bulk.values[1]).thread.id, "thread-a");
+  assert.equal(decodeUnknownSync(OrchestrationV2ShellStreamItem)(bulk.values[0]).snapshot.threads.length, 1);
+  noForeign(bulk);
+  await ui.send(reference, 23, "orchestration.subscribeThread", { threadId: "thread-a", afterSequence: 187 });
+  const domain = (threadId: string, payload: unknown, type = "message.updated") => ({
+    kind: "event", sequence: 187, event: { id: "event-id", threadId, type, payload, occurredAt: date },
+  });
+  await host.send("23", [
+    { kind: "snapshot", projection },
+    domain("thread-b", messages[1]), domain("thread-a", messages[2]), domain("child-b", messages[3]),
+    domain("thread-a", messages[0], "unknown.event"), domain("thread-a", messages[0]),
+  ]);
+  const stream = await ui.rpcReply(23);
+  assert.deepEqual(stream.values.map((entry: {kind: string}) => entry.kind), ["snapshot", "event"]);
+  for (const item of stream.values) decodeUnknownSync(OrchestrationV2ThreadStreamItem)(item);
+  noForeign(stream);
+  assert.deepEqual(host.requests.map((request) => [request.tag, request.payload, request.headers]), [
+    ["orchestration.subscribeShell", {}, []], ["orchestration.subscribeThread", { threadId: "thread-a" }, []],
+  ]);
+  assert(host.calls.every((call) => call.path.endsWith("/desktop-readiness") ?
+    !call.headers.authorization : call.headers.authorization === `Bearer ${token}`));
+  assert(host.calls.every((call) => !call.headers.cookie && !call.headers["set-cookie"]));
+  noSecrets([ui.replies, ui.events]);
+});
+
+test("broker revocation aborts an in-flight HTTP body, closes the bulk stream and invalidates history cursors", { timeout: 12_000 }, async (t) => {
+  const host = await engine(t);
+  const ui = harness(t, host.lease);
+  const { reference } = await ui.register();
+  const detail = await ui.http(reference, "/api/orchestration/threads/thread-a/bounded");
+  const cursor = JSON.parse(detail.data.body).historyCursor;
+  assert.notEqual(cursor, "private-cursor");
+  assert.equal((await ui.http(reference, "/api/orchestration/threads/thread-a/history", { query: [["cursor", cursor]] })).ok, true);
+  await ui.open(reference);
+  await ui.send(reference, 1, "orchestration.subscribeShell", {});
+  await host.send("1", [{ kind: "snapshot", snapshot }]);
+  assert.equal((await ui.rpcReply(1))._tag, "Chunk");
+  host.hold();
+  const pending = ui.http(reference, "/api/orchestration/threads/thread-a/bounded");
+  await host.pending.promise;
+  const before = ui.events.length;
+  ui.revoke();
+  await host.send("1", [{ kind: "thread.updated", thread: threadRows[0] }]);
+  assert.equal((await pending).ok, false);
+  await host.aborted.promise;
+  await host.socketClosed.promise;
+  assert.deepEqual(ui.events.slice(before).map((event) => event.kind), ["close", "reset"]);
+  assert.equal((await ui.http(reference, "/api/orchestration/threads/thread-a/history", { query: [["cursor", cursor]] })).ok, false);
+  assert.equal((await ui.ipc.register({ threadId: "thread-a", seatId: "seat-a" }) as {ok: boolean}).ok, false);
+  noSecrets([ui.replies, ui.events]);
+});
+
+test("concurrent requests reuse boot authority and recover at a new verified loopback port and generation", { timeout: 12_000 }, async (t) => {
+  const first = await engine(t);
+  const second = await engine(t, { generation: 2 });
+  const ui = harness(t, first.lease);
+  const old = await ui.register();
+  await ui.open(old.reference);
+  ui.restart(second.lease);
+  await first.socketClosed.promise;
+  assert.equal((await ui.http(old.reference, "/api/orchestration/shell")).ok, false);
+  const fresh = await ui.register();
+  assert.notEqual(fresh.reference, old.reference);
+  assert.equal(fresh.environmentId, old.environmentId);
+  const reads = await Promise.all([
+    ui.http(fresh.reference, "/api/orchestration/shell", { id: "first" }),
+    ui.http(fresh.reference, "/api/orchestration/shell", { id: "second" }),
+  ]);
+  assert(reads.every((result) => result.ok));
+  assert.equal(second.calls.filter((call) => call.path === "/api/orchestration/shell").length, 2);
+  assert([...first.calls, ...second.calls].every((call) => call.path !== "/oauth/token"));
+  noSecrets([ui.replies, ui.events]);
+});
+
+test("replaced or disconnected readiness listeners receive zero credentials", { timeout: 12_000 }, async (t) => {
+  for (const mode of [{ invalidProof: true }, { closeProof: true }]) {
+    const host = await engine(t, mode);
+    const ui = harness(t, host.lease);
+    const { reference } = await ui.register();
+    assert.equal((await ui.http(reference, "/api/orchestration/shell")).ok, false);
+    assert.equal((await ui.ipc.open({ reference, id: "socket", path: "ws" }) as { ok: boolean }).ok, false);
+    assert.equal(host.calls.length, 2);
+    assert(host.calls.every((call) => !call.headers.authorization && call.path.endsWith("/desktop-readiness")));
+    noSecrets(ui.replies);
+  }
+});
+
+test("same-origin attachment grants preserve ranges and are canceled, expired, and fenced by frame", { timeout: 12_000 }, async (t) => {
+  const host = await engine(t);
+  const ui = harness(t, host.lease);
+  const { reference } = await ui.register();
+  await ui.http(reference, "/api/orchestration/threads/thread-a/bounded");
+  await ui.open(reference);
+  await ui.send(reference, 1, "assets.createUrl", { resource: { _tag: "attachment", attachmentId: attachmentA } });
+  const grant = (await ui.rpcReply(1)).exit.value;
+  const url = root + grant.relativeUrl;
+  assert.match(url, /^app:\/\/commonswarm\/api\/assets\/scoped\/[0-9a-f-]+$/);
+  assert.equal(ui.bridge.allowsResourceRequest(url, ui.window, ui.frame), true);
+  assert.equal(ui.bridge.allowsResourceRequest(url, { mainFrame: ui.frame }, ui.frame), false);
+  assert.equal(ui.bridge.allowsResourceRequest(url, ui.window, { url: ui.frame.url }), false);
+  assert.equal(ui.bridge.allowsResourceRequest(url + "/../another", ui.window, ui.frame), false);
+  assert.equal(ui.bridge.allowsResourceRequest(url.replace("/scoped/", "/scoped/%2f"), ui.window, ui.frame), false);
+
+  const head = await ui.bridge.readResource(new Request(url, { method: "HEAD" }));
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("content-length"), "8");
+  assert.equal(await head.text(), "");
+  const full = await ui.bridge.readResource(new Request(url));
+  assert.equal(await full.text(), "abcdefgh");
+  assert.equal(full.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(full.headers.get("content-disposition"), "inline");
+  assert.equal(full.headers.get("set-cookie"), null);
+  assert.equal(full.headers.get("authorization"), null);
+  const partial = await ui.bridge.readResource(new Request(url, { headers: { range: "bytes=2-4" } }));
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get("content-range"), "bytes 2-4/8");
+  assert.equal(await partial.text(), "cde");
+  const bad = await ui.bridge.readResource(new Request(url, { headers: { range: "bytes=99-100" } }));
+  assert.equal(bad.status, 416);
+  assert.equal(bad.headers.get("content-range"), "bytes */8");
+  await bad.body?.cancel();
+  assert.equal((await ui.bridge.readResource(new Request(url, { method: "POST" }))).status, 404);
+  host.resourceMode("redirect");
+  assert.equal((await ui.bridge.readResource(new Request(url))).status, 404);
+  host.resourceMode("credential");
+  const leak = await ui.bridge.readResource(new Request(url));
+  await assert.rejects(leak.text(), /Scoped resource unavailable/);
+  host.resourceMode("stream");
+  const stream = await ui.bridge.readResource(new Request(url));
+  const reader = stream.body!.getReader();
+  assert.equal(Buffer.from((await reader.read()).value!).toString(), "abcdef");
+  await reader.cancel();
+  await host.streamCancelled.promise;
+  ui.advance(61_000);
+  assert.equal((await ui.bridge.readResource(new Request(url))).status, 404);
+  ui.switchWorkspace();
+  assert.equal(ui.bridge.allowsResourceRequest(url, ui.window, ui.frame), false);
+  noSecrets([ui.replies, ui.events, [...full.headers], [...partial.headers]]);
+});
+
+test("registration references reject wrong senders, navigation origins, and stale account, workspace or view generations", { timeout: 12_000 }, async (t) => {
+  const host = await engine(t);
+  const ui = harness(t, host.lease);
+  const { reference } = await ui.register();
+  const request = { reference, id: "request", method: "GET", segments: ["api", "orchestration", "shell"] };
+  for (const sender of [
+    { sender: { mainFrame: ui.frame }, senderFrame: ui.frame },
+    { sender: ui.window, senderFrame: { url: ui.frame.url } },
+  ]) {
+    assert.equal((await ui.bridge.invoke("http", sender, request)).ok, false);
+    assert.equal((await ui.bridge.invoke("register", sender, { threadId: "thread-a", seatId: "seat-a" })).ok, false);
+  }
+  ui.frame.url = "https://untrusted.invalid/index.html";
+  assert.equal((await ui.bridge.invoke("http", ui.sender, request)).ok, false);
+  ui.frame.url = root + "/index.html";
+  for (const change of [ui.bumpGeneration, ui.switchAccount, ui.switchWorkspace]) {
+    const current = await ui.register();
+    change();
+    assert.equal((await ui.bridge.invoke("http", ui.sender, { ...request, reference: current.reference })).ok, false);
+  }
+  assert.equal(host.calls.length, 0);
+});
+
+test("structured stock endpoints reject proxy headers, paths, unknown methods, and oversized queries before network", { timeout: 12_000 }, async (t) => {
+  const host = await engine(t);
+  const ui = harness(t, host.lease);
+  const { reference } = await ui.register();
+  for (const input of [
+    { headers: [["X-Forwarded-Host", "alternate.invalid"]] },
+    { headers: [["Upgrade", "websocket"]] },
+    { segments: ["api", "..", "orchestration", "shell"] },
+    { segments: ["api", "orchestration", "%2Fthreads", "thread-a"] },
+    { segments: ["https://other.invalid", "api"] },
+    { method: "CONNECT" },
+    { query: [["cursor", "a".repeat(1025)]] },
+    { body: "{}" },
+  ]) {
+    assert.equal((await ui.http(reference, "/api/orchestration/shell", input)).ok, false);
+  }
+  assert.equal(host.calls.length, 0);
+});
+
+test("scoped writes reach the broker with a clamped mode and lose their reply on revocation", async (t) => {
+  const host = await engine(t);
+  const entered = deferred<AbortSignal>();
+  const release = deferred();
+  const commands: Record<string, unknown>[] = [];
+  const ui = harness(t, host.lease, async (_scope, command, signal) => {
+    commands.push(command);
+    if (command.type === "message.dispatch") {
+      entered.resolve(signal);
+      await release.promise;
+    }
+    return { sequence: 1 };
+  });
+  const { reference } = await ui.register();
+  await ui.open(reference);
+  await ui.send(reference, 1, "orchestration.dispatchCommand", {
+    type: "thread.runtime-mode.set", commandId: "mode", threadId: "thread-b", runtimeMode: "full-access",
+  });
+  assert.equal((await ui.rpcReply(1)).exit._tag, "Failure");
+  await ui.send(reference, 2, "orchestration.dispatchCommand", {
+    type: "thread.runtime-mode.set", commandId: "mode", threadId: "thread-a", runtimeMode: "full-access",
+  });
+  assert.equal((await ui.rpcReply(2)).exit._tag, "Success");
+  assert.deepEqual(commands, [{
+    type: "thread.runtime-mode.set", commandId: "mode", threadId: "thread-a", runtimeMode: "approval-required",
+  }]);
+  const pending = ui.send(reference, 3, "orchestration.dispatchCommand", {
+    type: "message.dispatch", commandId: "send", threadId: "thread-a", messageId: "message-a",
+    text: "hello", attachments: [], dispatchMode: { type: "start_immediately" },
+  });
+  const signal = await entered.promise;
+  ui.revoke();
+  assert.equal(signal.aborted, true);
+  release.resolve();
+  await pending;
+  assert.equal(ui.events.some(event => event.frame && JSON.parse(event.frame).requestId === "3"), false);
+  assert.equal(host.requests.length, 0);
+});
+
+test("stock config and attachment uploads expose only scoped data and same-origin grants", async (t) => {
+  const host = await engine(t);
+  const ui = harness(t, host.lease, async () => ({ sequence: 1 }));
+  const { reference, environmentId } = await ui.register();
+  await ui.open(reference);
+  await ui.send(reference, 1, "subscribeServerConfig", {});
+  await host.send("1", [{ type: "snapshot", config: {
+    environment: { environmentId: "fixture-engine", platform: { os: "darwin", arch: "arm64" }, serverVersion: "1" },
+    providers: [
+      { driver: "claudeAgent", instanceId: "other-provider" },
+      { driver: "codex", instanceId: "allowed", enabled: true, installed: true, version: null, status: "ready",
+        checkedAt: date, auth: { status: "authenticated", email: cookie }, models: [] },
+    ],
+  } }]);
+  const config = decodeUnknownSync(ServerConfigStreamEvent)((await ui.rpcReply(1)).values[0]);
+  assert.equal(config.type, "snapshot");
+  if (config.type !== "snapshot") throw new Error("Expected a config snapshot.");
+  assert.equal(config.config.environment.environmentId, environmentId);
+  assert.deepEqual(config.config.providers.map(provider => provider.instanceId), ["allowed"]);
+  noSecrets(config);
+  await ui.send(reference, 2, "attachments.createUploadUrl", { type: "file", name: "note.txt", mimeType: "text/plain", sizeBytes: 4 });
+  const grant = (await ui.rpcReply(2)).exit.value;
+  noSecrets(grant);
+  const url = root + grant.relativeUrl;
+  const send = (body: string, contentType = "text/plain") =>
+    ui.bridge.uploadResource(new Request(url, { method: "POST", headers: { "content-type": contentType }, body }));
+  assert.equal(ui.bridge.allowsResourceRequest(url, ui.window, ui.frame), true);
+  assert.equal((await send("large")).status, 404);
+  assert.equal((await send("note", "text/html")).status, 404);
+  assert.equal((await send("note")).status, 204);
+  assert.equal(host.calls.find(call => call.path === "/api/attachments/upload/engine-signed-grant")?.body, "note");
+  assert.equal((await send("note")).status, 404);
+  ui.revoke();
+  assert.equal(ui.bridge.allowsResourceRequest(url, ui.window, ui.frame), false);
+});
+
+test("the stock renderer adapter uses preload for HTTP and RPC and keeps registration in memory", { timeout: 12_000 }, async (t) => {
+  const host = await engine(t);
+  const ui = harness(t, host.lease);
+  const renderer = { location: { protocol: "app:", host: "commonswarm" }, commonswarmStock: ui.ipc };
+  Object.defineProperty(globalThis, "window", { value: renderer, configurable: true });
+  t.after(() => { Reflect.deleteProperty(globalThis, "window"); });
+  t.mock.method(globalThis, "fetch", () => { throw new Error("ambient fetch was called"); });
+  t.mock.method(globalThis, "WebSocket", () => { throw new Error("ambient socket was constructed"); });
+
+  assert.equal((await (await stockFetch(root + "/api/auth/session")).json()).authenticated, false);
+  assert.equal(await selectStockSeat("seat-a", "thread-a"), true);
+  assert.match(readStockMarker() ?? "", /^commonswarm-host-managed:/);
+  const session = await stockFetch(root + "/api/auth/session", { headers: {
+    Authorization: `Bearer ${readStockMarker()}`, Cookie: rendererCookie,
+  } });
+  assert.equal((await session.json()).authenticated, true);
+  await assert.rejects(stockFetch(`http://127.0.0.1:${host.lease.port}/api/auth/session`), /unavailable/);
+  assert.throws(() => stockSocket(`ws://127.0.0.1:${host.lease.port}/ws`), /unavailable/);
+
+  const socket = stockSocket(readStockSocketUrl(readStockEnvironment()!), { headers: { Authorization: rendererToken } });
+  const opened = deferred();
+  socket.addEventListener("open", () => opened.resolve(), { once: true });
+  await opened.promise;
+  const returned = deferred<unknown>();
+  socket.addEventListener("message", (event) => returned.resolve(event.data), { once: true });
+  socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: "orchestration.getThreadProjection", payload: { threadId: "thread-a" } }));
+  const wire = JSON.parse(String(await returned.promise));
+  assert.equal(wire.exit.value.thread.id, "thread-a");
+  noForeign(wire);
+  noSecrets([wire, ui.replies, ui.events]);
+  ui.revoke();
+  assert.equal(readStockMarker(), null);
+  assert.equal(socket.readyState, 3);
+});
