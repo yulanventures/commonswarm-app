@@ -1,1 +1,1 @@
-export const terminalAvailable = false;
+export const terminalAvailable = true;

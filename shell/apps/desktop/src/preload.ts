@@ -168,6 +168,9 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
     name: string;
     provider: string;
     cwd?: string;
+    model?: string;
+    effort?: "low" | "medium" | "high" | "xhigh";
+    runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
   }): Promise<DesktopIpcResult<LaunchNativeLocalAgentResult>>;
   mcpListConnectors(input: {
     context: DesktopAuthoritativeClaim;

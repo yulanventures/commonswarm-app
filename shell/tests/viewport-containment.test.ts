@@ -99,6 +99,9 @@ test("mounted Chromium verifies browser update notice, rail menus, and tall dial
       DialogTitle,
       Input,
       KitProvider,
+      Popover,
+      PopoverPopup,
+      PopoverTrigger,
       TooltipProvider,
     } from ${JSON.stringify(join(SHELL_ROOT, "apps/web/src/kit/index.ts"))};
     import { WorkspaceRail } from ${JSON.stringify(join(SHELL_ROOT, "apps/web/src/shell/WorkspaceRail.tsx"))};
@@ -172,6 +175,35 @@ test("mounted Chromium verifies browser update notice, rail menus, and tall dial
                     <Button type="button" data-open-cmd="" onClick={() => setCmdOpen(true)}>
                       Open command
                     </Button>
+                  </div>
+                  <div
+                    style={{
+                      position: "fixed",
+                      right: 120,
+                      bottom: 28,
+                    }}
+                  >
+                    <Popover>
+                      <PopoverTrigger
+                        render={<Button type="button" data-open-docked-model-picker="" />}
+                      >
+                        6 Astra Medium
+                      </PopoverTrigger>
+                      <PopoverPopup
+                        side="top"
+                        align="end"
+                        collisionAvoidance={{ side: "shift", align: "shift" }}
+                        padding="none"
+                        data-docked-model-picker-popup=""
+                      >
+                        <div style={{ display: "flex", width: 552, height: 346 }}>
+                          <div style={{ width: 360, padding: 12 }}>Model list column</div>
+                          <div style={{ width: 192, padding: 12, borderLeft: "1px solid var(--cs-color-border)" }}>
+                            Reasoning Effort column
+                          </div>
+                        </div>
+                      </PopoverPopup>
+                    </Popover>
                   </div>
                 </main>
                 <BrowserUpdateNotice />
@@ -367,6 +399,34 @@ test("mounted Chromium verifies browser update notice, rail menus, and tall dial
   await page.setViewportSize({ width: 520, height: 420 });
   await page.waitForTimeout(80);
   assertInsideViewport("BrowserUpdateNotice (520x420)", await readBoxMetrics(page, '[data-slot="update-notice"]'));
+
+  // 8. Docked side="top" align="end" two-column model+effort popover must keep full width inside viewport at 1440x900 and 1280x800.
+  for (const vp of [
+    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
+  ]) {
+    await page.setViewportSize(vp);
+    await page.waitForTimeout(80);
+    await page.locator('[data-open-docked-model-picker=""]').click();
+    await page.waitForSelector('[data-docked-model-picker-popup=""]');
+    await page.waitForTimeout(120);
+    const box = await readBoxMetrics(page, '[data-docked-model-picker-popup=""]');
+    assertInsideViewport(`Docked model+effort popover (${vp.width}x${vp.height})`, box);
+    assert.ok(
+      box.right <= box.vw - 8,
+      `Docked model+effort popover (${vp.width}x${vp.height}) clipped near right edge: right=${box.right.toFixed(1)}, vw=${box.vw}`,
+    );
+    assert.ok(
+      box.left >= 8,
+      `Docked model+effort popover (${vp.width}x${vp.height}) clipped near left edge: left=${box.left.toFixed(1)}`,
+    );
+    assert.ok(
+      box.width >= 540,
+      `Docked model+effort popover (${vp.width}x${vp.height}) collapsed unexpectedly: width=${box.width.toFixed(1)}`,
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(80);
+  }
 
   assert.deepEqual(pageErrors, [], `unexpected browser page errors: ${pageErrors.join("; ")}`);
 });

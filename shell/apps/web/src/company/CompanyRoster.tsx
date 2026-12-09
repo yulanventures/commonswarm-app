@@ -1,5 +1,6 @@
 import { AgentsView, type AgentsViewProps } from "../agents/AgentsView.tsx";
 import { StageNotice } from "../shell/AuthScreen.tsx";
+import { useCompanyShellActions } from "./entry.tsx";
 import { useCompanyWorkspace } from "./workspace.tsx";
 
 type DirectoryActions = Omit<
@@ -18,6 +19,7 @@ type DirectoryActions = Omit<
 
 export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
   const { runtime, state } = useCompanyWorkspace();
+  const shellActions = useCompanyShellActions();
   const retry = () => void runtime.controller.retryFailedReads();
   if (!state.listsLoaded) return null;
   if (state.failedReads.includes("roster"))
@@ -36,6 +38,8 @@ export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
         state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null
       }
       onBeginRemoval={(id) => runtime.controller.beginAgentRemoval(id)}
+      onAddAgent={shellActions?.openNewAgent}
+      onOpenAgent={shellActions?.openDirectAgent}
       {...actions}
     />
   );

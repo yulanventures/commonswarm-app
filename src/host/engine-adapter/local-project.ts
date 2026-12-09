@@ -2,33 +2,55 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { EngineAdapter, type EngineTransport } from "./client.js";
 
-type EngineProject = { readonly id: string; readonly workspaceRoot: string; readonly archivedAt?: string | null };
+export type EngineProject = { readonly id: string; readonly workspaceRoot: string; readonly archivedAt?: string | null };
+export type EngineShellThread = {
+  readonly id: string;
+  readonly projectId: string;
+  readonly runtimeMode?: string;
+  readonly archivedAt?: string | null;
+  readonly deletedAt?: string | null;
+};
 
-export async function readLocalEngineProjects(transport: EngineTransport): Promise<readonly EngineProject[]> {
+export async function readLocalEngineShell(transport: EngineTransport): Promise<{
+  readonly projects: readonly EngineProject[];
+  readonly threads: readonly EngineShellThread[];
+}> {
   const adapter = new EngineAdapter({ transport });
   let unsubscribe: (() => void | Promise<void>) | undefined;
   let active = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await new Promise<readonly EngineProject[]>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("Timed out loading the host project list.")), 10_000);
-      void adapter.subscribeShell({
-        onItem(item) {
-          const view = item.snapshot as { projects?: EngineProject[] } | undefined;
-          if (Array.isArray(view?.projects)) resolve(view.projects);
-        },
-        onError: reject,
-        onEnd: () => reject(new Error("The project list closed before loading.")),
-      }).then(async (cancel) => {
-        if (active) unsubscribe = cancel;
-        else await cancel();
-      }).catch(reject);
-    });
+    return await new Promise<{ readonly projects: readonly EngineProject[]; readonly threads: readonly EngineShellThread[] }>(
+      (resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out loading the host project list.")), 10_000);
+        void adapter.subscribeShell({
+          onItem(item) {
+            if (item.resolvedRepositoryIdentityRoots !== undefined) return;
+            const view = item.snapshot as { projects?: EngineProject[]; threads?: EngineShellThread[] } | undefined;
+            if (Array.isArray(view?.projects)) {
+              resolve({
+                projects: view.projects,
+                threads: Array.isArray(view.threads) ? view.threads : [],
+              });
+            }
+          },
+          onError: reject,
+          onEnd: () => reject(new Error("The project list closed before loading.")),
+        }).then(async (cancel) => {
+          if (active) unsubscribe = cancel;
+          else await cancel();
+        }).catch(reject);
+      },
+    );
   } finally {
     active = false;
     clearTimeout(timer);
     await unsubscribe?.();
   }
+}
+
+export async function readLocalEngineProjects(transport: EngineTransport): Promise<readonly EngineProject[]> {
+  return (await readLocalEngineShell(transport)).projects;
 }
 
 export async function openLocalProject(transport: EngineTransport, root: string, assertCurrent: () => void): Promise<EngineProject> {

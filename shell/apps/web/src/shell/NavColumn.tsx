@@ -72,6 +72,7 @@ import {
 } from "../kit/index.ts";
 import type { ShellActions } from "./actions.ts";
 import { CreateChannelDialog } from "./CreateChannelDialog.tsx";
+import { SwarmMark } from "./swarm-mark.tsx";
 
 export interface NavColumnProps {
   /** Synchronous scope key (loginId, workspaceId, viewGeneration) fencing transient sidebar filter state. */
@@ -464,8 +465,8 @@ export function NavColumn(props: NavColumnProps) {
     <div data-slot="nav-column" className="flex min-w-0 flex-1 flex-col">
       {hideHeader ? null : (
         <header className="flex h-header shrink-0 items-center justify-between gap-2 border-hairline border-b pr-3 pl-4">
-          <h1 className="min-w-0 truncate font-semibold text-ink text-sm tracking-tight">{workspaceName}</h1>
-          <Button tone="quiet" size="xs" aria-label="Search" onClick={actions.openPalette} className="gap-1.5 px-1.5">
+          <h1 data-workspace-title="" className="min-w-0 truncate font-semibold text-ink text-sm tracking-tight">{workspaceName}</h1>
+          <Button tone="quiet" size="xs" aria-label="Search" onClick={actions.openPalette} className="shrink-0 gap-1.5 px-1.5">
             <SearchIcon />
             <Kbd>⌘K</Kbd>
           </Button>
@@ -729,16 +730,24 @@ export function NavColumn(props: NavColumnProps) {
         </NavList>
       </SidebarContent>
 
-      {reconnecting || offline || footerExtra ? (
-        <SidebarFooter className="border-hairline border-t px-3 py-2 empty:hidden">
+      <SidebarFooter className="min-h-12 flex-row items-center justify-between gap-2 border-hairline border-t px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            data-slot="sidebar-brand-mark"
+            title="CommonSwarm"
+            aria-label="CommonSwarm"
+            className="inline-flex shrink-0 items-center justify-center text-ink-muted/70"
+          >
+            <SwarmMark monochrome className="size-4" />
+          </span>
           {reconnecting || offline ? (
-            <StatusPill tone={offline ? "needs-you" : "idle"} role="status" className="self-start">
+            <StatusPill tone={offline ? "needs-you" : "idle"} role="status">
               {offline ? "Offline" : "Reconnecting"}
             </StatusPill>
           ) : null}
-          {footerExtra}
-        </SidebarFooter>
-      ) : null}
+        </div>
+        {footerExtra ? <div className="flex shrink-0 items-center">{footerExtra}</div> : null}
+      </SidebarFooter>
 
       <CreateChannelDialog open={creatingChannel} onOpenChange={setCreatingChannel} onCreate={actions.createChannel} />
     </div>

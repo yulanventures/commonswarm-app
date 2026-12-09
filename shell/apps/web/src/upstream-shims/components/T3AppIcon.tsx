@@ -1,4 +1,5 @@
-import { HexagonIcon } from "lucide-react";
+import { SwarmMark } from "../../shell/swarm-mark.tsx";
+
 export function T3AppIcon({ className }: { className?: string }) {
-  return <HexagonIcon aria-hidden="true" className={className} />;
+  return <SwarmMark aria-hidden="true" className={className} />;
 }

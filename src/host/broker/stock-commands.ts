@@ -16,11 +16,236 @@ const validAttachmentName = (value: unknown): value is string =>
   value !== ".." &&
   !/[/\\\x00-\x1f\x7f]/.test(value);
 
+const safeRelativePath = (value: unknown): value is string => {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return false;
+  if (/[\x00-\x1f\x7f\\]/.test(value) || value.startsWith("/") || /^[A-Za-z]:/.test(value)) return false;
+  return !value.split("/").some((segment) => segment === "..");
+};
+
+const safeString = (value: unknown, maxLength: number): value is string =>
+  typeof value === "string" && value.length <= maxLength && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value);
+
+const APPROVAL_DECISIONS = new Set(["accept", "acceptForSession", "acceptAlways", "decline", "cancel"]);
+
+export function sanitizeStockModelSelection(
+  raw: unknown,
+  allowedProviders?: readonly string[],
+): {
+  instanceId: string;
+  model: string;
+  options?: Array<{ id: string; value: string | boolean }>;
+} | null {
+  const input = record(raw);
+  if (!input) return null;
+  const instanceId = typeof input.instanceId === "string" ? input.instanceId : undefined;
+  const model = typeof input.model === "string" ? input.model.trim() : "";
+  if (!id(instanceId) || !model || model.length > 200 || /[\x00-\x1f\x7f]/.test(model)) return null;
+  if (allowedProviders && !allowedProviders.includes(instanceId)) return null;
+  let safeOptions: Array<{ id: string; value: string | boolean }> | undefined;
+  if (input.options !== undefined && input.options !== null) {
+    safeOptions = [];
+    if (Array.isArray(input.options)) {
+      if (input.options.length > 32) return null;
+      const seen = new Set<string>();
+      for (const entry of input.options) {
+        const option = record(entry);
+        if (!option || !id(option.id) || seen.has(option.id)) return null;
+        if (typeof option.value === "boolean") {
+          seen.add(option.id);
+          safeOptions.push({ id: option.id, value: option.value });
+        } else if (typeof option.value === "string" && option.value.trim().length > 0 &&
+            option.value.length <= 256 && !/[\x00-\x1f\x7f]/.test(option.value)) {
+          seen.add(option.id);
+          safeOptions.push({ id: option.id, value: option.value.trim() });
+        } else {
+          return null;
+        }
+      }
+    } else {
+      const optionMap = record(input.options);
+      if (!optionMap) return null;
+      const entries = Object.entries(optionMap);
+      if (entries.length > 32) return null;
+      for (const [key, value] of entries) {
+        if (!id(key) || key in Object.prototype) return null;
+        if (typeof value === "boolean") {
+          safeOptions.push({ id: key, value });
+        } else if (typeof value === "string" && value.trim().length > 0 &&
+            value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value)) {
+          safeOptions.push({ id: key, value: value.trim() });
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+  return {
+    instanceId,
+    model,
+    ...(safeOptions !== undefined ? { options: safeOptions } : {}),
+  };
+}
+
+function sanitizeAttachmentList(
+  raw: unknown,
+  hasAttachment: (attachment: string) => boolean,
+): Array<{ id: string; type: "image" | "file"; name: string; mimeType: string; sizeBytes: number }> | null {
+  if (!Array.isArray(raw) || raw.length > 12) return null;
+  const safeAttachments: Array<{
+    id: string; type: "image" | "file"; name: string; mimeType: string; sizeBytes: number;
+  }> = [];
+  for (const rawAttachment of raw) {
+    const attachment = record(rawAttachment);
+    if (!attachment || !id(attachment.id) || !hasAttachment(attachment.id) ||
+        (attachment.type !== "image" && attachment.type !== "file") ||
+        !validAttachmentName(attachment.name) ||
+        typeof attachment.mimeType !== "string" || attachment.mimeType.length > 100 ||
+        typeof attachment.sizeBytes !== "number" || !Number.isSafeInteger(attachment.sizeBytes) ||
+        attachment.sizeBytes < 1) return null;
+    safeAttachments.push({
+      id: attachment.id, type: attachment.type, name: attachment.name,
+      mimeType: attachment.mimeType, sizeBytes: attachment.sizeBytes,
+    });
+  }
+  return safeAttachments;
+}
+
+function sanitizeComposerContext(
+  raw: unknown,
+  threadId: string,
+  hasAttachment: (attachment: string) => boolean,
+): { version: 1; records: Array<Record<string, unknown>> } | null {
+  const ctx = record(raw);
+  if (!ctx || ctx.version !== 1 || ctx.guest !== undefined || !Array.isArray(ctx.records) || ctx.records.length > 200) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const records: Array<Record<string, unknown>> = [];
+  let serializedSize = 0;
+  for (const rawEntry of ctx.records) {
+    const entry = record(rawEntry);
+    if (!entry || entry.version !== 1 || typeof entry.contextId !== "string" ||
+        !/^[a-z0-9_-]{1,128}$/i.test(entry.contextId) || seen.has(entry.contextId) ||
+        !safeString(entry.label, 200)) return null;
+    seen.add(entry.contextId);
+    const base = { version: 1, contextId: entry.contextId, label: entry.label };
+    let clean: Record<string, unknown> | null = null;
+    switch (entry.kind) {
+      case "image":
+      case "file": {
+        if (!id(entry.attachmentId) || !hasAttachment(entry.attachmentId) ||
+            !validAttachmentName(entry.name) || typeof entry.mimeType !== "string" ||
+            entry.mimeType.length > 100 || typeof entry.sizeBytes !== "number" ||
+            !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes < 0) return null;
+        clean = {
+          ...base, kind: entry.kind, attachmentId: entry.attachmentId, name: entry.name,
+          mimeType: entry.mimeType, sizeBytes: entry.sizeBytes,
+        };
+        break;
+      }
+      case "mention": {
+        if (!safeRelativePath(entry.path)) return null;
+        clean = { ...base, kind: "mention", path: entry.path };
+        break;
+      }
+      case "skill": {
+        if (typeof entry.name !== "string" || !entry.name.trim() || entry.name.length > 255 ||
+            /[\x00-\x1f\x7f]/.test(entry.name)) return null;
+        clean = { ...base, kind: "skill", name: entry.name.trim() };
+        break;
+      }
+      case "terminal": {
+        if (!safeString(entry.terminalId, 255) || !entry.terminalId.trim() ||
+            !safeString(entry.terminalLabel, 255) || !entry.terminalLabel.trim() ||
+            typeof entry.lineStart !== "number" || !Number.isSafeInteger(entry.lineStart) || entry.lineStart < 0 ||
+            typeof entry.lineEnd !== "number" || !Number.isSafeInteger(entry.lineEnd) || entry.lineEnd < entry.lineStart ||
+            !safeString(entry.text, 64_000)) return null;
+        clean = {
+          ...base, kind: "terminal", terminalId: entry.terminalId.trim(),
+          terminalLabel: entry.terminalLabel.trim(), lineStart: entry.lineStart,
+          lineEnd: entry.lineEnd, text: entry.text,
+        };
+        break;
+      }
+      case "review-comment": {
+        if (!safeString(entry.sectionId, 255) || !entry.sectionId ||
+            !safeString(entry.sectionTitle, 2048) || !safeRelativePath(entry.filePath) ||
+            typeof entry.startIndex !== "number" || !Number.isSafeInteger(entry.startIndex) || entry.startIndex < 0 ||
+            typeof entry.endIndex !== "number" || !Number.isSafeInteger(entry.endIndex) || entry.endIndex < entry.startIndex ||
+            !safeString(entry.rangeLabel, 2048) || !safeString(entry.text, 16_000) ||
+            !safeString(entry.diff, 32_000)) return null;
+        clean = {
+          ...base, kind: "review-comment", sectionId: entry.sectionId, sectionTitle: entry.sectionTitle,
+          filePath: entry.filePath, startIndex: entry.startIndex, endIndex: entry.endIndex,
+          rangeLabel: entry.rangeLabel, text: entry.text, diff: entry.diff,
+          ...(safeString(entry.fenceLanguage, 64) ? { fenceLanguage: entry.fenceLanguage } : {}),
+        };
+        break;
+      }
+      case "response": {
+        const citation = record(entry.citation);
+        if (!id(entry.itemId) || !citation) return null;
+        if (citation.threadId !== undefined && citation.threadId !== threadId) return null;
+        const safeCitation: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(citation)) {
+          if (k in Object.prototype || k === "environmentId") continue;
+          if (k === "threadId") {
+            if (v !== threadId) return null;
+            safeCitation[k] = threadId;
+          } else if (typeof v === "string" && safeString(v, 2048)) {
+            safeCitation[k] = v;
+          } else if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) {
+            safeCitation[k] = v;
+          } else if (typeof v === "boolean" || v === null) {
+            safeCitation[k] = v;
+          }
+        }
+        clean = { ...base, kind: "response", itemId: entry.itemId, citation: safeCitation };
+        break;
+      }
+      default:
+        return null;
+    }
+    if (!clean) return null;
+    serializedSize += JSON.stringify(clean).length;
+    if (serializedSize > 1_000_000) return null;
+    records.push(clean);
+  }
+  return { version: 1, records };
+}
+
+function sanitizeAnswers(raw: unknown): Record<string, unknown> | null {
+  const input = record(raw);
+  if (!input) return null;
+  const entries = Object.entries(input);
+  if (entries.length > 64) return null;
+  const out: Record<string, unknown> = {};
+  let totalBytes = 0;
+  for (const [key, value] of entries) {
+    if (!key || key.length > 255 || key in Object.prototype || /[\x00-\x1f\x7f]/.test(key)) return null;
+    if (typeof value === "string" && safeString(value, 16_000)) {
+      out[key] = value;
+      totalBytes += value.length;
+    } else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+      out[key] = value;
+      totalBytes += 16;
+    } else if (Array.isArray(value) && value.length <= 64 && value.every((v) => typeof v === "string" && safeString(v, 4_000))) {
+      out[key] = [...value];
+      totalBytes += value.reduce((sum, item) => sum + item.length, 0);
+    } else {
+      return null;
+    }
+    if (totalBytes > 64_000) return null;
+  }
+  return out;
+}
+
 export function stockCommand(
   raw: unknown,
   threadId: string,
   ceiling: RuntimeMode,
   hasAttachment: (attachment: string) => boolean,
+  options?: { readonly allowedProviders?: readonly string[]; readonly allowAcceptAlways?: boolean },
 ): Record<string, unknown> | null {
   const input = record(raw);
   if (input?.threadId !== threadId || !id(input.commandId)) return null;
@@ -30,26 +255,28 @@ export function stockCommand(
     case "queued-run.edit": {
       if (typeof input.text !== "string" || input.text.length > 100_000) return null;
       const attachments = input.attachments;
-      if ((attachments !== undefined || input.type === "message.dispatch") &&
-          (!Array.isArray(attachments) || attachments.length > 12)) return null;
-      const safeAttachments = [];
-      for (const rawAttachment of (Array.isArray(attachments) ? attachments : [])) {
-        const attachment = record(rawAttachment);
-        if (!attachment || !id(attachment.id) || !hasAttachment(attachment.id) ||
-            (attachment.type !== "image" && attachment.type !== "file") ||
-            !validAttachmentName(attachment.name) ||
-            typeof attachment.mimeType !== "string" || attachment.mimeType.length > 100 ||
-            typeof attachment.sizeBytes !== "number" || !Number.isSafeInteger(attachment.sizeBytes) ||
-            attachment.sizeBytes < 1) return null;
-        safeAttachments.push({
-          id: attachment.id, type: attachment.type, name: attachment.name,
-          mimeType: attachment.mimeType, sizeBytes: attachment.sizeBytes,
-        });
+      let safeAttachments: Array<{
+        id: string; type: "image" | "file"; name: string; mimeType: string; sizeBytes: number;
+      }> = [];
+      if (attachments !== undefined || input.type === "message.dispatch") {
+        const parsed = sanitizeAttachmentList(attachments, hasAttachment);
+        if (!parsed) return null;
+        safeAttachments = parsed;
       }
+      const modelSelection = input.modelSelection !== undefined
+        ? sanitizeStockModelSelection(input.modelSelection, options?.allowedProviders)
+        : undefined;
+      if (input.modelSelection !== undefined && !modelSelection) return null;
+      const context = input.context !== undefined
+        ? sanitizeComposerContext(input.context, threadId, hasAttachment)
+        : undefined;
+      if (input.context !== undefined && !context) return null;
       if (input.type === "queued-run.edit") {
         return id(input.runId) ? {
           ...command, runId: input.runId, text: input.text,
           ...(attachments === undefined ? {} : { attachments: safeAttachments }),
+          ...(modelSelection ? { modelSelection } : {}),
+          ...(context ? { context } : {}),
         } : null;
       }
       const mode = record(input.dispatchMode);
@@ -59,13 +286,79 @@ export function stockCommand(
         : mode.type === "steer_active" && id(mode.targetRunId)
           ? { type: mode.type, targetRunId: mode.targetRunId } : null;
       const intent = mode.type === "steer_active" ? "steer" : input.deliveryIntent;
+      const titleSeed = typeof input.titleSeed === "string" && input.titleSeed.trim().length > 0 &&
+        input.titleSeed.length <= 255 ? input.titleSeed.trim() : undefined;
       return dispatchMode ? {
         ...command, messageId: input.messageId, text: input.text, attachments: safeAttachments, dispatchMode,
+        ...(modelSelection ? { modelSelection } : {}),
+        ...(context ? { context } : {}),
+        ...(titleSeed ? { titleSeed } : {}),
+        ...(input.freshContext === true ? { freshContext: true } : {}),
+        ...(id(input.manualContinuationOfRunId) ? { manualContinuationOfRunId: input.manualContinuationOfRunId } : {}),
         ...(intent === "auto" || intent === "steer" || intent === "restart" ? { deliveryIntent: intent } : {}),
         ...(input.explicitQueue === true && mode.type === "queue_after_active" ? { explicitQueue: true } : {}),
         createdBy: "user", creationSource: "web",
       } : null;
     }
+    case "thread.model-selection.set":
+    case "provider.switch": {
+      const modelSelection = sanitizeStockModelSelection(input.modelSelection, options?.allowedProviders);
+      return modelSelection ? { ...command, modelSelection } : null;
+    }
+    case "runtime-request.respond": {
+      if (!id(input.requestId)) return null;
+      let decision: string | undefined;
+      if (input.decision !== undefined) {
+        if (typeof input.decision !== "string" || !APPROVAL_DECISIONS.has(input.decision)) return null;
+        if (input.decision === "acceptAlways" && options?.allowAcceptAlways !== true) return null;
+        decision = input.decision;
+      }
+      let feedback: string | undefined;
+      if (input.feedback !== undefined) {
+        if (!safeString(input.feedback, 16_000)) return null;
+        feedback = input.feedback;
+      }
+      let answers: Record<string, unknown> | undefined;
+      if (input.answers !== undefined) {
+        const parsed = sanitizeAnswers(input.answers);
+        if (!parsed) return null;
+        answers = parsed;
+      }
+      let attachmentsByQuestionId: Record<string, ReturnType<typeof sanitizeAttachmentList>> | undefined;
+      if (input.attachmentsByQuestionId !== undefined) {
+        const rawMap = record(input.attachmentsByQuestionId);
+        if (!rawMap) return null;
+        const entries = Object.entries(rawMap);
+        if (entries.length > 32) return null;
+        attachmentsByQuestionId = {};
+        for (const [qId, list] of entries) {
+          if (!qId || qId.length > 255 || qId in Object.prototype) return null;
+          const parsed = sanitizeAttachmentList(list, hasAttachment);
+          if (!parsed) return null;
+          attachmentsByQuestionId[qId] = parsed;
+        }
+      }
+      if (decision === undefined && answers === undefined) return null;
+      return {
+        ...command,
+        requestId: input.requestId,
+        ...(decision !== undefined ? { decision } : {}),
+        ...(feedback !== undefined ? { feedback } : {}),
+        ...(answers !== undefined ? { answers } : {}),
+        ...(attachmentsByQuestionId !== undefined ? { attachmentsByQuestionId } : {}),
+      };
+    }
+    case "thread.user-input.dismiss":
+      return id(input.requestId) ? { ...command, requestId: input.requestId } : null;
+    case "checkpoint.rollback":
+      return id(input.scopeId) && id(input.checkpointId)
+        ? {
+            ...command,
+            scopeId: input.scopeId,
+            checkpointId: input.checkpointId,
+            ...(typeof input.restoreFiles === "boolean" ? { restoreFiles: input.restoreFiles } : {}),
+          }
+        : null;
     case "run.interrupt":
       return id(input.runId) ? { ...command, runId: input.runId, holdQueue: true } : null;
     case "thread.stop":

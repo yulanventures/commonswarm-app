@@ -13,6 +13,11 @@ import { buildSync } from "esbuild";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { cloudTarget } from "../../src/cloud/config.js";
+import { agentCredentialArtifact } from "../../src/cloud/agent-credential-input.js";
+import { newSessionBinding, writeSessionContext } from "../../src/cloud/session-context.js";
+import { CONNECT_PROFILE_FILES } from "../../src/cloud/connect-profile-files.js";
+import { writeSecureJsonFile } from "../../src/cloud/storage.js";
+import { provisionBridgeWakeSeat, wakeSeatDir } from "../../src/host/bridge/seat-provisioning.js";
 import { HostBroker } from "../../src/host/broker/broker.js";
 import { generateRelayTicketSigningKey, signRelayTicketJwt } from "../../src/host/broker/crypto.js";
 import { BrokerIpcServer } from "../../src/host/broker/ipc.js";
@@ -531,4 +536,656 @@ test("channel wake quarantines terminal 403 errors, backs off transient errors, 
   healthyAdmitted = false;
   await wake.refresh(true);
   assert.ok(!readFileSync(join(wakeDir, "wake-seats.json"), "utf8").includes(healthyBinding.binding_id));
+});
+
+test("channel wake recovers expired session.json before token renewal, halts terminal 401 session_expired loops, and preserves transient provisioning backoff", { timeout: 20_000 }, async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cs-wake-401-")));
+  const project = join(root, "project");
+  const wakeDir = join(root, "bridge");
+  const brokerDir = join(root, "broker");
+  for (const d of [project, wakeDir, brokerDir]) mkdirSync(d, { mode: 0o700 });
+  const owner = randomUUID();
+  const socket = join(root, "owner.sock");
+  const bridgeSocket = join(root, "bridge.sock");
+  const boot = randomBytes(32).toString("hex");
+  const bridgeAuth = randomBytes(32).toString("hex");
+
+  // Part 1: Expiring-but-still-valid token + expired session.json -> recovers session via acquire BEFORE renew_agent_token!
+  {
+    const binding: LocalBindingRecord = {
+      binding_id: randomUUID(),
+      binding_epoch: 1,
+      principal_id: randomUUID(),
+      workspace_id: randomUUID(),
+      engine_env_id: "local",
+      engine_project_id: "project",
+      engine_thread_id: "thr-recover",
+      provider: "codex",
+      inbound_policy: "workspace_untrusted",
+      channel_wake_only: true,
+      workspace_root: project,
+    };
+    const oldToken = "swm_agt_" + randomBytes(32).toString("base64url");
+    const newToken = "swm_agt_" + randomBytes(32).toString("base64url");
+    const runId = randomUUID();
+    const seatDir = wakeSeatDir(wakeDir, binding.binding_id, binding.binding_epoch);
+    mkdirSync(seatDir, { recursive: true, mode: 0o700 });
+    const credFile = join(seatDir, CONNECT_PROFILE_FILES.credential);
+    // Token expires in 30s (within renewal window so renewalDue === true, yet still unexpired!).
+    await writeSecureJsonFile(
+      credFile,
+      JSON.stringify(
+        agentCredentialArtifact({
+          principalId: binding.principal_id,
+          runId,
+          token: oldToken,
+          tokenId: randomUUID(),
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+        }),
+      ),
+    );
+    const target = cloudTarget("https://api.example.test", "anonymous");
+    const expiredSession = {
+      ...newSessionBinding({
+        target,
+        workspaceId: binding.workspace_id,
+        principalId: binding.principal_id,
+        provider: "codex",
+        mode: "interactive",
+        hostSessionId: binding.binding_id,
+        tokenFile: credFile,
+      }),
+      generation: 1,
+      enforcement: "enabled" as const,
+    };
+    await writeSessionContext(join(seatDir, "session.json"), expiredSession);
+
+    const sequence: string[] = [];
+    let activeSessionId: string | null = null;
+    const fetcher: typeof fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const headers = new Headers(init?.headers);
+      const presentedSessionId = headers.get("x-cswarm-session-id");
+      if (body.resource === "members") {
+        sequence.push("members");
+        return Response.json({
+          ok: true,
+          status: "accepted",
+          members: [],
+          agents: [],
+          identity: {
+            credential_valid: true,
+            workspace_id: binding.workspace_id,
+            principal_id: binding.principal_id,
+            owner_user_id: owner,
+          },
+        });
+      }
+      const cmd = body.command as Record<string, unknown>;
+      const kind = String(cmd?.kind ?? "");
+      sequence.push(kind);
+      if (kind === "renew_agent_session") {
+        return Response.json({ error: "session_expired" }, { status: 401 });
+      }
+      if (kind === "acquire_agent_session") {
+        activeSessionId = String(cmd.session_id);
+        return Response.json({ ok: true, status: "accepted", generation: 2 });
+      }
+      if (kind === "renew_agent_token") {
+        // Must arrive AFTER acquire_agent_session with the newly acquired session ID!
+        assert.ok(activeSessionId, "renew_agent_token must run after acquire_agent_session");
+        assert.equal(presentedSessionId, activeSessionId, "renew_agent_token must carry the recovered live session proof");
+        return Response.json({
+          ok: true,
+          status: "accepted",
+          principal_id: binding.principal_id,
+          run_id: runId,
+          token_id: randomUUID(),
+          agent_token: newToken,
+          issued_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      throw new Error(`Unexpected command: ${kind}`);
+    }) as typeof fetch;
+
+    const seat = await provisionBridgeWakeSeat({
+      target,
+      binding,
+      ownerId: owner,
+      deviceId: randomUUID(),
+      wakeStateDir: wakeDir,
+      ownerToken: async () => "owner-jwt",
+      mint: async () => {
+        throw new Error("should not re-mint existing credential");
+      },
+      fetcher,
+      assertCurrent: () => {},
+    });
+    assert.equal(seat.binding_id, binding.binding_id);
+    assert.deepEqual(sequence, ["members", "renew_agent_session", "acquire_agent_session", "renew_agent_token", "members"]);
+  }
+
+  // Part 1b: Mismatched live directory identity on expiring bearer must abort BEFORE any
+  // renew_agent_session, acquire_agent_session, enable_agent_management, renew_agent_token, or session.json write.
+  {
+    const binding: LocalBindingRecord = {
+      binding_id: randomUUID(),
+      binding_epoch: 1,
+      principal_id: randomUUID(),
+      workspace_id: randomUUID(),
+      engine_env_id: "local",
+      engine_project_id: "project",
+      engine_thread_id: "thr-mismatch",
+      provider: "codex",
+      inbound_policy: "workspace_untrusted",
+      channel_wake_only: true,
+      workspace_root: project,
+    };
+    const seatDir = wakeSeatDir(wakeDir, binding.binding_id, binding.binding_epoch);
+    mkdirSync(seatDir, { recursive: true, mode: 0o700 });
+    const credFile = join(seatDir, CONNECT_PROFILE_FILES.credential);
+    await writeSecureJsonFile(
+      credFile,
+      JSON.stringify(
+        agentCredentialArtifact({
+          principalId: binding.principal_id,
+          runId: randomUUID(),
+          token: "swm_agt_" + randomBytes(32).toString("base64url"),
+          tokenId: randomUUID(),
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+        }),
+      ),
+    );
+    const target = cloudTarget("https://api.example.test", "anonymous");
+    const sideEffects: string[] = [];
+    let ownerTokenCalls = 0;
+    const fetcher: typeof fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (body.resource === "members") {
+        // Mismatched live owner_user_id on directory identity despite matching local artifact principal_id.
+        return Response.json({
+          ok: true,
+          status: "accepted",
+          members: [],
+          agents: [],
+          identity: {
+            credential_valid: true,
+            workspace_id: binding.workspace_id,
+            principal_id: binding.principal_id,
+            owner_user_id: randomUUID(),
+          },
+        });
+      }
+      const cmd = body.command as Record<string, unknown>;
+      sideEffects.push(String(cmd?.kind ?? "unknown"));
+      return Response.json({ ok: true, status: "accepted", generation: 1 });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        provisionBridgeWakeSeat({
+          target,
+          binding,
+          ownerId: owner,
+          deviceId: randomUUID(),
+          wakeStateDir: wakeDir,
+          ownerToken: async () => {
+            ownerTokenCalls += 1;
+            return "owner-jwt";
+          },
+          mint: async () => {
+            throw new Error("should not re-mint existing credential");
+          },
+          fetcher,
+          assertCurrent: () => {},
+        }),
+      /could not verify the seat identity/i,
+    );
+    assert.deepEqual(sideEffects, [], "mismatched live directory identity must make zero renew/acquire/enable/token calls");
+    assert.equal(ownerTokenCalls, 0, "mismatched live directory identity must never request ownerToken");
+    assert.throws(() => readFileSync(join(seatDir, "session.json"), "utf8"), { code: "ENOENT" }, "session.json must not be written on identity mismatch");
+  }
+
+  // Part 2 & 3: DesktopChannelWake quarantines terminal 401 session_expired on expired token +
+  // preserves exponential backoff when provisionBridgeWakeSeat hits a transient 503 after inspect succeeds.
+  const expiredBinding: LocalBindingRecord = {
+    binding_id: randomUUID(),
+    binding_epoch: 1,
+    principal_id: randomUUID(),
+    workspace_id: randomUUID(),
+    engine_env_id: "local",
+    engine_project_id: "project",
+    engine_thread_id: "thr-expired-401",
+    provider: "codex",
+    inbound_policy: "workspace_untrusted",
+    channel_wake_only: true,
+    workspace_root: project,
+  };
+  const transientProvisionBinding: LocalBindingRecord = {
+    binding_id: randomUUID(),
+    binding_epoch: 1,
+    principal_id: randomUUID(),
+    workspace_id: randomUUID(),
+    engine_env_id: "local",
+    engine_project_id: "project",
+    engine_thread_id: "thr-transient-provision",
+    provider: "codex",
+    inbound_policy: "workspace_untrusted",
+    channel_wake_only: true,
+    workspace_root: project,
+  };
+
+  let renew401Calls = 0;
+  let transientProvisionCalls = 0;
+  const cloud = createServer(async (req, res) => {
+    const send = (status: number, body: unknown) =>
+      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw) as Record<string, unknown>;
+    const cmd = (body.command ?? {}) as Record<string, unknown>;
+    if (cmd.kind === "renew_agent_token") {
+      renew401Calls += 1;
+      send(401, { error: "session_expired" });
+      return;
+    }
+    if (body.resource === "members") {
+      transientProvisionCalls += 1;
+      send(503, { error: "service_unavailable" });
+      return;
+    }
+    send(200, { ok: true, status: "accepted", generation: 1 });
+  });
+  cloud.listen(0, "127.0.0.1");
+  await once(cloud, "listening");
+  t.after(() => { cloud.closeAllConnections(); cloud.close(); });
+  const cloudUrl = "http://127.0.0.1:" + (cloud.address() as { port: number }).port;
+  const target = cloudTarget(cloudUrl, "anonymous");
+
+  // Pre-seed expiredBinding with an already-expired token + expired session.json so renew_agent_token gets 401 session_expired.
+  {
+    const seatDir = wakeSeatDir(wakeDir, expiredBinding.binding_id, expiredBinding.binding_epoch);
+    mkdirSync(seatDir, { recursive: true, mode: 0o700 });
+    const credFile = join(seatDir, CONNECT_PROFILE_FILES.credential);
+    await writeSecureJsonFile(
+      credFile,
+      JSON.stringify(
+        agentCredentialArtifact({
+          principalId: expiredBinding.principal_id,
+          runId: randomUUID(),
+          token: "swm_agt_" + randomBytes(32).toString("base64url"),
+          tokenId: randomUUID(),
+          expiresAt: new Date(Date.now() - 60_000).toISOString(),
+        }),
+      ),
+    );
+    await writeSessionContext(join(seatDir, "session.json"), {
+      ...newSessionBinding({
+        target,
+        workspaceId: expiredBinding.workspace_id,
+        principalId: expiredBinding.principal_id,
+        provider: "codex",
+        mode: "interactive",
+        hostSessionId: expiredBinding.binding_id,
+        tokenFile: credFile,
+      }),
+      generation: 1,
+      enforcement: "enabled",
+    });
+  }
+
+  // Pre-seed transientProvisionBinding with a fresh token so provision reaches members read and hits 503.
+  {
+    const seatDir = wakeSeatDir(wakeDir, transientProvisionBinding.binding_id, transientProvisionBinding.binding_epoch);
+    mkdirSync(seatDir, { recursive: true, mode: 0o700 });
+    const credFile = join(seatDir, CONNECT_PROFILE_FILES.credential);
+    await writeSecureJsonFile(
+      credFile,
+      JSON.stringify(
+        agentCredentialArtifact({
+          principalId: transientProvisionBinding.principal_id,
+          runId: randomUUID(),
+          token: "swm_agt_" + randomBytes(32).toString("base64url"),
+          tokenId: randomUUID(),
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        }),
+      ),
+    );
+  }
+
+  const signing = generateRelayTicketSigningKey();
+  const broker = new HostBroker({
+    stateDir: brokerDir,
+    ownerUserId: owner,
+    embeddedWorkspace: project,
+    verifiedCodexChannelWake: true,
+    initialPolicy: { ...createDefaultHostPolicy(), allowed_workspace_roots: [project] },
+    relayTicketVerifyJwks: { keys: [signing.publicJwk] },
+    engineAdapter: new EngineAdapter({ transport: { async call<T>() { return { ok: true } as T; } } }),
+  });
+  const ipc = new BrokerIpcServer({
+    broker,
+    ownerSocketPath: socket,
+    bridgeSocketPath: bridgeSocket,
+    ownerAuthToken: boot,
+    bridgeAuthToken: bridgeAuth,
+  });
+  await ipc.start();
+  t.after(async () => { await ipc.close(); broker.close(); rmSync(root, { recursive: true, force: true }); });
+  for (const b of [expiredBinding, transientProvisionBinding]) await broker.addOrUpdateLocalBinding(b);
+  const ticketNow = Math.floor(Date.now() / 1000);
+  await broker.acceptProducerTicket(
+    signRelayTicketJwt(
+      {
+        iss: "commonswarm-edge",
+        aud: "commonswarm-host-relay",
+        role: "producer",
+        jti: randomUUID(),
+        owner_scope: "device",
+        owner_user_id: owner,
+        device_id: broker.identity.deviceId,
+        device_generation: 1,
+        control_key_epoch: 1,
+        active_control_key_ids: [],
+        iat: ticketNow,
+        exp: ticketNow + 60,
+        bindings: [expiredBinding, transientProvisionBinding].map((b) => ({
+          binding_id: b.binding_id,
+          binding_epoch: b.binding_epoch,
+          workspace_id: b.workspace_id,
+          principal_id: b.principal_id,
+          engine_thread_id_sha256: computeLocalBindingThreadSha256(b)!,
+        })),
+      },
+      signing,
+    ),
+  );
+
+  const readyReports: Array<{ binding_id: string; ready: boolean; problem?: string }> = [];
+  const origSetReady = broker.setChannelWakeReady.bind(broker);
+  broker.setChannelWakeReady = (params: Record<string, unknown>) => {
+    readyReports.push({
+      binding_id: String(params.binding_id),
+      ready: params.ready === true,
+      ...(typeof params.problem === "string" ? { problem: params.problem } : {}),
+    });
+    return origSetReady(params);
+  };
+
+  let nowMs = Date.now();
+  const host = {
+    getWakeStateDir: () => wakeDir,
+    getOwnerAuthToken: () => boot,
+    getVerifiedOwnerSocketPath: () => socket,
+    getStatus: () => ({ ownerUserId: owner, deviceId: broker.identity.deviceId, deviceGeneration: 1 }),
+    reloadWakeSeats: () => {},
+  } as unknown as EmbeddedHostSupervisor;
+  const accounts = {
+    getAccounts: () => [{ userId: owner, loginId: "local-login" }],
+    getActiveWorkspaceId: () => expiredBinding.workspace_id,
+    getViewGeneration: () => 1,
+    getValidAccessToken: async () => "owner-jwt",
+  } as unknown as ShellAccountManager;
+  let transientInspectCalls = 0;
+  const connection = {
+    async command(_pinned: unknown, request: { command: Record<string, unknown> }) {
+      assert.equal(request.command.kind, "reconcile_channel_wake_policy");
+      if (request.command.binding_id === transientProvisionBinding.binding_id && request.command.action === "inspect") {
+        transientInspectCalls += 1;
+      }
+      return { admitted: true, inbound_policy: "workspace_untrusted" };
+    },
+  } as unknown as ShellConnectionManager;
+
+  const wake = new DesktopChannelWake(host, accounts, connection, target, async () => true, {
+    nowMs: () => nowMs,
+    timerMs: 600_000,
+  });
+  t.after(() => wake.stop());
+
+  // Tick 1: expiredBinding hits 401 session_expired -> quarantined immediately; transientProvisionBinding backs off 30s.
+  await wake.refresh(false);
+  assert.equal(renew401Calls, 1);
+  assert.equal(transientInspectCalls, 1);
+  const provAfterTick1 = transientProvisionCalls;
+  assert.ok(provAfterTick1 >= 1);
+  assert.ok(
+    readyReports.some((r) => r.binding_id === expiredBinding.binding_id && r.ready === false && r.problem === "session_expired"),
+    "terminal 401 session_expired must report exact problem code",
+  );
+
+  // Tick 2 (+40s): expiredBinding stays quarantined (0 retries!); transientProvisionBinding retries (attempt 2 -> 60s backoff).
+  nowMs += 40_000;
+  await wake.refresh(false);
+  assert.equal(renew401Calls, 1, "terminal 401 session_expired must NEVER loop every 40s");
+  assert.equal(transientInspectCalls, 2);
+  const provAfterTick2 = transientProvisionCalls;
+  assert.ok(provAfterTick2 > provAfterTick1);
+
+  // Tick 3 (+40s after attempt 2): transientProvisionBinding must STILL be in 60s backoff (NOT reset to 30s by cloud inspect!).
+  nowMs += 40_000;
+  await wake.refresh(false);
+  assert.equal(renew401Calls, 1);
+  assert.equal(transientInspectCalls, 2, "transientBackoff must not reset after cloud inspect when provisioning fails");
+  assert.equal(transientProvisionCalls, provAfterTick2);
+
+  // Tick 4 (+25s more, total +65s after attempt 2): transientProvisionBinding retries (attempt 3 -> 120s backoff); expired stays halted.
+  nowMs += 25_000;
+  await wake.refresh(false);
+  assert.equal(renew401Calls, 1);
+  assert.equal(transientInspectCalls, 3);
+  assert.ok(transientProvisionCalls > provAfterTick2);
+
+  // Part 4: HTTP 401 unauthenticated from managed renew_agent_session AND acquire_agent_session
+  // (via real DesktopChannelWake -> provisionBridgeWakeSeat -> AgentSessionClient) preserves status/code,
+  // reports ready=false with problem="unauthenticated", and makes zero further calls across repeated reconciliations.
+  for (const failKind of ["renew_agent_session", "acquire_agent_session"] as const) {
+    const subRoot = realpathSync(mkdtempSync(join(tmpdir(), `cs-wake-unauth-${failKind}-`)));
+    const subProject = join(subRoot, "project");
+    const subWakeDir = join(subRoot, "bridge");
+    const subBrokerDir = join(subRoot, "broker");
+    for (const d of [subProject, subWakeDir, subBrokerDir]) mkdirSync(d, { mode: 0o700 });
+    const subSocket = join(subRoot, "owner.sock");
+    const subBridgeSocket = join(subRoot, "bridge.sock");
+    const subBoot = randomBytes(32).toString("hex");
+    const subBridgeAuth = randomBytes(32).toString("hex");
+
+    const binding: LocalBindingRecord = {
+      binding_id: randomUUID(),
+      binding_epoch: 1,
+      principal_id: randomUUID(),
+      workspace_id: randomUUID(),
+      engine_env_id: "local",
+      engine_project_id: "project",
+      engine_thread_id: `thr-unauth-${failKind}`,
+      provider: "codex",
+      inbound_policy: "workspace_untrusted",
+      channel_wake_only: true,
+      workspace_root: subProject,
+    };
+
+    let managedCalls = 0;
+    let membersCalls = 0;
+    const subCloud = createServer(async (req, res) => {
+      const send = (status: number, body: unknown) =>
+        res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw) as Record<string, unknown>;
+      if (body.resource === "members") {
+        membersCalls += 1;
+        send(200, {
+          ok: true,
+          status: "accepted",
+          members: [],
+          agents: [],
+          identity: {
+            credential_valid: true,
+            workspace_id: binding.workspace_id,
+            principal_id: binding.principal_id,
+            owner_user_id: owner,
+          },
+        });
+        return;
+      }
+      const cmd = (body.command ?? {}) as Record<string, unknown>;
+      const kind = String(cmd.kind ?? "");
+      if (kind === "renew_agent_session" || kind === "acquire_agent_session") {
+        managedCalls += 1;
+        if (kind === failKind) {
+          send(401, { error: "unauthenticated", message: "Bearer token rejected" });
+          return;
+        }
+        // When testing acquire_agent_session 401, fail renew with session_expired first so acquire runs.
+        send(401, { error: "session_expired" });
+        return;
+      }
+      send(200, { ok: true, status: "accepted", generation: 1 });
+    });
+    subCloud.listen(0, "127.0.0.1");
+    await once(subCloud, "listening");
+    t.after(() => { subCloud.closeAllConnections(); subCloud.close(); });
+    const subCloudUrl = "http://127.0.0.1:" + (subCloud.address() as { port: number }).port;
+    const subTarget = cloudTarget(subCloudUrl, "anonymous");
+
+    const seatDir = wakeSeatDir(subWakeDir, binding.binding_id, binding.binding_epoch);
+    mkdirSync(seatDir, { recursive: true, mode: 0o700 });
+    const credFile = join(seatDir, CONNECT_PROFILE_FILES.credential);
+    await writeSecureJsonFile(
+      credFile,
+      JSON.stringify(
+        agentCredentialArtifact({
+          principalId: binding.principal_id,
+          runId: randomUUID(),
+          token: "swm_agt_" + randomBytes(32).toString("base64url"),
+          tokenId: randomUUID(),
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        }),
+      ),
+    );
+    if (failKind === "renew_agent_session") {
+      await writeSessionContext(join(seatDir, "session.json"), {
+        ...newSessionBinding({
+          target: subTarget,
+          workspaceId: binding.workspace_id,
+          principalId: binding.principal_id,
+          provider: "codex",
+          mode: "interactive",
+          hostSessionId: binding.binding_id,
+          tokenFile: credFile,
+        }),
+        generation: 1,
+        enforcement: "enabled",
+      });
+    }
+
+    const subSigning = generateRelayTicketSigningKey();
+    const subBroker = new HostBroker({
+      stateDir: subBrokerDir,
+      ownerUserId: owner,
+      embeddedWorkspace: subProject,
+      verifiedCodexChannelWake: true,
+      initialPolicy: { ...createDefaultHostPolicy(), allowed_workspace_roots: [subProject] },
+      relayTicketVerifyJwks: { keys: [subSigning.publicJwk] },
+      engineAdapter: new EngineAdapter({ transport: { async call<T>() { return { ok: true } as T; } } }),
+    });
+    const subIpc = new BrokerIpcServer({
+      broker: subBroker,
+      ownerSocketPath: subSocket,
+      bridgeSocketPath: subBridgeSocket,
+      ownerAuthToken: subBoot,
+      bridgeAuthToken: subBridgeAuth,
+    });
+    await subIpc.start();
+    t.after(async () => { await subIpc.close(); subBroker.close(); rmSync(subRoot, { recursive: true, force: true }); });
+    await subBroker.addOrUpdateLocalBinding(binding);
+    const subNow = Math.floor(Date.now() / 1000);
+    await subBroker.acceptProducerTicket(
+      signRelayTicketJwt(
+        {
+          iss: "commonswarm-edge",
+          aud: "commonswarm-host-relay",
+          role: "producer",
+          jti: randomUUID(),
+          owner_scope: "device",
+          owner_user_id: owner,
+          device_id: subBroker.identity.deviceId,
+          device_generation: 1,
+          control_key_epoch: 1,
+          active_control_key_ids: [],
+          iat: subNow,
+          exp: subNow + 60,
+          bindings: [
+            {
+              binding_id: binding.binding_id,
+              binding_epoch: binding.binding_epoch,
+              workspace_id: binding.workspace_id,
+              principal_id: binding.principal_id,
+              engine_thread_id_sha256: computeLocalBindingThreadSha256(binding)!,
+            },
+          ],
+        },
+        subSigning,
+      ),
+    );
+
+    const subReadyReports: Array<{ binding_id: string; ready: boolean; problem?: string }> = [];
+    const origSubReady = subBroker.setChannelWakeReady.bind(subBroker);
+    subBroker.setChannelWakeReady = (params: Record<string, unknown>) => {
+      subReadyReports.push({
+        binding_id: String(params.binding_id),
+        ready: params.ready === true,
+        ...(typeof params.problem === "string" ? { problem: params.problem } : {}),
+      });
+      return origSubReady(params);
+    };
+
+    let subNowMs = Date.now();
+    let inspectCalls = 0;
+    const subHost = {
+      getWakeStateDir: () => subWakeDir,
+      getOwnerAuthToken: () => subBoot,
+      getVerifiedOwnerSocketPath: () => subSocket,
+      getStatus: () => ({ ownerUserId: owner, deviceId: subBroker.identity.deviceId, deviceGeneration: 1 }),
+      reloadWakeSeats: () => {},
+    } as unknown as EmbeddedHostSupervisor;
+    const subAccounts = {
+      getAccounts: () => [{ userId: owner, loginId: "local-login" }],
+      getActiveWorkspaceId: () => binding.workspace_id,
+      getViewGeneration: () => 1,
+      getValidAccessToken: async () => "owner-jwt",
+    } as unknown as ShellAccountManager;
+    const subConnection = {
+      async command(_pinned: unknown, request: { command: Record<string, unknown> }) {
+        assert.equal(request.command.kind, "reconcile_channel_wake_policy");
+        if (request.command.action === "inspect") inspectCalls += 1;
+        return { admitted: true, inbound_policy: "workspace_untrusted" };
+      },
+    } as unknown as ShellConnectionManager;
+
+    const subWake = new DesktopChannelWake(subHost, subAccounts, subConnection, subTarget, async () => true, {
+      nowMs: () => subNowMs,
+      timerMs: 600_000,
+    });
+    t.after(() => subWake.stop());
+
+    await subWake.refresh(false);
+    assert.equal(inspectCalls, 1, failKind);
+    assert.equal(membersCalls, 1, failKind);
+    assert.equal(managedCalls, 1, failKind);
+    assert.ok(
+      subReadyReports.some((r) => r.binding_id === binding.binding_id && r.ready === false && r.problem === "unauthenticated"),
+      `${failKind}: 401 unauthenticated must report ready=false with problem="unauthenticated"`,
+    );
+
+    // Repeated reconciliations (even well past max backoff and with force=true) must make ZERO further calls!
+    subNowMs += 600_000;
+    await subWake.refresh(false);
+    subNowMs += 600_000;
+    await subWake.refresh(true);
+    assert.equal(inspectCalls, 1, `${failKind}: quarantined 401 unauthenticated must not re-inspect`);
+    assert.equal(membersCalls, 1, `${failKind}: quarantined 401 unauthenticated must not re-read directory`);
+    assert.equal(managedCalls, 1, `${failKind}: quarantined 401 unauthenticated must not retry ${failKind}`);
+  }
 });

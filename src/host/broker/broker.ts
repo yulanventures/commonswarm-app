@@ -551,7 +551,7 @@ export interface HostBrokerOptions {
   readonly verifiedCodexChannelWake?: boolean;
   readonly verifiedUntrustedProviders?: ReadonlySet<string>;
   readonly nowMs?: () => number;
-  readonly onOutboundEvent?: (event: BrokerOutboundEvent) => void;
+  readonly onOutboundEvent?: (event: BrokerOutboundEvent) => boolean | void;
   /**
    * Live cloud grant status checker (wired to `relay-auth` `POST /host/grant-status`
    * using this host's Ed25519 identity signature). Required for any delegated lead
@@ -908,7 +908,7 @@ export class HostBroker {
   private readonly pendingInitialTurns = new Map<string, { host: OwnerThreadHost; project: OwnerThreadProject }>();
   private readonly verifiedUntrustedProviders: ReadonlySet<string>;
   private readonly nowMs: () => number;
-  private readonly outboundListeners = new Set<(event: BrokerOutboundEvent) => void>();
+  private readonly outboundListeners = new Set<(event: BrokerOutboundEvent) => boolean | void>();
   private readonly uploadReassembler = new ChunkReassembler({ maxTotalBytes: MAX_DM_IMAGE_BYTES });
   private readonly hostRedactor = new BindingSecretRedactor();
 
@@ -2405,21 +2405,21 @@ export class HostBroker {
     }
   }
 
-  onOutbound(listener: (event: BrokerOutboundEvent) => void): () => void {
+  onOutbound(listener: (event: BrokerOutboundEvent) => boolean | void): () => void {
     this.outboundListeners.add(listener);
     return () => {
       this.outboundListeners.delete(listener);
     };
   }
 
-  private emitOutbound(event: BrokerOutboundEvent): void {
+  private emitOutbound(event: BrokerOutboundEvent): boolean {
     if (event.lane === "owner" && this.relayE2eeV2Manager) {
       if (this.encryptAndEmitOwnerFrameForV2Sessions(event.frame)) {
         if (this.suppressPlaintextOwnerEventsWhenV2Active || this.requireRelayE2eeV2) {
-          return;
+          return true;
         }
       } else if (this.requireRelayE2eeV2) {
-        return;
+        return false;
       }
     }
     if (event.lane === "delegated_lead") {
@@ -2437,12 +2437,16 @@ export class HostBroker {
           const reason = this.getDelegatedSessionInvalidReason(session, expected);
           void this.fenceDelegatedSessions([session], reason);
         }
-        return;
+        return false;
       }
     }
+    let delivered = false;
     for (const listener of this.outboundListeners) {
-      listener(event);
+      if (listener(event) !== false) {
+        delivered = true;
+      }
     }
+    return delivered;
   }
 
   subscribeLocalProjectProviders(
@@ -2671,13 +2675,18 @@ export class HostBroker {
       if (!role) throw deny();
       return { ...this.stockBindingAccess(params, signal, false), role };
     };
-    const toScope = ({ binding, role }: ReturnType<typeof access>): StockBinding => ({
+    const toScope = ({ binding, workspaceRoot, allowedProviders, role }: ReturnType<typeof access>): StockBinding => ({
       ownerId: routing.owner_user_id, workspaceId: binding.workspace_id, deviceId: binding.device_id,
       deviceGeneration: binding.device_generation, bindingId: binding.binding_id, epoch: binding.binding_epoch,
       seatId: binding.principal_id, projectId: binding.engine_project_id, threadId,
       engineId: binding.engine_env_id, role, canWrite: binding.can_write && (role === "owner" || role === "admin"),
       runtimeCeiling: binding.runtime_ceiling === "full-access" ? "auto" : binding.runtime_ceiling,
-      provider: binding.provider, keyId: routing.client_key_id,
+      provider: binding.provider,
+      allowedProviders: [...allowedProviders],
+      workspaceRoot,
+      allowTerminal: binding.allow_terminal && (role === "owner" || role === "admin"),
+      allowAcceptAlways: binding.allow_accept_always,
+      keyId: routing.client_key_id,
     });
     const passive = new AbortController().signal;
     const admitted = access(passive);
@@ -2719,12 +2728,25 @@ export class HostBroker {
     return { tunnel, current, bindingId: scope.bindingId, bindingEpoch: scope.epoch, pending: new Set<string>() };
   }
 
+  async resolveStockBindingWithRefresh(threadId: string, access: "remote" | "local-owner" = "remote") {
+    const resolved = this.resolveCommittedLiveThreadBinding(threadId);
+    if (!resolved.binding || resolved.error_code) return null;
+    if (
+      this.requestProducerTicketRefresh &&
+      (!this.isProducerTicketFresh() || !this.currentTicketAuthorizedBindings.has(resolved.binding.binding_id))
+    ) {
+      await this.requestProducerTicketRefresh().catch(() => undefined);
+    }
+    return this.resolveStockBinding(threadId, access);
+  }
+
   resolveStockBinding(threadId: string, access: "remote" | "local-owner" = "remote") {
     const resolved = this.resolveCommittedLiveThreadBinding(threadId);
     if (!resolved.binding || resolved.error_code) return null;
     const { local } = this.assertDualAuthorizedBinding(resolved.binding.binding_id, resolved.binding.binding_epoch);
     if ((local.channel_wake_only && access !== "local-owner") ||
         !local.engine_project_id || !local.engine_env_id) return null;
+    const canWrite = !local.channel_wake_only && this.policy.allowed_providers.includes(local.provider);
     return {
       ...resolved.binding,
       owner_user_id: resolved.owner_user_id,
@@ -2732,8 +2754,12 @@ export class HostBroker {
       device_generation: resolved.device_generation,
       engine_project_id: local.engine_project_id,
       engine_env_id: local.engine_env_id,
+      workspace_root: local.workspace_root ?? undefined,
       provider: local.provider,
-      can_write: !local.channel_wake_only && this.policy.allowed_providers.includes(local.provider),
+      allowed_providers: [...this.policy.allowed_providers],
+      can_write: canWrite,
+      allow_terminal: access === "local-owner" ? canWrite : (canWrite && this.policy.allow_remote_terminal === true),
+      allow_accept_always: this.policy.allow_accept_always === true,
       runtime_ceiling: minRuntimeMode(this.ownerRuntimeCeiling(local), local.owner_launch_runtime_mode ?? "auto"),
     };
   }
@@ -2856,15 +2882,23 @@ export class HostBroker {
     }));
   }
 
-  dispatchStockCommand(params: Record<string, unknown>, signal: AbortSignal, verifyScope?: () => void) {
+  dispatchStockCommand(
+    params: Record<string, unknown>,
+    signal: AbortSignal,
+    verifyScope?: () => void,
+    access: "remote" | "local-owner" = "remote",
+  ) {
     return this.runSerializedBindingOp(async () => {
       const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
       const authorize = () => {
         verifyScope?.();
-        return this.stockBindingAccess(params, signal, true);
+        return this.stockBindingAccess(params, signal, true, access);
       };
       const admitted = authorize();
-      const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true);
+      const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true, {
+        allowedProviders: admitted.allowedProviders,
+        allowAcceptAlways: this.policy.allow_accept_always === true,
+      });
       if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
       const confirm = () => {
         const current = authorize();
@@ -2874,7 +2908,8 @@ export class HostBroker {
         return current;
       };
       const targets = [command.runId, command.beforeRunId, command.queuedRunId, command.targetRunId,
-        asRecord(command.dispatchMode)?.targetRunId].filter((id): id is string => typeof id === "string");
+        command.manualContinuationOfRunId, asRecord(command.dispatchMode)?.targetRunId]
+        .filter((id): id is string => typeof id === "string");
       const canRun = stockCommandCanRun(command);
       const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
         "orchestration.getThreadProjection", { threadId }, confirm,
@@ -2882,6 +2917,9 @@ export class HostBroker {
       confirm();
       const thread = asRecord(projection.thread);
       const runs = Array.isArray(projection.runs) ? projection.runs : [];
+      const runtimeRequests = Array.isArray(projection.runtimeRequests) ? projection.runtimeRequests : [];
+      const checkpoints = Array.isArray(projection.checkpoints) ? projection.checkpoints : [];
+      const checkpointScopes = Array.isArray(projection.checkpointScopes) ? projection.checkpointScopes : [];
       if (thread?.id !== threadId || thread.projectId !== admitted.binding.engine_project_id ||
           (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot) ||
           targets.some(
@@ -2890,7 +2928,28 @@ export class HostBroker {
               return run?.id === id && run.threadId === threadId;
             }),
           )) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
-      if (canRun && !admitted.allowedProviders.includes(String(thread.providerInstanceId))) {
+      if ((command.type === "runtime-request.respond" || command.type === "thread.user-input.dismiss") &&
+          !runtimeRequests.some((raw) => {
+            const req = asRecord(raw);
+            return Boolean(req && req.id === command.requestId && req.threadId === threadId);
+          })) {
+        throw new HostBrokerError("stock_command_unavailable", "Runtime request is unavailable.", 403);
+      }
+      if (command.type === "checkpoint.rollback" &&
+          (!checkpointScopes.some((raw) => {
+            const scope = asRecord(raw);
+            return Boolean(scope && scope.id === command.scopeId && scope.threadId === threadId);
+          }) || !checkpoints.some((raw) => {
+            const cp = asRecord(raw);
+            return Boolean(cp && cp.id === command.checkpointId && cp.scopeId === command.scopeId && cp.threadId === threadId);
+          }))) {
+        throw new HostBrokerError("stock_command_unavailable", "Checkpoint is unavailable.", 403);
+      }
+      const requestedModel = asRecord(command.modelSelection);
+      if (requestedModel && !admitted.allowedProviders.includes(String(requestedModel.instanceId))) {
+        throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
+      }
+      if (canRun && !requestedModel && !admitted.allowedProviders.includes(String(thread.providerInstanceId))) {
         throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
       }
       if (canRun && (!isRuntimeMode(thread.runtimeMode) ||
@@ -3844,6 +3903,25 @@ export class HostBroker {
       throw new HostBrokerError("invalid_binding", "Local binding record is missing required fields.", 400);
     }
     const normalized = validateLocalBindingRecord(binding);
+    const assertNativeOwnerLaunchCeiling = () => {
+      if (normalized.owner_launch_runtime_mode === undefined) return;
+      const seatMax = this.policy.seat_policies[normalized.principal_id]?.max_runtime_mode;
+      const effectiveCeiling = seatMax
+        ? minRuntimeMode(seatMax, this.policy.max_runtime_mode)
+        : this.policy.max_runtime_mode;
+      if (
+        minRuntimeMode(normalized.owner_launch_runtime_mode, effectiveCeiling) !==
+        normalized.owner_launch_runtime_mode
+      ) {
+        throw new HostBrokerError(
+          "runtime_mode_exceeds_policy",
+          `Binding owner_launch_runtime_mode "${normalized.owner_launch_runtime_mode}" exceeds current host policy ceiling "${effectiveCeiling}".`,
+          403,
+        );
+      }
+    };
+    assertNativeOwnerLaunchCeiling();
+
     const existing = this.localBindings.get(normalized.binding_id);
     const needsReset =
       !existing ||
@@ -3861,6 +3939,9 @@ export class HostBroker {
         this.clearThreadEphemeralState(normalized.binding_id, oldState);
       }
     }
+
+    // Re-check live policy ceiling after any awaited teardown immediately before persisting.
+    assertNativeOwnerLaunchCeiling();
 
     // Persist bindings.json FIRST before mutating any in-memory maps so a disk/permission write
     // failure NEVER publishes an unpersisted binding in memory, while preserving any quarantined
@@ -3880,6 +3961,13 @@ export class HostBroker {
       }
     }
     this.refreshStockBindingAuthority();
+    if (
+      this.requestProducerTicketRefresh &&
+      normalized.engine_thread_id &&
+      (!this.isProducerTicketFresh() || !this.currentTicketAuthorizedBindings.has(normalized.binding_id))
+    ) {
+      await this.requestProducerTicketRefresh().catch(() => undefined);
+    }
     return normalized;
   }
 
@@ -4235,8 +4323,11 @@ export class HostBroker {
         resolve();
       };
       const timeout = setTimeout(finish, 5_000);
+      timeout.unref?.();
       this.ticketRefreshWaiters.add(finish);
-      this.emitOutbound({ lane: "control", frame: { type: "refresh_producer_ticket" } });
+      if (!this.emitOutbound({ lane: "control", frame: { type: "refresh_producer_ticket" } })) {
+        finish();
+      }
     });
   }
 
@@ -10786,6 +10877,7 @@ export class HostBroker {
       this.relayE2eeV2Manager.closeAll("broker_shutdown");
     }
     this.localOwnerSubscribers.clear();
+    for (const finish of [...this.ticketRefreshWaiters]) finish();
     this.stopDelegatedRevalidationTimer();
     void this.terminateAllDelegatedSessions("broker_shutdown");
     this.replayStore.close();

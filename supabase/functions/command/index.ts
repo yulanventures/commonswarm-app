@@ -141,7 +141,10 @@ import {
   commandPreflight,
   withCommandCors,
 } from "./cors.ts";
-import { newestInteractiveAmrSeconds } from "./fresh-auth.ts";
+import {
+  newestInteractiveAmrSeconds,
+  newestPrimarySignInAmrSeconds,
+} from "./fresh-auth.ts";
 import {
   adminFailureRetryable, adminOAuthFailureResult, classifyCommandFailure,
   dbCode,
@@ -1716,6 +1719,12 @@ interface AuthContext {
   email: string | null;
   /** Newest interactive AMR timestamp from verified claims for this JWT. */
   interactiveAuthAtSeconds: number | null;
+  /**
+   * Newest primary sign-in AMR timestamp from verified claims for this JWT.
+   * Null for agent and hosted-seat credentials and for any human identity that
+   * did not arrive as a directly verified session token.
+   */
+  primarySignInAtSeconds: number | null;
 }
 
 interface JoinAuthContext {
@@ -1747,6 +1756,8 @@ interface VerifiedHuman {
   displayName: string;
   identityVerified: boolean;
   interactiveAuthAtSeconds: number | null;
+  /** Newest primary sign-in AMR timestamp; absent when the identity was not read from a session token here. */
+  primarySignInAtSeconds?: number | null;
   /** The GoTrue session the verified token names (its session_id claim), when it is a UUID. */
   sessionId: string | null;
 }
@@ -4554,6 +4565,7 @@ async function authenticateAgent(
     identityVerified: false,
     email: null,
     interactiveAuthAtSeconds: null,
+    primarySignInAtSeconds: null,
   };
 }
 
@@ -4600,6 +4612,7 @@ async function authenticateHumanUnchanged(
     identityVerified: verified.identityVerified,
     email: verified.email ?? row.email,
     interactiveAuthAtSeconds: verified.interactiveAuthAtSeconds,
+    primarySignInAtSeconds: verified.primarySignInAtSeconds ?? null,
   };
 }
 
@@ -4632,6 +4645,7 @@ async function authenticateHuman(
     identityVerified: verified.identityVerified,
     email: verified.email ?? rows[0].email,
     interactiveAuthAtSeconds: verified.interactiveAuthAtSeconds,
+    primarySignInAtSeconds: verified.primarySignInAtSeconds ?? null,
   };
 }
 
@@ -4671,6 +4685,7 @@ function hostedSeatAuth(seat: ResolvedHostedSeat): AuthContext {
     identityVerified: false,
     email: null,
     interactiveAuthAtSeconds: null,
+    primarySignInAtSeconds: null,
   };
 }
 
@@ -23052,6 +23067,7 @@ let verifiedHuman: VerifiedHuman | null = null;
       identityVerified: data.user.email_confirmed_at !== undefined &&
         data.user.email_confirmed_at !== null,
       interactiveAuthAtSeconds: newestInteractiveAmrSeconds(claimsData.claims),
+      primarySignInAtSeconds: newestPrimarySignInAmrSeconds(claimsData.claims),
       sessionId: typeof claimsData.claims.session_id === "string" && UUID_RE.test(claimsData.claims.session_id)
         ? claimsData.claims.session_id.toLowerCase() : null,
     };

@@ -24,6 +24,7 @@ import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from
 import { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
 import { setProjectProviderOverride } from "../../../../src/host/engine-adapter/project-provider-config.js";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -42,7 +43,7 @@ import type {
   McpConnectorView,
   McpToolGrantMode,
 } from "../../../packages/upstream-orchestration/src/index.ts";
-import { openLocalProject, readLocalEngineProjects } from "../../../../src/host/engine-adapter/local-project.js";
+import { openLocalProject, readLocalEngineProjects, readLocalEngineShell } from "../../../../src/host/engine-adapter/local-project.js";
 import { enableLocalProjectProvider } from "../../../../src/host/engine-adapter/local-provider-settings.js";
 import { readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
 import {
@@ -153,7 +154,7 @@ import {
   MAX_FIRST_AUTH_FRAME_BYTES,
 } from "../../../packages/session-client/src/types.ts";
 import { deriveHostIdentityFingerprints } from "../../../../src/host/cli/fingerprints.js";
-import { isRuntimeMode, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
+import { isRuntimeMode, minRuntimeMode, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
 import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
 import {
   callAuthenticatedOwnerSocket,
@@ -998,6 +999,11 @@ export class DesktopHost {
       engineId: binding.engine_env_id, projectId: binding.engine_project_id, threadId, role,
       runtimeCeiling: binding.runtime_ceiling === "full-access" ? "auto" : binding.runtime_ceiling,
       canWrite: binding.can_write && role !== "viewer" && Boolean(installationKey?.keyId),
+      allowTerminal: binding.allow_terminal === true && role !== "viewer" && Boolean(installationKey?.keyId),
+      allowAcceptAlways: binding.allow_accept_always === true,
+      ...(typeof binding.workspace_root === "string" && binding.workspace_root ? { workspaceRoot: binding.workspace_root } : {}),
+      ...(Array.isArray(binding.allowed_providers) && binding.allowed_providers.length
+        ? { allowedProviders: [...binding.allowed_providers] } : {}),
       ...(installationKey?.keyId ? { keyId: installationKey.keyId } : {}),
       provider: binding.provider,
     };
@@ -3035,9 +3041,37 @@ export class DesktopHost {
         case DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT: {
           const req = parseHostLaunchNativeAgentPayload(rawPayload);
           const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
-          if (!this.embeddedHost) {
+          const host = this.embeddedHost;
+          if (!host) {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Local host runtime is not configured.");
           }
+          const embeddedStatus = host.getStatus();
+          const defaultModelByProvider: Readonly<Record<string, string>> = {
+            codex: "gpt-6-astra",
+            claudeAgent: "claude-opus-5-5",
+            antigravity: "antigravity-default",
+            cursor: "auto",
+            muse: "default",
+            grok: "default",
+            fx: "default",
+            kiro: "default",
+            pi: "default",
+            opencode: "openai/gpt-5",
+          };
+          const canLaunchEngineThread =
+            embeddedStatus.mode === "embedded" &&
+            embeddedStatus.state === "running" &&
+            typeof host.withOwnerEngineTransport === "function";
+          const defaultEmbeddedWorkspace = canLaunchEngineThread
+            ? (() => {
+                try {
+                  return join(realpathSync(host.stateDir), "Workspace");
+                } catch {
+                  return undefined;
+                }
+              })()
+            : undefined;
+          const requestedCwd = req.cwd ?? defaultEmbeddedWorkspace;
           const result = await launchNativeLocalAgent({
             confirmAction: this.confirmLocalHostAction,
             ...(req.operationId ? { operationId: req.operationId } : {}),
@@ -3045,8 +3079,219 @@ export class DesktopHost {
             workspaceId: req.workspaceId,
             name: req.name,
             provider: req.provider,
-            ...(req.cwd ? { cwd: req.cwd } : {}),
-            embeddedHost: this.embeddedHost,
+            ...(requestedCwd ? { cwd: requestedCwd } : {}),
+            ...(req.model ? { model: req.model } : {}),
+            ...(req.effort ? { effort: req.effort } : {}),
+            ...(req.runtimeMode ? { runtimeMode: req.runtimeMode } : {}),
+            ...(canLaunchEngineThread
+              ? {
+                  launchEngineThread: async (input) => {
+                    const ownerAuth = host.getOwnerAuthToken();
+                    if (!ownerAuth) {
+                      throw new DesktopIpcSecurityError("local_host_unavailable", "Local host is unavailable.");
+                    }
+                    const hasEngineLeaseCheck = typeof host.getStockEngineLease === "function";
+                    const initialLease = hasEngineLeaseCheck ? host.getStockEngineLease() : null;
+                    if (hasEngineLeaseCheck && !initialLease) {
+                      throw new DesktopIpcSecurityError("local_host_unavailable", "Local engine is unavailable.");
+                    }
+                    const initialBoot = initialLease
+                      ? {
+                          generation: initialLease.generation,
+                          engineEnvironmentId: initialLease.engineEnvironmentId,
+                          port: initialLease.port,
+                        }
+                      : null;
+                    const canonicalState = realpathSync(host.stateDir);
+                    const embeddedWorkspace = join(canonicalState, "Workspace");
+                    const isEmbeddedWorkspace = realpathSync(input.cwd) === embeddedWorkspace;
+                    const folder = isEmbeddedWorkspace ? null : inspectDesktopProjectFolder(host.stateDir, input.cwd);
+                    const targetRoot = folder ? folder.root : embeddedWorkspace;
+                    const policyPath = resolveHostStatePaths(host.stateDir).policyPath;
+                    const assertLaunchAllowed = () => {
+                      assertPinnedContextCurrent(pinned, req.workspaceId);
+                      if (host.getOwnerAuthToken() !== ownerAuth) {
+                        throw new DesktopIpcSecurityError("local_host_unavailable", "Local host restarted. Try again.");
+                      }
+                      if (hasEngineLeaseCheck) {
+                        const liveLease = host.getStockEngineLease();
+                        if (
+                          !liveLease ||
+                          !initialBoot ||
+                          liveLease.generation !== initialBoot.generation ||
+                          liveLease.engineEnvironmentId !== initialBoot.engineEnvironmentId ||
+                          liveLease.port !== initialBoot.port
+                        ) {
+                          throw new DesktopIpcSecurityError("local_host_unavailable", "Local engine restarted. Try again.");
+                        }
+                      }
+                      const liveStatus = host.getStatus();
+                      if (
+                        liveStatus.mode !== "embedded" ||
+                        liveStatus.state !== "running" ||
+                        (liveStatus.ownerUserId ?? "").toLowerCase() !== pinned.userId.toLowerCase() ||
+                        (liveStatus.deviceId ?? "").toLowerCase() !== input.deviceId.toLowerCase() ||
+                        liveStatus.deviceGeneration !== input.deviceGeneration
+                      ) {
+                        throw new DesktopIpcSecurityError("local_host_unavailable", "Local host state changed. Try again.");
+                      }
+                      if (folder) {
+                        const current = inspectDesktopProjectFolder(host.stateDir, folder.root);
+                        if (current.root !== folder.root || current.dev !== folder.dev || current.ino !== folder.ino) {
+                          throw new DesktopIpcSecurityError("invalid_cwd", "The selected folder changed.");
+                        }
+                      } else if (realpathSync(embeddedWorkspace) !== embeddedWorkspace) {
+                        throw new DesktopIpcSecurityError("invalid_cwd", "The local workspace directory changed.");
+                      }
+                      const policy = validateHostPolicy(readPrivateBrokerJsonSync(policyPath));
+                      if (policy.allowed_workspace_roots.length > 0) {
+                        resolveAllowedWorkspacePath({ candidatePath: targetRoot, devicePolicy: policy });
+                      }
+                      if (!policy.allowed_providers.includes(input.provider)) {
+                        throw new DesktopIpcSecurityError("provider_not_allowed", "This provider is disabled by host policy.");
+                      }
+                      return policy;
+                    };
+                    assertLaunchAllowed();
+                    const launched = await host.withOwnerEngineTransport(
+                      ["orchestration:read", "orchestration:operate", "settings:write"],
+                      async (transport) => {
+                        assertLaunchAllowed();
+                        const project = await openLocalProject(transport, targetRoot, assertLaunchAllowed);
+                        if (!project?.id || project.workspaceRoot !== targetRoot) {
+                          throw new DesktopIpcSecurityError("local_host_unavailable", "Engine could not open the project folder.");
+                        }
+                        assertLaunchAllowed();
+                        if (folder) {
+                          rememberDesktopProjectFolder(
+                            host.stateDir,
+                            {
+                              ownerUserId: pinned.userId,
+                              deviceId: input.deviceId,
+                              deviceGeneration: input.deviceGeneration,
+                            },
+                            project.id,
+                            folder,
+                          );
+                        }
+                        // Crash-safe retry reconciliation: if a previous attempt committed this
+                        // pre-persisted threadId before losing the reply or crashing, verify its
+                        // authoritative engine runtimeMode against the live host policy ceiling
+                        // and reuse it instead of dispatching a second thread creation.
+                        if (input.existingThreadId && input.existingThreadId !== input.engineThreadId) {
+                          throw new DesktopIpcSecurityError(
+                            "local_host_unavailable",
+                            "Journaled engine thread identity does not match the launch record.",
+                          );
+                        }
+                        if (input.expectedProjectId && project.id !== input.expectedProjectId) {
+                          throw new DesktopIpcSecurityError(
+                            "local_host_unavailable",
+                            "Existing engine project identity does not match the launch record.",
+                          );
+                        }
+                        const shell = await readLocalEngineShell(transport);
+                        const existingThread = shell.threads.find((thread) => thread.id === input.engineThreadId);
+                        if (existingThread) {
+                          if (existingThread.projectId !== project.id || existingThread.deletedAt) {
+                            throw new DesktopIpcSecurityError(
+                              "local_host_unavailable",
+                              "Existing engine thread identity does not match the selected project.",
+                            );
+                          }
+                          const livePolicy = assertLaunchAllowed();
+                          if (
+                            typeof existingThread.runtimeMode !== "string" ||
+                            !isRuntimeMode(existingThread.runtimeMode)
+                          ) {
+                            throw new DesktopIpcSecurityError(
+                              "runtime_mode_unavailable",
+                              "Existing engine thread runtime mode is missing or invalid; refusing to bind.",
+                            );
+                          }
+                          const existingMode = existingThread.runtimeMode;
+                          if (minRuntimeMode(existingMode, livePolicy.max_runtime_mode) !== existingMode) {
+                            throw new DesktopIpcSecurityError(
+                              "runtime_mode_exceeds_policy",
+                              `Existing engine thread runs in "${existingMode}" mode, which exceeds the current host policy ceiling ("${livePolicy.max_runtime_mode}").`,
+                            );
+                          }
+                          return {
+                            projectId: project.id,
+                            threadId: existingThread.id,
+                            workspaceRoot: targetRoot,
+                            runtimeMode: existingMode,
+                          };
+                        }
+                        if (input.existingThreadId) {
+                          throw new DesktopIpcSecurityError(
+                            "local_host_unavailable",
+                            "Previously committed engine thread is no longer available; refusing duplicate launch.",
+                          );
+                        }
+                        await enableLocalProjectProvider(transport, project.id, input.provider, (workspaceRoot) => {
+                          if (workspaceRoot !== targetRoot) {
+                            throw new DesktopIpcSecurityError("invalid_cwd", "Engine project folder changed.");
+                          }
+                          assertLaunchAllowed();
+                        });
+                        assertLaunchAllowed();
+                        let resolvedModel = input.model;
+                        if (!resolvedModel) {
+                          const toRecord = (value: unknown): Record<string, unknown> | null =>
+                            value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+                          const cfg = await transport.call<Record<string, unknown>>("server.getConfig", {}).catch(() => null);
+                          const providers = Array.isArray(cfg?.providers) ? cfg.providers : [];
+                          const matched = toRecord(
+                            providers.find((p) => {
+                              const rec = toRecord(p);
+                              return rec?.instanceId === input.provider || rec?.driver === input.provider;
+                            }),
+                          );
+                          const models = Array.isArray(matched?.models) ? (matched.models as unknown[]) : [];
+                          const preferred = toRecord(models.find((m) => toRecord(m)?.isDefault === true) ?? models[0]);
+                          const preferredSlug = typeof preferred?.slug === "string" ? preferred.slug : "";
+                          resolvedModel = preferredSlug || defaultModelByProvider[input.provider] || "default";
+                        }
+                        const modelSelection = {
+                          instanceId: input.provider,
+                          model: resolvedModel,
+                          ...(input.effort ? { options: [{ id: "reasoningEffort", value: input.effort }] } : {}),
+                        };
+                        // Revalidate pinned account/workspace/boot/folder/provider and derive
+                        // runtimeMode from the live policy ceiling immediately before dispatch.
+                        const livePolicy = assertLaunchAllowed();
+                        const liveEffectiveMode = minRuntimeMode(input.runtimeMode ?? "auto", livePolicy.max_runtime_mode);
+                        const created = await transport.call<{ readonly threadId: string }>(
+                          "orchestration.launchThread",
+                          {
+                            commandId: input.engineLaunchCommandId,
+                            threadId: input.engineThreadId,
+                            projectId: project.id,
+                            title: input.name,
+                            modelSelection,
+                            runtimeMode: liveEffectiveMode,
+                            interactionMode: "default",
+                            workspaceStrategy: { type: "root" },
+                          },
+                        );
+                        assertLaunchAllowed();
+                        if (!created?.threadId || created.threadId !== input.engineThreadId) {
+                          throw new DesktopIpcSecurityError("local_host_unavailable", "Engine did not confirm the requested threadId.");
+                        }
+                        return {
+                          projectId: project.id,
+                          threadId: created.threadId,
+                          workspaceRoot: targetRoot,
+                          runtimeMode: liveEffectiveMode,
+                        };
+                      },
+                    );
+                    return launched;
+                  },
+                }
+              : {}),
+            embeddedHost: host,
             transport: {
               command: (input) => this.connection.command(pinned, input),
               read: (input) => this.connection.read(pinned, input),

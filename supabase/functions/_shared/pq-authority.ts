@@ -1110,6 +1110,11 @@ export async function verifyOwnerControlKeyPopV2Edge(params: {
   readonly expectedKeyId: string;
   readonly expectedPublicKeyP256: string;
   readonly expectedMlDsa65PublicKey: string;
+  /**
+   * When given, the signed `target_id` must equal this value exactly (no case folding, no
+   * trimming). Omitted, any non-empty target is accepted, which is the manual pairing behaviour.
+   */
+  readonly expectedTargetId?: string;
   readonly nowMs?: number;
   readonly pqDsaBackend?: PqDsa65Backend;
 }): Promise<
@@ -1160,6 +1165,11 @@ export async function verifyOwnerControlKeyPopV2Edge(params: {
     obj.ml_dsa_pk !== params.expectedMlDsa65PublicKey
   ) {
     return { ok: false, reason: "pq_enrollment_pop_binding_mismatch" };
+  }
+  if (params.expectedTargetId !== undefined) {
+    if (params.expectedTargetId.length === 0 || obj.target_id !== params.expectedTargetId) {
+      return { ok: false, reason: "pq_enrollment_pop_target_mismatch" };
+    }
   }
   const issuedAtMs = typeof obj.issued_at_ms === "string" ? normalizeU64(obj.issued_at_ms) : null;
   const expiresAtMs = typeof obj.expires_at_ms === "string" ? normalizeU64(obj.expires_at_ms) : null;

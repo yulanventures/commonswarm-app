@@ -2,7 +2,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import type { ShellAuthProvider } from "../../../../packages/contracts/src/index.ts";
 import { Button, TooltipProvider } from "../kit/index.ts";
 import { hasMacOSInset } from "./macos-inset.ts";
-import { GitHubMark, GoogleMark, SwarmTile } from "./marks.tsx";
+import { AppBrand, GitHubMark, GoogleMark } from "./marks.tsx";
 
 export interface AuthScreenProps {
   readonly updateControl?: ReactNode;
@@ -49,44 +49,28 @@ export function AuthScreen({
   return (
     <TooltipProvider>
       <div data-slot="auth-screen" className="flex h-svh min-h-0 bg-ground">
-        {macosInset ? (
-          <div className="hidden w-sidebar shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
-            <header
-              data-slot="desktop-sidebar-header"
-              className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-3"
-            >
-              <span className="truncate font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
-            </header>
-            <div className="flex min-h-0 flex-1">
-              <div className="flex w-rail shrink-0 flex-col items-center justify-between border-hairline border-r pt-2.5 pb-1">
-                <div aria-hidden="true">
-                  <SwarmTile />
-                </div>
-                {updateControl}
-              </div>
-              <div aria-hidden="true" className="flex min-w-0 flex-1 flex-col" />
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="hidden w-rail shrink-0 flex-col items-center justify-between border-hairline border-r bg-sidebar pt-2.5 pb-1 md:flex">
-              <div aria-hidden="true">
-                <SwarmTile />
-              </div>
+        <div className="hidden w-sidebar shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
+          <header
+            data-slot={macosInset ? "desktop-sidebar-header" : "sidebar-brand-header"}
+            className={
+              macosInset
+                ? "flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-2.5"
+                : "flex h-header shrink-0 items-center gap-2 border-hairline border-b px-3"
+            }
+          >
+            <AppBrand />
+          </header>
+          <div className="flex min-h-0 flex-1">
+            <div className="flex w-rail shrink-0 flex-col items-center justify-end border-hairline border-r pt-2.5 pb-1">
               {updateControl}
             </div>
-            <div aria-hidden="true" className="hidden w-nav shrink-0 flex-col border-hairline border-r bg-sidebar md:flex">
-              <div className="flex h-header items-center border-hairline border-b pl-4">
-                <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
-              </div>
-            </div>
-          </>
-        )}
+            <div aria-hidden="true" className="flex min-w-0 flex-1 flex-col" />
+          </div>
+        </div>
 
       <main className="flex min-w-0 flex-1 flex-col">
         <header data-slot="stage-header" className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header">
-          <SwarmTile className="size-7 rounded-row md:hidden [&>svg]:size-[18px]" />
-          <span className="font-semibold text-ink text-lg tracking-tight md:hidden">CommonSwarm</span>
+          <AppBrand className="md:hidden" />
         </header>
         <section aria-labelledby="sign-in-title" className="flex w-full flex-col gap-5 px-4 pt-6 md:max-w-[368px] md:px-pad-header">
           <h1 id="sign-in-title" className="font-semibold text-ink text-xl tracking-tighter">
@@ -163,8 +147,7 @@ export function SystemNotice({ message }: { readonly message: string }) {
         data-sidebar-collapsed={macosInset ? "true" : undefined}
         className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header"
       >
-        <SwarmTile className="size-7 rounded-row [&>svg]:size-[18px]" />
-        <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
+        <AppBrand />
       </header>
       <p role="alert" className="mx-4 mt-6 max-w-[520px] rounded-control border border-approval-border bg-needs-you-surface px-3 py-2.5 text-needs-you-ink text-row md:mx-pad-header">
         {message}

@@ -576,11 +576,21 @@ export function createFreshEnrollmentHostPolicy(): HostPolicy {
   };
 }
 
-/** Standalone worktrees are authorized only inside explicitly configured host roots. */
+/**
+ * Scopes requested for the broker's local engine session.
+ * Never requests access:write, providers:manage, settings:write, environment:maintain,
+ * filesystem:write, or relay:* scopes.
+ */
 export function brokerEngineScopes(policy: HostPolicy): EngineScope[] {
-  const scopes: EngineScope[] = ["orchestration:read", "orchestration:operate"];
-  if (policy.allowed_workspace_roots.length) scopes.push("source-control:write");
-  return scopes;
+  void policy;
+  return [
+    "orchestration:read",
+    "orchestration:operate",
+    "filesystem:read",
+    "source-control:write",
+    "terminal:read",
+    "terminal:operate",
+  ];
 }
 
 export function validateHostPolicy(raw: unknown): HostPolicy {

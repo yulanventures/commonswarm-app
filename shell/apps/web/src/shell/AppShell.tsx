@@ -13,7 +13,6 @@ import {
   AgentStatusInline,
   Avatar,
   Button,
-  Kbd,
   Sidebar,
   SidebarInset,
   SidebarProvider,
@@ -244,15 +243,25 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
           {macosInset ? (
             <header
               data-slot="desktop-sidebar-header"
-              className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-3"
+              className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-2.5"
             >
-              <SidebarTrigger className="shrink-0 text-ink-secondary" aria-label="Toggle sidebar" />
-              <h1 className="min-w-0 flex-1 truncate font-semibold text-ink text-sm tracking-tight">
+              <SidebarTrigger className="size-6 shrink-0 text-ink-secondary" aria-label="Toggle sidebar" />
+              <h1
+                data-workspace-title=""
+                className="min-w-0 flex-1 truncate font-semibold text-ink text-sm tracking-tight"
+              >
                 {workspace?.name ?? "CommonSwarm"}
               </h1>
-              <Button tone="quiet" size="xs" aria-label="Search" onClick={actions.openPalette} className="shrink-0 gap-1.5 px-1.5">
+              <Button
+                tone="quiet"
+                size="xs"
+                iconOnly
+                aria-label="Search"
+                title="Search (⌘K)"
+                onClick={actions.openPalette}
+                className="shrink-0"
+              >
                 <SearchIcon />
-                <Kbd>⌘K</Kbd>
               </Button>
             </header>
           ) : null}

@@ -1,15 +1,8 @@
 import type { ComponentProps } from "react";
 import { cn } from "../kit/index.ts";
+import { SwarmMark } from "./swarm-mark.tsx";
 
-/** CommonSwarm canonical junction-C mark matching commonswarm.com (`Wordmark.astro`). */
-export function SwarmMark({ className, ...props }: ComponentProps<"svg">) {
-  return (
-    <svg viewBox="0 0 32 32" fill="none" aria-hidden="true" className={cn("size-5", className)} {...props}>
-      <path d="M22.6 8.15a9.7 9.7 0 1 0 0 15.7" stroke="currentColor" strokeWidth="4.8" strokeLinecap="round" />
-      <rect x="18.35" y="11.4" width="9.2" height="9.2" rx="2.35" fill="var(--cs-color-accent)" />
-    </svg>
-  );
-}
+export { SwarmMark };
 
 /** The canonical mark on its dark tile with subtle hairline edge, sized for the workspace rail. */
 export function SwarmTile({ className }: { readonly className?: string }) {
@@ -22,6 +15,19 @@ export function SwarmTile({ className }: { readonly className?: string }) {
       )}
     >
       <SwarmMark className="size-[22px]" />
+    </span>
+  );
+}
+
+/** Top-left CommonSwarm brand lockup (compact obsidian tile + wordmark). */
+export function AppBrand({ className }: { readonly className?: string }) {
+  return (
+    <span
+      data-slot="app-brand"
+      className={cn("inline-flex min-w-0 items-center gap-2 select-none", className)}
+    >
+      <SwarmTile className="size-6 shrink-0 rounded-row [&>svg]:size-4" />
+      <span className="truncate font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
     </span>
   );
 }

@@ -363,10 +363,12 @@ export class BrokerIpcServer {
                   ? this.broker.hasFreshProducerTicket()
                   : this.broker.isBindingCloudAuthorized(event.frame.binding_id);
 
+      let deliveredToBridge = false;
       if (allowBridge) {
         for (const socket of this.bridgeSockets) {
           if (!socket.destroyed) {
             socket.write(encoded);
+            deliveredToBridge = true;
           }
         }
       }
@@ -401,6 +403,9 @@ export class BrokerIpcServer {
             socket.write(encoded);
           }
         }
+      }
+      if (event.lane === "control" && event.frame.type === "refresh_producer_ticket") {
+        return deliveredToBridge;
       }
     });
   }
@@ -935,7 +940,7 @@ export class BrokerIpcServer {
                 ? await this.broker.authorizeStockSettings(params, stop.signal)
                 : method === "dispatch_stock_schedule"
                   ? await this.broker.dispatchStockSchedule(params, stop.signal)
-                  : await this.broker.dispatchStockCommand(params, stop.signal);
+                  : await this.broker.dispatchStockCommand(params, stop.signal, undefined, "local-owner");
             } finally {
               socket.off("close", abort);
             }
@@ -945,7 +950,10 @@ export class BrokerIpcServer {
             if (!this.ownerAuthToken) {
               throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
             }
-            result = this.broker.resolveStockBinding(typeof params.thread_id === "string" ? params.thread_id : "", "local-owner");
+            result = await this.broker.resolveStockBindingWithRefresh(
+              typeof params.thread_id === "string" ? params.thread_id : "",
+              "local-owner",
+            );
             break;
           }
           case "resolve_live_thread_binding": {

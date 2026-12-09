@@ -4,12 +4,14 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { EnvironmentId, ThreadId } from "@stock/contracts";
 import {
   CompanyLayout,
+  CompanyShellActionsProvider,
   useCompanyAuthError,
   useCompanyContextScopeKey,
   useCompanyScopeKey,
   useCompanyWorkspace,
   useLocalSeatThreads,
   useStockRemoteDirectory,
+  type CompanyShellDialogActions,
   type LocalSeatThread,
 } from "#company";
 import type { AppSidebarLayout as StockLayout } from "~upstream/components/AppSidebarLayout";
@@ -25,6 +27,15 @@ import {
   type SidebarAgentRowDetail,
   type SidebarHostFilterOption,
 } from "../../../../../packages/runtime/src/index.ts";
+import { AddAgentDialog } from "../../agents/AddAgentDialog.tsx";
+import { LocalHostSetupDialog } from "../../agents/LocalHostSetupDialog.tsx";
+import { NewNativeAgentDialog } from "../../agents/NewNativeAgentDialog.tsx";
+import {
+  detectDesktopOnboardingBridge,
+  type DesktopLocalHostStatusSnapshot,
+  type LaunchNativeAgentResult,
+} from "../../agents/desktop-onboarding.ts";
+import { InvitePersonDialog } from "../../invitations/InvitePersonDialog.tsx";
 import { Button, NavRow, NavSection, StatusPill } from "../../kit/index.ts";
 import { AppShell } from "../../shell/AppShell.tsx";
 import type { ShellActions } from "../../shell/actions.ts";
@@ -80,7 +91,12 @@ function decodeThreadRoutePathname(pathname: string): {
 function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const { runtime, state } = useCompanyWorkspace();
   const setAuthError = useCompanyAuthError();
-  const seats = useLocalSeatThreads();
+  const [directoryRefreshVersion, setDirectoryRefreshVersion] = useState(0);
+  const [pendingLaunchedSeat, setPendingLaunchedSeat] = useState<{
+    readonly scopeKey: string;
+    readonly seat: LocalSeatThread;
+  } | null>(null);
+  const fetchedSeats = useLocalSeatThreads(directoryRefreshVersion);
   const navigate = useNavigate();
   const environmentId = useSyncExternalStore(subscribeStockEnvironment, readStockEnvironment);
   const threads = useBoundThreads(environmentId);
@@ -100,7 +116,87 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const showPage = pathname.startsWith("/company/") || isSettingsRoute || isUsageRoute || matchingThread;
   const draftScope = useCompanyScopeKey(remoteMatch?.id ?? environmentId);
   const contextScopeKey = useCompanyContextScopeKey();
-  const hostDirectory = useStockRemoteDirectory();
+  const hostDirectory = useStockRemoteDirectory(directoryRefreshVersion);
+  const desktopBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
+  const [localHostStatus, setLocalHostStatus] = useState<DesktopLocalHostStatusSnapshot | null>(null);
+
+  // Synchronously fence dialog states by (loginId, workspaceId, viewGeneration).
+  const [dialogState, setDialogState] = useState<{
+    readonly scopeKey: string;
+    readonly addAgentMode: "all" | "existing" | null;
+    readonly newNativeAgentOpen: boolean;
+    readonly localHostSetupOpen: boolean;
+    readonly openNewAgentAfterSetup: boolean;
+    readonly invitePersonOpen: boolean;
+  }>({
+    scopeKey: contextScopeKey,
+    addAgentMode: null,
+    newNativeAgentOpen: false,
+    localHostSetupOpen: false,
+    openNewAgentAfterSetup: false,
+    invitePersonOpen: false,
+  });
+  const activeDialogs = dialogState.scopeKey === contextScopeKey
+    ? dialogState
+    : {
+        scopeKey: contextScopeKey,
+        addAgentMode: null,
+        newNativeAgentOpen: false,
+        localHostSetupOpen: false,
+        openNewAgentAfterSetup: false,
+        invitePersonOpen: false,
+      };
+
+  const seats = useMemo<readonly LocalSeatThread[]>(() => {
+    if (!pendingLaunchedSeat || pendingLaunchedSeat.scopeKey !== contextScopeKey) {
+      return fetchedSeats;
+    }
+    const alreadyPresent = fetchedSeats.some(
+      (seat) =>
+        seat.seatId === pendingLaunchedSeat.seat.seatId &&
+        seat.threadId === pendingLaunchedSeat.seat.threadId,
+    );
+    return alreadyPresent ? fetchedSeats : [...fetchedSeats, pendingLaunchedSeat.seat];
+  }, [contextScopeKey, fetchedSeats, pendingLaunchedSeat]);
+
+  useEffect(() => {
+    if (!desktopBridge) {
+      setLocalHostStatus(null);
+      return;
+    }
+    const pinned = runtime.accounts.pinContext();
+    let active = true;
+    const context = pinned
+      ? { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration }
+      : undefined;
+    void desktopBridge
+      .getLocalHostStatus(context ? { context } : undefined)
+      .then((res) => {
+        if (active && res.ok) setLocalHostStatus(res.data);
+      })
+      .catch(() => {});
+    const unsubscribe = desktopBridge.onLocalHostStatusChanged((status) => {
+      if (active) setLocalHostStatus(status);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [desktopBridge, runtime, contextScopeKey]);
+
+  useEffect(() => {
+    if (
+      pendingLaunchedSeat &&
+      pendingLaunchedSeat.scopeKey === contextScopeKey &&
+      fetchedSeats.some(
+        (seat) =>
+          seat.seatId === pendingLaunchedSeat.seat.seatId &&
+          seat.threadId === pendingLaunchedSeat.seat.threadId,
+      )
+    ) {
+      setPendingLaunchedSeat(null);
+    }
+  }, [contextScopeKey, fetchedSeats, pendingLaunchedSeat]);
 
   useEffect(() => () => releaseStockSeat(), []);
   useEffect(() => {
@@ -123,26 +219,26 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     if (!showPage) void navigate({ to: "/company/channels", replace: true });
   }, [navigate, showPage]);
 
-  const clearStockSeatSelection = () => {
+  const clearStockSeatSelection = useCallback(() => {
     setSelection(undefined);
     setFailed(false);
     releaseStockSeat();
-  };
+  }, []);
 
-  const selectLocalSeat = (seat: LocalSeatThread | undefined) => {
+  const selectLocalSeat = useCallback((seat: LocalSeatThread | undefined) => {
     setSelection(seat);
     setFailed(false);
     releaseStockSeat();
     if (seat) void selectStockSeat(seat.seatId, seat.threadId).then((ok) => setFailed(!ok));
-  };
+  }, []);
 
-  const selectRemoteHost = (hostId: string, threadId: string) => {
+  const selectRemoteHost = useCallback((hostId: string, threadId: string) => {
     clearStockSeatSelection();
     void navigate({
       to: "/$environmentId/$threadId",
       params: { environmentId: EnvironmentId.make(hostId), threadId: ThreadId.make(threadId) },
     });
-  };
+  }, [clearStockSeatSelection, navigate]);
 
   const actions = useMemo<ShellActions>(() => ({
     selectWorkspace: (workspaceId: string) => {
@@ -210,23 +306,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       await runtime.controller.archiveWorkspace?.(workspaceId, expectedLoginId ? { expectedLoginId } : {});
     },
   }), [navigate, runtime, setAuthError, state.activeAccount?.loginId, state.activeWorkspaceId]);
-
-  const handleOpenDirectAgent = (principalId: string) => {
-    clearStockSeatSelection();
-    const existing = state.conversations.find((conversation) => conversation.peerAgentId === principalId);
-    if (existing) {
-      void runtime.controller.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
-      void navigate({ to: "/company/dms" });
-      return;
-    }
-    if (runtime.controller.openAgentDirectMessage) {
-      void runtime.controller.openAgentDirectMessage(principalId).then(() => {
-        void navigate({ to: "/company/dms" });
-      });
-      return;
-    }
-    void navigate({ to: "/company/dms" });
-  };
 
   const handleOpenDirectPerson = (userId: string) => {
     clearStockSeatSelection();
@@ -568,6 +647,156 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     </NavSection>
   ) : null;
 
+  const handleOpenDirectAgent = useCallback(
+    (principalId: string) => {
+      const key = principalId.toLowerCase();
+      const localSeat = localSeatByPrincipalId.get(key);
+      if (localSeat) {
+        selectLocalSeat(localSeat);
+        return;
+      }
+      const remoteEntry = remote.find((entry) => entry.seatId.toLowerCase() === key);
+      if (remoteEntry) {
+        selectRemoteHost(remoteEntry.id, remoteEntry.threadId);
+        return;
+      }
+      const resolvedHost = resolveHostPresenceForPrincipal(principalId);
+      if (resolvedHost?.presenceKind === "not_paired") {
+        openHostsSettings();
+        return;
+      }
+      clearStockSeatSelection();
+      const existing = state.conversations.find((conversation) => conversation.peerAgentId === principalId);
+      if (existing) {
+        void runtime.controller.selectFeed({ kind: "conversation", conversationId: existing.conversationId });
+        void navigate({ to: "/company/dms" });
+        return;
+      }
+      if (runtime.controller.openAgentDirectMessage) {
+        void runtime.controller.openAgentDirectMessage(principalId).then(() => {
+          void navigate({ to: "/company/dms" });
+        });
+        return;
+      }
+      void navigate({ to: "/company/dms" });
+    },
+    [
+      clearStockSeatSelection,
+      localSeatByPrincipalId,
+      navigate,
+      openHostsSettings,
+      remote,
+      resolveHostPresenceForPrincipal,
+      runtime,
+      selectLocalSeat,
+      selectRemoteHost,
+      state.conversations,
+    ],
+  );
+
+  const openNewAgentDialog = useCallback(() => {
+    if (desktopBridge) {
+      const needsLocalSetup = Boolean(
+        localHostStatus?.mode === "embedded" &&
+          localHostStatus.engineBundled &&
+          localHostStatus.state !== "running",
+      );
+      if (needsLocalSetup) {
+        setDialogState({
+          scopeKey: contextScopeKey,
+          addAgentMode: null,
+          newNativeAgentOpen: false,
+          localHostSetupOpen: true,
+          openNewAgentAfterSetup: true,
+          invitePersonOpen: false,
+        });
+        return;
+      }
+      setDialogState({
+        scopeKey: contextScopeKey,
+        addAgentMode: null,
+        newNativeAgentOpen: true,
+        localHostSetupOpen: false,
+        openNewAgentAfterSetup: false,
+        invitePersonOpen: false,
+      });
+      return;
+    }
+    setDialogState({
+      scopeKey: contextScopeKey,
+      addAgentMode: "all",
+      newNativeAgentOpen: false,
+      localHostSetupOpen: false,
+      openNewAgentAfterSetup: false,
+      invitePersonOpen: false,
+    });
+  }, [contextScopeKey, desktopBridge, localHostStatus]);
+
+  const openExistingAgentDialog = useCallback(() => {
+    setDialogState({
+      scopeKey: contextScopeKey,
+      addAgentMode: "existing",
+      newNativeAgentOpen: false,
+      localHostSetupOpen: false,
+      openNewAgentAfterSetup: false,
+      invitePersonOpen: false,
+    });
+  }, [contextScopeKey]);
+
+  const openInvitePersonDialog = useCallback(() => {
+    setDialogState({
+      scopeKey: contextScopeKey,
+      addAgentMode: null,
+      newNativeAgentOpen: false,
+      localHostSetupOpen: false,
+      openNewAgentAfterSetup: false,
+      invitePersonOpen: true,
+    });
+  }, [contextScopeKey]);
+
+  const handleNativeAgentLaunched = useCallback(
+    async (launched: LaunchNativeAgentResult) => {
+      setDirectoryRefreshVersion((v) => v + 1);
+      if (launched.engineThreadId) {
+        const nextSeat: LocalSeatThread = {
+          seatId: launched.principalId,
+          threadId: launched.engineThreadId,
+          label: launched.name,
+        };
+        setPendingLaunchedSeat({ scopeKey: contextScopeKey, seat: nextSeat });
+        selectLocalSeat(nextSeat);
+      }
+      await runtime.controller.refreshPeople().catch(() => {});
+    },
+    [contextScopeKey, runtime, selectLocalSeat],
+  );
+
+  const shellDialogActions = useMemo<CompanyShellDialogActions>(
+    () => ({
+      openNewAgent: openNewAgentDialog,
+      openExistingAgent: openExistingAgentDialog,
+      openInvitePerson: openInvitePersonDialog,
+      openDirectAgent: handleOpenDirectAgent,
+    }),
+    [handleOpenDirectAgent, openExistingAgentDialog, openInvitePersonDialog, openNewAgentDialog],
+  );
+
+  const activeNativeDirectAgent = useMemo(() => {
+    if (matchingLocalThread && selection) {
+      const seat = rosterByPrincipalId.get(selection.seatId.toLowerCase());
+      return { principalId: selection.seatId, name: seat?.name ?? selection.label };
+    }
+    if (remoteMatch) {
+      const seat = rosterByPrincipalId.get(remoteMatch.seatId.toLowerCase());
+      return { principalId: remoteMatch.seatId, name: seat?.name ?? remoteMatch.label };
+    }
+    return null;
+  }, [matchingLocalThread, remoteMatch, rosterByPrincipalId, selection]);
+
+  const activeWorkspaceName =
+    state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null;
+  const activeAgentNames = useMemo(() => state.roster.map((seat) => seat.name), [state.roster]);
+
   const effectiveSection = routeSectionForPathname(pathname, state.section);
   const shellState = useMemo(
     () => (state.section === effectiveSection ? state : { ...state, section: effectiveSection }),
@@ -578,30 +807,136 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const stageContent = showPage && (!remoteMatch || remoteMatch.presence === "connected") ? props.children : null;
 
   return (
-    <AppShell
-      state={shellState}
-      actions={actions}
-      invitationCount={0}
-      liveOverview={liveOverview}
-      scopeKey={contextScopeKey}
-      agentStatusFor={agentStatusFor}
-      agentHostFor={agentHostFor}
-      agentDetailFor={agentDetailFor}
-      agentStatusActionFor={agentStatusActionFor}
-      hostFilterOptions={hostFilterOptions}
-      stageMeta={stageMeta}
-      hideInvitations
-      extraNavItems={extraNavItems}
-      stockThreadsSection={stockThreadsSection}
-      footerExtra={<DesktopUpdateControl />}
-      onOpenDirectAgent={handleOpenDirectAgent}
-      onOpenDirectPerson={handleOpenDirectPerson}
-      rawStage={rawStage}
-      showSidebar={showSidebar}
-      selectFeedOwnsNavigation
-    >
-      {stageContent}
-    </AppShell>
+    <CompanyShellActionsProvider value={shellDialogActions}>
+      <AppShell
+        state={shellState}
+        actions={actions}
+        invitationCount={0}
+        directAgent={activeNativeDirectAgent}
+        liveOverview={liveOverview}
+        scopeKey={contextScopeKey}
+        agentStatusFor={agentStatusFor}
+        agentHostFor={agentHostFor}
+        agentDetailFor={agentDetailFor}
+        agentStatusActionFor={agentStatusActionFor}
+        hostFilterOptions={hostFilterOptions}
+        stageMeta={stageMeta}
+        hideInvitations
+        extraNavItems={extraNavItems}
+        stockThreadsSection={stockThreadsSection}
+        footerExtra={<DesktopUpdateControl />}
+        onOpenDirectAgent={handleOpenDirectAgent}
+        onOpenDirectPerson={handleOpenDirectPerson}
+        onAddNewAgent={openNewAgentDialog}
+        onAddExistingAgent={openExistingAgentDialog}
+        onInvitePerson={openInvitePersonDialog}
+        rawStage={rawStage}
+        showSidebar={showSidebar}
+        selectFeedOwnsNavigation
+      >
+        {stageContent}
+      </AppShell>
+
+      {desktopBridge ? (
+        <>
+          <LocalHostSetupDialog
+            open={activeDialogs.localHostSetupOpen}
+            status={localHostStatus}
+            bridge={desktopBridge}
+            apiUrl={runtime.config.apiUrl}
+            pinActiveContext={() => runtime.accounts.pinContext()}
+            controlKeyStore={runtime.controlKeyStore ?? null}
+            onRefreshDirectory={async () => {
+              setDirectoryRefreshVersion((v) => v + 1);
+            }}
+            onSetupComplete={() => {
+              setDirectoryRefreshVersion((v) => v + 1);
+              if (activeDialogs.openNewAgentAfterSetup) {
+                setDialogState({
+                  scopeKey: contextScopeKey,
+                  addAgentMode: null,
+                  newNativeAgentOpen: true,
+                  localHostSetupOpen: false,
+                  openNewAgentAfterSetup: false,
+                  invitePersonOpen: false,
+                });
+              }
+            }}
+            onClose={() =>
+              setDialogState((prev) => ({
+                ...prev,
+                scopeKey: contextScopeKey,
+                localHostSetupOpen: false,
+                openNewAgentAfterSetup: false,
+              }))
+            }
+          />
+          <NewNativeAgentDialog
+            open={activeDialogs.newNativeAgentOpen}
+            bridge={desktopBridge}
+            hostStatus={localHostStatus}
+            pinActiveContext={() => runtime.accounts.pinContext()}
+            workspaceId={state.activeWorkspaceId}
+            workspaceName={activeWorkspaceName}
+            onLaunched={handleNativeAgentLaunched}
+            onConnectExternal={() =>
+              setDialogState({
+                scopeKey: contextScopeKey,
+                addAgentMode: "all",
+                newNativeAgentOpen: false,
+                localHostSetupOpen: false,
+                openNewAgentAfterSetup: false,
+                invitePersonOpen: false,
+              })
+            }
+            onClose={() =>
+              setDialogState((prev) => ({
+                ...prev,
+                scopeKey: contextScopeKey,
+                newNativeAgentOpen: false,
+              }))
+            }
+          />
+        </>
+      ) : null}
+
+      <AddAgentDialog
+        open={activeDialogs.addAgentMode !== null}
+        mode={activeDialogs.addAgentMode ?? "all"}
+        onClose={() =>
+          setDialogState((prev) => ({
+            ...prev,
+            scopeKey: contextScopeKey,
+            addAgentMode: null,
+          }))
+        }
+        onBegin={() => runtime.controller.beginAgentAdd()}
+        onAdded={async () => {
+          setDirectoryRefreshVersion((v) => v + 1);
+          await runtime.controller.refreshPeople();
+        }}
+        onBeginConnect={() => runtime.controller.beginAgentConnect()}
+        workspaceId={state.activeWorkspaceId}
+        workspaceName={activeWorkspaceName}
+        email={state.activeAccount?.email ?? null}
+        agentNames={activeAgentNames}
+        opensAppLinks={!desktopBridge}
+        onLaunchNewAgent={desktopBridge ? openNewAgentDialog : undefined}
+      />
+
+      <InvitePersonDialog
+        open={activeDialogs.invitePersonOpen}
+        workspaceName={activeWorkspaceName}
+        onInvite={(email) => runtime.controller.inviteMember(email)}
+        onClose={() =>
+          setDialogState((prev) => ({
+            ...prev,
+            scopeKey: contextScopeKey,
+            invitePersonOpen: false,
+          }))
+        }
+      />
+    </CompanyShellActionsProvider>
   );
 }
 

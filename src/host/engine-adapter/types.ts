@@ -51,7 +51,14 @@ export function isInboundPolicy(value: unknown): value is InboundPolicy {
   return value === "owner_only" || value === "workspace_untrusted";
 }
 
-export type EngineScope = "orchestration:read" | "orchestration:operate" | "providers:manage" | "source-control:write";
+export type EngineScope =
+  | "orchestration:read"
+  | "orchestration:operate"
+  | "providers:manage"
+  | "source-control:write"
+  | "filesystem:read"
+  | "terminal:read"
+  | "terminal:operate";
 
 export const OWNER_COMMAND_KINDS = [
   "turn.start",

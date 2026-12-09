@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  openRemoteStock, releaseRemoteStock, remoteStockEnvironments, updateRemoteStock, type StockHostTarget,
+  CONNECTING_POLL_DELAY,
+  HIDDEN_POLL_DELAY,
+  STEADY_POLL_DELAY,
+  TRANSIENT_ERROR_BASE_DELAY,
+  TRANSIENT_ERROR_MAX_DELAY,
+  nextStockDirectoryPollDelayMs,
+  openRemoteStock,
+  releaseRemoteStock,
+  remoteStockEnvironments,
+  requestStockDirectoryRefresh,
+  subscribeStockDirectory,
+  updateRemoteStock,
+  type RemoteStockEnvironment,
+  type StockHostTarget,
 } from "../apps/web/src/upstream-shims/lib/stock-remote.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/auth.ts";
 
@@ -306,4 +319,90 @@ test("buildOwnerHostDirectory exposes all bindings per host, keeps unpaired host
       ["Mac mini", bindings[1]!.principalId, "thr-2"],
     ],
   );
+});
+
+test("stock directory polling uses calm steady-state, hidden-tab, and failure-backoff cadences with immediate manual wake", async (t) => {
+  t.after(() => releaseRemoteStock());
+  const env = (presence: RemoteStockEnvironment["presence"]): RemoteStockEnvironment => ({
+    id: `env-${presence}`,
+    label: "Mac mini",
+    hostId: "host-1",
+    seatId: "seat-1",
+    threadId: "thr-1",
+    httpOrigin: "https://stock-1.stock.invalid",
+    socketUrl: "wss://stock-1.stock.invalid/ws",
+    marker: "m",
+    lastSeenAt: null,
+    presence,
+  });
+
+  // Pure cadence checks: no 2s polling when empty, connected, offline, or hidden.
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [], hidden: false, consecutiveFailures: 0 }), STEADY_POLL_DELAY);
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [env("connected")], hidden: false, consecutiveFailures: 0 }), STEADY_POLL_DELAY);
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [env("offline")], hidden: false, consecutiveFailures: 0 }), STEADY_POLL_DELAY);
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [env("connecting")], hidden: false, consecutiveFailures: 0 }), CONNECTING_POLL_DELAY);
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [env("connecting")], hidden: true, consecutiveFailures: 0 }), HIDDEN_POLL_DELAY);
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [], hidden: false, consecutiveFailures: 1 }), TRANSIENT_ERROR_BASE_DELAY);
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [], hidden: false, consecutiveFailures: 2 }), TRANSIENT_ERROR_BASE_DELAY * 2);
+  assert.equal(nextStockDirectoryPollDelayMs({ entries: [], hidden: false, consecutiveFailures: 5 }), TRANSIENT_ERROR_MAX_DELAY);
+
+  // Timer-driven subscription verification.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 1_000_000;
+  let hidden = false;
+  let calls = 0;
+  const pinned: PinnedAccountContext = {
+    loginId: "login-poll",
+    userId: "owner-poll",
+    workspaceId: "ws-poll",
+    viewGeneration: 1,
+    isCurrent: () => true,
+  };
+  const stop = subscribeStockDirectory(
+    pinned,
+    async () => {
+      calls += 1;
+      return [];
+    },
+    { isHidden: () => hidden, nowMs: () => now },
+  );
+  t.after(() => stop());
+
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(calls, 1, "initial refresh runs immediately");
+
+  // Advance 25s: must NOT have polled at 2s intervals (still 1 call).
+  now += 25_000;
+  t.mock.timers.tick(25_000);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(calls, 1, "empty steady-state directory must not poll before 30s");
+
+  // Advance remaining 5s (total 30s) -> second poll runs.
+  now += 5_000;
+  t.mock.timers.tick(5_000);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(calls, 2);
+
+  // Explicit user/action refresh wakes immediately without waiting 30s.
+  now += 5_000;
+  requestStockDirectoryRefresh();
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(calls, 3);
+
+  // Hidden tab stretches cadence to 120s.
+  hidden = true;
+  now += 35_000;
+  t.mock.timers.tick(35_000);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(calls, 4, "previous 30s timer fired once and rescheduled at 120s while hidden");
+
+  now += 90_000;
+  t.mock.timers.tick(90_000);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(calls, 4, "must stay quiet while hidden until 120s elapses");
+
+  now += 30_000;
+  t.mock.timers.tick(30_000);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(calls, 5, "hidden poll fires at 120s");
 });

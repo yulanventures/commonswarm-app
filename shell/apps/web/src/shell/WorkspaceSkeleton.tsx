@@ -16,8 +16,8 @@ import type {
 } from "../../../../packages/contracts/src/index.ts";
 import { Avatar, Kbd } from "../kit/index.ts";
 import { hasMacOSInset } from "./macos-inset.ts";
-import { SwarmTile } from "./marks.tsx";
 import { StageNotice } from "./AuthScreen.tsx";
+import { SwarmMark } from "./swarm-mark.tsx";
 
 const STATIC_NAV_DESTINATIONS = [
   { key: "todos", label: "Waiting on you", icon: CircleDotIcon },
@@ -133,21 +133,25 @@ export function WorkspaceSkeletonFrame({
         {macosInset ? (
           <header
             data-slot="desktop-sidebar-header"
-            className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-3"
+            className="flex h-header shrink-0 items-center gap-2 border-hairline border-b pr-2.5"
           >
-            <span className="flex size-7 shrink-0 items-center justify-center rounded-row text-ink-muted" aria-hidden="true">
+            <span className="flex size-6 shrink-0 items-center justify-center rounded-row text-ink-secondary" aria-hidden="true">
               <PanelLeftIcon className="size-4" />
             </span>
             {activeWorkspace ? (
-              <span className="min-w-0 flex-1 truncate font-semibold text-ink text-sm tracking-tight">
+              <h1
+                data-workspace-title=""
+                className="min-w-0 flex-1 truncate font-semibold text-ink text-sm tracking-tight"
+              >
                 {activeWorkspace.name}
-              </span>
+              </h1>
             ) : (
-              <div className="cs-skeleton h-3.5 w-24 rounded-sm" />
+              <div className="min-w-0 flex-1">
+                <div className="cs-skeleton h-3.5 w-24 rounded-sm" />
+              </div>
             )}
-            <span className="flex h-6 shrink-0 items-center gap-1.5 rounded-row px-1.5 text-ink-muted" aria-hidden="true">
+            <span className="flex size-6 shrink-0 items-center justify-center rounded-row text-ink-muted" aria-hidden="true">
               <SearchIcon className="size-3.5" />
-              <Kbd>⌘K</Kbd>
             </span>
           </header>
         ) : null}
@@ -156,14 +160,9 @@ export function WorkspaceSkeletonFrame({
           {/* WorkspaceRail column */}
           <div
             data-slot="workspace-rail"
-            className="flex w-rail shrink-0 flex-col items-center border-hairline border-r bg-raised py-2"
+            className="flex w-rail shrink-0 flex-col items-center border-hairline border-r bg-raised pt-2.5 pb-3"
           >
-            {macosInset ? null : (
-              <div className="mb-2 flex h-10 items-center justify-center">
-                <SwarmTile className="size-8 rounded-panel" />
-              </div>
-            )}
-            <div className="flex flex-1 flex-col items-center gap-2 pt-1">
+            <div className="flex flex-1 flex-col items-center gap-2">
               {workspaces.length > 0
                 ? workspaces.map((workspace) => {
                     const selected = workspace.workspaceId === activeWorkspaceId;
@@ -204,13 +203,16 @@ export function WorkspaceSkeletonFrame({
             {macosInset ? null : (
               <header className="flex h-header shrink-0 items-center justify-between gap-2 border-hairline border-b pr-3 pl-4">
                 {activeWorkspace ? (
-                  <h1 className="min-w-0 truncate font-semibold text-ink text-sm tracking-tight">
+                  <h1
+                    data-workspace-title=""
+                    className="min-w-0 truncate font-semibold text-ink text-sm tracking-tight"
+                  >
                     {activeWorkspace.name}
                   </h1>
                 ) : (
                   <div className="cs-skeleton h-3.5 w-24 rounded-sm" />
                 )}
-                <span className="flex h-6 items-center gap-1.5 rounded-row px-1.5 text-ink-muted" aria-hidden="true">
+                <span className="flex h-6 shrink-0 items-center gap-1.5 rounded-row px-1.5 text-ink-muted" aria-hidden="true">
                   <SearchIcon className="size-3.5" />
                   <Kbd>⌘K</Kbd>
                 </span>
@@ -268,6 +270,15 @@ export function WorkspaceSkeletonFrame({
                 </div>
               </section>
             </div>
+            <footer className="flex min-h-12 shrink-0 items-center border-hairline border-t px-3 py-2">
+              <span
+                data-slot="sidebar-brand-mark"
+                aria-hidden="true"
+                className="inline-flex shrink-0 items-center justify-center text-ink-muted/70"
+              >
+                <SwarmMark monochrome className="size-4" />
+              </span>
+            </footer>
           </div>
         </div>
       </aside>

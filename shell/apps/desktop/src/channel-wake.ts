@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { CloudTarget } from "../../../../src/cloud/config.js";
+import {
+  RenewalCredentialCheckError,
+  RenewalReauthorisationRequired,
+  RenewalRevoked,
+  RenewalSuspended,
+} from "../../../../src/cloud/renewal.js";
+import { AgentSessionError } from "../../../../src/cloud/session-errors.js";
+import { followErrorEnvelope, followHttpDetails } from "../../../../src/cloud/signals.js";
 import { readSecureJsonFileIfPresent } from "../../../../src/cloud/storage.js";
 import { provisionBridgeWakeSeat } from "../../../../src/host/bridge/seat-provisioning.js";
 import { writePrivateBridgeJsonSync, type BridgeWakeSeatConfig } from "../../../../src/host/bridge/wake-journal.js";
@@ -52,16 +60,50 @@ const DEFAULT_TRANSIENT_MAX_BACKOFF_MS = 300_000;
 const BRIDGE_STATUS_FRESH_MS = 20_000;
 const PROBLEM_CODE_RE = /^[a-z0-9_]{1,64}$/;
 
+const TERMINAL_AUTH_401_CODES = new Set([
+  "session_expired",
+  "session_retired",
+  "session_proof_invalid",
+  "session_not_managed",
+  "unauthenticated",
+  "invalid_credential",
+  "seat_revoked",
+  "reauth_required",
+]);
+
 function classifyReconcileError(err: unknown): { readonly terminal: boolean; readonly problem: string } {
+  const signalHttp = followHttpDetails(err);
+  const signalEnvelope = signalHttp ? followErrorEnvelope(err) : null;
   const status =
     err && typeof err === "object" && "status" in err && typeof (err as { status?: unknown }).status === "number"
       ? (err as { status: number }).status
-      : null;
+      : (signalHttp?.status ?? null);
   const rawCode =
     err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
       ? (err as { code: string }).code.trim().toLowerCase()
-      : "";
+      : err && typeof err === "object" && "reason" in err && typeof (err as { reason?: unknown }).reason === "string"
+        ? (err as { reason: string }).reason.trim().toLowerCase()
+        : typeof signalEnvelope?.error === "string"
+          ? signalEnvelope.error.trim().toLowerCase()
+          : "";
   const safeCode = PROBLEM_CODE_RE.test(rawCode) ? rawCode : null;
+  if (
+    err instanceof AgentSessionError &&
+    ["session_expired", "session_retired", "session_proof_invalid", "session_not_managed"].includes(err.code)
+  ) {
+    return { terminal: true, problem: err.code };
+  }
+  if (
+    err instanceof RenewalRevoked ||
+    err instanceof RenewalReauthorisationRequired ||
+    err instanceof RenewalSuspended ||
+    err instanceof RenewalCredentialCheckError
+  ) {
+    return { terminal: true, problem: safeCode ?? "reauth_required" };
+  }
+  if (status === 401 && TERMINAL_AUTH_401_CODES.has(rawCode)) {
+    return { terminal: true, problem: safeCode ?? "reauth_required" };
+  }
   if (status === 403 || status === 404 || (status === 409 && rawCode === "binding_changed")) {
     return {
       terminal: true,
@@ -323,7 +365,6 @@ export class DesktopChannelWake {
     });
     const inspection = await cloud("inspect");
     assertCurrent();
-    this.transientBackoff.delete(tupleKey);
     const consent = tupleKey;
     if (inspection.admitted !== true) {
       this.declined.delete(consent);
@@ -333,6 +374,7 @@ export class DesktopChannelWake {
         await local("owner_only");
       }
       if (binding.channel_wake_only && inspection.inbound_policy !== "owner_only") await cloud("commit", "owner_only");
+      this.transientBackoff.delete(tupleKey);
       return;
     }
     const localPolicyReady =
@@ -345,6 +387,7 @@ export class DesktopChannelWake {
         this.declined.add(consent);
         this.converged.delete(binding.binding_id);
         await callAuthenticatedOwnerSocket(socket, boot, "set_channel_wake_ready", { ...scope, ready: false, problem: "declined" });
+        this.transientBackoff.delete(tupleKey);
         return;
       }
     }
@@ -360,6 +403,7 @@ export class DesktopChannelWake {
         await callAuthenticatedOwnerSocket(socket, boot, "set_channel_wake_ready", { ...scope, ready: true });
         prev.lastReady = true;
       }
+      this.transientBackoff.delete(tupleKey);
       return;
     }
     const committed = inspection.inbound_policy === "workspace_untrusted" ? inspection : await cloud("commit", "workspace_untrusted");
@@ -388,6 +432,7 @@ export class DesktopChannelWake {
     const ready = isBridgeSeatRunning(report, seat.binding_id, seat.binding_epoch, finishNow);
     assertCurrent();
     await callAuthenticatedOwnerSocket(socket, boot, "set_channel_wake_ready", { ...scope, ready });
+    this.transientBackoff.delete(tupleKey);
     this.converged.set(binding.binding_id, {
       tupleKey,
       lastInspectAt: finishNow,

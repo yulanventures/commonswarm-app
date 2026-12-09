@@ -95,7 +95,13 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
-async function engine(t: TestContext, options: { generation?: number; invalidProof?: boolean; closeProof?: boolean } = {}) {
+async function engine(t: TestContext, options: {
+  generation?: number;
+  invalidProof?: boolean;
+  closeProof?: boolean;
+  permissions?: readonly string[];
+  onRpc?: (request: { id: string | number; tag: string; payload: unknown }) => unknown | undefined;
+} = {}) {
   const calls: Array<{ path: string; headers: Record<string, unknown>; body?: unknown }> = [];
   const pending = deferred();
   const aborted = deferred();
@@ -115,7 +121,7 @@ async function engine(t: TestContext, options: { generation?: number; invalidPro
     }
     const data = () => {
       if (url.pathname === "/api/auth/session") return { authenticated: true,
-        permissions: ["orchestration:read", "orchestration:operate"], sessionId: token };
+        permissions: options.permissions ?? ["orchestration:read", "orchestration:operate"], sessionId: token };
       if (url.pathname.endsWith("/environment")) return { environmentId: reportedEnvironmentId, orchestrationProtocolVersion: 2,
         serverVersion: "1.0.0", platform: { os: "darwin", arch: "arm64" }, credentials: token };
       if (url.pathname === "/api/orchestration/shell") return snapshot;
@@ -198,6 +204,11 @@ async function engine(t: TestContext, options: { generation?: number; invalidPro
               expiresAt: Date.now() + 120_000 } } }));
         } else if (request.tag === "orchestration.getThreadProjection") {
           connection.send(JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: projection } }));
+        } else if (options.onRpc) {
+          const reply = options.onRpc(request);
+          if (reply !== undefined) {
+            connection.send(JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: reply } }));
+          }
         }
       });
     });
@@ -236,6 +247,7 @@ type BridgeOptions = ConstructorParameters<typeof StockEngineBridge>[0];
 
 function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: BridgeOptions["dispatchCommand"],
   settings?: Pick<BridgeOptions, "authorizeSettings" | "writeProviderOverride" | "writeSchedule">,
+  scopeOverrides?: Partial<StockBinding>,
 ) {
   let lease = boot;
   let loginId = "login-a";
@@ -246,6 +258,7 @@ function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: Bridg
     engineId: "local", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
     ...(dispatchCommand || settings ? { role: "owner", canWrite: true, runtimeCeiling: "approval-required", provider: "codex" } : { role: "viewer" }),
     ...(settings ? { keyId: "local-key" } : {}),
+    ...scopeOverrides,
   };
   const context = (): PinnedAccountContext => {
     const pinned = { loginId, workspaceId, viewGeneration: generation };
@@ -1086,4 +1099,268 @@ test("stock RPC preserves numeric wire IDs (including 0), fences type confusion,
   }
   const closed = await ui.event((e) => e.kind === "close", beforeOverflow);
   assert.equal(closed.kind, "close");
+});
+
+test("owner-fenced native thread capabilities: model effort, provider switch, rich items, workspace tools, and terminal stay strictly contained", { timeout: 12_000 }, async (t) => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), "cs-stock-native-ws-"));
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+  const commands: Record<string, unknown>[] = [];
+  const host = await engine(t, {
+    permissions: [
+      "orchestration:read", "orchestration:operate", "filesystem:read",
+      "source-control:write", "terminal:read", "terminal:operate",
+    ],
+    onRpc: (request) => {
+      if (request.tag === "projects.listEntries") return { entries: [{ path: "README.md", kind: "file" }], truncated: false };
+      if (request.tag === "projects.readFile") return { relativePath: "README.md", contents: "hello", byteLength: 5, truncated: false };
+      if (request.tag === "review.getDiffPreview") return { cwd: "/foreign/ignored", generatedAt: date, sources: [] };
+      if (request.tag === "vcs.listRefs") return { refs: [{ name: "main", current: true, isDefault: true, worktreePath: workspaceDir }], isRepo: true, hasPrimaryRemote: false, nextCursor: null, totalCount: 1 };
+      if (request.tag === "terminal.open") {
+        return {
+          threadId: threadA, terminalId: "term-1", cwd: workspaceDir, worktreePath: null,
+          status: "running", pid: 1234, history: "$ ", exitCode: null, exitSignal: null, label: "zsh", updatedAt: date,
+        };
+      }
+      if (request.tag === "terminal.write") return {};
+      if (request.tag === "orchestration.getFullThreadDiff") return { threadId: threadA, fromTurnCount: 0, toTurnCount: 1, diff: "diff --git a/README.md b/README.md" };
+      if (request.tag === "orchestration.forceStopThread") return { outcome: "shared", sharedWithThreadIds: ["thread-b", "thread-c"] };
+      return undefined;
+    },
+  });
+
+  const ui = harness(
+    t,
+    host.lease,
+    async (_scope, command) => {
+      commands.push(command);
+      return { sequence: commands.length };
+    },
+    {
+      authorizeSettings: async () => ({ workspaceRoot: workspaceDir, allowedProviders: ["codex", "claudeAgent", "antigravity"] }),
+      writeProviderOverride: async () => {},
+    },
+    {
+      workspaceRoot: workspaceDir,
+      allowedProviders: ["codex", "claudeAgent", "antigravity"],
+      allowTerminal: true,
+      allowAcceptAlways: false,
+    },
+  );
+
+  const { reference } = await ui.register();
+  const session = await ui.http(reference, "/api/auth/session");
+  assert.equal(session.ok, true);
+  const perms = JSON.parse(session.data.body).permissions as string[];
+  for (const required of ["orchestration:read", "orchestration:operate", "filesystem:read", "source-control:write", "terminal:read", "terminal:operate", "settings:write"]) {
+    assert.ok(perms.includes(required), `missing permission ${required}`);
+  }
+
+  await ui.open(reference);
+
+  // 1. Model capabilities (optionDescriptors for effort/reasoning) are preserved while secrets are stripped.
+  await ui.send(reference, 1, "subscribeServerConfig", {});
+  await host.send("1", [{
+    type: "snapshot",
+    config: {
+      environment: { environmentId: engineEnvironmentId, platform: { os: "darwin", arch: "arm64" }, serverVersion: "1" },
+      providers: [
+        {
+          driver: "codex", instanceId: "codex", displayName: "Codex", enabled: true, installed: true,
+          version: "1.0.0", status: "ready", checkedAt: date, auth: { status: "authenticated", email: cookie },
+          models: [{
+            slug: "gpt-6-astra", name: "GPT-6 Astra", isCustom: false, isDefault: true,
+            capabilities: {
+              optionDescriptors: [{
+                id: "reasoningEffort", label: "Effort", type: "select", role: "reasoning",
+                options: [{ id: "medium", label: "Medium" }, { id: "high", label: "High" }],
+              }],
+            },
+          }],
+        },
+        {
+          driver: "claudeAgent", instanceId: "claudeAgent", displayName: "Claude", enabled: true, installed: true,
+          version: "2.0.0", status: "ready", checkedAt: date, auth: { status: "authenticated" },
+          models: [{ slug: "claude-opus-5-5", name: "Claude Opus", isCustom: false, isDefault: true, capabilities: null }],
+        },
+        {
+          driver: "forbiddenCli", instanceId: "forbiddenCli", displayName: "Forbidden", enabled: true, installed: true,
+          version: "0.1.0", status: "ready", checkedAt: date, auth: { status: "authenticated" }, models: [],
+        },
+      ],
+    },
+  }]);
+  const cfgEvent = (await ui.rpcReply(1)).values[0];
+  assert.deepEqual(cfgEvent.config.providers.map((p: { instanceId: string }) => p.instanceId), ["codex", "claudeAgent"]);
+  assert.equal(cfgEvent.config.providers[0].models[0].capabilities.optionDescriptors[0].id, "reasoningEffort");
+  assert.equal(cfgEvent.config.cwd, workspaceDir);
+  noSecrets(cfgEvent);
+
+  // 2. Effort update, provider switch, and safe @mention context succeed; disallowed provider, acceptAlways, and path escape fail closed.
+  await ui.send(reference, 2, "orchestration.dispatchCommand", {
+    type: "thread.model-selection.set", commandId: "cmd-effort", threadId: threadA,
+    modelSelection: { instanceId: "codex", model: "gpt-6-astra", options: [{ id: "reasoningEffort", value: "high" }] },
+  });
+  assert.equal((await ui.rpcReply(2)).exit._tag, "Success");
+
+  await ui.send(reference, 3, "orchestration.dispatchCommand", {
+    type: "message.dispatch", commandId: "cmd-switch", threadId: threadA, messageId: "msg-switch",
+    text: "continue with claude", attachments: [], dispatchMode: { type: "start_immediately" },
+    modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "reasoningEffort", value: "high" }] },
+    context: { version: 1, records: [{ version: 1, contextId: "ctx-1", label: "README.md", kind: "mention", path: "README.md" }] },
+  });
+  assert.equal((await ui.rpcReply(3)).exit._tag, "Success");
+
+  await ui.send(reference, 4, "orchestration.dispatchCommand", {
+    type: "provider.switch", commandId: "cmd-bad-provider", threadId: threadA,
+    modelSelection: { instanceId: "forbiddenCli", model: "evil" },
+  });
+  assert.equal((await ui.rpcReply(4)).exit._tag, "Failure");
+
+  await ui.send(reference, 5, "orchestration.dispatchCommand", {
+    type: "runtime-request.respond", commandId: "cmd-accept-always", threadId: threadA,
+    requestId: "req-1", decision: "acceptAlways",
+  });
+  assert.equal((await ui.rpcReply(5)).exit._tag, "Failure");
+
+  await ui.send(reference, 6, "orchestration.dispatchCommand", {
+    type: "message.dispatch", commandId: "cmd-bad-mention", threadId: threadA, messageId: "msg-bad",
+    text: "read outside", attachments: [], dispatchMode: { type: "start_immediately" },
+    context: { version: 1, records: [{ version: 1, contextId: "ctx-2", label: "passwd", kind: "mention", path: "../../etc/passwd" }] },
+  });
+  assert.equal((await ui.rpcReply(6)).exit._tag, "Failure");
+  assert.equal(commands.length, 2);
+
+  // 3. Rich native turn items (handoff, command_execution, reasoning) stream through while foreign thread items drop.
+  // Also verify completion-marker and text-delta flags forward cleanly while afterSequence stays stripped.
+  await ui.send(reference, 7, "orchestration.subscribeThread", {
+    threadId: threadA,
+    afterSequence: 999,
+    requestCompletionMarker: true,
+    acceptTextDeltas: true,
+  });
+  await host.send("7", [
+    {
+      kind: "event", sequence: 187,
+      event: {
+        id: "ev-handoff", threadId: threadA, type: "turn-item.updated", occurredAt: date,
+        payload: {
+          id: "item-handoff", threadId: threadA, runId: "run-2", nodeId: null, type: "handoff", ordinal: 2,
+          status: "completed", title: "Switched to Claude", startedAt: date, completedAt: date, updatedAt: date,
+          contextHandoffId: "ho-1", fromProviderThreadIds: ["pt-1"], toProviderThreadId: "pt-2",
+          fromProviderInstanceIds: ["codex"], toProviderInstanceId: "claudeAgent", strategy: "full_thread_summary",
+        },
+      },
+    },
+    {
+      kind: "event", sequence: 188,
+      event: {
+        id: "ev-foreign", threadId: "thread-b", type: "turn-item.updated", occurredAt: date,
+        payload: {
+          id: "item-foreign", threadId: "thread-b", runId: null, nodeId: null, type: "reasoning", ordinal: 1,
+          status: "completed", title: null, startedAt: date, completedAt: date, updatedAt: date, text: "Workspace B secret", streaming: false,
+        },
+      },
+    },
+    {
+      kind: "event", sequence: 189,
+      event: {
+        id: "ev-session", threadId: threadA, type: "provider-session.updated", occurredAt: date,
+        payload: {
+          id: "ps-1", driver: "codex", providerInstanceId: "codex", status: "running",
+          cwd: "/private/other-host-dir", model: "gpt-6.2-astra", capabilities: {},
+          startupPhaseThreadId: "thread-b", createdAt: date, updatedAt: date, lastError: null,
+        },
+      },
+    },
+  ]);
+  const streamed = await ui.rpcReply(7);
+  const subThreadReq = host.requests.find((r) => r.tag === "orchestration.subscribeThread");
+  assert.deepEqual(subThreadReq?.payload, {
+    threadId: threadA,
+    requestCompletionMarker: true,
+    acceptTextDeltas: true,
+  });
+  assert.equal(streamed.values.length, 2);
+  assert.equal(streamed.values[0].event.payload.type, "handoff");
+  assert.equal(streamed.values[1].event.payload.cwd, workspaceDir);
+  assert.equal(streamed.values[1].event.payload.startupPhaseThreadId, undefined);
+  noForeign(streamed);
+
+  // 4. Scoped workspace tools, diffs, force-stop, and terminal work ONLY inside workspaceDir & threadA.
+  await ui.send(reference, 8, "projects.readFile", { cwd: workspaceDir, relativePath: "README.md" });
+  assert.equal((await ui.rpcReply(8)).exit._tag, "Success");
+
+  await ui.send(reference, 9, "projects.readFile", { cwd: workspaceDir, relativePath: "../escape.txt" });
+  assert.equal((await ui.rpcReply(9)).exit._tag, "Failure");
+
+  await ui.send(reference, 10, "projects.listEntries", { cwd: "/etc" });
+  assert.equal((await ui.rpcReply(10)).exit._tag, "Failure");
+
+  await ui.send(reference, 11, "review.getDiffPreview", { cwd: workspaceDir });
+  const previewReply = await ui.rpcReply(11);
+  assert.equal(previewReply.exit._tag, "Success");
+  assert.equal(previewReply.exit.value.cwd, workspaceDir);
+
+  await ui.send(reference, 12, "vcs.listRefs", { cwd: workspaceDir });
+  assert.equal((await ui.rpcReply(12)).exit._tag, "Success");
+
+  await ui.send(reference, 13, "orchestration.getFullThreadDiff", { threadId: threadA, toTurnCount: 1 });
+  assert.equal((await ui.rpcReply(13)).exit._tag, "Success");
+
+  await ui.send(reference, 14, "orchestration.forceStopThread", { threadId: threadA });
+  const stopReply = await ui.rpcReply(14);
+  assert.equal(stopReply.exit._tag, "Success");
+  assert.deepEqual(stopReply.exit.value.sharedWithThreadIds, []);
+  noForeign(stopReply);
+
+  await ui.send(reference, 15, "terminal.open", {
+    threadId: threadA, terminalId: "term-1", cwd: workspaceDir,
+    env: { LD_PRELOAD: "/evil.so", COMMONSWARM_PROJECT_ROOT: workspaceDir },
+  });
+  assert.equal((await ui.rpcReply(15)).exit._tag, "Success");
+  const openReq = host.requests.find((r) => r.tag === "terminal.open");
+  assert.deepEqual((openReq?.payload as { env: Record<string, string> }).env, { COMMONSWARM_PROJECT_ROOT: workspaceDir });
+
+  await ui.send(reference, 16, "terminal.open", { threadId: "thread-b", terminalId: "term-1", cwd: workspaceDir });
+  assert.equal((await ui.rpcReply(16)).exit._tag, "Failure");
+
+  // Void RPC exits emit explicit { value: null } for Effect Schema.Void decoding.
+  await ui.send(reference, 17, "terminal.write", { threadId: threadA, terminalId: "term-1", data: "pwd\r" });
+  const writeReply = await ui.rpcReply(17);
+  assert.equal(writeReply.exit._tag, "Success");
+  assert.equal(Object.hasOwn(writeReply.exit, "value"), true);
+  assert.equal(writeReply.exit.value, null);
+
+  // Shell enrichment snapshots (resolvedRepositoryIdentityRoots) must drop rather than wiping active projects/threads.
+  await ui.send(reference, 18, "orchestration.subscribeShell", {
+    afterSequence: 55,
+    requestCompletionMarker: true,
+  });
+  await host.send("18", [
+    {
+      kind: "snapshot",
+      resolvedRepositoryIdentityRoots: [workspaceDir, "/private/foreign-root"],
+      snapshot: { schemaVersion: 2, snapshotSequence: 56, projects: [], threads: [], archivedThreads: [] },
+    },
+    { kind: "synchronized", throughSequence: 56 },
+  ]);
+  const shellSync = await ui.rpcReply(18);
+  const subShellReq = host.requests.find((r) => r.tag === "orchestration.subscribeShell");
+  assert.deepEqual(subShellReq?.payload, { requestCompletionMarker: true });
+  assert.deepEqual(shellSync.values, [{ kind: "synchronized" }]);
+
+  // 5. Remote binding with allowTerminal: false cannot open terminal even with canWrite: true.
+  const noTermUi = harness(t, host.lease, async () => ({ sequence: 1 }), undefined, {
+    workspaceRoot: workspaceDir,
+    allowedProviders: ["codex"],
+    allowTerminal: false,
+  });
+  const noTermReg = await noTermUi.register();
+  const noTermSession = await noTermUi.http(noTermReg.reference, "/api/auth/session");
+  const noTermPerms = JSON.parse(noTermSession.data.body).permissions as string[];
+  assert.ok(!noTermPerms.includes("terminal:read"));
+  assert.ok(!noTermPerms.includes("terminal:operate"));
+  await noTermUi.open(noTermReg.reference);
+  await noTermUi.send(noTermReg.reference, 1, "terminal.open", { threadId: threadA, terminalId: "term-1", cwd: workspaceDir });
+  assert.equal((await noTermUi.rpcReply(1)).exit._tag, "Failure");
 });

@@ -407,6 +407,15 @@ export async function bootstrapWebShell() {
         },
         refreshWaiting: async () => {},
         refreshOverview: async () => {},
+        refreshPeople: async () => {},
+        inviteMember: async () => {},
+        beginAgentAdd: () => ({
+          list: async () => [],
+          add: async () => ({ status: "refused" as const, reason: "Fixture add refused." }),
+        }),
+        beginAgentConnect: () => ({
+          open: async () => ({ status: "refused" as const, reason: "Fixture connect refused." }),
+        }),
         markActiveRead: async () => {},
         postSignal: async () => { throw new Error("Fixture send refused."); },
         loadAttachmentMedia: async (input: SignalAttachmentRecord & { purpose?: string; forceFresh?: boolean }) => {

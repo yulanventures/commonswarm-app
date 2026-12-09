@@ -12,7 +12,11 @@ import {
   type AttachmentMediaResult,
 } from "../../../../packages/runtime/src/index.ts";
 import { startDesktopAttachmentDownload, resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "./attachment-media.ts";
+import { loadBoundedAttachmentPreview } from "./attachment-preview-queue.ts";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox.tsx";
+
+const PREVIEW_RETRY_DELAY_MS = 1_500;
+const PREVIEW_INTERSECTION_MARGIN = "200px 0px";
 
 export type LoadAttachmentBlob = (
   attachment: SignalAttachmentRecord & {
@@ -58,6 +62,29 @@ function ImageAttachmentTile({
     | { readonly status: "unavailable" }
   >({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
+  const placeholderRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (inView) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const node = placeholderRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: PREVIEW_INTERSECTION_MARGIN },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [inView, id]);
 
   useEffect(() => {
     const load = loaderRef.current;
@@ -66,10 +93,15 @@ function ImageAttachmentTile({
       setState({ status: "unavailable" });
       return;
     }
+    if (!inView) {
+      return;
+    }
     const controller = new AbortController();
     let revokePreview: (() => void) | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     setState({ status: "loading" });
-    void load(
+    void loadBoundedAttachmentPreview(
+      load,
       {
         fileId: attachment.fileId,
         versionN: attachment.versionN,
@@ -103,17 +135,20 @@ function ImageAttachmentTile({
         if (controller.signal.aborted) return;
         readyChangeRef.current(id, null);
         if (chatImagePreviewFailure(attempt) === "retry") {
-          setAttempt((n) => n + 1);
+          retryTimer = setTimeout(() => {
+            if (!controller.signal.aborted) setAttempt((n) => n + 1);
+          }, PREVIEW_RETRY_DELAY_MS);
         } else {
           setState({ status: "unavailable" });
         }
       });
     return () => {
       controller.abort();
+      if (retryTimer !== null) clearTimeout(retryTimer);
       readyChangeRef.current(id, null);
       revokePreview?.();
     };
-  }, [id, attachment.fileId, attachment.versionN, attachment.name, attachment.contentType, attachment.sizeBytes, hasLoader, attempt]);
+  }, [id, attachment.fileId, attachment.versionN, attachment.name, attachment.contentType, attachment.sizeBytes, hasLoader, attempt, inView]);
 
   if (state.status === "ready") {
     return (
@@ -145,7 +180,7 @@ function ImageAttachmentTile({
 
   if (state.status === "loading") {
     return (
-      <div data-slot="message-image-placeholder" aria-label={`Loading ${attachment.name}`}>
+      <div ref={placeholderRef} data-slot="message-image-placeholder" aria-label={`Loading ${attachment.name}`}>
         <ImageIcon className="size-4 text-ink-muted" aria-hidden="true" />
         <span className="truncate">{attachment.name}</span>
       </div>

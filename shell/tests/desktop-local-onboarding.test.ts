@@ -40,8 +40,8 @@ import {
 import { CloudTransportAdapter } from "../packages/cloud-transport/src/index.ts";
 import { MemoryControlKeyStore, resolveControlKeyScope } from "../packages/session-client/src/index.ts";
 import { BrokerPolicyError, createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.ts";
-import { ensureHostStateDir, writeHostEnrollmentFile, writeHostIdentityFile } from "../../src/host/cli/state.ts";
-import type { EngineTransport } from "../../src/host/engine-adapter/client.ts";
+import { HostBroker, HostBrokerError } from "../../src/host/broker/broker.ts";
+import { EngineAdapter, type EngineTransport } from "../../src/host/engine-adapter/client.ts";
 import { generateHostDeviceIdentity, generateRelayTicketSigningKey } from "../../src/host/broker/crypto.ts";
 import { deriveHostIdentityFingerprints } from "../../src/host/cli/fingerprints.ts";
 
@@ -1111,6 +1111,162 @@ test("launchNativeLocalAgent validates cwd/provider, enforces main-owned confirm
   );
 });
 
+test("launchNativeLocalAgent launches a real native engine thread, binds inbox mode, and reuses journaled thread across retries", async (t) => {
+  const root = makePrivateTempDir("cs-onb-native-thread-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const stateDir = join(root, "host-state");
+  mkdirSync(stateDir, { recursive: true });
+  const projectDir = join(root, "project");
+  mkdirSync(projectDir, { recursive: true });
+
+  const hostId = generateHostDeviceIdentity({ deviceGeneration: 1 });
+  const ownerAuthToken = randomBytes(32).toString("hex");
+  const createdPrincipalId = randomUUID();
+  const engineProjectId = "proj-native-1";
+  let capturedEngineThreadId = "";
+  let capturedEngineCommandId = "";
+  const cloudCommands: Array<Record<string, unknown>> = [];
+  const brokerBindings: Array<Record<string, unknown>> = [];
+  let launchEngineCalls = 0;
+  let failLocalBindOnce = true;
+
+  const fakeSupervisor = {
+    stateDir,
+    getVerifiedOwnerSocketPath: () => "/tmp/verified-owner.sock",
+    getOwnerAuthToken: () => ownerAuthToken,
+  } as unknown as EmbeddedHostSupervisor;
+
+  const transport: OnboardingCommandPort = {
+    command: async ({ command }) => {
+      cloudCommands.push({ ...command });
+      if (command.kind === "create_agent_principal") {
+        return { status: "accepted", ok: true, principal: { principal_id: createdPrincipalId } };
+      }
+      if (command.kind === "bind_agent_thread") {
+        return { status: "accepted", ok: true, binding: { binding_id: command.binding_id, binding_epoch: 1 } };
+      }
+      throw new Error(`Unexpected command ${String(command.kind)}`);
+    },
+    read: async () => ({}),
+  };
+
+  const brokerIpc: BrokerOwnerIpcPort = {
+    getStatus: async () => ({
+      device_id: hostId.deviceId,
+      device_generation: 1,
+      owner_user_id: USER_ID,
+      identity_pubkey_ed25519: hostId.identityPubEd25519,
+      identity_sas: "0000:0000",
+      policy: {} as never,
+      bindings: [],
+      trusted_control_keys: [],
+    }),
+    approveControlKey: async () => ({}) as never,
+    addOrUpdateBinding: async (_sock, _token, binding) => {
+      if (failLocalBindOnce) {
+        failLocalBindOnce = false;
+        throw new Error("transient_local_bind_failure");
+      }
+      brokerBindings.push(binding as unknown as Record<string, unknown>);
+      return binding;
+    },
+  };
+
+  let reconcileEngineCalls = 0;
+  const opId = randomUUID();
+  const launchEngineThread = async (input: {
+    readonly operationId: string;
+    readonly engineLaunchCommandId: string;
+    readonly engineThreadId: string;
+    readonly existingThreadId?: string;
+    readonly expectedProjectId?: string;
+    readonly name: string;
+    readonly provider: string;
+    readonly cwd: string;
+    readonly effort?: string;
+  }) => {
+    if (input.existingThreadId) {
+      reconcileEngineCalls += 1;
+      assert.equal(input.existingThreadId, capturedEngineThreadId);
+      assert.equal(input.expectedProjectId, engineProjectId);
+    } else {
+      launchEngineCalls += 1;
+      capturedEngineCommandId = input.engineLaunchCommandId;
+      capturedEngineThreadId = input.engineThreadId;
+    }
+    assert.equal(input.operationId, opId);
+    assert.match(input.engineLaunchCommandId, /^[0-9a-f-]{36}$/i);
+    assert.match(input.engineThreadId, /^[0-9a-f-]{36}$/i);
+    assert.equal(input.name, "Native Coder");
+    assert.equal(input.provider, "codex");
+    assert.equal(input.effort, "high");
+    return {
+      projectId: engineProjectId,
+      threadId: input.engineThreadId,
+      workspaceRoot: input.cwd,
+      runtimeMode: "auto" as const,
+    };
+  };
+
+  // First attempt fails on local broker bind after launching the engine thread and binding cloud.
+  await assert.rejects(
+    () =>
+      launchNativeLocalAgent({
+        confirmAction: async () => true,
+        operationId: opId,
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        name: "Native Coder",
+        provider: "codex",
+        effort: "high",
+        cwd: projectDir,
+        embeddedHost: fakeSupervisor,
+        transport,
+        assertCurrent: () => undefined,
+        brokerIpc,
+        launchEngineThread,
+      }),
+    /transient_local_bind_failure/,
+  );
+  assert.equal(launchEngineCalls, 1);
+
+  // Retry resumes from journal, revalidating the committed engine thread without creating a second thread or cloud seat.
+  const launched = await launchNativeLocalAgent({
+    confirmAction: async () => true,
+    operationId: opId,
+    userId: USER_ID,
+    workspaceId: WORKSPACE_ID,
+    name: "Native Coder",
+    provider: "codex",
+    effort: "high",
+    cwd: projectDir,
+    embeddedHost: fakeSupervisor,
+    transport,
+    assertCurrent: () => undefined,
+    brokerIpc,
+    launchEngineThread,
+  });
+
+  assert.equal(launchEngineCalls, 1);
+  assert.ok(reconcileEngineCalls >= 1, "retry must reconcile existing engine thread against live policy");
+  assert.ok(capturedEngineCommandId.length > 0);
+  assert.equal(launched.projectId, engineProjectId);
+  assert.equal(launched.engineThreadId, capturedEngineThreadId);
+  assert.equal(launched.workspaceRoot, projectDir);
+
+  const cloudBind = cloudCommands.find((c) => c.kind === "bind_agent_thread");
+  assert.ok(cloudBind);
+  assert.equal(cloudBind.wake_thread_mode, "inbox");
+  assert.equal(cloudBind.engine_project_id, engineProjectId);
+  assert.equal(cloudBind.engine_thread_id, capturedEngineThreadId);
+
+  assert.equal(brokerBindings.length, 1);
+  assert.equal(brokerBindings[0]?.engine_project_id, engineProjectId);
+  assert.equal(brokerBindings[0]?.engine_thread_id, capturedEngineThreadId);
+  assert.equal(brokerBindings[0]?.owner_launch_runtime_mode, "auto");
+});
+
 test("DesktopHost IPC onboarding channels enforce sender trust + main-owned confirmation and web onboarding helpers pin verified Ed25519 identity", async (t) => {
   const root = makePrivateTempDir("cs-onb-ipc-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1715,4 +1871,1029 @@ test("paired desktop can close and reopen a project after a cold engine and brok
     transport.call<{ thread: { worktreePath: string } }>("orchestration.getThreadProjection", { threadId: launched.thread_id }));
   assert.equal(persisted.thread.worktreePath, worktree);
   assert.equal(execFileSync("git", ["-C", worktree, "branch", "--show-current"], { encoding: "utf8" }).trim(), "review/cold-restart");
+});
+
+test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy right before dispatch and reconciles lost-reply retries without duplicating engine threads", async (t) => {
+  const root = makePrivateTempDir("cs-launch-reval-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const stateDir = join(root, "host-state");
+  const paths = ensureHostStateDir(stateDir);
+  const projectDir = join(root, "project");
+  mkdirSync(projectDir, { recursive: true });
+
+  const hostId = generateHostDeviceIdentity({ deviceGeneration: 1 });
+  const ownerAuthToken = randomBytes(32).toString("hex");
+  const projectId = randomUUID();
+  const mainFrame = { url: `${DESKTOP_APP_ORIGIN}/`, top: null as unknown };
+  mainFrame.top = mainFrame;
+
+  const writePolicy = (overrides: {
+    max_runtime_mode?: "approval-required" | "auto" | "full-access";
+    allowed_providers?: string[];
+  } = {}) => {
+    const base = createDefaultHostPolicy({ allowedWorkspaceRoots: [projectDir] });
+    writePrivateBrokerJsonSync(paths.policyPath, {
+      ...base,
+      max_runtime_mode: overrides.max_runtime_mode ?? "full-access",
+      allowed_providers: overrides.allowed_providers ?? ["codex"],
+    });
+  };
+  writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+
+  const makeHarness = (opts: {
+    dataDir: string;
+    engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }>;
+    launchCalls: Array<Record<string, unknown>>;
+    cloudSeats: Array<Record<string, unknown>>;
+    cloudBinds: Array<Record<string, unknown>>;
+    brokerBindings: Array<Record<string, unknown>>;
+    onGetConfig?: () => Promise<void>;
+    onCreateCloudSeat?: () => Promise<void>;
+    onBrokerGetStatus?: (callIndex: number) => Promise<void>;
+    failAfterEngineCommit?: () => boolean;
+    failCloudSeat?: () => boolean;
+    failLocalBind?: () => boolean;
+    getLeaseGeneration?: () => number;
+  }) => {
+    const fakeEmbeddedHost = {
+      stateDir,
+      getStatus: () =>
+        Object.freeze({
+          mode: "embedded" as const,
+          state: "running" as const,
+          engineBundled: true,
+          bundledEngineSha256: "a".repeat(64),
+          appVersion: "0.3.25",
+          deviceId: hostId.deviceId,
+          deviceGeneration: 1,
+          ownerUserId: USER_ID,
+          engineReady: true,
+          brokerReady: true,
+          relayReady: true,
+          upgradeApplied: false,
+          errorCode: null,
+          errorMessage: null,
+        }),
+      getVerifiedOwnerSocketPath: () => join(stateDir, "owner.sock"),
+      getOwnerAuthToken: () => ownerAuthToken,
+      getStockEngineLease: () =>
+        Object.freeze({
+          port: 49_999,
+          readinessSecret: "secret",
+          token: "tok",
+          expiresAt: Date.now() + 60_000,
+          generation: opts.getLeaseGeneration ? opts.getLeaseGeneration() : 1,
+          engineEnvironmentId: "env-local-1",
+        }),
+      withOwnerEngineTransport: async <T>(
+        _scopes: readonly string[],
+        action: (transport: EngineTransport) => Promise<T>,
+      ): Promise<T> => {
+        const fakeEngineTransport: EngineTransport = {
+          call: async <R>(method: string, params?: Record<string, unknown>): Promise<R> => {
+            if (method === "server.getSettings") {
+              return {
+                projectSettingsOverrides: {},
+                providerInstances: { codex: { enabled: true } },
+              } as R;
+            }
+            if (method === "server.getConfig") {
+              await opts.onGetConfig?.();
+              return {
+                providers: [{ instanceId: "codex", models: [{ slug: "gpt-6-astra", isDefault: true }] }],
+              } as R;
+            }
+            if (method === "orchestration.launchThread") {
+              const record = { ...(params ?? {}) };
+              opts.launchCalls.push(record);
+              const tid = String(record.threadId ?? randomUUID());
+              if (!opts.engineThreads.some((thread) => thread.id === tid)) {
+                opts.engineThreads.push({
+                  id: tid,
+                  projectId: String(record.projectId),
+                  runtimeMode: String(record.runtimeMode ?? "auto"),
+                });
+              }
+              if (opts.failAfterEngineCommit?.()) {
+                throw new Error("simulated_lost_reply_after_engine_commit");
+              }
+              return { threadId: tid } as R;
+            }
+            throw new Error(`Unexpected engine RPC: ${method}`);
+          },
+          subscribe: async (_method, _params, handlers) => {
+            queueMicrotask(() => {
+              handlers.onItem({
+                kind: "snapshot",
+                snapshot: {
+                  projects: [{ id: projectId, workspaceRoot: projectDir, archivedAt: null }],
+                  threads: opts.engineThreads.map((thread) => ({ ...thread })),
+                },
+              });
+            });
+            return async () => {};
+          },
+          close: async () => {},
+        };
+        return await action(fakeEngineTransport);
+      },
+      onStatusChanged: () => () => {},
+      stop: async () => {},
+    } as unknown as EmbeddedHostSupervisor;
+
+    let brokerStatusCalls = 0;
+    const fakeBrokerIpc: BrokerOwnerIpcPort = {
+      getStatus: async () => {
+        brokerStatusCalls += 1;
+        await opts.onBrokerGetStatus?.(brokerStatusCalls);
+        return {
+          device_id: hostId.deviceId,
+          device_generation: 1,
+          owner_user_id: USER_ID,
+          identity_pubkey_ed25519: hostId.identityPubEd25519,
+          identity_sas: "0000:0000",
+          policy: {} as never,
+          bindings: [],
+          trusted_control_keys: [],
+        };
+      },
+      approveControlKey: async () => ({}) as never,
+      addOrUpdateBinding: async (_sock, _token, binding) => {
+        if (opts.failLocalBind?.()) {
+          throw new Error("simulated_local_bind_failure");
+        }
+        opts.brokerBindings.push(binding as unknown as Record<string, unknown>);
+        return binding;
+      },
+    };
+
+    const createdPrincipalId = randomUUID();
+    const fakeCloudTransport = {
+      command: async (_pinned: unknown, input: { commandId: string; command: Record<string, unknown> }) => {
+        if (input.command.kind === "create_agent_principal") {
+          await opts.onCreateCloudSeat?.();
+          if (opts.failCloudSeat?.()) {
+            throw new Error("simulated_cloud_seat_failure");
+          }
+          opts.cloudSeats.push({ commandId: input.commandId, ...input.command });
+          return { status: "accepted", ok: true, principal: { principal_id: createdPrincipalId } };
+        }
+        if (input.command.kind === "bind_agent_thread") {
+          opts.cloudBinds.push({ commandId: input.commandId, ...input.command });
+          return {
+            status: "accepted",
+            ok: true,
+            binding: { binding_id: input.command.binding_id, binding_epoch: 1 },
+          };
+        }
+        throw new Error(`Unexpected cloud command: ${String(input.command.kind)}`);
+      },
+      read: async () => ({}),
+    };
+
+    const host = new DesktopHost({
+      config: { apiUrl: "https://api.commonswarm.com", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (s: string) => Buffer.from(s, "utf8"),
+        decryptString: (b: Buffer) => b.toString("utf8"),
+      },
+      dataDir: opts.dataDir,
+      platform: "darwin",
+      getMainFrame: () => mainFrame as never,
+      openExternal: () => undefined,
+      embeddedHost: fakeEmbeddedHost,
+      autoStartEmbeddedHost: false,
+      onboardingBrokerIpc: fakeBrokerIpc,
+      confirmLocalHostAction: async () => true,
+      transport: fakeCloudTransport as never,
+    });
+    return host;
+  };
+
+  // 1. Account switch while server.getConfig is awaiting -> ZERO engine launches.
+  {
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    let releaseConfig!: () => void;
+    let reachedConfig!: () => void;
+    const configReached = new Promise<void>((r) => { reachedConfig = r; });
+    const configGate = new Promise<void>((r) => { releaseConfig = r; });
+
+    const host = makeHarness({
+      dataDir: join(root, "desktop-switch"),
+      engineThreads,
+      launchCalls,
+      cloudSeats: [],
+      cloudBinds: [],
+      brokerBindings: [],
+      onGetConfig: async () => {
+        reachedConfig();
+        await configGate;
+      },
+    });
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap = host.getAuthStateSnapshot();
+    const claim = {
+      loginId: snap.activeAccount!.loginId,
+      workspaceId: WORKSPACE_ID,
+      viewGeneration: snap.viewGeneration,
+    };
+
+    const pending = host.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      { context: claim, workspaceId: WORKSPACE_ID, name: "Switch Race", provider: "codex", cwd: projectDir },
+    );
+    await configReached;
+    // Switch active account while server.getConfig is still in flight.
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-b",
+      refreshToken: "ref-b",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: OTHER_USER_ID, email: "other@example.com", label: "Owner B" },
+    });
+    releaseConfig();
+
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(launchCalls.length, 0, "account switch during getConfig must produce zero engine launches");
+    assert.equal(engineThreads.length, 0);
+  }
+
+  // 2. Policy ceiling tightened during delayed server.getConfig -> ZERO above-ceiling launch.
+  {
+    writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    const brokerBindings: Array<Record<string, unknown>> = [];
+    let releaseConfig!: () => void;
+    let reachedConfig!: () => void;
+    const configReached = new Promise<void>((r) => { reachedConfig = r; });
+    const configGate = new Promise<void>((r) => { releaseConfig = r; });
+
+    const host = makeHarness({
+      dataDir: join(root, "desktop-policy"),
+      engineThreads,
+      launchCalls,
+      cloudSeats: [],
+      cloudBinds: [],
+      brokerBindings,
+      onGetConfig: async () => {
+        reachedConfig();
+        await configGate;
+      },
+    });
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap = host.getAuthStateSnapshot();
+    const claim = {
+      loginId: snap.activeAccount!.loginId,
+      workspaceId: WORKSPACE_ID,
+      viewGeneration: snap.viewGeneration,
+    };
+
+    const pending = host.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: claim,
+        workspaceId: WORKSPACE_ID,
+        name: "Ceiling Race",
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    await configReached;
+    // Tighten live host policy ceiling while server.getConfig is in flight.
+    writePolicy({ max_runtime_mode: "approval-required", allowed_providers: ["codex"] });
+    releaseConfig();
+
+    const res = await pending;
+    assert.equal(res.ok, true);
+    assert.equal(launchCalls.length, 1);
+    assert.equal(
+      launchCalls[0]?.runtimeMode,
+      "approval-required",
+      "launchThread must enforce the live policy ceiling re-read immediately before dispatch",
+    );
+    assert.equal(brokerBindings.length, 1);
+    assert.equal(brokerBindings[0]?.owner_launch_runtime_mode, "approval-required");
+  }
+
+  // 3. Engine boot generation drift during delayed server.getConfig -> ZERO engine launches.
+  {
+    writePolicy({ max_runtime_mode: "auto", allowed_providers: ["codex"] });
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    let leaseGeneration = 1;
+    let releaseConfig!: () => void;
+    let reachedConfig!: () => void;
+    const configReached = new Promise<void>((r) => { reachedConfig = r; });
+    const configGate = new Promise<void>((r) => { releaseConfig = r; });
+
+    const host = makeHarness({
+      dataDir: join(root, "desktop-boot-drift"),
+      engineThreads,
+      launchCalls,
+      cloudSeats: [],
+      cloudBinds: [],
+      brokerBindings: [],
+      getLeaseGeneration: () => leaseGeneration,
+      onGetConfig: async () => {
+        reachedConfig();
+        await configGate;
+      },
+    });
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap = host.getAuthStateSnapshot();
+    const claim = {
+      loginId: snap.activeAccount!.loginId,
+      workspaceId: WORKSPACE_ID,
+      viewGeneration: snap.viewGeneration,
+    };
+
+    const pending = host.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      { context: claim, workspaceId: WORKSPACE_ID, name: "Boot Drift", provider: "codex", cwd: projectDir },
+    );
+    await configReached;
+    leaseGeneration = 2;
+    releaseConfig();
+
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(launchCalls.length, 0, "engine boot drift during getConfig must produce zero engine launches");
+  }
+
+  // 4. Lost reply after engine commit + Desktop restart for same operationId -> exactly 1 thread & 1 binding.
+  {
+    writePolicy({ max_runtime_mode: "auto", allowed_providers: ["codex"] });
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    const cloudSeats: Array<Record<string, unknown>> = [];
+    const cloudBinds: Array<Record<string, unknown>> = [];
+    const brokerBindings: Array<Record<string, unknown>> = [];
+    const opId = randomUUID();
+    let dropReplyOnce = true;
+
+    const hostBeforeRestart = makeHarness({
+      dataDir: join(root, "desktop-restart-1"),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+      failAfterEngineCommit: () => {
+        if (dropReplyOnce) {
+          dropReplyOnce = false;
+          return true;
+        }
+        return false;
+      },
+    });
+    await hostBeforeRestart.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    hostBeforeRestart.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap1 = hostBeforeRestart.getAuthStateSnapshot();
+    const claim1 = {
+      loginId: snap1.activeAccount!.loginId,
+      workspaceId: WORKSPACE_ID,
+      viewGeneration: snap1.viewGeneration,
+    };
+
+    const failedAttempt = await hostBeforeRestart.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: claim1,
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: "Crash Safe Coder",
+        provider: "codex",
+        cwd: projectDir,
+      },
+    );
+    assert.equal(failedAttempt.ok, false);
+    assert.equal(launchCalls.length, 1);
+    assert.equal(engineThreads.length, 1);
+    assert.equal(brokerBindings.length, 0);
+
+    // Journal on disk must already hold the pre-dispatch stable engine launch identity.
+    const journalPath = join(stateDir, "pending-native-launches.json");
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as Array<Record<string, unknown>>;
+    const pendingRec = journal.find((entry) => entry.operation_id === opId);
+    assert.ok(pendingRec, "pending launch journal must persist stable engine launch identity before dispatch");
+    assert.equal(pendingRec.engine_launch_command_id, launchCalls[0]?.commandId);
+    assert.equal(pendingRec.engine_launch_thread_id, launchCalls[0]?.threadId);
+    assert.equal(pendingRec.engine_thread_id, undefined);
+
+    // Simulate full Desktop restart with a fresh DesktopHost instance against the same stateDir & engine.
+    const hostAfterRestart = makeHarness({
+      dataDir: join(root, "desktop-restart-2"),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+    });
+    await hostAfterRestart.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    hostAfterRestart.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap2 = hostAfterRestart.getAuthStateSnapshot();
+    const claim2 = {
+      loginId: snap2.activeAccount!.loginId,
+      workspaceId: WORKSPACE_ID,
+      viewGeneration: snap2.viewGeneration,
+    };
+
+    const retried = await hostAfterRestart.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: claim2,
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: "Crash Safe Coder",
+        provider: "codex",
+        cwd: projectDir,
+      },
+    );
+    assert.equal(retried.ok, true);
+    assert.equal(launchCalls.length, 1, "retry after lost reply must reconcile the committed engine thread without launching a duplicate");
+    assert.equal(engineThreads.length, 1, "exactly one engine thread must exist");
+    assert.equal(cloudSeats.length, 1, "exactly one agent seat must be created");
+    assert.equal(cloudBinds.length, 1, "exactly one cloud binding must be created");
+    assert.equal(brokerBindings.length, 1, "exactly one local broker binding must be created");
+    if (retried.ok) {
+      const data = retried.data as { engineThreadId?: string };
+      assert.equal(data.engineThreadId, engineThreads[0]?.id);
+    }
+    assert.equal(brokerBindings[0]?.engine_thread_id, engineThreads[0]?.id);
+  }
+
+  // 5. Recovery point A (lost full-access launch reply before engine_thread_id was journaled)
+  //    followed by host ceiling tightening to approval-required -> REFUSE with 0 bindings and 0 second launch.
+  {
+    writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+    const opId = randomUUID();
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    const cloudSeats: Array<Record<string, unknown>> = [];
+    const cloudBinds: Array<Record<string, unknown>> = [];
+    const brokerBindings: Array<Record<string, unknown>> = [];
+    let dropReplyOnce = true;
+
+    const host1 = makeHarness({
+      dataDir: join(root, "desktop-rec-a1"),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+      failAfterEngineCommit: () => {
+        if (dropReplyOnce) {
+          dropReplyOnce = false;
+          return true;
+        }
+        return false;
+      },
+    });
+    await host1.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host1.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap1 = host1.getAuthStateSnapshot();
+    const first = await host1.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap1.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap1.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: "Full Access Lost Reply",
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    assert.equal(first.ok, false);
+    assert.equal(launchCalls.length, 1);
+    assert.equal(engineThreads.length, 1);
+    assert.equal(engineThreads[0]?.runtimeMode, "full-access");
+    assert.equal(cloudBinds.length, 0);
+    assert.equal(brokerBindings.length, 0);
+
+    // Tighten host policy ceiling to approval-required while the existing engine thread remains full-access.
+    writePolicy({ max_runtime_mode: "approval-required", allowed_providers: ["codex"] });
+    const host2 = makeHarness({
+      dataDir: join(root, "desktop-rec-a2"),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+    });
+    await host2.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host2.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap2 = host2.getAuthStateSnapshot();
+    const retried = await host2.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap2.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap2.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: "Full Access Lost Reply",
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    assert.equal(retried.ok, false, "above-ceiling existing engine thread must not be bound on retry");
+    assert.equal(launchCalls.length, 1, "must not dispatch a second engine launch");
+    assert.equal(engineThreads.length, 1);
+    assert.equal(cloudSeats.length, 0, "must fail before creating a cloud seat");
+    assert.equal(cloudBinds.length, 0, "must create zero cloud bindings while engine is above ceiling");
+    assert.equal(brokerBindings.length, 0, "must create zero broker bindings while engine is above ceiling");
+
+    // Also verify missing/unknown engine runtimeMode fails closed (never substitutes requested/default mode).
+    engineThreads[0] = { id: engineThreads[0]!.id, projectId: engineThreads[0]!.projectId };
+    writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+    const missingModeRetry = await host2.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap2.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap2.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: "Full Access Lost Reply",
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "approval-required",
+      },
+    );
+    assert.equal(missingModeRetry.ok, false, "missing engine runtimeMode must fail closed");
+    assert.equal(launchCalls.length, 1);
+    assert.equal(cloudBinds.length, 0);
+    assert.equal(brokerBindings.length, 0);
+  }
+
+  // 6. Recovery point B (engine_thread_id ALREADY saved in journal, crashed before binding completed)
+  //    followed by host ceiling tightening to approval-required -> REFUSE with 0 bindings and 0 second launch.
+  for (const crashStage of ["before_cloud_seat", "before_local_bind"] as const) {
+    writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+    const opId = randomUUID();
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    const cloudSeats: Array<Record<string, unknown>> = [];
+    const cloudBinds: Array<Record<string, unknown>> = [];
+    const brokerBindings: Array<Record<string, unknown>> = [];
+    let failOnce = true;
+
+    const host1 = makeHarness({
+      dataDir: join(root, `desktop-rec-b1-${crashStage}`),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+      failCloudSeat: () => {
+        if (crashStage === "before_cloud_seat" && failOnce) {
+          failOnce = false;
+          return true;
+        }
+        return false;
+      },
+      failLocalBind: () => {
+        if (crashStage === "before_local_bind" && failOnce) {
+          failOnce = false;
+          return true;
+        }
+        return false;
+      },
+    });
+    await host1.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host1.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap1 = host1.getAuthStateSnapshot();
+    const first = await host1.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap1.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap1.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: `Journaled Full Access ${crashStage}`,
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    assert.equal(first.ok, false);
+    assert.equal(launchCalls.length, 1);
+    assert.equal(engineThreads.length, 1);
+    assert.equal(brokerBindings.length, 0);
+
+    // Confirm engine_thread_id IS ALREADY persisted in the journal before restart.
+    const journalPath = join(stateDir, "pending-native-launches.json");
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as Array<Record<string, unknown>>;
+    const saved = journal.find((entry) => entry.operation_id === opId);
+    assert.ok(saved, crashStage);
+    assert.equal(saved.engine_thread_id, engineThreads[0]?.id, `${crashStage}: engine_thread_id must be saved in journal`);
+
+    // Tighten host ceiling to approval-required and restart DesktopHost.
+    writePolicy({ max_runtime_mode: "approval-required", allowed_providers: ["codex"] });
+    const host2 = makeHarness({
+      dataDir: join(root, `desktop-rec-b2-${crashStage}`),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+    });
+    await host2.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host2.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap2 = host2.getAuthStateSnapshot();
+    const retried = await host2.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap2.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap2.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: `Journaled Full Access ${crashStage}`,
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    assert.equal(retried.ok, false, `${crashStage}: journal-resume must refuse above-ceiling engine thread`);
+    assert.equal(launchCalls.length, 1, `${crashStage}: must not dispatch a second launch`);
+    assert.equal(brokerBindings.length, 0, `${crashStage}: must write zero broker bindings while above ceiling`);
+    if (crashStage === "before_cloud_seat") {
+      assert.equal(cloudBinds.length, 0, `${crashStage}: must write zero cloud bindings while above ceiling`);
+    }
+
+    // If the engine thread disappeared while journaled, retry must also fail closed with zero duplicate launch.
+    writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+    engineThreads.length = 0;
+    const missingThreadRetry = await host2.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap2.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap2.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: `Journaled Full Access ${crashStage}`,
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    assert.equal(missingThreadRetry.ok, false, `${crashStage}: missing journaled engine thread must fail closed`);
+    assert.equal(launchCalls.length, 1, `${crashStage}: missing journaled thread must not spawn a second launch`);
+    assert.equal(brokerBindings.length, 0);
+  }
+
+  // 7. Journaled retry when launchEngineThread verifier is unavailable (e.g. hardened/external mode
+  //    with verified broker socket) -> fails closed before any cloud or broker side effects.
+  {
+    const opId = randomUUID();
+    const journalPath = join(stateDir, "pending-native-launches.json");
+    const preJournal = existsSync(journalPath)
+      ? (JSON.parse(readFileSync(journalPath, "utf8")) as Array<Record<string, unknown>>)
+      : [];
+    const journaledThreadId = randomUUID();
+    preJournal.push({
+      operation_id: opId,
+      user_id: USER_ID,
+      workspace_id: WORKSPACE_ID,
+      name: "Hardened Recovery Coder",
+      provider: "codex",
+      cwd: projectDir,
+      device_id: hostId.deviceId,
+      device_generation: 1,
+      seat_command_id: randomUUID(),
+      bind_command_id: randomUUID(),
+      binding_id: randomUUID(),
+      engine_launch_command_id: randomUUID(),
+      engine_launch_thread_id: journaledThreadId,
+      engine_project_id: projectId,
+      engine_thread_id: journaledThreadId,
+      engine_workspace_root: projectDir,
+      owner_launch_runtime_mode: "full-access",
+      principal_id: null,
+      binding_epoch: null,
+      cloud_bound: false,
+      created_at_ms: Date.now(),
+    });
+    writePrivateBrokerJsonSync(journalPath, preJournal);
+
+    const cloudCalls: string[] = [];
+    const brokerBindings: Array<Record<string, unknown>> = [];
+    await assert.rejects(
+      () =>
+        launchNativeLocalAgent({
+          confirmAction: async () => true,
+          operationId: opId,
+          userId: USER_ID,
+          workspaceId: WORKSPACE_ID,
+          name: "Hardened Recovery Coder",
+          provider: "codex",
+          cwd: projectDir,
+          embeddedHost: {
+            stateDir,
+            getVerifiedOwnerSocketPath: () => join(stateDir, "owner.sock"),
+            getOwnerAuthToken: () => ownerAuthToken,
+          } as unknown as EmbeddedHostSupervisor,
+          transport: {
+            command: async ({ command }) => {
+              cloudCalls.push(String(command.kind));
+              return { status: "accepted", ok: true };
+            },
+            read: async () => ({}),
+          },
+          assertCurrent: () => undefined,
+          brokerIpc: {
+            getStatus: async () => ({
+              device_id: hostId.deviceId,
+              device_generation: 1,
+              owner_user_id: USER_ID,
+              identity_pubkey_ed25519: hostId.identityPubEd25519,
+              identity_sas: "0000:0000",
+              policy: {} as never,
+              bindings: [],
+              trusted_control_keys: [],
+            }),
+            approveControlKey: async () => ({}) as never,
+            addOrUpdateBinding: async (_sock, _token, binding) => {
+              brokerBindings.push(binding as unknown as Record<string, unknown>);
+              return binding;
+            },
+          },
+          // Deliberately omit launchEngineThread (hardened/external mode without embedded verifier).
+        }),
+      (err: unknown) => err instanceof LocalHostOnboardingError && err.code === "local_host_unavailable",
+    );
+    assert.deepEqual(cloudCalls, [], "missing verifier on journaled retry must make zero cloud calls");
+    assert.equal(brokerBindings.length, 0, "missing verifier on journaled retry must write zero broker bindings");
+  }
+
+  // 8. Policy ceiling tightened during delayed create_agent_principal -> recheck immediately
+  //    before bind_agent_thread refuses with 0 cloud binds, 0 broker binds, and 0 second launches.
+  {
+    writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+    const opId = randomUUID();
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    const cloudSeats: Array<Record<string, unknown>> = [];
+    const cloudBinds: Array<Record<string, unknown>> = [];
+    const brokerBindings: Array<Record<string, unknown>> = [];
+
+    const host = makeHarness({
+      dataDir: join(root, "desktop-mid-seat-tighten"),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+      onCreateCloudSeat: async () => {
+        // Tighten host ceiling while seat creation is in flight (after engine thread launched in full-access).
+        writePolicy({ max_runtime_mode: "approval-required", allowed_providers: ["codex"] });
+      },
+    });
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap = host.getAuthStateSnapshot();
+    const res = await host.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: "Mid Seat Tighten Coder",
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    assert.equal(res.ok, false, "policy tightening during seat creation must block cloud and local binding");
+    assert.equal(launchCalls.length, 1, "must not launch a second engine thread");
+    assert.equal(cloudSeats.length, 1);
+    assert.equal(cloudBinds.length, 0, "must issue zero bind_agent_thread calls after ceiling tightened");
+    assert.equal(brokerBindings.length, 0, "must write zero local broker bindings after ceiling tightened");
+  }
+
+  // 9. Policy ceiling tightened during delayed final brokerIpc.getStatus -> Desktop re-reconciles
+  //    after getStatus and refuses BEFORE addOrUpdateBinding (0 local bindings, 0 second launches).
+  {
+    writePolicy({ max_runtime_mode: "full-access", allowed_providers: ["codex"] });
+    const opId = randomUUID();
+    const engineThreads: Array<{ id: string; projectId: string; runtimeMode?: string }> = [];
+    const launchCalls: Array<Record<string, unknown>> = [];
+    const cloudSeats: Array<Record<string, unknown>> = [];
+    const cloudBinds: Array<Record<string, unknown>> = [];
+    const brokerBindings: Array<Record<string, unknown>> = [];
+
+    const host = makeHarness({
+      dataDir: join(root, "desktop-delayed-final-status"),
+      engineThreads,
+      launchCalls,
+      cloudSeats,
+      cloudBinds,
+      brokerBindings,
+      onBrokerGetStatus: async (callIndex) => {
+        // Call 1 is the initial pre-confirm check; Call 2 is the final pre-local-bind status check.
+        if (callIndex === 2) {
+          writePolicy({ max_runtime_mode: "approval-required", allowed_providers: ["codex"] });
+        }
+      },
+    });
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+    });
+    host.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const snap = host.getAuthStateSnapshot();
+    const res = await host.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+      { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: snap.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap.viewGeneration },
+        operationId: opId,
+        workspaceId: WORKSPACE_ID,
+        name: "Delayed Final Status Coder",
+        provider: "codex",
+        cwd: projectDir,
+        runtimeMode: "full-access",
+      },
+    );
+    assert.equal(res.ok, false, "policy tightening during final getStatus must refuse before local bind");
+    assert.equal(launchCalls.length, 1, "must not launch a second engine thread");
+    assert.equal(brokerBindings.length, 0, "must write zero local broker bindings after final getStatus tightening");
+  }
+
+  // 10. Broker commit fence: HostBroker.addOrUpdateLocalBinding refuses above-ceiling
+  //     owner_launch_runtime_mode immediately before persistence, including when the ceiling
+  //     tightens during an awaited subscription teardown, leaving bindings.json untouched.
+  {
+    const brokerStateDir = join(root, "broker-commit-fence");
+    const brokerPaths = ensureHostStateDir(brokerStateDir);
+    writePrivateBrokerJsonSync(brokerPaths.policyPath, {
+      ...createDefaultHostPolicy({ allowedWorkspaceRoots: [projectDir] }),
+      max_runtime_mode: "approval-required",
+      allowed_providers: ["codex"],
+    });
+    const relayKey = generateRelayTicketSigningKey("k-commit-fence");
+    const stubTransport: EngineTransport = {
+      call: async () => ({}) as never,
+      subscribe: async () => async () => {},
+      close: async () => {},
+    };
+    const broker = new HostBroker({
+      stateDir: brokerStateDir,
+      ownerUserId: USER_ID,
+      engineAdapter: new EngineAdapter({ transport: stubTransport }),
+      relayTicketVerifyJwks: { keys: [relayKey.publicJwk] },
+    });
+
+    // (a) Direct commit with full-access under approval-required ceiling -> refused, 0 bindings written.
+    const rejectedBindingId = randomUUID();
+    await assert.rejects(
+      () =>
+        broker.addOrUpdateLocalBinding({
+          binding_id: rejectedBindingId,
+          binding_epoch: 1,
+          workspace_id: WORKSPACE_ID,
+          principal_id: randomUUID(),
+          engine_env_id: "local",
+          engine_project_id: projectId,
+          engine_thread_id: randomUUID(),
+          wake_thread_mode: "inbox",
+          workspace_root: projectDir,
+          provider: "codex",
+          inbound_policy: "owner_only",
+          owner_launch_runtime_mode: "full-access",
+        }),
+      (err: unknown) => err instanceof HostBrokerError && err.code === "runtime_mode_exceeds_policy",
+    );
+    assert.equal(broker.getLocalBindings().length, 0, "rejected binding must not enter memory");
+    assert.equal(existsSync(brokerPaths.bindingsPath), false, "rejected binding must not write bindings.json");
+
+    // (b) Ceiling tightened during awaited teardown of an existing binding -> refused before write.
+    broker.updateLocalPolicy({ ...broker.getPolicy(), max_runtime_mode: "full-access" });
+    const sharedBindingId = randomUUID();
+    const sharedPrincipalId = randomUUID();
+    const firstThreadId = randomUUID();
+    await broker.addOrUpdateLocalBinding({
+      binding_id: sharedBindingId,
+      binding_epoch: 1,
+      workspace_id: WORKSPACE_ID,
+      principal_id: sharedPrincipalId,
+      engine_env_id: "local",
+      engine_project_id: projectId,
+      engine_thread_id: firstThreadId,
+      wake_thread_mode: "inbox",
+      workspace_root: projectDir,
+      provider: "codex",
+      inbound_policy: "owner_only",
+      owner_launch_runtime_mode: "full-access",
+    });
+    const bindingsBefore = readFileSync(brokerPaths.bindingsPath, "utf8");
+    // Attach an active unsubscribe handle on the runtime state so replacing epoch awaits teardown.
+    const runtimeMap = (broker as unknown as {
+      runtimeStates: Map<string, { unsubscribeHandle: (() => Promise<void>) | null }>;
+    }).runtimeStates;
+    const rtState = runtimeMap.get(sharedBindingId);
+    assert.ok(rtState, "existing binding runtime state must exist");
+    let teardownRan = false;
+    rtState.unsubscribeHandle = async () => {
+      teardownRan = true;
+      broker.updateLocalPolicy({ ...broker.getPolicy(), max_runtime_mode: "approval-required" });
+    };
+    const secondThreadId = randomUUID();
+    await assert.rejects(
+      () =>
+        broker.addOrUpdateLocalBinding({
+          binding_id: sharedBindingId,
+          binding_epoch: 2,
+          workspace_id: WORKSPACE_ID,
+          principal_id: sharedPrincipalId,
+          engine_env_id: "local",
+          engine_project_id: projectId,
+          engine_thread_id: secondThreadId,
+          wake_thread_mode: "inbox",
+          workspace_root: projectDir,
+          provider: "codex",
+          inbound_policy: "owner_only",
+          owner_launch_runtime_mode: "full-access",
+        }),
+      (err: unknown) => err instanceof HostBrokerError && err.code === "runtime_mode_exceeds_policy",
+    );
+    assert.equal(teardownRan, true, "test must exercise the post-teardown commit fence");
+    assert.equal(
+      readFileSync(brokerPaths.bindingsPath, "utf8"),
+      bindingsBefore,
+      "bindings.json must remain unchanged when ceiling tightens during teardown",
+    );
+    assert.equal(
+      broker.getLocalBindings()[0]?.engine_thread_id,
+      firstThreadId,
+      "in-memory binding must not be replaced by above-ceiling binding",
+    );
+  }
 });

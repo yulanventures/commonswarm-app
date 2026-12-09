@@ -649,12 +649,18 @@ export interface ParsedHostLaunchNativeAgentPayload {
   readonly name: string;
   readonly provider: string;
   readonly cwd?: string;
+  readonly model?: string;
+  readonly effort?: "low" | "medium" | "high" | "xhigh";
+  readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 }
+
+const VALID_LAUNCH_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
+const VALID_LAUNCH_RUNTIME_MODES = new Set(["approval-required", "auto-accept-edits", "auto", "full-access"]);
 
 export function parseHostLaunchNativeAgentPayload(raw: unknown): ParsedHostLaunchNativeAgentPayload {
   const obj = assertStrictPayloadObject(
     raw,
-    new Set(["context", "operationId", "workspaceId", "name", "provider", "cwd"]),
+    new Set(["context", "operationId", "workspaceId", "name", "provider", "cwd", "model", "effort", "runtimeMode"]),
     "host:launchNativeAgent",
   );
   const context = parseAuthoritativeClaim(obj.context);
@@ -681,6 +687,27 @@ export function parseHostLaunchNativeAgentPayload(raw: unknown): ParsedHostLaunc
     }
     cwd = obj.cwd.trim();
   }
+  let model: string | undefined;
+  if (obj.model !== undefined) {
+    if (typeof obj.model !== "string" || obj.model.trim().length === 0 || obj.model.length > 200 || /[\x00-\x1f\x7f]/.test(obj.model)) {
+      throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent model must be a valid model identifier.");
+    }
+    model = obj.model.trim();
+  }
+  let effort: ParsedHostLaunchNativeAgentPayload["effort"];
+  if (obj.effort !== undefined) {
+    if (typeof obj.effort !== "string" || !VALID_LAUNCH_EFFORTS.has(obj.effort)) {
+      throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent effort is invalid.");
+    }
+    effort = obj.effort as ParsedHostLaunchNativeAgentPayload["effort"];
+  }
+  let runtimeMode: ParsedHostLaunchNativeAgentPayload["runtimeMode"];
+  if (obj.runtimeMode !== undefined) {
+    if (typeof obj.runtimeMode !== "string" || !VALID_LAUNCH_RUNTIME_MODES.has(obj.runtimeMode)) {
+      throw new DesktopIpcSecurityError("invalid_payload", "host:launchNativeAgent runtimeMode is invalid.");
+    }
+    runtimeMode = obj.runtimeMode as ParsedHostLaunchNativeAgentPayload["runtimeMode"];
+  }
   return {
     context,
     ...(operationId ? { operationId } : {}),
@@ -688,6 +715,9 @@ export function parseHostLaunchNativeAgentPayload(raw: unknown): ParsedHostLaunc
     name: obj.name.trim(),
     provider: obj.provider.trim(),
     ...(cwd ? { cwd } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(runtimeMode ? { runtimeMode } : {}),
   };
 }
 

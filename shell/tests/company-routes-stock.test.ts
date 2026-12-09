@@ -321,6 +321,11 @@ test("generated stock router renders company pages and discards view state on wo
         const header = document.querySelector('[data-slot="stage-header"]')?.getBoundingClientRect();
         const composer = document.querySelector('[data-slot="composer"]')?.getBoundingClientRect();
         const desktopHeader = document.querySelector('[data-slot="desktop-sidebar-header"]');
+        const brandHeader = document.querySelector('[data-slot="sidebar-brand-header"]');
+        const redundantHeading = document.querySelector('[data-slot="workspace-heading"]');
+        const headerContainer = desktopHeader ?? document.querySelector('[data-slot="nav-column"] > header');
+        const workspaceTitle = headerContainer?.querySelector('[data-workspace-title]')?.textContent?.trim() ?? null;
+        const footerBrandMark = document.querySelector('[data-slot="nav-column"] [data-slot="sidebar-brand-mark"]');
         const desktopHeaderMinLeft = desktopHeader
           ? Math.min(
               ...Array.from(desktopHeader.querySelectorAll("button, h1, a, input")).map(
@@ -341,6 +346,11 @@ test("generated stock router renders company pages and discards view state on wo
           composerTop: composer?.top ?? 0,
           composerBottom: composer?.bottom ?? 0,
           composerHeight: composer?.height ?? 0,
+          hasSidebarBrandHeader: Boolean(brandHeader),
+          hasRedundantWorkspaceHeading: Boolean(redundantHeading),
+          workspaceTitle,
+          footerBrandHasSvg: Boolean(footerBrandMark?.querySelector("svg")),
+          footerBrandText: footerBrandMark?.textContent?.trim() ?? "",
           desktopHeaderMinLeft,
           desktopChrome: document.documentElement.dataset.desktopChrome ?? null,
           expectMacosInset,
@@ -348,6 +358,11 @@ test("generated stock router renders company pages and discards view state on wo
         };
       }, macosInset);
       assert.equal(metrics.selects, 0, "main shell chrome must not render raw <select> controls");
+      assert.equal(metrics.hasSidebarBrandHeader, false, "sidebar-brand-header must be removed");
+      assert.equal(metrics.hasRedundantWorkspaceHeading, false, "redundant workspace-heading must be removed");
+      assert.equal(metrics.workspaceTitle, "Northwind", "workspace title must sit directly in the header");
+      assert.equal(metrics.footerBrandHasSvg, true, "lower-left sidebar footer must show subtle monochrome SwarmMark");
+      assert.equal(metrics.footerBrandText, "", "lower-left sidebar footer mark must have no wordmark text");
       assert.ok(metrics.railWidth >= 48, `expected workspace rail >= 48px, got ${metrics.railWidth}`);
       assert.ok(metrics.navWidth >= 200, `expected nav column >= 200px, got ${metrics.navWidth}`);
       assert.ok(metrics.stageRight >= viewport.width - 2, `stage must fill right edge (${metrics.stageRight} vs ${viewport.width})`);
@@ -482,27 +497,53 @@ test("generated stock router renders company pages and discards view state on wo
     await macPage.locator('[data-slot="composer"]').waitFor();
     for (const vp of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }]) {
       await macPage.setViewportSize(vp);
-      const macMetrics = await macPage.evaluate(() => {
-        const header = document.querySelector('[data-slot="desktop-sidebar-header"]');
-        const minLeft = header
-          ? Math.min(...Array.from(header.querySelectorAll("button, h1")).map((el) => el.getBoundingClientRect().left))
-          : 0;
-        const stage = document.querySelector('[data-slot="stage-body"]')?.getBoundingClientRect();
-        const composer = document.querySelector('[data-slot="composer"]')?.getBoundingClientRect();
-        return {
-          chrome: document.documentElement.dataset.desktopChrome,
-          minLeft,
-          stageRight: stage?.right ?? 0,
-          composerBottom: composer?.bottom ?? 0,
-          composerHeight: composer?.height ?? 0,
-          selects: document.querySelectorAll("select").length,
-        };
-      });
-      assert.equal(macMetrics.chrome, "macos-inset");
-      assert.equal(macMetrics.selects, 0);
-      assert.ok(macMetrics.minLeft >= 78, `macOS inset controls must clear 78px traffic lights (got ${macMetrics.minLeft})`);
-      assert.ok(macMetrics.stageRight >= vp.width - 2, `macOS stage must fill viewport width (${macMetrics.stageRight} vs ${vp.width})`);
-      assert.ok(macMetrics.composerHeight >= 40 && macMetrics.composerBottom <= vp.height + 1, `macOS composer must not clip (${macMetrics.composerBottom} vs ${vp.height})`);
+      for (const sidebarWidth of [null, 296]) {
+        const macMetrics = await macPage.evaluate((forcedWidth) => {
+          const shell = document.querySelector('[data-app-shell]') as HTMLElement | null;
+          if (shell && forcedWidth !== null) shell.style.setProperty("--sidebar-width", `${forcedWidth}px`);
+          const header = document.querySelector('[data-slot="desktop-sidebar-header"]');
+          const workspaceTitleEl = header?.querySelector('[data-workspace-title]') as HTMLElement | null;
+          const footerBrandMark = document.querySelector('[data-slot="nav-column"] [data-slot="sidebar-brand-mark"]');
+          const minLeft = header
+            ? Math.min(
+                ...Array.from(header.querySelectorAll("button, h1")).map(
+                  (el) => el.getBoundingClientRect().left,
+                ),
+              )
+            : 0;
+          const stage = document.querySelector('[data-slot="stage-body"]')?.getBoundingClientRect();
+          const composer = document.querySelector('[data-slot="composer"]')?.getBoundingClientRect();
+          return {
+            chrome: document.documentElement.dataset.desktopChrome,
+            minLeft,
+            hasSidebarBrandHeader: Boolean(document.querySelector('[data-slot="sidebar-brand-header"]')),
+            hasRedundantWorkspaceHeading: Boolean(document.querySelector('[data-slot="workspace-heading"]')),
+            workspaceTitle: workspaceTitleEl?.textContent?.trim() ?? null,
+            workspaceTitleTruncated: workspaceTitleEl ? workspaceTitleEl.scrollWidth > workspaceTitleEl.clientWidth + 1 : true,
+            footerBrandHasSvg: Boolean(footerBrandMark?.querySelector("svg")),
+            footerBrandText: footerBrandMark?.textContent?.trim() ?? "",
+            stageRight: stage?.right ?? 0,
+            composerBottom: composer?.bottom ?? 0,
+            composerHeight: composer?.height ?? 0,
+            selects: document.querySelectorAll("select").length,
+          };
+        }, sidebarWidth);
+        assert.equal(macMetrics.chrome, "macos-inset");
+        assert.equal(macMetrics.selects, 0);
+        assert.equal(macMetrics.hasSidebarBrandHeader, false, "macOS must not render sidebar-brand-header");
+        assert.equal(macMetrics.hasRedundantWorkspaceHeading, false, "macOS must not render duplicate workspace-heading");
+        assert.equal(macMetrics.workspaceTitle, "Northwind", "macOS desktop header must show active workspace title");
+        assert.equal(
+          macMetrics.workspaceTitleTruncated,
+          false,
+          `macOS workspace title must not truncate (sidebarWidth=${sidebarWidth ?? "default"})`,
+        );
+        assert.equal(macMetrics.footerBrandHasSvg, true, "macOS lower-left footer must render subtle SwarmMark");
+        assert.equal(macMetrics.footerBrandText, "", "macOS lower-left footer mark must have no wordmark text");
+        assert.ok(macMetrics.minLeft >= 78, `macOS inset controls must clear 78px traffic lights (got ${macMetrics.minLeft})`);
+        assert.ok(macMetrics.stageRight >= vp.width - 2, `macOS stage must fill viewport width (${macMetrics.stageRight} vs ${vp.width})`);
+        assert.ok(macMetrics.composerHeight >= 40 && macMetrics.composerBottom <= vp.height + 1, `macOS composer must not clip (${macMetrics.composerBottom} vs ${vp.height})`);
+      }
     }
   });
 
@@ -693,6 +734,38 @@ test("generated stock router renders company pages and discards view state on wo
     });
     await page.goto("https://company.test/company/channels");
     await page.locator('[data-slot="nav-column"]').waitFor();
+  });
+
+  await t.test("Agents and People + menu and Roster Add agent CTA open clean dialogs", async () => {
+    const nav = page.locator('[data-slot="nav-column"]');
+    const addBtn = nav.getByRole("button", { name: "Add agent or person" });
+    await addBtn.click();
+    await page.getByRole("menuitem", { name: "New agent" }).waitFor();
+    await page.getByRole("menuitem", { name: "Add existing agent" }).waitFor();
+    await page.getByRole("menuitem", { name: "Invite a person" }).waitFor();
+
+    await page.getByRole("menuitem", { name: "Invite a person" }).click();
+    const inviteDialog = page.locator('[data-slot="invite-person-dialog"]');
+    await inviteDialog.waitFor();
+    await inviteDialog.getByRole("button", { name: "Cancel" }).click();
+    await inviteDialog.waitFor({ state: "hidden" });
+
+    await addBtn.click();
+    await page.getByRole("menuitem", { name: "Add existing agent" }).click();
+    const existingDialog = page.getByRole("dialog", { name: "Add existing agent" });
+    await existingDialog.waitFor();
+    await page.keyboard.press("Escape");
+    await existingDialog.waitFor({ state: "hidden" });
+
+    await nav.getByRole("button", { name: "Agents", exact: true }).click();
+    await page.waitForURL("**/company/roster");
+    const rosterAddBtn = page.locator('[data-slot="agents-add-button"]');
+    await rosterAddBtn.waitFor();
+    await rosterAddBtn.click();
+    const addAgentDialog = page.getByRole("dialog", { name: "Add an agent" });
+    await addAgentDialog.waitFor();
+    await page.keyboard.press("Escape");
+    await addAgentDialog.waitFor({ state: "hidden" });
   });
 
   await page.locator('[data-slot="nav-column"]').getByRole("button", { name: "Settings", exact: true }).click();

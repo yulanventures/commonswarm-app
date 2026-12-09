@@ -20,6 +20,8 @@ import {
   createRelayAuthHandler,
   type DelegatedLeadTicketContextResult,
   type GoTrueUserVerificationResult,
+  type HostAccountIdentityPublishResult,
+  type HostControlKeyMaterialContext,
   type HostDelegatedGrantStatusResult,
   type HostProducerContext,
   type OwnerTicketContextResult,
@@ -227,6 +229,39 @@ const store: RelayAuthStore = {
           ${deviceId}::uuid,
           ${deviceGeneration}::bigint,
           ${grantId}::uuid
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async getHostControlKeyMaterial(deviceId, deviceGeneration, keyIds) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const rows = await tx<{ ctx: HostControlKeyMaterialContext | null }[]>`
+        SELECT swarm_read.relay_host_control_key_material(
+          ${deviceId}::uuid,
+          ${deviceGeneration}::bigint,
+          ${[...keyIds]}::uuid[]
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async publishHostAccountIdentity(publication) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const rows = await tx<{ ctx: HostAccountIdentityPublishResult | null }[]>`
+        SELECT swarm_read.relay_publish_host_account_identity(
+          ${publication.device_id}::uuid,
+          ${publication.device_generation}::bigint,
+          ${publication.identity_pubkey_ed25519},
+          ${publication.identity_pubkey_ml_dsa_65},
+          ${publication.hybrid_fingerprint_sha384},
+          ${publication.identity_key_id},
+          ${tx.json(publication.attestation as postgres.JSONValue)}::jsonb,
+          ${publication.pairing_mode}
         ) AS ctx
       `;
       return rows[0]?.ctx ?? null;

@@ -21,6 +21,7 @@ import {
   signGrantStatusAuthorityV2Edge,
   signRelayTicketAuthorityV2Edge,
   validatePqAuthorityRootPinSetEdge,
+  verifyDeviceAttestationV2Edge,
   verifyGrantStatusAuthorityV2Edge,
   verifyRelayTicketAuthorityV2Edge,
 } from "../_shared/pq-authority.ts";
@@ -38,6 +39,24 @@ export const HOST_AUTH_MAX_FUTURE_IAT_SKEW_SECONDS = 5;
 export const HOST_AUTH_PREIMAGE_PREFIX = "commonswarm-relay-host-auth-v1";
 export const HOST_GRANT_STATUS_PREIMAGE_PREFIX =
   "commonswarm-relay-host-grant-status-v1";
+/**
+ * Signing domains of the two account pairing endpoints. Each host-signed request starts with the
+ * domain of the one endpoint it was made for, so a request signed for the ticket mint, for the
+ * grant status check or for the other pairing endpoint never verifies here.
+ */
+export const HOST_CONTROL_KEYS_PREIMAGE_PREFIX =
+  "commonswarm-relay-host-control-keys-v1";
+export const HOST_ACCOUNT_IDENTITY_PREIMAGE_PREFIX =
+  "commonswarm-relay-host-account-identity-v1";
+/** Largest encoded ticket the relay accepts. A larger producer ticket is refused, never trimmed. */
+export const RELAY_TICKET_MAX_BYTES = 16_384;
+/** Most account trusted key pins one producer ticket may carry. */
+export const MAX_CONTROL_KEY_PINS = 32;
+/** Most control keys one `POST /host/control-keys` request may ask for. */
+export const MAX_HOST_CONTROL_KEY_MATERIAL_IDS = 8;
+export const HOST_PAIRING_MODES = ["account_auto", "manual_sas"] as const;
+export type HostPairingMode = (typeof HOST_PAIRING_MODES)[number];
+const MAX_HOST_IDENTITY_KEY_ID_LENGTH = 128;
 export const DELEGATED_LEAD_RELAY_ENABLED_ENV =
   "SWARM_DELEGATED_LEAD_RELAY_ENABLED";
 export const DELEGATED_LEAD_V2_PRODUCTION_ENABLED_ENV =
@@ -133,6 +152,11 @@ export interface ProducerRelayTicketClaims {
   owner_scope?: "device";
   control_key_epoch: number;
   active_control_key_ids: string[];
+  /**
+   * Key id to hybrid fingerprint (SHA-384 hex) for the owner's control keys that are active,
+   * hybrid and account trusted. Every key is also listed in `active_control_key_ids`.
+   */
+  control_key_pins?: Record<string, string>;
   bindings: ProducerTicketBinding[];
   owner_workspace_ids?: string[];
   stock_workspace_roles?: Array<"owner" | "admin" | "member" | "viewer">;
@@ -261,11 +285,60 @@ export interface HostProducerContext {
   identity_pubkey_ed25519: string;
   control_key_epoch: number;
   active_control_key_ids: string[];
+  /**
+   * Absent on a database that predates account pairing (no key is trusted there). Null when the
+   * database found more trusted keys than a ticket may pin, which refuses the mint.
+   */
+  control_key_pins?: Record<string, string> | null;
   bindings: ProducerTicketBinding[];
   owner_workspace_ids?: string[];
   stock_workspace_roles?: ProducerRelayTicketClaims["stock_workspace_roles"];
   peer_hosts?: ProducerTicketPeerHost[];
 }
+
+/** Public material of one owner control key, as returned to that owner's own host. */
+export interface HostControlKeyMaterial {
+  key_id: string;
+  client_kind: string;
+  public_key_p256: string;
+  fingerprint_sha256: string;
+  pq_protocol_floor: 1 | 2;
+  pq_suite: "ecdsa-p256+ml-dsa-65" | null;
+  pq_pubkey_ml_dsa_65: string | null;
+  pq_hybrid_fingerprint_sha384: string | null;
+}
+
+export interface HostControlKeyMaterialContext {
+  device_id: string;
+  device_generation: number;
+  owner_user_id: string;
+  identity_pubkey_ed25519: string;
+  control_key_epoch: number;
+  keys: HostControlKeyMaterial[];
+}
+
+export interface HostAccountIdentityPublication {
+  device_id: string;
+  device_generation: number;
+  identity_pubkey_ed25519: string;
+  identity_pubkey_ml_dsa_65: string;
+  hybrid_fingerprint_sha384: string;
+  identity_key_id: string;
+  attestation: Record<string, unknown>;
+  pairing_mode: HostPairingMode;
+}
+
+export type HostAccountIdentityPublishResult =
+  | { status: "invalid" | "identity_mismatch" | "identity_conflict" }
+  | {
+    status: "published" | "unchanged" | "pairing_mode_updated" | "replaced";
+    device_id: string;
+    device_generation: number;
+    owner_user_id: string;
+    hybrid_fingerprint_sha384: string;
+    pairing_mode: string;
+    published_at: string;
+  };
 
 export type DelegatedLeadTicketContextResult =
   | { status: "unauthenticated" }
@@ -325,6 +398,20 @@ export interface RelayAuthStore {
     deviceGeneration: number,
     grantId: string,
   ): Promise<HostDelegatedGrantStatusResult | null>;
+  /**
+   * Device context plus public material for the given key ids (at most 8), restricted to active
+   * keys of the device's own owner. An empty id list returns the device context alone. Null when
+   * the device is not an active host at that generation.
+   */
+  getHostControlKeyMaterial?(
+    deviceId: string,
+    deviceGeneration: number,
+    keyIds: readonly string[],
+  ): Promise<HostControlKeyMaterialContext | null>;
+  /** Null when the device is not an active host at that generation. */
+  publishHostAccountIdentity?(
+    publication: HostAccountIdentityPublication,
+  ): Promise<HostAccountIdentityPublishResult | null>;
 }
 
 export interface PqAuthoritySignerPort {
@@ -806,6 +893,12 @@ async function verifyRelayTicketEs256(
     if (peerHosts === null) {
       return { ok: false, reason: "invalid_producer_peer_hosts" };
     }
+    const controlKeyPins = payload.control_key_pins === undefined
+      ? undefined
+      : validateControlKeyPins(payload.control_key_pins, payload.active_control_key_ids);
+    if (controlKeyPins === null) {
+      return { ok: false, reason: "invalid_producer_control_key_pins" };
+    }
     return {
       ok: true,
       kid: header.kid,
@@ -815,6 +908,7 @@ async function verifyRelayTicketEs256(
         ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
         ...(stockWorkspaceRoles ? { stock_workspace_roles: stockWorkspaceRoles } : {}),
         ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
+        ...(controlKeyPins !== undefined ? { control_key_pins: controlKeyPins } : {}),
       },
     };
   }
@@ -1045,6 +1139,54 @@ export function buildHostGrantStatusPreimage(params: {
   ].join("\n");
 }
 
+export function buildHostControlKeysPreimage(params: {
+  device_id: string;
+  device_generation: number;
+  key_ids: readonly string[];
+  nonce: string;
+  iat: number;
+  exp: number;
+}): string {
+  return [
+    HOST_CONTROL_KEYS_PREIMAGE_PREFIX,
+    params.device_id,
+    String(params.device_generation),
+    params.key_ids.join(","),
+    params.nonce,
+    String(params.iat),
+    String(params.exp),
+  ].join("\n");
+}
+
+/**
+ * `attestation_classical_sig` is the Ed25519 half of the attestation's own hybrid signature. It
+ * commits to every attestation field, so signing it binds this request to exactly one attestation
+ * without a second canonical encoding. `pairing_mode` is not part of the attestation and is bound
+ * here.
+ */
+export function buildHostAccountIdentityPreimage(params: {
+  device_id: string;
+  device_generation: number;
+  pairing_mode: string;
+  hybrid_fingerprint_sha384: string;
+  attestation_classical_sig: string;
+  nonce: string;
+  iat: number;
+  exp: number;
+}): string {
+  return [
+    HOST_ACCOUNT_IDENTITY_PREIMAGE_PREFIX,
+    params.device_id,
+    String(params.device_generation),
+    params.pairing_mode,
+    params.hybrid_fingerprint_sha384,
+    params.attestation_classical_sig,
+    params.nonce,
+    String(params.iat),
+    String(params.exp),
+  ].join("\n");
+}
+
 export function buildHostAuthPreimage(params: {
   device_id: string;
   device_generation: number;
@@ -1212,6 +1354,125 @@ export function validateProducerPeerHosts(
     });
   }
   return result;
+}
+
+/**
+ * Validates a `control_key_pins` map: at most 32 entries, each a control key id that is also in
+ * `activeControlKeyIds`, each value a SHA-384 hex fingerprint. Returns the map with lower-case
+ * key ids in sorted order, or null when anything is off. It never drops an entry.
+ */
+export function validateControlKeyPins(
+  raw: unknown,
+  activeControlKeyIds: readonly unknown[],
+): Record<string, string> | null {
+  if (!isPlainRecord(raw)) return null;
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_CONTROL_KEY_PINS) return null;
+  const active = new Set<string>();
+  for (const id of activeControlKeyIds) {
+    if (typeof id !== "string") return null;
+    active.add(id.toLowerCase());
+  }
+  const pins = new Map<string, string>();
+  for (const [keyId, fingerprint] of entries) {
+    if (
+      !UUID_RE.test(keyId) ||
+      typeof fingerprint !== "string" ||
+      !SHA384_HEX_RE.test(fingerprint)
+    ) {
+      return null;
+    }
+    const normalized = keyId.toLowerCase();
+    if (!active.has(normalized) || pins.has(normalized)) return null;
+    pins.set(normalized, fingerprint);
+  }
+  const result: Record<string, string> = {};
+  for (const keyId of [...pins.keys()].sort()) {
+    result[keyId] = pins.get(keyId)!;
+  }
+  return result;
+}
+
+function validateHostControlKeyMaterial(
+  raw: unknown,
+  requestedKeyIds: ReadonlySet<string>,
+): HostControlKeyMaterial[] | null {
+  if (!Array.isArray(raw) || raw.length > requestedKeyIds.size) return null;
+  const seen = new Set<string>();
+  const result: HostControlKeyMaterial[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) return null;
+    if (
+      typeof item.key_id !== "string" ||
+      !UUID_RE.test(item.key_id) ||
+      typeof item.client_kind !== "string" ||
+      item.client_kind.length === 0 ||
+      item.client_kind.length > 32 ||
+      typeof item.public_key_p256 !== "string" ||
+      item.public_key_p256.length === 0 ||
+      item.public_key_p256.length > 128 ||
+      typeof item.fingerprint_sha256 !== "string" ||
+      !SHA256_HEX_RE.test(item.fingerprint_sha256)
+    ) {
+      return null;
+    }
+    const keyId = item.key_id.toLowerCase();
+    if (!requestedKeyIds.has(keyId) || seen.has(keyId)) return null;
+    seen.add(keyId);
+    if (item.pq_protocol_floor === 2) {
+      if (
+        item.pq_suite !== "ecdsa-p256+ml-dsa-65" ||
+        typeof item.pq_pubkey_ml_dsa_65 !== "string" ||
+        !BASE64URL_RE.test(item.pq_pubkey_ml_dsa_65) ||
+        item.pq_pubkey_ml_dsa_65.length > 4096 ||
+        typeof item.pq_hybrid_fingerprint_sha384 !== "string" ||
+        !SHA384_HEX_RE.test(item.pq_hybrid_fingerprint_sha384)
+      ) {
+        return null;
+      }
+      result.push({
+        key_id: keyId,
+        client_kind: item.client_kind,
+        public_key_p256: item.public_key_p256,
+        fingerprint_sha256: item.fingerprint_sha256,
+        pq_protocol_floor: 2,
+        pq_suite: "ecdsa-p256+ml-dsa-65",
+        pq_pubkey_ml_dsa_65: item.pq_pubkey_ml_dsa_65,
+        pq_hybrid_fingerprint_sha384: item.pq_hybrid_fingerprint_sha384,
+      });
+      continue;
+    }
+    if (
+      item.pq_protocol_floor !== 1 ||
+      (item.pq_suite ?? null) !== null ||
+      (item.pq_pubkey_ml_dsa_65 ?? null) !== null ||
+      (item.pq_hybrid_fingerprint_sha384 ?? null) !== null
+    ) {
+      return null;
+    }
+    result.push({
+      key_id: keyId,
+      client_kind: item.client_kind,
+      public_key_p256: item.public_key_p256,
+      fingerprint_sha256: item.fingerprint_sha256,
+      pq_protocol_floor: 1,
+      pq_suite: null,
+      pq_pubkey_ml_dsa_65: null,
+      pq_hybrid_fingerprint_sha384: null,
+    });
+  }
+  return result;
+}
+
+/** Shared freshness rule of every host-signed request: at most 15 seconds, small future skew. */
+function hostSignedRequestIsCurrent(iat: number, exp: number, nowSec: number): boolean {
+  return !(
+    exp <= iat ||
+    exp - iat > HOST_AUTH_MAX_TTL_SECONDS ||
+    exp > nowSec + HOST_AUTH_MAX_TTL_SECONDS ||
+    iat > nowSec + HOST_AUTH_MAX_FUTURE_IAT_SKEW_SECONDS ||
+    nowSec > exp
+  );
 }
 
 function bearerToken(request: Request): string | null {
@@ -1982,6 +2243,15 @@ export function createRelayAuthHandler(
       }
 
       const activeKeyIds = ctx.active_control_key_ids.map((id) => id.toLowerCase());
+      // A database that predates account pairing reports no pins at all, which is an empty map:
+      // nothing is trusted there. Anything else that is not a valid map, including the null the
+      // database returns above 32 trusted keys, refuses the mint. Pins are never dropped.
+      const controlKeyPins = ctx.control_key_pins === undefined
+        ? {}
+        : validateControlKeyPins(ctx.control_key_pins, activeKeyIds);
+      if (controlKeyPins === null) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
       const claims: ProducerRelayTicketClaims = {
         iss: RELAY_TICKET_ISSUER,
         aud: RELAY_TICKET_AUDIENCE,
@@ -1993,6 +2263,7 @@ export function createRelayAuthHandler(
         owner_scope: "device",
         control_key_epoch: ctx.control_key_epoch,
         active_control_key_ids: activeKeyIds,
+        control_key_pins: controlKeyPins,
         bindings,
         ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
         ...(stockWorkspaceRoles ? { stock_workspace_roles: stockWorkspaceRoles } : {}),
@@ -2002,6 +2273,11 @@ export function createRelayAuthHandler(
       };
 
       const ticket = await signRelayTicket(claims, keyResult.keys);
+      // The relay refuses a longer ticket, and a ticket with fewer pins than the database holds
+      // would silently change which keys a host admits. Refuse the mint instead of trimming.
+      if (utf8Bytes(ticket).byteLength > RELAY_TICKET_MAX_BYTES) {
+        return jsonNoStore(503, { error: "relay_ticket_too_large" });
+      }
       const pqSignResult = await maybeSignTicketPqAuthority({
         pqState: pqResult,
         ticket,
@@ -2218,6 +2494,315 @@ export function createRelayAuthHandler(
         ...(pqSignResult.attestation !== undefined
           ? { request_nonce: body.nonce, pq_authority: pqSignResult.attestation }
           : {}),
+      });
+    }
+
+    // 2c. Public control key material for a host (POST /host/control-keys).
+    if (subpath === "/host/control-keys") {
+      if (request.method !== "POST") {
+        return jsonNoStore(405, { error: "method_not_allowed" });
+      }
+      if (typeof deps.store.getHostControlKeyMaterial !== "function") {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      const parsedBody = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return jsonNoStore(413, { error: "payload_too_large" });
+      }
+      const body = parsedBody.value;
+      if (
+        !isPlainRecord(body) ||
+        !hasExactKeys(body, [
+          "device_id",
+          "device_generation",
+          "key_ids",
+          "nonce",
+          "iat",
+          "exp",
+          "signature",
+        ])
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      if (
+        typeof body.device_id !== "string" ||
+        !UUID_RE.test(body.device_id) ||
+        !isPositiveSafeInt(body.device_generation) ||
+        !Array.isArray(body.key_ids) ||
+        body.key_ids.length < 1 ||
+        body.key_ids.length > MAX_HOST_CONTROL_KEY_MATERIAL_IDS ||
+        !body.key_ids.every((id) => typeof id === "string" && UUID_RE.test(id)) ||
+        typeof body.nonce !== "string" ||
+        !HOST_NONCE_RE.test(body.nonce) ||
+        !isPositiveSafeInt(body.iat) ||
+        !isPositiveSafeInt(body.exp) ||
+        typeof body.signature !== "string" ||
+        !ED25519_SIG_B64U_RE.test(body.signature)
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      const requestedKeyIds = body.key_ids as string[];
+      const normalizedKeyIds = requestedKeyIds.map((id) => id.toLowerCase());
+      const requestedKeyIdSet = new Set(normalizedKeyIds);
+      if (requestedKeyIdSet.size !== normalizedKeyIds.length) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+
+      const currentMs = nowMs();
+      const nowSec = Math.floor(currentMs / 1000);
+      if (!hostSignedRequestIsCurrent(body.iat, body.exp, nowSec)) {
+        return jsonNoStore(401, { error: "request_expired" });
+      }
+
+      const normalizedDeviceId = body.device_id.toLowerCase();
+      let ctx: HostControlKeyMaterialContext | null;
+      try {
+        ctx = await deps.store.getHostControlKeyMaterial(
+          normalizedDeviceId,
+          body.device_generation,
+          normalizedKeyIds,
+        );
+      } catch {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      if (ctx === null) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const sigOk = await verifyHostAuthSignature({
+        publicKeyBase64Url: ctx.identity_pubkey_ed25519,
+        preimage: buildHostControlKeysPreimage({
+          device_id: body.device_id,
+          device_generation: body.device_generation,
+          key_ids: requestedKeyIds,
+          nonce: body.nonce,
+          iat: body.iat,
+          exp: body.exp,
+        }),
+        signatureBase64Url: body.signature,
+      });
+      if (!sigOk) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const nonceKey = `control-keys:${normalizedDeviceId}:${body.device_generation}:${body.nonce}`;
+      if (!nonceCache.admit(nonceKey, currentMs)) {
+        return jsonNoStore(401, { error: "nonce_replayed" });
+      }
+
+      const keys = validateHostControlKeyMaterial(ctx.keys, requestedKeyIdSet);
+      if (
+        keys === null ||
+        typeof ctx.device_id !== "string" ||
+        ctx.device_id.toLowerCase() !== normalizedDeviceId ||
+        ctx.device_generation !== body.device_generation ||
+        typeof ctx.owner_user_id !== "string" ||
+        !UUID_RE.test(ctx.owner_user_id) ||
+        !isPositiveSafeInt(ctx.control_key_epoch)
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+
+      // Material only. Which keys a host may admit is decided by the `control_key_pins` claim of
+      // a signed producer ticket, never by this response.
+      return jsonNoStore(200, {
+        device_id: normalizedDeviceId,
+        device_generation: ctx.device_generation,
+        owner_user_id: ctx.owner_user_id.toLowerCase(),
+        control_key_epoch: ctx.control_key_epoch,
+        keys,
+      });
+    }
+
+    // 2d. Host account identity publication (POST /host/account-identity).
+    if (subpath === "/host/account-identity") {
+      if (request.method !== "POST") {
+        return jsonNoStore(405, { error: "method_not_allowed" });
+      }
+      if (
+        typeof deps.store.getHostControlKeyMaterial !== "function" ||
+        typeof deps.store.publishHostAccountIdentity !== "function"
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      if (deps.pqDsaBackend === undefined) {
+        return jsonNoStore(503, { error: "pq_authority_unavailable" });
+      }
+      const parsedBody = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return jsonNoStore(413, { error: "payload_too_large" });
+      }
+      const body = parsedBody.value;
+      if (
+        !isPlainRecord(body) ||
+        !hasExactKeys(body, [
+          "device_id",
+          "device_generation",
+          "pairing_mode",
+          "hybrid_fingerprint_sha384",
+          "attestation",
+          "nonce",
+          "iat",
+          "exp",
+          "signature",
+        ])
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      const attestation = body.attestation;
+      const attestationSignature = isPlainRecord(attestation) ? attestation.signature : null;
+      const attestationClassicalSig = isPlainRecord(attestationSignature)
+        ? attestationSignature.classical_sig
+        : null;
+      if (
+        typeof body.device_id !== "string" ||
+        !UUID_RE.test(body.device_id) ||
+        !isPositiveSafeInt(body.device_generation) ||
+        typeof body.pairing_mode !== "string" ||
+        !(HOST_PAIRING_MODES as readonly string[]).includes(body.pairing_mode) ||
+        typeof body.hybrid_fingerprint_sha384 !== "string" ||
+        !SHA384_HEX_RE.test(body.hybrid_fingerprint_sha384) ||
+        !isPlainRecord(attestation) ||
+        typeof attestationClassicalSig !== "string" ||
+        !ED25519_SIG_B64U_RE.test(attestationClassicalSig) ||
+        typeof attestation.identity_key_id !== "string" ||
+        attestation.identity_key_id.length === 0 ||
+        attestation.identity_key_id.length > MAX_HOST_IDENTITY_KEY_ID_LENGTH ||
+        typeof body.nonce !== "string" ||
+        !HOST_NONCE_RE.test(body.nonce) ||
+        !isPositiveSafeInt(body.iat) ||
+        !isPositiveSafeInt(body.exp) ||
+        typeof body.signature !== "string" ||
+        !ED25519_SIG_B64U_RE.test(body.signature)
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      const pairingMode = body.pairing_mode as HostPairingMode;
+
+      const currentMs = nowMs();
+      const nowSec = Math.floor(currentMs / 1000);
+      if (!hostSignedRequestIsCurrent(body.iat, body.exp, nowSec)) {
+        return jsonNoStore(401, { error: "request_expired" });
+      }
+
+      const normalizedDeviceId = body.device_id.toLowerCase();
+      let ctx: HostControlKeyMaterialContext | null;
+      try {
+        ctx = await deps.store.getHostControlKeyMaterial(
+          normalizedDeviceId,
+          body.device_generation,
+          [],
+        );
+      } catch {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      if (ctx === null) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const sigOk = await verifyHostAuthSignature({
+        publicKeyBase64Url: ctx.identity_pubkey_ed25519,
+        preimage: buildHostAccountIdentityPreimage({
+          device_id: body.device_id,
+          device_generation: body.device_generation,
+          pairing_mode: pairingMode,
+          hybrid_fingerprint_sha384: body.hybrid_fingerprint_sha384,
+          attestation_classical_sig: attestationClassicalSig,
+          nonce: body.nonce,
+          iat: body.iat,
+          exp: body.exp,
+        }),
+        signatureBase64Url: body.signature,
+      });
+      if (!sigOk) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const nonceKey = `account-identity:${normalizedDeviceId}:${body.device_generation}:${body.nonce}`;
+      if (!nonceCache.admit(nonceKey, currentMs)) {
+        return jsonNoStore(401, { error: "nonce_replayed" });
+      }
+
+      if (
+        typeof ctx.device_id !== "string" ||
+        ctx.device_id.toLowerCase() !== normalizedDeviceId ||
+        ctx.device_generation !== body.device_generation ||
+        typeof ctx.owner_user_id !== "string" ||
+        !UUID_RE.test(ctx.owner_user_id) ||
+        typeof ctx.identity_pubkey_ed25519 !== "string" ||
+        !ED25519_PUBKEY_B64U_RE.test(ctx.identity_pubkey_ed25519)
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+
+      // The attestation must be the host's own current hybrid self-signature: both halves verify,
+      // and it names this owner, this device, this generation and the Ed25519 key the device row
+      // holds. The fingerprint is recomputed from the attested key bytes, never taken on trust.
+      const attested = await verifyDeviceAttestationV2Edge({
+        rawAttestation: attestation,
+        expectedOwnerUserId: ctx.owner_user_id,
+        expectedDeviceId: normalizedDeviceId,
+        expectedDeviceGeneration: body.device_generation,
+        expectedIdentityEd25519: ctx.identity_pubkey_ed25519,
+        nowMs: currentMs,
+        pqDsaBackend: deps.pqDsaBackend,
+      });
+      if (!attested.ok) {
+        if (attested.reason === "pq_authority_unavailable") {
+          return jsonNoStore(503, { error: "pq_authority_unavailable" });
+        }
+        return jsonNoStore(400, {
+          error: "invalid_account_identity_attestation",
+          reason: attested.reason,
+        });
+      }
+      if (attested.hybridFingerprintSha384 !== body.hybrid_fingerprint_sha384) {
+        return jsonNoStore(400, { error: "hybrid_fingerprint_mismatch" });
+      }
+
+      let published: HostAccountIdentityPublishResult | null;
+      try {
+        published = await deps.store.publishHostAccountIdentity({
+          device_id: normalizedDeviceId,
+          device_generation: body.device_generation,
+          identity_pubkey_ed25519: ctx.identity_pubkey_ed25519,
+          identity_pubkey_ml_dsa_65: attested.identityMlDsa65Pk,
+          hybrid_fingerprint_sha384: attested.hybridFingerprintSha384,
+          identity_key_id: attestation.identity_key_id,
+          attestation,
+          pairing_mode: pairingMode,
+        });
+      } catch {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      if (published === null) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+      if (published.status === "identity_conflict" || published.status === "identity_mismatch") {
+        return jsonNoStore(409, { error: published.status });
+      }
+      if (
+        published.status !== "published" &&
+        published.status !== "unchanged" &&
+        published.status !== "pairing_mode_updated" &&
+        published.status !== "replaced"
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      if (
+        published.hybrid_fingerprint_sha384 !== attested.hybridFingerprintSha384 ||
+        published.pairing_mode !== pairingMode ||
+        published.device_generation !== body.device_generation
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      return jsonNoStore(200, {
+        status: published.status,
+        device_id: normalizedDeviceId,
+        device_generation: published.device_generation,
+        pairing_mode: published.pairing_mode,
+        hybrid_fingerprint_sha384: published.hybrid_fingerprint_sha384,
+        published_at: published.published_at,
       });
     }
 

@@ -285,13 +285,14 @@ const server = createServer((req, res) => {
         res.end();
         return;
       }
+      const requestedScope = params.get("scope") ?? "orchestration:read orchestration:operate";
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         access_token: "eng_live_" + randomBytes(16).toString("hex"),
         token_type: "Bearer",
         issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
         expires_in: 3600,
-        scope: "orchestration:read orchestration:operate",
+        scope: requestedScope,
       }));
     });
     return;

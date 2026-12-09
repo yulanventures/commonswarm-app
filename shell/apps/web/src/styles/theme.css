@@ -403,6 +403,12 @@ pre,
   box-shadow: var(--app-halo-focus);
 }
 
+/* The composer card itself signals focus; keep the inner rich-text canvas borderless. */
+[data-workspace-area="composer"] [contenteditable="true"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 /* Rows inside clipped scrollers keep an inset focus ring so it is never cut. */
 [data-slot="sidebar-content"] :focus-visible,
 [data-slot="menu-popup"] :focus-visible,
@@ -653,10 +659,11 @@ pre,
   backdrop-filter: none;
 }
 
-/* Systematic viewport containment for all portaled popovers, menus, and selects. */
+/* Systematic viewport containment for all portaled popovers, menus, and selects.
+   Keep Base UI's w-(--positioner-width) / h-(--positioner-height) intact so side="top" and
+   side="left" auto-resized popovers (whose popup is position: absolute inside the positioner)
+   preserve their true bounding box for align="end" and shift collision avoidance. */
 [data-slot="popover-positioner"] {
-  width: auto;
-  height: auto;
   max-width: min(var(--available-width, calc(100vw - 16px)), calc(100vw - 16px));
   max-height: min(var(--available-height, calc(100dvh - 16px)), calc(100dvh - 16px));
 }

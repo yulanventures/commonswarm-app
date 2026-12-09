@@ -39,8 +39,30 @@ export type CompanySurface = "channels" | "dms" | "todos" | "files" | "brain" | 
 // A single account manager owns storage listeners and the active desktop session across route visits.
 let bootstrap: ReturnType<typeof bootstrapWebShell> | undefined;
 
+export interface CompanyShellDialogActions {
+  readonly openNewAgent: () => void;
+  readonly openExistingAgent: () => void;
+  readonly openInvitePerson: () => void;
+  readonly openDirectAgent: (principalId: string) => void;
+}
+
 const DesktopCompanyContext = createContext(false);
 const CompanyAuthErrorContext = createContext<(message: string | null) => void>(() => {});
+const CompanyShellActionsContext = createContext<CompanyShellDialogActions | null>(null);
+
+export function CompanyShellActionsProvider({
+  value,
+  children,
+}: {
+  readonly value: CompanyShellDialogActions;
+  readonly children: ReactNode;
+}): ReactElement {
+  return <CompanyShellActionsContext.Provider value={value}>{children}</CompanyShellActionsContext.Provider>;
+}
+
+export function useCompanyShellActions(): CompanyShellDialogActions | null {
+  return useContext(CompanyShellActionsContext);
+}
 
 export function useDesktopCompanyLayout(): boolean {
   return useContext(DesktopCompanyContext);
@@ -224,7 +246,7 @@ export function useCompanyContextScopeKey(): string {
   return formatOwnerDirectoryScopeKey(loginId, workspaceId, viewGeneration);
 }
 
-export function useStockRemoteDirectory(): OwnerHostDirectorySnapshot {
+export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectorySnapshot {
   const { runtime, state } = useCompanyWorkspace();
   const loginId = state.activeAccount?.loginId ?? null;
   const workspaceId = state.activeWorkspaceId ?? null;
@@ -334,13 +356,13 @@ export function useStockRemoteDirectory(): OwnerHostDirectorySnapshot {
       unwatch();
       stop();
     };
-  }, [runtime, loginId, workspaceId, scopeKey]);
+  }, [runtime, loginId, workspaceId, scopeKey, refreshVersion]);
   return scopeKey && snapshot.scopeKey === scopeKey && snapshot.workspaceId === workspaceId
     ? snapshot
     : EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
 }
 
-export function useLocalSeatThreads(): readonly LocalSeatThread[] {
+export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThread[] {
   const { runtime, state } = useCompanyWorkspace();
   const [bindings, setBindings] = useState<readonly Omit<LocalSeatThread, "label">[]>([]);
   useEffect(() => {
@@ -376,7 +398,7 @@ export function useLocalSeatThreads(): readonly LocalSeatThread[] {
     void refresh();
     const unsubscribe = bridge.onLocalHostStatusChanged(() => void refresh());
     return () => { stop.abort(); unsubscribe(); };
-  }, [runtime, state.roster]);
+  }, [runtime, state.roster, refreshVersion]);
   return bindings.flatMap((binding) => {
     const seat = state.roster.find((row) => row.principalId === binding.seatId);
     return seat ? [{ ...binding, label: seat.name }] : [];

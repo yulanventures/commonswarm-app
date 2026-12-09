@@ -27,6 +27,11 @@
  */
 import type postgres from "postgres";
 import {
+  FRESH_INTERACTIVE_AUTH_CLOCK_SKEW_SECONDS,
+  FRESH_PRIMARY_SIGN_IN_SECONDS,
+  hasFreshPrimarySignIn,
+} from "./fresh-auth.ts";
+import {
   type PqDsa65Backend,
   verifyDeviceAttestationV2Edge,
   verifyOwnerControlKeyPopV2Edge,
@@ -107,6 +112,12 @@ export interface HostControlPlaneAuthContext {
   };
   agent: unknown | null;
   identityVerified: boolean;
+  /**
+   * Newest primary sign-in of the presented human session, in epoch seconds.
+   * Absent or null means no fresh primary sign-in can be shown, which refuses
+   * every account trust request.
+   */
+  primarySignInAtSeconds?: number | null;
 }
 
 export interface HostControlPlaneAuditEntry {
@@ -140,6 +151,12 @@ const P256_RAW_B64U_RE = /^[A-Za-z0-9_-]{87}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 const MAX_CAPABILITIES_BYTES = 32_768;
+/**
+ * Active owner control keys allowed per owner, account trusted or not. The
+ * producer relay ticket lists every active key and pins every trusted one, so
+ * this bound also bounds the ticket.
+ */
+export const MAX_ACTIVE_OWNER_CONTROL_KEYS = 32;
 
 const textEncoder = new TextEncoder();
 
@@ -466,6 +483,8 @@ interface OwnerControlKeyDbRow {
   pq_suite?: string | null;
   pq_pubkey_ml_dsa_65?: string | null;
   pq_hybrid_fingerprint_sha384?: string | null;
+  /** Selected only for account trust requests. */
+  account_trusted_at?: Date | string | null;
 }
 
 interface AgentThreadBindingDbRow {
@@ -558,6 +577,9 @@ function serializeOwnerControlKey(row: OwnerControlKeyDbRow): Record<string, unk
             hybrid_fingerprint_sha384: row.pq_hybrid_fingerprint_sha384,
           },
         }
+      : {}),
+    ...(row.account_trusted_at !== undefined
+      ? { account_trusted_at: toIsoString(row.account_trusted_at) }
       : {}),
   };
 }
@@ -1604,6 +1626,108 @@ async function handleRevokeHostDevice(
   };
 }
 
+/** Active (not revoked) control keys of one owner. Call only under the per-owner key lock. */
+async function countActiveOwnerControlKeys(
+  tx: HostControlPlaneSql,
+  ownerUserId: string,
+): Promise<number> {
+  const rows = await tx<{ active: number | string }[]>`
+    SELECT count(*)::int AS active
+    FROM swarm.owner_control_keys
+    WHERE user_id = ${ownerUserId}::uuid
+      AND revoked_at IS NULL
+  `;
+  const active = Number(rows[0]?.active ?? 0);
+  return Number.isFinite(active) ? active : Number.POSITIVE_INFINITY;
+}
+
+class AccountTrustFreshAuthExpiredError extends Error {
+  constructor() {
+    super("account trust primary sign-in window expired before commit");
+    this.name = "AccountTrustFreshAuthExpiredError";
+  }
+}
+
+/**
+ * Samples a fresh server clock for commit-time freshness enforcement after all
+ * lock waits. Uses the injected clock in deterministic tests and Postgres
+ * `clock_timestamp()` (live wall-clock, never frozen at transaction start) in
+ * production. Fails closed (NaN) if the database clock row is missing.
+ */
+async function readCommitClockMs(
+  tx: HostControlPlaneSql,
+  nowMs?: () => number,
+): Promise<number> {
+  if (nowMs) return nowMs();
+  const [clockRow] = await tx<{ now_ms: number | string }[]>`
+    SELECT (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now_ms
+  `;
+  const dbNowMs = Number(clockRow?.now_ms);
+  return Number.isFinite(dbNowMs) && dbNowMs > 0 ? dbNowMs : Number.NaN;
+}
+
+/**
+ * The only statement that grants account trust. It matches a key only while it is active,
+ * hybrid, owned by the caller and not yet trusted, so it can never touch a revoked key and never
+ * rewrites an existing grant. When `enforceDbClock` is true (production path without an injected
+ * test clock), the statement itself also enforces the primary sign-in freshness window against
+ * live Postgres `clock_timestamp()` at the instant of mutation.
+ */
+async function grantAccountTrust(
+  tx: HostControlPlaneSql,
+  keyId: string,
+  ownerUserId: string,
+  freshness: {
+    primarySignInAtSeconds: number | null;
+    enforceDbClock: boolean;
+  },
+): Promise<
+  | { ok: true; accountTrustedAt: Date | string }
+  | { ok: false; reason: "fresh_auth_required" | "control_key_conflict" }
+> {
+  if (freshness.enforceDbClock) {
+    const primaryAt = freshness.primarySignInAtSeconds;
+    if (primaryAt === null || !Number.isFinite(primaryAt)) {
+      return { ok: false, reason: "fresh_auth_required" };
+    }
+    const rows = await tx<{ account_trusted_at: Date | string | null }[]>`
+      UPDATE swarm.owner_control_keys
+      SET account_trusted_at = statement_timestamp()
+      WHERE key_id = ${keyId}::uuid
+        AND user_id = ${ownerUserId}::uuid
+        AND revoked_at IS NULL
+        AND account_trusted_at IS NULL
+        AND pq_protocol_floor = 2
+        AND extract(epoch FROM clock_timestamp()) - ${primaryAt}::float8 >= ${-FRESH_INTERACTIVE_AUTH_CLOCK_SKEW_SECONDS}
+        AND extract(epoch FROM clock_timestamp()) - ${primaryAt}::float8 <= ${FRESH_PRIMARY_SIGN_IN_SECONDS}
+      RETURNING account_trusted_at
+    `;
+    const granted = rows[0]?.account_trusted_at ?? null;
+    if (granted !== null) {
+      return { ok: true, accountTrustedAt: granted };
+    }
+    const dbNowMs = await readCommitClockMs(tx);
+    if (!hasFreshPrimarySignIn(primaryAt, dbNowMs)) {
+      return { ok: false, reason: "fresh_auth_required" };
+    }
+    return { ok: false, reason: "control_key_conflict" };
+  }
+  const rows = await tx<{ account_trusted_at: Date | string | null }[]>`
+    UPDATE swarm.owner_control_keys
+    SET account_trusted_at = statement_timestamp()
+    WHERE key_id = ${keyId}::uuid
+      AND user_id = ${ownerUserId}::uuid
+      AND revoked_at IS NULL
+      AND account_trusted_at IS NULL
+      AND pq_protocol_floor = 2
+    RETURNING account_trusted_at
+  `;
+  const granted = rows[0]?.account_trusted_at ?? null;
+  return granted !== null
+    ? { ok: true, accountTrustedAt: granted }
+    : { ok: false, reason: "control_key_conflict" };
+}
+
 async function handleRegisterOwnerControlKey(
   tx: HostControlPlaneSql,
   command: Record<string, unknown>,
@@ -1618,13 +1742,14 @@ async function handleRegisterOwnerControlKey(
   const validShape = hasAllowedKeys(
     command,
     ["kind", "key_id", "client_kind", "label", "public_key_p256"],
-    ["fingerprint_sha256", "pq_v2"],
+    ["fingerprint_sha256", "pq_v2", "account_trust"],
   );
   const keyId = parseUuid(command.key_id);
   const clientKind = command.client_kind;
   const label = command.label;
   const publicKeyP256 = command.public_key_p256;
   const suppliedFingerprint = command.fingerprint_sha256;
+  const accountTrust = command.account_trust === true;
 
   if (
     !validShape ||
@@ -1634,7 +1759,8 @@ async function handleRegisterOwnerControlKey(
     !boundedText(label, 120) ||
     typeof publicKeyP256 !== "string" ||
     (suppliedFingerprint !== undefined &&
-      (typeof suppliedFingerprint !== "string" || !SHA256_HEX_RE.test(suppliedFingerprint)))
+      (typeof suppliedFingerprint !== "string" || !SHA256_HEX_RE.test(suppliedFingerprint))) ||
+    (command.account_trust !== undefined && typeof command.account_trust !== "boolean")
   ) {
     await insertAudit({
       auth,
@@ -1644,6 +1770,36 @@ async function handleRegisterOwnerControlKey(
       detail: ignoredIdentity,
     });
     return { status: 400, body: { error: "invalid_request" } };
+  }
+
+  const requestNowMs = nowMs ? nowMs() : Date.now();
+
+  // Account trust gate. It runs before the proof of possession is examined and before any key
+  // row is read, locked or written, so a refusal leaves every key exactly as it was. Only a
+  // primary sign-in on the presented human session counts, and it must be at most 300 seconds
+  // old: a refresh, a second factor, the token's own issue time and possession of the candidate
+  // key are not evidence of one. Agent and hosted-seat credentials never reach this handler.
+  if (accountTrust) {
+    if (!hasFreshPrimarySignIn(auth.primarySignInAtSeconds ?? null, requestNowMs)) {
+      await insertAudit({
+        auth,
+        commandKind: "register_owner_control_key",
+        outcome: "authz",
+        reason: "fresh_auth_required",
+        detail: ignoredIdentity,
+      });
+      return { status: 401, body: { error: "fresh_auth_required" } };
+    }
+    if (command.pq_v2 === undefined) {
+      await insertAudit({
+        auth,
+        commandKind: "register_owner_control_key",
+        outcome: "validation",
+        reason: "account_trust_requires_pq_v2",
+        detail: ignoredIdentity,
+      });
+      return { status: 400, body: { error: "account_trust_requires_pq_v2" } };
+    }
   }
 
   // Always derive fingerprint_sha256 server-side from decoded P-256 public key bytes.
@@ -1709,7 +1865,10 @@ async function handleRegisterOwnerControlKey(
       expectedKeyId: keyId,
       expectedPublicKeyP256: publicKeyP256,
       expectedMlDsa65PublicKey: rawPq.ml_dsa_65_public_key,
-      nowMs: nowMs ? nowMs() : Date.now(),
+      // An account trust proof must name the caller's own account as its target. A proof made
+      // for a host (the manual pairing flow) is never accepted as consent to account trust.
+      ...(accountTrust ? { expectedTargetId: `account:${ownerUserId}` } : {}),
+      nowMs: requestNowMs,
       pqDsaBackend,
     });
     if (!popCheck.ok) {
@@ -1744,6 +1903,17 @@ async function handleRegisterOwnerControlKey(
       hybridFingerprintSha384: popCheck.hybridFingerprintSha384,
     };
   }
+
+  if (accountTrust && verifiedPqV2 === null) {
+    // Unreachable: the gate above requires pq_v2 and the block above verified it. Fail closed.
+    return { status: 400, body: { error: "account_trust_requires_pq_v2" } };
+  }
+
+  // Every registration for one owner runs one at a time from here to commit. The active key
+  // count below is therefore exact, and two concurrent registrations cannot both pass it.
+  await tx`
+    SELECT pg_advisory_xact_lock(hashtextextended(${`owner-control-keys:${ownerUserId}`}, 0))
+  `;
 
   const existingRows = verifiedPqV2 !== null
     ? await tx<OwnerControlKeyDbRow[]>`
@@ -1804,6 +1974,80 @@ async function handleRegisterOwnerControlKey(
       });
       return { status: 409, body: { error: "control_key_conflict" } };
     }
+    // The row is active, owned by the caller, locked, and byte-identical to the request. A
+    // revoked key never reaches this point, so a replay cannot reactivate or trust one.
+    let accountTrustedAt: Date | string | null | undefined;
+    let newlyAccountTrusted = false;
+    if (accountTrust) {
+      const [trustRow] = await tx<{ account_trusted_at: Date | string | null }[]>`
+        SELECT account_trusted_at
+        FROM swarm.owner_control_keys
+        WHERE key_id = ${keyId}::uuid
+          AND user_id = ${ownerUserId}::uuid
+      `;
+      accountTrustedAt = trustRow?.account_trusted_at ?? null;
+      if (accountTrustedAt === null) {
+        // Recheck primary sign-in freshness with a fresh server clock after all lock waits
+        // immediately before checking limits or promoting the key.
+        const commitNowMs = await readCommitClockMs(tx, nowMs);
+        if (!hasFreshPrimarySignIn(auth.primarySignInAtSeconds ?? null, commitNowMs)) {
+          await insertAudit({
+            auth,
+            commandKind: "register_owner_control_key",
+            outcome: "authz",
+            reason: "fresh_auth_required",
+            detail: ignoredIdentity,
+          });
+          return { status: 401, body: { error: "fresh_auth_required" } };
+        }
+        if (await countActiveOwnerControlKeys(tx, ownerUserId) > MAX_ACTIVE_OWNER_CONTROL_KEYS) {
+          await insertAudit({
+            auth,
+            commandKind: "register_owner_control_key",
+            outcome: "validation",
+            reason: "control_key_limit",
+            detail: ignoredIdentity,
+          });
+          return { status: 409, body: { error: "control_key_limit" } };
+        }
+        if (nowMs && !hasFreshPrimarySignIn(auth.primarySignInAtSeconds ?? null, nowMs())) {
+          await insertAudit({
+            auth,
+            commandKind: "register_owner_control_key",
+            outcome: "authz",
+            reason: "fresh_auth_required",
+            detail: ignoredIdentity,
+          });
+          return { status: 401, body: { error: "fresh_auth_required" } };
+        }
+        const grant = await grantAccountTrust(tx, keyId, ownerUserId, {
+          primarySignInAtSeconds: auth.primarySignInAtSeconds ?? null,
+          enforceDbClock: nowMs === undefined,
+        });
+        if (!grant.ok) {
+          if (grant.reason === "fresh_auth_required") {
+            await insertAudit({
+              auth,
+              commandKind: "register_owner_control_key",
+              outcome: "authz",
+              reason: "fresh_auth_required",
+              detail: ignoredIdentity,
+            });
+            return { status: 401, body: { error: "fresh_auth_required" } };
+          }
+          await insertAudit({
+            auth,
+            commandKind: "register_owner_control_key",
+            outcome: "validation",
+            reason: "control_key_conflict",
+            detail: ignoredIdentity,
+          });
+          return { status: 409, body: { error: "control_key_conflict" } };
+        }
+        accountTrustedAt = grant.accountTrustedAt;
+        newlyAccountTrusted = true;
+      }
+    }
     let currentRow = existing;
     if (existing.label !== label) {
       const [updated] = verifiedPqV2 !== null
@@ -1832,7 +2076,7 @@ async function handleRegisterOwnerControlKey(
       auth,
       commandKind: "register_owner_control_key",
       outcome: "accepted",
-      reason: "idempotent",
+      reason: newlyAccountTrusted ? "account_trusted" : "idempotent",
       detail: ignoredIdentity,
     });
     return {
@@ -1841,11 +2085,41 @@ async function handleRegisterOwnerControlKey(
         status: "accepted",
         ok: true,
         event_ids: [],
-        key: serializeOwnerControlKey(currentRow),
+        key: serializeOwnerControlKey(
+          accountTrust ? { ...currentRow, account_trusted_at: accountTrustedAt ?? null } : currentRow,
+        ),
         created: false,
         min_client_version: minClientVersion,
       },
     };
+  }
+
+  // A new key. When account trust is requested, recheck freshness with a fresh server clock
+  // after acquiring the per-owner lock before checking limits or inserting any row.
+  if (accountTrust) {
+    const commitNowMs = await readCommitClockMs(tx, nowMs);
+    if (!hasFreshPrimarySignIn(auth.primarySignInAtSeconds ?? null, commitNowMs)) {
+      await insertAudit({
+        auth,
+        commandKind: "register_owner_control_key",
+        outcome: "authz",
+        reason: "fresh_auth_required",
+        detail: ignoredIdentity,
+      });
+      return { status: 401, body: { error: "fresh_auth_required" } };
+    }
+  }
+
+  // The cap counts every active key of the owner, account trusted or not.
+  if (await countActiveOwnerControlKeys(tx, ownerUserId) >= MAX_ACTIVE_OWNER_CONTROL_KEYS) {
+    await insertAudit({
+      auth,
+      commandKind: "register_owner_control_key",
+      outcome: "validation",
+      reason: "control_key_limit",
+      detail: ignoredIdentity,
+    });
+    return { status: 409, body: { error: "control_key_limit" } };
   }
 
   let inserted: OwnerControlKeyDbRow | undefined;
@@ -1881,7 +2155,24 @@ async function handleRegisterOwnerControlKey(
             created_at, revoked_at, pq_protocol_floor, pq_suite, pq_pubkey_ml_dsa_65,
             pq_hybrid_fingerprint_sha384
         `;
-        return rows[0];
+        const row = rows[0];
+        if (row === undefined || !accountTrust) return row;
+        if (nowMs && !hasFreshPrimarySignIn(auth.primarySignInAtSeconds ?? null, nowMs())) {
+          throw new AccountTrustFreshAuthExpiredError();
+        }
+        // Same transaction and savepoint as the insert: the key is either created and trusted
+        // within the freshness window, or the savepoint rolls back and neither is recorded.
+        const grant = await grantAccountTrust(sp, keyId, ownerUserId, {
+          primarySignInAtSeconds: auth.primarySignInAtSeconds ?? null,
+          enforceDbClock: nowMs === undefined,
+        });
+        if (!grant.ok) {
+          if (grant.reason === "fresh_auth_required") {
+            throw new AccountTrustFreshAuthExpiredError();
+          }
+          throw new Error("account trust could not be recorded for a new control key");
+        }
+        return { ...row, account_trusted_at: grant.accountTrustedAt };
       }
       const rows = await sp<OwnerControlKeyDbRow[]>`
         INSERT INTO swarm.owner_control_keys (
@@ -1904,6 +2195,16 @@ async function handleRegisterOwnerControlKey(
       return rows[0];
     });
   } catch (error) {
+    if (error instanceof AccountTrustFreshAuthExpiredError) {
+      await insertAudit({
+        auth,
+        commandKind: "register_owner_control_key",
+        outcome: "authz",
+        reason: "fresh_auth_required",
+        detail: ignoredIdentity,
+      });
+      return { status: 401, body: { error: "fresh_auth_required" } };
+    }
     if (pgErrorCode(error) === "23505") {
       await insertAudit({
         auth,
@@ -1925,7 +2226,7 @@ async function handleRegisterOwnerControlKey(
     auth,
     commandKind: "register_owner_control_key",
     outcome: "accepted",
-    reason: "created",
+    reason: accountTrust ? "created_account_trusted" : "created",
     detail: ignoredIdentity,
   });
   return {

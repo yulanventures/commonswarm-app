@@ -4,7 +4,7 @@ import {
   readEndpoint,
   type CloudTarget,
 } from "./config.js";
-import { CommandTransportError, newCommandId } from "./command-client.js";
+import { CommandHttpError, CommandTransportError, newCommandId } from "./command-client.js";
 import { withClientBuild } from "./client-build.js";
 import {
   ACQUIRE_AGENT_SESSION_KIND,
@@ -63,6 +63,32 @@ export interface HumanSessionLifecycleRequest {
   workspaceId: string;
   principalId: string;
   commandId?: string;
+}
+
+const ALLOWLISTED_SESSION_HTTP_CODES = new Set([
+  "unauthenticated",
+  "invalid_credential",
+  "forbidden",
+  "seat_revoked",
+  "seat_workspace_membership_required",
+  "reauth_required",
+  "fresh_auth_required",
+  "not_found",
+  "binding_changed",
+  "rate_limited",
+  "service_unavailable",
+]);
+
+function extractAllowlistedHttpCode(body: unknown): string | undefined {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const row = body as Record<string, unknown>;
+  const raw = typeof row.error === "string"
+    ? row.error
+    : typeof row.code === "string"
+      ? row.code
+      : "";
+  const normalized = raw.trim().toLowerCase();
+  return ALLOWLISTED_SESSION_HTTP_CODES.has(normalized) ? normalized : undefined;
 }
 
 async function postSessionCommand(
@@ -131,6 +157,13 @@ async function postSessionCommand(
   if (!response.ok) {
     const sessionError = agentSessionErrorFromBody(response.status, body);
     if (sessionError) throw sessionError;
+    if (response.status >= 400 && response.status < 500) {
+      throw new CommandHttpError(
+        response.status,
+        `session command failed (HTTP ${response.status})`,
+        extractAllowlistedHttpCode(body),
+      );
+    }
     throw new CommandTransportError(
       `session command failed (HTTP ${response.status})`,
     );

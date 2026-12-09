@@ -93,6 +93,9 @@ export interface LaunchNativeAgentResult {
   readonly deviceId: string;
   readonly deviceGeneration: number;
   readonly provider: string;
+  readonly projectId?: string;
+  readonly engineThreadId?: string | null;
+  readonly workspaceRoot?: string;
 }
 
 export type DesktopOnboardingIpcResult<T> =
@@ -141,6 +144,9 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
     readonly name: string;
     readonly provider: string;
     readonly cwd?: string;
+    readonly model?: string;
+    readonly effort?: "low" | "medium" | "high" | "xhigh";
+    readonly runtimeMode?: RuntimeMode;
   }): Promise<DesktopOnboardingIpcResult<LaunchNativeAgentResult>>;
   mcpListConnectors?(input: {
     readonly context: DesktopAuthoritativeClaim;

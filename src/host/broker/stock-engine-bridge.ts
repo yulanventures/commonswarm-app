@@ -8,7 +8,10 @@ import {
 } from "./stock-engine-lease.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  cleanStockValue, sameStockBinding, scopedHistoryItems, scopedProjection, scopedRpcInput, scopedShell, scopedStreamItem,
+  cleanStockValue, sameStockBinding, scopedCommandOutputFrame, scopedGitActionEvent, scopedHistoryItems,
+  scopedProjection, scopedPromptSuggestion, scopedRpcInput, scopedShell, scopedStreamItem,
+  scopedTerminalAttachEvent, scopedTerminalMetadataEvent, scopedTerminalSnapshot, scopedThread,
+  scopedTurnItem, scopedVcsListRefs, scopedVcsStatusStreamEvent, scopedVcsStatusValue, scopedWorktreeSetupEvent,
   stockDisposition, stockHttpRequest, stockRecord, stockThreadPath, validRendererHeaders,
   STOCK_ID, STOCK_MAX_FRAME, STOCK_RESOURCE_PREFIX, STOCK_THREAD_ID, STOCK_UPLOAD_PREFIX, type StockBinding, type StockRecord,
 } from "./stock-scope.js";
@@ -35,7 +38,8 @@ export interface StockKeybinding {
   readonly when?: string;
 }
 
-const MAX_ACTIVE = 16;
+const MAX_ACTIVE = 128;
+const MAX_QUEUED_FRAMES = 512;
 const MAX_PENDING_ACKS = 16;
 const MAX_RESOURCES = 64;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
@@ -480,8 +484,20 @@ export class StockEngineBridge {
         const scopes = Array.isArray(body.permissions) ? body.permissions : body.scopes;
         if (body.authenticated !== true || !Array.isArray(scopes) || !scopes.includes("orchestration:read")) return reject();
         const allowed = ["orchestration:read"];
+        if (r.scope.workspaceRoot && scopes.includes("filesystem:read")) {
+          allowed.push("filesystem:read");
+        }
+        if (r.scope.allowTerminal === true && r.scope.workspaceRoot && scopes.includes("terminal:read")) {
+          allowed.push("terminal:read");
+        }
         if (r.scope.canWrite && r.scope.role !== "viewer" && scopes.includes("orchestration:operate")) {
           allowed.push("orchestration:operate");
+          if (r.scope.workspaceRoot && scopes.includes("source-control:write")) {
+            allowed.push("source-control:write");
+          }
+          if (r.scope.allowTerminal === true && r.scope.workspaceRoot && scopes.includes("terminal:operate")) {
+            allowed.push("terminal:operate");
+          }
           if (r.scope.keyId && this.options.authorizeSettings && this.options.writeProviderOverride) {
             const access = await this.authorizeSettings(r, true, task.signal).catch(() => null);
             if (access) allowed.push("settings:write");
@@ -602,7 +618,7 @@ export class StockEngineBridge {
       network.addEventListener("message", (message) => {
         if (r.sockets.get(id) !== socket) return;
         if (typeof message.data !== "string" || Buffer.byteLength(message.data) > STOCK_MAX_FRAME * 8 ||
-            ++socket.queued > MAX_ACTIVE) return this.close(r, id);
+            ++socket.queued > MAX_QUEUED_FRAMES) return this.close(r, id);
         const text = message.data;
         socket.tail = socket.tail.then(() => this.receive(r, id, socket, text)).catch(() => this.close(r, id))
           .finally(() => { socket.queued--; });
@@ -638,9 +654,14 @@ export class StockEngineBridge {
           const write = this.options.dispatchCommand;
           const input = stockRecord(frame.payload);
           const ceiling = r.scope.runtimeCeiling;
+          const allowedProviders = r.scope.allowedProviders ?? (r.scope.provider ? [r.scope.provider] : undefined);
           const command = write && ceiling && r.scope.canWrite && r.scope.role !== "viewer" &&
             typeof input?.type === "string" && stockDisposition("event", `orchestrationV2.ts:${input.type}`) === "scoped_write"
-            ? stockCommand(input, r.scope.threadId, ceiling, (attachment) => r.attachments.has(attachment)) : null;
+            ? stockCommand(input, r.scope.threadId, ceiling, (attachment) => r.attachments.has(attachment), {
+                ...(allowedProviders ? { allowedProviders } : {}),
+                allowAcceptAlways: r.scope.allowAcceptAlways === true,
+              })
+            : null;
           try {
             if (!write || !command) return this.failedRpc(r, id, requestId);
             const result = await write(r.scope, command, task.signal);
@@ -723,7 +744,19 @@ export class StockEngineBridge {
         }
         const payload = frame.tag === "attachments.createUploadUrl" || frame.tag === "attachments.delete"
           ? this.attachmentInput(r, frame.tag, frame.payload)
-          : scopedRpcInput(frame.tag, frame.payload, r.scope, (attachment) => r.attachments.has(attachment));
+          : scopedRpcInput(
+            frame.tag,
+            frame.payload,
+            r.scope,
+            (attachment) => r.attachments.has(attachment),
+            (path) => {
+              try {
+                return realpathSync(path);
+              } catch {
+                return null;
+              }
+            },
+          );
         if (!payload) {
           this.failedRpc(r, id, requestId);
           return;
@@ -779,7 +812,11 @@ export class StockEngineBridge {
   }
 
   private finishRpc(r: Registration, id: string, requestId: RpcWireId, value: unknown) {
-    this.emit(r, { id, kind: "message", frame: JSON.stringify({ _tag: "Exit", requestId, exit: { _tag: "Success", value } }) });
+    this.emit(r, {
+      id,
+      kind: "message",
+      frame: JSON.stringify({ _tag: "Exit", requestId, exit: { _tag: "Success", value: value === undefined ? null : value } }),
+    });
   }
 
   private failedRpc(r: Registration, id: string, requestId: RpcWireId) {
@@ -799,6 +836,7 @@ export class StockEngineBridge {
     const maxUploadBytes = stockRecord(capabilities?.fileAttachments)?.maxUploadBytes;
     return {
       ...(capabilities?.threadStop === true ? { threadStop: true } : {}),
+      ...(capabilities?.modelCatalogRefresh === true ? { modelCatalogRefresh: true } : {}),
       ...(r.scope.canWrite ? { attachmentUploads: true } : {}),
       ...(r.scope.canWrite && typeof maxUploadBytes === "number" && Number.isSafeInteger(maxUploadBytes) && maxUploadBytes > 0
         ? { fileAttachments: { maxUploadBytes: Math.min(maxUploadBytes, MAX_UPLOAD_BYTES) } } : {}),
@@ -814,59 +852,205 @@ export class StockEngineBridge {
     };
   }
 
-  private serverConfig(r: Registration, raw: unknown, allowed?: readonly string[]): StockRecord | null {
-    const event = stockRecord(raw);
-    const type = event?.type;
-    if (!event || typeof type !== "string" || stockDisposition("event", `server.ts:${type}`) !== "scoped_stream") return null;
-    const config = stockRecord(type === "snapshot" ? event.config : event.payload);
-    if (!config) return null;
-    const environment = stockRecord(config.environment);
-    if (allowed && (type === "snapshot" || type === "settingsUpdated")) {
-      r.providerOverrides = stockProjectProviderOverrides(stockRecord(config.settings)?.projectSettingsOverrides, r.scope.projectId, allowed);
-    }
-    if (type === "settingsUpdated") {
-      return allowed ? { version: 1, type, payload: { settings: this.settings(r, allowed) } } : null;
-    }
-    const providers = Array.isArray(config.providers) ? config.providers.flatMap(rawProvider => {
+  private sanitizeProviderModel(r: Registration, rawModel: unknown): StockRecord | null {
+    const model = stockRecord(rawModel);
+    if (!model || typeof model.slug !== "string" || typeof model.name !== "string") return null;
+    const rawCaps = stockRecord(model.capabilities);
+    const capabilities = rawCaps ? this.clean(r, {
+      ...(Array.isArray(rawCaps.optionDescriptors) ? { optionDescriptors: rawCaps.optionDescriptors } : {}),
+      ...(typeof rawCaps.optionProfileId === "string" ? { optionProfileId: rawCaps.optionProfileId } : {}),
+    }) : null;
+    const cleaned = this.clean(r, {
+      slug: model.slug,
+      name: model.name,
+      ...(typeof model.shortName === "string" ? { shortName: model.shortName } : {}),
+      ...(typeof model.subProvider === "string" ? { subProvider: model.subProvider } : {}),
+      ...(Array.isArray(model.aliases) ? { aliases: model.aliases } : {}),
+      ...(model.badge === "new" ? { badge: "new" } : {}),
+      isCustom: model.isCustom === true,
+      ...(typeof model.isDefault === "boolean" ? { isDefault: model.isDefault } : {}),
+      ...(typeof model.isLegacy === "boolean" ? { isLegacy: model.isLegacy } : {}),
+      ...(typeof model.supportsTextGeneration === "boolean" ? { supportsTextGeneration: model.supportsTextGeneration } : {}),
+    });
+    const out = stockRecord(cleaned);
+    return out ? { ...out, capabilities: stockRecord(capabilities) ?? null } : null;
+  }
+
+  private sanitizeProviders(r: Registration, rawProviders: unknown, allowed?: readonly string[]): StockRecord[] {
+    if (!Array.isArray(rawProviders)) return [];
+    const effectiveAllowed = allowed ?? r.scope.allowedProviders;
+    const modes = ["approval-required", "auto-accept-edits", "auto"];
+    const ceilingIndex = modes.indexOf(r.scope.runtimeCeiling ?? "approval-required");
+    const supportedRuntimeModes = modes.slice(0, Math.max(0, ceilingIndex) + 1);
+    return rawProviders.flatMap((rawProvider) => {
       const provider = stockRecord(rawProvider);
-      if (!provider || (allowed
-          ? typeof provider.driver !== "string" || typeof provider.instanceId !== "string" ||
-            !allowed.includes(provider.driver) || !allowed.includes(provider.instanceId)
-          : provider.driver !== r.scope.provider)) return [];
+      if (!provider) return [];
+      if (effectiveAllowed) {
+        if (typeof provider.driver !== "string" || typeof provider.instanceId !== "string" ||
+            !effectiveAllowed.includes(provider.driver) || !effectiveAllowed.includes(provider.instanceId)) {
+          return [];
+        }
+      } else if (provider.driver !== r.scope.provider) {
+        return [];
+      }
       const auth = stockRecord(provider.auth);
-      const models = Array.isArray(provider.models) ? provider.models.flatMap(rawModel => {
-        const model = stockRecord(rawModel);
-        return model ? [{
-          slug: model.slug, name: model.name, isCustom: model.isCustom, isDefault: model.isDefault, capabilities: null,
-        }] : [];
-      }) : [];
-      return [this.clean(r, {
+      const models = Array.isArray(provider.models)
+        ? provider.models.map((rawModel) => this.sanitizeProviderModel(r, rawModel)).filter((m): m is StockRecord => m !== null)
+        : [];
+      const slashCommands = Array.isArray(provider.slashCommands)
+        ? provider.slashCommands.flatMap((entry) => {
+            const cmd = stockRecord(entry);
+            const cleaned = cmd ? stockRecord(this.clean(r, {
+              name: cmd.name,
+              ...(typeof cmd.description === "string" ? { description: cmd.description } : {}),
+              ...(stockRecord(cmd.input) ? { input: cmd.input } : {}),
+            })) : null;
+            return cleaned && typeof cleaned.name === "string" ? [cleaned] : [];
+          })
+        : [];
+      const skills = Array.isArray(provider.skills)
+        ? provider.skills.flatMap((entry) => {
+            const skill = stockRecord(entry);
+            const cleaned = skill ? stockRecord(this.clean(r, {
+              name: skill.name,
+              ...(typeof skill.description === "string" ? { description: skill.description } : {}),
+              path: typeof skill.path === "string" ? skill.path : "",
+              ...(typeof skill.scope === "string" ? { scope: skill.scope } : {}),
+              enabled: skill.enabled === true,
+              ...(typeof skill.displayName === "string" ? { displayName: skill.displayName } : {}),
+              ...(typeof skill.shortDescription === "string" ? { shortDescription: skill.shortDescription } : {}),
+              ...(typeof skill.userInvocationOnly === "boolean" ? { userInvocationOnly: skill.userInvocationOnly } : {}),
+              ...(typeof skill.userInvocable === "boolean" ? { userInvocable: skill.userInvocable } : {}),
+            })) : null;
+            return cleaned && typeof cleaned.name === "string" ? [cleaned] : [];
+          })
+        : [];
+      const cleaned = stockRecord(this.clean(r, {
         driver: provider.driver, instanceId: provider.instanceId, displayName: provider.displayName,
+        ...(typeof provider.accentColor === "string" ? { accentColor: provider.accentColor } : {}),
+        ...(typeof provider.badgeLabel === "string" ? { badgeLabel: provider.badgeLabel } : {}),
+        ...(stockRecord(provider.continuation) ? { continuation: provider.continuation } : {}),
+        ...(typeof provider.showInteractionModeToggle === "boolean" ? { showInteractionModeToggle: provider.showInteractionModeToggle } : {}),
+        ...(typeof provider.reportsContextWindow === "boolean" ? { reportsContextWindow: provider.reportsContextWindow } : {}),
+        ...(typeof provider.supportsConversationRollback === "boolean" ? { supportsConversationRollback: provider.supportsConversationRollback } : {}),
+        ...(typeof provider.supportsTextGeneration === "boolean" ? { supportsTextGeneration: provider.supportsTextGeneration } : {}),
         enabled: provider.enabled, installed: provider.installed, version: provider.version,
-        status: provider.status, checkedAt: provider.checkedAt, auth: { status: auth?.status }, models,
-        supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto"].slice(
-          0, ["approval-required", "auto-accept-edits", "auto"].indexOf(r.scope.runtimeCeiling ?? "approval-required") + 1,
-        ),
-      })];
-    }) : [];
-    if (type === "providerStatuses") return { version: 1, type, payload: { providers } };
+        ...(provider.installedVersion !== undefined ? { installedVersion: provider.installedVersion } : {}),
+        status: provider.status, checkedAt: provider.checkedAt,
+        ...(typeof provider.message === "string" ? { message: provider.message } : {}),
+        ...(typeof provider.availability === "string" ? { availability: provider.availability } : {}),
+        ...(typeof provider.unavailableReason === "string" ? { unavailableReason: provider.unavailableReason } : {}),
+        auth: { status: auth?.status },
+        models,
+        ...(Array.isArray(provider.subProviders) ? { subProviders: provider.subProviders } : {}),
+        ...(typeof provider.modelsRetained === "boolean" ? { modelsRetained: provider.modelsRetained } : {}),
+        ...(typeof provider.modelsIncomplete === "boolean" ? { modelsIncomplete: provider.modelsIncomplete } : {}),
+        ...(slashCommands.length ? { slashCommands } : {}),
+        ...(skills.length ? { skills } : {}),
+        supportedRuntimeModes,
+      }));
+      return cleaned ? [cleaned] : [];
+    });
+  }
+
+  private sanitizeServerConfigObject(
+    r: Registration, config: StockRecord, allowed?: readonly string[], projectSettingsAllowed = true,
+  ): StockRecord | null {
+    const environment = stockRecord(config.environment);
     const platform = stockRecord(environment?.platform);
     if (!environment || !platform) return null;
-    return { version: 1, type, config: {
+    const settingsProviders = projectSettingsAllowed && allowed ? allowed : [];
+    const providers = this.sanitizeProviders(r, config.providers, allowed);
+    const profiles = stockRecord(config.modelCapabilityProfiles)
+      ? stockRecord(this.clean(r, config.modelCapabilityProfiles))
+      : null;
+    return {
       environment: {
         environmentId: r.environmentId, label: this.options.label ?? "Local", serverVersion: this.clean(r, environment.serverVersion),
         platform: { os: this.clean(r, platform.os), arch: this.clean(r, platform.arch) },
         orchestrationProtocolVersion: 2, capabilities: {
           ...this.capabilities(r, environment.capabilities),
-          ...(allowed && stockRecord(environment.capabilities)?.projectProviderInstanceOverrides === true
+          ...(projectSettingsAllowed && allowed && stockRecord(environment.capabilities)?.projectProviderInstanceOverrides === true
             ? { projectProviderInstanceOverrides: true } : {}),
         },
       },
       auth: { policy: "desktop-managed-local", bootstrapMethods: [], sessionMethods: ["bearer-access-token"], sessionCookieName: "unused" },
-      cwd: "/", keybindingsConfigPath: "/", ...this.keybindingsResult(r.keybindings), providers, availableEditors: [],
+      cwd: r.scope.workspaceRoot ?? "/", keybindingsConfigPath: "/", ...this.keybindingsResult(r.keybindings),
+      providers,
+      ...(profiles ? { modelCapabilityProfiles: profiles } : {}),
+      availableEditors: [],
       observability: { logsDirectoryPath: "/", localTracingEnabled: false, otlpTracesEnabled: false, otlpMetricsEnabled: false },
-      settings: this.settings(r, allowed),
-    } };
+      settings: this.settings(r, settingsProviders),
+    };
+  }
+
+  private serverConfig(
+    r: Registration, raw: unknown, allowed?: readonly string[], projectSettingsAllowed = true,
+  ): StockRecord | null {
+    const event = stockRecord(raw);
+    const type = event?.type;
+    if (!event || typeof type !== "string" || stockDisposition("event", `server.ts:${type}`) !== "scoped_stream") return null;
+    const isSnap = type === "snapshot" || type === "compactSnapshot";
+    const config = stockRecord(isSnap ? event.config : event.payload);
+    if (!config) return null;
+    if (projectSettingsAllowed && allowed && (isSnap || type === "settingsUpdated")) {
+      r.providerOverrides = stockProjectProviderOverrides(stockRecord(config.settings)?.projectSettingsOverrides, r.scope.projectId, allowed);
+    }
+    if (type === "settingsUpdated" || type === "settingsPatched") {
+      return projectSettingsAllowed && allowed
+        ? { version: 1, type: "settingsUpdated", payload: { settings: this.settings(r, allowed) } }
+        : null;
+    }
+    if (type === "discoveryUpdated") {
+      return { version: 1, type, payload: { availableEditors: [] } };
+    }
+    if (type === "checkStampsUpdated") {
+      const effectiveAllowed = allowed ?? r.scope.allowedProviders;
+      const providers = Array.isArray(config.providers) ? config.providers.flatMap((entry) => {
+        const stamp = stockRecord(entry);
+        const instanceId = typeof stamp?.instanceId === "string" ? stamp.instanceId : "";
+        if (!stamp || !instanceId) return [];
+        if (effectiveAllowed ? !effectiveAllowed.includes(instanceId) : instanceId !== r.scope.provider) return [];
+        const cleaned = stockRecord(this.clean(r, {
+          instanceId,
+          ...(typeof stamp.checkedAt === "string" ? { checkedAt: stamp.checkedAt } : {}),
+        }));
+        return cleaned ? [cleaned] : [];
+      }) : [];
+      return providers.length ? { version: 1, type, payload: { providers } } : null;
+    }
+    if (type === "providerStatuses") {
+      const providers = this.sanitizeProviders(r, config.providers, allowed);
+      const profiles = stockRecord(config.modelCapabilityProfiles)
+        ? stockRecord(this.clean(r, config.modelCapabilityProfiles))
+        : null;
+      return {
+        version: 1, type,
+        payload: { providers, ...(profiles ? { modelCapabilityProfiles: profiles } : {}) },
+      };
+    }
+    if (type === "providerStatusDeltas") {
+      const effectiveAllowed = allowed ?? r.scope.allowedProviders;
+      const providers = Array.isArray(config.providers) ? config.providers.flatMap((entry) => {
+        const delta = stockRecord(entry);
+        const instanceId = typeof delta?.instanceId === "string" ? delta.instanceId : "";
+        if (!delta || !instanceId) return [];
+        if (effectiveAllowed ? !effectiveAllowed.includes(instanceId) : instanceId !== r.scope.provider) return [];
+        if (typeof delta.driver === "string" && Array.isArray(delta.models)) {
+          return this.sanitizeProviders(r, [delta], allowed);
+        }
+        const cleaned = stockRecord(this.clean(r, delta));
+        return cleaned ? [cleaned] : [];
+      }) : [];
+      const profiles = stockRecord(config.modelCapabilityProfiles)
+        ? stockRecord(this.clean(r, config.modelCapabilityProfiles))
+        : null;
+      return providers.length
+        ? { version: 1, type, payload: { providers, ...(profiles ? { modelCapabilityProfiles: profiles } : {}) } }
+        : null;
+    }
+    const sanitized = this.sanitizeServerConfigObject(r, config, allowed, projectSettingsAllowed);
+    return sanitized ? { version: 1, type: "snapshot", config: sanitized } : null;
   }
 
   private schedules(r: Registration, value: unknown, allowed: readonly string[]): StockRecord | null {
@@ -917,7 +1101,7 @@ export class StockEngineBridge {
         // Check identity before awaiting settings authority or suppressing an unacknowledged chunk.
         for (const value of frame.values) {
           const event = stockRecord(value);
-          if (event?.type === "snapshot") {
+          if (event?.type === "snapshot" || event?.type === "compactSnapshot") {
             verifyEngineEnvironment(r, stockRecord(stockRecord(event.config)?.environment));
           }
         }
@@ -941,12 +1125,47 @@ export class StockEngineBridge {
           if (request.sequence > 0) return this.close(r, id);
         }
         if (r.sockets.get(id) !== socket || socket.requests.get(requestKey) !== request) continue;
-        const values: StockRecord[] = [];
+        const values: unknown[] = [];
         for (const row of frame.values) {
-          const item = request.method === "subscribeServerConfig" ? this.serverConfig(r, row,
-            access?.projectSettingsAllowed === false ? undefined : access?.allowedProviders)
-            : request.method === "scheduledTasks.subscribe" && access ? this.schedules(r, row, access.allowedProviders)
-            : scopedStreamItem(request.method, row, r.scope, clean, request.sequence + 1);
+          let item: unknown;
+          if (request.method === "subscribeServerConfig") {
+            item = this.serverConfig(
+              r, row, access?.allowedProviders, access?.projectSettingsAllowed !== false,
+            );
+          } else if (request.method === "scheduledTasks.subscribe") {
+            item = access ? this.schedules(r, row, access.allowedProviders) : null;
+          } else if (request.method === "orchestration.subscribeCommandOutput") {
+            item = scopedCommandOutputFrame(row, clean);
+          } else if (request.method === "orchestration.subscribePromptSuggestion") {
+            item = row === null ? null : scopedPromptSuggestion(row, clean);
+            if (row === null) {
+              request.sequence++;
+              values.push(null);
+              continue;
+            }
+          } else if (request.method === "subscribeVcsBranch") {
+            item = stockRecord(clean(row));
+          } else if (request.method === "subscribeVcsStatus") {
+            item = scopedVcsStatusStreamEvent(row, r.scope, clean);
+          } else if (request.method === "git.runStackedAction") {
+            item = scopedGitActionEvent(row, r.scope, clean);
+          } else if (request.method === "subscribeWorktreeSetup") {
+            if (row === null) {
+              request.sequence++;
+              values.push(null);
+              continue;
+            }
+            item = scopedWorktreeSetupEvent(row, r.scope, clean);
+          } else if (request.method === "subscribeTerminalMetadata") {
+            item = scopedTerminalMetadataEvent(row, r.scope, clean);
+          } else if (request.method === "terminal.attach" || request.method === "terminal.observe") {
+            item = scopedTerminalAttachEvent(row, r.scope, clean);
+          } else {
+            item = scopedStreamItem(
+              request.method, row, r.scope, clean, request.sequence + 1,
+              (rawCursor) => this.cursor(r, rawCursor),
+            );
+          }
           if (!item) continue;
           request.sequence++;
           values.push(item);
@@ -971,9 +1190,143 @@ export class StockEngineBridge {
           case "scheduledTasks.subscribe":
           case "orchestration.subscribeShell":
           case "orchestration.subscribeThread":
+          case "orchestration.subscribeCommandOutput":
+          case "orchestration.subscribePromptSuggestion":
+          case "subscribeVcsBranch":
+          case "subscribeVcsStatus":
+          case "git.runStackedAction":
+          case "subscribeWorktreeSetup":
+          case "subscribeTerminalMetadata":
+          case "terminal.attach":
+          case "terminal.observe":
+          case "agentFeedback.answerRequest":
+          case "secrets.answerRequest":
+          case "vcs.refreshBranch":
+          case "vcs.init":
+          case "terminal.write":
+          case "terminal.resize":
+          case "terminal.clear":
+          case "terminal.close":
             break;
           case "orchestration.getThreadProjection":
             value = scopedProjection(exit.value, r.scope, clean);
+            break;
+          case "orchestration.getThreadFamily": {
+            const fam = stockRecord(exit.value);
+            const threads = Array.isArray(fam?.threads)
+              ? fam.threads.map((row) => scopedThread(row, r.scope, clean)).filter(Boolean)
+              : [];
+            value = { snapshotSequence: 0, threads };
+            break;
+          }
+          case "orchestration.getTurnDiff":
+          case "orchestration.getFullThreadDiff": {
+            const diffObj = stockRecord(exit.value);
+            if (!diffObj || diffObj.threadId !== r.scope.threadId || typeof diffObj.diff !== "string") {
+              value = null;
+              break;
+            }
+            const cleanDiff = clean(diffObj.diff);
+            const repos = Array.isArray(diffObj.repositories)
+              ? diffObj.repositories.flatMap((entry) => {
+                  const repo = stockRecord(entry);
+                  if (!repo || typeof repo.diff !== "string") return [];
+                  const safe = stockRecord(clean(repo));
+                  if (!safe) return [];
+                  if (typeof r.scope.workspaceRoot === "string" && repo.repositoryPath === r.scope.workspaceRoot) {
+                    safe.repositoryPath = r.scope.workspaceRoot;
+                  }
+                  return [safe];
+                })
+              : undefined;
+            value = typeof cleanDiff === "string" ? {
+              threadId: r.scope.threadId,
+              fromTurnCount: diffObj.fromTurnCount,
+              toTurnCount: diffObj.toTurnCount,
+              diff: cleanDiff,
+              ...(repos !== undefined ? { repositories: repos } : {}),
+            } : null;
+            break;
+          }
+          case "orchestration.getTurnItem": {
+            const out = stockRecord(exit.value);
+            if (!out) { value = null; break; }
+            value = { item: out.item === null ? null : scopedTurnItem(out.item, r.scope, clean) };
+            break;
+          }
+          case "orchestration.forceStopThread": {
+            const out = stockRecord(exit.value);
+            const outcome = typeof out?.outcome === "string" ? clean(out.outcome) : null;
+            value = typeof outcome === "string" ? { outcome, sharedWithThreadIds: [] } : null;
+            break;
+          }
+          case "server.probe": {
+            const out = stockRecord(exit.value);
+            const serverTime = typeof out?.serverTime === "string" ? clean(out.serverTime) : undefined;
+            value = typeof serverTime === "string" ? { serverTime } : {};
+            break;
+          }
+          case "server.getConfig": {
+            const cfg = stockRecord(exit.value);
+            if (!cfg) { value = null; break; }
+            verifyEngineEnvironment(r, stockRecord(cfg.environment));
+            const access = r.scope.keyId && this.options.authorizeSettings
+              ? await this.authorizeSettings(r, false, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)])).catch(() => null)
+              : undefined;
+            if (r.sockets.get(id) !== socket) continue;
+            value = this.sanitizeServerConfigObject(
+              r, cfg, access?.allowedProviders, access?.projectSettingsAllowed !== false,
+            );
+            break;
+          }
+          case "server.getSettings": {
+            const access = r.scope.keyId && this.options.authorizeSettings
+              ? await this.authorizeSettings(r, false, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)])).catch(() => null)
+              : undefined;
+            if (r.sockets.get(id) !== socket) continue;
+            value = this.settings(r, access?.projectSettingsAllowed === false ? [] : (access?.allowedProviders ?? []));
+            break;
+          }
+          case "server.refreshProviders": {
+            const out = stockRecord(exit.value);
+            const access = r.scope.keyId && this.options.authorizeSettings
+              ? await this.authorizeSettings(r, false, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)])).catch(() => null)
+              : undefined;
+            if (r.sockets.get(id) !== socket) continue;
+            value = { providers: this.sanitizeProviders(r, out?.providers, access?.allowedProviders) };
+            break;
+          }
+          case "server.getProviderRuntimeModeLimits": {
+            const out = stockRecord(exit.value);
+            const limits = Array.isArray(out?.limits) ? clean(out.limits) : [];
+            value = { limits: Array.isArray(limits) ? limits : [] };
+            break;
+          }
+          case "projects.listEntries":
+          case "projects.searchEntries":
+          case "projects.readFile":
+          case "projects.searchContents":
+          case "projects.listIgnoredFiles":
+          case "review.getBranchCommits":
+          case "review.getDiffFileContents":
+          case "vcs.pull":
+          case "vcs.createRef":
+          case "vcs.switchRef":
+            value = stockRecord(clean(exit.value));
+            break;
+          case "review.getDiffPreview": {
+            const cleaned = stockRecord(clean(exit.value));
+            value = cleaned && r.scope.workspaceRoot ? { ...cleaned, cwd: r.scope.workspaceRoot } : null;
+            break;
+          }
+          case "vcs.listRefs":
+            value = scopedVcsListRefs(exit.value, r.scope, clean);
+            break;
+          case "vcs.refreshStatus":
+            value = scopedVcsStatusValue(exit.value, r.scope, clean);
+            break;
+          case "terminal.open":
+            value = scopedTerminalSnapshot(exit.value, r.scope, clean);
             break;
           case "assets.createUrl":
             value = this.mintResource(r, exit.value);

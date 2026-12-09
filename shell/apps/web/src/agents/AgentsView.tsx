@@ -60,7 +60,10 @@ export interface AgentsViewProps {
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
   /** Returns a click handler jumping straight to an agent's active live thread (or DM), or null. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
-
+  /** Opens the Add Agent dialog. */
+  readonly onAddAgent?: () => void;
+  /** Opens a direct native thread or DM for the clicked agent row. */
+  readonly onOpenAgent?: (principalId: string) => void;
 }
 
 /**
@@ -349,7 +352,10 @@ export function AgentsView(props: AgentsViewProps) {
   if (roster.length === 0) {
     return (
       <>
-        <StageNotice title="No agents here yet" />
+        <StageNotice
+          title="No agents here yet"
+          action={props.onAddAgent ? { label: "Add agent", onSelect: props.onAddAgent } : undefined}
+        />
         {removal}
       </>
     );
@@ -378,6 +384,13 @@ export function AgentsView(props: AgentsViewProps) {
     <>
       <div ref={pageRef} tabIndex={-1} data-slot="agents" className="flex min-h-0 flex-1 flex-col overflow-y-auto outline-none">
         <div className="flex w-full max-w-waiting-max flex-col gap-5 px-3 pt-4 pb-6 md:px-pad-header">
+          {props.onAddAgent ? (
+            <div className="flex items-center justify-end">
+              <Button tone="primary" size="sm" data-slot="agents-add-button" onClick={props.onAddAgent}>
+                Add agent
+              </Button>
+            </div>
+          ) : null}
           {statusFailed ? (
             <p role="status" data-slot="agents-notice">
               Live status did not load
@@ -416,6 +429,7 @@ export function AgentsView(props: AgentsViewProps) {
                           returnFocus.current = opener;
                           ask(props.onBeginRemoval(agent.principalId), props.workspaceName, agent);
                         }}
+                        onOpenDm={props.onOpenAgent ? () => props.onOpenAgent!(agent.principalId) : null}
                         onOpenStatus={agentStatusActionFor?.(agent.principalId) ?? null}
                       />
                     );

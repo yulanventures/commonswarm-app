@@ -4,10 +4,39 @@ import { StockRelayConnection, type StockRelayOptions } from "../../../../../pac
 import type { RelayE2eeV2ClientConfig } from "../../../../../packages/session-client/src/relay-e2ee-v2.ts";
 import { remoteStockEnvironmentId } from "../../../../../packages/contracts/src/stock-scope.ts";
 
-const PROBE_DELAY = 2_000;
+export const CONNECTING_POLL_DELAY = 5_000;
+export const STEADY_POLL_DELAY = 30_000;
+export const HIDDEN_POLL_DELAY = 120_000;
+export const TRANSIENT_ERROR_BASE_DELAY = 15_000;
+export const TRANSIENT_ERROR_MAX_DELAY = 60_000;
+const WAKE_MIN_GAP_MS = 2_000;
 const PRESENCE_WINDOW = 90_000;
-const OFFLINE_RETRY = 10_000;
 const NO_ENVIRONMENTS: readonly RemoteStockEnvironment[] = [];
+
+export function nextStockDirectoryPollDelayMs(input: {
+  readonly entries: readonly RemoteStockEnvironment[];
+  readonly hidden: boolean;
+  readonly consecutiveFailures: number;
+}): number {
+  if (input.hidden) {
+    return HIDDEN_POLL_DELAY;
+  }
+  if (input.consecutiveFailures > 0) {
+    const step = Math.min(4, input.consecutiveFailures - 1);
+    return Math.min(TRANSIENT_ERROR_MAX_DELAY, TRANSIENT_ERROR_BASE_DELAY * 2 ** step);
+  }
+  if (input.entries.some((entry) => entry.presence === "connecting")) {
+    return CONNECTING_POLL_DELAY;
+  }
+  return STEADY_POLL_DELAY;
+}
+
+const directoryRefreshListeners = new Set<() => void>();
+
+/** Request an immediate out-of-band refresh of the active owner host directory subscription. */
+export function requestStockDirectoryRefresh(): void {
+  for (const trigger of directoryRefreshListeners) trigger();
+}
 
 type ConnectionOptions = Omit<StockRelayOptions, "target" | "pinned" | "onClosed" | "onRotate">;
 export type StockRelayPairing = (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => Promise<RelayE2eeV2ClientConfig | null>;
@@ -209,30 +238,129 @@ export function updateRemoteStock(pinned: PinnedAccountContext, available: reado
   publish(rows);
 }
 
+export interface SubscribeStockDirectoryOptions {
+  readonly isHidden?: () => boolean;
+  readonly nowMs?: () => number;
+  readonly onWake?: (trigger: () => void) => () => void;
+}
+
 export function subscribeStockDirectory(
   pinned: PinnedAccountContext,
   refresh: (signal: AbortSignal) => Promise<readonly StockHostTarget[] | undefined>,
+  options?: SubscribeStockDirectoryOptions,
 ): () => void {
   const stop = new AbortController();
-  let timer: ReturnType<typeof setTimeout>;
+  const nowMs = options?.nowMs ?? (() => Date.now());
+  const isHidden =
+    options?.isHidden ??
+    (() => typeof document !== "undefined" && document.visibilityState === "hidden");
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let lastAvailable: readonly StockHostTarget[] | undefined;
+  let consecutiveFailures = 0;
+  let inFlight = false;
+  let pendingWake = false;
+  let lastCompletedAt = 0;
+
+  const scheduleNext = () => {
+    if (stop.signal.aborted || !pinned.isCurrent(pinned.workspaceId)) return;
+    if (timer !== undefined) clearTimeout(timer);
+    const delayMs = nextStockDirectoryPollDelayMs({
+      entries,
+      hidden: isHidden(),
+      consecutiveFailures,
+    });
+    timer = setTimeout(() => {
+      timer = undefined;
+      void tick();
+    }, delayMs);
+  };
+
   const tick = async () => {
+    if (stop.signal.aborted || !pinned.isCurrent(pinned.workspaceId)) {
+      releaseRemoteStock(pinned);
+      return;
+    }
+    if (inFlight) {
+      pendingWake = true;
+      return;
+    }
+    inFlight = true;
+    pendingWake = false;
+    let succeeded = false;
     try {
-      lastAvailable = await refresh(stop.signal) ?? lastAvailable;
+      const result = await refresh(stop.signal);
+      if (result !== undefined) {
+        lastAvailable = result;
+        succeeded = true;
+      }
     } catch {
       // Preserve the last cloud directory across a transient failed refresh.
+    } finally {
+      inFlight = false;
+      lastCompletedAt = nowMs();
     }
     if (!stop.signal.aborted && pinned.isCurrent(pinned.workspaceId)) {
+      consecutiveFailures = succeeded ? 0 : consecutiveFailures + 1;
       if (lastAvailable) updateRemoteStock(pinned, lastAvailable);
-      timer = setTimeout(() => void tick(), entries.some(entry => entry.presence === "offline") ? OFFLINE_RETRY : PROBE_DELAY);
+      if (pendingWake) {
+        pendingWake = false;
+        void tick();
+      } else {
+        scheduleNext();
+      }
     } else {
       releaseRemoteStock(pinned);
     }
   };
+
+  const wake = (force = false) => {
+    if (stop.signal.aborted || !pinned.isCurrent(pinned.workspaceId)) return;
+    if (!force && isHidden()) return;
+    if (!force && nowMs() - lastCompletedAt < WAKE_MIN_GAP_MS) {
+      scheduleNext();
+      return;
+    }
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    void tick();
+  };
+
+  const onVisibilityChange = () => {
+    if (isHidden()) {
+      scheduleNext();
+    } else {
+      wake(false);
+    }
+  };
+  const onWindowFocus = () => wake(false);
+  const onWindowOnline = () => wake(true);
+  const onManualRefresh = () => wake(true);
+
+  directoryRefreshListeners.add(onManualRefresh);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("online", onWindowOnline);
+  }
+  const unwakeCustom = options?.onWake?.(() => wake(true));
+
   void tick();
   return () => {
     stop.abort();
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
+    directoryRefreshListeners.delete(onManualRefresh);
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("online", onWindowOnline);
+    }
+    unwakeCustom?.();
     releaseRemoteStock(pinned);
   };
 }

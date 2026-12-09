@@ -10,7 +10,7 @@ import type { CloudTarget } from "../../cloud/config.js";
 import { AgentCredentialSession } from "../../cloud/renewal.js";
 import { AgentSessionClient } from "../../cloud/session-client.js";
 import { assertLocalSessionBinding, newSessionBinding, readSessionContextIfPresent, sessionProofOf, writeSessionContext } from "../../cloud/session-context.js";
-import { AgentSessionError } from "../../cloud/session-errors.js";
+import { AgentSessionError, agentSessionErrorFromBody } from "../../cloud/session-errors.js";
 import { bindSessionProof } from "../../cloud/session-proof.js";
 import { readAgentSignalDirectory } from "../../cloud/signals.js";
 import { readSecureJsonFileIfPresent, withFileLock, writeSecureJsonFile } from "../../cloud/storage.js";
@@ -114,47 +114,88 @@ async function provisionLocked(input: ProvisionSeatInput, dir: string): Promise<
   let context = await readSessionContextIfPresent(contextPath);
   if (context) assertLocalSessionBinding(context, { target, tokenPrincipalId: binding.principal_id,
     flagWorkspaceId: binding.workspace_id, hostSessionId: binding.binding_id, tokenFile: file });
-  const fetcher = bindSessionProof(input.fetcher, context ? sessionProofOf(context) : null);
-  const store = await agentCredentialStore({ target, lineageKey: credentialLineageKey(credential.token), stateDirectory: dir });
-  const session = await AgentCredentialSession.open({ target, workspaceId: binding.workspace_id, presented: credential, store, fetcher });
-  const token = await session.bearer();
-  const directory = await readAgentSignalDirectory(target, token, binding.workspace_id, { fetcher: input.fetcher });
-  if (directory.identity?.credential_valid !== true || directory.identity.workspace_id !== binding.workspace_id ||
-      directory.identity.principal_id !== binding.principal_id || directory.identity.owner_user_id !== input.ownerId) {
-    throw new Error("The service could not verify the seat identity.");
-  }
   const client = new AgentSessionClient({ target, fetcher: input.fetcher });
-  const proof = context ? sessionProofOf(context) : null;
-  if (proof) {
-    try {
-      await client.renew(token, binding.workspace_id, proof);
-    } catch (error) {
-      if (!(error instanceof AgentSessionError) || !["session_expired", "session_retired"].includes(error.code)) throw error;
-      context = null;
-    }
-  }
-  if (!context || !sessionProofOf(context)) {
-    const newContext = () => newSessionBinding({ target, workspaceId: binding.workspace_id, principalId: binding.principal_id,
-      provider: "codex", mode: "interactive", hostSessionId: binding.binding_id, tokenFile: file });
-    context ??= newContext();
-    await writeSessionContext(contextPath, context);
-    const acquire = () => client.acquire({ credential: token, workspaceId: binding.workspace_id, context: context! });
-    let acquired;
-    try {
-      acquired = await acquire();
-    } catch (error) {
-      if (!(error instanceof AgentSessionError)) throw error;
-      if (error.code === "session_not_managed") {
-        await client.enable({ principalId: binding.principal_id, credential: await input.ownerToken(), workspaceId: binding.workspace_id });
-      } else if (error.code === "session_retired" || error.code === "session_expired") {
-        context = newContext();
-        await writeSessionContext(contextPath, context);
-      } else {
-        throw error;
+  const ensureLiveSession = async (activeToken: string) => {
+    const proof = context ? sessionProofOf(context) : null;
+    if (proof) {
+      try {
+        await client.renew(activeToken, binding.workspace_id, proof);
+      } catch (error) {
+        if (!(error instanceof AgentSessionError) || !["session_expired", "session_retired"].includes(error.code)) throw error;
+        context = null;
       }
-      acquired = await acquire();
     }
-    await writeSessionContext(contextPath, { ...context, generation: acquired.generation, enforcement: "enabled" });
+    if (!context || !sessionProofOf(context)) {
+      const newContext = () => newSessionBinding({ target, workspaceId: binding.workspace_id, principalId: binding.principal_id,
+        provider: "codex", mode: "interactive", hostSessionId: binding.binding_id, tokenFile: file });
+      context ??= newContext();
+      await writeSessionContext(contextPath, context);
+      const acquire = () => client.acquire({ credential: activeToken, workspaceId: binding.workspace_id, context: context! });
+      let acquired;
+      try {
+        acquired = await acquire();
+      } catch (error) {
+        if (!(error instanceof AgentSessionError)) throw error;
+        if (error.code === "session_not_managed") {
+          await client.enable({ principalId: binding.principal_id, credential: await input.ownerToken(), workspaceId: binding.workspace_id });
+        } else if (error.code === "session_retired" || error.code === "session_expired") {
+          context = newContext();
+          await writeSessionContext(contextPath, context);
+        } else {
+          throw error;
+        }
+        acquired = await acquire();
+      }
+      context = { ...context, generation: acquired.generation, enforcement: "enabled" };
+      await writeSessionContext(contextPath, context);
+    }
+  };
+  let lastSessionError: AgentSessionError | null = null;
+  const sessionAwareFetcher: typeof fetch = (async (url: URL | RequestInfo, init?: RequestInit) => {
+    const bound = bindSessionProof(input.fetcher, context ? sessionProofOf(context) : null);
+    const response = await bound(url, init);
+    if (response.status === 401 || response.status === 403) {
+      const parsed = await response.clone().json().catch(() => null);
+      const sessionErr = agentSessionErrorFromBody(response.status, parsed);
+      if (sessionErr) lastSessionError = sessionErr;
+    }
+    return response;
+  }) as typeof fetch;
+  const store = await agentCredentialStore({ target, lineageKey: credentialLineageKey(credential.token), stateDirectory: dir });
+  const session = await AgentCredentialSession.open({ target, workspaceId: binding.workspace_id, presented: credential, store, fetcher: sessionAwareFetcher });
+  const verifyDirectoryIdentity = async (bearerToken: string) => {
+    const directory = await readAgentSignalDirectory(target, bearerToken, binding.workspace_id, {
+      fetcher: input.fetcher,
+    });
+    if (
+      directory.identity?.credential_valid !== true ||
+      directory.identity.workspace_id !== binding.workspace_id ||
+      directory.identity.principal_id !== binding.principal_id ||
+      directory.identity.owner_user_id !== input.ownerId
+    ) {
+      throw new Error("The service could not verify the seat identity.");
+    }
+  };
+  // When credential renewal is due and the current bearer is still unexpired, verify the
+  // current bearer's live owner/workspace/principal identity in the directory FIRST before
+  // any managed session recovery, session.json write, or owner-authorized enable runs.
+  let sessionEnsured = false;
+  if (session.renewalDue && (session.expiry === null || session.expiry > Date.now())) {
+    await verifyDirectoryIdentity(session.current);
+    input.assertCurrent();
+    await ensureLiveSession(session.current);
+    sessionEnsured = true;
+  }
+  let token: string;
+  try {
+    token = await session.bearer();
+  } catch (error) {
+    if (lastSessionError) throw lastSessionError;
+    throw error;
+  }
+  await verifyDirectoryIdentity(token);
+  if (!sessionEnsured) {
+    await ensureLiveSession(token);
   }
   input.assertCurrent();
   await writeSecureJsonFile(join(dir, "profile.json"), JSON.stringify(profile));

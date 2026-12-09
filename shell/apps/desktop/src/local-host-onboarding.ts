@@ -656,8 +656,14 @@ export interface PendingNativeAgentLaunchRecord {
   readonly seat_command_id: string;
   readonly bind_command_id: string;
   readonly binding_id: string;
+  readonly engine_launch_command_id: string;
+  readonly engine_launch_thread_id: string;
   readonly principal_id: string | null;
   readonly binding_epoch: number | null;
+  readonly engine_project_id?: string | null;
+  readonly engine_thread_id?: string | null;
+  readonly engine_workspace_root?: string | null;
+  readonly owner_launch_runtime_mode?: RuntimeMode | null;
   readonly cloud_bound: boolean;
   readonly created_at_ms: number;
 }
@@ -716,6 +722,17 @@ function loadOrInitializePendingLaunchRecord(
     : null;
   if (existing) {
     assertPendingLaunchTargetMatches(existing, params);
+    if (!existing.engine_launch_command_id || !existing.engine_launch_thread_id) {
+      const upgraded: PendingNativeAgentLaunchRecord = {
+        ...existing,
+        engine_launch_command_id: existing.engine_launch_command_id || randomUUID(),
+        engine_launch_thread_id: existing.engine_launch_thread_id || randomUUID(),
+      };
+      if (journalDir) {
+        upsertPendingLaunchRecord(journalDir, upgraded, params.nowMs);
+      }
+      return upgraded;
+    }
     return existing;
   }
   const fresh: PendingNativeAgentLaunchRecord = {
@@ -730,6 +747,8 @@ function loadOrInitializePendingLaunchRecord(
     seat_command_id: randomUUID(),
     bind_command_id: randomUUID(),
     binding_id: randomUUID(),
+    engine_launch_command_id: randomUUID(),
+    engine_launch_thread_id: randomUUID(),
     principal_id: null,
     binding_epoch: null,
     cloud_bound: false,
@@ -779,6 +798,10 @@ function readPendingLaunchJournal(stateDir: string, nowMs: number): PendingNativ
         UUID_RE.test(rec.bind_command_id) &&
         typeof rec.binding_id === "string" &&
         UUID_RE.test(rec.binding_id) &&
+        (rec.engine_launch_command_id === undefined ||
+          (typeof rec.engine_launch_command_id === "string" && UUID_RE.test(rec.engine_launch_command_id))) &&
+        (rec.engine_launch_thread_id === undefined ||
+          (typeof rec.engine_launch_thread_id === "string" && UUID_RE.test(rec.engine_launch_thread_id))) &&
         (rec.principal_id === null || (typeof rec.principal_id === "string" && UUID_RE.test(rec.principal_id))) &&
         (rec.binding_epoch === null || typeof rec.binding_epoch === "number") &&
         typeof rec.cloud_bound === "boolean" &&
@@ -1739,6 +1762,31 @@ export interface LaunchNativeLocalAgentOptions {
   readonly name: string;
   readonly provider: string;
   readonly cwd?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly runtimeMode?: RuntimeMode;
+  readonly launchEngineThread?: (input: {
+    readonly operationId: string;
+    readonly engineLaunchCommandId: string;
+    readonly engineThreadId: string;
+    /** Present when the journal already recorded this engine thread as committed (reconcile-only). */
+    readonly existingThreadId?: string;
+    /** Present when the journal already recorded this engine project as committed. */
+    readonly expectedProjectId?: string;
+    readonly name: string;
+    readonly provider: string;
+    readonly cwd: string;
+    readonly model?: string;
+    readonly effort?: string;
+    readonly runtimeMode?: RuntimeMode;
+    readonly deviceId: string;
+    readonly deviceGeneration: number;
+  }) => Promise<{
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly workspaceRoot: string;
+    readonly runtimeMode: RuntimeMode;
+  }>;
   readonly embeddedHost: EmbeddedHostSupervisor;
   readonly transport: OnboardingCommandPort;
   readonly assertCurrent: () => void;
@@ -1756,6 +1804,9 @@ export interface LaunchNativeLocalAgentResult {
   readonly deviceId: string;
   readonly deviceGeneration: number;
   readonly provider: string;
+  readonly projectId?: string;
+  readonly engineThreadId?: string | null;
+  readonly workspaceRoot?: string;
 }
 
 /**
@@ -1880,6 +1931,85 @@ export async function launchNativeLocalAgent(
       nowMs: (options.nowMs ?? Date.now)(),
     });
 
+    // 0. Open project and launch or reconcile the real native engine thread whenever the embedded
+    //    engine launcher hook is wired. Even when `record.engine_thread_id` was already persisted
+    //    in the journal, recovery must revalidate authoritative engine mode against live policy
+    //    before completing cloud or local bindings.
+    let launchedRuntimeMode: RuntimeMode | undefined = record.owner_launch_runtime_mode ?? undefined;
+    if (record.engine_workspace_root) {
+      resolvedCwd = record.engine_workspace_root;
+    }
+    const runEngineLaunchOrReconcile = async (requireExisting: boolean) => {
+      if (!options.launchEngineThread) {
+        if (record.engine_thread_id || record.engine_project_id) {
+          throw new LocalHostOnboardingError(
+            "local_host_unavailable",
+            "Local engine verifier is unavailable for journaled native agent recovery.",
+          );
+        }
+        return;
+      }
+      if (record.engine_thread_id && record.engine_thread_id !== record.engine_launch_thread_id) {
+        throw new LocalHostOnboardingError(
+          "engine_thread_mismatch",
+          "Journaled engine thread identity does not match the launch record.",
+        );
+      }
+      const existingThreadId = requireExisting
+        ? (record.engine_thread_id ?? record.engine_launch_thread_id)
+        : record.engine_thread_id;
+      const launched = await options.launchEngineThread({
+        operationId,
+        engineLaunchCommandId: record.engine_launch_command_id,
+        engineThreadId: record.engine_launch_thread_id,
+        ...(existingThreadId ? { existingThreadId } : {}),
+        ...(record.engine_project_id ? { expectedProjectId: record.engine_project_id } : {}),
+        name,
+        provider: options.provider,
+        cwd: resolvedCwd,
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.effort ? { effort: options.effort } : {}),
+        ...(options.runtimeMode ? { runtimeMode: options.runtimeMode } : {}),
+        deviceId: normalizedDeviceId,
+        deviceGeneration: brokerStatus.device_generation,
+      });
+      options.assertCurrent();
+      if (launched.threadId !== record.engine_launch_thread_id) {
+        throw new LocalHostOnboardingError(
+          "engine_thread_mismatch",
+          "Local engine returned an unexpected thread identity for this agent launch.",
+        );
+      }
+      if (record.engine_project_id && launched.projectId !== record.engine_project_id) {
+        throw new LocalHostOnboardingError(
+          "engine_thread_mismatch",
+          "Local engine project identity changed during agent launch recovery.",
+        );
+      }
+      resolvedCwd = launched.workspaceRoot;
+      launchedRuntimeMode = launched.runtimeMode;
+      const changed =
+        record.engine_project_id !== launched.projectId ||
+        record.engine_thread_id !== launched.threadId ||
+        record.engine_workspace_root !== launched.workspaceRoot ||
+        record.owner_launch_runtime_mode !== launched.runtimeMode;
+      if (changed) {
+        record = {
+          ...record,
+          engine_project_id: launched.projectId,
+          engine_thread_id: launched.threadId,
+          engine_workspace_root: launched.workspaceRoot,
+          owner_launch_runtime_mode: launched.runtimeMode,
+        };
+        if (journalDir) {
+          upsertPendingLaunchRecord(journalDir, record, (options.nowMs ?? Date.now)());
+        }
+      }
+    };
+    await runEngineLaunchOrReconcile(Boolean(record.engine_thread_id));
+    const hadPrincipalBeforeCloud = Boolean(record.principal_id);
+    const hadCloudBoundBeforeCloud = Boolean(record.cloud_bound);
+
     // 1. Create the agent principal seat inside the active workspace (or resume from journal / idempotent command_id).
     let principalId = record.principal_id;
     if (!principalId) {
@@ -1911,10 +2041,19 @@ export async function launchNativeLocalAgent(
       }
     }
 
+    const boundProjectId = record.engine_project_id ?? resolvedCwd;
+    const boundThreadId = record.engine_thread_id ?? null;
+    const wakeThreadMode = boundThreadId ? "inbox" : "new_thread";
+
     // 2. Register the cloud agent thread binding against this verified host device (or resume).
+    //    If seat creation ran above, re-verify live engine mode and policy ceiling immediately
+    //    before committing the cloud binding.
     let confirmedBindingId = record.binding_id.toLowerCase();
     let bindingEpoch = record.binding_epoch ?? 1;
     if (!record.cloud_bound) {
+      if (!hadPrincipalBeforeCloud && (options.launchEngineThread || record.engine_thread_id)) {
+        await runEngineLaunchOrReconcile(true);
+      }
       const bindResponse = await options.transport.command({
         commandId: record.bind_command_id,
         workspaceId: "account",
@@ -1927,8 +2066,9 @@ export async function launchNativeLocalAgent(
           device_id: normalizedDeviceId,
           device_generation: brokerStatus.device_generation,
           engine_env_id: "local",
-          engine_project_id: resolvedCwd,
-          wake_thread_mode: "new_thread",
+          engine_project_id: boundProjectId,
+          ...(boundThreadId ? { engine_thread_id: boundThreadId } : {}),
+          wake_thread_mode: wakeThreadMode,
           inbound_policy: "owner_only",
         },
       });
@@ -1952,7 +2092,8 @@ export async function launchNativeLocalAgent(
       }
     }
 
-    // 3. Re-verify owner.sock and broker identity after cloud + confirmation awaits, then commit local binding.
+    // 3. Re-verify owner.sock, broker identity, and live engine mode/policy immediately before
+    //    committing the local binding.
     const recheckedSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
     if (!recheckedSocket || recheckedSocket !== verifiedSocket) {
       throw new LocalHostOnboardingError(
@@ -1972,19 +2113,30 @@ export async function launchNativeLocalAgent(
         "Local host identity changed before local agent bind; refusing local bind.",
       );
     }
+    if (options.launchEngineThread || record.engine_thread_id) {
+      await runEngineLaunchOrReconcile(true);
+    }
+    const finalSocket = options.embeddedHost.getVerifiedOwnerSocketPath();
+    if (!finalSocket || finalSocket !== verifiedSocket) {
+      throw new LocalHostOnboardingError(
+        "local_host_unavailable",
+        "Verified local host owner socket changed after final engine check; refusing local bind.",
+      );
+    }
     const ownerAuthToken = options.embeddedHost.getOwnerAuthToken();
-    await brokerIpc.addOrUpdateBinding(recheckedSocket, ownerAuthToken, {
+    await brokerIpc.addOrUpdateBinding(finalSocket, ownerAuthToken, {
       binding_id: confirmedBindingId,
       binding_epoch: bindingEpoch,
       workspace_id: normalizedWorkspaceId,
       principal_id: principalId,
       engine_env_id: "local",
-      engine_project_id: resolvedCwd,
-      engine_thread_id: null,
-      wake_thread_mode: "new_thread",
+      engine_project_id: boundProjectId,
+      engine_thread_id: boundThreadId,
+      wake_thread_mode: wakeThreadMode,
       workspace_root: resolvedCwd,
       provider: options.provider,
       inbound_policy: "owner_only",
+      ...(launchedRuntimeMode ? { owner_launch_runtime_mode: launchedRuntimeMode } : {}),
     });
     options.assertCurrent();
 
@@ -2001,6 +2153,9 @@ export async function launchNativeLocalAgent(
       deviceId: normalizedDeviceId,
       deviceGeneration: brokerStatus.device_generation,
       provider: options.provider,
+      ...(record.engine_project_id ? { projectId: record.engine_project_id } : {}),
+      ...(boundThreadId ? { engineThreadId: boundThreadId } : {}),
+      workspaceRoot: resolvedCwd,
     });
   } finally {
     activeNativeLaunchOperations.delete(opLockKey);
