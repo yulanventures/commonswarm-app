@@ -50,6 +50,7 @@ import {
 } from "./agent-dm/desktop-session-socket.ts";
 import { scrubAuthCallbackUrlOnArrival } from "./lib/auth-callback.ts";
 import { createWebControlKeyLifecycle } from "./agent-dm/fenced-control-key-store.ts";
+import type { StockRelayPairing } from "./upstream-shims/lib/stock-remote.ts";
 import {
   DesktopAccountManagerAdapter,
   createSyncedDesktopTransport,
@@ -77,6 +78,7 @@ export interface WebShellBootstrapOptions {
   readonly sessionWebSocketFactory?: RelayWebSocketFactory;
   /** Optional explicit Desktop preload bridge override (defaults to `window.commonswarmDesktop` when present). */
   readonly desktopBridge?: DesktopShellBridge | null;
+  readonly stockRelayPairing?: StockRelayPairing;
 }
 
 export interface WebShellRuntime {
@@ -97,6 +99,7 @@ export interface WebShellRuntime {
   readonly controlKeyStore?: ControlKeyStore;
   /** Optional desktop-main-backed WebSocket factory for Cloud Relay & local Host Broker UDS sessions. */
   readonly sessionWebSocketFactory?: RelayWebSocketFactory;
+  readonly stockRelayPairing?: StockRelayPairing;
   /** Sign out one account and await tracked IndexedDB control-key + pinned-host erasure (rejects if cleanup fails). */
   readonly signOutAccount?: (loginId: string) => Promise<void>;
   /** Sign out all accounts and await tracked IndexedDB control-key + pinned-host erasure (rejects if any cleanup fails). */
@@ -488,6 +491,7 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
       invitations,
       controlKeyStore,
       ...(sessionWebSocketFactory ? { sessionWebSocketFactory } : {}),
+      ...(options.stockRelayPairing ? { stockRelayPairing: options.stockRelayPairing } : {}),
       signOutAccount,
       signOutAllAccounts,
     },

@@ -42,9 +42,11 @@
     "@supabase/supabase-js": "^2.110.8",
     "@types/node": "^25.5.0",
     "postgres": "^3.4.9",
-    "typescript": "^6.0.2"
+    "typescript": "^6.0.2",
+    "ws": "8.23.1"
   },
   "devDependencies": {
+    "@types/ws": "8.18.2",
     "esbuild": "^0.28.1",
     "tsx": "^4.21.0"
   }

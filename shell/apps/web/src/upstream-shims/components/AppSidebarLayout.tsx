@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { EnvironmentId, ThreadId } from "@stock/contracts";
-import { CompanyLayout, useCompanyScopeKey, useLocalSeatThreads, type LocalSeatThread } from "#company";
+import { CompanyLayout, useCompanyScopeKey, useLocalSeatThreads, useStockRemoteDirectory, type LocalSeatThread } from "#company";
 import { AppSidebarLayout as StockLayout } from "~upstream/components/AppSidebarLayout";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentThreadShells } from "~/state/threads";
@@ -10,6 +10,7 @@ import {
 } from "../lib/stock-ipc";
 import { sections } from "../../company-routes/_chat.company";
 import { setStockDraftScope } from "../lib/stock-drafts";
+import { observeRemoteStock, remoteStockEnvironments } from "../lib/stock-remote";
 import styles from "../../company/surfaces.css?url";
 
 function useBoundThreads(environmentId: string | undefined) {
@@ -27,6 +28,10 @@ function CompanyRail() {
   const threads = useBoundThreads(environmentId);
   const [selection, setSelection] = useState<LocalSeatThread>();
   const [failed, setFailed] = useState(false);
+  const remote = useSyncExternalStore(observeRemoteStock, remoteStockEnvironments);
+  const pathname = useLocation({ select: location => location.pathname });
+  const remoteSelected = remote.find(host => host.id === pathname.split("/")[1]);
+  useStockRemoteDirectory();
   useEffect(() => () => releaseStockSeat(), []);
   useEffect(() => {
     if (!selection || !environmentId) return;
@@ -69,6 +74,24 @@ function CompanyRail() {
             ))}
           </select>
         )}
+        {remote.length > 0 && (
+          <select aria-label="Remote host" value={remoteSelected?.id ?? ""} onChange={event => {
+            const host = remote.find(row => row.id === event.target.value);
+            if (!host) return;
+            setSelection(undefined);
+            setFailed(false);
+            releaseStockSeat();
+            void navigate({
+              to: "/$environmentId/$threadId",
+              params: { environmentId: EnvironmentId.make(host.id), threadId: ThreadId.make(host.threadId) },
+            });
+          }}>
+            <option value="">Remote hosts</option>
+            {remote.map(host => <option key={host.id} value={host.id}>{host.label}</option>)}
+          </select>
+        )}
+        {remoteSelected?.presence === "connecting" && <span role="status">Connecting</span>}
+        {remoteSelected?.presence === "offline" && <span role="status">Offline</span>}
         {failed && <span role="status">Local thread unavailable</span>}
       </nav>
     </>
@@ -77,32 +100,32 @@ function CompanyRail() {
 
 function DesktopThreadLayout(props: ComponentProps<typeof StockLayout>) {
   const environmentId = useSyncExternalStore(subscribeStockEnvironment, readStockEnvironment);
+  const remote = useSyncExternalStore(observeRemoteStock, remoteStockEnvironments);
   const pathname = useLocation({ select: (location) => location.pathname });
   const navigate = useNavigate();
-  const matchingThread = pathname.split("/")[1] === environmentId;
+  const [, routeEnvironment, routeThread] = pathname.split("/");
+  const remoteMatch = remote.find(host => host.id === routeEnvironment && host.threadId === routeThread);
+  const matchingThread = routeEnvironment === environmentId || Boolean(remoteMatch);
   const showPage = pathname.startsWith("/company/") || pathname === "/settings" ||
     pathname.startsWith("/settings/") || pathname === "/usage" || matchingThread;
-  const draftScope = useCompanyScopeKey(environmentId);
+  const draftScope = useCompanyScopeKey(remoteMatch?.id ?? environmentId);
   useLayoutEffect(() => {
     setStockDraftScope(draftScope);
     return () => setStockDraftScope(undefined);
-  }, [draftScope]);
+  }, [draftScope, remoteMatch?.marker]);
   useEffect(() => {
     if (!showPage) void navigate({ to: "/company/channels", replace: true });
   }, [navigate, showPage]);
   return (
     <div className="company-stock-body relative min-h-0 flex-1 overflow-hidden">
-      <StockLayout showSidebar={props.showSidebar !== false && Boolean(environmentId)}>
-        {showPage ? props.children : null}
+      <StockLayout showSidebar={props.showSidebar !== false && Boolean(environmentId || remote.length)}>
+        {showPage && (!remoteMatch || remoteMatch.presence === "connected") ? props.children : null}
       </StockLayout>
     </div>
   );
 }
 
 export function AppSidebarLayout(props: ComponentProps<typeof StockLayout>) {
-  if (window.location.protocol !== "app:" || window.location.host !== "commonswarm") {
-    return <StockLayout {...props} />;
-  }
   return (
     <CompanyLayout desktopNavigation={<CompanyRail />}>
       <DesktopThreadLayout {...props} />

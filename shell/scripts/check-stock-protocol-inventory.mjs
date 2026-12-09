@@ -7,7 +7,7 @@ import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const shellRoot = fileURLToPath(new URL("../", import.meta.url));
-const inventoryPath = "packages/contracts/src/stock-protocol-inventory.ts";
+const inventoryPath = "../src/host/broker/stock-protocol-inventory.ts";
 const inventoryPrefix = "export default ";
 const inventorySuffix = ";\n";
 const mirrorContracts = "packages/upstream-orchestration/upstream/contracts";

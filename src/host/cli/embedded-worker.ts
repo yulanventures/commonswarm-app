@@ -22,6 +22,7 @@ export interface EmbeddedBrokerBootstrapPayload {
   readonly relayUrl?: string;
   readonly engineUrl: string;
   readonly engineToken: string;
+  readonly stockEngine?: { readonly port: number; readonly readinessSecret: string; readonly expiresAt: number };
   readonly engineHome: string;
   readonly ownerUserId?: string;
   readonly ownerAuthToken: string;
@@ -127,6 +128,11 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
 
   let shuttingDown = false;
   if (payload.role === "broker") {
+    const candidate = payload.stockEngine;
+    const lease = candidate && Number.isSafeInteger(candidate.port) &&
+      payload.engineUrl === `http://127.0.0.1:${candidate.port}` &&
+      /^[a-f0-9]{64}$/.test(candidate.readinessSecret) && Number.isSafeInteger(candidate.expiresAt)
+      ? Object.freeze({ ...candidate, token: payload.engineToken, generation: 1 }) : null;
     const supervisor = new HostBrokerSupervisor({
       stateDir: payload.stateDir,
       verifiedCodexChannelWake: payload.verifiedCodexChannelWake === true,
@@ -136,6 +142,7 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
       ...(payload.relayUrl ? { relayUrl: payload.relayUrl } : {}),
       engineUrl: payload.engineUrl,
       engineToken: payload.engineToken,
+      ...(lease ? { getStockEngineLease: () => lease } : {}),
       engineHome: payload.engineHome,
       ...(payload.ownerUserId ? { ownerUserId: payload.ownerUserId } : {}),
       ...(payload.jwksFile ? { jwksFile: payload.jwksFile } : {}),

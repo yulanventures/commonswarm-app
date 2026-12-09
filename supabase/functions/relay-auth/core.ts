@@ -135,6 +135,7 @@ export interface ProducerRelayTicketClaims {
   active_control_key_ids: string[];
   bindings: ProducerTicketBinding[];
   owner_workspace_ids?: string[];
+  stock_workspace_roles?: Array<"owner" | "admin" | "member" | "viewer">;
   peer_hosts?: ProducerTicketPeerHost[];
   iat: number;
   exp: number;
@@ -262,6 +263,7 @@ export interface HostProducerContext {
   active_control_key_ids: string[];
   bindings: ProducerTicketBinding[];
   owner_workspace_ids?: string[];
+  stock_workspace_roles?: ProducerRelayTicketClaims["stock_workspace_roles"];
   peer_hosts?: ProducerTicketPeerHost[];
 }
 
@@ -798,6 +800,8 @@ async function verifyRelayTicketEs256(
     if (ownerWorkspaceIds === null) {
       return { ok: false, reason: "invalid_producer_owner_workspaces" };
     }
+    const stockWorkspaceRoles = validateStockWorkspaceRoles(payload.stock_workspace_roles, ownerWorkspaceIds);
+    if (stockWorkspaceRoles === null) return { ok: false, reason: "invalid_stock_workspace_roles" };
     const peerHosts = validateProducerPeerHosts(payload.peer_hosts, payload.device_id);
     if (peerHosts === null) {
       return { ok: false, reason: "invalid_producer_peer_hosts" };
@@ -809,6 +813,7 @@ async function verifyRelayTicketEs256(
         ...(payload as unknown as ProducerRelayTicketClaims),
         bindings,
         ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
+        ...(stockWorkspaceRoles ? { stock_workspace_roles: stockWorkspaceRoles } : {}),
         ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
       },
     };
@@ -1140,6 +1145,16 @@ export function validateOwnerWorkspaceIds(raw: unknown): string[] | undefined | 
     }
   }
   return result;
+}
+
+function validateStockWorkspaceRoles(
+  raw: unknown,
+  workspaces: readonly string[] | undefined,
+): ProducerRelayTicketClaims["stock_workspace_roles"] | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length !== workspaces?.length ||
+      raw.some(role => role !== "owner" && role !== "admin" && role !== "member" && role !== "viewer")) return null;
+  return raw;
 }
 
 export function validateProducerPeerHosts(
@@ -1947,10 +1962,12 @@ export function createRelayAuthHandler(
 
       const bindings = validateProducerBindings(ctx.bindings);
       const ownerWorkspaceIds = validateOwnerWorkspaceIds(ctx.owner_workspace_ids);
+      const stockWorkspaceRoles = validateStockWorkspaceRoles(ctx.stock_workspace_roles, ownerWorkspaceIds ?? undefined);
       const peerHosts = validateProducerPeerHosts(ctx.peer_hosts, ctx.device_id);
       if (
         bindings === null ||
         ownerWorkspaceIds === null ||
+        stockWorkspaceRoles === null ||
         peerHosts === null ||
         !UUID_RE.test(ctx.device_id) ||
         !UUID_RE.test(ctx.owner_user_id) ||
@@ -1978,6 +1995,7 @@ export function createRelayAuthHandler(
         active_control_key_ids: activeKeyIds,
         bindings,
         ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
+        ...(stockWorkspaceRoles ? { stock_workspace_roles: stockWorkspaceRoles } : {}),
         ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
         iat: nowSec,
         exp: ticketExp,

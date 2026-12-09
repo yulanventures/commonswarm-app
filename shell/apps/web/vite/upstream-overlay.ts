@@ -58,7 +58,7 @@ const stockSettingsStorageSites: Readonly<Record<string, number>> = {
   "themePalette.ts": 4,
 };
 
-function scopedSettingsSource(file: string, source: string): string {
+function scopedStockSource(file: string, source: string): string {
   const places = stockSettingsStorageSites[file];
   if (places !== undefined) {
     const pattern = /(?<![\w.])(?:window\.)?localStorage(?=\.(?:getItem|setItem|removeItem)\(|\s*: fallbackStorage)/g;
@@ -69,6 +69,17 @@ function scopedSettingsSource(file: string, source: string): string {
     if (source.split(from).length !== 2) throw new Error(`Review stock settings lifecycle in ${file}`);
     source = source.replace(from, to);
   };
+  if (file === "lib/attachmentUploadQueue.ts") {
+    replace("  const xhr = new XMLHttpRequest();", `  const scoped = uploadScopedStockAsset(input);
+  if (scoped) return scoped;
+  const xhr = new XMLHttpRequest();`);
+    source = 'import { uploadScopedStockAsset } from "~/lib/stock-ipc";\n' + source;
+  }
+  if (file === "packages/client-runtime/src/state/assets.ts") {
+    replace("    return new URL(relativeUrl, httpBaseUrl).toString();", `    const scoped = scopedStockAssetUrl(httpBaseUrl, relativeUrl);
+    return scoped === undefined ? new URL(relativeUrl, httpBaseUrl).toString() : scoped;`);
+    source = 'import { scopedStockAssetUrl } from "~/lib/stock-remote";\n' + source;
+  }
   if (file === "localApi.ts") {
     replace('        if (window.desktopBridge) {\n          return window.desktopBridge.getClientSettings();\n        }\n', "");
     replace('        if (window.desktopBridge) {\n          return window.desktopBridge.setClientSettings(settings);\n        }\n', "");
@@ -230,7 +241,9 @@ export function upstreamOverlayPlugin(shellRoot: string, { stockEntry = false, w
       const wordmarkShim = cleanId === join(shimRoot, "components", ["T3", "Wordmark.tsx"].join(""));
       if (!inside(cleanId, mirrorRoot) && !inside(cleanId, shippingSource) && !pinnedPackage && !wordmarkShim) return null;
       if (isDeniedBrowserUrl(code)) throw new Error(`Denied service URL in ${relative(shellRoot, cleanId)}`);
-      const source = stockEntry && inside(cleanId, mirrorRoot) ? scopedSettingsSource(relative(mirrorRoot, cleanId), code) : code;
+      const source = stockEntry && inside(cleanId, mirrorRoot) ? scopedStockSource(relative(mirrorRoot, cleanId), code)
+        : pinnedPackage ? scopedStockSource(pinnedPackage.upstream + relative(resolve(shellRoot, pinnedPackage.local), cleanId), code)
+        : code;
       const result = applyBrandRewrites(source, relative(shellRoot, cleanId), {
         fileRewrites: rewrites.get(cleanId.replace(shippingSource, mirrorRoot)) ?? [],
         patternRules: wordmarkShim ? [] : patternRules,

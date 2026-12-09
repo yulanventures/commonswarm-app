@@ -282,7 +282,7 @@ export interface EngineSubscriptionHandlers {
 export type EngineUnsubscribeHandle = () => Promise<void> | void;
 
 export interface EngineTransport {
-  call<TResult = unknown>(method: string, params: Record<string, unknown>): Promise<TResult>;
+  call<TResult = unknown>(method: string, params: Record<string, unknown>, beforeDispatch?: () => void): Promise<TResult>;
   subscribe?(
     method: string,
     params: Record<string, unknown>,
@@ -682,7 +682,7 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
     }
   }
 
-  async call<TResult = unknown>(method: string, params: Record<string, unknown>): Promise<TResult> {
+  async call<TResult = unknown>(method: string, params: Record<string, unknown>, beforeDispatch?: () => void): Promise<TResult> {
     // The CommonSwarm wire method is stable; this pin serves bounded history over HTTP.
     if (method === "orchestration.getThreadHistoryPage") {
       if (this.closed || !this.grantedScopes.has("orchestration:read")) {
@@ -697,6 +697,7 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
       url.pathname = `/api/orchestration/threads/${encodeURIComponent(params.threadId)}/history`;
       url.search = "";
       url.searchParams.set("cursor", params.cursor);
+      beforeDispatch?.();
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${this.sessionToken}`, [ENGINE_ORCHESTRATION_PROTOCOL_HEADER]: ENGINE_ORCHESTRATION_PROTOCOL_VERSION },
         redirect: "error",
@@ -709,6 +710,7 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
       return await res.json() as TResult;
     }
     const ws = await this.ensureConnected();
+    beforeDispatch?.();
     const id = String(++this.nextRequestId);
 
     return new Promise<TResult>((resolveCall, rejectCall) => {
@@ -1029,13 +1031,15 @@ export class EngineAdapter {
   }
 
   /** Execute an allowlisted Engine RPC after enforcing constant allowlist + scope ceilings. */
-  async invokeRpc<TResult = unknown>(method: string, params: Record<string, unknown> = {}): Promise<TResult> {
+  async invokeRpc<TResult = unknown>(method: string, params: Record<string, unknown> = {},
+    beforeDispatch?: () => void): Promise<TResult> {
     assertEngineRpcAllowed(method, {
       grantedScopes: this.grantedScopes,
       allowRemoteProviderManage: this.allowRemoteProviderManage,
       allowLocalOwnerMetaRpc: this.allowLocalOwnerMetaRpc,
     });
-    return this.transport.call<TResult>(method, params);
+    beforeDispatch?.();
+    return this.transport.call<TResult>(method, params, beforeDispatch);
   }
 
   async probe(): Promise<{ readonly serverTime?: string }> {
@@ -1200,13 +1204,13 @@ export class EngineAdapter {
   }
 
   /** Dispatch a pre-validated, policy-clamped native `OrchestrationV2Command`. */
-  async dispatchCommand(command: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async dispatchCommand(command: Record<string, unknown>, beforeDispatch?: () => void): Promise<Record<string, unknown>> {
     // The broker accepts signed owner commands. Attribute these at the trusted
     // boundary even when an older shell omitted the pin's creation fields.
     if (["thread.create", "thread.fork", "thread.merge_back", "message.dispatch"].includes(String(command.type))) {
       command = { ...command, createdBy: "user", creationSource: "web" };
     }
-    return this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", command);
+    return this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", command, beforeDispatch);
   }
 
   /**

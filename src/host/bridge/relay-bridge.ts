@@ -26,6 +26,7 @@ import {
 } from "../broker/delegated-lead.js";
 import type { SignedHostTicketRequest } from "../broker/crypto.js";
 import { BrokerIpcClient } from "../broker/ipc.js";
+import { RELAY_STOCK_CAPABILITY } from "../broker/relay-e2ee-v2.js";
 import type { ChatAttachmentRef } from "../engine-adapter/types.js";
 import {
   BoundedSendQueue,
@@ -308,6 +309,9 @@ export class RelayBridge {
   private readonly fencedDelegatedSessionIds = new Set<string>();
   private readonly maxFencedDelegatedSessions = 2048;
   private readonly v2InboundChains = new Map<string, Promise<void>>();
+  private readonly v2InboundCounts = new Map<string, number>();
+  private readonly relayV2Sessions = new Set<string>();
+  private stockRelayNegotiated = false;
   private readonly closedV2Sessions = new Set<string>();
   private readonly maxClosedV2Sessions = 2048;
 
@@ -413,7 +417,14 @@ export class RelayBridge {
     this.delegatedSendQueue.clear();
     this.pendingDelegatedChunks.length = 0;
     this.v2InboundChains.clear();
+    this.v2InboundCounts.clear();
     this.closedV2Sessions.clear();
+    this.stockRelayNegotiated = false;
+    const sessions = [...this.relayV2Sessions];
+    this.relayV2Sessions.clear();
+    await Promise.allSettled(sessions.map(session_id =>
+      this.broker.call("relay_v2_close", { session_id, reason: "producer_stopped" }),
+    ));
     await this.closeRemoteDelegatedSessions();
     this.broker.close();
   }
@@ -539,6 +550,13 @@ export class RelayBridge {
           this.delegatedSendQueue.clear();
           this.pendingDelegatedChunks.length = 0;
           this.v2InboundChains.clear();
+          this.v2InboundCounts.clear();
+          this.stockRelayNegotiated = false;
+          const sessions = [...this.relayV2Sessions];
+          this.relayV2Sessions.clear();
+          for (const session_id of sessions) {
+            void this.broker.call("relay_v2_close", { session_id, reason: "producer_disconnected" }).catch(() => {});
+          }
           this.closedV2Sessions.clear();
           void this.closeRemoteDelegatedSessions();
           if (!this.stopped) {
@@ -798,6 +816,10 @@ export class RelayBridge {
         this.closedV2Sessions.add(sid);
         this.v2InboundChains.delete(sid);
         this.sendQueue.purgeV2Session(sid);
+        this.relayV2Sessions.delete(sid);
+        if (event.frame.close_viewer && this.stockRelayNegotiated && this.state === "connected") {
+          this.enqueueAndDrain(JSON.stringify({ type: "relay_v2_retire", session_id: sid }), false);
+        }
         return;
       }
       if (event.frame.type === "fence_delegated_grant") {
@@ -1316,6 +1338,7 @@ export class RelayBridge {
             this.authTimer = null;
           }
           this.state = "connected";
+          this.stockRelayNegotiated = Array.isArray(msg.capabilities) && msg.capabilities.includes(RELAY_STOCK_CAPABILITY);
           this.delegatedEpochChangePending = false;
           this.reconnectAttempts = 0;
           this.lastConnectedAt = new Date(this.nowMs()).toISOString();
@@ -1339,6 +1362,13 @@ export class RelayBridge {
         this.enqueueAndDrain(JSON.stringify({ type: "pong" }), false);
         return;
       }
+      case "relay_v2_peer_closed": {
+        const sid = typeof msg.session_id === "string" ? msg.session_id : "";
+        if (this.stockRelayNegotiated && this.relayV2Sessions.delete(sid)) {
+          await this.broker.call("relay_v2_close", { session_id: sid, reason: "peer_closed" }).catch(() => {});
+        }
+        return;
+      }
       case "RelayHelloV2": {
         const sid = typeof msg.session_id === "string" ? msg.session_id : "";
         if (!sid) return;
@@ -1353,8 +1383,10 @@ export class RelayBridge {
                 readonly server_finished: Record<string, unknown>;
               }>("relay_v2_hello", { frame: msg });
               if (this.ws !== sourceWs || this.state !== "connected" || this.closedV2Sessions.has(sid)) {
+                await this.broker.call("relay_v2_close", { session_id: sid, reason: "producer_disconnected" }).catch(() => {});
                 return;
               }
+              this.relayV2Sessions.add(sid);
               const helloJson = JSON.stringify(accepted.server_hello);
               const finJson = JSON.stringify(accepted.server_finished);
               assertWsFrameWithinLimit(helloJson);
@@ -1375,19 +1407,30 @@ export class RelayBridge {
       }
       case "RelayRecordV2": {
         const sid = typeof msg.session_id === "string" ? msg.session_id : "";
-        if (!sid || this.closedV2Sessions.has(sid)) return;
+        if (!this.relayV2Sessions.has(sid) || this.closedV2Sessions.has(sid)) return;
+        const queued = this.v2InboundCounts.get(sid) ?? 0;
+        if (queued >= 32) {
+          await this.broker.call("relay_v2_close", { session_id: sid, reason: "relay_queue_full" }).catch(() => {});
+          return;
+        }
+        this.v2InboundCounts.set(sid, queued + 1);
         const prev = this.v2InboundChains.get(sid) ?? Promise.resolve();
         const next = prev
           .then(async () => {
             if (this.ws !== sourceWs || this.state !== "connected" || this.closedV2Sessions.has(sid)) return;
             try {
-              await this.broker.call("relay_v2_record", { frame: msg });
+              await this.broker.call("relay_v2_record", { frame: msg, stock_relay: this.stockRelayNegotiated });
             } catch {
               // Fail-closed: Broker already closed the v2 session and emitted relay_v2_session_closed.
               this.sendQueue.purgeV2Session(sid);
             }
           })
           .finally(() => {
+            if (this.ws === sourceWs) {
+              const count = this.v2InboundCounts.get(sid) ?? 0;
+              if (count <= 1) this.v2InboundCounts.delete(sid);
+              else this.v2InboundCounts.set(sid, count - 1);
+            }
             if (this.v2InboundChains.get(sid) === next) {
               this.v2InboundChains.delete(sid);
             }

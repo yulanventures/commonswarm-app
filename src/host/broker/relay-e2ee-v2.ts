@@ -93,6 +93,7 @@ import {
 export const RELAY_E2EE_V2_PROTOCOL_VERSION = PQ_PROTOCOL_VERSION_V2;
 export const RELAY_E2EE_V2_DEFAULT_SUITE: PqKemSuiteV2 = PQ_KEM_SUITES_V2[0];
 export const RELAY_E2EE_V2_CAPABILITY = "relay_e2ee_v2" as const;
+export const RELAY_STOCK_CAPABILITY = "scoped_stock_v1" as const;
 
 export const RELAY_E2EE_V2_HANDSHAKE_TIMEOUT_MS = 5_000 as const; // 5 s hard pending handshake ceiling
 export const RELAY_E2EE_V2_MAX_SESSION_AGE_MS = 15 * 60 * 1000; // 15 minutes
@@ -1136,6 +1137,10 @@ export type RelayV2InnerOwnerMessage =
       readonly kind: "owner_event";
       readonly wire_type: "ThreadSnapshot" | "ThreadDelta" | "PendingRequestResolved";
       readonly payload: Record<string, unknown>;
+    }
+  | {
+      readonly kind: "stock_request" | "stock_response" | "stock_event";
+      readonly payload: Record<string, unknown>;
     };
 
 const INNER_OWNER_MESSAGE_KINDS: ReadonlySet<string> = new Set([
@@ -1146,6 +1151,9 @@ const INNER_OWNER_MESSAGE_KINDS: ReadonlySet<string> = new Set([
   "dm_image_chunk",
   "chunk_ack",
   "owner_event",
+  "stock_request",
+  "stock_response",
+  "stock_event",
 ]);
 
 const INNER_OWNER_MESSAGE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
@@ -2349,6 +2357,13 @@ export interface BrokerRelayE2eeV2ManagedEntry {
   readonly pinnedOwnerFingerprintSha384: string;
 }
 
+export interface BrokerRelayE2eeV2ClosedSession {
+  readonly sessionId: string;
+  readonly bindingId: string;
+  readonly bindingEpoch: number;
+  readonly reason: string;
+}
+
 export interface BrokerRelayE2eeV2ManagerOptions {
   readonly maxPendingHandshakes?: number;
   readonly maxActiveSessions?: number;
@@ -2357,6 +2372,7 @@ export interface BrokerRelayE2eeV2ManagerOptions {
   readonly limits?: Partial<RelayE2eeV2SessionLimits>;
   readonly nowMs?: () => number;
   readonly provider?: PqCryptoProvider;
+  readonly onSessionsRemoved?: (closedList: ReadonlyArray<BrokerRelayE2eeV2ClosedSession>) => void;
 }
 
 interface InFlightHandshakeReservationV2 {
@@ -2375,6 +2391,7 @@ export class BrokerRelayE2eeV2Manager {
   private readonly limits: RelayE2eeV2SessionLimits;
   private readonly nowMs: () => number;
   private readonly provider: PqCryptoProvider;
+  private readonly onSessionsRemoved: ((closedList: ReadonlyArray<BrokerRelayE2eeV2ClosedSession>) => void) | undefined;
 
   private readonly inFlightHandshakes = new Map<symbol, InFlightHandshakeReservationV2>();
   private readonly inFlightSessionIds = new Set<string>();
@@ -2412,6 +2429,7 @@ export class BrokerRelayE2eeV2Manager {
     this.limits = resolveRelayE2eeV2Limits(options?.limits);
     this.nowMs = options?.nowMs ?? (() => Date.now());
     this.provider = options?.provider ?? webCryptoPqProvider;
+    this.onSessionsRemoved = options?.onSessionsRemoved;
   }
 
   private purgeExpiredChallenges(now: number): void {
@@ -2644,7 +2662,8 @@ export class BrokerRelayE2eeV2Manager {
     readonly serverFinished: RelayRecordV2WireFrame;
     readonly entry: BrokerRelayE2eeV2ManagedEntry;
   }> {
-    this.sweep();
+    const swept = this.sweep();
+    if (swept.length > 0) this.onSessionsRemoved?.(swept);
 
     const totalPendingBefore = this.pendingSessions.size + this.inFlightHandshakes.size;
     if (totalPendingBefore >= this.maxPendingHandshakes) {
@@ -2922,7 +2941,8 @@ export class BrokerRelayE2eeV2Manager {
     readonly entry: BrokerRelayE2eeV2ManagedEntry;
     readonly result: DecryptedRelayRecordResult;
   }> {
-    this.sweep();
+    const swept = this.sweep();
+    if (swept.length > 0) this.onSessionsRemoved?.(swept);
 
     // Pre-parse session_id strictly so unknown/cross-session records fail closed before lookup.
     const preParsed =
@@ -2960,9 +2980,18 @@ export class BrokerRelayE2eeV2Manager {
 
       return { entry, result };
     } catch (err) {
-      entry.session.close(err instanceof RelayE2eeV2Error ? err.code : "decrypt_failed");
+      const reason = err instanceof RelayE2eeV2Error ? err.code : "decrypt_failed";
+      entry.session.close(reason);
       this.pendingSessions.delete(sid);
       this.activeSessions.delete(sid);
+      this.onSessionsRemoved?.([
+        {
+          sessionId: sid,
+          bindingId: entry.session.routing.binding_id,
+          bindingEpoch: Number(entry.session.routing.binding_epoch),
+          reason,
+        },
+      ]);
       throw err;
     }
   }

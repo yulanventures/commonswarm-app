@@ -604,9 +604,9 @@ export async function generateOwnerControlKeyPair(
 ): Promise<GeneratedOwnerControlKey> {
   const provider = options?.provider ?? webCryptoSessionProvider;
   return provider.generateOwnerControlKeyP256(keyId, {
-    label: options?.label,
-    clientKind: options?.clientKind,
-    now: options?.now,
+    ...(options?.label === undefined ? {} : { label: options.label }),
+    ...(options?.clientKind === undefined ? {} : { clientKind: options.clientKind }),
+    ...(options?.now === undefined ? {} : { now: options.now }),
   });
 }
 

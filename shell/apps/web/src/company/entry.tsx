@@ -13,7 +13,8 @@ import { CompanyRoster } from "./CompanyRoster.tsx";
 import { CompanyTodos } from "./CompanyTodos.tsx";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
 import { detectDesktopOnboardingBridge } from "../agents/desktop-onboarding.ts";
-import { parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
+import { fetchOwnerHostDirectoryResult, parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
+import { subscribeStockDirectory } from "../upstream-shims/lib/stock-remote.ts";
 import type { ChannelContextTab } from "../chat/ChannelContextPane.tsx";
 
 export function prepareCompanyLocation(): void {
@@ -179,6 +180,50 @@ export type LocalSeatThread = { readonly seatId: string; readonly threadId: stri
 export function useCompanyScopeKey(environmentId: string | undefined): string {
   const { state } = useCompanyWorkspace();
   return JSON.stringify([state.activeAccount?.loginId ?? null, state.activeWorkspaceId, environmentId ?? null]);
+}
+
+export function useStockRemoteDirectory(): void {
+  const { runtime, state } = useCompanyWorkspace();
+  const loginId = state.activeAccount?.loginId ?? null;
+  const workspaceId = state.activeWorkspaceId ?? null;
+  useEffect(() => {
+    const pairing = runtime.stockRelayPairing;
+    if (!pairing || !loginId || !workspaceId) return;
+    const pinned = runtime.accounts.pinContext();
+    if (!pinned || pinned.loginId !== loginId || pinned.workspaceId !== workspaceId) return;
+    const desktop = detectDesktopOnboardingBridge();
+    const stop = subscribeStockDirectory(pinned, async (signal) => {
+      const [result, local] = await Promise.all([
+        fetchOwnerHostDirectoryResult({
+          apiUrl: runtime.config.apiUrl, anonKey: runtime.config.anonKey, pinned, signal,
+          getAccessToken: (context, abort) => runtime.accounts.getValidAccessToken(context, { signal: abort }),
+          readOwnerDirectoryRpc: (resource, context, abort) =>
+            runtime.connection.read<Record<string, unknown>>(context, { resource }, abort),
+        }),
+        desktop?.getLocalHostStatus({
+          context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId!, viewGeneration: pinned.viewGeneration },
+        }).catch(() => undefined),
+      ]);
+      if (result.kind !== "ok") return result.kind === "transient_error" ? undefined : [];
+      const localId = local?.ok ? local.data.deviceId : undefined;
+      const candidates = await Promise.all(result.directory.devices.map(async (host) => {
+        if (host.deviceId === localId || !host.pqV2) return null;
+        const binding = result.directory.bindings.find(row => row.deviceId === host.deviceId &&
+          row.deviceGeneration === host.deviceGeneration && row.primaryWorkspaceId === pinned.workspaceId && row.engineThreadId);
+        if (!binding) return null;
+        const config = await pairing(host, pinned).catch(() => null);
+        if (!config || config.workspaceId !== pinned.workspaceId || config.deviceKeyId !== host.pqV2.identityKeyId ||
+            config.expectedHostFingerprintSha384 !== host.pqV2.hybridFingerprintSha384) return null;
+        return { host, binding, options: {
+          apiUrl: runtime.config.apiUrl, anonKey: runtime.config.anonKey, relayE2eeV2: config,
+          getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
+        } };
+      }));
+      return candidates.filter(candidate => candidate !== null);
+    });
+    const unwatch = runtime.accounts.onChange(() => { if (!pinned.isCurrent(pinned.workspaceId)) stop(); });
+    return () => { unwatch(); stop(); };
+  }, [runtime, loginId, workspaceId]);
 }
 
 export function useLocalSeatThreads(): readonly LocalSeatThread[] {

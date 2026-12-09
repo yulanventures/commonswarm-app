@@ -706,7 +706,9 @@ export class BrokerIpcServer {
             result = await this.broker.handleRelayHelloV2(params.frame, { trustSource: "bridge" });
             break;
           case "relay_v2_record":
-            result = await this.broker.handleRelayRecordV2(params.frame, { trustSource: "bridge" });
+            result = await this.broker.handleRelayRecordV2(params.frame, {
+              trustSource: "bridge", stockRelayNegotiated: params.stock_relay === true,
+            });
             break;
           case "relay_v2_close":
             result = {

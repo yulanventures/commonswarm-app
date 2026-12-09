@@ -58,7 +58,7 @@ import {
   writePrivateBridgeJsonSync,
 } from "../bridge/wake-journal.js";
 import { HostWakeRouter } from "../bridge/wake-router.js";
-import { type BrokerOutboundEvent, HostBroker, HostBrokerError } from "../broker/broker.js";
+import { type BrokerOutboundEvent, HostBroker, HostBrokerError, type HostBrokerOptions } from "../broker/broker.js";
 import { type RelayVerifyJwks, validateRelayVerifyJwks } from "../broker/crypto.js";
 import {
   BrokerIpcClient,
@@ -1149,6 +1149,7 @@ export interface HostBrokerSupervisorOptions {
   readonly relayUrl?: string;
   readonly engineUrl: string;
   readonly engineToken?: string;
+  readonly getStockEngineLease?: HostBrokerOptions["getStockEngineLease"];
   readonly engineTokenFile?: string;
   readonly engineBin?: string;
   readonly engineArgs?: readonly string[];
@@ -1542,6 +1543,8 @@ export class HostBrokerSupervisor {
       stateDir: this.paths.stateDir,
       ownerUserId: this.ownerUserId,
       engineAdapter: this.engineAdapter,
+      getStockEngineLease: this.options.getStockEngineLease,
+      suppressPlaintextOwnerEventsWhenV2Active: this.options.getStockEngineLease ? false : undefined,
       relayTicketVerifyJwks: this.relayVerifyJwks,
       ...(this.options.jwksFile
         ? {

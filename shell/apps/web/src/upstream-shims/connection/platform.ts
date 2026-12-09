@@ -1,5 +1,7 @@
 import {
+  BearerConnectionCredential, BearerConnectionProfile, BearerConnectionRegistration, BearerConnectionTarget,
   ConnectionBlockedError, Connectivity, CredentialStore, ProfileStore, PrimaryConnectionRegistration, PrimaryConnectionTarget, Wakeups,
+  type PlatformConnectionRegistration,
 } from "@stock/client-runtime/connection";
 import { TokenStore } from "@stock/client-runtime/authorization";
 import { ClientCapabilities, Persistence, PlatformConnectionSource } from "@stock/client-runtime/platform";
@@ -13,6 +15,7 @@ import * as Stream from "effect/Stream";
 import { APP_VERSION } from "../branding";
 import { observeStockEnvironment, readStockEnvironment, readStockMarker, readStockSocketUrl, stockHttpOrigin } from "../lib/stock-ipc";
 import { clientPresentationMetadata } from "./clientMetadata";
+import { observeRemoteStock, remoteStockEnvironments, type RemoteStockEnvironment } from "../lib/stock-remote";
 
 export function currentClientMetadata() {
   return clientPresentationMetadata({
@@ -27,18 +30,42 @@ const unavailable = () => Effect.fail(new ConnectionBlockedError({
   reason: "unsupported", detail: "This environment connection is unavailable.",
 }));
 
+const profile = (host: RemoteStockEnvironment) => new BearerConnectionProfile({
+  connectionId: host.id, environmentId: EnvironmentId.make(host.id), label: host.label,
+  httpBaseUrl: host.httpOrigin, wsBaseUrl: host.socketUrl,
+});
+const credential = (host: RemoteStockEnvironment) => new BearerConnectionCredential({ token: host.marker });
+
 const connectionSource = Layer.succeed(PlatformConnectionSource.PlatformConnectionSource, {
-  registrations: Stream.callback<ReadonlyArray<PrimaryConnectionRegistration>>((queue) =>
+  registrations: Stream.callback<ReadonlyArray<PlatformConnectionRegistration>>((queue) =>
     Effect.acquireRelease(
-      Effect.sync(() => observeStockEnvironment((id) => {
-        if (cache?.id !== id) cache = undefined;
-        Queue.offerUnsafe(queue, id ? [new PrimaryConnectionRegistration({
-          target: new PrimaryConnectionTarget({
-            environmentId: EnvironmentId.make(id), label: "Local",
-            httpBaseUrl: stockHttpOrigin(), wsBaseUrl: readStockSocketUrl(id),
-          }),
-        })] : []);
-      })),
+      Effect.sync(() => {
+        const publish = () => {
+          const id = readStockEnvironment();
+          const hosts = remoteStockEnvironments();
+          const live = new Map(hosts.map(host => [host.id, host.marker]));
+          if (id) live.set(id, readStockMarker() ?? "");
+          for (const [environment, cached] of cache) {
+            if (cached.marker !== live.get(environment)) cache.delete(environment);
+          }
+          const registrations: PlatformConnectionRegistration[] = hosts.map(host => new BearerConnectionRegistration({
+            target: new BearerConnectionTarget({
+              connectionId: host.id, environmentId: EnvironmentId.make(host.id), label: host.label,
+            }),
+            profile: profile(host), credential: credential(host),
+          }));
+          if (id) registrations.unshift(new PrimaryConnectionRegistration({
+            target: new PrimaryConnectionTarget({
+              environmentId: EnvironmentId.make(id), label: "Local",
+              httpBaseUrl: stockHttpOrigin(), wsBaseUrl: readStockSocketUrl(id),
+            }),
+          }));
+          Queue.offerUnsafe(queue, registrations);
+        };
+        const desktop = observeStockEnvironment(publish);
+        const remote = observeRemoteStock(publish);
+        return () => { desktop(); remote(); };
+      }),
       (unsubscribe) => Effect.sync(unsubscribe),
     ).pipe(Effect.asVoid),
   ),
@@ -49,7 +76,7 @@ const targetStore = Layer.succeed(Persistence.ConnectionTargetStore, {
 });
 
 const readOnly = () => Effect.fail(new Persistence.ConnectionPersistenceError({
-  operation: "register-connection", message: "Environment registration is managed by Desktop.",
+  operation: "register-connection", message: "Environment registration is managed by CommonSwarm.",
 }));
 
 const registrationStore = Layer.succeed(Persistence.ConnectionRegistrationStore, {
@@ -59,22 +86,27 @@ const registrationStore = Layer.succeed(Persistence.ConnectionRegistrationStore,
 
 // IDs are issued by main for one account, workspace, seat, device and binding epoch.
 interface ScopedCache {
-  readonly id: EnvironmentId;
+  readonly marker: string;
   shell?: Persistence.CachedShellSnapshot;
   thread?: OrchestrationV2ThreadDetailSnapshot;
   config?: ServerConfig;
 }
-let cache: ScopedCache | undefined;
+const cache = new Map<string, ScopedCache>();
 
 const withCache = <A>(id: EnvironmentId, use: (entry: ScopedCache | undefined) => A) =>
   Effect.sync(() => {
-    if (id !== readStockEnvironment()) return use(undefined);
-    if (cache?.id !== id) cache = { id };
-    return use(cache);
+    const marker = id === readStockEnvironment() ? readStockMarker() : remoteStockEnvironments().find(host => host.id === id)?.marker;
+    if (!marker) return use(undefined);
+    let entry = cache.get(id);
+    if (!entry || entry.marker !== marker) {
+      entry = { marker };
+      cache.set(id, entry);
+    }
+    return use(entry);
   });
 
 const clearCache = (id: EnvironmentId) => Effect.sync(() => {
-  if (cache?.id === id) cache = undefined;
+  cache.delete(id);
 });
 
 const cacheStore = Layer.succeed(Persistence.EnvironmentCacheStore, {
@@ -97,10 +129,17 @@ const cacheStore = Layer.succeed(Persistence.EnvironmentCacheStore, {
 export const layer = Layer.mergeAll(
   connectionSource, targetStore, registrationStore, cacheStore,
   Layer.succeed(CredentialStore.ConnectionCredentialStore, {
-    get: () => Effect.succeedNone, put: unavailable, remove: () => Effect.void,
+    get: id => Effect.sync(() => Option.fromNullishOr(remoteStockEnvironments().find(host => host.id === id)).pipe(Option.map(credential))),
+    put: (id, value) => Effect.suspend(() => value._tag === "BearerConnectionCredential" &&
+      remoteStockEnvironments().some(host => host.id === id && host.marker === value.token) ? Effect.void : unavailable()),
+    remove: () => Effect.void,
   }),
   Layer.succeed(ProfileStore.ConnectionProfileStore, {
-    get: () => Effect.succeedNone, put: unavailable, remove: () => Effect.void,
+    get: id => Effect.sync(() => Option.fromNullishOr(remoteStockEnvironments().find(host => host.id === id)).pipe(Option.map(profile))),
+    put: value => Effect.suspend(() => value._tag === "BearerConnectionProfile" && remoteStockEnvironments().some(host =>
+      host.id === value.connectionId && host.httpOrigin === value.httpBaseUrl && host.socketUrl === value.wsBaseUrl
+    ) ? Effect.void : unavailable()),
+    remove: () => Effect.void,
   }),
   Layer.succeed(TokenStore.RemoteDpopAccessTokenStore, {
     get: () => Effect.succeedNone, put: unavailable, remove: () => Effect.void,

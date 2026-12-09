@@ -15,7 +15,7 @@
  * - Strictly validates Workspace-lane `AgentStatusBeacon` frames (exact 6 keys, 5-value enum)
  *   and drops/counts invalid frames.
  */
-import type { PinnedAccountContext } from "../../runtime/src/account-manager.ts";
+import type { PinnedAccountContext } from "../../contracts/src/auth.ts";
 import {
   concatBytes,
   decodeBase64,
@@ -70,6 +70,7 @@ import {
 } from "./pq-crypto.ts";
 import {
   RELAY_E2EE_V2_CAPABILITY,
+  RELAY_STOCK_CAPABILITY,
   RELAY_E2EE_V2_MAX_DM_IMAGE_RAW_BYTES_PER_CHUNK,
   RelayE2eeV2Error,
   completeRelayServerHelloV2,
@@ -250,6 +251,8 @@ export interface RelaySessionClientOptions {
    * When omitted, `RelaySessionClient` runs existing v1 framing with zero behavior change.
    */
   readonly relayE2eeV2?: RelayE2eeV2ClientConfig;
+  readonly onStockMessage?: (kind: "stock_response" | "stock_event", payload: Record<string, unknown>) => void;
+  readonly checkStockTicket?: (ticket: OwnerRelayTicketResponse) => boolean;
 }
 
 /**
@@ -571,8 +574,9 @@ export class RelaySessionClient {
   private readonly random: () => number;
   private readonly allowInsecureLoopbackForTests: boolean;
   private readonly relayE2eeV2: RelayE2eeV2ClientConfig | null;
-  private readonly callbacks: Pick<
-    RelaySessionClientOptions,
+  private readonly checkStockTicket: RelaySessionClientOptions["checkStockTicket"];
+  private readonly callbacks: {
+    [K in
     | "onStateChange"
     | "onHelloSent"
     | "onHelloAck"
@@ -588,7 +592,8 @@ export class RelaySessionClient {
     | "onFenced"
     | "onProtocolDiagnostic"
     | "onError"
-  >;
+    | "onStockMessage"]: RelaySessionClientOptions[K];
+  };
 
   private state: RelayClientConnectionState = "idle";
   private disposed = false;
@@ -661,11 +666,13 @@ export class RelaySessionClient {
     this.reconnectOnFenced = options.reconnectOnFenced ?? true;
     this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
-    this.sendHelloOnConnect = options.sendHelloOnConnect ?? (options.target.lane === "owner");
+    this.sendHelloOnConnect = !options.onStockMessage &&
+      (options.sendHelloOnConnect ?? (options.target.lane === "owner"));
     this.getHelloSinceSeq = options.getHelloSinceSeq;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.random = options.random ?? Math.random;
     this.relayE2eeV2 = options.target.lane === "owner" ? (options.relayE2eeV2 ?? null) : null;
+    this.checkStockTicket = options.checkStockTicket;
     this.callbacks = {
       onStateChange: options.onStateChange,
       onHelloSent: options.onHelloSent,
@@ -682,6 +689,7 @@ export class RelaySessionClient {
       onFenced: options.onFenced,
       onProtocolDiagnostic: options.onProtocolDiagnostic,
       onError: options.onError,
+      onStockMessage: options.onStockMessage,
     };
   }
 
@@ -728,6 +736,9 @@ export class RelaySessionClient {
     }
     if (this.relayE2eeV2?.checkLiveAuthority && !this.relayE2eeV2.checkLiveAuthority()) {
       throw new RelayE2eeV2Error("authority_rejected", "Live owner authority check failed.", 4403);
+    }
+    if (this.checkStockTicket && (this.activeTicket?.lane !== "owner" || !this.checkStockTicket(this.activeTicket))) {
+      throw new RelayE2eeV2Error("authority_rejected", "The scoped relay ticket changed.", 4403);
     }
   }
 
@@ -781,7 +792,7 @@ export class RelaySessionClient {
           binding_epoch: ticket.binding_epoch,
           device_key_id: cfg.deviceKeyId,
           signer: cfg.ownerSigner,
-          limits: cfg.limits,
+          ...(cfg.limits ? { limits: cfg.limits } : {}),
           nowMs: this.nowMs(),
         },
         pqProvider,
@@ -880,6 +891,14 @@ export class RelaySessionClient {
     for (const rec of records) {
       ws.send(rec.serializedJson);
     }
+  }
+
+  async sendStockRequest(payload: Record<string, unknown>): Promise<void> {
+    if (!this.callbacks.onStockMessage || this.localDirectActive ||
+        this.activeTicket?.lane !== "owner" || this.activeTicket.binding_id === "-") {
+      throw new SessionClientError("invalid_request", "Scoped stock requires a bound relay session.");
+    }
+    await this.sendV2EncryptedInner({ kind: "stock_request", payload });
   }
 
   getStats(): RelayClientStats {
@@ -1465,6 +1484,10 @@ export class RelaySessionClient {
       throw new SessionClientError("transport_closed", "Relay socket closed during ticket renewal.");
     }
 
+    if (this.checkStockTicket && (freshTicket.lane !== "owner" || !this.checkStockTicket(freshTicket))) {
+      this.failClosedV2(new RelayE2eeV2Error("authority_rejected", "The scoped relay ticket changed.", 4403), ws);
+      throw new SessionClientError("forbidden", "The scoped relay ticket changed.");
+    }
     const reauthFrame = JSON.stringify({
       type: "reauth",
       ticket: freshTicket.ticket,
@@ -1495,7 +1518,7 @@ export class RelaySessionClient {
       this.reconnectMaxMs,
       this.random,
     );
-    this.setState("reconnecting", { closeCode, reason });
+    this.setState("reconnecting", { ...(closeCode === undefined ? {} : { closeCode }), ...(reason === undefined ? {} : { reason }) });
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.disposed) return;
@@ -2007,8 +2030,9 @@ export class RelaySessionClient {
       if (this.state === "authenticating") {
         if (this.relayE2eeV2 && this.target.lane === "owner") {
           if (
-            Array.isArray(msg.capabilities) &&
-            !msg.capabilities.includes(RELAY_E2EE_V2_CAPABILITY)
+            (Array.isArray(msg.capabilities) && !msg.capabilities.includes(RELAY_E2EE_V2_CAPABILITY)) ||
+            (this.callbacks.onStockMessage &&
+              (!Array.isArray(msg.capabilities) || !msg.capabilities.includes(RELAY_STOCK_CAPABILITY)))
           ) {
             this.failClosedV2(
               new RelayE2eeV2Error(
@@ -2615,7 +2639,7 @@ export class RelaySessionClient {
           deviceId: ticket.device_id,
           bindingId: ticket.binding_id,
         });
-        if (this.sendHelloOnConnect || isRekey) {
+        if (!this.callbacks.onStockMessage && (this.sendHelloOnConnect || isRekey)) {
           try {
             // Always request a fresh encrypted snapshot after connect, reconnect, or rekey
             // (zero old-session ring replay).
@@ -2654,6 +2678,11 @@ export class RelaySessionClient {
       if (this.ws !== ws || this.disposed || this.v2Session !== session) return;
 
       switch (inner.kind) {
+        case "stock_response":
+        case "stock_event": {
+          this.callbacks.onStockMessage?.(inner.kind, inner.payload);
+          return;
+        }
         case "hello_ack": {
           const payloadObj =
             inner.payload && typeof inner.payload === "object" && !Array.isArray(inner.payload)

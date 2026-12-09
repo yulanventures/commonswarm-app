@@ -1287,6 +1287,7 @@ export class EmbeddedHostSupervisor {
           ...(relayUrl ? { relayUrl } : {}),
           engineUrl: `http://127.0.0.1:${port}`,
           engineToken: exchanged.accessToken,
+          stockEngine: { port, readinessSecret, expiresAt: this.stockEngineLease.expiresAt },
           engineHome: hostPaths.engineHomeDir,
           ownerUserId: enrollment.owner_user_id,
           ownerAuthToken,

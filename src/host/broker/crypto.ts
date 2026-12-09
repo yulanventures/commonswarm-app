@@ -642,6 +642,7 @@ export interface ProducerRelayTicketClaims {
   readonly active_control_key_ids: readonly string[];
   readonly bindings: readonly ProducerTicketBinding[];
   readonly owner_workspace_ids?: readonly string[];
+  readonly stock_workspace_roles?: readonly ("owner" | "admin" | "member" | "viewer")[];
   readonly peer_hosts?: readonly ProducerTicketPeerHost[];
   readonly iat: number;
   readonly exp: number;
@@ -939,6 +940,11 @@ export function verifyProducerRelayTicketJwt(
     payload.owner_workspace_ids !== undefined
       ? parseProducerWorkspaceIdList(payload.owner_workspace_ids, "owner_workspace_ids")
       : undefined;
+  const stockRoles = payload.stock_workspace_roles;
+  if (stockRoles !== undefined && (!Array.isArray(stockRoles) || stockRoles.length !== ownerWorkspaceIds?.length ||
+      stockRoles.some(role => role !== "owner" && role !== "admin" && role !== "member" && role !== "viewer"))) {
+    throw new BrokerCryptoError("invalid_ticket_claims", "stock_workspace_roles must match owner_workspace_ids.", 401);
+  }
 
   let peerHosts: readonly ProducerTicketPeerHost[] | undefined;
   if (payload.peer_hosts !== undefined) {
@@ -975,6 +981,7 @@ export function verifyProducerRelayTicketJwt(
     active_control_key_ids: activeKeyIds,
     bindings,
     ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
+    ...(stockRoles !== undefined ? { stock_workspace_roles: Object.freeze([...stockRoles]) } : {}),
     ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
     iat,
     exp,

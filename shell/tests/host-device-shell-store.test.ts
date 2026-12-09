@@ -1285,9 +1285,9 @@ async function connectLocalShell(
 
   await shellStore.connect();
 
-  const waitUntil = async (pred: () => boolean, label: string) => {
+  const waitUntil = async (pred: () => boolean | Promise<boolean>, label: string) => {
     const deadline = Date.now() + 10_000;
-    while (!pred()) {
+    while (!(await pred())) {
       if (Date.now() > deadline) {
         throw new Error(`Timed out waiting for ${label}`);
       }
@@ -1651,6 +1651,10 @@ test("native bound client reaches the pinned engine through owner IPC and the We
         assert.equal(sent.ack?.ok, true);
         await host.waitUntil(() => host.shellStore.getSnapshot().items.some(item => item.text === siblingReply), siblingReply);
       }
+      await host.waitUntil(async () => {
+        const { runs } = await adapter.getThreadProjection(sibling.threadId);
+        return Array.isArray(runs) && runs.length === 2 && runs.every(run => run.status === "completed");
+      }, "both sibling runs to complete");
       const projection = await adapter.getThreadProjection(sibling.threadId);
       assert.deepEqual((projection.runs as { status: string }[]).map(run => run.status), ["completed", "completed"]);
       assert.deepEqual((projection.messages as { text: string; attachments?: unknown[] }[]).map(row =>

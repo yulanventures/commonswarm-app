@@ -2,12 +2,11 @@ import { randomBytes } from "node:crypto";
 import { Agent, request, type IncomingMessage } from "node:http";
 import { createConnection } from "node:net";
 import { Readable } from "node:stream";
-import WebSocket from "ws";
 import {
   DESKTOP_READINESS_CHALLENGE_PARAM, DESKTOP_READINESS_PROOF_PATH, verifyDesktopReadinessProof,
-} from "../../../../src/host/engine-adapter/embedded-launcher.js";
-import { STOCK_MAX_FRAME } from "../../../packages/contracts/src/stock-scope.ts";
-import type { StockEngineLease, StockSocket } from "./stock-engine-bridge.ts";
+} from "../engine-adapter/embedded-launcher.js";
+import { STOCK_MAX_FRAME } from "./stock-scope.js";
+import type { StockEngineLease, StockSocket } from "./stock-engine-bridge.js";
 
 function get(lease: StockEngineLease, agent: Agent, method: string, path: string, signal: AbortSignal,
   headers: Record<string, string>, body?: Uint8Array): Promise<IncomingMessage> {
@@ -84,6 +83,8 @@ export async function requestStockEngine(
 export async function connectStockEngine(
   lease: StockEngineLease, signal: AbortSignal, authorize: () => Promise<void>,
 ): Promise<StockSocket> {
+  const { default: WebSocket } = await import("ws");
+  signal.throwIfAborted();
   const agent = await authenticate(lease, signal);
   try {
     await authorize();

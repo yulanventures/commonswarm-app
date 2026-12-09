@@ -435,7 +435,7 @@ export async function sealSecretBoxV2ForHost(
         : {}),
       ...(params.pendingSecret !== undefined ? { pendingSecret: params.pendingSecret } : {}),
       requestId,
-      nowMs: params.nowMs,
+      ...(params.nowMs === undefined ? {} : { nowMs: params.nowMs }),
     },
     pqProvider,
   );

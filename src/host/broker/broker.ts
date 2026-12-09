@@ -20,6 +20,9 @@
  *   outbound `fence_binding` frame.
  */
 import { stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWrite } from "./stock-commands.js";
+import { RemoteStockSession } from "./remote-stock-session.js";
+import { STOCK_ID, STOCK_TUNNEL_METHODS, sameStockBinding, type StockBinding, type StockTunnelMethod } from "./stock-scope.js";
+import type { StockEngineLease } from "./stock-engine-bridge.js";
 import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "./desktop-provider-access.js";
 import { assertEmbeddedWorktreeDestination, readDesktopProjectFolder } from "./desktop-project-folders.js";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -423,6 +426,7 @@ export interface RelayV2SessionClosedEvent {
   readonly binding_id: string;
   readonly binding_epoch: number;
   readonly reason: string;
+  readonly close_viewer?: true;
 }
 
 export type BrokerOutboundEvent =
@@ -598,6 +602,7 @@ export interface HostBrokerOptions {
    * Defaults to false so existing v1 relay behavior has zero regressions.
    */
   readonly enableRelayE2eeV2?: boolean;
+  readonly getStockEngineLease?: () => StockEngineLease | null;
   /**
    * Optional dark strict-v2 profile flag for Owner Relay E2EE v2.
    * When true (implies `enableRelayE2eeV2: true`), Host Broker never emits plaintext
@@ -881,6 +886,15 @@ export class HostBroker {
   private readonly requireRelayE2eeV2: boolean;
   private readonly suppressPlaintextOwnerEventsWhenV2Active: boolean;
   private readonly relayE2eeV2Manager: BrokerRelayE2eeV2Manager | null;
+  private readonly getStockEngineLease: HostBrokerOptions["getStockEngineLease"];
+  private readonly legacyRelaySessions = new Set<string>();
+  private readonly remoteStockSessions = new Map<string, {
+    readonly tunnel: RemoteStockSession;
+    readonly current: () => boolean;
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly pending: Set<string>;
+  }>();
   private pendingIdentityRotation: HostDeviceIdentity | null = null;
   private readonly inFlightWakeLaunchesByBinding = new Map<string, Set<Promise<unknown>>>();
   private inFlightHandoffLaunchAuths = 0;
@@ -1663,6 +1677,10 @@ export class HostBroker {
     }>,
   ): void {
     for (const item of closedList) {
+      this.legacyRelaySessions.delete(item.sessionId);
+      const stock = this.remoteStockSessions.get(item.sessionId);
+      this.remoteStockSessions.delete(item.sessionId);
+      stock?.tunnel.close();
       this.emitOutbound({
         lane: "control",
         frame: {
@@ -1671,6 +1689,7 @@ export class HostBroker {
           binding_id: item.bindingId,
           binding_epoch: item.bindingEpoch,
           reason: item.reason,
+          ...(stock ? { close_viewer: true } : {}),
         },
       });
     }
@@ -1679,29 +1698,24 @@ export class HostBroker {
   private encryptAndEmitInnerForV2Session(
     entry: BrokerRelayE2eeV2ManagedEntry,
     inner: RelayV2InnerOwnerMessage,
+    checkStock?: () => boolean,
   ): Promise<void> {
     const manager = this.relayE2eeV2Manager;
     if (!manager || entry.session.isClosed || !entry.session.isEstablished) {
       return Promise.resolve();
     }
     const plaintext = encodeRelayV2InnerOwnerMessage(inner);
+    const authorize = () => {
+      this.validateRelayE2eeV2Authority(entry.session.routing, entry.trustSource, entry.pinnedOwnerFingerprintSha384);
+      if (checkStock && !checkStock()) throw new Error("Stock authority changed.");
+    };
     return entry.session
       .encryptApplicationPayload(plaintext, {
-        beforeEncrypt: () => {
-          this.validateRelayE2eeV2Authority(
-            entry.session.routing,
-            entry.trustSource,
-            entry.pinnedOwnerFingerprintSha384,
-          );
-        },
+        beforeEncrypt: authorize,
       })
       .then((records) => {
         for (const rec of records) {
-          this.validateRelayE2eeV2Authority(
-            entry.session.routing,
-            entry.trustSource,
-            entry.pinnedOwnerFingerprintSha384,
-          );
+          authorize();
           this.emitOutbound({
             lane: "owner_v2",
             frame: {
@@ -1716,24 +1730,17 @@ export class HostBroker {
       })
       .catch((err) => {
         const reason = err instanceof RelayE2eeV2Error ? err.code : "v2_encrypt_failed";
-        if (manager.closeSession(entry.session.sessionId, reason)) {
-          this.emitRelayV2ClosedEvents([
-            {
-              sessionId: entry.session.sessionId,
-              bindingId: entry.session.routing.binding_id,
-              bindingEpoch: Number(entry.session.routing.binding_epoch),
-              reason,
-            },
-          ]);
-        }
-      });
+        this.closeRelayE2eeV2Session(entry.session.sessionId, reason);
+      })
+      .finally(() => pqZeroBytes(plaintext));
   }
 
-  private encryptAndEmitOwnerFrameForV2Sessions(frame: BrokerOwnerFrame): void {
+  private encryptAndEmitOwnerFrameForV2Sessions(frame: BrokerOwnerFrame): boolean {
     const manager = this.relayE2eeV2Manager;
-    if (!manager) return;
-    const sessions = manager.getActiveEntriesForBinding(frame.binding_id, frame.binding_epoch);
-    if (sessions.length === 0) return;
+    if (!manager) return false;
+    const sessions = manager.getActiveEntriesForBinding(frame.binding_id, frame.binding_epoch)
+      .filter(entry => !this.getStockEngineLease || this.legacyRelaySessions.has(entry.session.sessionId));
+    if (sessions.length === 0) return false;
 
     let inner: RelayV2InnerOwnerMessage;
     if (frame.type === "hello_ack") {
@@ -1773,6 +1780,7 @@ export class HostBroker {
     for (const entry of sessions) {
       void this.encryptAndEmitInnerForV2Session(entry, inner);
     }
+    return true;
   }
 
   sweepRelayE2eeV2Sessions(): number {
@@ -1796,9 +1804,22 @@ export class HostBroker {
   }
 
   closeRelayE2eeV2Session(sessionId: string, reason = "session_closed"): boolean {
-    if (!this.relayE2eeV2Manager) return false;
+    const orphanedStock = this.remoteStockSessions.get(sessionId);
+    const closeOrphanedStock = () => {
+      if (!orphanedStock) return false;
+      this.emitRelayV2ClosedEvents([
+        {
+          sessionId,
+          bindingId: orphanedStock.bindingId,
+          bindingEpoch: orphanedStock.bindingEpoch,
+          reason,
+        },
+      ]);
+      return true;
+    };
+    if (!this.relayE2eeV2Manager) return closeOrphanedStock();
     const entry = this.relayE2eeV2Manager.getEntry(sessionId);
-    if (!entry) return false;
+    if (!entry) return closeOrphanedStock();
     const closed = this.relayE2eeV2Manager.closeSession(sessionId, reason);
     if (closed) {
       this.emitRelayV2ClosedEvents([
@@ -1809,8 +1830,9 @@ export class HostBroker {
           reason,
         },
       ]);
+      return true;
     }
-    return closed;
+    return closeOrphanedStock();
   }
 
   isRelayE2eeV2Required(): boolean {
@@ -1895,7 +1917,11 @@ export class HostBroker {
    */
   async handleRelayRecordV2(
     rawRecord: unknown,
-    options?: { readonly trustSource?: OwnerRequestTrustSource; readonly desktopAuthorized?: boolean },
+    options?: {
+      readonly trustSource?: OwnerRequestTrustSource;
+      readonly desktopAuthorized?: boolean;
+      readonly stockRelayNegotiated?: boolean;
+    },
   ): Promise<{
     readonly handled: true;
     readonly kind: "finished" | "chunk_part" | "dispatched";
@@ -1973,6 +1999,20 @@ export class HostBroker {
     const sessionBindingId = handledEntry.session.routing.binding_id;
     const sessionBindingEpoch = Number(handledEntry.session.routing.binding_epoch);
     const sessionClientKeyId = handledEntry.session.routing.client_key_id;
+
+    if (inner.kind === "stock_request") {
+      if (options?.stockRelayNegotiated !== true) {
+        this.closeRelayE2eeV2Session(handledEntry.session.sessionId, "stock_capability_required");
+        throw new HostBrokerError("stock_unavailable", "The scoped engine request is unavailable.", 403);
+      }
+      this.dispatchRemoteStock(handledEntry, inner.payload);
+      return { handled: true, kind: "dispatched", session_id: handledEntry.session.sessionId };
+    }
+    if (this.remoteStockSessions.has(handledEntry.session.sessionId)) {
+      this.closeRelayE2eeV2Session(handledEntry.session.sessionId, "stock_protocol_mismatch");
+      throw new HostBrokerError("stock_unavailable", "The scoped engine request is unavailable.", 403);
+    }
+    if (this.getStockEngineLease) this.legacyRelaySessions.add(handledEntry.session.sessionId);
 
     if (inner.kind === "hello") {
       if (
@@ -2116,6 +2156,7 @@ export class HostBroker {
     }
     this.ownerUserId = options.ownerUserId;
     this.engineAdapter = options.engineAdapter;
+    this.getStockEngineLease = options.getStockEngineLease;
     this.relayTicketVerifyJwks = options.relayTicketVerifyJwks;
     this.reloadRelayVerifyJwks = options.reloadRelayVerifyJwks ?? null;
     this.pqAuthorityRootPins = clonePqAuthorityRootPinSet(options.pqAuthorityRootPins ?? null);
@@ -2127,7 +2168,7 @@ export class HostBroker {
     this.secretReplyV2RetiredGraceMs = options.secretReplyV2RetiredGraceMs;
     this.secretReplyV2SingleUseTtlMs = options.secretReplyV2SingleUseTtlMs;
     this.requireRelayE2eeV2 = options.requireRelayE2eeV2 === true;
-    this.enableRelayE2eeV2 = options.enableRelayE2eeV2 === true || this.requireRelayE2eeV2;
+    this.enableRelayE2eeV2 = options.enableRelayE2eeV2 === true || this.requireRelayE2eeV2 || Boolean(this.getStockEngineLease);
     this.suppressPlaintextOwnerEventsWhenV2Active =
       options.suppressPlaintextOwnerEventsWhenV2Active ?? this.enableRelayE2eeV2;
     this.nowMs = options.nowMs ?? (() => Date.now());
@@ -2142,6 +2183,7 @@ export class HostBroker {
             : {}),
           nowMs: this.nowMs,
           provider: this.pqProvider,
+          onSessionsRemoved: (closed) => this.emitRelayV2ClosedEvents(closed),
         })
       : null;
     this.liveDelegatedGrantStatusChecker = options.liveDelegatedGrantStatusChecker ?? null;
@@ -2372,8 +2414,7 @@ export class HostBroker {
 
   private emitOutbound(event: BrokerOutboundEvent): void {
     if (event.lane === "owner" && this.relayE2eeV2Manager) {
-      if (this.relayE2eeV2Manager.hasActiveSessionForBinding(event.frame.binding_id, event.frame.binding_epoch)) {
-        this.encryptAndEmitOwnerFrameForV2Sessions(event.frame);
+      if (this.encryptAndEmitOwnerFrameForV2Sessions(event.frame)) {
         if (this.suppressPlaintextOwnerEventsWhenV2Active || this.requireRelayE2eeV2) {
           return;
         }
@@ -2507,6 +2548,111 @@ export class HostBroker {
 
   private checkStockBindingAuthority(): void {
     for (const notify of this.stockAuthorityListeners) notify();
+    for (const [id, session] of [...this.remoteStockSessions]) {
+      if (!this.relayE2eeV2Manager?.getEntry(id) || !session.current()) {
+        this.closeRelayE2eeV2Session(id, "stock_authority_changed");
+      }
+    }
+  }
+
+  private dispatchRemoteStock(entry: BrokerRelayE2eeV2ManagedEntry, request: unknown): void {
+    const id = entry.session.sessionId;
+    const revoke = () => { this.closeRelayE2eeV2Session(id, "stock_unavailable"); };
+    const message = asRecord(request);
+    const requestId = message?.id;
+    const method = message?.method as StockTunnelMethod;
+    if (!this.getStockEngineLease || this.legacyRelaySessions.has(id) || entry.trustSource !== "bridge" ||
+        typeof requestId !== "string" || !STOCK_ID.test(requestId) ||
+        !message || Object.keys(message).length !== 3 || !STOCK_TUNNEL_METHODS.includes(method)) return revoke();
+    let session = this.remoteStockSessions.get(id);
+    if (!session) {
+      if (method !== "register" || this.remoteStockSessions.size >= 32) return revoke();
+      try {
+        session = this.admitRemoteStock(entry, revoke);
+        this.remoteStockSessions.set(id, session);
+      } catch {
+        return revoke();
+      }
+    }
+    const scoped = session;
+    if (scoped.pending.size >= 16 || scoped.pending.has(requestId) || !scoped.current()) return revoke();
+    scoped.pending.add(requestId);
+    void scoped.tunnel.invoke(method, message.payload).then(async (result) => {
+      if (!scoped.current()) return revoke();
+      await this.encryptAndEmitInnerForV2Session(entry, {
+        kind: "stock_response", payload: { id: requestId, ...result },
+      }, scoped.current);
+    }).catch(revoke).finally(() => scoped.pending.delete(requestId));
+  }
+
+  private admitRemoteStock(entry: BrokerRelayE2eeV2ManagedEntry, revoke: () => void) {
+    const routing = entry.session.routing;
+    const lease = this.getStockEngineLease?.();
+    const epoch = Number(routing.binding_epoch);
+    const deny = () => new Error("Stock authority is unavailable.");
+    const committed = this.localBindings.get(routing.binding_id);
+    const threadId = committed?.engine_thread_id;
+    if (!lease || !threadId || !Number.isSafeInteger(epoch) || epoch < 1) throw deny();
+    const params = {
+      thread_id: threadId, workspace_id: routing.workspace_id, binding_id: routing.binding_id,
+      binding_epoch: epoch, key_id: routing.client_key_id,
+    };
+    const access = (signal: AbortSignal) => {
+      if (entry.session.isClosed || this.getStockEngineLease?.() !== lease || lease.expiresAt <= this.nowMs()) throw deny();
+      this.validateRelayE2eeV2Authority(routing, entry.trustSource, entry.pinnedOwnerFingerprintSha384);
+      const ticket = this.assertFreshProducerTicket();
+      const index = ticket.owner_workspace_ids?.indexOf(routing.workspace_id) ?? -1;
+      if (index < 0) throw deny();
+      const role = ticket.stock_workspace_roles?.[index];
+      if (!role) throw deny();
+      return { ...this.stockBindingAccess(params, signal, false), role };
+    };
+    const toScope = ({ binding, role }: ReturnType<typeof access>): StockBinding => ({
+      ownerId: routing.owner_user_id, workspaceId: binding.workspace_id, deviceId: binding.device_id,
+      deviceGeneration: binding.device_generation, bindingId: binding.binding_id, epoch: binding.binding_epoch,
+      seatId: binding.principal_id, projectId: binding.engine_project_id, threadId,
+      engineId: binding.engine_env_id, role, canWrite: binding.can_write && (role === "owner" || role === "admin"),
+      runtimeCeiling: binding.runtime_ceiling === "full-access" ? "auto" : binding.runtime_ceiling,
+      provider: binding.provider, keyId: routing.client_key_id,
+    });
+    const passive = new AbortController().signal;
+    const admitted = access(passive);
+    const scope = toScope(admitted);
+    const fingerprint = JSON.stringify(admitted);
+    const current = () => {
+      try { return JSON.stringify(access(passive)) === fingerprint; }
+      catch { return false; }
+    };
+    const tunnel = new RemoteStockSession({
+      scope, current, revoke,
+      getLease: () => current() ? lease : null,
+      resolve: async (signal) => {
+        const live = access(signal);
+        const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId: scope.threadId }, () => { access(signal); },
+        );
+        const thread = asRecord(projection.thread);
+        if (!thread || thread.id !== scope.threadId || thread.projectId !== scope.projectId ||
+            (thread.worktreePath != null && thread.worktreePath !== live.workspaceRoot) ||
+            !live.allowedProviders.includes(String(thread.providerInstanceId))) throw deny();
+        signal.throwIfAborted();
+        const confirmed = access(signal);
+        if (JSON.stringify(confirmed) !== fingerprint || !sameStockBinding(scope, toScope(confirmed))) throw deny();
+        return scope;
+      },
+      watch: (revoked) => this.watchStockBinding(scope.threadId, scope.bindingId, scope.epoch, revoked),
+      dispatchCommand: (command, signal) => {
+        signal.throwIfAborted();
+        if (!scope.canWrite || !current()) throw deny();
+        return this.dispatchStockCommand({ ...params, command }, signal, () => {
+          if (!current()) throw deny();
+        });
+      },
+      send: (event) => this.encryptAndEmitInnerForV2Session(entry, {
+        kind: "stock_event", payload: event,
+      }, current),
+    });
+    return { tunnel, current, bindingId: scope.bindingId, bindingEpoch: scope.epoch, pending: new Set<string>() };
   }
 
   resolveStockBinding(threadId: string) {
@@ -2582,6 +2728,9 @@ export class HostBroker {
         (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot)) {
       throw new HostBrokerError("stock_binding_unavailable", "Stock settings authority changed.", 403);
     }
+    if (write && !confirmed.allowedProviders.includes(String(thread.providerInstanceId))) {
+      throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
+    }
     const shared = [...this.localBindings.values(), ...this.stagedUnfinalizedBindings.values()].some(row =>
       row.engine_env_id === confirmed.binding.engine_env_id && row.engine_project_id === confirmed.binding.engine_project_id &&
       row.workspace_id !== confirmed.binding.workspace_id);
@@ -2641,10 +2790,13 @@ export class HostBroker {
     }));
   }
 
-  dispatchStockCommand(params: Record<string, unknown>, signal: AbortSignal) {
+  dispatchStockCommand(params: Record<string, unknown>, signal: AbortSignal, verifyScope?: () => void) {
     return this.runSerializedBindingOp(async () => {
       const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
-      const authorize = () => this.stockBindingAccess(params, signal, true);
+      const authorize = () => {
+        verifyScope?.();
+        return this.stockBindingAccess(params, signal, true);
+      };
       const admitted = authorize();
       const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true);
       if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
@@ -2659,7 +2811,7 @@ export class HostBroker {
         asRecord(command.dispatchMode)?.targetRunId].filter((id): id is string => typeof id === "string");
       const canRun = stockCommandCanRun(command);
       const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
-        "orchestration.getThreadProjection", { threadId },
+        "orchestration.getThreadProjection", { threadId }, confirm,
       );
       confirm();
       const thread = asRecord(projection.thread);
@@ -2683,10 +2835,10 @@ export class HostBroker {
         await this.engineAdapter.dispatchCommand({
           type: "thread.runtime-mode.set", commandId: randomUUID(), threadId,
           runtimeMode: admitted.binding.runtime_ceiling,
-        });
+        }, confirm);
         confirm();
       }
-      const result = await this.engineAdapter.dispatchCommand(command);
+      const result = await this.engineAdapter.dispatchCommand(command, confirm);
       confirm();
       if (typeof result.sequence !== "number" || !Number.isSafeInteger(result.sequence) || result.sequence < 0) {
         throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
@@ -10550,6 +10702,9 @@ export class HostBroker {
     this.devicePendingUploads.clear();
     this.hostRedactor.clear();
     this.secretReplyV2Manager?.destroyAll();
+    for (const id of [...this.remoteStockSessions.keys()]) this.closeRelayE2eeV2Session(id, "broker_shutdown");
+    for (const session of this.remoteStockSessions.values()) session.tunnel.close();
+    this.remoteStockSessions.clear();
     if (this.relayE2eeV2Manager) {
       this.relayE2eeV2Manager.closeAll("broker_shutdown");
     }

@@ -229,6 +229,7 @@ export async function buildDesktopMain(options = {}) {
       "--target=node22",
       join(repoRoot, "src/host/cli/embedded-worker-entry.ts"),
       "--external:node:*",
+      '--banner:js=import { createRequire as createWorkerRequire } from "node:module"; const require = createWorkerRequire(import.meta.url);',
       "--define:__CS_BUNDLED_EMBEDDED_WORKER__=true",
       `--define:__COSWARM_VERSION__=${JSON.stringify(desktopVersion)}`,
       `--outfile=${join(distDir, "embedded-host-worker.js")}`,
