@@ -31,6 +31,7 @@ import {
 } from "../scripts/check-upstream-sync.mjs";
 import { DESKTOP_IPC_CHANNELS } from "../apps/desktop/src/constants.ts";
 import { launchElectronDesktop, resolveAppProtocolAsset } from "../apps/desktop/src/electron-entry.ts";
+import { createDesktopPreloadApi } from "../apps/desktop/src/preload.ts";
 import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
 
 const SHELL_ROOT = resolve(import.meta.dirname, "..");
@@ -44,6 +45,15 @@ function fakeJwt(payload: Record<string, unknown>): string {
 
 const ANON_KEY = fakeJwt({ role: "anon", ref: "commonswarm" });
 const SERVICE_ROLE_KEY = fakeJwt({ role: "service_role", ref: "commonswarm" });
+
+test("the packaged launch verifier expects exactly the exposed Desktop preload methods", async () => {
+  const verifier = await readFile(join(DESKTOP_ROOT, "scripts/verify-packaged-electron.mjs"), "utf8");
+  const declaration = verifier.match(/const\s+EXPECTED_BRIDGE_METHODS\s*=\s*(\[[\s\S]*?\]);/);
+  assert.ok(declaration, "packaged launch verifier must declare its expected bridge methods");
+  const expected = Array.from(runInNewContext(declaration[1]!));
+  const bridge = createDesktopPreloadApi({ invoke: async () => {}, on: () => {}, removeListener: () => {} });
+  assert.deepEqual(Object.keys(bridge).sort(), expected);
+});
 
 test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-in signing, zero credentials/publish, & hardened entitlements", async () => {
   // 1. Default unsigned local config (zero signing, zero spend, zero auto-publish)
@@ -111,8 +121,6 @@ test("Phase C desktop packaging: unsigned macOS/Linux defaults, fail-closed opt-
   ]) {
     assert.equal(plist.includes(dangerous), false, `entitlements must never enable ${dangerous}`);
   }
-
-
 });
 
 test("Phase C desktop notarize hook: no-op when disabled/non-darwin, fail-closed on missing creds, path confinement, and secret redaction", async (t) => {
@@ -1139,7 +1147,7 @@ test("Desktop runtime import gate rejects unresolved bare packages, missing rela
   //    missing relative import, forbidden electron import in worker, and missing worker entry.
   const validBaseFiles = {
     "package.json": JSON.stringify({ name: "commonswarm", main: "dist/electron-entry.js" }),
-    "dist/electron-entry.js": 'import { runInNewContext } from "node:vm"; const req = createRequire(import.meta.url); req("electron");\n',
+    "dist/electron-entry.js": 'import { createRequire } from "node:module"; const req = createRequire(import.meta.url); req("electron");\n',
     "dist/electron-main.js": 'export async function launchElectronDesktop() { return import("electron"); }\n',
     "dist/preload-entry.cjs": 'const { contextBridge } = require("electron"); module.exports = { contextBridge };\n',
     "dist/embedded-host-worker.js": 'import { DatabaseSync } from "node:sqlite"; export { DatabaseSync };\n',

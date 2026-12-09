@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -17,7 +17,7 @@ import type { DesktopBridge } from "../packages/upstream-orchestration/src/gener
 import { auditDesktopRuntimeFiles } from "../apps/desktop/scripts/runtime-imports.mjs";
 
 test("Desktop bridges track the current shell and reject guests, subframes and foreign documents", async (t) => {
-  const folder = mkdtempSync(join(tmpdir(), "cs-stock-desktop-"));
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "cs-stock-desktop-")));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const handlers = new Map<string, Parameters<ElectronAppRuntimeLike["ipcMain"]["handle"]>[1]>();
   const downloadHandlers: Array<Parameters<ElectronAppRuntimeLike["session"]["on"]>[1]> = [];
@@ -180,16 +180,35 @@ test("runtime audit rejects a bundled denied dependency and destination", () => 
   assert.ok(result.violations.some((line) => line.includes("denied upstream service URL")));
 });
 
+test("Desktop static audit detects upstream destinations in URL expressions", async (t) => {
+  const file = "dist/electron-main.js";
+  const host = ["relay", "t3", "codes"].join(".");
+  const scheme = ["t3", "code://"].join("");
+  for (const [name, expression] of [
+    ["bare scheme", JSON.stringify(scheme)],
+    ["concatenated literals", '"https://" + ' + JSON.stringify(host)],
+    ["literal template substitution", '`https://${' + JSON.stringify(host) + '}/api`'],
+    ["interpolated port", '`https://' + host + ':${port}/api`'],
+    ["interpolated port on a Desktop-only host", '`https://cdn.' + ["gtx", "dev"].join(".") + ':${port}/api`'],
+  ] as const) {
+    await t.test(name, () => {
+      const result = auditDesktopRuntimeFiles(new Set([file]), new Map([[file, `fetch(${expression});`]]));
+      assert.ok(result.violations.some(line => line.includes("denied upstream service URL")));
+    });
+  }
+});
+
 test("Desktop overlay screens the raw source before it can rewrite a denied release URL", async (t) => {
-  const folder = mkdtempSync(join(tmpdir(), "cs-desktop-overlay-"));
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "cs-desktop-overlay-")));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const manifest = loadMirrorManifest(join(import.meta.dirname, ".."));
   const upstreamPath = "apps/desktop/src/ipc/channels.ts";
   const upstreamUrl = "https://github.com/" + ["pingdotgg", ["t3", "code"].join(""), "releases"].join("/");
+  const placeholderUrl = "https://github.com/yulanventures/REPLACE_ME/releases";
   const allowedUrl = "https://github.com/yulanventures/commonswarm-app/releases";
   const local = join(folder, localPathFor(manifest, upstreamPath));
   const contents = (url: string) => Buffer.from(`export const releaseUrl = ${JSON.stringify(url)};\n`);
-  const clean = contents(allowedUrl);
+  const clean = contents(placeholderUrl);
   const denied = contents(upstreamUrl);
   mkdirSync(dirname(local), { recursive: true });
   writeFileSync(local, clean);
@@ -198,23 +217,33 @@ test("Desktop overlay screens the raw source before it can rewrite a denied rele
   manifest.shimmed = {};
   manifest.wrapped = {};
   manifest.moduleShims = {};
-  manifest.brandRewrites = { [upstreamPath]: [{ from: upstreamUrl, to: allowedUrl }] };
+  manifest.brandRewrites = { [upstreamPath]: [{ from: "REPLACE_ME", to: "commonswarm-app" }] };
   writeFileSync(join(folder, "UPSTREAM_MIRROR.json"), JSON.stringify(manifest));
 
-  const overlay = desktopOverlay(folder);
-  const options = { bundle: true, write: false, format: "esm" as const, logLevel: "silent" as const, plugins: [overlay] };
-  assert.match((await build({ ...options, entryPoints: [local] })).outputFiles[0]!.text, /commonswarm-app/);
+  const cleanOverlay = desktopOverlay(folder);
+  const cleanOptions = { bundle: true, write: false, format: "esm" as const, logLevel: "silent" as const, plugins: [cleanOverlay] };
+  const builtClean = (await build({ ...cleanOptions, entryPoints: [local] })).outputFiles[0]!.text;
+  assert.match(builtClean, /commonswarm-app/);
+  assert.doesNotMatch(builtClean, /REPLACE_ME/);
+
+  // Now arm a brand rewrite that would hide the denied upstream URL if rewrites ran before source screening.
+  // Both plugin initialization (verifyMirror) and esbuild onLoad must reject raw source before rewriting.
   writeFileSync(local, denied);
-  await assert.rejects(build({ ...options, entryPoints: [local] }), /denied upstream service URL/);
-  writeFileSync(local, clean);
+  manifest.mirrored = { [upstreamPath]: gitBlobSha(denied) };
+  manifest.brandRewrites = { [upstreamPath]: [{ from: upstreamUrl, to: allowedUrl }] };
+  writeFileSync(join(folder, "UPSTREAM_MIRROR.json"), JSON.stringify(manifest));
+  assert.throws(() => desktopOverlay(folder), /denied upstream service URL/);
+  await assert.rejects(build({ ...cleanOptions, entryPoints: [local] }), /denied upstream service URL/);
 
   const deniedImport = ["@clerk", "electron"].join("/");
   await assert.rejects(build({
-    ...options,
+    ...cleanOptions,
     stdin: { contents: `import ${JSON.stringify(deniedImport)};`, resolveDir: folder },
     external: [deniedImport],
   }), /Denied Desktop dependency/);
 
+  writeFileSync(local, clean);
+  manifest.mirrored = { [upstreamPath]: gitBlobSha(clean) };
   const bucketD = "apps/desktop/src/preview/Manager.ts";
   const forbidden = join(folder, localPathFor(manifest, bucketD));
   mkdirSync(dirname(forbidden), { recursive: true });
@@ -225,7 +254,7 @@ test("Desktop overlay screens the raw source before it can rewrite a denied rele
 });
 
 test("Desktop default-session requests and startup configuration share the static destination deny policy", async (t) => {
-  const folder = mkdtempSync(join(tmpdir(), "cs-desktop-destinations-"));
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "cs-desktop-destinations-")));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const anon = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.fixture";
   const url = (...parts: string[]) => "https://" + parts.join(".");

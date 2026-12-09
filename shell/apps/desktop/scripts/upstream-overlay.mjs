@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, relative } from "node:path";
 import { applyBrandRewrites, compileBrandRewriteRules } from "../../../scripts/brand-rewrites.mjs";
@@ -13,9 +14,10 @@ const SHIPPING_MODULES = new Set([
 ]);
 
 export function desktopOverlay(shellRoot) {
-  const verification = verifyMirror(shellRoot);
+  const root = realpathSync(shellRoot);
+  const verification = verifyMirror(root);
   if (!verification.ok) throw new Error(`Desktop mirror verification failed:\n${verification.problems.join("\n")}`);
-  const manifest = loadMirrorManifest(shellRoot);
+  const manifest = loadMirrorManifest(root);
   const patternRules = compileBrandRewriteRules(manifest.brandRewriteRules, "stock");
 
   return {
@@ -25,8 +27,9 @@ export function desktopOverlay(shellRoot) {
         if (isDeniedDesktopImport(path)) return { errors: [{ text: "Denied Desktop dependency" }] };
       });
       plugin.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async ({ path }) => {
-        const file = relative(shellRoot, path).replaceAll("\\", "/");
-        const bytes = await readFile(path);
+        const canonicalPath = realpathSync(path);
+        const file = relative(root, canonicalPath).replaceAll("\\", "/");
+        const bytes = await readFile(canonicalPath);
         const source = bytes.toString("utf8");
         const violations = desktopSourceViolations(source);
         if (violations.length) return { errors: violations.map((text) => ({ text: `${file}: ${text}` })) };

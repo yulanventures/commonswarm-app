@@ -111,7 +111,7 @@ export class DesktopChannelWake {
     this.provisionRefreshIntervalMs = options?.provisionRefreshIntervalMs ?? DEFAULT_PROVISION_REFRESH_INTERVAL_MS;
     this.transientBaseBackoffMs = options?.transientBaseBackoffMs ?? DEFAULT_TRANSIENT_BASE_BACKOFF_MS;
     this.transientMaxBackoffMs = options?.transientMaxBackoffMs ?? DEFAULT_TRANSIENT_MAX_BACKOFF_MS;
-    this.timer = setInterval(() => this.refresh(false), options?.timerMs ?? DEFAULT_TIMER_MS);
+    this.timer = setInterval(() => this.refreshInBackground(false), options?.timerMs ?? DEFAULT_TIMER_MS);
     this.timer.unref();
   }
 
@@ -163,6 +163,10 @@ export class DesktopChannelWake {
       throw new Error("Channel wake access was removed.");
     }
     return job;
+  }
+
+  refreshInBackground(force = true): void {
+    void Promise.resolve().then(() => this.refresh(force)).catch(() => {});
   }
 
   async refresh(force = true): Promise<void> {

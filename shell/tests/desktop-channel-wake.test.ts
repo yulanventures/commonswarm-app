@@ -25,6 +25,27 @@ import { ChannelWakeMcp } from "../apps/desktop/src/channel-wake-mcp.ts";
 import type { ShellAccountManager } from "../packages/runtime/src/account-manager.ts";
 import type { ShellConnectionManager } from "../packages/runtime/src/connection-manager.ts";
 
+test("a failed channel wake timer refresh leaves the next tick runnable", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let attempts = 0;
+  const host = {
+    getOwnerAuthToken: () => {
+      if (++attempts === 1) throw new Error("Host status unavailable");
+      return null;
+    },
+    getWakeStateDir: () => null,
+    getStatus: () => ({}),
+  } as unknown as EmbeddedHostSupervisor;
+  const wake = new DesktopChannelWake(host, {} as ShellAccountManager, {} as ShellConnectionManager,
+    cloudTarget("https://api.commonswarm.com", "anonymous"), async () => false, { timerMs: 1000 });
+  t.after(() => wake.stop());
+  for (let tick = 1; tick <= 2; tick++) {
+    t.mock.timers.tick(1000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(attempts, tick);
+  }
+});
+
 test("packaged bridge wakes admitted seats across workspaces and restarts with the renderer closed", { timeout: 50_000 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cs-wake-")));
 

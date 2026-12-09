@@ -799,7 +799,7 @@ export class DesktopHost {
         owner => this.accounts.getAccounts().find(row => row.userId === owner)?.loginId);
     }
     this.unsubAccounts = this.accounts.onChange(() => {
-      this.channelWake?.refresh();
+      this.channelWake?.refreshInBackground();
       this.closeProviderSession();
       void this.fenceMcpGatewayOnContextChange().catch(() => {});
       this.onStateChanged?.(this.getAuthStateSnapshot());
@@ -809,7 +809,7 @@ export class DesktopHost {
     }
     if (this.embeddedHost && typeof this.embeddedHost.addStatusListener === "function") {
       this.unsubEmbeddedHostStatus = this.embeddedHost.addStatusListener((status) => {
-        this.channelWake?.refresh();
+        this.channelWake?.refreshInBackground();
         if (status?.state === "error") {
           this.debugLog.record({
             level: "error",

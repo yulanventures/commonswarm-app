@@ -247,7 +247,12 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         defaultId: 0,
         cancelId: 0,
       });
-      if (choice?.response === 1 && state === host.getUpdateState()) await host.downloadUpdate();
+      if (choice?.response === 1) {
+        const current = host.getUpdateState();
+        if (current.status === "available" && current.availableVersion === state.availableVersion) {
+          await host.downloadUpdate();
+        }
+      }
     } else if (check.status === "up_to_date" && state.status === "up-to-date") {
       await dialog?.({ type: "info", message: "CommonSwarm is up to date.", buttons: ["OK"] });
     } else if (check.status === "error") {

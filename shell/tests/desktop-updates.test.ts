@@ -406,7 +406,7 @@ test("Desktop host info reports the verified engine and release checks coalesce"
   ]);
 });
 
-test("macOS application menu wires CommonSwarm -> Check for Updates… to the stock update state and focuses the window", async (t) => {
+test("macOS and Linux application menus include Check for Updates…", () => {
   const darwinTemplate = buildDesktopApplicationMenuTemplate({
     platform: "darwin",
     onCheckForUpdates: () => {},
@@ -424,8 +424,9 @@ test("macOS application menu wires CommonSwarm -> Check for Updates… to the st
   });
   const helpSubmenu = linuxTemplate.find((item) => item.role === "help")?.submenu ?? [];
   assert.ok(helpSubmenu.some((item) => item.label === "Check for Updates…"));
+});
 
-  // End-to-end through startDesktopApplication
+test("the update menu honors Download after a poll confirms the displayed version", async (t) => {
   const userDataDir = mkdtempSync(join(tmpdir(), "cs-desktop-menu-main-"));
   t.after(() => rmSync(userDataDir, { recursive: true, force: true }));
 
@@ -433,6 +434,8 @@ test("macOS application menu wires CommonSwarm -> Check for Updates… to the st
   const sentEvents: Array<{ channel: string; data: unknown }> = [];
   let focusCalls = 0;
   let showCalls = 0;
+  const opened: string[] = [];
+  let releaseVersion = "0.3.6";
 
   const electron: ElectronAppRuntimeLike = {
     app: {
@@ -454,7 +457,7 @@ test("macOS application menu wires CommonSwarm -> Check for Updates… to the st
     platform: "darwin",
     arch: "arm64",
     ipcMain: { handle: () => {} },
-    shell: { openExternal: async () => {} },
+    shell: { openExternal: async url => { opened.push(url); } },
     dialog: {},
     safeStorage: createFakeSafeStorage(),
     session: {
@@ -486,17 +489,32 @@ test("macOS application menu wires CommonSwarm -> Check for Updates… to the st
     electron,
     config: { apiUrl: API_URL, anonKey: ANON_KEY, mcpOrigin: "https://mcp.commonswarm.com" },
     preloadPath: "/tmp/preload-entry.cjs",
-    updateFetchFn: async () => makeJsonResponse([]),
+    updateFetchFn: async () => makeJsonResponse([{ tag_name: `desktop-v${releaseVersion}`, assets: [] }]),
   });
   t.after(() => host.destroy());
 
   const checkItem = installedTemplate[0]?.submenu?.find((item) => item.label === "Check for Updates…");
   assert.ok(checkItem?.click, "Check for Updates… menu item must be clickable");
-  checkItem.click();
+  for (const polledVersion of ["0.3.6", "0.3.7"]) {
+    let prompt: string | undefined;
+    electron.dialog.showMessageBox = async ({ message }) => {
+      prompt = message;
+      releaseVersion = polledVersion;
+      await host.checkForUpdates();
+      return { response: 1 };
+    };
+    opened.length = 0;
+    checkItem.click();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(prompt, "CommonSwarm 0.3.6 is available.");
+    assert.equal(host.getUpdateState().availableVersion, polledVersion);
+    assert.deepEqual(opened, polledVersion === "0.3.6"
+      ? ["https://github.com/yulanventures/commonswarm-app/releases/tag/desktop-v0.3.6"]
+      : []);
+  }
 
-  assert.equal(showCalls, 1);
-  assert.equal(focusCalls, 1);
-  await host.checkForUpdates();
+  assert.equal(showCalls, 2);
+  assert.equal(focusCalls, 2);
   assert.ok(sentEvents.some((event) => event.channel === channel.UPDATE_STATE_CHANNEL &&
     (event.data as DesktopUpdateState).status === "checking"));
 });
