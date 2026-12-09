@@ -439,7 +439,7 @@ test("Slice 3 mirrored chat/markdown, PR, review guide, issue, and usage modules
   const { writeRichClipboard } = await import(
     "../apps/web/src/shipping-overlay/hooks/useCopyToClipboard.ts"
   );
-  const { markdownToSafeHast } = await import("../apps/web/src/chat/markdown-pipeline.ts");
+  const { markdownToSafeHast } = await import("../apps/web/src/upstream-shims/markdown/channel-content.ts");
 
   // 1. Mirrored textDirection, diffCount, usageFormat, usageLimitsCopy, and gt-react helpers.
   assert.equal(textDirection("Hello world"), "ltr");

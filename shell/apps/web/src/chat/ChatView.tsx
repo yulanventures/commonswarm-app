@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import type {
   ActiveFeedTarget,
   AgentSeatRecord,
@@ -38,7 +38,7 @@ import {
   type ChannelWaitingPaneData,
 } from "./ChannelContextPane.tsx";
 import { Composer, type ComposerExistingAttachment, type ComposerSendOptions } from "./Composer.tsx";
-import type { MarkdownContext, MessageMentions } from "./markdown-pipeline.ts";
+import type { MarkdownContext, MessageMentions } from "./Markdown.tsx";
 import type { MentionCandidate } from "./mention-query.ts";
 import type { LoadAttachmentBlob } from "./MessageAttachments.tsx";
 import type { ToggleReactionHandler } from "./MessageReactions.tsx";
@@ -170,51 +170,63 @@ export function ChatView(props: ChatViewProps) {
     };
   }, [activeFeed, channels, conversations]);
 
-  // A direct message carries no mentions: everyone in it is told already. So it gets no list of
-  // people, and with that no picker and no chips.
-  const mentionable = place !== null && place.kind !== "dm";
+  const activeChannel = useMemo(
+    () => activeFeed?.kind === "channel"
+      ? (channels.find((channel) => channel.channelId === activeFeed.channelId) ?? null)
+      : null,
+    [activeFeed, channels],
+  );
+  const activeChannelKey = activeChannel?.channelId.toLowerCase() ?? "";
+  const effectiveChannelId = activeChannel && !activeChannel.isGeneral ? activeChannel.channelId : null;
+  const privateChannelId = activeChannel?.isPrivate ? activeChannelKey : null;
+  const channelMembers = privateChannelId ? props.channelMembersByChannel?.[privateChannelId] : undefined;
+  const channelMembersLoaded = privateChannelId ? props.channelMembersLoaded?.[privateChannelId] : true;
+  const loadChannelAccess = props.onLoadChannelAccess;
+  useEffect(() => {
+    if (privateChannelId && !channelMembersLoaded && loadChannelAccess) {
+      void loadChannelAccess(privateChannelId).catch(() => {});
+    }
+  }, [loginId, workspaceId, privateChannelId, channelMembersLoaded, loadChannelAccess]);
+
   const people = useMemo<MessageMentions | null>(() => {
-    if (!mentionable) return null;
-    const mine = new Set(agents.filter((agent) => agent.ownerUserId === viewerUserId).map((agent) => agent.principalId));
+    if (!activeChannel) return null;
+    const allowed = new Set(channelMembers?.map((member) => `${member.kind}:${member.id.toLowerCase()}`));
+    // Filter before deriving labels so an invisible namesake cannot affect a visible target.
+    const visibleMembers = members.filter((member) =>
+      member.revokedAt === null && (!privateChannelId || allowed.has(`user:${member.userId.toLowerCase()}`)),
+    );
+    const visibleAgents = privateChannelId ? agents.filter((agent) => allowed.has(`agent:${agent.principalId.toLowerCase()}`)) : agents;
+    const mine = new Set(visibleAgents.filter((agent) => agent.ownerUserId === viewerUserId).map((agent) => agent.principalId));
     return {
-      targets: workspaceMentionTargets(members, agents),
+      targets: workspaceMentionTargets(visibleMembers, visibleAgents),
       isViewer: (entity) => (entity.kind === "person" ? entity.id === viewerUserId : mine.has(entity.id)),
     };
-  }, [mentionable, members, agents, viewerUserId]);
+  }, [activeChannel, privateChannelId, channelMembers, members, agents, viewerUserId]);
   const candidates = useMemo<readonly MentionCandidate[] | null>(
     () => people?.targets.map((target) => ({ id: target.entity.id, kind: target.entity.kind, name: target.label ?? target.name })) ?? null,
     [people],
   );
 
-  const activeChannel = useMemo(
-    () =>
-      activeFeed?.kind === "channel"
-        ? (channels.find((c) => c.channelId === activeFeed.channelId) ?? null)
-        : null,
-    [activeFeed, channels],
-  );
-  const effectiveChannelId = activeChannel && !activeChannel.isGeneral ? activeChannel.channelId : null;
-
   // Inside channel C, Brain links resolve `[channel C > workspace base]`. Outside C (DMs or #general),
-  // Brain links resolve Workspace base topics only — never another or private channel's topics.
+  // Brain links resolve Workspace base topics only, excluding another or private channel's topics.
   const context = useMemo<MarkdownContext>(
     () => ({
       brainTopics: brainLinkTopicNamesForContext(brainTopics, effectiveChannelId),
+      workspaceId: workspaceId ?? null,
       ...(people ? { people } : {}),
     }),
-    [brainTopics, effectiveChannelId, people],
+    [brainTopics, effectiveChannelId, people, workspaceId],
   );
 
   const handleOpenBrainLink = useCallback(
     (clickedTopic: string) => {
       const resolved = resolveBrainLinkTarget(clickedTopic, brainTopics, effectiveChannelId);
-      const target: BrainTopicOpenTarget = resolved
-        ? {
-            ...(resolved.fileId ? { fileId: resolved.fileId } : {}),
-            topic: resolved.topic,
-            channelId: resolved.channelId,
-          }
-        : { topic: clickedTopic, channelId: effectiveChannelId };
+      if (!resolved) return;
+      const target: BrainTopicOpenTarget = {
+        ...(resolved.fileId ? { fileId: resolved.fileId } : {}),
+        topic: resolved.topic,
+        channelId: resolved.channelId,
+      };
       if (activeChannel && props.onSelectChannelPaneTab) {
         onSelectThread(null);
         props.onSelectChannelPaneTab("brain");
@@ -356,8 +368,6 @@ export function ChatView(props: ChatViewProps) {
 
   if (!place) return <div data-slot="chat" className="flex min-h-0 flex-1" />;
 
-  const activeChannelKey = activeChannel?.channelId.toLowerCase() ?? "";
-
   return (
     <div
       data-slot="chat"
@@ -400,6 +410,7 @@ export function ChatView(props: ChatViewProps) {
           attachmentsEnabled={attachmentsEnabled}
           attachmentsDisabledReason={attachmentsDisabledReason}
           attachableFiles={attachableFiles}
+          brainTopics={context.brainTopics}
           channels={channels}
           onSend={send}
           {...(props.agentStatusFor ? { agentStatusFor: props.agentStatusFor } : {})}

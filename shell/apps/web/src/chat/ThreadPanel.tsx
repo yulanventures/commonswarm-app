@@ -17,7 +17,7 @@ import type { MentionCandidate } from "./mention-query.ts";
 import type { LoadAttachmentBlob } from "./MessageAttachments.tsx";
 import type { ToggleReactionHandler } from "./MessageReactions.tsx";
 import { MessageRow } from "./MessageRow.tsx";
-import type { MarkdownContext } from "./markdown-pipeline.ts";
+import type { MarkdownContext } from "./Markdown.tsx";
 import { FEED_MIN_WIDTH, THREAD_MAX_WIDTH, THREAD_MIN_WIDTH, THREAD_WIDTH_KEY, THREAD_WIDTH_STEP } from "./thread-width.ts";
 import { firstIncomingUnreadId, jumpPillKind } from "./timeline-model.ts";
 
@@ -295,6 +295,7 @@ export function ThreadPanel({
             ? { attachmentsDisabledReason }
             : {})}
         attachableFiles={isPrivateReply ? [] : attachableFiles}
+        brainTopics={context.brainTopics}
         channels={channels}
         {...(agentStatusFor ? { agentStatusFor } : {})}
         onSend={async (body, options) => {

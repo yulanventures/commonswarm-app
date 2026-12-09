@@ -3,6 +3,8 @@ import { workspaceViewContextKey } from "../../../../packages/runtime/src/index.
 import { bootstrapWebShell, type WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider, TooltipProvider } from "../kit/index.ts";
 import { useWorkspaceSession } from "./session.ts";
+import { useCompanyPaletteGroups as usePaletteGroups } from "./palette.ts";
+import { useCompanyPaletteRegistration } from "./palette-source.ts";
 import { AuthScreen, StageNotice } from "../shell/AuthScreen.tsx";
 import { CompanyWorkspace, useCompanyWorkspace } from "./workspace.tsx";
 import { prepareCompanyLocation as prepareLocation, takeCompanyCallback } from "./callback.ts";
@@ -80,6 +82,7 @@ function ConnectedWorkspace({ runtime, children, desktopNavigation, updateContro
   updateControl?: ReactNode;
 }) {
   const { state, signInProps, setAuthError } = useWorkspaceSession(runtime);
+  useCompanyPaletteRegistration(state?.activeAccount && !state.authRecoveryRequired ? runtime.controller : null);
   const key = workspaceViewContextKey(state?.activeAccount?.loginId, state?.activeWorkspaceId);
   const initialSelection = useRef<string | null>(null);
   const loginId = state?.activeAccount?.loginId;
@@ -390,3 +393,25 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
 
 export { CompanySettingsPage } from "./CompanySettings.tsx";
 export { CompanyConnectors } from "./CompanyConnectors.tsx";
+
+
+export type CompanyPaletteRoute = `/company/${CompanySurface}` | "/settings";
+
+export interface CompanyPaletteEntry {
+  readonly value: string;
+  readonly title: string;
+  readonly searchTerms: readonly string[];
+  readonly description?: string;
+  readonly icon: "BookOpen" | "Bot" | "CheckSquare" | "File" | "Hash" | "Lock" | "MessageSquare" | "Settings" | "User" | "Users";
+  readonly run: () => Promise<void>;
+}
+
+export interface CompanyPaletteGroup {
+  readonly value: string;
+  readonly label: string;
+  readonly items: readonly CompanyPaletteEntry[];
+}
+
+export function useCompanyPaletteGroups(navigate: (path: CompanyPaletteRoute) => Promise<void>): readonly CompanyPaletteGroup[] {
+  return usePaletteGroups(navigate);
+}

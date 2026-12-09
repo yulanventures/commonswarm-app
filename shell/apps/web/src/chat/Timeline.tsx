@@ -11,7 +11,7 @@ import { Button, TimelineSystemDivider, createUpwardScrollDetector } from "../ki
 import { MessageRow } from "./MessageRow.tsx";
 import type { LoadAttachmentBlob } from "./MessageAttachments.tsx";
 import type { ToggleReactionHandler } from "./MessageReactions.tsx";
-import type { MarkdownContext } from "./markdown-pipeline.ts";
+import type { MarkdownContext } from "./Markdown.tsx";
 import {
   buildTimeline,
   dayLabel,

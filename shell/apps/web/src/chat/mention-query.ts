@@ -1,3 +1,4 @@
+import { BRAIN_SLUG_SEPARATORS } from "../../../../packages/contracts/src/index.ts";
 import { foldMentionName } from "../../../../../src/protocol/mention-address.ts";
 
 /** Someone the picker can offer. `name` is what is written after the at sign. */
@@ -40,4 +41,21 @@ export function mentionMatches(people: readonly MentionCandidate[], query: strin
 export function applyMention(text: string, caret: number, start: number, name: string): { readonly text: string; readonly caret: number } {
   const inserted = `@${name} `;
   return { text: text.slice(0, start) + inserted + text.slice(caret), caret: start + inserted.length };
+}
+
+
+const brainSlugCharacter = new Set<string>(BRAIN_SLUG_SEPARATORS);
+
+export function brainQueryAt(text: string, caret: number): { readonly start: number; readonly query: string; readonly wiki: boolean } | null {
+  const before = text.slice(Math.max(0, caret - 66), caret);
+  const wikiStart = before.lastIndexOf("[[");
+  const hashStart = before.lastIndexOf("#");
+  const wiki = wikiStart > hashStart;
+  const start = wiki ? wikiStart : hashStart;
+  if (start < 0) return null;
+  const absoluteStart = caret - before.length + start;
+  if (absoluteStart > 0 && !/[\s([]/u.test(text[absoluteStart - 1]!)) return null;
+  const query = before.slice(start + (wiki ? 2 : 1));
+  if (query.length > 64 || [...query].some((character) => !/[a-z0-9]/i.test(character) && !brainSlugCharacter.has(character))) return null;
+  return { start: absoluteStart, query, wiki };
 }

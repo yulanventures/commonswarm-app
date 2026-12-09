@@ -1,19 +1,44 @@
 import { useNavigate } from "@tanstack/react-router";
-import { SettingsIcon } from "lucide-react";
-import { useCommandPaletteSettingsItems as useStockSettingsItems } from "~upstream/components/CommandPaletteSettingsItems";
-import { ITEM_ICON_CLASS, type CommandPaletteActionItem } from "~/components/CommandPalette.logic";
+import {
+  BookOpenIcon, BotIcon, CheckSquareIcon, FileIcon, HashIcon, LockIcon, MessageSquareIcon,
+  SettingsIcon, UserIcon, UsersIcon,
+} from "lucide-react";
+import { useCompanyPaletteGroups } from "#company";
 import { companySettings } from "../../company-routes/-settings";
+import { useCommandPaletteSettingsItems as useStockSettingsItems } from "~upstream/components/CommandPaletteSettingsItems";
+import {
+  ITEM_ICON_CLASS,
+  withCompanyGroups,
+  type CommandPaletteActionItem,
+} from "./CommandPalette.logic";
+
+const icons = {
+  BookOpen: BookOpenIcon, Bot: BotIcon, CheckSquare: CheckSquareIcon, File: FileIcon,
+  Hash: HashIcon, Lock: LockIcon, MessageSquare: MessageSquareIcon, Settings: SettingsIcon,
+  User: UserIcon, Users: UsersIcon,
+};
 
 export function useCommandPaletteSettingsItems(searching: boolean): ReadonlyArray<CommandPaletteActionItem> {
-  const rows = useStockSettingsItems(searching);
+  const stockRows = useStockSettingsItems(searching);
   const navigate = useNavigate();
-  if (!searching || window.location.protocol !== "app:" || window.location.host !== "commonswarm") return rows;
-  return [
-    ...companySettings.map(({ to, title, searchTerms }): CommandPaletteActionItem => ({
-      kind: "action", value: `setting:${to}`, title, searchTerms,
-      icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
-      run: async () => { await navigate({ to }); },
-    })),
-    ...rows,
-  ];
+  const groups = useCompanyPaletteGroups(async (to) => { await navigate({ to }); });
+  const app = typeof window !== "undefined" && window.location.protocol === "app:" && window.location.host === "commonswarm";
+  const settings = searching && app
+    ? [
+        ...companySettings.map(({ to, title, searchTerms }): CommandPaletteActionItem => ({
+          kind: "action", value: `setting:${to}`, title, searchTerms,
+          icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
+          run: async () => { await navigate({ to }); },
+        })),
+        ...stockRows,
+      ]
+    : stockRows;
+  return withCompanyGroups(settings, groups.map((group) => ({
+    value: group.value,
+    label: group.label,
+    items: group.items.map(({ icon, ...item }): CommandPaletteActionItem => {
+      const Icon = icons[icon];
+      return { ...item, kind: "action", icon: <Icon className={ITEM_ICON_CLASS} /> };
+    }),
+  })));
 }

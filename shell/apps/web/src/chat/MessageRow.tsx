@@ -15,7 +15,7 @@ import {
   MessageReactionBar,
   type ToggleReactionHandler,
 } from "./MessageReactions.tsx";
-import type { MarkdownContext, MessageMentions } from "./markdown-pipeline.ts";
+import type { MarkdownContext, MessageMentions } from "./Markdown.tsx";
 import { clockTime } from "./timeline-model.ts";
 
 export interface MessageRowProps {
@@ -80,6 +80,8 @@ function CopyText({ text }: { readonly text: string }) {
     </Tooltip>
   );
 }
+
+const EMPTY_MARKDOWN_CONTEXT: MarkdownContext = { brainTopics: [] };
 
 const defaultActorName = (actor: SignalReactionActor) => (actor.kind === "agent" ? "Agent" : "Member");
 
@@ -148,12 +150,15 @@ export const MessageRow = memo(function MessageRow({
 
   // Only the mentions the sender wrote are drawn. The ones the server added (the channel's lead,
   // the agents already in a thread) have no word in the body.
+  const visibleContext = context.workspaceId && context.workspaceId !== signal.workspaceId
+    ? EMPTY_MARKDOWN_CONTEXT
+    : context;
   const mentions = useMemo<MessageMentions | null>(() => {
-    const people = context.people;
+    const people = visibleContext.people;
     if (!people) return null;
     const targets = authoredMentionTargets(signal.mentions, people.targets);
     return targets.length > 0 ? { targets, isViewer: people.isViewer } : null;
-  }, [signal.mentions, context.people]);
+  }, [signal.mentions, visibleContext.people]);
   const lastReply = replies.at(-1);
   // The server's count can trail a reply just posted here; the loaded replies can trail the server.
   const replyCount = Math.max(signal.replyCount, replies.length);
@@ -243,7 +248,7 @@ export const MessageRow = memo(function MessageRow({
           </header>
         )}
 
-        <Markdown text={signal.body} context={context} mentions={mentions} onOpenTopic={onOpenTopic} className="w-full max-w-message-max" />
+        <Markdown text={signal.body} context={visibleContext} mentions={mentions} onOpenTopic={onOpenTopic} className="w-full max-w-message-max" />
 
         {signal.attachments && signal.attachments.length > 0 ? (
           <MessageAttachments attachments={signal.attachments} {...(onLoadAttachment ? { onLoadAttachment } : {})} />

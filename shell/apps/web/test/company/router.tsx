@@ -7,6 +7,8 @@ import * as Effect from "effect/Effect";
 import { prepareCompanyLocation } from "../../src/company/callback.ts";
 import { routeTree } from "~/routeTree.gen";
 import { AppSidebarLayout } from "~/components/AppSidebarLayout";
+import { CommandPalette } from "~/components/CommandPalette";
+import { dispatchCommandPalette } from "~/commandPaletteStore";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { usePromptStashStore } from "~/promptStashStore";
 import { useSearchQueryHistoryStore } from "~/searchQueryHistoryStore";
@@ -18,7 +20,7 @@ prepareCompanyLocation();
 routeTree.update({
   beforeLoad: () => ({ authGateState: { status: "authenticated" } }),
   component: () => (
-    <AppSidebarLayout showSidebar={false}><Outlet /></AppSidebarLayout>
+    <CommandPalette><AppSidebarLayout showSidebar={false}><Outlet /></AppSidebarLayout></CommandPalette>
   ),
 });
 const router = createRouter({ routeTree, history: createBrowserHistory() });
@@ -50,6 +52,7 @@ function inspectStockStores() {
 }
 
 Object.assign(window, {
+  openPalette: () => dispatchCommandPalette({ _tag: "SetOpen", open: true }),
   matchRoute: (path: string) => router.matchRoutes(path).at(-1)?.routeId,
   inspectStockStores,
   populateStockStores() {

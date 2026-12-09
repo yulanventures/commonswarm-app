@@ -668,7 +668,7 @@
 }
 
 /* The surface is the focus signal for the field inside it. */
-[data-slot="composer-host"]:has([data-slot="composer-input"]:focus-visible)::after {
+[data-slot="composer-host"]:has([data-slot="composer-input"] [contenteditable]:focus-visible)::after {
   border-color: var(--cs-color-accent-border);
 }
 
@@ -1114,22 +1114,10 @@
   background: var(--cs-color-ground);
 }
 
-[data-slot="lightbox-img"] {
-  display: block;
-  max-width: min(82vw, 980px);
-  max-height: 76vh;
-  width: auto;
-  height: auto;
-  object-fit: contain;
-  border-radius: var(--cs-radius-sm);
-}
-
 [data-slot="composer-input"] {
   width: 100%;
   min-height: 44px;
   max-height: 240px;
-  field-sizing: content;
-  resize: none;
   border: 0;
   background: transparent;
   padding: 12px 14px 6px;
@@ -1138,11 +1126,7 @@
   line-height: var(--cs-text-base--line-height);
 }
 
-[data-slot="composer-input"]::placeholder {
-  color: var(--cs-color-ink-muted);
-}
-
-[data-slot="composer-input"]:focus-visible {
+[data-slot="composer-input"] [contenteditable]:focus-visible {
   outline: none;
   box-shadow: none;
 }

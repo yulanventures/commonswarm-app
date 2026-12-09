@@ -1,72 +1,58 @@
-import type { Element, Root } from "hast";
-import { toJsxRuntime, type Components } from "hast-util-to-jsx-runtime";
-import { memo, useMemo, type ReactNode } from "react";
-import { Fragment, jsx, jsxs } from "react/jsx-runtime";
+import type { Element } from "hast";
+import type { Components } from "hast-util-to-jsx-runtime";
+import { Fragment, memo, useMemo, type ReactNode } from "react";
+import { createMarkdownRenderer, MarkdownCodeBlock, useRenderedAppearance } from "../upstream-shims/channel-stock.js";
 import {
   cn,
   extractFenceLanguage,
   MarkdownDetails,
   MarkdownTable,
-  MessageCopyButton,
   nodeToPlainText,
   splitMarkdownBlocks,
 } from "../kit/index.ts";
 import { EXTERNAL_LINK_REL, EXTERNAL_LINK_TARGET, handleExternalLinkClick } from "../shell/external-link.ts";
-import { markdownToSafeHast, type MarkdownContext, type MessageMentions } from "./markdown-pipeline.ts";
+import { sanitizeChannelContent, type MarkdownContext, type MessageMentions } from "../upstream-shims/markdown/channel-content.ts";
+import { boundChannelMarkdown, isChannelMarkdownParseable } from "../upstream-shims/markdown/wordsHast.ts";
 
-/** Parsed blocks are immutable, so identical text under the same context is parsed once. */
-const parsed = new Map<string, Root>();
-const PARSED_LIMIT = 800;
-
-function parseBlock(block: string, context: MarkdownContext, contextKey: string, mentions: MessageMentions | null): Root {
-  const key = `${contextKey}\u0000${block}`;
-  const hit = parsed.get(key);
-  if (hit) return hit;
-  const tree = markdownToSafeHast(block, context, mentions);
-  if (parsed.size >= PARSED_LIMIT) parsed.delete(parsed.keys().next().value!);
-  parsed.set(key, tree);
-  return tree;
-}
+export type { MarkdownContext, MessageMentions } from "../upstream-shims/markdown/channel-content.ts";
 
 function CodeBlock({ node, children }: { readonly node?: Element; readonly children?: ReactNode }) {
   const code = node?.children.find((child): child is Element => child.type === "element" && child.tagName === "code");
   const className = Array.isArray(code?.properties.className) ? code.properties.className.map(String).join(" ") : undefined;
   const language = extractFenceLanguage(className) || "text";
-  const plainCode = nodeToPlainText(children).replace(/\n$/, "");
+  const theme = useRenderedAppearance();
   return (
-    <div className="chat-markdown-codeblock" data-slot="code-block">
-      <div className="chat-markdown-codeblock-header">
-        <span>{language}</span>
-        <MessageCopyButton text={plainCode} label="Copy code" size="icon-xs" variant="ghost" />
-      </div>
+    <MarkdownCodeBlock
+      code={nodeToPlainText(children)}
+      language={language}
+      fenceTitle={null}
+      theme={theme}
+      isStreaming={false}
+    >
       <pre>{children}</pre>
-    </div>
+    </MarkdownCodeBlock>
+  );
+}
+
+function ExternalLink({ href, image, children }: { href?: string | undefined; image?: boolean; children?: ReactNode }) {
+  return (
+    <a
+      href={href}
+      target={EXTERNAL_LINK_TARGET}
+      rel={EXTERNAL_LINK_REL}
+      data-slot={image ? "image-link" : undefined}
+      onClick={(event) => handleExternalLinkClick(event, href)}
+    >
+      {children}
+    </a>
   );
 }
 
 function buildComponents(onOpenTopic: (topic: string) => void): Partial<Components> {
   const components = {
-    a: ({ href, children }: { href?: string; children?: ReactNode }) => (
-      <a
-        href={href}
-        target={EXTERNAL_LINK_TARGET}
-        rel={EXTERNAL_LINK_REL}
-        onClick={(event) => handleExternalLinkClick(event, href)}
-      >
-        {children}
-      </a>
-    ),
-    // The CSP allows no remote images, so an image is shown as the link it is.
-    img: ({ src, alt }: { src?: string; alt?: string }) => (
-      <a
-        href={src}
-        target={EXTERNAL_LINK_TARGET}
-        rel={EXTERNAL_LINK_REL}
-        data-slot="image-link"
-        onClick={(event) => handleExternalLinkClick(event, src)}
-      >
-        {alt && alt.trim() ? alt : "Image"}
-      </a>
+    a: ExternalLink,
+    "cs-image-link": ({ node, children }: { node?: Element; children?: ReactNode }) => (
+      <ExternalLink href={String(node?.properties.dataHref ?? "")} image>{children}</ExternalLink>
     ),
     pre: CodeBlock,
     table: MarkdownTable,
@@ -93,47 +79,45 @@ function buildComponents(onOpenTopic: (topic: string) => void): Partial<Componen
       </button>
     ),
   };
-  return components as unknown as Partial<Components>;
+  return components as Partial<Components>;
 }
-
-const Block = memo(function Block({ tree, components }: { readonly tree: Root; readonly components: Partial<Components> }) {
-  return toJsxRuntime(tree, { Fragment, jsx, jsxs, components, passNode: true, ignoreInvalidStyle: true });
-});
 
 export interface MarkdownProps {
   readonly text: string;
   readonly context: MarkdownContext;
-  /** Who this message is known to mention. Without it, no word in the body is marked as a mention. */
   readonly mentions?: MessageMentions | null;
   readonly onOpenTopic: (topic: string) => void;
   readonly className?: string;
 }
 
-/**
- * A message body. The text is split into blocks (upstream's splitter) so a long message, or one
- * that grows, re-renders only the blocks that changed.
- */
+/** Shared content uses stock block rendering with a restricted component and parser set. */
 export const Markdown = memo(function Markdown({ text, context, mentions = null, onOpenTopic, className }: MarkdownProps) {
-  const components = useMemo(() => buildComponents(onOpenTopic), [onOpenTopic]);
-  // A parsed block is reused only for the same topics and the same mentions drawn the same way.
-  const contextKey = useMemo(
-    () =>
-      [
-        context.brainTopics.join("\u0001"),
-        (mentions?.targets ?? [])
-          .map((target) => `${target.entity.kind}:${target.entity.id}:${target.label ?? target.name}:${mentions!.isViewer(target.entity) ? 1 : 0}`)
-          .join("\u0001"),
-      ].join("\u0002"),
-    [context, mentions],
-  );
-  const blocks = useMemo(() => splitMarkdownBlocks(text) ?? [text], [text]);
+  const renderer = useMemo(() => createMarkdownRenderer({
+    markdown: {
+      math: false,
+      breaks: true,
+      escapeHtml: true,
+      insights: false,
+      extensions: { channel: { sanitize: (tree) => sanitizeChannelContent(tree, context, mentions) } },
+    },
+    components: buildComponents(onOpenTopic),
+    // The channel parser has already validated URLs and removed resource attributes.
+    urlTransform: (url) => url,
+  }), [context, mentions, onOpenTopic]);
+  const blocks = useMemo(() => {
+    const source = boundChannelMarkdown(text);
+    const split = isChannelMarkdownParseable(source) ? splitMarkdownBlocks(source) : null;
+    return split && split.length <= 64 ? split : [source];
+  }, [text]);
+  const deadline = performance.now() + 100;
   return (
     <div className={cn("chat-markdown", className)} data-slot="message-body">
-      {blocks.map((block, index) => (
-        // Blocks only ever append or change at the end, so position is a stable identity.
-        // oxlint-disable-next-line react/no-array-index-key
-        <Block key={index} tree={parseBlock(block, context, contextKey, mentions)} components={components} />
-      ))}
+      {blocks.map((block, index) => {
+        if (performance.now() > deadline) return <Fragment key={index}>{block}</Fragment>;
+        const entry = renderer.parse(block);
+        renderer.remember(block, entry);
+        return <Fragment key={index}>{renderer.element(entry)}</Fragment>;
+      })}
     </div>
   );
 });

@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import type { Element, ElementContent, Root } from "hast";
 import type { SignalRecord } from "../packages/contracts/src/index.ts";
-import { markdownToSafeHast } from "../apps/web/src/chat/markdown-pipeline.ts";
+import { markdownToSafeHast, sanitizeChannelContent } from "../apps/web/src/upstream-shims/markdown/channel-content.ts";
 import {
   EXTERNAL_LINK_REL,
   EXTERNAL_LINK_TARGET,
@@ -84,7 +84,60 @@ test("message markdown: only absolute http(s) and mailto links survive; the rest
   for (const label of ["callback", "protocol-relative", "fragment", "relative", "empty", "pic"]) {
     assert.ok(text(tree).includes(label), `${label} text kept`);
   }
-  assert.deepEqual(find(tree, "img").map((i) => i.properties.src), ["https://example.com/p.png"]);
+  assert.equal(find(tree, "img").length, 0);
+  assert.deepEqual(find(tree, "cs-image-link").map((image) => image.properties.dataHref), ["https://example.com/p.png"]);
+});
+
+test("message markdown: normalizes uppercase allowed schemes, rejects invisible/control chars, and avoids URL.parse", () => {
+  const origUrlParse = (URL as unknown as { parse?: unknown }).parse;
+  (URL as unknown as { parse?: unknown }).parse = undefined;
+  try {
+    const tree = markdownToSafeHast(
+      [
+        "[upper-https](HTTPS://example.com/UpperPath)",
+        "[upper-mail](MAILTO:Upper@example.com)",
+        "[upper-js](JAVASCRIPT:alert(1))",
+        "![upper-img](HTTPS://example.com/u.png)",
+        "[zwsp](https://e\u200Bvil.test/x)",
+        "https://e\u200Bvil.test/autolink",
+        "[zwsp-enc](https://e%E2%80%8Bvil.test/z)",
+        "[rtl](https://example.com/\u202Efoo)",
+      ].join("\n\n"),
+      context,
+    );
+    assert.deepEqual(
+      find(tree, "a").map((a) => a.properties.href),
+      ["https://example.com/UpperPath", "mailto:Upper@example.com"],
+    );
+    assert.deepEqual(
+      find(tree, "cs-image-link").map((image) => image.properties.dataHref),
+      ["https://example.com/u.png"],
+    );
+    for (const label of ["upper-js", "zwsp", "zwsp-enc", "rtl"]) {
+      assert.ok(text(tree).includes(label), `${label} text kept when link dropped`);
+    }
+
+    // Raw HAST input with unencoded invisible format characters must also be rejected before URL parsing.
+    const rawTree = sanitizeChannelContent(
+      {
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "a",
+            properties: { href: "https://e\u200Bvil.test/raw" },
+            children: [{ type: "text", value: "raw-zwsp" }],
+          },
+        ],
+      },
+      context,
+      null,
+    );
+    assert.deepEqual(find(rawTree, "a"), []);
+    assert.ok(text(rawTree).includes("raw-zwsp"));
+  } finally {
+    (URL as unknown as { parse?: unknown }).parse = origUrlParse;
+  }
 });
 
 test("message markdown: a single line break is a line break, inside paragraphs and list items", () => {

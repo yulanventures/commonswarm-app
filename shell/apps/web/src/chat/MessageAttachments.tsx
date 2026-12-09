@@ -1,5 +1,6 @@
 import { DownloadIcon, FileIcon, ImageIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { AttachmentImage } from "../upstream-shims/channel-stock.js";
 import {
   FILE_CONTENT_WARNING,
   canPreviewChatAttachment,
@@ -21,11 +22,16 @@ export type LoadAttachmentBlob = (
   signal?: AbortSignal,
 ) => Promise<AttachmentMediaResult>;
 
-interface LoadedImageEntry {
-  readonly id: string;
-  readonly name: string;
-  readonly src: string;
-  readonly onDownload: () => void;
+async function downloadAttachment(attachment: SignalAttachmentRecord, load: LoadAttachmentBlob): Promise<void> {
+  const desktop = startDesktopAttachmentDownload({
+    fileId: attachment.fileId, versionN: attachment.versionN, filename: attachment.name,
+  });
+  if (desktop) {
+    await desktop;
+    return;
+  }
+  const media = await load({ ...attachment, purpose: "download", forceFresh: true });
+  triggerAttachmentDownload(media, attachment.name);
 }
 
 function ImageAttachmentTile({
@@ -36,7 +42,7 @@ function ImageAttachmentTile({
 }: {
   readonly attachment: SignalAttachmentRecord;
   readonly onLoadAttachment?: LoadAttachmentBlob;
-  readonly onReadyChange: (id: string, entry: LoadedImageEntry | null) => void;
+  readonly onReadyChange: (id: string, entry: LightboxImageItem | null) => void;
   readonly onExpand: (id: string) => void;
 }) {
   const id = `${attachment.fileId}:${attachment.versionN}`;
@@ -82,36 +88,15 @@ function ImageAttachmentTile({
           throw new Error("No preview media returned.");
         }
         revokePreview = resolved.revoke;
-        const onDownload = () => {
-          const desktop = startDesktopAttachmentDownload({
-            fileId: attachment.fileId, versionN: attachment.versionN, filename: attachment.name,
-          });
-          if (desktop) {
-            void desktop.catch(() => {});
-            return;
-          }
-          if (media.blob) {
-            triggerAttachmentDownload(media, attachment.name);
-            return;
-          }
-          const dl = loaderRef.current;
-          if (!dl) {
-            triggerAttachmentDownload(media, attachment.name);
-            return;
-          }
-          void dl({
-            fileId: attachment.fileId,
-            versionN: attachment.versionN,
-            name: attachment.name,
-            contentType: attachment.contentType,
-            sizeBytes: attachment.sizeBytes,
-            purpose: "download",
-            forceFresh: true,
-          })
-            .then((fresh) => triggerAttachmentDownload(fresh, attachment.name))
-            .catch(() => triggerAttachmentDownload(media, attachment.name));
-        };
-        readyChangeRef.current(id, { id, name: attachment.name, src: resolved.src, onDownload });
+        readyChangeRef.current(id, {
+          id,
+          name: attachment.name,
+          src: resolved.src,
+          onDownload: () => {
+            const current = loaderRef.current;
+            if (current && !controller.signal.aborted) void downloadAttachment(attachment, current).catch(() => {});
+          },
+        });
         setState({ status: "ready", url: resolved.src });
       })
       .catch(() => {
@@ -138,7 +123,8 @@ function ImageAttachmentTile({
         aria-label={`Preview ${attachment.name}`}
         onClick={() => onExpand(id)}
       >
-        <img
+        <AttachmentImage
+          name="Image"
           data-slot="message-image"
           src={state.url}
           alt={attachment.name}
@@ -184,15 +170,7 @@ function FileAttachmentCard({
     setBusy(true);
     setFailed(false);
     try {
-      const desktop = startDesktopAttachmentDownload({
-        fileId: attachment.fileId, versionN: attachment.versionN, filename: attachment.name,
-      });
-      if (desktop) {
-        await desktop;
-        return;
-      }
-      const media = await onLoadAttachment({ ...attachment, purpose: "download", forceFresh: true });
-      triggerAttachmentDownload(media, attachment.name);
+      await downloadAttachment(attachment, onLoadAttachment);
     } catch {
       setFailed(true);
     } finally {
@@ -229,7 +207,7 @@ export function MessageAttachments({
   readonly attachments: readonly SignalAttachmentRecord[];
   readonly onLoadAttachment?: LoadAttachmentBlob;
 }) {
-  const readyRef = useRef<Map<string, LoadedImageEntry>>(new Map());
+  const readyRef = useRef<Map<string, LightboxImageItem>>(new Map());
   const [lightbox, setLightbox] = useState<{ readonly images: readonly LightboxImageItem[]; readonly index: number } | null>(null);
 
   const images = useMemo(
@@ -243,7 +221,7 @@ export function MessageAttachments({
 
   if (attachments.length === 0) return null;
 
-  const handleReadyChange = (id: string, entry: LoadedImageEntry | null) => {
+  const handleReadyChange = (id: string, entry: LightboxImageItem | null) => {
     if (entry) readyRef.current.set(id, entry);
     else readyRef.current.delete(id);
   };
@@ -286,7 +264,7 @@ export function MessageAttachments({
           ))}
         </div>
       ) : null}
-      {lightbox ? (
+      {lightbox && lightbox.images.every((item) => images.some((image) => `${image.fileId}:${image.versionN}` === item.id)) ? (
         <ImageLightbox
           images={lightbox.images}
           initialIndex={lightbox.index}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { markdownToSafeHast } from "../apps/web/src/chat/markdown-pipeline.ts";
+import { markdownToSafeHast } from "../apps/web/src/upstream-shims/markdown/channel-content.ts";
 import { CloudTransportAdapter, CloudTransportError } from "../packages/cloud-transport/src/index.ts";
 import {
   BRAIN_SLUG_SEPARATORS,
@@ -444,7 +444,7 @@ test("Scope provenance parsing, filtering, and channel-view inheritance/isolatio
   assert.deepEqual(filterWorkspaceFilesByScope(files, { kind: "channel", channelId: OPEN_CHANNEL_ID }).map((f) => f.fileId), ["f-open"]);
   assert.deepEqual(filterWorkspaceFiles(files, "#launch-plan").map((f) => f.fileId), ["f-open"]);
 
-  // Channel view inside #launch-plan shows channel files first, then inherited workspace base — never #exec-private.
+  // Channel view inside #launch-plan shows channel files first, then inherited workspace base, excluding #exec-private.
   assert.deepEqual(filesForChannelView(files, OPEN_CHANNEL_ID, "all").map((f) => f.fileId), ["f-open", "f-ws"]);
   assert.deepEqual(filesForChannelView(files, OPEN_CHANNEL_ID, "channel").map((f) => f.fileId), ["f-open"]);
   assert.deepEqual(filesForChannelView(files, OPEN_CHANNEL_ID, "workspace").map((f) => f.fileId), ["f-ws"]);

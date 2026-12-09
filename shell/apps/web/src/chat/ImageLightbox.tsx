@@ -1,5 +1,7 @@
 import { ChevronLeftIcon, ChevronRightIcon, DownloadIcon, XIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
+import { FILE_CONTENT_WARNING } from "../../../../packages/contracts/src/index.ts";
+import { FileSurfaceAction, ZoomableImage, type ZoomableImageHandle } from "../upstream-shims/channel-stock.js";
 import { Button, Dialog, DialogPopup, DialogTitle } from "../kit/index.ts";
 
 export interface LightboxImageItem {
@@ -15,82 +17,62 @@ export interface ImageLightboxProps {
   readonly onClose: () => void;
 }
 
-/**
- * Full-size image preview modal modeled on upstream ExpandedImageDialog.
- * Supports keyboard Left/Right navigation, Escape to close, and optional safe download.
- */
+/** Scoped gallery for raster sources already admitted by the attachment loader. */
 export function ImageLightbox({ images, initialIndex, onClose }: ImageLightboxProps) {
-  const [index, setIndex] = useState(() => Math.max(0, Math.min(initialIndex, images.length - 1)));
+  const [index, setIndex] = useState(initialIndex);
+  const [unavailable, setUnavailable] = useState<string | null>(null);
+  const zoom = useRef<ZoomableImageHandle>(null);
   const current = images[index] ?? images[0];
-
-  useEffect(() => {
-    if (images.length <= 1) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        setIndex((i) => (i - 1 + images.length) % images.length);
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        setIndex((i) => (i + 1) % images.length);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [images.length]);
-
   if (!current) return null;
 
+  const move = (step: number) => setIndex((index) => (index + step + images.length) % images.length);
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DialogPopup variant="media" bottomStickOnMobile={false} data-lightbox="" showCloseButton={false}>
-        <DialogTitle className="sr-only">{current.name}</DialogTitle>
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogPopup
+        variant="media"
+        bottomStickOnMobile={false}
+        data-lightbox=""
+        showCloseButton={false}
+        className="[--media-width:78vw] [--media-height:76vh]"
+        onKeyDown={(event) => {
+          if (event.defaultPrevented || images.length < 2 || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+          event.preventDefault();
+          if (!zoom.current?.pan(event.key)) move(event.key === "ArrowLeft" ? -1 : 1);
+        }}
+      >
+        <DialogTitle className="sr-only">Image preview</DialogTitle>
         <div data-slot="lightbox-stage">
           <div data-slot="lightbox-top">
-            <span data-slot="lightbox-caption">
-              {current.name}
-              {images.length > 1 ? ` (${index + 1}/${images.length})` : ""}
+            <span data-slot="lightbox-caption" aria-live="polite">
+              {current.name}{images.length > 1 ? ` (${index + 1}/${images.length})` : ""}
             </span>
             <div data-slot="lightbox-actions">
               {current.onDownload ? (
-                <Button tone="secondary" size="xs" iconOnly aria-label={`Download ${current.name}`} onClick={current.onDownload}>
-                  <DownloadIcon />
-                </Button>
+                <span title={FILE_CONTENT_WARNING}>
+                  <FileSurfaceAction label={`Download ${current.name}`} onPress={current.onDownload}>
+                    <DownloadIcon />
+                  </FileSurfaceAction>
+                </span>
               ) : null}
-              <Button tone="secondary" size="xs" iconOnly aria-label="Close preview" onClick={onClose}>
-                <XIcon />
-              </Button>
+              <FileSurfaceAction label="Close preview" onPress={onClose}><XIcon /></FileSurfaceAction>
             </div>
           </div>
-
           <div data-slot="lightbox-media">
-            {images.length > 1 ? (
-              <Button
-                tone="secondary"
-                size="sm"
-                iconOnly
-                aria-label="Previous image"
-                onClick={() => setIndex((i) => (i - 1 + images.length) % images.length)}
-              >
+            {images.length > 1 && (
+              <Button tone="secondary" size="sm" iconOnly aria-label="Previous image" onClick={() => move(-1)}>
                 <ChevronLeftIcon />
               </Button>
-            ) : null}
-            <img data-slot="lightbox-img" src={current.src} alt={current.name} referrerPolicy="no-referrer" />
-            {images.length > 1 ? (
-              <Button
-                tone="secondary"
-                size="sm"
-                iconOnly
-                aria-label="Next image"
-                onClick={() => setIndex((i) => (i + 1) % images.length)}
-              >
+            )}
+            {unavailable === current.src ? (
+              <p role="status">Image unavailable</p>
+            ) : (
+              <ZoomableImage key={current.src} ref={zoom} src={current.src} name="Image" onError={() => setUnavailable(current.src)} />
+            )}
+            {images.length > 1 && (
+              <Button tone="secondary" size="sm" iconOnly aria-label="Next image" onClick={() => move(1)}>
                 <ChevronRightIcon />
               </Button>
-            ) : null}
+            )}
           </div>
         </div>
       </DialogPopup>
