@@ -3,11 +3,14 @@ import { isAbsolute, relative } from "node:path";
 import { stockCommand, stockProjectProviderOverrides, stockProviderOverride, stockScheduleTarget, stockScheduleWrite } from "./stock-commands.js";
 import { detectImageMimeFromMagicBytes } from "../bridge/framing.js";
 import { connectStockEngine, requestStockEngine } from "./stock-engine-transport.js";
+import {
+  invalidateStockEngineLease, isStockEngineEnvironmentId, stockEngineLeaseSignal, type StockEngineLease,
+} from "./stock-engine-lease.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   cleanStockValue, sameStockBinding, scopedHistoryItems, scopedProjection, scopedRpcInput, scopedShell, scopedStreamItem,
-  stockDisposition, stockHttpRequest, stockRecord, validRendererHeaders,
-  STOCK_ID, STOCK_MAX_FRAME, STOCK_RESOURCE_PREFIX, STOCK_UPLOAD_PREFIX, type StockBinding, type StockRecord,
+  stockDisposition, stockHttpRequest, stockRecord, stockThreadPath, validRendererHeaders,
+  STOCK_ID, STOCK_MAX_FRAME, STOCK_RESOURCE_PREFIX, STOCK_THREAD_ID, STOCK_UPLOAD_PREFIX, type StockBinding, type StockRecord,
 } from "./stock-scope.js";
 export interface StockAccountContext {
   readonly userId: string;
@@ -33,6 +36,7 @@ export interface StockKeybinding {
 }
 
 const MAX_ACTIVE = 16;
+const MAX_PENDING_ACKS = 16;
 const MAX_RESOURCES = 64;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const UPLOAD_TYPE = /^(?:image\/(?:png|jpeg|gif|webp)|text\/(?:plain|csv|markdown)|application\/(?:pdf|json|octet-stream|zip))$/;
@@ -43,13 +47,7 @@ const ATTACHMENT_ID = /^([a-z0-9_]+(?:-[a-z0-9_]+)*)-[0-9a-f]{8}(?:-[0-9a-f]{4})
 const RESOURCE_PATH = /^\/api\/assets\/[A-Za-z0-9_.-]{1,4096}\/[A-Za-z0-9_.%-]{1,768}$/;
 const INLINE_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|audio\/(?:mpeg|ogg|wav|mp4)|video\/(?:mp4|webm)|application\/pdf)$/;
 
-export interface StockEngineLease {
-  readonly generation: number;
-  readonly port: number;
-  readonly token: string;
-  readonly expiresAt: number;
-  readonly readinessSecret: string;
-}
+export type { StockEngineLease } from "./stock-engine-lease.js";
 
 export interface StockWindow {
   readonly mainFrame: StockFrame;
@@ -113,6 +111,21 @@ interface Registration {
   readonly sockets: Map<string, ActiveSocket>;
 }
 
+function verifyEngineEnvironment(r: Registration, environment: StockRecord | null): void {
+  const expected = r.scope.engineId === "local" ? r.lease.engineEnvironmentId : r.scope.engineId;
+  if (typeof expected !== "string" || !expected || environment?.environmentId !== expected) {
+    invalidateStockEngineLease(r.lease);
+    return reject();
+  }
+}
+
+function attachmentThreadSegment(threadId: string): string {
+  if (!threadId.includes(":")) return threadId;
+  // The engine normalizes and truncates the namespace of persisted chat attachments.
+  return threadId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "").slice(0, 80).replace(/[-_]+$/g, "");
+}
+
 interface Upload {
   readonly registration: Registration;
   readonly path: string;
@@ -124,11 +137,29 @@ interface Upload {
   uploaded: boolean;
 }
 
+type RpcWireId = string | number;
+
 interface RpcRequest {
+  readonly wireId: RpcWireId;
   readonly method: string;
   readonly payload?: StockRecord;
-  ackPending: boolean;
+  pendingAcks: number;
   sequence: number;
+}
+
+function parseRpcWireId(raw: unknown): {
+  readonly key: string;
+  readonly numeric: bigint;
+  readonly wire: RpcWireId;
+} | null {
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0 || Object.is(raw, -0)) return null;
+    return { key: `n:${raw}`, numeric: BigInt(raw), wire: raw };
+  }
+  if (typeof raw === "string" && /^\d{1,20}$/.test(raw)) {
+    return { key: `s:${raw}`, numeric: BigInt(raw), wire: raw };
+  }
+  return null;
 }
 
 interface ActiveSocket {
@@ -222,7 +253,8 @@ export class StockEngineBridge {
     const input = stockRecord(raw);
     if (!context?.workspaceId || !input || Object.keys(input).length !== 2) return reject();
     const seat = safeId(input.seatId);
-    const thread = safeId(input.threadId);
+    const thread = input.threadId;
+    if (typeof thread !== "string" || !STOCK_THREAD_ID.test(thread)) return reject();
     const frameOrigin = origin(frame.url);
     const previous = this.registration;
     this.admitting?.stop.abort();
@@ -239,11 +271,14 @@ export class StockEngineBridge {
           scope.ownerId !== context.userId || !admissionCurrent()) return reject();
       const existingLease = this.options.getLease();
       const lease = existingLease ?? await this.options.acquireLease?.();
-      if (!lease || !admissionCurrent() || this.options.getLease() !== lease || lease.expiresAt <= this.now()) return reject();
+      if (!lease || !admissionCurrent() || this.options.getLease() !== lease || lease.expiresAt <= this.now() ||
+          (scope.engineId === "local" && !isStockEngineEnvironmentId(lease.engineEnvironmentId))) return reject();
+      const leaseSignal = stockEngineLeaseSignal(lease);
+      if (leaseSignal.aborted) return reject();
       if (!existingLease) {
         const confirmed = await this.options.resolveBinding(context, thread, signal);
         if (!confirmed || !sameStockBinding(scope, confirmed) || !admissionCurrent() ||
-            this.options.getLease() !== lease || lease.expiresAt <= this.now()) return reject();
+            this.options.getLease() !== lease || lease.expiresAt <= this.now() || leaseSignal.aborted) return reject();
       }
       if (previous?.admitted && this.current(previous) && previous.frame === frame &&
           sameStockBinding(previous.scope, scope)) return this.publicRegistration(previous);
@@ -260,6 +295,7 @@ export class StockEngineBridge {
         secretValues: new Set([lease.token, lease.readinessSecret]), admitted: false, keybindings: [], pending: new Map(), sockets: new Map(),
       };
       this.registration = registration;
+      leaseSignal.addEventListener("abort", () => this.clear(true), { once: true, signal: registration.stop.signal });
       if (this.options.watchBinding) {
         const revoked = () => { if (this.registration === registration) this.clear(); };
         try {
@@ -292,7 +328,7 @@ export class StockEngineBridge {
     return this.registration === r && r.generation === this.generation && !r.stop.signal.aborted && r.context.isCurrent() &&
       context?.loginId === r.context.loginId && context.workspaceId === r.context.workspaceId &&
       context.viewGeneration === r.context.viewGeneration && this.options.getLease() === r.lease &&
-      r.lease.expiresAt > this.now() && this.options.getWindow() === r.window &&
+      !stockEngineLeaseSignal(r.lease).aborted && r.lease.expiresAt > this.now() && this.options.getWindow() === r.window &&
       r.window.mainFrame === r.frame && origin(r.frame.url) === r.origin;
   }
 
@@ -459,7 +495,11 @@ export class StockEngineBridge {
           sessionMethod: "bearer-access-token",
         };
       } else if (request.route === "GET /.well-known/t3/environment") {
-        if (body.environmentId !== r.scope.engineId || body.orchestrationProtocolVersion !== 2) return reject();
+        verifyEngineEnvironment(r, body);
+        if (body.orchestrationProtocolVersion !== 2) {
+          invalidateStockEngineLease(r.lease);
+          return reject();
+        }
         const platform = stockRecord(body.platform);
         data = {
           environmentId: r.environmentId, label: this.options.label ?? "Local", serverVersion: clean(body.serverVersion),
@@ -480,6 +520,7 @@ export class StockEngineBridge {
           hasMoreHistory: body.hasMoreHistory === true, latestLocalTurnOrdinal: null };
       }
       await this.authorize(r, task.signal);
+      task.signal.throwIfAborted();
       if (!data) return reject();
       this.recordAttachments(r, data);
       return { status: 200, headers: [["content-type", "application/json"]], body: JSON.stringify(data) };
@@ -503,6 +544,7 @@ export class StockEngineBridge {
 
   private recordAttachments(r: Registration, data: unknown) {
     // Extract only typed attachment rows from already-filtered owned messages.
+    const threadSegment = attachmentThreadSegment(r.scope.threadId);
     const walk = (node: unknown, depth: number) => {
       if (depth > 20 || r.attachments.size >= 256) return;
       if (Array.isArray(node)) {
@@ -517,7 +559,7 @@ export class StockEngineBridge {
           if (r.attachments.size >= 256) break;
           if ((attachment?.type === "image" || attachment?.type === "file") &&
               typeof attachment.id === "string" && attachment.id.length <= 128 &&
-              (ATTACHMENT_ID.exec(attachment.id)?.[1] === r.scope.threadId ||
+              (ATTACHMENT_ID.exec(attachment.id)?.[1] === threadSegment ||
                 (STOCK_ID.test(attachment.id) && attachment.id.startsWith("upload-")))) r.attachments.add(attachment.id);
         }
       }
@@ -585,11 +627,13 @@ export class StockEngineBridge {
       if (frame._tag === "Ping") {
         socket.network.send('{"_tag":"Ping"}');
       } else if (frame._tag === "Request") {
-        const requestId = safeId(frame.id);
-        if (!/^\d{1,20}$/.test(requestId) || BigInt(requestId) <= socket.lastId ||
+        const parsedId = parseRpcWireId(frame.id);
+        if (!parsedId || parsedId.numeric <= socket.lastId ||
             socket.requests.size >= MAX_ACTIVE || typeof frame.tag !== "string" ||
             !validRendererHeaders(frame.headers)) return reject();
-        socket.lastId = BigInt(requestId);
+        const requestKey = parsedId.key;
+        const requestId = parsedId.wire;
+        socket.lastId = parsedId.numeric;
         if (frame.tag === "orchestration.dispatchCommand") {
           const write = this.options.dispatchCommand;
           const input = stockRecord(frame.payload);
@@ -689,16 +733,17 @@ export class StockEngineBridge {
           if (r.sockets.get(id) === socket) this.finishRpc(r, id, requestId, value);
           return;
         }
-        socket.requests.set(requestId, { method: frame.tag, payload, ackPending: false, sequence: 0 });
+        socket.requests.set(requestKey, { wireId: requestId, method: frame.tag, payload, pendingAcks: 0, sequence: 0 });
         socket.network.send(JSON.stringify({ _tag: "Request", id: requestId, tag: frame.tag, payload, headers: [] }));
       } else if (frame._tag === "Ack" || frame._tag === "Interrupt") {
-        const requestId = safeId(frame.requestId);
-        const pending = socket.requests.get(requestId);
+        const parsedId = parseRpcWireId(frame.requestId);
+        if (!parsedId) return reject();
+        const pending = socket.requests.get(parsedId.key);
         if (!pending) return;
-        if (frame._tag === "Interrupt") socket.requests.delete(requestId);
-        else if (!pending.ackPending) return;
-        else pending.ackPending = false;
-        socket.network.send(JSON.stringify({ _tag: frame._tag, requestId }));
+        if (frame._tag === "Interrupt") socket.requests.delete(parsedId.key);
+        else if (pending.pendingAcks <= 0) return;
+        else pending.pendingAcks--;
+        socket.network.send(JSON.stringify({ _tag: frame._tag, requestId: pending.wireId }));
       } else {
         return reject();
       }
@@ -708,7 +753,7 @@ export class StockEngineBridge {
   }
 
   private async search(r: Registration, input: StockRecord, signal: AbortSignal) {
-    const response = await this.network(r, `/api/orchestration/threads/${r.scope.threadId}/bounded`, "GET", signal);
+    const response = await this.network(r, stockThreadPath(r.scope.threadId) + "/bounded", "GET", signal);
     this.rememberCookies(r, response.headers);
     const body = await parseJson(response);
     const projection = scopedProjection(body.projection, r.scope, (value) => this.clean(r, value));
@@ -733,11 +778,11 @@ export class StockEngineBridge {
       totalMatches: matches.length, activeIndex, match: matches[activeIndex] ?? null };
   }
 
-  private finishRpc(r: Registration, id: string, requestId: string, value: unknown) {
+  private finishRpc(r: Registration, id: string, requestId: RpcWireId, value: unknown) {
     this.emit(r, { id, kind: "message", frame: JSON.stringify({ _tag: "Exit", requestId, exit: { _tag: "Success", value } }) });
   }
 
-  private failedRpc(r: Registration, id: string, requestId: string) {
+  private failedRpc(r: Registration, id: string, requestId: RpcWireId) {
     this.emit(r, { id, kind: "message", frame: JSON.stringify({
       _tag: "Exit", requestId, exit: { _tag: "Failure", cause: [{
         _tag: "Die", defect: "Scoped operation unavailable.",
@@ -775,6 +820,7 @@ export class StockEngineBridge {
     if (!event || typeof type !== "string" || stockDisposition("event", `server.ts:${type}`) !== "scoped_stream") return null;
     const config = stockRecord(type === "snapshot" ? event.config : event.payload);
     if (!config) return null;
+    const environment = stockRecord(config.environment);
     if (allowed && (type === "snapshot" || type === "settingsUpdated")) {
       r.providerOverrides = stockProjectProviderOverrides(stockRecord(config.settings)?.projectSettingsOverrides, r.scope.projectId, allowed);
     }
@@ -804,9 +850,8 @@ export class StockEngineBridge {
       })];
     }) : [];
     if (type === "providerStatuses") return { version: 1, type, payload: { providers } };
-    const environment = stockRecord(config.environment);
     const platform = stockRecord(environment?.platform);
-    if (environment?.environmentId !== r.scope.engineId || !platform) return null;
+    if (!environment || !platform) return null;
     return { version: 1, type, config: {
       environment: {
         environmentId: r.environmentId, label: this.options.label ?? "Local", serverVersion: this.clean(r, environment.serverVersion),
@@ -862,12 +907,23 @@ export class StockEngineBridge {
         this.emit(r, { id, kind: "message", frame: '{"_tag":"Pong"}' });
         continue;
       }
-      if (!frame || typeof frame.requestId !== "string") continue;
-      const requestId = frame.requestId;
-      const request = socket.requests.get(requestId);
+      const parsedId = parseRpcWireId(frame?.requestId);
+      if (!frame || !parsedId) continue;
+      const requestKey = parsedId.key;
+      const request = socket.requests.get(requestKey);
       if (!request) continue;
+      const requestId = request.wireId;
+      if (request.method === "subscribeServerConfig" && frame._tag === "Chunk" && Array.isArray(frame.values)) {
+        // Check identity before awaiting settings authority or suppressing an unacknowledged chunk.
+        for (const value of frame.values) {
+          const event = stockRecord(value);
+          if (event?.type === "snapshot") {
+            verifyEngineEnvironment(r, stockRecord(stockRecord(event.config)?.environment));
+          }
+        }
+      }
       const clean = (value: unknown) => this.clean(r, value);
-      if (frame._tag === "Chunk" && Array.isArray(frame.values) && !request.ackPending &&
+      if (frame._tag === "Chunk" && Array.isArray(frame.values) && request.pendingAcks < MAX_PENDING_ACKS &&
           stockDisposition("subscription", request.method) === "scoped_stream") {
         const settings = request.method === "scheduledTasks.subscribe" ||
           (request.method === "subscribeServerConfig" && r.scope.keyId && this.options.authorizeSettings);
@@ -877,14 +933,14 @@ export class StockEngineBridge {
         if (settings && !access) {
           r.providerOverrides = undefined;
           if (request.method === "scheduledTasks.subscribe") {
-            socket.requests.delete(requestId);
+            socket.requests.delete(requestKey);
             socket.network.send(JSON.stringify({ _tag: "Interrupt", requestId }));
             this.failedRpc(r, id, requestId);
             continue;
           }
           if (request.sequence > 0) return this.close(r, id);
         }
-        if (r.sockets.get(id) !== socket || socket.requests.get(requestId) !== request) continue;
+        if (r.sockets.get(id) !== socket || socket.requests.get(requestKey) !== request) continue;
         const values: StockRecord[] = [];
         for (const row of frame.values) {
           const item = request.method === "subscribeServerConfig" ? this.serverConfig(r, row,
@@ -896,14 +952,14 @@ export class StockEngineBridge {
           values.push(item);
         }
         if (values.length) {
-          request.ackPending = true;
+          request.pendingAcks++;
           this.recordAttachments(r, values);
           this.emit(r, { id, kind: "message", frame: JSON.stringify({ _tag: "Chunk", requestId, values }) });
         } else {
           socket.network.send(JSON.stringify({ _tag: "Ack", requestId }));
         }
       } else if (frame._tag === "Exit") {
-        socket.requests.delete(requestId);
+        socket.requests.delete(requestKey);
         const exit = stockRecord(frame.exit);
         if (exit?._tag !== "Success") {
           this.failedRpc(r, id, requestId);
@@ -1098,6 +1154,7 @@ export class StockEngineBridge {
       const response = await this.network(r, grant.path, request.method, task.signal, range ?? undefined);
       this.rememberCookies(r, response.headers);
       await this.authorize(r, task.signal);
+      task.signal.throwIfAborted();
       if (![200, 206, 416].includes(response.status)) {
         await response.body?.cancel();
         task.end();
@@ -1121,22 +1178,34 @@ export class StockEngineBridge {
       if (request.method === "HEAD" || response.status === 416 || !response.body) {
         if (response.status === 416) headers.delete("content-length");
         await response.body?.cancel();
+        task.signal.throwIfAborted();
         task.end();
         return new Response(null, { status: response.status, headers });
       }
       const reader = response.body.getReader();
       const activeTask = task;
-      const stop = () => { void reader.cancel().catch(() => {}); activeTask.end(); };
-      activeTask.signal.addEventListener("abort", stop, { once: true });
-      const finish = () => { activeTask.signal.removeEventListener("abort", stop); stop(); };
+      let abort: () => void;
+      const finish = () => {
+        activeTask.signal.removeEventListener("abort", abort);
+        void reader.cancel().catch(() => {});
+        activeTask.end();
+      };
       let tail = Buffer.alloc(0);
       let total = 0;
       const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          abort = () => {
+            controller.error(new Error("Scoped resource unavailable."));
+            finish();
+          };
+          activeTask.signal.addEventListener("abort", abort, { once: true });
+        },
         pull: async (controller) => {
           try {
             for (;;) {
               const next = await reader.read();
               await this.authorize(r, activeTask.signal);
+              activeTask.signal.throwIfAborted();
               if (next.done) {
                 if (tail.length) controller.enqueue(new Uint8Array(tail));
                 finish();
@@ -1170,7 +1239,7 @@ export class StockEngineBridge {
           }
         },
         cancel: finish,
-      });
+      }, { highWaterMark: 0 });
       return new Response(body, { status: response.status, headers });
     } catch {
       task?.end();

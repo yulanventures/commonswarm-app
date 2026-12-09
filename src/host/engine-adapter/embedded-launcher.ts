@@ -288,7 +288,7 @@ function isTimeoutOrAbortError(err: unknown): boolean {
   return name === "AbortError" || name === "TimeoutError";
 }
 
-async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+export async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
   const contentLengthHeader = res.headers?.get?.("content-length");
   if (contentLengthHeader) {
     const declared = Number(contentLengthHeader);

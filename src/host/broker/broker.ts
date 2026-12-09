@@ -2584,15 +2584,16 @@ export class HostBroker {
   }
 
 
-  watchStockBinding(threadId: string, bindingId: string, epoch: number, revoked: () => void): () => void {
-    const admitted = this.resolveStockBinding(threadId);
+  watchStockBinding(threadId: string, bindingId: string, epoch: number, revoked: () => void,
+    access: "remote" | "local-owner" = "remote"): () => void {
+    const admitted = this.resolveStockBinding(threadId, access);
     if (!admitted || admitted.binding_id !== bindingId || admitted.binding_epoch !== epoch) {
       throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
     }
     const fingerprint = JSON.stringify(admitted);
     const check = () => {
       try {
-        if (JSON.stringify(this.resolveStockBinding(threadId)) === fingerprint) return;
+        if (JSON.stringify(this.resolveStockBinding(threadId, access)) === fingerprint) return;
       } catch {
         // Expired or withdrawn producer authority also revokes the watch.
       }
@@ -2718,11 +2719,12 @@ export class HostBroker {
     return { tunnel, current, bindingId: scope.bindingId, bindingEpoch: scope.epoch, pending: new Set<string>() };
   }
 
-  resolveStockBinding(threadId: string) {
+  resolveStockBinding(threadId: string, access: "remote" | "local-owner" = "remote") {
     const resolved = this.resolveCommittedLiveThreadBinding(threadId);
     if (!resolved.binding || resolved.error_code) return null;
     const { local } = this.assertDualAuthorizedBinding(resolved.binding.binding_id, resolved.binding.binding_epoch);
-    if (local.channel_wake_only || !local.engine_project_id || !local.engine_env_id) return null;
+    if ((local.channel_wake_only && access !== "local-owner") ||
+        !local.engine_project_id || !local.engine_env_id) return null;
     return {
       ...resolved.binding,
       owner_user_id: resolved.owner_user_id,
@@ -2731,16 +2733,17 @@ export class HostBroker {
       engine_project_id: local.engine_project_id,
       engine_env_id: local.engine_env_id,
       provider: local.provider,
-      can_write: this.policy.allowed_providers.includes(local.provider),
+      can_write: !local.channel_wake_only && this.policy.allowed_providers.includes(local.provider),
       runtime_ceiling: minRuntimeMode(this.ownerRuntimeCeiling(local), local.owner_launch_runtime_mode ?? "auto"),
     };
   }
 
-  private stockBindingAccess(params: Record<string, unknown>, signal: AbortSignal, write: boolean) {
+  private stockBindingAccess(params: Record<string, unknown>, signal: AbortSignal, write: boolean,
+    access: "remote" | "local-owner" = "remote") {
     const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
     const keyId = typeof params.key_id === "string" ? params.key_id : "";
     signal.throwIfAborted();
-    const binding = this.resolveStockBinding(threadId);
+    const binding = this.resolveStockBinding(threadId, access);
     if (!binding || (write && !binding.can_write) || binding.binding_id !== params.binding_id ||
         binding.binding_epoch !== params.binding_epoch || binding.workspace_id !== params.workspace_id ||
         !this.ownerUserId || binding.owner_user_id !== this.ownerUserId || !keyId) {
@@ -2780,11 +2783,11 @@ export class HostBroker {
 
   async authorizeStockSettings(params: Record<string, unknown>, signal: AbortSignal) {
     const write = params.write === true;
-    const admitted = this.stockBindingAccess(params, signal, write);
+    const admitted = this.stockBindingAccess(params, signal, write, "local-owner");
     const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
       "orchestration.getThreadProjection", { threadId: admitted.binding.engine_thread_id },
     );
-    const confirmed = this.stockBindingAccess(params, signal, write);
+    const confirmed = this.stockBindingAccess(params, signal, write, "local-owner");
     const thread = asRecord(projection.thread);
     if (JSON.stringify(admitted) !== JSON.stringify(confirmed) ||
         thread?.id !== admitted.binding.engine_thread_id || thread.projectId !== admitted.binding.engine_project_id ||

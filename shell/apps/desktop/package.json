@@ -1,7 +1,7 @@
 {
   "name": "@commonswarm/shell-desktop",
   "productName": "CommonSwarm",
-  "version": "0.3.23",
+  "version": "0.3.24",
   "description": "CommonSwarm Desktop shell",
   "author": "CommonSwarm",
   "private": true,
@@ -12,7 +12,8 @@
     "build": "node ../../scripts/build-upstream-orchestration.mjs && node scripts/build.mjs",
     "package:unsigned": "node ../../scripts/build-upstream-orchestration.mjs && node scripts/package-unsigned.mjs",
     "package:signed:mac": "node ../../scripts/build-upstream-orchestration.mjs && node scripts/package-signed.mjs",
-    "check:packaging": "node ../../scripts/build-upstream-orchestration.mjs && node scripts/package-unsigned.mjs"
+    "check:packaging": "node ../../scripts/build-upstream-orchestration.mjs && node scripts/package-unsigned.mjs",
+    "qa:desktop": "node scripts/qa-desktop-loop.mjs"
   },
   "devDependencies": {
     "@types/ws": "8.18.2",

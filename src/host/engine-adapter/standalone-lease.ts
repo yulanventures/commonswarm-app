@@ -1,4 +1,4 @@
-import type { StockEngineLease } from "../broker/stock-engine-bridge.js";
+import { stockEngineLeaseSignal, type StockEngineLease } from "../broker/stock-engine-lease.js";
 import { requestStockEngine } from "../broker/stock-engine-transport.js";
 import {
   LoopbackWsEffectRpcTransport, EngineAdapterError, type EngineSubscriptionHandlers, type EngineTransport,
@@ -50,7 +50,8 @@ export class StandaloneEngineSession implements EngineTransport {
 
   getLease = (): StockEngineLease | null => {
     const lease = this.current?.lease;
-    return lease && !this.stop.signal.aborted && lease.expiresAt > this.options.now() ? lease : null;
+    return lease && !this.stop.signal.aborted && !stockEngineLeaseSignal(lease).aborted &&
+      lease.expiresAt > this.options.now() ? lease : null;
   };
 
   async start(): Promise<void> {
@@ -62,7 +63,7 @@ export class StandaloneEngineSession implements EngineTransport {
     try {
       const secrets = this.options.readBootstrap();
       const active = this.current;
-      if (active && now() < active.renewAt &&
+      if (active && !stockEngineLeaseSignal(active.lease).aborted && now() < active.renewAt &&
           active.lease.readinessSecret === secrets.readinessSecret && active.bootstrapSecret === secrets.bootstrapSecret) {
         const response = await requestStockEngine(active.lease, "/api/auth/session", "GET",
           AbortSignal.any([this.stop.signal, AbortSignal.timeout(2_000)]), async () => {});

@@ -506,6 +506,195 @@ test("generated stock router renders company pages and discards view state on wo
     }
   });
 
+  await t.test("host-bound agents across paired and unpaired hosts, Agents and People filter, and skeleton loading frame", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const nav = page.locator('[data-slot="nav-column"]');
+
+    // Phase 1: When NO host is paired in this browser, all hosts still appear with Pair affordances
+    // and ZERO relay WebSocket connection attempts occur.
+    await page.evaluate(() => {
+      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory("unpaired-only");
+    });
+    await nav.locator('[data-slot="unpaired-host-row"]').first().waitFor();
+    assert.equal(await nav.locator('[data-slot="unpaired-host-row"]').count(), 2);
+    assert.equal(await nav.locator('[data-slot="remote-thread-row"]').count(), 0);
+    const unpairedSocketAttempts = await page.evaluate(
+      () => (window as unknown as { relaySocketAttempts: string[] }).relaySocketAttempts,
+    );
+    assert.deepEqual(unpairedSocketAttempts, [], "unpaired hosts must never open a relay WebSocket");
+
+    // Phase 2: Mixed mode (Mac mini paired with 2 agents, MacBook Pro unpaired with 1 agent).
+    await page.evaluate(() => {
+      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory("mixed");
+    });
+
+    // Both Builder and Ops on paired Mac mini appear under Agent threads, plus unpaired MacBook Pro with Pair pill.
+    await nav.locator('[data-slot="remote-thread-row"]').first().waitFor();
+    assert.equal(await nav.locator('[data-slot="remote-thread-row"]').count(), 2, "both bound agents on Mac mini must appear");
+    const remoteTexts = await nav.locator('[data-slot="remote-thread-row"]').allInnerTexts();
+    assert.ok(remoteTexts.some((text) => text.includes("Builder") && text.includes("Mac mini")));
+    assert.ok(remoteTexts.some((text) => text.includes("Ops") && text.includes("Mac mini")));
+    assert.equal(
+      await nav.locator('[data-slot="remote-thread-row"][data-remote-host-id="22222222-2222-4222-8222-222222222222"]').count(),
+      0,
+      "unpaired MacBook Pro must never register as a remote stock thread",
+    );
+
+    const unpairedRow = nav.locator('[data-slot="unpaired-host-row"]');
+    await unpairedRow.waitFor();
+    const unpairedText = await unpairedRow.innerText();
+    assert.match(unpairedText, /MacBook Pro/);
+    assert.match(unpairedText, /Scout/);
+    assert.match(unpairedText, /Pair/);
+
+    // Agents and People rows show host name + presence (not generic External) for host-bound seats.
+    const hostBadges = await nav.locator('[data-slot="sidebar-agent-host"]').evaluateAll((els) =>
+      els.map((el) => ({
+        host: el.getAttribute("data-agent-host-label"),
+        presence: el.getAttribute("data-host-presence"),
+        text: el.textContent?.trim(),
+      })),
+    );
+    assert.equal(hostBadges.filter((b) => b.host === "Mac mini").length, 2);
+    assert.equal(hostBadges.filter((b) => b.host === "MacBook Pro" && b.presence === "not_paired").length, 1);
+
+    // Filter menu: open, filter by Mac mini, People, MCP, empty Unread + MacBook Pro, then Reset.
+    const filterTrigger = nav.locator("[data-agents-people-filter-trigger]");
+    await filterTrigger.click();
+    const filterMenu = page.locator("[data-agents-people-filter-menu]");
+    await filterMenu.waitFor();
+    assert.ok((await filterMenu.innerText()).includes("Mac mini"));
+    assert.ok((await filterMenu.innerText()).includes("MacBook Pro"));
+    assert.ok((await filterMenu.innerText()).includes("MCP"));
+    assert.ok((await filterMenu.innerText()).includes("External"));
+
+    await filterMenu.locator('[data-filter-runtime="host:11111111-1111-4111-8111-111111111111"]').click();
+    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor();
+    assert.equal(await nav.locator('[data-slot="agents-people-filter-count"]').innerText(), "2");
+    assert.equal(await nav.locator('[data-entity-kind]').count(), 2);
+
+    await filterMenu.locator('[data-filter-kind="people"]').click();
+    assert.equal(await nav.locator('[data-entity-kind="agent"]').count(), 0);
+    assert.ok((await nav.locator('[data-entity-kind]').count()) >= 1);
+
+    await filterMenu.locator('[data-filter-runtime="mcp"]').click();
+    assert.equal(await nav.locator('[data-entity-kind="agent"]').count(), 1);
+    assert.match(await nav.locator('[data-entity-kind="agent"]').innerText(), /Reviewer/);
+
+    await filterMenu.locator('[data-filter-kind="unread"]').click();
+    await filterMenu.locator('[data-filter-runtime="host:22222222-2222-4222-8222-222222222222"]').click();
+    await page.keyboard.press("Escape");
+    await filterMenu.waitFor({ state: "hidden" });
+    await nav.locator('[data-slot="agents-people-filter-empty"]').waitFor();
+    await nav.locator('[data-slot="agents-people-filter-empty"]').getByRole("button", { name: "Reset" }).click();
+    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor({ state: "hidden" });
+
+    // Synchronous cross-account fence inside the SAME workspace:
+    // Select Account A's Mac mini filter, then synchronously switch to Account B in the same
+    // workspaceId while Account B's directory RPC is held pending. On that very first synchronous
+    // frame before async refresh completes, zero stale filter pill or host labels/rows may render.
+    await filterTrigger.click();
+    await filterMenu.locator('[data-filter-runtime="host:11111111-1111-4111-8111-111111111111"]').click();
+    await page.keyboard.press("Escape");
+    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor();
+    const syncSwitchSnapshot = await page.evaluate(() => {
+      const w = window as unknown as {
+        switchFixtureAccountSameWorkspace: (opts?: { holdDirectory?: boolean }) => void;
+      };
+      w.switchFixtureAccountSameWorkspace({ holdDirectory: true });
+      const navEl = document.querySelector('[data-slot="nav-column"]');
+      const text = navEl?.textContent ?? "";
+      return {
+        filterBars: document.querySelectorAll('[data-slot="agents-people-filter-bar"]').length,
+        remoteRows: document.querySelectorAll('[data-slot="remote-thread-row"]').length,
+        unpairedRows: document.querySelectorAll('[data-slot="unpaired-host-row"]').length,
+        hostBadges: document.querySelectorAll('[data-slot="sidebar-agent-host"]').length,
+        hasMacMini: text.includes("Mac mini"),
+        hasMacBook: text.includes("MacBook Pro"),
+      };
+    });
+    assert.deepEqual(syncSwitchSnapshot, {
+      filterBars: 0,
+      remoteRows: 0,
+      unpairedRows: 0,
+      hostBadges: 0,
+      hasMacMini: false,
+      hasMacBook: false,
+    });
+
+    // Release Account B's directory RPC and verify Account B's own host appears cleanly with zero Account A bleed.
+    await page.evaluate(() => {
+      (window as unknown as { releaseFixtureDirectoryReads: () => void }).releaseFixtureDirectoryReads();
+    });
+    await nav.locator('[data-slot="unpaired-host-row"]', { hasText: "Linux Box" }).waitFor();
+    assert.equal((await nav.innerText()).includes("Mac mini"), false);
+    assert.equal((await nav.innerText()).includes("MacBook Pro"), false);
+
+    // Same-login/same-workspace viewGeneration bump (no CompanyWorkspace remount):
+    // Select Account B's Linux Box filter, bump viewGeneration synchronously while RPC is held,
+    // and verify the filter pill and Linux Box rows vanish synchronously on that very first render frame.
+    await nav.locator("[data-agents-people-filter-trigger]").click();
+    await page.locator('[data-filter-runtime="host:33333333-3333-4333-8333-333333333333"]').click();
+    await page.keyboard.press("Escape");
+    await nav.locator('[data-slot="agents-people-filter-bar"]').waitFor();
+    const syncGenSnapshot = await page.evaluate(() => {
+      const w = window as unknown as {
+        bumpFixtureViewGeneration: (opts?: { holdDirectory?: boolean }) => void;
+      };
+      w.bumpFixtureViewGeneration({ holdDirectory: true });
+      const navEl = document.querySelector('[data-slot="nav-column"]');
+      const text = navEl?.textContent ?? "";
+      return {
+        filterBars: document.querySelectorAll('[data-slot="agents-people-filter-bar"]').length,
+        unpairedRows: document.querySelectorAll('[data-slot="unpaired-host-row"]').length,
+        hostBadges: document.querySelectorAll('[data-slot="sidebar-agent-host"]').length,
+        hasLinuxBox: text.includes("Linux Box"),
+      };
+    });
+    assert.deepEqual(syncGenSnapshot, {
+      filterBars: 0,
+      unpairedRows: 0,
+      hostBadges: 0,
+      hasLinuxBox: false,
+    });
+    await page.evaluate(() => {
+      (window as unknown as { releaseFixtureDirectoryReads: () => void }).releaseFixtureDirectoryReads();
+      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory("mixed");
+    });
+    await nav.locator('[data-slot="unpaired-host-row"]', { hasText: "MacBook Pro" }).waitFor();
+
+    // Clicking unpaired host row navigates to /settings/hosts.
+    await unpairedRow.click();
+    await page.waitForURL("**/settings/hosts");
+    await page.getByRole("heading", { name: "Hosts & pairing" }).waitFor();
+
+    // Return to channels and verify clicking an unpaired bound agent also navigates to /settings/hosts.
+    await page.goto("https://company.test/company/channels");
+    await page.evaluate(() => {
+      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory("mixed");
+    });
+    await nav.locator('[data-slot="unpaired-host-row"]').waitFor();
+    await nav.locator('[data-entity-kind="agent"]', { hasText: "Scout" }).click();
+    await page.waitForURL("**/settings/hosts");
+    await page.getByRole("heading", { name: "Hosts & pairing" }).waitFor();
+
+    // Instant skeleton loading frame replaces blank "Loading workspace..." notice.
+    await page.evaluate(() => {
+      (window as unknown as { setFixtureLoading: (loading: boolean) => void }).setFixtureLoading(true);
+    });
+    await page.locator('[data-slot="workspace-skeleton-shell"]').waitFor();
+    assert.equal(await page.locator('[data-slot="nav-channels-skeleton"]').count(), 1);
+    assert.equal(await page.locator('[data-slot="nav-agents-skeleton"]').count(), 1);
+    assert.equal(await page.locator('[data-slot="stage-feed-skeleton"]').count(), 1);
+    assert.equal(await page.getByText("Loading workspace...").count(), 0);
+    await page.evaluate(() => {
+      (window as unknown as { setFixtureLoading: (loading: boolean) => void }).setFixtureLoading(false);
+      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory(false);
+    });
+    await page.goto("https://company.test/company/channels");
+    await page.locator('[data-slot="nav-column"]').waitFor();
+  });
+
   await page.locator('[data-slot="nav-column"]').getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("heading", { name: "Workspace", exact: true }).waitFor();
   await page.getByRole("textbox", { name: "Search settings" }).fill("pair");

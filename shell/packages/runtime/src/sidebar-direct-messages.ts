@@ -30,6 +30,7 @@ export interface SidebarAgentSubThread {
 
 export interface SidebarAgentRowDetail {
   readonly agentKind: SidebarAgentKind;
+  readonly hostId?: string | null;
   readonly hostLabel?: string | null;
   readonly hostOnline?: boolean;
   /** Shared host state kind (`checking`, `online`, `offline`, ...) and its label, when known. */
@@ -322,4 +323,174 @@ export function resolveSidebarDirectMessages(params: {
     other,
     total: unread.length + other.length,
   };
+}
+
+export type SidebarKindFilter = "all" | "unread" | "agents" | "people";
+
+export type SidebarRuntimeFilter =
+  | { readonly kind: "all" }
+  | { readonly kind: "host"; readonly hostId: string }
+  | { readonly kind: "mcp" }
+  | { readonly kind: "external" };
+
+export interface SidebarAgentsPeopleFilter {
+  readonly kindFilter: SidebarKindFilter;
+  readonly runtimeFilter: SidebarRuntimeFilter;
+}
+
+export const DEFAULT_SIDEBAR_AGENTS_PEOPLE_FILTER: SidebarAgentsPeopleFilter = Object.freeze({
+  kindFilter: "all",
+  runtimeFilter: Object.freeze({ kind: "all" }),
+});
+
+export interface SidebarHostFilterOption {
+  readonly id: string;
+  readonly label: string;
+  readonly isLocalMac: boolean;
+}
+
+export type SidebarAgentHostResolver = (principalId: string) => {
+  readonly deviceId?: string | null;
+  readonly label: string;
+  readonly isLocalMac?: boolean;
+} | null;
+
+export function isSidebarFilterActive(filter: SidebarAgentsPeopleFilter): boolean {
+  return filter.kindFilter !== "all" || filter.runtimeFilter.kind !== "all";
+}
+
+function resolveItemRuntime(
+  item: SidebarDirectMessageItem,
+  agentHostFor?: SidebarAgentHostResolver,
+): {
+  readonly agentKind: SidebarAgentKind;
+  readonly hostId: string | null;
+  readonly hostLabel: string | null;
+  readonly isLocalMac: boolean;
+} | null {
+  if (item.entityKind !== "agent") return null;
+  const fallbackHost = item.principalId ? (agentHostFor?.(item.principalId) ?? null) : null;
+  const hostLabel = item.agentDetail?.hostLabel ?? fallbackHost?.label ?? null;
+  const hostId = item.agentDetail?.hostId ?? fallbackHost?.deviceId ?? null;
+  const isLocalMac = item.agentDetail?.hostLabel
+    ? (item.agentDetail.isLocalMac ?? false)
+    : (fallbackHost?.isLocalMac ?? false);
+  const agentKind =
+    item.agentDetail?.agentKind ?? (hostLabel ? "thread" : item.transport === "hosted_mcp" ? "mcp" : "external");
+  return { agentKind, hostId, hostLabel, isLocalMac };
+}
+
+export function collectSidebarHostOptions(
+  groups: SidebarDirectMessagesResult,
+  agentHostFor?: SidebarAgentHostResolver,
+  extraHosts?: readonly SidebarHostFilterOption[],
+): readonly SidebarHostFilterOption[] {
+  const byId = new Map<string, SidebarHostFilterOption>();
+  for (const host of extraHosts ?? []) {
+    const id = host.id.trim();
+    const label = host.label.trim();
+    if (!id || !label) continue;
+    if (!byId.has(id)) byId.set(id, { id, label, isLocalMac: host.isLocalMac });
+  }
+  for (const item of [...groups.unread, ...groups.other]) {
+    const info = resolveItemRuntime(item, agentHostFor);
+    if (!info || info.agentKind !== "thread" || !info.hostLabel || !info.hostId) continue;
+    const id = info.hostId.trim();
+    const label = info.hostLabel.trim();
+    if (!id || !label) continue;
+    const existing = byId.get(id);
+    if (!existing) {
+      byId.set(id, { id, label, isLocalMac: info.isLocalMac });
+    } else if (info.isLocalMac && !existing.isLocalMac) {
+      byId.set(id, { id: existing.id, label: existing.label, isLocalMac: true });
+    }
+  }
+  return [...byId.values()].sort((a, b) => {
+    if (a.isLocalMac !== b.isLocalMac) return a.isLocalMac ? -1 : 1;
+    const byLabel = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+    return byLabel !== 0 ? byLabel : a.id.localeCompare(b.id);
+  });
+}
+
+/**
+ * Synchronously drops a host runtime filter whose opaque hostId is not present in the
+ * current scoped host directory, so stale host selections never persist across scope changes.
+ */
+export function resolveEffectiveSidebarFilter(
+  filter: SidebarAgentsPeopleFilter,
+  availableHosts: readonly SidebarHostFilterOption[],
+): SidebarAgentsPeopleFilter {
+  if (filter.runtimeFilter.kind !== "host") return filter;
+  const hostId = filter.runtimeFilter.hostId;
+  if (availableHosts.some((host) => host.id === hostId)) return filter;
+  return {
+    kindFilter: filter.kindFilter,
+    runtimeFilter: { kind: "all" },
+  };
+}
+
+function matchesSidebarFilter(
+  item: SidebarDirectMessageItem,
+  filter: SidebarAgentsPeopleFilter,
+  agentHostFor?: SidebarAgentHostResolver,
+): boolean {
+  if (filter.kindFilter === "unread" && !item.needsAttention && item.unreadCount === 0) return false;
+  if (filter.kindFilter === "agents" && item.entityKind !== "agent") return false;
+  if (filter.kindFilter === "people" && item.entityKind === "agent") return false;
+
+  if (filter.runtimeFilter.kind !== "all") {
+    const info = resolveItemRuntime(item, agentHostFor);
+    if (!info) return false;
+    if (filter.runtimeFilter.kind === "host") {
+      if (info.agentKind !== "thread" || !info.hostId) return false;
+      if (info.hostId !== filter.runtimeFilter.hostId) {
+        return false;
+      }
+    } else if (filter.runtimeFilter.kind === "mcp") {
+      if (info.agentKind !== "mcp") return false;
+    } else if (filter.runtimeFilter.kind === "external") {
+      if (info.agentKind !== "external") return false;
+    }
+  }
+  return true;
+}
+
+export function filterSidebarDirectMessages(
+  groups: SidebarDirectMessagesResult,
+  filter: SidebarAgentsPeopleFilter,
+  agentHostFor?: SidebarAgentHostResolver,
+  availableHosts?: readonly SidebarHostFilterOption[],
+): SidebarDirectMessagesResult {
+  const effective = availableHosts ? resolveEffectiveSidebarFilter(filter, availableHosts) : filter;
+  if (!isSidebarFilterActive(effective)) return groups;
+  const unread = groups.unread.filter((item) => matchesSidebarFilter(item, effective, agentHostFor));
+  const other = groups.other.filter((item) => matchesSidebarFilter(item, effective, agentHostFor));
+  return {
+    unread,
+    other,
+    total: unread.length + other.length,
+  };
+}
+
+export function formatSidebarFilterSummary(
+  filter: SidebarAgentsPeopleFilter,
+  availableHosts: readonly SidebarHostFilterOption[],
+): string {
+  const effective = resolveEffectiveSidebarFilter(filter, availableHosts);
+  const parts: string[] = [];
+  if (effective.kindFilter === "unread") parts.push("Unread");
+  else if (effective.kindFilter === "agents") parts.push("Agents");
+  else if (effective.kindFilter === "people") parts.push("People");
+
+  if (effective.runtimeFilter.kind === "host") {
+    const targetHostId = effective.runtimeFilter.hostId;
+    const matched = availableHosts.find((host) => host.id === targetHostId);
+    if (matched) parts.push(matched.label);
+  } else if (effective.runtimeFilter.kind === "mcp") {
+    parts.push("MCP");
+  } else if (effective.runtimeFilter.kind === "external") {
+    parts.push("External");
+  }
+
+  return parts.join(" / ");
 }

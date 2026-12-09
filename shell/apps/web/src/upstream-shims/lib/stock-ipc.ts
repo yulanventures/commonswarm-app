@@ -381,6 +381,12 @@ function remoteSocket(environment: RemoteStockEnvironment, url: URL,
   let incoming = Promise.resolve();
   let incomingCount = 0;
   const assetRequests = new Set<string>();
+  const rpcWireIdKey = (raw: unknown): string | null => {
+    if (typeof raw === "number") {
+      return Number.isSafeInteger(raw) && raw >= 0 && !Object.is(raw, -0) ? `n:${raw}` : null;
+    }
+    return typeof raw === "string" && /^\d{1,20}$/.test(raw) ? `s:${raw}` : null;
+  };
   const stop = () => {
     if (ready === 3) return;
     ready = 3;
@@ -401,7 +407,8 @@ function remoteSocket(environment: RemoteStockEnvironment, url: URL,
       incoming = incoming.then(async () => {
         if (ready !== 1 || !isRemoteStockCurrent(connection)) return stop();
         const raw = stockRecord(JSON.parse(frame));
-        if (raw?._tag === "Exit" && typeof raw.requestId === "string" && assetRequests.delete(raw.requestId)) {
+        const exitRequestKey = raw?._tag === "Exit" ? rpcWireIdKey(raw.requestId) : null;
+        if (raw && exitRequestKey && assetRequests.delete(exitRequestKey)) {
           const exit = stockRecord(raw.exit);
           const value = stockRecord(exit?.value);
           const path = value?.relativeUrl;
@@ -435,11 +442,17 @@ function remoteSocket(environment: RemoteStockEnvironment, url: URL,
       if (queued >= 16 || new TextEncoder().encode(text).byteLength > 384 * 1024) return stop();
       const decoded = JSON.parse(text);
       if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return stop();
-      if (decoded._tag === "Request" && decoded.tag === "assets.createUrl" && typeof decoded.id === "string") {
-        if (assetRequests.size >= 16) return stop();
-        assetRequests.add(decoded.id);
+      if (decoded._tag === "Request" && decoded.tag === "assets.createUrl") {
+        const key = rpcWireIdKey(decoded.id);
+        if (key) {
+          if (assetRequests.size >= 16) return stop();
+          assetRequests.add(key);
+        }
       }
-      if (decoded._tag === "Interrupt") assetRequests.delete(decoded.requestId);
+      if (decoded._tag === "Interrupt") {
+        const key = rpcWireIdKey(decoded.requestId);
+        if (key) assetRequests.delete(key);
+      }
       delete decoded.headers;
       ++queued;
       tail = tail.then(async () => {

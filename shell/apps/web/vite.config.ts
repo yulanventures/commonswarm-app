@@ -245,7 +245,7 @@ export default defineConfig(({ command, mode }) => ({
     sharedSiteLibPlugin(),
     commonSwarmWebHtmlPlugin(command, mode),
     tailwindcss(),
-    react(),
+    react({ compiler: true }),
   ],
   ...(stockEntry ? { worker: { plugins: () => [upstreamOverlayPlugin(shellRoot, { stockEntry, worker: true })] } } : {}),
   envPrefix: ["PUBLIC_", "VITE_PUBLIC_"],

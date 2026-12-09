@@ -26,6 +26,7 @@ export const STOCK_MAX_FRAME = 1024 * 1024;
 export const STOCK_RESOURCE_CHUNK_BYTES = 192 * 1024;
 export const STOCK_RESOURCE_MAX_BYTES = 16 * 1024 * 1024;
 export const STOCK_ID = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
+export const STOCK_THREAD_ID = /^(?!.*\.\.)(?=[A-Za-z0-9_.:-]{1,128}$)[A-Za-z0-9_-][A-Za-z0-9_.-]*(?::[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/;
 export const STOCK_TUNNEL_METHODS = [
   "register", "http", "open", "send", "closeFromRenderer", "cancel", "readResource", "uploadResource",
 ] as const;
@@ -61,21 +62,31 @@ const allowedHttpQueries = new Set([
 ]);
 const deniedProxyHeader = /^(?:proxy-|sec-websocket-|forwarded$|x-forwarded-|connection$|upgrade$|host$|transfer-encoding$|te$|trailer$|origin$|referer$)/i;
 
+export function stockThreadPath(threadId: string): string {
+  return "/api/orchestration/threads/" + encodeURIComponent(threadId);
+}
+
 export function stockHttpRequest(raw: unknown, scope: StockBinding): {
   route: string; path: string; query: URLSearchParams;
 } | null {
   const input = stockRecord(raw);
   if (!input || input.method !== "GET" || input.body !== undefined ||
-      !Array.isArray(input.segments) || input.segments.length < 2 || input.segments.length > 5 ||
-      input.segments.some((part) => typeof part !== "string" || !STOCK_ID.test(part) && part !== ".well-known")) return null;
+      !Array.isArray(input.segments) || input.segments.length < 2 || input.segments.length > 5) return null;
   if (!validRendererHeaders(input.headers)) return null;
 
-  const path = "/" + input.segments.join("/");
   const isThread = input.segments[0] === "api" && input.segments[1] === "orchestration" &&
     input.segments[2] === "threads";
-  if (isThread && input.segments[3] !== scope.threadId) return null;
+  const validSegments = input.segments.every((part, index) => {
+    if (typeof part !== "string") return false;
+    if (!isThread || index !== 3) return STOCK_ID.test(part) || part === ".well-known";
+    // URL.pathname may carry either literal or percent-encoded colons. Never decode other bytes.
+    return part.length <= 384 && part.replace(/%3a/gi, ":") === scope.threadId && STOCK_THREAD_ID.test(scope.threadId);
+  });
+  if (!validSegments || (isThread && input.segments.length < 4)) return null;
+  const suffix = input.segments.length === 5 ? "/" + input.segments[4] : "";
+  const path = isThread ? stockThreadPath(scope.threadId) + suffix : "/" + input.segments.join("/");
   const route = "GET " + (isThread ?
-    "/api/orchestration/threads/:threadId" + (input.segments[4] ? "/" + input.segments[4] : "") : path);
+    "/api/orchestration/threads/:threadId" + suffix : path);
   if (stockDisposition("http", route) !== "scoped_read") return null;
 
   const query = new URLSearchParams();

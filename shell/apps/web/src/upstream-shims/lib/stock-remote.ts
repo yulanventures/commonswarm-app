@@ -74,12 +74,12 @@ export function observeRemoteStock(notify: () => void): () => void {
 
 function live(connection: RemoteConnection): boolean {
   return active === connection.pinned && active.isCurrent(active.workspaceId) &&
-    connections.get(connection.environment.id) === connection && targets.get(connection.environment.hostId) === connection.target;
+    connections.get(connection.environment.id) === connection && targets.get(connection.environment.id) === connection.target;
 }
 
 function start(environment: RemoteStockEnvironment, previous?: RemoteConnection): RemoteConnection {
   const pinned = active;
-  const target = targets.get(environment.hostId);
+  const target = targets.get(environment.id);
   if (!pinned || !pinned.isCurrent(pinned.workspaceId) || !target) throw new Error("Stock scope changed.");
   const { host, binding, options } = target;
   const assets: RemoteConnection["assets"] = new Map();
@@ -174,17 +174,18 @@ export function updateRemoteStock(pinned: PinnedAccountContext, available: reado
   const now = Date.now();
   const rows = available.flatMap((target): RemoteStockEnvironment[] => {
     const { host, binding } = target;
-    if (next.has(host.deviceId) || host.ownerUserId !== pinned.userId || binding.ownerUserId !== pinned.userId ||
+    if (host.ownerUserId !== pinned.userId || binding.ownerUserId !== pinned.userId ||
         binding.primaryWorkspaceId !== pinned.workspaceId || binding.deviceId !== host.deviceId || host.revokedAt ||
         binding.revokedAt || binding.deviceGeneration !== host.deviceGeneration || !binding.engineThreadId) return [];
-    const prior = targets.get(host.deviceId);
+    const id = remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration);
+    if (next.has(id)) return [];
+    const prior = targets.get(id);
     const unchanged = prior?.binding.bindingId === binding.bindingId &&
       prior.binding.bindingEpoch === binding.bindingEpoch && prior.host.deviceGeneration === host.deviceGeneration &&
       prior.host.controlKeyEpoch === host.controlKeyEpoch &&
       prior.options.relayE2eeV2.expectedHostFingerprintSha384 === target.options.relayE2eeV2.expectedHostFingerprintSha384 &&
       prior.options.relayE2eeV2.ownerSigner.clientKeyId === target.options.relayE2eeV2.ownerSigner.clientKeyId;
-    next.set(host.deviceId, unchanged ? prior : target);
-    const id = remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration);
+    next.set(id, unchanged ? prior : target);
     const authority = `${id}.stock.invalid`;
     const old = entries.find(entry => entry.id === id);
     const heartbeat = host.lastSeenAt ? Date.parse(host.lastSeenAt) : NaN;

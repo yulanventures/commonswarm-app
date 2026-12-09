@@ -42,15 +42,23 @@ import {
 } from "node:fs";
 import { ensurePrivateBridgeDir, writePrivateBridgeJsonSync } from "../../../../src/host/bridge/wake-journal.js";
 import { brokerEngineScopes, CODEX_CHANNEL_WAKE_OVERLAY, CODEX_CHANNEL_WAKE_ENGINE } from "../../../../src/host/broker/policy.js";
+import {
+  STOCK_ENGINE_IDENTITY_DRIFT, invalidateStockEngineLease, isStockEngineEnvironmentId, stockEngineLeaseSignal,
+  type StockEngineLease,
+} from "../../../../src/host/broker/stock-engine-lease.js";
+import { requestStockEngine } from "../../../../src/host/broker/stock-engine-transport.js";
+import { stockRecord } from "../../../../src/host/broker/stock-scope.js";
 import { openLocalOwnerSession } from "../../../../src/host/engine-adapter/local-owner-session.js";
 import type { EngineTransport } from "../../../../src/host/engine-adapter/client.js";
 import { homedir } from "node:os";
 import { repairLegacyRelayUrl } from "./embedded-relay.js";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   allocateLoopbackPort,
   exchangeDesktopBootstrapForScopedToken,
+  readBoundedResponseText,
   spawnBundledEngine,
   verifyBundledEngineDirectory,
   verifyEngineReadinessChallenge,
@@ -609,7 +617,7 @@ export class EmbeddedHostSupervisor {
   private activeOwnerSocketPath: string | null = null;
   // Only the main process retains the per-boot authority to request short-lived
   // proof-bound sessions. The relay, broker, and renderer never receive it.
-  private stockEngineLease: { port: number; token: string; expiresAt: number; generation: number; readinessSecret: string } | null = null;
+  private stockEngineLease: (StockEngineLease & { readonly engineEnvironmentId: string }) | null = null;
   private stockEngineGeneration = 0;
   private ownerEngineBoot: { port: number; readinessSecret: string; bootstrapSecret: string } | null = null;
   private ownerAuthToken: string | null = null;
@@ -765,13 +773,15 @@ export class EmbeddedHostSupervisor {
     const child = this.engineChild;
     const lease = this.stockEngineLease;
     if (!child || child.exitCode !== null || child.signalCode !== null || !lease ||
-        this.state !== "running" || this.mode !== "embedded" || !this.brokerReady || lease.expiresAt <= this.nowMs()) return null;
+        this.state !== "running" || this.mode !== "embedded" || !this.brokerReady ||
+        lease.expiresAt <= this.nowMs() || stockEngineLeaseSignal(lease).aborted) return null;
     return lease;
   }
 
   acquireStockEngineLease() {
     return this.serialize(async () => {
-      if (this.stockEngineLease && this.stockEngineLease.expiresAt <= this.nowMs() &&
+      const lease = this.stockEngineLease;
+      if (lease && (lease.expiresAt <= this.nowMs() || stockEngineLeaseSignal(lease).aborted) &&
           this.state === "running" && this.mode === "embedded") {
         await this.stopUnlocked();
         await this.startUnlocked();
@@ -1238,13 +1248,29 @@ export class EmbeddedHostSupervisor {
             timeoutMs: this.startupTimeoutMs,
             isChildAlive: () => engineChild.exitCode === null && engineChild.signalCode === null,
           });
-      this.ownerEngineBoot = { port, readinessSecret, bootstrapSecret };
       // Both readers share the one serialized boot exchange. A second desktop bearer exchange
       // would revoke the broker's bearer. The lease stays within trusted host processes.
-      this.stockEngineLease = Object.freeze({
+      const lease = {
         port, readinessSecret, token: exchanged.accessToken, expiresAt: this.nowMs() + exchanged.expiresInSec * 1000,
         generation: ++this.stockEngineGeneration,
-      });
+      };
+      const response = await requestStockEngine(lease, "/.well-known/t3/environment", "GET",
+        AbortSignal.timeout(this.startupTimeoutMs), async () => {
+          if (engineChild.exitCode !== null || engineChild.signalCode !== null) {
+            throw new Error("Embedded engine exited before environment discovery.");
+          }
+        });
+      const environment = await readBoundedResponseText(response, 32 * 1024)
+        .then((body) => stockRecord(JSON.parse(body))).catch(() => null);
+      const engineEnvironmentId = environment?.environmentId;
+      if (response.status !== 200 || environment?.orchestrationProtocolVersion !== 2 ||
+          !isStockEngineEnvironmentId(engineEnvironmentId) ||
+          engineChild.exitCode !== null || engineChild.signalCode !== null) {
+        throw new Error("Embedded engine environment identity is unavailable.");
+      }
+      this.ownerEngineBoot = { port, readinessSecret, bootstrapSecret };
+      const bootLease = Object.freeze({ ...lease, engineEnvironmentId });
+      this.stockEngineLease = bootLease;
       this.engineReady = true;
 
       // 2. Spawn separate Broker worker with private stdin bootstrap (engine token + per-boot auth tokens).
@@ -1260,6 +1286,19 @@ export class EmbeddedHostSupervisor {
         stdio: ["pipe", "pipe", "pipe"],
       });
       this.brokerChild = brokerChild;
+      const leaseSignal = stockEngineLeaseSignal(bootLease);
+      leaseSignal.addEventListener("abort", () => {
+        // The broker owns a separate copy of the same boot lease.
+        if (this.brokerChild === brokerChild) brokerChild.kill("SIGTERM");
+      }, { once: true });
+      if (brokerChild.stdout) {
+        const status = createInterface({ input: brokerChild.stdout });
+        status.on("line", (line) => {
+          if (line === STOCK_ENGINE_IDENTITY_DRIFT && this.stockEngineLease === bootLease) {
+            invalidateStockEngineLease(bootLease);
+          }
+        });
+      }
       this.persistManagedPids();
 
       brokerChild.stdin?.on("error", () => undefined);
@@ -1274,7 +1313,7 @@ export class EmbeddedHostSupervisor {
           ...(relayUrl ? { relayUrl } : {}),
           engineUrl: `http://127.0.0.1:${port}`,
           engineToken: exchanged.accessToken,
-          stockEngine: { port, readinessSecret, expiresAt: this.stockEngineLease.expiresAt },
+          stockEngine: { port, readinessSecret, expiresAt: lease.expiresAt, engineEnvironmentId },
           engineHome: hostPaths.engineHomeDir,
           ownerUserId: enrollment.owner_user_id,
           ownerAuthToken,
@@ -1351,6 +1390,7 @@ export class EmbeddedHostSupervisor {
         }
       });
 
+      if (leaseSignal.aborted) throw new Error("Embedded engine identity changed during startup.");
       atomicWritePrivateJson0600(this.runtimeVersionPath, {
         version: 1,
         appVersion: this.appVersion,

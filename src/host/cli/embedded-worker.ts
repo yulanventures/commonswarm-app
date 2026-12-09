@@ -11,6 +11,9 @@
  */
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  STOCK_ENGINE_IDENTITY_DRIFT, invalidateStockEngineLease, isStockEngineEnvironmentId, stockEngineLeaseSignal,
+} from "../broker/stock-engine-lease.js";
 import { HostBridgeRunner, HostBrokerSupervisor } from "./runtime.js";
 
 export interface EmbeddedBrokerBootstrapPayload {
@@ -22,7 +25,12 @@ export interface EmbeddedBrokerBootstrapPayload {
   readonly relayUrl?: string;
   readonly engineUrl: string;
   readonly engineToken: string;
-  readonly stockEngine?: { readonly port: number; readonly readinessSecret: string; readonly expiresAt: number };
+  readonly stockEngine?: {
+    readonly port: number;
+    readonly readinessSecret: string;
+    readonly expiresAt: number;
+    readonly engineEnvironmentId: string;
+  };
   readonly engineHome: string;
   readonly ownerUserId?: string;
   readonly ownerAuthToken: string;
@@ -131,8 +139,10 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
     const candidate = payload.stockEngine;
     const lease = candidate && Number.isSafeInteger(candidate.port) &&
       payload.engineUrl === `http://127.0.0.1:${candidate.port}` &&
-      /^[a-f0-9]{64}$/.test(candidate.readinessSecret) && Number.isSafeInteger(candidate.expiresAt)
+      /^[a-f0-9]{64}$/.test(candidate.readinessSecret) && Number.isSafeInteger(candidate.expiresAt) &&
+      isStockEngineEnvironmentId(candidate.engineEnvironmentId)
       ? Object.freeze({ ...candidate, token: payload.engineToken, generation: 1 }) : null;
+    if (candidate !== undefined && !lease) throw new Error("Invalid embedded stock engine lease.");
     const supervisor = new HostBrokerSupervisor({
       stateDir: payload.stateDir,
       verifiedCodexChannelWake: payload.verifiedCodexChannelWake === true,
@@ -142,7 +152,7 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
       ...(payload.relayUrl ? { relayUrl: payload.relayUrl } : {}),
       engineUrl: payload.engineUrl,
       engineToken: payload.engineToken,
-      ...(lease ? { getStockEngineLease: () => lease } : {}),
+      ...(lease ? { getStockEngineLease: () => stockEngineLeaseSignal(lease).aborted ? null : lease } : {}),
       engineHome: payload.engineHome,
       ...(payload.ownerUserId ? { ownerUserId: payload.ownerUserId } : {}),
       ...(payload.jwksFile ? { jwksFile: payload.jwksFile } : {}),
@@ -154,9 +164,14 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
     const shutdown = async () => {
       if (shuttingDown) return;
       shuttingDown = true;
+      if (lease) invalidateStockEngineLease(lease);
       await supervisor.stop().catch(() => undefined);
       process.exit(0);
     };
+    if (lease) stockEngineLeaseSignal(lease).addEventListener("abort", () => {
+      if (shuttingDown) return;
+      process.stdout.write(STOCK_ENGINE_IDENTITY_DRIFT + "\n", () => void shutdown());
+    }, { once: true });
     process.once("SIGTERM", () => void shutdown());
     process.once("SIGINT", () => void shutdown());
 

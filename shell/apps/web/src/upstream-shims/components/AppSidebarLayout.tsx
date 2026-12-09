@@ -1,10 +1,11 @@
 import { BarChart3Icon, LaptopIcon, MonitorIcon, SettingsIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { EnvironmentId, ThreadId } from "@stock/contracts";
 import {
   CompanyLayout,
   useCompanyAuthError,
+  useCompanyContextScopeKey,
   useCompanyScopeKey,
   useCompanyWorkspace,
   useLocalSeatThreads,
@@ -17,7 +18,14 @@ import { SidebarUpdatePill } from "~/components/sidebar/SidebarUpdatePill";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentThreadShells } from "~/state/threads";
 import type { ActiveFeedTarget, ShellWorkspaceSection } from "../../../../../packages/contracts/src/index.ts";
-import { NavRow, NavSection, StatusPill } from "../../kit/index.ts";
+import {
+  agentStatusIndicator,
+  type AgentStatusIndicator,
+  type HostBindingStatusInput,
+  type SidebarAgentRowDetail,
+  type SidebarHostFilterOption,
+} from "../../../../../packages/runtime/src/index.ts";
+import { Button, NavRow, NavSection, StatusPill } from "../../kit/index.ts";
 import { AppShell } from "../../shell/AppShell.tsx";
 import type { ShellActions } from "../../shell/actions.ts";
 import {
@@ -48,6 +56,27 @@ function routeSectionForPathname(pathname: string, fallback: ShellWorkspaceSecti
   return fallback;
 }
 
+const NON_THREAD_ROUTE_PREFIXES = new Set(["company", "settings", "projects", "draft", "threads", "linked"]);
+
+function decodeThreadRoutePathname(pathname: string): {
+  readonly environmentId?: string;
+  readonly threadId?: string;
+} {
+  const parts = pathname.replace(/\/$/, "").split("/");
+  if (parts.length !== 3 || parts[0] !== "" || !parts[1] || !parts[2]) return {};
+  if (NON_THREAD_ROUTE_PREFIXES.has(parts[1])) return {};
+  try {
+    const environmentId = decodeURIComponent(parts[1]);
+    const threadId = decodeURIComponent(parts[2]);
+    if (!environmentId || !threadId || /[\0/\\]/.test(environmentId) || /[\0/\\]/.test(threadId)) {
+      return {};
+    }
+    return { environmentId, threadId };
+  } catch {
+    return {};
+  }
+}
+
 function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const { runtime, state } = useCompanyWorkspace();
   const setAuthError = useCompanyAuthError();
@@ -59,7 +88,10 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const [failed, setFailed] = useState(false);
   const remote = useSyncExternalStore(observeRemoteStock, remoteStockEnvironments);
   const pathname = useLocation({ select: (location) => location.pathname });
-  const [, routeEnvironment, routeThread] = pathname.split("/");
+  const { environmentId: routeEnvironment, threadId: routeThread } = useMemo(
+    () => decodeThreadRoutePathname(pathname),
+    [pathname],
+  );
   const remoteMatch = remote.find((host) => host.id === routeEnvironment && host.threadId === routeThread);
   const matchingLocalThread = Boolean(environmentId && routeEnvironment === environmentId && routeThread);
   const matchingThread = matchingLocalThread || Boolean(remoteMatch);
@@ -67,8 +99,9 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const isUsageRoute = pathname === "/usage";
   const showPage = pathname.startsWith("/company/") || isSettingsRoute || isUsageRoute || matchingThread;
   const draftScope = useCompanyScopeKey(remoteMatch?.id ?? environmentId);
+  const contextScopeKey = useCompanyContextScopeKey();
+  const hostDirectory = useStockRemoteDirectory();
 
-  useStockRemoteDirectory();
   useEffect(() => () => releaseStockSeat(), []);
   useEffect(() => {
     if (!selection || !environmentId) return;
@@ -233,7 +266,230 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     },
   ], [isSettingsRoute, isUsageRoute, navigate]);
 
-  const stockThreadsSection = seats.length > 0 || remote.length > 0 || failed ? (
+  const openHostsSettings = useCallback(() => {
+    setSelection(undefined);
+    setFailed(false);
+    releaseStockSeat();
+    void navigate({ to: "/settings/hosts" });
+  }, [navigate]);
+
+  const rosterByPrincipalId = useMemo(
+    () => new Map(state.roster.map((seat) => [seat.principalId.toLowerCase(), seat])),
+    [state.roster],
+  );
+
+  const localSeatByPrincipalId = useMemo(
+    () => new Map(seats.map((seat) => [seat.seatId.toLowerCase(), seat])),
+    [seats],
+  );
+
+  const liveOverview =
+    state.failedReads.includes("overview") || state.overview?.workspaceId !== state.activeWorkspaceId
+      ? null
+      : state.overview;
+
+  const resolveHostPresenceForPrincipal = useCallback(
+    (principalId: string) => {
+      const key = principalId.toLowerCase();
+      const directoryEntry = hostDirectory.bindingsByPrincipalId.get(key);
+      if (directoryEntry) {
+        const { host } = directoryEntry;
+        if (host.isLocalMac) {
+          return {
+            deviceId: host.deviceId,
+            label: host.label,
+            isLocalMac: true,
+            paired: true,
+            online: host.online,
+            presenceKind: host.online ? ("online" as const) : ("offline" as const),
+            presenceLabel: host.online ? "Online" : "Offline",
+          };
+        }
+        if (!host.paired) {
+          return {
+            deviceId: host.deviceId,
+            label: host.label,
+            isLocalMac: false,
+            paired: false,
+            online: false,
+            presenceKind: "not_paired" as const,
+            presenceLabel: "Pair host",
+          };
+        }
+        const remoteEntry =
+          remote.find((entry) => entry.hostId === host.deviceId && entry.seatId.toLowerCase() === key) ??
+          remote.find((entry) => entry.hostId === host.deviceId);
+        if (remoteEntry?.presence === "connected") {
+          return {
+            deviceId: host.deviceId,
+            label: host.label,
+            isLocalMac: false,
+            paired: true,
+            online: true,
+            presenceKind: "online" as const,
+            presenceLabel: "Online",
+          };
+        }
+        if (remoteEntry?.presence === "connecting") {
+          return {
+            deviceId: host.deviceId,
+            label: host.label,
+            isLocalMac: false,
+            paired: true,
+            online: false,
+            presenceKind: "connecting" as const,
+            presenceLabel: "Connecting",
+          };
+        }
+        if (remoteEntry?.presence === "offline") {
+          return {
+            deviceId: host.deviceId,
+            label: host.label,
+            isLocalMac: false,
+            paired: true,
+            online: false,
+            presenceKind: "offline" as const,
+            presenceLabel: "Offline",
+          };
+        }
+        return {
+          deviceId: host.deviceId,
+          label: host.label,
+          isLocalMac: false,
+          paired: true,
+          online: host.online,
+          presenceKind: host.online ? ("online" as const) : ("offline" as const),
+          presenceLabel: host.online ? "Online" : "Offline",
+        };
+      }
+      if (localSeatByPrincipalId.has(key)) {
+        return {
+          deviceId: "local",
+          label: "This Mac",
+          isLocalMac: true,
+          paired: true,
+          online: true,
+          presenceKind: "online" as const,
+          presenceLabel: "Online",
+        };
+      }
+      return null;
+    },
+    [hostDirectory.bindingsByPrincipalId, localSeatByPrincipalId, remote],
+  );
+
+  const agentHostFor = useCallback(
+    (principalId: string) => {
+      const resolved = resolveHostPresenceForPrincipal(principalId);
+      if (!resolved) return null;
+      return {
+        deviceId: resolved.deviceId,
+        label: resolved.label,
+        online: resolved.online,
+        presence: { kind: resolved.presenceKind, label: resolved.presenceLabel },
+        isLocalMac: resolved.isLocalMac,
+      };
+    },
+    [resolveHostPresenceForPrincipal],
+  );
+
+  const agentDetailFor = useCallback(
+    (principalId: string): SidebarAgentRowDetail | null => {
+      const resolved = resolveHostPresenceForPrincipal(principalId);
+      if (!resolved) return null;
+      const seat = rosterByPrincipalId.get(principalId.toLowerCase());
+      return {
+        agentKind: "thread",
+        hostId: resolved.deviceId,
+        hostLabel: resolved.label,
+        hostOnline: resolved.online,
+        hostPresenceKind: resolved.presenceKind,
+        hostPresenceLabel: resolved.presenceLabel,
+        isLocalMac: resolved.isLocalMac,
+        modelLabel: seat?.model ?? null,
+      };
+    },
+    [resolveHostPresenceForPrincipal, rosterByPrincipalId],
+  );
+
+  const agentStatusFor = useCallback(
+    (principalId: string): AgentStatusIndicator | null => {
+      const resolved = resolveHostPresenceForPrincipal(principalId);
+      const hostBinding: HostBindingStatusInput | null = resolved
+        ? {
+            state:
+              resolved.presenceKind === "not_paired"
+                ? "not_paired"
+                : resolved.presenceKind === "connecting"
+                  ? "checking"
+                  : resolved.online
+                    ? "online"
+                    : "offline",
+            hostLabel: resolved.label,
+          }
+        : null;
+      const indicator = agentStatusIndicator(liveOverview, principalId, Date.now(), {}, undefined, null, undefined, hostBinding);
+      if (indicator) return indicator;
+      if (resolved?.presenceKind === "not_paired") {
+        return {
+          kind: "not_listening",
+          tone: "offline",
+          shape: "ring",
+          pulse: false,
+          attention: false,
+          inlineLabel: null,
+          detail: `${resolved.label} is not paired`,
+          action: "pair",
+        };
+      }
+      return null;
+    },
+    [liveOverview, resolveHostPresenceForPrincipal],
+  );
+
+  const agentStatusActionFor = useCallback(
+    (principalId: string): (() => void) | null => {
+      const resolved = resolveHostPresenceForPrincipal(principalId);
+      if (resolved?.presenceKind === "not_paired") {
+        return openHostsSettings;
+      }
+      return null;
+    },
+    [openHostsSettings, resolveHostPresenceForPrincipal],
+  );
+
+  const hostFilterOptions = useMemo<readonly SidebarHostFilterOption[]>(
+    () =>
+      hostDirectory.hosts
+        .filter((host) => host.bindings.length > 0 || host.online)
+        .map((host) => ({ id: host.deviceId, label: host.label, isLocalMac: host.isLocalMac })),
+    [hostDirectory.hosts],
+  );
+
+  const unpairedHosts = useMemo(
+    () => hostDirectory.hosts.filter((host) => !host.isLocalMac && !host.paired && (host.online || host.bindings.length > 0)),
+    [hostDirectory.hosts],
+  );
+
+  const activeDmPeerAgentId =
+    state.activeFeed?.kind === "conversation"
+      ? (state.conversations.find((conversation) => conversation.conversationId === state.activeFeed?.conversationId)?.peerAgentId ?? null)
+      : null;
+  const activeDmUnpairedHost = activeDmPeerAgentId ? resolveHostPresenceForPrincipal(activeDmPeerAgentId) : null;
+  const stageMeta =
+    activeDmUnpairedHost?.presenceKind === "not_paired" ? (
+      <Button
+        tone="quiet"
+        size="xs"
+        data-stage-pair-host=""
+        onClick={openHostsSettings}
+        className="text-needs-you-ink"
+      >
+        Pair {activeDmUnpairedHost.label}
+      </Button>
+    ) : undefined;
+
+  const stockThreadsSection = seats.length > 0 || remote.length > 0 || unpairedHosts.length > 0 || failed ? (
     <NavSection title="Agent threads">
       {seats.map((seat) => {
         const title = threads?.find((thread) => thread.id === seat.threadId)?.title ?? seat.label;
@@ -252,12 +508,22 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         );
       })}
       {remote.map((host) => {
-        const active = Boolean(remoteMatch && remoteMatch.id === host.id);
+        const seatName = rosterByPrincipalId.get(host.seatId.toLowerCase())?.name ?? null;
+        const rowTitle = seatName ?? host.label;
+        const active = Boolean(remoteMatch && remoteMatch.id === host.id && remoteMatch.threadId === host.threadId);
         return (
           <NavRow
             key={`remote:${host.id}:${host.threadId}`}
             active={active}
+            data-slot="remote-thread-row"
+            data-remote-host-id={host.hostId}
+            data-remote-seat-id={host.seatId}
             leading={<MonitorIcon className="size-3.5" />}
+            subtitle={
+              seatName ? (
+                <span className="truncate text-[11px] font-normal text-ink-muted">{host.label}</span>
+              ) : undefined
+            }
             trailing={
               host.presence === "connecting" ? (
                 <StatusPill tone="idle" role="status">Connecting</StatusPill>
@@ -266,6 +532,29 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
               ) : null
             }
             onClick={() => selectRemoteHost(host.id, host.threadId)}
+          >
+            {rowTitle}
+          </NavRow>
+        );
+      })}
+      {unpairedHosts.map((host) => {
+        const boundNames = host.bindings
+          .map((binding) => rosterByPrincipalId.get(binding.principalId.toLowerCase())?.name)
+          .filter((name): name is string => Boolean(name));
+        const subtitleText = boundNames.length > 0
+          ? boundNames.join(", ")
+          : host.online
+            ? "Online"
+            : "Offline";
+        return (
+          <NavRow
+            key={`unpaired:${host.deviceId}`}
+            data-slot="unpaired-host-row"
+            data-device-id={host.deviceId}
+            leading={<MonitorIcon className="size-3.5" />}
+            subtitle={<span className="truncate text-[11px] font-normal text-ink-muted">{subtitleText}</span>}
+            trailing={<StatusPill tone="needs-you">Pair</StatusPill>}
+            onClick={openHostsSettings}
           >
             {host.label}
           </NavRow>
@@ -284,10 +573,6 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     () => (state.section === effectiveSection ? state : { ...state, section: effectiveSection }),
     [effectiveSection, state],
   );
-  const liveOverview =
-    state.failedReads.includes("overview") || state.overview?.workspaceId !== state.activeWorkspaceId
-      ? null
-      : state.overview;
   const rawStage = isSettingsRoute || isUsageRoute || matchingThread;
   const showSidebar = pathname !== "/welcome";
   const stageContent = showPage && (!remoteMatch || remoteMatch.presence === "connected") ? props.children : null;
@@ -298,6 +583,13 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       actions={actions}
       invitationCount={0}
       liveOverview={liveOverview}
+      scopeKey={contextScopeKey}
+      agentStatusFor={agentStatusFor}
+      agentHostFor={agentHostFor}
+      agentDetailFor={agentDetailFor}
+      agentStatusActionFor={agentStatusActionFor}
+      hostFilterOptions={hostFilterOptions}
+      stageMeta={stageMeta}
       hideInvitations
       extraNavItems={extraNavItems}
       stockThreadsSection={stockThreadsSection}

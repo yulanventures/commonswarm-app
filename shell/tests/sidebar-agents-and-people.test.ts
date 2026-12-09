@@ -15,8 +15,14 @@ import {
   ShellConnectionManager,
   WorkspaceController,
   classifySidebarAgentKind,
+  collectSidebarHostOptions,
   createInProcessLockPort,
   createMemoryKeyValueStorage,
+  DEFAULT_SIDEBAR_AGENTS_PEOPLE_FILTER,
+  filterSidebarDirectMessages,
+  formatSidebarFilterSummary,
+  isSidebarFilterActive,
+  resolveEffectiveSidebarFilter,
   resolveSidebarDirectMessages,
   splitConversations,
   type AgentStatusIndicator,
@@ -394,4 +400,115 @@ test("WorkspaceController.openUserDirectMessage creates a 1:1 human DM via conve
 
   controller.destroy();
   accounts.destroy();
+});
+
+test("sidebar Agents and People filter supports kind, host machine, MCP, External, unread combinations, and reset", () => {
+  const roster: AgentSeatRecord[] = [
+    makeSeat({ principalId: "a-mini-1", name: "Builder", transport: "local" }),
+    makeSeat({ principalId: "a-mini-2", name: "Ops", transport: "local" }),
+    makeSeat({ principalId: "a-mbp-1", name: "Scout", transport: "local" }),
+    makeSeat({ principalId: "a-mcp-1", name: "Reviewer", transport: "hosted_mcp" }),
+    makeSeat({ principalId: "a-ext-1", name: "Scribe", transport: "local" }),
+  ];
+  const members: WorkspaceMemberRecord[] = [
+    { userId: "user-owner", displayName: "The Owner", email: null, role: "owner", revokedAt: null },
+    { userId: "user-alex", displayName: "Alex", email: null, role: "member", revokedAt: null },
+  ];
+  const conversations: ConversationRecord[] = [
+    {
+      conversationId: "conv-builder",
+      kind: "dm",
+      title: "Builder",
+      peerAgentId: "a-mini-1",
+      peerUserId: null,
+      soleActiveAgentId: null,
+      participantNames: ["Builder"],
+      unreadCount: 2,
+      lastActivityAt: "2026-12-09T12:00:00Z",
+    },
+    {
+      conversationId: "conv-alex",
+      kind: "dm",
+      title: "Alex",
+      peerAgentId: null,
+      peerUserId: "user-alex",
+      soleActiveAgentId: null,
+      participantNames: ["Alex"],
+      unreadCount: 1,
+      lastActivityAt: "2026-12-09T11:00:00Z",
+    },
+  ];
+  const detailsById = new Map<string, SidebarAgentRowDetail>([
+    ["a-mini-1", { agentKind: "thread", hostId: "dev-mac-mini", hostLabel: "Mac mini", hostOnline: true, isLocalMac: true }],
+    ["a-mini-2", { agentKind: "thread", hostId: "dev-mac-mini", hostLabel: "Mac mini", hostOnline: true, isLocalMac: true }],
+    ["a-mbp-1", { agentKind: "thread", hostId: "dev-macbook-pro", hostLabel: "MacBook Pro", hostOnline: false, hostPresenceKind: "not_paired", hostPresenceLabel: "Pair host" }],
+    ["a-mcp-1", { agentKind: "mcp" }],
+    ["a-ext-1", { agentKind: "external" }],
+  ]);
+
+  const groups = resolveSidebarDirectMessages({
+    roster,
+    members,
+    viewerUserId: "user-owner",
+    conversations,
+    agentDetailFor: (id) => detailsById.get(id) ?? null,
+  });
+
+  // Dynamic host options key by opaque hostId and place local Mac first then alphabetical remote hosts.
+  const hostOptions = collectSidebarHostOptions(groups);
+  assert.deepEqual(hostOptions, [
+    { id: "dev-mac-mini", label: "Mac mini", isLocalMac: true },
+    { id: "dev-macbook-pro", label: "MacBook Pro", isLocalMac: false },
+  ]);
+
+  assert.equal(isSidebarFilterActive(DEFAULT_SIDEBAR_AGENTS_PEOPLE_FILTER), false);
+  assert.equal(filterSidebarDirectMessages(groups, DEFAULT_SIDEBAR_AGENTS_PEOPLE_FILTER, undefined, hostOptions).total, 6);
+
+  // Kind: Agents only.
+  const agentsOnly = filterSidebarDirectMessages(groups, { kindFilter: "agents", runtimeFilter: { kind: "all" } }, undefined, hostOptions);
+  assert.equal(agentsOnly.total, 5);
+  assert.equal([...agentsOnly.unread, ...agentsOnly.other].every((item) => item.entityKind === "agent"), true);
+
+  // Kind: People only.
+  const peopleOnly = filterSidebarDirectMessages(groups, { kindFilter: "people", runtimeFilter: { kind: "all" } }, undefined, hostOptions);
+  assert.deepEqual([...peopleOnly.unread, ...peopleOnly.other].map((item) => item.title), ["Alex"]);
+
+  // Kind: Unread only.
+  const unreadOnly = filterSidebarDirectMessages(groups, { kindFilter: "unread", runtimeFilter: { kind: "all" } }, undefined, hostOptions);
+  assert.deepEqual([...unreadOnly.unread, ...unreadOnly.other].map((item) => item.title), ["Builder", "Alex"]);
+
+  // Host: opaque dev-mac-mini (summary resolves label strictly from current hostOptions).
+  const miniFilter = { kindFilter: "all" as const, runtimeFilter: { kind: "host" as const, hostId: "dev-mac-mini" } };
+  const miniOnly = filterSidebarDirectMessages(groups, miniFilter, undefined, hostOptions);
+  assert.deepEqual([...miniOnly.unread, ...miniOnly.other].map((item) => item.title), ["Builder", "Ops"]);
+  assert.equal(formatSidebarFilterSummary(miniFilter, hostOptions), "Mac mini");
+
+  // Stale hostId not present in current scoped hostOptions synchronously drops to inactive with empty summary.
+  assert.deepEqual(resolveEffectiveSidebarFilter(miniFilter, []), DEFAULT_SIDEBAR_AGENTS_PEOPLE_FILTER);
+  assert.equal(formatSidebarFilterSummary(miniFilter, []), "");
+  assert.equal(filterSidebarDirectMessages(groups, miniFilter, undefined, []).total, 6);
+
+  // Host: opaque dev-macbook-pro.
+  const mbpOnly = filterSidebarDirectMessages(
+    groups,
+    { kindFilter: "all", runtimeFilter: { kind: "host", hostId: "dev-macbook-pro" } },
+    undefined,
+    hostOptions,
+  );
+  assert.deepEqual([...mbpOnly.unread, ...mbpOnly.other].map((item) => item.title), ["Scout"]);
+
+  // Runtime: MCP and External.
+  const mcpOnly = filterSidebarDirectMessages(groups, { kindFilter: "all", runtimeFilter: { kind: "mcp" } }, undefined, hostOptions);
+  assert.deepEqual([...mcpOnly.unread, ...mcpOnly.other].map((item) => item.title), ["Reviewer"]);
+  const extOnly = filterSidebarDirectMessages(groups, { kindFilter: "all", runtimeFilter: { kind: "external" } }, undefined, hostOptions);
+  assert.deepEqual([...extOnly.unread, ...extOnly.other].map((item) => item.title), ["Scribe"]);
+
+  // Combined: Unread + dev-macbook-pro -> empty match.
+  const emptyCombinedFilter = {
+    kindFilter: "unread" as const,
+    runtimeFilter: { kind: "host" as const, hostId: "dev-macbook-pro" },
+  };
+  const emptyCombined = filterSidebarDirectMessages(groups, emptyCombinedFilter, undefined, hostOptions);
+  assert.equal(emptyCombined.total, 0);
+  assert.equal(formatSidebarFilterSummary(emptyCombinedFilter, hostOptions), "Unread / MacBook Pro");
 });

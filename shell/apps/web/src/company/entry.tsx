@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
 import { bootstrapWebShell, type WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider, TooltipProvider } from "../kit/index.ts";
@@ -6,8 +6,7 @@ import { useWorkspaceSession } from "./session.ts";
 import { useCompanyPaletteGroups as usePaletteGroups } from "./palette.ts";
 import { useCompanyPaletteRegistration } from "./palette-source.ts";
 import { AuthScreen, StageNotice, SystemNotice } from "../shell/AuthScreen.tsx";
-import { hasMacOSInset } from "../shell/macos-inset.ts";
-import { SwarmTile } from "../shell/marks.tsx";
+import { StageFeedSkeleton, WorkspaceSkeletonFrame } from "../shell/WorkspaceSkeleton.tsx";
 import { CompanyWorkspace, useCompanyWorkspace } from "./workspace.tsx";
 import { prepareCompanyLocation as prepareLocation, takeCompanyCallback } from "./callback.ts";
 import { CompanyChat } from "./CompanyChat.tsx";
@@ -18,7 +17,17 @@ import { CompanyTodos } from "./CompanyTodos.tsx";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
 import { detectDesktopOnboardingBridge } from "../agents/desktop-onboarding.ts";
 import { fetchOwnerHostDirectoryResult, parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
+import type { RelayE2eeV2ClientConfig } from "../../../../packages/session-client/src/relay-e2ee-v2.ts";
 import { subscribeStockDirectory } from "../upstream-shims/lib/stock-remote.ts";
+import {
+  buildOwnerHostDirectory,
+  EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
+  formatOwnerDirectoryScopeKey,
+  type OwnerHostBindingEntry,
+  type OwnerHostDirectorySnapshot,
+  type OwnerHostEntry,
+  type OwnerHostPresenceKind,
+} from "./host-directory-view.ts";
 import type { ChannelContextTab } from "../chat/ChannelContextPane.tsx";
 
 export function prepareCompanyLocation(): void {
@@ -42,6 +51,16 @@ export function useCompanyAuthError(): (message: string | null) => void {
 }
 
 export { useCompanyWorkspace };
+export {
+  buildOwnerHostDirectory,
+  disambiguateHostDeviceLabels,
+  EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
+  formatOwnerDirectoryScopeKey,
+  type OwnerHostBindingEntry,
+  type OwnerHostDirectorySnapshot,
+  type OwnerHostEntry,
+  type OwnerHostPresenceKind,
+} from "./host-directory-view.ts";
 
 export function CompanyLayout({ children, desktopNavigation, desktopLayout, updateControl }: {
   readonly children: ReactNode;
@@ -50,7 +69,7 @@ export function CompanyLayout({ children, desktopNavigation, desktopLayout, upda
   readonly updateControl?: ReactNode;
 }): ReactElement {
   const [runtime, setRuntime] = useState<WebShellRuntime | null>(null);
-  const [notice, setNotice] = useState("Loading workspace...");
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
   useEffect(() => {
     let current = true;
     bootstrap ??= bootstrapWebShell({ capturedCallbackUrl: takeCompanyCallback() }).catch(
@@ -64,14 +83,14 @@ export function CompanyLayout({ children, desktopNavigation, desktopLayout, upda
         if (!current) return;
         if (result.status === "ready") setRuntime(result.runtime);
         else
-          setNotice(
+          setErrorNotice(
             result.status === "blocked_frame"
               ? "Open CommonSwarm in its own window."
               : "Workspace connection is not configured.",
           );
       },
       () => {
-        if (current) setNotice("Workspace connection failed.");
+        if (current) setErrorNotice("Workspace connection failed.");
       },
     );
     return () => {
@@ -89,7 +108,7 @@ export function CompanyLayout({ children, desktopNavigation, desktopLayout, upda
     </ConnectedWorkspace>
   ) : (
     <KitProvider>
-      <SystemNotice message={notice} />
+      {errorNotice ? <SystemNotice message={errorNotice} /> : <WorkspaceSkeletonFrame />}
     </KitProvider>
   );
 }
@@ -101,7 +120,6 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
   desktopNavigation?: ReactNode;
   updateControl?: ReactNode;
 }) {
-  const macosInset = hasMacOSInset();
   const { state, signInProps, setAuthError } = useWorkspaceSession(runtime);
   useCompanyPaletteRegistration(state?.activeAccount && !state.authRecoveryRequired ? runtime.controller : null);
   const key = workspaceViewContextKey(state?.activeAccount?.loginId, state?.activeWorkspaceId);
@@ -132,40 +150,30 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
     );
   }
   if (!key || !state.listsLoaded) {
+    const notice = state.error
+      ? {
+          title: state.error,
+          action: {
+            label: "Try again",
+            onSelect: () =>
+              void (workspaceId
+                ? runtime.controller.selectWorkspace(workspaceId)
+                : runtime.controller.loadAccountOverview()),
+          },
+        }
+      : !state.loading && state.workspaces.length === 0
+        ? { title: "No workspaces" }
+        : undefined;
     return (
       <KitProvider>
         <TooltipProvider>
-          <div data-slot="workspace-loading-shell" className="flex h-dvh min-h-0 flex-col bg-ground">
-            <header
-              data-slot="stage-header"
-              data-sidebar-collapsed={macosInset ? "true" : undefined}
-              className="flex h-header shrink-0 items-center gap-2.5 border-hairline border-b px-4 md:px-pad-header"
-            >
-              <SwarmTile className="size-7 rounded-row [&>svg]:size-[18px]" />
-              <span className="font-semibold text-ink text-sm tracking-tight">CommonSwarm</span>
-            </header>
-            <StageNotice
-              title={
-                state.error ??
-                (state.loading
-                  ? "Loading workspace..."
-                  : state.workspaces.length
-                    ? "Select a workspace"
-                    : "No workspaces")
-              }
-              action={
-                state.error
-                  ? {
-                      label: "Try again",
-                      onSelect: () =>
-                        void (workspaceId
-                          ? runtime.controller.selectWorkspace(workspaceId)
-                          : runtime.controller.loadAccountOverview()),
-                    }
-                  : undefined
-              }
-            />
-          </div>
+          <WorkspaceSkeletonFrame
+            workspaces={state.workspaces}
+            activeWorkspaceId={state.activeWorkspaceId ?? workspaceId ?? null}
+            account={state.activeAccount}
+            onSelectWorkspace={(nextWorkspaceId) => void runtime.controller.selectWorkspace(nextWorkspaceId)}
+            notice={notice}
+          />
         </TooltipProvider>
       </KitProvider>
     );
@@ -193,51 +201,143 @@ export function useCompanyScopeKey(environmentId: string | undefined): string {
   return JSON.stringify([state.activeAccount?.loginId ?? null, state.activeWorkspaceId, environmentId ?? null]);
 }
 
-export function useStockRemoteDirectory(): void {
+export function useCompanyContextScopeKey(): string {
   const { runtime, state } = useCompanyWorkspace();
   const loginId = state.activeAccount?.loginId ?? null;
   const workspaceId = state.activeWorkspaceId ?? null;
+  const subscribeAccounts = useCallback(
+    (notify: () => void) => runtime.accounts.onChange?.(notify) ?? (() => {}),
+    [runtime],
+  );
+  const readViewGeneration = useCallback(() => {
+    const pinned = runtime.accounts.pinContext?.();
+    if (pinned) {
+      if (pinned.loginId !== loginId || pinned.workspaceId !== workspaceId) return null;
+      return pinned.viewGeneration;
+    }
+    if (typeof runtime.accounts.getViewGeneration === "function") {
+      return runtime.accounts.getViewGeneration();
+    }
+    return loginId && workspaceId ? 0 : null;
+  }, [runtime, loginId, workspaceId]);
+  const viewGeneration = useSyncExternalStore(subscribeAccounts, readViewGeneration, readViewGeneration);
+  return formatOwnerDirectoryScopeKey(loginId, workspaceId, viewGeneration);
+}
+
+export function useStockRemoteDirectory(): OwnerHostDirectorySnapshot {
+  const { runtime, state } = useCompanyWorkspace();
+  const loginId = state.activeAccount?.loginId ?? null;
+  const workspaceId = state.activeWorkspaceId ?? null;
+  const scopeKey = useCompanyContextScopeKey();
+  const [snapshot, setSnapshot] = useState<OwnerHostDirectorySnapshot>(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT);
   useEffect(() => {
-    const pairing = runtime.stockRelayPairing;
-    if (!pairing || !loginId || !workspaceId) return;
+    setSnapshot(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT);
+    if (!loginId || !workspaceId || !scopeKey || !runtime.accounts.pinContext || !runtime.connection) return;
     const pinned = runtime.accounts.pinContext();
-    if (!pinned || pinned.loginId !== loginId || pinned.workspaceId !== workspaceId) return;
+    if (
+      !pinned ||
+      pinned.loginId !== loginId ||
+      pinned.workspaceId !== workspaceId ||
+      formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration) !== scopeKey
+    ) {
+      return;
+    }
+    const pairing = runtime.stockRelayPairing;
     const desktop = detectDesktopOnboardingBridge();
+    let disposed = false;
+    const clear = () => {
+      if (!disposed) setSnapshot(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT);
+    };
     const stop = subscribeStockDirectory(pinned, async (signal) => {
       const [result, local] = await Promise.all([
         fetchOwnerHostDirectoryResult({
-          apiUrl: runtime.config.apiUrl, anonKey: runtime.config.anonKey, pinned, signal,
+          apiUrl: runtime.config.apiUrl,
+          anonKey: runtime.config.anonKey,
+          pinned,
+          signal,
           getAccessToken: (context, abort) => runtime.accounts.getValidAccessToken(context, { signal: abort }),
           readOwnerDirectoryRpc: (resource, context, abort) =>
             runtime.connection.read<Record<string, unknown>>(context, { resource }, abort),
         }),
-        desktop?.getLocalHostStatus({
-          context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId!, viewGeneration: pinned.viewGeneration },
-        }).catch(() => undefined),
+        desktop
+          ?.getLocalHostStatus({
+            context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId!, viewGeneration: pinned.viewGeneration },
+          })
+          .catch(() => undefined),
       ]);
-      if (result.kind !== "ok") return result.kind === "transient_error" ? undefined : [];
-      if (runtime.stockPairing?.resolve === pairing && !await runtime.stockPairing.isActive(pinned, signal)) return [];
+      if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
+        clear();
+        return [];
+      }
+      if (result.kind !== "ok") {
+        if (result.kind === "transient_error") return undefined;
+        clear();
+        return [];
+      }
       const localId = local?.ok ? local.data.deviceId : undefined;
-      const candidates = await Promise.all(result.directory.devices.map(async (host) => {
-        if (host.deviceId === localId) return null;
-        const binding = result.directory.bindings.find(row => row.deviceId === host.deviceId &&
-          row.deviceGeneration === host.deviceGeneration && row.primaryWorkspaceId === pinned.workspaceId && row.engineThreadId);
-        if (!binding) return null;
-        const config = await pairing(host, pinned).catch(() => null);
-        if (!config || config.workspaceId !== pinned.workspaceId || (host.pqV2 &&
-            (config.deviceKeyId !== host.pqV2.identityKeyId ||
-            config.expectedHostFingerprintSha384 !== host.pqV2.hybridFingerprintSha384))) return null;
-        return { host, binding, options: {
-          apiUrl: runtime.config.apiUrl, anonKey: runtime.config.anonKey, relayE2eeV2: config,
+      const localRunning = Boolean(local?.ok && local.data.state === "running");
+      const pairingActive = pairing
+        ? runtime.stockPairing?.resolve === pairing
+          ? await runtime.stockPairing.isActive(pinned, signal).catch(() => false)
+          : true
+        : false;
+      const pairedConfigsByDeviceId = new Map<string, RelayE2eeV2ClientConfig>();
+      if (pairing && pairingActive) {
+        const resolvedConfigs = await Promise.all(
+          result.directory.devices.map(async (host) => {
+            if (host.deviceId === localId) return null;
+            const config = await pairing(host, pinned).catch(() => null);
+            return config ? ([host.deviceId, config] as const) : null;
+          }),
+        );
+        for (const entry of resolvedConfigs) {
+          if (entry) pairedConfigsByDeviceId.set(entry[0], entry[1]);
+        }
+      }
+      if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
+        clear();
+        return [];
+      }
+      const built = buildOwnerHostDirectory({
+        scopeKey,
+        ownerUserId: pinned.userId,
+        workspaceId,
+        devices: result.directory.devices,
+        bindings: result.directory.bindings,
+        localDeviceId: localId,
+        localDeviceRunning: localRunning,
+        pairedConfigsByDeviceId,
+      });
+      setSnapshot(built.snapshot);
+      return built.pairedTargets.map(({ host, binding, config }) => ({
+        host,
+        binding,
+        options: {
+          apiUrl: runtime.config.apiUrl,
+          anonKey: runtime.config.anonKey,
+          relayE2eeV2: config,
           getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
-          ...(runtime.sessionWebSocketFactory ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory } : {}),
-        } };
+          ...(runtime.sessionWebSocketFactory
+            ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory }
+            : {}),
+        },
       }));
-      return candidates.filter(candidate => candidate !== null);
     });
-    const unwatch = runtime.accounts.onChange(() => { if (!pinned.isCurrent(pinned.workspaceId)) stop(); });
-    return () => { unwatch(); stop(); };
-  }, [runtime, loginId, workspaceId]);
+    const unwatch = runtime.accounts.onChange(() => {
+      if (!pinned.isCurrent(pinned.workspaceId)) {
+        clear();
+        stop();
+      }
+    });
+    return () => {
+      disposed = true;
+      unwatch();
+      stop();
+    };
+  }, [runtime, loginId, workspaceId, scopeKey]);
+  return scopeKey && snapshot.scopeKey === scopeKey && snapshot.workspaceId === workspaceId
+    ? snapshot
+    : EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
 }
 
 export function useLocalSeatThreads(): readonly LocalSeatThread[] {
@@ -383,6 +483,8 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
         return controller.openBrainTopic(target);
       }}
     />
+  ) : state.loading || (first && !selected) ? (
+    <StageFeedSkeleton />
   ) : (
     <StageNotice title={direct ? "No direct messages" : "No channels"} />
   );

@@ -76,3 +76,234 @@ test("stock registrations follow paired host ownership, real heartbeat age, and 
   assert.equal(remoteStockEnvironments()[0]?.presence, "offline");
   assert.notEqual(remoteStockEnvironments()[0]?.marker, beforeCloseMarker);
 });
+
+test("multiple bound agents on the same remote host all register independently", (t) => {
+  t.after(() => releaseRemoteStock());
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const pinned: PinnedAccountContext = {
+    loginId: "login-multi",
+    userId: "owner-multi",
+    workspaceId: "ws-multi",
+    viewGeneration: 1,
+    isCurrent: () => true,
+  };
+  const sharedHost = {
+    deviceId: "dev-mac-mini",
+    deviceGeneration: 1,
+    ownerUserId: pinned.userId,
+    label: "Mac mini",
+    controlKeyEpoch: 1,
+    lastSeenAt: new Date(now).toISOString(),
+    identityPubEd25519: "",
+    secretBoxPubX25519: "",
+    secretBoxPubSig: "",
+  };
+  const baseOptions = {
+    apiUrl: "https://api.commonswarm.com",
+    anonKey: "fixture-anon",
+    getAccessToken: async () => {
+      throw new Error("Directory reads must not open a relay.");
+    },
+    relayE2eeV2: {
+      workspaceId: pinned.workspaceId!,
+      deviceKeyId: "dev-mac-mini",
+      expectedHostFingerprintSha384: "fixture",
+      pinnedHostPublicKey: {
+        suite: "ed25519+ml-dsa-65" as const,
+        classicalPublicKey: new Uint8Array(),
+        mlDsa65PublicKey: new Uint8Array(),
+      },
+      ownerSigner: {
+        suite: "ecdsa-p256+ml-dsa-65" as const,
+        clientKeyId: "fixture",
+        signClassical: () => {
+          throw new Error("Directory reads must not use signing keys.");
+        },
+        mlDsa65SecretKey: new Uint8Array(),
+      },
+    },
+  };
+  const targetA: StockHostTarget = {
+    host: sharedHost,
+    binding: {
+      bindingId: "bind-builder",
+      bindingEpoch: 1,
+      deviceId: sharedHost.deviceId,
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      primaryWorkspaceId: pinned.workspaceId!,
+      principalId: "seat-builder",
+      engineThreadId: "thread-builder",
+      inboundPolicy: "owner_only",
+    },
+    options: baseOptions,
+  };
+  const targetB: StockHostTarget = {
+    host: sharedHost,
+    binding: {
+      bindingId: "bind-reviewer",
+      bindingEpoch: 1,
+      deviceId: sharedHost.deviceId,
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      primaryWorkspaceId: pinned.workspaceId!,
+      principalId: "seat-reviewer",
+      engineThreadId: "thread-reviewer",
+      inboundPolicy: "owner_only",
+    },
+    options: baseOptions,
+  };
+
+  updateRemoteStock(pinned, [targetA, targetB, targetA]);
+  const envs = remoteStockEnvironments();
+  assert.equal(envs.length, 2, "both bound agents on the same remote host must register");
+  assert.deepEqual(
+    envs.map((env) => [env.seatId, env.threadId, env.label]),
+    [
+      ["seat-builder", "thread-builder", "Mac mini"],
+      ["seat-reviewer", "thread-reviewer", "Mac mini"],
+    ],
+  );
+  assert.notEqual(envs[0]!.id, envs[1]!.id);
+  assert.notEqual(envs[0]!.httpOrigin, envs[1]!.httpOrigin);
+  assert.notEqual(envs[0]!.socketUrl, envs[1]!.socketUrl);
+});
+
+test("buildOwnerHostDirectory exposes all bindings per host, keeps unpaired hosts out of pairedTargets, and disambiguates duplicate labels", async () => {
+  const { buildOwnerHostDirectory } = await import("../apps/web/src/company/host-directory-view.ts");
+  const nowMs = Date.UTC(2026, 11, 9, 17, 0, 0);
+  const recentIso = new Date(nowMs - 10_000).toISOString();
+  const staleIso = new Date(nowMs - 10 * 60_000).toISOString();
+
+  const devices = [
+    {
+      deviceId: "11111111-1111-4111-8111-111111111111",
+      deviceGeneration: 1,
+      ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      label: "Mac mini",
+      controlKeyEpoch: 1,
+      lastSeenAt: recentIso,
+      createdAt: "2026-12-01T00:00:00Z",
+      revokedAt: null,
+      identityPubEd25519: "k1",
+      secretBoxPubX25519: "x1",
+      secretBoxPubSig: "s1",
+    },
+    {
+      deviceId: "22222222-2222-4222-8222-222222222222",
+      deviceGeneration: 1,
+      ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      label: "MacBook Pro",
+      controlKeyEpoch: 1,
+      lastSeenAt: recentIso,
+      createdAt: "2026-12-02T00:00:00Z",
+      revokedAt: null,
+      identityPubEd25519: "k2",
+      secretBoxPubX25519: "x2",
+      secretBoxPubSig: "s2",
+    },
+    {
+      deviceId: "33333333-3333-4333-8333-333333333333",
+      deviceGeneration: 1,
+      ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      label: "MacBook Pro",
+      controlKeyEpoch: 1,
+      lastSeenAt: staleIso,
+      createdAt: "2026-12-03T00:00:00Z",
+      revokedAt: null,
+      identityPubEd25519: "k3",
+      secretBoxPubX25519: "x3",
+      secretBoxPubSig: "s3",
+    },
+  ];
+  const bindings = [
+    {
+      bindingId: "b1111111-1111-4111-8111-111111111111",
+      bindingEpoch: 1,
+      principalId: "p1111111-1111-4111-8111-111111111111",
+      primaryWorkspaceId: "w1111111-1111-4111-8111-111111111111",
+      ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      deviceId: devices[0]!.deviceId,
+      deviceGeneration: 1,
+      engineThreadId: "thr-1",
+      inboundPolicy: "owner_only" as const,
+      revokedAt: null,
+    },
+    {
+      bindingId: "b2222222-2222-4222-8222-222222222222",
+      bindingEpoch: 1,
+      principalId: "p2222222-2222-4222-8222-222222222222",
+      primaryWorkspaceId: "w1111111-1111-4111-8111-111111111111",
+      ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      deviceId: devices[0]!.deviceId,
+      deviceGeneration: 1,
+      engineThreadId: "thr-2",
+      inboundPolicy: "owner_only" as const,
+      revokedAt: null,
+    },
+    {
+      bindingId: "b3333333-3333-4333-8333-333333333333",
+      bindingEpoch: 1,
+      principalId: "p3333333-3333-4333-8333-333333333333",
+      primaryWorkspaceId: "w1111111-1111-4111-8111-111111111111",
+      ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      deviceId: devices[1]!.deviceId,
+      deviceGeneration: 1,
+      engineThreadId: "thr-3",
+      inboundPolicy: "owner_only" as const,
+      revokedAt: null,
+    },
+  ];
+  const pairedConfig = {
+    workspaceId: "w1111111-1111-4111-8111-111111111111",
+    deviceKeyId: "k1",
+    expectedHostFingerprintSha384: "fp1",
+    pinnedHostPublicKey: {
+      suite: "ed25519+ml-dsa-65" as const,
+      classicalPublicKey: new Uint8Array(),
+      mlDsa65PublicKey: new Uint8Array(),
+    },
+    ownerSigner: {
+      suite: "ecdsa-p256+ml-dsa-65" as const,
+      clientKeyId: "c1",
+      signClassical: () => {
+        throw new Error("must not sign during directory build");
+      },
+      mlDsa65SecretKey: new Uint8Array(),
+    },
+  };
+
+  const built = buildOwnerHostDirectory({
+    ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    workspaceId: "w1111111-1111-4111-8111-111111111111",
+    devices,
+    bindings,
+    pairedConfigsByDeviceId: new Map([[devices[0]!.deviceId, pairedConfig]]),
+    nowMs,
+  });
+
+  // All 3 hosts appear with disambiguated labels; MacBook Pro hosts are unpaired.
+  assert.deepEqual(
+    built.snapshot.hosts.map((h) => [h.label, h.paired, h.online, h.presenceKind, h.presenceLabel, h.bindings.length]),
+    [
+      ["Mac mini", true, true, "online", "Online", 2],
+      ["MacBook Pro", false, true, "not_paired", "Pair host", 1],
+      ["MacBook Pro (2)", false, false, "not_paired", "Pair host", 0],
+    ],
+  );
+  // All 3 workspace agents resolve their host binding.
+  assert.equal(built.snapshot.bindingsByPrincipalId.get(bindings[0]!.principalId)?.host.label, "Mac mini");
+  assert.equal(built.snapshot.bindingsByPrincipalId.get(bindings[1]!.principalId)?.host.label, "Mac mini");
+  assert.equal(built.snapshot.bindingsByPrincipalId.get(bindings[2]!.principalId)?.host.label, "MacBook Pro");
+  assert.equal(built.snapshot.bindingsByPrincipalId.get(bindings[2]!.principalId)?.host.presenceKind, "not_paired");
+
+  // Only paired Mac mini's 2 bindings become relay targets; unpaired MacBook Pro NEVER enters pairedTargets.
+  assert.deepEqual(
+    built.pairedTargets.map((entry) => [entry.host.label, entry.binding.principalId, entry.binding.engineThreadId]),
+    [
+      ["Mac mini", bindings[0]!.principalId, "thr-1"],
+      ["Mac mini", bindings[1]!.principalId, "thr-2"],
+    ],
+  );
+});

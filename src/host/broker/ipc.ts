@@ -913,7 +913,9 @@ export class BrokerIpcServer {
                 typeof params.binding_epoch !== "number" || !Number.isSafeInteger(params.binding_epoch)) {
               throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
             }
-            const stop = this.broker.watchStockBinding(params.thread_id, params.binding_id, params.binding_epoch, () => socket.destroy());
+            const stop = this.broker.watchStockBinding(
+              params.thread_id, params.binding_id, params.binding_epoch, () => socket.destroy(), "local-owner",
+            );
             socket.once("close", stop);
             result = { watching: true };
             break;
@@ -943,7 +945,7 @@ export class BrokerIpcServer {
             if (!this.ownerAuthToken) {
               throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
             }
-            result = this.broker.resolveStockBinding(typeof params.thread_id === "string" ? params.thread_id : "");
+            result = this.broker.resolveStockBinding(typeof params.thread_id === "string" ? params.thread_id : "", "local-owner");
             break;
           }
           case "resolve_live_thread_binding": {

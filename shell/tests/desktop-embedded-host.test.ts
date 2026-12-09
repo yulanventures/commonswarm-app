@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -30,6 +31,7 @@ import {
   verifyPersistedProcessMatches,
 } from "../apps/desktop/src/embedded-host.ts";
 import { createDefaultHostPolicy } from "../../src/host/broker/policy.ts";
+import { stockEngineLeaseSignal } from "../../src/host/broker/stock-engine-lease.ts";
 import afterPack, { auditPackedDesktopBundle } from "../apps/desktop/scripts/after-pack.mjs";
 import { stageBundledEngineArtifact } from "../apps/desktop/scripts/stage-engine.mjs";
 import {
@@ -255,8 +257,11 @@ test("EmbeddedHostSupervisor enforces per-state-dir lock, upgrade replacement, o
   const engineDir = join(root, "engine");
   const brokerPayloadCapture = join(root, "broker-bootstrap.json");
   const bridgePayloadCapture = join(root, "bridge-bootstrap.json");
+  const environmentId = randomUUID();
+  const environmentPath = join(root, "engine-environment.json");
+  writeFileSync(environmentPath, JSON.stringify({ environmentId, orchestrationProtocolVersion: 2 }));
 
-  // Real child fake engine that reads FD 3, serves readiness proof + /oauth/token on 127.0.0.1:<port>.
+  // Fake engine child serving readiness, token exchange and environment discovery on loopback.
   const fakeEngineCode = `import { readFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
@@ -291,6 +296,11 @@ const server = createServer((req, res) => {
     });
     return;
   }
+  if (req.method === "GET" && url.pathname === "/.well-known/t3/environment") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(readFileSync(${JSON.stringify(environmentPath)}));
+    return;
+  }
   res.writeHead(404);
   res.end();
 });
@@ -319,6 +329,7 @@ if (role === "broker") {
     chmodSync(ownerSock, 0o600);
     process.stdout.write(JSON.stringify({ status: "running", role: "broker", pid: process.pid, ownerSocketPath: ownerSock, bridgeSocketPath: bridgeSock, brokerReady: true }) + "\\n");
   });
+  process.on("SIGUSR2", () => process.stdout.write("stock-engine-identity-drift\\n"));
   process.on("SIGTERM", () => srv.close(() => process.exit(0)));
 } else if (role === "bridge") {
   writeFileSync(${JSON.stringify(bridgePayloadCapture)}, JSON.stringify(bootstrap));
@@ -441,6 +452,8 @@ if (role === "broker") {
   const brokerBoot = JSON.parse(readFileSync(brokerPayloadCapture, "utf8")) as Record<string, unknown>;
   const bridgeBoot = JSON.parse(readFileSync(bridgePayloadCapture, "utf8")) as Record<string, unknown>;
   assert.equal(typeof brokerBoot.engineToken, "string");
+  assert.equal(supervisor.getStockEngineLease()?.engineEnvironmentId, environmentId);
+  assert.equal((brokerBoot.stockEngine as { engineEnvironmentId: string }).engineEnvironmentId, environmentId);
   assert.equal(typeof brokerBoot.ownerAuthToken, "string");
   assert.equal(typeof brokerBoot.bridgeAuthToken, "string");
   assert.equal(bridgeBoot.bridgeAuthToken, brokerBoot.bridgeAuthToken);
@@ -454,12 +467,19 @@ if (role === "broker") {
   assert.equal("ownerAuthToken" in bridgeBoot, false);
   assert.equal("stateDir" in bridgeBoot, false);
   assert.equal("engineHome" in bridgeBoot, false);
+  assert.equal("stockEngine" in bridgeBoot, false);
 
   // Status snapshot contains zero secrets!
   const statusJson = JSON.stringify(status);
   assert.equal(statusJson.includes(String(brokerBoot.engineToken)), false);
   assert.equal(statusJson.includes(String(brokerBoot.ownerAuthToken)), false);
   assert.equal(statusJson.includes(String(brokerBoot.bridgeAuthToken)), false);
+
+  const managed = JSON.parse(readFileSync(join(stateDir, ".managed-pids.json"), "utf8")) as {
+    children: { role: string; pid: number }[];
+  };
+  const broker = managed.children.find(child => child.role === "broker");
+  assert(broker);
 
   // Same-version concurrent second supervisor fails closed with host_lock_held!
   const contending = new EmbeddedHostSupervisor({
@@ -489,12 +509,32 @@ if (role === "broker") {
   // Restore original lock so stop() releases it cleanly.
   writeFileSync(activeLockPath, JSON.stringify(prevLock), { mode: 0o600 });
 
+  // A broker identity report invalidates Desktop's copy before another view can use it.
+  const oldLease = supervisor.getStockEngineLease();
+  assert(oldLease);
+  const invalidated = once(stockEngineLeaseSignal(oldLease), "abort", { signal: AbortSignal.timeout(2_000) });
+  process.kill(broker.pid, "SIGUSR2");
+  await invalidated;
+  assert.equal(supervisor.getStockEngineLease(), null);
+  const freshEnvironmentId = randomUUID();
+  writeFileSync(environmentPath, JSON.stringify({ environmentId: freshEnvironmentId, orchestrationProtocolVersion: 2 }));
+  assert.equal((await supervisor.restart()).state, "running");
+  const freshLease = supervisor.getStockEngineLease();
+  assert.equal(freshLease?.engineEnvironmentId, freshEnvironmentId);
+  assert.notEqual(freshLease?.generation, oldLease.generation);
+
   // Clean stop terminates children and removes lock + managed-pids.
   const stopped = await supervisor.stop();
   assert.equal(stopped.state, "stopped");
   assert.equal(supervisor.getOwnerAuthToken(), null);
   assert.equal(existsSync(activeLockPath), false);
   assert.equal(existsSync(join(stateDir, ".managed-pids.json")), false);
+
+  writeFileSync(environmentPath, JSON.stringify({ environmentId: "not-a-uuid", orchestrationProtocolVersion: 2 }));
+  const invalidEnvironment = await supervisor.start();
+  assert.equal(invalidEnvironment.state, "error");
+  assert.match(invalidEnvironment.errorMessage ?? "", /environment identity is unavailable/);
+  assert.equal(supervisor.getStockEngineLease(), null);
 
   // An already-enrolled host whose policy.json is missing must fail closed on restart
   // (never silently recreate defaults or escalate to auto).
@@ -503,6 +543,23 @@ if (role === "broker") {
   assert.equal(missingPolicy.state, "error");
   assert.equal(missingPolicy.errorCode, "missing_policy");
   assert.equal(existsSync(seeded.policyPath), false);
+});
+
+test("the embedded broker worker refuses malformed engine identity in its bootstrap lease", (t) => {
+  const stateDir = makePrivateTempDir("cs-bad-lease-");
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const worker = spawnSync(process.execPath, [
+    "--import", "tsx", resolve(import.meta.dirname, "../../src/host/cli/embedded-worker-entry.ts"), "--role", "broker",
+  ], {
+    input: JSON.stringify({
+      role: "broker", stateDir, engineUrl: "http://127.0.0.1:25987",
+      stockEngine: { port: 25987, readinessSecret: "a".repeat(64), expiresAt: Date.now() + 60_000, engineEnvironmentId: "not-a-uuid" },
+    }) + "\n",
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  assert.equal(worker.status, 1);
+  assert.match(worker.stderr, /Invalid embedded stock engine lease/);
 });
 
 test("DesktopHost HOST_GET_STATUS enforces sender trust and exposes zero secrets or signing access to renderer", async (t) => {

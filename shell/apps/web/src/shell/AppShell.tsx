@@ -5,6 +5,7 @@ import {
   workingAgentCount,
   type AgentStatusIndicator,
   type SidebarAgentRowDetail,
+  type SidebarHostFilterOption,
   type WorkspaceControllerState,
   type WorkspaceOverview,
 } from "../../../../packages/runtime/src/index.ts";
@@ -43,6 +44,7 @@ export interface AppShellProps {
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
   /** Host computer location resolver for owned agents in sidebar DM rows. */
   readonly agentHostFor?: (principalId: string) => {
+    readonly deviceId?: string | null;
     readonly label: string;
     readonly online: boolean;
     readonly presence?: { readonly kind: string; readonly label: string };
@@ -83,6 +85,10 @@ export interface AppShellProps {
   readonly rawStage?: boolean;
   /** Controls whether the left sidebar renders (false only on full-bleed welcome flows). */
   readonly showSidebar?: boolean;
+  /** Synchronous scope key (loginId, workspaceId, viewGeneration) fencing transient sidebar state. */
+  readonly scopeKey?: string;
+  /** Optional extra host machine filter choices (for example online hosts before DMs exist). */
+  readonly hostFilterOptions?: readonly SidebarHostFilterOption[];
   /** When true, actions.selectFeed navigates directly to the channel or DM route. */
   readonly selectFeedOwnsNavigation?: boolean;
   readonly children: ReactNode;
@@ -187,7 +193,7 @@ function AppStageHeader(props: {
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, hideInvitations = false, extraNavItems, stockThreadsSection, footerExtra, rawStage = false, showSidebar = true, selectFeedOwnsNavigation = false, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, scopeKey, hostFilterOptions, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, hideInvitations = false, extraNavItems, stockThreadsSection, footerExtra, rawStage = false, showSidebar = true, selectFeedOwnsNavigation = false, children }: AppShellProps) {
   const macosInset = hasMacOSInset();
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
@@ -259,6 +265,8 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               actions={actions}
             />
             <NavColumn
+              scopeKey={scopeKey ?? JSON.stringify([account.loginId, state.activeWorkspaceId ?? null])}
+              workspaceId={state.activeWorkspaceId}
               workspaceName={workspace?.name ?? "CommonSwarm"}
               hideHeader={macosInset}
               hideInvitations={hideInvitations}
@@ -282,6 +290,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               {...(agentHostFor ? { agentHostFor } : {})}
               {...(agentDetailFor ? { agentDetailFor } : {})}
               {...(agentStatusActionFor ? { agentStatusActionFor } : {})}
+              {...(hostFilterOptions ? { hostFilterOptions } : {})}
               {...(onOpenDirectAgent ? { onOpenDirectAgent } : {})}
               {...(onOpenDirectPerson ? { onOpenDirectPerson } : {})}
               {...(onOpenAgentSubThread ? { onOpenAgentSubThread } : {})}

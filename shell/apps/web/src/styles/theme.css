@@ -1382,3 +1382,32 @@ button[data-slot="agent-status"][data-interactive]:focus-visible {
   color: var(--yv-chrome-tile-ink);
   border-color: var(--yv-chrome-tile-border);
 }
+
+/* Understated tonal skeleton blocks for instant app-frame loading (dark and light tokens). */
+@keyframes cs-skeleton-sweep {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+.cs-skeleton {
+  background-color: var(--cs-color-subtle);
+  background-image: linear-gradient(
+    90deg,
+    var(--cs-color-subtle) 0%,
+    var(--cs-color-active) 50%,
+    var(--cs-color-subtle) 100%
+  );
+  background-size: 240% 100%;
+  animation: cs-skeleton-sweep 2.2s var(--cs-ease-quiet) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cs-skeleton {
+    animation: none;
+    background-image: none;
+  }
+}
