@@ -1,15 +1,25 @@
 import { createJSONStorage } from "zustand/middleware";
 
+import { useClosedViewStore } from "../closedViewStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { resetPullRequestReviewStore } from "../components/pullRequest/pullRequestReviewStore";
 import { resetThreadTriageOutboxStore } from "../connection/threadTriageOutboxStore";
+import { useDiffPanelStore } from "../diffPanelStore";
 import { createMemoryStorage } from "../lib/storage";
 import { resetPromptStashStore } from "../promptStashStore";
+import { useRightPanelStore } from "../rightPanelStore";
 import { resetSearchQueryHistoryStore } from "../searchQueryHistoryStore";
+import { useTerminalUiStateStore } from "../terminalUiStateStore";
+import { useUiStateStore } from "../uiStateStore";
 import { setStockSettingsScope } from "./stock-settings-storage";
 
 const persist = useComposerDraftStore.persist;
 const initial = useComposerDraftStore.getInitialState();
+const initialRightPanel = useRightPanelStore.getInitialState();
+const initialClosedView = useClosedViewStore.getInitialState();
+const initialTerminalUi = useTerminalUiStateStore.getInitialState();
+const initialUiState = useUiStateStore.getInitialState();
+const initialDiffPanel = useDiffPanelStore.getInitialState();
 const memory = createMemoryStorage();
 const memoryStorage = createJSONStorage(() => memory);
 const noopStorage = createJSONStorage(() => ({
@@ -31,6 +41,11 @@ export function resetScopedStockUserStores(): void {
   resetSearchQueryHistoryStore();
   resetPullRequestReviewStore();
   resetThreadTriageOutboxStore();
+  useRightPanelStore.setState(initialRightPanel, true);
+  useClosedViewStore.setState(initialClosedView, true);
+  useTerminalUiStateStore.setState(initialTerminalUi, true);
+  useUiStateStore.setState(initialUiState, true);
+  useDiffPanelStore.setState(initialDiffPanel, true);
 }
 
 export function setStockDraftScope(scopeKey: string | undefined): void {

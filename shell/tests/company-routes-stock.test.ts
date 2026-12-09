@@ -45,38 +45,31 @@ test("generated stock router renders company pages and discards view state on wo
   const outDir = await mkdtemp(join(tmpdir(), "company-routes-"));
   t.after(() => rm(outDir, { recursive: true, force: true }));
   const { build } = await import(pathToFileURL(requireWeb.resolve("vite")).href);
-  const previous = process.env.SHELL_STOCK_ENTRY;
-  process.env.SHELL_STOCK_ENTRY = "1";
-  try {
-    await build({
-      root: web,
-      configFile: join(web, "vite.config.ts"),
-      logLevel: "error",
-      plugins: [
-        {
-          name: "company-route-fixture",
-          enforce: "pre",
-          transform(source: string, id: string) {
-            if (id !== join(web, "src/upstream-shims/components/AppSidebarLayout.tsx")) return;
-            // Chromium serves this fixture over HTTPS. Exercise the packaged branch.
-            return source.replace('window.location.protocol !== "app:" || window.location.host !== "commonswarm"', "false");
-          },
-          load(id: string) {
-            if (id === join(web, "src/upstream-shims/stock-entry.tsx")) {
-              return `import ${JSON.stringify(join(web, "test/company/router.tsx"))};`;
-            }
-            if (id === join(web, "src/bootstrap.ts")) {
-              return `export * from ${JSON.stringify(join(web, "test/company/bootstrap.ts"))};`;
-            }
-          },
+  await build({
+    root: web,
+    configFile: join(web, "vite.config.ts"),
+    logLevel: "error",
+    plugins: [
+      {
+        name: "company-route-fixture",
+        enforce: "pre",
+        transform(source: string, id: string) {
+          if (id !== join(web, "src/upstream-shims/components/AppSidebarLayout.tsx")) return;
+          // Chromium serves this fixture over HTTPS. Exercise the packaged branch.
+          return source.replace('window.location.protocol !== "app:" || window.location.host !== "commonswarm"', "false");
         },
-      ],
-      build: { outDir },
-    });
-  } finally {
-    if (previous === undefined) delete process.env.SHELL_STOCK_ENTRY;
-    else process.env.SHELL_STOCK_ENTRY = previous;
-  }
+        load(id: string) {
+          if (id === join(web, "src/upstream-shims/stock-entry.tsx")) {
+            return `import ${JSON.stringify(join(web, "test/company/router.tsx"))};`;
+          }
+          if (id === join(web, "src/bootstrap.ts")) {
+            return `export * from ${JSON.stringify(join(web, "test/company/bootstrap.ts"))};`;
+          }
+        },
+      },
+    ],
+    build: { outDir },
+  });
 
   const browser = await chromium.launch();
   t.after(() => browser.close());

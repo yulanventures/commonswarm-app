@@ -108,6 +108,7 @@ export interface RelayWebSocketFactoryContext {
   readonly deviceGeneration?: number;
   readonly bindingId?: string;
   readonly bindingEpoch?: number;
+  readonly stockControlKeyEpoch?: number;
   readonly workspaceId?: string;
   /**
    * When true, asks a Desktop transport factory to attempt ONLY the local Host Broker UDS
@@ -252,6 +253,7 @@ export interface RelaySessionClientOptions {
    */
   readonly relayE2eeV2?: RelayE2eeV2ClientConfig;
   readonly onStockMessage?: (kind: "stock_response" | "stock_event", payload: Record<string, unknown>) => void;
+  readonly stockControlKeyEpoch?: number;
   readonly checkStockTicket?: (ticket: OwnerRelayTicketResponse) => boolean;
 }
 
@@ -574,6 +576,7 @@ export class RelaySessionClient {
   private readonly random: () => number;
   private readonly allowInsecureLoopbackForTests: boolean;
   private readonly relayE2eeV2: RelayE2eeV2ClientConfig | null;
+  private readonly stockControlKeyEpoch: number;
   private readonly checkStockTicket: RelaySessionClientOptions["checkStockTicket"];
   private readonly callbacks: {
     [K in
@@ -672,6 +675,7 @@ export class RelaySessionClient {
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.random = options.random ?? Math.random;
     this.relayE2eeV2 = options.target.lane === "owner" ? (options.relayE2eeV2 ?? null) : null;
+    this.stockControlKeyEpoch = options.stockControlKeyEpoch ?? 1;
     this.checkStockTicket = options.checkStockTicket;
     this.callbacks = {
       onStateChange: options.onStateChange,
@@ -1177,7 +1181,7 @@ export class RelaySessionClient {
             device_generation: this.localBrokerTarget?.deviceGeneration ?? 1,
             binding_id: this.localBrokerTarget?.bindingId ?? this.target.bindingId ?? "-",
             binding_epoch: this.localBrokerTarget?.bindingEpoch ?? (this.target.bindingId ? 1 : 0),
-            control_key_epoch: 1,
+            control_key_epoch: this.stockControlKeyEpoch,
             expires_at: new Date(this.nowMs() + 60_000).toISOString(),
             ttl_seconds: 60,
           }
@@ -1222,6 +1226,8 @@ export class RelaySessionClient {
             deviceGeneration: ticketResponse.device_generation,
             bindingId: ticketResponse.binding_id,
             bindingEpoch: ticketResponse.binding_epoch,
+            ...(this.mainProcessAuth && this.checkStockTicket
+              ? { stockControlKeyEpoch: this.stockControlKeyEpoch } : {}),
             ...(localOnly ? { localOnly: true } : {}),
           }
         : {

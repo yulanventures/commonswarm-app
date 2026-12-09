@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import { generateRelayTicketSigningKey, signRelayTicketJwt } from "../../src/hos
 import { BrokerIpcServer } from "../../src/host/broker/ipc.js";
 import { computeLocalBindingThreadSha256, createDefaultHostPolicy, type LocalBindingRecord } from "../../src/host/broker/policy.js";
 import { EngineAdapter } from "../../src/host/engine-adapter/client.js";
+import { CloudTransportError } from "../packages/cloud-transport/src/index.ts";
 import type { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
 import { DesktopChannelWake } from "../apps/desktop/src/channel-wake.ts";
 import { ChannelWakeMcp } from "../apps/desktop/src/channel-wake-mcp.ts";
@@ -284,4 +285,234 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
   } finally {
     wake.stop(); await mcp.close(); await stopChild();
   }
+});
+
+test("channel wake quarantines terminal 403 errors, backs off transient errors, and stops reprovisioning healthy seats", { timeout: 20_000 }, async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cs-wake-backoff-")));
+  const project = join(root, "project");
+  const wakeDir = join(root, "bridge");
+  const brokerDir = join(root, "broker");
+  for (const d of [project, wakeDir, brokerDir]) mkdirSync(d, { mode: 0o700 });
+  const owner = randomUUID();
+  const socket = join(root, "owner.sock");
+  const bridgeSocket = join(root, "bridge.sock");
+  let boot = randomBytes(32).toString("hex");
+  const bridgeAuth = randomBytes(32).toString("hex");
+
+  const forbiddenBinding: LocalBindingRecord = {
+    binding_id: randomUUID(), binding_epoch: 1, principal_id: randomUUID(), workspace_id: randomUUID(),
+    engine_env_id: "local", engine_project_id: "project", engine_thread_id: "thr-403",
+    provider: "codex", inbound_policy: "owner_only", workspace_root: project,
+  };
+  const transientBinding: LocalBindingRecord = {
+    binding_id: randomUUID(), binding_epoch: 1, principal_id: randomUUID(), workspace_id: randomUUID(),
+    engine_env_id: "local", engine_project_id: "project", engine_thread_id: "thr-503",
+    provider: "codex", inbound_policy: "owner_only", workspace_root: project,
+  };
+  const healthyBinding: LocalBindingRecord = {
+    binding_id: randomUUID(), binding_epoch: 1, principal_id: randomUUID(), workspace_id: randomUUID(),
+    engine_env_id: "local", engine_project_id: "project", engine_thread_id: "thr-ok",
+    provider: "codex", inbound_policy: "owner_only", workspace_root: project,
+  };
+
+  let nowMs = Date.now();
+  const healthyToken = "swm_agt_" + randomBytes(32).toString("base64url");
+  let cloudReadCalls = 0;
+  let cloudSessionCalls = 0;
+  const cloud = createServer(async (req, res) => {
+    const send = (status: number, body: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    if (body.resource === "members") {
+      cloudReadCalls++;
+      send(200, {
+        ok: true, status: "accepted", members: [], agents: [],
+        identity: { credential_valid: true, workspace_id: healthyBinding.workspace_id, principal_id: healthyBinding.principal_id, owner_user_id: owner },
+      });
+      return;
+    }
+    cloudSessionCalls++;
+    send(200, { ok: true, status: "accepted", generation: 1 });
+  });
+  cloud.listen(0, "127.0.0.1");
+  await once(cloud, "listening");
+  t.after(() => { cloud.closeAllConnections(); cloud.close(); });
+  const cloudUrl = "http://127.0.0.1:" + (cloud.address() as { port: number }).port;
+
+  const signing = generateRelayTicketSigningKey();
+  const broker = new HostBroker({
+    stateDir: brokerDir, ownerUserId: owner, embeddedWorkspace: project, verifiedCodexChannelWake: true,
+    initialPolicy: { ...createDefaultHostPolicy(), allowed_workspace_roots: [project] },
+    relayTicketVerifyJwks: { keys: [signing.publicJwk] },
+    engineAdapter: new EngineAdapter({ transport: { async call<T>() { return { ok: true } as T; } } }),
+  });
+  const ipc = new BrokerIpcServer({
+    broker, ownerSocketPath: socket, bridgeSocketPath: bridgeSocket, ownerAuthToken: boot, bridgeAuthToken: bridgeAuth,
+  });
+  await ipc.start();
+  t.after(async () => { await ipc.close(); broker.close(); rmSync(root, { recursive: true, force: true }); });
+  for (const b of [forbiddenBinding, transientBinding, healthyBinding]) await broker.addOrUpdateLocalBinding(b);
+  const ticketNow = Math.floor(Date.now() / 1000);
+  await broker.acceptProducerTicket(signRelayTicketJwt({
+    iss: "commonswarm-edge", aud: "commonswarm-host-relay", role: "producer", jti: randomUUID(),
+    owner_scope: "device", owner_user_id: owner, device_id: broker.identity.deviceId, device_generation: 1,
+    control_key_epoch: 1, active_control_key_ids: [], iat: ticketNow, exp: ticketNow + 60,
+    bindings: [forbiddenBinding, transientBinding, healthyBinding].map((b) => ({
+      binding_id: b.binding_id, binding_epoch: b.binding_epoch, workspace_id: b.workspace_id,
+      principal_id: b.principal_id, engine_thread_id_sha256: computeLocalBindingThreadSha256(b)!,
+    })),
+  }, signing));
+
+  const inspectCounts = new Map<string, number>();
+  let transientFails = true;
+  let healthyAdmitted = true;
+  let healthyPolicy = "owner_only";
+  const readyReports: Array<{ binding_id: string; ready: boolean; problem?: string }> = [];
+  const origSetReady = broker.setChannelWakeReady.bind(broker);
+  broker.setChannelWakeReady = (params: Record<string, unknown>) => {
+    readyReports.push({
+      binding_id: String(params.binding_id),
+      ready: params.ready === true,
+      ...(typeof params.problem === "string" ? { problem: params.problem } : {}),
+    });
+    return origSetReady(params);
+  };
+
+  const host = {
+    getWakeStateDir: () => wakeDir,
+    getOwnerAuthToken: () => boot,
+    getVerifiedOwnerSocketPath: () => socket,
+    getStatus: () => ({ ownerUserId: owner, deviceId: broker.identity.deviceId, deviceGeneration: 1 }),
+    reloadWakeSeats: () => {},
+  } as unknown as EmbeddedHostSupervisor;
+  const accounts = {
+    getAccounts: () => [{ userId: owner, loginId: "local-login" }],
+    getActiveWorkspaceId: () => healthyBinding.workspace_id,
+    getViewGeneration: () => 1,
+    getValidAccessToken: async () => "owner-jwt",
+  } as unknown as ShellAccountManager;
+  const connection = {
+    async command(_pinned: unknown, request: { command: Record<string, unknown> }) {
+      const cmd = request.command;
+      if (cmd.kind === "mint_agent_token") {
+        return {
+          status: "accepted", agent_token: healthyToken, token_id: randomUUID(), run_id: cmd.run_id,
+          expires_at: new Date(nowMs + 3_600_000).toISOString(),
+        };
+      }
+      assert.equal(cmd.kind, "reconcile_channel_wake_policy");
+      const bindingId = String(cmd.binding_id);
+      if (cmd.action === "inspect") {
+        inspectCounts.set(bindingId, (inspectCounts.get(bindingId) ?? 0) + 1);
+      }
+      if (bindingId === forbiddenBinding.binding_id) {
+        throw new CloudTransportError(403, "seat_workspace_membership_required", "Seat is not in workspace.");
+      }
+      if (bindingId === transientBinding.binding_id) {
+        if (transientFails) throw new CloudTransportError(503, "service_unavailable", "Temporary error.");
+        return { admitted: false, inbound_policy: "owner_only" };
+      }
+      if (cmd.action === "commit") healthyPolicy = String(cmd.inbound_policy);
+      return { admitted: healthyAdmitted, inbound_policy: healthyPolicy };
+    },
+  } as unknown as ShellConnectionManager;
+
+  const writeBridgeRunning = () => {
+    writeFileSync(
+      join(wakeDir, "bridge_status.json"),
+      JSON.stringify({
+        state: "running",
+        updated_at: new Date(nowMs).toISOString(),
+        wake_router: {
+          seats: [{ binding_id: healthyBinding.binding_id, binding_epoch: 1, state: "running" }],
+        },
+      }),
+      { mode: 0o600 },
+    );
+  };
+
+  const wake = new DesktopChannelWake(
+    host, accounts, connection, cloudTarget(cloudUrl, "anonymous"),
+    async () => true,
+    { nowMs: () => nowMs, timerMs: 600_000 },
+  );
+  t.after(() => wake.stop());
+
+  const settle = async (force: boolean) => {
+    wake.refresh(force);
+    await delay(120);
+  };
+
+  // Tick 1: forbidden binding returns 403 -> quarantined with exact error code; transient backs off; healthy provisions once.
+  await settle(false);
+  assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
+  assert.equal(inspectCounts.get(transientBinding.binding_id), 1);
+  assert.equal(inspectCounts.get(healthyBinding.binding_id), 2);
+  assert.equal(cloudReadCalls, 1);
+  assert.equal(cloudSessionCalls, 1);
+  assert.ok(readyReports.some(r => r.binding_id === forbiddenBinding.binding_id && r.ready === false && r.problem === "seat_workspace_membership_required"));
+
+  // Mark bridge running for healthy seat and run tick 2 (+20s):
+  // - forbidden stays quarantined (0 calls)
+  // - transient is in 30s backoff (0 calls)
+  // - healthy runs 1 inspect (to transition ready: false -> true) with ZERO extra read/session calls!
+  nowMs += 20_000;
+  writeBridgeRunning();
+  await settle(false);
+  assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
+  assert.equal(inspectCounts.get(transientBinding.binding_id), 1);
+  assert.equal(inspectCounts.get(healthyBinding.binding_id), 3);
+  assert.equal(cloudReadCalls, 1);
+  assert.equal(cloudSessionCalls, 1);
+  assert.ok(readyReports.some(r => r.binding_id === healthyBinding.binding_id && r.ready === true));
+
+  // Tick 3 (+20s, total +40s):
+  // - forbidden stays quarantined (0 calls)
+  // - transient backoff expired (>30s), retries once and backs off to 60s
+  // - healthy is converged and within 60s inspect interval -> ZERO inspect, read, or session calls!
+  nowMs += 20_000;
+  writeBridgeRunning();
+  await settle(false);
+  assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
+  assert.equal(inspectCounts.get(transientBinding.binding_id), 2);
+  assert.equal(inspectCounts.get(healthyBinding.binding_id), 3);
+  assert.equal(cloudReadCalls, 1);
+  assert.equal(cloudSessionCalls, 1);
+
+  // Even an explicit refresh (e.g. workspace switch) does NOT hammer the quarantined 403 binding,
+  // and does NOT reprovision the healthy seat within the 5-minute window!
+  await settle(true);
+  assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
+  assert.equal(inspectCounts.get(healthyBinding.binding_id), 4);
+  assert.equal(cloudReadCalls, 1);
+  assert.equal(cloudSessionCalls, 1);
+
+  // Tick 4 (+65s): healthy seat runs 1 lightweight inspect without reprovisioning; transient recovers.
+  transientFails = false;
+  nowMs += 65_000;
+  writeBridgeRunning();
+  await settle(false);
+  assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
+  assert.equal(inspectCounts.get(healthyBinding.binding_id), 5);
+  assert.equal(cloudReadCalls, 1);
+  assert.equal(cloudSessionCalls, 1);
+
+  // Tick 5 (+5 minutes): healthy seat hits provisionRefreshIntervalMs and refreshes once cleanly.
+  nowMs += 5 * 60_000;
+  writeBridgeRunning();
+  await settle(false);
+  assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 1);
+  assert.equal(cloudReadCalls, 2);
+  assert.equal(cloudSessionCalls, 2);
+
+  // Bumping binding_epoch on the forbidden binding clears its quarantine automatically.
+  await broker.addOrUpdateLocalBinding({ ...forbiddenBinding, binding_epoch: 2 });
+  await settle(false);
+  assert.equal(inspectCounts.get(forbiddenBinding.binding_id), 2);
+
+  // Channel removal drains the healthy seat immediately on refresh().
+  healthyAdmitted = false;
+  await settle(true);
+  assert.ok(!readFileSync(join(wakeDir, "wake-seats.json"), "utf8").includes(healthyBinding.binding_id));
 });

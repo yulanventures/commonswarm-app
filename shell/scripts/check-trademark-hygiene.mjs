@@ -384,9 +384,6 @@ export function checkBuiltOutputHygiene(distDir, allowedStrings = []) {
         }
       }
     }
-    if (rel.endsWith(".html") && /data-shell-entry=["']stock["']/.test(text) && basename(absDist) !== "dist-stock") {
-      violations.push({ file: rel, rule: "stock entry in a release build" });
-    }
     if (rel.endsWith(".html") && /capture/i.test(rel)) {
       violations.push({ file: rel, rule: "capture harness in a release build" });
     }

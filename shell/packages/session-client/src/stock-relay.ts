@@ -1,6 +1,6 @@
 import { STOCK_ID, stockRecord, type StockTunnelMethod } from "../../contracts/src/stock-scope.ts";
 import { RelaySessionClient, type RelaySessionClientOptions } from "./relay-client.ts";
-import type { RelayE2eeV2ClientConfig } from "./relay-e2ee-v2.ts";
+import { resolveRelayE2eeV2Limits, type RelayE2eeV2ClientConfig } from "./relay-e2ee-v2.ts";
 
 export interface StockRelayRegistration {
   readonly reference: string;
@@ -23,10 +23,11 @@ type ScopedTarget = {
 
 export type StockRelayOptions = Pick<RelaySessionClientOptions,
   "apiUrl" | "anonKey" | "pinned" | "getAccessToken" | "webSocketFactory" | "fetchFn" |
-  "relayUrl" | "allowInsecureLoopbackForTests"> & {
+  "relayUrl" | "allowInsecureLoopbackForTests" | "mainProcessAuth"> & {
   readonly target: ScopedTarget;
   readonly relayE2eeV2: RelayE2eeV2ClientConfig;
   readonly onClosed: () => void;
+  readonly onRotate?: () => void;
 };
 
 type Reply = { ok: true; data: unknown } | { ok: false };
@@ -40,6 +41,7 @@ export class StockRelayConnection {
   private readonly listeners = new Set<(event: StockRelayEvent) => void>();
   private readonly pending = new Map<string, (result: Reply) => void>();
   private stopped = false;
+  private rotation: ReturnType<typeof setTimeout> | undefined;
   private registration: Promise<StockRelayRegistration> | undefined;
 
   constructor(private readonly options: StockRelayOptions) {
@@ -51,6 +53,20 @@ export class StockRelayConnection {
     this.client = new RelaySessionClient({
       ...options,
       target: { lane: "owner", bindingId: target.bindingId },
+      ...(options.mainProcessAuth ? { localBrokerTarget: target, stockControlKeyEpoch: target.controlKeyEpoch } : {}),
+      relayE2eeV2: {
+        ...options.relayE2eeV2,
+        onSessionEstablished: (detail) => {
+          const { maxSessionAgeMs } = resolveRelayE2eeV2Limits(options.relayE2eeV2.limits);
+          const lead = Math.min(60_000, Math.floor(maxSessionAgeMs / 5));
+          if (options.onRotate) this.rotation = setTimeout(options.onRotate, maxSessionAgeMs - lead);
+          options.relayE2eeV2.onSessionEstablished?.(detail);
+        },
+        onRekeyRequired: (detail) => {
+          options.relayE2eeV2.onRekeyRequired?.(detail);
+          this.dispose();
+        },
+      },
       expectedWorkspaceId: workspaceId,
       autoReconnect: false,
       preferLocalDirect: false,
@@ -58,7 +74,7 @@ export class StockRelayConnection {
         ticket.device_generation === target.deviceGeneration && ticket.control_key_epoch === target.controlKeyEpoch &&
         ticket.binding_id === target.bindingId && ticket.binding_epoch === target.bindingEpoch,
       onStateChange: (state) => {
-        if (state === "closed") this.dispose();
+        if (state === "closed" || state === "disposed") this.dispose();
       },
       onDeliveryError: () => this.dispose(),
       onStockMessage: (kind, payload) => {
@@ -131,6 +147,7 @@ export class StockRelayConnection {
   dispose(): void {
     if (this.stopped) return;
     this.stopped = true;
+    clearTimeout(this.rotation);
     this.client.dispose();
     for (const finish of this.pending.values()) finish(DENIED);
     for (const listener of this.listeners) listener({ id: "*", kind: "reset" });

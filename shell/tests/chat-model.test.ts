@@ -439,7 +439,6 @@ test("external links: desktop bridge intercepts safe https clicks once with prev
   for (const relPath of [
     "chat/Markdown.tsx",
     "agents/ConnectAgentView.tsx",
-    "agent-dm/InspectorPane.tsx",
   ]) {
     const src = readFileSync(resolve(webRoot, relPath), "utf8");
     assert.match(src, /target=\{EXTERNAL_LINK_TARGET\}/, `${relPath} must set EXTERNAL_LINK_TARGET`);

@@ -45,12 +45,6 @@ import {
   waitingReasonLabel,
   type AgentStatusIndicator,
 } from "../../../../packages/runtime/src/index.ts";
-import {
-  ApprovalRequestCard,
-  SecretRequestCard,
-  UserInputRequestCard,
-} from "../agent-dm/RequestCards.tsx";
-import type { EnrichedOwnerWaitingItem } from "../agent-dm/model.ts";
 import type { ApprovalDecision } from "../../../../packages/session-client/src/index.ts";
 import { Markdown } from "../chat/Markdown.tsx";
 import type { MarkdownContext } from "../chat/markdown-pipeline.ts";
@@ -176,26 +170,7 @@ export interface WaitingViewProps {
     readonly todoId: string;
     readonly version: number;
   }) => Promise<TodoCommandResult>;
-  /** Deduplicated live owner engine requests (approvals, ask_question, E2EE request_secret). */
-  readonly ownerWaitingItems?: readonly EnrichedOwnerWaitingItem[];
-  readonly onRespondOwnerApproval?: (
-    bindingId: string,
-    requestId: string,
-    decision: ApprovalDecision,
-  ) => Promise<void>;
-  readonly onRespondOwnerUserInput?: (
-    bindingId: string,
-    requestId: string,
-    answers: Readonly<Record<string, unknown>>,
-  ) => Promise<void>;
-  readonly onRespondOwnerSecret?: (
-    bindingId: string,
-    requestId: string,
-    values: Readonly<Record<string, string>>,
-  ) => Promise<void>;
-  readonly onOpenOwnerAgentDm?: (principalId: string) => void;
-  readonly onOpenHostThread?: (deviceId: string, threadId: string) => void;
-  readonly onOpenPairing?: () => void;
+
 }
 
 const CHOICE_LETTERS = ["A", "B", "C", "D", "E", "F", "G"] as const;
@@ -1313,9 +1288,7 @@ export function WaitingView(props: WaitingViewProps) {
     [props.todos],
   );
 
-  const ownerWaitingItems = props.ownerWaitingItems ?? [];
   const needsCount =
-    ownerWaitingItems.length +
     Math.max(props.waitingAsksTotal, props.waitingAsks.length) +
     (props.listsNoticeTitle === null ? Math.max(props.waitingTodosTotal, props.waitingTodos.length) : 0);
 
@@ -1413,7 +1386,6 @@ export function WaitingView(props: WaitingViewProps) {
     !props.waitingTodosFailed &&
     props.waitingAsksLoaded &&
     props.waitingTodosLoaded &&
-    ownerWaitingItems.length === 0 &&
     props.waitingAsks.length === 0 &&
     props.waitingTodos.length === 0;
 
@@ -1477,72 +1449,6 @@ export function WaitingView(props: WaitingViewProps) {
               aria-labelledby={showAllTodosTab ? "waiting-tab-needs-you" : undefined}
               className="flex flex-col gap-5"
             >
-              {ownerWaitingItems.length > 0 ? (
-                <section data-slot="waiting-section" aria-label="Agent requests">
-                  <h3 data-slot="waiting-section-head">
-                    <span>Agent requests</span>
-                    <span data-slot="waiting-section-count">{ownerWaitingItems.length}</span>
-                  </h3>
-                  {ownerWaitingItems.map((entry) => {
-                    const { item, agentName, threadTitle, hostLabel, hostSasFingerprint } = entry;
-                    const openAgent =
-                      item.threadId && props.onOpenHostThread
-                        ? () => props.onOpenHostThread!(item.deviceId, item.threadId!)
-                        : item.principalId && props.onOpenOwnerAgentDm
-                          ? () => props.onOpenOwnerAgentDm!(item.principalId!)
-                          : null;
-                    const contextLabel =
-                      threadTitle && threadTitle.toLowerCase() !== agentName.toLowerCase()
-                        ? `${agentName} · ${threadTitle}`
-                        : agentName;
-                    const cardContext = {
-                      agentName: contextLabel,
-                      hostLabel,
-                      onOpenAgent: openAgent,
-                    };
-                    if (item.kind === "approval" && item.approval && props.onRespondOwnerApproval) {
-                      return (
-                        <ApprovalRequestCard
-                          key={item.key}
-                          approval={item.approval}
-                          context={cardContext}
-                          onRespond={(requestId, decision) =>
-                            props.onRespondOwnerApproval!(item.bindingId, requestId, decision)
-                          }
-                        />
-                      );
-                    }
-                    if (item.kind === "user_input" && item.userInput && props.onRespondOwnerUserInput) {
-                      return (
-                        <UserInputRequestCard
-                          key={item.key}
-                          userInput={item.userInput}
-                          context={cardContext}
-                          onRespond={(requestId, answers) =>
-                            props.onRespondOwnerUserInput!(item.bindingId, requestId, answers)
-                          }
-                        />
-                      );
-                    }
-                    if (item.kind === "secret" && item.secret && props.onRespondOwnerSecret) {
-                      return (
-                        <SecretRequestCard
-                          key={item.key}
-                          secret={item.secret}
-                          hostSasFingerprint={hostSasFingerprint}
-                          context={cardContext}
-                          onOpenPairing={props.onOpenPairing}
-                          onRespond={(requestId, values) =>
-                            props.onRespondOwnerSecret!(item.bindingId, requestId, values)
-                          }
-                        />
-                      );
-                    }
-                    return null;
-                  })}
-                </section>
-              ) : null}
-
               {props.waitingAsksFailed ? (
                 <div role="status" data-slot="waiting-notice">
                   <span>Questions did not load.</span>

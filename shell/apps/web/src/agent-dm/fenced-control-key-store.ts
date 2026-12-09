@@ -39,6 +39,7 @@ import type {
   ShellAccountManager,
 } from "../../../../packages/runtime/src/index.ts";
 import {
+  IndexedDbControlKeyStore,
   MemoryControlKeyStore,
   SessionClientError,
   type ControlKeyScope,
@@ -46,7 +47,7 @@ import {
   type PinnedHostIdentity,
   type StoredControlKeyRecord,
 } from "../../../../packages/session-client/src/index.ts";
-import { createBrowserControlKeyStore } from "./owner-session-registry.ts";
+
 
 export const CONTROL_KEY_ERASURE_FENCE_STORAGE_PREFIX = "commonswarm:shell:v1:control-key-fence:" as const;
 
@@ -979,7 +980,8 @@ export function createWebControlKeyLifecycle(
   const durableFenceStorage = options.fenceStorage ?? null;
   const innerStore =
     options.controlKeyStore ??
-    (durableFenceStorage ? createBrowserControlKeyStore() : new MemoryControlKeyStore());
+    (durableFenceStorage && typeof globalThis.indexedDB !== "undefined"
+      ? new IndexedDbControlKeyStore() : new MemoryControlKeyStore());
 
   const getActiveLoginIdForUser = (userId: string): string | null => {
     const norm = userId.trim().toLowerCase();

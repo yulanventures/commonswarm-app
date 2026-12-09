@@ -1140,6 +1140,7 @@ export async function pinHostDeviceIdentity(
 }
 
 export interface PinHostDeviceIdentityV2Params {
+  readonly expectedHost?: HostDeviceDescriptor;
   readonly apiUrl: string;
   readonly pinned: PinnedAccountContext;
   readonly expectedWorkspaceId?: string | null;
@@ -1293,6 +1294,14 @@ export async function pinHostDeviceIdentityV2(
       403,
     );
   }
+
+  const expectedHost = params.expectedHost;
+  if (expectedHost && (
+    cleanDeviceId !== expectedHost.deviceId || deviceGenNum !== expectedHost.deviceGeneration ||
+    controlKeyEpochNum !== expectedHost.controlKeyEpoch ||
+    pqEncodeBase64Url(attestation.identity_classical_pk) !== expectedHost.identityPubEd25519 ||
+    (expectedHost.pqV2 && expectedHost.pqV2.hybridFingerprintSha384 !== fingerprintSha384)
+  )) throw new SessionClientError("pq_attestation_failed", "Host identity changed.", 403);
 
   const scope = resolveControlKeyScope(apiUrl, pinned.userId);
   const existingPin = await controlKeyStore.getPinnedHost(scope, cleanDeviceId);

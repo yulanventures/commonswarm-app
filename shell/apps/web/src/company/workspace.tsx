@@ -8,7 +8,7 @@ import type {
 import type { WebShellRuntime } from "../bootstrap.ts";
 
 export interface CompanyRuntime extends Pick<WebShellRuntime,
-  "accounts" | "connection" | "desktopAuth" | "signOutAccount" | "config" | "stockRelayPairing"> {
+  "accounts" | "connection" | "desktopAuth" | "signOutAccount" | "config" | "stockRelayPairing" | "stockPairing" | "sessionWebSocketFactory"> {
   readonly controller: WorkspaceController;
   readonly drafts: ComposerDraftStore;
 }

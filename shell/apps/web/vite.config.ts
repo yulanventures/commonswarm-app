@@ -16,8 +16,7 @@ const repoRoot = resolve(import.meta.dirname, "../../..");
 const shellRoot = resolve(import.meta.dirname, "../..");
 /** Screenshot harness entry. Built only when SHELL_CAPTURE=1; release builds never set it. */
 const captureBuild = process.env.SHELL_CAPTURE === "1";
-const stockEntry = process.env.SHELL_STOCK_ENTRY === "1";
-if (captureBuild && stockEntry) throw new Error("Choose either the capture entry or the stock entry.");
+const stockEntry = !captureBuild;
 const sharedSiteLibModules = new Set([
   resolve(repoRoot, "site/src/lib/brain-links.ts"),
   resolve(repoRoot, "site/src/lib/todo-offer-terms.ts"),
@@ -42,7 +41,6 @@ function resolveBasePath(): string {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*$/.test(raw)) {
     throw new Error(`Invalid PUBLIC_BASE_PATH: ${raw} (must start and end with "/", e.g. "/" or "/app/").`);
   }
-  if (stockEntry && raw !== "/") throw new Error("The stock entry uses a dedicated local origin at /.");
   return raw;
 }
 
@@ -129,9 +127,7 @@ function commonSwarmWebHtmlPlugin(command: "build" | "serve", mode: string): Plu
     transformIndexHtml: {
       order: "pre",
       handler(html) {
-        let out = stockEntry
-          ? html.replace('/src/main.tsx', '/src/upstream-shims/stock-entry.tsx').replace('<body>', '<body data-shell-entry="stock">')
-          : html;
+        let out = html;
         const resolved = resolveBuildMeta(mode);
 
         if (command === "build") {
@@ -148,7 +144,7 @@ function commonSwarmWebHtmlPlugin(command: "build" | "serve", mode: string): Plu
           );
         }
 
-        if (resolved.runtimeConfig && !stockEntry) {
+        if (resolved.runtimeConfig) {
           const metaLines = [
             `    <meta name="commonswarm:url" content="${escapeHtmlAttr(resolved.runtimeConfig.url)}" />`,
             `    <meta name="commonswarm:anon-key" content="${escapeHtmlAttr(resolved.runtimeConfig.anonKey)}" />`,
@@ -275,11 +271,11 @@ export default defineConfig(({ command, mode }) => ({
   build: {
     target: "es2022",
     sourcemap: false,
-    outDir: stockEntry ? "dist-stock" : captureBuild ? "dist-capture" : "dist",
+    outDir: captureBuild ? "dist-capture" : "dist",
     emptyOutDir: true,
     rollupOptions: {
       input: captureBuild
-        ? { index: resolve(import.meta.dirname, "index.html"), capture: resolve(import.meta.dirname, "capture.html") }
+        ? { capture: resolve(import.meta.dirname, "capture.html") }
         : { index: resolve(import.meta.dirname, "index.html") },
     },
   },

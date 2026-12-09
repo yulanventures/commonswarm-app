@@ -350,14 +350,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   electron.session.on("will-download", (_event, item) => handleQuarantinedDownload(item));
 
   for (const channel of Object.values(DESKTOP_IPC_CHANNELS) as DesktopIpcChannel[]) {
-    electron.ipcMain.handle(channel, (event, payload) => {
-      const url = event.senderFrame?.url;
-      // The packaged legacy document keeps its existing workspace gateway boundary.
-      const verifyConnectors = url && /^app:\/\/commonswarm\/(?!legacy\/)/.test(url)
-        ? stockBridge.connectorAuthorization()
-        : undefined;
-      return host.handleIpc(channel, event, payload, verifyConnectors);
-    });
+    electron.ipcMain.handle(channel, (event, payload) =>
+      host.handleIpc(channel, event, payload, stockBridge.connectorAuthorization()));
   }
 
   const matchesAllowedDeepLink = (rawUrl: string): boolean => {

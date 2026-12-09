@@ -464,6 +464,7 @@ export const PAIRABLE_CLIENT_KINDS: ReadonlySet<string> = Object.freeze(
 );
 
 export type LocalHostConfirmationRequest =
+  | { readonly kind: "pair_stock_client"; readonly clientSas: string }
   | {
       readonly kind: "setup_local_host";
       readonly accountLabel?: string;
@@ -551,6 +552,13 @@ export function formatLocalHostConfirmationDialog(
         confirmButtonLabel: "Set up this Mac",
       });
     }
+    case "pair_stock_client":
+      return {
+        title: "Approve stock client",
+        message: "Allow this client to use the local host?",
+        detail: `Compare the fingerprint on the requesting client to ${request.clientSas}.`,
+        confirmButtonLabel: "Approve client",
+      };
     case "pair_local_host": {
       const clientKindText = request.clientKindAuthoritative
         ? request.clientKind

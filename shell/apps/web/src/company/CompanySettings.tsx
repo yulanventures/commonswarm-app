@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { canRenameWorkspace } from "../../../../packages/runtime/src/index.ts";
 import { detectDesktopOnboardingBridge, type DesktopLocalHostStatusSnapshot } from "../agents/desktop-onboarding.ts";
 import { renameActiveSettingsWorkspace } from "../settings/workspace-settings-model.ts";
+import { LocalStockPairing, StockPairingSettings } from "./StockPairingSettings.tsx";
 import { useCompanyWorkspace } from "./workspace.tsx";
 
 export type CompanySettingsSection = "workspace" | "accounts" | "hosts" | "control-keys";
@@ -153,7 +154,8 @@ function HostSettings({ keys }: { keys: boolean }) {
         })}>Set up local host</button>
       )}
       {action.error && <p role="alert">Could not set up the local host.</p>}
-      {bridge && <a href="/legacy/index.html" className="mt-4 inline-block underline">Remote hosts</a>}
+      {status?.state === "running" && bridge?.pairStockClient && <LocalStockPairing pair={bridge.pairStockClient} />}
+      <StockPairingSettings desktop={Boolean(bridge)} />
     </Section>
   );
 }

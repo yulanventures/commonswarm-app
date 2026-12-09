@@ -16,6 +16,8 @@
  *   on `orchestration.subscribeThread` so `HostBroker` inspects and redacts every self-contained
  *   native `OrchestrationV2` frame cleanly before Bridge egress.
  */
+import { connectAuthenticatedEngine, requestStockEngine } from "../broker/stock-engine-transport.js";
+import type { StockEngineLease } from "../broker/stock-engine-bridge.js";
 import { randomUUID } from "node:crypto";
 import {
   type AgentStatusBeacon,
@@ -403,6 +405,7 @@ export interface LoopbackWsEffectRpcTransportOptions {
   readonly sessionToken: string;
   readonly grantedScopes?: readonly EngineScope[];
   readonly webSocketFactory?: EngineWebSocketFactory;
+  readonly authenticatedLease?: StockEngineLease;
   readonly connectTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
 }
@@ -431,6 +434,7 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
 
   private readonly sessionToken: string;
   private readonly webSocketFactory: EngineWebSocketFactory;
+  private readonly authenticatedLease: StockEngineLease | undefined;
   private readonly connectTimeoutMs: number;
   private readonly requestTimeoutMs: number;
 
@@ -467,6 +471,10 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
 
     this.sessionToken = options.sessionToken.trim();
     this.webSocketFactory = options.webSocketFactory ?? defaultEngineWebSocketFactory;
+    this.authenticatedLease = options.authenticatedLease;
+    if (this.authenticatedLease && this.authenticatedLease.port !== Number(base.port)) {
+      throw new EngineAdapterError("invalid_engine_session", "Engine lease endpoint changed.", 403);
+    }
     this.connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
   }
@@ -487,9 +495,13 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
       [ENGINE_ORCHESTRATION_PROTOCOL_HEADER]: ENGINE_ORCHESTRATION_PROTOCOL_VERSION,
     };
 
-    this.connectPromise = new Promise<EngineWebSocketLike>((resolveConn, rejectConn) => {
+    const opening = this.authenticatedLease
+      ? connectAuthenticatedEngine(this.authenticatedLease, AbortSignal.timeout(this.connectTimeoutMs), async () => {
+          if (this.closed) throw new Error("Engine transport is closed.");
+        }) as Promise<EngineWebSocketLike>
+      : Promise.resolve().then(() => this.webSocketFactory(this.wsUrl, { headers }));
+    const connecting = opening.then(ws => new Promise<EngineWebSocketLike>((resolveConn, rejectConn) => {
       let settled = false;
-      const ws = this.webSocketFactory(this.wsUrl, { headers });
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -554,9 +566,13 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
           rejectConn(err);
         }
       });
+    }));
+    this.connectPromise = connecting;
+    void connecting.catch(() => {
+      if (this.connectPromise === connecting) this.connectPromise = null;
     });
 
-    return this.connectPromise;
+    return connecting;
   }
 
   private sendMessage(ws: EngineWebSocketLike, msg: EffectRpcClientMessage): void {
@@ -697,12 +713,20 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
       url.pathname = `/api/orchestration/threads/${encodeURIComponent(params.threadId)}/history`;
       url.search = "";
       url.searchParams.set("cursor", params.cursor);
-      beforeDispatch?.();
-      const res = await fetch(url, {
+      const res = this.authenticatedLease
+        ? await requestStockEngine(this.authenticatedLease, url.pathname + url.search, "GET",
+            AbortSignal.timeout(this.requestTimeoutMs || 30_000), async () => {
+              if (this.closed) throw new Error("Engine transport is closed.");
+              beforeDispatch?.();
+            })
+        : await (async () => {
+          beforeDispatch?.();
+          return fetch(url, {
         headers: { Authorization: `Bearer ${this.sessionToken}`, [ENGINE_ORCHESTRATION_PROTOCOL_HEADER]: ENGINE_ORCHESTRATION_PROTOCOL_VERSION },
         redirect: "error",
         ...(this.requestTimeoutMs > 0 ? { signal: AbortSignal.timeout(this.requestTimeoutMs) } : {}),
-      });
+          });
+        })();
       if (!res.ok) {
         await res.body?.cancel();
         throw new EngineAdapterError("engine_history_read_failed", `Engine history read returned HTTP ${res.status}.`, res.status);

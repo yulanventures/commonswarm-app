@@ -352,6 +352,7 @@ export function parseSessionOpenPayload(raw: unknown): {
   bindingEpoch?: number;
   workspaceId?: string;
   localOnly?: boolean;
+  stockControlKeyEpoch?: number;
 } {
   const obj = assertStrictPayloadObject(
     raw,
@@ -365,6 +366,7 @@ export function parseSessionOpenPayload(raw: unknown): {
       "bindingEpoch",
       "workspaceId",
       "localOnly",
+      "stockControlKeyEpoch",
     ]),
     "session:open",
   );
@@ -421,8 +423,14 @@ export function parseSessionOpenPayload(raw: unknown): {
     }
     localOnly = obj.localOnly;
   }
+  const stockControlKeyEpoch = obj.stockControlKeyEpoch;
+  if (stockControlKeyEpoch !== undefined && (
+    typeof stockControlKeyEpoch !== "number" || !Number.isSafeInteger(stockControlKeyEpoch) || stockControlKeyEpoch < 1 ||
+    obj.lane !== "owner" || localOnly || !deviceId || !deviceGeneration || !bindingId || bindingId === "-" || !bindingEpoch
+  )) throw new DesktopIpcSecurityError("invalid_payload", "Invalid scoped stock session.");
   return {
     context,
+    ...(typeof stockControlKeyEpoch === "number" ? { stockControlKeyEpoch } : {}),
     lane: obj.lane,
     ...(relayUrl ? { relayUrl } : {}),
     ...(deviceId ? { deviceId } : {}),

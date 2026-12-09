@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  releaseRemoteStock, remoteStockEnvironments, updateRemoteStock, type StockHostTarget,
+  openRemoteStock, releaseRemoteStock, remoteStockEnvironments, updateRemoteStock, type StockHostTarget,
 } from "../apps/web/src/upstream-shims/lib/stock-remote.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/auth.ts";
 
-test("stock registrations follow paired host ownership, real heartbeat age, and the live account fence", (t) => {
+test("stock registrations follow paired host ownership, real heartbeat age, and the live account fence", async (t) => {
   t.after(() => releaseRemoteStock());
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
@@ -65,4 +65,14 @@ test("stock registrations follow paired host ownership, real heartbeat age, and 
   updateRemoteStock(b, [other]);
   assert.deepEqual(remoteStockEnvironments().map(row => row.label), ["unrelated-host"]);
   assert.notEqual(remoteStockEnvironments()[0]?.marker, marker);
+
+  // Closing an open remote tunnel marks the host offline and rotates its marker immediately
+  // so platform.ts invalidates any cached snapshot without waiting for a directory refresh.
+  const openedEnv = remoteStockEnvironments()[0]!;
+  const beforeCloseMarker = openedEnv.marker;
+  const conn = openRemoteStock(openedEnv);
+  await conn.registration.catch(() => {});
+  conn.relay.dispose();
+  assert.equal(remoteStockEnvironments()[0]?.presence, "offline");
+  assert.notEqual(remoteStockEnvironments()[0]?.marker, beforeCloseMarker);
 });

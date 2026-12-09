@@ -50,7 +50,9 @@ import {
 } from "./agent-dm/desktop-session-socket.ts";
 import { scrubAuthCallbackUrlOnArrival } from "./lib/auth-callback.ts";
 import { createWebControlKeyLifecycle } from "./agent-dm/fenced-control-key-store.ts";
+import { createStockPairing } from "./company/stock-pairing.ts";
 import type { StockRelayPairing } from "./upstream-shims/lib/stock-remote.ts";
+import { clearStockUiLocalStorage } from "./upstream-shims/lib/stock-settings-storage.ts";
 import {
   DesktopAccountManagerAdapter,
   createSyncedDesktopTransport,
@@ -100,6 +102,7 @@ export interface WebShellRuntime {
   /** Optional desktop-main-backed WebSocket factory for Cloud Relay & local Host Broker UDS sessions. */
   readonly sessionWebSocketFactory?: RelayWebSocketFactory;
   readonly stockRelayPairing?: StockRelayPairing;
+  readonly stockPairing?: ReturnType<typeof createStockPairing>;
   /** Sign out one account and await tracked IndexedDB control-key + pinned-host erasure (rejects if cleanup fails). */
   readonly signOutAccount?: (loginId: string) => Promise<void>;
   /** Sign out all accounts and await tracked IndexedDB control-key + pinned-host erasure (rejects if any cleanup fails). */
@@ -142,20 +145,20 @@ function readMeta(name: string): string | undefined {
 
 export function resolveWebOAuthCallbackUrl(
   loc: { origin: string; pathname: string } | undefined = typeof window !== "undefined" ? window.location : undefined,
-  baseUrl: string = (import.meta.env as Record<string, string | undefined>).BASE_URL ?? "/",
+  baseUrl: string = ((import.meta.env ?? {}) as Record<string, string | undefined>).BASE_URL ?? "/",
 ): string {
   if (!loc) return "https://commonswarm.com/app";
   return `${loc.origin}${baseUrl.replace(/\/+$/, "") || "/"}`;
 }
 
 export function resolveH0LinkJoinEnabled(): boolean {
-  const env = import.meta.env as Record<string, string | undefined>;
+  const env = (import.meta.env ?? {}) as Record<string, string | undefined>;
   const raw = env.PUBLIC_H0_LINK_JOIN ?? env.VITE_PUBLIC_H0_LINK_JOIN ?? readMeta("commonswarm:h0-link-join");
   return raw !== "0";
 }
 
 export function resolveWebShellConfig(): PublicShellConfig | null {
-  const env = import.meta.env as Record<string, string | undefined>;
+  const env = (import.meta.env ?? {}) as Record<string, string | undefined>;
   const apiUrl = env.PUBLIC_SUPABASE_URL ?? env.VITE_PUBLIC_SUPABASE_URL ?? readMeta("commonswarm:url");
   const anonKey = env.PUBLIC_SUPABASE_ANON_KEY ?? env.VITE_PUBLIC_SUPABASE_ANON_KEY ?? readMeta("commonswarm:anon-key");
   const mcpOrigin = env.PUBLIC_MCP_ORIGIN ?? env.VITE_PUBLIC_MCP_ORIGIN ?? readMeta("commonswarm:mcp-origin");
@@ -239,7 +242,7 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   const callbackOriginPath = resolveWebOAuthCallbackUrl();
   const h0LinkJoinEnabled = resolveH0LinkJoinEnabled();
-  const allowLoopbackHttp = Boolean((import.meta.env as Record<string, unknown>).DEV);
+  const allowLoopbackHttp = Boolean(((import.meta.env ?? {}) as Record<string, unknown>).DEV);
 
   const desktopShellBridge =
     options.desktopBridge !== undefined ? options.desktopBridge : detectDesktopShellBridge();
@@ -346,6 +349,15 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   const controlKeyStore = controlKeyLifecycle.controlKeyStore;
   const launchJournalStorage = accounts.sharedPersistenceAvailable ? createBrowserRemoteAgentLaunchStorage() : null;
+  clearStockUiLocalStorage();
+  let lastStockScopeKey = `${accounts.getActiveAccount()?.loginId ?? ""}:${accounts.getActiveWorkspaceId() ?? ""}`;
+  accounts.onChange(() => {
+    const nextScopeKey = `${accounts.getActiveAccount()?.loginId ?? ""}:${accounts.getActiveWorkspaceId() ?? ""}`;
+    if (nextScopeKey !== lastStockScopeKey) {
+      lastStockScopeKey = nextScopeKey;
+      clearStockUiLocalStorage();
+    }
+  });
   const signOutAccount = async (loginId: string): Promise<void> => {
     const targetAccount = accounts.getAccounts().find((a) => a.loginId === loginId) ?? null;
     await controlKeyLifecycle.signOutAccount(loginId);
@@ -353,11 +365,13 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
       clearRemoteAgentLaunchJournalForAccount(launchJournalStorage, accounts.originHash, targetAccount.userId);
       clearAgentMoveJournalForAccount(launchJournalStorage, accounts.originHash, targetAccount.userId);
     }
+    clearStockUiLocalStorage();
   };
   const signOutAllAccounts = async (): Promise<void> => {
     await controlKeyLifecycle.signOutAllAccounts();
     clearAllRemoteAgentLaunchJournals(launchJournalStorage);
     clearAllAgentMoveJournals(launchJournalStorage);
+    clearStockUiLocalStorage();
   };
 
   let realtime: SupabaseMemberRealtimeClient | undefined;
@@ -401,6 +415,7 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   const connection = new ShellConnectionManager({ transport });
   const controller = new WorkspaceController({ accounts, connection });
+  const stockPairing = createStockPairing(config, controlKeyStore, connection);
 
   // Invitations have their own client: the edge takes a different envelope for them, and each
   // request must be tied to one account. A different account gets a different client.
@@ -491,7 +506,8 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
       invitations,
       controlKeyStore,
       ...(sessionWebSocketFactory ? { sessionWebSocketFactory } : {}),
-      ...(options.stockRelayPairing ? { stockRelayPairing: options.stockRelayPairing } : {}),
+      stockPairing,
+      stockRelayPairing: options.stockRelayPairing ?? stockPairing.resolve,
       signOutAccount,
       signOutAllAccounts,
     },

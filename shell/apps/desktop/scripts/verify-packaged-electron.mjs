@@ -72,6 +72,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "openSessionSocket",
   "openUpdateUrl",
   "pairLocalHost",
+  "pairStockClient",
   "pickLocalProject",
   "previewCloseTab",
   "previewCloseThread",

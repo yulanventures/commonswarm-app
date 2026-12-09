@@ -27,7 +27,6 @@ import { BrokerIpcServer } from "../../src/host/broker/ipc.ts";
 import { EngineAdapter, type EngineTransport } from "../../src/host/engine-adapter/index.ts";
 import { DesktopSessionTransportManager } from "../apps/desktop/src/session-transport.ts";
 import { createDesktopSessionWebSocketFactory } from "../apps/web/src/agent-dm/desktop-session-socket.ts";
-import { normalizeLinkedPrs } from "../apps/web/src/agent-dm/model.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/index.ts";
 import {
   AgentThreadStore,
@@ -73,7 +72,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
   assert.fail("Timed out waiting for condition");
 }
 
-test("normalizeHostVcsRefs, enriched LinkedPr projection, normalizeLinkedPrs, and HostThreadSummary.settled work cleanly", () => {
+test("normalizeHostVcsRefs, enriched LinkedPr projection and HostThreadSummary.settled work cleanly", () => {
   const refs = normalizeHostVcsRefs({
     refs: [
       { name: "origin/main", kind: "remote" },
@@ -133,13 +132,6 @@ test("normalizeHostVcsRefs, enriched LinkedPr projection, normalizeLinkedPrs, an
   assert.equal(derived.linkedPrs[0]!.watching, true);
   assert.equal(derived.linkedPrs[0]!.watchUntil, "merged");
   assert.deepEqual(derived.linkedPrs[0]!.failedChecks, ["server-suite"]);
-
-  const normalized = normalizeLinkedPrs(derived.linkedPrs);
-  assert.equal(normalized[0]!.safeUrl, "https://github.com/acme/demo/pull/876");
-  assert.equal(normalized[0]!.checksState, "failing");
-  assert.equal(normalized[0]!.watching, true);
-  assert.deepEqual(normalized[0]!.failedChecks, ["server-suite"]);
-  assert.equal(normalized[1]!.safeUrl, null, "javascript: URL must remain blocked");
 
   const shellSnap = normalizeNativeShellSnapshot({
     snapshotSequence: 2,

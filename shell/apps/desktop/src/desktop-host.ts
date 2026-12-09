@@ -502,6 +502,7 @@ export class DesktopHost {
   private readonly installationKeys: InstallationControlKeys;
   private readonly pickProjectDirectory: DesktopHostOptions["pickProjectDirectory"];
   private readonly confirmLocalHostAction: ConfirmLocalHostActionFn;
+  private stockPairing: { readonly context: PinnedAccountContext; readonly token: string } | undefined;
   private readonly chooseLocalHostRuntimeLimit: ((current: RuntimeMode) => Promise<RuntimeMode | undefined>) | null;
   private readonly updateEmbeddedRuntimeLimitPolicy: ConfigureEmbeddedRuntimeLimitOptions["updatePolicy"] | undefined;
   private readonly onLocalHostStatusChanged: ((status: DesktopLocalHostStatus) => void) | null;
@@ -813,6 +814,7 @@ export class DesktopHost {
         : {}),
       localBrokerTrustedUid: options.localBrokerTrustedUid,
       remoteWebSocketFactory: options.remoteSessionWebSocketFactory,
+      enableRelayE2eeV2: true,
       mintRelayTicket: (pinned, request, signal) => this.mintRelayTicketInMain(pinned, request, signal),
       useBearerAuthHeaderOnUpgrade: options.useBearerAuthHeaderOnUpgrade,
       onSessionEvent: (event) => {
@@ -2697,6 +2699,7 @@ export class DesktopHost {
             ...(req.bindingEpoch !== undefined ? { bindingEpoch: req.bindingEpoch } : {}),
             ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
             ...(req.localOnly !== undefined ? { localOnly: req.localOnly } : {}),
+            ...(req.stockControlKeyEpoch !== undefined ? { stockControlKeyEpoch: req.stockControlKeyEpoch } : {}),
           });
           return { ok: true, data: opened };
         }
@@ -3001,6 +3004,42 @@ export class DesktopHost {
             deviceId: pair.deviceId, deviceGeneration: pair.deviceGeneration, identityPubEd25519: pair.identityPubEd25519,
           });
           return { ok: true, data: stripSecretsFromIpcResponse({ ...result, pair }) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_STOCK_PAIRING: {
+          const request = assertStrictPayloadObject(rawPayload, new Set(["context", "proof", "sas"]), "host:stockPairing");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(request.context));
+          const host = this.embeddedHost;
+          const status = host?.getStatus();
+          const socket = host?.getVerifiedOwnerSocketPath();
+          const token = host?.getOwnerAuthToken();
+          const deny = () => new DesktopIpcSecurityError("stock_pairing_unavailable", "The local host pairing is unavailable.", 403);
+          if (!host || !status || status.ownerUserId !== pinned.userId || !socket || !token || !pinned.workspaceId) throw deny();
+          const workspace = pinned.workspaceId;
+          if (request.proof === undefined && request.sas === undefined) {
+            const data = await callAuthenticatedOwnerSocket(socket, token, "start_stock_pairing", {});
+            assertPinnedContextCurrent(pinned, workspace);
+            if (host.getOwnerAuthToken() !== token) throw deny();
+            this.stockPairing = { context: pinned, token };
+            return { ok: true, data: stripSecretsFromIpcResponse(data) };
+          }
+          const pairing = this.stockPairing;
+          if (typeof request.proof !== "string" || request.proof.length > 16_384 ||
+              typeof request.sas !== "string" || !/^(?:[a-f0-9]{4}:){7}[a-f0-9]{4}$/.test(request.sas) ||
+              !pairing || pairing.token !== token || !pairing.context.isCurrent(workspace)) throw deny();
+          let proof: unknown;
+          try { proof = JSON.parse(request.proof); } catch { throw deny(); }
+          const keyId = stockRecord(proof)?.key_id;
+          if (typeof keyId !== "string" || !/^[a-f0-9-]{36}$/.test(keyId)) throw deny();
+          const approved = await this.confirmLocalHostAction({ kind: "pair_stock_client", clientSas: request.sas });
+          assertPinnedContextCurrent(pinned, workspace);
+          if (!approved || this.stockPairing !== pairing || host.getOwnerAuthToken() !== token) throw deny();
+          await callAuthenticatedOwnerSocket(socket, token, "complete_stock_pairing", {
+            key_id: keyId, sas: request.sas, proof: request.proof,
+          });
+          assertPinnedContextCurrent(pinned, workspace);
+          if (this.stockPairing === pairing) this.stockPairing = undefined;
+          return { ok: true, data: { approved: true } };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_PAIR_LOCAL: {
@@ -4150,7 +4189,11 @@ export class DesktopHost {
     } else if (expectedBindingId) {
       const returnedBinding =
         typeof jsonBody?.binding_id === "string" ? jsonBody.binding_id.toLowerCase() : "";
-      if (returnedBinding !== expectedBindingId) {
+      if (returnedBinding !== expectedBindingId ||
+          (request.stockControlKeyEpoch !== undefined && (
+            jsonBody?.device_id !== request.deviceId || jsonBody?.device_generation !== request.deviceGeneration ||
+            jsonBody?.binding_epoch !== request.bindingEpoch || jsonBody?.control_key_epoch !== request.stockControlKeyEpoch
+          ))) {
         throw new DesktopIpcSecurityError("auth_failed", "relay-auth binding_id mismatch.", 502);
       }
     } else if (expectedDeviceId) {

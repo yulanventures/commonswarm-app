@@ -59,7 +59,7 @@ export async function requestStockEngine(
     await authorize();
     signal.throwIfAborted();
     const response = await get(lease, agent, method, path, signal, {
-      authorization: `Bearer ${lease.token}`, "cache-control": "no-store", ...(range ? { range } : {}),
+      authorization: `Bearer ${lease.token}`, "x-t3-orchestration-protocol": "2", "cache-control": "no-store", ...(range ? { range } : {}),
       ...(upload ? { "content-type": upload.mimeType, "content-length": String(upload.bytes.byteLength) } : {}),
     }, upload?.bytes);
     const status = response.statusCode ?? 502;
@@ -80,9 +80,9 @@ export async function requestStockEngine(
   }
 }
 
-export async function connectStockEngine(
+export async function connectAuthenticatedEngine(
   lease: StockEngineLease, signal: AbortSignal, authorize: () => Promise<void>,
-): Promise<StockSocket> {
+) {
   const { default: WebSocket } = await import("ws");
   signal.throwIfAborted();
   const agent = await authenticate(lease, signal);
@@ -93,17 +93,27 @@ export async function connectStockEngine(
     const socket = new WebSocket(`ws://${host}/ws?orchestrationProtocol=2`, [], {
       agent, followRedirects: false, maxPayload: STOCK_MAX_FRAME * 8, perMessageDeflate: false,
       handshakeTimeout: 5_000,
-      headers: { authorization: `Bearer ${lease.token}`, origin: `http://${host}` },
+      headers: {
+        authorization: `Bearer ${lease.token}`, origin: `http://${host}`, "x-t3-orchestration-protocol": "2",
+      },
     });
     socket.once("close", () => agent.destroy());
     socket.on("error", () => {});
-    return {
-      addEventListener: (type, listener) => socket.addEventListener(type, listener as never),
-      send: (frame) => socket.send(frame),
-      close: () => socket.terminate(),
-    };
+    return socket;
   } catch {
     agent.destroy();
     throw new Error("Local engine socket failed.");
   }
+}
+
+
+export async function connectStockEngine(
+  lease: StockEngineLease, signal: AbortSignal, authorize: () => Promise<void>,
+): Promise<StockSocket> {
+  const socket = await connectAuthenticatedEngine(lease, signal, authorize);
+  return {
+    addEventListener: (type, listener) => socket.addEventListener(type, listener as never),
+    send: (frame) => socket.send(frame),
+    close: () => socket.terminate(),
+  };
 }

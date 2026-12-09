@@ -9,7 +9,7 @@ const PRESENCE_WINDOW = 90_000;
 const OFFLINE_RETRY = 10_000;
 const NO_ENVIRONMENTS: readonly RemoteStockEnvironment[] = [];
 
-type ConnectionOptions = Omit<StockRelayOptions, "target" | "pinned" | "onClosed">;
+type ConnectionOptions = Omit<StockRelayOptions, "target" | "pinned" | "onClosed" | "onRotate">;
 export type StockRelayPairing = (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => Promise<RelayE2eeV2ClientConfig | null>;
 
 export interface StockHostTarget {
@@ -42,6 +42,7 @@ export interface RemoteConnection {
 
 let active: PinnedAccountContext | undefined;
 const connections = new Map<string, RemoteConnection>();
+const replacements = new Map<string, StockRelayConnection>();
 let entries = NO_ENVIRONMENTS;
 const observers = new Set<() => void>();
 const targets = new Map<string, StockHostTarget>();
@@ -55,6 +56,8 @@ export function releaseRemoteStock(pinned?: PinnedAccountContext) {
   if (pinned && active !== pinned) return;
   active = undefined;
   targets.clear();
+  for (const replacement of replacements.values()) replacement.dispose();
+  replacements.clear();
   for (const connection of connections.values()) connection.relay.dispose();
   connections.clear();
   publish(NO_ENVIRONMENTS);
@@ -74,7 +77,7 @@ function live(connection: RemoteConnection): boolean {
     connections.get(connection.environment.id) === connection && targets.get(connection.environment.hostId) === connection.target;
 }
 
-function start(environment: RemoteStockEnvironment): RemoteConnection {
+function start(environment: RemoteStockEnvironment, previous?: RemoteConnection): RemoteConnection {
   const pinned = active;
   const target = targets.get(environment.hostId);
   if (!pinned || !pinned.isCurrent(pinned.workspaceId) || !target) throw new Error("Stock scope changed.");
@@ -86,26 +89,38 @@ function start(environment: RemoteStockEnvironment): RemoteConnection {
       deviceId: host.deviceId, deviceGeneration: host.deviceGeneration, controlKeyEpoch: host.controlKeyEpoch,
       bindingId: binding.bindingId, bindingEpoch: binding.bindingEpoch,
     },
+    onRotate: () => {
+      if (live(connection)) start(connection.environment, connection);
+    },
     onClosed: () => {
       for (const asset of assets.values()) {
         clearTimeout(asset.timer);
         URL.revokeObjectURL(asset.url);
       }
       assets.clear();
+      if (replacements.get(environment.id) === relay) replacements.delete(environment.id);
       if (connections.get(environment.id)?.relay !== relay) return;
       connections.delete(environment.id);
       if (active === pinned) publish(entries.map(entry => entry.id === environment.id ? {
-        ...entry, marker: `commonswarm-host-managed:${crypto.randomUUID()}`, presence: "offline",
+        ...entry, presence: "offline", marker: `commonswarm-host-managed:${crypto.randomUUID()}`,
       } : entry));
     },
   });
   const registration = relay.connect();
   const connection = { pinned, environment, target, relay, registration, assets };
-  connections.set(environment.id, connection);
+  if (previous) replacements.set(environment.id, relay);
+  else connections.set(environment.id, connection);
   void registration.then(
     (result) => {
-      if (!live(connection) || result.environmentId !== environment.id) relay.dispose();
-      else publish(entries.map(entry => entry.id === environment.id ? { ...entry, presence: "connected" } : entry));
+      if (result.environmentId !== environment.id) return relay.dispose();
+      if (previous) {
+        if (!live(previous) || replacements.get(environment.id) !== relay) return relay.dispose();
+        replacements.delete(environment.id);
+        connections.set(environment.id, connection);
+        previous.relay.dispose();
+      }
+      if (!live(connection)) return relay.dispose();
+      publish(entries.map(entry => entry.id === environment.id ? { ...entry, presence: "connected" } : entry));
     },
     () => relay.dispose(),
   );
@@ -186,7 +201,10 @@ export function updateRemoteStock(pinned: PinnedAccountContext, available: reado
   });
   targets.clear();
   for (const [id, target] of next) targets.set(id, target);
-  for (const connection of connections.values()) if (!live(connection)) connection.relay.dispose();
+  for (const connection of connections.values()) if (!live(connection)) {
+    replacements.get(connection.environment.id)?.dispose();
+    connection.relay.dispose();
+  }
   publish(rows);
 }
 

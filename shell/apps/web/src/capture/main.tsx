@@ -8,7 +8,14 @@ import "../dark.ts";
 import { StrictMode, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "../styles/index.css";
-import { SignedInApp } from "../App.tsx";
+import { CompanyWorkspace } from "../company/workspace.tsx";
+import { CompanyChat } from "../company/CompanyChat.tsx";
+import { CompanyBrain } from "../company/CompanyBrain.tsx";
+import { CompanyFiles } from "../company/CompanyFiles.tsx";
+import { CompanyRoster } from "../company/CompanyRoster.tsx";
+import { CompanyTodos } from "../company/CompanyTodos.tsx";
+import { CompanySettingsPage } from "../company/CompanySettings.tsx";
+import "../company/surfaces.css";
 import { createBrowserDraftStorage, type WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider } from "../kit/index.ts";
 import { UpdateNotice } from "../shell/UpdateNotice.tsx";
@@ -46,8 +53,6 @@ import { joinAttemptMatch } from "../../../../../src/protocol/agent-join-match.t
 import { captureInvitations } from "./invitations.ts";
 import { SERVER_NAME_RULE, SERVER_NAME_TAKEN, nameWithinServerRule } from "./rename-script.ts";
 import { KitSheet } from "./KitSheet.tsx";
-import { ProviderSettingsCapture } from "./ProviderSettingsCapture.tsx";
-import { AgentThreadLiveCapture, CAPTURE_ACTIONS } from "./AgentThreadLiveCapture.tsx";
 import {
   SEED_DM_SIGNALS,
   SEED_FILES,
@@ -1197,16 +1202,14 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
     });
     return { ...base, accounts, controller } as WebShellRuntime;
   }, [initial]);
-  return (
-    <SignedInApp
-      runtime={runtime}
-      state={state}
-      onReauthenticate={() => {}}
-      onAddAccount={(provider) => {
-        (window.__captureAddAccountProviders ??= []).push(provider);
-      }}
-    />
-  );
+  const content = state.section === "files" ? <CompanyFiles />
+    : state.section === "roster" ? <CompanyRoster overview={state.overview} />
+    : state.section === "brain" ? <CompanyBrain />
+    : state.section === "todos" ? <CompanyTodos onOpenFeed={(target) => void runtime.controller.selectFeed(target)}
+        onOpenBrainTopic={() => undefined} />
+    : state.section === "settings" ? <CompanySettingsPage section="workspace" />
+    : <CompanyChat onOpenBrainTopic={() => undefined} />;
+  return <CompanyWorkspace runtime={runtime} state={state}>{content}</CompanyWorkspace>;
 }
 
 function shell(overrides: Partial<WorkspaceControllerState> = {}): ReactNode {
@@ -1275,9 +1278,6 @@ const STATES: Record<string, () => ReactNode> = {
     activeFeed: { kind: "conversation", conversationId: "dm-builder" },
     signals: [SEED_STATE.signals[1]!, SEED_STATE.signals[7]!],
   }),
-  "provider-settings-live": () => <ProviderSettingsCapture actions={CAPTURE_ACTIONS} />,
-  "agent-launch": () => <AgentThreadLiveCapture showLaunch />,
-  "agent-thread-live": () => <AgentThreadLiveCapture />,
   "empty-channel": () => shell({ activeFeed: { kind: "channel", channelId: "ch-design" }, signals: [] }),
   waiting: () => shell({ section: "todos" }),
   "waiting-empty": () => shell({

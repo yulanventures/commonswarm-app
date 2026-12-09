@@ -5,6 +5,7 @@ import {
   agentDoingTitle,
   agentLive,
   agentStatus,
+  groupAgentsByOwner,
   mayManageAgent,
   removalCopy,
   removalNeedsRoster,
@@ -16,20 +17,6 @@ import {
   type AgentStatusIndicator,
   type WorkspaceOverview,
 } from "../../../../packages/runtime/src/index.ts";
-import type {
-  AgentThreadBindingDescriptor,
-  HostDeviceDescriptor,
-  HostDeviceShellStore,
-} from "../../../../packages/session-client/src/index.ts";
-import {
-  formatProviderDisplayName,
-  groupAgentsByHostDevice,
-  resolveHostDevicePresence,
-  sanitizeDisplayText,
-} from "../agent-dm/model.ts";
-import { localHostDiagnostic, type DesktopLocalHostStatusSnapshot } from "./desktop-onboarding.ts";
-import { HostSchedulesSection } from "./HostSchedulesSection.tsx";
-import { HostThreadsSection } from "./HostThreadsSection.tsx";
 import {
   Avatar,
   Button,
@@ -69,38 +56,11 @@ export interface AgentsViewProps {
    * workspace that are open at that moment, and can ask and send only while they still are.
    */
   readonly onBeginRemoval: (principalId: string) => AgentRemovalQuestion;
-  /** Enrolled owner host devices for multi-host grouping (empty = classic owner-grouped layout). */
-  readonly hostDevices?: readonly HostDeviceDescriptor[];
-  /** Active owner agent thread bindings associating seats with host devices. */
-  readonly agentBindings?: readonly AgentThreadBindingDescriptor[];
-  /** Host Ed25519 SAS fingerprints keyed by lowercase deviceId. */
-  readonly hostFingerprints?: Readonly<Record<string, string>>;
-  /** Locally pinned Ed25519 SAS fingerprints keyed by lowercase deviceId. */
-  readonly pinnedHostFingerprints?: Readonly<Record<string, string>>;
-  /** False once local ControlKeyStore confirms this browser/desktop has no enrolled control key. */
-  readonly hasLocalControlKey?: boolean;
-  /** Opens Host & Control Key pairing in Settings. */
-  readonly onOpenPairing?: ((deviceId?: string) => void) | null;
   /** Unified Stage 2 beacon + Stage 1 live status indicator resolver. */
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
   /** Returns a click handler jumping straight to an agent's active live thread (or DM), or null. */
   readonly agentStatusActionFor?: (principalId: string) => (() => void) | null;
-  /** Opens a bound owner agent's live `<AgentThreadView>` DM cleanly. */
-  readonly onOpenAgentDm?: (principalId: string) => void;
-  /** Opens guided local-host onboarding for Hermes or OpenClaw ACP agents. */
-  readonly onAddAcpAgent?: (kind: "hermes" | "openclaw") => void;
-  /** HostDeviceShellStore accessors for live host Schedules inside each host device group. */
-  readonly getHostShellStore?: (deviceId: string) => HostDeviceShellStore | null;
-  readonly acquireHostShell?: (deviceId: string) => HostDeviceShellStore | null;
-  readonly releaseHostShell?: (deviceId: string) => void;
-  /** Jumps directly to a scheduled task's bound host thread. */
-  readonly onOpenHostThread?: (deviceId: string, threadId: string) => void;
-  /** Opens the unified host launch dialog targeting `deviceId` to launch & bind a new agent. */
-  readonly onLaunchAgentOnHost?: (deviceId: string) => void;
-  readonly localHost?: DesktopLocalHostStatusSnapshot | null;
-  readonly onConnectLocalHost?: () => void;
-  /** Count of pending/incomplete remote agent launches per lowercase deviceId. */
-  readonly pendingLaunchesByDevice?: Readonly<Record<string, number>>;
+
 }
 
 /**
@@ -299,22 +259,8 @@ export function AgentsView(props: AgentsViewProps) {
     onRetryStatus,
     onRenameAgent,
     onReload,
-    hostDevices = [],
-    agentBindings = [],
-    hostFingerprints = {},
-    pinnedHostFingerprints,
-    hasLocalControlKey = true,
-    onOpenPairing = null,
     agentStatusFor,
     agentStatusActionFor,
-    onOpenAgentDm,
-    onAddAcpAgent,
-    getHostShellStore,
-    acquireHostShell,
-    releaseHostShell,
-    onOpenHostThread,
-    onLaunchAgentOnHost,
-    pendingLaunchesByDevice,
   } = props;
   const [question, setQuestion] = useState<RemovalQuestion | null>(null);
   const openings = useRef(0);
@@ -400,7 +346,7 @@ export function AgentsView(props: AgentsViewProps) {
   );
   // The question is drawn whether or not there are rows left, at the same place in the tree: it
   // must not vanish with the last row and come back, still open, when an agent is next added.
-  if (roster.length === 0 && hostDevices.length === 0) {
+  if (roster.length === 0) {
     return (
       <>
         <StageNotice title="No agents here yet" />
@@ -408,16 +354,7 @@ export function AgentsView(props: AgentsViewProps) {
       </>
     );
   }
-  const grouped = groupAgentsByHostDevice({
-    roster,
-    members,
-    viewerUserId,
-    hostDevices,
-    bindings: agentBindings,
-    hostFingerprints,
-    agentStatusFor,
-    nowMs: now,
-  });
+  const groups = groupAgentsByOwner(roster, members, viewerUserId);
 
   const resolveRowStatus = (agent: AgentSeatRecord) => {
     const live = agentLive(overview, agent.principalId);
@@ -437,19 +374,10 @@ export function AgentsView(props: AgentsViewProps) {
     return stage1;
   };
 
-  const local = props.localHost?.mode === "embedded" ? props.localHost : null;
-  const diagnostic = local && localHostDiagnostic(local);
   return (
     <>
       <div ref={pageRef} tabIndex={-1} data-slot="agents" className="flex min-h-0 flex-1 flex-col overflow-y-auto outline-none">
         <div className="flex w-full max-w-waiting-max flex-col gap-5 px-3 pt-4 pb-6 md:px-pad-header">
-          {diagnostic && local && <div role="status" data-slot="agents-notice">
-            {diagnostic}
-            {props.onConnectLocalHost && local.engineBundled && local.state !== "starting" && local.state !== "stopping" &&
-              <Button tone="secondary" size="sm" data-local-host-setup-open="" onClick={props.onConnectLocalHost}>
-                {local.state === "needs_setup" ? "Set up this Mac" : "Connect this Mac"}
-              </Button>}
-          </div>}
           {statusFailed ? (
             <p role="status" data-slot="agents-notice">
               Live status did not load
@@ -459,170 +387,7 @@ export function AgentsView(props: AgentsViewProps) {
             </p>
           ) : null}
 
-          {grouped.hasHostDevices
-            ? grouped.hostGroups.map((hostGroup) => {
-                const { device, online: lastSeenOnline, sasFingerprint, capabilities, agents: boundAgents } = hostGroup;
-                const isLocal = local?.deviceId === device.deviceId && local.ownerUserId === viewerUserId &&
-                  local.deviceGeneration === device.deviceGeneration;
-                const presence = resolveHostDevicePresence({
-                  device,
-                  nowMs: now,
-                  hasLiveAgentBeacon: lastSeenOnline,
-                  isLocalHost: isLocal,
-                  localRuntime: isLocal && local
-                    ? {
-                        state: local.state,
-                        brokerReady: local.brokerReady,
-                        engineReady: local.engineReady,
-                        relayReady: local.relayReady,
-                      }
-                    : null,
-                });
-                const online = presence.reachable;
-                const pendingCount = pendingLaunchesByDevice?.[device.deviceId.toLowerCase()] ?? 0;
-                const showCardLaunchButton = Boolean(
-                  hasLocalControlKey && onLaunchAgentOnHost && (!isLocal || pendingCount > 0),
-                );
-                const shownProviders = capabilities.providers.slice(0, 4);
-                const extraProviders = capabilities.providers.length - shownProviders.length;
-                const rawDeviceLabel = sanitizeDisplayText(device.label);
-                const deviceHeading =
-                  isLocal && (!rawDeviceLabel || rawDeviceLabel.toLowerCase() === "local host")
-                    ? "This Mac"
-                    : rawDeviceLabel || "Host";
-                return (
-                  <section
-                    key={device.deviceId}
-                    data-slot="host-device-group"
-                    data-device-id={device.deviceId}
-                    data-online={online ? "true" : "false"}
-                    data-host-presence={presence.kind}
-                    aria-label={deviceHeading}
-                  >
-                    <h3 data-slot="host-device-head">
-                      <span
-                        data-slot="host-device-dot"
-                        data-online={online ? "true" : "false"}
-                        aria-hidden="true"
-                      />
-                      <span data-slot="host-device-label">{deviceHeading}</span>
-                      {isLocal && deviceHeading !== "This Mac" ? (
-                        <span data-slot="host-device-badge" data-host-local-badge="">This Mac</span>
-                      ) : null}
-                      {capabilities.platform ? (
-                        <span data-slot="host-device-badge">{capabilities.platform}</span>
-                      ) : null}
-                      {shownProviders.map((provider) => (
-                        <span key={provider} data-slot="host-device-badge">
-                          {formatProviderDisplayName(provider)}
-                        </span>
-                      ))}
-                      {extraProviders > 0 ? (
-                        <span data-slot="host-device-badge">+{extraProviders}</span>
-                      ) : null}
-                      {sasFingerprint ? (
-                        <code data-slot="host-device-sas" title={`Host SAS ${sasFingerprint}`}>
-                          {sasFingerprint}
-                        </code>
-                      ) : null}
-                      {onOpenPairing &&
-                      (!hasLocalControlKey ||
-                        (pinnedHostFingerprints !== undefined &&
-                          !pinnedHostFingerprints[device.deviceId.toLowerCase()])) ? (
-                        <Button
-                          tone="quiet"
-                          size="xs"
-                          type="button"
-                          data-host-open-pairing={device.deviceId.toLowerCase()}
-                          onClick={() => onOpenPairing(device.deviceId)}
-                        >
-                          {!hasLocalControlKey ? "Pair" : "Verify"}
-                        </Button>
-                      ) : null}
-                      {showCardLaunchButton ? (
-                        <Button
-                          tone="secondary"
-                          size="xs"
-                          type="button"
-                          disabled={!online && !pendingCount}
-                          data-host-new-agent={device.deviceId.toLowerCase()}
-                          onClick={() => onLaunchAgentOnHost!(device.deviceId)}
-                        >
-                          {pendingCount > 0 ? `Pending (${pendingCount})` : "New agent"}
-                        </Button>
-                      ) : null}
-                      {onAddAcpAgent ? (
-                        <Button
-                          tone="quiet"
-                          size="xs"
-                          type="button"
-                          data-host-add-acp={device.deviceId.toLowerCase()}
-                          onClick={() => onAddAcpAgent("hermes")}
-                        >
-                          Add Hermes / OpenClaw
-                        </Button>
-                      ) : null}
-                      <span
-                        data-slot="host-device-state"
-                        data-online={online ? "true" : "false"}
-                        data-host-presence={presence.kind}
-                        title={presence.detail ?? undefined}
-                      >
-                        {presence.detail ? `${presence.label} (${presence.detail})` : presence.label}
-                      </span>
-                    </h3>
-                    {boundAgents.length > 0 ? (
-                      <ul data-slot="agent-rows">
-                        {boundAgents.map(({ agent }) => {
-                          const live = agentLive(overview, agent.principalId);
-                          return (
-                            <AgentRow
-                              key={agent.principalId}
-                              agent={agent}
-                              status={resolveRowStatus(agent)}
-                              doing={agentDoingTitle(live)}
-                              mayManage={mayManageAgent(agent, members ?? [], viewerUserId)}
-                              onRename={(name) => onRenameAgent(agent.principalId, name)}
-                              onReload={onReload}
-                              onAskRemove={(opener) => {
-                                returnFocus.current = opener;
-                                ask(props.onBeginRemoval(agent.principalId), props.workspaceName, agent);
-                              }}
-                              onOpenDm={onOpenAgentDm ? () => onOpenAgentDm(agent.principalId) : null}
-                              onOpenStatus={agentStatusActionFor?.(agent.principalId) ?? null}
-                            />
-                          );
-                        })}
-                      </ul>
-                    ) : (
-                      <p data-slot="host-device-empty">No bound agents</p>
-                    )}
-                    {hasLocalControlKey && getHostShellStore && acquireHostShell && releaseHostShell ? (
-                      <>
-                        <HostThreadsSection
-                          device={device}
-                          online={online}
-                          getStore={getHostShellStore}
-                          acquireStore={acquireHostShell}
-                          releaseStore={releaseHostShell}
-                          onOpenThread={onOpenHostThread ?? null}
-                        />
-                        <HostSchedulesSection
-                          device={device}
-                          online={online}
-                          getStore={getHostShellStore}
-                          acquireStore={acquireHostShell}
-                          releaseStore={releaseHostShell}
-                          onOpenThread={onOpenHostThread ?? null}
-                        />
-                      </>
-                    ) : null}
-                  </section>
-                );
-              })
-            : null}
-
-          {grouped.fallbackOwnerGroups.map((group) => {
+          {groups.map((group) => {
             // An agent whose owner is not among the people is said to be so. When the people did
             // not load, nothing is said about owners at all.
             const owner = group.owner?.displayName ?? (members === null ? null : "Owner unavailable");

@@ -1063,6 +1063,13 @@ export interface StoredControlKeyRecord {
   readonly metadata: OwnerControlKeyMetadata;
   readonly privateKey: CryptoKey;
   readonly publicKey?: CryptoKey;
+  readonly wrappedHybridKey?: {
+    readonly wrappingKey: CryptoKey;
+    readonly iv: Uint8Array<ArrayBuffer>;
+    readonly ciphertext: ArrayBuffer;
+    readonly publicKey: string;
+    readonly loginId: string;
+  };
 }
 
 export interface ControlKeyStore {

@@ -1207,12 +1207,16 @@ export function decodeRelayV2InnerOwnerMessage(plaintextBytes: Uint8Array): Rela
 
 /* ---------------- Handshake Primitives (Client & Broker) ---------------- */
 
-export interface RelayE2eeV2OwnerHybridSigner {
+export type RelayE2eeV2OwnerHybridSigner = {
   readonly suite: PqSigSuiteV2;
   readonly clientKeyId: string;
-  readonly signClassical: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
-  readonly mlDsa65SecretKey: Uint8Array;
-}
+} & (
+  | {
+      readonly signClassical: (message: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+      readonly mlDsa65SecretKey: Uint8Array;
+    }
+  | { readonly signHello: (hello: RelayClientHelloV2Params) => Promise<PqHybridSignature> }
+);
 
 export interface RelayE2eeV2HostHybridSigner {
   readonly deviceKeyId: string;
@@ -1286,8 +1290,7 @@ export async function createRelayClientHelloV2(
   const clientKeyId = requireSafeIdField(params.signer.clientKeyId, "client_key_id");
   const deviceKeyId = requireSafeIdField(params.device_key_id, "device_key_id");
   const signerSuite = params.signer.suite;
-  const signClassical = params.signer.signClassical;
-  const mlDsaSkSnapshot = pqToArrayBufferBytes(params.signer.mlDsa65SecretKey);
+  const signer = params.signer;
   const limits = resolveRelayE2eeV2Limits(params.limits);
   const createdAtMs = params.nowMs ?? Date.now();
 
@@ -1299,11 +1302,9 @@ export async function createRelayClientHelloV2(
     : provider.randomBytes(PQ_RELAY_RANDOM_BYTES);
 
   if (sessionIdBytes.byteLength !== PQ_RELAY_SESSION_ID_BYTES) {
-    pqZeroBytes(mlDsaSkSnapshot);
     throw new RelayE2eeV2Error("invalid_wire_frame", "session_id must be exactly 32 bytes.");
   }
   if (clientRandomBytes.byteLength !== PQ_RELAY_RANDOM_BYTES) {
-    pqZeroBytes(mlDsaSkSnapshot);
     throw new RelayE2eeV2Error("invalid_wire_frame", "client_random must be exactly 32 bytes.");
   }
 
@@ -1328,18 +1329,18 @@ export async function createRelayClientHelloV2(
     client_ephemeral_xwing_pk: ephemeral.publicKey,
   };
 
+  let mlDsaSkSnapshot: Uint8Array | undefined;
   try {
-    const preimage = buildRelayClientHelloV2Preimage(clientHello);
-    const sig = await pqSignHybrid(
-      {
-        suite: signerSuite,
-        role: "owner",
-        message: preimage,
-        signClassical,
-        mlDsa65SecretKey: mlDsaSkSnapshot,
-      },
-      provider,
-    );
+    let sig: PqHybridSignature;
+    if ("signHello" in signer) {
+      sig = await signer.signHello(clientHello);
+    } else {
+      mlDsaSkSnapshot = pqToArrayBufferBytes(signer.mlDsa65SecretKey);
+      sig = await pqSignHybrid({
+        suite: signerSuite, role: "owner", message: buildRelayClientHelloV2Preimage(clientHello),
+        signClassical: signer.signClassical, mlDsa65SecretKey: mlDsaSkSnapshot,
+      }, provider);
+    }
 
     const sessionIdB64u = pqEncodeBase64Url(sessionIdBytes);
     const wireFrame: RelayClientHelloV2WireFrame = Object.freeze({
@@ -1398,7 +1399,7 @@ export async function createRelayClientHelloV2(
     pqZeroBytes(ephemeral.secretKey);
     throw err;
   } finally {
-    pqZeroBytes(mlDsaSkSnapshot);
+    if (mlDsaSkSnapshot) pqZeroBytes(mlDsaSkSnapshot);
   }
 }
 
@@ -2432,6 +2433,22 @@ export class BrokerRelayE2eeV2Manager {
     this.onSessionsRemoved = options?.onSessionsRemoved;
   }
 
+  private notifySessionsRemoved(
+    removed: ReadonlyArray<{
+      readonly sessionId: string;
+      readonly bindingId: string;
+      readonly bindingEpoch: number;
+      readonly reason: string;
+    }>,
+  ): void {
+    if (removed.length === 0 || !this.onSessionsRemoved) return;
+    try {
+      this.onSessionsRemoved(removed);
+    } catch {
+      // A notification failure must not abort sweeping or replace protocol errors.
+    }
+  }
+
   private purgeExpiredChallenges(now: number): void {
     for (const [k, exp] of this.consumedSessionIds) {
       if (now >= exp) this.consumedSessionIds.delete(k);
@@ -2663,7 +2680,7 @@ export class BrokerRelayE2eeV2Manager {
     readonly entry: BrokerRelayE2eeV2ManagedEntry;
   }> {
     const swept = this.sweep();
-    if (swept.length > 0) this.onSessionsRemoved?.(swept);
+    this.notifySessionsRemoved(swept);
 
     const totalPendingBefore = this.pendingSessions.size + this.inFlightHandshakes.size;
     if (totalPendingBefore >= this.maxPendingHandshakes) {
@@ -2942,7 +2959,7 @@ export class BrokerRelayE2eeV2Manager {
     readonly result: DecryptedRelayRecordResult;
   }> {
     const swept = this.sweep();
-    if (swept.length > 0) this.onSessionsRemoved?.(swept);
+    this.notifySessionsRemoved(swept);
 
     // Pre-parse session_id strictly so unknown/cross-session records fail closed before lookup.
     const preParsed =
@@ -2984,7 +3001,7 @@ export class BrokerRelayE2eeV2Manager {
       entry.session.close(reason);
       this.pendingSessions.delete(sid);
       this.activeSessions.delete(sid);
-      this.onSessionsRemoved?.([
+      this.notifySessionsRemoved([
         {
           sessionId: sid,
           bindingId: entry.session.routing.binding_id,

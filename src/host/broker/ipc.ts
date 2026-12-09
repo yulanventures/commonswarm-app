@@ -98,6 +98,8 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "read_local_provider_usage",
     "update_policy",
     "approve_control_key",
+    "start_stock_pairing",
+    "complete_stock_pairing",
     "revoke_control_key_locally",
     "approve_delegated_lead_key",
     "revoke_delegated_lead_key_locally",
@@ -129,6 +131,8 @@ export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "read_local_provider_usage",
     "update_policy",
     "approve_control_key",
+    "start_stock_pairing",
+    "complete_stock_pairing",
     "revoke_control_key_locally",
     "approve_delegated_lead_key",
     "revoke_delegated_lead_key_locally",
@@ -967,6 +971,14 @@ export class BrokerIpcServer {
             } else {
               result = this.broker.updateLocalPolicy(params.policy as HostPolicy);
             }
+            break;
+          case "start_stock_pairing":
+            result = await this.broker.startStockPairing();
+            break;
+          case "complete_stock_pairing":
+            result = await this.broker.completeStockPairing(
+              String(params.key_id ?? ""), String(params.sas ?? ""), String(params.proof ?? ""),
+            );
             break;
           case "approve_control_key":
             result = this.broker.approveControlKey(params.key as Omit<TrustedControlKeyRecord, "approved_at" | "revoked_at">);

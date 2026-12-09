@@ -137,6 +137,7 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   getLocalHostStatus(input?: {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopIpcResult<DesktopLocalHostStatus>>;
+  pairStockClient(input: { context: DesktopAuthoritativeClaim; proof?: string; sas?: string }): Promise<DesktopIpcResult<unknown>>;
   configureLocalHostRuntimeLimit(): Promise<DesktopIpcResult<ConfigureEmbeddedRuntimeLimitResult>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
   enableLocalProvider(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopIpcResult<{ configured: boolean }>>;
@@ -682,6 +683,8 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     },
     getLocalHostStatus: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_GET_STATUS, input) as Promise<DesktopIpcResult<DesktopLocalHostStatus>>,
+    pairStockClient: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_STOCK_PAIRING, input) as ReturnType<CommonSwarmDesktopBridge["pairStockClient"]>,
     configureLocalHostRuntimeLimit: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT) as Promise<DesktopIpcResult<ConfigureEmbeddedRuntimeLimitResult>>,
     onLocalHostStatusChanged: (listener) => {

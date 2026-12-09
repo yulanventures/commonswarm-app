@@ -66,6 +66,8 @@ import {
   type PeerUidVerifier,
   defaultPeerUidVerifier,
 } from "../broker/ipc.js";
+import { parseEngineBootstrapSecrets, StandaloneEngineSession, type EngineBootstrapSecrets } from "../engine-adapter/standalone-lease.js";
+import { buildBundledEngineSpawnSpec } from "../engine-adapter/embedded-launcher.js";
 import {
   EngineAdapter,
   type EngineTransport,
@@ -1202,6 +1204,7 @@ export class HostBrokerSupervisor {
   private engineTransport: EngineTransport | null = null;
   private ownsEngineTransport = false;
   private engineAdapter: EngineAdapter | null = null;
+  private standaloneSession: StandaloneEngineSession | null = null;
   private broker: HostBroker | null = null;
   private ipcServer: BrokerIpcServer | null = null;
   private relayVerifyJwks: RelayVerifyJwks | null = null;
@@ -1409,11 +1412,33 @@ export class HostBrokerSupervisor {
             "Loopback engine authentication requires --engine-token-file <0600-path>.",
           );
         }
-        this.engineTransport = new LoopbackWsEffectRpcTransport({
-          endpointUrl: this.engineUrl,
-          sessionToken: token,
-          grantedScopes: scopes,
-        });
+        const bootstrap = this.options.engineTokenFile && !this.options.engineToken
+          ? parseEngineBootstrapSecrets(token) : null;
+        if (bootstrap) {
+          this.standaloneSession = new StandaloneEngineSession({
+            port: this.enginePort, scopes, now: this.nowMs,
+            readBootstrap: () => {
+              const secrets = parseEngineBootstrapSecrets(readPrivateEngineTokenFile(this.options.engineTokenFile!));
+              if (!secrets) throw new Error("Engine bootstrap file is unavailable.");
+              const child = this.engineChild;
+              if (this.options.engineBin && (!child?.pid || child.exitCode !== null || child.signalCode !== null)) {
+                this.spawnPinnedEngine(this.options.engineBin, this.options.engineArgs ?? [], secrets);
+              }
+              return secrets;
+            },
+            onChange: lease => {
+              this.engineReady = Boolean(lease);
+              this.engineLastError = lease ? null : "Authenticated engine lease is unavailable.";
+              this.broker?.refreshStockBindingAuthority();
+            },
+          });
+          await this.standaloneSession.start();
+          this.engineTransport = this.standaloneSession;
+        } else {
+          this.engineTransport = new LoopbackWsEffectRpcTransport({
+            endpointUrl: this.engineUrl, sessionToken: token, grantedScopes: scopes,
+          });
+        }
         this.ownsEngineTransport = true;
       }
 
@@ -1423,7 +1448,7 @@ export class HostBrokerSupervisor {
       });
 
       if (this.options.engineBin) {
-        await this.spawnPinnedEngine(this.options.engineBin, this.options.engineArgs ?? []);
+        if (!this.standaloneSession) this.spawnPinnedEngine(this.options.engineBin, this.options.engineArgs ?? []);
         const ready = await this.probeEngineReadiness(this.options.engineStartupTimeoutMs ?? 15_000);
         if (!ready) {
           throw new HostBrokerError(
@@ -1457,19 +1482,34 @@ export class HostBrokerSupervisor {
     }
   }
 
-  private async spawnPinnedEngine(engineBin: string, extraArgs: readonly string[]): Promise<void> {
+  private spawnPinnedEngine(engineBin: string, extraArgs: readonly string[], bootstrap?: EngineBootstrapSecrets): void {
     const parsed = assertLoopbackEngineEndpoint(this.engineUrl);
     const scrubbedEnv = buildScrubbedEngineEnv(process.env, { engineHome: this.engineHome });
     const args = extraArgs.length > 0
       ? [...extraArgs]
       : ["--base-dir", this.engineHome, "--host", "127.0.0.1", "--port", parsed.port];
-    const child = spawn(engineBin, args, {
-      env: scrubbedEnv,
-      stdio: ["ignore", "ignore", "pipe"],
+    const spec = bootstrap && buildBundledEngineSpawnSpec({
+      ...bootstrap, nodeExecPath: process.execPath, engineEntryPath: engineBin,
+      engineHome: this.engineHome, port: this.enginePort, runAsNode: false,
+    });
+    const engineArgs = spec && extraArgs.length === 0 ? spec.args.slice(1)
+      : spec ? [...args, "--mode", "desktop", "--no-browser", "--bootstrap-fd", "3"]
+      : args;
+    const child = spawn(engineBin, engineArgs, {
+      env: spec?.env ?? scrubbedEnv,
+      stdio: bootstrap ? ["ignore", "ignore", "pipe", "pipe"] : ["ignore", "ignore", "pipe"],
     });
     this.engineChild = child;
+    if (spec) {
+      const pipe = child.stdio[3];
+      if (pipe && "end" in pipe) {
+        pipe.on("error", () => {});
+        pipe.end(spec.bootstrapEnvelopeJson);
+      }
+    }
     let stderrTail = "";
     child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (bootstrap) return;
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       stderrTail = `${stderrTail}${text}`.slice(-1024);
     });
@@ -1543,8 +1583,10 @@ export class HostBrokerSupervisor {
       stateDir: this.paths.stateDir,
       ownerUserId: this.ownerUserId,
       engineAdapter: this.engineAdapter,
-      getStockEngineLease: this.options.getStockEngineLease,
-      suppressPlaintextOwnerEventsWhenV2Active: this.options.getStockEngineLease ? false : undefined,
+      getStockEngineLease: this.options.getStockEngineLease ?? this.standaloneSession?.getLease,
+      // Keep owner-lane events flowing to co-connected Mobile signed-command clients while a
+      // hybrid v2 stock tunnel is active; stock tunnel frames themselves traverse v2 only.
+      suppressPlaintextOwnerEventsWhenV2Active: this.options.getStockEngineLease || this.standaloneSession ? false : undefined,
       relayTicketVerifyJwks: this.relayVerifyJwks,
       ...(this.options.jwksFile
         ? {
@@ -1677,6 +1719,7 @@ export class HostBrokerSupervisor {
       await Promise.resolve(this.engineTransport.close?.()).catch(() => undefined);
     }
     this.engineTransport = null;
+    this.standaloneSession = null;
     this.ownsEngineTransport = false;
     this.engineAdapter = null;
     if (this.engineChild) {

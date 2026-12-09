@@ -205,18 +205,21 @@ export function useStockRemoteDirectory(): void {
         }).catch(() => undefined),
       ]);
       if (result.kind !== "ok") return result.kind === "transient_error" ? undefined : [];
+      if (runtime.stockPairing?.resolve === pairing && !await runtime.stockPairing.isActive(pinned, signal)) return [];
       const localId = local?.ok ? local.data.deviceId : undefined;
       const candidates = await Promise.all(result.directory.devices.map(async (host) => {
-        if (host.deviceId === localId || !host.pqV2) return null;
+        if (host.deviceId === localId) return null;
         const binding = result.directory.bindings.find(row => row.deviceId === host.deviceId &&
           row.deviceGeneration === host.deviceGeneration && row.primaryWorkspaceId === pinned.workspaceId && row.engineThreadId);
         if (!binding) return null;
         const config = await pairing(host, pinned).catch(() => null);
-        if (!config || config.workspaceId !== pinned.workspaceId || config.deviceKeyId !== host.pqV2.identityKeyId ||
-            config.expectedHostFingerprintSha384 !== host.pqV2.hybridFingerprintSha384) return null;
+        if (!config || config.workspaceId !== pinned.workspaceId || (host.pqV2 &&
+            (config.deviceKeyId !== host.pqV2.identityKeyId ||
+            config.expectedHostFingerprintSha384 !== host.pqV2.hybridFingerprintSha384))) return null;
         return { host, binding, options: {
           apiUrl: runtime.config.apiUrl, anonKey: runtime.config.anonKey, relayE2eeV2: config,
           getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
+          ...(runtime.sessionWebSocketFactory ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory } : {}),
         } };
       }));
       return candidates.filter(candidate => candidate !== null);

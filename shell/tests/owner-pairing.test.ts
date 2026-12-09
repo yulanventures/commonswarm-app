@@ -43,7 +43,6 @@ import {
   unpinHostDeviceIdentity,
   type HostDeviceDescriptor,
 } from "../packages/session-client/src/index.ts";
-import { OwnerSessionRegistry } from "../apps/web/src/agent-dm/owner-session-registry.ts";
 import {
   MobileHost,
   createExpoSecureStorePort,
@@ -511,110 +510,6 @@ test("pinHostDeviceIdentity enforces Ed25519 X25519 attestation, SAS match, owne
   assert.equal(await controlKeyStore.getPinnedHost(scope, device.deviceId), null);
 });
 
-test("OwnerSessionRegistry reactively updates localControlKey and pinnedHostFingerprints across enroll/pin/unpin/revoke", async () => {
-  const hostId = generateHostDeviceIdentity({ deviceGeneration: 1 });
-  const device = makeHostDescriptor(hostId);
-  const hostFp = await computeKeyFingerprints(decodeBase64Url(hostId.identityPubEd25519)!);
-  const controlKeyStore = new MemoryControlKeyStore();
-  const { pinned } = createMutablePinned({ userId: OWNER_ID, workspaceId: WS_ID });
-  const cloudKeys = new Map<string, Record<string, unknown>>();
-
-  const fetchFn: typeof fetch = async (input, init) => {
-    const url = String(input);
-    if (url.endsWith("/rest/v1/rpc/my_owner_control_keys")) {
-      return createJsonResponse(200, { keys: [...cloudKeys.values()] });
-    }
-    const body = JSON.parse(String(init?.body)) as { command: Record<string, unknown> };
-    const cmd = body.command;
-    if (cmd.kind === "register_owner_control_key") {
-      const rec = {
-        key_id: String(cmd.key_id).toLowerCase(),
-        user_id: OWNER_ID,
-        label: String(cmd.label),
-        client_kind: String(cmd.client_kind),
-        public_key_p256: String(cmd.public_key_p256),
-        fingerprint_sha256: String(cmd.fingerprint_sha256),
-        created_at: new Date(NOW_MS).toISOString(),
-        revoked_at: null,
-      };
-      cloudKeys.set(rec.key_id, rec);
-      return createJsonResponse(200, { status: "accepted", ok: true, key: rec, created: true });
-    }
-    if (cmd.kind === "revoke_owner_control_key") {
-      const keyId = String(cmd.key_id).toLowerCase();
-      const rec = cloudKeys.get(keyId);
-      if (rec) rec.revoked_at = new Date(NOW_MS + 1000).toISOString();
-      return createJsonResponse(200, {
-        status: "accepted",
-        ok: true,
-        key_id: keyId,
-        revoked_at: new Date(NOW_MS + 1000).toISOString(),
-        already_revoked: false,
-        control_key_epoch: 2,
-      });
-    }
-    return createJsonResponse(400, { error: "unexpected" });
-  };
-
-  const registry = new OwnerSessionRegistry({
-    apiUrl: API_URL,
-    anonKey: ANON_KEY,
-    workspaceId: WS_ID,
-    pinned,
-    getAccessToken: async () => "user-jwt-token",
-    controlKeyStore,
-    fetchFn,
-    nowMs: () => NOW_MS,
-  });
-
-  registry.syncDirectory({
-    devices: [device],
-    bindings: [],
-    hostFingerprints: { [device.deviceId]: hostFp.sasFingerprint },
-  });
-  await registry.refreshLocalSecurityState();
-  assert.equal(registry.getSnapshot().localControlKeyLoaded, true);
-  assert.equal(registry.getSnapshot().localControlKey, null);
-  assert.deepEqual(registry.getSnapshot().pinnedHostFingerprints, {});
-
-  // Enroll client control key -> snapshot updates immediately.
-  const enrolled = await registry.enrollLocalControlKey({
-    clientKind: "desktop",
-    label: "CommonSwarm Desktop",
-  });
-  assert.equal(registry.getSnapshot().localControlKey?.keyId, enrolled.metadata.keyId);
-  assert.equal(registry.getSnapshot().localControlKey?.sasFingerprint, enrolled.metadata.sasFingerprint);
-
-  // Blank, omitted, and mismatched SAS MUST be rejected by OwnerSessionRegistry before writing any pin.
-  for (const badSas of ["", "   ", undefined as unknown as string, "0000:0000:0000:0000:0000:0000:0000:0000"]) {
-    await assert.rejects(
-      () => registry.pinHost(device.deviceId, badSas),
-      (err: unknown) => err instanceof SessionClientError && err.code === "sas_mismatch",
-    );
-    assert.deepEqual(registry.getSnapshot().pinnedHostFingerprints, {});
-  }
-
-  // Pin host with exact host-verified SAS -> pinnedHostFingerprints updates immediately.
-  await registry.pinHost(device.deviceId, hostFp.sasFingerprint);
-  assert.equal(registry.getSnapshot().pinnedHostFingerprints[device.deviceId], hostFp.sasFingerprint);
-
-  // Fetch cloud keys returns the enrolled key with verified SAS.
-  const listRes = await registry.fetchCloudControlKeys();
-  assert.equal(listRes.kind, "ok");
-  assert.equal(listRes.keys.length, 1);
-  assert.equal(listRes.keys[0]!.keyId, enrolled.metadata.keyId.toLowerCase());
-
-  // Unpin host -> clears pinnedHostFingerprints immediately.
-  await registry.unpinHost(device.deviceId);
-  assert.deepEqual(registry.getSnapshot().pinnedHostFingerprints, {});
-
-  // Revoke local key -> clears localControlKey immediately.
-  await registry.revokeControlKey(enrolled.metadata.keyId);
-  assert.equal(registry.getSnapshot().localControlKey, null);
-
-  registry.dispose();
-});
-
 test("MobileHost enrollClientControlKey uses hardware NativeKeyHandleProvider and pinHostDevice updates local pins", async () => {
   const secureMap = new Map<string, string>();
   const secureMod: ExpoSecureStoreModuleLike = {
@@ -855,10 +750,9 @@ test("MobileHost enrollClientControlKey uses hardware NativeKeyHandleProvider an
   await mobileHost.destroy();
 });
 
-test("Static security & token hygiene: owner-pairing files stay zero-node, zero-Buffer, and token-only CSS", () => {
+test("Static security hygiene: owner-pairing and MobileHostPairingPanel stay zero-node, zero-Buffer, and never fall back to cloud hostFingerprints", () => {
   const files = [
     join(SHELL_ROOT, "packages/session-client/src/owner-pairing.ts"),
-    join(SHELL_ROOT, "apps/web/src/settings/HostPairingSection.tsx"),
     join(SHELL_ROOT, "apps/mobile/src/MobileHostPairingPanel.tsx"),
   ];
   for (const file of files) {
@@ -869,32 +763,16 @@ test("Static security & token hygiene: owner-pairing files stay zero-node, zero-
     assert.equal(/dangerouslySetInnerHTML/.test(stripped), false, `${file} must not use dangerouslySetInnerHTML`);
   }
 
-  const webPairingSrc = readFileSync(join(SHELL_ROOT, "apps/web/src/settings/HostPairingSection.tsx"), "utf8");
   const mobilePairingSrc = readFileSync(join(SHELL_ROOT, "apps/mobile/src/MobileHostPairingPanel.tsx"), "utf8");
-  assert.equal(
-    /\bhostFingerprints\b/.test(webPairingSrc),
-    false,
-    "HostPairingSection must never read or fall back to cloud-supplied hostFingerprints when pinning",
-  );
   assert.equal(
     /\bhostFingerprints\b/.test(mobilePairingSrc),
     false,
     "MobileHostPairingPanel must never read or fall back to cloud-supplied hostFingerprints when pinning",
   );
   assert.equal(
-    /pinSasInput\.trim\(\)\s*\|\|/.test(webPairingSrc),
-    false,
-    "HostPairingSection must never fall back when pinSasInput is blank",
-  );
-  assert.equal(
     /pinSasInput\.trim\(\)\s*\|\|/.test(mobilePairingSrc),
     false,
     "MobileHostPairingPanel must never fall back when pinSasInput is blank",
   );
-
-  const settingsCss = readFileSync(join(SHELL_ROOT, "apps/web/src/styles/settings.css"), "utf8");
-  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(settingsCss), false, "settings.css must not hardcode hex colors");
-  assert.equal(/rgb\(|hsl\(/.test(settingsCss), false, "settings.css must use style.md CSS variables only");
-  // Prevent accidentally omitting SHA-256 import check usage (ensures createHash test helper stays real)
   assert.equal(createHash("sha256").update("ok").digest("hex").length, 64);
 });

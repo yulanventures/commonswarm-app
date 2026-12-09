@@ -11,7 +11,6 @@
  *   `unsubscribeThread`, `launchThread`, `forkThread`), cross-layer ECDSA P-256 verification
  *   under real `HostBroker` crypto, and device-scoped E2EE `request_secret` sealing/unsealing
  *   (`bindingId: "-"`, `bindingEpoch: 0`) with AAD tamper rejection.
- * - Web `OwnerSessionRegistry` lazy `acquireHostShell`/`releaseHostShell`/`dispose` + switcher presenter.
  * - Mobile `MobileAgentDmManager` lazy `hostShellStore` attachment, strict teammate/unbound
  *   isolation (0 host shell stores, 0 relay sockets), and synchronous `disposeAll()` teardown.
  */
@@ -75,13 +74,6 @@ import {
   type SealedSecretBox,
   type SignedOwnerCommandEnvelope,
 } from "../packages/session-client/src/index.ts";
-import {
-  canSendLiveOwnerAction,
-  formatHostThreadKindBadge,
-  selectHostSwitcherThreads,
-  selectRetryableOwnerTurnText,
-} from "../apps/web/src/agent-dm/model.ts";
-import { OwnerSessionRegistry } from "../apps/web/src/agent-dm/owner-session-registry.ts";
 import {
   MobileAgentDmManager,
   formatMobileHostThreadKindBadge,
@@ -776,7 +768,7 @@ test("HostDeviceShellStore: device-scoped shell stream, ChunkFrame reassembly, n
   }
 });
 
-test("Web OwnerSessionRegistry & MobileAgentDmManager: lazy host shell lifecycle, switcher sorting, and strict teammate/unbound isolation", async () => {
+test("MobileAgentDmManager: lazy host shell lifecycle, switcher sorting, and strict teammate/unbound isolation", async () => {
   const { keyStore, device, binding } = await setupHostAndControlKey();
   const { pinned } = createMutablePinned();
   const { fetchFn } = createRelayAuthFetch();
@@ -804,41 +796,6 @@ test("Web OwnerSessionRegistry & MobileAgentDmManager: lazy host shell lifecycle
     return ws;
   };
 
-  // --- Web OwnerSessionRegistry ---
-  const registry = new OwnerSessionRegistry({
-    apiUrl: API_URL,
-    anonKey: ANON_KEY,
-    workspaceId: WS_ID,
-    pinned,
-    getAccessToken: async () => "jwt",
-    controlKeyStore: keyStore,
-    fetchFn,
-    webSocketFactory,
-  });
-
-  registry.syncDirectory({
-    devices: [device],
-    bindings: [binding],
-    hostFingerprints: {},
-  });
-  // Zero eager sockets on syncDirectory!
-  assert.equal(registry.getActiveSocketCount(), 0);
-  assert.equal(registry.getActiveHostShellCount(), 0);
-  assert.equal(openedSockets.length, 0);
-
-  const shellStore = registry.acquireHostShell(DEVICE_ID);
-  assert.ok(shellStore !== null);
-  assert.equal(registry.getHostShellStore(DEVICE_ID), shellStore);
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(registry.getActiveHostShellCount(), 1);
-  assert.equal(openedSockets.length, 1);
-
-  registry.releaseHostShell(DEVICE_ID);
-  assert.equal(registry.getActiveHostShellCount(), 0);
-  registry.dispose();
-  assert.equal(registry.getHostShellStore(DEVICE_ID), null);
-
-  // --- Presenter sorting & badges (Web + Mobile parity) ---
   const sampleThreads = [
     {
       threadId: "thr-worktree",
@@ -882,17 +839,11 @@ test("Web OwnerSessionRegistry & MobileAgentDmManager: lazy host shell lifecycle
     },
   ];
   assert.deepEqual(
-    selectHostSwitcherThreads(sampleThreads, "thr-inbox").map((t) => t.threadId),
-    ["thr-inbox", "thr-worktree"],
-  );
-  assert.deepEqual(
     selectMobileHostSwitcherThreads(sampleThreads, "thr-inbox").map((t) => t.threadId),
     ["thr-inbox", "thr-worktree"],
   );
-  assert.equal(formatHostThreadKindBadge("worktree"), "Worktree");
   assert.equal(formatMobileHostThreadKindBadge("subagent"), "Subagent");
 
-  // --- Mobile MobileAgentDmManager ---
   const mobileSocketsBefore = openedSockets.length;
   const resolver: MobileAgentBindingResolver = {
     async resolveForAgent(_pinned, principalId) {
@@ -973,6 +924,138 @@ test("Web OwnerSessionRegistry & MobileAgentDmManager: lazy host shell lifecycle
   manager.disposeAll();
   assert.equal(manager.getHostShellStore(DEVICE_ID), null);
   assert.equal(ownedSession!.hostShellStore!.getRelayClient().getState(), "disposed");
+});
+
+test("a failed run's reason from the engine reaches the thread summary and the mobile thread projection", async () => {
+  const { keyStore, device, binding } = await setupHostAndControlKey();
+  const { pinned } = createMutablePinned();
+  const { fetchFn } = createRelayAuthFetch();
+  const store = new HostDeviceShellStore({
+    apiUrl: API_URL,
+    anonKey: ANON_KEY,
+    pinned,
+    device,
+    seatBindings: [binding],
+    getAccessToken: async () => "jwt",
+    controlKeyStore: keyStore,
+    fetchFn,
+    reauthIntervalMs: 0,
+    autoReconnect: false,
+    webSocketFactory: () => new FakeRelayWebSocket(),
+  });
+  const shellFrame = (sequence: number, threads: unknown[]) =>
+    ({
+      version: ORCHESTRATION_V2_ENVELOPE_VERSION,
+      type: "orchestration_v2_shell_item",
+      binding_id: "-",
+      binding_epoch: 0,
+      item: {
+        kind: "snapshot",
+        snapshot: {
+          snapshotSequence: sequence,
+          projects: [{ id: "proj-cs", title: "CommonSwarm", workspaceRoot: "/workspace/commonswarm" }],
+          threads,
+        },
+      },
+    }) as unknown as Parameters<HostDeviceShellStore["applyOrchestrationV2ShellFrame"]>[0];
+  const REASON = "Workspace preparation failed: worktree path is not a git repository.";
+
+  try {
+    store.applyOrchestrationV2ShellFrame(
+      shellFrame(10, [
+        makeShellThread({ id: "thr-inbox" }),
+        makeShellThread({
+          id: "thr-b",
+          title: "Thread B",
+          status: "failed",
+          lastError: `  ${REASON}  `,
+          lastErrorClass: "workspace_error",
+          lastErrorCode: "worktree_not_git",
+        }),
+        makeShellThread({ id: "thr-c", title: "Thread C", status: "failed", lastError: REASON, lastErrorClass: "provider_error" }),
+        makeShellThread({ id: "thr-d", title: "Thread D", status: "failed", lastError: "   " }),
+      ]),
+    );
+
+    // 1. The projection copies the engine's three fields onto the summary, trimmed; blank is null.
+    const threads = store.getSnapshot().threads;
+    const summary = (id: string) => threads.find((thread) => thread.threadId === id)!;
+    assert.equal(summary("thr-b").runState, "error");
+    assert.equal(summary("thr-b").lastError, REASON);
+    assert.equal(summary("thr-b").lastErrorClass, "workspace_error");
+    assert.equal(summary("thr-b").lastErrorCode, "worktree_not_git");
+    assert.equal(summary("thr-d").lastError, null);
+    assert.equal(summary("thr-inbox").lastError, null);
+    assert.equal(summary("thr-inbox").lastErrorClass, null);
+    assert.equal(summary("thr-inbox").lastErrorCode, null);
+
+    // 2. The failed thread's view carries the reason: the engine's code, or its class, or a plain one.
+    await store.selectThread("thr-b");
+    const failedView = store.toAgentThreadStateView(binding, "thr-b");
+    assert.equal(failedView.runState, "error");
+    assert.deepEqual(failedView.lastError, { code: "worktree_not_git", message: REASON });
+    await store.selectThread("thr-c");
+    assert.deepEqual(store.toAgentThreadStateView(binding, "thr-c").lastError, { code: "provider_error", message: REASON });
+    assert.deepEqual(hostThreadRunError({ lastError: REASON }), { code: "run_failed", message: REASON });
+
+    // 3. A failed run with no reason from the engine says nothing rather than something made up.
+    await store.selectThread("thr-d");
+    assert.equal(store.toAgentThreadStateView(binding, "thr-d").runState, "error");
+    assert.equal(store.toAgentThreadStateView(binding, "thr-d").lastError, null);
+    assert.equal(hostThreadRunError(null), null);
+    assert.equal(hostThreadRunError({ lastError: null, lastErrorCode: "x" }), null);
+
+    // 4. A thread that is not in error shows no reason, even if its shell still carries an old one.
+    store.applyOrchestrationV2ShellFrame(
+      shellFrame(11, [
+        makeShellThread({ id: "thr-inbox" }),
+        makeShellThread({ id: "thr-b", title: "Thread B", status: "running", activeRunId: "run-2", lastError: REASON }),
+      ]),
+    );
+    await store.selectThread("thr-inbox");
+    await store.selectThread("thr-b");
+    assert.equal(store.toAgentThreadStateView(binding, "thr-b").runState, "working");
+    assert.equal(store.toAgentThreadStateView(binding, "thr-b").lastError, null);
+
+    // 5. The same reason, once the thread's own projection (the view's run state) says failed.
+    store.applyOrchestrationV2ShellFrame(
+      shellFrame(12, [
+        makeShellThread({ id: "thr-inbox" }),
+        makeShellThread({ id: "thr-b", title: "Thread B", status: "failed", lastError: REASON, lastErrorCode: "worktree_not_git" }),
+      ]),
+    );
+    store.applyOrchestrationV2ThreadFrame({
+      version: ORCHESTRATION_V2_ENVELOPE_VERSION,
+      type: "orchestration_v2_thread_item",
+      binding_id: "-",
+      binding_epoch: 0,
+      thread_id: "thr-b",
+      item: {
+        kind: "snapshot",
+        snapshotSequence: 20,
+        projection: {
+          thread: { id: "thr-b", runtimeMode: "approval-required" },
+          messages: [{ id: "msg-u", role: "user", text: "Fix the build", createdAt: "2026-12-02T12:00:00.000Z" }],
+          runtimeRequests: [],
+          turnItems: [],
+          runs: [{ id: "run-1", status: "failed", userMessageId: "msg-u" }],
+          subagents: [],
+        },
+      },
+    } as unknown as Parameters<HostDeviceShellStore["applyOrchestrationV2ThreadFrame"]>[0]);
+    const projected = store.toAgentThreadStateView(binding, "thr-b");
+    assert.equal(projected.runState, "error", "run state from the thread projection");
+    assert.deepEqual(projected.lastError, { code: "worktree_not_git", message: REASON });
+
+    // 6. A connection fault comes first: it is what the person has to act on.
+    store.markHostOffline();
+    assert.deepEqual(store.toAgentThreadStateView(binding, "thr-b").lastError, {
+      code: "host_offline",
+      message: "Enrolled host is currently offline.",
+    });
+  } finally {
+    store.dispose();
+  }
 });
 
 test("AgentThreadStore: rich OrchestrationV2 file_change diff hunks, command_execution live streaming output, and PR snapshot state", async () => {
@@ -1298,74 +1381,12 @@ async function connectLocalShell(
   return { shellStore, waitUntil, broker, relayKey, keyId, keyStore, keyPair, localDevice, pinned, wsFactory, ownerSock, bridgeSock };
 }
 
-test("paired owner config stream revalidates project roots and generation against the bundled engine", {
-  skip: !process.env.CS_TEST_ENGINE_DIR && "Set CS_TEST_ENGINE_DIR to the pinned engine",
-}, async t => {
-  const { withBundledEngine } = await import("../../tests/support/bundled-engine.ts");
-  const { projectServerConfig } = await import("../apps/web/src/settings/native/project-settings-session.ts");
-  await withBundledEngine(process.env.CS_TEST_ENGINE_DIR!, async ({ adapter, projectId, workspaceRoot, settings, enableProvider }) => {
-    const ownerAuthToken = randomUUID();
-    const { broker, keyId, ownerSock, bridgeSock, waitUntil } = await connectLocalShell(t, adapter, {
-      initialPolicy: { ...createDefaultHostPolicy(), allowed_workspace_roots: [workspaceRoot], allowed_providers: ["antigravity"] },
-      includeFixtureBinding: false, providerOwner: { embeddedWorkspace: workspaceRoot, ownerAuthToken },
-    });
-    const target = { deviceId: broker.identity.deviceId, deviceGeneration: broker.identity.deviceGeneration, projectId,
-      context: { workspaceId: WS_ID, loginId: "test-login", viewGeneration: 1 } };
-    const request = { projectId, deviceId: target.deviceId, deviceGeneration: target.deviceGeneration, ownerUserId: OWNER_ID, keyId };
-    const seen: Array<boolean | undefined> = [];
-    let disconnected = false;
-    const client = new BrokerIpcClient(ownerSock, {
-      authField: "owner_auth_token", authToken: ownerAuthToken,
-      onProjectProviders: snapshot => {
-        const config = projectServerConfig(target, "Local host", snapshot);
-        assert.deepEqual(config.providers.map(p => p.instanceId), ["antigravity"]);
-        assert.equal(config.cwd, workspaceRoot);
-        assert.equal(config.directEndpoints, undefined);
-        assert.equal(config.secretReferences, undefined);
-        seen.push(Object.values(config.settings.projectSettingsOverrides)[0]?.providerInstances?.antigravity?.enabled);
-      },
-      onDisconnect: () => { disconnected = true; },
-    });
-    try {
-      const relayed = new BrokerIpcClient(bridgeSock);
-      try {
-        // Hardened peer UID enforcement can close the bridge before dispatch.
-        await assert.rejects(async () => {
-          await relayed.connect();
-          await relayed.call("subscribe_project_providers", request);
-        });
-      } finally { relayed.close(); }
-      const noBootToken = new BrokerIpcClient(ownerSock);
-      try {
-        await noBootToken.connect();
-        await assert.rejects(noBootToken.call("subscribe_project_providers", request), /authorization/i);
-      } finally { noBootToken.close(); }
-      await client.connect();
-      await assert.rejects(client.call("subscribe_project_providers", { ...request, ownerUserId: randomUUID() }), /authorization/i);
-      await assert.rejects(client.call("subscribe_project_providers", { ...request, keyId: randomUUID() }), /authorization/i);
-      await assert.rejects(client.call("subscribe_project_providers", { ...request, deviceGeneration: target.deviceGeneration + 1 }), /authorization/i);
-      await client.call("subscribe_project_providers", request);
-      await waitUntil(() => seen.length > 0, "initial native config");
-      assert.equal(seen[0], undefined);
-      await enableProvider("antigravity");
-      await waitUntil(() => seen.includes(true), "live project override");
-      broker.updateLocalPolicy({ ...broker.getPolicy(), allowed_workspace_roots: [broker.getPolicy().allowed_workspace_roots[0]! + "/other"] });
-      const count = seen.length;
-      await settings.call("server.updateSettings", { patch: { projectSettingsOverrides: { [projectId]: null } } });
-      await waitUntil(() => disconnected, "withdrawn project authorization");
-      assert.equal(seen.length, count);
-    } finally {
-      client.close();
-    }
-  });
-});
-
 test("native bound client reaches the pinned engine through owner IPC and the WebSocket relay", {
   skip: !process.env.CS_TEST_ENGINE_DIR && "set CS_TEST_ENGINE_DIR to a packaged engine directory",
   timeout: 120_000,
 }, async (t) => {
   const { withBundledEngine } = await import("../../tests/support/bundled-engine.ts");
-  const { exerciseBoundThread, verifyBoundThreadReconnect } = await import("../apps/web/test/bound-thread-client.ts");
+  const { exerciseBoundThread, verifyBoundThreadReconnect } = await import("./support/bound-thread-client.ts");
   const { startRelayServer } = await import("../../services/host-relay/src/server.ts");
   const { RelayBridge } = await import("../../src/host/bridge/relay-bridge.ts");
   // Start the same FD 4 issuer as Desktop. It grants a provider session only
@@ -1506,12 +1527,7 @@ test("native bound client reaches the pinned engine through owner IPC and the We
           t.diagnostic(lane + " completed turn controls");
           await verifyBoundThreadReconnect(store, "Hi from " + lane);
           t.diagnostic(lane + " reconnected");
-          if (process.env.CS_TEST_THREAD_SCREENSHOTS) {
-            const { captureBoundComposer } = await import("./support/native-thread-renderer.ts");
-            await captureBoundComposer(store, join(process.env.CS_TEST_THREAD_SCREENSHOTS, lane + ".png"),
-              () => { richTurn = { file: "notes-" + lane + ".md", step: 0 }; }, "notes-" + lane + ".md");
-            richTurn = null;
-          }
+
           const { signOwnerCommandEnvelope } = await import("../packages/session-client/src/crypto.ts");
           const key = local ? host.keyPair : remoteKey;
           const target = { workspaceId: WS_ID, projectId, threadId };
@@ -2164,19 +2180,12 @@ test("Composer draft & staged-image isolation across thread switches (Web, Deskt
 
     // 8. Verify Web/Desktop & Mobile component source wiring enforces destination scoping & keying.
     const shellRoot = resolve(import.meta.dirname, "..");
-    const webThreadSrc = readFileSync(join(shellRoot, "apps/web/src/agent-dm/AgentThreadView.tsx"), "utf8");
-    const webComposerSrc = readFileSync(join(shellRoot, "apps/web/src/agent-dm/AgentComposer.tsx"), "utf8");
     const mobileThreadSrc = readFileSync(join(shellRoot, "apps/mobile/src/MobileAgentThreadView.tsx"), "utf8");
     const mobileComposerSrc = readFileSync(
       join(shellRoot, "apps/mobile/src/components/agent/AgentComposer.tsx"),
       "utf8",
     );
 
-    assert.match(webThreadSrc, /resolveAgentComposerDestinationKey/);
-    assert.match(webThreadSrc, /<AgentComposer[\s\S]*key=\{composerDestinationKey\}[\s\S]*destinationKey=\{composerDestinationKey\}/);
-    assert.match(webThreadSrc, /setScopedDrafts\(createEmptyHostComposerDraftMap\(\)\)/);
-    assert.match(webComposerSrc, /uploadDestKey = activeDestKeyRef\.current/);
-    assert.match(webComposerSrc, /submitDestKey = activeDestKeyRef\.current/);
     assert.match(mobileThreadSrc, /resolveAgentComposerDestinationKey/);
     assert.match(mobileThreadSrc, /<AgentComposer[\s\S]*destinationKey=\{composerDestinationKey\}/);
     assert.match(mobileComposerSrc, /<TextInput[\s\S]*key=\{destinationKey\}/);
@@ -2407,7 +2416,6 @@ test("Delayed subscription ack during launchThread(): zero render/action mismatc
     assert.equal(gapView.pendingApprovals.length, 0, "must never display newly launched thread approvals under previous selection");
     assert.equal(gapView.pendingUserInputs.length, 0);
     assert.equal(gapView.pendingSecrets.length, 0);
-    assert.equal(canSendLiveOwnerAction(gapView), false, "live actions must be disabled during launch mismatch gap");
 
     // Guarded send/prompt dispatch MUST send zero commands during the gap!
     const commandsBeforeGapAttempts = sentCommands.length;
@@ -2440,7 +2448,6 @@ test("Delayed subscription ack during launchThread(): zero render/action mismatc
     assert.equal(alignedAfter.pendingApprovals[0]!.requestId, "apr-new-1");
     assert.equal(alignedAfter.pendingUserInputs[0]!.requestId, "ask-new-1");
     assert.equal(alignedAfter.pendingSecrets[0]!.requestId, "sec-new-1");
-    assert.equal(canSendLiveOwnerAction(alignedAfter), true);
 
     assert.equal(await trySendWhileSelected("Aligned message"), true);
     assert.equal(await tryApproveWhileSelected("apr-new-1"), true);
@@ -2452,11 +2459,7 @@ test("Delayed subscription ack during launchThread(): zero render/action mismatc
 
     // 5. Verify Web & Mobile component wiring enforces alignment + autoSelect: false on launch.
     const shellRoot = resolve(import.meta.dirname, "..");
-    const webThreadSrc = readFileSync(join(shellRoot, "apps/web/src/agent-dm/AgentThreadView.tsx"), "utf8");
     const mobileThreadSrc = readFileSync(join(shellRoot, "apps/mobile/src/MobileAgentThreadView.tsx"), "utf8");
-    assert.match(webThreadSrc, /toAgentThreadStateView\(bindingState\.binding,\s*externalTargetThreadId\)/);
-    assert.match(webThreadSrc, /isHostThreadDestinationAligned\(hostShellState,\s*externalTargetThreadId\)/);
-    assert.match(webThreadSrc, /autoSelect:\s*false/);
     assert.match(mobileThreadSrc, /toAgentThreadStateView\(bindingState\.binding,\s*externalTargetThreadId\)/);
     assert.match(mobileThreadSrc, /isHostThreadDestinationAligned\(hostShellState,\s*externalTargetThreadId\)/);
     assert.match(mobileThreadSrc, /autoSelect:\s*false/);
@@ -2834,9 +2837,7 @@ test("PR-Opt2-C: upstream 18757dfd secret_request status='waiting', multi-questi
 
     // 5. Verify Web & Mobile RequestCards submit answers keyed by upstream question ID ([q.id]).
     const shellRoot = resolve(import.meta.dirname, "..");
-    const webCardsSrc = readFileSync(join(shellRoot, "apps/web/src/agent-dm/RequestCards.tsx"), "utf8");
     const mobileThreadSrc = readFileSync(join(shellRoot, "apps/mobile/src/MobileAgentThreadView.tsx"), "utf8");
-    assert.match(webCardsSrc, /\[q\.id\]:\s*submitValue/);
     assert.match(mobileThreadSrc, /\[q\.id\]:\s*submitValue/);
   } finally {
     store.dispose();
@@ -3206,137 +3207,4 @@ test("PR-P2-A: new_thread placement skips binding-scoped relay ticket minting cl
   assert.equal(route.fallbackReason, "new_thread_placement");
   assert.equal(route.showOwnerControls, true, "Owner still retains device-scoped host switcher controls");
   assert.equal(route.shouldConnectRelay, false, "Mobile must not open a binding-scoped relay ticket for new_thread");
-});
-
-test("a failed run's reason from the engine reaches the thread summary and the thread view's banner", async () => {
-  const { keyStore, device, binding } = await setupHostAndControlKey();
-  const { pinned } = createMutablePinned();
-  const { fetchFn } = createRelayAuthFetch();
-  const store = new HostDeviceShellStore({
-    apiUrl: API_URL,
-    anonKey: ANON_KEY,
-    pinned,
-    device,
-    seatBindings: [binding],
-    getAccessToken: async () => "jwt",
-    controlKeyStore: keyStore,
-    fetchFn,
-    reauthIntervalMs: 0,
-    autoReconnect: false,
-    webSocketFactory: () => new FakeRelayWebSocket(),
-  });
-  const shellFrame = (sequence: number, threads: unknown[]) =>
-    ({
-      version: ORCHESTRATION_V2_ENVELOPE_VERSION,
-      type: "orchestration_v2_shell_item",
-      binding_id: "-",
-      binding_epoch: 0,
-      item: {
-        kind: "snapshot",
-        snapshot: {
-          snapshotSequence: sequence,
-          projects: [{ id: "proj-cs", title: "CommonSwarm", workspaceRoot: "/workspace/commonswarm" }],
-          threads,
-        },
-      },
-    }) as unknown as Parameters<HostDeviceShellStore["applyOrchestrationV2ShellFrame"]>[0];
-  const REASON = "Workspace preparation failed: worktree path is not a git repository.";
-
-  try {
-    store.applyOrchestrationV2ShellFrame(
-      shellFrame(10, [
-        makeShellThread({ id: "thr-inbox" }),
-        makeShellThread({
-          id: "thr-b",
-          title: "Thread B",
-          status: "failed",
-          lastError: `  ${REASON}  `,
-          lastErrorClass: "workspace_error",
-          lastErrorCode: "worktree_not_git",
-        }),
-        makeShellThread({ id: "thr-c", title: "Thread C", status: "failed", lastError: REASON, lastErrorClass: "provider_error" }),
-        makeShellThread({ id: "thr-d", title: "Thread D", status: "failed", lastError: "   " }),
-      ]),
-    );
-
-    // 1. The projection copies the engine's three fields onto the summary, trimmed; blank is null.
-    const threads = store.getSnapshot().threads;
-    const summary = (id: string) => threads.find((thread) => thread.threadId === id)!;
-    assert.equal(summary("thr-b").runState, "error");
-    assert.equal(summary("thr-b").lastError, REASON);
-    assert.equal(summary("thr-b").lastErrorClass, "workspace_error");
-    assert.equal(summary("thr-b").lastErrorCode, "worktree_not_git");
-    assert.equal(summary("thr-d").lastError, null);
-    assert.equal(summary("thr-inbox").lastError, null);
-    assert.equal(summary("thr-inbox").lastErrorClass, null);
-    assert.equal(summary("thr-inbox").lastErrorCode, null);
-
-    // 2. The failed thread's view carries the reason: the engine's code, or its class, or a plain one.
-    await store.selectThread("thr-b");
-    const failedView = store.toAgentThreadStateView(binding, "thr-b");
-    assert.equal(failedView.runState, "error");
-    assert.deepEqual(failedView.lastError, { code: "worktree_not_git", message: REASON });
-    await store.selectThread("thr-c");
-    assert.deepEqual(store.toAgentThreadStateView(binding, "thr-c").lastError, { code: "provider_error", message: REASON });
-    assert.deepEqual(hostThreadRunError({ lastError: REASON }), { code: "run_failed", message: REASON });
-
-    // 3. A failed run with no reason from the engine says nothing rather than something made up.
-    await store.selectThread("thr-d");
-    assert.equal(store.toAgentThreadStateView(binding, "thr-d").runState, "error");
-    assert.equal(store.toAgentThreadStateView(binding, "thr-d").lastError, null);
-    assert.equal(hostThreadRunError(null), null);
-    assert.equal(hostThreadRunError({ lastError: null, lastErrorCode: "x" }), null);
-
-    // 4. A thread that is not in error shows no reason, even if its shell still carries an old one.
-    store.applyOrchestrationV2ShellFrame(
-      shellFrame(11, [
-        makeShellThread({ id: "thr-inbox" }),
-        makeShellThread({ id: "thr-b", title: "Thread B", status: "running", activeRunId: "run-2", lastError: REASON }),
-      ]),
-    );
-    await store.selectThread("thr-inbox");
-    await store.selectThread("thr-b");
-    assert.equal(store.toAgentThreadStateView(binding, "thr-b").runState, "working");
-    assert.equal(store.toAgentThreadStateView(binding, "thr-b").lastError, null);
-
-    // 5. The same reason, once the thread's own projection (the view's run state) says failed.
-    store.applyOrchestrationV2ShellFrame(
-      shellFrame(12, [
-        makeShellThread({ id: "thr-inbox" }),
-        makeShellThread({ id: "thr-b", title: "Thread B", status: "failed", lastError: REASON, lastErrorCode: "worktree_not_git" }),
-      ]),
-    );
-    store.applyOrchestrationV2ThreadFrame({
-      version: ORCHESTRATION_V2_ENVELOPE_VERSION,
-      type: "orchestration_v2_thread_item",
-      binding_id: "-",
-      binding_epoch: 0,
-      thread_id: "thr-b",
-      item: {
-        kind: "snapshot",
-        snapshotSequence: 20,
-        projection: {
-          thread: { id: "thr-b", runtimeMode: "approval-required" },
-          messages: [{ id: "msg-u", role: "user", text: "Fix the build", createdAt: "2026-12-02T12:00:00.000Z" }],
-          runtimeRequests: [],
-          turnItems: [],
-          runs: [{ id: "run-1", status: "failed", userMessageId: "msg-u" }],
-          subagents: [],
-        },
-      },
-    } as unknown as Parameters<HostDeviceShellStore["applyOrchestrationV2ThreadFrame"]>[0]);
-    const projected = store.toAgentThreadStateView(binding, "thr-b");
-    assert.equal(projected.runState, "error", "run state from the thread projection");
-    assert.deepEqual(projected.lastError, { code: "worktree_not_git", message: REASON });
-    assert.equal(selectRetryableOwnerTurnText(projected.items), "Fix the build");
-
-    // 6. A connection fault comes first: it is what the person has to act on.
-    store.markHostOffline();
-    assert.deepEqual(store.toAgentThreadStateView(binding, "thr-b").lastError, {
-      code: "host_offline",
-      message: "Enrolled host is currently offline.",
-    });
-  } finally {
-    store.dispose();
-  }
 });

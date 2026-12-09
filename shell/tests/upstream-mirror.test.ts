@@ -181,15 +181,8 @@ test("style tokens: the theme sheet maps brand lime to the call-to-action, never
   // A prefixed backdrop-filter makes the minifier drop the unprefixed one Chromium reads.
   assert.doesNotMatch(theme, /-webkit-backdrop-filter/);
 
-  // The release validator pins the exact root tag, so the dark class is set by the entry
-  // module before render, and the theme variables do not depend on it.
   for (const page of ["index.html", "capture.html"]) {
     assert.match(readFileSync(join(WEB, page), "utf8"), /<html lang="en">/);
-  }
-  for (const entry of ["src/main.tsx", "src/capture/main.tsx"]) {
-    // The first import of each entry, so the class exists before any component module runs.
-    const firstImport = /^import .*$/m.exec(readFileSync(join(WEB, entry), "utf8"))?.[0] ?? "";
-    assert.match(firstImport, /^import "\.{1,2}\/dark\.ts";$/);
   }
   assert.match(theme, /:root:root,\n:root \[data-app-sidebar\] \{/);
   assert.doesNotMatch(theme, /:root\.dark/);
@@ -240,9 +233,6 @@ test("built output: the capture harness is opt-in, the build runs the output che
 
   const viteConfig = readFileSync(join(WEB, "vite.config.ts"), "utf8");
   assert.match(viteConfig, /process\.env\.SHELL_CAPTURE === "1"/);
-  assert.match(viteConfig, /process\.env\.SHELL_STOCK_ENTRY === "1"/);
-  const buildRunner = readFileSync(join(WEB, "vite/build-web.mjs"), "utf8");
-  assert.match(buildRunner, /check-built-output\.mjs", stock \? "dist-stock" : "dist"/);
 });
 
 test("fork boundary: wrapped manifest class hash-checks stock originals, requires wrapper shims, and rejects overlaps", (t) => {

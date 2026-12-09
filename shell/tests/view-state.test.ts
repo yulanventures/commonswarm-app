@@ -493,18 +493,3 @@ test("Same-commit account & workspace switch defers persistence until destinatio
     { committed: false, directAgentId: null, channelPaneTab: null },
   );
 });
-
-test("bootstrap.ts and App.tsx wire LastViewStore with lock-fenced persistence and context-scoped overlay commit", () => {
-  const bootstrapSrc = readFileSync(resolve(SHELL_ROOT, "apps/web/src/bootstrap.ts"), "utf8");
-  const appSrc = readFileSync(resolve(SHELL_ROOT, "apps/web/src/App.tsx"), "utf8");
-
-  assert.match(bootstrapSrc, /new LastViewStore\(/);
-  assert.match(bootstrapSrc, /lastView\.reconcileAccounts\(/);
-  assert.match(appSrc, /resolveInitialWorkspaceId\(/);
-  assert.match(appSrc, /readScopedWorkspaceOverlay\(/);
-  assert.match(appSrc, /resolveNextCommittedOverlay\(/);
-  assert.match(appSrc, /buildPersistableWorkspaceView\(/);
-  assert.match(appSrc, /rememberWorkspaceView\(/);
-  assert.doesNotMatch(appSrc, /const \[directAgentId,\s*setDirectAgentId\]\s*=\s*useState/);
-  assert.doesNotMatch(appSrc, /const \[channelPaneTab,\s*setChannelPaneTab\]\s*=\s*useState/);
-});

@@ -1144,10 +1144,6 @@ test("Debug log ring buffer uses strict trusted templates (zero JSON credentials
   assert.ok(composerSrc.includes("data-composer-copy-debug-log"), "Composer must render inline Copy debug log action on send failure");
   assert.ok(composerSrc.includes("formatSendFailureMessage"), "Composer must use formatSendFailureMessage");
 
-  const settingsSrc = readFileSync(join(process.cwd(), "shell/apps/web/src/settings/SettingsView.tsx"), "utf8");
-  const advPanelIdx = settingsSrc.indexOf("data-settings-advanced-panel");
-  const copyBtnIdx = settingsSrc.indexOf("data-settings-copy-debug-log");
-  assert.ok(advPanelIdx > 0 && copyBtnIdx > advPanelIdx, "Copy debug log in Settings must live inside the collapsed Advanced panel");
 });
 
 test("Desktop storage grants preserve real 3-part HS256 JWT signed URLs for upload, preview, and download while keeping JWTs out of IPC", async (t) => {

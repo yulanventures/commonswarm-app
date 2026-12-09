@@ -205,13 +205,6 @@ export const STATES = {
   } },
   dm: {},
   "agent-dm": {},
-  "agent-thread-live": {},
-  "agent-launch": { prepare: async (page) => {
-    await page.getByRole("textbox", { name: "Agent name" }).fill("Billing assistant");
-    await page.getByRole("checkbox", { name: "#billing-migration" }).check();
-    await page.getByRole("checkbox", { name: "#launch-plan" }).check();
-    await page.getByRole("combobox", { name: "Runtime mode" }).selectOption("full-access");
-  } },
   "empty-channel": {},
   "composer-typed": { state: "workspace", prepare: async (page) => {
     const field = page.getByRole("combobox", { name: "Message #launch-plan" });

@@ -197,26 +197,3 @@ test("waitingForChannelView scopes #general strictly and rejects contradictory s
   assert.deepEqual(slice.todos.map((t) => t.todo_id), ["tg1", "tg2"]);
   assert.equal(slice.count, 5);
 });
-
-test("Channel Waiting header trigger, pane tab, shared card reuse, and token hygiene stay wired", () => {
-  const appSource = readFileSync(resolve(SHELL_ROOT, "apps/web/src/App.tsx"), "utf8");
-  const paneSource = readFileSync(resolve(SHELL_ROOT, "apps/web/src/chat/ChannelContextPane.tsx"), "utf8");
-  const paneCss = readFileSync(resolve(SHELL_ROOT, "apps/web/src/styles/channel-pane.css"), "utf8");
-
-  assert.match(appSource, /data-channel-open-waiting=""/);
-  assert.match(appSource, /toggleChannelPaneTab\("waiting"\)/);
-  assert.match(appSource, /channelWaiting=\{channelWaitingData\}/);
-
-  assert.match(paneSource, /export type ChannelContextTab = "waiting" \| "files" \| "brain" \| "access";/);
-  assert.match(paneSource, /data-channel-tab="waiting"/);
-  assert.match(paneSource, /data-channel-pane-waiting=""/);
-  assert.match(paneSource, /data-channel-open-queue=""/);
-  assert.match(paneSource, /<AskCard\b/);
-  assert.match(paneSource, /<WaitingTodoCard\b/);
-  assert.match(paneSource, /tone="dashed"/);
-
-  // Zero invented hex colors in channel-pane.css; lime badge uses Yulan v2 semantic tokens.
-  assert.doesNotMatch(paneCss, /#[0-9a-fA-F]{3,8}\b/);
-  assert.match(paneCss, /var\(--yv-lime-400\)/);
-  assert.match(paneCss, /var\(--yv-lime-ink\)/);
-});

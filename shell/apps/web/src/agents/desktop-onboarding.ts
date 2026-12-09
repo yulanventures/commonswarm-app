@@ -103,6 +103,7 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
   getLocalHostStatus(input?: {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
+  pairStockClient?(input: { context: DesktopAuthoritativeClaim; proof?: string; sas?: string }): Promise<DesktopOnboardingIpcResult<unknown>>;
   configureLocalHostRuntimeLimit?(): Promise<DesktopOnboardingIpcResult<ConfigureLocalHostRuntimeLimitResult>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatusSnapshot) => void): () => void;
   onSetupLocalHostRequested?(

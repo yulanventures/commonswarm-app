@@ -1684,36 +1684,6 @@ test("CloudTransportAdapter paginates /rest/v1/files past PostgREST 1000-row cap
   assert.equal(staleRequests.length, 1, "stopped before issuing page 1 after context switched");
 });
 
-test("ChannelContextPane/App refresh files lazily on Brain/Files open and Composer renders sending/upload progress feedback", () => {
-  const pane = readFileSync(new URL("../apps/web/src/chat/ChannelContextPane.tsx", import.meta.url), "utf8");
-  assert.match(pane, /if \(activeTab !== "brain" && activeTab !== "files"\) return;\s*void onRefreshFiles\(\)/);
-
-  const composer = readFileSync(new URL("../apps/web/src/chat/Composer.tsx", import.meta.url), "utf8");
-  assert.ok(composer.includes("Loader2Icon"));
-  assert.ok(composer.includes('data-sending={sending ? "" : undefined}'));
-  assert.ok(composer.includes("aria-busy={sending || undefined}"));
-  assert.ok(composer.includes('data-slot="composer-progress-bar"'));
-  assert.ok(composer.includes('data-composer-send=""'));
-  assert.ok(composer.includes("readOnly={sending}"));
-  assert.ok(composer.includes('"Sending…"'));
-  assert.ok(composer.includes("onProgress: (text) => setProgress(text)"));
-
-  const agentComposer = readFileSync(new URL("../apps/web/src/agent-dm/AgentComposer.tsx", import.meta.url), "utf8");
-  assert.ok(agentComposer.includes('data-slot="composer-progress-bar"'));
-
-  const chatCss = readFileSync(new URL("../apps/web/src/styles/chat.css", import.meta.url), "utf8");
-  assert.ok(chatCss.includes('[data-slot="composer-progress-bar"]'));
-  assert.ok(chatCss.includes("@property --cs-composer-trace-angle"));
-  assert.ok(chatCss.includes("mask-composite: exclude"));
-  assert.ok(chatCss.includes("border-radius: calc(var(--cs-radius-composer) - 7px)"));
-  assert.ok(chatCss.includes('[data-slot="composer-bar"] [data-composer-send]'));
-  assert.ok(chatCss.includes("prefers-reduced-motion: reduce"));
-
-  const agentDmCss = readFileSync(new URL("../apps/web/src/styles/agent-dm.css", import.meta.url), "utf8");
-  assert.ok(agentDmCss.includes('[data-slot="agent-composer-actions"] [data-agent-send]'));
-  assert.ok(agentDmCss.includes("border-radius: calc(var(--cs-radius-composer) - 8px)"));
-});
-
 test("resolveChannelAccessLists hides removed agent UUIDs and revoked humans while splitting In/Not in channel cleanly", async () => {
   const { resolveChannelAccessLists } = await import("../packages/runtime/src/channel-access.ts");
   const resolved = resolveChannelAccessLists({

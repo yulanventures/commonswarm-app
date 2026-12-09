@@ -41,9 +41,6 @@ import {
 } from "../../src/host/provider-mcp/transport.js";
 import { DESKTOP_APP_ORIGIN, DESKTOP_IPC_CHANNELS } from "../apps/desktop/src/constants.ts";
 import {
-  classifyNativeTimelineItem,
-  isBuiltInMcpServerName,
-  parseMcpServerName,
 } from "../apps/web/src/agent-dm/native/timeline-item-status.ts";
 import { nextConnectorFocusStep, resolveFocusedConnectorId } from "../apps/web/src/settings/connector-focus.ts";
 import type { OrchestrationV2TurnItem } from "../packages/upstream-orchestration/src/index.ts";
@@ -300,7 +297,7 @@ test("Gate 19 hygiene: CommonSwarm MCP UI modules have zero inline styles, zero 
   assert.equal(appFrameSrc.includes("sandbox={MCP_APP_OPAQUE_SANDBOX}"), true);
 
   // App.tsx must drive connectors strictly via Desktop IPC (never fake renderer grants or bare window.open)
-  const appSrc = readFileSync(join(shellRoot, "apps/web/src/App.tsx"), "utf8");
+  const appSrc = readFileSync(join(shellRoot, "apps/web/src/company/CompanyConnectors.tsx"), "utf8");
   assert.equal(appSrc.includes("connectorsByScope"), false, "App.tsx must not hold renderer-local fake connector state");
   assert.equal(appSrc.includes("window.open(safeIssuer"), false, "App.tsx must not open bare issuer URL with window.open");
   assert.equal(appSrc.includes("mcpStartSignIn"), true);
@@ -309,41 +306,11 @@ test("Gate 19 hygiene: CommonSwarm MCP UI modules have zero inline styles, zero 
 });
 
 test("an MCP failure names its server: built-in engine servers have no Connectors row, a workspace connector resolves to its own", () => {
-  // The name comes from the failure's own text, title before detail, whatever quotes it.
-  assert.equal(parseMcpServerName("MCP server t3-code-direct failed to start", "Connection refused."), "t3-code-direct");
-  assert.equal(parseMcpServerName("MCP server `linear` failed to start"), "linear");
-  assert.equal(parseMcpServerName("MCP server 'acme.tools_v2' is unavailable"), "acme.tools_v2");
-  assert.equal(parseMcpServerName("MCP client for `notion` failed to start: timed out"), "notion");
-  assert.equal(parseMcpServerName("Startup warning", "The MCP server github could not start."), "github");
-  assert.equal(parseMcpServerName("MCP server sentry.", null), "sentry", "a sentence's full stop is not part of the name");
-  // A sentence that names no server gives none, never the word after "server".
-  for (const unnamed of ["MCP server failed to start", "MCP server connection failed", "The MCP server is unavailable", "MCP startup failed", "MCP server timed out", "", null]) {
-    assert.equal(parseMcpServerName(unnamed, null), null, String(unnamed));
-  }
-
-  assert.equal(isBuiltInMcpServerName("t3-code"), true);
-  assert.equal(isBuiltInMcpServerName("t3-code-direct"), true);
-  assert.equal(isBuiltInMcpServerName(" T3-Code-Direct "), true);
-  assert.equal(isBuiltInMcpServerName("linear"), false);
-  assert.equal(isBuiltInMcpServerName("t3-code-extra"), false);
   // The same two names the host refuses as connector names, so neither can ever be a Connectors row.
   const reserved = /RESERVED_MCP_NAMES = new Set\(\[([^\]]*)\]\)/.exec(
     readFileSync(join(import.meta.dirname, "../../src/host/cli/mcp-attach.ts"), "utf8"),
   )![1]!.split(",").map((name) => name.trim().replace(/"/g, ""));
   assert.deepEqual(reserved, ["t3-code", "t3-code-direct"]);
-  for (const name of reserved) assert.equal(isBuiltInMcpServerName(name), true, name);
-
-  // Every kind of timeline item that can carry an MCP failure carries the server's name.
-  const base = { id: "i", threadId: "t", runId: null, attemptId: null, ordinal: 1, status: "completed", updatedAt: "2026-12-08T10:00:00.000Z" };
-  const classify = (item: Record<string, unknown>) => classifyNativeTimelineItem({ ...base, ...item } as unknown as OrchestrationV2TurnItem);
-  assert.equal(classify({ type: "system_notice", title: "MCP server linear failed to start", message: "Sign in required.", level: "warning" }).serverName, "linear");
-  assert.equal(classify({ type: "notification", source: { kind: "system" }, outcome: "failed", summary: "MCP server t3-code failed to start", detail: "exit 1" }).serverName, "t3-code");
-  assert.equal(classify({ type: "error", title: "MCP server github failed to start", failure: { class: "provider_error", message: "boom", retryable: false } }).serverName, "github");
-  const unnamed = classify({ type: "system_notice", title: "MCP server failed to start", message: "", level: "warning" });
-  assert.equal(unnamed.isMcpStartupFailure, true);
-  assert.equal(unnamed.serverName, null);
-  const other = classify({ type: "system_notice", title: "Session resumed", message: "Session resumed", level: "info" });
-  assert.deepEqual([other.isMcpStartupFailure, other.serverName], [false, null]);
 
   // Settings finds the connector by id, then name, then label, without case. No match is no row.
   const connectors = [
@@ -372,23 +339,7 @@ test("an MCP failure names its server: built-in engine servers have no Connector
   assert.equal(nextConnectorFocusStep({ nonce: 2, step: "row" }, request, "conn-2"), "row", "a new request is a new landing");
   assert.equal(nextConnectorFocusStep({ nonce: 2, step: "heading" }, { connector: null, nonce: 3 }, null), "heading");
 
-  // The wiring: one link per failure, to that connector, and nothing that points at Settings in general.
-  const shellRoot = join(import.meta.dirname, "..");
-  const read = (rel: string) => readFileSync(join(shellRoot, rel), "utf8");
-  const timelineSrc = read("apps/web/src/agent-dm/native/ThreadTimeline.tsx");
-  assert.doesNotMatch(timelineSrc, /Open Connectors|Check MCP servers|onOpenConnectors/);
-  assert.match(timelineSrc, /isBuiltInMcpServerName\(serverName\)/);
-  assert.match(timelineSrc, /Open \{serverName\}/);
-  assert.match(timelineSrc, /Copy details/);
-  const appSrc = read("apps/web/src/App.tsx");
-  assert.doesNotMatch(appSrc, /onOpenConnectors/);
-  assert.match(appSrc, /onOpenConnector=\{connectorsControls \? openConnector : null\}/, "no link where there is no Connectors section");
-  assert.match(appSrc, /section: "connectors", connector, nonce:/);
-  assert.match(appSrc, /focusConnector=\{settingsFocus\?\.connector \?\? null\}/);
-  const settingsSrc = read("apps/web/src/settings/SettingsView.tsx");
-  assert.match(settingsSrc, /focusSection === "connectors" \? \{ connector: focusConnector, nonce: focusNonce \} : null/);
-  assert.match(settingsSrc, /<ConnectorsSection \{\.\.\.connectors\} focus=\{connectorFocus\} \/>/);
-  const sectionSrc = read("apps/web/src/settings/ConnectorsSection.tsx");
+  const sectionSrc = readFileSync(join(import.meta.dirname, "..", "apps/web/src/settings/ConnectorsSection.tsx"), "utf8");
   assert.match(sectionSrc, /candidate\.dataset\.connectorId === focusedConnectorId/);
   assert.doesNotMatch(sectionSrc, /querySelector(All)?<[^>]*>\(`/, "no selector is built from a name");
 });

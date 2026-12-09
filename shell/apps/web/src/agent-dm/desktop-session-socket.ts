@@ -49,6 +49,7 @@ export interface DesktopSessionBridgeLike {
     readonly deviceGeneration?: number;
     readonly bindingId?: string;
     readonly bindingEpoch?: number;
+    readonly stockControlKeyEpoch?: number;
     readonly workspaceId?: string;
     readonly localOnly?: boolean;
   }): Promise<
@@ -258,6 +259,7 @@ export function createDesktopSessionWebSocketFactory(
           ...(context?.bindingEpoch !== undefined ? { bindingEpoch: context.bindingEpoch } : {}),
           ...(context?.workspaceId ? { workspaceId: context.workspaceId } : {}),
           ...(context?.localOnly === true ? { localOnly: true } : {}),
+          ...(context?.stockControlKeyEpoch !== undefined ? { stockControlKeyEpoch: context.stockControlKeyEpoch } : {}),
         })
         .then((res) => {
           if (!res.ok || !res.data?.sessionId) {

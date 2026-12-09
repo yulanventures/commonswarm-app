@@ -817,7 +817,7 @@ export const KNOWN_FLAGS = new Set([
   "label", "relay-url", "engine-version", "engine-url", "engine-token-file", "engine-bin", "engine-home",
   "jwks-file", "role", "broker-uid", "broker-gid", "bridge-uid", "bridge-gid", "owner-uid",
   "bridge-socket", "owner-socket", "bridge-status-file", "pf-preflight-stamp",
-  "key-id", "confirm-sas", "binding-id", "expected-epoch",
+  "key-id", "confirm-sas", "stock-challenge", "stock-proof", "binding-id", "expected-epoch",
   "device-generation", "engine-env-id", "engine-project-id", "engine-thread-id", "inbound-policy",
   "wake-thread-mode", "wake-seats-file", "wake-state-dir",
   "project-id", "seat-profile", "settings-file", "profile-owner-uid", "cswarm-bin", "server-name", "detach", "force-replace",
@@ -828,6 +828,7 @@ export const KNOWN_FLAGS = new Set([
 export const BOOLEAN_FLAGS = new Set([
   ...ONBOARDING_BOOLEAN_FLAGS,
   ...BODY_BOOLEAN_FLAGS,
+  "stock-challenge",
   "agent-token-stdin",
   "all-devices",
   "allow-terminal",
@@ -13632,11 +13633,11 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
       handler: traced("runHost:pair", runHostCommand),
       description: "Inspect and approve a client control key using two-way SAS verification.",
       mutates: true,
-      flags: [...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "confirm-sas", "list", "json"],
+      flags: [...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "confirm-sas", "stock-challenge", "stock-proof", "list", "json"],
       transports: STDIO_ONLY,
       ...REFUSE_PROFILE,
       visible: true,
-      help: ["cswarm host pair [<key-id>] [--key-id <uuid>] [--confirm-sas <sas>] [--list] [--state-dir <path>] [--owner-socket <path>] [--url <url> --anon-key <key>] [--json]"],
+      help: ["cswarm host pair [<key-id>] [--key-id <uuid>] [--confirm-sas <sas>] [--stock-challenge | --stock-proof <file>] [--list] [--state-dir <path>] [--owner-socket <path>] [--url <url> --anon-key <key>] [--json]"],
     }),
     keys: commandEntry({
       ...noTool("owner control key & host identity administration; never a model tool"),
@@ -13986,7 +13987,7 @@ const HOST_ENROLL_ACCEPTED_FLAGS: readonly string[] = [
   ...TARGET_FLAGS, "state-dir", "label", "device-id", "relay-url", "engine-version", "json",
 ];
 const HOST_PAIR_ACCEPTED_FLAGS: readonly string[] = [
-  ...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "confirm-sas", "list", "json",
+  ...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "confirm-sas", "stock-challenge", "stock-proof", "list", "json",
 ];
 const HOST_KEYS_ACCEPTED_FLAGS: readonly string[] = [
   ...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "label", "host-identity", "client-key", "local", "json",
@@ -15024,6 +15025,33 @@ async function runHostCommand(args: Arguments): Promise<void> {
     }
     const keyId = args.optional("key-id") ?? args.positionals[2];
     if (keyId !== undefined) uuid(keyId, "key-id");
+    const stockProof = args.optional("stock-proof");
+    if (args.has("stock-challenge") || stockProof) {
+      const { callBrokerOwnerSocket } = await import("./host/cli/owner-ipc.js");
+      const socket = args.optional("owner-socket") ?? hostCli.resolveHostStatePaths(stateDir).ownerSocketPath;
+      if (args.has("stock-challenge")) {
+        if (stockProof) throw new UsageError("Choose one stock pairing action.");
+        const packet = await callBrokerOwnerSocket<{ sas: string }>(socket, "start_stock_pairing");
+        if (!args.has("json")) process.stderr.write(`Host verification fingerprint: ${packet.sas}\n`);
+        printJson(packet);
+      } else {
+        if (!keyId) throw new UsageError("--stock-proof requires --key-id and --confirm-sas.");
+        const file = openSync(stockProof!, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        try {
+          const stat = fstatSync(file);
+          if (!stat.isFile() || stat.size > 16_384) throw new UsageError("Invalid stock pairing proof file.");
+          const proof = readFileSync(file, "utf8");
+          const result = await callBrokerOwnerSocket<Record<string, unknown>>(socket, "complete_stock_pairing", {
+            key_id: keyId, sas: args.required("confirm-sas").toLowerCase(), proof,
+          });
+          if (args.has("json")) printJson(result);
+          else process.stdout.write("Approved stock control key.\n");
+        } finally {
+          closeSync(file);
+        }
+      }
+      return;
+    }
     const client = await openCloudClient();
     const result = await hostCli.pairHostControlKeys({
       client,

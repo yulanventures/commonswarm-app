@@ -29,10 +29,6 @@ import { BrokerIpcServer } from "../../src/host/broker/ipc.ts";
 import { EngineAdapter, type EngineTransport } from "../../src/host/engine-adapter/index.ts";
 import { DesktopSessionTransportManager } from "../apps/desktop/src/session-transport.ts";
 import { createDesktopSessionWebSocketFactory } from "../apps/web/src/agent-dm/desktop-session-socket.ts";
-import {
-  projectToolActivitiesToWorkLog,
-  sanitizeMultilineDisplayText,
-} from "../apps/web/src/agent-dm/model.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/index.ts";
 import {
   AgentThreadStore,
@@ -204,41 +200,6 @@ test("deriveStatePatchFromNativeProjection projects rich command output, reasoni
   assert.equal(derived.subagents[0]!.state, "waiting");
   assert.equal(derived.subagents[1]!.childThreadId, undefined);
   assert.equal(derived.subagents[1]!.state, "working");
-});
-
-test("extractTurnItemDetailText bounds huge payloads to 128 KiB and sanitizeMultilineDisplayText strips bidi/control chars while preserving newlines", () => {
-  const huge = "x".repeat(MAX_TURN_ITEM_DETAIL_CHARS + 5_000);
-  const extracted = extractTurnItemDetailText({ type: "command_execution", output: huge });
-  assert.ok(extracted);
-  assert.ok(extracted.length <= MAX_TURN_ITEM_DETAIL_CHARS + 32);
-  assert.ok(extracted.endsWith("… [truncated]"));
-
-  const rawOutput = "ok\r\n\tindented\u202eTROJAN\u0007bell\rnext";
-  assert.equal(sanitizeMultilineDisplayText(rawOutput), "ok\n\tindentedTROJANbell\nnext");
-
-  const workLog = projectToolActivitiesToWorkLog([
-    {
-      activityId: "a1",
-      toolKind: "command",
-      status: "completed",
-      summary: "npm test",
-      command: "npm test",
-      output: rawOutput,
-      exitCode: 0,
-      bodyTruncated: true,
-    },
-    {
-      activityId: "a2",
-      toolKind: "noop",
-      status: "completed",
-      summary: "bare item",
-    },
-  ]);
-  assert.equal(workLog[0]!.expandable, true);
-  assert.equal(workLog[0]!.exitCode, 0);
-  assert.equal(workLog[0]!.bodyTruncated, true);
-  assert.equal(workLog[0]!.output, "ok\n\tindentedTROJANbell\nnext");
-  assert.equal(workLog[1]!.expandable, false);
 });
 
 test("HostBroker + HostDeviceShellStore + AgentThreadStore cross-layer live command output, getTurnItem redaction, loadFullHistory pagination, subagent drill-down, and stale-thread fencing", async () => {

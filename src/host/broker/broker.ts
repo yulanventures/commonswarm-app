@@ -2520,6 +2520,69 @@ export class HostBroker {
   }
 
   private readonly stockAuthorityListeners = new Set<() => void>();
+  private stockPairingChallenge: {
+    readonly nonce: string;
+    readonly expiresAt: number;
+    readonly deviceGeneration: number;
+    readonly controlKeyEpoch: number;
+  } | undefined;
+
+  async startStockPairing() {
+    if (!this.getStockEngineLease?.()) throw new HostBrokerError("stock_unavailable", "Stock engine is unavailable.", 503);
+    if (!this.isProducerTicketFresh()) await this.requestProducerTicketRefresh?.().catch(() => undefined);
+    const device = this.identity;
+    const ticket = this.assertFreshProducerTicket();
+    const attestation = await this.buildSignedDeviceAttestationV2({
+      controlKeyEpoch: ticket.control_key_epoch, expiresInMs: 300_000,
+    });
+    if (this.identity !== device || this.assertFreshProducerTicket().control_key_epoch !== ticket.control_key_epoch) {
+      throw new HostBrokerError("stock_authority_changed", "Host identity changed during pairing.", 409);
+    }
+    const nonce = pqEncodeBase64Url(randomBytes(32));
+    this.stockPairingChallenge = {
+      nonce, expiresAt: this.nowMs() + 300_000,
+      deviceGeneration: device.deviceGeneration, controlKeyEpoch: ticket.control_key_epoch,
+    };
+    return { challenge: nonce, attestation: attestation.carrier, sas: attestation.sasFingerprint };
+  }
+
+  async completeStockPairing(keyId: string, sas: string, proof: string) {
+    const challenge = this.stockPairingChallenge;
+    if (!challenge || this.nowMs() >= challenge.expiresAt ||
+        !/^(?:[a-f0-9]{4}:){7}[a-f0-9]{4}$/.test(sas)) {
+      throw new HostBrokerError("stock_pairing_expired", "Start a fresh stock pairing and confirm its fingerprint.", 403);
+    }
+    if (!this.isProducerTicketFresh() || !this.currentProducerTicket?.active_control_key_ids.includes(keyId)) {
+      await this.requestProducerTicketRefresh?.().catch(() => undefined);
+    }
+    const assertPairingAuthority = () => {
+      const ticket = this.assertFreshProducerTicket();
+      if (this.nowMs() >= challenge.expiresAt || this.identity.deviceGeneration !== challenge.deviceGeneration ||
+          ticket.control_key_epoch !== challenge.controlKeyEpoch) {
+        throw new HostBrokerError("stock_authority_changed", "Pairing authority changed.", 403);
+      }
+      return ticket;
+    };
+    if (this.stockPairingChallenge !== challenge) {
+      throw new HostBrokerError("stock_pairing_expired", "Start a fresh stock pairing and confirm its fingerprint.", 403);
+    }
+    const ticket = assertPairingAuthority();
+    if (!ticket.active_control_key_ids.includes(keyId)) {
+      throw new HostBrokerError("stock_pairing_key_unavailable", "The browser key is absent from the current producer ticket.", 403);
+    }
+    this.stockPairingChallenge = undefined;
+    return this.approveControlKeyV2({
+      key_id: keyId, label: "Paired client", enrollmentPopJson: proof,
+      expectedChallengeNonce: pqDecodeBase64Url(challenge.nonce, { exactBytes: 32 }),
+      expectedSas: sas,
+      assertCurrent: () => {
+        if (!assertPairingAuthority().active_control_key_ids.includes(keyId)) {
+          throw new HostBrokerError("stock_authority_changed", "Pairing authority changed.", 403);
+        }
+      },
+    });
+  }
+
 
   watchStockBinding(threadId: string, bindingId: string, epoch: number, revoked: () => void): () => void {
     const admitted = this.resolveStockBinding(threadId);
@@ -2546,7 +2609,7 @@ export class HostBroker {
     return close;
   }
 
-  private checkStockBindingAuthority(): void {
+  refreshStockBindingAuthority(): void {
     for (const notify of this.stockAuthorityListeners) notify();
     for (const [id, session] of [...this.remoteStockSessions]) {
       if (!this.relayE2eeV2Manager?.getEntry(id) || !session.current()) {
@@ -3251,6 +3314,8 @@ export class HostBroker {
    */
   async approveControlKeyV2(params: {
     readonly key_id: string;
+    readonly expectedSas?: string;
+    readonly assertCurrent?: () => void;
     readonly label: string;
     readonly enrollmentPopJson?: string;
     readonly enrollmentPopCarrier?: unknown;
@@ -3299,6 +3364,9 @@ export class HostBroker {
     }
 
     const { pop, fingerprintSha384, sasFingerprint } = popResult;
+    if (params.expectedSas && !pqConstantTimeEqual(pqUtf8Encode(params.expectedSas), pqUtf8Encode(sasFingerprint))) {
+      throw new HostBrokerError("stock_pairing_sas_mismatch", "The browser fingerprint did not match.", 403);
+    }
     const classicalAlgorithm = pop.suite === "ecdsa-p256+ml-dsa-65" ? "ecdsa-p256" : "ed25519";
     const classicalPubB64u = pqEncodeBase64Url(pop.classical_pk);
     const mlDsaPubB64u = pqEncodeBase64Url(pop.ml_dsa_pk);
@@ -3336,6 +3404,12 @@ export class HostBroker {
       approved_at: new Date(this.nowMs()).toISOString(),
       revoked_at: null,
     };
+    params.assertCurrent?.();
+    const current = this.trustedControlKeys.get(normalizedId);
+    if (params.expectedSas && (current?.revoked_at ||
+        (current?.pq_v2 && current.pq_v2.hybrid_fingerprint_sha384 !== fingerprintSha384))) {
+      throw new HostBrokerError("stock_pairing_key_changed", "The paired public key changed or was revoked.", 403);
+    }
     this.trustedControlKeys.set(entry.key_id, entry);
     this.replayStore.advanceKeyProtocolFloor(entry.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
     this.persistTrustedControlKeys();
@@ -3776,7 +3850,7 @@ export class HostBroker {
 
     if (existing && needsReset) {
       this.currentTicketAuthorizedBindings.delete(normalized.binding_id);
-      this.checkStockBindingAuthority();
+      this.refreshStockBindingAuthority();
       const oldState = this.runtimeStates.get(normalized.binding_id);
       if (oldState) {
         oldState.fenced = true;
@@ -3802,7 +3876,7 @@ export class HostBroker {
         state.sessionStateUnknown = true;
       }
     }
-    this.checkStockBindingAuthority();
+    this.refreshStockBindingAuthority();
     return normalized;
   }
 
@@ -3985,7 +4059,7 @@ export class HostBroker {
 
     this.currentTicketAuthorizedBindings.delete(bindingId);
     this.replayStore.markBindingFenced(existing.binding_id, reason, this.nowMs());
-    this.checkStockBindingAuthority();
+    this.refreshStockBindingAuthority();
     const state = this.runtimeStates.get(bindingId);
     if (state) {
       state.fenced = true;
@@ -4294,7 +4368,7 @@ export class HostBroker {
     }
     for (const finish of this.ticketRefreshWaiters) finish();
     this.currentTicketAuthorizedBindings = nextAuthorized;
-    this.checkStockBindingAuthority();
+    this.refreshStockBindingAuthority();
     this.sweepRelayE2eeV2Sessions();
 
     // Tear down any binding subscription no longer authorized (unless held by a local owner.sock session).

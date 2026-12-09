@@ -13,7 +13,11 @@ import {
   StockEngineBridge, type StockEngineLease, type StockSocketEvent,
 } from "../apps/desktop/src/stock-engine-bridge.ts";
 import { createStockPreloadApi } from "../apps/desktop/src/preload.ts";
-import { DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "../apps/desktop/src/constants.ts";
+import { DESKTOP_APP_ORIGIN, DESKTOP_IPC_CHANNELS, DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "../apps/desktop/src/constants.ts";
+import { createDesktopMain, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   OrchestrationV2ShellHttpSnapshot, OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadBoundedSnapshot, OrchestrationV2ThreadStreamItem,
@@ -757,4 +761,124 @@ test("stock settings expose only authorized project overrides and bound non-webh
   await assert.rejects(verifyConnector({
     loginId: "login-a", workspaceId: "workspace-a", viewGeneration: 1, userId: "owner", isCurrent: () => true,
   }, true));
+});
+
+test("Desktop main resolves stockBridge.connectorAuthorization per IPC call for admitted renderers and enforces it on /legacy/x", async (t) => {
+  const userDataDir = mkdtempSync(join(tmpdir(), "cs-desktop-legacy-fence-"));
+  t.after(() => rmSync(userDataDir, { recursive: true, force: true }));
+  const runningEngine = await engine(t);
+  const handlers = new Map<string, (event: unknown, payload?: unknown) => Promise<unknown>>();
+  let currentFrame = { url: `${DESKTOP_APP_ORIGIN}/legacy/x` };
+  const fakeWebContents = {
+    get mainFrame() { return currentFrame; },
+    send: () => {},
+    on: () => {},
+    setWindowOpenHandler: () => {},
+  };
+  const fakeAnonJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ role: "anon", ref: "commonswarm-test" })).toString("base64url"),
+    "sig",
+  ].join(".");
+  const fakeRuntime: ElectronAppRuntimeLike = {
+    app: {
+      setAsDefaultProtocolClient: () => true,
+      requestSingleInstanceLock: () => true,
+      getPath: () => userDataDir,
+      quit: () => {},
+      on: () => {},
+    },
+    ipcMain: {
+      handle: (channel, listener) => { handlers.set(channel, listener as (event: unknown, payload?: unknown) => Promise<unknown>); },
+    },
+    shell: { openExternal: async () => {} },
+    dialog: {},
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (plain) => Buffer.from(`enc:${plain}`, "utf8"),
+      decryptString: (buf) => buf.toString("utf8").replace(/^enc:/, ""),
+    },
+    session: {
+      webRequest: { onHeadersReceived: () => {} },
+      clearStorageData: async () => {},
+      clearCache: async () => {},
+      on: () => {},
+    },
+    createBrowserWindow: () => ({
+      webContents: fakeWebContents,
+      loadURL: async () => {},
+      focus: () => {},
+    }),
+  };
+
+  const fakeEmbeddedHost = {
+    start: async () => {},
+    stop: async () => {},
+    addStatusListener: () => () => {},
+    getStockEngineLease: () => runningEngine.lease,
+    acquireStockEngineLease: async () => runningEngine.lease,
+    getStatus: () => ({ state: "running" }),
+    destroy: async () => {},
+  } as unknown as Parameters<typeof createDesktopMain>[0]["embeddedHost"];
+
+  const mainApp = createDesktopMain({
+    electron: fakeRuntime,
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: fakeAnonJwt },
+    preloadPath: "/tmp/preload.cjs",
+    disableAutoUpdate: true,
+    embeddedHost: fakeEmbeddedHost,
+  });
+  const started = await mainApp.start();
+  t.after(() => started.host.destroy());
+
+  let seenConnectorAuth: { signal: AbortSignal; verify: (ctx: PinnedAccountContext, write: boolean) => Promise<void> } | undefined;
+  const origHandleIpc = started.host.handleIpc.bind(started.host);
+  started.host.handleIpc = (channel, event, payload, stockConnectors) => {
+    seenConnectorAuth = stockConnectors as typeof seenConnectorAuth;
+    return origHandleIpc(channel, event, payload, stockConnectors);
+  };
+
+  const workspaceId = "11111111-1111-4111-8111-111111111111";
+  const userId = "22222222-2222-4222-8222-222222222222";
+  const pinned: PinnedAccountContext = {
+    loginId: "login-admitted", workspaceId, viewGeneration: 1, userId, isCurrent: () => true,
+  };
+
+  // Negative check: app://commonswarm/legacy/x receives stockBridge.connectorAuthorization() (no URL carve-out)
+  // and fails closed before registration.
+  const listHandler = handlers.get(DESKTOP_IPC_CHANNELS.MCP_LIST_CONNECTORS);
+  assert.ok(listHandler, "MCP_LIST_CONNECTORS handler must be registered");
+  await listHandler({ sender: fakeWebContents, senderFrame: currentFrame }, { workspaceId });
+  assert.ok(seenConnectorAuth, "app://commonswarm/legacy/x must still receive stockBridge.connectorAuthorization()");
+  assert.equal(seenConnectorAuth.signal.aborted, true);
+  await assert.rejects(() => seenConnectorAuth!.verify(pinned, false));
+
+  // Positive control: after registering an admitted stock renderer, main.ts resolves a fresh
+  // connectorAuthorization() per IPC call with a live (non-aborted) signal allowing read and write.
+  currentFrame = { url: `${DESKTOP_APP_ORIGIN}/index.html` };
+  started.host.accounts.pinContext = () => pinned;
+  started.host.resolveStockBinding = async () => ({
+    ownerId: userId, workspaceId, seatId: "seat-a", projectId: "project-a", threadId: "thread-a",
+    engineId: "fixture-engine", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
+    role: "owner", canWrite: true, runtimeCeiling: "approval-required", provider: "codex", keyId: "local-key",
+  });
+  started.host.authorizeStockSettings = async () => ({
+    workspaceRoot: userDataDir, providers: { codex: true },
+  });
+  started.host.watchStockBinding = async () => {};
+
+  const registerHandler = handlers.get(DESKTOP_STOCK_CHANNELS.register);
+  assert.ok(registerHandler, "stock register handler must be registered");
+  const registered = await registerHandler(
+    { sender: fakeWebContents, senderFrame: currentFrame },
+    { seatId: "seat-a", threadId: "thread-a" },
+  ) as { ok: boolean };
+  assert.equal(registered.ok, true, "stock renderer registration must succeed");
+
+  seenConnectorAuth = undefined;
+  await listHandler({ sender: fakeWebContents, senderFrame: currentFrame }, { workspaceId });
+  assert.ok(seenConnectorAuth, "admitted stock renderer must receive stockBridge.connectorAuthorization()");
+  assert.equal(seenConnectorAuth.signal.aborted, false, "admitted renderer must receive a live non-aborted signal");
+  await seenConnectorAuth.verify(pinned, false);
+  await seenConnectorAuth.verify(pinned, true);
 });

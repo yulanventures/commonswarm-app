@@ -68,6 +68,7 @@ export interface DesktopSessionOpenRequest {
   readonly deviceGeneration?: number;
   readonly bindingId?: string;
   readonly bindingEpoch?: number;
+  readonly stockControlKeyEpoch?: number;
   readonly workspaceId?: string;
   readonly localOnly?: boolean;
 }
@@ -919,7 +920,7 @@ export class DesktopSessionTransportManager {
     try {
       // 1. Local Host Broker UDS fast path for owner lane when deviceId matches local enrolled host.
       if (
-        request.lane === "owner" &&
+        request.lane === "owner" && request.stockControlKeyEpoch === undefined &&
         request.deviceId &&
         UUID_RE.test(request.deviceId) &&
         this.getEffectiveLocalBrokerSocketPath()

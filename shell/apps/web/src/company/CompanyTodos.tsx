@@ -9,13 +9,6 @@ type WaitingActions = Pick<
   WaitingViewProps,
   | "agentStatusFor"
   | "agentStatusActionFor"
-  | "ownerWaitingItems"
-  | "onRespondOwnerApproval"
-  | "onRespondOwnerUserInput"
-  | "onRespondOwnerSecret"
-  | "onOpenOwnerAgentDm"
-  | "onOpenHostThread"
-  | "onOpenPairing"
   | "onOpenFeed"
   | "onOpenBrainTopic"
 >;
@@ -63,7 +56,6 @@ export function CompanyTodos(props: WaitingActions) {
 
   const failed =
     didNotLoad("todos") &&
-    !props.ownerWaitingItems?.length &&
     !state.waitingAsks.length &&
     !state.waitingAsksFailed;
   return (

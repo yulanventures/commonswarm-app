@@ -48,20 +48,33 @@ function probe(base: string): string | null {
   return null;
 }
 
-// These stock preferences may contain typed model names, imported themes, and
-// usage filters. Limit the replacement to the pinned storage call sites.
+// These stock preferences and UI stores may contain typed model names, imported themes,
+// usage filters, file paths, PR/issue references, and thread/project IDs. Route their
+// pinned storage call sites through scoped in-memory storage instead of global localStorage.
 const stockSettingsStorageSites: Readonly<Record<string, number>> = {
+  "closedViewStore.ts": 1,
   "components/settings/SettingsPanels.logic.ts": 2,
+  "diffPanelStore.ts": 1,
   "hooks/useDefaultTheme.ts": 2,
   "hooks/useLocalStorage.ts": 1,
   "hooks/useTheme.ts": 13,
+  "rightPanelStore.ts": 1,
+  "terminalUiStateStore.ts": 1,
   "themePalette.ts": 4,
+  "threadDetailsExpandedStore.ts": 1,
+  "uiStateStore.ts": 4,
+  "worktreeRepositoryChoiceStore.ts": 1,
 };
 
 function scopedStockSource(file: string, source: string): string {
+  if (file === "appInit.tsx") {
+    const history = "isElectron ? createHashHistory() : createBrowserHistory()";
+    if (source.split(history).length !== 2) throw new Error("Review stock history setup.");
+    return source.replace(history, 'isElectron || import.meta.env.BASE_URL !== "/" ? createHashHistory() : createBrowserHistory()');
+  }
   const places = stockSettingsStorageSites[file];
   if (places !== undefined) {
-    const pattern = /(?<![\w.])(?:window\.)?localStorage(?=\.(?:getItem|setItem|removeItem)\(|\s*: fallbackStorage)/g;
+    const pattern = /(?<![\w.])(?:window\.)?localStorage(?=\.(?:getItem|setItem|removeItem)\(|\s*(?:: (?:fallbackStorage|undefined\))|;))/g;
     if ([...source.matchAll(pattern)].length !== places) throw new Error(`Review stock settings storage in ${file}`);
     return 'import { stockSettingsStorage } from "~/lib/stock-settings-storage";\n' + source.replace(pattern, "stockSettingsStorage");
   }

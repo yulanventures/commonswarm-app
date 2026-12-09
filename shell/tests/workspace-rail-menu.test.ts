@@ -436,32 +436,3 @@ test("workspace-rail regressions: delayed failure after B -> C -> B never revert
   assert.deepEqual(rememberedWorkspaces, [WS_C]);
   assert.equal(hDest.controller.getState().activeWorkspaceId, WS_C);
 });
-
-test("WorkspaceRail.tsx + App.tsx + kit: uses mirrored Menu, AlertDialog, Dialog, and anchoredCopyToast with role and account guards", () => {
-  const railSrc = readFileSync(join(SHELL_ROOT, "apps/web/src/shell/WorkspaceRail.tsx"), "utf8");
-  assert.match(railSrc, /onContextMenu=/);
-  assert.match(railSrc, /event\.key === "ContextMenu" \|\| \(event\.shiftKey && event\.key === "F10"\)/);
-  assert.match(railSrc, /<MenuPopup[\s\S]*data-workspace-context-menu=""/);
-  assert.match(railSrc, /data-workspace-menu-settings=""/);
-  assert.match(railSrc, /canRenameWorkspace\(contextWorkspace\)/);
-  assert.match(railSrc, /data-workspace-menu-rename=""/);
-  assert.match(railSrc, /data-workspace-menu-copy-id=""/);
-  assert.match(railSrc, /showAnchoredCopyErrorToast/);
-  assert.match(railSrc, /anchoredToastManager\.add/);
-  assert.match(railSrc, /canArchiveWorkspace\(contextWorkspace\)/);
-  assert.match(railSrc, /variant="destructive"/);
-  assert.match(railSrc, /data-workspace-menu-close=""/);
-  assert.match(railSrc, /<AlertDialog\b/);
-  assert.match(railSrc, /<AlertDialogPopup\b/);
-  assert.match(railSrc, /data-workspace-close-confirm=""/);
-  assert.match(railSrc, /activeLoginIdRef\.current/);
-  assert.doesNotMatch(railSrc, /from\s+["']~\/components\//, "app code must import mirrored primitives via kit/index.ts");
-
-  const appSrc = readFileSync(join(SHELL_ROOT, "apps/web/src/App.tsx"), "utf8");
-  assert.match(appSrc, /openWorkspaceSettings:/);
-  assert.match(appSrc, /renameWorkspace:/);
-  assert.match(appSrc, /archiveWorkspace:/);
-  assert.match(appSrc, /runtime\.accounts\.getViewGeneration\(\) === result\.destinationViewGeneration/);
-  assert.match(appSrc, /rememberWorkspace\(result\.loginId,\s*result\.nextWorkspaceId\)/);
-  assert.match(appSrc, /<StageNotice title="No workspaces" \/>/);
-});

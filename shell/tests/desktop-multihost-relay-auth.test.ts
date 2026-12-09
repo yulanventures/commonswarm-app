@@ -27,7 +27,6 @@ import {
   type DesktopSessionBridgeEvent,
   type DesktopSessionBridgeLike,
 } from "../apps/web/src/agent-dm/desktop-session-socket.ts";
-import { OwnerSessionRegistry } from "../apps/web/src/agent-dm/owner-session-registry.ts";
 import { DESKTOP_IPC_CHANNELS } from "../apps/desktop/src/constants.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import {
@@ -722,47 +721,6 @@ test("DesktopHost mints relay-auth tickets strictly in main for WorkspaceStatusB
   const staleResult = await pendingOpen;
   assert.equal(staleResult.ok, false);
   assert.equal(remoteSockets.length, socketsBeforeStale, "stale in-flight mint must open ZERO sockets");
-});
-
-test("OwnerSessionRegistry uses installation signInDesktop only for localDeviceId and falls back to ControlKeyStore for remote hosts", () => {
-  const pinned: PinnedAccountContext = {
-    userId: USER_ID,
-    loginId: "login-1",
-    workspaceId: WS_ID,
-    viewGeneration: 1,
-    isCurrent: () => true,
-  };
-  const registry = new OwnerSessionRegistry({
-    apiUrl: API_URL,
-    anonKey: ANON_KEY,
-    workspaceId: WS_ID,
-    pinned,
-    getAccessToken: async () => {
-      throw new Error("must not call getAccessToken");
-    },
-    installationKey: {
-      keyId: "60000000-0000-4000-8000-000000000001",
-      publicKeyP256: "K".repeat(86),
-      fingerprintSha256: "f".repeat(64),
-      sasFingerprint: "aaaa:bbbb:cccc:dddd",
-      clientKind: "desktop",
-      createdAt: new Date().toISOString(),
-    },
-    localDeviceId: LOCAL_DEVICE_ID,
-    mainProcessAuth: true,
-    controlKeyStore: new MemoryControlKeyStore(),
-    autoConnectHostShells: false,
-    autoConnectBindings: false,
-  });
-
-  const localSigner = (registry as any).signerForDevice(LOCAL_DEVICE_ID);
-  const remoteSigner = (registry as any).signerForDevice(REMOTE_DEVICE_ID);
-  assert.deepEqual(localSigner, {
-    keyId: "60000000-0000-4000-8000-000000000001",
-    signInDesktop: true,
-  });
-  assert.equal(remoteSigner, undefined, "remote hosts must use ControlKeyStore rather than local DesktopOwnerCommand");
-  registry.dispose();
 });
 
 test("Host label helpers produce distinct computer names and upgrade generic 'This Mac' enrollments without rotating identity/SAS pins", async (t) => {

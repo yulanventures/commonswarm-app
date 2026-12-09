@@ -82,18 +82,27 @@ manifest denylist. `sync --advance` copies eligible additions and updates the pi
 Review changes to wrapped and shimmed originals reported by sync. A new denied-module import
 or an HTML sink stops sync before it writes. Mobile still selects new files through `--add`.
 
-### Local stock renderer
+### Stock renderer
 
 ```bash
-SHELL_STOCK_ENTRY=1 pnpm --filter @commonswarm/shell-web run build
-SHELL_STOCK_ENTRY=1 SHELL_STOCK_ENGINE_PORT=<port> pnpm --filter @commonswarm/shell-web run preview
+pnpm --filter @commonswarm/shell-web run build
+PUBLIC_BASE_PATH=/app/ pnpm --filter @commonswarm/shell-web run build
 ```
 
-The flagged build uses its own `dist-stock` directory and root URL. The preview server binds to
-loopback and forwards engine API and WebSocket requests on the same origin to the configured
-loopback port. Use a pairing token issued by that engine at `/pair`. The router is generated from
-the pinned stock route files and the CommonSwarm routes. Production builds still use `dist`
-and the existing entry.
+Both builds use `dist`. Desktop packages the root build and the public site packages the
+`/app/` build. The public router uses hash history so a hard refresh loads through the site's
+static ingress. For a local engine preview, run `vite preview` through the web package with
+`SHELL_STOCK_ENGINE_PORT` set to the loopback port, then use the engine's pairing token at `/pair`.
+
+Remote stock sessions require the relay's E2EE v2 and scoped stock flags. In Settings under
+Hosts & pairing, verify the remote host challenge and send the signed client proof back to the
+owner on the host. A Desktop host creates the challenge under Hosts. On a headless host, use
+`cswarm host pair --stock-challenge` and approve with `--stock-proof` and the verified client fingerprint.
+
+A standalone host can supply `--engine-token-file` with a private version 1 JSON file containing
+`version`, `readinessSecret`, and `bootstrapSecret`. The two secrets are distinct 64-character lowercase
+hex strings matching the engine bootstrap. The host uses them to authenticate and renew its
+loopback engine lease while the broker continues to enforce remote bindings.
 
 ## Talking to the server
 
