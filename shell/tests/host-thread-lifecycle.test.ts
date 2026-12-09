@@ -227,7 +227,8 @@ test("HostBroker + HostDeviceShellStore + AgentThreadStore cross-layer vcs.listR
         } as TResult;
       }
       if (method === "orchestration.launchThread") {
-        return { threadId: "thr-launched-wt" } as TResult;
+        const requestedId = typeof p.threadId === "string" && p.threadId.trim().length > 0 ? p.threadId.trim() : "thr-launched-wt";
+        return { threadId: requestedId } as TResult;
       }
       if (method === "orchestration.dispatchCommand") {
         dispatchedCommands.push(p);
@@ -536,9 +537,13 @@ test("HostBroker + HostDeviceShellStore + AgentThreadStore cross-layer vcs.listR
       runtimeMode: "auto",
       autoSelect: false,
     });
-    assert.equal(launched.threadId, "thr-launched-wt");
     const launchRpc = rpcCalls.find((c) => c.method === "orchestration.launchThread");
     assert.ok(launchRpc);
+    const expectedThreadId =
+      typeof launchRpc.params.threadId === "string" && launchRpc.params.threadId.length > 0
+        ? launchRpc.params.threadId
+        : "thr-launched-wt";
+    assert.equal(launched.threadId, expectedThreadId);
     assert.equal(launchRpc.params.title, "N4 Worktree");
 
     // 3. Thread organization (rename, fork, pin, settle, archive) on HostDeviceShellStore.

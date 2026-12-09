@@ -25,6 +25,9 @@ async function mount(t: TestContext, entrySource: string): Promise<{ page: Page;
   const mirrorRoot = resolve(SHELL_ROOT, "apps/web/upstream/src");
   const generatedRoot = resolve(SHELL_ROOT, "apps/web/src/upstream-generated");
   const shimRoot = resolve(SHELL_ROOT, "apps/web/src/upstream-shims");
+  const shippingRoot = resolve(SHELL_ROOT, "apps/web/src/shipping-overlay");
+  const shippingSource = resolve(SHELL_ROOT, "apps/web/src/upstream-shipping");
+  const overlayRoots = [shippingRoot, shimRoot, generatedRoot, shippingSource, mirrorRoot];
   const probeOverlay = (base: string): string | null => {
     for (const ext of ["", ".ts", ".tsx", "/index.ts", "/index.tsx"]) {
       const candidate = base + ext;
@@ -61,18 +64,18 @@ async function mount(t: TestContext, entrySource: string): Promise<{ page: Page;
             if (args.path.startsWith("~/")) {
               overlayPath = args.path.slice(2);
             } else if (args.path.startsWith(".") && args.importer) {
-              const owner = [mirrorRoot, generatedRoot, shimRoot].find((dir) => inside(args.importer, dir));
+              const owner = overlayRoots.find((dir) => inside(args.importer, dir));
               if (owner) {
                 const rel = relative(owner, resolve(dirname(args.importer), args.path));
                 if (!rel.startsWith("..")) overlayPath = rel;
               }
             }
             if (overlayPath === null) return null;
-            const resolved =
-              probeOverlay(join(shimRoot, overlayPath)) ??
-              probeOverlay(join(generatedRoot, overlayPath)) ??
-              probeOverlay(join(mirrorRoot, overlayPath));
-            return resolved ? { path: resolved } : null;
+            for (const dir of overlayRoots) {
+              const resolved = probeOverlay(join(dir, overlayPath));
+              if (resolved) return { path: resolved };
+            }
+            return null;
           });
         },
       },

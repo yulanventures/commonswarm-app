@@ -752,7 +752,7 @@ test("Slice 3 mirrored chat/markdown, PR, review guide, issue, and usage modules
     serializeTableElementToMarkdown,
   } = await import("../apps/web/src/upstream-shims/markdown-clipboard.ts");
   const { writeRichClipboard } = await import(
-    "../apps/web/src/upstream-shims/hooks/useCopyToClipboard.ts"
+    "../apps/web/src/shipping-overlay/hooks/useCopyToClipboard.ts"
   );
   const { markdownToSafeHast } = await import("../apps/web/src/chat/markdown-pipeline.ts");
 

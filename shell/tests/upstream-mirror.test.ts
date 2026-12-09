@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
@@ -299,12 +299,36 @@ test("syncMirror --advance updates wrapped originals, reports wrapped/shim drift
   for (const file of ["UPSTREAM_PIN.json", "THIRD_PARTY_NOTICES.md", "packages/contracts/src/attribution.ts"]) {
     cpSync(join(SHELL_ROOT, file), join(fakeShell, file));
   }
-  cpSync(join(SHELL_ROOT, "../deploy/host-engine/engine-pin.json"), join(fakeRepo, "deploy/host-engine/engine-pin.json"));
-  cpSync(join(SHELL_ROOT, "../scripts/build-commonswarm-engine.mjs"), join(fakeRepo, "scripts/build-commonswarm-engine.mjs"));
+  const realPin = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_PIN.json"), "utf8"));
+  const enginePinSrc = join(SHELL_ROOT, "../deploy/host-engine/engine-pin.json");
+  if (existsSync(enginePinSrc)) {
+    cpSync(enginePinSrc, join(fakeRepo, "deploy/host-engine/engine-pin.json"));
+  } else {
+    writeFileSync(
+      join(fakeRepo, "deploy/host-engine/engine-pin.json"),
+      `${JSON.stringify(
+        {
+          pinnedCommit: realPin.pinnedCommit,
+          pinnedDate: realPin.pinnedDate ?? "2026-12-08",
+          providerMcpOverlayCommit: realPin.pinnedCommit,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  }
+  const engineBuildSrc = join(SHELL_ROOT, "../scripts/build-commonswarm-engine.mjs");
+  if (existsSync(engineBuildSrc)) {
+    cpSync(engineBuildSrc, join(fakeRepo, "scripts/build-commonswarm-engine.mjs"));
+  } else {
+    writeFileSync(
+      join(fakeRepo, "scripts/build-commonswarm-engine.mjs"),
+      `// Mirror upstream \`scripts/lib/cli-external-packages.ts\` (pinned \`${realPin.pinnedCommit}\`).\n`,
+    );
+  }
 
   // Build synthetic upstream git repository with LICENSE + 1 mirrored + 1 wrapped + 1 shimmed file.
   mkdirSync(join(fakeUpstream, "apps/web/src/components/ui"), { recursive: true });
-  const realPin = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_PIN.json"), "utf8"));
   const noticesText = readFileSync(join(SHELL_ROOT, "THIRD_PARTY_NOTICES.md"), "utf8");
   const licenseStart = noticesText.indexOf("MIT License\n");
   assert.ok(licenseStart >= 0);
