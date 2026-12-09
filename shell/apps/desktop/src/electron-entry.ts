@@ -1,3 +1,6 @@
+import { isDeniedDesktopDestination } from "../../../scripts/desktop-destinations.mjs";
+import { ATTACHMENT_PROTOCOL_PREFIX, type ShellDownloads } from "./upstream-shims/downloads.ts";
+import { resolveSpellCheckerLanguages } from "./upstream-shims/window/DesktopWindow.ts";
 /**
  * Production Electron main-process entrypoint for CommonSwarm Desktop (Phase C packaging).
  *
@@ -202,6 +205,7 @@ export async function resolveAppProtocolAsset(input: {
 interface DynamicElectronModule {
   app: ElectronAppRuntimeLike["app"] & {
     whenReady(): Promise<void>;
+    getPreferredSystemLanguages?(): string[];
     commandLine?: {
       appendSwitch(switchName: string, value?: string): void;
     };
@@ -227,6 +231,9 @@ interface DynamicElectronModule {
   systemPreferences?: ElectronSystemPreferencesPort;
   session: {
     defaultSession: ElectronAppRuntimeLike["session"] & {
+      availableSpellCheckerLanguages?: string[];
+      getSpellCheckerLanguages?(): string[];
+      setSpellCheckerLanguages?(languages: string[]): void;
       webRequest?: {
         onBeforeRequest?(
           filter: { urls: string[] },
@@ -304,6 +311,13 @@ export async function launchElectronDesktop(options: {
     },
     options.configOptions,
   );
+  const relayUrl = env.CS_DESKTOP_RELAY_URL?.trim() || null;
+  for (const destination of [validatedConfig.apiUrl, validatedConfig.mcpOrigin, relayUrl]) {
+    if (destination && isDeniedDesktopDestination(new URL(destination))) {
+      throw new Error("Desktop configuration points to an unavailable service.");
+    }
+  }
+
 
   const loadElectron =
     options.loadElectron ??
@@ -351,12 +365,22 @@ export async function launchElectronDesktop(options: {
   }
 
   await electronMod.app.whenReady();
+  const spellChecker = electronMod.session.defaultSession;
+  if (process.platform !== "darwin" && spellChecker.availableSpellCheckerLanguages &&
+      spellChecker.getSpellCheckerLanguages && electronMod.app.getPreferredSystemLanguages) {
+    const languages = resolveSpellCheckerLanguages(
+      spellChecker.getSpellCheckerLanguages(),
+      electronMod.app.getPreferredSystemLanguages(),
+      spellChecker.availableSpellCheckerLanguages,
+    );
+    if (languages) spellChecker.setSpellCheckerLanguages?.(languages);
+  }
 
   const sameDirWebDist = resolve(here, "web-dist");
   const webDistDir = options.webDistDir ?? (existsSync(sameDirWebDist) ? sameDirWebDist : resolve(here, "..", "web-dist"));
-  const sameDirPreload = resolve(here, "preload-entry.cjs");
-  const preloadPath = options.preloadPath ?? (existsSync(sameDirPreload) ? sameDirPreload : resolve(here, "..", "src", "preload-entry.cjs"));
+  const preloadPath = options.preloadPath ?? resolve(here, "../dist/preload-entry.cjs");
 
+  let downloads: ShellDownloads | undefined;
   let stockBridge: StockEngineBridge | undefined;
   const resourceAdmissions = new Map<string, { count: number; expires: number }>();
   const resourcePrefix = DESKTOP_APP_ORIGIN + STOCK_RESOURCE_PREFIX;
@@ -364,6 +388,10 @@ export async function launchElectronDesktop(options: {
   const isScopedResource = (url: string) => url.startsWith(resourcePrefix) || url.startsWith(uploadPrefix);
   const resourceFilter = electronMod.session.defaultSession.webRequest;
   resourceFilter?.onBeforeRequest?.({ urls: ["<all_urls>"] }, (details, callback) => {
+    if (isDeniedDesktopDestination(new URL(details.url))) {
+      callback({ cancel: true });
+      return;
+    }
     if (isScopedResource(details.url)) {
       const allowedMethod = details.url.startsWith(uploadPrefix) ? details.method === "POST"
         : details.method === "GET" || details.method === "HEAD";
@@ -391,6 +419,9 @@ export async function launchElectronDesktop(options: {
     callback({ cancel: false });
   });
   electronMod.protocol.handle("app", async (request) => {
+    if (request.url.startsWith(ATTACHMENT_PROTOCOL_PREFIX)) {
+      return downloads?.read(request.url, request.method) ?? new Response(null, { status: 404 });
+    }
     if (isScopedResource(request.url)) {
       const key = request.method + " " + request.url;
       const admission = resourceAdmissions.get(key);
@@ -496,11 +527,12 @@ export async function launchElectronDesktop(options: {
             env,
             engineDir: resolvedEngineDir,
             workerEntryPath,
-            defaultRelayUrl: env.CS_DESKTOP_RELAY_URL?.trim() || null,
+            defaultRelayUrl: relayUrl,
           },
         }),
   });
   stockBridge = main.stockBridge;
+  downloads = main.downloads;
   await main.start();
 }
 

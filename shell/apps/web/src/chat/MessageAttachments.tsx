@@ -10,7 +10,7 @@ import {
   formatAttachmentBytes,
   type AttachmentMediaResult,
 } from "../../../../packages/runtime/src/index.ts";
-import { resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "./attachment-media.ts";
+import { startDesktopAttachmentDownload, resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "./attachment-media.ts";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox.tsx";
 
 export type LoadAttachmentBlob = (
@@ -83,6 +83,13 @@ function ImageAttachmentTile({
         }
         revokePreview = resolved.revoke;
         const onDownload = () => {
+          const desktop = startDesktopAttachmentDownload({
+            fileId: attachment.fileId, versionN: attachment.versionN, filename: attachment.name,
+          });
+          if (desktop) {
+            void desktop.catch(() => {});
+            return;
+          }
           if (media.blob) {
             triggerAttachmentDownload(media, attachment.name);
             return;
@@ -177,6 +184,13 @@ function FileAttachmentCard({
     setBusy(true);
     setFailed(false);
     try {
+      const desktop = startDesktopAttachmentDownload({
+        fileId: attachment.fileId, versionN: attachment.versionN, filename: attachment.name,
+      });
+      if (desktop) {
+        await desktop;
+        return;
+      }
       const media = await onLoadAttachment({ ...attachment, purpose: "download", forceFresh: true });
       triggerAttachmentDownload(media, attachment.name);
     } catch {

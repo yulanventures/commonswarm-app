@@ -1,7 +1,9 @@
+import { isDeniedDesktopDestination } from "../../../scripts/desktop-destinations.mjs";
 /**
  * Hardened Electron BrowserWindow, navigation, popup, CSP, and quarantined download
  * security guards (blueprint §3.2 & §7).
  */
+import { join } from "node:path";
 import {
   FILE_CONTENT_WARNING,
   buildShellHttpSecurityHeaders,
@@ -136,7 +138,7 @@ export function isAllowedExternalUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
     if (parsed.username || parsed.password) return false;
-    return parsed.hostname.length > 0;
+    return parsed.hostname.length > 0 && !isDeniedDesktopDestination(parsed);
   } catch {
     return false;
   }
@@ -201,15 +203,24 @@ export function installSessionCspHeaders(
 }
 
 export interface DownloadItemLike {
-  setSaveDialogOptions(options: { title: string; message: string }): void;
+  getFilename(): string;
+  getURLChain(): string[];
+  setSaveDialogOptions(options: { title: string; message: string; defaultPath: string }): void;
 }
 
-/**
- * Runs synchronously inside `will-download`, the only point where Electron reads save options.
- * Electron then shows its one save dialog carrying `FILE_CONTENT_WARNING`; cancelling that
- * dialog cancels the download. No `defaultPath`: Electron fills in the last used folder (or
- * Downloads) and a sanitized file name. Never auto-saves and never opens a download.
- */
-export function handleQuarantinedDownload(item: DownloadItemLike): void {
-  item.setSaveDialogOptions({ title: "Save downloaded file", message: FILE_CONTENT_WARNING });
+function safeDownloadBasename(raw: string): string {
+  const basename = (raw.split(/[\\/]/).pop() ?? "").replace(/[<>:"|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "_")
+    .trim().replace(/^\.+|[. ]+$/g, "");
+  const bounded = [...basename].slice(0, 60).join("");
+  if (!bounded) return "download";
+  if (/^(?:aux|con|nul|prn|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(bounded)) return `_${bounded}`;
+  return bounded;
+}
+
+export function handleQuarantinedDownload(item: DownloadItemLike, downloadsDir: string, filename: string): void {
+  item.setSaveDialogOptions({
+    title: "Save downloaded file",
+    message: FILE_CONTENT_WARNING,
+    defaultPath: join(downloadsDir, safeDownloadBasename(filename)),
+  });
 }

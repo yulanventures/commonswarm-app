@@ -85,6 +85,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "readProviderUsage",
   "renameLocalHost",
   "requestPermission",
+  "saveAttachment",
   "sendSessionFrame",
   "setActiveWorkspace",
   "setPrefs",
@@ -237,6 +238,14 @@ async function main() {
             const bridge = window.commonswarmDesktop;
             const bridgeKeys = bridge ? Object.keys(bridge).sort() : null;
             const stock = window.commonswarmStock;
+            const desktop = window.desktopBridge;
+            const stockDesktop = desktop ? {
+              branding: desktop.getAppBranding()?.displayName,
+              config: desktop.connectConfig,
+              customFrontend: desktop.isCustomFrontend(),
+              updateChannel: (await desktop.getUpdateState()).channel,
+              gesturelessDownload: await bridge.saveAttachment({ fileId: "11111111-1111-4111-8111-111111111111", filename: "fixture" }),
+            } : null;
             const stockKeys = stock ? Object.keys(stock).sort() : null;
             const stockAdmission = stock ? await stock.register({ seatId: "smoke-seat", threadId: "smoke-thread" }) : null;
             const caps = bridge ? await bridge.getCapabilities() : null;
@@ -251,6 +260,7 @@ async function main() {
               csp: document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content,
               bridgeKeys,
               stockKeys,
+              stockDesktop,
               stockAdmission,
               hasRequire: typeof window.require !== "undefined",
               hasProcess: typeof window.process !== "undefined",
@@ -300,6 +310,13 @@ async function main() {
     );
     assert.deepEqual(inspection.bridgeKeys, EXPECTED_BRIDGE_METHODS);
     assert.deepEqual(inspection.stockKeys, EXPECTED_STOCK_METHODS);
+    assert.deepEqual(inspection.stockDesktop, {
+      branding: "CommonSwarm",
+      config: null,
+      customFrontend: false,
+      updateChannel: "latest",
+      gesturelessDownload: false,
+    });
     assert.equal(inspection.stockAdmission?.ok, false);
     assert.equal(inspection.stockAdmission?.error?.code, "stock_unavailable");
     assert.equal(inspection.hasRequire, false, "window.require must not be exposed");

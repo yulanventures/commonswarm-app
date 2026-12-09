@@ -42,6 +42,9 @@ function tempShell(t: { after: (fn: () => void) => void }): string {
   cpSync(join(WEB, "src/company-routes"), join(dir, "apps/web/src/company-routes"), { recursive: true });
   cpSync(join(MOBILE, "upstream"), join(dir, "apps/mobile/upstream"), { recursive: true });
   cpSync(join(MOBILE, "src/upstream-shims"), join(dir, "apps/mobile/src/upstream-shims"), { recursive: true });
+  for (const folder of ["upstream", "src/upstream-shims"]) {
+    cpSync(join(SHELL_ROOT, "apps/desktop", folder), join(dir, "apps/desktop", folder), { recursive: true });
+  }
   cpSync(join(ORCH_PKG, "upstream"), join(dir, "packages/upstream-orchestration/upstream"), { recursive: true });
   cpSync(join(ORCH_PKG, "src/shims"), join(dir, "packages/upstream-orchestration/src/shims"), { recursive: true });
   return dir;

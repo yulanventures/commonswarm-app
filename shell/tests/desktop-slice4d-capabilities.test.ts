@@ -412,12 +412,12 @@ test("Slice 4d Preview guest isolation, redirect SSRF block, and automatic teard
   assert.equal(view.permissionResult, false);
   assert.equal(view.downloadCancelled, true);
   const injectedCsp = view.injectedHeaders?.["Content-Security-Policy"]?.[0] ?? "";
-  assert.match(injectedCsp, /default-src https:/);
-  assert.match(injectedCsp, /connect-src https:;/);
+  assert.match(injectedCsp, /default-src 'none'/);
+  assert.match(injectedCsp, /connect-src 'none'/);
   assert.doesNotMatch(injectedCsp, /\bwss?:/);
   assert.match(injectedCsp, /frame-src 'none'/);
   assert.match(injectedCsp, /frame-ancestors 'none'/);
-  assert.match(injectedCsp, /upgrade-insecure-requests/);
+  assert.match(injectedCsp, /form-action 'none'/);
 
   // Verify onBeforeRequest request guard explicitly cancels same-host public wss:443
   assert.ok(view.beforeRequestHandler, "installPreviewGuestGuards must register onBeforeRequest");
@@ -454,16 +454,16 @@ test("Slice 4d Preview guest isolation, redirect SSRF block, and automatic teard
   );
   assert.equal(blockedCrossOriginNav, true, "guest must block unverified cross-origin navigation");
 
-  let allowedSameOriginNav = false;
+  let blockedSameOriginNav = false;
   view.willNavigateListeners[0]?.(
     {
       preventDefault: () => {
-        allowedSameOriginNav = true;
+        blockedSameOriginNav = true;
       },
     },
     "https://example.com/docs",
   );
-  assert.equal(allowedSameOriginNav, false);
+  assert.equal(blockedSameOriginNav, true, "Only the shell controller can request guest navigation.");
 
   // Workspace switch MUST automatically tear down all preview tabs & clear ephemeral partitions!
   const switchRes = await host.handleIpc(
@@ -490,7 +490,7 @@ test("Slice 4d Preview guest isolation, redirect SSRF block, and automatic teard
   assert.equal(afterSwitchList.ok, true);
   assert.deepEqual((afterSwitchList.data as { tabs: unknown[] }).tabs, []);
 
-  // Mid-DNS workspace switch TOCTOU: tab opened during workspace switch MUST be torn down & refused!
+  // A workspace switch while DNS is pending must refuse the tab before creating a guest.
   pauseDnsOnce = true;
   const dnsEntered = new Promise<void>((r) => {
     notifyDnsEntered = r;
@@ -510,7 +510,7 @@ test("Slice 4d Preview guest isolation, redirect SSRF block, and automatic teard
   releaseDns?.();
   const raceOpenRes = await pendingOpen;
   assert.equal(raceOpenRes.ok, false);
-  assert.equal(createdViews[1]?.destroyed, true, "TOCTOU tab created across workspace switch must be destroyed");
+  assert.equal(createdViews.length, 1, "A stale scope must never create a new guest.");
 });
 
 test("Slice 4d Device simulator panel enforces allowlisted argv, owner-initiated/broker gates, and teardown", async (t) => {
@@ -978,13 +978,14 @@ test("Slice 4d Preview connection-time enforcement blocks DNS rebinding, private
 
   // 3. Direct connection-time handler verification (main frame, subresources, redirects, DNS rebind, WS, CSP)
   const publicPinned = validatePreviewTargetUrl("https://public.example.test/page");
-  const publicCsp = buildPreviewGuestCsp(publicPinned);
-  assert.match(publicCsp, /default-src https:/);
-  assert.match(publicCsp, /connect-src https:;/);
+  const publicCsp = buildPreviewGuestCsp();
+  assert.match(publicCsp, /default-src 'none'/);
+  assert.match(publicCsp, /connect-src 'none'/);
   assert.doesNotMatch(publicCsp, /\bwss?:/);
   assert.match(publicCsp, /frame-src 'none'/);
   assert.match(publicCsp, /object-src 'none'/);
-  assert.match(publicCsp, /upgrade-insecure-requests/);
+  assert.match(publicCsp, /base-uri 'none'/);
+  assert.match(publicCsp, /form-action 'none'/);
 
   // Public tab subresource targeting private loopback listener -> 403, ZERO TCP connections
   const subresourceRes = await fetchPinnedPreviewResource(
@@ -1027,9 +1028,9 @@ test("Slice 4d Preview connection-time enforcement blocks DNS rebinding, private
 
   // Explicit loopback grant allows its exact port and blocks other loopback ports
   const loopbackPinned = validatePreviewTargetUrl(`http://127.0.0.1:${grantedPort}/`);
-  const loopbackCsp = buildPreviewGuestCsp(loopbackPinned);
-  assert.match(loopbackCsp, new RegExp(`default-src http://127\\.0\\.0\\.1:${grantedPort}`));
-  assert.match(loopbackCsp, new RegExp(`connect-src http://127\\.0\\.0\\.1:${grantedPort} ws://127\\.0\\.0\\.1:${grantedPort}`));
+  const loopbackCsp = buildPreviewGuestCsp();
+  assert.match(loopbackCsp, /default-src 'none'/);
+  assert.match(loopbackCsp, /connect-src 'none'/);
   assert.match(loopbackCsp, /frame-src 'none'/);
 
   const grantedOkRes = await fetchPinnedPreviewResource(
@@ -1218,12 +1219,19 @@ app.whenReady().then(async () => {
     });
 
     await publicView.webContents.loadURL(publicTarget.url);
-    for (let i = 0; i < 60; i += 1) {
-      const done = await publicView.webContents.executeJavaScript("Boolean(window.__pubDone)");
-      if (done) break;
-      await new Promise((r) => setTimeout(r, 50));
+    async function inspect(view, pageState) {
+      view.webContents.debugger.attach("1.3");
+      try {
+        const { result } = await view.webContents.debugger.sendCommand("Runtime.evaluate", {
+          expression: "({ hasBridge: Boolean(window.commonswarmDesktop || window.commonswarmStock || window.desktopBridge), scriptRan: Boolean(window." + pageState + ") })",
+          returnByValue: true,
+        });
+        return result.value;
+      } finally {
+        view.webContents.debugger.detach();
+      }
     }
-    const pubState = await publicView.webContents.executeJavaScript("window.__pub");
+    const pubState = await inspect(publicView, "__pub");
     win.contentView.removeChildView(publicView);
     publicView.webContents.close();
 
@@ -1237,12 +1245,7 @@ app.whenReady().then(async () => {
     win.contentView.addChildView(devView);
     installPreviewGuestGuards(devView.webContents, () => devTarget);
     await devView.webContents.loadURL(devTarget.url);
-    for (let i = 0; i < 60; i += 1) {
-      const done = await devView.webContents.executeJavaScript("Boolean(window.__devDone)");
-      if (done) break;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    const devState = await devView.webContents.executeJavaScript("window.__devResults");
+    const devState = await inspect(devView, "__devResults");
     win.contentView.removeChildView(devView);
     devView.webContents.close();
     win.destroy();
@@ -1302,92 +1305,18 @@ app.whenReady().then(async () => {
   const report = JSON.parse(readFileSync(reportPath, "utf8")) as {
     readonly ok: boolean;
     readonly error?: string;
-    readonly pubState?: {
-      readonly hasBridge?: boolean;
-      readonly cspViolations?: readonly { readonly directive?: string; readonly blockedURI?: string }[];
-      readonly privateFetchBlocked?: boolean;
-      readonly privateFetchStatus?: number;
-      readonly redirectFetchBlocked?: boolean;
-      readonly redirectFetchStatus?: number;
-      readonly rebindFetchBlocked?: boolean;
-      readonly rebindFetchStatus?: number;
-      readonly metadataFetchBlocked?: boolean;
-      readonly metadataFetchStatus?: number;
-      readonly privateWsBlocked?: boolean;
-      readonly privateWsOpened?: boolean;
-      readonly sameHostWssBlocked?: boolean;
-      readonly sameHostWssOpened?: boolean;
-      readonly sameHostPrivatePortWssBlocked?: boolean;
-      readonly sameHostPrivatePortWssOpened?: boolean;
-      readonly rebindWssBlocked?: boolean;
-      readonly rebindWssOpened?: boolean;
-    };
-    readonly devState?: {
-      readonly grantedStatus?: number;
-      readonly grantedBody?: string;
-      readonly otherPortBlocked?: boolean;
-      readonly otherPortStatus?: number;
-      readonly otherWsBlocked?: boolean;
-      readonly otherWsOpened?: boolean;
-    };
+    readonly pubState?: { readonly hasBridge: boolean; readonly scriptRan: boolean };
+    readonly devState?: { readonly hasBridge: boolean; readonly scriptRan: boolean };
     readonly publicTransportDials?: number;
     readonly rebindTransportDials?: number;
   };
   assert.equal(report.ok, true, `Electron guest harness error: ${report.error ?? stderr}`);
   assert.equal(exitCode, 0);
-  assert.equal(report.pubState?.hasBridge, false, "Preview guest MUST NOT expose window.commonswarmDesktop");
-  assert.equal(report.rebindTransportDials, 0, "DNS flip to 127.0.0.1 MUST yield ZERO upstream dials");
-  assert.equal(
-    report.pubState?.rebindFetchBlocked === true || report.pubState?.rebindFetchStatus === 403,
-    true,
-    `rebind fetch must fail closed: ${JSON.stringify(report.pubState)}`,
-  );
-  assert.equal(
-    report.pubState?.privateFetchBlocked === true || report.pubState?.privateFetchStatus === 403,
-    true,
-    `private subresource fetch must fail closed: ${JSON.stringify(report.pubState)}`,
-  );
-  assert.equal(
-    report.pubState?.redirectFetchBlocked === true || report.pubState?.redirectFetchStatus === 403,
-    true,
-    `redirect to private listener must fail closed: ${JSON.stringify(report.pubState)}`,
-  );
-  assert.equal(
-    report.pubState?.metadataFetchBlocked === true || report.pubState?.metadataFetchStatus === 403,
-    true,
-    `metadata fetch must fail closed: ${JSON.stringify(report.pubState)}`,
-  );
-  assert.notEqual(report.pubState?.privateWsOpened, true, "public guest WS to private listener must NOT open");
-  assert.equal(report.pubState?.sameHostWssBlocked, true, "same-host wss:443 in public guest MUST be blocked");
-  assert.notEqual(report.pubState?.sameHostWssOpened, true, "same-host wss:443 in public guest must NOT open");
-  assert.equal(
-    report.pubState?.sameHostPrivatePortWssBlocked,
-    true,
-    "same-host wss targeting private listener port in public guest MUST be blocked",
-  );
-  assert.notEqual(
-    report.pubState?.sameHostPrivatePortWssOpened,
-    true,
-    "same-host wss targeting private listener port must NOT open",
-  );
-  assert.equal(report.pubState?.rebindWssBlocked, true, "rebind wss:443 in public guest MUST be blocked");
-  assert.notEqual(report.pubState?.rebindWssOpened, true, "rebind wss:443 in public guest must NOT open");
-  assert.equal(
-    (report.pubState?.cspViolations ?? []).some(
-      (v) => v.directive === "connect-src" && (v.blockedURI ?? "").includes("wss://public.example.test"),
-    ),
-    true,
-    `CSP connect-src must actively block same-host wss in Electron guest: ${JSON.stringify(report.pubState?.cspViolations)}`,
-  );
-  assert.equal(report.devState?.grantedStatus, 200, "explicitly granted loopback dev server must load");
-  assert.equal(report.devState?.grantedBody, "GRANTED_DEV_OK");
-  assert.equal(
-    report.devState?.otherPortBlocked === true || report.devState?.otherPortStatus === 403,
-    true,
-    "loopback guest must block ungranted loopback ports",
-  );
-  assert.notEqual(report.devState?.otherWsOpened, true, "loopback guest WS to ungranted port must NOT open");
-  assert.ok(grantedHits >= 2);
+  assert.deepEqual(report.pubState, { hasBridge: false, scriptRan: false });
+  assert.deepEqual(report.devState, { hasBridge: false, scriptRan: false });
+  assert.equal(report.rebindTransportDials, 0);
+  assert.equal(report.publicTransportDials, 1);
+  assert.equal(grantedHits, 2);
   assert.equal(
     privateTcpConnections,
     0,

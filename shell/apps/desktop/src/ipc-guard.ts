@@ -80,6 +80,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function originOfUrl(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) return null;
     if (parsed.protocol === "app:") {
       return `app://${parsed.host}`;
     }
@@ -112,6 +113,17 @@ export function assertTrustedIpcSender(
   if (!frameOrigin || !trustedOrigins.has(frameOrigin)) {
     throw new DesktopIpcSecurityError("untrusted_origin", "IPC request refused: frame origin is not trusted.");
   }
+}
+
+export function assertShellIpcSender(
+  event: IpcEventLike,
+  shell: { readonly mainFrame: IpcFrameLike } | null,
+  trustedOrigins: ReadonlySet<string>,
+): void {
+  if (!shell || event.sender !== shell) {
+    throw new DesktopIpcSecurityError("untrusted_sender", "IPC request refused: sender is not the shell window.");
+  }
+  assertTrustedIpcSender(event, shell.mainFrame, trustedOrigins);
 }
 
 /**

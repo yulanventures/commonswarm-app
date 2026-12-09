@@ -153,7 +153,7 @@ import {
   type DesktopPreviewManagerOptions,
   type PreviewBounds,
   type PreviewDnsResolver,
-} from "./preview-panel.ts";
+} from "./upstream-shims/preview/Manager.ts";
 import { LOCAL_VAULT_V2_SCHEMAS } from "../../../../src/host/broker/local-vault-v2.js";
 import {
   DesktopSessionTransportManager,

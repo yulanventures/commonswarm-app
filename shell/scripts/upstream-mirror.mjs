@@ -29,10 +29,17 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, rmSync, wr
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserImports, htmlSinks, isDeniedBrowserImport, isDeniedBrowserUrl } from "./web-source-security.mjs";
+import { desktopSourceViolations, isDeniedDesktopMirrorFile } from "./desktop-source-security.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHELL_ROOT = resolve(SCRIPT_DIR, "..");
 export const MIRROR_MANIFEST = "UPSTREAM_MIRROR.json";
+export const DESKTOP_MIRROR_ROOT = Object.freeze({
+  upstream: "apps/desktop/src/",
+  local: "apps/desktop/upstream/src/",
+  shims: "apps/desktop/src/upstream-shims/",
+  mode: "denylist",
+});
 /** The fixed mirror mappings. The hygiene exemption and bundler are pinned to the same paths. */
 const DEFINITION_PACKAGES = [
   "issue-tracker-linear", "provider-acp-registry", "provider-core", "provider-cursor", "provider-fx",
@@ -54,6 +61,7 @@ export const FIXED_MIRROR_ROOTS = Object.freeze([
     local: "apps/mobile/upstream/src/",
     shims: "apps/mobile/src/upstream-shims/",
   }),
+  DESKTOP_MIRROR_ROOT,
   Object.freeze({
     upstream: "packages/contracts/src/",
     mode: "denylist",
@@ -135,7 +143,9 @@ export function localPathFor(manifest, upstreamPath, kind = "local") {
 }
 
 export function isDeniedMirrorPath(manifest, upstreamPath) {
-  return Object.hasOwn(manifest.shimmed, upstreamPath) ||
+  return (upstreamPath.startsWith(DESKTOP_MIRROR_ROOT.upstream) &&
+      isDeniedDesktopMirrorFile(upstreamPath.slice(DESKTOP_MIRROR_ROOT.upstream.length))) ||
+    Object.hasOwn(manifest.shimmed, upstreamPath) ||
     (manifest.denylist ?? []).some((path) => path.endsWith("/") ? upstreamPath.startsWith(path) : upstreamPath === path) ||
     /(?:^|\/)(?:tests|fixtures|__tests__|__fixtures__|__snapshots__)(?:\/|$)|\.(?:test|spec|story|stories|bench)(?:\.|\/)|\.(?:ico|svg|png|jpe?g|webp|gif|avif|mp[34]|woff2?|wasm|glb|ttf|otf|tgz|zip)$/i.test(upstreamPath);
 }
@@ -148,6 +158,9 @@ function resolveImport(upstreamPath, specifier) {
 
 export function mirrorSourceProblems(manifest, upstreamPath, source) {
   if (upstreamPath.startsWith("apps/mobile/") || !/\.[cm]?[jt]sx?$/.test(upstreamPath)) return [];
+  if (upstreamPath.startsWith(DESKTOP_MIRROR_ROOT.upstream)) {
+    return desktopSourceViolations(source).map((problem) => `${upstreamPath}: ${problem}`);
+  }
   const problems = [...new Set(htmlSinks(source))].map((sink) => `${upstreamPath}: unreviewed HTML sink ${sink}`);
   if (isDeniedBrowserUrl(source)) problems.push(`${upstreamPath}: denied upstream service URL`);
   for (const rawSpecifier of new Set(browserImports(source))) {

@@ -11,8 +11,6 @@ import {
 } from "../apps/desktop/src/constants.ts";
 import { startDesktopApplication, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
 import { createDesktopPreloadApi } from "../apps/desktop/src/preload.ts";
-import type { DownloadItemLike } from "../apps/desktop/src/window-security.ts";
-import { FILE_CONTENT_WARNING } from "../packages/contracts/src/index.ts";
 import {
   DESKTOP_MIN_WINDOW_HEIGHT,
   DESKTOP_MIN_WINDOW_WIDTH,
@@ -89,7 +87,6 @@ test("main.ts + DesktopHost: passes hiddenInset chrome, preserves hardened webPr
   const sentEvents: Array<{ channel: string; data: unknown }> = [];
   const mainFrame = { url: `${DESKTOP_APP_ORIGIN}/index.html` };
   let zoomFactor = 1;
-  const sessionListeners = new Map<string, (event: unknown, item: DownloadItemLike) => void>();
 
   const electron: ElectronAppRuntimeLike = {
     app: {
@@ -112,9 +109,7 @@ test("main.ts + DesktopHost: passes hiddenInset chrome, preserves hardened webPr
       webRequest: { onHeadersReceived: () => {} },
       clearStorageData: async () => {},
       clearCache: async () => {},
-      on: (event, listener) => {
-        sessionListeners.set(event, listener);
-      },
+      on: () => {},
     },
     createBrowserWindow: (opts) => {
       capturedWinOpts = opts as unknown as Record<string, unknown>;
@@ -156,16 +151,6 @@ test("main.ts + DesktopHost: passes hiddenInset chrome, preserves hardened webPr
     disableAutoUpdate: true,
   });
   t.after(() => host.destroy());
-
-  // The `will-download` listener sets the save options before it returns, so Electron shows
-  // its one save dialog and no second one.
-  const saveOptions: Array<{ title: string; message: string }> = [];
-  const listened: unknown = sessionListeners.get("will-download")!(
-    {},
-    { setSaveDialogOptions: (options) => void saveOptions.push(options) },
-  );
-  assert.equal(listened, undefined);
-  assert.deepEqual(saveOptions, [{ title: "Save downloaded file", message: FILE_CONTENT_WARNING }]);
 
   // 1. BrowserWindow options carry macOS hiddenInset + dark background + hardened webPreferences
   assert.ok(capturedWinOpts);

@@ -1,31 +1,27 @@
+import { detectDesktopShellBridge } from "../desktop-bridge.ts";
 import type { AttachmentMediaResult } from "../../../../packages/runtime/src/index.ts";
 
-/**
- * Triggers a safe browser download for a workspace file or chat attachment:
- * - When `media.url` is present (validated same-origin `/storage/v1/` signed URL with `&download=...`),
- *   triggers native navigation download via `<a rel="noopener noreferrer">` with zero CORS fetch.
- * - Otherwise falls back to a short-lived object URL for `media.blob` (capture/mock transports).
- */
+export function startDesktopAttachmentDownload(file: {
+  readonly fileId: string;
+  readonly versionN?: number | null;
+  readonly filename: string;
+}): Promise<boolean> | undefined {
+  return detectDesktopShellBridge()?.saveAttachment?.(file);
+}
+
+/** Starts a browser download from media previously authorized for this workspace. */
 export function triggerAttachmentDownload(media: AttachmentMediaResult, filename: string): void {
-  if (media.url) {
-    const link = document.createElement("a");
-    link.href = media.url;
-    link.rel = "noopener noreferrer";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    return;
-  }
-  if (!media.blob) return;
-  const objectUrl = URL.createObjectURL(media.blob);
+  const objectUrl = !media.url && media.blob ? URL.createObjectURL(media.blob) : null;
+  const url = media.url ?? objectUrl;
+  if (!url) return;
   const link = document.createElement("a");
-  link.href = objectUrl;
-  link.download = filename;
+  link.href = url;
+  if (objectUrl) link.download = filename;
   link.rel = "noopener noreferrer";
   document.body.appendChild(link);
   link.click();
   link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+  if (objectUrl) window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
 }
 
 /**

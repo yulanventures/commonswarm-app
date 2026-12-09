@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FIXED_MIRROR_ROOTS } from "./upstream-mirror.mjs";
+import { DESKTOP_MIRROR_ROOT, FIXED_MIRROR_ROOTS } from "./upstream-mirror.mjs";
 import { isDeniedBrowserUrl } from "./web-source-security.mjs";
 export { FIXED_MIRROR_ROOTS };
 
@@ -77,6 +77,8 @@ const MIRROR_SOURCE_RULES = new Set([
   "managedRelay symbol",
   "t3ConnectState symbol",
 ]);
+
+const DESKTOP_MIRROR_SOURCE_RULES = new Set([...MIRROR_SOURCE_RULES, "com.t3tools bundle id"]);
 
 /**
  * The fixed mirror roots. They are fixed here and never read from the manifest, so a manifest edit
@@ -301,7 +303,7 @@ export function checkShellTrademarkHygiene(rootDir = DEFAULT_SHELL_ROOT) {
     }
 
     const permitted = isVerifiedMirrorFile(rel, raw, declaredMirrorBlobs)
-      ? MIRROR_SOURCE_RULES
+      ? (rel.startsWith(DESKTOP_MIRROR_ROOT.local) ? DESKTOP_MIRROR_SOURCE_RULES : MIRROR_SOURCE_RULES)
       : isProvenanceDocument(rel)
         ? PROVENANCE_NAME_RULES
         : null;

@@ -16,8 +16,8 @@ import {
   DESKTOP_STOCK_EVENT,
   type DesktopIpcChannel,
 } from "./constants.ts";
-import { DesktopHost, type DesktopHostOptions } from "./desktop-host.ts";
-import type { ElectronAutoUpdaterPort } from "./desktop-updates.ts";
+import { DesktopHost, type DesktopHostOptions } from "./upstream-shims/app/DesktopApp.ts";
+import type { ElectronAutoUpdaterPort } from "./upstream-shims/updates/DesktopUpdates.ts";
 import type { DesktopUpdateState } from "./desktop-update-machine.ts";
 import {
   EmbeddedHostSupervisor,
@@ -33,16 +33,18 @@ import {
   installDesktopApplicationMenu,
   resolveDesktopMenuAppName,
   type ElectronMenuLike,
-} from "./desktop-menu.ts";
+} from "./upstream-shims/window/DesktopApplicationMenu.ts";
 import { enableDesktopCompileCache } from "./compile-cache.ts";
 import type { ElectronSystemPreferencesPort } from "./macos-permissions.ts";
-import type { DesktopPreviewManagerOptions } from "./preview-panel.ts";
-import { assertTrustedIpcSender, type IpcEventLike, type IpcFrameLike } from "./ipc-guard.ts";
+import type { DesktopPreviewManagerOptions } from "./upstream-shims/preview/Manager.ts";
+import { ATTACHMENT_DOWNLOAD_CHANNEL } from "./upstream-shims/download-channels.ts";
+import { desktopBranding } from "./upstream-shims/app/DesktopAppIdentity.ts";
+import { desktopFolderDialogTitle } from "./upstream-shims/i18n/messages.ts";
+import { STOCK_FULLSCREEN_EVENT, STOCK_UPDATE_EVENT, registerStockDesktopBridge, stockUpdateState } from "./upstream-shims/stock-desktop.ts";
+import { DOWNLOAD_WARNING, ShellDownloads } from "./upstream-shims/downloads.ts";
+import { assertShellIpcSender, assertTrustedIpcSender, sanitizeIpcError, type IpcEventLike, type IpcFrameLike } from "./ipc-guard.ts";
 import {
-  createHardenedWebPreferences,
   deriveHttpAppPathPrefix,
-  handleQuarantinedDownload,
-  installNavigationGuards,
   installSessionCspHeaders,
   type DownloadItemLike,
   type SessionHeadersReceiverLike,
@@ -50,10 +52,12 @@ import {
 } from "./window-security.ts";
 import {
   buildDesktopWindowChromeOptions,
+  createHardenedWebPreferences,
+  installNavigationGuards,
   createDesktopWindowChromeState,
   resolveTrafficLightPosition,
   type DesktopWindowChromeState,
-} from "./window-chrome.ts";
+} from "./upstream-shims/window/DesktopWindow.ts";
 
 export interface ElectronAppRuntimeLike {
   app: {
@@ -62,7 +66,7 @@ export interface ElectronAppRuntimeLike {
     setAppUserModelId?(id: string): void;
     setAsDefaultProtocolClient(scheme: string): boolean;
     requestSingleInstanceLock(): boolean;
-    getPath(name: "userData"): string;
+    getPath(name: "userData" | "downloads"): string;
     getVersion?(): string;
     readonly isPackaged?: boolean;
     readonly runningUnderARM64Translation?: boolean;
@@ -76,7 +80,7 @@ export interface ElectronAppRuntimeLike {
   platform?: NodeJS.Platform;
   arch?: string;
   ipcMain: {
-    handle(channel: string, listener: (event: IpcEventLike, payload?: unknown) => Promise<unknown>): void;
+    handle(channel: string, listener: (event: IpcEventLike, ...payload: unknown[]) => Promise<unknown>): void;
   };
   shell: {
     openExternal(url: string): Promise<void>;
@@ -103,7 +107,7 @@ export interface ElectronAppRuntimeLike {
   session: SessionHeadersReceiverLike & {
     clearStorageData(): Promise<void>;
     clearCache(): Promise<void>;
-    on(event: "will-download", listener: (_event: unknown, item: DownloadItemLike) => void): void;
+    on(event: "will-download", listener: (event: { preventDefault(): void }, item: DownloadItemLike, source: unknown) => void): void;
   };
   createBrowserWindow(options: {
     width: number;
@@ -118,6 +122,7 @@ export interface ElectronAppRuntimeLike {
     webContents: WindowSecurityWebContentsLike & {
       readonly mainFrame: IpcFrameLike;
       send(channel: string, data: unknown): void;
+      downloadURL?(url: string): void;
       getZoomFactor?(): number;
       on?(event: "zoom-changed", listener: () => void): void;
     };
@@ -163,6 +168,7 @@ export interface DesktopApplicationOptions {
 export interface DesktopMainHandle {
   readonly host: DesktopHost;
   readonly stockBridge: StockEngineBridge;
+  readonly downloads: ShellDownloads;
   start(): Promise<{ host: DesktopHost }>;
 }
 
@@ -173,15 +179,18 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     throw new Error("Another CommonSwarm Desktop instance is already running.");
   }
 
-  electron.app.setName?.("CommonSwarm");
+  electron.app.setName?.(desktopBranding.baseName);
   electron.app.setAppUserModelId?.(DESKTOP_APP_ID);
   electron.app.setAsDefaultProtocolClient(DESKTOP_CUSTOM_SCHEME);
 
   const appUrl = options.appUrl ?? `${DESKTOP_APP_ORIGIN}/index.html`;
+  if (electron.app.isPackaged && (new URL(appUrl).protocol !== "app:" || new URL(appUrl).host !== "commonswarm")) {
+    throw new Error("Packaged Desktop requires the bundled shell.");
+  }
   const appOrigin = new URL(appUrl).protocol === "app:" ? DESKTOP_APP_ORIGIN : new URL(appUrl).origin;
   const navOptions = { appPathPrefix: deriveHttpAppPathPrefix(appUrl) };
-  let mainFrame: IpcFrameLike | null = null;
   let stockWindow: StockWindow | null = null;
+  let downloadWindow: ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]>["webContents"] | null = null;
   let stockView = "";
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
   let pushProjectProviders: ((data: unknown) => void) | null = null;
@@ -194,6 +203,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let refreshDesktopApplicationMenu: (() => void) | null = null;
   const resolvedPlatform = electron.platform ?? process.platform;
   let windowFullScreen = false;
+  let revealWindow = () => {};
   let shutdownStarted = false;
   let shutdownCompleted = false;
 
@@ -205,6 +215,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       : (options.embeddedHostOptions?.engineDir ?? null);
 
   const userDataDir = electron.app.getPath("userData");
+  const downloadsDir = electron.app.getPath("downloads");
   enableDesktopCompileCache({
     userDataDir,
     appVersion: resolvedAppVersion ?? "0.0.0",
@@ -229,6 +240,11 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
           })
         : null;
 
+  const pickFolder = async () => {
+    if (!electron.dialog.showOpenDialog) throw new Error("The system folder picker is unavailable.");
+    const result = await electron.dialog.showOpenDialog({ title: desktopFolderDialogTitle, properties: ["openDirectory"] });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  };
   const vaultV2Enabled = options.vaultV2?.enabled === true;
   const host = new DesktopHost({
     config: options.config,
@@ -261,11 +277,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     trustedOrigins: [appOrigin],
     claimedHttpsCallbackUrl: options.claimedHttpsCallbackUrl,
     embeddedHost,
-    pickProjectDirectory: async () => {
-      if (!electron.dialog.showOpenDialog) throw new Error("The system folder picker is unavailable.");
-      const result = await electron.dialog.showOpenDialog({ title: "Choose a project folder", properties: ["openDirectory"] });
-      return result.canceled ? null : result.filePaths[0] ?? null;
-    },
+    pickProjectDirectory: pickFolder,
     confirmLocalHostAction: async (request) => {
       if (typeof electron.dialog.showMessageBox !== "function") {
         return false;
@@ -294,7 +306,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       pushHostStatusToRenderer?.(status);
       refreshDesktopApplicationMenu?.();
     },
-    getMainFrame: () => mainFrame,
+    getMainFrame: () => stockWindow?.mainFrame ?? null,
     getWindowChromeState: (): DesktopWindowChromeState =>
       createDesktopWindowChromeState({ platform: resolvedPlatform, isFullScreen: windowFullScreen }),
     openExternal: (url) => electron.shell.openExternal(url),
@@ -309,6 +321,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       if (view !== stockView) {
         stockView = view;
         stockBridge.clear();
+        downloads.clear();
         if (stockWindow) {
           try {
             const frame = stockWindow.mainFrame;
@@ -341,18 +354,63 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     send: (target, event) => target.send(DESKTOP_STOCK_EVENT, event),
   });
   const stopWatchingStockHost = embeddedHost?.addStatusListener?.(() => stockBridge.handleChange());
+  const downloads = new ShellDownloads(host.connection, host.config.apiUrl);
+  let shellGeneration = 0;
+  electron.ipcMain.handle(ATTACHMENT_DOWNLOAD_CHANNEL, async (event, ...args) => {
+    const window = downloadWindow;
+    assertShellIpcSender(event, window, host.trustedOrigins);
+    if (args.length !== 1) return false;
+    const context = host.accounts.pinContext();
+    if (!context) return false;
+    const generation = shellGeneration;
+    return downloads.save(window!, context, args[0], () => downloadWindow === window && shellGeneration === generation, async () => {
+      if (resolvedPlatform === "darwin") return true;
+      const response = await electron.dialog.showMessageBox?.({
+        type: "warning",
+        message: DOWNLOAD_WARNING,
+        buttons: ["Cancel", "Continue"],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      return response?.response === 1;
+    });
+  });
   for (const [method, channel] of Object.entries(DESKTOP_STOCK_CHANNELS)) {
     electron.ipcMain.handle(channel, (event, payload) =>
       stockBridge.invoke(method as keyof typeof DESKTOP_STOCK_CHANNELS, event, payload));
   }
 
   installSessionCspHeaders(electron.session, host.config, host.trustedOrigins, navOptions);
-  electron.session.on("will-download", (_event, item) => handleQuarantinedDownload(item));
+  electron.session.on("will-download", (event, item, source) => {
+    try {
+      assertShellIpcSender({ sender: source, senderFrame: stockWindow?.mainFrame }, stockWindow, host.trustedOrigins);
+      if (downloadWindow && downloads.accept(downloadWindow, item, downloadsDir)) return;
+    } catch {
+      // The window closed, navigated, or was never the download source.
+    }
+    event.preventDefault();
+  });
 
   for (const channel of Object.values(DESKTOP_IPC_CHANNELS) as DesktopIpcChannel[]) {
-    electron.ipcMain.handle(channel, (event, payload) =>
-      host.handleIpc(channel, event, payload, stockBridge.connectorAuthorization()));
+    electron.ipcMain.handle(channel, async (event, payload) => {
+      try {
+        assertShellIpcSender(event, stockWindow, host.trustedOrigins);
+      } catch (error) {
+        return { ok: false, error: sanitizeIpcError(error) };
+      }
+      return host.handleIpc(channel, event, payload, stockBridge.connectorAuthorization());
+    });
   }
+
+  registerStockDesktopBridge({
+    handle: (channel, handler) => electron.ipcMain.handle(channel, handler),
+    getShell: () => stockWindow,
+    origins: host.trustedOrigins,
+    dispatch: (channel, event, payload) => host.handleIpc(channel, event, payload, stockBridge.connectorAuthorization()),
+    getUpdateState: () => host.getUpdateState(),
+    revealWindow: () => revealWindow(),
+    pickFolder,
+  });
 
   const matchesAllowedDeepLink = (rawUrl: string): boolean => {
     try {
@@ -410,6 +468,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   return {
     host,
     stockBridge,
+    downloads,
     async start(): Promise<{ host: DesktopHost }> {
       if (vaultV2Enabled) {
         await host.initializeVaultV2();
@@ -428,17 +487,32 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         webPreferences: createHardenedWebPreferences(options.preloadPath),
       });
       stockWindow = win.webContents;
+      revealWindow = () => {
+        win.show?.();
+        win.focus();
+      };
+      downloadWindow = win.webContents;
       const onWindowEvent = win.webContents.on as ((event: string, listener: (...args: unknown[]) => void) => void) | undefined;
       onWindowEvent?.call(win.webContents, "did-start-navigation", (_event, details, inPlace, isMainFrame) => {
         const navigation = typeof details === "object" && details !== null ?
           details as { isMainFrame?: boolean; isSameDocument?: boolean } : null;
         if (navigation?.isMainFrame === true && navigation.isSameDocument !== true ||
-            isMainFrame === true && inPlace !== true) stockBridge.clear();
+            isMainFrame === true && inPlace !== true) {
+          stockBridge.clear();
+          shellGeneration += 1;
+          downloads.clear();
+          void host.previewPanel.teardownAll("shell_navigation");
+        }
       });
       onWindowEvent?.call(win.webContents, "destroyed", () => {
         stockWindow = null;
+        revealWindow = () => {};
+        downloadWindow = null;
+        shellGeneration += 1;
+        downloads.clear();
         stopWatchingStockHost?.();
         stockBridge.clear();
+        void host.previewPanel.teardownAll("shell_destroyed");
       });
       windowFullScreen = win.isFullScreen?.() === true;
       const syncTrafficLights = () => {
@@ -452,6 +526,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
           DESKTOP_EVENT_CHANNELS.WINDOW_CHROME_CHANGED,
           createDesktopWindowChromeState({ platform: resolvedPlatform, isFullScreen: windowFullScreen }),
         );
+        win.webContents.send(STOCK_FULLSCREEN_EVENT, windowFullScreen);
       };
       win.on?.("enter-full-screen", () => {
         windowFullScreen = true;
@@ -466,7 +541,6 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         syncTrafficLights();
       });
       let lastActiveLoginId = host.getAuthStateSnapshot().activeAccount?.loginId ?? null;
-      mainFrame = win.webContents.mainFrame;
       pushStateToRenderer = (data) => {
         win.webContents.send(DESKTOP_EVENT_CHANNELS.STATE_CHANGED, data);
         const nextLoginId =
@@ -484,6 +558,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       pushUpdateStateToRenderer = (state) => {
         if (!win.isDestroyed?.()) {
           win.webContents.send(DESKTOP_EVENT_CHANNELS.UPDATE_STATE_CHANGED, state);
+          win.webContents.send(STOCK_UPDATE_EVENT, stockUpdateState(state));
         }
       };
       requestUpdateCheckInRenderer = () => {

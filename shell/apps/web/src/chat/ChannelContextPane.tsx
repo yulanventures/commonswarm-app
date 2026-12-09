@@ -68,7 +68,7 @@ import {
   type WaitingAssignmentProps,
   type WaitingViewProps,
 } from "../waiting/WaitingView.tsx";
-import { resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "./attachment-media.ts";
+import { startDesktopAttachmentDownload, resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "./attachment-media.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
 import { Markdown } from "./Markdown.tsx";
 
@@ -141,6 +141,7 @@ export interface ChannelContextPaneProps {
 
 interface PreviewState {
   readonly fileId: string;
+  readonly versionN: number | null;
   readonly name: string;
   readonly url: string;
   readonly media: AttachmentMediaResult;
@@ -382,6 +383,13 @@ export function ChannelContextPane({
     setFilesError(null);
     setDownloadingIds((prev) => new Set(prev).add(file.fileId));
     try {
+      const desktop = startDesktopAttachmentDownload({
+        fileId: file.fileId, versionN: file.currentVersion, filename: file.name,
+      });
+      if (desktop) {
+        await desktop;
+        return;
+      }
       const media = await onLoadFileBlob({
         fileId: file.fileId,
         versionN: file.currentVersion ?? null,
@@ -418,7 +426,7 @@ export function ChannelContextPane({
       }
       if (previewRevokeRef.current) previewRevokeRef.current();
       previewRevokeRef.current = resolved.revoke;
-      setPreview({ fileId: file.fileId, name: file.name, url: resolved.src, media });
+      setPreview({ fileId: file.fileId, versionN: file.currentVersion ?? null, name: file.name, url: resolved.src, media });
     } catch (error) {
       setFilesError(fileActionErrorMessage(error, "preview"));
     }
@@ -1313,7 +1321,13 @@ export function ChannelContextPane({
               id: preview.fileId,
               name: preview.name,
               src: preview.url,
-              onDownload: () => triggerAttachmentDownload(preview.media, preview.name),
+              onDownload: () => {
+                const desktop = startDesktopAttachmentDownload({
+                  fileId: preview.fileId, versionN: preview.versionN, filename: preview.name,
+                });
+                if (desktop) void desktop.catch(() => {});
+                else triggerAttachmentDownload(preview.media, preview.name);
+              },
             },
           ]}
           initialIndex={0}

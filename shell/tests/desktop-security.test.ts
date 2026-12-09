@@ -627,31 +627,18 @@ test("Milestone A2 claimed HTTPS / custom scheme callback priority, negative OAu
   assert.match(injectedHeaders["Content-Security-Policy"]?.[0] ?? "", /frame-ancestors 'none'/);
   assert.equal(injectedHeaders["X-Frame-Options"]?.[0], "DENY");
 
-  // Quarantined download: one synchronous call inside `will-download`, so Electron's own save
-  // dialog is the only one. It carries the title and FILE_CONTENT_WARNING and no `defaultPath`,
-  // and the handler never sets a path or cancels by itself.
   const saveDialogCalls: Array<Record<string, unknown>> = [];
-  const otherCalls: string[] = [];
   const downloadItem = {
-    setSaveDialogOptions: (options: Record<string, unknown>) => {
-      saveDialogCalls.push(options);
-    },
-    setSavePath: () => {
-      otherCalls.push("setSavePath");
-    },
-    cancel: () => {
-      otherCalls.push("cancel");
-    },
+    getFilename: () => "report.pdf",
+    getURLChain: () => [],
+    setSaveDialogOptions: (options: Record<string, unknown>) => saveDialogCalls.push(options),
   };
-  const handled: unknown = handleQuarantinedDownload(downloadItem);
-  assert.equal(handled, undefined, "the handler returns nothing, not a promise");
-  assert.equal(saveDialogCalls.length, 1, "the options are set before the handler returns");
-  assert.deepEqual(saveDialogCalls[0], { title: "Save downloaded file", message: FILE_CONTENT_WARNING });
-  assert.deepEqual(Object.keys(saveDialogCalls[0]!).sort(), ["message", "title"]);
-  assert.equal("defaultPath" in saveDialogCalls[0]!, false);
-  await Promise.resolve();
-  assert.equal(saveDialogCalls.length, 1);
-  assert.deepEqual(otherCalls, []);
+  handleQuarantinedDownload(downloadItem, "/Downloads", "../path/report.pdf");
+  assert.deepEqual(saveDialogCalls, [{
+    title: "Save downloaded file",
+    message: FILE_CONTENT_WARNING,
+    defaultPath: "/Downloads/report.pdf",
+  }]);
 
   // 3. Packaging manifest + trademark hygiene
   const builderCfg = JSON.parse(readFileSync(join(SHELL_ROOT, "apps/desktop/electron-builder.json"), "utf8")) as Record<string, unknown>;

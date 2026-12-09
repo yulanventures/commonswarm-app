@@ -15,6 +15,7 @@ import { lstat, readdir, readFile } from "node:fs/promises";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, extname, join, posix as posixPath, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { desktopSourceViolations, isDeniedDesktopImport } from "../../../scripts/desktop-source-security.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DESKTOP_PACKAGE_JSON = resolve(SCRIPT_DIR, "../package.json");
@@ -157,9 +158,14 @@ export function auditDesktopRuntimeFiles(allFilePaths, runtimeJsContents, option
     const filePath = rawPath.replaceAll("\\", "/");
     if (!isAuditedDesktopRuntimeJsPath(filePath)) continue;
     auditedJsFiles += 1;
+    for (const problem of desktopSourceViolations(sourceText)) violations.push(`desktop_source:${filePath}:${problem}`);
 
     const specifiers = extractStaticModuleSpecifiers(filePath, sourceText);
     for (const spec of specifiers) {
+      if (isDeniedDesktopImport(spec)) {
+        violations.push(`forbidden_runtime_import:${filePath}`);
+        continue;
+      }
       if (spec.startsWith("./") || spec.startsWith("../")) {
         const res = relativeTargetExists(filePath, spec, allFilePaths);
         if (res.escaped) {

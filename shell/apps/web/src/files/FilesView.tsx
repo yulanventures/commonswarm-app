@@ -35,7 +35,7 @@ import {
   type WorkspaceFileScopeFilter,
   type WorkspaceFileUploadResult,
 } from "../../../../packages/runtime/src/index.ts";
-import { resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "../chat/attachment-media.ts";
+import { startDesktopAttachmentDownload, resolveAttachmentPreviewSrc, triggerAttachmentDownload } from "../chat/attachment-media.ts";
 import { ImageLightbox } from "../chat/ImageLightbox.tsx";
 import { ScopeBadge } from "../components/ScopeBadge.tsx";
 import { Button, Input } from "../kit/index.ts";
@@ -96,6 +96,7 @@ function fileIconFor(file: WorkspaceFileRecord) {
 
 interface PreviewState {
   readonly fileId: string;
+  readonly versionN: number | null;
   readonly name: string;
   readonly url: string;
   readonly media: AttachmentMediaResult;
@@ -325,6 +326,13 @@ export function FilesView({
     setRowError(file.fileId, null);
     setDownloadingIds((current) => new Set(current).add(file.fileId));
     try {
+      const desktop = startDesktopAttachmentDownload({
+        fileId: file.fileId, versionN: file.currentVersion, filename: file.name,
+      });
+      if (desktop) {
+        await desktop;
+        return;
+      }
       const media = await onLoadFileBlob({
         fileId: file.fileId,
         versionN: file.currentVersion ?? null,
@@ -380,7 +388,7 @@ export function FilesView({
         previewRevokeRef.current();
       }
       previewRevokeRef.current = resolved.revoke;
-      setPreview({ fileId: file.fileId, name: file.name, url: resolved.src, media });
+      setPreview({ fileId: file.fileId, versionN: file.currentVersion ?? null, name: file.name, url: resolved.src, media });
     } catch (error) {
       if (controller.signal.aborted || reqId !== previewReqIdRef.current) return;
       const name = error instanceof Error ? error.name : "";
@@ -796,7 +804,13 @@ export function FilesView({
               id: preview.fileId,
               name: preview.name,
               src: preview.url,
-              onDownload: () => triggerAttachmentDownload(preview.media, preview.name),
+              onDownload: () => {
+                const desktop = startDesktopAttachmentDownload({
+                  fileId: preview.fileId, versionN: preview.versionN, filename: preview.name,
+                });
+                if (desktop) void desktop.catch(() => {});
+                else triggerAttachmentDownload(preview.media, preview.name);
+              },
             },
           ]}
           initialIndex={0}

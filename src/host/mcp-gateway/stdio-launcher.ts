@@ -13,6 +13,7 @@
  *   `linux-bwrap` via `/usr/bin/bwrap`), filesystem/network limits, and process lifetime.
  *   Refuses launch (`sandbox_unavailable`) if the declared sandbox cannot be enforced.
  */
+import { ENGINE_ENV_PREFIX } from "../parity-env.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, chmodSync, constants, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
@@ -27,8 +28,8 @@ import {
 
 /** Mirrors `deploy/host-engine/engine-pin.json` runtimeContract forbidden env rules + dynamic linker/shell guards. */
 export const STDIO_FORBIDDEN_ENV_EXACT: readonly string[] = Object.freeze([
-  "T3CODE_RELAY_URL",
-  "T3CODE_LAN",
+  `${ENGINE_ENV_PREFIX}RELAY_URL`,
+  `${ENGINE_ENV_PREFIX}LAN`,
   "CLAUDE_CODE_OAUTH_TOKEN",
   "GOG_KEYRING_PASSWORD",
   "NODE_OPTIONS",
@@ -50,7 +51,7 @@ export const STDIO_FORBIDDEN_ENV_EXACT: readonly string[] = Object.freeze([
 
 export const STDIO_FORBIDDEN_ENV_PREFIXES: readonly string[] = Object.freeze([
   "CLERK_",
-  "T3CODE_RELAY_",
+  `${ENGINE_ENV_PREFIX}RELAY_`,
   "CLAUDE_CODE_",
   "T3_ACP_MCP_",
   "HERMES_T3_",

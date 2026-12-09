@@ -1,3 +1,4 @@
+import { isDeniedDesktopDestination } from "../../../scripts/desktop-destinations.mjs";
 /**
  * Hardened Preview Panel manager for CommonSwarm Desktop (Slice 4d).
  *
@@ -146,6 +147,7 @@ export interface PreviewGuestWebContentsLike {
   readonly session?: PreviewGuestSessionLike;
   loadURL(url: string): Promise<void> | void;
   reload?(): void;
+  close?(): void;
   destroy?(): void;
   isDestroyed?(): boolean;
   on(event: "will-navigate", listener: (event: { preventDefault(): void }, url: string) => void): void;
@@ -368,6 +370,9 @@ export function validatePreviewTargetUrl(rawUrl: string): ValidatedPreviewTarget
     throw new PreviewSecurityError("blocked_credentials", "Preview URL must not contain embedded credentials.");
   }
 
+  if (isDeniedDesktopDestination(parsed)) {
+    throw new PreviewSecurityError("blocked_host", "This destination is unavailable in Desktop previews.");
+  }
   const rawHost = extractRawAuthorityHost(trimmed);
   const hostLower = parsed.hostname.toLowerCase();
   if (!hostLower || !rawHost) {
@@ -523,48 +528,20 @@ export function createPreviewGuestWebPreferences(input: {
  * guest partition. Enforces explicit `default-src`, `connect-src`, `frame-src 'none'`,
  * `child-src 'none'`, `object-src 'none'`, and `frame-ancestors 'none'`.
  */
-export function buildPreviewGuestCsp(
-  pinnedTarget: PreviewTargetClass | Pick<ValidatedPreviewTarget, "targetClass" | "origin">,
-): string {
-  const targetClass = typeof pinnedTarget === "string" ? pinnedTarget : pinnedTarget.targetClass;
-  if (targetClass === "public_https") {
-    return [
-      "default-src https:",
-      "script-src https: 'unsafe-inline'",
-      "style-src https: 'unsafe-inline'",
-      "img-src https: data: blob:",
-      "font-src https: data:",
-      "connect-src https:",
-      "media-src https: blob:",
-      "frame-src 'none'",
-      "child-src 'none'",
-      "worker-src 'self' blob:",
-      "object-src 'none'",
-      "base-uri 'self'",
-      "frame-ancestors 'none'",
-      "upgrade-insecure-requests",
-    ].join("; ");
-  }
-  const origin = typeof pinnedTarget === "string" ? "'self'" : pinnedTarget.origin;
-  const wsOrigin =
-    origin.startsWith("https://")
-      ? `wss://${origin.slice("https://".length)}`
-      : origin.startsWith("http://")
-        ? `ws://${origin.slice("http://".length)}`
-        : "'none'";
+export function buildPreviewGuestCsp(): string {
   return [
-    `default-src ${origin}`,
-    `script-src ${origin} 'unsafe-inline' 'unsafe-eval'`,
-    `style-src ${origin} 'unsafe-inline'`,
-    `img-src ${origin} data: blob:`,
-    `font-src ${origin} data:`,
-    `connect-src ${origin} ${wsOrigin}`,
-    `media-src ${origin} blob:`,
+    "default-src 'none'",
+    "script-src 'none'",
+    "sandbox",
+    "style-src 'unsafe-inline'",
+    "img-src data: blob:",
+    "media-src data: blob:",
+    "connect-src 'none'",
     "frame-src 'none'",
-    "child-src 'none'",
-    `worker-src ${origin} blob:`,
+    "worker-src 'none'",
     "object-src 'none'",
-    "base-uri 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
     "frame-ancestors 'none'",
   ].join("; ");
 }
@@ -837,7 +814,8 @@ export async function fetchPinnedPreviewResource(
       const responseHeaders = new Headers();
       for (const [key, value] of Object.entries(upstream.headers)) {
         const lower = key.toLowerCase();
-        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+        if (HOP_BY_HOP_HEADERS.has(lower) ||
+            ["set-cookie", "link", "refresh", "report-to", "reporting-endpoints", "nel", "alt-svc"].includes(lower)) continue;
         if (Array.isArray(value)) {
           for (const item of value) responseHeaders.append(key, item);
         } else if (typeof value === "string") {
@@ -846,7 +824,9 @@ export async function fetchPinnedPreviewResource(
       }
       responseHeaders.set("x-content-type-options", "nosniff");
       responseHeaders.set("referrer-policy", "no-referrer");
-      responseHeaders.append("content-security-policy", buildPreviewGuestCsp(pinnedTarget));
+      responseHeaders.set("x-dns-prefetch-control", "off");
+      responseHeaders.set("cache-control", "no-store");
+      responseHeaders.append("content-security-policy", buildPreviewGuestCsp());
 
       return new Response(new Uint8Array(upstream.body), {
         status: upstream.status,
@@ -894,57 +874,32 @@ export function installPreviewGuestGuards(
 ): void {
   webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 
-  const enforceNavigation = (event: { preventDefault(): void }, url: string) => {
-    if (!isAllowedPreviewGuestNavigation(url, getPinnedTarget())) {
-      event.preventDefault();
-    }
-  };
-  webContents.on("will-navigate", enforceNavigation);
-  webContents.on("will-redirect", enforceNavigation);
+  webContents.on("will-navigate", (event) => event.preventDefault());
+  webContents.on("will-redirect", (event) => event.preventDefault());
 
   const guestSession = webContents.session;
   if (guestSession) {
-    // 1. Connection-time enforcement for ALL http:/https: main-frame, subresource, and redirect requests.
+    // Only the native controller can load a document through the pinned transport.
     if (guestSession.protocol && typeof guestSession.protocol.handle === "function") {
       const handleScheme = (request: PreviewProtocolRequestLike) =>
-        fetchPinnedPreviewResource(request, getPinnedTarget, {
-          dnsResolver: options.dnsResolver,
-          transport: options.transport,
-        });
+        (request.method === undefined || request.method === "GET") && isAllowedPreviewGuestNavigation(request.url, getPinnedTarget())
+          ? fetchPinnedPreviewResource(request, getPinnedTarget, {
+            dnsResolver: options.dnsResolver,
+            transport: options.transport,
+          })
+          : Promise.resolve(new Response(null, { status: 403 }));
       guestSession.protocol.handle("https", handleScheme);
       guestSession.protocol.handle("http", handleScheme);
     }
 
-    // 2. Block disallowed ws:/wss:, file:, data: navigations, and non-granted http:/https: before sockets open.
     guestSession.webRequest?.onBeforeRequest?.((details, callback) => {
       const target = getPinnedTarget();
-      const raw = details.url;
-      let scheme = "";
-      try {
-        scheme = new URL(raw).protocol;
-      } catch {
-        callback({ cancel: true });
-        return;
-      }
-      if (scheme === "http:" || scheme === "https:") {
-        callback({ cancel: !isAllowedPreviewRequestForTab(raw, target) });
-        return;
-      }
-      if (scheme === "ws:" || scheme === "wss:") {
-        callback({ cancel: !isAllowedPreviewWebSocketForTab(raw, target) });
-        return;
-      }
-      if (scheme === "data:" || scheme === "blob:") {
-        // Allow data:/blob: for subresource media/images only; block top-level or subframe navigations.
-        const rt = (details.resourceType ?? "").toLowerCase();
-        callback({ cancel: rt === "mainframe" || rt === "subframe" || rt === "object" });
-        return;
-      }
-      if (raw === "about:blank") {
-        callback({ cancel: false });
-        return;
-      }
-      callback({ cancel: true });
+      const resourceType = details.resourceType?.toLowerCase();
+      const documentRequest = resourceType === "mainframe" &&
+        isAllowedPreviewGuestNavigation(details.url, target);
+      const embeddedMedia = /^(?:data|blob):/.test(details.url) &&
+        (resourceType === "image" || resourceType === "media");
+      callback({ cancel: !documentRequest && !embeddedMedia });
     });
 
     // 3. Deny all OS/browser permissions and downloads in preview guest partition.
@@ -959,11 +914,10 @@ export function installPreviewGuestGuards(
     // 4. Inject strict CSP + nosniff + no-referrer onto every response header set.
     guestSession.webRequest?.onHeadersReceived((details, callback) => {
       const headers = { ...(details.responseHeaders ?? {}) };
-      const target = getPinnedTarget();
       headers["X-Content-Type-Options"] = ["nosniff"];
       headers["Referrer-Policy"] = ["no-referrer"];
       const existingCspKey = Object.keys(headers).find((k) => k.toLowerCase() === "content-security-policy");
-      const guardCsp = buildPreviewGuestCsp(target);
+      const guardCsp = buildPreviewGuestCsp();
       if (existingCspKey) {
         headers[existingCspKey] = [...(headers[existingCspKey] ?? []), guardCsp];
       } else {
@@ -1060,6 +1014,8 @@ export class DesktopPreviewManager {
     return this.tabs.get(tabId)?.webPreferences ?? null;
   }
 
+  private generation = 0;
+
   async openTab(input: {
     readonly scope: PreviewTabScope;
     readonly threadId: string;
@@ -1067,10 +1023,14 @@ export class DesktopPreviewManager {
     readonly title?: string;
     readonly bounds?: PreviewBounds | null;
   }): Promise<PreviewTabSummary> {
+    const generation = this.generation;
+    const target = await verifyPreviewTargetWithDns(input.url, this.dnsResolver);
+    if (generation !== this.generation) {
+      throw new PreviewSecurityError("scope_mismatch", "The preview scope changed while opening the tab.");
+    }
     if (this.tabs.size >= MAX_PREVIEW_TABS) {
       throw new PreviewSecurityError("tab_limit", `Maximum of ${MAX_PREVIEW_TABS} preview tabs reached.`);
     }
-    const target = await verifyPreviewTargetWithDns(input.url, this.dnsResolver);
     const tabId = `prev_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const webPreferences = createPreviewGuestWebPreferences({ scope: input.scope, tabId });
     const bounds = normalizeBounds(input.bounds);
@@ -1089,8 +1049,23 @@ export class DesktopPreviewManager {
       guestView: null,
     };
 
+    this.tabs.set(tabId, tab);
+    try {
+      await this.loadTab(tab);
+      if (this.tabs.get(tabId) !== tab) {
+        throw new PreviewSecurityError("scope_mismatch", "The preview scope changed while loading the tab.");
+      }
+      return this.toSummary(tab);
+    } catch (error) {
+      if (this.tabs.get(tabId) === tab) await this.destroyInternalTab(tab);
+      throw error;
+    }
+  }
+
+  private async loadTab(tab: InternalPreviewTab): Promise<void> {
+    const { tabId, target, threadId, webPreferences, bounds } = tab;
     if (this.createGuestView) {
-      const guestView = this.createGuestView({ tabId, threadId: input.threadId, webPreferences });
+      const guestView = this.createGuestView({ tabId, threadId, webPreferences });
       if (guestView) {
         (tab as { guestView: PreviewGuestViewLike | null }).guestView = guestView;
         installPreviewGuestGuards(guestView.webContents, () => tab.target, {
@@ -1118,9 +1093,6 @@ export class DesktopPreviewManager {
     } else {
       tab.status = "ready";
     }
-
-    this.tabs.set(tabId, tab);
-    return this.toSummary(tab);
   }
 
   async navigateTab(input: {
@@ -1136,6 +1108,9 @@ export class DesktopPreviewManager {
       throw new PreviewSecurityError("scope_mismatch", "Preview tab does not belong to the active workspace/account.");
     }
     const target = await verifyPreviewTargetWithDns(input.url, this.dnsResolver);
+    if (this.tabs.get(input.tabId) !== tab) {
+      throw new PreviewSecurityError("scope_mismatch", "The preview scope changed while navigating the tab.");
+    }
     tab.target = target;
     tab.title = target.hostname.slice(0, 160);
     tab.status = "loading";
@@ -1184,6 +1159,16 @@ export class DesktopPreviewManager {
     this.tabs.delete(tab.tabId);
     const guestSession = tab.guestView?.webContents.session;
     try {
+      tab.guestView?.destroy?.();
+      const contents = tab.guestView?.webContents;
+      if (contents && !contents.isDestroyed?.()) {
+        if (contents.close) contents.close();
+        else contents.destroy?.();
+      }
+    } catch {
+      // Ignore already-destroyed views.
+    }
+    try {
       guestSession?.protocol?.unhandle?.("https");
       guestSession?.protocol?.unhandle?.("http");
     } catch {
@@ -1197,14 +1182,7 @@ export class DesktopPreviewManager {
     } catch {
       // Best-effort partition cleanup.
     }
-    try {
-      tab.guestView?.destroy?.();
-      if (!tab.guestView?.webContents.isDestroyed?.()) {
-        tab.guestView?.webContents.destroy?.();
-      }
-    } catch {
-      // Ignore already-destroyed views.
-    }
+
   }
 
   async closeTab(input: { readonly scope: PreviewTabScope; readonly tabId: string }): Promise<boolean> {
@@ -1219,17 +1197,15 @@ export class DesktopPreviewManager {
 
   async teardownThread(threadId: string, _reason = "thread_closed"): Promise<number> {
     const victims = [...this.tabs.values()].filter((t) => t.threadId === threadId);
-    for (const victim of victims) {
-      await this.destroyInternalTab(victim);
-    }
+    this.generation += 1;
+    await Promise.all(victims.map((victim) => this.destroyInternalTab(victim)));
     return victims.length;
   }
 
   async teardownAll(_reason = "context_changed"): Promise<number> {
+    this.generation += 1;
     const victims = [...this.tabs.values()];
-    for (const victim of victims) {
-      await this.destroyInternalTab(victim);
-    }
+    await Promise.all(victims.map((victim) => this.destroyInternalTab(victim)));
     return victims.length;
   }
 }

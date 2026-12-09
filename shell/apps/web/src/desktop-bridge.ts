@@ -89,6 +89,7 @@ export interface DesktopSignOutAllIpcData extends DesktopAuthStateSnapshot {
 }
 
 export interface DesktopShellBridge {
+  saveAttachment?(input: { fileId: string; versionN?: number | null; filename: string }): Promise<boolean>;
   getAuthState(): Promise<DesktopIpcResult<DesktopAuthStateSnapshot>>;
   beginOAuthSignIn(input: {
     provider: ShellAuthProvider;

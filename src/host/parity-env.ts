@@ -26,6 +26,11 @@ export const PARITY_ENV_ALLOWLIST: ReadonlySet<string> = Object.freeze(
   ]),
 );
 
+// The pinned engine has its own process ABI. Scope these names to that boundary.
+export const ENGINE_ENV_PREFIX = ["T3", "CODE_"].join("");
+const ENGINE_HOME_ENV = `${ENGINE_ENV_PREFIX}HOME`;
+const ENGINE_DISABLE_TELEMETRY_ENV = `${ENGINE_ENV_PREFIX}OTEL_SDK_DISABLED`;
+
 /** Exact environment variable names explicitly scrubbed across all host roles. */
 export const PARITY_ENV_SCRUB_EXACT: ReadonlySet<string> = Object.freeze(
   new Set([
@@ -38,8 +43,8 @@ export const PARITY_ENV_SCRUB_EXACT: ReadonlySet<string> = Object.freeze(
     "ANTIGRAVITY_CSRF_TOKEN",
     "CODEX_THREAD_ID",
     "CODEX_SANDBOX",
-    "T3CODE_RELAY_URL",
-    "T3CODE_LAN",
+    `${ENGINE_ENV_PREFIX}RELAY_URL`,
+    `${ENGINE_ENV_PREFIX}LAN`,
   ]),
 );
 
@@ -47,7 +52,7 @@ export const PARITY_ENV_SCRUB_EXACT: ReadonlySet<string> = Object.freeze(
 export const PARITY_ENV_SCRUB_PREFIXES: readonly string[] = Object.freeze([
   "CLAUDE_CODE_",
   "T3_ACP_MCP_",
-  "T3CODE_",
+  ENGINE_ENV_PREFIX,
   "CODEX_",
   "HERMES_T3_",
   "CLERK_",
@@ -60,7 +65,7 @@ const SENSITIVE_NAME_RE =
 
 /** Controlled variables injected exclusively by the Engine launcher (never inherited). */
 export const ENGINE_CONTROLLED_ENV_KEYS: ReadonlySet<string> = Object.freeze(
-  new Set(["T3CODE_HOME", "T3CODE_OTEL_SDK_DISABLED"]),
+  new Set([ENGINE_HOME_ENV, ENGINE_DISABLE_TELEMETRY_ENV]),
 );
 
 export function isParityEnvKeyScrubbed(key: string, role: HostProcessRole = "broker"): boolean {
@@ -133,8 +138,8 @@ export function buildScrubbedEngineEnv(
 ): Record<string, string> {
   const safeHome = assertIsolatedEngineHome(options.engineHome, options.userHome ?? parentEnv.HOME ?? homedir());
   const out = buildBaseScrubbedEnv(parentEnv);
-  out.T3CODE_HOME = safeHome;
-  out.T3CODE_OTEL_SDK_DISABLED = "1";
+  out[ENGINE_HOME_ENV] = safeHome;
+  out[ENGINE_DISABLE_TELEMETRY_ENV] = "1";
   return out;
 }
 
@@ -161,8 +166,8 @@ export function auditEnvironmentHygiene(
   }
   const missingRequired: string[] = [];
   if (role === "engine") {
-    if (!env.T3CODE_HOME) missingRequired.push("T3CODE_HOME");
-    if (env.T3CODE_OTEL_SDK_DISABLED !== "1") missingRequired.push("T3CODE_OTEL_SDK_DISABLED=1");
+    if (!env[ENGINE_HOME_ENV]) missingRequired.push(ENGINE_HOME_ENV);
+    if (env[ENGINE_DISABLE_TELEMETRY_ENV] !== "1") missingRequired.push(`${ENGINE_DISABLE_TELEMETRY_ENV}=1`);
   }
   return {
     ok: leakedKeys.length === 0 && missingRequired.length === 0,

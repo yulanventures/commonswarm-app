@@ -1354,6 +1354,12 @@ test("main.ts + DesktopHost IPC: APP_GET_UPDATE_STATE, APP_DOWNLOAD_UPDATE, APP_
     },
   });
 
+  const shellContents = {
+    mainFrame,
+    on: () => {},
+    setWindowOpenHandler: () => {},
+    send: (channel: string, data: unknown) => sentEvents.push({ channel, data }),
+  };
   const electronRuntime: ElectronAppRuntimeLike = {
     app: {
       getName: () => "CommonSwarm",
@@ -1386,14 +1392,7 @@ test("main.ts + DesktopHost IPC: APP_GET_UPDATE_STATE, APP_DOWNLOAD_UPDATE, APP_
       on: () => {},
     },
     createBrowserWindow: () => ({
-      webContents: {
-        mainFrame,
-        on: () => {},
-        setWindowOpenHandler: () => {},
-        send: (channel, data) => {
-          sentEvents.push({ channel, data });
-        },
-      },
+      webContents: shellContents,
       loadURL: async () => {},
       focus: () => {},
     }),
@@ -1423,7 +1422,7 @@ test("main.ts + DesktopHost IPC: APP_GET_UPDATE_STATE, APP_DOWNLOAD_UPDATE, APP_
   const invoke = async (channel: string, payload?: unknown) => {
     const fn = handlers.get(channel);
     assert.ok(fn, `missing handler for ${channel}`);
-    return (await fn({ senderFrame: mainFrame }, payload)) as { ok: boolean; data?: any; error?: { code: string } };
+    return (await fn({ sender: shellContents, senderFrame: mainFrame }, payload)) as { ok: boolean; data?: any; error?: { code: string } };
   };
 
   // Strict IPC payload validation rejects unknown fields and bad expectedVersion

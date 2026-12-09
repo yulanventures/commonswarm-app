@@ -1,3 +1,8 @@
+import { createStockDesktopApi } from "./upstream-shims/stock-preload.ts";
+import { desktopAuthConfiguration } from "./upstream-shims/app/DesktopClerk.ts";
+import { desktopBranding } from "./upstream-shims/app/DesktopAppIdentity.ts";
+import { customFrontendEnabled } from "./upstream-shims/app/DesktopCustomFrontend.ts";
+import { ATTACHMENT_DOWNLOAD_CHANNEL, type DesktopAttachmentRequest } from "./upstream-shims/download-channels.ts";
 import { DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "./constants.ts";
 import type { ProviderUsageBridge, ProjectProviderBridge, ProjectProviderEvent, ProjectProviderResult } from "../../../packages/contracts/src/project-providers.ts";
 /**
@@ -53,17 +58,19 @@ import type { DesktopPermissionsSnapshot, MacOsPermissionKind } from "./macos-pe
 import type { DesktopWindowChromeState } from "./window-chrome.ts";
 
 export interface ElectronPreloadBindings {
+  webFrame?: { getZoomFactor(): number };
   contextBridge: {
     exposeInMainWorld(apiKey: string, api: unknown): void;
   };
   ipcRenderer: {
-    invoke(channel: string, payload?: unknown): Promise<unknown>;
+    invoke(channel: string, ...args: unknown[]): Promise<unknown>;
     on(channel: string, listener: (_event: unknown, data: unknown) => void): void;
     removeListener(channel: string, listener: (_event: unknown, data: unknown) => void): void;
   };
 }
 
 export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, ProviderUsageBridge {
+  saveAttachment(input: DesktopAttachmentRequest): Promise<boolean>;
   getAuthState(): Promise<DesktopIpcResult<DesktopAuthStateSnapshot>>;
   beginOAuthSignIn(input: {
     provider: ShellAuthProvider;
@@ -624,6 +631,10 @@ export function createStockPreloadApi(ipc: ElectronPreloadBindings["ipcRenderer"
 
 export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ipcRenderer"]): CommonSwarmDesktopBridge {
   const api: CommonSwarmDesktopBridge = {
+    saveAttachment: (input) => {
+      if (!globalThis.navigator?.userActivation?.isActive) return Promise.resolve(false);
+      return ipcRenderer.invoke(ATTACHMENT_DOWNLOAD_CHANNEL, input) as Promise<boolean>;
+    },
     getAuthState: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.AUTH_GET_STATE) as Promise<DesktopIpcResult<DesktopAuthStateSnapshot>>,
     beginOAuthSignIn: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.AUTH_BEGIN_OAUTH, input) as Promise<DesktopIpcResult<{ started: boolean; callbackMode: string }>>,
@@ -893,4 +904,12 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
 export function exposeDesktopPreloadBridge(electron: ElectronPreloadBindings): void {
   electron.contextBridge.exposeInMainWorld("commonswarmDesktop", createDesktopPreloadApi(electron.ipcRenderer));
   electron.contextBridge.exposeInMainWorld("commonswarmStock", createStockPreloadApi(electron.ipcRenderer));
+  electron.contextBridge.exposeInMainWorld("desktopBridge", createStockDesktopApi(electron.ipcRenderer, {
+    ...desktopAuthConfiguration,
+    branding: desktopBranding,
+    customFrontendEnabled,
+    platform: process.platform,
+    languages: globalThis.navigator?.languages ?? [],
+    getZoomFactor: () => electron.webFrame?.getZoomFactor() ?? 1,
+  }));
 }

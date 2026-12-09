@@ -319,6 +319,10 @@ function normalizeDownloadStorageInput(input) {
 
 function buildBridge(ipcRenderer) {
   return Object.freeze({
+    saveAttachment: (input) => {
+      if (!globalThis.navigator?.userActivation?.isActive) return Promise.resolve(false);
+      return ipcRenderer.invoke("commonswarm:download:save", input);
+    },
     getAuthState: () => ipcRenderer.invoke(CHANNELS.AUTH_GET_STATE),
     beginOAuthSignIn: (input) => ipcRenderer.invoke(CHANNELS.AUTH_BEGIN_OAUTH, input),
     completeManualOAuthCallback: (input) => ipcRenderer.invoke(CHANNELS.AUTH_COMPLETE_MANUAL_CALLBACK, input),
@@ -476,9 +480,21 @@ function buildStockBridge(ipc) {
 }
 
 if (typeof process !== "undefined" && process.versions && process.versions.electron) {
-  const { contextBridge, ipcRenderer } = require("electron");
+  const { contextBridge, ipcRenderer, webFrame } = require("electron");
+  const { createStockDesktopApi } = require("./upstream-shims/stock-preload.ts");
+  const { desktopAuthConfiguration } = require("./upstream-shims/app/DesktopClerk.ts");
+  const { desktopBranding } = require("./upstream-shims/app/DesktopAppIdentity.ts");
+  const { customFrontendEnabled } = require("./upstream-shims/app/DesktopCustomFrontend.ts");
   contextBridge.exposeInMainWorld("commonswarmDesktop", buildBridge(ipcRenderer));
   contextBridge.exposeInMainWorld("commonswarmStock", buildStockBridge(ipcRenderer));
+  contextBridge.exposeInMainWorld("desktopBridge", createStockDesktopApi(ipcRenderer, {
+    ...desktopAuthConfiguration,
+    branding: desktopBranding,
+    customFrontendEnabled,
+    platform: process.platform,
+    languages: globalThis.navigator?.languages ?? [],
+    getZoomFactor: () => webFrame.getZoomFactor(),
+  }));
 }
 
 module.exports = {

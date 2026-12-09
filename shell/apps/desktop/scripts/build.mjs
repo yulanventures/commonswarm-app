@@ -1,8 +1,8 @@
 /**
  * Reproducible desktop main-process build script for `shell/apps/desktop`.
  *
- * Compiles `src/*.ts` via `tsc -p tsconfig.build.json` into `dist/`, copies the sandboxed
- * CommonJS preload entrypoint to `dist/preload-entry.cjs`, and emits `dist/electron-entry.js`
+ * Typechecks the Desktop source, bundles the overlay and sandboxed preload into `dist/`,
+ * and emits `dist/electron-entry.js`
  * matching `package.json`'s `"main"` field with zero sourcemaps.
  *
  * In a real packaged Electron runtime (`process.versions.electron` truthy), `dist/electron-entry.js`
@@ -10,10 +10,12 @@
  * `launchElectronDesktop()` without relying on `process.argv[1]` (which is absent in packaged apps).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeniedDesktopDestination } from "../../../scripts/desktop-destinations.mjs";
+import { attributionStrings } from "../../../scripts/check-built-output.mjs";
+import { checkBuiltOutputHygiene } from "../../../scripts/check-trademark-hygiene.mjs";
 import { auditDesktopDistDirectory } from "./runtime-imports.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -76,22 +78,6 @@ if (isElectronRuntime) {
 }
 `;
 
-function resolveEsbuildBin(desktopRoot) {
-  const candidates = [
-    resolve(desktopRoot, "node_modules/.bin/esbuild"),
-    resolve(desktopRoot, "../../node_modules/.bin/esbuild"),
-    resolve(desktopRoot, "../../../node_modules/.bin/esbuild"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  throw new Error(
-    "Could not locate esbuild binary to bundle dist/embedded-host-worker.js. Run `npm ci` at the repository root.",
-  );
-}
-
 const JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 function parseValidatedHttpsOrigin(label, raw) {
@@ -112,6 +98,9 @@ function parseValidatedHttpsOrigin(label, raw) {
   }
   if (parsed.pathname !== "/") {
     throw new Error(`${label} must be a bare origin without a path when bundled into CommonSwarm Desktop.`);
+  }
+  if (isDeniedDesktopDestination(parsed)) {
+    throw new Error(`${label} points to an unavailable Desktop service.`);
   }
   return parsed.origin;
 }
@@ -180,7 +169,7 @@ export async function buildDesktopMain(options = {}) {
   const tscBin = resolve(desktopRoot, "node_modules/.bin/tsc");
   execFileSync(tscBin, ["-p", join(desktopRoot, "tsconfig.build.json"), "--noEmit"], {
     cwd: desktopRoot,
-    stdio: "pipe",
+    stdio: ["ignore", "inherit", "inherit"],
     ...(options.env ? { env: options.env } : {}),
   });
 
@@ -190,58 +179,12 @@ export async function buildDesktopMain(options = {}) {
     : "desktop-unknown";
 
   const repoRoot = resolve(desktopRoot, "../../..");
-  const esbuildBin = resolveEsbuildBin(desktopRoot);
+  execFileSync(process.execPath, [join(DESKTOP_ROOT, "scripts/bundle.mjs"), desktopRoot, desktopVersion], {
+    cwd: repoRoot,
+    stdio: ["ignore", "inherit", "inherit"],
+    env: buildEnv,
+  });
 
-  // Bundle the desktop main process into a self-contained ESM bundle (zero sourcemaps,
-  // zero loose unbundled `dist/src/` files, zero external runtime dependencies beyond Node
-  // built-ins and Electron itself).
-  execFileSync(
-    esbuildBin,
-    [
-      "--bundle",
-      "--format=esm",
-      "--platform=node",
-      "--target=node22",
-      "--external:node:*",
-      "--external:electron",
-      // The bundled WebSocket client loads Node built-ins from CommonJS.
-      '--banner:js=import { createRequire as createDesktopRequire } from "node:module"; const require = createDesktopRequire(import.meta.url);',
-      `--define:__COSWARM_VERSION__=${JSON.stringify(desktopVersion)}`,
-      `--outfile=${join(distDir, "electron-main.js")}`,
-      join(desktopRoot, "src/electron-entry.ts"),
-    ],
-    {
-      cwd: repoRoot,
-      stdio: ["ignore", "pipe", "pipe"],
-      ...(options.env ? { env: options.env } : {}),
-    },
-  );
-
-  // Bundle the embedded host worker (broker + bridge) into a single self-contained ESM file
-  // with all third-party runtime dependencies (e.g. `@supabase/supabase-js`) inlined and zero
-  // sourcemaps, so packaged `.app` bundles never depend on monorepo `node_modules/`.
-  execFileSync(
-    esbuildBin,
-    [
-      "--bundle",
-      "--format=esm",
-      "--platform=node",
-      "--target=node22",
-      join(repoRoot, "src/host/cli/embedded-worker-entry.ts"),
-      "--external:node:*",
-      '--banner:js=import { createRequire as createWorkerRequire } from "node:module"; const require = createWorkerRequire(import.meta.url);',
-      "--define:__CS_BUNDLED_EMBEDDED_WORKER__=true",
-      `--define:__COSWARM_VERSION__=${JSON.stringify(desktopVersion)}`,
-      `--outfile=${join(distDir, "embedded-host-worker.js")}`,
-    ],
-    {
-      cwd: repoRoot,
-      stdio: ["ignore", "pipe", "pipe"],
-      ...(options.env ? { env: options.env } : {}),
-    },
-  );
-
-  await copyFile(join(desktopRoot, "src/preload-entry.cjs"), join(distDir, "preload-entry.cjs"));
   await writeFile(join(distDir, "electron-entry.js"), MAIN_WRAPPER, "utf8");
   let publicConfigPath = null;
   if (bundledPublicConfig) {
@@ -268,6 +211,11 @@ export async function buildDesktopMain(options = {}) {
   // Fail closed at build time if any emitted desktop/worker JS file references a bare package
   // or missing relative file outside the packaged `dist/` tree.
   await auditDesktopDistDirectory(desktopRoot, { requireRuntimeEntries: true });
+
+  const hygiene = checkBuiltOutputHygiene(distDir, attributionStrings(join(repoRoot, "shell")));
+  if (!hygiene.ok) {
+    throw new Error(`Desktop built output hygiene failed: ${hygiene.violations.map(({ file, rule }) => `${file}: ${rule}`).join(", ")}`);
+  }
 
   return {
     distDir,

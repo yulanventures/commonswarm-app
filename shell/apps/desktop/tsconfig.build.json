@@ -12,7 +12,8 @@
     "rewriteRelativeImportExtensions": true,
     "skipLibCheck": true,
     "lib": ["ES2023", "DOM"],
-    "types": ["node"]
+    "types": ["node"],
+    "paths": { "@*/contracts": ["../../packages/upstream-orchestration/src/generated/contracts/ipc.ts"] }
   },
   "include": [
     "src/**/*.ts",
