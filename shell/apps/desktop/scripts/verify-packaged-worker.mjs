@@ -152,6 +152,7 @@ export async function verifyPackagedDesktopWorkers(options) {
       );
 
       const { EmbeddedHostSupervisor } = await import("../src/embedded-host.ts");
+      const { grantColdStartClearance } = await import("../src/hosting-choice.ts");
       const {
         ensureHostStateDir,
         ensureInitialHostPolicyFile,
@@ -200,6 +201,27 @@ export async function verifyPackagedDesktopWorkers(options) {
       });
 
       try {
+        // Without cloud confirmation in this process, cold start must fail closed.
+        const unconfirmed = await supervisor.start();
+        assert.equal(unconfirmed.mode, "embedded", "expected embedded mode before confirmation");
+        assert.equal(unconfirmed.state, "stopped", `expected unconfirmed start to stop, got ${unconfirmed.state}`);
+        assert.equal(
+          unconfirmed.errorCode,
+          "revocation_unconfirmed",
+          `expected revocation_unconfirmed before confirmation, got ${unconfirmed.errorCode}`,
+        );
+
+        // Grant synthetic in-process cold-start clearance (equivalent to cloud confirming this active host).
+        grantColdStartClearance(stateDir, {
+          apiUrl: "https://api.commonswarm.com",
+          ownerUserId,
+          deviceId: identity.deviceId,
+          deviceGeneration: identity.deviceGeneration,
+          identityPubEd25519: identity.identityPubEd25519,
+          secretBoxPubX25519: identity.secretBoxPubX25519,
+          secretBoxPubSig: identity.secretBoxPubSig,
+        });
+
         const status = await supervisor.start();
         assert.equal(status.mode, "embedded", "expected embedded mode");
         assert.equal(

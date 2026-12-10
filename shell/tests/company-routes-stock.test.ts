@@ -259,7 +259,7 @@ test("generated stock router renders company pages and discards view state on wo
     return [
       "/draft/example", "/engine/thread", "/settings/providers", "/settings/tools",
       "/settings/scheduled-tasks", "/settings/keybindings", "/settings/appearance", "/usage",
-      "/settings/workspace", "/settings/accounts", "/settings/hosts", "/settings/control-keys", "/settings/debug",
+      "/settings/workspace", "/settings/accounts", "/settings/hosts", "/settings/local-providers", "/settings/control-keys", "/settings/debug",
     ].map(matchRoute);
   });
   assert.deepEqual(matched, [
@@ -274,6 +274,7 @@ test("generated stock router renders company pages and discards view state on wo
     "/_chat/settings/workspace",
     "/_chat/settings/accounts",
     "/_chat/settings/hosts",
+    "/_chat/settings/local-providers",
     "/_chat/settings/control-keys",
     "/_chat/settings/debug",
   ]);

@@ -1978,7 +1978,13 @@ export class HostBridgeRunner {
     if (!this.options.wakeSeatsFile) return [];
     const embedded = this.options.manageEmbeddedWakeSeats === true;
     const seats = readBridgeWakeSeatsConfig(this.options.wakeSeatsFile, embedded ? "embedded" : "strict");
-    return embedded ? seats.map(seat => ({ ...seat, channel_mentions_only: true, take_over: false })) : seats;
+    return embedded
+      ? seats.map(seat =>
+          seat.same_owner_wake
+            ? { ...seat, take_over: false }
+            : { ...seat, channel_mentions_only: true, take_over: false },
+        )
+      : seats;
   }
 
   private async ensureWakeRouterWithSeats(seats: readonly BridgeWakeSeatConfig[]): Promise<void> {

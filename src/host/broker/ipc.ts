@@ -79,6 +79,7 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "dispatch_owner_command",
     "dispatch_teammate_turn",
     "verify_channel_wake_seat",
+    "create_wake_attestation_request",
     "dispatch_wake_turn",
     "reconcile_wake_turn",
     "upload_dm_image_chunk",
@@ -673,6 +674,14 @@ export class BrokerIpcServer {
           case "verify_channel_wake_seat":
             this.broker.verifyChannelWakeSeat(params);
             result = { ok: true };
+            break;
+          case "create_wake_attestation_request":
+            result = this.broker.createSignedWakeAttestationRequest({
+              binding_id: String(params.binding_id ?? ""),
+              binding_epoch: Number(params.binding_epoch),
+              signal_id: String(params.signal_id ?? ""),
+              ...(typeof params.ttl_sec === "number" ? { ttl_sec: params.ttl_sec } : {}),
+            });
             break;
           case "dispatch_wake_turn":
             result = await this.broker.handleWakeTurn(params.wake as WakeTurnRequest);

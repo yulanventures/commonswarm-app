@@ -104,7 +104,81 @@ export type DesktopOnboardingIpcResult<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
 
+export interface LocalProviderModelInfo {
+  readonly slug: string;
+  readonly name: string;
+  readonly isDefault: boolean;
+}
+
+export interface LocalProviderSummaryInfo {
+  readonly instanceId: string;
+  readonly driver: string;
+  readonly displayName: string;
+  readonly enabled: boolean;
+  readonly installed: boolean;
+  readonly version: string | null;
+  readonly status: string;
+  readonly message: string | null;
+  readonly hasCustomBinaryPath: boolean;
+  readonly auth: {
+    readonly status: "authenticated" | "unauthenticated" | "unknown";
+    readonly type: string | null;
+    readonly canLogout: boolean;
+  };
+  readonly setup: {
+    readonly canAuthenticate: boolean;
+    readonly canInstall: boolean;
+  };
+  readonly models: readonly LocalProviderModelInfo[];
+}
+
+export type LocalProviderAuthInteractionInfo =
+  | {
+      readonly type: "credentials";
+      readonly id: string;
+      readonly fields: readonly { readonly name: string; readonly label: string; readonly secret: boolean }[];
+    }
+  | {
+      readonly type: "browser";
+      readonly id: string;
+      readonly url: string | null;
+      readonly requiresConsent: boolean;
+    }
+  | {
+      readonly type: "deviceCode";
+      readonly id: string;
+      readonly url: string | null;
+      readonly userCode: string;
+    }
+  | {
+      readonly type: "unsupported_terminal";
+      readonly id: string;
+    };
+
+export interface LocalProviderAuthStateInfo {
+  readonly instanceId: string;
+  readonly phase: "idle" | "starting" | "waiting" | "verifying" | "succeeded" | "failed" | "cancelled";
+  readonly flowId: string | null;
+  readonly authorizationUrl: string | null;
+  readonly expiresAt: string | null;
+  readonly message: string | null;
+  readonly interaction: LocalProviderAuthInteractionInfo | null;
+}
+
+export interface LocalProviderInstallStateInfo {
+  readonly instanceId: string;
+  readonly phase: "idle" | "downloading" | "extracting" | "verifying" | "installed" | "failed" | "cancelled";
+  readonly operationId: string | null;
+  readonly version: string | null;
+  readonly installedVersion: string | null;
+  readonly downloadedBytes: number | null;
+  readonly totalBytes: number | null;
+  readonly canRemove: boolean;
+  readonly message: string | null;
+}
+
 export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBridge> {
+  openExternal?(url: string): Promise<DesktopOnboardingIpcResult<{ readonly opened: boolean }>>;
   getLocalHostStatus(input?: {
     readonly context?: DesktopAuthoritativeClaim;
   }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
@@ -129,6 +203,51 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
   detectLocalProviders(): Promise<
     DesktopOnboardingIpcResult<{ readonly providers: readonly DetectedLocalProviderInfo[] }>
   >;
+  listLocalProviders?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly refresh?: boolean;
+    readonly instanceId?: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly providers: readonly LocalProviderSummaryInfo[] }>>;
+  configureLocalProvider?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly instanceId: string;
+    readonly enabled: boolean;
+    readonly binaryPath?: string | null;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly provider: LocalProviderSummaryInfo }>>;
+  startLocalProviderAuth?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly instanceId: string;
+    readonly methodId?: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly auth: LocalProviderAuthStateInfo }>>;
+  respondLocalProviderAuth?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly instanceId: string;
+    readonly flowId: string;
+    readonly interactionId: string;
+    readonly response:
+      | { readonly type: "credentials"; readonly values: Readonly<Record<string, string>> }
+      | { readonly type: "browser"; readonly action: "accept" | "decline" };
+  }): Promise<DesktopOnboardingIpcResult<{ readonly auth: LocalProviderAuthStateInfo }>>;
+  cancelLocalProviderAuth?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly instanceId: string;
+    readonly flowId: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly cancelled: boolean }>>;
+  logoutLocalProviderAuth?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly instanceId: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly provider: LocalProviderSummaryInfo | null }>>;
+  startLocalProviderInstall?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly instanceId: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly install: LocalProviderInstallStateInfo }>>;
+  cancelLocalProviderInstall?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly instanceId: string;
+    readonly operationId: string;
+  }): Promise<DesktopOnboardingIpcResult<{ readonly cancelled: boolean }>>;
+  onLocalProviderAuth?(listener: (event: LocalProviderAuthStateInfo) => void): () => void;
+  onLocalProviderInstall?(listener: (event: LocalProviderInstallStateInfo) => void): () => void;
   closeLocalProject?(input: { context: DesktopAuthoritativeClaim; deviceId: string; deviceGeneration: number; projectId: string }): Promise<DesktopOnboardingIpcResult<null>>;
   pickLocalProject?(input: { context: DesktopAuthoritativeClaim; deviceId: string; deviceGeneration: number }): Promise<DesktopOnboardingIpcResult<{ projectId: string; workspaceRoot: string } | null>>;
   setupLocalHost(input: {

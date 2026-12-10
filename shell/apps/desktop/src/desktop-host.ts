@@ -204,6 +204,13 @@ import {
   setupEmbeddedLocalHost,
   syncGenericEmbeddedHostLabelIfNeeded,
 } from "./local-host-onboarding.ts";
+import {
+  DesktopLocalProviderAuthManager,
+} from "./local-provider-auth.ts";
+import type {
+  LocalProviderAuthState,
+  LocalProviderInstallState,
+} from "../../../../src/host/engine-adapter/local-provider-auth.js";
 import { isAllowedExternalUrl } from "./window-security.ts";
 import {
   DESKTOP_DOWNLOAD_PAGE_URL,
@@ -317,6 +324,8 @@ export interface DesktopHostOptions {
   readonly clearCachePartition?: () => Promise<void> | void;
   readonly onStateChanged?: (snapshot: DesktopAuthStateSnapshot) => void;
   readonly onProjectProviders?: (event: ProjectProviderEvent) => void;
+  readonly onLocalProviderAuth?: (event: LocalProviderAuthState) => void;
+  readonly onLocalProviderInstall?: (event: LocalProviderInstallState) => void;
   readonly onSessionEvent?: (event: DesktopSessionEvent) => void;
   readonly onLocalHostStatusChanged?: (status: DesktopLocalHostStatus) => void;
   readonly localBrokerSocketPath?: string | null;
@@ -505,6 +514,7 @@ export class DesktopHost {
   readonly connection: ShellConnectionManager;
   readonly sessionTransport: DesktopSessionTransportManager;
   readonly embeddedHost: EmbeddedHostSupervisor | null;
+  private readonly localProviderAuth: DesktopLocalProviderAuthManager;
   readonly credentials: KeyValueStoragePort & { wipeAll(): void };
   readonly prefs: DesktopPrefsStore;
   readonly mcpGateway: HostMcpGatewayService;
@@ -617,6 +627,11 @@ export class DesktopHost {
     this.claimedHttpsCallbackUrl = options.claimedHttpsCallbackUrl ?? null;
     this.allowLoopbackCallback = options.allowLoopbackCallback ?? true;
     this.embeddedHost = options.embeddedHost ?? null;
+    this.localProviderAuth = new DesktopLocalProviderAuthManager({
+      getHost: () => this.embeddedHost,
+      onAuthEvent: (event) => options.onLocalProviderAuth?.(event),
+      onInstallEvent: (event) => options.onLocalProviderInstall?.(event),
+    });
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch?.trim() || process.arch;
     this.engineDir = options.engineDir ?? null;
@@ -851,6 +866,7 @@ export class DesktopHost {
     this.unsubAccounts = this.accounts.onChange(() => {
       this.channelWake?.refreshInBackground();
       this.closeProviderSession();
+      void this.localProviderAuth.reset();
       this.detachDepartedAccount();
       this.scheduleHostAutomation();
       void this.fenceMcpGatewayOnContextChange().catch(() => {});
@@ -2389,6 +2405,7 @@ export class DesktopHost {
       });
       this.sessionTransport.closeAll("hosting_stopped");
       this.closeProviderSession();
+      await this.localProviderAuth.reset();
       this.stockPairing = undefined;
       await host.stop();
     });
@@ -3313,6 +3330,158 @@ export class DesktopHost {
             ok: true,
             data: stripSecretsFromIpcResponse({ providers: this.detectLocalProvidersFn() }),
           };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_LIST_LOCAL_PROVIDERS: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "refresh", "instanceId"]), "host:listLocalProviders");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider settings require your running local host.");
+          }
+          if (req.refresh !== undefined && typeof req.refresh !== "boolean") {
+            throw new DesktopIpcSecurityError("invalid_payload", "refresh must be a boolean.");
+          }
+          if (req.instanceId !== undefined && typeof req.instanceId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "instanceId must be a string.");
+          }
+          const data = await this.localProviderAuth.listProviders(pinned, {
+            ...(req.refresh !== undefined ? { refresh: req.refresh } : {}),
+            ...(req.instanceId !== undefined ? { instanceId: req.instanceId } : {}),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_LOCAL_PROVIDER: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "instanceId", "enabled", "binaryPath"]), "host:configureLocalProvider");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider settings require your running local host.");
+          }
+          if (typeof req.instanceId !== "string" || typeof req.enabled !== "boolean") {
+            throw new DesktopIpcSecurityError("invalid_payload", "instanceId and enabled are required.");
+          }
+          if (req.binaryPath !== undefined && req.binaryPath !== null && typeof req.binaryPath !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "binaryPath must be a string or null.");
+          }
+          const data = await this.localProviderAuth.configureProvider(pinned, {
+            instanceId: req.instanceId,
+            enabled: req.enabled,
+            ...(req.binaryPath !== undefined ? { binaryPath: req.binaryPath } : {}),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_START_LOCAL_PROVIDER_AUTH: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "instanceId", "methodId"]), "host:startLocalProviderAuth");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider sign-in requires your running local host.");
+          }
+          if (typeof req.instanceId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "instanceId is required.");
+          }
+          if (req.methodId !== undefined && typeof req.methodId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "methodId must be a string.");
+          }
+          const data = await this.localProviderAuth.startAuth(pinned, {
+            instanceId: req.instanceId,
+            ...(req.methodId !== undefined ? { methodId: req.methodId } : {}),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_RESPOND_LOCAL_PROVIDER_AUTH: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "instanceId", "flowId", "interactionId", "response"]), "host:respondLocalProviderAuth");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider sign-in requires your running local host.");
+          }
+          if (
+            typeof req.instanceId !== "string" ||
+            typeof req.flowId !== "string" ||
+            req.flowId.length === 0 ||
+            req.flowId.length > 128 ||
+            typeof req.interactionId !== "string" ||
+            req.interactionId.length === 0 ||
+            req.interactionId.length > 128
+          ) {
+            throw new DesktopIpcSecurityError("invalid_payload", "Valid instanceId, flowId, and interactionId are required.");
+          }
+          const data = await this.localProviderAuth.respondAuth(pinned, {
+            instanceId: req.instanceId,
+            flowId: req.flowId,
+            interactionId: req.interactionId,
+            response: req.response,
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_CANCEL_LOCAL_PROVIDER_AUTH: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "instanceId", "flowId"]), "host:cancelLocalProviderAuth");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider sign-in requires your running local host.");
+          }
+          if (typeof req.instanceId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "instanceId is required.");
+          }
+          if (typeof req.flowId !== "string" || req.flowId.trim().length === 0 || req.flowId.length > 128) {
+            throw new DesktopIpcSecurityError("invalid_payload", "flowId is required.");
+          }
+          const data = await this.localProviderAuth.cancelAuth(pinned, {
+            instanceId: req.instanceId,
+            flowId: req.flowId.trim(),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_LOGOUT_LOCAL_PROVIDER_AUTH: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "instanceId"]), "host:logoutLocalProviderAuth");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider sign-out requires your running local host.");
+          }
+          if (typeof req.instanceId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "instanceId is required.");
+          }
+          const data = await this.localProviderAuth.logoutAuth(pinned, {
+            instanceId: req.instanceId,
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_START_LOCAL_PROVIDER_INSTALL: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "instanceId"]), "host:startLocalProviderInstall");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider installation requires your running local host.");
+          }
+          if (typeof req.instanceId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "instanceId is required.");
+          }
+          const data = await this.localProviderAuth.startInstall(pinned, {
+            instanceId: req.instanceId,
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_CANCEL_LOCAL_PROVIDER_INSTALL: {
+          const req = assertStrictPayloadObject(rawPayload, new Set(["context", "instanceId", "operationId"]), "host:cancelLocalProviderInstall");
+          const pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(req.context));
+          if (!this.resolveVerifiedHostIdentity(pinned.userId)) {
+            throw new DesktopIpcSecurityError("local_owner_required", "Local provider installation requires your running local host.");
+          }
+          if (typeof req.instanceId !== "string") {
+            throw new DesktopIpcSecurityError("invalid_payload", "instanceId is required.");
+          }
+          if (typeof req.operationId !== "string" || req.operationId.trim().length === 0 || req.operationId.length > 128) {
+            throw new DesktopIpcSecurityError("invalid_payload", "operationId is required.");
+          }
+          const data = await this.localProviderAuth.cancelInstall(pinned, {
+            instanceId: req.instanceId,
+            operationId: req.operationId.trim(),
+          });
+          return { ok: true, data: stripSecretsFromIpcResponse(data) };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_CLOSE_PROJECT: {
@@ -4957,6 +5126,7 @@ export class DesktopHost {
     this.authorizedThreadBindings.clear();
     this.storageGrants.clear();
     this.closeProviderSession();
+    await this.localProviderAuth.reset();
     this.sessionTransport.closeAll("desktop_shutdown");
     await this.closeActiveLoopback();
     await this.fenceMcpGatewayOnContextChange();

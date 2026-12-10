@@ -36,6 +36,7 @@ import {
   type LocalOwnerActionKind,
 } from "./hosts-settings-model.ts";
 import { LocalStockPairing, StockPairingSettings } from "./StockPairingSettings.tsx";
+import { LocalProvidersSettings } from "./LocalProvidersSettings.tsx";
 import { useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
 
 export type CompanySettingsSection = CompanySettingsSectionId;
@@ -1339,6 +1340,8 @@ export function CompanySettingsPage({ section }: { readonly section: CompanySett
       return <AccountsSettings />;
     case "hosts":
       return <HostsAndDevicesSettings />;
+    case "local-providers":
+      return <LocalProvidersSettings />;
     case "control-keys":
       return <ControlKeysSettings />;
     case "debug":

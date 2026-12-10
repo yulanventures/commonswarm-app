@@ -509,5 +509,6 @@
   ["swarm_command","FUNCTION","swarm.hosted_grant_refresh_family_tombstoned(uuid,uuid)","EXECUTE",false],
   ["swarm_command","COLUMN","swarm.owner_control_keys.account_trusted_at","UPDATE",false],
   ["swarm_read","FUNCTION","swarm_read.relay_publish_host_account_identity(uuid,bigint,text,text,text,text,jsonb,text)","EXECUTE",false],
-  ["swarm_read","FUNCTION","swarm_read.relay_host_control_key_material(uuid,bigint,uuid[])","EXECUTE",false]
+  ["swarm_read","FUNCTION","swarm_read.relay_host_control_key_material(uuid,bigint,uuid[])","EXECUTE",false],
+  ["swarm_read","FUNCTION","swarm_read.relay_host_wake_attestation_context(uuid,bigint,uuid,bigint,uuid,uuid,uuid)","EXECUTE",false]
 ]

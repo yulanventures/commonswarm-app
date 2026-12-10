@@ -49,7 +49,7 @@ import {
   type VerifiedAccountControlKey,
 } from "./control-key-authority.js";
 import { assertEmbeddedWorktreeDestination, readDesktopProjectFolder } from "./desktop-project-folders.js";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { promisify } from "node:util";
@@ -109,11 +109,14 @@ import {
   type SignedHostAccountIdentityPublication,
   type SignedHostControlKeysRequest,
   type SignedHostTicketRequest,
+  type SignedHostWakeAttestationRequest,
   type SignedOwnerCommandEnvelope,
+  type WakeAttestationClaims,
   MAX_HOST_CONTROL_KEY_MATERIAL_IDS,
   MAX_PRODUCER_TICKET_TTL_SEC,
   signHostAccountIdentityPublication,
   signHostControlKeysRequest,
+  signHostWakeAttestationRequest,
   computeEngineThreadIdSha256,
   computeKeyFingerprints,
   createHostHybridSignerV2,
@@ -129,6 +132,7 @@ import {
   verifyDelegatedLeadCommandSignature,
   verifyOwnerCommandSignature,
   verifyProducerRelayTicketWithPqAuthority,
+  verifyWakeAttestationJwt,
 } from "./crypto.js";
 import {
   PQ_ED25519_PUBLIC_KEY_BYTES,
@@ -215,6 +219,7 @@ import {
   type HostPairingMode,
   type HostPolicy,
   type HostProfile,
+  type SeatPolicy,
   resolveEffectivePairingMode,
   type LocalBindingRecord,
   type LocalBindingWakeThreadMode,
@@ -360,6 +365,8 @@ export interface WakeTurnRequest {
   readonly cwd?: string;
   readonly title?: string;
   readonly model?: string;
+  /** Short-lived cloud-signed ES256 JWT attesting live same-owner delivery for persistent inbox wakes. */
+  readonly same_owner_attestation?: string;
 }
 
 export interface WakeTurnResult {
@@ -368,7 +375,7 @@ export interface WakeTurnResult {
   readonly chosen_thread_id: string;
   readonly engine_command_id: string;
   readonly wake_thread_mode: LocalBindingWakeThreadMode;
-  readonly effective_runtime_mode: "approval-required";
+  readonly effective_runtime_mode: RuntimeMode;
   readonly session_restarted: boolean;
   readonly session_id: string | null;
   readonly launch_created: boolean;
@@ -3607,6 +3614,92 @@ export class HostBroker {
     const missing = this.listMissingPinnedControlKeyIds().slice(0, MAX_HOST_CONTROL_KEY_MATERIAL_IDS);
     if (missing.length === 0) return null;
     return signHostControlKeysRequest(this.identity, missing, Math.floor(this.nowMs() / 1000), ttlSec);
+  }
+
+  private isSameOwnerWakeAllowed(local: LocalBindingRecord, seatPolicy: SeatPolicy): boolean {
+    if (local.channel_wake_only === true) return false;
+    if (resolveLocalBindingWakeThreadMode(local) !== "inbox") return false;
+    if (isProviderMandatoryOwnerOnly(local.provider)) return false;
+    if (!this.policy.allowed_providers.includes(local.provider)) return false;
+    return this.policy.allow_same_owner_wake === true || seatPolicy.same_owner_wake === true;
+  }
+
+  /**
+   * Sign a `POST /relay-auth/host/wake-attestation` request for an explicitly opted-in persistent
+   * inbox binding. The Broker alone populates device/binding/workspace/principal identity from its
+   * own dual-authorized binding state; Bridge only supplies the delivery `signal_id` UUID.
+   */
+  createSignedWakeAttestationRequest(params: {
+    readonly binding_id: string;
+    readonly binding_epoch: number;
+    readonly signal_id: string;
+    readonly ttl_sec?: number;
+  }): SignedHostWakeAttestationRequest {
+    const bindingId = typeof params.binding_id === "string" ? params.binding_id.trim() : "";
+    const signalId = typeof params.signal_id === "string" ? params.signal_id.trim() : "";
+    if (
+      !UUID_STRICT_RE.test(bindingId) ||
+      !UUID_STRICT_RE.test(signalId) ||
+      typeof params.binding_epoch !== "number" ||
+      !Number.isSafeInteger(params.binding_epoch) ||
+      params.binding_epoch < 1
+    ) {
+      throw new HostBrokerError(
+        "invalid_wake_request",
+        "create_wake_attestation_request requires valid UUID binding_id, signal_id, and positive binding_epoch.",
+        400,
+      );
+    }
+    const { local } = this.assertDualAuthorizedBinding(bindingId, params.binding_epoch);
+    if (local.channel_wake_only === true || resolveLocalBindingWakeThreadMode(local) !== "inbox") {
+      throw new HostBrokerError(
+        "wake_mode_mismatch",
+        `Binding "${local.binding_id}" is not eligible for persistent inbox same-owner wakes.`,
+        400,
+      );
+    }
+    if (isProviderMandatoryOwnerOnly(local.provider)) {
+      throw new HostBrokerError(
+        "inbound_owner_only",
+        `Provider "${local.provider}" is unconditionally restricted to interactive owner turns.`,
+        403,
+      );
+    }
+    if (!this.policy.allowed_providers.includes(local.provider)) {
+      throw new HostBrokerError(
+        "provider_not_allowed",
+        `Provider "${local.provider}" is not permitted by policy.json allowed_providers.`,
+        403,
+      );
+    }
+    const seatPolicy = getEffectiveSeatPolicy(this.policy, local.principal_id);
+    if (!this.isSameOwnerWakeAllowed(local, seatPolicy)) {
+      throw new HostBrokerError(
+        "inbound_owner_only",
+        `Seat "${local.principal_id}" does not opt in to same_owner_wake in host policy.`,
+        403,
+      );
+    }
+    const ttlSec = typeof params.ttl_sec === "number" && Number.isFinite(params.ttl_sec) ? params.ttl_sec : 10;
+    try {
+      return signHostWakeAttestationRequest(
+        this.identity,
+        {
+          bindingId: local.binding_id,
+          bindingEpoch: local.binding_epoch,
+          workspaceId: local.workspace_id,
+          principalId: local.principal_id,
+          signalId,
+        },
+        Math.floor(this.nowMs() / 1000),
+        ttlSec,
+      );
+    } catch (err) {
+      if (err instanceof BrokerCryptoError) {
+        throw new HostBrokerError(err.code, err.message, err.httpStatus);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -11097,6 +11190,231 @@ export class HostBroker {
     }
 
     const seatPolicy = getEffectiveSeatPolicy(this.policy, local.principal_id);
+
+    if (req.same_owner_attestation !== undefined) {
+      if (typeof req.same_owner_attestation !== "string" || req.same_owner_attestation.length === 0) {
+        throw new HostBrokerError(
+          "invalid_wake_attestation",
+          "same_owner_attestation must be a non-empty JWT string.",
+          401,
+        );
+      }
+      if (local.channel_wake_only === true || wakeMode !== "inbox") {
+        throw new HostBrokerError(
+          "wake_mode_mismatch",
+          `Binding "${local.binding_id}" does not permit attested same-owner inbox wakes.`,
+          400,
+        );
+      }
+      if (!this.policy.allowed_providers.includes(provider)) {
+        throw new HostBrokerError(
+          "provider_not_allowed",
+          `Provider "${provider}" is not permitted by policy.json allowed_providers.`,
+          403,
+        );
+      }
+      if (!this.isSameOwnerWakeAllowed(local, seatPolicy)) {
+        throw new HostBrokerError(
+          "inbound_owner_only",
+          `Seat "${local.principal_id}" does not opt in to same_owner_wake in host policy.`,
+          403,
+        );
+      }
+
+      if (this.reloadRelayVerifyJwks) {
+        try {
+          const reloaded = this.reloadRelayVerifyJwks();
+          if (reloaded !== null && reloaded !== undefined) {
+            this.relayTicketVerifyJwks = validateRelayVerifyJwks(reloaded, { allowEmpty: true });
+          }
+        } catch {
+          // Keep prior validated JWKS root on reload error.
+        }
+      }
+
+      let claims: WakeAttestationClaims;
+      try {
+        claims = verifyWakeAttestationJwt(
+          req.same_owner_attestation,
+          this.relayTicketVerifyJwks,
+          Math.floor(this.nowMs() / 1000),
+        );
+      } catch (err) {
+        if (err instanceof BrokerCryptoError) {
+          throw new HostBrokerError(err.code, err.message, err.httpStatus);
+        }
+        throw err;
+      }
+
+      const requestedChannelId =
+        typeof req.channel_id === "string" && req.channel_id.trim().length > 0
+          ? req.channel_id.trim().toLowerCase()
+          : null;
+      const canonicalWakeId = `wake_${claims.binding_id}_${claims.signal_id}`;
+      if (
+        claims.owner_user_id !== this.ownerUserId.toLowerCase() ||
+        claims.device_id !== this.identity.deviceId.toLowerCase() ||
+        claims.device_generation !== this.identity.deviceGeneration ||
+        claims.binding_id !== local.binding_id.toLowerCase() ||
+        claims.binding_epoch !== local.binding_epoch ||
+        claims.workspace_id !== local.workspace_id.toLowerCase() ||
+        claims.principal_id !== local.principal_id.toLowerCase() ||
+        typeof req.signal_id !== "string" ||
+        !UUID_STRICT_RE.test(req.signal_id) ||
+        claims.signal_id !== req.signal_id.toLowerCase() ||
+        claims.sender_principal_id !== senderPrincipalId.toLowerCase() ||
+        claims.channel_id !== requestedChannelId ||
+        wakeId.toLowerCase() !== canonicalWakeId
+      ) {
+        throw new HostBrokerError(
+          "wake_attestation_mismatch",
+          "Verified wake attestation claims do not match the live binding or wake delivery tuple.",
+          403,
+        );
+      }
+
+      // Derive deterministic engine command ID strictly from the verified attestation tuple;
+      // never trust bridge-supplied wake_id casing or engine_command_id for dedupe or dispatch.
+      const canonicalCommandId = `cmd_same_owner_wake_${createHash("sha256")
+        .update(
+          JSON.stringify([
+            "commonswarm:same-owner-wake-cmd:v1",
+            claims.owner_user_id,
+            claims.device_id,
+            claims.device_generation,
+            claims.binding_id,
+            claims.binding_epoch,
+            claims.workspace_id,
+            claims.principal_id,
+            claims.signal_id,
+            claims.sender_principal_id,
+            claims.channel_id ?? "",
+          ]),
+        )
+        .digest("hex")
+        .slice(0, 32)}`;
+
+      const boundThreadId = local.engine_thread_id!;
+      const mirrorThreadState = this.deviceThreadStates.get(boundThreadId) ?? null;
+      const untrustedActive =
+        state.activeUntrustedTurn ||
+        (mirrorThreadState?.activeUntrustedTurn ?? false) ||
+        this.replayStore.isUntrustedTurnActiveByThread(boundThreadId);
+      if (untrustedActive) {
+        throw new HostBrokerError(
+          "untrusted_turn_active",
+          `Binding "${local.binding_id}" thread "${boundThreadId}" has active untrusted turn provenance; refusing same-owner wake.`,
+          403,
+        );
+      }
+
+      const reservation = this.replayStore.reserveWakeDispatch({
+        bindingId: local.binding_id,
+        wakeId: canonicalWakeId,
+        bindingEpoch: local.binding_epoch,
+        engineCommandId: canonicalCommandId,
+        chosenThreadId: boundThreadId,
+        nowMs: this.nowMs(),
+      });
+      if (reservation.kind === "already_completed") {
+        return {
+          ...(reservation.record.result as unknown as WakeTurnResult),
+          idempotent_replay: true,
+        };
+      }
+      if (reservation.kind === "already_in_flight") {
+        throw new HostBrokerError(
+          "wake_in_flight",
+          `Wake "${canonicalWakeId}" for binding "${local.binding_id}" is already in flight.`,
+          409,
+        );
+      }
+      if (reservation.kind === "already_ambiguous") {
+        throw new HostBrokerError(
+          "wake_ambiguous",
+          `Wake "${canonicalWakeId}" for binding "${local.binding_id}" previously ended in an ambiguous transport state and will not be blindly re-dispatched.`,
+          409,
+        );
+      }
+
+      const ownerCeiling = this.ownerRuntimeCeiling(local);
+      const effectiveMode =
+        local.owner_launch_runtime_mode !== undefined
+          ? minRuntimeMode(ownerCeiling, local.owner_launch_runtime_mode)
+          : ownerCeiling;
+      if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[state.activeSessionHighWaterMode]) {
+        state.activeSessionHighWaterMode = effectiveMode;
+      }
+      if (
+        mirrorThreadState &&
+        RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[mirrorThreadState.activeSessionHighWaterMode]
+      ) {
+        mirrorThreadState.activeSessionHighWaterMode = effectiveMode;
+      }
+
+      // Broker-owned fixed prompt: zero bytes from untrusted Bridge `req.text` ever reach Engine.
+      const wakeScope = claims.channel_id ? `channel ${claims.signal_kind}` : claims.signal_kind;
+      const brokerPrompt = `CommonSwarm wake (same-owner ${wakeScope}): run cswarm check and handle the new message.`;
+
+      let engineResult: Record<string, unknown>;
+      try {
+        engineResult = await this.engineAdapter.dispatchTurn({
+          engineThreadId: boundThreadId,
+          commandId: canonicalCommandId,
+          kind: "turn.start",
+          text: brokerPrompt,
+          runtimeMode: effectiveMode,
+          allowAcceptAlways: this.policy.allow_accept_always === true,
+          provenance: "owner",
+          approvalRecipientUserId: this.ownerUserId,
+          senderPrincipalId: claims.sender_principal_id,
+          freshContext: false,
+        });
+      } catch (err) {
+        const isDeterministic =
+          (err instanceof HostBrokerError || err instanceof EngineAdapterError) &&
+          err.httpStatus >= 400 &&
+          err.httpStatus < 500 &&
+          err.httpStatus !== 408 &&
+          err.httpStatus !== 429;
+        this.replayStore.failWakeDispatch({
+          bindingId: local.binding_id,
+          wakeId: canonicalWakeId,
+          status: isDeterministic ? "failed" : "ambiguous",
+          errorResult: {
+            ok: false,
+            code: err instanceof HostBrokerError || err instanceof EngineAdapterError ? err.code : "engine_dispatch_error",
+            message: err instanceof Error ? err.message : String(err),
+          },
+          nowMs: this.nowMs(),
+        });
+        throw err;
+      }
+
+      const result: WakeTurnResult = {
+        ok: true,
+        wake_id: canonicalWakeId,
+        chosen_thread_id: boundThreadId,
+        engine_command_id: canonicalCommandId,
+        wake_thread_mode: "inbox",
+        effective_runtime_mode: effectiveMode,
+        session_restarted: false,
+        session_id: state.activeSessionId,
+        launch_created: false,
+        idempotent_replay: false,
+        approval_recipient_user_id: this.ownerUserId,
+        engine: this.hostRedactor.redactOrchestrationValue(engineResult),
+      };
+      this.replayStore.completeWakeDispatch({
+        bindingId: local.binding_id,
+        wakeId: canonicalWakeId,
+        chosenThreadId: boundThreadId,
+        result: result as unknown as Record<string, unknown>,
+        nowMs: this.nowMs(),
+      });
+      return result;
+    }
+
     if (seatPolicy.inbound_policy !== "workspace_untrusted" || local.inbound_policy !== "workspace_untrusted") {
       throw new HostBrokerError(
         "inbound_owner_only",

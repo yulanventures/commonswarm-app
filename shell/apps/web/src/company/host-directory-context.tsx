@@ -1,7 +1,7 @@
 import { createContext, useContext, type ReactElement, type ReactNode } from "react";
 import type { OwnerHostDirectorySnapshot } from "./host-directory-view.ts";
 
-export type CompanySettingsSectionId = "workspace" | "accounts" | "hosts" | "control-keys" | "debug";
+export type CompanySettingsSectionId = "workspace" | "accounts" | "hosts" | "local-providers" | "control-keys" | "debug";
 
 export interface CompanyShellDialogActions {
   readonly openNewAgent: () => void;

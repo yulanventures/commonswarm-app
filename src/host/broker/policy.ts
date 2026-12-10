@@ -93,6 +93,12 @@ export interface SeatPolicy {
   readonly inbound_policy: InboundPolicy;
   readonly max_runtime_mode: RuntimeMode;
   readonly allowed_workspace_roots: readonly string[];
+  /**
+   * Explicit local opt-in permitting cryptographically attested same-owner inbox wakes
+   * (DMs, asks, and channel mentions from the seat's owner or same-owner sibling seats)
+   * without widening untrusted-teammate access. Defaults fail-closed (false).
+   */
+  readonly same_owner_wake?: boolean;
 }
 
 export interface HostPolicy {
@@ -104,6 +110,11 @@ export interface HostPolicy {
   readonly allow_remote_launch: boolean;
   readonly allow_remote_provider_manage: boolean;
   readonly allow_remote_terminal: boolean;
+  /**
+   * Explicit host-wide local opt-in permitting cryptographically attested same-owner inbox
+   * wakes across eligible non-mandatory-owner-only seats. Defaults fail-closed (false).
+   */
+  readonly allow_same_owner_wake?: boolean;
   readonly allow_delegated_lead_orchestration?: boolean;
   /** Dark PQC Slice C monotonic floor override (1 = legacy compatibility, 2 = hybrid-PQ v2 required). */
   readonly pq_protocol_floor?: PqProtocolFloor;
@@ -669,13 +680,20 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     if (!Array.isArray(roots) || !roots.every((r) => typeof r === "string")) {
       throw new BrokerPolicyError("invalid_policy", `Invalid allowed_workspace_roots for ${principalId}.`, 400);
     }
+    if (seat.same_owner_wake !== undefined && typeof seat.same_owner_wake !== "boolean") {
+      throw new BrokerPolicyError("invalid_policy", `Invalid same_owner_wake for ${principalId}.`, 400);
+    }
     seatPolicies[principalId] = {
       inbound_policy: inbound,
       max_runtime_mode: maxMode,
       allowed_workspace_roots: [...roots],
+      ...(seat.same_owner_wake === true ? { same_owner_wake: true } : {}),
     };
   }
 
+  if (obj.allow_same_owner_wake !== undefined && typeof obj.allow_same_owner_wake !== "boolean") {
+    throw new BrokerPolicyError("invalid_policy", "allow_same_owner_wake must be a boolean.", 400);
+  }
   if (obj.pq_protocol_floor !== undefined && !isPqProtocolFloor(obj.pq_protocol_floor)) {
     throw new BrokerPolicyError("invalid_policy", "pq_protocol_floor must be 1 or 2.", 400);
   }
@@ -694,6 +712,7 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     allow_remote_provider_manage: obj.allow_remote_provider_manage === true,
     // Interactive PTY terminal remains unconditionally disabled in Phase 0-3.
     allow_remote_terminal: false,
+    ...(obj.allow_same_owner_wake === true ? { allow_same_owner_wake: true } : {}),
     allow_delegated_lead_orchestration: obj.allow_delegated_lead_orchestration === true,
     ...(obj.pq_protocol_floor !== undefined ? { pq_protocol_floor: obj.pq_protocol_floor } : {}),
     ...(obj.allow_delegated_lead_v2_production === true ? { allow_delegated_lead_v2_production: true } : {}),

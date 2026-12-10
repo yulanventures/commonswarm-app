@@ -24,6 +24,7 @@ import {
   type HostControlKeyMaterialContext,
   type HostDelegatedGrantStatusResult,
   type HostProducerContext,
+  type HostWakeAttestationContext,
   type OwnerTicketContextResult,
   type RelayAuthStore,
   type WorkspaceStatusContextResult,
@@ -262,6 +263,24 @@ const store: RelayAuthStore = {
           ${publication.identity_key_id},
           ${tx.json(publication.attestation as postgres.JSONValue)}::jsonb,
           ${publication.pairing_mode}
+        ) AS ctx
+      `;
+      return rows[0]?.ctx ?? null;
+    });
+  },
+
+  async getHostWakeAttestationContext(params) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const rows = await tx<{ ctx: HostWakeAttestationContext | null }[]>`
+        SELECT swarm_read.relay_host_wake_attestation_context(
+          ${params.deviceId}::uuid,
+          ${params.deviceGeneration}::bigint,
+          ${params.bindingId}::uuid,
+          ${params.bindingEpoch}::bigint,
+          ${params.workspaceId}::uuid,
+          ${params.principalId}::uuid,
+          ${params.signalId}::uuid
         ) AS ctx
       `;
       return rows[0]?.ctx ?? null;

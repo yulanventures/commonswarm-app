@@ -26,6 +26,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { performance } from "node:perf_hooks";
 import type { CloudTarget } from "../../cloud/config.js";
+import { fetchHostWakeAttestation, HostControlPlaneError } from "../../cloud/host-control-plane.js";
 import {
   DeliveryCommandClient,
   DeliveryHttpError,
@@ -65,6 +66,7 @@ import type {
   WakeTurnRequest,
   WakeTurnResult,
 } from "../broker/broker.js";
+import type { SignedHostWakeAttestationRequest } from "../broker/crypto.js";
 import type { BrokerBridgeTransport } from "./relay-bridge.js";
 import {
   type BridgeWakeSeatConfig,
@@ -137,6 +139,11 @@ export type PreExecutionAccessVerifier = (input: {
   readonly signal?: AbortSignal;
 }) => Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }>;
 
+export type WakeAttestationFetcher = (
+  signedRequest: SignedHostWakeAttestationRequest,
+  signal?: AbortSignal,
+) => Promise<string>;
+
 export interface HostWakeRouterOptions {
   readonly target: CloudTarget;
   readonly broker: BrokerBridgeTransport;
@@ -145,6 +152,7 @@ export interface HostWakeRouterOptions {
   readonly hostId?: string;
   readonly hostLabel?: string;
   readonly fetcher?: typeof fetch;
+  readonly fetchWakeAttestation?: WakeAttestationFetcher;
   readonly nowMs?: () => number;
   readonly monotonicNowMs?: () => number;
   readonly reconcilePollMs?: number;
@@ -292,6 +300,7 @@ class SeatWakeWorker {
   private readonly deliveryClient: WakeDeliveryClientLike;
   private readonly sendLeaseCommand: WakeLeaseExecutor;
   private readonly verifyDeliveryAccess: PreExecutionAccessVerifier;
+  private readonly fetchWakeAttestation: WakeAttestationFetcher;
   private readonly tokenProvider: (seat: BridgeWakeSeatConfig) => string;
   private readonly createWakeHandle: (target: CloudTarget) => WakeHandle;
   private readonly nowMs: () => number;
@@ -335,6 +344,7 @@ class SeatWakeWorker {
     readonly deliveryClient: WakeDeliveryClientLike;
     readonly sendLeaseCommand: WakeLeaseExecutor;
     readonly verifyDeliveryAccess: PreExecutionAccessVerifier;
+    readonly fetchWakeAttestation: WakeAttestationFetcher;
     readonly tokenProvider: (seat: BridgeWakeSeatConfig) => string;
     readonly createWakeHandle: (target: CloudTarget) => WakeHandle;
     readonly nowMs: () => number;
@@ -353,6 +363,7 @@ class SeatWakeWorker {
     this.deliveryClient = params.deliveryClient;
     this.sendLeaseCommand = params.sendLeaseCommand;
     this.verifyDeliveryAccess = params.verifyDeliveryAccess;
+    this.fetchWakeAttestation = params.fetchWakeAttestation;
     this.tokenProvider = params.tokenProvider;
     this.createWakeHandle = params.createWakeHandle;
     this.nowMs = params.nowMs;
@@ -796,7 +807,142 @@ class SeatWakeWorker {
       return;
     }
 
-    // 2. Persist pre-dispatch journal entry BEFORE calling bridge.sock (`dispatch_wake_turn`).
+    // 2. For same-owner inbox seats, refuse non-same-owner senders deterministically and obtain
+    // a short-lived cloud-signed wake attestation before crossing bridge.sock for turn dispatch.
+    let sameOwnerAttestation: string | undefined;
+    if (this.seat.same_owner_wake) {
+      if (delivery.senderOwnerRelation !== "same_owner") {
+        this.wakesRefusedPolicy += 1;
+        const terminalEntry: WakeJournalEntry = {
+          version: 1,
+          wake_id: wakeId,
+          binding_id: this.seat.binding_id,
+          binding_epoch: this.seat.binding_epoch,
+          lease_generation: expectedLeaseGen,
+          workspace_id: this.seat.workspace_id,
+          principal_id: this.seat.principal_id,
+          signal_id: delivery.signal.id,
+          lease_id: delivery.leaseId,
+          leased_until: delivery.leasedUntil,
+          sender_principal_id: delivery.signal.from,
+          sender_owner_relation: delivery.senderOwnerRelation,
+          wake_thread_mode: this.seat.wake_thread_mode,
+          chosen_thread_id: null,
+          engine_command_id: engineCommandId,
+          phase: "terminal",
+          ack_outcome: "failed_terminal",
+          ack_error_code: "provider_refused",
+          updated_at: nowIso,
+        };
+        this.journal.upsertEntry(terminalEntry);
+        await this.ackDeliveryAndClear(terminalEntry, token, "failed_terminal", "provider_refused");
+        return;
+      }
+
+      let signedReq: SignedHostWakeAttestationRequest;
+      try {
+        signedReq = await this.broker.call<SignedHostWakeAttestationRequest>("create_wake_attestation_request", {
+          binding_id: this.seat.binding_id,
+          binding_epoch: this.seat.binding_epoch,
+          signal_id: delivery.signal.id,
+        });
+      } catch (error) {
+        const code = extractBrokerErrorCode(error);
+        const classification = classifyBrokerRefusal(code);
+        this.lastError = error instanceof Error ? error.message : String(error);
+        const authorityPending =
+          code === "producer_ticket_expired" ||
+          code === "producer_ticket_missing" ||
+          code === "binding_not_authorized";
+        if (classification.deterministic && !authorityPending) {
+          this.wakesRefusedPolicy += 1;
+          const terminalEntry: WakeJournalEntry = {
+            version: 1,
+            wake_id: wakeId,
+            binding_id: this.seat.binding_id,
+            binding_epoch: this.seat.binding_epoch,
+            lease_generation: expectedLeaseGen,
+            workspace_id: this.seat.workspace_id,
+            principal_id: this.seat.principal_id,
+            signal_id: delivery.signal.id,
+            lease_id: delivery.leaseId,
+            leased_until: delivery.leasedUntil,
+            sender_principal_id: delivery.signal.from,
+            sender_owner_relation: delivery.senderOwnerRelation,
+            wake_thread_mode: this.seat.wake_thread_mode,
+            chosen_thread_id: null,
+            engine_command_id: engineCommandId,
+            phase: "terminal",
+            ack_outcome: "failed_terminal",
+            ack_error_code: classification.lastErrorCode,
+            updated_at: new Date(this.nowMs()).toISOString(),
+          };
+          this.journal.upsertEntry(terminalEntry);
+          if (!this.isLeaseAndDeliveryActive(expectedLeaseGen, expectedSignal, delivery)) {
+            return;
+          }
+          await this.ackDeliveryAndClear(
+            terminalEntry,
+            token,
+            "failed_terminal",
+            classification.lastErrorCode,
+          );
+        }
+        return;
+      }
+
+      if (!this.isLeaseAndDeliveryActive(expectedLeaseGen, expectedSignal, delivery)) {
+        return;
+      }
+
+      try {
+        sameOwnerAttestation = await this.fetchWakeAttestation(signedReq, expectedSignal);
+      } catch (error) {
+        this.lastError = error instanceof Error ? error.message : String(error);
+        const isNotSameOwner =
+          (error instanceof HostControlPlaneError && error.status === 403 && error.code === "not_same_owner") ||
+          (error !== null &&
+            typeof error === "object" &&
+            (error as { status?: unknown }).status === 403 &&
+            (error as { code?: unknown }).code === "not_same_owner");
+        if (isNotSameOwner) {
+          this.wakesRefusedPolicy += 1;
+          const terminalEntry: WakeJournalEntry = {
+            version: 1,
+            wake_id: wakeId,
+            binding_id: this.seat.binding_id,
+            binding_epoch: this.seat.binding_epoch,
+            lease_generation: expectedLeaseGen,
+            workspace_id: this.seat.workspace_id,
+            principal_id: this.seat.principal_id,
+            signal_id: delivery.signal.id,
+            lease_id: delivery.leaseId,
+            leased_until: delivery.leasedUntil,
+            sender_principal_id: delivery.signal.from,
+            sender_owner_relation: delivery.senderOwnerRelation,
+            wake_thread_mode: this.seat.wake_thread_mode,
+            chosen_thread_id: null,
+            engine_command_id: engineCommandId,
+            phase: "terminal",
+            ack_outcome: "failed_terminal",
+            ack_error_code: "provider_refused",
+            updated_at: new Date(this.nowMs()).toISOString(),
+          };
+          this.journal.upsertEntry(terminalEntry);
+          if (!this.isLeaseAndDeliveryActive(expectedLeaseGen, expectedSignal, delivery)) {
+            return;
+          }
+          await this.ackDeliveryAndClear(terminalEntry, token, "failed_terminal", "provider_refused");
+        }
+        return;
+      }
+
+      if (!this.isLeaseAndDeliveryActive(expectedLeaseGen, expectedSignal, delivery)) {
+        return;
+      }
+    }
+
+    // 3. Persist pre-dispatch journal entry BEFORE calling bridge.sock (`dispatch_wake_turn`).
     const reservedEntry: WakeJournalEntry = {
       version: 1,
       wake_id: wakeId,
@@ -831,6 +977,7 @@ class SeatWakeWorker {
       sender_principal_id: delivery.signal.from,
       sender_owner_relation: delivery.senderOwnerRelation,
       wake_thread_mode: this.seat.wake_thread_mode,
+      ...(sameOwnerAttestation ? { same_owner_attestation: sameOwnerAttestation } : {}),
       ...(this.seat.workspace_root ? { cwd: this.seat.workspace_root } : {}),
       ...(this.seat.model ? { model: this.seat.model } : {}),
     };
@@ -841,7 +988,7 @@ class SeatWakeWorker {
       return;
     }
 
-    // 3. Dispatch over bridge.sock to HostBroker (which enforces Claim 4, P4, & durable idempotency).
+    // 4. Dispatch over bridge.sock to HostBroker (which enforces Claim 4, P4, & durable idempotency).
     let dispatchResult: WakeTurnResult;
     try {
       dispatchResult = await this.broker.call<WakeTurnResult>("dispatch_wake_turn", { wake: wakeReq });
@@ -849,7 +996,7 @@ class SeatWakeWorker {
       const code = extractBrokerErrorCode(error);
       const classification = classifyBrokerRefusal(code);
       this.lastError = error instanceof Error ? error.message : String(error);
-      const authorityPending = this.seat.channel_mentions_only &&
+      const authorityPending = (this.seat.channel_mentions_only || this.seat.same_owner_wake) &&
         (code === "producer_ticket_expired" || code === "producer_ticket_missing" || code === "binding_not_authorized");
       if (classification.deterministic && !authorityPending) {
         this.wakesRefusedPolicy += 1;
@@ -1140,6 +1287,16 @@ export class HostWakeRouter {
     const verifyDeliveryAccess: PreExecutionAccessVerifier =
       this.options.verifyDeliveryAccess ??
       ((input) => defaultPreExecutionAccessVerifier({ ...input, fetcher: seatFetcher }));
+    const fetchWakeAttestation: WakeAttestationFetcher =
+      this.options.fetchWakeAttestation ??
+      ((signedRequest, signal) =>
+        fetchHostWakeAttestation({
+          apiUrl: this.options.target.url,
+          ...(this.options.target.anonKey ? { anonKey: this.options.target.anonKey } : {}),
+          signedRequest,
+          fetcher: this.baseFetcher,
+          signal,
+        }));
 
     return new SeatWakeWorker({
       seat,
@@ -1149,6 +1306,7 @@ export class HostWakeRouter {
       deliveryClient,
       sendLeaseCommand,
       verifyDeliveryAccess,
+      fetchWakeAttestation,
       tokenProvider: this.tokenProvider,
       createWakeHandle: this.createWakeHandle,
       nowMs: this.nowMs,
@@ -1262,6 +1420,7 @@ export class HostWakeRouter {
         (desired.workspace_root ?? undefined) === (worker.seat.workspace_root ?? undefined) &&
         (desired.model ?? undefined) === (worker.seat.model ?? undefined) &&
         Boolean(desired.channel_mentions_only) === Boolean(worker.seat.channel_mentions_only) &&
+        Boolean(desired.same_owner_wake) === Boolean(worker.seat.same_owner_wake) &&
         Boolean(desired.take_over) === Boolean(worker.seat.take_over) &&
         worker.getStatus().state === "running";
       if (unchanged) {

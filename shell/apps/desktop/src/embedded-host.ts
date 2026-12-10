@@ -689,6 +689,7 @@ export class EmbeddedHostSupervisor {
   private runGeneration = 0;
   private providerMcpIssuer: (() => Promise<ProviderMcpIssuancePipeConfig>) | null = null;
   private readonly statusListeners = new Set<(status: DesktopLocalHostStatus) => void>();
+  private readonly activeOwnerTransports = new Set<EngineTransport>();
 
   constructor(options: EmbeddedHostSupervisorOptions) {
     if (!isAbsolute(options.stateDir) || /[\x00-\x1f\x7f]/.test(options.stateDir)) {
@@ -835,7 +836,7 @@ export class EmbeddedHostSupervisor {
   }
 
   withOwnerEngineTransport<T>(
-    scopes: readonly ("orchestration:read" | "orchestration:operate" | "settings:write")[],
+    scopes: readonly ("orchestration:read" | "orchestration:operate" | "settings:write" | "providers:manage")[],
     action: (transport: EngineTransport) => Promise<T>,
   ): Promise<T> {
     return this.serialize(async () => {
@@ -848,12 +849,46 @@ export class EmbeddedHostSupervisor {
         ...boot, requiredScopes: scopes,
         isChildAlive: () => this.engineChild === child && child.exitCode === null && child.signalCode === null,
       });
+      this.activeOwnerTransports.add(transport);
       try {
         return await action(transport);
       } finally {
-        await transport.close();
+        this.activeOwnerTransports.delete(transport);
+        await transport.close().catch(() => undefined);
       }
     });
+  }
+
+  /**
+   * Open an untracked-by-start-mutex DPoP loopback engine session for long-lived local-owner
+   * provider sign-in or installation streams. Automatically closed when the host stops.
+   */
+  async openLocalOwnerEngineTransport(
+    scopes: readonly ("orchestration:read" | "settings:write" | "providers:manage")[],
+  ): Promise<{ readonly transport: EngineTransport; readonly close: () => Promise<void> }> {
+    const child = this.engineChild;
+    const boot = this.ownerEngineBoot;
+    if (!child || !boot || this.mode !== "embedded" || this.state !== "running") {
+      throw new Error("Local engine is unavailable.");
+    }
+    const transport = await openLocalOwnerSession({
+      ...boot,
+      requiredScopes: scopes,
+      isChildAlive: () => this.engineChild === child && child.exitCode === null && child.signalCode === null,
+    });
+    if (this.engineChild !== child || this.ownerEngineBoot !== boot || this.state !== "running") {
+      await transport.close().catch(() => undefined);
+      throw new Error("Local engine restarted.");
+    }
+    this.activeOwnerTransports.add(transport);
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      this.activeOwnerTransports.delete(transport);
+      await transport.close().catch(() => undefined);
+    };
+    return { transport, close };
   }
 
   /** Host mode resolved now from the environment, without starting or changing anything. */
@@ -1588,6 +1623,10 @@ export class EmbeddedHostSupervisor {
     this.engineReady = false;
     this.brokerReady = false;
     this.relayReady = false;
+
+    const transports = [...this.activeOwnerTransports];
+    this.activeOwnerTransports.clear();
+    await Promise.allSettled(transports.map((transport) => Promise.resolve(transport.close?.())));
 
     await terminateManagedChild(bridge, this.shutdownGraceMs);
     await terminateManagedChild(broker, this.shutdownGraceMs);

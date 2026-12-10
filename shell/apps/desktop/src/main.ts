@@ -190,6 +190,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let stockView = "";
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
   let pushProjectProviders: ((data: unknown) => void) | null = null;
+  let pushLocalProviderAuth: ((data: unknown) => void) | null = null;
+  let pushLocalProviderInstall: ((data: unknown) => void) | null = null;
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
   let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
@@ -354,6 +356,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       pushStateToRenderer?.(snapshot);
     },
     onProjectProviders: (event) => pushProjectProviders?.(event),
+    onLocalProviderAuth: (event) => pushLocalProviderAuth?.(event),
+    onLocalProviderInstall: (event) => pushLocalProviderInstall?.(event),
     onSessionEvent: (event) => {
       pushSessionEventToRenderer?.(event);
     },
@@ -572,6 +576,12 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       };
       pushProjectProviders = (data) => {
         if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, data);
+      };
+      pushLocalProviderAuth = (data) => {
+        if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.LOCAL_PROVIDER_AUTH, data);
+      };
+      pushLocalProviderInstall = (data) => {
+        if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.LOCAL_PROVIDER_INSTALL, data);
       };
       pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
       pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);

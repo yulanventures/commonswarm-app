@@ -32,6 +32,7 @@ import {
 
 export const RELAY_TICKET_ISSUER = "commonswarm-edge";
 export const RELAY_TICKET_AUDIENCE = "commonswarm-host-relay";
+export const RELAY_WAKE_ATTESTATION_AUDIENCE = "commonswarm-host-wake";
 export const RELAY_TICKET_TTL_SECONDS = 60;
 export const HOST_AUTH_MAX_TTL_SECONDS = 15;
 export const HOST_AUTH_MAX_STRETCH_SECONDS = 75;
@@ -48,6 +49,8 @@ export const HOST_CONTROL_KEYS_PREIMAGE_PREFIX =
   "commonswarm-relay-host-control-keys-v1";
 export const HOST_ACCOUNT_IDENTITY_PREIMAGE_PREFIX =
   "commonswarm-relay-host-account-identity-v1";
+export const HOST_WAKE_ATTESTATION_PREIMAGE_PREFIX =
+  "commonswarm-host-wake-attestation-req-v1";
 /** Largest encoded ticket the relay accepts. A larger producer ticket is refused, never trimmed. */
 export const RELAY_TICKET_MAX_BYTES = 16_384;
 /** Most account trusted key pins one producer ticket may carry. */
@@ -317,6 +320,44 @@ export interface HostControlKeyMaterialContext {
   keys: HostControlKeyMaterial[];
 }
 
+export interface HostWakeAttestationContext {
+  device_id: string;
+  device_generation: number;
+  owner_user_id: string;
+  identity_pubkey_ed25519: string;
+  binding_id: string;
+  binding_epoch: number;
+  workspace_id: string;
+  principal_id: string;
+  signal_id: string;
+  channel_id: string | null;
+  sender_principal_id: string;
+  sender_kind: "user" | "agent";
+  signal_kind: string;
+  sender_owner_relation: "same_owner" | "cross_owner" | "unknown";
+}
+
+export interface WakeAttestationClaims {
+  iss: typeof RELAY_TICKET_ISSUER;
+  aud: typeof RELAY_WAKE_ATTESTATION_AUDIENCE;
+  jti: string;
+  owner_user_id: string;
+  device_id: string;
+  device_generation: number;
+  binding_id: string;
+  binding_epoch: number;
+  workspace_id: string;
+  principal_id: string;
+  signal_id: string;
+  channel_id: string | null;
+  sender_principal_id: string;
+  sender_kind: "user" | "agent";
+  signal_kind: string;
+  sender_owner_relation: "same_owner";
+  iat: number;
+  exp: number;
+}
+
 export interface HostAccountIdentityPublication {
   device_id: string;
   device_generation: number;
@@ -412,6 +453,16 @@ export interface RelayAuthStore {
   publishHostAccountIdentity?(
     publication: HostAccountIdentityPublication,
   ): Promise<HostAccountIdentityPublishResult | null>;
+  /** Metadata-only delivery context for host-signed same-owner wake attestation. */
+  getHostWakeAttestationContext?(params: {
+    deviceId: string;
+    deviceGeneration: number;
+    bindingId: string;
+    bindingEpoch: number;
+    workspaceId: string;
+    principalId: string;
+    signalId: string;
+  }): Promise<HostWakeAttestationContext | null>;
 }
 
 export interface PqAuthoritySignerPort {
@@ -1133,6 +1184,53 @@ export function buildHostGrantStatusPreimage(params: {
     params.device_id,
     String(params.device_generation),
     params.grant_id,
+    params.nonce,
+    String(params.iat),
+    String(params.exp),
+  ].join("\n");
+}
+
+export async function signWakeAttestationToken(
+  claims: WakeAttestationClaims,
+  signing: { kid: string; signingKey: CryptoKey },
+): Promise<string> {
+  const header = { alg: "ES256", typ: "JWT", kid: signing.kid };
+  const headerPart = encodeBase64Url(utf8Bytes(JSON.stringify(header)));
+  const payloadPart = encodeBase64Url(utf8Bytes(JSON.stringify(claims)));
+  const signingInput = `${headerPart}.${payloadPart}`;
+  const signature = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    signing.signingKey,
+    utf8Bytes(signingInput),
+  );
+  const sigBytes = new Uint8Array(signature);
+  if (sigBytes.byteLength !== 64) {
+    throw new Error("unexpected ES256 signature length");
+  }
+  return `${signingInput}.${encodeBase64Url(sigBytes)}`;
+}
+
+export function buildHostWakeAttestationPreimage(params: {
+  device_id: string;
+  device_generation: number;
+  binding_id: string;
+  binding_epoch: number;
+  workspace_id: string;
+  principal_id: string;
+  signal_id: string;
+  nonce: string;
+  iat: number;
+  exp: number;
+}): string {
+  return [
+    HOST_WAKE_ATTESTATION_PREIMAGE_PREFIX,
+    params.device_id,
+    String(params.device_generation),
+    params.binding_id,
+    String(params.binding_epoch),
+    params.workspace_id,
+    params.principal_id,
+    params.signal_id,
     params.nonce,
     String(params.iat),
     String(params.exp),
@@ -2803,6 +2901,175 @@ export function createRelayAuthHandler(
         pairing_mode: published.pairing_mode,
         hybrid_fingerprint_sha384: published.hybrid_fingerprint_sha384,
         published_at: published.published_at,
+      });
+    }
+
+    // 2e. Host-signed same-owner wake attestation (POST /host/wake-attestation).
+    if (subpath === "/host/wake-attestation") {
+      if (request.method !== "POST") {
+        return jsonNoStore(405, { error: "method_not_allowed" });
+      }
+      if (typeof deps.store.getHostWakeAttestationContext !== "function") {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      const keyResult = await resolveKeys();
+      if (!keyResult.ok) {
+        return jsonNoStore(503, { error: "relay_auth_unconfigured" });
+      }
+      const parsedBody = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES);
+      if (!parsedBody.ok) {
+        return jsonNoStore(413, { error: "payload_too_large" });
+      }
+      const body = parsedBody.value;
+      if (
+        !isPlainRecord(body) ||
+        !hasExactKeys(body, [
+          "device_id",
+          "device_generation",
+          "binding_id",
+          "binding_epoch",
+          "workspace_id",
+          "principal_id",
+          "signal_id",
+          "nonce",
+          "iat",
+          "exp",
+          "signature",
+        ])
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+      if (
+        typeof body.device_id !== "string" ||
+        !UUID_RE.test(body.device_id) ||
+        !isPositiveSafeInt(body.device_generation) ||
+        typeof body.binding_id !== "string" ||
+        !UUID_RE.test(body.binding_id) ||
+        !isPositiveSafeInt(body.binding_epoch) ||
+        typeof body.workspace_id !== "string" ||
+        !UUID_RE.test(body.workspace_id) ||
+        typeof body.principal_id !== "string" ||
+        !UUID_RE.test(body.principal_id) ||
+        typeof body.signal_id !== "string" ||
+        !UUID_RE.test(body.signal_id) ||
+        typeof body.nonce !== "string" ||
+        !HOST_NONCE_RE.test(body.nonce) ||
+        !isPositiveSafeInt(body.iat) ||
+        !isPositiveSafeInt(body.exp) ||
+        typeof body.signature !== "string" ||
+        !ED25519_SIG_B64U_RE.test(body.signature)
+      ) {
+        return jsonNoStore(400, { error: "invalid_request" });
+      }
+
+      const currentMs = nowMs();
+      const nowSec = Math.floor(currentMs / 1000);
+      if (!hostSignedRequestIsCurrent(body.iat, body.exp, nowSec)) {
+        return jsonNoStore(401, { error: "request_expired" });
+      }
+
+      const normalizedDeviceId = body.device_id.toLowerCase();
+      const normalizedBindingId = body.binding_id.toLowerCase();
+      const normalizedWorkspaceId = body.workspace_id.toLowerCase();
+      const normalizedPrincipalId = body.principal_id.toLowerCase();
+      const normalizedSignalId = body.signal_id.toLowerCase();
+
+      let ctx: HostWakeAttestationContext | null;
+      try {
+        ctx = await deps.store.getHostWakeAttestationContext({
+          deviceId: normalizedDeviceId,
+          deviceGeneration: body.device_generation,
+          bindingId: normalizedBindingId,
+          bindingEpoch: body.binding_epoch,
+          workspaceId: normalizedWorkspaceId,
+          principalId: normalizedPrincipalId,
+          signalId: normalizedSignalId,
+        });
+      } catch {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+      if (ctx === null) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const sigOk = await verifyHostAuthSignature({
+        publicKeyBase64Url: ctx.identity_pubkey_ed25519,
+        preimage: buildHostWakeAttestationPreimage({
+          device_id: body.device_id,
+          device_generation: body.device_generation,
+          binding_id: body.binding_id,
+          binding_epoch: body.binding_epoch,
+          workspace_id: body.workspace_id,
+          principal_id: body.principal_id,
+          signal_id: body.signal_id,
+          nonce: body.nonce,
+          iat: body.iat,
+          exp: body.exp,
+        }),
+        signatureBase64Url: body.signature,
+      });
+      if (!sigOk) {
+        return jsonNoStore(401, { error: "unauthenticated" });
+      }
+
+      const nonceKey = `wake-attestation:${normalizedDeviceId}:${body.device_generation}:${body.nonce}`;
+      if (!nonceCache.admit(nonceKey, currentMs)) {
+        return jsonNoStore(401, { error: "nonce_replayed" });
+      }
+
+      if (
+        typeof ctx.device_id !== "string" ||
+        ctx.device_id.toLowerCase() !== normalizedDeviceId ||
+        ctx.device_generation !== body.device_generation ||
+        typeof ctx.binding_id !== "string" ||
+        ctx.binding_id.toLowerCase() !== normalizedBindingId ||
+        ctx.binding_epoch !== body.binding_epoch ||
+        typeof ctx.workspace_id !== "string" ||
+        ctx.workspace_id.toLowerCase() !== normalizedWorkspaceId ||
+        typeof ctx.principal_id !== "string" ||
+        ctx.principal_id.toLowerCase() !== normalizedPrincipalId ||
+        typeof ctx.signal_id !== "string" ||
+        ctx.signal_id.toLowerCase() !== normalizedSignalId ||
+        typeof ctx.owner_user_id !== "string" ||
+        !UUID_RE.test(ctx.owner_user_id) ||
+        typeof ctx.sender_principal_id !== "string" ||
+        !UUID_RE.test(ctx.sender_principal_id) ||
+        (ctx.sender_kind !== "user" && ctx.sender_kind !== "agent") ||
+        typeof ctx.signal_kind !== "string" ||
+        !/^[a-z0-9_-]{1,32}$/.test(ctx.signal_kind) ||
+        (ctx.channel_id !== null && (typeof ctx.channel_id !== "string" || !UUID_RE.test(ctx.channel_id)))
+      ) {
+        return jsonNoStore(503, { error: "temporarily_unavailable" });
+      }
+
+      if (ctx.sender_owner_relation !== "same_owner") {
+        return jsonNoStore(403, { error: "not_same_owner" });
+      }
+
+      const claims: WakeAttestationClaims = {
+        iss: RELAY_TICKET_ISSUER,
+        aud: RELAY_WAKE_ATTESTATION_AUDIENCE,
+        jti: crypto.randomUUID(),
+        owner_user_id: ctx.owner_user_id.toLowerCase(),
+        device_id: normalizedDeviceId,
+        device_generation: body.device_generation,
+        binding_id: normalizedBindingId,
+        binding_epoch: body.binding_epoch,
+        workspace_id: normalizedWorkspaceId,
+        principal_id: normalizedPrincipalId,
+        signal_id: normalizedSignalId,
+        channel_id: ctx.channel_id ? ctx.channel_id.toLowerCase() : null,
+        sender_principal_id: ctx.sender_principal_id.toLowerCase(),
+        sender_kind: ctx.sender_kind,
+        signal_kind: ctx.signal_kind,
+        sender_owner_relation: "same_owner",
+        iat: nowSec,
+        exp: nowSec + RELAY_TICKET_TTL_SECONDS,
+      };
+      const attestation = await signWakeAttestationToken(claims, keyResult.keys);
+      return jsonNoStore(200, {
+        attestation,
+        ttl_seconds: RELAY_TICKET_TTL_SECONDS,
       });
     }
 

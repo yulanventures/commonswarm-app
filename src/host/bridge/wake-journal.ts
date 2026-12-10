@@ -44,6 +44,7 @@ export interface BridgeWakeSeatConfig {
   readonly agent_token_file: string;
   readonly session_context_file?: string;
   readonly channel_mentions_only?: boolean;
+  readonly same_owner_wake?: boolean;
   readonly take_over?: boolean;
   readonly prompt_mode?: BridgeWakePromptMode;
   readonly workspace_root?: string;
@@ -335,6 +336,8 @@ export function readBridgeWakeSeatsConfig(filePath: string, mode: "strict" | "em
         ? row.session_context_file.trim()
         : undefined;
     const takeOver = typeof row.take_over === "boolean" ? row.take_over : undefined;
+    const channelMentionsOnly = row.channel_mentions_only === true;
+    const sameOwnerWake = row.same_owner_wake === true;
     const promptMode: BridgeWakePromptMode =
       row.prompt_mode === "untrusted_envelope" ? "untrusted_envelope" : "fixed_check";
 
@@ -346,7 +349,10 @@ export function readBridgeWakeSeatsConfig(filePath: string, mode: "strict" | "em
       !Number.isSafeInteger(bindingEpoch) ||
       bindingEpoch < 1 ||
       !isAbsolute(tokenFile) ||
-      (sessionContextFile !== undefined && !isAbsolute(sessionContextFile))
+      (sessionContextFile !== undefined && !isAbsolute(sessionContextFile)) ||
+      (row.channel_mentions_only !== undefined && typeof row.channel_mentions_only !== "boolean") ||
+      (row.same_owner_wake !== undefined && typeof row.same_owner_wake !== "boolean") ||
+      (sameOwnerWake && (channelMentionsOnly || wakeMode !== "inbox"))
     ) {
       if (isolateSeats) continue;
       throw new BridgeWakeStorageError(
@@ -370,7 +376,8 @@ export function readBridgeWakeSeatsConfig(filePath: string, mode: "strict" | "em
       wake_thread_mode: wakeMode,
       agent_token_file: tokenFile,
       ...(sessionContextFile !== undefined ? { session_context_file: sessionContextFile } : {}),
-      ...(row.channel_mentions_only === true ? { channel_mentions_only: true } : {}),
+      ...(channelMentionsOnly ? { channel_mentions_only: true } : {}),
+      ...(sameOwnerWake ? { same_owner_wake: true } : {}),
       ...(takeOver !== undefined ? { take_over: takeOver } : {}),
       prompt_mode: promptMode,
       ...(typeof row.workspace_root === "string" && row.workspace_root.trim().length > 0

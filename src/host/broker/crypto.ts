@@ -58,12 +58,14 @@ export const HOST_TICKET_REQ_DOMAIN = "commonswarm-relay-host-auth-v1";
 export const HOST_GRANT_STATUS_REQ_DOMAIN = "commonswarm-relay-host-grant-status-v1";
 export const RELAY_TICKET_ISSUER = "commonswarm-edge";
 export const RELAY_TICKET_AUDIENCE = "commonswarm-host-relay";
+export const RELAY_WAKE_ATTESTATION_AUDIENCE = "commonswarm-host-wake";
 export const MAX_OWNER_COMMAND_WINDOW_MS = 60_000;
 export const MAX_CLOCK_SKEW_FUTURE_MS = 10_000;
 export const MAX_HOST_TICKET_REQ_TTL_SEC = 15;
 export const MAX_HOST_TICKET_REQ_FUTURE_SKEW_SEC = 5;
 export const MAX_PRODUCER_TICKET_TTL_SEC = 60;
 export const MAX_VIEWER_TICKET_TTL_SEC = 60;
+export const MAX_WAKE_ATTESTATION_TTL_SEC = 60;
 
 export type ControlKeyAlgorithm = "ecdsa-p256" | "ed25519";
 
@@ -348,8 +350,117 @@ export function signHostGrantStatusRequest(
  */
 export const HOST_CONTROL_KEYS_REQ_DOMAIN = "commonswarm-relay-host-control-keys-v1";
 export const HOST_ACCOUNT_IDENTITY_REQ_DOMAIN = "commonswarm-relay-host-account-identity-v1";
+export const HOST_WAKE_ATTESTATION_PREIMAGE_PREFIX = "commonswarm-host-wake-attestation-req-v1";
 /** Most control keys one `POST /host/control-keys` request, and one material frame, may carry. */
 export const MAX_HOST_CONTROL_KEY_MATERIAL_IDS = 8;
+
+const WAKE_ATTESTATION_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const WAKE_SIGNAL_KIND_RE = /^[a-z0-9_-]{1,32}$/;
+
+export interface SignedHostWakeAttestationRequest {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly binding_id: string;
+  readonly binding_epoch: number;
+  readonly workspace_id: string;
+  readonly principal_id: string;
+  readonly signal_id: string;
+  readonly nonce: string;
+  readonly iat: number;
+  readonly exp: number;
+  readonly signature: string;
+}
+
+export interface WakeAttestationClaims {
+  readonly iss: typeof RELAY_TICKET_ISSUER;
+  readonly aud: typeof RELAY_WAKE_ATTESTATION_AUDIENCE;
+  readonly jti: string;
+  readonly owner_user_id: string;
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly binding_id: string;
+  readonly binding_epoch: number;
+  readonly workspace_id: string;
+  readonly principal_id: string;
+  readonly signal_id: string;
+  readonly channel_id: string | null;
+  readonly sender_principal_id: string;
+  readonly sender_kind: "user" | "agent";
+  readonly signal_kind: string;
+  readonly sender_owner_relation: "same_owner";
+  readonly iat: number;
+  readonly exp: number;
+}
+
+export function buildHostWakeAttestationRequestPreimage(
+  req: Omit<SignedHostWakeAttestationRequest, "signature">,
+): string {
+  return [
+    HOST_WAKE_ATTESTATION_PREIMAGE_PREFIX,
+    req.device_id,
+    String(req.device_generation),
+    req.binding_id,
+    String(req.binding_epoch),
+    req.workspace_id,
+    req.principal_id,
+    req.signal_id,
+    req.nonce,
+    String(req.iat),
+    String(req.exp),
+  ].join("\n");
+}
+
+export function signHostWakeAttestationRequest(
+  identity: Pick<HostDeviceIdentity, "deviceId" | "deviceGeneration" | "identityPrivEd25519Jwk">,
+  params: {
+    readonly bindingId: string;
+    readonly bindingEpoch: number;
+    readonly workspaceId: string;
+    readonly principalId: string;
+    readonly signalId: string;
+  },
+  nowSec = Math.floor(Date.now() / 1000),
+  ttlSec = 10,
+): SignedHostWakeAttestationRequest {
+  if (
+    !WAKE_ATTESTATION_UUID_RE.test(identity.deviceId) ||
+    !Number.isSafeInteger(identity.deviceGeneration) ||
+    identity.deviceGeneration < 1 ||
+    !WAKE_ATTESTATION_UUID_RE.test(params.bindingId) ||
+    !Number.isSafeInteger(params.bindingEpoch) ||
+    params.bindingEpoch < 1 ||
+    !WAKE_ATTESTATION_UUID_RE.test(params.workspaceId) ||
+    !WAKE_ATTESTATION_UUID_RE.test(params.principalId) ||
+    !WAKE_ATTESTATION_UUID_RE.test(params.signalId)
+  ) {
+    throw new BrokerCryptoError(
+      "invalid_wake_attestation_request",
+      "Wake attestation request requires valid UUIDs and positive integer generations/epochs.",
+      400,
+    );
+  }
+  const clampedTtl = Math.min(Math.max(1, ttlSec), MAX_HOST_TICKET_REQ_TTL_SEC);
+  const body = {
+    device_id: identity.deviceId.toLowerCase(),
+    device_generation: identity.deviceGeneration,
+    binding_id: params.bindingId.toLowerCase(),
+    binding_epoch: params.bindingEpoch,
+    workspace_id: params.workspaceId.toLowerCase(),
+    principal_id: params.principalId.toLowerCase(),
+    signal_id: params.signalId.toLowerCase(),
+    nonce: randomBytes(16).toString("base64url"),
+    iat: nowSec,
+    exp: nowSec + clampedTtl,
+  };
+  const privKey = createPrivateKey({ key: identity.identityPrivEd25519Jwk, format: "jwk" });
+  const sig = sign(
+    null,
+    Buffer.from(buildHostWakeAttestationRequestPreimage(body), "utf8"),
+    privKey,
+  ).toString("base64url");
+  return { ...body, signature: sig };
+}
 
 export interface SignedHostControlKeysRequest {
   readonly device_id: string;
@@ -1177,6 +1288,156 @@ export function verifyProducerRelayTicketJwt(
     ...(stockRoles !== undefined ? { stock_workspace_roles: Object.freeze([...stockRoles]) } : {}),
     ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
     control_key_pins: controlKeyPins,
+    iat,
+    exp,
+  };
+}
+
+export function signWakeAttestationJwt(
+  claims: WakeAttestationClaims,
+  signingKey: RelayTicketSigningKey,
+): string {
+  return signRelayTicketJwt(claims as unknown as Record<string, unknown>, signingKey);
+}
+
+/**
+ * Verify an ES256 same-owner wake attestation JWT against pinned public relay JWKS.
+ */
+export function verifyWakeAttestationJwt(
+  token: string,
+  jwks: RelayVerifyJwks,
+  nowSec = Math.floor(Date.now() / 1000),
+): WakeAttestationClaims {
+  if (typeof token !== "string") {
+    throw new BrokerCryptoError("invalid_wake_attestation", "Wake attestation must be a compact JWT string.", 401);
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new BrokerCryptoError("invalid_wake_attestation", "Malformed wake attestation JWT structure.", 401);
+  }
+  const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
+  let header: { alg?: unknown; kid?: unknown };
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8")) as { alg?: unknown; kid?: unknown };
+    payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as Record<string, unknown>;
+  } catch {
+    throw new BrokerCryptoError("invalid_wake_attestation", "Malformed wake attestation JWT JSON.", 401);
+  }
+
+  if (header.alg !== "ES256" || !isNonEmptyString(header.kid)) {
+    throw new BrokerCryptoError(
+      "invalid_wake_attestation_header",
+      "Wake attestation must use ES256 with an explicit kid.",
+      401,
+    );
+  }
+  const jwk = jwks.keys.find((k) => k.kid === header.kid && k.kty === "EC" && k.crv === "P-256");
+  if (!jwk) {
+    throw new BrokerCryptoError(
+      "unknown_wake_attestation_kid",
+      `Unknown wake attestation signing key: ${header.kid}.`,
+      401,
+    );
+  }
+
+  const sigBytes = Buffer.from(sigB64, "base64url");
+  if (sigBytes.length !== 64 || sigBytes.toString("base64url") !== sigB64) {
+    throw new BrokerCryptoError("invalid_wake_attestation_sig", "Malformed ES256 wake attestation signature.", 401);
+  }
+
+  const pubKey = createPublicKey({ key: { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y }, format: "jwk" });
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sigOk = verify("sha256", Buffer.from(signingInput, "utf8"), { key: pubKey, dsaEncoding: "ieee-p1363" }, sigBytes);
+  if (!sigOk) {
+    throw new BrokerCryptoError(
+      "invalid_wake_attestation_sig",
+      "Wake attestation signature verification failed.",
+      401,
+    );
+  }
+
+  if (payload.iss !== RELAY_TICKET_ISSUER || payload.aud !== RELAY_WAKE_ATTESTATION_AUDIENCE) {
+    throw new BrokerCryptoError(
+      "invalid_wake_attestation_claims",
+      "Unexpected wake attestation issuer or audience.",
+      401,
+    );
+  }
+  if (payload.sender_owner_relation !== "same_owner") {
+    throw new BrokerCryptoError(
+      "invalid_wake_attestation_relation",
+      "Wake attestation must prove sender_owner_relation=same_owner.",
+      403,
+    );
+  }
+  if (
+    !isNonEmptyString(payload.jti) ||
+    typeof payload.owner_user_id !== "string" ||
+    !WAKE_ATTESTATION_UUID_RE.test(payload.owner_user_id) ||
+    typeof payload.device_id !== "string" ||
+    !WAKE_ATTESTATION_UUID_RE.test(payload.device_id) ||
+    !isPositiveInt(payload.device_generation) ||
+    typeof payload.binding_id !== "string" ||
+    !WAKE_ATTESTATION_UUID_RE.test(payload.binding_id) ||
+    !isPositiveInt(payload.binding_epoch) ||
+    typeof payload.workspace_id !== "string" ||
+    !WAKE_ATTESTATION_UUID_RE.test(payload.workspace_id) ||
+    typeof payload.principal_id !== "string" ||
+    !WAKE_ATTESTATION_UUID_RE.test(payload.principal_id) ||
+    typeof payload.signal_id !== "string" ||
+    !WAKE_ATTESTATION_UUID_RE.test(payload.signal_id) ||
+    (payload.channel_id !== null &&
+      (typeof payload.channel_id !== "string" || !WAKE_ATTESTATION_UUID_RE.test(payload.channel_id))) ||
+    typeof payload.sender_principal_id !== "string" ||
+    !WAKE_ATTESTATION_UUID_RE.test(payload.sender_principal_id) ||
+    (payload.sender_kind !== "user" && payload.sender_kind !== "agent") ||
+    typeof payload.signal_kind !== "string" ||
+    !WAKE_SIGNAL_KIND_RE.test(payload.signal_kind)
+  ) {
+    throw new BrokerCryptoError("invalid_wake_attestation_claims", "Missing or malformed wake attestation claims.", 401);
+  }
+
+  const iat = payload.iat;
+  const exp = payload.exp;
+  if (typeof iat !== "number" || typeof exp !== "number" || !Number.isFinite(iat) || !Number.isFinite(exp)) {
+    throw new BrokerCryptoError("invalid_wake_attestation_time", "Wake attestation iat/exp must be numbers.", 401);
+  }
+  if (exp <= iat || exp - iat > MAX_WAKE_ATTESTATION_TTL_SEC) {
+    throw new BrokerCryptoError(
+      "invalid_wake_attestation_ttl",
+      "Wake attestation TTL exceeds maximum 60s bound.",
+      401,
+    );
+  }
+  if (iat > nowSec + 10) {
+    throw new BrokerCryptoError(
+      "wake_attestation_not_yet_valid",
+      "Wake attestation iat is too far in the future.",
+      401,
+    );
+  }
+  if (nowSec >= exp) {
+    throw new BrokerCryptoError("wake_attestation_expired", "Wake attestation has expired.", 401);
+  }
+
+  return {
+    iss: RELAY_TICKET_ISSUER,
+    aud: RELAY_WAKE_ATTESTATION_AUDIENCE,
+    jti: payload.jti,
+    owner_user_id: payload.owner_user_id.toLowerCase(),
+    device_id: payload.device_id.toLowerCase(),
+    device_generation: payload.device_generation,
+    binding_id: payload.binding_id.toLowerCase(),
+    binding_epoch: payload.binding_epoch,
+    workspace_id: payload.workspace_id.toLowerCase(),
+    principal_id: payload.principal_id.toLowerCase(),
+    signal_id: payload.signal_id.toLowerCase(),
+    channel_id: typeof payload.channel_id === "string" ? payload.channel_id.toLowerCase() : null,
+    sender_principal_id: payload.sender_principal_id.toLowerCase(),
+    sender_kind: payload.sender_kind,
+    signal_kind: payload.signal_kind,
+    sender_owner_relation: "same_owner",
     iat,
     exp,
   };

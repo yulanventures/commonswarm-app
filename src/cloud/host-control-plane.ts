@@ -13,6 +13,7 @@ import {
   type SignedHostAccountIdentityPublication,
   type SignedHostControlKeysRequest,
   type SignedHostTicketRequest,
+  type SignedHostWakeAttestationRequest,
   validateRelayVerifyJwks,
 } from "../host/broker/crypto.js";
 import type { InboundPolicy } from "../host/engine-adapter/types.js";
@@ -759,10 +760,15 @@ export function relayAuthHostAccountIdentityEndpoint(apiUrl: string): string {
   return `${relayAuthHostEndpoint(apiUrl)}/account-identity`;
 }
 
+export function relayAuthHostWakeAttestationEndpoint(apiUrl: string): string {
+  return `${relayAuthHostEndpoint(apiUrl)}/wake-attestation`;
+}
+
 export const DEFAULT_HOST_SIGNED_RELAY_AUTH_TIMEOUT_MS = 10_000;
 /** Enough for 8 hybrid P-256 + ML-DSA-65 public keys (~23 KiB) with generous framing margin. */
 export const MAX_HOST_CONTROL_KEYS_RESPONSE_BYTES = 65_536;
 export const MAX_HOST_ACCOUNT_IDENTITY_RESPONSE_BYTES = 16_384;
+export const MAX_HOST_WAKE_ATTESTATION_RESPONSE_BYTES = 8_192;
 export const MAX_HOST_SIGNED_RELAY_AUTH_ERROR_BYTES = 8_192;
 
 function createDeadlineAbort(
@@ -1070,6 +1076,51 @@ export async function publishHostAccountIdentity(params: {
     signal: params.signal,
   });
   return { status: typeof payload.status === "string" ? payload.status : "unknown" };
+}
+
+/**
+ * Courier for `POST /relay-auth/host/wake-attestation`. The request was signed by Host Broker
+ * with the host's Ed25519 identity; this function adds nothing to it and returns the short-lived
+ * ES256 wake attestation JWT for Host Broker to verify against pinned relay JWKS.
+ */
+export async function fetchHostWakeAttestation(params: {
+  readonly apiUrl: string;
+  readonly signedRequest: SignedHostWakeAttestationRequest;
+  readonly anonKey?: string;
+  readonly fetcher?: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}): Promise<string> {
+  const payload = await postHostSignedRelayAuthRequest({
+    endpoint: relayAuthHostWakeAttestationEndpoint(params.apiUrl),
+    label: "relay-auth/host/wake-attestation",
+    maxResponseBytes: MAX_HOST_WAKE_ATTESTATION_RESPONSE_BYTES,
+    timeoutMs: params.timeoutMs,
+    body: {
+      device_id: params.signedRequest.device_id,
+      device_generation: params.signedRequest.device_generation,
+      binding_id: params.signedRequest.binding_id,
+      binding_epoch: params.signedRequest.binding_epoch,
+      workspace_id: params.signedRequest.workspace_id,
+      principal_id: params.signedRequest.principal_id,
+      signal_id: params.signedRequest.signal_id,
+      nonce: params.signedRequest.nonce,
+      iat: params.signedRequest.iat,
+      exp: params.signedRequest.exp,
+      signature: params.signedRequest.signature,
+    },
+    anonKey: params.anonKey,
+    fetcher: params.fetcher,
+    signal: params.signal,
+  });
+  if (typeof payload.attestation !== "string" || payload.attestation.length === 0) {
+    throw new HostControlPlaneError(
+      502,
+      "invalid_wake_attestation_response",
+      "relay-auth/host/wake-attestation response missing attestation.",
+    );
+  }
+  return payload.attestation;
 }
 
 export async function fetchRelayVerifyJwks(params: {
