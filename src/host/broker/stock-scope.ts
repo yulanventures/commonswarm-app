@@ -11,7 +11,7 @@ export interface StockBinding {
   readonly deviceGeneration: number;
   readonly bindingId: string;
   readonly epoch: number;
-  readonly runtimeCeiling?: "approval-required" | "auto-accept-edits" | "auto";
+  readonly runtimeCeiling?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
   readonly provider?: string;
   readonly allowedProviders?: readonly string[];
   readonly workspaceRoot?: string;

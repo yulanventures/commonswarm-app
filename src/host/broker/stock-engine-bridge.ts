@@ -879,9 +879,9 @@ export class StockEngineBridge {
   private sanitizeProviders(r: Registration, rawProviders: unknown, allowed?: readonly string[]): StockRecord[] {
     if (!Array.isArray(rawProviders)) return [];
     const effectiveAllowed = allowed ?? r.scope.allowedProviders;
-    const modes = ["approval-required", "auto-accept-edits", "auto"];
+    const modes = ["approval-required", "auto-accept-edits", "auto", "full-access"] as const;
     const ceilingIndex = modes.indexOf(r.scope.runtimeCeiling ?? "approval-required");
-    const supportedRuntimeModes = modes.slice(0, Math.max(0, ceilingIndex) + 1);
+    const allowedModes: readonly string[] = modes.slice(0, Math.max(0, ceilingIndex) + 1);
     return rawProviders.flatMap((rawProvider) => {
       const provider = stockRecord(rawProvider);
       if (!provider) return [];
@@ -893,6 +893,13 @@ export class StockEngineBridge {
       } else if (provider.driver !== r.scope.provider) {
         return [];
       }
+      const rawSupported = Array.isArray(provider.supportedRuntimeModes)
+        ? provider.supportedRuntimeModes.filter((mode): mode is string => typeof mode === "string")
+        : [];
+      const intersected = rawSupported.length > 0
+        ? allowedModes.filter((mode) => rawSupported.includes(mode))
+        : allowedModes;
+      const supportedRuntimeModes = intersected.length > 0 ? intersected : [allowedModes[0]!];
       const auth = stockRecord(provider.auth);
       const models = Array.isArray(provider.models)
         ? provider.models.map((rawModel) => this.sanitizeProviderModel(r, rawModel)).filter((m): m is StockRecord => m !== null)

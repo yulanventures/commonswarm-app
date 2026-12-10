@@ -1466,3 +1466,135 @@ test("provider enrollment admits an account trusted key through the broker resol
   assert.throws(() => assertDesktopProviderEnrollment(stateDir, owner, admission), /no longer paired/);
   assert.equal(await refusedAsOwner(register), "local_owner_required");
 });
+
+test("stock bridge preserves full-access runtimeCeiling and intersects provider supportedRuntimeModes", async (t) => {
+  const host = await engine(t, {
+    onRpc: (request) => {
+      if (request.tag === "server.getConfig") {
+        return {
+          environment: {
+            environmentId: engineEnvironmentId,
+            serverVersion: "1.0.0",
+            platform: { os: "darwin", arch: "arm64" },
+            capabilities: { threadStop: true },
+          },
+          providers: [
+            {
+              driver: "antigravity",
+              instanceId: "antigravity",
+              displayName: "Antigravity",
+              enabled: true,
+              installed: true,
+              version: "1.0.0",
+              status: "ready",
+              checkedAt: "2026-12-10T00:00:00.000Z",
+              auth: { status: "authenticated" },
+              models: [],
+            },
+            {
+              driver: "codex",
+              instanceId: "codex",
+              displayName: "Codex",
+              enabled: true,
+              installed: true,
+              version: "1.0.0",
+              status: "ready",
+              checkedAt: "2026-12-10T00:00:00.000Z",
+              auth: { status: "authenticated" },
+              models: [],
+              supportedRuntimeModes: ["approval-required", "auto"],
+            },
+          ],
+          settings: {},
+          keybindings: [],
+          issues: [],
+        };
+      }
+      return undefined;
+    },
+  });
+  const commands: Record<string, unknown>[] = [];
+  const fullUi = harness(
+    t,
+    host.lease,
+    async (_scope, command) => {
+      commands.push(command);
+      return { sequence: commands.length };
+    },
+    undefined,
+    {
+      runtimeCeiling: "full-access",
+      provider: "antigravity",
+      allowedProviders: ["antigravity", "codex"],
+    },
+  );
+  const { reference } = await fullUi.register();
+  await fullUi.open(reference);
+
+  await fullUi.send(reference, 1, "server.getConfig", {});
+  const configReply = await fullUi.rpcReply(1);
+  assert.equal(configReply.exit._tag, "Success");
+  const configValue = configReply.exit.value as {
+    providers: Array<{ instanceId: string; supportedRuntimeModes: string[] }>;
+    settings: { defaultRuntimeMode: string };
+  };
+  assert.equal(configValue.settings.defaultRuntimeMode, "full-access");
+  const ag = configValue.providers.find((p) => p.instanceId === "antigravity");
+  const codex = configValue.providers.find((p) => p.instanceId === "codex");
+  assert.deepEqual(ag?.supportedRuntimeModes, ["approval-required", "auto-accept-edits", "auto", "full-access"]);
+  assert.deepEqual(codex?.supportedRuntimeModes, ["approval-required", "auto"]);
+
+  await fullUi.send(reference, 2, "orchestration.dispatchCommand", {
+    type: "thread.runtime-mode.set",
+    commandId: "mode-full",
+    threadId: threadA,
+    runtimeMode: "full-access",
+  });
+  assert.equal((await fullUi.rpcReply(2)).exit._tag, "Success");
+  assert.deepEqual(commands, [{
+    type: "thread.runtime-mode.set",
+    commandId: "mode-full",
+    threadId: threadA,
+    runtimeMode: "full-access",
+  }]);
+
+  // Under an auto ceiling, full-access is omitted from supportedRuntimeModes and clamped to auto.
+  const autoCommands: Record<string, unknown>[] = [];
+  const autoUi = harness(
+    t,
+    host.lease,
+    async (_scope, command) => {
+      autoCommands.push(command);
+      return { sequence: autoCommands.length };
+    },
+    undefined,
+    {
+      runtimeCeiling: "auto",
+      provider: "antigravity",
+      allowedProviders: ["antigravity"],
+    },
+  );
+  const autoReg = await autoUi.register();
+  await autoUi.open(autoReg.reference);
+  await autoUi.send(autoReg.reference, 1, "server.getConfig", {});
+  const autoConfigReply = await autoUi.rpcReply(1);
+  assert.equal(autoConfigReply.exit._tag, "Success");
+  const autoProviders = (autoConfigReply.exit.value as {
+    providers: Array<{ instanceId: string; supportedRuntimeModes: string[] }>;
+  }).providers;
+  assert.deepEqual(autoProviders[0]?.supportedRuntimeModes, ["approval-required", "auto-accept-edits", "auto"]);
+
+  await autoUi.send(autoReg.reference, 2, "orchestration.dispatchCommand", {
+    type: "thread.runtime-mode.set",
+    commandId: "mode-clamped",
+    threadId: threadA,
+    runtimeMode: "full-access",
+  });
+  assert.equal((await autoUi.rpcReply(2)).exit._tag, "Success");
+  assert.deepEqual(autoCommands, [{
+    type: "thread.runtime-mode.set",
+    commandId: "mode-clamped",
+    threadId: threadA,
+    runtimeMode: "auto",
+  }]);
+});

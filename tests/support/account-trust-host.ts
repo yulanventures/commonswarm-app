@@ -184,6 +184,12 @@ export async function setupAccountTrustFixture(options: AccountTrustFixtureOptio
     ...(hostProfile !== null ? { hostProfile: hostProfile as HostProfile } : {}),
     ...options.brokerOptions,
   });
+  // Recording outbound frames into `outbound[]` is not a live relay bridge. Unless a test opts into
+  // bridge waiting (`accountAuthorityWaitMs > 0`) or sets its own probe, report no bridge attached so
+  // `refreshProducerTicketViaBridge` returns immediately instead of waiting on an unref'd 5s timer.
+  if (!(options.accountAuthorityWaitMs && options.accountAuthorityWaitMs > 0)) {
+    broker.setBridgeAttachmentProbe(() => false);
+  }
   broker.updateLocalPolicy({
     ...createDefaultHostPolicy(options.pairingMode ? { pairing_mode: options.pairingMode } : undefined),
     allowed_workspace_roots: [stateDir],

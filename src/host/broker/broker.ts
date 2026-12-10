@@ -2920,6 +2920,19 @@ export class HostBroker {
     if ((local.channel_wake_only && access !== "local-owner") ||
         !local.engine_project_id || !local.engine_env_id) return null;
     const canWrite = !local.channel_wake_only && this.policy.allowed_providers.includes(local.provider);
+    const seatState = this.runtimeStates.get(local.binding_id);
+    const deviceState = this.deviceThreadStates.get(threadId);
+    const untrustedActive =
+      Boolean(seatState?.activeUntrustedTurn) ||
+      Boolean(deviceState?.activeUntrustedTurn) ||
+      this.replayStore.isUntrustedTurnActive(local.binding_id, threadId) ||
+      this.replayStore.isUntrustedTurnActiveByThread(threadId);
+    const baseCeiling = local.channel_wake_only || untrustedActive
+      ? "approval-required"
+      : minRuntimeMode(this.ownerRuntimeCeiling(local), local.owner_launch_runtime_mode ?? "auto");
+    const runtimeCeiling = access === "local-owner"
+      ? baseCeiling
+      : minRuntimeMode(baseCeiling, "auto");
     return {
       ...resolved.binding,
       owner_user_id: resolved.owner_user_id,
@@ -2932,8 +2945,8 @@ export class HostBroker {
       allowed_providers: [...this.policy.allowed_providers],
       can_write: canWrite,
       allow_terminal: access === "local-owner" ? canWrite : (canWrite && this.policy.allow_remote_terminal === true),
-      allow_accept_always: this.policy.allow_accept_always === true,
-      runtime_ceiling: minRuntimeMode(this.ownerRuntimeCeiling(local), local.owner_launch_runtime_mode ?? "auto"),
+      allow_accept_always: !local.channel_wake_only && !untrustedActive && this.policy.allow_accept_always === true,
+      runtime_ceiling: runtimeCeiling,
     };
   }
 
@@ -3071,7 +3084,7 @@ export class HostBroker {
       const admitted = authorize();
       const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true, {
         allowedProviders: admitted.allowedProviders,
-        allowAcceptAlways: this.policy.allow_accept_always === true,
+        allowAcceptAlways: admitted.binding.allow_accept_always,
       });
       if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
       const confirm = () => {
@@ -3126,6 +3139,34 @@ export class HostBroker {
       if (canRun && !requestedModel && !admitted.allowedProviders.includes(String(thread.providerInstanceId))) {
         throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
       }
+      const seatState = this.runtimeStates.get(admitted.binding.binding_id);
+      const deviceState = this.deviceThreadStates.get(threadId);
+      const untrustedActive =
+        Boolean(seatState?.activeUntrustedTurn) ||
+        Boolean(deviceState?.activeUntrustedTurn) ||
+        this.replayStore.isUntrustedTurnActive(admitted.binding.binding_id, threadId) ||
+        this.replayStore.isUntrustedTurnActiveByThread(threadId);
+      if (command.type === "runtime-request.respond") {
+        const decision = typeof command.decision === "string" ? command.decision : "";
+        if (untrustedActive && (decision === "acceptForSession" || decision === "acceptAlways")) {
+          throw new HostBrokerError("stock_command_unavailable", "Persistent approval is unavailable during an untrusted turn.", 403);
+        }
+        if (decision === "accept" || decision === "acceptForSession" || decision === "acceptAlways") {
+          if (seatState) seatState.activeSessionHadPriorApproval = true;
+          if (deviceState) deviceState.activeSessionHadPriorApproval = true;
+        }
+      }
+      const recordHighWaterMode = (mode: RuntimeMode) => {
+        if (seatState && RUNTIME_MODE_RANK[mode] > RUNTIME_MODE_RANK[seatState.activeSessionHighWaterMode]) {
+          seatState.activeSessionHighWaterMode = mode;
+        }
+        if (deviceState && RUNTIME_MODE_RANK[mode] > RUNTIME_MODE_RANK[deviceState.activeSessionHighWaterMode]) {
+          deviceState.activeSessionHighWaterMode = mode;
+        }
+      };
+      if (command.type === "thread.runtime-mode.set" && isRuntimeMode(command.runtimeMode)) {
+        recordHighWaterMode(command.runtimeMode);
+      }
       if (canRun && (!isRuntimeMode(thread.runtimeMode) ||
           minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling) !== thread.runtimeMode)) {
         if (thread.activeRunId) {
@@ -3136,9 +3177,16 @@ export class HostBroker {
           runtimeMode: admitted.binding.runtime_ceiling,
         }, confirm);
         confirm();
+        recordHighWaterMode(admitted.binding.runtime_ceiling);
+      } else if (canRun && isRuntimeMode(thread.runtimeMode)) {
+        recordHighWaterMode(minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling));
       }
       const result = await this.engineAdapter.dispatchCommand(command, confirm);
       confirm();
+      if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
+        if (seatState) seatState.sessionStateUnknown = true;
+        if (deviceState) deviceState.sessionStateUnknown = true;
+      }
       if (typeof result.sequence !== "number" || !Number.isSafeInteger(result.sequence) || result.sequence < 0) {
         throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
       }

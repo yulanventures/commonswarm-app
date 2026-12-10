@@ -1209,7 +1209,7 @@ export class DesktopHost {
       ownerId: verified.ownerUserId, deviceId: verified.deviceId, deviceGeneration: verified.deviceGeneration,
       workspaceId, seatId: binding.principal_id, bindingId: binding.binding_id, epoch: binding.binding_epoch,
       engineId: binding.engine_env_id, projectId: binding.engine_project_id, threadId, role,
-      runtimeCeiling: binding.runtime_ceiling === "full-access" ? "auto" : binding.runtime_ceiling,
+      runtimeCeiling: binding.runtime_ceiling,
       canWrite: binding.can_write && role !== "viewer" && Boolean(installationKey?.keyId),
       allowTerminal: binding.allow_terminal === true && role !== "viewer" && Boolean(installationKey?.keyId),
       allowAcceptAlways: binding.allow_accept_always === true,
