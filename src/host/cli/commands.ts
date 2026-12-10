@@ -10,7 +10,7 @@
  *   approved control keys, bound seats, and byte-derived host SAS fingerprint.
  */
 import { randomUUID } from "node:crypto";
-import { accessSync, constants as fsConstants } from "node:fs";
+import { accessSync, constants as fsConstants, lstatSync } from "node:fs";
 import { hostname, homedir } from "node:os";
 import { defaultCliHostLabel } from "./host-label.js";
 import { join } from "node:path";
@@ -60,14 +60,24 @@ import {
   removeBindingViaBroker,
   revokeControlKeyViaBroker,
 } from "./owner-ipc.js";
+import {
+  ControlKeyAuthorityBusyError,
+  addDeniedControlKeyTombstoneDetailedSync,
+  normalizeControlKeyId,
+  withControlKeyStateLockSync,
+} from "../broker/control-key-authority.js";
 import { readPrivateEngineTokenFile } from "./runtime.js";
+import { HOST_AUTO_ENROLL_JOURNAL_FILE, withHostEnrollmentLock } from "./enrollment-lock.js";
 import {
   type HostEnrollmentMetadata,
   type PendingBindingReconciliation,
   clearPendingReconciliation,
+  createHostEnrollmentFileExclusive,
+  createHostIdentityFileExclusive,
   ensureHostStateDir,
   ensureInitialHostPolicyFile,
   hasExistingHostIdentityOrEnrollment,
+  hostIdentityKeyTupleEquals,
   readBridgeStatusFile,
   readHostEnrollmentFile,
   readHostIdentityFile,
@@ -103,6 +113,8 @@ export interface EnrollHostOptions {
   readonly engineVersion?: string;
   readonly capabilities?: Readonly<Record<string, unknown>>;
   readonly nowMs?: () => number;
+  /** How long to wait for another writer of this installation before giving up. */
+  readonly lockTimeoutMs?: number;
 }
 
 export interface EnrollHostResult {
@@ -116,41 +128,85 @@ export interface EnrollHostResult {
   readonly identitySasFingerprint: string;
 }
 
+/** Another writer changed, or is changing, this host installation. Nothing was overwritten. */
+export class HostEnrollmentConflictError extends Error {
+  readonly code: "enrollment_in_progress" | "enrollment_conflict";
+
+  constructor(code: "enrollment_in_progress" | "enrollment_conflict", message: string) {
+    super(message);
+    this.name = "HostEnrollmentConflictError";
+    this.code = code;
+  }
+}
+
+function pathExistsNoFollow(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
 export async function enrollHost(options: EnrollHostOptions): Promise<EnrollHostResult> {
   const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString();
-  const paths = ensureHostStateDir(options.stateDir);
-  const existingHostState = hasExistingHostIdentityOrEnrollment(paths);
-  let policyCreated = false;
-  if (existingHostState) {
-    // Re-enrolling an existing host requires its persisted policy.json; never synthesize defaults.
-    readRequiredHostPolicyFile(paths);
-  } else {
-    // Explicit fresh host enrollment initializes policy.json with the new-host default (auto)
-    // unless a valid policy.json was already staged by the owner.
-    policyCreated = ensureInitialHostPolicyFile(paths, { freshEnrollment: true }).created;
-  }
+  const lockOptions = options.lockTimeoutMs !== undefined ? { timeoutMs: options.lockTimeoutMs } : {};
 
-  let identity = readHostIdentityFile(paths);
-  let identityCreated = false;
-  if (!identity) {
-    identity = generateHostDeviceIdentity({
-      ...(options.deviceId ? { deviceId: options.deviceId.toLowerCase() } : {}),
-      deviceGeneration: 1,
-    });
-    writeHostIdentityFile(paths, identity);
-    identityCreated = true;
-  } else if (options.deviceId && options.deviceId.toLowerCase() !== identity.deviceId.toLowerCase()) {
-    throw new Error(
-      `State directory ${paths.stateDir} already belongs to device ${identity.deviceId}; refusing mismatched --device-id ${options.deviceId}.`,
-    );
-  }
+  // 1. Check and first-time create, as the only writer of this installation. Identity and policy
+  //    are published with atomic no-replace creates, so nothing that exists is ever replaced.
+  const prepared = await withHostEnrollmentLock(options.stateDir, async () => {
+    const paths = ensureHostStateDir(options.stateDir);
+    if (
+      pathExistsNoFollow(join(paths.stateDir, HOST_AUTO_ENROLL_JOURNAL_FILE)) &&
+      !pathExistsNoFollow(paths.enrollmentPath)
+    ) {
+      throw new HostEnrollmentConflictError(
+        "enrollment_in_progress",
+        `The desktop app has an unfinished host enrollment in ${paths.stateDir}. Finish or reset it in the app first.`,
+      );
+    }
+    const existingHostState = hasExistingHostIdentityOrEnrollment(paths);
+    let policyCreated = false;
+    if (existingHostState) {
+      // Re-enrolling an existing host requires its persisted policy.json; never synthesize defaults.
+      readRequiredHostPolicyFile(paths);
+    } else {
+      // Explicit fresh host enrollment initializes policy.json with the new-host default (auto)
+      // unless a valid policy.json was already staged by the owner.
+      policyCreated = ensureInitialHostPolicyFile(paths, { freshEnrollment: true }).created;
+    }
+
+    let identity = readHostIdentityFile(paths);
+    let identityCreated = false;
+    if (!identity) {
+      const candidate = generateHostDeviceIdentity({
+        ...(options.deviceId ? { deviceId: options.deviceId.toLowerCase() } : {}),
+        deviceGeneration: 1,
+      });
+      const created = createHostIdentityFileExclusive(paths, candidate);
+      identity = readHostIdentityFile(paths);
+      if (!created || !identity || !hostIdentityKeyTupleEquals(identity, candidate)) {
+        throw new HostEnrollmentConflictError(
+          "enrollment_conflict",
+          `Another writer published a host identity in ${paths.stateDir}; nothing was overwritten. Run the command again.`,
+        );
+      }
+      identityCreated = true;
+    } else if (options.deviceId && options.deviceId.toLowerCase() !== identity.deviceId.toLowerCase()) {
+      throw new Error(
+        `State directory ${paths.stateDir} already belongs to device ${identity.deviceId}; refusing mismatched --device-id ${options.deviceId}.`,
+      );
+    }
+    return { paths, identity, identityCreated, policyCreated, existingEnrollment: readHostEnrollmentFile(paths) };
+  }, lockOptions);
+  const { paths, identity, identityCreated, policyCreated } = prepared;
 
   const hostFingerprints = deriveHostIdentityFingerprints(identity.identityPubEd25519);
-  const existingEnrollment = readHostEnrollmentFile(paths);
-  const label = (options.label ?? existingEnrollment?.label ?? defaultCliHostLabel())
+  const label = (options.label ?? prepared.existingEnrollment?.label ?? defaultCliHostLabel())
     .trim()
     .slice(0, 80);
 
+  // 2. The cloud call runs without the lock, so a slow network never holds other writers out.
   const cloudResult = await options.client.enrollHostDevice({
     device_id: identity.deviceId,
     label,
@@ -170,21 +226,50 @@ export async function enrollHost(options: EnrollHostOptions): Promise<EnrollHost
     throw new Error("Cloud enrollment response public key does not match local host Ed25519 identity.");
   }
 
-  const enrollment: HostEnrollmentMetadata = {
-    version: 1,
-    device_id: identity.deviceId,
-    device_generation: cloudResult.device.device_generation,
-    owner_user_id: cloudResult.device.owner_user_id,
-    label: cloudResult.device.label,
-    label_source:
-      options.label !== undefined ? "user" : (existingEnrollment?.label_source ?? (existingEnrollment ? undefined : "auto")),
-    cloud_url: options.client.target.url,
-    relay_url: options.relayUrl ?? existingEnrollment?.relay_url ?? null,
-    engine_version: options.engineVersion ?? existingEnrollment?.engine_version ?? null,
-    enrolled_at: existingEnrollment?.enrolled_at ?? nowIso,
-    updated_at: nowIso,
-  };
-  writeHostEnrollmentFile(paths, enrollment);
+  // 3. Commit under the lock again, after reading the installation again. The identity must
+  //    still be the one the cloud just enrolled, and an enrollment that appeared in the meantime
+  //    is only ever updated for the same device and the same owner.
+  await withHostEnrollmentLock(paths.stateDir, async () => {
+    const liveIdentity = readHostIdentityFile(paths);
+    if (!liveIdentity || !hostIdentityKeyTupleEquals(liveIdentity, identity)) {
+      throw new HostEnrollmentConflictError(
+        "enrollment_conflict",
+        `The host identity in ${paths.stateDir} changed during enrollment; nothing was overwritten.`,
+      );
+    }
+    const liveEnrollment = readHostEnrollmentFile(paths);
+    const enrollment: HostEnrollmentMetadata = {
+      version: 1,
+      device_id: identity.deviceId,
+      device_generation: cloudResult.device.device_generation,
+      owner_user_id: cloudResult.device.owner_user_id,
+      label: cloudResult.device.label,
+      label_source:
+        options.label !== undefined ? "user" : (liveEnrollment?.label_source ?? (liveEnrollment ? undefined : "auto")),
+      cloud_url: options.client.target.url,
+      relay_url: options.relayUrl ?? liveEnrollment?.relay_url ?? null,
+      engine_version: options.engineVersion ?? liveEnrollment?.engine_version ?? null,
+      enrolled_at: liveEnrollment?.enrolled_at ?? nowIso,
+      updated_at: nowIso,
+    };
+    if (liveEnrollment) {
+      if (
+        String(liveEnrollment.device_id).toLowerCase() !== identity.deviceId.toLowerCase() ||
+        String(liveEnrollment.owner_user_id).toLowerCase() !== String(cloudResult.device.owner_user_id).toLowerCase()
+      ) {
+        throw new HostEnrollmentConflictError(
+          "enrollment_conflict",
+          `The host in ${paths.stateDir} is enrolled for another device or owner; nothing was overwritten.`,
+        );
+      }
+      writeHostEnrollmentFile(paths, enrollment);
+    } else if (!createHostEnrollmentFileExclusive(paths, enrollment)) {
+      throw new HostEnrollmentConflictError(
+        "enrollment_conflict",
+        `Another writer published a host enrollment in ${paths.stateDir}; nothing was overwritten. Run the command again.`,
+      );
+    }
+  }, lockOptions);
 
   return {
     stateDir: paths.stateDir,
@@ -676,51 +761,155 @@ export interface RevokeHostControlKeyResult {
   readonly key_id: string;
   readonly revoked_at: string | null;
   readonly already_revoked: boolean;
-  readonly control_key_epoch: number;
+  readonly control_key_epoch: number | null;
   readonly device_epochs: ReadonlyArray<{ readonly device_id: string; readonly control_key_epoch: number }>;
   readonly local_revoked: boolean;
   readonly local_source: "broker_ipc" | "offline_file";
+  readonly cloud_revoked: boolean;
+  readonly cloud_status: "revoked" | "pending_offline";
+  readonly cloud_error: string | null;
+}
+
+function summarizeCloudRevokeError(error: unknown): string {
+  if (error instanceof HostControlPlaneError) {
+    return `${error.code} (HTTP ${error.status})`;
+  }
+  if (error instanceof Error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code ? `${code}: ${error.message}` : error.message;
+  }
+  return "cloud_revocation_failed";
 }
 
 export async function revokeHostControlKey(options: {
-  readonly client: HostControlPlaneClient;
+  readonly client?: HostControlPlaneClient;
+  readonly cloudInitError?: string;
   readonly keyId: string;
   readonly stateDir?: string;
   readonly ownerSocketPath?: string;
+  /** Maximum time (ms) to wait for a starting broker to bind owner IPC when it holds the authority lock. */
+  readonly brokerStartupWaitMs?: number;
 }): Promise<RevokeHostControlKeyResult> {
   const paths = resolveHostStatePaths(options.stateDir);
   const effectiveOwnerSocket = resolveEffectiveOwnerSocketPath(options);
-  const keyId = options.keyId.toLowerCase();
+  const keyId = normalizeControlKeyId(options.keyId);
+  if (keyId === null) {
+    throw new Error("keyId must be a valid UUID.");
+  }
 
-  // 1. Cloud irreversible revocation (atomically bumps `control_key_epoch` across active devices).
-  const cloudResult = await options.client.revokeOwnerControlKey({ key_id: keyId });
-
-  // 2. Immediate local broker revocation (falls back to 0600 file update if broker is stopped).
+  // 1. Local-first durable denial coordinated with broker writer ownership:
+  //    - If the broker's owner IPC is reachable, hand off revocation to the running broker.
+  //    - If IPC is unavailable, attempt to acquire the OS exclusive control-key lock.
+  //      - If acquired, no broker is running or starting: persist durable tombstone + trusted key
+  //        removal atomically before any broker startup can read those files.
+  //      - If busy (`ControlKeyAuthorityBusyError`), a broker is starting (in the gap before IPC
+  //        binds) or running: never silently write behind it; retry owner IPC until the broker
+  //        positively acknowledges the revocation or fail closed on timeout.
+  const waitBudgetMs = Math.max(
+    50,
+    options.brokerStartupWaitMs !== undefined && Number.isFinite(options.brokerStartupWaitMs)
+      ? Math.floor(options.brokerStartupWaitMs)
+      : 5_000,
+  );
+  const handoffDeadline = Date.now() + waitBudgetMs;
   let localRevoked = false;
   let localSource: "broker_ipc" | "offline_file" = "broker_ipc";
-  try {
-    const res = await revokeControlKeyViaBroker(effectiveOwnerSocket, keyId);
-    localRevoked = res.revoked;
-  } catch (error) {
-    if (!isBrokerUnavailableError(error) || options.ownerSocketPath?.trim()) throw error;
-    localSource = "offline_file";
-    const existing = readTrustedControlKeysFile(paths);
-    const filtered = existing.filter((k) => k.key_id.toLowerCase() !== keyId);
-    localRevoked = filtered.length !== existing.length;
-    if (localRevoked) {
-      writeTrustedControlKeysFile(paths, filtered);
+
+  while (true) {
+    try {
+      const res = await revokeControlKeyViaBroker(effectiveOwnerSocket, keyId);
+      localRevoked = res.revoked;
+      localSource = "broker_ipc";
+      break;
+    } catch (error) {
+      if (!isBrokerUnavailableError(error) || options.ownerSocketPath?.trim()) throw error;
+    }
+
+    try {
+      withControlKeyStateLockSync(
+        paths.stateDir,
+        () => {
+          let tombstoneAdded = false;
+          if (readHostIdentityFile(paths) !== null) {
+            const tombstoneResult = addDeniedControlKeyTombstoneDetailedSync(
+              paths.stateDir,
+              keyId,
+              new Date().toISOString(),
+            );
+            if (!tombstoneResult.ok) {
+              throw new Error(
+                `Control key ${keyId} could not be denied locally in ${paths.stateDir} (${tombstoneResult.reason ?? "write_failed"}). Repair denied_control_keys.json and revoke again.`,
+              );
+            }
+            tombstoneAdded = tombstoneResult.added;
+          }
+          const existing = readTrustedControlKeysFile(paths);
+          const filtered = existing.filter((k) => k.key_id.toLowerCase() !== keyId);
+          const trustedRemoved = filtered.length !== existing.length;
+          if (trustedRemoved) {
+            writeTrustedControlKeysFile(paths, filtered);
+          }
+          localRevoked = trustedRemoved || tombstoneAdded;
+        },
+        { timeoutMs: 50 },
+      );
+      localSource = "offline_file";
+      break;
+    } catch (lockErr) {
+      if (!(lockErr instanceof ControlKeyAuthorityBusyError)) throw lockErr;
+      if (Date.now() >= handoffDeadline) {
+        throw new ControlKeyAuthorityBusyError(
+          `A HostBroker holds control-key authority ownership in ${paths.stateDir}, but owner IPC did not become reachable within ${waitBudgetMs}ms; refusing unacknowledged offline revocation.`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
 
-  return {
-    key_id: cloudResult.key_id,
-    revoked_at: cloudResult.revoked_at,
-    already_revoked: cloudResult.already_revoked,
-    control_key_epoch: cloudResult.control_key_epoch,
-    device_epochs: cloudResult.device_epochs,
-    local_revoked: localRevoked,
-    local_source: localSource,
-  };
+  // 2. Cloud irreversible revocation (best-effort after local denial; outcome reported separately).
+  if (!options.client) {
+    return {
+      key_id: keyId,
+      revoked_at: null,
+      already_revoked: false,
+      control_key_epoch: null,
+      device_epochs: [],
+      local_revoked: localRevoked,
+      local_source: localSource,
+      cloud_revoked: false,
+      cloud_status: "pending_offline",
+      cloud_error: options.cloudInitError ?? "cloud_client_unavailable",
+    };
+  }
+
+  try {
+    const cloudResult = await options.client.revokeOwnerControlKey({ key_id: keyId });
+    return {
+      key_id: cloudResult.key_id,
+      revoked_at: cloudResult.revoked_at,
+      already_revoked: cloudResult.already_revoked,
+      control_key_epoch: cloudResult.control_key_epoch,
+      device_epochs: cloudResult.device_epochs,
+      local_revoked: localRevoked,
+      local_source: localSource,
+      cloud_revoked: true,
+      cloud_status: "revoked",
+      cloud_error: null,
+    };
+  } catch (error) {
+    return {
+      key_id: keyId,
+      revoked_at: null,
+      already_revoked: false,
+      control_key_epoch: null,
+      device_epochs: [],
+      local_revoked: localRevoked,
+      local_source: localSource,
+      cloud_revoked: false,
+      cloud_status: "pending_offline",
+      cloud_error: summarizeCloudRevokeError(error),
+    };
+  }
 }
 
 export type RotateHostKeysResult =
@@ -905,18 +1094,29 @@ export async function rotateHostKeys(options: {
     ...(enrollment?.engine_version ? { engine_version: enrollment.engine_version } : {}),
   });
 
-  writeHostIdentityFile(paths, nextIdentity);
-  writeHostEnrollmentFile(paths, {
-    version: 1,
-    device_id: nextIdentity.deviceId,
-    device_generation: cloudResult.device.device_generation,
-    owner_user_id: cloudResult.device.owner_user_id,
-    label: cloudResult.device.label,
-    cloud_url: options.client.target.url,
-    relay_url: enrollment?.relay_url ?? null,
-    engine_version: enrollment?.engine_version ?? null,
-    enrolled_at: enrollment?.enrolled_at ?? nowIso,
-    updated_at: nowIso,
+  // The rotation replaces this installation's own identity. It commits under the enrollment lock
+  // and only when the identity on disk is still the one the rotation started from.
+  await withHostEnrollmentLock(paths.stateDir, async () => {
+    const live = readHostIdentityFile(paths);
+    if (!live || !hostIdentityKeyTupleEquals(live, current)) {
+      throw new HostEnrollmentConflictError(
+        "enrollment_conflict",
+        `The host identity in ${paths.stateDir} changed during rotation; nothing was overwritten.`,
+      );
+    }
+    writeHostIdentityFile(paths, nextIdentity);
+    writeHostEnrollmentFile(paths, {
+      version: 1,
+      device_id: nextIdentity.deviceId,
+      device_generation: cloudResult.device.device_generation,
+      owner_user_id: cloudResult.device.owner_user_id,
+      label: cloudResult.device.label,
+      cloud_url: options.client.target.url,
+      relay_url: enrollment?.relay_url ?? null,
+      engine_version: enrollment?.engine_version ?? null,
+      enrolled_at: enrollment?.enrolled_at ?? nowIso,
+      updated_at: nowIso,
+    });
   });
 
   return {

@@ -20,6 +20,7 @@ let directoryFixture: {
   readonly devices: readonly Record<string, unknown>[];
   readonly bindings: readonly Record<string, unknown>[];
   readonly pairedDeviceIds: ReadonlySet<string>;
+  readonly pendingDeviceIds?: ReadonlySet<string>;
 } | null = null;
 let directoryReadGate: Promise<void> | null = null;
 let releaseDirectoryReadGate: (() => void) | null = null;
@@ -119,7 +120,7 @@ function setFixtureLoading(loading: boolean) {
   );
 }
 
-function setFixtureHostDirectory(mode: boolean | "unpaired-only" | "mixed") {
+function setFixtureHostDirectory(mode: boolean | "unpaired-only" | "mixed" | "connecting") {
   viewGeneration += 1;
   relayPairingChecks.length = 0;
   relaySocketAttempts.length = 0;
@@ -153,6 +154,7 @@ function setFixtureHostDirectory(mode: boolean | "unpaired-only" | "mixed") {
 
   directoryFixture = {
     pairedDeviceIds: mode === "unpaired-only" ? new Set() : new Set([macMiniId]),
+    ...(mode === "connecting" ? { pendingDeviceIds: new Set([macBookId]) } : {}),
     devices: [
       {
         device_id: macMiniId,
@@ -341,6 +343,9 @@ export async function bootstrapWebShell() {
       connection: {
         read: async (_pinned: PinnedAccountContext, request: { readonly resource: string }) => {
           if (directoryReadGate) await directoryReadGate;
+          if (request.resource === "my_owner_control_keys") {
+            return { keys: [] };
+          }
           if (!directoryFixture) {
             return request.resource === "my_host_devices" ? { devices: [] } : { bindings: [] };
           }
@@ -351,6 +356,9 @@ export async function bootstrapWebShell() {
       },
       stockRelayPairing: async (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => {
         relayPairingChecks.push(host.deviceId);
+        if (directoryFixture?.pendingDeviceIds?.has(host.deviceId)) {
+          return { kind: "pending" as const };
+        }
         if (!directoryFixture?.pairedDeviceIds.has(host.deviceId)) return null;
         return {
           workspaceId: pinned.workspaceId!,

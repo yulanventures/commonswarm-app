@@ -10,6 +10,8 @@ import {
   BrokerCryptoError,
   type RelayVerifyJwk,
   type RelayVerifyJwks,
+  type SignedHostAccountIdentityPublication,
+  type SignedHostControlKeysRequest,
   type SignedHostTicketRequest,
   validateRelayVerifyJwks,
 } from "../host/broker/crypto.js";
@@ -747,6 +749,327 @@ export async function fetchHostProducerTicket(params: {
     throw new HostControlPlaneError(502, "invalid_producer_ticket_response", "relay-auth/host response missing ticket.");
   }
   return payload.ticket;
+}
+
+export function relayAuthHostControlKeysEndpoint(apiUrl: string): string {
+  return `${relayAuthHostEndpoint(apiUrl)}/control-keys`;
+}
+
+export function relayAuthHostAccountIdentityEndpoint(apiUrl: string): string {
+  return `${relayAuthHostEndpoint(apiUrl)}/account-identity`;
+}
+
+export const DEFAULT_HOST_SIGNED_RELAY_AUTH_TIMEOUT_MS = 10_000;
+/** Enough for 8 hybrid P-256 + ML-DSA-65 public keys (~23 KiB) with generous framing margin. */
+export const MAX_HOST_CONTROL_KEYS_RESPONSE_BYTES = 65_536;
+export const MAX_HOST_ACCOUNT_IDENTITY_RESPONSE_BYTES = 16_384;
+export const MAX_HOST_SIGNED_RELAY_AUTH_ERROR_BYTES = 8_192;
+
+function createDeadlineAbort(
+  timeoutMs: number,
+  label: string,
+  outerSignal?: AbortSignal,
+): {
+  readonly signal: AbortSignal;
+  readonly didTimeout: () => boolean;
+  readonly cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => {
+    controller.abort(outerSignal?.reason ?? new Error(`${label} aborted.`));
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      onOuterAbort();
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(
+      new HostControlPlaneError(504, "relay_auth_timeout", `${label} timed out after ${timeoutMs}ms.`),
+    );
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+    },
+  };
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error("aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new Error("aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function cancelStreamWithoutWaiting(target: { cancel?: () => Promise<unknown> } | null | undefined): void {
+  try {
+    const pending = target?.cancel?.();
+    if (pending && typeof pending.catch === "function") {
+      void pending.catch(() => undefined);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function readBoundedResponseBytes(params: {
+  readonly response: Response;
+  readonly maxBytes: number;
+  readonly signal: AbortSignal;
+  readonly label: string;
+}): Promise<Uint8Array> {
+  const { response, maxBytes, signal, label } = params;
+  const contentLengthRaw = response.headers?.get?.("content-length");
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined && contentLengthRaw.trim() !== "") {
+    const parsedLength = Number(contentLengthRaw);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      cancelStreamWithoutWaiting(response.body);
+      throw new HostControlPlaneError(
+        502,
+        "response_too_large",
+        `${label} response exceeded ${maxBytes} byte cap.`,
+      );
+    }
+  }
+
+  if (!response.body || typeof response.body.getReader !== "function") {
+    throw new HostControlPlaneError(
+      502,
+      "unreadable_relay_auth_response",
+      `${label} response body is not a readable stream.`,
+    );
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let cancelled = false;
+  try {
+    while (true) {
+      const step = await raceWithAbort(reader.read(), signal);
+      if (step.done) break;
+      const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value);
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        cancelStreamWithoutWaiting(reader);
+        throw new HostControlPlaneError(
+          502,
+          "response_too_large",
+          `${label} response exceeded ${maxBytes} byte cap.`,
+        );
+      }
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (!cancelled) {
+      cancelled = true;
+      cancelStreamWithoutWaiting(reader);
+    }
+    throw error;
+  } finally {
+    if (!cancelled) {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+async function postHostSignedRelayAuthRequest(params: {
+  readonly endpoint: string;
+  readonly label: string;
+  readonly body: Record<string, unknown>;
+  readonly maxResponseBytes: number;
+  readonly timeoutMs?: number;
+  readonly anonKey?: string;
+  readonly fetcher?: typeof fetch;
+  readonly signal?: AbortSignal;
+}): Promise<Record<string, unknown>> {
+  const doFetch = params.fetcher ?? fetch;
+  const timeoutMs =
+    params.timeoutMs !== undefined && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.floor(params.timeoutMs)
+      : DEFAULT_HOST_SIGNED_RELAY_AUTH_TIMEOUT_MS;
+  const deadline = createDeadlineAbort(timeoutMs, params.label, params.signal);
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (params.anonKey) headers.apikey = params.anonKey;
+
+  try {
+    let response: Response;
+    try {
+      response = await raceWithAbort(
+        doFetch(params.endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(params.body),
+          cache: "no-store",
+          redirect: "error",
+          signal: deadline.signal,
+        }),
+        deadline.signal,
+      );
+    } catch (error) {
+      if (error instanceof HostControlPlaneError) throw error;
+      if (deadline.didTimeout()) {
+        throw new HostControlPlaneError(504, "relay_auth_timeout", `${params.label} timed out after ${timeoutMs}ms.`);
+      }
+      throw error;
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      cancelStreamWithoutWaiting(response.body);
+      throw new HostControlPlaneError(
+        502,
+        "redirect_refused",
+        `${params.label} refused HTTP redirect (${response.status}).`,
+      );
+    }
+
+    const byteCap = response.ok
+      ? params.maxResponseBytes
+      : Math.min(params.maxResponseBytes, MAX_HOST_SIGNED_RELAY_AUTH_ERROR_BYTES);
+    let rawBytes: Uint8Array;
+    try {
+      rawBytes = await readBoundedResponseBytes({
+        response,
+        maxBytes: byteCap,
+        signal: deadline.signal,
+        label: params.label,
+      });
+    } catch (error) {
+      if (error instanceof HostControlPlaneError) throw error;
+      if (deadline.didTimeout()) {
+        throw new HostControlPlaneError(504, "relay_auth_timeout", `${params.label} timed out after ${timeoutMs}ms.`);
+      }
+      throw error;
+    }
+
+    let payload: unknown;
+    try {
+      const text = new TextDecoder("utf-8").decode(rawBytes);
+      payload = text.trim().length > 0 ? JSON.parse(text) : {};
+    } catch {
+      payload = {};
+    }
+    if (!response.ok) throw buildErrorFromResponse(response.status, payload, params.label);
+    if (!isPlainRecord(payload)) {
+      throw new HostControlPlaneError(502, "invalid_relay_auth_response", `${params.label} response is not an object.`);
+    }
+    return payload;
+  } finally {
+    deadline.cleanup();
+  }
+}
+
+/**
+ * Courier for `POST /relay-auth/host/control-keys`. The request was built and signed by the Host
+ * Broker with the host's Ed25519 key; this function adds nothing to it. The returned `keys` are
+ * public bytes only and carry no authority: the broker keeps a key only when the fingerprint it
+ * recomputes from the bytes equals the pin in its signed producer ticket.
+ */
+export async function fetchHostControlKeys(params: {
+  readonly apiUrl: string;
+  readonly signedRequest: SignedHostControlKeysRequest;
+  readonly anonKey?: string;
+  readonly fetcher?: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}): Promise<readonly unknown[]> {
+  const payload = await postHostSignedRelayAuthRequest({
+    endpoint: relayAuthHostControlKeysEndpoint(params.apiUrl),
+    label: "relay-auth/host/control-keys",
+    maxResponseBytes: MAX_HOST_CONTROL_KEYS_RESPONSE_BYTES,
+    timeoutMs: params.timeoutMs,
+    body: {
+      device_id: params.signedRequest.device_id,
+      device_generation: params.signedRequest.device_generation,
+      key_ids: [...params.signedRequest.key_ids],
+      nonce: params.signedRequest.nonce,
+      iat: params.signedRequest.iat,
+      exp: params.signedRequest.exp,
+      signature: params.signedRequest.signature,
+    },
+    anonKey: params.anonKey,
+    fetcher: params.fetcher,
+    signal: params.signal,
+  });
+  if (!Array.isArray(payload.keys)) {
+    throw new HostControlPlaneError(
+      502,
+      "invalid_control_keys_response",
+      "relay-auth/host/control-keys response missing keys.",
+    );
+  }
+  return payload.keys;
+}
+
+/**
+ * Courier for `POST /relay-auth/host/account-identity`: the host's own hybrid attestation and its
+ * pairing mode, signed by the Host Broker. Enrollment and the device row are not involved.
+ */
+export async function publishHostAccountIdentity(params: {
+  readonly apiUrl: string;
+  readonly signedRequest: SignedHostAccountIdentityPublication;
+  readonly anonKey?: string;
+  readonly fetcher?: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}): Promise<{ readonly status: string }> {
+  const payload = await postHostSignedRelayAuthRequest({
+    endpoint: relayAuthHostAccountIdentityEndpoint(params.apiUrl),
+    label: "relay-auth/host/account-identity",
+    maxResponseBytes: MAX_HOST_ACCOUNT_IDENTITY_RESPONSE_BYTES,
+    timeoutMs: params.timeoutMs,
+    body: {
+      device_id: params.signedRequest.device_id,
+      device_generation: params.signedRequest.device_generation,
+      pairing_mode: params.signedRequest.pairing_mode,
+      hybrid_fingerprint_sha384: params.signedRequest.hybrid_fingerprint_sha384,
+      attestation: params.signedRequest.attestation,
+      nonce: params.signedRequest.nonce,
+      iat: params.signedRequest.iat,
+      exp: params.signedRequest.exp,
+      signature: params.signedRequest.signature,
+    },
+    anonKey: params.anonKey,
+    fetcher: params.fetcher,
+    signal: params.signal,
+  });
+  return { status: typeof payload.status === "string" ? payload.status : "unknown" };
 }
 
 export async function fetchRelayVerifyJwks(params: {

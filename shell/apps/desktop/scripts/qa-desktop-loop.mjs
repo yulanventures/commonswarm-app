@@ -1984,15 +1984,15 @@ async function runNavigationAndGeometrySuite({ page, outDir, report, isLocalMode
   await page.keyboard.press("Escape");
   await page.waitForTimeout(300);
 
-  // 7. Settings -> Workspace & Hosts & pairing
+  // 7. Settings -> Workspace & Hosts & devices
   const settingsClicked = await clickNavItem(page, "Settings");
   await page.waitForTimeout(450);
   const settingsWorkspaceGeo = await runChromeGeometryAudit(page, { expectComposer: false, screenName: "settings-workspace" });
   geometryAudits.push(settingsWorkspaceGeo);
 
   const hostsNavClicked =
-    (await clickNavItem(page, "Hosts & pairing")) ||
-    (await page.getByText("Hosts & pairing", { exact: true }).first().click().then(() => true).catch(() => false));
+    (await clickNavItem(page, "Hosts & devices")) ||
+    (await page.getByText("Hosts & devices", { exact: true }).first().click().then(() => true).catch(() => false));
   await page.waitForTimeout(500);
   const settingsHostsGeo = await runChromeGeometryAudit(page, { expectComposer: false, screenName: "settings-hosts" });
   geometryAudits.push(settingsHostsGeo);
@@ -2000,7 +2000,7 @@ async function runNavigationAndGeometrySuite({ page, outDir, report, isLocalMode
   report.screenshots.settingsHosts = settingsHostsShot;
   const settingsHostsVisible =
     settingsHostsGeo.pathname.includes("/settings/hosts") ||
-    (await page.getByRole("heading", { name: "Hosts & pairing" }).isVisible().catch(() => false));
+    (await page.getByRole("heading", { name: "Hosts & devices" }).isVisible().catch(() => false));
   recordCheck(report, "view_settings_hosts", settingsClicked && hostsNavClicked && settingsHostsVisible, {
     pathname: settingsHostsGeo.pathname,
     stageHeading: settingsHostsGeo.stageHeading,

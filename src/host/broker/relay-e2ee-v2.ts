@@ -2350,12 +2350,19 @@ export interface VerifiedClientHelloAuthorityV2 {
   readonly expectedOwnerFingerprintSha384: string;
   readonly allowExistingEd25519OwnerProfile: boolean;
   readonly trustSource: "bridge" | "local_owner_ipc";
+  /**
+   * On whose word the client key was admitted: approved on this host, or trusted by the account.
+   * This is not `trustSource`, which names the transport the hello arrived on.
+   */
+  readonly keyTrustSource?: "local_sas" | "account";
 }
 
 export interface BrokerRelayE2eeV2ManagedEntry {
   readonly session: RelayE2eeV2Session;
   readonly trustSource: "bridge" | "local_owner_ipc";
   readonly pinnedOwnerFingerprintSha384: string;
+  /** How the client key was admitted when the session was installed. */
+  readonly keyTrustSource?: "local_sas" | "account";
 }
 
 export interface BrokerRelayE2eeV2ClosedSession {
@@ -2920,6 +2927,7 @@ export class BrokerRelayE2eeV2Manager {
         session,
         trustSource: finalAuth.trustSource,
         pinnedOwnerFingerprintSha384: expectedOwnerFp,
+        ...(finalAuth.keyTrustSource !== undefined ? { keyTrustSource: finalAuth.keyTrustSource } : {}),
       };
       this.inFlightHandshakes.delete(reservation.token);
       this.inFlightSessionIds.delete(sid);

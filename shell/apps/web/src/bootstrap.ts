@@ -49,7 +49,12 @@ import {
   detectDesktopSessionBridge,
 } from "./agent-dm/desktop-session-socket.ts";
 import { scrubAuthCallbackUrlOnArrival } from "./lib/auth-callback.ts";
-import { createWebControlKeyLifecycle } from "./agent-dm/fenced-control-key-store.ts";
+import {
+  createWebControlKeyLifecycle,
+  type CloudControlKeyRevokeResult,
+  type CloudControlKeyRevoker,
+  type PendingControlKeyRevocation,
+} from "./agent-dm/fenced-control-key-store.ts";
 import { createStockPairing } from "./company/stock-pairing.ts";
 import type { StockRelayPairing } from "./upstream-shims/lib/stock-remote.ts";
 import { clearStockUiLocalStorage } from "./upstream-shims/lib/stock-settings-storage.ts";
@@ -103,10 +108,20 @@ export interface WebShellRuntime {
   readonly sessionWebSocketFactory?: RelayWebSocketFactory;
   readonly stockRelayPairing?: StockRelayPairing;
   readonly stockPairing?: ReturnType<typeof createStockPairing>;
-  /** Sign out one account and await tracked IndexedDB control-key + pinned-host erasure (rejects if cleanup fails). */
+  /** Sign out one account and await tracked IndexedDB private control-key erasure (retaining D5 public pins/floors; rejects if cleanup fails). */
   readonly signOutAccount?: (loginId: string) => Promise<void>;
-  /** Sign out all accounts and await tracked IndexedDB control-key + pinned-host erasure (rejects if any cleanup fails). */
+  /** Sign out all accounts and await tracked IndexedDB private control-key erasure (retaining D5 public pins/floors; rejects if any cleanup fails). */
   readonly signOutAllAccounts?: () => Promise<void>;
+  /** Per-owner cloud control keys whose local private key was erased while offline/failed server revocation is still pending. */
+  readonly listPendingControlKeyRevocations?: (userId: string) => readonly PendingControlKeyRevocation[];
+  /** Retry pending cloud control-key revocations for the pinned owner and clear acknowledged entries. */
+  readonly retryPendingControlKeyRevocations?: (
+    pinned: import("../../../packages/contracts/src/auth.ts").PinnedAccountContext,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<{
+    readonly cleared: readonly string[];
+    readonly pending: readonly PendingControlKeyRevocation[];
+  }>;
 }
 
 export type WebShellBootstrapResult =
@@ -226,6 +241,129 @@ function createBrowserSessionStorage(): KeyValueStoragePort | null {
   }
 }
 
+function parseAuthoritativeRevokeAck(
+  body: unknown,
+  requestedKeyIdLower: string,
+): CloudControlKeyRevokeResult | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return null;
+  }
+  const rec = body as Record<string, unknown>;
+  const ackKeyId = typeof rec.key_id === "string" ? rec.key_id.trim().toLowerCase() : "";
+  if (ackKeyId !== requestedKeyIdLower) {
+    return null;
+  }
+  if (
+    rec.status === "accepted" &&
+    rec.ok === true &&
+    (rec.already_revoked === true ||
+      (typeof rec.revoked_at === "string" && rec.revoked_at.trim().length > 0))
+  ) {
+    return {
+      status: rec.already_revoked === true ? "already_revoked" : "revoked",
+      keyId: requestedKeyIdLower,
+    };
+  }
+  return null;
+}
+
+/**
+ * Create an authoritative `revoke_owner_control_key` revoker for Web bearer and Desktop IPC paths.
+ *
+ * Security invariants:
+ * - Bearer POST uses `redirect: "error"` and explicitly refuses HTTP 300-399 responses without
+ *   following redirects so bearer credentials are never forwarded across redirect hops.
+ * - Clears a pending revocation ONLY on an authoritative HTTP 200 structured command response
+ *   confirming revocation of that exact `key_id`, or an explicit typed command-handler JSON error
+ *   specifically proving that exact `key_id` does not exist (`control_key_not_found` + matching
+ *   `key_id`). NEVER clears on generic HTTP 404, 3xx, 5xx, malformed payloads, or wrong `key_id`.
+ */
+export function createCloudControlKeyRevoker(options: {
+  readonly config: Pick<PublicShellConfig, "apiUrl" | "anonKey">;
+  readonly getConnection?: () => ShellConnectionManager | null;
+  readonly fetchFn?: typeof fetch;
+  readonly timeoutMs?: number;
+}): CloudControlKeyRevoker {
+  const fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? 4_000;
+
+  return async ({ keyId, accessToken, pinned, signal }) => {
+    const requestedKeyIdLower = keyId.trim().toLowerCase();
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(new Error("Revocation timed out.")), timeoutMs);
+    const onOuterAbort = () => abort.abort(signal?.reason);
+    signal?.addEventListener("abort", onOuterAbort, { once: true });
+    try {
+      if (accessToken) {
+        const endpoint = new URL("/functions/v1/command", options.config.apiUrl);
+        const res = await fetchFn(endpoint, {
+          method: "POST",
+          redirect: "error",
+          headers: {
+            apikey: options.config.anonKey,
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            command_id: globalThis.crypto.randomUUID(),
+            client_version: SHELL_CLIENT_VERSION,
+            command: { kind: "revoke_owner_control_key", key_id: requestedKeyIdLower },
+          }),
+          cache: "no-store",
+          signal: abort.signal,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          throw new Error(`Refused redirect (HTTP ${res.status}) during control key revocation.`);
+        }
+        const rawBody = await res.json().catch(() => null);
+        const body =
+          rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+            ? (rawBody as Record<string, unknown>)
+            : null;
+        if (res.status === 200) {
+          const ack = parseAuthoritativeRevokeAck(body, requestedKeyIdLower);
+          if (ack) {
+            return ack;
+          }
+          throw new Error("Control key revocation response did not confirm exact key_id.");
+        }
+        if (
+          res.status === 404 &&
+          body !== null &&
+          body.error === "control_key_not_found" &&
+          typeof body.key_id === "string" &&
+          body.key_id.trim().toLowerCase() === requestedKeyIdLower
+        ) {
+          return { status: "key_not_found", keyId: requestedKeyIdLower };
+        }
+        throw new Error(typeof body?.error === "string" ? body.error : `HTTP ${res.status}`);
+      }
+      const connection = options.getConnection?.() ?? null;
+      if (pinned && connection) {
+        const body = await connection.command<Record<string, unknown>>(
+          pinned,
+          {
+            commandId: globalThis.crypto.randomUUID(),
+            workspaceId: "account",
+            scope: "account",
+            command: { kind: "revoke_owner_control_key", key_id: requestedKeyIdLower },
+          },
+          abort.signal,
+        );
+        const ack = parseAuthoritativeRevokeAck(body, requestedKeyIdLower);
+        if (ack) {
+          return ack;
+        }
+        throw new Error("Control key revocation response did not confirm exact key_id.");
+      }
+      throw new Error("No session credentials available to revoke control key.");
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onOuterAbort);
+    }
+  };
+}
+
 export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}): Promise<WebShellBootstrapResult> {
   // Always scrub auth callback params synchronously BEFORE any async initialization or error return.
   const rawHref = options.capturedCallbackUrl === undefined
@@ -321,7 +459,13 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   // Persist non-extractable ECDSA P-256 OwnerControlKey handles & pinned host Ed25519 identities
   // in IndexedDB ONLY when paired with durable localStorage fencing + Web Locks; fail closed to
-  // ephemeral memory otherwise. Synchronously fence and track erasure as part of sign-out.
+  // ephemeral memory otherwise. Synchronously fence and track erasure as part of sign-out while
+  // retaining per-owner public pins & protocol floors (D5) and tracking offline cloud revocations.
+  let connectionRef: ShellConnectionManager | null = null;
+  const revokeCloudControlKey = createCloudControlKeyRevoker({
+    config,
+    getConnection: () => connectionRef,
+  });
   const keyLocks = createBrowserLocks();
   const durableKeys = (desktopAccounts || accounts.sharedPersistenceAvailable) && keyLocks;
   const controlKeyLifecycle = createWebControlKeyLifecycle({
@@ -329,6 +473,7 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     apiUrl: config.apiUrl,
     fenceStorage: durableKeys ? createBrowserDraftStorage() : null,
     locks: keyLocks,
+    revokeCloudControlKey,
   });
   // Retry any durable pending-erasure fence left behind by an interrupted/failed prior tab.
   // Any scope that still fails stays fenced until a subsequent clearScope succeeds.
@@ -414,8 +559,15 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
   }
 
   const connection = new ShellConnectionManager({ transport });
+  connectionRef = connection;
   const controller = new WorkspaceController({ accounts, connection });
-  const stockPairing = createStockPairing(config, controlKeyStore, connection);
+  const stockPairing = createStockPairing(config, controlKeyStore, connection, {
+    locks: keyLocks,
+    clientKind: desktopAccounts ? "desktop" : "web",
+    awaitScopeErasure: (userId) => controlKeyLifecycle.awaitScopeErasureIfPending(userId),
+    onCloudKeysObserved: (userId, keys) =>
+      controlKeyLifecycle.reconcilePendingControlKeyRevocations(userId, keys),
+  });
 
   // Invitations have their own client: the edge takes a different envelope for them, and each
   // request must be tied to one account. A different account gets a different client.
@@ -510,6 +662,8 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
       stockRelayPairing: options.stockRelayPairing ?? stockPairing.resolve,
       signOutAccount,
       signOutAllAccounts,
+      listPendingControlKeyRevocations: controlKeyLifecycle.listPendingControlKeyRevocations,
+      retryPendingControlKeyRevocations: controlKeyLifecycle.retryPendingControlKeyRevocations,
     },
   };
 }

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
 import { bootstrapWebShell, type WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider, TooltipProvider } from "../kit/index.ts";
@@ -7,7 +7,7 @@ import { useCompanyPaletteGroups as usePaletteGroups } from "./palette.ts";
 import { useCompanyPaletteRegistration } from "./palette-source.ts";
 import { AuthScreen, StageNotice, SystemNotice } from "../shell/AuthScreen.tsx";
 import { StageFeedSkeleton, WorkspaceSkeletonFrame } from "../shell/WorkspaceSkeleton.tsx";
-import { CompanyWorkspace, useCompanyWorkspace } from "./workspace.tsx";
+import { CompanyWorkspace, useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
 import { prepareCompanyLocation as prepareLocation, takeCompanyCallback } from "./callback.ts";
 import { CompanyChat } from "./CompanyChat.tsx";
 import { CompanyBrain } from "./CompanyBrain.tsx";
@@ -18,15 +18,22 @@ import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.
 import { detectDesktopOnboardingBridge } from "../agents/desktop-onboarding.ts";
 import { fetchOwnerHostDirectoryResult, parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
 import type { RelayE2eeV2ClientConfig } from "../../../../packages/session-client/src/relay-e2ee-v2.ts";
-import { subscribeStockDirectory } from "../upstream-shims/lib/stock-remote.ts";
+import {
+  normalizeStockRelayPairingResult,
+  subscribeStockDirectory,
+  type StockRelayPairingKind,
+} from "../upstream-shims/lib/stock-remote.ts";
+import { createStockAutoPairingCoordinator } from "./stock-pairing.ts";
 import {
   buildOwnerHostDirectory,
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
   formatOwnerDirectoryScopeKey,
+  type OwnerControlKeyStatusKind,
   type OwnerHostBindingEntry,
   type OwnerHostDirectorySnapshot,
   type OwnerHostEntry,
   type OwnerHostPresenceKind,
+  type OwnerHostTrustSource,
 } from "./host-directory-view.ts";
 import type { ChannelContextTab } from "../chat/ChannelContextPane.tsx";
 
@@ -39,30 +46,18 @@ export type CompanySurface = "channels" | "dms" | "todos" | "files" | "brain" | 
 // A single account manager owns storage listeners and the active desktop session across route visits.
 let bootstrap: ReturnType<typeof bootstrapWebShell> | undefined;
 
-export interface CompanyShellDialogActions {
-  readonly openNewAgent: () => void;
-  readonly openExistingAgent: () => void;
-  readonly openInvitePerson: () => void;
-  readonly openDirectAgent: (principalId: string) => void;
-}
-
 const DesktopCompanyContext = createContext(false);
 const CompanyAuthErrorContext = createContext<(message: string | null) => void>(() => {});
-const CompanyShellActionsContext = createContext<CompanyShellDialogActions | null>(null);
 
-export function CompanyShellActionsProvider({
-  value,
-  children,
-}: {
-  readonly value: CompanyShellDialogActions;
-  readonly children: ReactNode;
-}): ReactElement {
-  return <CompanyShellActionsContext.Provider value={value}>{children}</CompanyShellActionsContext.Provider>;
-}
-
-export function useCompanyShellActions(): CompanyShellDialogActions | null {
-  return useContext(CompanyShellActionsContext);
-}
+export {
+  CompanyShellActionsProvider,
+  OwnerHostDirectoryProvider,
+  useCompanyShellActions,
+  useOptionalOwnerHostDirectory,
+  type CompanySettingsSectionId,
+  type CompanyShellDialogActions,
+  type OwnerHostDirectoryContextValue,
+} from "./host-directory-context.tsx";
 
 export function useDesktopCompanyLayout(): boolean {
   return useContext(DesktopCompanyContext);
@@ -72,16 +67,18 @@ export function useCompanyAuthError(): (message: string | null) => void {
   return useContext(CompanyAuthErrorContext);
 }
 
-export { useCompanyWorkspace };
+export { useCompanyContextScopeKey, useCompanyWorkspace };
 export {
   buildOwnerHostDirectory,
   disambiguateHostDeviceLabels,
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
   formatOwnerDirectoryScopeKey,
+  type OwnerControlKeyStatusKind,
   type OwnerHostBindingEntry,
   type OwnerHostDirectorySnapshot,
   type OwnerHostEntry,
   type OwnerHostPresenceKind,
+  type OwnerHostTrustSource,
 } from "./host-directory-view.ts";
 
 export function CompanyLayout({ children, desktopNavigation, desktopLayout, updateControl }: {
@@ -223,29 +220,6 @@ export function useCompanyScopeKey(environmentId: string | undefined): string {
   return JSON.stringify([state.activeAccount?.loginId ?? null, state.activeWorkspaceId, environmentId ?? null]);
 }
 
-export function useCompanyContextScopeKey(): string {
-  const { runtime, state } = useCompanyWorkspace();
-  const loginId = state.activeAccount?.loginId ?? null;
-  const workspaceId = state.activeWorkspaceId ?? null;
-  const subscribeAccounts = useCallback(
-    (notify: () => void) => runtime.accounts.onChange?.(notify) ?? (() => {}),
-    [runtime],
-  );
-  const readViewGeneration = useCallback(() => {
-    const pinned = runtime.accounts.pinContext?.();
-    if (pinned) {
-      if (pinned.loginId !== loginId || pinned.workspaceId !== workspaceId) return null;
-      return pinned.viewGeneration;
-    }
-    if (typeof runtime.accounts.getViewGeneration === "function") {
-      return runtime.accounts.getViewGeneration();
-    }
-    return loginId && workspaceId ? 0 : null;
-  }, [runtime, loginId, workspaceId]);
-  const viewGeneration = useSyncExternalStore(subscribeAccounts, readViewGeneration, readViewGeneration);
-  return formatOwnerDirectoryScopeKey(loginId, workspaceId, viewGeneration);
-}
-
 export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectorySnapshot {
   const { runtime, state } = useCompanyWorkspace();
   const loginId = state.activeAccount?.loginId ?? null;
@@ -265,12 +239,30 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
       return;
     }
     const pairing = runtime.stockRelayPairing;
+    const stockPairing = runtime.stockPairing;
+    const useAutoPairing = Boolean(stockPairing && pairing === stockPairing.resolve);
+    const autoCoordinator = useAutoPairing && stockPairing
+      ? createStockAutoPairingCoordinator(stockPairing, {
+          clientKind: runtime.desktopAuth ? "desktop" : "web",
+        })
+      : null;
     const desktop = detectDesktopOnboardingBridge();
     let disposed = false;
+    let retriedPendingRevocations = false;
     const clear = () => {
       if (!disposed) setSnapshot(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT);
     };
     const stop = subscribeStockDirectory(pinned, async (signal) => {
+      if (
+        !retriedPendingRevocations &&
+        runtime.retryPendingControlKeyRevocations &&
+        (runtime.listPendingControlKeyRevocations?.(pinned.userId).length ?? 0) > 0
+      ) {
+        retriedPendingRevocations = true;
+        void runtime.retryPendingControlKeyRevocations(pinned, { signal }).catch(() => {
+          retriedPendingRevocations = false;
+        });
+      }
       const [result, local] = await Promise.all([
         fetchOwnerHostDirectoryResult({
           apiUrl: runtime.config.apiUrl,
@@ -298,22 +290,38 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
       }
       const localId = local?.ok ? local.data.deviceId : undefined;
       const localRunning = Boolean(local?.ok && local.data.state === "running");
-      const pairingActive = pairing
-        ? runtime.stockPairing?.resolve === pairing
-          ? await runtime.stockPairing.isActive(pinned, signal).catch(() => false)
-          : true
-        : false;
-      const pairedConfigsByDeviceId = new Map<string, RelayE2eeV2ClientConfig>();
-      if (pairing && pairingActive) {
-        const resolvedConfigs = await Promise.all(
+      let pairedConfigsByDeviceId = new Map<string, RelayE2eeV2ClientConfig>();
+      let pairingStatesByDeviceId = new Map<string, StockRelayPairingKind>();
+      const trustSourcesByDeviceId = new Map<string, "account" | "sas">();
+      let keyStatusKind: OwnerControlKeyStatusKind = null;
+      if (autoCoordinator) {
+        const synced = await autoCoordinator.sync(result.directory.devices, pinned, {
+          localDeviceId: localId ?? null,
+          signal,
+        });
+        pairedConfigsByDeviceId = new Map(synced.pairedConfigsByDeviceId);
+        pairingStatesByDeviceId = new Map(synced.pairingStatesByDeviceId);
+        keyStatusKind = synced.keyStatus?.kind ?? null;
+        for (const [deviceId, resolved] of synced.resolvedByDeviceId) {
+          if (resolved.kind === "ready") {
+            trustSourcesByDeviceId.set(deviceId, resolved.trustSource);
+          }
+        }
+      } else if (pairing) {
+        const resolvedEntries = await Promise.all(
           result.directory.devices.map(async (host) => {
             if (host.deviceId === localId) return null;
-            const config = await pairing(host, pinned).catch(() => null);
-            return config ? ([host.deviceId, config] as const) : null;
+            const raw = await pairing(host, pinned).catch(() => null);
+            return [host.deviceId, normalizeStockRelayPairingResult(raw)] as const;
           }),
         );
-        for (const entry of resolvedConfigs) {
-          if (entry) pairedConfigsByDeviceId.set(entry[0], entry[1]);
+        for (const entry of resolvedEntries) {
+          if (!entry) continue;
+          pairingStatesByDeviceId.set(entry[0], entry[1].kind);
+          if (entry[1].kind === "ready") {
+            pairedConfigsByDeviceId.set(entry[0], entry[1].config);
+            trustSourcesByDeviceId.set(entry[0], entry[1].trustSource);
+          }
         }
       }
       if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
@@ -329,6 +337,9 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
         localDeviceId: localId,
         localDeviceRunning: localRunning,
         pairedConfigsByDeviceId,
+        pairingStatesByDeviceId,
+        trustSourcesByDeviceId,
+        keyStatusKind,
       });
       setSnapshot(built.snapshot);
       return built.pairedTargets.map(({ host, binding, config }) => ({

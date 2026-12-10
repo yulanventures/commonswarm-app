@@ -1,7 +1,6 @@
 // OAuth HTTP composition: validated config/requests in, gated responses out.
 // Finish routes precede normal binding/provider dispatch; P9b owns their CSP.
 // GoTrue uses runtimePool, never the admin wrapper; finish verifies live binding.
-import { Pool } from "pg";
 import { adminQuery, adminTransactionContext, withAdminRole } from "./admin-transaction.js";
 import { createAdminHttpHandler } from "./admin-http.js";
 import { oauthErrorResponse } from "./admin-oauth-error.js";
@@ -12,7 +11,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-import { createPool, DcrLimitConfigurationError, loadConfig } from "./config.js";
+import { createIssuerPool, createPool, DcrLimitConfigurationError, loadConfig } from "./config.js";
 import { ClientError, InteractionStateError } from "./client-error.js";
 import { INTERACTION_SECURITY_HEADERS } from "./browser-security.js";
 import { createConsentOrchestrator, createPostgresConsentProgress } from "./consent.js";
@@ -264,19 +263,18 @@ export async function startServer({
       (typeof managementCommand !== "function" || typeof managementWorkspaceReader !== "function")) {
     throw new Error("public authorization requires lane-2 management command and workspace-read bindings");
   }
-  const runtimePool = createPool(config);
+  const logger = createLogger(writeLog);
+  const runtimePool = createPool(config, { logger, poolName: "runtime" });
   const gotrue = createGoTrueClient({ pool: runtimePool, baseUrl: config.gotrueUrl, anonKey: config.supabaseAnonKey,
     providers: config.gotrueProviders ?? [config.gotrueProvider] });
   try { await gotrue.verifyProviders(); }
   catch (error) {
     await runtimePool.end();
-    createLogger(writeLog).info({ event: "startup_refused", error_code: error.code,
+    logger.info({ event: "startup_refused", error_code: error.code,
       reason: "Configured sign-in providers must be enabled in GoTrue /auth/v1/settings" });
     throw error;
   }
-  const issuerPool = config.adminIssuer ? new Pool({ ...config.database,
-    user: config.adminIssuer.user, password: config.adminIssuer.password,
-    application_name: "commonswarm-admin-issuer", connectionTimeoutMillis: 2000 }) : null;
+  const issuerPool = createIssuerPool(config, { logger, poolName: "admin_issuer" });
   const pool = { query: (...args) => adminTransactionContext(false) ? adminQuery(...args) : runtimePool.query(...args),
     connect: () => adminTransactionContext(false)
       ? Promise.resolve({ query: adminQuery, release() {} }) : runtimePool.connect(),
@@ -338,7 +336,6 @@ export async function startServer({
     },
     findAccount: createProductionFindAccount(pool),
   });
-  const logger = createLogger(writeLog);
   const store = new InteractionStore(pool);
   const finishFlow = config.publicAuthorizationEnabled && config.finishEnabled
     ? createFinishFlow({ provider, store, finishStore: new FinishStore(runtimePool, {

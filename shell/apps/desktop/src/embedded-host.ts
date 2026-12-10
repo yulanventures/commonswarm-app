@@ -68,8 +68,8 @@ import {
 } from "../../../../src/host/engine-adapter/embedded-launcher.js";
 import {
   ensureHostStateDir,
+  hostIdentityKeyTupleEquals,
   readHostEnrollmentFile,
-  writeHostEnrollmentFile,
   readHostIdentityFile,
   readRequiredHostPolicyFile,
   resolveHostStatePaths,
@@ -85,6 +85,7 @@ import {
   resolveTrustedLocalBrokerUid,
   type ResolveSecureLocalBrokerSocketOptions,
 } from "./session-transport.ts";
+import { hasColdStartClearance, hostingBlockFor } from "./hosting-choice.ts";
 
 export type DesktopLocalHostMode = "embedded" | "hardened" | "external";
 
@@ -120,6 +121,33 @@ export interface DesktopLocalHostStatus {
   readonly maxRuntimeMode?: import("../../../../src/host/engine-adapter/types.js").RuntimeMode | null;
   /** True only after the server explicitly answered `device_revoked` for this Mac's host identity. */
   readonly enrollmentRevoked?: boolean;
+  /** Hosting state for the calling account. Present only on authenticated `host:getStatus` calls. */
+  readonly hosting?: DesktopLocalHostingStatus;
+  /** Only on the answer to a fenced `start`: the initiating context was gone, nothing was started. */
+  readonly startFenced?: true;
+  /** Only on the answer to the `start` call that spawned the run: the run to pass to `stopRun`. */
+  readonly startedRunGeneration?: number;
+}
+
+export type DesktopLocalHostingState =
+  | "running"
+  | "stopped"
+  | "stopped_by_owner"
+  | "revoked"
+  | "uninitialized"
+  | "foreign_owner"
+  | "ambiguous_state";
+
+/** Closed shape: a state and, for the verified owner of a running host, its pairing mode. */
+export interface DesktopLocalHostingStatus {
+  readonly state: DesktopLocalHostingState;
+  readonly hostProfile: "embedded" | "hardened" | "external";
+  /** False for another account's host, which is otherwise described by nothing but its state. */
+  readonly ownedByThisAccount: boolean;
+  readonly deviceId: string | null;
+  readonly deviceGeneration: number | null;
+  readonly pairingMode: "account_auto" | "manual_sas" | null;
+  readonly pairingModeExplicit: boolean | null;
 }
 
 export interface ResolvedDesktopHostMode {
@@ -595,6 +623,20 @@ export interface EmbeddedHostSupervisorOptions {
   readonly nowMs?: () => number;
 }
 
+/**
+ * The context that asked for a start. `isCurrent` answers false once that context is gone (the
+ * account was switched or signed out). A start whose context is gone spawns nothing, publishes
+ * nothing, and takes down only what it spawned itself.
+ */
+export interface EmbeddedHostStartOptions {
+  readonly isCurrent?: () => boolean;
+}
+
+/** Thrown inside one start to unwind it once its initiating context is gone. */
+class StartFencedError extends Error {}
+/** The installed identity is not, or is no longer, the one the cloud confirmed in this process. */
+class StartUnconfirmedError extends Error {}
+
 export class EmbeddedHostSupervisor {
   readonly stateDir: string;
   readonly appVersion: string;
@@ -643,6 +685,8 @@ export class EmbeddedHostSupervisor {
   private crashRestartCount = 0;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private opChain: Promise<unknown> = Promise.resolve();
+  /** Counts the runs this supervisor spawned. The current value names the run that is up now. */
+  private runGeneration = 0;
   private providerMcpIssuer: (() => Promise<ProviderMcpIssuancePipeConfig>) | null = null;
   private readonly statusListeners = new Set<(status: DesktopLocalHostStatus) => void>();
 
@@ -812,8 +856,40 @@ export class EmbeddedHostSupervisor {
     });
   }
 
-  start(): Promise<DesktopLocalHostStatus> {
-    return this.serialize(() => this.startUnlocked());
+  /** Host mode resolved now from the environment, without starting or changing anything. */
+  resolveCurrentMode(): DesktopLocalHostMode {
+    return resolveDesktopHostMode({
+      env: this.options.env,
+      platform: this.options.platform,
+      existsFn: this.options.existsFn,
+      readInstalledBrokerUidFn: this.options.readInstalledBrokerUidFn,
+      resolveSecureSocketFn: this.options.resolveSecureSocketFn,
+    }).mode;
+  }
+
+  /**
+   * Start the host. With `isCurrent`, the start is fenced to its initiating context: the fence is
+   * read when the queued start begins, again at every step that spawns a process, and again before
+   * anything is published as ready. A fenced start answers with `startFenced: true`.
+   *
+   * `startedRunGeneration` is set only on the answer to the call that spawned the run, so a caller
+   * can later stop that run, and only that run, with `stopRun`.
+   */
+  start(options: EmbeddedHostStartOptions = {}): Promise<DesktopLocalHostStatus> {
+    return this.serialize(() => this.startUnlocked(options.isCurrent));
+  }
+
+  /**
+   * Stop the run `runGeneration` names if it is still the one that is up. A newer run, started by
+   * a later and valid operation, is left alone.
+   */
+  stopRun(runGeneration: number): Promise<DesktopLocalHostStatus> {
+    return this.serialize(async () => {
+      if (this.runGeneration === runGeneration && this.state === "running" && this.mode === "embedded") {
+        await this.stopUnlocked();
+      }
+      return this.getStatus();
+    });
   }
 
   restart(): Promise<DesktopLocalHostStatus> {
@@ -1081,7 +1157,16 @@ export class EmbeddedHostSupervisor {
     this.restartTimer.unref?.();
   }
 
-  private async startUnlocked(): Promise<DesktopLocalHostStatus> {
+  private async startUnlocked(isCurrent?: () => boolean): Promise<DesktopLocalHostStatus> {
+    // The queued start begins here. A context that went away while this start waited behind
+    // another operation changes nothing: no state, no status event, no process. A host that is
+    // already up belongs to whoever started it and is not touched either.
+    if (isCurrent && !isCurrent()) {
+      return Object.freeze({ ...this.getStatus(), startFenced: true as const });
+    }
+    const assertStartCurrent = () => {
+      if (isCurrent && !isCurrent()) throw new StartFencedError();
+    };
     if (this.state === "running") {
       return this.getStatus();
     }
@@ -1161,6 +1246,25 @@ export class EmbeddedHostSupervisor {
     this.deviceGeneration = identity.deviceGeneration;
     this.ownerUserId = enrollment.owner_user_id;
 
+    // The owner's durable Stop choice, and a removal the server confirmed, outlive restarts,
+    // crash restarts and later sign-ins. Every start path passes through here.
+    const hostingBlock = hostingBlockFor(canonicalStateDir, identity.deviceId);
+    if (hostingBlock.blocked) {
+      this.state = "stopped";
+      this.errorCode = hostingBlock.code;
+      this.errorMessage = null;
+      return this.emitStatus();
+    }
+    // What is on disk cannot rule out a removal an earlier process heard and could not write.
+    // No process starts this identity before the cloud confirmed, in this process, that it is
+    // an active host. This holds for every start path, a resume after a recorded stop included.
+    if (!hasColdStartClearance(canonicalStateDir, this.options.apiUrl)) {
+      this.state = "stopped";
+      this.errorCode = "revocation_unconfirmed";
+      this.errorMessage = null;
+      return this.emitStatus();
+    }
+
     if (!this.verifiedEngineManifest) {
       this.state = "error";
       this.errorCode = "engine_bundle_missing";
@@ -1175,8 +1279,30 @@ export class EmbeddedHostSupervisor {
       return this.emitStatus();
     }
 
+    /**
+     * At every point a process of this run is about to exist or be published: the identity on
+     * disk at that moment must still be the one this start read, and still the one the cloud
+     * confirmed. A rotation or a new enrollment that landed since has no clearance.
+     */
+    const assertIdentityConfirmed = () => {
+      let installed: ReturnType<typeof readHostIdentityFile> = null;
+      try {
+        installed = readHostIdentityFile(hostPaths);
+      } catch {
+        installed = null;
+      }
+      if (
+        !installed || !hostIdentityKeyTupleEquals(installed, identity) ||
+        !hasColdStartClearance(canonicalStateDir, this.options.apiUrl)
+      ) {
+        throw new StartUnconfirmedError();
+      }
+    };
+
     try {
       await this.acquireStateLock(canonicalStateDir, bundledSha);
+      assertStartCurrent();
+      assertIdentityConfirmed();
       // Use the enrollment protected by this lock when repairing the persisted relay.
       const lockedEnrollment = readHostEnrollmentFile(hostPaths);
       if (!lockedEnrollment || lockedEnrollment.device_id !== enrollment.device_id ||
@@ -1184,12 +1310,10 @@ export class EmbeddedHostSupervisor {
           lockedEnrollment.owner_user_id !== enrollment.owner_user_id) {
         throw new Error("Local host enrollment changed during startup.");
       }
+      // A legacy relay URL is repaired for this run only, in memory. The supervisor never writes
+      // host_enrollment.json: its own lock is not the enrollment lock, so a write here could
+      // replace an enrollment or rotation the CLI committed after the read above.
       const repairedRelay = repairLegacyRelayUrl(this.options.apiUrl, lockedEnrollment);
-      if (repairedRelay) {
-        writeHostEnrollmentFile(hostPaths, {
-          ...lockedEnrollment, relay_url: repairedRelay, updated_at: new Date(this.nowMs()).toISOString(),
-        });
-      }
       if (versionChanged) {
         this.upgradeApplied = true;
       }
@@ -1204,6 +1328,10 @@ export class EmbeddedHostSupervisor {
       const workspaceDir = assertClean0700Dir(join(canonicalStateDir, "Workspace"));
       const policy = readRequiredHostPolicyFile(hostPaths);
       const providerMcpIssuance = this.providerMcpIssuer ? await this.providerMcpIssuer() : undefined;
+      // Last look before the first process of this run exists.
+      assertStartCurrent();
+      assertIdentityConfirmed();
+      const runGeneration = ++this.runGeneration;
       const { child: engineChild } = spawnBundledEngine({
         nodeExecPath,
         engineEntryPath: this.verifiedEngineManifest.entryPath,
@@ -1268,6 +1396,10 @@ export class EmbeddedHostSupervisor {
           engineChild.exitCode !== null || engineChild.signalCode !== null) {
         throw new Error("Embedded engine environment identity is unavailable.");
       }
+      // The engine is up. Nothing of it is published, and no broker is spawned, for a context
+      // that went away while it was coming up.
+      assertStartCurrent();
+      assertIdentityConfirmed();
       this.ownerEngineBoot = { port, readinessSecret, bootstrapSecret };
       const bootLease = Object.freeze({ ...lease, engineEnvironmentId });
       this.stockEngineLease = bootLease;
@@ -1323,6 +1455,10 @@ export class EmbeddedHostSupervisor {
       );
 
       const brokerReady = await waitForWorkerReady(brokerChild, "broker", this.startupTimeoutMs);
+      // The broker answered ready. Its socket and tokens are published, and the bridge is
+      // spawned, only for a context that is still there.
+      assertStartCurrent();
+      assertIdentityConfirmed();
       this.ownerAuthToken = ownerAuthToken;
       this.bridgeAuthToken = bridgeAuthToken;
       this.activeOwnerSocketPath = brokerReady.ownerSocketPath ?? hostPaths.ownerSocketPath;
@@ -1364,6 +1500,9 @@ export class EmbeddedHostSupervisor {
         );
 
         const bridgeReady = await waitForWorkerReady(bridgeChild, "bridge", this.startupTimeoutMs);
+        assertStartCurrent();
+        assertIdentityConfirmed();
+      assertIdentityConfirmed();
         this.relayReady = bridgeReady.relayReady === true;
 
         bridgeChild.once("exit", (code, signal) => {
@@ -1391,6 +1530,9 @@ export class EmbeddedHostSupervisor {
       });
 
       if (leaseSignal.aborted) throw new Error("Embedded engine identity changed during startup.");
+      // Last look before this run is published as running.
+      assertStartCurrent();
+      assertIdentityConfirmed();
       atomicWritePrivateJson0600(this.runtimeVersionPath, {
         version: 1,
         appVersion: this.appVersion,
@@ -1401,10 +1543,24 @@ export class EmbeddedHostSupervisor {
 
       this.crashRestartCount = 0;
       this.state = "running";
-      return this.emitStatus();
+      return Object.freeze({ ...this.emitStatus(), startedRunGeneration: runGeneration });
     } catch (err) {
+      // Operations on this supervisor run one at a time, so the children held here are exactly
+      // the ones this start spawned. No other run exists to be touched.
       await this.stopChildrenUnlocked();
       this.releaseStateLock();
+      if (err instanceof StartFencedError) {
+        this.state = "stopped";
+        this.errorCode = null;
+        this.errorMessage = null;
+        return Object.freeze({ ...this.emitStatus(), startFenced: true as const });
+      }
+      if (err instanceof StartUnconfirmedError) {
+        this.state = "stopped";
+        this.errorCode = "revocation_unconfirmed";
+        this.errorMessage = null;
+        return this.emitStatus();
+      }
       this.state = "error";
       this.errorCode = (err as { code?: string })?.code ?? "embedded_host_start_failed";
       this.errorMessage = err instanceof Error ? err.message : "Failed to start embedded host runtime.";

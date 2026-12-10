@@ -4,7 +4,7 @@ import { registrationErrorResponse } from "./registration.js";
 
 const ALLOWED_FIELDS = new Set(["event", "method", "path", "request_id", "status", "duration_ms",
   "error_code", "error_name", "stack_frames", "registration_error_description", "grant_type", "grant_ref", "client_ref",
-  "class", "principal_ref", "owner_ref", "at"]);
+  "class", "principal_ref", "owner_ref", "at", "pool"]);
 
 /** Non-secret correlation for token events: the grant type, the first 8 characters of the
  *  provider grant id, and a short hash of the public client id. Never a token or a secret. */
@@ -104,6 +104,125 @@ export function subscribeProviderErrors(provider, logger, { now = Date.now, allo
   provider.on?.("grant.success", (ctx) => {
     logger.info({ event: "grant.success", request_id: ctx?.res?.getHeader("x-request-id"), ...tokenEventFields(ctx) });
   });
+}
+
+const wrappedPoolConnect = new WeakSet();
+const attachedPoolClients = new WeakSet();
+
+function toDisconnectError(error) {
+  if (error instanceof Error) return error;
+  const fallback = new Error("database client disconnected");
+  const safeName = identifier(error?.name);
+  const safeCode = identifier(error?.code);
+  if (safeName) fallback.name = safeName;
+  if (safeCode) fallback.code = safeCode;
+  return fallback;
+}
+
+export function attachPoolErrorHandler(pool, logger, poolName) {
+  const safePool = identifier(poolName) ?? "unknown";
+  const checkedOut = new WeakSet();
+  const broken = new WeakMap();
+
+  function logSanitizedPoolEvent(event, error) {
+    logger.info({
+      event,
+      pool: safePool,
+      error_name: identifier(error?.name) ?? "Error",
+      error_code: identifier(error?.code) ?? null,
+    });
+  }
+
+  // pg-pool emits ("error", err, client) when an idle backend connection drops
+  // (e.g. Postgres restart FATAL 57P01). Ignore `client` and `err.message` so
+  // connectionParameters/credentials can never be printed to stdout/stderr.
+  pool.on?.("error", (error) => {
+    logSanitizedPoolEvent("db_pool_error", error);
+  });
+
+  // pg-pool removes its own idleListener while a client is checked out. Attach
+  // a client error listener at pool connect so socket errors on held clients
+  // cannot crash the process, still fail subsequent queries/transactions, and
+  // always discard the broken client on release instead of returning it idle.
+  pool.on?.("acquire", (client) => {
+    if (client && typeof client === "object") checkedOut.add(client);
+  });
+
+  pool.on?.("release", (_err, client) => {
+    if (!client || typeof client !== "object") return;
+    checkedOut.delete(client);
+    if (broken.has(client)) client._queryable = false;
+  });
+
+  pool.on?.("connect", (client) => {
+    if (!client || typeof client !== "object" || attachedPoolClients.has(client)) return;
+    attachedPoolClients.add(client);
+
+    client.on?.("error", (error) => {
+      const disconnectError = toDisconnectError(error);
+      const firstError = !broken.has(client);
+      if (firstError) broken.set(client, disconnectError);
+      client._queryable = false;
+      if (!checkedOut.has(client)) return;
+      if (firstError) logSanitizedPoolEvent("db_client_error", error);
+    });
+
+    const rawQuery = client.query;
+    if (typeof rawQuery === "function") {
+      client.query = function guardedClientQuery(config, values, callback) {
+        const failure = broken.get(client);
+        if (failure) {
+          if (config && typeof config.submit === "function") {
+            return rawQuery.apply(this, arguments);
+          }
+          const cb = typeof values === "function" ? values
+            : typeof callback === "function" ? callback
+            : typeof config?.callback === "function" ? config.callback
+            : null;
+          if (cb) {
+            queueMicrotask(() => cb(failure));
+            return undefined;
+          }
+          return Promise.reject(failure);
+        }
+        return rawQuery.apply(this, arguments);
+      };
+    }
+  });
+
+  if (typeof pool.connect === "function" && !wrappedPoolConnect.has(pool)) {
+    wrappedPoolConnect.add(pool);
+    const rawConnect = pool.connect.bind(pool);
+    const wrapClientRelease = (client) => {
+      if (!client || typeof client.release !== "function") return null;
+      const rawRelease = client.release;
+      const guardedRelease = (err) => rawRelease(err || broken.get(client));
+      client.release = guardedRelease;
+      return { rawRelease, guardedRelease };
+    };
+    pool.connect = function guardedPoolConnect(cb) {
+      if (typeof cb === "function") {
+        return rawConnect((err, client, done) => {
+          if (!err && client) {
+            const wrapped = wrapClientRelease(client);
+            const wrappedDone = wrapped && done === wrapped.rawRelease
+              ? wrapped.guardedRelease
+              : typeof done === "function"
+                ? (releaseErr) => done(releaseErr || broken.get(client))
+                : done;
+            return cb(err, client, wrappedDone);
+          }
+          return cb(err, client, done);
+        });
+      }
+      return rawConnect().then((client) => {
+        wrapClientRelease(client);
+        return client;
+      });
+    };
+  }
+
+  return pool;
 }
 
 export function createLogger(write = (line) => process.stdout.write(`${line}\n`)) {

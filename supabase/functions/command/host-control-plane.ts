@@ -1012,8 +1012,9 @@ async function handleEnrollHostDevice(
       "secret_box_pubkey_x25519",
       "secret_box_pubkey_sig",
     ],
-    ["capabilities", "engine_version", "pq_v2"],
+    ["capabilities", "engine_version", "pq_v2", "auto_enroll"],
   );
+  const autoEnroll = command.auto_enroll === true;
   const deviceId = parseUuid(command.device_id);
   const label = command.label;
   const deviceGeneration = command.device_generation;
@@ -1028,7 +1029,8 @@ async function handleEnrollHostDevice(
     !isPositiveSafeInt(deviceGeneration) ||
     typeof identityPub !== "string" ||
     typeof secretBoxPub !== "string" ||
-    typeof secretBoxSig !== "string"
+    typeof secretBoxSig !== "string" ||
+    (command.auto_enroll !== undefined && typeof command.auto_enroll !== "boolean")
   ) {
     await insertAudit({
       auth,
@@ -1038,6 +1040,33 @@ async function handleEnrollHostDevice(
       detail: ignoredIdentity,
     });
     return { status: 400, body: { error: "invalid_request" } };
+  }
+
+  const refuseStaleAutoEnroll = async (): Promise<HostControlPlaneCommandResult> => {
+    await insertAudit({
+      auth,
+      commandKind: "enroll_host_device",
+      outcome: "authz",
+      reason: "fresh_auth_required",
+      detail: ignoredIdentity,
+    });
+    return { status: 401, body: { error: "fresh_auth_required" } };
+  };
+  const autoEnrollPrimaryAt = auth.primarySignInAtSeconds ?? null;
+  // The database clock enforces the window inside the mutating statements unless a test injected
+  // a clock. An explicit enrollment (no `auto_enroll: true`) never enforces it.
+  const enforceAutoEnrollDbClock = autoEnroll && nowMs === undefined;
+  const autoEnrollPrimaryAtParam =
+    autoEnrollPrimaryAt !== null && Number.isFinite(autoEnrollPrimaryAt) ? autoEnrollPrimaryAt : 0;
+
+  // Unattended enrollment gate. It runs before the attestation is examined and before any device
+  // row is read, locked or written, so a refusal leaves every device exactly as it was. Only a
+  // primary sign-in on the presented human session counts, and it must be at most 300 seconds
+  // old: a refresh, a second factor, the token's own issue time and possession of the host key
+  // are not evidence of one. Agent and hosted-seat credentials never reach this handler. An
+  // explicit enrollment from Settings or the CLI does not set `auto_enroll` and is unchanged.
+  if (autoEnroll && !hasFreshPrimarySignIn(autoEnrollPrimaryAt, nowMs ? nowMs() : Date.now())) {
+    return await refuseStaleAutoEnroll();
   }
 
   const capsResult = validateAndMergeCapabilities(
@@ -1113,6 +1142,14 @@ async function handleEnrollHostDevice(
     };
   }
 
+  if (autoEnroll) {
+    // Unattended enrollments of one owner run one at a time from here to commit, so two first
+    // runs cannot interleave their checks and writes.
+    await tx`
+      SELECT pg_advisory_xact_lock(hashtextextended(${`host-auto-enroll:${ownerUserId}`}, 0))
+    `;
+  }
+
   const existingRows = verifiedPqV2 !== null
     ? await tx<(HostDeviceDbRow & { tombstoned: boolean })[]>`
       SELECT
@@ -1171,6 +1208,12 @@ async function handleEnrollHostDevice(
       FOR UPDATE
     `;
   const existing = existingRows[0];
+
+  // Every lock this request waits on is now held. Read a fresh server clock and check the primary
+  // sign-in again before any ownership answer or write.
+  if (autoEnroll && !hasFreshPrimarySignIn(autoEnrollPrimaryAt, await readCommitClockMs(tx, nowMs))) {
+    return await refuseStaleAutoEnroll();
+  }
 
   if (existing !== undefined) {
     if (existing.user_id.toLowerCase() !== ownerUserId) {
@@ -1250,6 +1293,9 @@ async function handleEnrollHostDevice(
       };
     }
 
+    if (autoEnroll && nowMs && !hasFreshPrimarySignIn(autoEnrollPrimaryAt, nowMs())) {
+      return await refuseStaleAutoEnroll();
+    }
     let updated: HostDeviceDbRow | undefined;
     try {
       updated = await tx.savepoint(async (sp) => {
@@ -1274,6 +1320,13 @@ async function handleEnrollHostDevice(
               AND user_id = ${ownerUserId}::uuid
               AND device_kind = 'host'
               AND revoked_at IS NULL
+              AND (
+                NOT ${enforceAutoEnrollDbClock}::boolean
+                OR (
+                  extract(epoch FROM clock_timestamp()) - ${autoEnrollPrimaryAtParam}::float8 >= ${-FRESH_INTERACTIVE_AUTH_CLOCK_SKEW_SECONDS}
+                  AND extract(epoch FROM clock_timestamp()) - ${autoEnrollPrimaryAtParam}::float8 <= ${FRESH_PRIMARY_SIGN_IN_SECONDS}
+                )
+              )
             RETURNING
               device_id, user_id, label, device_kind, device_generation,
               identity_pubkey_ed25519, secret_box_pubkey_x25519, secret_box_pubkey_sig,
@@ -1296,7 +1349,14 @@ async function handleEnrollHostDevice(
           WHERE device_id = ${deviceId}::uuid
             AND user_id = ${ownerUserId}::uuid
             AND device_kind = 'host'
-            AND revoked_at IS NULL
+              AND revoked_at IS NULL
+            AND (
+              NOT ${enforceAutoEnrollDbClock}::boolean
+              OR (
+                extract(epoch FROM clock_timestamp()) - ${autoEnrollPrimaryAtParam}::float8 >= ${-FRESH_INTERACTIVE_AUTH_CLOCK_SKEW_SECONDS}
+                AND extract(epoch FROM clock_timestamp()) - ${autoEnrollPrimaryAtParam}::float8 <= ${FRESH_PRIMARY_SIGN_IN_SECONDS}
+              )
+            )
           RETURNING
             device_id, user_id, label, device_kind, device_generation,
             identity_pubkey_ed25519, secret_box_pubkey_x25519, secret_box_pubkey_sig,
@@ -1330,6 +1390,11 @@ async function handleEnrollHostDevice(
     }
 
     if (!updated) {
+      // The update matched no row. For an unattended enrollment the statement also carries the
+      // sign-in window, so read the clock once more to tell an expired window from a lost row.
+      if (autoEnroll && !hasFreshPrimarySignIn(autoEnrollPrimaryAt, await readCommitClockMs(tx, nowMs))) {
+        return await refuseStaleAutoEnroll();
+      }
       return { status: 403, body: { error: "forbidden" } };
     }
 
@@ -1338,7 +1403,7 @@ async function handleEnrollHostDevice(
       auth,
       commandKind: "enroll_host_device",
       outcome: "accepted",
-      reason: rotated ? "rotated" : "updated",
+      reason: autoEnroll ? (rotated ? "auto_rotated" : "auto_updated") : rotated ? "rotated" : "updated",
       detail: ignoredIdentity,
     });
     return {
@@ -1373,6 +1438,21 @@ async function handleEnrollHostDevice(
     });
     return { status: 403, body: { error: "device_revoked" } };
   }
+
+  // Immediately before the insert: the sign-in window is checked once more on a fresh clock.
+  if (autoEnroll && !hasFreshPrimarySignIn(autoEnrollPrimaryAt, await readCommitClockMs(tx, nowMs))) {
+    return await refuseStaleAutoEnroll();
+  }
+
+  // Runs inside the insert's savepoint, after the row is written and before the savepoint is
+  // released. A window that expired by then throws, the savepoint rolls back and no device row
+  // is recorded.
+  const assertAutoEnrollStillFresh = async (sp: HostControlPlaneSql): Promise<void> => {
+    if (!autoEnroll) return;
+    if (!hasFreshPrimarySignIn(autoEnrollPrimaryAt, await readCommitClockMs(sp, nowMs))) {
+      throw new AutoEnrollFreshAuthExpiredError();
+    }
+  };
 
   // Insert brand-new host device row.
   let inserted: HostDeviceDbRow | undefined;
@@ -1422,6 +1502,7 @@ async function handleEnrollHostDevice(
             pq_protocol_floor, pq_suite, identity_pubkey_ml_dsa_65, kem_pubkey_xwing,
             pq_attestation_v2, pq_hybrid_fingerprint_sha384
         `;
+        await assertAutoEnrollStillFresh(sp);
         return rows[0];
       }
       const rows = await sp<HostDeviceDbRow[]>`
@@ -1453,9 +1534,13 @@ async function handleEnrollHostDevice(
           identity_pubkey_ed25519, secret_box_pubkey_x25519, secret_box_pubkey_sig,
           capabilities, control_key_epoch, created_at, last_seen_at, revoked_at
       `;
+      await assertAutoEnrollStillFresh(sp);
       return rows[0];
     });
   } catch (error) {
+    if (error instanceof AutoEnrollFreshAuthExpiredError) {
+      return await refuseStaleAutoEnroll();
+    }
     const code = pgErrorCode(error);
     if (code === "23505") {
       const constraint = pgConstraintName(error);
@@ -1492,7 +1577,7 @@ async function handleEnrollHostDevice(
     auth,
     commandKind: "enroll_host_device",
     outcome: "accepted",
-    reason: "created",
+    reason: autoEnroll ? "auto_created" : "created",
     detail: ignoredIdentity,
   });
   return {
@@ -1639,6 +1724,13 @@ async function countActiveOwnerControlKeys(
   `;
   const active = Number(rows[0]?.active ?? 0);
   return Number.isFinite(active) ? active : Number.POSITIVE_INFINITY;
+}
+
+class AutoEnrollFreshAuthExpiredError extends Error {
+  constructor() {
+    super("unattended enrollment primary sign-in window expired before commit");
+    this.name = "AutoEnrollFreshAuthExpiredError";
+  }
 }
 
 class AccountTrustFreshAuthExpiredError extends Error {

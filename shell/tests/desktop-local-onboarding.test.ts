@@ -1,3 +1,5 @@
+// Unattended enrollment witnesses live in their own file and run with this one.
+import "./desktop-auto-enroll.test.ts";
 import { createServer } from "node:http";
 import { BrokerIpcClient } from "../../src/host/broker/ipc.ts";
 import { normalizeHostVcsRefs } from "../packages/session-client/src/orchestration-v2-projection.ts";
@@ -1924,7 +1926,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
           state: "running" as const,
           engineBundled: true,
           bundledEngineSha256: "a".repeat(64),
-          appVersion: "0.3.25",
+          appVersion: "0.3.26",
           deviceId: hostId.deviceId,
           deviceGeneration: 1,
           ownerUserId: USER_ID,

@@ -35,21 +35,68 @@ import {
   type ShellSignOutResult,
 } from "../../../../packages/contracts/src/index.ts";
 import type {
+  DepartedLoginSession,
   DraftStoragePort,
   ShellAccountManager,
 } from "../../../../packages/runtime/src/index.ts";
 import {
   IndexedDbControlKeyStore,
   MemoryControlKeyStore,
+  PQ_PROTOCOL_FLOOR_LEGACY,
   SessionClientError,
+  evaluateAccountPinCommit,
+  type CommitAccountPinnedHostResult,
   type ControlKeyScope,
   type ControlKeyStore,
+  type CreateControlKeyIfAbsentOptions,
+  type CreateControlKeyIfAbsentResult,
   type PinnedHostIdentity,
+  type PqProtocolFloor,
   type StoredControlKeyRecord,
 } from "../../../../packages/session-client/src/index.ts";
 
 
 export const CONTROL_KEY_ERASURE_FENCE_STORAGE_PREFIX = "commonswarm:shell:v1:control-key-fence:" as const;
+export const CONTROL_KEY_PENDING_REVOCATION_STORAGE_PREFIX = "commonswarm:shell:v1:pending-key-revocations:" as const;
+
+export interface PendingControlKeyRevocation {
+  readonly keyId: string;
+  readonly userId: string;
+  readonly loginId: string | null;
+  readonly label: string | null;
+  readonly fingerprintSha256: string | null;
+  readonly hybridFingerprintSha384: string | null;
+  readonly requestedAt: string;
+  readonly status: "revocation_pending";
+  readonly lastAttemptAt: string | null;
+  readonly lastError: string | null;
+}
+
+export interface TrackedControlKeyMetadata {
+  readonly keyId: string;
+  readonly loginId: string | null;
+  readonly label: string | null;
+  readonly fingerprintSha256: string | null;
+  readonly hybridFingerprintSha384: string | null;
+}
+
+export type CloudControlKeyRevokeResult =
+  | { readonly status: "revoked"; readonly keyId: string }
+  | { readonly status: "already_revoked"; readonly keyId: string }
+  | { readonly status: "key_not_found"; readonly keyId: string };
+
+export type CloudControlKeyRevoker = (input: {
+  readonly userId: string;
+  readonly loginId: string | null;
+  readonly keyId: string;
+  readonly accessToken?: string;
+  readonly pinned?: PinnedAccountContext;
+  readonly signal?: AbortSignal;
+}) => Promise<CloudControlKeyRevokeResult>;
+
+export function pendingControlKeyRevocationsStorageKey(originHash: string, userId: string): string {
+  return `${CONTROL_KEY_PENDING_REVOCATION_STORAGE_PREFIX}${originHash}:${encodeURIComponent(userId.trim().toLowerCase())}`;
+}
 
 export type ScopeErasureFenceState = "clear" | "pending" | "failed";
 
@@ -96,6 +143,10 @@ interface DurableActiveFenceRecord {
   readonly loginId: string | null;
   readonly origin: string;
   readonly userId: string;
+  readonly keyId?: string | null;
+  readonly label?: string | null;
+  readonly fingerprintSha256?: string | null;
+  readonly hybridFingerprintSha384?: string | null;
 }
 
 interface DurableErasingFenceRecord {
@@ -225,6 +276,14 @@ function parseDurableFenceRecord(raw: string, expectedScopeKey?: string): Durabl
       loginId: typeof obj.loginId === "string" ? obj.loginId : null,
       origin: scope.origin,
       userId: scope.userId,
+      ...(typeof obj.keyId === "string" && obj.keyId.trim().length > 0 ? { keyId: obj.keyId.trim().toLowerCase() } : {}),
+      ...(typeof obj.label === "string" && obj.label.trim().length > 0 ? { label: obj.label.trim() } : {}),
+      ...(typeof obj.fingerprintSha256 === "string" && obj.fingerprintSha256.trim().length > 0
+        ? { fingerprintSha256: obj.fingerprintSha256.trim().toLowerCase() }
+        : {}),
+      ...(typeof obj.hybridFingerprintSha384 === "string" && obj.hybridFingerprintSha384.trim().length > 0
+        ? { hybridFingerprintSha384: obj.hybridFingerprintSha384.trim().toLowerCase() }
+        : {}),
     };
   }
   throw new SessionClientError(
@@ -247,6 +306,8 @@ export class FencedControlKeyStore implements ControlKeyStore {
   private readonly getActiveLoginIdForUser: ((userId: string) => string | null) | null;
   private readonly fences = new Map<string, ScopeFenceEntry>();
   private readonly scopeMutationEpoch = new Map<string, number>();
+  private readonly trackedControlKeyMeta = new Map<string, TrackedControlKeyMetadata>();
+  private readonly accountPinQueues = new Map<string, Promise<unknown>>();
   private generationCounter = 0;
 
   constructor(options: FencedControlKeyStoreOptions) {
@@ -501,28 +562,94 @@ export class FencedControlKeyStore implements ControlKeyStore {
     return null;
   }
 
+  private trackControlKeyMetadata(scope: ControlKeyScope, record: StoredControlKeyRecord | null): void {
+    const normalized = normalizeScope(scope);
+    const key = normalizeControlKeyScopeKey(normalized);
+    if (!record) {
+      this.trackedControlKeyMeta.delete(key);
+      return;
+    }
+    const meta: TrackedControlKeyMetadata = Object.freeze({
+      keyId: record.metadata.keyId.trim().toLowerCase(),
+      loginId: record.wrappedHybridKey?.loginId ?? null,
+      label: record.metadata.label ?? null,
+      fingerprintSha256: record.metadata.fingerprintSha256 ?? null,
+      hybridFingerprintSha384: record.metadata.pqV2?.hybridFingerprintSha384 ?? null,
+    });
+    this.trackedControlKeyMeta.set(key, meta);
+    if (!this.hasDurableBackend) return;
+    try {
+      const existing = this.readDurableRecordOrThrow(normalized);
+      if (existing?.state === "active" && existing.keyId !== meta.keyId) {
+        this.writeDurableRecordOrThrow(normalized, {
+          ...existing,
+          keyId: meta.keyId,
+          label: meta.label,
+          fingerprintSha256: meta.fingerprintSha256,
+          hybridFingerprintSha384: meta.hybridFingerprintSha384,
+        });
+      }
+    } catch {
+      // Non-fatal metadata enrichment; fail-closed checks still govern active seal validity.
+    }
+  }
+
+  /**
+   * Synchronously read the last tracked non-secret control-key metadata for `scope` from memory
+   * or the durable active seal so sign-out and same-user re-login can schedule cloud revocation
+   * without blocking on IndexedDB.
+   */
+  peekTrackedControlKeyMetadata(scope: ControlKeyScope): TrackedControlKeyMetadata | null {
+    const normalized = normalizeScope(scope);
+    const key = normalizeControlKeyScopeKey(normalized);
+    const cached = this.trackedControlKeyMeta.get(key);
+    if (cached) return cached;
+    if (!this.hasDurableBackend) return null;
+    try {
+      const record = this.readDurableRecordOrThrow(normalized);
+      if (record?.state === "active" && record.keyId) {
+        return Object.freeze({
+          keyId: record.keyId,
+          loginId: record.loginId,
+          label: record.label ?? null,
+          fingerprintSha256: record.fingerprintSha256 ?? null,
+          hybridFingerprintSha384: record.hybridFingerprintSha384 ?? null,
+        });
+      }
+    } catch {
+      // Ignore corrupt/unreadable fence here; read/write paths still fail closed.
+    }
+    return null;
+  }
+
   /**
    * Synchronously fence `scope` in memory and persist a unique per-scope `"erasing"` fence
-   * (`erasureId`) before invoking `inner.clearScope(scope)`.
+   * (`erasureId`) before invoking credential erasure (`clearControlKeyState`, retaining
+   * per-owner public host pins and monotonic protocol floors across sign-out per D5, or full
+   * `clearScope` when `includePublicPins` is requested or the inner store lacks `clearControlKeyState`).
    *
    * If persisting the durable `"erasing"` fence fails, destroys any existing `"active"` seal
-   * via `removeItem`, still attempts `inner.clearScope(scope)`, keeps the scope fenced in
-   * `"failed"` state, and rejects with `SessionClientError("storage_unavailable")`.
+   * via `removeItem`, still attempts inner erasure, keeps the scope fenced in `"failed"` state,
+   * and rejects with `SessionClientError("storage_unavailable")`.
    *
    * On cleanup success, removes the durable fence ONLY via compare-and-swap on `erasureId`
    * so one tab's earlier completion can never delete a newer fence installed by another tab.
    */
-  beginScopeErasure(scope: ControlKeyScope): Promise<void> {
+  beginScopeErasure(
+    scope: ControlKeyScope,
+    options?: { readonly includePublicPins?: boolean },
+  ): Promise<void> {
     const normalizedScope = normalizeScope(scope);
     const key = normalizeControlKeyScopeKey(normalizedScope);
     const existing = this.fences.get(key);
-    if (existing?.status === "pending") {
+    if (existing?.status === "pending" && !options?.includePublicPins) {
       return existing.promise;
     }
 
     const generation = ++this.generationCounter;
     const erasureId = generateNonceId();
     this.bumpScopeEpoch(key);
+    this.trackedControlKeyMeta.delete(key);
 
     // Synchronously persist the per-scope durable erasing fence BEFORE any await.
     let durablePersistError: SessionClientError | null = null;
@@ -553,7 +680,11 @@ export class FencedControlKeyStore implements ControlKeyStore {
 
     let rawPromise: Promise<void>;
     try {
-      rawPromise = Promise.resolve(this.inner.clearScope(normalizedScope));
+      const eraseOp =
+        !options?.includePublicPins && typeof this.inner.clearControlKeyState === "function"
+          ? this.inner.clearControlKeyState(normalizedScope)
+          : this.inner.clearScope(normalizedScope);
+      rawPromise = Promise.resolve(eraseOp);
     } catch (err) {
       rawPromise = Promise.reject(err);
     }
@@ -753,6 +884,7 @@ export class FencedControlKeyStore implements ControlKeyStore {
     scope: ControlKeyScope,
     op: (normalized: ControlKeyScope) => Promise<T>,
     hasResidualValue: (value: T) => boolean,
+    options?: { readonly publicTofuData?: boolean },
   ): Promise<T> {
     const normalized = normalizeScope(scope);
     const key = normalizeControlKeyScopeKey(normalized);
@@ -766,13 +898,25 @@ export class FencedControlKeyStore implements ControlKeyStore {
         "Control-key scope was erased while read was in flight.",
       );
     }
-    // Fail closed if persistent storage holds residual data without a valid positive active seal
-    // (e.g. durable erasing fence write failed before reload and inner deletion also failed).
+    // Fail closed if persistent storage holds residual unsealed PRIVATE data without a valid
+    // positive active seal (e.g. durable erasing fence write failed before reload and inner
+    // deletion also failed). Per-owner public host pins and monotonic protocol floors survive
+    // clean sign-out (D5), so public reads fail closed only when an unsealed private control key
+    // still lingers in inner storage.
     if (this.hasDurableBackend && (!activeSeal || !activeSealAfter) && hasResidualValue(result)) {
-      throw new SessionClientError(
-        "storage_unavailable",
-        "Residual unsealed control-key data detected; scope is fenced until clearScope succeeds.",
-      );
+      if (!options?.publicTofuData) {
+        throw new SessionClientError(
+          "storage_unavailable",
+          "Residual unsealed control-key data detected; scope is fenced until clearScope succeeds.",
+        );
+      }
+      const residualPrivateKey = await this.inner.getControlKey(normalized);
+      if (residualPrivateKey !== null) {
+        throw new SessionClientError(
+          "storage_unavailable",
+          "Residual unsealed control-key data detected; scope is fenced until clearScope succeeds.",
+        );
+      }
     }
     return result;
   }
@@ -794,12 +938,10 @@ export class FencedControlKeyStore implements ControlKeyStore {
       );
     }
 
-    // No active seal exists yet: refuse to seal over residual uncleaned inner records!
-    const [existingKey, existingPins] = await Promise.all([
-      this.inner.getControlKey(normalized),
-      this.inner.listPinnedHosts(normalized),
-    ]);
-    if (existingKey !== null || existingPins.length > 0) {
+    // No active seal exists yet: refuse to seal over residual uncleaned PRIVATE control-key
+    // records! Retained per-owner public host pins and floors are allowed under D5.
+    const existingKey = await this.inner.getControlKey(normalized);
+    if (existingKey !== null) {
       throw new SessionClientError(
         "storage_unavailable",
         "Residual unsealed control-key data detected; scope is fenced until clearScope succeeds.",
@@ -884,20 +1026,48 @@ export class FencedControlKeyStore implements ControlKeyStore {
     return result;
   }
 
-  getControlKey(scope: ControlKeyScope): Promise<StoredControlKeyRecord | null> {
-    return this.runFencedRead(
+  async getControlKey(scope: ControlKeyScope): Promise<StoredControlKeyRecord | null> {
+    const record = await this.runFencedRead(
       scope,
       (normalized) => this.inner.getControlKey(normalized),
-      (record) => record !== null,
+      (value) => value !== null,
     );
+    if (record) this.trackControlKeyMetadata(scope, record);
+    return record;
   }
 
-  putControlKey(scope: ControlKeyScope, record: StoredControlKeyRecord): Promise<void> {
-    return this.runFencedWrite(scope, (normalized) => this.inner.putControlKey(normalized, record), true);
+  async putControlKey(scope: ControlKeyScope, record: StoredControlKeyRecord): Promise<void> {
+    await this.runFencedWrite(scope, (normalized) => this.inner.putControlKey(normalized, record), true);
+    this.trackControlKeyMetadata(scope, record);
   }
 
-  deleteControlKey(scope: ControlKeyScope): Promise<void> {
-    return this.runFencedWrite(scope, (normalized) => this.inner.deleteControlKey(normalized), false);
+  async createIfAbsent(
+    scope: ControlKeyScope,
+    candidate: StoredControlKeyRecord,
+    options?: CreateControlKeyIfAbsentOptions,
+  ): Promise<CreateControlKeyIfAbsentResult> {
+    const res = await this.runFencedWrite(
+      scope,
+      async (normalized) => {
+        if (typeof this.inner.createIfAbsent === "function") {
+          return this.inner.createIfAbsent(normalized, candidate, options);
+        }
+        const existing = await this.inner.getControlKey(normalized);
+        if (existing !== null && !options?.shouldReplace?.(existing)) {
+          return { record: existing, created: false };
+        }
+        await this.inner.putControlKey(normalized, candidate);
+        return { record: candidate, created: true };
+      },
+      true,
+    );
+    this.trackControlKeyMetadata(scope, res.record);
+    return res;
+  }
+
+  async deleteControlKey(scope: ControlKeyScope): Promise<void> {
+    await this.runFencedWrite(scope, (normalized) => this.inner.deleteControlKey(normalized), false);
+    this.trackControlKeyMetadata(scope, null);
   }
 
   getPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null> {
@@ -905,6 +1075,7 @@ export class FencedControlKeyStore implements ControlKeyStore {
       scope,
       (normalized) => this.inner.getPinnedHost(normalized, deviceId),
       (pin) => pin !== null,
+      { publicTofuData: true },
     );
   }
 
@@ -917,11 +1088,146 @@ export class FencedControlKeyStore implements ControlKeyStore {
       scope,
       (normalized) => this.inner.listPinnedHosts(normalized),
       (pins) => pins.length > 0,
+      { publicTofuData: true },
     );
   }
 
   deletePinnedHost(scope: ControlKeyScope, deviceId: string): Promise<void> {
     return this.runFencedWrite(scope, (normalized) => this.inner.deletePinnedHost(normalized, deviceId), false);
+  }
+
+  getAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null> {
+    return this.runFencedRead(
+      scope,
+      (normalized) =>
+        this.inner.getAccountPinnedHost
+          ? this.inner.getAccountPinnedHost(normalized, deviceId)
+          : Promise.resolve(null),
+      (pin) => pin !== null,
+      { publicTofuData: true },
+    );
+  }
+
+  putAccountPinnedHost(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void> {
+    return this.runFencedWrite(
+      scope,
+      (normalized) => {
+        if (!this.inner.putAccountPinnedHost) {
+          return this.inner.putPinnedHost(normalized, identity);
+        }
+        return this.inner.putAccountPinnedHost(normalized, identity);
+      },
+      true,
+    );
+  }
+
+  commitAccountPinnedHost(
+    scope: ControlKeyScope,
+    candidate: PinnedHostIdentity,
+  ): Promise<CommitAccountPinnedHostResult> {
+    return this.runFencedWrite(
+      scope,
+      async (normalized) => {
+        if (this.inner.commitAccountPinnedHost) {
+          return this.inner.commitAccountPinnedHost(normalized, candidate);
+        }
+        const deviceId = candidate.deviceId.trim().toLowerCase();
+        const queueKey = `${normalizeControlKeyScopeKey(normalized)}::${deviceId}`;
+        const prev = this.accountPinQueues.get(queueKey) ?? Promise.resolve();
+        const run = prev
+          .catch(() => {})
+          .then(async (): Promise<CommitAccountPinnedHostResult> => {
+            const [existingSasPin, existingAccountPin] = await Promise.all([
+              this.inner.getPinnedHost(normalized, deviceId),
+              this.inner.getAccountPinnedHost
+                ? this.inner.getAccountPinnedHost(normalized, deviceId)
+                : Promise.resolve(null),
+            ]);
+            const decision = evaluateAccountPinCommit({
+              candidate,
+              existingSasPin,
+              existingAccountPin,
+            });
+            if (decision.action === "refused") {
+              return Object.freeze({ kind: "refused", reason: decision.reason });
+            }
+            if (decision.action === "identity_changed") {
+              return Object.freeze({
+                kind: "identity_changed",
+                existingPin: decision.existingPin,
+                reason: decision.reason,
+              });
+            }
+            if (decision.action === "noop") {
+              return Object.freeze({ kind: "pinned", identity: decision.identity, changed: false });
+            }
+            if (this.inner.putAccountPinnedHost) {
+              await this.inner.putAccountPinnedHost(normalized, decision.identity);
+            } else if (!existingSasPin || existingSasPin.trustSource === "account") {
+              await this.inner.putPinnedHost(normalized, decision.identity);
+            }
+            return Object.freeze({ kind: "pinned", identity: decision.identity, changed: true });
+          });
+        this.accountPinQueues.set(queueKey, run);
+        void run.finally(() => {
+          if (this.accountPinQueues.get(queueKey) === run) {
+            this.accountPinQueues.delete(queueKey);
+          }
+        });
+        return run;
+      },
+      true,
+    );
+  }
+
+  listAccountPinnedHosts(scope: ControlKeyScope): Promise<readonly PinnedHostIdentity[]> {
+    return this.runFencedRead(
+      scope,
+      (normalized) =>
+        this.inner.listAccountPinnedHosts
+          ? this.inner.listAccountPinnedHosts(normalized)
+          : Promise.resolve([]),
+      (pins) => pins.length > 0,
+      { publicTofuData: true },
+    );
+  }
+
+  deleteAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<void> {
+    return this.runFencedWrite(
+      scope,
+      (normalized) =>
+        this.inner.deleteAccountPinnedHost
+          ? this.inner.deleteAccountPinnedHost(normalized, deviceId)
+          : Promise.resolve(),
+      false,
+    );
+  }
+
+  getHostProtocolFloor(scope: ControlKeyScope, deviceId: string): Promise<PqProtocolFloor> {
+    return this.runFencedRead(
+      scope,
+      (normalized) =>
+        this.inner.getHostProtocolFloor
+          ? this.inner.getHostProtocolFloor(normalized, deviceId)
+          : Promise.resolve(PQ_PROTOCOL_FLOOR_LEGACY),
+      (floor) => floor > PQ_PROTOCOL_FLOOR_LEGACY,
+      { publicTofuData: true },
+    );
+  }
+
+  advanceHostProtocolFloor(
+    scope: ControlKeyScope,
+    deviceId: string,
+    nextFloor: PqProtocolFloor,
+  ): Promise<PqProtocolFloor> {
+    return this.runFencedWrite(
+      scope,
+      (normalized) =>
+        this.inner.advanceHostProtocolFloor
+          ? this.inner.advanceHostProtocolFloor(normalized, deviceId, nextFloor)
+          : Promise.resolve(nextFloor),
+      true,
+    );
   }
 
   nextClientSeq(scope: ControlKeyScope, deviceId: string, keyId: string): Promise<number> {
@@ -936,8 +1242,12 @@ export class FencedControlKeyStore implements ControlKeyStore {
     );
   }
 
+  clearControlKeyState(scope: ControlKeyScope): Promise<void> {
+    return this.beginScopeErasure(scope, { includePublicPins: false });
+  }
+
   clearScope(scope: ControlKeyScope): Promise<void> {
-    return this.beginScopeErasure(scope);
+    return this.beginScopeErasure(scope, { includePublicPins: true });
   }
 }
 
@@ -947,6 +1257,9 @@ export interface WebControlKeyLifecycleOptions {
   readonly controlKeyStore?: ControlKeyStore;
   readonly fenceStorage?: DraftStoragePort | DurableFenceStoragePort | null;
   readonly locks?: ExclusiveLockPort | null;
+  /** Best-effort cloud revocation callback used on sign-out, same-user re-login, and retries. */
+  readonly revokeCloudControlKey?: CloudControlKeyRevoker;
+  readonly nowMs?: () => number;
 }
 
 export interface WebControlKeyLifecycle {
@@ -958,6 +1271,24 @@ export interface WebControlKeyLifecycle {
   signOutAllAccounts(
     options?: { readonly expectedContext?: PinnedAccountContext },
   ): Promise<{ readonly allSignOutGen: number; readonly clearedLoginIds: readonly string[] }>;
+  listPendingControlKeyRevocations(userId: string): readonly PendingControlKeyRevocation[];
+  reconcilePendingControlKeyRevocations(
+    userId: string,
+    cloudKeys: readonly {
+      readonly keyId: string;
+      readonly userId?: string;
+      readonly revokedAt: string | null;
+      readonly revoked?: boolean;
+    }[],
+  ): void;
+  retryPendingControlKeyRevocations(
+    pinned: PinnedAccountContext,
+    options?: { readonly signal?: AbortSignal; readonly accessToken?: string },
+  ): Promise<{
+    readonly cleared: readonly string[];
+    readonly pending: readonly PendingControlKeyRevocation[];
+  }>;
+  awaitScopeErasureIfPending(userId: string): Promise<void>;
   reconcileExternalAccountChange(): Promise<ScopeErasureReconcileResult>;
   reconcilePendingErasures(): Promise<ScopeErasureReconcileResult>;
   dispose(): void;
@@ -978,6 +1309,8 @@ export function createWebControlKeyLifecycle(
   const { accounts } = options;
   const apiOrigin = normalizeControlKeyOrigin(options.apiUrl);
   const durableFenceStorage = options.fenceStorage ?? null;
+  const revokeCloudControlKey = options.revokeCloudControlKey ?? null;
+  const nowMs = options.nowMs ?? (() => Date.now());
   const innerStore =
     options.controlKeyStore ??
     (durableFenceStorage && typeof globalThis.indexedDB !== "undefined"
@@ -1000,6 +1333,224 @@ export function createWebControlKeyLifecycle(
           getActiveLoginIdForUser,
         });
 
+  const memoryPendingRevocations = new Map<string, PendingControlKeyRevocation[]>();
+
+  const readPendingRevocationsRaw = (userId: string): PendingControlKeyRevocation[] => {
+    const normUser = userId.trim().toLowerCase();
+    if (!normUser) return [];
+    if (durableFenceStorage) {
+      const storageKey = pendingControlKeyRevocationsStorageKey(accounts.originHash, normUser);
+      try {
+        const raw = durableFenceStorage.getItem(storageKey);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) return [];
+        const out: PendingControlKeyRevocation[] = [];
+        for (const item of parsed) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const rec = item as Record<string, unknown>;
+          if (
+            typeof rec.keyId !== "string" ||
+            rec.keyId.trim().length === 0 ||
+            typeof rec.userId !== "string" ||
+            rec.userId.trim().toLowerCase() !== normUser ||
+            typeof rec.requestedAt !== "string"
+          ) {
+            continue;
+          }
+          out.push(
+            Object.freeze({
+              keyId: rec.keyId.trim().toLowerCase(),
+              userId: normUser,
+              loginId: typeof rec.loginId === "string" && rec.loginId.trim().length > 0 ? rec.loginId.trim() : null,
+              label: typeof rec.label === "string" && rec.label.trim().length > 0 ? rec.label.trim() : null,
+              fingerprintSha256:
+                typeof rec.fingerprintSha256 === "string" && rec.fingerprintSha256.trim().length > 0
+                  ? rec.fingerprintSha256.trim().toLowerCase()
+                  : null,
+              hybridFingerprintSha384:
+                typeof rec.hybridFingerprintSha384 === "string" && rec.hybridFingerprintSha384.trim().length > 0
+                  ? rec.hybridFingerprintSha384.trim().toLowerCase()
+                  : null,
+              requestedAt: rec.requestedAt,
+              status: "revocation_pending" as const,
+              lastAttemptAt: typeof rec.lastAttemptAt === "string" ? rec.lastAttemptAt : null,
+              lastError: typeof rec.lastError === "string" ? rec.lastError : null,
+            }),
+          );
+        }
+        return out;
+      } catch {
+        return memoryPendingRevocations.get(normUser) ?? [];
+      }
+    }
+    return [...(memoryPendingRevocations.get(normUser) ?? [])];
+  };
+
+  const writePendingRevocationsRaw = (userId: string, entries: readonly PendingControlKeyRevocation[]): void => {
+    const normUser = userId.trim().toLowerCase();
+    if (!normUser) return;
+    const deduped = new Map<string, PendingControlKeyRevocation>();
+    for (const entry of entries) {
+      if (entry.userId.trim().toLowerCase() !== normUser) continue;
+      deduped.set(entry.keyId.trim().toLowerCase(), entry);
+    }
+    const list = [...deduped.values()];
+    if (list.length === 0) {
+      memoryPendingRevocations.delete(normUser);
+    } else {
+      memoryPendingRevocations.set(normUser, list);
+    }
+    if (durableFenceStorage) {
+      const storageKey = pendingControlKeyRevocationsStorageKey(accounts.originHash, normUser);
+      try {
+        if (list.length === 0) {
+          durableFenceStorage.removeItem(storageKey);
+        } else {
+          durableFenceStorage.setItem(storageKey, JSON.stringify(list));
+        }
+      } catch {
+        // Keep in-memory fallback if quota or privacy mode rejects localStorage write.
+      }
+    }
+  };
+
+  const enqueuePendingRevocation = (userId: string, meta: TrackedControlKeyMetadata): void => {
+    const normUser = userId.trim().toLowerCase();
+    const keyId = meta.keyId.trim().toLowerCase();
+    if (!normUser || !keyId) return;
+    const current = readPendingRevocationsRaw(normUser);
+    if (current.some((entry) => entry.keyId === keyId)) return;
+    const next: PendingControlKeyRevocation = Object.freeze({
+      keyId,
+      userId: normUser,
+      loginId: meta.loginId,
+      label: meta.label,
+      fingerprintSha256: meta.fingerprintSha256,
+      hybridFingerprintSha384: meta.hybridFingerprintSha384,
+      requestedAt: new Date(nowMs()).toISOString(),
+      status: "revocation_pending",
+      lastAttemptAt: null,
+      lastError: null,
+    });
+    writePendingRevocationsRaw(normUser, [...current, next]);
+  };
+
+  const listPendingControlKeyRevocations = (userId: string): readonly PendingControlKeyRevocation[] => {
+    return Object.freeze(readPendingRevocationsRaw(userId));
+  };
+
+  const reconcilePendingControlKeyRevocations = (
+    userId: string,
+    cloudKeys: readonly {
+      readonly keyId: string;
+      readonly userId?: string;
+      readonly revokedAt: string | null;
+      readonly revoked?: boolean;
+    }[],
+  ): void => {
+    const normUser = userId.trim().toLowerCase();
+    if (!normUser) return;
+    const current = readPendingRevocationsRaw(normUser);
+    if (current.length === 0) return;
+    // Clear a pending receipt ONLY when the server explicitly reports that exact keyId as revoked
+    // for this owner (`revokedAt` non-empty or `revoked === true`). Missing, malformed, dropped,
+    // filtered, foreign, or still-active rows NEVER clear a pending receipt.
+    const explicitlyRevokedIds = new Set<string>();
+    for (const row of cloudKeys) {
+      if (!row || typeof row !== "object") continue;
+      if (typeof row.userId === "string" && row.userId.trim().toLowerCase() !== normUser) continue;
+      const rowKeyId = typeof row.keyId === "string" ? row.keyId.trim().toLowerCase() : "";
+      if (!rowKeyId) continue;
+      const isExplicitlyRevoked =
+        (typeof row.revokedAt === "string" && row.revokedAt.trim().length > 0) ||
+        row.revoked === true;
+      if (isExplicitlyRevoked) {
+        explicitlyRevokedIds.add(rowKeyId);
+      }
+    }
+    if (explicitlyRevokedIds.size === 0) return;
+    const remaining = current.filter((entry) => !explicitlyRevokedIds.has(entry.keyId));
+    if (remaining.length !== current.length) {
+      writePendingRevocationsRaw(normUser, remaining);
+    }
+  };
+
+  const attemptRevokePendingForUser = async (input: {
+    readonly userId: string;
+    readonly accessToken?: string;
+    readonly pinned?: PinnedAccountContext;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly cleared: readonly string[];
+    readonly pending: readonly PendingControlKeyRevocation[];
+  }> => {
+    const normUser = input.userId.trim().toLowerCase();
+    const initial = readPendingRevocationsRaw(normUser);
+    if (initial.length === 0 || !revokeCloudControlKey) {
+      return { cleared: [], pending: Object.freeze(initial) };
+    }
+    const cleared: string[] = [];
+    const updated: PendingControlKeyRevocation[] = [];
+    for (const entry of initial) {
+      if (input.signal?.aborted) {
+        updated.push(entry);
+        continue;
+      }
+      const attemptAt = new Date(nowMs()).toISOString();
+      try {
+        const outcome = await revokeCloudControlKey({
+          userId: normUser,
+          loginId: entry.loginId,
+          keyId: entry.keyId,
+          ...(input.accessToken ? { accessToken: input.accessToken } : {}),
+          ...(input.pinned ? { pinned: input.pinned } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+        const ackKeyId =
+          outcome && typeof outcome === "object" && typeof outcome.keyId === "string"
+            ? outcome.keyId.trim().toLowerCase()
+            : "";
+        if (
+          ackKeyId === entry.keyId &&
+          (outcome.status === "revoked" ||
+            outcome.status === "already_revoked" ||
+            outcome.status === "key_not_found")
+        ) {
+          cleared.push(entry.keyId);
+        } else {
+          updated.push(
+            Object.freeze({
+              ...entry,
+              lastAttemptAt: attemptAt,
+              lastError: "Revocation acknowledgement did not confirm this exact key.",
+            }),
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim().slice(0, 160) : "Offline or server unavailable.";
+        updated.push(
+          Object.freeze({
+            ...entry,
+            lastAttemptAt: attemptAt,
+            lastError: msg,
+          }),
+        );
+      }
+    }
+    // Preserve any newly queued pending revocations added concurrently while network calls were in flight.
+    const latest = readPendingRevocationsRaw(normUser);
+    const clearedSet = new Set(cleared);
+    const updatedById = new Map(updated.map((e) => [e.keyId, e] as const));
+    const merged: PendingControlKeyRevocation[] = [];
+    for (const entry of latest) {
+      if (clearedSet.has(entry.keyId)) continue;
+      merged.push(updatedById.get(entry.keyId) ?? entry);
+    }
+    writePendingRevocationsRaw(normUser, merged);
+    return { cleared: Object.freeze(cleared), pending: Object.freeze(merged) };
+  };
+
   const knownUsersByLogin = new Map<string, string>();
   const trackedErasuresByLogin = new Map<string, { readonly scope: ControlKeyScope; readonly promise: Promise<void> }>();
   const signOutAllCaptures = new Set<Map<string, { readonly scope: ControlKeyScope; readonly promise: Promise<void> }>>();
@@ -1013,12 +1564,6 @@ export function createWebControlKeyLifecycle(
   const unsubChange = accounts.onChange(recordKnownAccounts);
 
   const unsubErasure = accounts.onLockedLoginErasure((removedLoginIds, { all }) => {
-    const remainingAccounts = accounts.getAccounts();
-    const remainingByNormUser = new Map<string, string>();
-    for (const acc of remainingAccounts) {
-      remainingByNormUser.set(acc.userId.trim().toLowerCase(), acc.loginId);
-    }
-
     const userIdsByNorm = new Map<string, string>();
     const erasedLoginToUser = new Map<string, string>();
 
@@ -1034,20 +1579,22 @@ export function createWebControlKeyLifecycle(
         knownUsersByLogin.delete(loginId);
         if (!userId) continue;
         const normUserId = userId.trim().toLowerCase();
-        const replacementLoginId = remainingByNormUser.get(normUserId);
-        if (replacementLoginId) {
-          // Same-user session replacement without sign-out: refresh the active seal's loginId.
-          fencedStore.refreshActiveSealLoginId({ origin: apiOrigin, userId }, replacementLoginId);
-        } else {
-          userIdsByNorm.set(normUserId, userId);
-          erasedLoginToUser.set(loginId, userId);
-        }
+        // Both sign-out AND same-user re-login MUST immediately erase the departing login's
+        // private control key while D5 retains per-owner public host pins and protocol floors.
+        userIdsByNorm.set(normUserId, userId);
+        erasedLoginToUser.set(loginId, userId);
       }
     }
 
     const promiseByNormUser = new Map<string, { readonly scope: ControlKeyScope; readonly promise: Promise<void> }>();
     for (const [normUserId, userId] of userIdsByNorm) {
       const scope: ControlKeyScope = { origin: apiOrigin, userId };
+      // Capture departing control-key metadata BEFORE beginScopeErasure wipes private keys
+      // so offline/failed cloud revocation is honestly tracked as "revocation_pending".
+      const departingMeta = fencedStore.peekTrackedControlKeyMetadata(scope);
+      if (departingMeta) {
+        enqueuePendingRevocation(userId, departingMeta);
+      }
       const promise = fencedStore.beginScopeErasure(scope);
       const tracked = { scope, promise };
       promiseByNormUser.set(normUserId, tracked);
@@ -1065,6 +1612,41 @@ export function createWebControlKeyLifecycle(
     }
   });
 
+  const hasBeforeRemoteSignOut = typeof accounts.onBeforeRemoteSignOut === "function";
+  const unsubBeforeRemoteSignOut = hasBeforeRemoteSignOut
+    ? accounts.onBeforeRemoteSignOut(async (departed: readonly DepartedLoginSession[]) => {
+        if (!revokeCloudControlKey) return;
+        await Promise.allSettled(
+          departed.map((session) =>
+            attemptRevokePendingForUser({
+              userId: session.userId,
+              accessToken: session.accessToken,
+            }),
+          ),
+        );
+      })
+    : () => {};
+
+  const captureLocalKeyBeforeSignOut = async (userId: string): Promise<TrackedControlKeyMetadata | null> => {
+    const scope: ControlKeyScope = { origin: apiOrigin, userId };
+    const cached = fencedStore.peekTrackedControlKeyMetadata(scope);
+    if (cached) return cached;
+    if (!revokeCloudControlKey || fencedStore.isScopeFenced(scope)) return null;
+    try {
+      const stored = await fencedStore.getControlKey(scope);
+      if (!stored) return null;
+      return Object.freeze({
+        keyId: stored.metadata.keyId.trim().toLowerCase(),
+        loginId: stored.wrappedHybridKey?.loginId ?? null,
+        label: stored.metadata.label ?? null,
+        fingerprintSha256: stored.metadata.fingerprintSha256 ?? null,
+        hybridFingerprintSha384: stored.metadata.pqV2?.hybridFingerprintSha384 ?? null,
+      });
+    } catch {
+      return null;
+    }
+  };
+
   async function signOutAccount(
     loginId: string,
     signOutOptions: { readonly expectedContext?: PinnedAccountContext } = {},
@@ -1075,6 +1657,25 @@ export function createWebControlKeyLifecycle(
       knownUsersByLogin.get(loginId) ??
       null;
     trackedErasuresByLogin.delete(loginId);
+
+    // Ensure any persisted local key is tracked as pending revocation before local erasure.
+    if (targetUserId) {
+      const departingMeta = await captureLocalKeyBeforeSignOut(targetUserId);
+      if (departingMeta) {
+        enqueuePendingRevocation(targetUserId, departingMeta);
+        // On Desktop (no browser accessToken / onBeforeRemoteSignOut hook), erase local private
+        // key immediately and attempt best-effort cloud revocation via main-process pinned context
+        // BEFORE accounts.signOut removes the Desktop session.
+        if (!hasBeforeRemoteSignOut && revokeCloudControlKey) {
+          const scope: ControlKeyScope = { origin: apiOrigin, userId: targetUserId };
+          await fencedStore.deleteControlKey(scope).catch(() => undefined);
+          const pinned = accounts.pinContext?.();
+          if (pinned && pinned.loginId === loginId) {
+            await attemptRevokePendingForUser({ userId: targetUserId, pinned }).catch(() => undefined);
+          }
+        }
+      }
+    }
 
     const result = await accounts.signOut(loginId, signOutOptions);
 
@@ -1091,7 +1692,7 @@ export function createWebControlKeyLifecycle(
         .getAccounts()
         .some((acc) => acc.userId.trim().toLowerCase() === targetUserId.trim().toLowerCase());
       if (!stillSignedIn) {
-        await fencedStore.clearScope({ origin: apiOrigin, userId: targetUserId });
+        await fencedStore.clearControlKeyState({ origin: apiOrigin, userId: targetUserId });
       }
     }
 
@@ -1108,6 +1709,21 @@ export function createWebControlKeyLifecycle(
     }
     for (const acc of accounts.getAccounts()) {
       preUserByNorm.set(acc.userId.trim().toLowerCase(), acc.userId);
+    }
+
+    for (const userId of preUserByNorm.values()) {
+      const departingMeta = await captureLocalKeyBeforeSignOut(userId);
+      if (departingMeta) {
+        enqueuePendingRevocation(userId, departingMeta);
+        if (!hasBeforeRemoteSignOut && revokeCloudControlKey) {
+          const scope: ControlKeyScope = { origin: apiOrigin, userId };
+          await fencedStore.deleteControlKey(scope).catch(() => undefined);
+          const pinned = accounts.pinContext?.();
+          if (pinned && pinned.userId.trim().toLowerCase() === userId.trim().toLowerCase()) {
+            await attemptRevokePendingForUser({ userId, pinned }).catch(() => undefined);
+          }
+        }
+      }
     }
 
     const runCapture = new Map<string, { readonly scope: ControlKeyScope; readonly promise: Promise<void> }>();
@@ -1183,6 +1799,31 @@ export function createWebControlKeyLifecycle(
     return result;
   }
 
+  async function retryPendingControlKeyRevocations(
+    pinned: PinnedAccountContext,
+    retryOptions?: { readonly signal?: AbortSignal; readonly accessToken?: string },
+  ): Promise<{
+    readonly cleared: readonly string[];
+    readonly pending: readonly PendingControlKeyRevocation[];
+  }> {
+    if (!pinned.isCurrent()) {
+      return { cleared: [], pending: listPendingControlKeyRevocations(pinned.userId) };
+    }
+    return attemptRevokePendingForUser({
+      userId: pinned.userId,
+      pinned,
+      ...(retryOptions?.accessToken ? { accessToken: retryOptions.accessToken } : {}),
+      ...(retryOptions?.signal ? { signal: retryOptions.signal } : {}),
+    });
+  }
+
+  async function awaitScopeErasureIfPending(userId: string): Promise<void> {
+    const scope: ControlKeyScope = { origin: apiOrigin, userId };
+    if (fencedStore.getScopeFenceState(scope) === "pending") {
+      await fencedStore.awaitScopeErasures([scope]);
+    }
+  }
+
   async function reconcileExternalAccountChange(): Promise<ScopeErasureReconcileResult> {
     const currentAccounts = accounts.getAccounts();
     const currentLoginIds = new Set(currentAccounts.map((acc) => acc.loginId));
@@ -1228,6 +1869,7 @@ export function createWebControlKeyLifecycle(
   function dispose(): void {
     unsubChange();
     unsubErasure();
+    unsubBeforeRemoteSignOut();
     trackedErasuresByLogin.clear();
   }
 
@@ -1235,6 +1877,10 @@ export function createWebControlKeyLifecycle(
     controlKeyStore: fencedStore,
     signOutAccount,
     signOutAllAccounts,
+    listPendingControlKeyRevocations,
+    reconcilePendingControlKeyRevocations,
+    retryPendingControlKeyRevocations,
+    awaitScopeErasureIfPending,
     reconcileExternalAccountChange,
     reconcilePendingErasures,
     dispose,

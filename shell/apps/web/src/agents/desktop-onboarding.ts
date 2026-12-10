@@ -17,10 +17,12 @@ import type {
   McpConnectorView,
   McpToolGrantMode,
 } from "../../../../packages/upstream-orchestration/src/index.ts";
-import type { DesktopAuthoritativeClaim } from "../desktop-bridge.ts";
+import type { DesktopDebugLogSnapshot } from "../../../../packages/contracts/src/index.ts";
+import type { DesktopAuthoritativeClaim, DesktopLocalHostingStatus } from "../desktop-bridge.ts";
 
 export interface DesktopLocalHostStatusSnapshot {
   readonly installationKey?: OwnerControlKeyMetadata | null;
+  readonly hosting?: DesktopLocalHostingStatus;
   readonly mode: "embedded" | "hardened" | "external";
   readonly state: "idle" | "starting" | "running" | "needs_setup" | "stopping" | "stopped" | "error";
   readonly engineBundled: boolean;
@@ -108,6 +110,17 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
   }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostStatusSnapshot>>;
   pairStockClient?(input: { context: DesktopAuthoritativeClaim; proof?: string; sas?: string }): Promise<DesktopOnboardingIpcResult<unknown>>;
   configureLocalHostRuntimeLimit?(): Promise<DesktopOnboardingIpcResult<ConfigureLocalHostRuntimeLimitResult>>;
+  setLocalPairingMode?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly pairingMode: "account_auto" | "manual_sas";
+  }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostingStatus>>;
+  stopHostingOnThisMac?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+  }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostingStatus>>;
+  resumeHostingOnThisMac?(input: {
+    readonly context: DesktopAuthoritativeClaim;
+  }): Promise<DesktopOnboardingIpcResult<DesktopLocalHostingStatus>>;
+  getDebugLog?(): Promise<DesktopOnboardingIpcResult<DesktopDebugLogSnapshot>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatusSnapshot) => void): () => void;
   onSetupLocalHostRequested?(
     listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
@@ -311,6 +324,26 @@ export function supportsProjectProviders(bridge: DesktopOnboardingBridgeLike | n
 }
 
 export function localHostDiagnostic(status: DesktopLocalHostStatusSnapshot): string | null {
+  if (status.hosting) {
+    switch (status.hosting.state) {
+      case "running":
+        return status.mode === "embedded" && status.hosting.ownedByThisAccount && !status.installationKey
+          ? "Connect this installation to use the local host."
+          : null;
+      case "stopped_by_owner":
+        return "Hosting is stopped on this Mac.";
+      case "stopped":
+        return "Waiting for cloud confirmation before starting.";
+      case "revoked":
+        return "This Mac was removed from your account.";
+      case "foreign_owner":
+        return "This Mac's host belongs to another account.";
+      case "ambiguous_state":
+        return "Local host state could not be verified.";
+      case "uninitialized":
+        return status.mode === "embedded" ? "Set up this Mac to run local agents." : null;
+    }
+  }
   if (status.mode !== "embedded") return null;
   switch (status.state) {
     case "starting": return "The local host is starting.";

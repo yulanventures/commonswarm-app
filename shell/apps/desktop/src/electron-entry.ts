@@ -245,6 +245,10 @@ interface DynamicElectronModule {
   shell: ElectronAppRuntimeLike["shell"];
   clipboard?: ElectronAppRuntimeLike["clipboard"];
   dialog: ElectronAppRuntimeLike["dialog"];
+  Notification?: {
+    new (options: { readonly title: string; readonly body: string }): { show(): void };
+    isSupported(): boolean;
+  };
   autoUpdater?: ElectronAppRuntimeLike["autoUpdater"];
   Menu?: ElectronAppRuntimeLike["menu"];
   protocol: {
@@ -456,6 +460,11 @@ export async function launchElectronDesktop(options: {
     shell: electronMod.shell,
     ...(electronMod.clipboard ? { clipboard: electronMod.clipboard } : {}),
     dialog: electronMod.dialog,
+    showNotification: ({ title, body }) => {
+      const Notification = electronMod.Notification;
+      if (typeof Notification !== "function" || !Notification.isSupported()) return;
+      new Notification({ title, body }).show();
+    },
     safeStorage: electronMod.safeStorage,
     ...(typeof electronMod.WebContentsView === "function"
       ? {

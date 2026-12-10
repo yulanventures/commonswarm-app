@@ -38,8 +38,43 @@ export function requestStockDirectoryRefresh(): void {
   for (const trigger of directoryRefreshListeners) trigger();
 }
 
+export type StockRelayPairingKind =
+  | "ready"
+  | "pending"
+  | "host_update_required"
+  | "manual_pairing_required"
+  | "identity_changed"
+  | "key_revoked"
+  | "sign_in_required"
+  | "device_limit";
+
+export type StockRelayPairingResult =
+  | {
+      readonly kind: "ready";
+      readonly config: RelayE2eeV2ClientConfig;
+      readonly trustSource: "account" | "sas";
+    }
+  | { readonly kind: "pending" }
+  | { readonly kind: "host_update_required" }
+  | { readonly kind: "manual_pairing_required" }
+  | { readonly kind: "identity_changed"; readonly reason?: string }
+  | { readonly kind: "key_revoked" }
+  | { readonly kind: "sign_in_required" }
+  | { readonly kind: "device_limit" };
+
+export function normalizeStockRelayPairingResult(
+  raw: StockRelayPairingResult | RelayE2eeV2ClientConfig | null | undefined,
+): StockRelayPairingResult {
+  if (!raw) return { kind: "manual_pairing_required" };
+  if ("kind" in raw) return raw;
+  return { kind: "ready", config: raw, trustSource: "sas" };
+}
+
 type ConnectionOptions = Omit<StockRelayOptions, "target" | "pinned" | "onClosed" | "onRotate">;
-export type StockRelayPairing = (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => Promise<RelayE2eeV2ClientConfig | null>;
+export type StockRelayPairing = (
+  host: HostDeviceDescriptor,
+  pinned: PinnedAccountContext,
+) => Promise<StockRelayPairingResult | RelayE2eeV2ClientConfig | null>;
 
 export interface StockHostTarget {
   readonly host: HostDeviceDescriptor;

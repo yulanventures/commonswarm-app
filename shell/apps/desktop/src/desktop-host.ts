@@ -104,6 +104,8 @@ import {
   parseCompleteManualCallbackPayload,
   parseDownloadStoragePayload,
   parseHostGetStatusPayload,
+  parseHostSetPairingModePayload,
+  parseLocalOwnerActionPayload,
   parseHostLaunchNativeAgentPayload,
   parseHostPairLocalPayload,
   parseHostRenameLocalPayload,
@@ -155,7 +157,34 @@ import {
 } from "../../../packages/session-client/src/types.ts";
 import { deriveHostIdentityFingerprints } from "../../../../src/host/cli/fingerprints.js";
 import { isRuntimeMode, minRuntimeMode, type RuntimeMode } from "../../../../src/host/engine-adapter/types.js";
-import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
+import type {
+  DesktopLocalHostMode,
+  DesktopLocalHostStatus,
+  DesktopLocalHostingState,
+  DesktopLocalHostingStatus,
+  EmbeddedHostSupervisor,
+} from "./embedded-host.ts";
+import {
+  AUTO_ENROLL_AUTHORITY_TTL_MS,
+  classifyLocalInstall,
+  discardAutoEnrollJournal,
+  InstallationBusyError,
+  confirmHostActiveWithCloud,
+  runAutoEnroll,
+  takeNewlyAdmittedAccountDevices,
+  withInstallationLock,
+  type AutoEnrollOutcome,
+} from "./auto-enroll.ts";
+import {
+  clearHostingChoiceForFreshIdentity,
+  clearStoppedByOwnerChoice,
+  hasColdStartClearance,
+  hostingBlockFor,
+  recordHostRevocation,
+  retryPendingHostRevocation,
+  writeHostingChoice,
+} from "./hosting-choice.ts";
+import { readAccountControlKeyCacheSync } from "../../../../src/host/broker/control-key-authority.js";
 import {
   callAuthenticatedOwnerSocket,
   type BrokerOwnerIpcPort,
@@ -294,6 +323,12 @@ export interface DesktopHostOptions {
   readonly localBrokerTrustedUid?: number | null;
   readonly embeddedHost?: EmbeddedHostSupervisor | null;
   readonly autoStartEmbeddedHost?: boolean;
+  /**
+   * Shows the one fixed notice that a new device on the owner's account reached this Mac's host.
+   * Takes no text: nothing about the device, account or host can be put into it.
+   */
+  readonly notifyNewAccountDevice?: () => void;
+  readonly newAccountDevicePollMs?: number;
   readonly onboardingBrokerIpc?: BrokerOwnerIpcPort;
   readonly detectLocalProvidersFn?: () => readonly DetectedLocalProvider[];
   readonly pickProjectDirectory?: () => Promise<string | null>;
@@ -539,6 +574,19 @@ export class DesktopHost {
   private readonly genericHostLabelSyncAttemptedFor = new Map<string, number>();
   /** Set only from an explicit server `device_revoked` answer for this Mac, scoped to one login. */
   private localEnrollmentRevoked: { readonly loginId: string; readonly deviceId: string } | null = null;
+  /**
+   * Record of a completed interactive primary sign-in in this app. Only `handleNativeOAuthCallback`
+   * writes it. Restore, token refresh, navigation and renderer IPC have no path to it.
+   */
+  private hostEnrollAuthority: { readonly loginId: string; readonly userId: string; readonly mintedAtMs: number } | null = null;
+  private hostAutomationActive = false;
+  private hostAutomationRerun = false;
+  private hostAutomationDone: Promise<void> = Promise.resolve();
+  private readonly notifyNewAccountDevice: (() => void) | null;
+  private newAccountDeviceTimer: ReturnType<typeof setInterval> | null = null;
+  /** One pending retry of host automation after the cloud could not be asked about this host. */
+  private hostAutomationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private hostAutomationRetryCount = 0;
   private readonly mcpSessionId: string;
   private providerSession?: {
     id: string; abort: AbortController; deviceId: string; deviceGeneration: number;
@@ -614,6 +662,7 @@ export class DesktopHost {
       ...(options.allowTestUpdateDownloadUrl ? { allowTestDownloadUrl: options.allowTestUpdateDownloadUrl } : {}),
     });
     this.autoStartEmbeddedHost = options.autoStartEmbeddedHost ?? true;
+    this.notifyNewAccountDevice = options.notifyNewAccountDevice ?? null;
     this.onboardingBrokerIpc = options.onboardingBrokerIpc;
     this.detectLocalProvidersFn = options.detectLocalProvidersFn ?? (() => detectInstalledLocalProviders());
     // Fail closed if no main-process confirmation dialog is wired.
@@ -802,6 +851,8 @@ export class DesktopHost {
     this.unsubAccounts = this.accounts.onChange(() => {
       this.channelWake?.refreshInBackground();
       this.closeProviderSession();
+      this.detachDepartedAccount();
+      this.scheduleHostAutomation();
       void this.fenceMcpGatewayOnContextChange().catch(() => {});
       this.onStateChanged?.(this.getAuthStateSnapshot());
     });
@@ -820,7 +871,168 @@ export class DesktopHost {
           });
         }
         void this.fenceMcpGatewayOnContextChange().catch(() => {});
+        this.reportNewAccountDevices();
+        // A start was refused because the installed identity is not one the cloud confirmed in
+        // this process, for example after a key rotation. Ask the cloud now instead of leaving
+        // the host down until the next launch. Automation that gets no confirmation starts
+        // nothing, so this cannot repeat itself.
+        if (status?.state === "stopped" && status.errorCode === "revocation_unconfirmed") {
+          this.scheduleHostAutomation();
+        }
       });
+    }
+    if (this.embeddedHost && this.notifyNewAccountDevice) {
+      this.newAccountDeviceTimer = setInterval(
+        () => this.reportNewAccountDevices(),
+        Math.max(1_000, options.newAccountDevicePollMs ?? 15_000),
+      );
+      this.newAccountDeviceTimer.unref?.();
+    }
+  }
+
+  /** Authority and pending owner work never outlive the account they were created for. */
+  private detachDepartedAccount(): void {
+    const active = this.accounts.getActiveAccount();
+    if (this.hostEnrollAuthority && active?.loginId !== this.hostEnrollAuthority.loginId) {
+      this.hostEnrollAuthority = null;
+    }
+    if (this.stockPairing && !this.stockPairing.context.isCurrent()) {
+      this.stockPairing = undefined;
+    }
+    if (this.localEnrollmentRevoked && active?.loginId !== this.localEnrollmentRevoked.loginId) {
+      this.localEnrollmentRevoked = null;
+    }
+  }
+
+  private hasHostEnrollAuthority(loginId: string, userId: string): boolean {
+    const authority = this.hostEnrollAuthority;
+    if (!authority || authority.loginId !== loginId || authority.userId.toLowerCase() !== userId.toLowerCase()) {
+      return false;
+    }
+    const age = this.nowMs() - authority.mintedAtMs;
+    if (age < 0 || age > AUTO_ENROLL_AUTHORITY_TTL_MS) {
+      this.hostEnrollAuthority = null;
+      return false;
+    }
+    return true;
+  }
+
+  private currentHostMode(): DesktopLocalHostMode | null {
+    const host = this.embeddedHost;
+    if (!host) return null;
+    return typeof host.resolveCurrentMode === "function" ? host.resolveCurrentMode() : host.getStatus().mode;
+  }
+
+  /**
+   * Bring this Mac's host in line with the signed-in account: start a host that account already
+   * owns, or enroll a clean install when a completed interactive sign-in permits it. One run at a
+   * time; a change that arrives during a run causes exactly one more.
+   */
+  private scheduleHostAutomation(): void {
+    if (!this.embeddedHost || !this.autoStartEmbeddedHost) return;
+    if (this.hostAutomationActive) {
+      this.hostAutomationRerun = true;
+      return;
+    }
+    this.hostAutomationActive = true;
+    this.hostAutomationDone = (async () => {
+      try {
+        do {
+          this.hostAutomationRerun = false;
+          await this.runHostAutomationOnce().catch(() => undefined);
+        } while (this.hostAutomationRerun);
+      } finally {
+        this.hostAutomationActive = false;
+      }
+    })();
+  }
+
+  /** Resolves when no host automation run is in flight. For shutdown and tests. */
+  async whenHostAutomationIdle(): Promise<void> {
+    while (this.hostAutomationActive) await this.hostAutomationDone;
+  }
+
+  private async runHostAutomationOnce(): Promise<AutoEnrollOutcome | null> {
+    const host = this.embeddedHost;
+    const pinned = this.accounts.pinContext();
+    const mode = this.currentHostMode();
+    if (!host || !pinned || mode !== "embedded") return null;
+    // Cheap read first, so the common no-op cases never take the installation lock. The real
+    // decision is made again under the lock.
+    retryPendingHostRevocation(host.stateDir);
+    const glance = classifyLocalInstall(host.stateDir);
+    const userId = pinned.userId.toLowerCase();
+    if (glance.block.blocked || glance.state.kind === "ambiguous") return null;
+    if (glance.state.kind === "fresh" && !this.hasHostEnrollAuthority(pinned.loginId, pinned.userId)) return null;
+    if (glance.state.kind !== "fresh" && glance.state.ownerUserId !== userId) return null;
+    if (glance.state.kind === "returning" && !glance.state.staleJournal && host.getStatus().state === "running") {
+      return null;
+    }
+    const brokerIpc = this.onboardingBrokerIpc ?? defaultBrokerOwnerIpcPort;
+    const outcome = await runAutoEnroll({
+      stateDir: host.stateDir,
+      mode,
+      appVersion: this.appVersion,
+      apiUrl: this.config.apiUrl,
+      defaultRelayUrl: host.defaultRelayUrl ?? null,
+      userId: pinned.userId,
+      isCurrent: () => pinned.isCurrent(),
+      hasAuthority: () => pinned.isCurrent() && this.hasHostEnrollAuthority(pinned.loginId, pinned.userId),
+      transport: {
+        command: (input) => this.connection.command(pinned, input),
+        read: (input) => this.connection.read(pinned, input),
+      },
+      host,
+      getBrokerStatus: (socketPath) => brokerIpc.getStatus(socketPath),
+      resolveLabel: () => resolveDistinctHostLabel({
+        existingLabel: undefined,
+        existingLabelSource: null,
+        computerName: readDefaultComputerName(),
+      }),
+      nowMs: this.nowMs,
+    });
+    if (outcome.kind === "enrolled" || (outcome.kind === "skipped" && outcome.reason === "sign_in_required")) {
+      // Spent, or the server no longer accepts this sign-in as fresh.
+      if (this.hostEnrollAuthority?.loginId === pinned.loginId) this.hostEnrollAuthority = null;
+    }
+    // A host on disk does not start before the cloud confirmed it in this process. When the
+    // cloud could not be reached for that question, ask again later instead of waiting for the
+    // next account change. Only for a host that is already enrolled: an enrollment that is still
+    // pending is never sent again by a timer.
+    if (glance.state.kind === "returning" && outcome.kind === "skipped" && outcome.reason === "cloud_unavailable") {
+      if (!this.hostAutomationRetryTimer) {
+        const delayMs = Math.min(300_000, 5_000 * 2 ** Math.min(this.hostAutomationRetryCount, 6));
+        this.hostAutomationRetryCount += 1;
+        this.hostAutomationRetryTimer = setTimeout(() => {
+          this.hostAutomationRetryTimer = null;
+          this.scheduleHostAutomation();
+        }, delayMs);
+        this.hostAutomationRetryTimer.unref?.();
+      }
+    } else {
+      this.hostAutomationRetryCount = 0;
+    }
+    if (outcome.kind !== "skipped") {
+      this.debugLog.record({ level: "info", category: "host", action: `auto_host:${outcome.kind}`, code: outcome.started ? "started" : "not_started" });
+    }
+    this.onLocalHostStatusChanged?.(this.getLocalHostStatus());
+    return outcome;
+  }
+
+  /** One fixed notice per new account trusted key the running embedded host has taken in. */
+  private reportNewAccountDevices(): void {
+    const host = this.embeddedHost;
+    if (!host || !this.notifyNewAccountDevice) return;
+    try {
+      const status = host.getStatus();
+      if (status.mode !== "embedded" || status.state !== "running" || !status.deviceId) return;
+      const admitted = readAccountControlKeyCacheSync(host.stateDir, new Date(this.nowMs()).toISOString())
+        .map((material) => material.key_id);
+      if (takeNewlyAdmittedAccountDevices(host.stateDir, status.deviceId, admitted) > 0) {
+        this.notifyNewAccountDevice();
+      }
+    } catch {
+      // A notice that cannot be recorded is not shown; it is tried again on the next pass.
     }
   }
 
@@ -1960,6 +2172,9 @@ export class DesktopHost {
     await this.mcpGateway.startTrustedProviderMcpBridge();
     if (this.embeddedHost && this.autoStartEmbeddedHost) {
       await this.embeddedHost.start();
+      // Restore carries no enrollment authority: this can only finish what an earlier interactive
+      // sign-in already had the server accept.
+      this.scheduleHostAutomation();
     }
     return this.getAuthStateSnapshot();
   }
@@ -1994,16 +2209,302 @@ export class DesktopHost {
   }
 
   private isLocalEnrollmentRevoked(deviceId: string | null): boolean {
-    const revoked = this.localEnrollmentRevoked;
-    if (!revoked) return false;
     const active = this.accounts.getActiveAccount();
-    if (!active || active.loginId !== revoked.loginId) return false;
-    return !deviceId || deviceId.toLowerCase() === revoked.deviceId;
+    if (!active) return false;
+    const revoked = this.localEnrollmentRevoked;
+    if (revoked && active.loginId === revoked.loginId && (!deviceId || deviceId.toLowerCase() === revoked.deviceId)) {
+      return true;
+    }
+    // The durable record, so a removal the server confirmed is still known after a restart.
+    if (!this.embeddedHost) return false;
+    try {
+      const snapshot = classifyLocalInstall(this.embeddedHost.stateDir);
+      return snapshot.block.blocked && snapshot.block.code === "host_revoked" &&
+        snapshot.state.kind === "returning" &&
+        snapshot.state.ownerUserId === active.userId.toLowerCase() &&
+        (!deviceId || deviceId.toLowerCase() === snapshot.state.identity.deviceId.toLowerCase());
+    } catch {
+      return false;
+    }
   }
 
+  /**
+   * The server confirmed that `deviceId` was removed. Removal outranks everything recorded
+   * locally: it replaces a `stopped_by_owner` choice, it is fenced in memory before the disk is
+   * touched, and the host is stopped whether or not the record could be written. A record that
+   * could not be written is tried again on every later check.
+   */
   private markLocalEnrollmentRevoked(loginId: string, deviceId: string): void {
-    this.localEnrollmentRevoked = { loginId, deviceId: deviceId.toLowerCase() };
+    const revokedDeviceId = deviceId.toLowerCase();
+    this.localEnrollmentRevoked = { loginId, deviceId: revokedDeviceId };
+    const host = this.embeddedHost;
+    const active = this.accounts.getActiveAccount();
+    if (host && active?.loginId === loginId) {
+      // The removal applies when the identity installed now is the removed one. State that
+      // cannot be read is treated as that identity: the fence is the safe side.
+      let installedDeviceId: string | null | undefined;
+      let enrolledOwner: string | null | undefined;
+      try {
+        const paths = resolveHostStatePaths(host.stateDir);
+        installedDeviceId = readHostIdentityFile(paths)?.deviceId.toLowerCase() ?? null;
+        enrolledOwner = readHostEnrollmentFile(paths)?.owner_user_id?.toLowerCase() ?? null;
+      } catch {
+        installedDeviceId = undefined;
+        enrolledOwner = undefined;
+      }
+      const sameIdentity = installedDeviceId === undefined || installedDeviceId === revokedDeviceId;
+      const sameOwner = enrolledOwner === undefined || enrolledOwner === null || enrolledOwner === active.userId.toLowerCase();
+      if (sameIdentity && sameOwner) {
+        try {
+          // The identity is fenced from here on even when the write fails.
+          recordHostRevocation(host.stateDir, {
+            ownerUserId: active.userId,
+            deviceId: revokedDeviceId,
+            nowMs: this.nowMs(),
+          });
+        } catch {
+          // Nothing could be recorded. The mark above holds for this run, and the stop still runs.
+        } finally {
+          // The server removed this identity. It stays down until the owner sets this Mac up again.
+          void host.stop().catch(() => undefined);
+        }
+      }
+    }
     this.onLocalHostStatusChanged?.(this.getLocalHostStatus());
+  }
+
+  /** Hosting state for the pinned account, from a closed set of values. */
+  private async readLocalHostingStatus(
+    pinned: PinnedAccountContext,
+    base: DesktopLocalHostStatus,
+  ): Promise<DesktopLocalHostingStatus> {
+    const host = this.embeddedHost;
+    const hostProfile = (host ? this.currentHostMode() : null) ?? "external";
+    const only = (
+      state: DesktopLocalHostingState,
+      own?: { readonly deviceId: string; readonly deviceGeneration: number },
+    ): DesktopLocalHostingStatus =>
+      Object.freeze({
+        state,
+        hostProfile,
+        ownedByThisAccount: own !== undefined,
+        deviceId: own?.deviceId.toLowerCase() ?? null,
+        deviceGeneration: own?.deviceGeneration ?? null,
+        pairingMode: null,
+        pairingModeExplicit: null,
+      });
+    if (!host) return only("uninitialized");
+    if (hostProfile !== "embedded" || base.mode !== "embedded") {
+      // A hardened or external host is not managed here; nothing about its owner is known.
+      return only(base.state === "running" ? "running" : "stopped");
+    }
+    const userId = pinned.userId.toLowerCase();
+    retryPendingHostRevocation(host.stateDir);
+    let snapshot: ReturnType<typeof classifyLocalInstall>;
+    try {
+      snapshot = classifyLocalInstall(host.stateDir);
+    } catch {
+      return only("ambiguous_state");
+    }
+    if (snapshot.state.kind === "ambiguous") return only("ambiguous_state");
+    if (snapshot.state.kind === "fresh") {
+      return only(snapshot.block.blocked ? "ambiguous_state" : "uninitialized");
+    }
+    // Another account's host, running or not, stopped or not, is one undifferentiated state.
+    if (snapshot.state.ownerUserId !== userId) return only("foreign_owner");
+    if (snapshot.state.kind === "pending") return only("uninitialized");
+    const own = {
+      deviceId: snapshot.state.identity.deviceId,
+      deviceGeneration: snapshot.state.identity.deviceGeneration,
+    };
+    if (snapshot.block.blocked) {
+      if (snapshot.block.code === "stopped_by_owner") return only("stopped_by_owner", own);
+      return snapshot.block.code === "host_revoked" ? only("revoked", own) : only("ambiguous_state");
+    }
+    if (this.isLocalEnrollmentRevoked(own.deviceId)) return only("revoked", own);
+    const socket = base.state === "running" ? host.getVerifiedOwnerSocketPath() : null;
+    if (!socket) return only("stopped", own);
+    try {
+      const broker = await (this.onboardingBrokerIpc ?? defaultBrokerOwnerIpcPort).getStatus(socket);
+      if (
+        (broker.owner_user_id ?? "").toLowerCase() !== userId ||
+        broker.device_id.toLowerCase() !== own.deviceId.toLowerCase() ||
+        host.getVerifiedOwnerSocketPath() !== socket
+      ) {
+        return only("stopped", own);
+      }
+      const raw = broker as { readonly pairing_mode?: unknown; readonly pairing_mode_explicit?: unknown };
+      return Object.freeze({
+        ...only("running", own),
+        pairingMode: raw.pairing_mode === "account_auto" || raw.pairing_mode === "manual_sas" ? raw.pairing_mode : null,
+        pairingModeExplicit: typeof raw.pairing_mode_explicit === "boolean" ? raw.pairing_mode_explicit : null,
+      });
+    } catch {
+      return only("stopped", own);
+    }
+  }
+
+  /**
+   * Run a local owner action as the only writer of this Mac's host installation. `commit` runs
+   * after the install was read under the lock and found to be a complete enrollment owned by the
+   * calling account, and after the caller's account context was checked again.
+   */
+  private async withVerifiedLocalOwner<T>(
+    pinned: PinnedAccountContext,
+    commit: (host: EmbeddedHostSupervisor, snapshot: ReturnType<typeof classifyLocalInstall>, deviceId: string) => Promise<T>,
+  ): Promise<T> {
+    const host = this.embeddedHost;
+    if (!host || this.currentHostMode() !== "embedded") {
+      throw new DesktopIpcSecurityError("local_host_unavailable", "This Mac's host is not managed by this app.", 409);
+    }
+    try {
+      return await withInstallationLock(host.stateDir, async () => {
+        assertPinnedContextCurrent(pinned);
+        const snapshot = classifyLocalInstall(host.stateDir);
+        if (snapshot.state.kind !== "returning" || snapshot.state.ownerUserId !== pinned.userId.toLowerCase()) {
+          throw new DesktopIpcSecurityError("not_local_owner", "Sign in as the owner of this Mac's host.", 403);
+        }
+        return await commit(host, snapshot, snapshot.state.identity.deviceId.toLowerCase());
+      });
+    } catch (error) {
+      if (error instanceof InstallationBusyError) {
+        throw new DesktopIpcSecurityError("local_host_busy", "This Mac's host is being changed. Try again.", 409);
+      }
+      throw error;
+    }
+  }
+
+  async stopHostingOnThisMac(pinned: PinnedAccountContext): Promise<DesktopLocalHostingStatus> {
+    await this.withVerifiedLocalOwner(pinned, async (host, snapshot, deviceId) => {
+      if (snapshot.block.blocked && snapshot.block.code !== "stopped_by_owner") {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "This Mac's host cannot be stopped from here.", 409);
+      }
+      assertPinnedContextCurrent(pinned);
+      // The choice is durable before the processes go down, so a crash in between stays stopped.
+      writeHostingChoice(host.stateDir, {
+        choice: "stopped_by_owner",
+        ownerUserId: pinned.userId,
+        deviceId,
+        nowMs: this.nowMs(),
+      });
+      this.sessionTransport.closeAll("hosting_stopped");
+      this.closeProviderSession();
+      this.stockPairing = undefined;
+      await host.stop();
+    });
+    const base = this.getLocalHostStatus();
+    this.onLocalHostStatusChanged?.(base);
+    return this.readLocalHostingStatus(pinned, base);
+  }
+
+  async resumeHostingOnThisMac(pinned: PinnedAccountContext): Promise<DesktopLocalHostingStatus> {
+    await this.withVerifiedLocalOwner(pinned, async (_host, snapshot) => {
+      if (!snapshot.block.blocked) return;
+      if (snapshot.block.code !== "stopped_by_owner") {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "This Mac's host cannot be resumed.", 409);
+      }
+    });
+    // The owner answers outside the installation lock; everything is checked again after.
+    const approved = await this.confirmLocalHostAction({ kind: "resume_hosting" });
+    assertPinnedContextCurrent(pinned);
+    if (!approved) {
+      throw new DesktopIpcSecurityError("confirmation_declined", "Hosting was not resumed.", 403);
+    }
+    // A recorded stop says nothing about a removal, least of all one an earlier process heard and
+    // could not write. Every Resume asks the cloud, outside the installation lock. Without its
+    // answer that this identity is an active host, the stop stays recorded and nothing starts.
+    const resumeHost = this.embeddedHost;
+    if (resumeHost) {
+      const confirmation = await confirmHostActiveWithCloud({
+        stateDir: resumeHost.stateDir,
+        apiUrl: this.config.apiUrl,
+        userId: pinned.userId,
+        read: (input) => this.connection.read(pinned, input),
+        isCurrent: () => pinned.isCurrent(),
+        nowMs: this.nowMs,
+      });
+      assertPinnedContextCurrent(pinned);
+      if (confirmation === "unavailable") {
+        throw new DesktopIpcSecurityError("local_host_unconfirmed", "Hosting could not be confirmed. Try again when online.", 503);
+      }
+      if (confirmation !== "active") {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "This Mac's host cannot be resumed.", 409);
+      }
+    }
+    await this.withVerifiedLocalOwner(pinned, async (host, snapshot, deviceId) => {
+      if (snapshot.block.blocked && snapshot.block.code !== "stopped_by_owner") {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "This Mac's host cannot be resumed.", 409);
+      }
+      assertPinnedContextCurrent(pinned);
+      // Read again at the last moment: a removal confirmed since the snapshot blocks the resume.
+      const blockNow = hostingBlockFor(host.stateDir, deviceId);
+      if (blockNow.blocked && blockNow.code !== "stopped_by_owner") {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "This Mac's host cannot be resumed.", 409);
+      }
+      // Removes a recorded stop only. It refuses a removed identity, so a stop is the only
+      // thing a resume can ever clear.
+      // The confirmation must be for the identity installed now, or the stop stays recorded.
+      if (!hasColdStartClearance(host.stateDir, this.config.apiUrl)) {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "This Mac's host cannot be resumed.", 409);
+      }
+      if (blockNow.blocked) clearStoppedByOwnerChoice(host.stateDir);
+      await host.start();
+    });
+    const base = this.getLocalHostStatus();
+    this.onLocalHostStatusChanged?.(base);
+    return this.readLocalHostingStatus(pinned, base);
+  }
+
+  async setLocalPairingMode(
+    pinned: PinnedAccountContext,
+    pairingMode: "account_auto" | "manual_sas",
+  ): Promise<DesktopLocalHostingStatus> {
+    const brokerIpc = this.onboardingBrokerIpc ?? defaultBrokerOwnerIpcPort;
+    const setMode = brokerIpc.setPairingMode ?? defaultBrokerOwnerIpcPort.setPairingMode!;
+    const verifyRunningOwner = async (host: EmbeddedHostSupervisor, deviceId: string) => {
+      const socket = host.getVerifiedOwnerSocketPath();
+      const token = host.getOwnerAuthToken();
+      if (host.getStatus().state !== "running" || !socket || !token) {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "Start this Mac's host first.", 409);
+      }
+      const broker = await brokerIpc.getStatus(socket);
+      assertPinnedContextCurrent(pinned);
+      if (
+        (broker.owner_user_id ?? "").toLowerCase() !== pinned.userId.toLowerCase() ||
+        broker.device_id.toLowerCase() !== deviceId ||
+        host.getVerifiedOwnerSocketPath() !== socket ||
+        host.getOwnerAuthToken() !== token
+      ) {
+        throw new DesktopIpcSecurityError("not_local_owner", "Sign in as the owner of this Mac's host.", 403);
+      }
+      return { socket, token };
+    };
+    if (pairingMode === "account_auto") {
+      // Loosening needs the owner at this Mac. Tightening never waits for anything.
+      await this.withVerifiedLocalOwner(pinned, async (host, _snapshot, deviceId) => {
+        await verifyRunningOwner(host, deviceId);
+      });
+      const approved = await this.confirmLocalHostAction({ kind: "allow_account_devices" });
+      assertPinnedContextCurrent(pinned);
+      if (!approved) {
+        throw new DesktopIpcSecurityError("confirmation_declined", "Pairing mode was not changed.", 403);
+      }
+    }
+    await this.withVerifiedLocalOwner(pinned, async (host, snapshot, deviceId) => {
+      if (snapshot.block.blocked) {
+        throw new DesktopIpcSecurityError("local_host_unavailable", "Start this Mac's host first.", 409);
+      }
+      const { socket, token } = await verifyRunningOwner(host, deviceId);
+      // The broker commits the policy and, when leaving account trust, closes every session that
+      // was admitted on it before this call returns.
+      await setMode(socket, token, pairingMode);
+      if (pairingMode === "manual_sas") {
+        this.sessionTransport.closeAll("pairing_mode_changed");
+        this.stockPairing = undefined;
+      }
+    });
+    assertPinnedContextCurrent(pinned);
+    return this.readLocalHostingStatus(pinned, this.getLocalHostStatus());
   }
 
   /**
@@ -2013,11 +2514,14 @@ export class DesktopHost {
    * confirms the running host belongs to that exact account before and after await.
    */
   async getAuthorizedLocalHostStatus(context?: DesktopAuthoritativeClaim): Promise<DesktopLocalHostStatus> {
-    const base = this.getLocalHostStatus();
+    const bare = this.getLocalHostStatus();
     if (!context) {
-      return base;
+      return bare;
     }
     const pinned = assertAuthoritativeState(this.accounts, context);
+    const hosting = await this.readLocalHostingStatus(pinned, bare);
+    assertPinnedContextCurrent(pinned);
+    const base: DesktopLocalHostStatus = Object.freeze({ ...bare, hosting });
     if (!this.embeddedHost || base.state !== "running") {
       return base;
     }
@@ -2267,6 +2771,17 @@ export class DesktopHost {
     try {
       const res = await this.accounts.completeOAuthCallback({ rawCallbackUrl });
       succeeded = true;
+      // The one place enrollment authority is created: an interactive primary sign-in that just
+      // completed in this app, for the account that is now active.
+      const signedIn = this.accounts.getActiveAccount();
+      if (signedIn && signedIn.loginId === res.account.loginId && signedIn.userId === res.account.userId) {
+        this.hostEnrollAuthority = {
+          loginId: signedIn.loginId,
+          userId: signedIn.userId,
+          mintedAtMs: this.nowMs(),
+        };
+        this.scheduleHostAutomation();
+      }
       return { account: res.account };
     } finally {
       if (options.fromLoopback) {
@@ -2695,6 +3210,24 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(status) };
         }
 
+        case DESKTOP_IPC_CHANNELS.HOST_STOP_HOSTING: {
+          const req = parseLocalOwnerActionPayload(rawPayload, "host:stopHosting");
+          const pinned = assertAuthoritativeState(this.accounts, req.context);
+          return { ok: true, data: await this.stopHostingOnThisMac(pinned) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_RESUME_HOSTING: {
+          const req = parseLocalOwnerActionPayload(rawPayload, "host:resumeHosting");
+          const pinned = assertAuthoritativeState(this.accounts, req.context);
+          return { ok: true, data: await this.resumeHostingOnThisMac(pinned) };
+        }
+
+        case DESKTOP_IPC_CHANNELS.HOST_SET_PAIRING_MODE: {
+          const req = parseHostSetPairingModePayload(rawPayload);
+          const pinned = assertAuthoritativeState(this.accounts, req.context);
+          return { ok: true, data: await this.setLocalPairingMode(pinned, req.pairingMode) };
+        }
+
         case DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT: {
           if (rawPayload !== undefined) {
             assertStrictPayloadObject(rawPayload, new Set(), "host:configureRuntimeLimit");
@@ -2897,9 +3430,13 @@ export class DesktopHost {
           if (req.freshIdentity && !this.isLocalEnrollmentRevoked(null)) {
             throw new DesktopIpcSecurityError("invalid_payload", "This Mac's host is not removed.", 409);
           }
-          let result;
-          try {
-            result = await setupEmbeddedLocalHost({
+          const setupHost = this.embeddedHost;
+          const setupChoice = classifyLocalInstall(setupHost.stateDir);
+          if (setupChoice.block.blocked && setupChoice.block.code !== "host_revoked") {
+            // Setup is not the way back from Stop hosting on this Mac. Resume is.
+            throw new DesktopIpcSecurityError(setupChoice.block.code, "Hosting is stopped on this Mac.", 409);
+          }
+          const runSetup = () => setupEmbeddedLocalHost({
             accountLabel: account?.email || account?.label,
             pairDesktop: true,
             confirmAction: this.confirmLocalHostAction,
@@ -2907,24 +3444,40 @@ export class DesktopHost {
             ...(req.freshIdentity ? { freshIdentity: true } : {}),
             userId: pinned.userId,
             apiUrl: this.config.apiUrl,
-            embeddedHost: this.embeddedHost,
+            embeddedHost: setupHost,
             transport: {
               command: (input) => this.connection.command(pinned, input),
               read: (input) => this.connection.read(pinned, input),
             },
             assertCurrent: () => assertPinnedContextCurrent(pinned),
             ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
+          });
+          let result: Awaited<ReturnType<typeof runSetup>>;
+          try {
+            result = await withInstallationLock(setupHost.stateDir, async () => {
+              assertPinnedContextCurrent(pinned);
+              const done = await runSetup();
+              // An explicit setup supersedes an unattended enrollment that never finished, and
+              // starts this Mac again after a removal.
+              discardAutoEnrollJournal(setupHost.stateDir);
+              if (req.freshIdentity) clearHostingChoiceForFreshIdentity(setupHost.stateDir);
+              return done;
             });
           } catch (error) {
+            if (error instanceof InstallationBusyError) {
+              throw new DesktopIpcSecurityError("local_host_busy", "This Mac's host is being changed. Try again.", 409);
+            }
             if (isDeviceRevokedError(error)) {
               assertPinnedContextCurrent(pinned);
-              const enrolled = readHostEnrollmentFile(resolveHostStatePaths(this.embeddedHost.stateDir));
+              const enrolled = readHostEnrollmentFile(resolveHostStatePaths(setupHost.stateDir));
               if (enrolled) this.markLocalEnrollmentRevoked(pinned.loginId, enrolled.device_id);
             }
             throw error;
           }
           assertPinnedContextCurrent(pinned);
-          if (this.localEnrollmentRevoked?.loginId === pinned.loginId) {
+          // Only a setup that made a fresh identity ends a removal. Setting up the removed
+          // identity again does not.
+          if (req.freshIdentity && this.localEnrollmentRevoked?.loginId === pinned.loginId) {
             this.localEnrollmentRevoked = null;
           }
           let key = this.installationKeys.getOrCreate(pinned.userId);
@@ -4396,6 +4949,11 @@ export class DesktopHost {
     await this.channelWakeMcp?.close();
     this.unsubAccounts();
     this.unsubEmbeddedHostStatus?.();
+    if (this.newAccountDeviceTimer) clearInterval(this.newAccountDeviceTimer);
+    if (this.hostAutomationRetryTimer) clearTimeout(this.hostAutomationRetryTimer);
+    this.hostAutomationRetryTimer = null;
+    this.hostEnrollAuthority = null;
+    await this.whenHostAutomationIdle();
     this.authorizedThreadBindings.clear();
     this.storageGrants.clear();
     this.closeProviderSession();

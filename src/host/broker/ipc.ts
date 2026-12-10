@@ -30,7 +30,13 @@ import {
 } from "./broker.js";
 import { parseDelegatedRelaySession } from "./delegated-lead.js";
 import { BrokerCryptoError } from "./crypto.js";
-import { BrokerPolicyError, type HostPolicy, type LocalBindingRecord, type TrustedControlKeyRecord } from "./policy.js";
+import {
+  BrokerPolicyError,
+  type HostPairingMode,
+  type HostPolicy,
+  type LocalBindingRecord,
+  type TrustedControlKeyRecord,
+} from "./policy.js";
 
 export type BrokerIpcRole = "bridge" | "owner";
 
@@ -64,6 +70,12 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "get_signed_ticket_request",
     "submit_producer_ticket",
+    // Account pairing couriers. The bridge carries signed requests out and public bytes back.
+    // It cannot change the pairing mode, approve a key or clear a tombstone: those methods are
+    // on the owner socket only.
+    "get_signed_control_keys_request",
+    "submit_control_key_material",
+    "get_signed_account_identity_publication",
     "dispatch_owner_command",
     "dispatch_teammate_turn",
     "verify_channel_wake_seat",
@@ -97,10 +109,12 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "subscribe_project_providers",
     "read_local_provider_usage",
     "update_policy",
+    "set_pairing_mode",
     "approve_control_key",
     "start_stock_pairing",
     "complete_stock_pairing",
     "revoke_control_key_locally",
+    "clear_control_key_tombstone",
     "approve_delegated_lead_key",
     "revoke_delegated_lead_key_locally",
     "add_local_binding",
@@ -130,10 +144,12 @@ export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "subscribe_project_providers",
     "read_local_provider_usage",
     "update_policy",
+    "set_pairing_mode",
     "approve_control_key",
     "start_stock_pairing",
     "complete_stock_pairing",
     "revoke_control_key_locally",
+    "clear_control_key_tombstone",
     "approve_delegated_lead_key",
     "revoke_delegated_lead_key_locally",
     "add_local_binding",
@@ -339,6 +355,7 @@ export class BrokerIpcServer {
   async start(): Promise<void> {
     this.bridgeServer = await this.listenUnixSocket(this.bridgeSocketPath, "bridge", this.expectedBridgeUid);
     this.ownerServer = await this.listenUnixSocket(this.ownerSocketPath, "owner", this.expectedOwnerUid);
+    this.broker.setBridgeAttachmentProbe(() => this.bridgeSockets.size > 0);
     this.unsubscribeOutbound = this.broker.onOutbound((event) => {
       const msg: BrokerIpcPushEvent = { type: "event", event };
       const encoded = `${JSON.stringify(msg)}\n`;
@@ -625,6 +642,21 @@ export class BrokerIpcServer {
           case "submit_producer_ticket":
             result = await this.broker.acceptProducerTicket(String(params.ticket ?? ""));
             break;
+          case "get_signed_control_keys_request":
+            result = {
+              request: this.broker.createSignedControlKeysRequest(
+                typeof params.ttl_sec === "number" ? params.ttl_sec : 10,
+              ),
+            };
+            break;
+          case "submit_control_key_material":
+            result = await this.broker.submitControlKeyMaterial(params.keys);
+            break;
+          case "get_signed_account_identity_publication":
+            result = await this.broker.createSignedAccountIdentityPublication(
+              typeof params.ttl_sec === "number" ? params.ttl_sec : 10,
+            );
+            break;
           case "dispatch_owner_command":
             if (this.broker.isRelayE2eeV2Required()) {
               throw new HostBrokerError(
@@ -904,6 +936,9 @@ export class BrokerIpcServer {
               identity_sas: this.broker.identity.identitySasFingerprint,
               ...(engineHealth !== undefined ? { engine: engineHealth } : {}),
               policy: this.broker.getPolicy(),
+              pairing_mode: this.broker.getEffectivePairingMode(),
+              pairing_mode_explicit: this.broker.getPolicy().pairing_mode !== undefined,
+              denied_control_keys: this.broker.getDeniedControlKeys(),
               bindings: this.broker.getLocalBindings(),
               active_binding_ids: this.broker.getLocalActiveBindingIds(),
               verified_channel_wake_providers: [...this.broker.verifiedChannelWakeProviders],
@@ -996,6 +1031,15 @@ export class BrokerIpcServer {
           case "revoke_control_key_locally":
             result = { revoked: this.broker.revokeControlKeyLocally(String(params.key_id ?? "")) };
             break;
+          case "set_pairing_mode":
+            // `null` returns the host to its profile default. Anything else must be a known mode.
+            result = this.broker.setLocalPairingMode(
+              params.pairing_mode === null ? null : (params.pairing_mode as HostPairingMode),
+            );
+            break;
+          case "clear_control_key_tombstone":
+            result = { cleared: this.broker.clearControlKeyTombstone(String(params.key_id ?? "")) };
+            break;
           case "approve_delegated_lead_key":
             result = this.broker.approveDelegatedLeadKey(params.key);
             break;
@@ -1054,6 +1098,7 @@ export class BrokerIpcServer {
   async close(): Promise<void> {
     this.unsubscribeOutbound?.();
     this.unsubscribeOutbound = null;
+    this.broker.setBridgeAttachmentProbe(null);
     for (const sock of [...this.ownerSessionSockets.keys()]) {
       this.cleanupOwnerSessionSocket(sock);
     }

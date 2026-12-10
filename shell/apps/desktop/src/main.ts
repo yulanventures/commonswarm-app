@@ -83,6 +83,8 @@ export interface ElectronAppRuntimeLike {
   clipboard?: {
     writeText(text: string): void;
   };
+  /** Shows a native notification. Absent where the platform has none. */
+  showNotification?(options: { readonly title: string; readonly body: string }): void;
   dialog: {
     showOpenDialog?(options: { title: string; properties: ["openDirectory"] }): Promise<{ canceled: boolean; filePaths: string[] }>;
     showMessageBox?(options: {
@@ -315,6 +317,13 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       }
       const choice = await electron.dialog.showMessageBox(formatRuntimeLimitDialogOptions(current));
       return resolveRuntimeLimitDialogSelection(choice?.response ?? 0);
+    },
+    notifyNewAccountDevice: () => {
+      // Fixed text. Nothing about the device, the account or this Mac's host goes into it.
+      electron.showNotification?.({
+        title: "New device connected",
+        body: "A device signed in to your account can now use this Mac. Review devices in Settings.",
+      });
     },
     onLocalHostStatusChanged: (status) => {
       pushHostStatusToRenderer?.(status);

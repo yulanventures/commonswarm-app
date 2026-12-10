@@ -22,6 +22,7 @@
  * - Local provider CLI detection checks executable bits via `fs.accessSync(..., X_OK)`
  *   only and NEVER executes or spawns arbitrary user binaries.
  */
+import { grantColdStartClearance } from "./hosting-choice.ts";
 import { deriveDefaultRelayUrl, repairLegacyRelayUrl } from "./embedded-relay.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -70,7 +71,9 @@ import {
   readRequiredHostPolicyFile,
   writeHostEnrollmentFile,
   writeHostIdentityFile,
+  type HostEnrollmentMetadata,
 } from "../../../../src/host/cli/state.js";
+import { withHostEnrollmentLock } from "../../../../src/host/cli/enrollment-lock.js";
 import type { DesktopLocalHostStatus, EmbeddedHostSupervisor } from "./embedded-host.ts";
 
 export interface DetectedLocalProvider {
@@ -223,6 +226,11 @@ export interface BrokerOwnerIpcPort {
     ownerAuthToken: string | null,
     threadId: string,
   ): Promise<BrokerLiveThreadBindingResolution>;
+  setPairingMode?(
+    socketPath: string,
+    ownerAuthToken: string | null,
+    pairingMode: "account_auto" | "manual_sas",
+  ): Promise<{ readonly pairing_mode: "account_auto" | "manual_sas"; readonly explicit: boolean }>;
 }
 
 export async function callAuthenticatedOwnerSocket<TResult>(
@@ -394,6 +402,17 @@ export async function configureEmbeddedRuntimeLimit(
 
 export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({
   getStatus: (socketPath: string) => getBrokerOwnerStatus(socketPath, 5_000),
+  setPairingMode: (
+    socketPath: string,
+    ownerAuthToken: string | null,
+    pairingMode: "account_auto" | "manual_sas",
+  ) =>
+    callAuthenticatedOwnerSocket<{ readonly pairing_mode: "account_auto" | "manual_sas"; readonly explicit: boolean }>(
+      socketPath,
+      ownerAuthToken,
+      "set_pairing_mode",
+      { pairing_mode: pairingMode },
+    ),
   approveControlKey: (
     socketPath: string,
     ownerAuthToken: string | null,
@@ -465,6 +484,8 @@ export const PAIRABLE_CLIENT_KINDS: ReadonlySet<string> = Object.freeze(
 
 export type LocalHostConfirmationRequest =
   | { readonly kind: "pair_stock_client"; readonly clientSas: string }
+  | { readonly kind: "resume_hosting" }
+  | { readonly kind: "allow_account_devices" }
   | {
       readonly kind: "setup_local_host";
       readonly accountLabel?: string;
@@ -552,6 +573,20 @@ export function formatLocalHostConfirmationDialog(
         confirmButtonLabel: "Set up this Mac",
       });
     }
+    case "resume_hosting":
+      return {
+        title: "Resume hosting",
+        message: "Resume hosting on this Mac?",
+        detail: "Agents for your account can run on this Mac again.",
+        confirmButtonLabel: "Resume hosting",
+      };
+    case "allow_account_devices":
+      return {
+        title: "Pair devices automatically",
+        message: "Let devices signed in to your account use this Mac without manual pairing?",
+        detail: "You can require manual pairing again at any time.",
+        confirmButtonLabel: "Pair automatically",
+      };
     case "pair_stock_client":
       return {
         title: "Approve stock client",
@@ -1036,7 +1071,7 @@ export async function syncGenericEmbeddedHostLabelIfNeeded(
 
   if (!labelChanges && listedInCloud) {
     if (existingEnrollment.label_source !== labelSource) {
-      writeHostEnrollmentFile(paths, { ...existingEnrollment, label_source: labelSource });
+      await patchOwnEnrollmentUnderLock(paths, existingEnrollment, { label_source: labelSource });
     }
     return { updated: false, label: existingEnrollment.label, labelSource };
   }
@@ -1065,13 +1100,38 @@ export async function syncGenericEmbeddedHostLabelIfNeeded(
     throw err;
   }
   options.assertCurrent();
-  writeHostEnrollmentFile(paths, {
-    ...existingEnrollment,
+  await patchOwnEnrollmentUnderLock(paths, existingEnrollment, {
     label: nextLabel,
     label_source: labelSource,
     updated_at: new Date((options.nowMs ?? (() => Date.now()))()).toISOString(),
   });
   return { updated: labelChanges, label: nextLabel, labelSource };
+}
+
+/**
+ * Change label fields of the enrollment this caller read earlier. The cloud call in between ran
+ * without the installation lock, so the file is read again under it: the change is applied to
+ * what is there now, and only while that is still the same device, generation and owner. An
+ * enrollment another writer published in the meantime is left exactly as it is.
+ */
+async function patchOwnEnrollmentUnderLock(
+  paths: ReturnType<typeof ensureHostStateDir>,
+  expected: HostEnrollmentMetadata,
+  patch: Partial<Pick<HostEnrollmentMetadata, "label" | "label_source" | "updated_at">>,
+): Promise<boolean> {
+  return await withHostEnrollmentLock(paths.stateDir, async () => {
+    const live = readHostEnrollmentFile(paths);
+    if (
+      !live ||
+      String(live.device_id).toLowerCase() !== expected.device_id.toLowerCase() ||
+      live.device_generation !== expected.device_generation ||
+      String(live.owner_user_id).toLowerCase() !== expected.owner_user_id.toLowerCase()
+    ) {
+      return false;
+    }
+    writeHostEnrollmentFile(paths, { ...live, ...patch });
+    return true;
+  });
 }
 
 export interface RenameEmbeddedLocalHostOptions {
@@ -1128,12 +1188,12 @@ export async function renameEmbeddedLocalHost(
     throw err;
   }
   options.assertCurrent();
-  writeHostEnrollmentFile(paths, {
-    ...enrollment,
+  const applied = await patchOwnEnrollmentUnderLock(paths, enrollment, {
     label,
     label_source: "user",
     updated_at: new Date((options.nowMs ?? (() => Date.now()))()).toISOString(),
   });
+  if (!applied) throw new LocalHostOnboardingError("not_enrolled", "This Mac's host changed. Try again.");
   return { label };
 }
 
@@ -1366,6 +1426,18 @@ export async function setupEmbeddedLocalHost(
     });
   }
 
+  // What the cloud answered above, in this call, is what is kept: its enroll answer or its own
+  // active device row, field by field. The supervisor compares that with the identity on disk,
+  // so a row that differs from it in any key or in the generation starts nothing.
+  grantColdStartClearance(paths.stateDir, {
+    apiUrl: options.apiUrl,
+    ownerUserId: cloudOwnerUserId,
+    deviceId: cloudDeviceId,
+    deviceGeneration: cloudDevice?.device_generation,
+    identityPubEd25519: cloudEd25519,
+    secretBoxPubX25519: cloudDevice?.secret_box_pubkey_x25519,
+    secretBoxPubSig: cloudDevice?.secret_box_pubkey_sig,
+  });
   const startedStatus = await options.embeddedHost.start();
   options.assertCurrent();
 

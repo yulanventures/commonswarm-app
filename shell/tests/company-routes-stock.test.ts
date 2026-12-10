@@ -259,7 +259,7 @@ test("generated stock router renders company pages and discards view state on wo
     return [
       "/draft/example", "/engine/thread", "/settings/providers", "/settings/tools",
       "/settings/scheduled-tasks", "/settings/keybindings", "/settings/appearance", "/usage",
-      "/settings/workspace", "/settings/accounts", "/settings/hosts", "/settings/control-keys",
+      "/settings/workspace", "/settings/accounts", "/settings/hosts", "/settings/control-keys", "/settings/debug",
     ].map(matchRoute);
   });
   assert.deepEqual(matched, [
@@ -275,6 +275,7 @@ test("generated stock router renders company pages and discards view state on wo
     "/_chat/settings/accounts",
     "/_chat/settings/hosts",
     "/_chat/settings/control-keys",
+    "/_chat/settings/debug",
   ]);
   await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^Operations group\b/ }).click();
   await page.locator('[data-slot="chat"]').first().waitFor();
@@ -707,7 +708,7 @@ test("generated stock router renders company pages and discards view state on wo
     // Clicking unpaired host row navigates to /settings/hosts.
     await unpairedRow.click();
     await page.waitForURL("**/settings/hosts");
-    await page.getByRole("heading", { name: "Hosts & pairing" }).waitFor();
+    await page.getByRole("heading", { name: "Hosts & devices" }).waitFor();
 
     // Return to channels and verify clicking an unpaired bound agent also navigates to /settings/hosts.
     await page.goto("https://company.test/company/channels");
@@ -717,7 +718,19 @@ test("generated stock router renders company pages and discards view state on wo
     await nav.locator('[data-slot="unpaired-host-row"]').waitFor();
     await nav.locator('[data-entity-kind="agent"]', { hasText: "Scout" }).click();
     await page.waitForURL("**/settings/hosts");
-    await page.getByRole("heading", { name: "Hosts & pairing" }).waitFor();
+    await page.getByRole("heading", { name: "Hosts & devices" }).waitFor();
+
+    // Auto-pairing (pending) host shows quiet Connecting row with zero Pair pill.
+    await page.goto("https://company.test/company/channels");
+    await page.evaluate(() => {
+      (window as unknown as { setFixtureHostDirectory: (mode: boolean | string) => void }).setFixtureHostDirectory("connecting");
+    });
+    const connectingRow = nav.locator('[data-slot="connecting-host-row"]');
+    await connectingRow.waitFor();
+    assert.equal(await nav.locator('[data-slot="unpaired-host-row"]').count(), 0);
+    assert.match(await connectingRow.innerText(), /MacBook Pro/);
+    assert.match(await connectingRow.innerText(), /Connecting/);
+    assert.doesNotMatch(await connectingRow.innerText(), /\bPair\b/);
 
     // Instant skeleton loading frame replaces blank "Loading workspace..." notice.
     await page.evaluate(() => {
@@ -771,8 +784,86 @@ test("generated stock router renders company pages and discards view state on wo
   await page.locator('[data-slot="nav-column"]').getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("heading", { name: "Workspace", exact: true }).waitFor();
   await page.getByRole("textbox", { name: "Search settings" }).fill("pair");
-  await page.getByRole("link", { name: "Hosts & pairing" }).click();
-  await page.getByRole("heading", { name: "Hosts & pairing" }).waitFor();
+  await page.getByRole("link", { name: "Hosts & devices" }).click();
+  await page.getByRole("heading", { name: "Hosts & devices" }).waitFor();
+  assert.equal(await page.locator('[data-slot="manual-remote-pairing"]').getAttribute("open"), null);
+
+  await page.getByRole("textbox", { name: "Search settings" }).fill("telemetry");
+  await page.getByRole("link", { name: "Debug", exact: true }).click();
+  await page.getByRole("heading", { name: "Debug", exact: true }).waitFor();
+  await page.locator('[data-slot="debug-connection-summary"]').waitFor();
+  await page.locator('[data-slot="debug-hosts-table"]').waitFor();
+  await page.locator('[data-slot="debug-events-list"]').waitFor();
+  await page.getByRole("button", { name: "Copy diagnostics" }).waitFor();
+
+  // Control keys view must redact foreign legacy installationKey snapshots and show owned ones.
+  await page.evaluate(`(() => {
+    window.__csTestLegacyKeyMode = "foreign";
+    window.commonswarmDesktop = {
+      getLocalHostStatus() {
+        const owned = window.__csTestLegacyKeyMode === "owned";
+        const ownerUserId = owned
+          ? "U-MAYA"
+          : "ffff2222-2222-4222-8222-222222222222";
+        return Promise.resolve({
+          ok: true,
+          data: {
+            mode: "embedded",
+            state: "running",
+            engineBundled: true,
+            bundledEngineSha256: "abc123",
+            appVersion: "0.3.26",
+            deviceId: "11111111-1111-4111-8111-111111111111",
+            deviceGeneration: 7,
+            ownerUserId,
+            engineReady: true,
+            brokerReady: true,
+            relayReady: true,
+            upgradeApplied: false,
+            errorCode: null,
+            errorMessage: null,
+            installationKey: {
+              keyId: owned ? "inst-owned-legacy-key-1234" : "inst-foreign-legacy-key-9999",
+              fingerprintSha256: "deadbeef".repeat(8),
+            },
+          },
+        });
+      },
+      onLocalHostStatusChanged() { return () => {}; },
+      detectLocalProviders() { return Promise.resolve({ ok: true, data: [] }); },
+      setupLocalHost() { return Promise.resolve({ ok: false, error: { code: "unsupported", message: "stub" } }); },
+      pairLocalHost() { return Promise.resolve({ ok: false, error: { code: "unsupported", message: "stub" } }); },
+      launchNativeAgent() { return Promise.resolve({ ok: false, error: { code: "unsupported", message: "stub" } }); },
+    };
+  })()`);
+  await page.getByRole("textbox", { name: "Search settings" }).fill("control");
+  await page.getByRole("link", { name: "Control keys", exact: true }).click();
+  await page.getByRole("heading", { name: "Control keys", exact: true }).waitFor();
+  await page.getByText("Active client keys").waitFor();
+  await page.waitForTimeout(150);
+  const foreignControlKeysText = await page.getByRole("dialog", { name: "Settings" }).innerText();
+  assert.equal(
+    foreignControlKeysText.includes("inst-foreign-legacy-key-9999"),
+    false,
+    "Control keys view must never render foreign legacy installationKey.keyId",
+  );
+  assert.equal(
+    foreignControlKeysText.includes("Installation key"),
+    false,
+    "Control keys view must hide Installation key card for foreign legacy snapshot",
+  );
+
+  await page.evaluate(() => {
+    (window as unknown as Record<string, unknown>).__csTestLegacyKeyMode = "owned";
+  });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByText("inst-owned-legacy-key-1234").waitFor();
+  await page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    delete w.commonswarmDesktop;
+    delete w.__csTestLegacyKeyMode;
+  });
+  await page.getByRole("textbox", { name: "Search settings" }).fill("");
 
   await page.getByRole("link", { name: "Accounts", exact: true }).click();
   const settings = page.getByRole("dialog", { name: "Settings" });

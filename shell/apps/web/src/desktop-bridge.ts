@@ -88,7 +88,48 @@ export interface DesktopSignOutAllIpcData extends DesktopAuthStateSnapshot {
   };
 }
 
-export interface DesktopShellBridge {
+export type DesktopLocalHostingState =
+  | "running"
+  | "stopped"
+  | "stopped_by_owner"
+  | "revoked"
+  | "uninitialized"
+  | "foreign_owner"
+  | "ambiguous_state";
+
+/** Hosting state of this Mac for the signed-in account. Carries no keys, tickets, paths or errors. */
+export interface DesktopLocalHostingStatus {
+  readonly state: DesktopLocalHostingState;
+  readonly hostProfile: "embedded" | "hardened" | "external";
+  /** False for another account's host, which is otherwise described by nothing but its state. */
+  readonly ownedByThisAccount: boolean;
+  readonly deviceId: string | null;
+  readonly deviceGeneration: number | null;
+  readonly pairingMode: "account_auto" | "manual_sas" | null;
+  readonly pairingModeExplicit: boolean | null;
+}
+
+/**
+ * Local owner actions. Desktop main accepts them only from the app's top frame, for the account
+ * that owns this Mac's host, and checks both again when it commits.
+ */
+export interface DesktopLocalOwnerBridge {
+  getLocalHostStatus(input: {
+    readonly context: DesktopAuthoritativeClaim;
+  }): Promise<DesktopIpcResult<{ readonly hosting?: DesktopLocalHostingStatus }>>;
+  setLocalPairingMode(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly pairingMode: "account_auto" | "manual_sas";
+  }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
+  stopHostingOnThisMac(input: {
+    readonly context: DesktopAuthoritativeClaim;
+  }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
+  resumeHostingOnThisMac(input: {
+    readonly context: DesktopAuthoritativeClaim;
+  }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
+}
+
+export interface DesktopShellBridge extends Partial<Omit<DesktopLocalOwnerBridge, "getLocalHostStatus">> {
   saveAttachment?(input: { fileId: string; versionN?: number | null; filename: string }): Promise<boolean>;
   getAuthState(): Promise<DesktopIpcResult<DesktopAuthStateSnapshot>>;
   beginOAuthSignIn(input: {

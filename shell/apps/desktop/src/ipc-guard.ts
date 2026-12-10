@@ -575,6 +575,29 @@ export function parseHostGetStatusPayload(raw: unknown): ParsedHostGetStatusPayl
   };
 }
 
+export interface ParsedLocalOwnerActionPayload {
+  readonly context: DesktopAuthoritativeClaim;
+}
+
+/** `host:stopHosting` and `host:resumeHosting`: the caller's account claim and nothing else. */
+export function parseLocalOwnerActionPayload(raw: unknown, label: string): ParsedLocalOwnerActionPayload {
+  const obj = assertStrictPayloadObject(raw, new Set(["context"]), label);
+  return { context: parseAuthoritativeClaim(obj.context) };
+}
+
+export interface ParsedHostSetPairingModePayload {
+  readonly context: DesktopAuthoritativeClaim;
+  readonly pairingMode: "account_auto" | "manual_sas";
+}
+
+export function parseHostSetPairingModePayload(raw: unknown): ParsedHostSetPairingModePayload {
+  const obj = assertStrictPayloadObject(raw, new Set(["context", "pairingMode"]), "host:setPairingMode");
+  if (obj.pairingMode !== "account_auto" && obj.pairingMode !== "manual_sas") {
+    throw new DesktopIpcSecurityError("invalid_payload", 'pairingMode must be "account_auto" or "manual_sas".');
+  }
+  return { context: parseAuthoritativeClaim(obj.context), pairingMode: obj.pairingMode };
+}
+
 export interface ParsedHostPairLocalPayload {
   readonly context: DesktopAuthoritativeClaim;
   readonly expectedDeviceId: string;

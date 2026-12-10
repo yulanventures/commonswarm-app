@@ -6,6 +6,7 @@ import { open } from "node:fs/promises";
 import { Pool } from "pg";
 
 import { AUTH_PROVIDER_CATALOG } from "./auth-provider-catalog.js";
+import { attachPoolErrorHandler, createLogger } from "./logger.js";
 
 import { ISSUER, RESOURCE } from "./provider.js";
 import { DEFAULT_DCR_LIMITS } from "./registration.js";
@@ -296,6 +297,21 @@ export async function loadConfig(env = process.env) {
   };
 }
 
-export function createPool(config) {
-  return new Pool(config.database);
+export function createPool(config, { logger = createLogger(), poolName = "runtime" } = {}) {
+  return attachPoolErrorHandler(new Pool(config.database), logger, poolName);
+}
+
+export function createIssuerPool(config, { logger = createLogger(), poolName = "admin_issuer" } = {}) {
+  if (!config.adminIssuer) return null;
+  return attachPoolErrorHandler(
+    new Pool({
+      ...config.database,
+      user: config.adminIssuer.user,
+      password: config.adminIssuer.password,
+      application_name: "commonswarm-admin-issuer",
+      connectionTimeoutMillis: 2000,
+    }),
+    logger,
+    poolName,
+  );
 }

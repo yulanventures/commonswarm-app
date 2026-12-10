@@ -20,7 +20,7 @@
  *   `ownerUid`), and spawns Broker and Bridge as two separate OS child processes with
  *   explicit service identities (`uid`/`gid`) and scrubbed environments.
  */
-import { brokerEngineScopes } from "../broker/policy.js";
+import { brokerEngineScopes, type HostProfile } from "../broker/policy.js";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -43,7 +43,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
+  fetchHostControlKeys,
   fetchHostProducerTicket,
+  publishHostAccountIdentity,
   fetchRelayVerifyJwks,
 } from "../../cloud/host-control-plane.js";
 import {
@@ -1161,6 +1163,12 @@ export interface HostBrokerSupervisorOptions {
   readonly relayTicketVerifyJwks?: RelayVerifyJwks;
   readonly jwksFile?: string;
   readonly requestProducerTicketRefresh?: () => Promise<void>;
+  /**
+   * Set only by an entry point that knows what it starts. `HostRuntimeSupervisor` names
+   * `standard`. A hardened broker and an embedded one are recognised from their own options and
+   * never from this field. A broker started any other way has no profile and pairs manually.
+   */
+  readonly hostProfile?: HostProfile;
   readonly fetcher?: typeof fetch;
   readonly hardened?: boolean;
   readonly expectedBrokerUid?: number;
@@ -1577,6 +1585,15 @@ export class HostBrokerSupervisor {
       throw new Error("Engine adapter and Relay JWKS must be initialized before starting HostBroker.");
     }
 
+    // A hardened install is hardened whatever else was passed. An embedded host is known by its
+    // embedded workspace. Only then does a caller-named profile count; otherwise there is none.
+    const hostProfile: HostProfile | undefined = this.hardened
+      ? "hardened"
+      : this.options.embeddedWorkspace
+        ? "embedded"
+        : this.options.hostProfile === "standard"
+          ? "standard"
+          : undefined;
     const broker = new HostBroker({
       verifiedCodexChannelWake: this.options.verifiedCodexChannelWake,
       embeddedWorkspace: this.options.embeddedWorkspace,
@@ -1598,6 +1615,7 @@ export class HostBrokerSupervisor {
       ...(this.options.requestProducerTicketRefresh
         ? { requestProducerTicketRefresh: this.options.requestProducerTicketRefresh }
         : {}),
+      ...(hostProfile !== undefined ? { hostProfile } : {}),
     });
 
     const ipcServer = new BrokerIpcServer({
@@ -1906,6 +1924,20 @@ export class HostBridgeRunner {
             signedRequest,
             fetcher: this.fetcher,
           }),
+        fetchHostControlKeys: (signedRequest) =>
+          fetchHostControlKeys({
+            apiUrl: this.options.apiUrl,
+            anonKey: this.options.anonKey,
+            signedRequest,
+            fetcher: this.fetcher,
+          }),
+        publishHostAccountIdentity: (signedRequest) =>
+          publishHostAccountIdentity({
+            apiUrl: this.options.apiUrl,
+            anonKey: this.options.anonKey,
+            signedRequest,
+            fetcher: this.fetcher,
+          }),
         webSocketFactory: this.options.webSocketFactory,
         allowInsecureLocalhostWsForTests: this.options.allowInsecureLocalhostWsForTests,
         reauthIntervalMs: this.options.reauthIntervalMs,
@@ -2161,6 +2193,8 @@ export class HostRuntimeSupervisor {
     this.brokerSupervisor = new HostBrokerSupervisor({
       ...options,
       hardened: false,
+      // The one entry point that runs broker and bridge in a single unhardened process.
+      hostProfile: "standard",
       statusRefreshMs: 0,
       requestProducerTicketRefresh: () => this.bridgeRunner.refreshProducerTicketNow(),
     });

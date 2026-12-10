@@ -19,10 +19,14 @@ import {
   computeKeyFingerprints,
   createWebCryptoOwnerControlKeySigner,
   encodeBase64Url,
+  evaluateAccountPinCommit,
   toArrayBufferBytes,
   webCryptoSessionProvider,
+  type CommitAccountPinnedHostResult,
   type ControlKeyScope,
   type ControlKeyStore,
+  type CreateControlKeyIfAbsentOptions,
+  type CreateControlKeyIfAbsentResult,
   type GeneratedOwnerControlKey,
   type OwnerControlKeyClientKind,
   type OwnerControlKeyMetadata,
@@ -41,6 +45,7 @@ const CTRL_INDEX_KEY = "cs:ck:v1:idx";
 const CTRL_MANIFEST_PREFIX = "cs:ck:v1:man:";
 const CTRL_KEY_PREFIX = "cs:ck:v1:key:";
 const CTRL_HOST_PREFIX = "cs:ck:v1:host:";
+const CTRL_ACCOUNT_HOST_PREFIX = "cs:ck:v1:ahost:";
 const CTRL_SEQ_PREFIX = "cs:ck:v1:seq:";
 const CTRL_PENDING_NATIVE_DELETES_KEY = "cs:ck:v1:pnd";
 
@@ -260,6 +265,10 @@ function controlKeyStorageKey(origin: string, accountId: string, keyId: string):
 
 function pinnedHostStorageKey(origin: string, accountId: string, deviceIdLower: string): string {
   return `${CTRL_HOST_PREFIX}${origin}:${accountId}:${deviceIdLower}`;
+}
+
+function accountPinnedHostStorageKey(origin: string, accountId: string, deviceIdLower: string): string {
+  return `${CTRL_ACCOUNT_HOST_PREFIX}${origin}:${accountId}:${deviceIdLower}`;
 }
 
 function seqStorageKey(origin: string, accountId: string, deviceIdLower: string, keyId: string): string {
@@ -842,6 +851,7 @@ export class SecureStoreControlKeyStore implements ControlKeyStore {
   private readonly requireNativeKeyHandle: boolean;
   private readonly cryptoKeyCache = new Map<string, StoredControlKeyRecord>();
   private readonly seqQueues = new Map<string, Promise<unknown>>();
+  private readonly accountPinQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: SecureStoreControlKeyStoreOptions) {
     if (options.credentials) {
@@ -1577,6 +1587,183 @@ export class SecureStoreControlKeyStore implements ControlKeyStore {
     }
     if (existed) {
       await this.credentials.flushPendingDeletes();
+    }
+  }
+
+  async createIfAbsent(
+    scope: ControlKeyScope,
+    candidate: StoredControlKeyRecord,
+    options?: CreateControlKeyIfAbsentOptions,
+  ): Promise<CreateControlKeyIfAbsentResult> {
+    const existing = await this.getControlKey(scope);
+    if (existing !== null && !options?.shouldReplace?.(existing)) {
+      return { record: existing, created: false };
+    }
+    await this.putControlKey(scope, candidate);
+    return { record: candidate, created: true };
+  }
+
+  async getAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null> {
+    const origin = normalizeOrigin(scope.origin);
+    const accountId = normalizeAccountId(scope.userId);
+    const deviceLower = normalizeDeviceId(deviceId);
+    const raw = this.credentials.getItem(accountPinnedHostStorageKey(origin, accountId, deviceLower));
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as PinnedHostIdentity;
+      if (!parsed || typeof parsed.deviceId !== "string" || typeof parsed.identityPubEd25519 !== "string") {
+        return null;
+      }
+      return Object.freeze({ ...parsed, trustSource: "account" });
+    } catch {
+      return null;
+    }
+  }
+
+  commitAccountPinnedHost(
+    scope: ControlKeyScope,
+    candidate: PinnedHostIdentity,
+  ): Promise<CommitAccountPinnedHostResult> {
+    const origin = normalizeOrigin(scope.origin);
+    const accountId = normalizeAccountId(scope.userId);
+    const deviceLower = normalizeDeviceId(candidate.deviceId);
+    const queueKey = `${origin}::${accountId}::${deviceLower}`;
+    const prev = this.accountPinQueues.get(queueKey) ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async (): Promise<CommitAccountPinnedHostResult> => {
+        const [existingSasPin, existingAccountPin] = await Promise.all([
+          this.getPinnedHost(scope, deviceLower),
+          this.getAccountPinnedHost(scope, deviceLower),
+        ]);
+        const decision = evaluateAccountPinCommit({
+          candidate,
+          existingSasPin,
+          existingAccountPin,
+        });
+        if (decision.action === "commit") {
+          this.credentials.setItem(
+            accountPinnedHostStorageKey(origin, accountId, deviceLower),
+            JSON.stringify(decision.identity),
+          );
+          return Object.freeze({ kind: "pinned", identity: decision.identity, changed: true });
+        }
+        if (decision.action === "noop") {
+          return Object.freeze({ kind: "pinned", identity: decision.identity, changed: false });
+        }
+        if (decision.action === "identity_changed") {
+          return Object.freeze({
+            kind: "identity_changed",
+            existingPin: decision.existingPin,
+            reason: decision.reason,
+          });
+        }
+        return Object.freeze({ kind: "refused", reason: decision.reason });
+      });
+    this.accountPinQueues.set(queueKey, run);
+    void run.finally(() => {
+      if (this.accountPinQueues.get(queueKey) === run) {
+        this.accountPinQueues.delete(queueKey);
+      }
+    });
+    return run;
+  }
+
+  async putAccountPinnedHost(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void> {
+    const res = await this.commitAccountPinnedHost(scope, identity);
+    if (res.kind === "refused") {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        `Refused stale account pin generation ${identity.deviceGeneration} (${res.reason}).`,
+        403,
+      );
+    }
+    if (res.kind === "identity_changed") {
+      throw new SessionClientError(
+        "pq_attestation_failed",
+        `Refused conflicting account pin identity (${res.reason}).`,
+        403,
+      );
+    }
+  }
+
+  async deleteAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<void> {
+    const origin = normalizeOrigin(scope.origin);
+    const accountId = normalizeAccountId(scope.userId);
+    const deviceLower = normalizeDeviceId(deviceId);
+    const storageKey = accountPinnedHostStorageKey(origin, accountId, deviceLower);
+    if (this.credentials.getItem(storageKey) !== null) {
+      this.credentials.removeItem(storageKey);
+      await this.credentials.flushPendingDeletes();
+    }
+  }
+
+  async clearControlKeyState(scope: ControlKeyScope): Promise<void> {
+    const origin = normalizeOrigin(scope.origin);
+    const accountId = normalizeAccountId(scope.userId);
+    const prefix = `${origin}::${accountId}::`;
+    for (const cacheKey of [...this.cryptoKeyCache.keys()]) {
+      if (cacheKey.startsWith(prefix)) {
+        this.cryptoKeyCache.delete(cacheKey);
+      }
+    }
+    const manifest = this.readManifest(accountId);
+    let deletedAny = false;
+    let firstError: unknown = null;
+    const attemptedKeys = new Set<string>();
+    if (manifest && hasOwn(manifest.origins, origin) && manifest.origins[origin]) {
+      const entry = manifest.origins[origin]!;
+      const keyIds = new Set<string>(entry.keyIds);
+      if (entry.activeKeyId) keyIds.add(entry.activeKeyId);
+      if (entry.nativeKeyRefs) {
+        for (const refKeyId of Object.keys(entry.nativeKeyRefs)) keyIds.add(refKeyId);
+      }
+      const retainedKeyIds: string[] = [];
+      for (const keyId of keyIds) {
+        attemptedKeys.add(`${origin}::${accountId}::${keyId}`);
+        const sKey = controlKeyStorageKey(origin, accountId, keyId);
+        try {
+          await this.deleteNativeHandleForStorageKey(
+            { origin, userId: accountId },
+            keyId,
+            sKey,
+            entry.nativeKeyRefs?.[keyId] ?? null,
+          );
+          this.credentials.removeItem(sKey);
+          if (entry.nativeKeyRefs) delete entry.nativeKeyRefs[keyId];
+          deletedAny = true;
+        } catch (err) {
+          retainedKeyIds.push(keyId);
+          if (firstError === null) firstError = err;
+        }
+      }
+      for (const seqComposite of entry.seqKeys) {
+        const sepIdx = seqComposite.indexOf("::");
+        if (sepIdx > 0) {
+          const deviceLower = seqComposite.slice(0, sepIdx);
+          const keyId = seqComposite.slice(sepIdx + 2);
+          this.credentials.removeItem(seqStorageKey(origin, accountId, deviceLower, keyId));
+          deletedAny = true;
+        }
+      }
+      entry.activeKeyId = null;
+      entry.keyIds = retainedKeyIds;
+      entry.seqKeys = [];
+      if (isOriginEntryEmpty(entry)) {
+        delete manifest.origins[origin];
+      }
+      this.writeManifest(accountId, manifest);
+    }
+    try {
+      await this.flushPendingNativeDeletes({ accountId, origin, exclude: attemptedKeys });
+    } catch (err) {
+      if (firstError === null) firstError = err;
+    }
+    if (deletedAny) {
+      await this.credentials.flushPendingDeletes();
+    }
+    if (firstError !== null) {
+      throw firstError;
     }
   }
 

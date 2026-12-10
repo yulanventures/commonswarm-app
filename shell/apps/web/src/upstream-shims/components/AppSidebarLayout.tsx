@@ -5,12 +5,14 @@ import { EnvironmentId, ThreadId } from "@stock/contracts";
 import {
   CompanyLayout,
   CompanyShellActionsProvider,
+  OwnerHostDirectoryProvider,
   useCompanyAuthError,
   useCompanyContextScopeKey,
   useCompanyScopeKey,
   useCompanyWorkspace,
   useLocalSeatThreads,
   useStockRemoteDirectory,
+  type CompanySettingsSectionId,
   type CompanyShellDialogActions,
   type LocalSeatThread,
 } from "#company";
@@ -36,6 +38,12 @@ import {
   type LaunchNativeAgentResult,
 } from "../../agents/desktop-onboarding.ts";
 import { InvitePersonDialog } from "../../invitations/InvitePersonDialog.tsx";
+import {
+  EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
+  canNavigateToRemoteStockEntry,
+  resolveDirectAgentRemoteNavigation,
+  resolveRemoteRowNavigation,
+} from "../../company/host-directory-view.ts";
 import { Button, NavRow, NavSection, StatusPill } from "../../kit/index.ts";
 import { AppShell } from "../../shell/AppShell.tsx";
 import type { ShellActions } from "../../shell/actions.ts";
@@ -108,17 +116,34 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     () => decodeThreadRoutePathname(pathname),
     [pathname],
   );
-  const remoteMatch = remote.find((host) => host.id === routeEnvironment && host.threadId === routeThread);
+  const contextScopeKey = useCompanyContextScopeKey();
+  const rawHostDirectory = useStockRemoteDirectory(directoryRefreshVersion);
+  const hostDirectory =
+    contextScopeKey && rawHostDirectory.scopeKey === contextScopeKey && rawHostDirectory.directoryLoaded
+      ? rawHostDirectory
+      : EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
+  const rawRemoteMatch = remote.find((host) => host.id === routeEnvironment && host.threadId === routeThread);
+  const remoteMatch =
+    rawRemoteMatch &&
+    canNavigateToRemoteStockEntry({
+      scopeKey: contextScopeKey,
+      hostDirectory,
+      entry: rawRemoteMatch,
+    })
+      ? rawRemoteMatch
+      : undefined;
   const matchingLocalThread = Boolean(environmentId && routeEnvironment === environmentId && routeThread);
   const matchingThread = matchingLocalThread || Boolean(remoteMatch);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const isUsageRoute = pathname === "/usage";
   const showPage = pathname.startsWith("/company/") || isSettingsRoute || isUsageRoute || matchingThread;
   const draftScope = useCompanyScopeKey(remoteMatch?.id ?? environmentId);
-  const contextScopeKey = useCompanyContextScopeKey();
-  const hostDirectory = useStockRemoteDirectory(directoryRefreshVersion);
   const desktopBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
-  const [localHostStatus, setLocalHostStatus] = useState<DesktopLocalHostStatusSnapshot | null>(null);
+  const [localHostState, setLocalHostState] = useState<{
+    readonly scopeKey: string;
+    readonly status: DesktopLocalHostStatusSnapshot | null;
+  }>({ scopeKey: contextScopeKey, status: null });
+  const localHostStatus = localHostState.scopeKey === contextScopeKey ? localHostState.status : null;
 
   // Synchronously fence dialog states by (loginId, workspaceId, viewGeneration).
   const [dialogState, setDialogState] = useState<{
@@ -160,24 +185,41 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   }, [contextScopeKey, fetchedSeats, pendingLaunchedSeat]);
 
   useEffect(() => {
-    if (!desktopBridge) {
-      setLocalHostStatus(null);
+    if (!desktopBridge || !contextScopeKey) {
+      setLocalHostState({ scopeKey: contextScopeKey, status: null });
       return;
     }
     const pinned = runtime.accounts.pinContext();
+    if (!pinned?.workspaceId) {
+      setLocalHostState({ scopeKey: contextScopeKey, status: null });
+      return;
+    }
+    const workspaceId = pinned.workspaceId;
+    const context = {
+      loginId: pinned.loginId,
+      workspaceId,
+      viewGeneration: pinned.viewGeneration,
+    };
     let active = true;
-    const context = pinned
-      ? { loginId: pinned.loginId, workspaceId: pinned.workspaceId, viewGeneration: pinned.viewGeneration }
-      : undefined;
-    void desktopBridge
-      .getLocalHostStatus(context ? { context } : undefined)
-      .then((res) => {
-        if (active && res.ok) setLocalHostStatus(res.data);
-      })
-      .catch(() => {});
-    const unsubscribe = desktopBridge.onLocalHostStatusChanged((status) => {
-      if (active) setLocalHostStatus(status);
-    });
+    let revision = 0;
+    const read = async () => {
+      const current = ++revision;
+      await runtime.desktopAuth?.waitForPendingSync();
+      if (!active || !pinned.isCurrent(workspaceId)) return;
+      const res = await desktopBridge.getLocalHostStatus({ context });
+      if (active && current === revision && pinned.isCurrent(workspaceId)) {
+        setLocalHostState({ scopeKey: contextScopeKey, status: res.ok ? res.data : null });
+      }
+    };
+    const refresh = () => {
+      void read().catch(() => {
+        if (active && pinned.isCurrent(workspaceId)) {
+          setLocalHostState({ scopeKey: contextScopeKey, status: null });
+        }
+      });
+    };
+    refresh();
+    const unsubscribe = desktopBridge.onLocalHostStatusChanged(refresh);
     return () => {
       active = false;
       unsubscribe();
@@ -233,12 +275,16 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   }, []);
 
   const selectRemoteHost = useCallback((hostId: string, threadId: string) => {
+    const candidate = remote.find((entry) => entry.id === hostId && entry.threadId === threadId);
+    if (!canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry: candidate })) {
+      return;
+    }
     clearStockSeatSelection();
     void navigate({
       to: "/$environmentId/$threadId",
       params: { environmentId: EnvironmentId.make(hostId), threadId: ThreadId.make(threadId) },
     });
-  }, [clearStockSeatSelection, navigate]);
+  }, [clearStockSeatSelection, contextScopeKey, hostDirectory, navigate, remote]);
 
   const actions = useMemo<ShellActions>(() => ({
     selectWorkspace: (workspaceId: string) => {
@@ -345,12 +391,34 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     },
   ], [isSettingsRoute, isUsageRoute, navigate]);
 
+  const openSettingsSection = useCallback(
+    (section: CompanySettingsSectionId) => {
+      setSelection(undefined);
+      setFailed(false);
+      releaseStockSeat();
+      const target:
+        | "/settings/workspace"
+        | "/settings/accounts"
+        | "/settings/hosts"
+        | "/settings/control-keys"
+        | "/settings/debug" =
+        section === "workspace"
+          ? "/settings/workspace"
+          : section === "accounts"
+            ? "/settings/accounts"
+            : section === "control-keys"
+              ? "/settings/control-keys"
+              : section === "debug"
+                ? "/settings/debug"
+                : "/settings/hosts";
+      void navigate({ to: target });
+    },
+    [navigate],
+  );
+
   const openHostsSettings = useCallback(() => {
-    setSelection(undefined);
-    setFailed(false);
-    releaseStockSeat();
-    void navigate({ to: "/settings/hosts" });
-  }, [navigate]);
+    openSettingsSection("hosts");
+  }, [openSettingsSection]);
 
   const rosterByPrincipalId = useMemo(
     () => new Map(state.roster.map((seat) => [seat.principalId.toLowerCase(), seat])),
@@ -391,8 +459,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
             isLocalMac: false,
             paired: false,
             online: false,
-            presenceKind: "not_paired" as const,
-            presenceLabel: "Pair host",
+            presenceKind: host.presenceKind,
+            presenceLabel: host.presenceLabel,
           };
         }
         const remoteEntry =
@@ -517,7 +585,24 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           pulse: false,
           attention: false,
           inlineLabel: null,
-          detail: `${resolved.label} is not paired`,
+          detail: `${resolved.label} requires manual pairing`,
+          action: "pair",
+        };
+      }
+      if (
+        resolved &&
+        resolved.presenceKind !== "online" &&
+        resolved.presenceKind !== "connecting" &&
+        resolved.presenceKind !== "offline"
+      ) {
+        return {
+          kind: "not_listening",
+          tone: "offline",
+          shape: "ring",
+          pulse: false,
+          attention: false,
+          inlineLabel: null,
+          detail: `${resolved.label}: ${resolved.presenceLabel}`,
           action: "pair",
         };
       }
@@ -529,7 +614,12 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const agentStatusActionFor = useCallback(
     (principalId: string): (() => void) | null => {
       const resolved = resolveHostPresenceForPrincipal(principalId);
-      if (resolved?.presenceKind === "not_paired") {
+      if (
+        resolved &&
+        resolved.presenceKind !== "online" &&
+        resolved.presenceKind !== "connecting" &&
+        resolved.presenceKind !== "offline"
+      ) {
         return openHostsSettings;
       }
       return null;
@@ -546,7 +636,41 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   );
 
   const unpairedHosts = useMemo(
-    () => hostDirectory.hosts.filter((host) => !host.isLocalMac && !host.paired && (host.online || host.bindings.length > 0)),
+    () =>
+      hostDirectory.hosts.filter(
+        (host) =>
+          !host.isLocalMac &&
+          !host.paired &&
+          host.presenceKind === "not_paired" &&
+          (host.online || host.bindings.length > 0),
+      ),
+    [hostDirectory.hosts],
+  );
+
+  const connectingHosts = useMemo(
+    () =>
+      hostDirectory.hosts.filter(
+        (host) =>
+          !host.isLocalMac &&
+          !host.paired &&
+          host.presenceKind === "connecting" &&
+          host.bindings.length > 0,
+      ),
+    [hostDirectory.hosts],
+  );
+
+  const attentionHosts = useMemo(
+    () =>
+      hostDirectory.hosts.filter(
+        (host) =>
+          !host.isLocalMac &&
+          !host.paired &&
+          host.presenceKind !== "not_paired" &&
+          host.presenceKind !== "connecting" &&
+          host.presenceKind !== "online" &&
+          host.presenceKind !== "offline" &&
+          (host.online || host.bindings.length > 0),
+      ),
     [hostDirectory.hosts],
   );
 
@@ -554,9 +678,9 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     state.activeFeed?.kind === "conversation"
       ? (state.conversations.find((conversation) => conversation.conversationId === state.activeFeed?.conversationId)?.peerAgentId ?? null)
       : null;
-  const activeDmUnpairedHost = activeDmPeerAgentId ? resolveHostPresenceForPrincipal(activeDmPeerAgentId) : null;
+  const activeDmHost = activeDmPeerAgentId ? resolveHostPresenceForPrincipal(activeDmPeerAgentId) : null;
   const stageMeta =
-    activeDmUnpairedHost?.presenceKind === "not_paired" ? (
+    activeDmHost?.presenceKind === "not_paired" ? (
       <Button
         tone="quiet"
         size="xs"
@@ -564,11 +688,30 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         onClick={openHostsSettings}
         className="text-needs-you-ink"
       >
-        Pair {activeDmUnpairedHost.label}
+        Pair {activeDmHost.label}
+      </Button>
+    ) : activeDmHost &&
+        activeDmHost.presenceKind !== "online" &&
+        activeDmHost.presenceKind !== "connecting" &&
+        activeDmHost.presenceKind !== "offline" ? (
+      <Button
+        tone="quiet"
+        size="xs"
+        data-stage-host-attention=""
+        onClick={openHostsSettings}
+        className="text-needs-you-ink"
+      >
+        {activeDmHost.presenceLabel}
       </Button>
     ) : undefined;
 
-  const stockThreadsSection = seats.length > 0 || remote.length > 0 || unpairedHosts.length > 0 || failed ? (
+  const stockThreadsSection =
+    seats.length > 0 ||
+    remote.length > 0 ||
+    connectingHosts.length > 0 ||
+    unpairedHosts.length > 0 ||
+    attentionHosts.length > 0 ||
+    failed ? (
     <NavSection title="Agent threads">
       {seats.map((seat) => {
         const title = threads?.find((thread) => thread.id === seat.threadId)?.title ?? seat.label;
@@ -586,7 +729,24 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           </NavRow>
         );
       })}
-      {remote.map((host) => {
+      {remote
+        .filter((host) => {
+          const dirHost = hostDirectory.hosts.find(
+            (candidate) => candidate.deviceId.toLowerCase() === host.hostId.toLowerCase(),
+          );
+          return Boolean(
+            dirHost &&
+            !dirHost.isLocalMac &&
+            dirHost.paired &&
+            dirHost.bindings.some(
+              (binding) =>
+                !binding.revokedAt &&
+                binding.principalId.toLowerCase() === host.seatId.toLowerCase() &&
+                binding.engineThreadId === host.threadId,
+            ),
+          );
+        })
+        .map((host) => {
         const seatName = rosterByPrincipalId.get(host.seatId.toLowerCase())?.name ?? null;
         const rowTitle = seatName ?? host.label;
         const active = Boolean(remoteMatch && remoteMatch.id === host.id && remoteMatch.threadId === host.threadId);
@@ -610,9 +770,39 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
                 <StatusPill tone="needs-you" role="status">Offline</StatusPill>
               ) : null
             }
-            onClick={() => selectRemoteHost(host.id, host.threadId)}
+            onClick={() => {
+              const decision = resolveRemoteRowNavigation({
+                scopeKey: contextScopeKey,
+                hostDirectory,
+                entry: host,
+              });
+              if (decision.kind === "stock") {
+                selectRemoteHost(decision.environmentId, decision.threadId);
+              } else if (decision.kind === "hosts_settings") {
+                openHostsSettings();
+              }
+            }}
           >
             {rowTitle}
+          </NavRow>
+        );
+      })}
+      {connectingHosts.map((host) => {
+        const boundNames = host.bindings
+          .map((binding) => rosterByPrincipalId.get(binding.principalId.toLowerCase())?.name)
+          .filter((name): name is string => Boolean(name));
+        const subtitleText = boundNames.length > 0 ? boundNames.join(", ") : "Connecting";
+        return (
+          <NavRow
+            key={`connecting:${host.deviceId}`}
+            data-slot="connecting-host-row"
+            data-device-id={host.deviceId}
+            leading={<MonitorIcon className="size-3.5" />}
+            subtitle={<span className="truncate text-[11px] font-normal text-ink-muted">{subtitleText}</span>}
+            trailing={<StatusPill tone="idle" role="status">Connecting</StatusPill>}
+            onClick={openHostsSettings}
+          >
+            {host.label}
           </NavRow>
         );
       })}
@@ -639,6 +829,30 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           </NavRow>
         );
       })}
+      {attentionHosts.map((host) => {
+        const boundNames = host.bindings
+          .map((binding) => rosterByPrincipalId.get(binding.principalId.toLowerCase())?.name)
+          .filter((name): name is string => Boolean(name));
+        const subtitleText = boundNames.length > 0
+          ? boundNames.join(", ")
+          : host.online
+            ? "Online"
+            : "Offline";
+        return (
+          <NavRow
+            key={`attention:${host.deviceId}`}
+            data-slot="host-attention-row"
+            data-device-id={host.deviceId}
+            data-host-presence={host.presenceKind}
+            leading={<MonitorIcon className="size-3.5" />}
+            subtitle={<span className="truncate text-[11px] font-normal text-ink-muted">{subtitleText}</span>}
+            trailing={<StatusPill tone="needs-you">{host.presenceLabel}</StatusPill>}
+            onClick={openHostsSettings}
+          >
+            {host.label}
+          </NavRow>
+        );
+      })}
       {failed ? (
         <div role="status" className="px-2 py-1 text-xs text-needs-you-ink">
           Local thread unavailable
@@ -655,13 +869,17 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         selectLocalSeat(localSeat);
         return;
       }
-      const remoteEntry = remote.find((entry) => entry.seatId.toLowerCase() === key);
-      if (remoteEntry) {
-        selectRemoteHost(remoteEntry.id, remoteEntry.threadId);
+      const remoteDecision = resolveDirectAgentRemoteNavigation({
+        scopeKey: contextScopeKey,
+        hostDirectory,
+        remote,
+        principalId,
+      });
+      if (remoteDecision.kind === "stock") {
+        selectRemoteHost(remoteDecision.environmentId, remoteDecision.threadId);
         return;
       }
-      const resolvedHost = resolveHostPresenceForPrincipal(principalId);
-      if (resolvedHost?.presenceKind === "not_paired") {
+      if (remoteDecision.kind === "hosts_settings") {
         openHostsSettings();
         return;
       }
@@ -682,11 +900,12 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     },
     [
       clearStockSeatSelection,
+      contextScopeKey,
+      hostDirectory,
       localSeatByPrincipalId,
       navigate,
       openHostsSettings,
       remote,
-      resolveHostPresenceForPrincipal,
       runtime,
       selectLocalSeat,
       selectRemoteHost,
@@ -696,6 +915,15 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
 
   const openNewAgentDialog = useCallback(() => {
     if (desktopBridge) {
+      const hostingState = localHostStatus?.hosting?.state;
+      if (
+        hostingState === "stopped_by_owner" ||
+        hostingState === "foreign_owner" ||
+        hostingState === "ambiguous_state"
+      ) {
+        openHostsSettings();
+        return;
+      }
       const needsLocalSetup = Boolean(
         localHostStatus?.mode === "embedded" &&
           localHostStatus.engineBundled &&
@@ -730,7 +958,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       openNewAgentAfterSetup: false,
       invitePersonOpen: false,
     });
-  }, [contextScopeKey, desktopBridge, localHostStatus]);
+  }, [contextScopeKey, desktopBridge, localHostStatus, openHostsSettings]);
 
   const openExistingAgentDialog = useCallback(() => {
     setDialogState({
@@ -771,14 +999,27 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     [contextScopeKey, runtime, selectLocalSeat],
   );
 
+  const refreshOwnerDirectory = useCallback(() => {
+    setDirectoryRefreshVersion((v) => v + 1);
+  }, []);
+
+  const ownerDirectoryValue = useMemo(
+    () => ({
+      snapshot: hostDirectory,
+      refresh: refreshOwnerDirectory,
+    }),
+    [hostDirectory, refreshOwnerDirectory],
+  );
+
   const shellDialogActions = useMemo<CompanyShellDialogActions>(
     () => ({
       openNewAgent: openNewAgentDialog,
       openExistingAgent: openExistingAgentDialog,
       openInvitePerson: openInvitePersonDialog,
       openDirectAgent: handleOpenDirectAgent,
+      openSettingsSection,
     }),
-    [handleOpenDirectAgent, openExistingAgentDialog, openInvitePersonDialog, openNewAgentDialog],
+    [handleOpenDirectAgent, openExistingAgentDialog, openInvitePersonDialog, openNewAgentDialog, openSettingsSection],
   );
 
   const activeNativeDirectAgent = useMemo(() => {
@@ -807,7 +1048,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const stageContent = showPage && (!remoteMatch || remoteMatch.presence === "connected") ? props.children : null;
 
   return (
-    <CompanyShellActionsProvider value={shellDialogActions}>
+    <OwnerHostDirectoryProvider value={ownerDirectoryValue}>
+      <CompanyShellActionsProvider value={shellDialogActions}>
       <AppShell
         state={shellState}
         actions={actions}
@@ -936,7 +1178,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
           }))
         }
       />
-    </CompanyShellActionsProvider>
+      </CompanyShellActionsProvider>
+    </OwnerHostDirectoryProvider>
   );
 }
 

@@ -5,15 +5,80 @@
  * bindings (including multiple agents on the same host and unpaired hosts)
  * without opening any relay connection or bypassing E2EE pairing.
  */
+import { remoteStockEnvironmentId } from "../../../../packages/contracts/src/stock-scope.ts";
 import type {
   AgentThreadBindingDescriptor,
   HostDeviceDescriptor,
 } from "../../../../packages/session-client/src/types.ts";
 import type { RelayE2eeV2ClientConfig } from "../../../../packages/session-client/src/relay-e2ee-v2.ts";
+import type { StockRelayPairingKind } from "../upstream-shims/lib/stock-remote.ts";
 
 export const OWNER_HOST_PRESENCE_WINDOW_MS = 90_000;
 
-export type OwnerHostPresenceKind = "online" | "connecting" | "offline" | "not_paired";
+export type OwnerHostPresenceKind =
+  | "online"
+  | "connecting"
+  | "offline"
+  | "not_paired"
+  | "host_update_required"
+  | "identity_changed"
+  | "sign_in_required"
+  | "device_limit"
+  | "key_revoked";
+
+export function presenceLabelForOwnerHostKind(kind: OwnerHostPresenceKind): string {
+  switch (kind) {
+    case "online":
+      return "Online";
+    case "connecting":
+      return "Connecting";
+    case "offline":
+      return "Offline";
+    case "host_update_required":
+      return "Update host";
+    case "not_paired":
+      return "Pair host";
+    case "identity_changed":
+      return "Identity changed";
+    case "sign_in_required":
+      return "Sign in again";
+    case "device_limit":
+      return "Device limit";
+    case "key_revoked":
+      return "Revoked";
+  }
+}
+
+export function presenceKindForPairingState(state: StockRelayPairingKind | undefined): OwnerHostPresenceKind {
+  switch (state) {
+    case "pending":
+      return "connecting";
+    case "host_update_required":
+      return "host_update_required";
+    case "identity_changed":
+      return "identity_changed";
+    case "sign_in_required":
+      return "sign_in_required";
+    case "device_limit":
+      return "device_limit";
+    case "key_revoked":
+      return "key_revoked";
+    case "manual_pairing_required":
+    default:
+      return "not_paired";
+  }
+}
+
+export type OwnerHostTrustSource = "local" | "account" | "sas" | null;
+
+export type OwnerControlKeyStatusKind =
+  | "ready"
+  | "sign_in_required"
+  | "key_revoked"
+  | "device_limit"
+  | "manual_pairing_required"
+  | "stale_context"
+  | null;
 
 export interface OwnerHostEntry {
   readonly deviceId: string;
@@ -23,6 +88,8 @@ export interface OwnerHostEntry {
   readonly paired: boolean;
   readonly online: boolean;
   readonly lastSeenAt: string | null;
+  readonly pairingMode: "account_auto" | "manual_sas" | null;
+  readonly trustSource: OwnerHostTrustSource;
   readonly presenceKind: OwnerHostPresenceKind;
   readonly presenceLabel: string;
   readonly bindings: readonly AgentThreadBindingDescriptor[];
@@ -36,6 +103,8 @@ export interface OwnerHostBindingEntry {
 export interface OwnerHostDirectorySnapshot {
   readonly scopeKey: string | null;
   readonly workspaceId: string | null;
+  readonly directoryLoaded: boolean;
+  readonly keyStatusKind: OwnerControlKeyStatusKind;
   readonly hosts: readonly OwnerHostEntry[];
   readonly bindingsByPrincipalId: ReadonlyMap<string, OwnerHostBindingEntry>;
 }
@@ -43,6 +112,8 @@ export interface OwnerHostDirectorySnapshot {
 export const EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT: OwnerHostDirectorySnapshot = Object.freeze({
   scopeKey: null,
   workspaceId: null,
+  directoryLoaded: false,
+  keyStatusKind: null,
   hosts: Object.freeze([]),
   bindingsByPrincipalId: new Map(),
 });
@@ -65,6 +136,9 @@ export interface BuildOwnerHostDirectoryInput {
   readonly localDeviceId?: string | null;
   readonly localDeviceRunning?: boolean;
   readonly pairedConfigsByDeviceId: ReadonlyMap<string, RelayE2eeV2ClientConfig>;
+  readonly pairingStatesByDeviceId?: ReadonlyMap<string, StockRelayPairingKind>;
+  readonly trustSourcesByDeviceId?: ReadonlyMap<string, "account" | "sas">;
+  readonly keyStatusKind?: OwnerControlKeyStatusKind;
   readonly nowMs?: number;
 }
 
@@ -87,6 +161,14 @@ export function isMatchingRelayConfig(
     host.pqV2 &&
     (config.deviceKeyId !== host.pqV2.identityKeyId ||
       config.expectedHostFingerprintSha384 !== host.pqV2.hybridFingerprintSha384)
+  ) {
+    return false;
+  }
+  if (
+    host.accountIdentity &&
+    (config.deviceKeyId !== host.accountIdentity.identityKeyId ||
+      config.expectedHostFingerprintSha384.toLowerCase() !==
+        host.accountIdentity.hybridFingerprintSha384.toLowerCase())
   ) {
     return false;
   }
@@ -147,21 +229,17 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
     const heartbeatMs = device.lastSeenAt ? Date.parse(device.lastSeenAt) : NaN;
     const recentHeartbeat = Number.isFinite(heartbeatMs) && nowMs - heartbeatMs < OWNER_HOST_PRESENCE_WINDOW_MS;
     const online = isLocalMac ? Boolean(input.localDeviceRunning) : recentHeartbeat;
+    const pairingState = isLocalMac ? undefined : input.pairingStatesByDeviceId?.get(device.deviceId);
     const presenceKind: OwnerHostPresenceKind = isLocalMac
       ? online
         ? "online"
         : "offline"
       : !paired
-        ? "not_paired"
+        ? presenceKindForPairingState(pairingState)
         : online
           ? "online"
           : "offline";
-    const presenceLabel =
-      presenceKind === "online"
-        ? "Online"
-        : presenceKind === "not_paired"
-          ? "Pair host"
-          : "Offline";
+    const presenceLabel = presenceLabelForOwnerHostKind(presenceKind);
 
     // Include ALL non-revoked bindings on this host for the active workspace.
     const hostBindings = input.bindings.filter(
@@ -174,6 +252,12 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
     );
 
     const displayLabel = disambiguatedLabels.get(device.deviceId) ?? device.label;
+    const pairingMode = device.accountIdentity?.pairingMode ?? null;
+    const trustSource: OwnerHostTrustSource = isLocalMac
+      ? "local"
+      : validConfig !== null
+        ? (input.trustSourcesByDeviceId?.get(device.deviceId) ?? "sas")
+        : null;
     const hostEntry: OwnerHostEntry = {
       deviceId: device.deviceId,
       deviceGeneration: device.deviceGeneration,
@@ -182,6 +266,8 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
       paired,
       online,
       lastSeenAt: device.lastSeenAt,
+      pairingMode,
+      trustSource,
       presenceKind,
       presenceLabel,
       bindings: hostBindings,
@@ -208,9 +294,129 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
     snapshot: {
       scopeKey: input.scopeKey ?? null,
       workspaceId: input.workspaceId,
+      directoryLoaded: true,
+      keyStatusKind: input.keyStatusKind ?? null,
       hosts,
       bindingsByPrincipalId,
     },
     pairedTargets,
   };
+}
+
+export interface RemoteStockCandidate {
+  readonly id: string;
+  readonly hostId: string;
+  readonly seatId: string;
+  readonly threadId: string;
+  readonly presence: "connecting" | "connected" | "offline";
+}
+
+export type RemoteStockNavigationDecision =
+  | { readonly kind: "stock"; readonly environmentId: string; readonly threadId: string }
+  | { readonly kind: "hosts_settings" }
+  | { readonly kind: "none" };
+
+function hostNeedsSettingsAttention(host: OwnerHostEntry): boolean {
+  return (
+    !host.paired &&
+    host.presenceKind !== "online" &&
+    host.presenceKind !== "connecting" &&
+    host.presenceKind !== "offline"
+  );
+}
+
+/**
+ * Admit remote stock thread navigation ONLY when:
+ * 1. `hostDirectory` is loaded and matches the active `(loginId, workspaceId, viewGeneration)` scope,
+ * 2. the entry's host is currently paired (not `connecting`, `identity_changed`, or any attention state),
+ * 3. the host has an active non-revoked directory binding matching `(seatId, threadId)`, and
+ * 4. the remote transport itself is `"connected"`.
+ */
+export function canNavigateToRemoteStockEntry(input: {
+  readonly scopeKey: string;
+  readonly hostDirectory: OwnerHostDirectorySnapshot;
+  readonly entry: RemoteStockCandidate | null | undefined;
+}): boolean {
+  const { scopeKey, hostDirectory, entry } = input;
+  if (!entry || entry.presence !== "connected") return false;
+  if (!scopeKey || hostDirectory.scopeKey !== scopeKey || !hostDirectory.directoryLoaded) {
+    return false;
+  }
+  const hostIdKey = entry.hostId.toLowerCase();
+  const seatIdKey = entry.seatId.toLowerCase();
+  const host = hostDirectory.hosts.find((candidate) => candidate.deviceId.toLowerCase() === hostIdKey);
+  if (!host || host.isLocalMac || !host.paired) return false;
+  if (host.presenceKind !== "online" && host.presenceKind !== "offline") return false;
+  return host.bindings.some(
+    (binding) =>
+      !binding.revokedAt &&
+      binding.principalId.toLowerCase() === seatIdKey &&
+      binding.engineThreadId === entry.threadId &&
+      binding.deviceGeneration === host.deviceGeneration &&
+      entry.id === remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration),
+  );
+}
+
+/**
+ * Resolve click navigation for a remote row in `Agent threads`.
+ * Never routes `connecting`, `identity_changed`, unpaired, offline, or stale-scope rows into stock.
+ */
+export function resolveRemoteRowNavigation(input: {
+  readonly scopeKey: string;
+  readonly hostDirectory: OwnerHostDirectorySnapshot;
+  readonly entry: RemoteStockCandidate;
+}): RemoteStockNavigationDecision {
+  if (canNavigateToRemoteStockEntry(input)) {
+    return { kind: "stock", environmentId: input.entry.id, threadId: input.entry.threadId };
+  }
+  const { scopeKey, hostDirectory, entry } = input;
+  if (scopeKey && hostDirectory.scopeKey === scopeKey && hostDirectory.directoryLoaded) {
+    const host = hostDirectory.hosts.find(
+      (candidate) => candidate.deviceId.toLowerCase() === entry.hostId.toLowerCase(),
+    );
+    if (host && hostNeedsSettingsAttention(host)) {
+      return { kind: "hosts_settings" };
+    }
+  }
+  return { kind: "none" };
+}
+
+/**
+ * Resolve remote navigation for the direct-agent shortcut (`handleOpenDirectAgent`).
+ * Checks current scope-matched directory trust BEFORE inspecting cached remote transports.
+ */
+export function resolveDirectAgentRemoteNavigation(input: {
+  readonly scopeKey: string;
+  readonly hostDirectory: OwnerHostDirectorySnapshot;
+  readonly remote: readonly RemoteStockCandidate[];
+  readonly principalId: string;
+}): RemoteStockNavigationDecision {
+  const { scopeKey, hostDirectory, remote, principalId } = input;
+  if (!scopeKey || hostDirectory.scopeKey !== scopeKey || !hostDirectory.directoryLoaded) {
+    return { kind: "none" };
+  }
+  const key = principalId.toLowerCase();
+  const bindingEntry = hostDirectory.bindingsByPrincipalId.get(key);
+  if (!bindingEntry || bindingEntry.host.isLocalMac) {
+    return { kind: "none" };
+  }
+  const { host, binding } = bindingEntry;
+  if (!host.paired) {
+    return hostNeedsSettingsAttention(host) ? { kind: "hosts_settings" } : { kind: "none" };
+  }
+  if (!binding.engineThreadId) {
+    return { kind: "none" };
+  }
+  const hostIdKey = host.deviceId.toLowerCase();
+  const matchedRemote = remote.find(
+    (entry) =>
+      entry.hostId.toLowerCase() === hostIdKey &&
+      entry.seatId.toLowerCase() === key &&
+      entry.threadId === binding.engineThreadId &&
+      canNavigateToRemoteStockEntry({ scopeKey, hostDirectory, entry }),
+  );
+  if (matchedRemote) {
+    return { kind: "stock", environmentId: matchedRemote.id, threadId: matchedRemote.threadId };
+  }
+  return { kind: "none" };
 }

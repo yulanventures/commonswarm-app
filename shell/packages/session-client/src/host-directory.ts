@@ -19,8 +19,10 @@ import {
 import {
   isInboundPolicy,
   type AgentThreadBindingDescriptor,
+  type HostAccountIdentityDescriptor,
   type HostDeviceDescriptor,
   type HostDevicePqV2Descriptor,
+  type HostPairingMode,
 } from "./types.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -111,6 +113,41 @@ export function parseHostDeviceRow(raw: unknown): HostDeviceDescriptor | null {
     });
   }
 
+  let accountIdentity: HostAccountIdentityDescriptor | undefined;
+  if (isRecord(raw.account_identity)) {
+    const rawAi = raw.account_identity;
+    const aiGen = readPositiveSafeInt(rawAi.device_generation);
+    const aiEd25519 = readNonEmptyString(rawAi.identity_pubkey_ed25519);
+    const aiMlDsa = readNonEmptyString(rawAi.identity_pubkey_ml_dsa_65);
+    const aiFp = readNonEmptyString(rawAi.hybrid_fingerprint_sha384);
+    const aiKeyId = readNonEmptyString(rawAi.identity_key_id);
+    const aiMode: HostPairingMode | null =
+      rawAi.pairing_mode === "account_auto" || rawAi.pairing_mode === "manual_sas"
+        ? rawAi.pairing_mode
+        : null;
+    if (
+      aiGen !== null &&
+      aiEd25519 &&
+      aiMlDsa &&
+      aiFp &&
+      /^[0-9a-f]{96}$/i.test(aiFp) &&
+      aiKeyId &&
+      isRecord(rawAi.attestation) &&
+      aiMode !== null
+    ) {
+      accountIdentity = Object.freeze({
+        deviceGeneration: aiGen,
+        identityPubEd25519: aiEd25519,
+        identityPubMlDsa65: aiMlDsa,
+        hybridFingerprintSha384: aiFp.toLowerCase(),
+        identityKeyId: aiKeyId,
+        attestation: Object.freeze({ ...rawAi.attestation }),
+        pairingMode: aiMode,
+        publishedAt: readNullableString(rawAi.published_at),
+      });
+    }
+  }
+
   return Object.freeze({
     deviceId,
     deviceGeneration,
@@ -126,6 +163,7 @@ export function parseHostDeviceRow(raw: unknown): HostDeviceDescriptor | null {
     ...(capabilities ? { capabilities } : {}),
     ...(pqProtocolFloor !== undefined ? { pqProtocolFloor } : {}),
     ...(pqV2 !== undefined ? { pqV2 } : {}),
+    ...(accountIdentity !== undefined ? { accountIdentity } : {}),
   });
 }
 

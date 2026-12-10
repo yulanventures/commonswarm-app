@@ -588,6 +588,19 @@ export interface AgentStatusBeacon {
 
 /* ---------------- Client Descriptors & Envelopes ---------------- */
 
+export type HostPairingMode = "account_auto" | "manual_sas";
+
+export interface HostAccountIdentityDescriptor {
+  readonly deviceGeneration: number;
+  readonly identityPubEd25519: string;
+  readonly identityPubMlDsa65: string;
+  readonly hybridFingerprintSha384: string;
+  readonly identityKeyId: string;
+  readonly attestation: Readonly<Record<string, unknown>>;
+  readonly pairingMode: HostPairingMode;
+  readonly publishedAt: string | null;
+}
+
 export interface HostDevicePqV2Descriptor {
   readonly v: 2;
   readonly suite: "ed25519+ml-dsa-65";
@@ -616,6 +629,8 @@ export interface HostDeviceDescriptor {
   readonly capabilities?: Readonly<Record<string, unknown>>;
   readonly pqProtocolFloor?: 1 | 2;
   readonly pqV2?: HostDevicePqV2Descriptor | null;
+  /** Host-signed hybrid identity published into `swarm.host_account_identities`. */
+  readonly accountIdentity?: HostAccountIdentityDescriptor | null;
 }
 
 export interface AgentThreadBindingDescriptor {
@@ -650,6 +665,8 @@ export interface PinnedHostIdentityPqV2 {
   readonly attestedExpiresAtMs: number;
 }
 
+export type PinnedHostTrustSource = "account" | "sas";
+
 export interface PinnedHostIdentity {
   readonly deviceId: string;
   readonly deviceGeneration: number;
@@ -657,6 +674,8 @@ export interface PinnedHostIdentity {
   readonly identityFingerprintSha256: string;
   readonly identitySasFingerprint: string;
   readonly pinnedAt: string;
+  /** How this host pin was established: explicit out-of-band SAS confirmation or verified directory publication. */
+  readonly trustSource?: PinnedHostTrustSource;
   /** Monotonic protocol floor: 1 = explicit legacy v1 pin, 2 = verified hybrid-PQ v2 pin. */
   readonly protocolFloor?: 1 | 2;
   /** Explicitly marks legacy v1 pins until owner-approved v2 pairing/reprovisioning upgrades them. */

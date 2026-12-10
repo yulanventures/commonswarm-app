@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import type {
   ComposerDraftStore,
   WorkspaceController,
@@ -6,9 +6,10 @@ import type {
 } from "../../../../packages/runtime/src/index.ts";
 
 import type { WebShellRuntime } from "../bootstrap.ts";
+import { formatOwnerDirectoryScopeKey } from "./host-directory-view.ts";
 
 export interface CompanyRuntime extends Pick<WebShellRuntime,
-  "accounts" | "connection" | "desktopAuth" | "signOutAccount" | "config" | "stockRelayPairing" | "stockPairing" | "sessionWebSocketFactory"> {
+  "accounts" | "connection" | "controlKeyStore" | "desktopAuth" | "signOutAccount" | "config" | "stockRelayPairing" | "stockPairing" | "sessionWebSocketFactory" | "listPendingControlKeyRevocations" | "retryPendingControlKeyRevocations"> {
   readonly controller: WorkspaceController;
   readonly drafts: ComposerDraftStore;
 }
@@ -33,6 +34,29 @@ export function useCompanyWorkspace() {
   const workspace = useContext(WorkspaceContext);
   if (!workspace) throw new Error("Company surface requires an active workspace.");
   return workspace;
+}
+
+export function useCompanyContextScopeKey(): string {
+  const { runtime, state } = useCompanyWorkspace();
+  const loginId = state.activeAccount?.loginId ?? null;
+  const workspaceId = state.activeWorkspaceId ?? null;
+  const subscribeAccounts = useCallback(
+    (notify: () => void) => runtime.accounts.onChange?.(notify) ?? (() => {}),
+    [runtime],
+  );
+  const readViewGeneration = useCallback(() => {
+    const pinned = runtime.accounts.pinContext?.();
+    if (pinned) {
+      if (pinned.loginId !== loginId || pinned.workspaceId !== workspaceId) return null;
+      return pinned.viewGeneration;
+    }
+    if (typeof runtime.accounts.getViewGeneration === "function") {
+      return runtime.accounts.getViewGeneration();
+    }
+    return loginId && workspaceId ? 0 : null;
+  }, [runtime, loginId, workspaceId]);
+  const viewGeneration = useSyncExternalStore(subscribeAccounts, readViewGeneration, readViewGeneration);
+  return formatOwnerDirectoryScopeKey(loginId, workspaceId, viewGeneration);
 }
 
 export function useFileActions() {

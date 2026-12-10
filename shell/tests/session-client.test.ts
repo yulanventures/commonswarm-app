@@ -1593,6 +1593,171 @@ test("IndexedDbControlKeyStore persists non-extractable CryptoKey handles, pinne
   await idbStore.close();
 });
 
+test("IndexedDbControlKeyStore PR 3: createIfAbsent atomicity, account_pinned_hosts isolation, and clearControlKeyState D5 retention", async () => {
+  const storesData = new Map<string, Map<string, unknown>>();
+  const fakeDb = {
+    objectStoreNames: { contains: (name: string) => storesData.has(name) },
+    createObjectStore: (name: string) => {
+      if (!storesData.has(name)) storesData.set(name, new Map());
+      return {} as IDBObjectStore;
+    },
+    transaction: (_names: string | string[], _mode?: IDBTransactionMode) => {
+      let pending = 0;
+      let commitScheduled = false;
+      const tx: Record<string, unknown> = { oncomplete: null, onerror: null, onabort: null };
+      const maybeCommit = () => {
+        if (pending === 0 && !commitScheduled) {
+          commitScheduled = true;
+          queueMicrotask(() => {
+            if (pending === 0 && typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+            else commitScheduled = false;
+          });
+        }
+      };
+      const enqueueRequest = <T,>(getResult: () => T): IDBRequest<T> => {
+        pending += 1;
+        const req: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          try {
+            req.result = getResult();
+            if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+          } catch (err) {
+            req.error = err;
+            if (typeof req.onerror === "function") (req.onerror as () => void)();
+          } finally {
+            pending -= 1;
+            maybeCommit();
+          }
+        });
+        return req as unknown as IDBRequest<T>;
+      };
+      tx.objectStore = (name: string) => {
+        const map = storesData.get(name)!;
+        return {
+          get: (key: string) => enqueueRequest(() => map.get(key)),
+          put: (value: unknown, key: string) => enqueueRequest(() => { map.set(key, value); return key; }),
+          delete: (key: string) => enqueueRequest(() => { map.delete(key); return undefined; }),
+          getAllKeys: () => enqueueRequest(() => [...map.keys()]),
+          getAll: () => enqueueRequest(() => [...map.values()]),
+        };
+      };
+      return tx as unknown as IDBTransaction;
+    },
+    close: () => {},
+  } as unknown as IDBDatabase;
+
+  const fakeIndexedDb = {
+    open: () => {
+      const req: Record<string, unknown> = {
+        result: fakeDb,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        if (typeof req.onupgradeneeded === "function") (req.onupgradeneeded as () => void)();
+        if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+      });
+      return req as unknown as IDBOpenDBRequest;
+    },
+  } as unknown as IDBFactory;
+
+  const idbStore = new IndexedDbControlKeyStore({ indexedDB: fakeIndexedDb });
+  const scopeA = { origin: API_URL, userId: USER_OWNER };
+  const scopeAUpper = { origin: API_URL, userId: USER_OWNER.toUpperCase() };
+  const scopeB = { origin: API_URL, userId: "10000000-0000-4000-8000-000000000099" };
+
+  const key1 = await generateOwnerControlKeyPair("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1");
+  const key2 = await generateOwnerControlKeyPair("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2");
+
+  // 1. createIfAbsent inserts once and preserves winner on subsequent call (including uppercase userId).
+  const first = await idbStore.createIfAbsent(scopeA, {
+    metadata: key1.metadata,
+    privateKey: key1.privateKey,
+    publicKey: key1.publicKey,
+  });
+  assert.equal(first.created, true);
+  assert.equal(first.record.metadata.keyId, key1.metadata.keyId);
+
+  const second = await idbStore.createIfAbsent(scopeAUpper, {
+    metadata: key2.metadata,
+    privateKey: key2.privateKey,
+    publicKey: key2.publicKey,
+  });
+  assert.equal(second.created, false);
+  assert.equal(second.record.metadata.keyId, key1.metadata.keyId);
+
+  // 2. Account pins live in account_pinned_hosts, isolated from pinned_hosts and protocol_floors.
+  const autoHostId = "99999999-9999-4999-8999-999999999991";
+  await idbStore.putPinnedHost(scopeA, {
+    deviceId: DEVICE_ID,
+    deviceGeneration: 1,
+    identityPubEd25519: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    identityFingerprintSha256: "0".repeat(64),
+    identitySasFingerprint: "0000:0000:0000:0000:0000:0000:0000:0000",
+    pinnedAt: new Date().toISOString(),
+    trustSource: "sas",
+    protocolFloor: 2,
+    pqV2: {
+      v: 2,
+      suite: "ed25519+ml-dsa-65",
+      identityKeyId: "sas-id-1",
+      identityClassicalPk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      identityMlDsa65Pk: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+      kemKeyId: "sas-kem-1",
+      xwingPk: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+      hybridFingerprintSha384: "0".repeat(96),
+      hybridSasFingerprint: "0000:0000:0000:0000:0000:0000:0000:0000",
+      controlKeyEpoch: 1,
+      attestedExpiresAtMs: Date.now() + 60_000,
+    },
+  });
+  await idbStore.putAccountPinnedHost(scopeA, {
+    deviceId: autoHostId,
+    deviceGeneration: 2,
+    identityPubEd25519: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    identityFingerprintSha256: "1".repeat(64),
+    identitySasFingerprint: "1111:1111:1111:1111:1111:1111:1111:1111",
+    pinnedAt: new Date().toISOString(),
+    trustSource: "account",
+    protocolFloor: 2,
+    pqV2: {
+      v: 2,
+      suite: "ed25519+ml-dsa-65",
+      identityKeyId: "id-1",
+      identityClassicalPk: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      identityMlDsa65Pk: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+      kemKeyId: "kem-1",
+      xwingPk: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+      hybridFingerprintSha384: "2".repeat(96),
+      hybridSasFingerprint: "2222:2222:2222:2222:2222:2222:2222:2222",
+      controlKeyEpoch: 1,
+      attestedExpiresAtMs: Date.now() + 60_000,
+    },
+  });
+  assert.equal(await idbStore.getPinnedHost(scopeA, autoHostId), null, "account pin must not pollute pinned_hosts");
+  assert.equal(await idbStore.getHostProtocolFloor(scopeA, autoHostId), 1, "account pin must not raise legacy secret-reply floor");
+  assert.equal(await idbStore.getHostProtocolFloor(scopeA, DEVICE_ID), 2);
+  assert.equal(await idbStore.nextClientSeq(scopeA, DEVICE_ID, key1.metadata.keyId), 1);
+
+  // 3. Per-owner isolation: Owner B sees none of Owner A's keys, pins, or floors.
+  assert.equal(await idbStore.getControlKey(scopeB), null);
+  assert.equal(await idbStore.getPinnedHost(scopeB, DEVICE_ID), null);
+  assert.equal(await idbStore.getAccountPinnedHost(scopeB, autoHostId), null);
+  assert.equal(await idbStore.getHostProtocolFloor(scopeB, DEVICE_ID), 1);
+
+  // 4. clearControlKeyState (security review D5): wipes private keys + client_seqs, retains public pins & floors!
+  await idbStore.clearControlKeyState(scopeA);
+  assert.equal(await idbStore.getControlKey(scopeA), null);
+  assert.equal(await idbStore.getLastClientSeq(scopeA, DEVICE_ID, key1.metadata.keyId), 0);
+  assert.equal((await idbStore.getPinnedHost(scopeA, DEVICE_ID))?.trustSource, "sas");
+  assert.equal((await idbStore.getAccountPinnedHost(scopeA, autoHostId))?.trustSource, "account");
+  assert.equal(await idbStore.getHostProtocolFloor(scopeA, DEVICE_ID), 2);
+
+  await idbStore.close();
+});
+
 /* ---------------- 7. Stage 2 AgentStatusBeacon & agentStatusIndicator Upgrade ---------------- */
 
 test("Stage 2 WorkspaceStatusBeaconStore + agentStatusIndicator: live 5-state upgrade, extra-key rejection, removed-seat preservation, and >60s fallback to Stage 1", async () => {

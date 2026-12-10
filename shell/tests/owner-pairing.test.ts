@@ -11,6 +11,8 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   generateHostDeviceIdentity,
+  generateHostDeviceIdentityPqV2,
+  signHostDeviceAttestationV2,
   unsealSecretBox,
   verifyOwnerCommandSignature,
 } from "../../src/host/broker/crypto.ts";
@@ -23,6 +25,7 @@ import type {
   SubscriptionHandle,
 } from "../packages/contracts/src/index.ts";
 import {
+  IndexedDbControlKeyStore,
   MemoryControlKeyStore,
   SessionClientError,
   computeKeyFingerprints,
@@ -33,24 +36,32 @@ import {
   formatHardenedHostPairCommand,
   formatHostPairCommand,
   normalizeSasFingerprint,
+  parseHostDeviceRow,
+  parseOwnerControlKeyRow,
   pinHostDeviceIdentity,
+  pinHostDeviceIdentityV2,
+  pinHostIdentityFromDirectory,
   registerClientControlKey,
   resolveControlKeyScope,
   revokeClientControlKey,
   sasFingerprintsEqual,
   sealSecretBoxForHost,
+  sealSecretBoxWithDowngradeGuard,
   signOwnerCommandEnvelope,
   unpinHostDeviceIdentity,
   type HostDeviceDescriptor,
 } from "../packages/session-client/src/index.ts";
 import {
   MobileHost,
+  MobileSecureCredentialStore,
+  SecureStoreControlKeyStore,
   createExpoSecureStorePort,
   createNativeControlKeyHandleProvider,
   getNativeKeyHandleRef,
   type CommonSwarmControlKeyNativeModule,
   type ExpoSecureStoreModuleLike,
 } from "../apps/mobile/src/index.ts";
+import { FencedControlKeyStore } from "../apps/web/src/agent-dm/fenced-control-key-store.ts";
 
 const SHELL_ROOT = resolve(import.meta.dirname, "..");
 const API_URL = "https://api.commonswarm.example";
@@ -775,4 +786,693 @@ test("Static security hygiene: owner-pairing and MobileHostPairingPanel stay zer
     "MobileHostPairingPanel must never fall back when pinSasInput is blank",
   );
   assert.equal(createHash("sha256").update("ok").digest("hex").length, 64);
+});
+
+test("PR 3 directory auto-pinning enforces full cryptographic verification, TOFU state transitions, SAS pin preservation, and agent-DM/secret-reply floor-2 isolation", async () => {
+  const controlKeyStore = new MemoryControlKeyStore();
+  const pinned = createMutablePinned({ userId: OWNER_ID, workspaceId: WS_ID }).pinned;
+  const scope = resolveControlKeyScope(API_URL, OWNER_ID);
+
+  const hostId = generateHostDeviceIdentity({ deviceGeneration: 2 });
+  const hostPq = await generateHostDeviceIdentityPqV2(hostId);
+  // Deliberately sign with an expired timestamp (10 minutes ago) to prove directory pinning
+  // verifies identity binding without enforcing attestation expiry (Plan Section 4.2).
+  const signedAtt = await signHostDeviceAttestationV2({
+    identity: hostId,
+    pqV2: hostPq,
+    ownerUserId: OWNER_ID,
+    controlKeyEpoch: 1,
+    issuedAtMs: NOW_MS - 1_200_000,
+    expiresAtMs: NOW_MS - 600_000,
+  });
+
+  const makePublishedRow = (overrides: Record<string, unknown> = {}) => ({
+    device_id: hostId.deviceId,
+    owner_user_id: OWNER_ID,
+    label: "Studio Mac",
+    device_generation: hostId.deviceGeneration,
+    identity_pubkey_ed25519: hostId.identityPubEd25519,
+    secret_box_pubkey_x25519: hostId.secretBoxPubX25519,
+    secret_box_pubkey_sig: hostId.secretBoxPubSig,
+    control_key_epoch: 1,
+    last_seen_at: new Date(NOW_MS).toISOString(),
+    created_at: new Date(NOW_MS).toISOString(),
+    revoked_at: null,
+    account_identity: {
+      device_generation: hostId.deviceGeneration,
+      identity_pubkey_ed25519: hostId.identityPubEd25519,
+      identity_pubkey_ml_dsa_65: hostPq.identityPubMlDsa65,
+      hybrid_fingerprint_sha384: signedAtt.fingerprintSha384,
+      identity_key_id: hostPq.identityKeyId,
+      attestation: signedAtt.carrier,
+      pairing_mode: "account_auto",
+      published_at: new Date(NOW_MS).toISOString(),
+    },
+    ...overrides,
+  });
+
+  // 1. parseHostDeviceRow parses valid account_identity cleanly.
+  const parsedHost = parseHostDeviceRow(makePublishedRow());
+  assert.ok(parsedHost?.accountIdentity);
+  assert.equal(parsedHost.accountIdentity.pairingMode, "account_auto");
+  assert.equal(parsedHost.accountIdentity.hybridFingerprintSha384, signedAtt.fingerprintSha384);
+  assert.equal(parsedHost.pqV2, undefined, "swarm.devices PQ columns remain untouched");
+
+  // 2. Negative: mismatched hybrid fingerprint is refused with zero pin written.
+  const forgedFpHost: HostDeviceDescriptor = {
+    ...parsedHost,
+    accountIdentity: {
+      ...parsedHost.accountIdentity,
+      hybridFingerprintSha384: "a".repeat(96),
+    },
+  };
+  const badFpRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: forgedFpHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(badFpRes.kind, "refused");
+  assert.equal(badFpRes.reason, "hybrid_fingerprint_mismatch");
+  assert.equal(await controlKeyStore.getAccountPinnedHost(scope, hostId.deviceId), null);
+
+  // 3. Negative: tampered attestation signature is refused with zero pin written.
+  const tamperedAtt = structuredClone(signedAtt.carrier) as Record<string, unknown>;
+  const sigObj = tamperedAtt.signature as Record<string, string>;
+  sigObj.classical_sig = sigObj.classical_sig.slice(0, -2) + (sigObj.classical_sig.endsWith("AA") ? "BB" : "AA");
+  const badAttHost: HostDeviceDescriptor = {
+    ...parsedHost,
+    accountIdentity: {
+      ...parsedHost.accountIdentity,
+      attestation: tamperedAtt,
+    },
+  };
+  const badAttRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: badAttHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(badAttRes.kind, "refused");
+  assert.equal(await controlKeyStore.getAccountPinnedHost(scope, hostId.deviceId), null);
+
+  // 4. Negative: foreign owner or revoked device is refused.
+  const foreignRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: { ...parsedHost, ownerUserId: "99999999-9999-4999-8999-999999999999" },
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(foreignRes.kind, "refused");
+  assert.equal(foreignRes.reason, "owner_mismatch");
+
+  // 5. Positive: valid published identity pins with trustSource="account" even with expired attestation timestamp.
+  const pinRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: parsedHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(pinRes.kind, "pinned");
+  assert.equal(pinRes.changed, true);
+  assert.equal(pinRes.identity.trustSource, "account");
+  assert.equal(pinRes.identity.protocolFloor, 2);
+  assert.equal(pinRes.identity.deviceGeneration, 2);
+  assert.equal(await controlKeyStore.getPinnedHost(scope, hostId.deviceId), null, "account pin stays isolated from legacy pinned_hosts");
+
+  // 6. Same generation + same keys -> idempotent proceed (changed: false).
+  const repeatRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: parsedHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(repeatRes.kind, "pinned");
+  assert.equal(repeatRes.changed, false);
+
+  // 7. Requirement #5 Witness (Agent-DM & Secret-Reply Floor-2 Compatibility):
+  //    Because swarm.devices omits pq_v2 KEM columns and account pins stay in account_pinned_hosts,
+  //    a legacy v1 SAS pin + v1 secret reply continues working cleanly against the same account-pinned host!
+  const hostClassicalFp = await computeKeyFingerprints(decodeBase64Url(hostId.identityPubEd25519)!);
+  const v1SasPin = await pinHostDeviceIdentity({
+    apiUrl: API_URL,
+    pinned,
+    device: parsedHost,
+    controlKeyStore,
+    expectedSasFingerprint: hostClassicalFp.sasFingerprint,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(v1SasPin.trustSource, "sas");
+  assert.equal(await controlKeyStore.getHostProtocolFloor(scope, hostId.deviceId), 1);
+  const sealedV1 = await sealSecretBoxWithDowngradeGuard({
+    pinnedHost: v1SasPin,
+    persistedFloor: await controlKeyStore.getHostProtocolFloor(scope, hostId.deviceId),
+    ownerUserId: OWNER_ID,
+    workspaceId: WS_ID,
+    device: parsedHost,
+    controlKeyEpoch: 1,
+    bindingId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    bindingEpoch: 1,
+    threadId: "thr-1",
+    requestId: "req-v1-compat",
+    senderKeyId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    values: { API_TOKEN: "secret-v1-value" },
+    nowMs: NOW_MS,
+  });
+  assert.equal("eph_pub" in sealedV1, true, "v1 secret reply must succeed without being forced into missing-KEM v2 failure");
+  const unsealedV1 = unsealSecretBox({
+    brokerX25519PrivJwk: hostId.secretBoxPrivX25519Jwk,
+    sealedBox: sealedV1 as Parameters<typeof unsealSecretBox>[0]["sealedBox"],
+    deviceId: hostId.deviceId,
+    deviceGeneration: hostId.deviceGeneration,
+    bindingId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    bindingEpoch: 1,
+    requestId: "req-v1-compat",
+    keyId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  });
+  assert.deepEqual(unsealedV1.values, { API_TOKEN: "secret-v1-value" });
+  // Remove v1 pin to continue pure account-pin transition checks below.
+  await controlKeyStore.deletePinnedHost(scope, hostId.deviceId);
+
+  // 8. Negative: lower generation is refused and keeps existing pin.
+  const lowerGenId = { ...hostId, deviceGeneration: 1 };
+  const lowerAtt = await signHostDeviceAttestationV2({
+    identity: lowerGenId,
+    pqV2: hostPq,
+    ownerUserId: OWNER_ID,
+    controlKeyEpoch: 1,
+    issuedAtMs: NOW_MS,
+    expiresAtMs: NOW_MS + 60_000,
+  });
+  const lowerHost = parseHostDeviceRow(
+    makePublishedRow({
+      device_generation: 1,
+      account_identity: {
+        device_generation: 1,
+        identity_pubkey_ed25519: hostId.identityPubEd25519,
+        identity_pubkey_ml_dsa_65: hostPq.identityPubMlDsa65,
+        hybrid_fingerprint_sha384: lowerAtt.fingerprintSha384,
+        identity_key_id: hostPq.identityKeyId,
+        attestation: lowerAtt.carrier,
+        pairing_mode: "account_auto",
+        published_at: new Date(NOW_MS).toISOString(),
+      },
+    }),
+  )!;
+  const lowerRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: lowerHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(lowerRes.kind, "refused");
+  assert.equal(lowerRes.reason, "lower_device_generation");
+  assert.equal((await controlKeyStore.getAccountPinnedHost(scope, hostId.deviceId))?.deviceGeneration, 2);
+
+  // 9. Negative: same generation + different keys -> identity_changed, old pin kept.
+  const altSameGenId = generateHostDeviceIdentity({ deviceId: hostId.deviceId, deviceGeneration: 2 });
+  const altSameGenPq = await generateHostDeviceIdentityPqV2(altSameGenId);
+  const altSameGenAtt = await signHostDeviceAttestationV2({
+    identity: altSameGenId,
+    pqV2: altSameGenPq,
+    ownerUserId: OWNER_ID,
+    controlKeyEpoch: 1,
+    issuedAtMs: NOW_MS,
+    expiresAtMs: NOW_MS + 60_000,
+  });
+  const altSameGenHost = parseHostDeviceRow(
+    makePublishedRow({
+      identity_pubkey_ed25519: altSameGenId.identityPubEd25519,
+      secret_box_pubkey_x25519: altSameGenId.secretBoxPubX25519,
+      secret_box_pubkey_sig: altSameGenId.secretBoxPubSig,
+      account_identity: {
+        device_generation: 2,
+        identity_pubkey_ed25519: altSameGenId.identityPubEd25519,
+        identity_pubkey_ml_dsa_65: altSameGenPq.identityPubMlDsa65,
+        hybrid_fingerprint_sha384: altSameGenAtt.fingerprintSha384,
+        identity_key_id: altSameGenPq.identityKeyId,
+        attestation: altSameGenAtt.carrier,
+        pairing_mode: "account_auto",
+        published_at: new Date(NOW_MS).toISOString(),
+      },
+    }),
+  )!;
+  const sameGenSwapRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: altSameGenHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(sameGenSwapRes.kind, "identity_changed");
+  assert.equal(
+    (await controlKeyStore.getAccountPinnedHost(scope, hostId.deviceId))?.pqV2?.hybridFingerprintSha384,
+    signedAtt.fingerprintSha384,
+    "old account pin must remain untouched after same-generation key change",
+  );
+
+  // 10. Positive: higher generation + SAME keys -> advances generation cleanly.
+  const higherSameKeysId = { ...hostId, deviceGeneration: 3 };
+  const higherSameKeysAtt = await signHostDeviceAttestationV2({
+    identity: higherSameKeysId,
+    pqV2: hostPq,
+    ownerUserId: OWNER_ID,
+    controlKeyEpoch: 1,
+    issuedAtMs: NOW_MS,
+    expiresAtMs: NOW_MS + 60_000,
+  });
+  const higherSameKeysHost = parseHostDeviceRow(
+    makePublishedRow({
+      device_generation: 3,
+      account_identity: {
+        device_generation: 3,
+        identity_pubkey_ed25519: hostId.identityPubEd25519,
+        identity_pubkey_ml_dsa_65: hostPq.identityPubMlDsa65,
+        hybrid_fingerprint_sha384: higherSameKeysAtt.fingerprintSha384,
+        identity_key_id: hostPq.identityKeyId,
+        attestation: higherSameKeysAtt.carrier,
+        pairing_mode: "account_auto",
+        published_at: new Date(NOW_MS).toISOString(),
+      },
+    }),
+  )!;
+  const advanceRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: higherSameKeysHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(advanceRes.kind, "pinned");
+  assert.equal(advanceRes.changed, true);
+  assert.equal(advanceRes.identity.deviceGeneration, 3);
+  assert.equal(advanceRes.identity.trustSource, "account");
+
+  // 11. Negative: higher generation + DIFFERENT keys -> identity_changed until explicit SAS confirmation.
+  const rotatedId = generateHostDeviceIdentity({ deviceId: hostId.deviceId, deviceGeneration: 4 });
+  const rotatedPq = await generateHostDeviceIdentityPqV2(rotatedId);
+  const rotatedAtt = await signHostDeviceAttestationV2({
+    identity: rotatedId,
+    pqV2: rotatedPq,
+    ownerUserId: OWNER_ID,
+    controlKeyEpoch: 1,
+    issuedAtMs: NOW_MS,
+    expiresAtMs: NOW_MS + 60_000,
+  });
+  const rotatedHost = parseHostDeviceRow(
+    makePublishedRow({
+      device_generation: 4,
+      identity_pubkey_ed25519: rotatedId.identityPubEd25519,
+      secret_box_pubkey_x25519: rotatedId.secretBoxPubX25519,
+      secret_box_pubkey_sig: rotatedId.secretBoxPubSig,
+      account_identity: {
+        device_generation: 4,
+        identity_pubkey_ed25519: rotatedId.identityPubEd25519,
+        identity_pubkey_ml_dsa_65: rotatedPq.identityPubMlDsa65,
+        hybrid_fingerprint_sha384: rotatedAtt.fingerprintSha384,
+        identity_key_id: rotatedPq.identityKeyId,
+        attestation: rotatedAtt.carrier,
+        pairing_mode: "account_auto",
+        published_at: new Date(NOW_MS).toISOString(),
+      },
+    }),
+  )!;
+  const higherSwapRes = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: rotatedHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(higherSwapRes.kind, "identity_changed");
+  assert.equal((await controlKeyStore.getAccountPinnedHost(scope, hostId.deviceId))?.deviceGeneration, 3);
+
+  // Explicit owner SAS pin resolves identity_changed, stores trustSource="sas", and clears stale account pin.
+  const explicitSas = await pinHostDeviceIdentityV2({
+    apiUrl: API_URL,
+    pinned,
+    controlKeyStore,
+    expectedHost: rotatedHost,
+    attestationCarrier: rotatedAtt.carrier,
+    expectedHybridSasFingerprint: rotatedAtt.sasFingerprint,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(explicitSas.trustSource, "sas");
+  assert.equal(explicitSas.deviceGeneration, 4);
+  assert.equal(await controlKeyStore.getAccountPinnedHost(scope, hostId.deviceId), null);
+
+  // 12. SAS pin is NEVER overwritten by an account pin (matching proceeds with SAS pin; mismatch refuses).
+  const afterSasMatch = await pinHostIdentityFromDirectory({
+    apiUrl: API_URL,
+    pinned,
+    device: rotatedHost,
+    controlKeyStore,
+    nowMs: () => NOW_MS,
+  });
+  assert.equal(afterSasMatch.kind, "pinned");
+  assert.equal(afterSasMatch.changed, false);
+  assert.equal(afterSasMatch.identity.trustSource, "sas");
+  assert.equal((await controlKeyStore.getPinnedHost(scope, hostId.deviceId))?.trustSource, "sas");
+
+  // 13. parseOwnerControlKeyRow parses account_trusted_at ONLY for hybrid floor-2 keys.
+  const p256Pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spkiDer = p256Pair.publicKey.export({ format: "der", type: "spki" });
+  const raw65 = new Uint8Array(spkiDer.subarray(spkiDer.length - 65));
+  const raw65B64u = encodeBase64Url(raw65);
+  const classicalFp = await computeKeyFingerprints(raw65);
+  const classicalRow = await parseOwnerControlKeyRow({
+    key_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    user_id: OWNER_ID,
+    label: "Old CLI",
+    client_kind: "cli",
+    public_key_p256: raw65B64u,
+    fingerprint_sha256: classicalFp.fingerprintSha256,
+    account_trusted_at: new Date(NOW_MS).toISOString(),
+    created_at: new Date(NOW_MS).toISOString(),
+    revoked_at: null,
+  });
+  assert.ok(classicalRow);
+  assert.equal(classicalRow.accountTrustedAt, null, "classical-only key must never be treated as account-trusted");
+});
+
+test("PR 3 security review HOLD #1 & #2: atomic TOFU commit races, highest retained gen across SAS+account slots, and full KEM tuple (kemKeyId + xwingPk) checks", async () => {
+  const pinned = createMutablePinned({ userId: OWNER_ID, workspaceId: WS_ID }).pinned;
+  const scope = resolveControlKeyScope(API_URL, OWNER_ID);
+
+  const makePublishedHost = async (params: {
+    readonly identity: ReturnType<typeof generateHostDeviceIdentity>;
+    readonly pqV2: Awaited<ReturnType<typeof generateHostDeviceIdentityPqV2>>;
+  }) => {
+    const att = await signHostDeviceAttestationV2({
+      identity: params.identity,
+      pqV2: params.pqV2,
+      ownerUserId: OWNER_ID,
+      controlKeyEpoch: 1,
+      issuedAtMs: NOW_MS,
+      expiresAtMs: NOW_MS + 60_000,
+    });
+    const host = parseHostDeviceRow({
+      device_id: params.identity.deviceId,
+      owner_user_id: OWNER_ID,
+      label: "Studio Mac",
+      device_generation: params.identity.deviceGeneration,
+      identity_pubkey_ed25519: params.identity.identityPubEd25519,
+      secret_box_pubkey_x25519: params.identity.secretBoxPubX25519,
+      secret_box_pubkey_sig: params.identity.secretBoxPubSig,
+      control_key_epoch: 1,
+      last_seen_at: new Date(NOW_MS).toISOString(),
+      created_at: new Date(NOW_MS).toISOString(),
+      revoked_at: null,
+      account_identity: {
+        device_generation: params.identity.deviceGeneration,
+        identity_pubkey_ed25519: params.identity.identityPubEd25519,
+        identity_pubkey_ml_dsa_65: params.pqV2.identityPubMlDsa65,
+        hybrid_fingerprint_sha384: att.fingerprintSha384,
+        identity_key_id: params.pqV2.identityKeyId,
+        attestation: att.carrier,
+        pairing_mode: "account_auto",
+        published_at: new Date(NOW_MS).toISOString(),
+      },
+    })!;
+    return { host, att };
+  };
+
+  const createFakeIndexedDbStore = () => {
+    const storesData = new Map<string, Map<string, unknown>>();
+    const fakeDb = {
+      objectStoreNames: { contains: (name: string) => storesData.has(name) },
+      createObjectStore: (name: string) => {
+        if (!storesData.has(name)) storesData.set(name, new Map());
+        return {} as IDBObjectStore;
+      },
+      transaction: (_names: string | string[], _mode?: IDBTransactionMode) => {
+        let pending = 0;
+        let commitScheduled = false;
+        let aborted = false;
+        const tx: Record<string, unknown> = { oncomplete: null, onerror: null, onabort: null, error: null };
+        tx.abort = () => {
+          aborted = true;
+          queueMicrotask(() => {
+            if (typeof tx.onabort === "function") (tx.onabort as () => void)();
+          });
+        };
+        const maybeCommit = () => {
+          if (pending === 0 && !commitScheduled && !aborted) {
+            commitScheduled = true;
+            queueMicrotask(() => {
+              if (pending === 0 && !aborted && typeof tx.oncomplete === "function") {
+                (tx.oncomplete as () => void)();
+              } else {
+                commitScheduled = false;
+              }
+            });
+          }
+        };
+        const enqueueRequest = <T,>(getResult: () => T): IDBRequest<T> => {
+          pending += 1;
+          const req: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
+          queueMicrotask(() => {
+            if (aborted) return;
+            try {
+              req.result = getResult();
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+            } catch (err) {
+              req.error = err;
+              if (typeof req.onerror === "function") (req.onerror as () => void)();
+            } finally {
+              pending -= 1;
+              maybeCommit();
+            }
+          });
+          return req as unknown as IDBRequest<T>;
+        };
+        tx.objectStore = (name: string) => {
+          const map = storesData.get(name)!;
+          return {
+            get: (key: string) => enqueueRequest(() => map.get(key)),
+            put: (value: unknown, key: string) => enqueueRequest(() => { map.set(key, value); return key; }),
+            delete: (key: string) => enqueueRequest(() => { map.delete(key); return undefined; }),
+            getAllKeys: () => enqueueRequest(() => [...map.keys()]),
+            getAll: () => enqueueRequest(() => [...map.values()]),
+          };
+        };
+        return tx as unknown as IDBTransaction;
+      },
+      close: () => {},
+    } as unknown as IDBDatabase;
+    const fakeIndexedDb = {
+      open: () => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          error: null,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+        };
+        queueMicrotask(() => {
+          if (typeof req.onupgradeneeded === "function") (req.onupgradeneeded as () => void)();
+          if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+        });
+        return req as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+    return new IndexedDbControlKeyStore({ indexedDB: fakeIndexedDb });
+  };
+
+  const createMobileSecureStore = async () => {
+    const kv = new Map<string, string>();
+    const expoMod: ExpoSecureStoreModuleLike = {
+      AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 2,
+      isAvailableAsync: async () => true,
+      getItem: (key) => kv.get(key) ?? null,
+      setItem: (key, value) => { kv.set(key, value); },
+      deleteItemAsync: async (key) => { kv.delete(key); },
+    };
+    const credentials = new MobileSecureCredentialStore(createExpoSecureStorePort(expoMod));
+    await credentials.verifyAvailability();
+    return new SecureStoreControlKeyStore({ credentials });
+  };
+
+  // 1. Concurrent first observations of TWO different host keys at the same generation across ALL stores:
+  //    exactly ONE wins, the other returns identity_changed, and the winner's pin is NEVER overwritten.
+  for (const [label, store] of [
+    ["MemoryControlKeyStore", new MemoryControlKeyStore()],
+    ["IndexedDbControlKeyStore", createFakeIndexedDbStore()],
+    ["FencedControlKeyStore", new FencedControlKeyStore({ inner: createFakeIndexedDbStore() })],
+    ["SecureStoreControlKeyStore", await createMobileSecureStore()],
+  ] as const) {
+    const idA = generateHostDeviceIdentity({ deviceGeneration: 1 });
+    const pqA = await generateHostDeviceIdentityPqV2(idA);
+    const idB = { ...generateHostDeviceIdentity({ deviceGeneration: 1 }), deviceId: idA.deviceId };
+    const pqB = await generateHostDeviceIdentityPqV2(idB);
+    const { host: hostA } = await makePublishedHost({ identity: idA, pqV2: pqA });
+    const { host: hostB } = await makePublishedHost({ identity: idB, pqV2: pqB });
+
+    const [resA, resB] = await Promise.all([
+      pinHostIdentityFromDirectory({ apiUrl: API_URL, pinned, device: hostA, controlKeyStore: store, nowMs: () => NOW_MS }),
+      pinHostIdentityFromDirectory({ apiUrl: API_URL, pinned, device: hostB, controlKeyStore: store, nowMs: () => NOW_MS }),
+    ]);
+    const outcomes = [resA, resB];
+    const winners = outcomes.filter((r) => r.kind === "pinned");
+    const conflicts = outcomes.filter((r) => r.kind === "identity_changed");
+    assert.equal(winners.length, 1, `${label}: exactly one concurrent first observation must win`);
+    assert.equal(conflicts.length, 1, `${label}: losing concurrent observation must fail with identity_changed`);
+    const winner = winners[0]!;
+    const conflict = conflicts[0]!;
+    assert.equal(winner.kind, "pinned");
+    assert.equal(conflict.kind, "identity_changed");
+    const storedPin = await store.getAccountPinnedHost!(scope, idA.deviceId);
+    assert.ok(storedPin, `${label}: winning pin must be persisted`);
+    assert.equal(
+      storedPin.identityPubEd25519,
+      winner.identity.identityPubEd25519,
+      `${label}: losing concurrent observation must NEVER overwrite winner pin`,
+    );
+    assert.equal(
+      conflict.existingPin.identityPubEd25519,
+      winner.identity.identityPubEd25519,
+      `${label}: conflict must report the winning pin`,
+    );
+  }
+
+  // 2. SAS pin at gen 1 + same-key account pin at gen 2 -> directory observation at gen 1 MUST be refused!
+  {
+    const idbStore = createFakeIndexedDbStore();
+    const idGen1 = generateHostDeviceIdentity({ deviceGeneration: 1 });
+    const pqSame = await generateHostDeviceIdentityPqV2(idGen1);
+    const { host: hostGen1, att: attGen1 } = await makePublishedHost({ identity: idGen1, pqV2: pqSame });
+
+    const sasGen1 = await pinHostDeviceIdentityV2({
+      apiUrl: API_URL,
+      pinned,
+      controlKeyStore: idbStore,
+      expectedHost: hostGen1,
+      attestationCarrier: attGen1.carrier,
+      expectedHybridSasFingerprint: attGen1.sasFingerprint,
+      nowMs: () => NOW_MS,
+    });
+    assert.equal(sasGen1.trustSource, "sas");
+    assert.equal(sasGen1.deviceGeneration, 1);
+
+    const idGen2 = { ...idGen1, deviceGeneration: 2 };
+    const { host: hostGen2 } = await makePublishedHost({ identity: idGen2, pqV2: pqSame });
+    const advanceRes = await pinHostIdentityFromDirectory({
+      apiUrl: API_URL,
+      pinned,
+      device: hostGen2,
+      controlKeyStore: idbStore,
+      nowMs: () => NOW_MS,
+    });
+    assert.equal(advanceRes.kind, "pinned");
+    assert.equal(advanceRes.changed, true);
+    assert.equal(advanceRes.identity.deviceGeneration, 2);
+
+    // Replaying gen 1 against SAS gen 1 + account gen 2 MUST be refused (highest retained gen is 2)!
+    const replayGen1 = await pinHostIdentityFromDirectory({
+      apiUrl: API_URL,
+      pinned,
+      device: hostGen1,
+      controlKeyStore: idbStore,
+      nowMs: () => NOW_MS,
+    });
+    assert.deepEqual(replayGen1, { kind: "refused", reason: "lower_device_generation" });
+    assert.equal((await idbStore.getPinnedHost(scope, idGen1.deviceId))?.deviceGeneration, 1, "SAS pin preserved");
+    assert.equal((await idbStore.getAccountPinnedHost(scope, idGen1.deviceId))?.deviceGeneration, 2, "account gen 2 pin preserved");
+    await idbStore.close();
+  }
+
+  // 3. Full pinned tuple check (security review HOLD #2): same signing keys + changed kemKeyId OR xwingPk
+  //    at BOTH same generation AND higher generation -> identity_changed, existing pin preserved!
+  {
+    const idbStore = createFakeIndexedDbStore();
+    const idGen2 = generateHostDeviceIdentity({ deviceGeneration: 2 });
+    const pqOrig = await generateHostDeviceIdentityPqV2(idGen2);
+    const { host: hostOrig } = await makePublishedHost({ identity: idGen2, pqV2: pqOrig });
+
+    const initial = await pinHostIdentityFromDirectory({
+      apiUrl: API_URL,
+      pinned,
+      device: hostOrig,
+      controlKeyStore: idbStore,
+      nowMs: () => NOW_MS,
+    });
+    assert.equal(initial.kind, "pinned");
+    assert.equal(initial.identity.pqV2?.kemKeyId, pqOrig.kemKeyId);
+    assert.equal(initial.identity.pqV2?.xwingPk, pqOrig.xwingPub);
+
+    // Fresh X-Wing keypair, keeping the EXACT SAME Ed25519 + ML-DSA-65 signing keys & identityKeyId!
+    const pqFreshKem = await generateHostDeviceIdentityPqV2(idGen2);
+    const pqChangedKemId = {
+      ...pqOrig,
+      kemKeyId: "99999999-9999-4999-8999-999999999998",
+    };
+    const pqChangedXwing = {
+      ...pqOrig,
+      xwingPub: pqFreshKem.xwingPub,
+      xwingPriv: pqFreshKem.xwingPriv,
+    };
+
+    // 3a. Same generation + changed kemKeyId -> identity_changed
+    const { host: sameGenKemIdHost } = await makePublishedHost({ identity: idGen2, pqV2: pqChangedKemId });
+    const sameGenKemIdRes = await pinHostIdentityFromDirectory({
+      apiUrl: API_URL,
+      pinned,
+      device: sameGenKemIdHost,
+      controlKeyStore: idbStore,
+      nowMs: () => NOW_MS,
+    });
+    assert.equal(sameGenKemIdRes.kind, "identity_changed");
+    assert.equal(sameGenKemIdRes.reason, "same_generation_key_changed");
+
+    // 3b. Same generation + changed xwingPk -> identity_changed
+    const { host: sameGenXwingHost } = await makePublishedHost({ identity: idGen2, pqV2: pqChangedXwing });
+    const sameGenXwingRes = await pinHostIdentityFromDirectory({
+      apiUrl: API_URL,
+      pinned,
+      device: sameGenXwingHost,
+      controlKeyStore: idbStore,
+      nowMs: () => NOW_MS,
+    });
+    assert.equal(sameGenXwingRes.kind, "identity_changed");
+    assert.equal(sameGenXwingRes.reason, "same_generation_key_changed");
+
+    // 3c. Higher generation + changed kemKeyId -> identity_changed (no silent KEM swap or gen advance!)
+    const idGen3 = { ...idGen2, deviceGeneration: 3 };
+    const { host: higherGenKemIdHost } = await makePublishedHost({ identity: idGen3, pqV2: pqChangedKemId });
+    const higherGenKemIdRes = await pinHostIdentityFromDirectory({
+      apiUrl: API_URL,
+      pinned,
+      device: higherGenKemIdHost,
+      controlKeyStore: idbStore,
+      nowMs: () => NOW_MS,
+    });
+    assert.equal(higherGenKemIdRes.kind, "identity_changed");
+    assert.equal(higherGenKemIdRes.reason, "higher_generation_key_changed");
+
+    // 3d. Higher generation + changed xwingPk -> identity_changed (no silent KEM swap or gen advance!)
+    const { host: higherGenXwingHost } = await makePublishedHost({ identity: idGen3, pqV2: pqChangedXwing });
+    const higherGenXwingRes = await pinHostIdentityFromDirectory({
+      apiUrl: API_URL,
+      pinned,
+      device: higherGenXwingHost,
+      controlKeyStore: idbStore,
+      nowMs: () => NOW_MS,
+    });
+    assert.equal(higherGenXwingRes.kind, "identity_changed");
+    assert.equal(higherGenXwingRes.reason, "higher_generation_key_changed");
+
+    // Verify existing pin was NEVER modified across all 4 KEM-swap attempts!
+    const preserved = await idbStore.getAccountPinnedHost(scope, idGen2.deviceId);
+    assert.ok(preserved);
+    assert.equal(preserved.deviceGeneration, 2);
+    assert.equal(preserved.pqV2?.kemKeyId, pqOrig.kemKeyId);
+    assert.equal(preserved.pqV2?.xwingPk, pqOrig.xwingPub);
+    await idbStore.close();
+  }
 });

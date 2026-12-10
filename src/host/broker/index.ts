@@ -5,6 +5,7 @@ export * from "./relay-e2ee-v2.js";
 export * from "./local-vault-v2.js";
 export * from "./local-vault-v2-fs.js";
 export * from "./policy.js";
+export * from "./control-key-authority.js";
 export * from "./delegated-lead.js";
 export * from "./replay-store.js";
 export * from "./broker.js";

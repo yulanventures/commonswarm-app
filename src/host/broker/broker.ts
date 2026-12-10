@@ -23,7 +23,31 @@ import { stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWri
 import { RemoteStockSession } from "./remote-stock-session.js";
 import { STOCK_ID, STOCK_TUNNEL_METHODS, sameStockBinding, type StockBinding, type StockTunnelMethod } from "./stock-scope.js";
 import type { StockEngineLease } from "./stock-engine-bridge.js";
-import { assertDesktopProviderEnrollment, authorizeDesktopProviderProject } from "./desktop-provider-access.js";
+import {
+  assertDesktopProviderEnrollment,
+  authorizeDesktopProviderProject,
+  type DesktopProviderKeyAdmission,
+} from "./desktop-provider-access.js";
+import {
+  CONTROL_KEY_REFUSALS_WORTH_A_REFRESH,
+  MAX_ACCOUNT_CONTROL_KEYS,
+  MAX_DENIED_CONTROL_KEYS,
+  acquireBrokerControlKeyAuthorityLeaseSync,
+  controlKeyFingerprintMatchesPin,
+  normalizeControlKeyId,
+  parseAccountControlKeyMaterial,
+  readAccountControlKeyCacheSync,
+  readDeniedControlKeysSync,
+  verifyAccountControlKeyMaterial,
+  writeAccountControlKeyCacheSync,
+  writeDeniedControlKeysSync,
+  type AccountControlKeyMaterial,
+  type BrokerControlKeyAuthorityLease,
+  type ControlKeyAuthority,
+  type ControlKeyTrustSource,
+  type DeniedControlKeyRecord,
+  type VerifiedAccountControlKey,
+} from "./control-key-authority.js";
 import { assertEmbeddedWorktreeDestination, readDesktopProjectFolder } from "./desktop-project-folders.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -82,8 +106,14 @@ import {
   type RelayVerifyJwks,
   type SealedSecretBox,
   type SignedDelegatedLeadCommandEnvelope,
+  type SignedHostAccountIdentityPublication,
+  type SignedHostControlKeysRequest,
   type SignedHostTicketRequest,
   type SignedOwnerCommandEnvelope,
+  MAX_HOST_CONTROL_KEY_MATERIAL_IDS,
+  MAX_PRODUCER_TICKET_TTL_SEC,
+  signHostAccountIdentityPublication,
+  signHostControlKeysRequest,
   computeEngineThreadIdSha256,
   computeKeyFingerprints,
   createHostHybridSignerV2,
@@ -180,7 +210,12 @@ import {
 } from "./delegated-lead.js";
 import {
   BrokerPolicyError,
+  HOST_PROFILES,
+  isHostPairingMode,
+  type HostPairingMode,
   type HostPolicy,
+  type HostProfile,
+  resolveEffectivePairingMode,
   type LocalBindingRecord,
   type LocalBindingWakeThreadMode,
   type TrustedControlKeyRecord,
@@ -440,7 +475,9 @@ export type BrokerOutboundEvent =
         | FenceBindingEvent
         | FenceDelegatedGrantEvent
         | RelayV2SessionClosedEvent
-        | { readonly type: "refresh_producer_ticket" };
+        | { readonly type: "refresh_producer_ticket" }
+        | { readonly type: "fetch_control_keys" }
+        | { readonly type: "publish_account_identity" };
     };
 
 interface PendingUploadMeta {
@@ -577,10 +614,40 @@ export interface HostBrokerOptions {
    */
   readonly requestProducerTicketRefresh?: () => Promise<void>;
   /**
+   * How the runtime that started this broker identifies the host. Only an entry point that knows
+   * names it. Without a profile the broker cannot tell a standard host from a hardened one, so an
+   * omitted `pairing_mode` then means `manual_sas`.
+   */
+  readonly hostProfile?: HostProfile;
+  /**
+   * Upper bound (ms) on how long one remote admission waits for a ticket refresh plus a control
+   * key material fetch. Defaults to 5 s and is clamped to at most 5 s.
+   */
+  readonly accountAuthorityWaitMs?: number;
+  /** Lowest spacing (ms) between two producer ticket refresh frames. Defaults to, and is at least, 3 s. */
+  readonly producerTicketRefreshMinIntervalMs?: number;
+  /**
    * Optional persistence writer override for `bindings.json` (defaults to `writePrivateBrokerJsonSync`).
    * Used by fault-injection tests to verify fail-closed persistence and zero in-memory publication on write error.
    */
   readonly persistBindingsFile?: (bindingsPath: string, bindings: readonly LocalBindingRecord[]) => void;
+  /**
+   * Optional persistence writer override for `denied_control_keys.json` (defaults to `writeDeniedControlKeysSync`).
+   * Used by fault-injection tests to verify fail-closed tombstone persistence across failures, retries, and restarts.
+   */
+  readonly persistDeniedControlKeys?: (
+    stateDir: string,
+    records: ReadonlyMap<string, DeniedControlKeyRecord>,
+    brokerLeaseToken?: string,
+  ) => void;
+  /**
+   * Optional persistence writer override for `account_control_keys.json` (defaults to `writeAccountControlKeyCacheSync`).
+   * Used by fault-injection tests to verify live sweeps run even if cache housekeeping fails.
+   */
+  readonly persistAccountControlKeys?: (
+    stateDir: string,
+    records: readonly AccountControlKeyMaterial[],
+  ) => void;
   /**
    * Optional PQC crypto provider override (defaults to `webCryptoPqProvider`).
    * Passed through to hybrid v2 command verification and Secret Reply v2 decryption.
@@ -871,6 +938,21 @@ interface VerifiedOwnerCommandV2Context {
   };
 }
 
+/** The client key id a raw `RelayHelloV2` claims, read before the hello is decoded or verified. */
+function peekRelayHelloV2ClientKeyId(rawHello: unknown): unknown {
+  return rawHello !== null && typeof rawHello === "object" && !Array.isArray(rawHello)
+    ? (rawHello as Record<string, unknown>).client_key_id
+    : undefined;
+}
+
+/** Longest one remote admission waits for a ticket refresh plus a key material fetch. */
+const ACCOUNT_AUTHORITY_MAX_WAIT_MS = 5_000;
+/** Lowest spacing between two `refresh_producer_ticket` frames. */
+const PRODUCER_TICKET_REFRESH_MIN_INTERVAL_MS = 3_000;
+/** Most remote admissions that may wait on a refresh at once. */
+const MAX_ACCOUNT_AUTHORITY_WAITERS = 64;
+const MAX_PRODUCER_TICKET_LIFETIME_MS = MAX_PRODUCER_TICKET_TTL_SEC * 1000;
+
 export class HostBroker {
   private readonly stateDir: string;
   private readonly embeddedWorkspace?: string;
@@ -928,7 +1010,38 @@ export class HostBroker {
   private readonly liveDelegatedGrantStatusChecker: LiveDelegatedGrantStatusChecker | null;
   private readonly ticketRefreshWaiters = new Set<() => void>();
   private readonly requestProducerTicketRefresh: (() => Promise<void>) | null;
+  private readonly hostProfile: HostProfile | null;
+  /** Verified account key material by lower-case key id. A cache: it grants nothing by itself. */
+  private readonly accountControlKeys = new Map<string, VerifiedAccountControlKey>();
+  private accountControlKeysReady: Promise<void> = Promise.resolve();
+  /** Local tombstones by lower-case key id. A tombstone refuses a key in both pairing modes. */
+  private readonly deniedControlKeys = new Map<string, DeniedControlKeyRecord>();
+  /** Lower-case key ids whose tombstones are durably persisted on disk. */
+  private readonly persistedTombstoneIds = new Set<string>();
+  private deniedControlKeysUnreadable = false;
+  /** Admissions waiting for key bytes, each with the normalized key id it waits for. */
+  private readonly controlKeyMaterialWaiters = new Map<() => void, string | null>();
+  private readonly accountAuthorityWaitMs: number;
+  private readonly producerTicketRefreshMinIntervalMs: number;
+  private producerTicketRefreshInFlight: Promise<void> | null = null;
+  private lastProducerTicketRefreshFrameAtMs = Number.NEGATIVE_INFINITY;
+  private accountAuthorityWaiters = 0;
+  private bridgeAttachmentProbe: (() => boolean) | null = null;
+  private producerTicketExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private accountIdentityPublicationPending = true;
+  private closed = false;
+  /** Process-lifetime OS exclusive lease coordinating control-key authority across startup and runtime. */
+  private readonly controlKeyAuthorityLease: BrokerControlKeyAuthorityLease | null = null;
   private readonly persistBindingsFileFn: (bindingsPath: string, bindings: readonly LocalBindingRecord[]) => void;
+  private readonly persistDeniedControlKeysFn: (
+    stateDir: string,
+    records: ReadonlyMap<string, DeniedControlKeyRecord>,
+    brokerLeaseToken?: string,
+  ) => void;
+  private readonly persistAccountControlKeysFn: (
+    stateDir: string,
+    records: readonly AccountControlKeyMaterial[],
+  ) => void;
   private readonly onAfterBindingFilePersistBeforeReceiptForTest: (() => void) | null;
   private readonly onDelegatedAudit: ((entry: DelegatedLeadAuditEntry) => void) | null;
   private readonly delegatedSessionLeaseMs: number;
@@ -1565,14 +1678,16 @@ export class HostBroker {
       throw new RelayE2eeV2Error("authority_rejected", "Relay v2 session owner_user_id does not match host owner.", 4403);
     }
 
-    const liveKey = this.trustedControlKeys.get(routing.client_key_id);
-    if (!liveKey || liveKey.revoked_at) {
+    const keyAuthority = this.resolveControlKeyAuthority(routing.client_key_id);
+    if (!keyAuthority.ok) {
       throw new RelayE2eeV2Error(
         "authority_rejected",
         `OwnerControlKey "${routing.client_key_id}" is not locally approved or has been revoked.`,
-        4403,
+        // A missing or expired ticket is the one refusal a reconnect can cure.
+        keyAuthority.reason === "ticket_not_fresh" ? 4401 : 4403,
       );
     }
+    const liveKey = keyAuthority.record;
     if (!liveKey.pq_v2 || liveKey.pq_v2.role !== "owner") {
       throw new RelayE2eeV2Error(
         "pin_mismatch",
@@ -1665,6 +1780,7 @@ export class HostBroker {
       expectedOwnerFingerprintSha384: liveKey.pq_v2.hybrid_fingerprint_sha384,
       allowExistingEd25519OwnerProfile: liveKey.pq_v2.suite === "ed25519+ml-dsa-65",
       trustSource,
+      keyTrustSource: keyAuthority.source,
     };
   }
 
@@ -1884,6 +2000,10 @@ export class HostBroker {
     }
     const trustSource: OwnerRequestTrustSource = options?.trustSource ?? "bridge";
     const pqV2 = this._identityPqV2 ?? (await this.ensureHostIdentityPqV2());
+    // A key the account trusts may be newer than the ticket in hand, or its bytes may not be
+    // cached yet. Give it one bounded refresh before the hello is judged. The hello is still
+    // judged by the same synchronous resolver as every other key.
+    await this.awaitControlKeyAuthority(peekRelayHelloV2ClientKeyId(rawHello));
     const hostSigner = createHostHybridSignerV2({ identity: this._identity, pqV2 });
     try {
       const accepted = await this.relayE2eeV2Manager.acceptClientHelloV2({
@@ -2187,9 +2307,27 @@ export class HostBroker {
         })
       : null;
     this.liveDelegatedGrantStatusChecker = options.liveDelegatedGrantStatusChecker ?? null;
+    // Every broker with a bridge attached can ask it for a fresh ticket. A caller supplied
+    // refresher (the single process runtime) still takes precedence.
     this.requestProducerTicketRefresh = options.requestProducerTicketRefresh ??
-      (options.embeddedWorkspace ? () => this.refreshEmbeddedProducerTicket() : null);
+      (() => this.refreshProducerTicketViaBridge());
+    this.hostProfile =
+      options.hostProfile !== undefined && (HOST_PROFILES as readonly unknown[]).includes(options.hostProfile)
+        ? options.hostProfile
+        : null;
+    const rawAuthorityWaitMs = options.accountAuthorityWaitMs ?? ACCOUNT_AUTHORITY_MAX_WAIT_MS;
+    this.accountAuthorityWaitMs = Math.min(
+      ACCOUNT_AUTHORITY_MAX_WAIT_MS,
+      Math.max(0, Number.isFinite(rawAuthorityWaitMs) ? Math.floor(rawAuthorityWaitMs) : ACCOUNT_AUTHORITY_MAX_WAIT_MS),
+    );
+    const rawRefreshIntervalMs = options.producerTicketRefreshMinIntervalMs ?? PRODUCER_TICKET_REFRESH_MIN_INTERVAL_MS;
+    this.producerTicketRefreshMinIntervalMs = Math.max(
+      PRODUCER_TICKET_REFRESH_MIN_INTERVAL_MS,
+      Number.isFinite(rawRefreshIntervalMs) ? Math.floor(rawRefreshIntervalMs) : PRODUCER_TICKET_REFRESH_MIN_INTERVAL_MS,
+    );
     this.persistBindingsFileFn = options.persistBindingsFile ?? writePrivateBrokerJsonSync;
+    this.persistDeniedControlKeysFn = options.persistDeniedControlKeys ?? writeDeniedControlKeysSync;
+    this.persistAccountControlKeysFn = options.persistAccountControlKeys ?? writeAccountControlKeyCacheSync;
     this.onAfterBindingFilePersistBeforeReceiptForTest = options.onAfterBindingFilePersistBeforeReceiptForTest ?? null;
     this.onDelegatedAudit = options.onDelegatedAudit ?? null;
     const rawLeaseMs = options.delegatedSessionLeaseMs ?? DELEGATED_SESSION_DEFAULT_LEASE_MS;
@@ -2356,52 +2494,85 @@ export class HostBroker {
       }
     }
 
-    const keysPath = join(this.stateDir, "trusted_control_keys.json");
-    const persistedKeys = readPrivateBrokerJsonSync<TrustedControlKeyRecord[]>(keysPath);
-    if (Array.isArray(persistedKeys)) {
-      for (const k of persistedKeys) {
-        this.trustedControlKeys.set(k.key_id, k);
-        if (k.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || k.pq_v2 !== undefined) {
-          this.replayStore.advanceKeyProtocolFloor(k.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
-        }
-      }
-    }
-
-    // Old launch receipts identify the thread and generation but omit the owner and device.
-    // Recover only when a project grant independently pins both to the same canonical root.
-    const host = this.privateThreadHost();
-    for (const launch of this.replayStore.legacyPrivateLaunches(host.deviceGeneration)) {
-      const key = this.trustedControlKeys.get(launch.owner_key_id);
-      if (!key || key.revoked_at || !launch.project_id ||
-          this.resolveCommittedLiveThreadBinding(launch.thread_id).error_code !== "thread_binding_missing") continue;
-      let root: string | null;
-      try {
-        root = readDesktopProjectFolder(this.stateDir, host, launch.project_id);
-      } catch {
-        // An unreadable old folder grant cannot authorize recovery or block unrelated launches.
-        continue;
-      }
-      if (root && root === launch.canonical_cwd) {
-        this.replayStore.recordPrivateThread(launch.thread_id, host, { project_id: launch.project_id, canonical_root: root });
-      }
-    }
-
-    const delegatedKeysPath = join(this.stateDir, "delegated_lead_keys.json");
-    const persistedDelegatedKeys = readPrivateBrokerJsonSync<TrustedDelegatedLeadKeyRecord[]>(delegatedKeysPath);
-    if (Array.isArray(persistedDelegatedKeys)) {
-      for (const rawKey of persistedDelegatedKeys) {
-        const validated = validateTrustedDelegatedLeadKeyInput(rawKey);
-        if (!this.trustedControlKeys.has(validated.key_id)) {
-          this.delegatedLeadKeys.set(validated.key_id, {
-            ...validated,
-            approved_at: typeof rawKey.approved_at === "string" ? rawKey.approved_at : new Date(this.nowMs()).toISOString(),
-            revoked_at: rawKey.revoked_at ?? null,
-          });
-          if (validated.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || validated.pq_v2 !== undefined) {
-            this.replayStore.advanceKeyProtocolFloor(validated.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+    // Claim process-lifetime OS exclusive writer ownership BEFORE loading trusted keys and local
+    // tombstones, and hold it until `broker.close()`. Offline CLI revokes cannot silently write
+    // behind a starting or running broker (including in the startup gap before IPC binds).
+    const authorityLease = acquireBrokerControlKeyAuthorityLeaseSync(this.stateDir);
+    this.controlKeyAuthorityLease = authorityLease;
+    try {
+      const keysPath = join(this.stateDir, "trusted_control_keys.json");
+      const persistedKeys = readPrivateBrokerJsonSync<TrustedControlKeyRecord[]>(keysPath);
+      if (Array.isArray(persistedKeys)) {
+        for (const k of persistedKeys) {
+          this.trustedControlKeys.set(k.key_id, k);
+          if (k.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || k.pq_v2 !== undefined) {
+            this.replayStore.advanceKeyProtocolFloor(k.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
           }
         }
       }
+
+      const deniedStore = readDeniedControlKeysSync(this.stateDir);
+      this.deniedControlKeysUnreadable = deniedStore.unreadable;
+      for (const [keyId, record] of deniedStore.records) {
+        this.deniedControlKeys.set(keyId, record);
+        this.persistedTombstoneIds.add(keyId);
+      }
+
+      // The account key cache holds public bytes only. Each fingerprint is recomputed from the bytes
+      // here, so nothing in the file is taken on trust, and a cached key still needs a fresh ticket.
+      const cachedMaterial = readAccountControlKeyCacheSync(this.stateDir, new Date(this.nowMs()).toISOString());
+      if (cachedMaterial.length > 0) {
+        const provider = options.pqProvider ?? webCryptoPqProvider;
+        this.accountControlKeysReady = (async () => {
+          for (const material of cachedMaterial) {
+            const verified = await verifyAccountControlKeyMaterial(material, provider);
+            if (verified && !this.accountControlKeys.has(material.key_id)) {
+              this.accountControlKeys.set(material.key_id, verified);
+            }
+          }
+        })().catch(() => undefined);
+      }
+
+      // Old launch receipts identify the thread and generation but omit the owner and device.
+      // Recover only when a project grant independently pins both to the same canonical root.
+      const host = this.privateThreadHost();
+      for (const launch of this.replayStore.legacyPrivateLaunches(host.deviceGeneration)) {
+        const key = this.localSasControlKey(launch.owner_key_id);
+        if (!key || key.revoked_at || !launch.project_id ||
+            this.resolveCommittedLiveThreadBinding(launch.thread_id).error_code !== "thread_binding_missing") continue;
+        let root: string | null;
+        try {
+          root = readDesktopProjectFolder(this.stateDir, host, launch.project_id);
+        } catch {
+          // An unreadable old folder grant cannot authorize recovery or block unrelated launches.
+          continue;
+        }
+        if (root && root === launch.canonical_cwd) {
+          this.replayStore.recordPrivateThread(launch.thread_id, host, { project_id: launch.project_id, canonical_root: root });
+        }
+      }
+
+      const delegatedKeysPath = join(this.stateDir, "delegated_lead_keys.json");
+      const persistedDelegatedKeys = readPrivateBrokerJsonSync<TrustedDelegatedLeadKeyRecord[]>(delegatedKeysPath);
+      if (Array.isArray(persistedDelegatedKeys)) {
+        for (const rawKey of persistedDelegatedKeys) {
+          const validated = validateTrustedDelegatedLeadKeyInput(rawKey);
+          if (!this.trustedControlKeys.has(validated.key_id)) {
+            this.delegatedLeadKeys.set(validated.key_id, {
+              ...validated,
+              approved_at: typeof rawKey.approved_at === "string" ? rawKey.approved_at : new Date(this.nowMs()).toISOString(),
+              revoked_at: rawKey.revoked_at ?? null,
+            });
+            if (validated.protocol_floor === PQ_PROTOCOL_FLOOR_HYBRID_V2 || validated.pq_v2 !== undefined) {
+              this.replayStore.advanceKeyProtocolFloor(validated.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      authorityLease.release();
+      this.replayStore.close();
+      throw err;
     }
   }
 
@@ -2476,15 +2647,17 @@ export class HostBroker {
       throw new HostBrokerError("invalid_project_target", "Select a project on the embedded host.", 400);
     }
     const currentOwner = () => {
-      const key = this.trustedControlKeys.get(keyId);
+      const key = this.admittedControlKey(keyId);
       if (!key || key.revoked_at || ownerUserId !== this.ownerUserId || deviceId !== this.identity.deviceId ||
           deviceGeneration !== this.identity.deviceGeneration) {
         throw new HostBrokerError("local_owner_required", "Local owner authorization changed.", 403);
       }
       return { ownerUserId, deviceId, deviceGeneration, keyId };
     };
-    assertDesktopProviderEnrollment(this.stateDir, currentOwner());
-    const authorize = (root: string) => authorizeDesktopProviderProject(this.stateDir, currentOwner(), projectId, root).allowedProviders;
+    assertDesktopProviderEnrollment(this.stateDir, currentOwner(), this.desktopProviderKeyAdmission);
+    const authorize = (root: string) => authorizeDesktopProviderProject(
+      this.stateDir, currentOwner(), projectId, root, undefined, this.desktopProviderKeyAdmission,
+    ).allowedProviders;
     return { projectId, authorize };
   }
 
@@ -2775,7 +2948,7 @@ export class HostBroker {
         !this.ownerUserId || binding.owner_user_id !== this.ownerUserId || !keyId) {
       throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
     }
-    const key = this.trustedControlKeys.get(keyId);
+    const key = this.admittedControlKey(keyId);
     const { local } = this.assertDualAuthorizedBinding(binding.binding_id, binding.binding_epoch);
     if (!key || key.revoked_at || !local.workspace_root || !local.engine_project_id) {
       throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
@@ -2793,6 +2966,7 @@ export class HostBroker {
         local.engine_project_id,
         local.workspace_root,
         local.principal_id,
+        this.desktopProviderKeyAdmission,
       );
     } catch {
       throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
@@ -3170,6 +3344,445 @@ export class HostBroker {
     return signHostTicketRequest(this.identity, Math.floor(this.nowMs() / 1000), ttlSec);
   }
 
+  /* ---------------- Control Key Authority: The One Place A Key Is Admitted ---------------- */
+
+  /** The pairing mode in force: the explicit policy value, else what the host profile allows. */
+  getEffectivePairingMode(): HostPairingMode {
+    return resolveEffectivePairingMode(this.policy, this.hostProfile);
+  }
+
+  /**
+   * A key the owner approved on this host. For local management only (approving, revoking and
+   * listing keys, and role collision checks). Remote admission never calls this: it goes through
+   * `resolveControlKeyAuthority`, which also honours tombstones and account trust.
+   */
+  private localSasControlKey(keyId: string): TrustedControlKeyRecord | undefined {
+    return this.trustedControlKeys.get(keyId) ?? this.trustedControlKeys.get(keyId.toLowerCase());
+  }
+
+  /**
+   * Decide whether a control key may act on this host right now, and on whose word.
+   *
+   * 1. A local tombstone refuses the key, whatever else is true.
+   * 2. A key approved on this host is admitted as `local_sas`, in both pairing modes.
+   * 3. Otherwise the host must be in `account_auto`.
+   * 4. A fresh producer ticket for this host's own owner must list the key as active and pin it.
+   * 5. Cached public bytes must exist and their recomputed fingerprint must equal the pin.
+   * 6. The key is admitted as `account`.
+   *
+   * Synchronous and free of side effects, so every admission site and every revalidation can call
+   * it. Nothing here reads a file: the maps are the broker's own, loaded and verified by it.
+   */
+  resolveControlKeyAuthority(rawKeyId: string): ControlKeyAuthority {
+    if (typeof rawKeyId !== "string") return { ok: false, reason: "invalid_key_id" };
+    // Cloud key ids are UUIDs. A key approved on this host long ago may carry any id, so only
+    // the account path below insists on a UUID.
+    const keyId = normalizeControlKeyId(rawKeyId);
+
+    if (keyId !== null && this.deniedControlKeys.has(keyId)) return { ok: false, reason: "tombstoned" };
+
+    const sas = this.localSasControlKey(rawKeyId) ?? (keyId !== null ? this.localSasControlKey(keyId) : undefined);
+    if (sas) {
+      return sas.revoked_at ? { ok: false, reason: "revoked_locally" } : { ok: true, source: "local_sas", record: sas };
+    }
+    if (keyId === null) return { ok: false, reason: "invalid_key_id" };
+
+    if (this.getEffectivePairingMode() !== "account_auto" || this.deniedControlKeysUnreadable) {
+      return { ok: false, reason: "manual_pairing_required" };
+    }
+
+    let ticket: ProducerRelayTicketClaims;
+    try {
+      ticket = this.assertFreshProducerTicket();
+    } catch {
+      return { ok: false, reason: "ticket_not_fresh" };
+    }
+    if (!this.producerTicketIsForIdentity(ticket)) return { ok: false, reason: "ticket_owner_mismatch" };
+    if (!ticket.active_control_key_ids.some((id) => id.toLowerCase() === keyId)) {
+      return { ok: false, reason: "key_not_active" };
+    }
+    if (!Object.hasOwn(ticket.control_key_pins, keyId)) return { ok: false, reason: "key_not_pinned" };
+    const pin = ticket.control_key_pins[keyId]!;
+
+    const cached = this.accountControlKeys.get(keyId);
+    if (!cached) return { ok: false, reason: "key_material_missing" };
+    const pqPin = cached.record.pq_v2;
+    if (
+      !pqPin ||
+      pqPin.role !== "owner" ||
+      pqPin.suite !== "ecdsa-p256+ml-dsa-65" ||
+      !controlKeyFingerprintMatchesPin(cached.fingerprintSha384, pin)
+    ) {
+      return { ok: false, reason: "key_material_mismatch" };
+    }
+    return { ok: true, source: "account", record: cached.record };
+  }
+
+  /**
+   * A locally refused key stays refused until the local owner decides otherwise. Stock pairing is
+   * started by the client, so it never lifts a refusal by itself.
+   */
+  private assertControlKeyNotTombstoned(keyId: string): void {
+    const normalized = normalizeControlKeyId(keyId);
+    if (normalized !== null && this.deniedControlKeys.has(normalized)) {
+      throw new HostBrokerError(
+        "control_key_locally_refused",
+        `Key "${normalized}" was revoked on this host. Clear the local revocation before pairing it again.`,
+        409,
+      );
+    }
+  }
+
+  /**
+   * An explicit approval on the local owner socket is a newer local decision than the refusal it
+   * replaces, so it lifts the tombstone. Call this only after the approval has been stored: a
+   * failed approval leaves the refusal in place, and the tombstone outranks a stored approval.
+   */
+  private supersedeControlKeyTombstone(keyId: string): void {
+    const normalized = normalizeControlKeyId(keyId);
+    if (normalized === null || !this.deniedControlKeys.has(normalized)) return;
+    if (this.deniedControlKeysUnreadable) {
+      throw new HostBrokerError(
+        "denied_control_keys_unreadable",
+        "The local list of refused control keys is unreadable. Repair or remove denied_control_keys.json first.",
+        409,
+      );
+    }
+    const candidate = new Map(this.deniedControlKeys);
+    candidate.delete(normalized);
+    this.persistDeniedControlKeysFn(this.stateDir, candidate, this.controlKeyAuthorityLease?.token);
+    this.deniedControlKeys.delete(normalized);
+    this.persistedTombstoneIds.delete(normalized);
+  }
+
+  /** The record behind an admitted key, or undefined. The drop-in form of the resolver. */
+  private admittedControlKey(keyId: string): TrustedControlKeyRecord | undefined {
+    const authority = this.resolveControlKeyAuthority(keyId);
+    return authority.ok ? authority.record : undefined;
+  }
+
+  /** Admission check handed to the desktop provider access helpers in place of a disk read. */
+  private readonly desktopProviderKeyAdmission: DesktopProviderKeyAdmission = (keyId) =>
+    this.resolveControlKeyAuthority(keyId).ok;
+
+  /**
+   * Give a key that is not admitted yet one bounded chance: ask the bridge for a fresh ticket,
+   * then for the public bytes of any pinned key the cache lacks. The whole wait is bounded
+   * (5 s by default). It changes no authority; callers re-run the resolver afterwards.
+   */
+  private async awaitControlKeyAuthority(rawKeyId: unknown): Promise<void> {
+    if (typeof rawKeyId !== "string") return;
+    await this.accountControlKeysReady;
+    const worthWaiting = (): ControlKeyAuthority | null => {
+      const authority = this.resolveControlKeyAuthority(rawKeyId);
+      return !authority.ok && CONTROL_KEY_REFUSALS_WORTH_A_REFRESH.has(authority.reason) ? authority : null;
+    };
+    let pending = worthWaiting();
+    if (!pending || this.accountAuthorityWaitMs <= 0 || !this.isBridgeAttached()) return;
+    // A relay can name any key id it likes. Bound how many admissions may wait at once.
+    if (this.accountAuthorityWaiters >= MAX_ACCOUNT_AUTHORITY_WAITERS) return;
+    this.accountAuthorityWaiters += 1;
+    const deadline = performance.now() + this.accountAuthorityWaitMs;
+    try {
+      if (!pending.ok && pending.reason !== "key_material_missing") {
+        await this.raceUntil(this.refreshProducerTicketViaBridge(), deadline);
+        pending = worthWaiting();
+      }
+      if (pending && !pending.ok && pending.reason === "key_material_missing") {
+        await this.raceUntil(this.requestControlKeyMaterial(normalizeControlKeyId(rawKeyId), deadline), deadline);
+      }
+    } finally {
+      this.accountAuthorityWaiters -= 1;
+    }
+  }
+
+  private raceUntil(work: Promise<void>, deadline: number): Promise<void> {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, remaining);
+      timer.unref?.();
+      void work.catch(() => undefined).finally(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  /** Ask the bridge to fetch the public bytes of pinned keys the cache lacks, and wait for them. */
+  private requestControlKeyMaterial(keyId: string | null, deadline: number): Promise<void> {
+    if (this.listMissingPinnedControlKeyIds().length === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.controlKeyMaterialWaiters.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.max(0, deadline - performance.now()));
+      timer.unref?.();
+      // One fetch frame serves everyone already waiting.
+      const alreadyAsked = this.controlKeyMaterialWaiters.size > 0;
+      this.controlKeyMaterialWaiters.set(finish, keyId);
+      if (!alreadyAsked) this.emitOutbound({ lane: "control", frame: { type: "fetch_control_keys" } });
+    });
+  }
+
+  /**
+   * Key ids the current fresh ticket pins whose public bytes are still worth fetching, in a stable
+   * order. Keys approved on this host and keys refused on this host are never fetched.
+   */
+  private listMissingPinnedControlKeyIds(): string[] {
+    if (
+      this.getEffectivePairingMode() !== "account_auto" ||
+      this.deniedControlKeysUnreadable ||
+      !this.isProducerTicketFresh()
+    ) {
+      return [];
+    }
+    const pins = this.currentProducerTicket?.control_key_pins ?? {};
+    return Object.keys(pins)
+      .filter(
+        (keyId) =>
+          !this.accountControlKeys.has(keyId) &&
+          !this.deniedControlKeys.has(keyId) &&
+          this.localSasControlKey(keyId) === undefined,
+      )
+      .sort();
+  }
+
+  /**
+   * Sign a `POST /host/control-keys` request for at most 8 pinned keys the cache lacks. The broker
+   * alone picks the ids, from its own verified ticket: a bridge cannot make it ask for others.
+   * Returns null when there is nothing to fetch.
+   */
+  createSignedControlKeysRequest(ttlSec = 10): SignedHostControlKeysRequest | null {
+    const missing = this.listMissingPinnedControlKeyIds().slice(0, MAX_HOST_CONTROL_KEY_MATERIAL_IDS);
+    if (missing.length === 0) return null;
+    return signHostControlKeysRequest(this.identity, missing, Math.floor(this.nowMs() / 1000), ttlSec);
+  }
+
+  /**
+   * Take public key bytes a bridge fetched from the cloud. The bridge is a courier: each key is
+   * kept only if the fresh ticket pins its id and the fingerprint recomputed from the submitted
+   * bytes equals that pin. Everything else is dropped. Caching a key admits nothing by itself.
+   */
+  async submitControlKeyMaterial(rawKeys: unknown): Promise<{ readonly cached: number; readonly dropped: number }> {
+    if (!Array.isArray(rawKeys) || rawKeys.length > MAX_HOST_CONTROL_KEY_MATERIAL_IDS) {
+      throw new HostBrokerError(
+        "invalid_control_key_material",
+        `Control key material must be an array of at most ${MAX_HOST_CONTROL_KEY_MATERIAL_IDS} keys.`,
+        400,
+      );
+    }
+    await this.accountControlKeysReady;
+    let cached = 0;
+    let dropped = 0;
+    const cachedAt = new Date(this.nowMs()).toISOString();
+    for (const rawKey of rawKeys) {
+      const material = parseAccountControlKeyMaterial(rawKey, cachedAt);
+      const verified = material ? await verifyAccountControlKeyMaterial(material, this.pqProvider) : null;
+      // Re-read the ticket after the await: only what is pinned now may be cached.
+      const pins =
+        this.getEffectivePairingMode() === "account_auto" && !this.deniedControlKeysUnreadable && this.isProducerTicketFresh()
+          ? this.currentProducerTicket!.control_key_pins
+          : {};
+      if (
+        !verified ||
+        !Object.hasOwn(pins, verified.material.key_id) ||
+        !controlKeyFingerprintMatchesPin(verified.fingerprintSha384, pins[verified.material.key_id]!) ||
+        this.deniedControlKeys.has(verified.material.key_id) ||
+        this.localSasControlKey(verified.material.key_id) !== undefined ||
+        (!this.accountControlKeys.has(verified.material.key_id) &&
+          this.accountControlKeys.size >= MAX_ACCOUNT_CONTROL_KEYS)
+      ) {
+        dropped += 1;
+        continue;
+      }
+      this.accountControlKeys.set(verified.material.key_id, verified);
+      this.replayStore.advanceKeyProtocolFloor(verified.material.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
+      cached += 1;
+    }
+    if (cached > 0) this.persistAccountControlKeys();
+    // The courier brings at most 8 keys a frame. A waiter whose key is in a later frame keeps
+    // waiting while frames still make progress; a frame that kept nothing ends every wait.
+    const stillMissing = cached > 0 ? new Set(this.listMissingPinnedControlKeyIds()) : null;
+    for (const [finish, keyId] of [...this.controlKeyMaterialWaiters]) {
+      if (stillMissing === null || keyId === null || !stillMissing.has(keyId)) finish();
+    }
+    return { cached, dropped };
+  }
+
+  private persistAccountControlKeys(): void {
+    this.persistAccountControlKeysFn(
+      this.stateDir,
+      [...this.accountControlKeys.values()].map((entry) => entry.material),
+    );
+  }
+
+  private tryPersistAccountControlKeys(): void {
+    try {
+      this.persistAccountControlKeys();
+    } catch {
+      // account_control_keys.json is a non-authoritative cache; housekeeping failures must never
+      // prevent live session sweeps or mode transitions.
+    }
+  }
+
+  /** Drop cached keys the given pin set no longer names, or whose bytes no longer match it. */
+  private pruneAccountControlKeys(pins: Readonly<Record<string, string>>): void {
+    let changed = false;
+    for (const [keyId, entry] of this.accountControlKeys) {
+      if (!Object.hasOwn(pins, keyId) || !controlKeyFingerprintMatchesPin(entry.fingerprintSha384, pins[keyId]!)) {
+        this.accountControlKeys.delete(keyId);
+        changed = true;
+      }
+    }
+    if (changed) this.persistAccountControlKeys();
+  }
+
+  getDeniedControlKeys(): readonly DeniedControlKeyRecord[] {
+    return [...this.deniedControlKeys.values()];
+  }
+
+  /**
+   * Remove a local tombstone. Reachable only from the local owner socket and the local CLI. The
+   * key is not admitted by this: it still needs local approval or account trust like any other.
+   */
+  clearControlKeyTombstone(rawKeyId: string): boolean {
+    const keyId = normalizeControlKeyId(rawKeyId);
+    if (keyId === null) throw new HostBrokerError("invalid_control_key", "key_id must be a valid UUID.", 400);
+    if (this.deniedControlKeysUnreadable) {
+      throw new HostBrokerError(
+        "denied_control_keys_unreadable",
+        "The local list of refused control keys is unreadable. Repair or remove denied_control_keys.json first.",
+        409,
+      );
+    }
+    if (!this.deniedControlKeys.has(keyId)) return false;
+    const candidate = new Map(this.deniedControlKeys);
+    candidate.delete(keyId);
+    this.persistDeniedControlKeysFn(this.stateDir, candidate, this.controlKeyAuthorityLease?.token);
+    this.deniedControlKeys.delete(keyId);
+    this.persistedTombstoneIds.delete(keyId);
+    return true;
+  }
+
+  /** Close every session whose key no longer has authority, leaving the others untouched. */
+  private sweepControlKeyAuthority(): void {
+    this.refreshStockBindingAuthority();
+    this.sweepRelayE2eeV2Sessions();
+  }
+
+  /**
+   * Close account admitted sessions once the producer ticket they depend on has expired. A timer
+   * set for the ticket's expiry calls this, so an open stream ends on time even when the bridge is
+   * gone and no further frame would ever trigger a check. Sessions of keys approved on this host
+   * keep their existing behaviour.
+   */
+  enforceProducerTicketExpiry(): number {
+    if (!this.relayE2eeV2Manager || this.isProducerTicketFresh()) return 0;
+    const closed = this.relayE2eeV2Manager.sweep((entry) => {
+      const authority = this.resolveControlKeyAuthority(entry.session.routing.client_key_id);
+      return authority.ok && authority.source === "local_sas";
+    });
+    if (closed.length > 0) this.emitRelayV2ClosedEvents(closed);
+    for (const notify of [...this.stockAuthorityListeners]) notify();
+    return closed.length;
+  }
+
+  private scheduleProducerTicketExpiry(expSec: number): void {
+    if (this.producerTicketExpiryTimer) clearTimeout(this.producerTicketExpiryTimer);
+    this.producerTicketExpiryTimer = null;
+    if (this.closed) return;
+    const delayMs = Math.min(Math.max(0, expSec * 1000 - this.nowMs()), 2 * MAX_PRODUCER_TICKET_LIFETIME_MS);
+    const timer = setTimeout(() => {
+      if (this.producerTicketExpiryTimer !== timer) return;
+      this.producerTicketExpiryTimer = null;
+      if (this.closed) return;
+      if (this.isProducerTicketFresh()) {
+        // The injected clock runs behind the timer. Check again shortly.
+        this.scheduleProducerTicketExpiry(Math.floor(this.nowMs() / 1000) + 1);
+        return;
+      }
+      this.enforceProducerTicketExpiry();
+    }, delayMs + 1);
+    timer.unref?.();
+    this.producerTicketExpiryTimer = timer;
+  }
+
+  /** Let the IPC server report whether a bridge is connected, so refreshes are not sent to no one. */
+  setBridgeAttachmentProbe(probe: (() => boolean) | null): void {
+    this.bridgeAttachmentProbe = probe;
+  }
+
+  private isBridgeAttached(): boolean {
+    return this.bridgeAttachmentProbe ? this.bridgeAttachmentProbe() : this.outboundListeners.size > 0;
+  }
+
+  /* ---------------- Host Account Identity Publication ---------------- */
+
+  /**
+   * Sign this host's hybrid identity for `POST /host/account-identity`: a fresh hybrid
+   * `HostDeviceAttestationV2`, plus an Ed25519 signature that binds it and the effective pairing
+   * mode to this request. The bridge only forwards it. Enrollment is not involved.
+   */
+  async createSignedAccountIdentityPublication(ttlSec = 10): Promise<SignedHostAccountIdentityPublication> {
+    const ticket = this.assertFreshProducerTicket();
+    const device = this.identity;
+    if (!this.producerTicketIsForIdentity(ticket)) {
+      throw new HostBrokerError(
+        "producer_ticket_expired",
+        "The Producer Relay Ticket in force was issued for an earlier host identity.",
+        401,
+      );
+    }
+    const pairingMode = this.getEffectivePairingMode();
+    const attestation = await this.buildSignedDeviceAttestationV2({
+      controlKeyEpoch: ticket.control_key_epoch,
+      expiresInMs: 300_000,
+    });
+    if (this.identity !== device || this.getEffectivePairingMode() !== pairingMode) {
+      throw new HostBrokerError("host_identity_changed", "Host identity or pairing mode changed while signing.", 409);
+    }
+    return signHostAccountIdentityPublication(
+      device,
+      {
+        pairingMode,
+        hybridFingerprintSha384: attestation.fingerprintSha384,
+        attestation: attestation.carrier as unknown as Record<string, unknown>,
+      },
+      Math.floor(this.nowMs() / 1000),
+      ttlSec,
+    );
+  }
+
+  /** Ask the bridge to publish the identity now, or with the next accepted ticket. */
+  private requestAccountIdentityPublication(): void {
+    this.accountIdentityPublicationPending = true;
+    this.flushAccountIdentityPublication();
+  }
+
+  /** True when the ticket names this owner and this host identity at its current generation. */
+  private producerTicketIsForIdentity(ticket: ProducerRelayTicketClaims): boolean {
+    return (
+      ticket.owner_user_id === this.ownerUserId &&
+      ticket.device_id === this.identity.deviceId &&
+      ticket.device_generation === this.identity.deviceGeneration
+    );
+  }
+
+  private flushAccountIdentityPublication(): void {
+    if (
+      !this.accountIdentityPublicationPending ||
+      !this.isProducerTicketFresh() ||
+      !this.producerTicketIsForIdentity(this.currentProducerTicket!)
+    ) {
+      return;
+    }
+    this.accountIdentityPublicationPending = false;
+    this.emitOutbound({ lane: "control", frame: { type: "publish_account_identity" } });
+  }
+
   private findLocalBindingsByEngineThreadId(engineThreadId: string): readonly LocalBindingRecord[] {
     const matched: LocalBindingRecord[] = [];
     for (const local of this.localBindings.values()) {
@@ -3191,8 +3804,40 @@ export class HostBroker {
 
   /* ---------------- Host-Local Owner Admin Operations (ONLY via owner.sock, NEVER bridge.sock) ---------------- */
 
+  /**
+   * Replace the host policy. Reachable only from the local owner socket and the local CLI.
+   *
+   * `pairing_mode` is sticky: a caller that sends a whole policy without the field (every caller
+   * written before the field existed) keeps the stored value, so an explicit `manual_sas` is never
+   * lost by accident. `setLocalPairingMode` is the way to change or clear it.
+   */
   updateLocalPolicy(nextPolicy: HostPolicy): HostPolicy {
+    const requested = validateHostPolicy(nextPolicy);
+    return this.commitLocalPolicy(
+      requested.pairing_mode === undefined && this.policy.pairing_mode !== undefined
+        ? { ...requested, pairing_mode: this.policy.pairing_mode }
+        : requested,
+    );
+  }
+
+  /**
+   * Set the pairing mode, or pass null to go back to the profile default. Local owner only.
+   * Leaving `account_auto` takes effect before this returns: every session admitted on account
+   * trust is closed, so its next operation finds no session. Sessions of keys approved on this
+   * host are not touched.
+   */
+  setLocalPairingMode(mode: HostPairingMode | null): { readonly pairing_mode: HostPairingMode; readonly explicit: boolean } {
+    if (mode !== null && !isHostPairingMode(mode)) {
+      throw new HostBrokerError("invalid_pairing_mode", 'pairing_mode must be "account_auto" or "manual_sas".', 400);
+    }
+    const { pairing_mode: _previous, ...rest } = this.policy;
+    this.commitLocalPolicy(mode === null ? rest : { ...rest, pairing_mode: mode });
+    return { pairing_mode: this.getEffectivePairingMode(), explicit: this.policy.pairing_mode !== undefined };
+  }
+
+  private commitLocalPolicy(nextPolicy: HostPolicy): HostPolicy {
     const validated = validateHostPolicy(nextPolicy);
+    const previousPairingMode = this.getEffectivePairingMode();
     if (
       validated.pq_protocol_floor === PQ_PROTOCOL_FLOOR_LEGACY &&
       this.replayStore.getProtocolFloor() >= PQ_PROTOCOL_FLOOR_HYBRID_V2
@@ -3215,6 +3860,20 @@ export class HostBroker {
       void this.terminateAllDelegatedSessions("policy_disabled");
     } else if (this.activeDelegatedSessions.size > 0) {
       void this.revalidateActiveDelegatedSessions();
+    }
+    const pairingMode = this.getEffectivePairingMode();
+    if (pairingMode !== previousPairingMode) {
+      if (pairingMode !== "account_auto") {
+        // Forget the account keys first, then close what they opened. Anyone waiting on a
+        // refresh or a key fetch is released and re-evaluates against the new mode.
+        if (this.accountControlKeys.size > 0) {
+          this.accountControlKeys.clear();
+          this.tryPersistAccountControlKeys();
+        }
+        for (const finish of [...this.controlKeyMaterialWaiters.keys()]) finish();
+      }
+      this.sweepControlKeyAuthority();
+      this.requestAccountIdentityPublication();
     }
     return this.policy;
   }
@@ -3343,7 +4002,7 @@ export class HostBroker {
         403,
       );
     }
-    const existing = this.trustedControlKeys.get(record.key_id);
+    const existing = this.localSasControlKey(record.key_id);
     if (
       this.replayStore.getProtocolFloor() >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
       this.replayStore.getKeyProtocolFloor(normalizedId) >= PQ_PROTOCOL_FLOOR_HYBRID_V2 ||
@@ -3366,6 +4025,7 @@ export class HostBroker {
     };
     this.trustedControlKeys.set(entry.key_id, entry);
     this.persistTrustedControlKeys();
+    this.supersedeControlKeyTombstone(entry.key_id);
     return entry;
   }
 
@@ -3400,7 +4060,8 @@ export class HostBroker {
       throw new HostBrokerError("invalid_control_key", "label must be 1..120 characters.", 400);
     }
 
-    const existing = this.trustedControlKeys.get(params.key_id) ?? this.trustedControlKeys.get(normalizedId);
+    if (params.expectedSas !== undefined) this.assertControlKeyNotTombstoned(normalizedId);
+    const existing = this.localSasControlKey(params.key_id);
     const allowExistingEd25519 =
       params.allowExistingEd25519OwnerProfile === true &&
       (existing === undefined || existing.algorithm === "ed25519");
@@ -3467,7 +4128,8 @@ export class HostBroker {
       revoked_at: null,
     };
     params.assertCurrent?.();
-    const current = this.trustedControlKeys.get(normalizedId);
+    if (params.expectedSas !== undefined) this.assertControlKeyNotTombstoned(normalizedId);
+    const current = this.localSasControlKey(normalizedId);
     if (params.expectedSas && (current?.revoked_at ||
         (current?.pq_v2 && current.pq_v2.hybrid_fingerprint_sha384 !== fingerprintSha384))) {
       throw new HostBrokerError("stock_pairing_key_changed", "The paired public key changed or was revoked.", 403);
@@ -3475,6 +4137,9 @@ export class HostBroker {
     this.trustedControlKeys.set(entry.key_id, entry);
     this.replayStore.advanceKeyProtocolFloor(entry.key_id, PQ_PROTOCOL_FLOOR_HYBRID_V2);
     this.persistTrustedControlKeys();
+    if (params.expectedSas === undefined) this.supersedeControlKeyTombstone(normalizedId);
+    // A key approved here is a local key from now on. Its account cache entry is redundant.
+    if (this.accountControlKeys.delete(normalizedId)) this.tryPersistAccountControlKeys();
     return entry;
   }
 
@@ -3654,14 +4319,81 @@ export class HostBroker {
     writePrivateBrokerJsonSync(join(this.stateDir, "delegated_lead_keys.json"), [...this.delegatedLeadKeys.values()]);
   }
 
-  /** Host-local key revocation: takes effect immediately even offline. */
+  /**
+   * Host-local key revocation: takes effect immediately even offline.
+   *
+   * Besides removing a key approved on this host, it writes a local tombstone. Without one, a key
+   * the account trusts would be admitted again by the very next ticket. The tombstone holds in
+   * both pairing modes until the local owner clears it or approves the key on this host again.
+   * Returns true when the key had been approved here or the tombstone is new.
+   */
   revokeControlKeyLocally(keyId: string): boolean {
-    const existing = this.trustedControlKeys.get(keyId);
-    if (!existing) return false;
-    this.trustedControlKeys.delete(keyId);
-    this.persistTrustedControlKeys();
-    this.sweepRelayE2eeV2Sessions();
-    return true;
+    const normalized = normalizeControlKeyId(keyId);
+    let changed = false;
+    let tombstoneRefused = false;
+    let tombstonePersistError: unknown = null;
+    let trustedPersistError: unknown = null;
+
+    // An unreadable tombstone file already closes account admission, so there is nothing to add.
+    if (normalized !== null && !this.deniedControlKeysUnreadable && !this.persistedTombstoneIds.has(normalized)) {
+      if (!this.deniedControlKeys.has(normalized) && this.deniedControlKeys.size >= MAX_DENIED_CONTROL_KEYS) {
+        tombstoneRefused = true;
+      } else {
+        // Deny immediately in memory (fail closed even if persistence throws), and keep the entry
+        // out of persistedTombstoneIds until the disk write succeeds so retries re-attempt persistence.
+        if (!this.deniedControlKeys.has(normalized)) {
+          this.deniedControlKeys.set(normalized, {
+            key_id: normalized,
+            denied_at: new Date(this.nowMs()).toISOString(),
+            reason: "local_revoke",
+          });
+        }
+        try {
+          this.persistDeniedControlKeysFn(this.stateDir, this.deniedControlKeys, this.controlKeyAuthorityLease?.token);
+          for (const persistedId of this.deniedControlKeys.keys()) {
+            this.persistedTombstoneIds.add(persistedId);
+          }
+          changed = true;
+        } catch (err) {
+          tombstonePersistError = err;
+        }
+      }
+    }
+
+    let trustedDeleted = false;
+    for (const candidate of new Set([keyId, normalized ?? keyId])) {
+      if (this.trustedControlKeys.delete(candidate)) {
+        trustedDeleted = true;
+        changed = true;
+      }
+    }
+    if (trustedDeleted) {
+      try {
+        this.persistTrustedControlKeys();
+      } catch (err) {
+        trustedPersistError = err;
+      }
+    }
+
+    if (normalized !== null && this.accountControlKeys.delete(normalized)) {
+      this.tryPersistAccountControlKeys();
+    }
+
+    // Always sweep live sessions regardless of disk/cache housekeeping failures.
+    this.sweepControlKeyAuthority();
+
+    if (tombstonePersistError !== null) throw tombstonePersistError;
+    if (trustedPersistError !== null) throw trustedPersistError;
+    if (tombstoneRefused) {
+      // The key approved here is gone and its sessions are closed, but nothing stops a later
+      // ticket from admitting it through account trust. Say so instead of reporting success.
+      throw new HostBrokerError(
+        "denied_control_keys_full",
+        "The local list of refused control keys is full, so this revocation could not be recorded. Clear entries that are no longer needed and revoke again.",
+        409,
+      );
+    }
+    return changed;
   }
 
   private takeUnsubscribeHandle(state: { unsubscribeHandle: EngineUnsubscribeHandle | null }): EngineUnsubscribeHandle | null {
@@ -4107,6 +4839,8 @@ export class HostBroker {
     this._identity = pending;
     this.pendingIdentityRotation = null;
     this.sweepRelayE2eeV2Sessions();
+    // The new generation is published with the first ticket minted for it.
+    this.accountIdentityPublicationPending = true;
     try {
       unlinkSync(pendingPath);
     } catch {
@@ -4315,20 +5049,46 @@ export class HostBroker {
 
   /* ---------------- Producer Relay Ticket Verification & Non-Blocking Subscription Reconciliation ---------------- */
 
-  private refreshEmbeddedProducerTicket(): Promise<void> {
-    return new Promise((resolve) => {
+  /**
+   * Ask the attached bridge for a fresh producer ticket and wait for it, at most 5 s. One refresh
+   * runs at a time and every caller joins it. Two refresh frames are at least 3 s apart: a caller
+   * that arrives sooner waits for the window to open instead of being dropped. A broker with no
+   * bridge attached returns at once, since nobody could answer.
+   */
+  private refreshProducerTicketViaBridge(): Promise<void> {
+    if (this.producerTicketRefreshInFlight) return this.producerTicketRefreshInFlight;
+    if (this.closed || !this.isBridgeAttached()) return Promise.resolve();
+    const waitForWindowMs = Math.max(
+      0,
+      this.lastProducerTicketRefreshFrameAtMs + this.producerTicketRefreshMinIntervalMs - performance.now(),
+    );
+    const run = new Promise<void>((resolve) => {
+      let timeout: ReturnType<typeof setTimeout> | null = null;
       const finish = () => {
-        clearTimeout(timeout);
+        if (timeout) clearTimeout(timeout);
         this.ticketRefreshWaiters.delete(finish);
         resolve();
       };
-      const timeout = setTimeout(finish, 5_000);
-      timeout.unref?.();
-      this.ticketRefreshWaiters.add(finish);
-      if (!this.emitOutbound({ lane: "control", frame: { type: "refresh_producer_ticket" } })) {
-        finish();
+      const send = () => {
+        if (this.closed) return finish();
+        this.lastProducerTicketRefreshFrameAtMs = performance.now();
+        timeout = setTimeout(finish, 5_000);
+        timeout.unref?.();
+        this.ticketRefreshWaiters.add(finish);
+        // No bridge took the frame, so nobody can answer: do not hold the caller for 5 s.
+        if (!this.emitOutbound({ lane: "control", frame: { type: "refresh_producer_ticket" } })) finish();
+      };
+      if (waitForWindowMs > 0) {
+        timeout = setTimeout(send, waitForWindowMs);
+        timeout.unref?.();
+      } else {
+        send();
       }
+    }).finally(() => {
+      if (this.producerTicketRefreshInFlight === run) this.producerTicketRefreshInFlight = null;
     });
+    this.producerTicketRefreshInFlight = run;
+    return run;
   }
 
   async acceptProducerTicket(
@@ -4460,10 +5220,19 @@ export class HostBroker {
     } else {
       this.ticketHandoffPeerHosts = null;
     }
-    for (const finish of this.ticketRefreshWaiters) finish();
+    await this.accountControlKeysReady;
+    // The await above may have let a newer ticket in. Only the newest one prunes and schedules.
+    if (this.currentProducerTicket === claims) {
+      // The cache follows the pins of the newest ticket: a key the cloud no longer pins, or
+      // pins under other bytes, is forgotten before any session is revalidated.
+      this.pruneAccountControlKeys(claims.control_key_pins);
+      this.scheduleProducerTicketExpiry(claims.exp);
+    }
+    for (const finish of [...this.ticketRefreshWaiters]) finish();
     this.currentTicketAuthorizedBindings = nextAuthorized;
     this.refreshStockBindingAuthority();
     this.sweepRelayE2eeV2Sessions();
+    this.flushAccountIdentityPublication();
 
     // Tear down any binding subscription no longer authorized (unless held by a local owner.sock session).
     for (const [bindingId, state] of this.runtimeStates.entries()) {
@@ -6254,7 +7023,7 @@ export class HostBroker {
       throw new HostBrokerError("device_generation_mismatch", "Command device_id or device_generation does not match host.", 403);
     }
 
-    const trustedKey = this.trustedControlKeys.get(envelope.key_id);
+    const trustedKey = this.admittedControlKey(envelope.key_id);
     if (!trustedKey || trustedKey.revoked_at) {
       throw new HostBrokerError(
         "untrusted_control_key",
@@ -6361,7 +7130,7 @@ export class HostBroker {
       } else {
         this.assertLiveHandoffTicketFresh();
       }
-      const liveKey = this.trustedControlKeys.get(envelope.key_id);
+      const liveKey = this.admittedControlKey(envelope.key_id);
       if (!liveKey || liveKey.revoked_at) {
         throw new HostBrokerError(
           "untrusted_control_key",
@@ -6580,6 +7349,8 @@ export class HostBroker {
     const allowsDeviceScope = isDeviceOnly || DUAL_SCOPED_COMMAND_KINDS.has(command.command_kind);
     const signedWorkspaceId = command.workspace_id.toLowerCase();
 
+    await this.awaitControlKeyAuthority(command.key_id);
+
     const revalidateLiveOwnerAuthority = (
       verifiedKeyPin?: TrustedHybridKeyPinV2,
     ): {
@@ -6598,7 +7369,7 @@ export class HostBroker {
         );
       }
 
-      const liveKey = this.trustedControlKeys.get(command.key_id);
+      const liveKey = this.admittedControlKey(command.key_id);
       if (!liveKey || liveKey.revoked_at) {
         throw new HostBrokerError(
           "untrusted_control_key",
@@ -7088,7 +7859,7 @@ export class HostBroker {
                 authorizeDesktopProviderProject(this.stateDir, {
                   ownerUserId: this.ownerUserId, deviceId: envelope.device_id,
                   deviceGeneration: envelope.device_generation, keyId: envelope.key_id,
-                }, local.engine_project_id, backingRepo, local.principal_id);
+                }, local.engine_project_id, backingRepo, local.principal_id, this.desktopProviderKeyAdmission);
               } catch {
                 throw new HostBrokerError("thread_session_denied", "The checkpoint repository is outside its authorized placement.", 403);
               }
@@ -7147,7 +7918,7 @@ export class HostBroker {
     const { local, state } = source === "local_owner_ipc"
       ? this.assertLocalOwnerBinding(envelope.binding_id, envelope.binding_epoch)
       : this.assertDualAuthorizedBinding(envelope.binding_id, envelope.binding_epoch);
-    const key = this.trustedControlKeys.get(envelope.key_id);
+    const key = this.admittedControlKey(envelope.key_id);
     if (!key || key.revoked_at || !local.workspace_root || !local.engine_thread_id ||
         target.workspaceId !== local.workspace_id || target.threadId !== local.engine_thread_id ||
         target.projectId !== local.engine_project_id ||
@@ -7156,12 +7927,17 @@ export class HostBroker {
     }
     const owner = { ownerUserId: this.ownerUserId, deviceId: envelope.device_id,
       deviceGeneration: envelope.device_generation, keyId: envelope.key_id };
-    const placement = authorizeDesktopProviderProject(this.stateDir, owner, local.engine_project_id, local.workspace_root, local.principal_id);
+    const placement = authorizeDesktopProviderProject(
+      this.stateDir, owner, local.engine_project_id, local.workspace_root, local.principal_id,
+      this.desktopProviderKeyAdmission,
+    );
     if (placement.workspaceRoot !== local.workspace_root) {
       throw new HostBrokerError("thread_session_denied", "The bound workspace directory changed.", 403);
     }
     if (projectRoot && projectRoot !== placement.workspaceRoot) {
-      authorizeDesktopProviderProject(this.stateDir, owner, local.engine_project_id, projectRoot);
+      authorizeDesktopProviderProject(
+        this.stateDir, owner, local.engine_project_id, projectRoot, undefined, this.desktopProviderKeyAdmission,
+      );
     }
     return { local, state, threadId: local.engine_thread_id, allowedProviders: placement.allowedProviders };
   }
@@ -7261,7 +8037,7 @@ export class HostBroker {
     if (projects.length !== 1 || typeof root !== "string") return;
     const host = this.privateThreadHost();
     const { workspaceRoot, allowedProviders } = authorizeDesktopProviderProject(
-      this.stateDir, { ...host, keyId }, thread.projectId, root,
+      this.stateDir, { ...host, keyId }, thread.projectId, root, undefined, this.desktopProviderKeyAdmission,
     );
     const provider = extractProviderFromModelSelection(thread.modelSelection);
     if (!provider || !allowedProviders.includes(provider)) return;
@@ -8173,7 +8949,7 @@ export class HostBroker {
           return { ok: true, command_id: envelope.command_id, request_id: requestId, fulfilled: false, declined: true };
         }
 
-        const liveOwnerKey = this.trustedControlKeys.get(envelope.key_id);
+        const liveOwnerKey = this.admittedControlKey(envelope.key_id);
         const advertisedSingleUseRecipient = admittedOpen?.advertisedRecipient;
         const advertisedSingleUseKemKeyId = advertisedSingleUseRecipient?.kem_key_id;
         const mustUseV2 =
@@ -8331,7 +9107,7 @@ export class HostBroker {
                 }
               }
             } else {
-              const postKey = this.trustedControlKeys.get(envelope.key_id);
+              const postKey = this.admittedControlKey(envelope.key_id);
               if (!postKey || postKey.revoked_at) {
                 throw new HostBrokerError("untrusted_control_key", "OwnerControlKey revoked during secret decryption.", 403);
               }
@@ -9169,7 +9945,7 @@ export class HostBroker {
         for (const p of pathsToConfine) {
           resolveLaunchPath(p);
         }
-        const currentKey = this.trustedControlKeys.get(envelope.key_id);
+        const currentKey = this.admittedControlKey(envelope.key_id);
         if (!currentKey || currentKey.revoked_at) {
           throw new HostBrokerError("untrusted_control_key", "Signing OwnerControlKey was revoked before local commit.", 403);
         }
@@ -10806,6 +11582,10 @@ export class HostBroker {
   }
 
   close(): void {
+    this.closed = true;
+    if (this.producerTicketExpiryTimer) clearTimeout(this.producerTicketExpiryTimer);
+    this.producerTicketExpiryTimer = null;
+    for (const finish of [...this.ticketRefreshWaiters, ...this.controlKeyMaterialWaiters.keys()]) finish();
     this.shellState.subscriptionGen += 1;
     this.shellState.subscribed = false;
     this.shellState.subscribing = false;
@@ -10881,6 +11661,7 @@ export class HostBroker {
     this.stopDelegatedRevalidationTimer();
     void this.terminateAllDelegatedSessions("broker_shutdown");
     this.replayStore.close();
+    this.controlKeyAuthorityLease?.release();
   }
 
   /* ---------------- Delegated Lead Host Orchestration Enforcement (PR 3 of 3) ---------------- */

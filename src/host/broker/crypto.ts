@@ -340,6 +340,153 @@ export function signHostGrantStatusRequest(
   return { ...body, signature: sig };
 }
 
+/* ---------------- Account Pairing: Host-Signed Control Key and Identity Requests ---------------- */
+
+/**
+ * Signing domains of the two account pairing endpoints of `relay-auth`. They differ from the
+ * ticket and grant status domains, so one signed request never verifies at another endpoint.
+ */
+export const HOST_CONTROL_KEYS_REQ_DOMAIN = "commonswarm-relay-host-control-keys-v1";
+export const HOST_ACCOUNT_IDENTITY_REQ_DOMAIN = "commonswarm-relay-host-account-identity-v1";
+/** Most control keys one `POST /host/control-keys` request, and one material frame, may carry. */
+export const MAX_HOST_CONTROL_KEY_MATERIAL_IDS = 8;
+
+export interface SignedHostControlKeysRequest {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly key_ids: readonly string[];
+  readonly nonce: string;
+  readonly iat: number;
+  readonly exp: number;
+  readonly signature: string;
+}
+
+export function buildHostControlKeysRequestPreimage(req: Omit<SignedHostControlKeysRequest, "signature">): string {
+  return [
+    HOST_CONTROL_KEYS_REQ_DOMAIN,
+    req.device_id,
+    String(req.device_generation),
+    req.key_ids.join(","),
+    req.nonce,
+    String(req.iat),
+    String(req.exp),
+  ].join("\n");
+}
+
+export function signHostControlKeysRequest(
+  identity: Pick<HostDeviceIdentity, "deviceId" | "deviceGeneration" | "identityPrivEd25519Jwk">,
+  keyIds: readonly string[],
+  nowSec = Math.floor(Date.now() / 1000),
+  ttlSec = 10,
+): SignedHostControlKeysRequest {
+  if (keyIds.length < 1 || keyIds.length > MAX_HOST_CONTROL_KEY_MATERIAL_IDS) {
+    throw new BrokerCryptoError(
+      "invalid_control_keys_request",
+      `A control key request names 1 to ${MAX_HOST_CONTROL_KEY_MATERIAL_IDS} keys.`,
+      400,
+    );
+  }
+  const clampedTtl = Math.min(Math.max(1, ttlSec), MAX_HOST_TICKET_REQ_TTL_SEC);
+  const body = {
+    device_id: identity.deviceId,
+    device_generation: identity.deviceGeneration,
+    key_ids: keyIds.map((id) => id.toLowerCase()),
+    nonce: randomBytes(16).toString("base64url"),
+    iat: nowSec,
+    exp: nowSec + clampedTtl,
+  };
+  const privKey = createPrivateKey({ key: identity.identityPrivEd25519Jwk, format: "jwk" });
+  const sig = sign(null, Buffer.from(buildHostControlKeysRequestPreimage(body), "utf8"), privKey).toString(
+    "base64url",
+  );
+  return { ...body, signature: sig };
+}
+
+export interface SignedHostAccountIdentityPublication {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly pairing_mode: "account_auto" | "manual_sas";
+  readonly hybrid_fingerprint_sha384: string;
+  /** The host's own hybrid `HostDeviceAttestationV2` carrier, exactly as signed. */
+  readonly attestation: Record<string, unknown>;
+  readonly nonce: string;
+  readonly iat: number;
+  readonly exp: number;
+  readonly signature: string;
+}
+
+export function buildHostAccountIdentityPublicationPreimage(params: {
+  readonly device_id: string;
+  readonly device_generation: number;
+  readonly pairing_mode: string;
+  readonly hybrid_fingerprint_sha384: string;
+  readonly attestation_classical_sig: string;
+  readonly nonce: string;
+  readonly iat: number;
+  readonly exp: number;
+}): string {
+  return [
+    HOST_ACCOUNT_IDENTITY_REQ_DOMAIN,
+    params.device_id,
+    String(params.device_generation),
+    params.pairing_mode,
+    params.hybrid_fingerprint_sha384,
+    params.attestation_classical_sig,
+    params.nonce,
+    String(params.iat),
+    String(params.exp),
+  ].join("\n");
+}
+
+/**
+ * Sign a host account identity publication. The Ed25519 half of the attestation's own hybrid
+ * signature commits to every attestation field, so signing it binds this request to exactly one
+ * attestation. `pairing_mode` is not part of the attestation and is bound here.
+ */
+export function signHostAccountIdentityPublication(
+  identity: Pick<HostDeviceIdentity, "deviceId" | "deviceGeneration" | "identityPrivEd25519Jwk">,
+  params: {
+    readonly pairingMode: "account_auto" | "manual_sas";
+    readonly hybridFingerprintSha384: string;
+    readonly attestation: Record<string, unknown>;
+  },
+  nowSec = Math.floor(Date.now() / 1000),
+  ttlSec = 10,
+): SignedHostAccountIdentityPublication {
+  const attestationSignature = params.attestation.signature;
+  const classicalSig =
+    attestationSignature !== null && typeof attestationSignature === "object"
+      ? (attestationSignature as Record<string, unknown>).classical_sig
+      : undefined;
+  if (typeof classicalSig !== "string" || classicalSig.length === 0) {
+    throw new BrokerCryptoError(
+      "invalid_account_identity_attestation",
+      "The host attestation carries no classical signature.",
+      400,
+    );
+  }
+  const clampedTtl = Math.min(Math.max(1, ttlSec), MAX_HOST_TICKET_REQ_TTL_SEC);
+  const body = {
+    device_id: identity.deviceId,
+    device_generation: identity.deviceGeneration,
+    pairing_mode: params.pairingMode,
+    hybrid_fingerprint_sha384: params.hybridFingerprintSha384,
+    nonce: randomBytes(16).toString("base64url"),
+    iat: nowSec,
+    exp: nowSec + clampedTtl,
+  };
+  const privKey = createPrivateKey({ key: identity.identityPrivEd25519Jwk, format: "jwk" });
+  const sig = sign(
+    null,
+    Buffer.from(
+      buildHostAccountIdentityPublicationPreimage({ ...body, attestation_classical_sig: classicalSig }),
+      "utf8",
+    ),
+    privKey,
+  ).toString("base64url");
+  return { ...body, attestation: params.attestation, signature: sig };
+}
+
 /* ---------------- Delegated Lead Control Key & Canonical Signed Envelopes ---------------- */
 
 export const DELEGATED_LEAD_CAPABILITIES = [
@@ -644,8 +791,52 @@ export interface ProducerRelayTicketClaims {
   readonly owner_workspace_ids?: readonly string[];
   readonly stock_workspace_roles?: readonly ("owner" | "admin" | "member" | "viewer")[];
   readonly peer_hosts?: readonly ProducerTicketPeerHost[];
+  /**
+   * Account trusted control keys: lower-case key id to the SHA-384 hybrid fingerprint the cloud
+   * holds for it. Always present after verification. A ticket without the claim yields an empty
+   * map, so a host talking to an older cloud admits no key through account trust.
+   */
+  readonly control_key_pins: Readonly<Record<string, string>>;
   readonly iat: number;
   readonly exp: number;
+}
+
+/** Most account trusted key pins one producer ticket may carry. */
+export const MAX_PRODUCER_CONTROL_KEY_PINS = 32;
+const CONTROL_KEY_PIN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CONTROL_KEY_PIN_FINGERPRINT_RE = /^[0-9a-f]{96}$/;
+
+/**
+ * Parse the `control_key_pins` claim. Absent means no pins. Anything else that is not a well
+ * formed map of active key ids to SHA-384 fingerprints refuses the whole ticket: a pin set is
+ * never repaired or trimmed.
+ */
+function parseProducerControlKeyPins(
+  raw: unknown,
+  activeControlKeyIds: readonly string[],
+): Readonly<Record<string, string>> {
+  if (raw === undefined) return Object.freeze({});
+  const refuse = (detail: string): never => {
+    throw new BrokerCryptoError("invalid_ticket_control_key_pins", `Producer ticket control_key_pins ${detail}.`, 401);
+  };
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return refuse("must be an object");
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_PRODUCER_CONTROL_KEY_PINS) {
+    return refuse(`must hold at most ${MAX_PRODUCER_CONTROL_KEY_PINS} entries`);
+  }
+  const active = new Set(activeControlKeyIds.map((id) => id.toLowerCase()));
+  const pins: Record<string, string> = {};
+  for (const [keyId, fingerprint] of entries) {
+    if (!CONTROL_KEY_PIN_ID_RE.test(keyId)) return refuse("holds a malformed key id");
+    if (typeof fingerprint !== "string" || !CONTROL_KEY_PIN_FINGERPRINT_RE.test(fingerprint)) {
+      return refuse("holds a malformed fingerprint");
+    }
+    const normalized = keyId.toLowerCase();
+    if (Object.hasOwn(pins, normalized)) return refuse("holds a duplicate key id");
+    if (!active.has(normalized)) return refuse("pins a key that is not active");
+    pins[normalized] = fingerprint;
+  }
+  return Object.freeze(pins);
 }
 
 export interface RelayTicketSigningKey {
@@ -968,6 +1159,8 @@ export function verifyProducerRelayTicketJwt(
     peerHosts = Object.freeze(parsedPeers);
   }
 
+  const controlKeyPins = parseProducerControlKeyPins(payload.control_key_pins, activeKeyIds);
+
   return {
     iss: RELAY_TICKET_ISSUER,
     aud: RELAY_TICKET_AUDIENCE,
@@ -983,6 +1176,7 @@ export function verifyProducerRelayTicketJwt(
     ...(ownerWorkspaceIds !== undefined ? { owner_workspace_ids: ownerWorkspaceIds } : {}),
     ...(stockRoles !== undefined ? { stock_workspace_roles: Object.freeze([...stockRoles]) } : {}),
     ...(peerHosts !== undefined ? { peer_hosts: peerHosts } : {}),
+    control_key_pins: controlKeyPins,
     iat,
     exp,
   };

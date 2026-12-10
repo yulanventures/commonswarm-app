@@ -1364,3 +1364,105 @@ test("owner-fenced native thread capabilities: model effort, provider switch, ri
   await noTermUi.send(noTermReg.reference, 1, "terminal.open", { threadId: threadA, terminalId: "term-1", cwd: workspaceDir });
   assert.equal((await noTermUi.rpcReply(1)).exit._tag, "Failure");
 });
+
+test("provider enrollment admits an account trusted key through the broker resolver, with no disk approval", async (t) => {
+  const { mkdirSync, readFileSync } = await import("node:fs");
+  const { assertDesktopProviderEnrollment } = await import("../../src/host/broker/desktop-provider-access.ts");
+  const { resolveHostStatePaths, writeHostEnrollmentFile, writeHostIdentityFile } = await import("../../src/host/cli/state.ts");
+  const { HostBrokerError } = await import("../../src/host/broker/broker.ts");
+  const { OWNER_ID, removeTempDirs, setupAccountTrustFixture } = await import("../../tests/support/account-trust-host.ts");
+
+  const stateDir = mkdtempSync(join(tmpdir(), "cs-provider-account-key-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  t.after(() => removeTempDirs());
+  const embeddedWorkspace = join(stateDir, "Workspace");
+  mkdirSync(embeddedWorkspace, { mode: 0o700 });
+  // The embedded Desktop host: profile `embedded`, so account trust is its default pairing mode.
+  const fixture = await setupAccountTrustFixture({
+    stateDir,
+    hostProfile: "embedded",
+    brokerOptions: { embeddedWorkspace },
+  });
+  t.after(() => fixture.broker.close());
+  const { broker, accountKey, identity } = fixture;
+  assert.equal(broker.getEffectivePairingMode(), "account_auto");
+  assert.equal(broker.getPolicy().pairing_mode, undefined, "the mode comes from the embedded profile, not from a saved choice");
+
+  const paths = resolveHostStatePaths(stateDir);
+  writeHostIdentityFile(paths, identity);
+  writeHostEnrollmentFile(paths, {
+    version: 1,
+    device_id: identity.deviceId,
+    device_generation: identity.deviceGeneration,
+    owner_user_id: OWNER_ID,
+    label: "This Mac",
+    label_source: "auto",
+    cloud_url: "https://api.commonswarm.com",
+    relay_url: "wss://relay.commonswarm.com",
+    engine_version: "0.9.0",
+    enrolled_at: "2026-12-01T00:00:00.000Z",
+    updated_at: "2026-12-01T00:00:00.000Z",
+  });
+  const owner = {
+    ownerUserId: OWNER_ID,
+    deviceId: identity.deviceId,
+    deviceGeneration: identity.deviceGeneration,
+    keyId: accountKey.keyId,
+  };
+  const admission = (keyId: string) => broker.resolveControlKeyAuthority(keyId).ok;
+  // The engine answers the project list at once, so register runs through to its last check.
+  (fixture.engineTransport as unknown as { subscribe: unknown }).subscribe = async (
+    _method: string, _payload: unknown, callbacks: { onItem?: (item: unknown) => void },
+  ) => {
+    queueMicrotask(() => callbacks.onItem?.({
+      snapshot: { projects: [{ id: "proj-local", workspaceRoot: embeddedWorkspace }], threads: [] },
+    }));
+    return async () => {};
+  };
+  const register = () => broker.subscribeLocalProjectProviders(
+    { ...owner, projectId: "proj-local" },
+    () => {},
+    () => {},
+  );
+  /** The reason register refused, or null when it got past every ownership and pairing check. */
+  const refusedAsOwner = async (run: () => unknown): Promise<string | null> => {
+    try {
+      const handle = await run();
+      if (typeof handle === "function") await handle();
+      return null;
+    } catch (error) {
+      const reason = error instanceof HostBrokerError ? error.code : (error as Error).message;
+      return /local_owner_required|no longer paired|enrollment changed/.test(reason) ? reason : null;
+    }
+  };
+
+  // Before the cloud vouches for the key it is refused on both paths.
+  assert.throws(() => assertDesktopProviderEnrollment(stateDir, owner, admission), /no longer paired/);
+  assert.equal(await refusedAsOwner(register), "local_owner_required");
+
+  await fixture.admitAccountKey();
+  assert.equal(
+    readFileSync(paths.trustedControlKeysPath, "utf8").includes(accountKey.keyId),
+    false,
+    "the account key was never approved on this host's disk",
+  );
+
+  // The broker's resolver admits it; the helper returns the host paths and register goes through.
+  assert.equal(assertDesktopProviderEnrollment(stateDir, owner, admission).enrollmentPath, paths.enrollmentPath);
+  assert.equal(await refusedAsOwner(register), null, "register is not refused for the account trusted key");
+  // A caller with no resolver may only vouch for keys approved on this host: still refused.
+  assert.throws(() => assertDesktopProviderEnrollment(stateDir, owner), /no longer paired/);
+  // The enrollment is still checked: another owner, device or generation is refused.
+  for (const wrong of [
+    { ...owner, ownerUserId: "99999999-9999-4999-8999-999999999999" },
+    { ...owner, deviceId: "00000000-0000-4000-8000-00000000dead" },
+    { ...owner, deviceGeneration: owner.deviceGeneration + 1 },
+  ]) {
+    assert.throws(() => assertDesktopProviderEnrollment(stateDir, wrong, admission), /enrollment changed/);
+  }
+
+  // Manual pairing takes the admission away again, at once.
+  broker.setLocalPairingMode("manual_sas");
+  assert.throws(() => assertDesktopProviderEnrollment(stateDir, owner, admission), /no longer paired/);
+  assert.equal(await refusedAsOwner(register), "local_owner_required");
+});

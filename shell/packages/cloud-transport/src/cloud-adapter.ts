@@ -903,6 +903,11 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       return { response, body };
     });
     if (response.status === 401) {
+      const code = typeof body?.error === "string" && body.error.trim().length > 0 ? body.error.trim() : null;
+      if (code === "fresh_auth_required") {
+        const said = typeof body?.message === "string" ? body.message : null;
+        throw new CloudTransportError(401, code, said ?? "Fresh sign-in required for account trust.", said);
+      }
       throw new CloudAuthExpiredError(
         typeof body?.message === "string" ? body.message : "Command rejected with 401 Unauthorized.",
       );

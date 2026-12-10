@@ -1072,15 +1072,71 @@ export interface StoredControlKeyRecord {
   };
 }
 
+export interface CreateControlKeyIfAbsentOptions {
+  readonly shouldReplace?: (existing: StoredControlKeyRecord) => boolean;
+}
+
+export interface CreateControlKeyIfAbsentResult {
+  readonly record: StoredControlKeyRecord;
+  readonly created: boolean;
+}
+
+export type CommitAccountPinnedHostResult =
+  | { readonly kind: "pinned"; readonly identity: PinnedHostIdentity; readonly changed: boolean }
+  | {
+      readonly kind: "identity_changed";
+      readonly existingPin: PinnedHostIdentity;
+      readonly reason: "same_generation_key_changed" | "higher_generation_key_changed";
+    }
+  | { readonly kind: "refused"; readonly reason: "lower_device_generation" };
+
+export type AccountPinCommitDecision =
+  | { readonly action: "commit"; readonly identity: PinnedHostIdentity }
+  | { readonly action: "noop"; readonly identity: PinnedHostIdentity }
+  | {
+      readonly action: "identity_changed";
+      readonly existingPin: PinnedHostIdentity;
+      readonly reason: "same_generation_key_changed" | "higher_generation_key_changed";
+    }
+  | { readonly action: "refused"; readonly reason: "lower_device_generation" };
+
 export interface ControlKeyStore {
   getControlKey(scope: ControlKeyScope): Promise<StoredControlKeyRecord | null>;
   putControlKey(scope: ControlKeyScope, record: StoredControlKeyRecord): Promise<void>;
+  /**
+   * Atomically adopt an existing control key for `scope` or persist `candidate` if absent
+   * (or if `options.shouldReplace(existing)` returns true). Prevents duplicate registrations
+   * when concurrent tabs race to enroll a key.
+   */
+  createIfAbsent?(
+    scope: ControlKeyScope,
+    candidate: StoredControlKeyRecord,
+    options?: CreateControlKeyIfAbsentOptions,
+  ): Promise<CreateControlKeyIfAbsentResult>;
   deleteControlKey(scope: ControlKeyScope): Promise<void>;
 
   getPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null>;
   putPinnedHost(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void>;
   listPinnedHosts(scope: ControlKeyScope): Promise<readonly PinnedHostIdentity[]>;
   deletePinnedHost(scope: ControlKeyScope, deviceId: string): Promise<void>;
+
+  /**
+   * Separate store for directory-verified account-trust host pins read only by the stock relay
+   * path, keeping legacy agent-DM and secret-reply v1/v2 floors isolated from account pins.
+   */
+  getAccountPinnedHost?(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null>;
+  putAccountPinnedHost?(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void>;
+  /**
+   * Atomically compare `candidate` against BOTH `pinned_hosts` (SAS slot) and `account_pinned_hosts`
+   * inside a single transaction/critical section, enforcing highest retained generation across both
+   * slots, full hybrid signing + KEM tuple equality (`kemKeyId` + `xwingPk`), and SAS preservation.
+   */
+  commitAccountPinnedHost?(
+    scope: ControlKeyScope,
+    candidate: PinnedHostIdentity,
+  ): Promise<CommitAccountPinnedHostResult>;
+  listAccountPinnedHosts?(scope: ControlKeyScope): Promise<readonly PinnedHostIdentity[]>;
+  deleteAccountPinnedHost?(scope: ControlKeyScope, deviceId: string): Promise<void>;
 
   /** Optional monotonic per-host protocol floor (1 = legacy, 2 = hybrid-PQ). */
   getHostProtocolFloor?(scope: ControlKeyScope, deviceId: string): Promise<PqProtocolFloor>;
@@ -1089,6 +1145,11 @@ export interface ControlKeyStore {
   nextClientSeq(scope: ControlKeyScope, deviceId: string, keyId: string): Promise<number>;
   getLastClientSeq(scope: ControlKeyScope, deviceId: string, keyId: string): Promise<number>;
 
+  /**
+   * Erase private control keys and per-key sequence counters for `scope` while retaining
+   * per-owner public host pins and monotonic protocol floors across sign-out (D5 TOFU continuity).
+   */
+  clearControlKeyState?(scope: ControlKeyScope): Promise<void>;
   clearScope(scope: ControlKeyScope): Promise<void>;
 }
 
@@ -1141,16 +1202,173 @@ function normalizePinnedHostForStorage(identity: PinnedHostIdentity, floor: PqPr
   };
 }
 
+function constantTimeAsciiStringsEqual(left: string, right: string): boolean {
+  const maxLen = Math.max(left.length, right.length);
+  let diff = left.length ^ right.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    const a = i < left.length ? left.charCodeAt(i) : 0;
+    const b = i < right.length ? right.charCodeAt(i) : 0;
+    diff |= a ^ b;
+  }
+  return diff === 0;
+}
+
+function normalizeAccountPinnedHostForStorage(identity: PinnedHostIdentity): PinnedHostIdentity {
+  const floor = resolvePinnedHostProtocolFloor(identity);
+  if (floor !== PQ_PROTOCOL_FLOOR_HYBRID_V2 || !identity.pqV2) {
+    throw new SessionClientError(
+      "pq_attestation_failed",
+      "Account-trust host pins require verified hybrid-PQ v2 identity material.",
+      403,
+    );
+  }
+  if (
+    !Number.isSafeInteger(identity.deviceGeneration) ||
+    identity.deviceGeneration < 1 ||
+    identity.pqV2.identityKeyId.trim().length === 0 ||
+    identity.pqV2.kemKeyId.trim().length === 0 ||
+    identity.pqV2.xwingPk.trim().length === 0
+  ) {
+    throw new SessionClientError(
+      "pq_attestation_failed",
+      "Account-trust host pins require non-empty device generation, identityKeyId, kemKeyId, and xwingPk.",
+      403,
+    );
+  }
+  return Object.freeze({
+    ...identity,
+    deviceId: identity.deviceId.trim().toLowerCase(),
+    trustSource: "account" as const,
+    protocolFloor: PQ_PROTOCOL_FLOOR_HYBRID_V2,
+    legacyPin: false,
+  });
+}
+
+/**
+ * Full pinned host identity tuple comparison across classical signing key, hybrid PQ signing
+ * key, suite, SHA-384 hybrid fingerprint, `identityKeyId`, AND attested KEM (`kemKeyId` + `xwingPk`).
+ */
+export function pinnedHostTupleMatches(
+  existing: PinnedHostIdentity,
+  candidate: PinnedHostIdentity,
+): boolean {
+  if (!constantTimeAsciiStringsEqual(existing.identityPubEd25519, candidate.identityPubEd25519)) {
+    return false;
+  }
+  if (!existing.pqV2) {
+    if (existing.protocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2) {
+      return false;
+    }
+    return true;
+  }
+  if (!candidate.pqV2) {
+    return false;
+  }
+  return (
+    existing.pqV2.v === candidate.pqV2.v &&
+    existing.pqV2.suite === candidate.pqV2.suite &&
+    constantTimeAsciiStringsEqual(existing.pqV2.identityClassicalPk, candidate.pqV2.identityClassicalPk) &&
+    constantTimeAsciiStringsEqual(existing.pqV2.identityMlDsa65Pk, candidate.pqV2.identityMlDsa65Pk) &&
+    constantTimeAsciiStringsEqual(existing.pqV2.identityKeyId, candidate.pqV2.identityKeyId) &&
+    constantTimeAsciiStringsEqual(
+      existing.pqV2.hybridFingerprintSha384.toLowerCase(),
+      candidate.pqV2.hybridFingerprintSha384.toLowerCase(),
+    ) &&
+    constantTimeAsciiStringsEqual(existing.pqV2.kemKeyId, candidate.pqV2.kemKeyId) &&
+    constantTimeAsciiStringsEqual(existing.pqV2.xwingPk, candidate.pqV2.xwingPk)
+  );
+}
+
+/**
+ * Pure TOFU state machine evaluated inside the atomic compare-and-commit boundary across BOTH
+ * `pinned_hosts` (SAS slot) and `account_pinned_hosts`.
+ *
+ * Invariants enforced:
+ * - Computes highest retained generation across BOTH SAS and account slots before any early return.
+ * - Compares the full pinned tuple (signing keys + suite + `identityKeyId` + `kemKeyId` + `xwingPk`)
+ *   against every retained pin at both same generation and higher generation.
+ * - Never overwrites an existing SAS pin; commits only a compatible observation to `account_pinned_hosts`.
+ */
+export function evaluateAccountPinCommit(params: {
+  readonly candidate: PinnedHostIdentity;
+  readonly existingSasPin: PinnedHostIdentity | null;
+  readonly existingAccountPin: PinnedHostIdentity | null;
+}): AccountPinCommitDecision {
+  const normalized = normalizeAccountPinnedHostForStorage(params.candidate);
+  const effectiveSas =
+    params.existingSasPin && params.existingSasPin.trustSource !== "account"
+      ? params.existingSasPin
+      : null;
+  const effectiveAccount =
+    params.existingAccountPin ??
+    (params.existingSasPin?.trustSource === "account" ? params.existingSasPin : null);
+
+  const highestRetainedGeneration = Math.max(
+    effectiveSas?.deviceGeneration ?? 0,
+    effectiveAccount?.deviceGeneration ?? 0,
+  );
+  if (highestRetainedGeneration > 0 && normalized.deviceGeneration < highestRetainedGeneration) {
+    return Object.freeze({ action: "refused", reason: "lower_device_generation" });
+  }
+
+  if (effectiveSas && !pinnedHostTupleMatches(effectiveSas, normalized)) {
+    return Object.freeze({
+      action: "identity_changed",
+      existingPin: effectiveSas,
+      reason:
+        normalized.deviceGeneration === effectiveSas.deviceGeneration
+          ? "same_generation_key_changed"
+          : "higher_generation_key_changed",
+    });
+  }
+
+  if (effectiveAccount && !pinnedHostTupleMatches(effectiveAccount, normalized)) {
+    return Object.freeze({
+      action: "identity_changed",
+      existingPin: effectiveAccount,
+      reason:
+        normalized.deviceGeneration === effectiveAccount.deviceGeneration
+          ? "same_generation_key_changed"
+          : "higher_generation_key_changed",
+    });
+  }
+
+  if (
+    effectiveAccount &&
+    normalized.deviceGeneration === effectiveAccount.deviceGeneration &&
+    effectiveAccount.protocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 &&
+    effectiveAccount.pqV2
+  ) {
+    return Object.freeze({ action: "noop", identity: effectiveAccount });
+  }
+
+  if (
+    !effectiveAccount &&
+    effectiveSas &&
+    normalized.deviceGeneration === effectiveSas.deviceGeneration &&
+    effectiveSas.protocolFloor === PQ_PROTOCOL_FLOOR_HYBRID_V2 &&
+    effectiveSas.pqV2
+  ) {
+    return Object.freeze({ action: "noop", identity: effectiveSas });
+  }
+
+  const identity: PinnedHostIdentity = Object.freeze({
+    ...normalized,
+    pinnedAt: effectiveAccount?.pinnedAt ?? normalized.pinnedAt,
+  });
+  return Object.freeze({ action: "commit", identity });
+}
+
 function scopeKey(scope: ControlKeyScope): string {
-  return `${scope.origin}::${scope.userId}`;
+  return `${scope.origin}::${scope.userId.trim().toLowerCase()}`;
 }
 
 function pinnedHostKey(scope: ControlKeyScope, deviceId: string): string {
-  return `${scope.origin}::${scope.userId}::${deviceId.toLowerCase()}`;
+  return `${scopeKey(scope)}::${deviceId.toLowerCase()}`;
 }
 
 function seqKey(scope: ControlKeyScope, deviceId: string, keyId: string): string {
-  return `${scope.origin}::${scope.userId}::${deviceId.toLowerCase()}::${keyId}`;
+  return `${scopeKey(scope)}::${deviceId.toLowerCase()}::${keyId}`;
 }
 
 /**
@@ -1159,6 +1377,7 @@ function seqKey(scope: ControlKeyScope, deviceId: string, keyId: string): string
 export class MemoryControlKeyStore implements ControlKeyStore {
   private readonly controlKeys = new Map<string, StoredControlKeyRecord>();
   private readonly pinnedHosts = new Map<string, PinnedHostIdentity>();
+  private readonly accountPinnedHosts = new Map<string, PinnedHostIdentity>();
   private readonly hostFloors = new Map<string, PqProtocolFloor>();
   private readonly seqs = new Map<string, number>();
 
@@ -1168,6 +1387,20 @@ export class MemoryControlKeyStore implements ControlKeyStore {
 
   async putControlKey(scope: ControlKeyScope, record: StoredControlKeyRecord): Promise<void> {
     this.controlKeys.set(scopeKey(scope), record);
+  }
+
+  async createIfAbsent(
+    scope: ControlKeyScope,
+    candidate: StoredControlKeyRecord,
+    options?: CreateControlKeyIfAbsentOptions,
+  ): Promise<CreateControlKeyIfAbsentResult> {
+    const key = scopeKey(scope);
+    const existing = this.controlKeys.get(key) ?? null;
+    if (existing !== null && !options?.shouldReplace?.(existing)) {
+      return { record: existing, created: false };
+    }
+    this.controlKeys.set(key, candidate);
+    return { record: candidate, created: true };
   }
 
   async deleteControlKey(scope: ControlKeyScope): Promise<void> {
@@ -1237,6 +1470,71 @@ export class MemoryControlKeyStore implements ControlKeyStore {
     this.pinnedHosts.delete(pinnedHostKey(scope, deviceId));
   }
 
+  async getAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null> {
+    return this.accountPinnedHosts.get(pinnedHostKey(scope, deviceId)) ?? null;
+  }
+
+  async commitAccountPinnedHost(
+    scope: ControlKeyScope,
+    candidate: PinnedHostIdentity,
+  ): Promise<CommitAccountPinnedHostResult> {
+    const normalized = normalizeAccountPinnedHostForStorage(candidate);
+    const key = pinnedHostKey(scope, normalized.deviceId);
+    const existingSasPin = this.pinnedHosts.get(key) ?? null;
+    const existingAccountPin = this.accountPinnedHosts.get(key) ?? null;
+    const decision = evaluateAccountPinCommit({
+      candidate: normalized,
+      existingSasPin,
+      existingAccountPin,
+    });
+    if (decision.action === "commit") {
+      this.accountPinnedHosts.set(key, decision.identity);
+      return Object.freeze({ kind: "pinned", identity: decision.identity, changed: true });
+    }
+    if (decision.action === "noop") {
+      return Object.freeze({ kind: "pinned", identity: decision.identity, changed: false });
+    }
+    if (decision.action === "identity_changed") {
+      return Object.freeze({
+        kind: "identity_changed",
+        existingPin: decision.existingPin,
+        reason: decision.reason,
+      });
+    }
+    return Object.freeze({ kind: "refused", reason: decision.reason });
+  }
+
+  async putAccountPinnedHost(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void> {
+    const res = await this.commitAccountPinnedHost(scope, identity);
+    if (res.kind === "refused") {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        `Refused stale account pin generation ${identity.deviceGeneration} (${res.reason}).`,
+        403,
+      );
+    }
+    if (res.kind === "identity_changed") {
+      throw new SessionClientError(
+        "pq_attestation_failed",
+        `Refused conflicting account pin identity (${res.reason}).`,
+        403,
+      );
+    }
+  }
+
+  async listAccountPinnedHosts(scope: ControlKeyScope): Promise<readonly PinnedHostIdentity[]> {
+    const prefix = `${scopeKey(scope)}::`;
+    const out: PinnedHostIdentity[] = [];
+    for (const [k, v] of this.accountPinnedHosts) {
+      if (k.startsWith(prefix)) out.push(v);
+    }
+    return out;
+  }
+
+  async deleteAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<void> {
+    this.accountPinnedHosts.delete(pinnedHostKey(scope, deviceId));
+  }
+
   async nextClientSeq(scope: ControlKeyScope, deviceId: string, keyId: string): Promise<number> {
     const key = seqKey(scope, deviceId, keyId);
     const next = (this.seqs.get(key) ?? 0) + 1;
@@ -1248,12 +1546,24 @@ export class MemoryControlKeyStore implements ControlKeyStore {
     return this.seqs.get(seqKey(scope, deviceId, keyId)) ?? 0;
   }
 
+  async clearControlKeyState(scope: ControlKeyScope): Promise<void> {
+    const sKey = scopeKey(scope);
+    const prefix = `${sKey}::`;
+    this.controlKeys.delete(sKey);
+    for (const key of [...this.seqs.keys()]) {
+      if (key.startsWith(prefix)) this.seqs.delete(key);
+    }
+  }
+
   async clearScope(scope: ControlKeyScope): Promise<void> {
     const sKey = scopeKey(scope);
     const prefix = `${sKey}::`;
     this.controlKeys.delete(sKey);
     for (const key of [...this.pinnedHosts.keys()]) {
       if (key.startsWith(prefix)) this.pinnedHosts.delete(key);
+    }
+    for (const key of [...this.accountPinnedHosts.keys()]) {
+      if (key.startsWith(prefix)) this.accountPinnedHosts.delete(key);
     }
     for (const key of [...this.hostFloors.keys()]) {
       if (key.startsWith(prefix)) this.hostFloors.delete(key);
@@ -1266,9 +1576,10 @@ export class MemoryControlKeyStore implements ControlKeyStore {
 
 const IDB_STORE_CONTROL_KEYS = "control_keys";
 const IDB_STORE_PINNED_HOSTS = "pinned_hosts";
+const IDB_STORE_ACCOUNT_PINNED_HOSTS = "account_pinned_hosts";
 const IDB_STORE_CLIENT_SEQS = "client_seqs";
 const IDB_STORE_PROTOCOL_FLOORS = "protocol_floors";
-const IDB_DB_VERSION = 2;
+const IDB_DB_VERSION = 3;
 
 function idbRequestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -1295,6 +1606,7 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
   private readonly factory: IDBFactory | null;
   private dbPromise: Promise<IDBDatabase> | null = null;
   private readonly seqQueues = new Map<string, Promise<unknown>>();
+  private readonly accountPinQueues = new Map<string, Promise<unknown>>();
 
   constructor(options?: { readonly dbName?: string; readonly indexedDB?: IDBFactory | null }) {
     this.dbName = options?.dbName ?? "commonswarm-session-control-v1";
@@ -1318,6 +1630,9 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
           }
           if (!db.objectStoreNames.contains(IDB_STORE_PINNED_HOSTS)) {
             db.createObjectStore(IDB_STORE_PINNED_HOSTS);
+          }
+          if (!db.objectStoreNames.contains(IDB_STORE_ACCOUNT_PINNED_HOSTS)) {
+            db.createObjectStore(IDB_STORE_ACCOUNT_PINNED_HOSTS);
           }
           if (!db.objectStoreNames.contains(IDB_STORE_CLIENT_SEQS)) {
             db.createObjectStore(IDB_STORE_CLIENT_SEQS);
@@ -1350,6 +1665,37 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
     const tx = db.transaction(IDB_STORE_CONTROL_KEYS, "readwrite");
     tx.objectStore(IDB_STORE_CONTROL_KEYS).put(record, scopeKey(scope));
     await idbTransactionComplete(tx);
+  }
+
+  async createIfAbsent(
+    scope: ControlKeyScope,
+    candidate: StoredControlKeyRecord,
+    options?: CreateControlKeyIfAbsentOptions,
+  ): Promise<CreateControlKeyIfAbsentResult> {
+    const db = await this.openDb();
+    const sKey = scopeKey(scope);
+    return new Promise<CreateControlKeyIfAbsentResult>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE_CONTROL_KEYS, "readwrite");
+      const store = tx.objectStore(IDB_STORE_CONTROL_KEYS);
+      let winner: StoredControlKeyRecord = candidate;
+      let created = false;
+      const getReq = store.get(sKey) as IDBRequest<StoredControlKeyRecord | undefined>;
+      getReq.onsuccess = () => {
+        const existing = getReq.result ?? null;
+        if (existing !== null && !options?.shouldReplace?.(existing)) {
+          winner = existing;
+          created = false;
+          return;
+        }
+        store.put(candidate, sKey);
+        winner = candidate;
+        created = true;
+      };
+      getReq.onerror = () => reject(getReq.error ?? new Error("IndexedDB createIfAbsent get failed."));
+      tx.oncomplete = () => resolve({ record: winner, created });
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB createIfAbsent transaction failed."));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB createIfAbsent transaction aborted."));
+    });
   }
 
   async deleteControlKey(scope: ControlKeyScope): Promise<void> {
@@ -1458,6 +1804,172 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
     await idbTransactionComplete(tx);
   }
 
+  async getAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<PinnedHostIdentity | null> {
+    const db = await this.openDb();
+    const tx = db.transaction(IDB_STORE_ACCOUNT_PINNED_HOSTS, "readonly");
+    const result = await idbRequestToPromise(
+      tx.objectStore(IDB_STORE_ACCOUNT_PINNED_HOSTS).get(pinnedHostKey(scope, deviceId)) as IDBRequest<
+        PinnedHostIdentity | undefined
+      >,
+    );
+    return result ?? null;
+  }
+
+  commitAccountPinnedHost(
+    scope: ControlKeyScope,
+    candidate: PinnedHostIdentity,
+  ): Promise<CommitAccountPinnedHostResult> {
+    const normalized = normalizeAccountPinnedHostForStorage(candidate);
+    const key = pinnedHostKey(scope, normalized.deviceId);
+    const prev = this.accountPinQueues.get(key) ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async (): Promise<CommitAccountPinnedHostResult> => {
+        const db = await this.openDb();
+        return new Promise<CommitAccountPinnedHostResult>((resolve, reject) => {
+          const tx = db.transaction(
+            [IDB_STORE_PINNED_HOSTS, IDB_STORE_ACCOUNT_PINNED_HOSTS],
+            "readwrite",
+          );
+          const sasStore = tx.objectStore(IDB_STORE_PINNED_HOSTS);
+          const accountStore = tx.objectStore(IDB_STORE_ACCOUNT_PINNED_HOSTS);
+          let existingSasPin: PinnedHostIdentity | null = null;
+          let existingAccountPin: PinnedHostIdentity | null = null;
+          let readsDone = 0;
+          let settled = false;
+          let outcome: CommitAccountPinnedHostResult | null = null;
+          let evalError: unknown = null;
+
+          const maybeDecide = () => {
+            readsDone += 1;
+            if (readsDone < 2 || settled) return;
+            try {
+              const decision = evaluateAccountPinCommit({
+                candidate: normalized,
+                existingSasPin,
+                existingAccountPin,
+              });
+              if (decision.action === "commit") {
+                accountStore.put(decision.identity, key);
+                outcome = Object.freeze({ kind: "pinned", identity: decision.identity, changed: true });
+              } else if (decision.action === "noop") {
+                outcome = Object.freeze({ kind: "pinned", identity: decision.identity, changed: false });
+              } else if (decision.action === "identity_changed") {
+                outcome = Object.freeze({
+                  kind: "identity_changed",
+                  existingPin: decision.existingPin,
+                  reason: decision.reason,
+                });
+              } else {
+                outcome = Object.freeze({ kind: "refused", reason: decision.reason });
+              }
+            } catch (err) {
+              evalError = err;
+              settled = true;
+              try {
+                tx.abort();
+              } catch {
+                // ignore abort errors if transaction already finished
+              }
+            }
+          };
+
+          const sasReq = sasStore.get(key) as IDBRequest<PinnedHostIdentity | undefined>;
+          const accountReq = accountStore.get(key) as IDBRequest<PinnedHostIdentity | undefined>;
+          sasReq.onsuccess = () => {
+            existingSasPin = sasReq.result ?? null;
+            maybeDecide();
+          };
+          accountReq.onsuccess = () => {
+            existingAccountPin = accountReq.result ?? null;
+            maybeDecide();
+          };
+          sasReq.onerror = () => {
+            if (!settled) {
+              settled = true;
+              reject(sasReq.error ?? new Error("IndexedDB getPinnedHost failed inside account-pin commit."));
+            }
+          };
+          accountReq.onerror = () => {
+            if (!settled) {
+              settled = true;
+              reject(accountReq.error ?? new Error("IndexedDB getAccountPinnedHost failed inside account-pin commit."));
+            }
+          };
+          tx.oncomplete = () => {
+            if (settled) return;
+            settled = true;
+            if (!outcome) {
+              reject(new Error("IndexedDB commitAccountPinnedHost completed without a decision."));
+              return;
+            }
+            resolve(outcome);
+          };
+          tx.onerror = () => {
+            if (settled) return;
+            settled = true;
+            reject(evalError ?? tx.error ?? new Error("IndexedDB commitAccountPinnedHost failed."));
+          };
+          tx.onabort = () => {
+            if (settled) return;
+            settled = true;
+            reject(evalError ?? tx.error ?? new Error("IndexedDB commitAccountPinnedHost aborted."));
+          };
+        });
+      });
+
+    this.accountPinQueues.set(key, run);
+    void run.finally(() => {
+      if (this.accountPinQueues.get(key) === run) {
+        this.accountPinQueues.delete(key);
+      }
+    });
+    return run;
+  }
+
+  async putAccountPinnedHost(scope: ControlKeyScope, identity: PinnedHostIdentity): Promise<void> {
+    const res = await this.commitAccountPinnedHost(scope, identity);
+    if (res.kind === "refused") {
+      throw new SessionClientError(
+        "protocol_downgrade_refused",
+        `Refused stale account pin generation ${identity.deviceGeneration} (${res.reason}).`,
+        403,
+      );
+    }
+    if (res.kind === "identity_changed") {
+      throw new SessionClientError(
+        "pq_attestation_failed",
+        `Refused conflicting account pin identity (${res.reason}).`,
+        403,
+      );
+    }
+  }
+
+  async listAccountPinnedHosts(scope: ControlKeyScope): Promise<readonly PinnedHostIdentity[]> {
+    const db = await this.openDb();
+    const prefix = `${scopeKey(scope)}::`;
+    const tx = db.transaction(IDB_STORE_ACCOUNT_PINNED_HOSTS, "readonly");
+    const store = tx.objectStore(IDB_STORE_ACCOUNT_PINNED_HOSTS);
+    const [keys, values] = await Promise.all([
+      idbRequestToPromise(store.getAllKeys() as IDBRequest<IDBValidKey[]>),
+      idbRequestToPromise(store.getAll() as IDBRequest<PinnedHostIdentity[]>),
+    ]);
+    const out: PinnedHostIdentity[] = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      if (typeof keys[i] === "string" && (keys[i] as string).startsWith(prefix)) {
+        out.push(values[i]!);
+      }
+    }
+    return out;
+  }
+
+  async deleteAccountPinnedHost(scope: ControlKeyScope, deviceId: string): Promise<void> {
+    const db = await this.openDb();
+    const tx = db.transaction(IDB_STORE_ACCOUNT_PINNED_HOSTS, "readwrite");
+    tx.objectStore(IDB_STORE_ACCOUNT_PINNED_HOSTS).delete(pinnedHostKey(scope, deviceId));
+    await idbTransactionComplete(tx);
+  }
+
   nextClientSeq(scope: ControlKeyScope, deviceId: string, keyId: string): Promise<number> {
     const key = seqKey(scope, deviceId, keyId);
     const prior = this.seqQueues.get(key) ?? Promise.resolve();
@@ -1500,13 +2012,43 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
     return typeof current === "number" && Number.isSafeInteger(current) && current >= 0 ? current : 0;
   }
 
+  async clearControlKeyState(scope: ControlKeyScope): Promise<void> {
+    const db = await this.openDb();
+    const sKey = scopeKey(scope);
+    const prefix = `${sKey}::`;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([IDB_STORE_CONTROL_KEYS, IDB_STORE_CLIENT_SEQS], "readwrite");
+      tx.objectStore(IDB_STORE_CONTROL_KEYS).delete(sKey);
+
+      const seqStore = tx.objectStore(IDB_STORE_CLIENT_SEQS);
+      const seqKeysReq = seqStore.getAllKeys() as IDBRequest<IDBValidKey[]>;
+      seqKeysReq.onsuccess = () => {
+        for (const k of seqKeysReq.result) {
+          if (typeof k === "string" && k.startsWith(prefix)) {
+            seqStore.delete(k);
+          }
+        }
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB clearControlKeyState transaction failed."));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB clearControlKeyState transaction aborted."));
+    });
+  }
+
   async clearScope(scope: ControlKeyScope): Promise<void> {
     const db = await this.openDb();
     const sKey = scopeKey(scope);
     const prefix = `${sKey}::`;
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(
-        [IDB_STORE_CONTROL_KEYS, IDB_STORE_PINNED_HOSTS, IDB_STORE_CLIENT_SEQS, IDB_STORE_PROTOCOL_FLOORS],
+        [
+          IDB_STORE_CONTROL_KEYS,
+          IDB_STORE_PINNED_HOSTS,
+          IDB_STORE_ACCOUNT_PINNED_HOSTS,
+          IDB_STORE_CLIENT_SEQS,
+          IDB_STORE_PROTOCOL_FLOORS,
+        ],
         "readwrite",
       );
       tx.objectStore(IDB_STORE_CONTROL_KEYS).delete(sKey);
@@ -1517,6 +2059,16 @@ export class IndexedDbControlKeyStore implements ControlKeyStore {
         for (const k of pinnedKeysReq.result) {
           if (typeof k === "string" && k.startsWith(prefix)) {
             pinnedStore.delete(k);
+          }
+        }
+      };
+
+      const accountPinnedStore = tx.objectStore(IDB_STORE_ACCOUNT_PINNED_HOSTS);
+      const accountPinnedKeysReq = accountPinnedStore.getAllKeys() as IDBRequest<IDBValidKey[]>;
+      accountPinnedKeysReq.onsuccess = () => {
+        for (const k of accountPinnedKeysReq.result) {
+          if (typeof k === "string" && k.startsWith(prefix)) {
+            accountPinnedStore.delete(k);
           }
         }
       };

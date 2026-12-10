@@ -17,6 +17,17 @@ import {
   type StockHostTarget,
 } from "../apps/web/src/upstream-shims/lib/stock-remote.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/auth.ts";
+import {
+  buildOwnerHostDirectory,
+  presenceLabelForOwnerHostKind,
+} from "../apps/web/src/company/host-directory-view.ts";
+import {
+  AUTO_PAIR_BACKOFF_BASE_MS,
+  AUTO_PAIR_BACKOFF_MAX_MS,
+  createStockAutoPairingCoordinator,
+  nextAutoPairBackoffMs,
+} from "../apps/web/src/company/stock-pairing.ts";
+import type { HostDeviceDescriptor } from "../packages/session-client/src/types.ts";
 
 test("stock registrations follow paired host ownership, real heartbeat age, and the live account fence", async (t) => {
   t.after(() => releaseRemoteStock());
@@ -405,4 +416,246 @@ test("stock directory polling uses calm steady-state, hidden-tab, and failure-ba
   t.mock.timers.tick(30_000);
   await new Promise<void>((r) => setImmediate(r));
   assert.equal(calls, 5, "hidden poll fires at 120s");
+});
+
+test("buildOwnerHostDirectory maps all PR 3 presence states and includes only ready hosts in pairedTargets", () => {
+  const ownerUserId = "owner-1";
+  const workspaceId = "ws-1";
+  const nowMs = Date.parse("2026-12-10T00:00:00Z");
+  const recentIso = new Date(nowMs - 5_000).toISOString();
+  const makeDevice = (id: string, label: string): HostDeviceDescriptor => ({
+    deviceId: id,
+    deviceGeneration: 1,
+    ownerUserId,
+    label,
+    identityPubEd25519: "ed",
+    secretBoxPubX25519: "x2",
+    secretBoxPubSig: "sig",
+    controlKeyEpoch: 1,
+    lastSeenAt: recentIso,
+    revokedAt: null,
+  });
+  const devices = [
+    makeDevice("dev-ready", "Ready Mac"),
+    makeDevice("dev-pending", "Pending Mac"),
+    makeDevice("dev-update", "Old Mac"),
+    makeDevice("dev-manual", "Manual Mac"),
+    makeDevice("dev-changed", "Rotated Mac"),
+    makeDevice("dev-signin", "Stale Auth Mac"),
+    makeDevice("dev-limit", "Limit Mac"),
+    makeDevice("dev-revoked", "Revoked Mac"),
+  ];
+  const bindings = devices.map((d, i) => ({
+    bindingId: `bind-${i}`,
+    bindingEpoch: 1,
+    principalId: `seat-${i}`,
+    primaryWorkspaceId: workspaceId,
+    ownerUserId,
+    deviceId: d.deviceId,
+    deviceGeneration: 1,
+    inboundPolicy: "owner_only" as const,
+    engineThreadId: `thr-${i}`,
+    revokedAt: null,
+  }));
+  const readyConfig = {
+    workspaceId,
+    deviceKeyId: "kid-ready",
+    expectedHostFingerprintSha384: "a".repeat(96),
+    pinnedHostPublicKey: {
+      suite: "ed25519+ml-dsa-65" as const,
+      classicalPublicKey: new Uint8Array(32),
+      mlDsa65PublicKey: new Uint8Array(1952),
+    },
+    ownerSigner: {
+      suite: "ecdsa-p256+ml-dsa-65" as const,
+      clientKeyId: "key-1",
+      signHello: async () => {
+        throw new Error("unused");
+      },
+    },
+  };
+  const built = buildOwnerHostDirectory({
+    scopeKey: "scope-1",
+    ownerUserId,
+    workspaceId,
+    devices,
+    bindings,
+    pairedConfigsByDeviceId: new Map([["dev-ready", readyConfig]]),
+    pairingStatesByDeviceId: new Map([
+      ["dev-ready", "ready"],
+      ["dev-pending", "pending"],
+      ["dev-update", "host_update_required"],
+      ["dev-manual", "manual_pairing_required"],
+      ["dev-changed", "identity_changed"],
+      ["dev-signin", "sign_in_required"],
+      ["dev-limit", "device_limit"],
+      ["dev-revoked", "key_revoked"],
+    ]),
+    nowMs,
+  });
+
+  const byId = new Map(built.snapshot.hosts.map((h) => [h.deviceId, h] as const));
+  assert.deepEqual(
+    [
+      [byId.get("dev-ready")?.presenceKind, byId.get("dev-ready")?.presenceLabel],
+      [byId.get("dev-pending")?.presenceKind, byId.get("dev-pending")?.presenceLabel],
+      [byId.get("dev-update")?.presenceKind, byId.get("dev-update")?.presenceLabel],
+      [byId.get("dev-manual")?.presenceKind, byId.get("dev-manual")?.presenceLabel],
+      [byId.get("dev-changed")?.presenceKind, byId.get("dev-changed")?.presenceLabel],
+      [byId.get("dev-signin")?.presenceKind, byId.get("dev-signin")?.presenceLabel],
+      [byId.get("dev-limit")?.presenceKind, byId.get("dev-limit")?.presenceLabel],
+      [byId.get("dev-revoked")?.presenceKind, byId.get("dev-revoked")?.presenceLabel],
+    ],
+    [
+      ["online", "Online"],
+      ["connecting", "Connecting"],
+      ["host_update_required", "Update host"],
+      ["not_paired", "Pair host"],
+      ["identity_changed", "Identity changed"],
+      ["sign_in_required", "Sign in again"],
+      ["device_limit", "Device limit"],
+      ["key_revoked", "Revoked"],
+    ],
+  );
+  assert.equal(presenceLabelForOwnerHostKind("offline"), "Offline");
+  assert.deepEqual(
+    built.pairedTargets.map((t) => t.host.deviceId),
+    ["dev-ready"],
+    "pairedTargets must include ready hosts ONLY",
+  );
+});
+
+test("createStockAutoPairingCoordinator memoizes attempts, applies 2s->60s exponential backoff, and sticks blocked states until login changes or retry", async () => {
+  assert.deepEqual(
+    [0, 1, 2, 3, 4, 5, 6, 7].map((n) => nextAutoPairBackoffMs(n)),
+    [0, AUTO_PAIR_BACKOFF_BASE_MS, 4_000, 8_000, 16_000, 32_000, AUTO_PAIR_BACKOFF_MAX_MS, AUTO_PAIR_BACKOFF_MAX_MS],
+  );
+
+  let now = 10_000;
+  let ensureCalls = 0;
+  let pinCalls = 0;
+  let ensureBehavior: "fail" | "sign_in_required" | "ready" = "fail";
+  let pinBehavior: "identity_changed" | "pinned" = "identity_changed";
+
+  const host: HostDeviceDescriptor = {
+    deviceId: "dev-auto",
+    deviceGeneration: 1,
+    ownerUserId: "owner-1",
+    label: "Auto Mac",
+    identityPubEd25519: "ed",
+    secretBoxPubX25519: "x2",
+    secretBoxPubSig: "sig",
+    controlKeyEpoch: 1,
+    lastSeenAt: new Date(now).toISOString(),
+    revokedAt: null,
+    accountIdentity: {
+      deviceGeneration: 1,
+      identityPubEd25519: "ed",
+      identityPubMlDsa65: "mldsa",
+      hybridFingerprintSha384: "b".repeat(96),
+      identityKeyId: "kid-1",
+      attestation: {},
+      pairingMode: "account_auto",
+      publishedAt: new Date(now).toISOString(),
+    },
+  };
+
+  const makePinned = (loginId: string): PinnedAccountContext => ({
+    loginId,
+    userId: "owner-1",
+    workspaceId: "ws-1",
+    viewGeneration: 1,
+    isCurrent: () => true,
+  });
+
+  const coordinator = createStockAutoPairingCoordinator(
+    {
+      ensureKey: async () => {
+        ensureCalls += 1;
+        if (ensureBehavior === "fail") throw new Error("transient 503");
+        if (ensureBehavior === "sign_in_required") {
+          return { kind: "sign_in_required", record: null, cloudKey: null, reason: "fresh_auth_required" };
+        }
+        return {
+          kind: "ready",
+          record: {} as never,
+          cloudKey: {} as never,
+          accountTrusted: true,
+        };
+      },
+      pinHost: async () => {
+        pinCalls += 1;
+        if (pinBehavior === "identity_changed") {
+          return { kind: "identity_changed", existingPin: {} as never, reason: "same_generation_key_changed" };
+        }
+        return { kind: "pinned", identity: {} as never, changed: true };
+      },
+      resolve: async (_h, _p, opts) => {
+        if (opts?.pinResult?.kind === "identity_changed") return { kind: "identity_changed" };
+        if (opts?.keyStatus?.kind === "sign_in_required") return { kind: "sign_in_required" };
+        if (opts?.keyStatus?.kind === "ready" && opts?.pinResult?.kind === "pinned") {
+          return { kind: "ready", config: { workspaceId: "ws-1" } as never, trustSource: "account" };
+        }
+        return { kind: "pending" };
+      },
+    },
+    { nowMs: () => now },
+  );
+
+  const login1 = makePinned("login-1");
+
+  // Transient failure #1 -> backs off 2s; identity_changed pins sticks immediately.
+  const r1 = await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 1);
+  assert.equal(pinCalls, 1);
+  assert.equal(r1.pairingStatesByDeviceId.get("dev-auto"), "identity_changed");
+
+  // Poll at +1.5s: inside 2s backoff -> zero extra ensureKey or pinHost calls.
+  now += 1_500;
+  await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 1);
+  assert.equal(pinCalls, 1);
+
+  // Poll at +2s: ensureKey retries (failure #2 -> backs off 4s); blocked pin still sticks.
+  now += 600;
+  await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 2);
+  assert.equal(pinCalls, 1);
+
+  // Poll at +3s: inside 4s backoff -> still 2 calls.
+  now += 3_000;
+  await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 2);
+
+  // Poll at +4s -> returns blocked sign_in_required -> STICKS on subsequent polls!
+  ensureBehavior = "sign_in_required";
+  now += 1_500;
+  await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 3);
+  now += 120_000;
+  await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 3, "blocked sign_in_required state must stick across polls");
+  assert.equal(pinCalls, 1, "blocked identity_changed state must stick across polls");
+
+  // Explicit retry() unblocks both ensureKey and pinHost!
+  ensureBehavior = "ready";
+  pinBehavior = "pinned";
+  coordinator.retry();
+  const rReady = await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 4);
+  assert.equal(pinCalls, 2);
+  assert.equal(rReady.pairingStatesByDeviceId.get("dev-auto"), "ready");
+  assert.equal(rReady.pairedConfigsByDeviceId.size, 1);
+
+  // Memoized once ready: subsequent polls make zero extra ensureKey/pinHost calls.
+  now += 60_000;
+  await coordinator.sync([host], login1);
+  assert.equal(ensureCalls, 4);
+  assert.equal(pinCalls, 2);
+
+  // Changing loginId resets memoization automatically.
+  const login2 = makePinned("login-2");
+  await coordinator.sync([host], login2);
+  assert.equal(ensureCalls, 5);
+  assert.equal(pinCalls, 3);
 });

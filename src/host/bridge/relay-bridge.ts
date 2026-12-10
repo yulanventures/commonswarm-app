@@ -24,7 +24,12 @@ import {
   parseDelegatedRelaySession,
   type DelegatedRelaySession,
 } from "../broker/delegated-lead.js";
-import type { SignedHostTicketRequest } from "../broker/crypto.js";
+import {
+  MAX_HOST_CONTROL_KEY_MATERIAL_IDS,
+  type SignedHostAccountIdentityPublication,
+  type SignedHostControlKeysRequest,
+  type SignedHostTicketRequest,
+} from "../broker/crypto.js";
 import { BrokerIpcClient } from "../broker/ipc.js";
 import { RELAY_STOCK_CAPABILITY } from "../broker/relay-e2ee-v2.js";
 import type { ChatAttachmentRef } from "../engine-adapter/types.js";
@@ -89,6 +94,21 @@ export type RelayWebSocketFactory = (
 
 export type ProducerTicketFetcher = (signedRequest: SignedHostTicketRequest) => Promise<string>;
 
+/**
+ * Posts a broker-signed `POST /host/control-keys` request and returns the `keys` array of the
+ * response as received. The bridge does not interpret it: the broker verifies every key against
+ * its signed ticket and drops what does not match.
+ */
+export type HostControlKeysFetcher = (signedRequest: SignedHostControlKeysRequest) => Promise<unknown>;
+
+/** Posts a broker-signed `POST /host/account-identity` publication. */
+export type HostAccountIdentityPublisher = (signedRequest: SignedHostAccountIdentityPublication) => Promise<unknown>;
+
+/** Most `POST /host/control-keys` round trips after one ticket: 32 pins at 8 keys a request. */
+const MAX_CONTROL_KEY_COURIER_ROUNDS = 4;
+const ACCOUNT_IDENTITY_PUBLISH_RETRY_BASE_MS = 30_000;
+const ACCOUNT_IDENTITY_PUBLISH_RETRY_MAX_MS = 15 * 60_000;
+
 export interface BrokerBridgeTransport {
   connect(): Promise<void>;
   close(): void;
@@ -100,6 +120,10 @@ export interface RelayBridgeOptions {
   readonly relayUrl: string;
   readonly broker: BrokerBridgeTransport | string;
   readonly fetchProducerTicket: ProducerTicketFetcher;
+  /** Optional courier for account trusted control key bytes. Without it no key bytes are fetched. */
+  readonly fetchHostControlKeys?: HostControlKeysFetcher;
+  /** Optional courier for the host's signed account identity. Without it nothing is published. */
+  readonly publishHostAccountIdentity?: HostAccountIdentityPublisher;
   readonly webSocketFactory?: RelayWebSocketFactory;
   readonly allowInsecureLocalhostWsForTests?: boolean;
   readonly authTimeoutMs?: number;
@@ -292,6 +316,14 @@ export class RelayBridge {
   private readonly relayUrl: string;
   private readonly broker: BrokerBridgeTransport;
   private readonly fetchProducerTicket: ProducerTicketFetcher;
+  private readonly fetchHostControlKeys: HostControlKeysFetcher | null;
+  private readonly publishHostAccountIdentity: HostAccountIdentityPublisher | null;
+  private controlKeyCourierInFlight: Promise<void> | null = null;
+  private controlKeyCourierAgain = false;
+  private accountIdentityPublishPending = true;
+  private accountIdentityPublishInFlight: Promise<void> | null = null;
+  private accountIdentityPublishFailures = 0;
+  private accountIdentityPublishNotBeforeMs = 0;
   private readonly webSocketFactory: RelayWebSocketFactory;
   private readonly authTimeoutMs: number;
   private readonly reauthIntervalMs: number;
@@ -337,6 +369,8 @@ export class RelayBridge {
     this.relayUrl = assertSafeRelayUrl(options.relayUrl, options.allowInsecureLocalhostWsForTests === true).toString();
     this.broker = typeof options.broker === "string" ? new BrokerIpcClient(options.broker) : options.broker;
     this.fetchProducerTicket = options.fetchProducerTicket;
+    this.fetchHostControlKeys = options.fetchHostControlKeys ?? null;
+    this.publishHostAccountIdentity = options.publishHostAccountIdentity ?? null;
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.authTimeoutMs = options.authTimeoutMs ?? UNAUTH_HANDSHAKE_DEADLINE_MS;
     this.reauthIntervalMs = options.reauthIntervalMs ?? DEFAULT_REAUTH_INTERVAL_MS;
@@ -464,7 +498,91 @@ export class RelayBridge {
       void this.closeRemoteDelegatedSessions();
     }
     this.ticketExpiresAtSec = verified.expiresAtSec;
+    // Courier work follows every installed ticket. Neither call can affect the ticket or the
+    // socket: the broker decides what it asks for and what it keeps.
+    void this.courierControlKeys();
+    void this.publishAccountIdentityIfPending();
     return ticket;
+  }
+
+  /**
+   * Fetch public bytes of control keys for the broker. The broker names the keys (from its own
+   * verified ticket) and signs the request; this side only carries the request out and the
+   * response back, at most 8 keys a frame. A bridge that lies here gains nothing: the broker
+   * recomputes each fingerprint and compares it with the pin in the signed ticket.
+   */
+  private courierControlKeys(): Promise<void> {
+    if (!this.fetchHostControlKeys || this.stopped) return Promise.resolve();
+    if (this.controlKeyCourierInFlight) {
+      this.controlKeyCourierAgain = true;
+      return this.controlKeyCourierInFlight;
+    }
+    const fetchKeys = this.fetchHostControlKeys;
+    const run = (async () => {
+      do {
+        this.controlKeyCourierAgain = false;
+        for (let round = 0; round < MAX_CONTROL_KEY_COURIER_ROUNDS && !this.stopped; round += 1) {
+          const signed = await this.broker.call<{ readonly request: SignedHostControlKeysRequest | null }>(
+            "get_signed_control_keys_request",
+            { ttl_sec: 10 },
+          );
+          if (!signed || !signed.request) break;
+          const keys = await fetchKeys(signed.request);
+          const frame = Array.isArray(keys) ? keys.slice(0, MAX_HOST_CONTROL_KEY_MATERIAL_IDS) : [];
+          const result = await this.broker.call<{ readonly cached: number }>("submit_control_key_material", {
+            keys: frame,
+          });
+          // Nothing kept means another round would ask for the same keys again.
+          if (!result || !(result.cached > 0)) break;
+        }
+      } while (this.controlKeyCourierAgain && !this.stopped);
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        this.controlKeyCourierInFlight = null;
+      });
+    this.controlKeyCourierInFlight = run;
+    return run;
+  }
+
+  /**
+   * Publish the host's signed account identity. It is owed once after this bridge starts and
+   * again whenever the broker asks (after an identity rotation or a pairing mode change). A
+   * failed attempt stays owed and is retried after later tickets with a growing pause.
+   */
+  private publishAccountIdentityIfPending(): Promise<void> {
+    if (!this.publishHostAccountIdentity || !this.accountIdentityPublishPending || this.stopped) {
+      return Promise.resolve();
+    }
+    if (this.accountIdentityPublishInFlight) return this.accountIdentityPublishInFlight;
+    if (this.nowMs() < this.accountIdentityPublishNotBeforeMs) return Promise.resolve();
+    const publish = this.publishHostAccountIdentity;
+    const run = (async () => {
+      // Cleared before the attempt so a request that arrives meanwhile is not lost.
+      this.accountIdentityPublishPending = false;
+      try {
+        const signed = await this.broker.call<SignedHostAccountIdentityPublication>(
+          "get_signed_account_identity_publication",
+          { ttl_sec: 10 },
+        );
+        await publish(signed);
+        this.accountIdentityPublishFailures = 0;
+        this.accountIdentityPublishNotBeforeMs = 0;
+      } catch {
+        this.accountIdentityPublishPending = true;
+        this.accountIdentityPublishFailures += 1;
+        this.accountIdentityPublishNotBeforeMs =
+          this.nowMs() +
+          Math.min(
+            ACCOUNT_IDENTITY_PUBLISH_RETRY_MAX_MS,
+            ACCOUNT_IDENTITY_PUBLISH_RETRY_BASE_MS * 2 ** Math.min(10, this.accountIdentityPublishFailures - 1),
+          );
+      }
+    })().finally(() => {
+      this.accountIdentityPublishInFlight = null;
+    });
+    this.accountIdentityPublishInFlight = run;
+    return run;
   }
 
   private async connectOnce(): Promise<void> {
@@ -805,6 +923,17 @@ export class RelayBridge {
     if (event.lane === "control") {
       if (event.frame.type === "refresh_producer_ticket") {
         void this.refreshProducerTicketNow();
+        return;
+      }
+      if (event.frame.type === "fetch_control_keys") {
+        void this.courierControlKeys();
+        return;
+      }
+      if (event.frame.type === "publish_account_identity") {
+        // The broker asked, so publish now whatever an earlier failure scheduled.
+        this.accountIdentityPublishPending = true;
+        this.accountIdentityPublishNotBeforeMs = 0;
+        void this.publishAccountIdentityIfPending();
         return;
       }
       if (event.frame.type === "relay_v2_session_closed") {

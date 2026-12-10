@@ -95,7 +95,7 @@ static ingress. For a local engine preview, run `vite preview` through the web p
 `SHELL_STOCK_ENGINE_PORT` set to the loopback port, then use the engine's pairing token at `/pair`.
 
 Remote stock sessions require the relay's E2EE v2 and scoped stock flags. In Settings under
-Hosts & pairing, verify the remote host challenge and send the signed client proof back to the
+Hosts & devices, verify the remote host challenge and send the signed client proof back to the
 owner on the host. A Desktop host creates the challenge under Hosts. On a headless host, use
 `cswarm host pair --stock-challenge` and approve with `--stock-proof` and the verified client fingerprint.
 

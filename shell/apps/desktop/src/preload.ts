@@ -33,7 +33,7 @@ import type {
 } from "./desktop-host.ts";
 import type { DesktopAuthoritativeClaim } from "./ipc-guard.ts";
 import type { DesktopUiPrefs } from "./credential-vault.ts";
-import type { DesktopLocalHostStatus } from "./embedded-host.ts";
+import type { DesktopLocalHostStatus, DesktopLocalHostingStatus } from "./embedded-host.ts";
 import type { DesktopAppInfo } from "./desktop-updates.ts";
 import type {
   ConfigureEmbeddedRuntimeLimitResult,
@@ -137,6 +137,12 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   }): Promise<DesktopIpcResult<DesktopLocalHostStatus>>;
   pairStockClient(input: { context: DesktopAuthoritativeClaim; proof?: string; sas?: string }): Promise<DesktopIpcResult<unknown>>;
   configureLocalHostRuntimeLimit(): Promise<DesktopIpcResult<ConfigureEmbeddedRuntimeLimitResult>>;
+  setLocalPairingMode(input: {
+    readonly context: DesktopAuthoritativeClaim;
+    readonly pairingMode: "account_auto" | "manual_sas";
+  }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
+  stopHostingOnThisMac(input: { readonly context: DesktopAuthoritativeClaim }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
+  resumeHostingOnThisMac(input: { readonly context: DesktopAuthoritativeClaim }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
   enableLocalProvider(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>>;
@@ -631,6 +637,12 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_STOCK_PAIRING, input) as ReturnType<CommonSwarmDesktopBridge["pairStockClient"]>,
     configureLocalHostRuntimeLimit: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT) as Promise<DesktopIpcResult<ConfigureEmbeddedRuntimeLimitResult>>,
+    setLocalPairingMode: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_SET_PAIRING_MODE, input) as Promise<DesktopIpcResult<DesktopLocalHostingStatus>>,
+    stopHostingOnThisMac: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_STOP_HOSTING, input) as Promise<DesktopIpcResult<DesktopLocalHostingStatus>>,
+    resumeHostingOnThisMac: (input) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_RESUME_HOSTING, input) as Promise<DesktopIpcResult<DesktopLocalHostingStatus>>,
     onLocalHostStatusChanged: (listener) => {
       const wrapped = (_event: unknown, data: unknown) => {
         listener(data as DesktopLocalHostStatus);

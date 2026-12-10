@@ -111,6 +111,40 @@ export interface HostPolicy {
   readonly allow_delegated_lead_v2_production?: boolean;
   readonly max_dm_image_bytes: number;
   readonly seat_policies: Readonly<Record<string, SeatPolicy>>;
+  /**
+   * How this host admits a client control key. `manual_sas` admits only keys approved on the host.
+   * `account_auto` also admits keys the account trusts, as pinned in a fresh producer ticket.
+   * Omitted means the host profile decides (see `resolveEffectivePairingMode`). It changes only
+   * through the local owner socket or the local CLI.
+   */
+  readonly pairing_mode?: HostPairingMode;
+}
+
+export const HOST_PAIRING_MODES = ["account_auto", "manual_sas"] as const;
+export type HostPairingMode = (typeof HOST_PAIRING_MODES)[number];
+
+export function isHostPairingMode(value: unknown): value is HostPairingMode {
+  return value === "account_auto" || value === "manual_sas";
+}
+
+/**
+ * How the host runtime was started. Only the runtime entry point that started the broker may name
+ * a profile; a broker that was not told its profile has none.
+ */
+export const HOST_PROFILES = ["standard", "embedded", "hardened"] as const;
+export type HostProfile = (typeof HOST_PROFILES)[number];
+
+/**
+ * The pairing mode in force. An explicit `pairing_mode` always wins. Without one, only a host
+ * positively identified as standard or embedded uses `account_auto`. A hardened install, a missing
+ * profile and any value this build does not know all fall back to `manual_sas`.
+ */
+export function resolveEffectivePairingMode(
+  policy: Pick<HostPolicy, "pairing_mode">,
+  profile: unknown,
+): HostPairingMode {
+  if (isHostPairingMode(policy.pairing_mode)) return policy.pairing_mode;
+  return profile === "standard" || profile === "embedded" ? "account_auto" : "manual_sas";
 }
 
 export type LocalBindingWakeThreadMode = "inbox" | "new_thread";
@@ -552,8 +586,9 @@ export function validateTrustedDelegatedLeadKeyInput(
  * Existing enrolled hosts always keep their saved limit on upgrade and fail closed if policy.json is missing. */
 export const DEFAULT_NEW_HOST_MAX_RUNTIME_MODE: RuntimeMode = "auto";
 
-export function createDefaultHostPolicy(): HostPolicy {
+export function createDefaultHostPolicy(options?: { readonly pairing_mode?: HostPairingMode }): HostPolicy {
   return {
+    ...(options?.pairing_mode !== undefined ? { pairing_mode: options.pairing_mode } : {}),
     version: 1,
     max_runtime_mode: "approval-required",
     allowed_workspace_roots: [],
@@ -644,6 +679,10 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
   if (obj.pq_protocol_floor !== undefined && !isPqProtocolFloor(obj.pq_protocol_floor)) {
     throw new BrokerPolicyError("invalid_policy", "pq_protocol_floor must be 1 or 2.", 400);
   }
+  // An unreadable pairing mode never falls back to the profile default: the file is refused.
+  if (obj.pairing_mode !== undefined && !isHostPairingMode(obj.pairing_mode)) {
+    throw new BrokerPolicyError("invalid_policy", 'pairing_mode must be "account_auto" or "manual_sas".', 400);
+  }
 
   return {
     version: 1,
@@ -660,6 +699,7 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     ...(obj.allow_delegated_lead_v2_production === true ? { allow_delegated_lead_v2_production: true } : {}),
     max_dm_image_bytes: maxDmImageBytes,
     seat_policies: seatPolicies,
+    ...(obj.pairing_mode !== undefined ? { pairing_mode: obj.pairing_mode } : {}),
   };
 }
 

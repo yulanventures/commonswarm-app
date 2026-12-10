@@ -13639,10 +13639,21 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
       visible: true,
       help: ["cswarm host pair [<key-id>] [--key-id <uuid>] [--confirm-sas <sas>] [--stock-challenge | --stock-proof <file>] [--list] [--state-dir <path>] [--owner-socket <path>] [--url <url> --anon-key <key>] [--json]"],
     }),
+    "pairing-mode": commandEntry({
+      ...noTool("local owner host pairing policy; never a model tool"),
+      handler: traced("runHost:pairing-mode", runHostCommand),
+      description: "Show or set how this host admits client devices: account_auto or manual_sas.",
+      mutates: true,
+      flags: ["state-dir", "owner-socket", "json"],
+      transports: STDIO_ONLY,
+      ...REFUSE_PROFILE,
+      visible: true,
+      help: ["cswarm host pairing-mode [account_auto | manual_sas | default] [--state-dir <path>] [--owner-socket <path>] [--json]"],
+    }),
     keys: commandEntry({
       ...noTool("owner control key & host identity administration; never a model tool"),
       handler: traced("runHost:keys", runHostCommand),
-      description: "List, revoke, or rotate host identity and owner control keys.",
+      description: "List, revoke, allow again, or rotate host identity and owner control keys.",
       mutates: true,
       flags: [...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "label", "host-identity", "client-key", "local", "json"],
       transports: STDIO_ONLY,
@@ -13651,6 +13662,7 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
       help: [
         "cswarm host keys [ls] [--state-dir <path>] [--owner-socket <path>] [--local] [--url <url> --anon-key <key>] [--json]",
         "cswarm host keys revoke <key-id> [--state-dir <path>] [--owner-socket <path>] [--url <url> --anon-key <key>] [--json]",
+        "cswarm host keys allow <key-id> [--state-dir <path>] [--owner-socket <path>] [--json]",
         "cswarm host keys rotate [--host-identity | --client-key [--key-id <old-uuid>] [--label <name>]] [--state-dir <path>] [--owner-socket <path>] [--url <url> --anon-key <key>] [--json]",
       ],
     }),
@@ -13989,6 +14001,7 @@ const HOST_ENROLL_ACCEPTED_FLAGS: readonly string[] = [
 const HOST_PAIR_ACCEPTED_FLAGS: readonly string[] = [
   ...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "confirm-sas", "stock-challenge", "stock-proof", "list", "json",
 ];
+const HOST_PAIRING_MODE_ACCEPTED_FLAGS: readonly string[] = ["state-dir", "owner-socket", "json"];
 const HOST_KEYS_ACCEPTED_FLAGS: readonly string[] = [
   ...TARGET_FLAGS, "state-dir", "owner-socket", "key-id", "label", "host-identity", "client-key", "local", "json",
 ];
@@ -14070,6 +14083,7 @@ export const HANDLER_HELP_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "daemon.stop": DAEMON_STATUS_STOP_ACCEPTED_FLAGS,
   "host.enroll": HOST_ENROLL_ACCEPTED_FLAGS,
   "host.pair": HOST_PAIR_ACCEPTED_FLAGS,
+  "host.pairing-mode": HOST_PAIRING_MODE_ACCEPTED_FLAGS,
   "host.keys": HOST_KEYS_ACCEPTED_FLAGS,
   "host.bind": HOST_BIND_ACCEPTED_FLAGS,
   "host.move": HOST_MOVE_ACCEPTED_FLAGS,
@@ -15079,9 +15093,68 @@ async function runHostCommand(args: Arguments): Promise<void> {
     return;
   }
 
+  if (action === "pairing-mode") {
+    args.assertAcceptedFlags(HOST_PAIRING_MODE_ACCEPTED_FLAGS);
+    if (args.positionals.length > 3) {
+      throw new UsageError("cswarm host pairing-mode accepts at most one of account_auto, manual_sas or default");
+    }
+    const requested = args.positionals[2];
+    if (requested !== undefined && requested !== "account_auto" && requested !== "manual_sas" && requested !== "default") {
+      throw new UsageError("cswarm host pairing-mode accepts account_auto, manual_sas or default");
+    }
+    // The pairing mode is read and changed only through the local owner socket of a running
+    // host. There is no file fallback: nothing but the broker may decide or change it.
+    const { callBrokerOwnerSocket } = await import("./host/cli/owner-ipc.js");
+    const socket = args.optional("owner-socket") ?? hostCli.resolveHostStatePaths(stateDir).ownerSocketPath;
+    let result: { pairing_mode: string; explicit: boolean };
+    if (requested === undefined) {
+      const status = await callBrokerOwnerSocket<{ pairing_mode?: string; pairing_mode_explicit?: boolean }>(socket, "status");
+      if (status.pairing_mode !== "account_auto" && status.pairing_mode !== "manual_sas") {
+        throw new Error("This host does not report a pairing mode. Update and restart the host.");
+      }
+      result = { pairing_mode: status.pairing_mode, explicit: status.pairing_mode_explicit === true };
+    } else {
+      result = await callBrokerOwnerSocket<{ pairing_mode: string; explicit: boolean }>(socket, "set_pairing_mode", {
+        pairing_mode: requested === "default" ? null : requested,
+      });
+    }
+    if (args.has("json")) {
+      printJson(result);
+    } else {
+      process.stdout.write(
+        `Pairing mode: ${result.pairing_mode} (${result.explicit ? "set on this host" : "host default"})\n`,
+      );
+    }
+    return;
+  }
+
   if (action === "keys") {
     args.assertAcceptedFlags(HOST_KEYS_ACCEPTED_FLAGS);
     const sub = args.positionals[2] ?? "ls";
+    if (sub === "allow") {
+      if (args.positionals.length > 4) {
+        throw new UsageError("cswarm host keys allow accepts one <key-id>");
+      }
+      const keyId = args.optional("key-id") ?? args.positionals[3];
+      if (!keyId) throw new UsageError("cswarm host keys allow requires <key-id> or --key-id <uuid>");
+      uuid(keyId, "key-id");
+      // Clears a local revocation. Owner socket only, so a running host is required.
+      const { callBrokerOwnerSocket } = await import("./host/cli/owner-ipc.js");
+      const socket = args.optional("owner-socket") ?? hostCli.resolveHostStatePaths(stateDir).ownerSocketPath;
+      const result = await callBrokerOwnerSocket<{ cleared: boolean }>(socket, "clear_control_key_tombstone", {
+        key_id: keyId.toLowerCase(),
+      });
+      if (args.has("json")) {
+        printJson({ key_id: keyId.toLowerCase(), ...result });
+      } else {
+        process.stdout.write(
+          result.cleared
+            ? `Cleared the local revocation of control key ${keyId.toLowerCase()}.\n`
+            : `Control key ${keyId.toLowerCase()} had no local revocation.\n`,
+        );
+      }
+      return;
+    }
     if (sub === "ls" || sub === "list") {
       if (args.positionals.length > 3) {
         throw new UsageError("cswarm host keys ls takes no extra positional arguments");
@@ -15118,18 +15191,29 @@ async function runHostCommand(args: Arguments): Promise<void> {
       const keyId = args.optional("key-id") ?? args.positionals[3];
       if (!keyId) throw new UsageError("cswarm host keys revoke requires <key-id> or --key-id <uuid>");
       uuid(keyId, "key-id");
-      const client = await openCloudClient();
+      let client: Awaited<ReturnType<typeof openCloudClient>> | undefined;
+      let cloudInitError: string | undefined;
+      try {
+        client = await openCloudClient();
+      } catch (err) {
+        cloudInitError = err instanceof Error ? err.message : "cloud_client_unavailable";
+      }
       const result = await hostCli.revokeHostControlKey({
         client,
+        cloudInitError,
         keyId,
         stateDir,
         ownerSocketPath: args.optional("owner-socket"),
       });
       if (args.has("json")) {
         printJson({ ...result });
+      } else if (result.cloud_revoked) {
+        process.stdout.write(
+          `Revoked control key ${result.key_id} (cloud=revoked, control_key_epoch=${result.control_key_epoch}, local=${result.local_revoked ? "revoked" : "already denied"} via ${result.local_source}).\n`,
+        );
       } else {
         process.stdout.write(
-          `Revoked control key ${result.key_id} (control_key_epoch=${result.control_key_epoch}, local=${result.local_revoked ? "removed" : "not present"} via ${result.local_source}).\n`,
+          `Revoked control key ${result.key_id} locally (local=${result.local_revoked ? "revoked" : "already denied"} via ${result.local_source}; cloud=pending_offline: ${result.cloud_error ?? "unavailable"}).\n`,
         );
       }
       return;

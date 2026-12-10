@@ -206,6 +206,29 @@ export function writeHostIdentityFile(paths: HostStatePaths, identity: HostDevic
   writePrivateBrokerJsonSync(paths.identityPath, identity);
 }
 
+/**
+ * First publication of `device_identity.json`: an atomic no-replace create. Returns false and
+ * leaves the file untouched when an identity is already there, whoever wrote it.
+ */
+export function createHostIdentityFileExclusive(paths: HostStatePaths, identity: HostDeviceIdentity): boolean {
+  return writePrivateBrokerJsonExclusiveSync(paths.identityPath, identity);
+}
+
+/** True when both records name the same device, generation, signing key and signed encryption key. */
+export function hostIdentityKeyTupleEquals(
+  a: Pick<HostDeviceIdentity, "deviceId" | "deviceGeneration" | "identityPubEd25519" | "secretBoxPubX25519" | "secretBoxPubSig">,
+  b: Pick<HostDeviceIdentity, "deviceId" | "deviceGeneration" | "identityPubEd25519" | "secretBoxPubX25519" | "secretBoxPubSig">,
+): boolean {
+  return (
+    typeof a.deviceId === "string" && typeof b.deviceId === "string" &&
+    a.deviceId.toLowerCase() === b.deviceId.toLowerCase() &&
+    a.deviceGeneration === b.deviceGeneration &&
+    a.identityPubEd25519 === b.identityPubEd25519 &&
+    a.secretBoxPubX25519 === b.secretBoxPubX25519 &&
+    a.secretBoxPubSig === b.secretBoxPubSig
+  );
+}
+
 function pathExistsStrict(filePath: string): boolean {
   try {
     lstatSync(filePath);
@@ -286,6 +309,14 @@ export function readHostEnrollmentFile(paths: HostStatePaths): HostEnrollmentMet
 
 export function writeHostEnrollmentFile(paths: HostStatePaths, meta: HostEnrollmentMetadata): void {
   writePrivateBrokerJsonSync(paths.enrollmentPath, meta);
+}
+
+/**
+ * First publication of `host_enrollment.json`: an atomic no-replace create. Returns false and
+ * leaves the file untouched when an enrollment is already there, so an owner is never replaced.
+ */
+export function createHostEnrollmentFileExclusive(paths: HostStatePaths, meta: HostEnrollmentMetadata): boolean {
+  return writePrivateBrokerJsonExclusiveSync(paths.enrollmentPath, meta);
 }
 
 export function readLocalBindingsFile(paths: HostStatePaths): readonly LocalBindingRecord[] {

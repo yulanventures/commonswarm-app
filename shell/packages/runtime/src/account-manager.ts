@@ -243,6 +243,22 @@ export type LockedLoginErasureHook = (
   options: { readonly all: boolean },
 ) => void;
 
+export interface DepartedLoginSession {
+  readonly loginId: string;
+  readonly userId: string;
+  readonly accessToken: string;
+  readonly reason: "sign_out" | "sign_out_all" | "same_user_relogin";
+}
+
+/**
+ * Async hook invoked outside locks AFTER local session slots and erasure hooks have run,
+ * and BEFORE GoTrue remote session revocation runs, so callers can best-effort revoke
+ * per-login cloud control keys while the bearer token is still accepted.
+ */
+export type BeforeRemoteSignOutHook = (
+  departed: readonly DepartedLoginSession[],
+) => Promise<void> | void;
+
 export class ShellAccountManager {
   readonly config: PublicShellConfig;
   readonly originHash: string;
@@ -257,6 +273,7 @@ export class ShellAccountManager {
   private readonly replaceUrl: ((cleanUrl: string) => void) | null;
   private readonly listeners = new Set<() => void>();
   private readonly lockedErasureHooks = new Set<LockedLoginErasureHook>();
+  private readonly beforeRemoteSignOutHooks = new Set<BeforeRemoteSignOutHook>();
 
   private activeLoginId: string | null = null;
   private activeWorkspaceId: string | null = null;
@@ -297,6 +314,22 @@ export class ShellAccountManager {
     return () => {
       this.lockedErasureHooks.delete(hook);
     };
+  }
+
+  onBeforeRemoteSignOut(hook: BeforeRemoteSignOutHook): () => void {
+    this.beforeRemoteSignOutHooks.add(hook);
+    return () => {
+      this.beforeRemoteSignOutHooks.delete(hook);
+    };
+  }
+
+  private async runBeforeRemoteSignOutHooks(departed: readonly DepartedLoginSession[]): Promise<void> {
+    if (departed.length === 0 || this.beforeRemoteSignOutHooks.size === 0) return;
+    await Promise.allSettled(
+      [...this.beforeRemoteSignOutHooks].map(async (hook) => {
+        await hook(departed);
+      }),
+    );
   }
 
   private runLockedErasureHooks(loginIds: readonly string[], options: { readonly all: boolean }): void {
@@ -887,6 +920,7 @@ export class ShellAccountManager {
     const nowIso = new Date(this.now()).toISOString();
 
     let fencedError: ShellAuthError | null = null;
+    let replacedSameUserLogin: DepartedLoginSession | null = null;
     const committed = await this.locks.request(shellRegistryLockName(this.originHash), async (): Promise<ShellAccountRecord | null> => {
       const checkFences = (table: DurableShellOwnershipTable): ShellAuthError | null => {
         if (this.destroyed) {
@@ -950,6 +984,12 @@ export class ShellAccountManager {
           if (latestSameUser && latestSameUser.loginId !== loginId) {
             this.deleteSlotUnlocked(latestSameUser.loginId);
             this.runLockedErasureHooks([latestSameUser.loginId], { all: false });
+            replacedSameUserLogin = {
+              loginId: latestSameUser.loginId,
+              userId: tokens.user.id,
+              accessToken: tokens.accessToken,
+              reason: "same_user_relogin",
+            };
           }
           // Promote newly signed-in account and enforce F-05 invariant synchronously here.
           this.activeLoginId = loginId;
@@ -975,6 +1015,9 @@ export class ShellAccountManager {
       // Best-effort local revocation of discarded session outside locks.
       await this.goTrue.signOutLocal(tokens.accessToken).catch(() => {});
       throw fencedError;
+    }
+    if (replacedSameUserLogin) {
+      await this.runBeforeRemoteSignOutHooks([replacedSameUserLogin]);
     }
     return committed!;
   }
@@ -1048,6 +1091,7 @@ export class ShellAccountManager {
       throw new ShellAuthError("stale_context", "Account or view context changed before signing out.");
     }
     let accessTokenToRevoke: string | null = null;
+    let departedSession: DepartedLoginSession | null = null;
     let nextActiveLoginId: string | null = null;
 
     await this.locks.request(shellRegistryLockName(this.originHash), async () => {
@@ -1079,6 +1123,14 @@ export class ShellAccountManager {
         // active account/workspace/viewGeneration in the same synchronous turn.
         this.writeOwnershipUnlocked({ ...table, accounts: remaining });
         accessTokenToRevoke = this.readSlotUnlocked(loginId)?.accessToken ?? null;
+        if (accessTokenToRevoke) {
+          departedSession = {
+            loginId,
+            userId: target.userId,
+            accessToken: accessTokenToRevoke,
+            reason: "sign_out",
+          };
+        }
         this.deleteSlotUnlocked(loginId);
         this.runLockedErasureHooks([loginId], { all: false });
 
@@ -1096,6 +1148,10 @@ export class ShellAccountManager {
         this.emitChange();
       }
     });
+
+    if (departedSession) {
+      await this.runBeforeRemoteSignOutHooks([departedSession]);
+    }
 
     let remoteRevoked = false;
     if (accessTokenToRevoke) {
@@ -1126,6 +1182,7 @@ export class ShellAccountManager {
       throw new ShellAuthError("stale_context", "Account or view context changed before signing out all accounts.");
     }
     const tokensToRevoke: string[] = [];
+    const departedSessions: DepartedLoginSession[] = [];
     let clearedLoginIds: string[] = [];
     let nextGen = 1;
 
@@ -1156,9 +1213,21 @@ export class ShellAccountManager {
             accounts: [],
           });
 
+          const userIdByLogin = new Map(table.accounts.map((a) => [a.loginId, a.userId] as const));
           for (const loginId of clearedLoginIds) {
             const slot = this.readSlotUnlocked(loginId);
-            if (slot) tokensToRevoke.push(slot.accessToken);
+            if (slot) {
+              tokensToRevoke.push(slot.accessToken);
+              const departedUserId = userIdByLogin.get(loginId);
+              if (departedUserId) {
+                departedSessions.push({
+                  loginId,
+                  userId: departedUserId,
+                  accessToken: slot.accessToken,
+                  reason: "sign_out_all",
+                });
+              }
+            }
             this.deleteSlotUnlocked(loginId);
           }
           this.runLockedErasureHooks(clearedLoginIds, { all: true });
@@ -1176,6 +1245,10 @@ export class ShellAccountManager {
       this.emitChange();
     });
 
+    if (departedSessions.length > 0) {
+      await this.runBeforeRemoteSignOutHooks(departedSessions);
+    }
+
     await Promise.allSettled(tokensToRevoke.map((token) => this.goTrue.signOutLocal(token)));
     return { allSignOutGen: nextGen, clearedLoginIds };
   }
@@ -1188,5 +1261,6 @@ export class ShellAccountManager {
     this.viewGeneration += 1;
     this.listeners.clear();
     this.lockedErasureHooks.clear();
+    this.beforeRemoteSignOutHooks.clear();
   }
 }
