@@ -1,8 +1,7 @@
 /**
- * Structural type shim for upstream `apps/mobile/src/lib/modelOptions.ts`.
- * Supplies `ModelOption` and `ProviderGroup` for verbatim mirrored
- * `apps/mobile/src/features/threads/thread-settings-sheet-state.ts` without
- * pulling upstream `gt-react-native` or `providerSkills`.
+ * Wrapper shim for upstream `apps/mobile/src/lib/modelOptions.ts`.
+ * Re-exports the full byte-identical stock implementation via `~upstream/lib/modelOptions`
+ * while preserving explicit structural types for generated orchestration modules.
  */
 import type {
   ModelCapabilities,
@@ -10,6 +9,8 @@ import type {
   RuntimeMode,
   ServerConfig,
 } from "../../../../../packages/upstream-orchestration/src/generated/contracts/index.ts";
+
+export * from "~upstream/lib/modelOptions";
 
 export type ProviderUpdateRequired = Pick<
   ServerConfig["providers"][number],

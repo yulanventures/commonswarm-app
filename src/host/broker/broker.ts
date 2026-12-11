@@ -1093,6 +1093,24 @@ function parsePersistedStockScheduleRecord(raw: unknown): StockEnabledScheduleRe
   };
 }
 
+export const BROKER_V2_OUTBOUND_MAX_QUEUED_ITEMS = 256;
+export const BROKER_V2_OUTBOUND_MAX_QUEUED_BYTES = 8 * 1024 * 1024;
+
+interface V2OutboundQueueItem {
+  readonly entry: BrokerRelayE2eeV2ManagedEntry;
+  readonly plaintext: Uint8Array;
+  readonly checkStock?: () => boolean;
+  readonly resolve: () => void;
+}
+
+interface V2OutboundQueueState {
+  readonly items: V2OutboundQueueItem[];
+  pendingCount: number;
+  pendingBytes: number;
+  draining: boolean;
+  closed: boolean;
+}
+
 export class HostBroker {
   private readonly stateDir: string;
   private readonly embeddedWorkspace?: string;
@@ -1110,6 +1128,7 @@ export class HostBroker {
   private readonly relayE2eeV2Manager: BrokerRelayE2eeV2Manager | null;
   private readonly getStockEngineLease: HostBrokerOptions["getStockEngineLease"];
   private readonly legacyRelaySessions = new Set<string>();
+  private readonly v2OutboundQueues = new Map<string, V2OutboundQueueState>();
   private readonly remoteStockSessions = new Map<string, {
     readonly tunnel: RemoteStockSession;
     readonly current: () => boolean;
@@ -1940,6 +1959,20 @@ export class HostBroker {
     };
   }
 
+  private clearV2OutboundQueue(sessionId: string): void {
+    const queue = this.v2OutboundQueues.get(sessionId);
+    if (!queue) return;
+    this.v2OutboundQueues.delete(sessionId);
+    queue.closed = true;
+    const dropped = queue.items.splice(0, queue.items.length);
+    for (const item of dropped) {
+      pqZeroBytes(item.plaintext);
+      queue.pendingCount = Math.max(0, queue.pendingCount - 1);
+      queue.pendingBytes = Math.max(0, queue.pendingBytes - item.plaintext.byteLength);
+      item.resolve();
+    }
+  }
+
   private emitRelayV2ClosedEvents(
     closedList: ReadonlyArray<{
       readonly sessionId: string;
@@ -1950,6 +1983,7 @@ export class HostBroker {
   ): void {
     for (const item of closedList) {
       this.legacyRelaySessions.delete(item.sessionId);
+      this.clearV2OutboundQueue(item.sessionId);
       const stock = this.remoteStockSessions.get(item.sessionId);
       this.remoteStockSessions.delete(item.sessionId);
       stock?.tunnel.close();
@@ -1976,35 +2010,118 @@ export class HostBroker {
     if (!manager || entry.session.isClosed || !entry.session.isEstablished) {
       return Promise.resolve();
     }
+    const sid = entry.session.sessionId;
     const plaintext = encodeRelayV2InnerOwnerMessage(inner);
-    const authorize = () => {
-      this.validateRelayE2eeV2Authority(entry.session.routing, entry.trustSource, entry.pinnedOwnerFingerprintSha384);
-      if (checkStock && !checkStock()) throw new Error("Stock authority changed.");
-    };
-    return entry.session
-      .encryptApplicationPayload(plaintext, {
-        beforeEncrypt: authorize,
-      })
-      .then((records) => {
-        for (const rec of records) {
-          authorize();
-          this.emitOutbound({
-            lane: "owner_v2",
-            frame: {
-              type: "relay_v2_wire_frame",
-              binding_id: entry.session.routing.binding_id,
-              binding_epoch: Number(entry.session.routing.binding_epoch),
-              session_id: entry.session.sessionId,
-              wire_frame: rec.wireFrame,
-            },
+    let queue = this.v2OutboundQueues.get(sid);
+    if (!queue) {
+      queue = {
+        items: [],
+        pendingCount: 0,
+        pendingBytes: 0,
+        draining: false,
+        closed: false,
+      };
+      this.v2OutboundQueues.set(sid, queue);
+    }
+    if (queue.closed) {
+      pqZeroBytes(plaintext);
+      return Promise.resolve();
+    }
+    if (
+      queue.pendingCount + 1 > BROKER_V2_OUTBOUND_MAX_QUEUED_ITEMS ||
+      queue.pendingBytes + plaintext.byteLength > BROKER_V2_OUTBOUND_MAX_QUEUED_BYTES
+    ) {
+      pqZeroBytes(plaintext);
+      this.clearV2OutboundQueue(sid);
+      this.closeRelayE2eeV2Session(sid, "v2_outbound_queue_overflow");
+      return Promise.resolve();
+    }
+    let resolveItem!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveItem = resolve;
+    });
+    queue.pendingCount += 1;
+    queue.pendingBytes += plaintext.byteLength;
+    queue.items.push({
+      entry,
+      plaintext,
+      ...(checkStock ? { checkStock } : {}),
+      resolve: resolveItem,
+    });
+    if (!queue.draining) {
+      void this.drainV2OutboundQueue(sid, queue);
+    }
+    return done;
+  }
+
+  private async drainV2OutboundQueue(sid: string, queue: V2OutboundQueueState): Promise<void> {
+    queue.draining = true;
+    try {
+      while (!queue.closed && queue.items.length > 0) {
+        const item = queue.items.shift()!;
+        const itemBytes = item.plaintext.byteLength;
+        try {
+          if (queue.closed || item.entry.session.isClosed || !item.entry.session.isEstablished) {
+            queue.closed = true;
+            break;
+          }
+          const authorize = () => {
+            this.validateRelayE2eeV2Authority(
+              item.entry.session.routing,
+              item.entry.trustSource,
+              item.entry.pinnedOwnerFingerprintSha384,
+            );
+            if (item.checkStock && !item.checkStock()) throw new Error("Stock authority changed.");
+          };
+          const records = await item.entry.session.encryptApplicationPayload(item.plaintext, {
+            beforeEncrypt: authorize,
           });
+          if (queue.closed || item.entry.session.isClosed || !item.entry.session.isEstablished) {
+            queue.closed = true;
+            break;
+          }
+          for (const rec of records) {
+            authorize();
+            this.emitOutbound({
+              lane: "owner_v2",
+              frame: {
+                type: "relay_v2_wire_frame",
+                binding_id: item.entry.session.routing.binding_id,
+                binding_epoch: Number(item.entry.session.routing.binding_epoch),
+                session_id: sid,
+                wire_frame: rec.wireFrame,
+              },
+            });
+          }
+        } catch (err) {
+          if (!queue.closed) {
+            queue.closed = true;
+            const reason = err instanceof RelayE2eeV2Error ? err.code : "v2_encrypt_failed";
+            this.closeRelayE2eeV2Session(sid, reason);
+          }
+          break;
+        } finally {
+          pqZeroBytes(item.plaintext);
+          queue.pendingCount = Math.max(0, queue.pendingCount - 1);
+          queue.pendingBytes = Math.max(0, queue.pendingBytes - itemBytes);
+          item.resolve();
         }
-      })
-      .catch((err) => {
-        const reason = err instanceof RelayE2eeV2Error ? err.code : "v2_encrypt_failed";
-        this.closeRelayE2eeV2Session(entry.session.sessionId, reason);
-      })
-      .finally(() => pqZeroBytes(plaintext));
+      }
+    } finally {
+      queue.draining = false;
+      if (queue.closed) {
+        const remaining = queue.items.splice(0, queue.items.length);
+        for (const item of remaining) {
+          pqZeroBytes(item.plaintext);
+          queue.pendingCount = Math.max(0, queue.pendingCount - 1);
+          queue.pendingBytes = Math.max(0, queue.pendingBytes - item.plaintext.byteLength);
+          item.resolve();
+        }
+      }
+      if ((queue.closed || queue.items.length === 0) && this.v2OutboundQueues.get(sid) === queue) {
+        this.v2OutboundQueues.delete(sid);
+      }
+    }
   }
 
   private encryptAndEmitOwnerFrameForV2Sessions(frame: BrokerOwnerFrame): boolean {
@@ -2816,7 +2933,17 @@ export class HostBroker {
 
   private emitOutbound(event: BrokerOutboundEvent): boolean {
     if (event.lane === "owner" && this.relayE2eeV2Manager) {
-      if (this.encryptAndEmitOwnerFrameForV2Sessions(event.frame)) {
+      const sentToLegacyV2 = this.encryptAndEmitOwnerFrameForV2Sessions(event.frame);
+      // Remote stock sessions carry traffic over dedicated encrypted stock_event/stock_response
+      // records, so encryptAndEmitOwnerFrameForV2Sessions intentionally skips them. Still suppress
+      // plaintext v1 owner frames whenever ANY Relay E2EE v2 session (active or handshaking,
+      // including remote stock) exists for this binding so zero plaintext enters the relay or
+      // triggers protocol_downgrade_refused on the v2 client.
+      const hasAnyV2ForBinding = this.relayE2eeV2Manager.hasActiveOrPendingSessionForBinding(
+        event.frame.binding_id,
+        event.frame.binding_epoch,
+      );
+      if (sentToLegacyV2 || hasAnyV2ForBinding) {
         if (this.suppressPlaintextOwnerEventsWhenV2Active || this.requireRelayE2eeV2) {
           return true;
         }
@@ -3128,13 +3255,27 @@ export class HostBroker {
     };
     const resolve = async (signal: AbortSignal) => {
       const live = access(signal);
-      const revBefore = this.shellAuthorityRevision(scope.threadId);
-      const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
-        "orchestration.getThreadProjection", { threadId: scope.threadId }, () => { access(signal); },
-      );
-      const thread = asRecord(projection.thread);
-      if (this.shellAuthorityRevision(scope.threadId) !== revBefore ||
-          !thread || thread.deletedAt != null || thread.id !== scope.threadId || thread.projectId !== scope.projectId ||
+      // Fast-path via the broker's live shell row when fresh and complete (same fields as
+      // authorizeStockSettings) to avoid per-frame SQLite projection reads. Fall back to
+      // getThreadProjection when the row is absent/archived/stale, retrying once if a benign
+      // shell update bumps shellAuthorityRevision mid-read.
+      const liveRow = this.liveShellThread(scope.threadId);
+      let thread: Record<string, unknown> | null =
+        liveRow && typeof liveRow.providerInstanceId === "string" ? liveRow : null;
+      if (!thread) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const revBefore = this.shellAuthorityRevision(scope.threadId);
+          const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+            "orchestration.getThreadProjection", { threadId: scope.threadId }, () => { access(signal); },
+          );
+          if (this.shellAuthorityRevision(scope.threadId) === revBefore) {
+            thread = asRecord(projection.thread);
+            break;
+          }
+          if (attempt === 1) throw deny();
+        }
+      }
+      if (!thread || thread.deletedAt != null || thread.id !== scope.threadId || thread.projectId !== scope.projectId ||
           (thread.worktreePath != null && thread.worktreePath !== live.workspaceRoot) ||
           !live.allowedProviders.includes(String(thread.providerInstanceId))) throw deny();
       signal.throwIfAborted();

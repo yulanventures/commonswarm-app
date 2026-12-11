@@ -366,20 +366,13 @@ export function countHostsNeedingAttention(snapshot: OwnerHostDirectorySnapshot,
   ).length;
 }
 
-/**
- * Admit remote stock thread navigation ONLY when:
- * 1. `hostDirectory` is loaded and matches the active `(loginId, workspaceId, viewGeneration)` scope,
- * 2. the entry's host is currently paired (not `connecting`, `identity_changed`, or any attention state),
- * 3. the host has an active non-revoked directory binding matching `(seatId, threadId)`, and
- * 4. the remote transport itself is `"connected"`.
- */
-export function canNavigateToRemoteStockEntry(input: {
+function isPairedRemoteStockBindingAdmitted(input: {
   readonly scopeKey: string;
   readonly hostDirectory: OwnerHostDirectorySnapshot;
   readonly entry: RemoteStockCandidate | null | undefined;
 }): boolean {
   const { scopeKey, hostDirectory, entry } = input;
-  if (!entry || entry.presence !== "connected") return false;
+  if (!entry) return false;
   if (!scopeKey || hostDirectory.scopeKey !== scopeKey || !hostDirectory.directoryLoaded) {
     return false;
   }
@@ -391,11 +384,42 @@ export function canNavigateToRemoteStockEntry(input: {
   return host.bindings.some(
     (binding) =>
       !binding.revokedAt &&
+      !binding.channelWakeOnly &&
       binding.principalId.toLowerCase() === seatIdKey &&
       binding.engineThreadId === entry.threadId &&
       binding.deviceGeneration === host.deviceGeneration &&
       entry.id === remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration),
   );
+}
+
+/**
+ * Admit remote stock thread navigation ONLY when:
+ * 1. `hostDirectory` is loaded and matches the active `(loginId, workspaceId, viewGeneration)` scope,
+ * 2. the entry's host is currently paired (not `connecting`, `identity_changed`, or any attention state),
+ * 3. the host has an active non-revoked, non-channelWakeOnly directory binding matching `(seatId, threadId)`, and
+ * 4. the remote transport itself is `"connected"`.
+ */
+export function canNavigateToRemoteStockEntry(input: {
+  readonly scopeKey: string;
+  readonly hostDirectory: OwnerHostDirectorySnapshot;
+  readonly entry: RemoteStockCandidate | null | undefined;
+}): boolean {
+  if (!input.entry || input.entry.presence !== "connected") return false;
+  return isPairedRemoteStockBindingAdmitted(input);
+}
+
+/**
+ * Admit keeping an already-mounted remote stock thread open across transient transport reconnects
+ * (`connecting` or `offline` presence) ONLY while the active scope, paired host trust, and
+ * non-revoked, non-channelWakeOnly directory binding remain valid. Fails closed immediately on
+ * scope change, unpairing, `identity_changed`, `key_revoked`, attention states, or binding revocation.
+ */
+export function canKeepActiveRemoteStockRoute(input: {
+  readonly scopeKey: string;
+  readonly hostDirectory: OwnerHostDirectorySnapshot;
+  readonly entry: RemoteStockCandidate | null | undefined;
+}): boolean {
+  return isPairedRemoteStockBindingAdmitted(input);
 }
 
 /**

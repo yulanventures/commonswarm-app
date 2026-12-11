@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -10,7 +19,14 @@ import { promisify } from "node:util";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { build as esbuildBuild } from "esbuild";
-import { chromium } from "playwright-core";
+// @ts-expect-error plain ESM module without type declarations
+import { createMobileOverlay } from "../apps/mobile/metro/upstream-overlay.mjs";
+// @ts-expect-error plain ESM script without type declarations
+import {
+  isDeniedMobileImport,
+  isDeniedMobileMirrorFile,
+  isDeniedMobileUrl,
+} from "../scripts/mobile-source-security.mjs";
 import { generateHostDeviceIdentity } from "../../src/host/broker/crypto.ts";
 import { createDefaultHostPolicy } from "../../src/host/broker/policy.ts";
 import {
@@ -1224,592 +1240,758 @@ test("Slice 5 thread handoff enforces exact pin generation, target project selec
   assert.deepEqual(released.sort(), [TEST_DEV_CURRENT_UUID, TEST_DEV_STUDIO_UUID].sort());
 });
 
-test("Slice 5 mounted MobileNavigator end-to-end test: deferred MCP UI hidden, target project selection, pinned handoff, failure recovery, and context switch", async (t) => {
-  const workDir = mkdtempSync(join(tmpdir(), "cs-slice5-nav-"));
-  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+test("Slice 1A mobile stock denylist mirror, Metro overlay resolver, brand rewrites, and fail-closed security guards", () => {
+  const manifest = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8")) as {
+    roots: Array<{ upstream: string; local: string; shims?: string; mode?: string }>;
+    mirrored: Record<string, string>;
+  };
+  const mobileRoot = manifest.roots.find((r) => r.upstream === "apps/mobile/src/");
+  assert.ok(mobileRoot, "UPSTREAM_MIRROR.json must declare apps/mobile/src/ root");
+  assert.equal(mobileRoot.mode, "denylist", "mobile mirror root must use mode: denylist");
 
-  const shimsDir = join(workDir, "shims");
-  mkdirSync(shimsDir, { recursive: true });
-
-  // Minimal DOM-backed shims for RN + React Navigation + Expo packages so REAL MobileNavigator,
-  // MessagesScreens, WorkspaceHubAndSettings, MobileAgentThreadView, MobileMcpConnectorsPanel,
-  // and MobileThreadHandoff mount and execute interactively inside real headless Chromium!
-  writeFileSync(
-    join(shimsDir, "react-native.mjs"),
-    `import React from "react";
-const make = (tag) => React.forwardRef(({ children, testID, onPress, onChangeText, disabled, value, visible, ...rest }, ref) => {
-  if (tag === "modal" && visible === false) return null;
-  if (tag === "input") {
-    return React.createElement("input", {
-      ref,
-      "data-testid": testID,
-      disabled: Boolean(disabled),
-      value: value ?? "",
-      onChange: (e) => onChangeText?.(e.target.value),
-    });
-  }
-  if (tag === "button") {
-    return React.createElement("button", {
-      ref,
-      type: "button",
-      "data-testid": testID,
-      disabled: Boolean(disabled),
-      onClick: () => { if (!disabled) onPress?.(); },
-    }, children);
-  }
-  return React.createElement("div", { ref, "data-testid": testID }, children);
-});
-export const View = make("div");
-export const Text = make("span");
-export const ScrollView = make("div");
-export const SafeAreaView = make("div");
-export const KeyboardAvoidingView = make("div");
-export const Pressable = make("button");
-export const TouchableOpacity = make("button");
-export const Modal = make("modal");
-export const TextInput = make("input");
-export const ActivityIndicator = ({ testID }) => React.createElement("div", { "data-testid": testID || "spinner" }, "loading");
-export const RefreshControl = () => null;
-export const StatusBar = () => null;
-export const Switch = () => null;
-export const FlatList = ({ data = [], renderItem, ListEmptyComponent }) =>
-  React.createElement("div", null, data.length ? data.map((item, index) => renderItem({ item, index })) : (ListEmptyComponent || null));
-export const SectionList = ({ sections = [], renderItem }) =>
-  React.createElement("div", null, sections.flatMap((s) => (s.data || []).map((item, index) => renderItem({ item, index, section: s }))));
-export const Image = () => null;
-export const StyleSheet = { create: (s) => s, hairlineWidth: 1, flatten: (s) => s };
-export const Platform = { OS: "ios", select: (o) => o.ios ?? o.default };
-export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
-export const useWindowDimensions = () => ({ width: 390, height: 844 });
-export const useColorScheme = () => "dark";
-export const Linking = {
-  openURL: async (u) => {
-    window.__rawLinkingOpens = (window.__rawLinkingOpens || 0) + 1;
-    window.__rawLinkingUrls = [...(window.__rawLinkingUrls || []), u];
-  },
-};
-export const Alert = { alert: () => {} };
-export const Share = { share: async () => ({}) };
-export const Keyboard = { dismiss: () => {}, addListener: () => ({ remove: () => {} }) };
-export const Appearance = { getColorScheme: () => "dark", addChangeListener: () => ({ remove: () => {} }) };
-export const AppState = { currentState: "active", addEventListener: () => ({ remove: () => {} }) };
-export default { View, Text, ScrollView, Pressable, Modal, TextInput, ActivityIndicator, StyleSheet, Platform, Linking, useWindowDimensions, useColorScheme };
-`,
+  const mobileMirroredCount = Object.keys(manifest.mirrored).filter((k) =>
+    k.startsWith("apps/mobile/src/"),
+  ).length;
+  assert.ok(
+    mobileMirroredCount >= 1000,
+    `expected >= 1000 mirrored upstream mobile files, got ${mobileMirroredCount}`,
   );
 
-  writeFileSync(
-    join(shimsDir, "react-navigation-native.mjs"),
-    `import React from "react";
-export function NavigationContainer({ children }) { return React.createElement("div", { "data-testid": "nav-container" }, children); }
-export function createNavigationContainerRef() { return { current: null, isReady: () => false, navigate: () => {} }; }
-export function useNavigation() { return { navigate: () => {}, goBack: () => {}, setOptions: () => {} }; }
-export const DarkTheme = { dark: true, colors: {} };
-export const DefaultTheme = { dark: false, colors: {} };
-`,
-  );
-
-  writeFileSync(
-    join(shimsDir, "react-navigation-stack.mjs"),
-    `import React from "react";
-export function createNativeStackNavigator() {
-  const Screen = () => null;
-  const Navigator = ({ children, initialRouteName }) => {
-    const screens = React.Children.toArray(children).filter(Boolean);
-    const active = screens.find((s) => s.props?.name === initialRouteName) || screens[0];
-    if (!active) return null;
-    const { component: Comp, children: renderFn, initialParams } = active.props;
-    const nav = { navigate: () => {}, goBack: () => {}, setOptions: () => {} };
-    const route = { name: active.props.name, params: initialParams || {} };
-    if (typeof renderFn === "function") return renderFn({ navigation: nav, route });
-    if (Comp) return React.createElement(Comp, { navigation: nav, route });
-    return null;
-  };
-  return { Navigator, Screen };
-}
-`,
-  );
-
-  writeFileSync(
-    join(shimsDir, "react-navigation-tabs.mjs"),
-    `import React from "react";
-export function createBottomTabNavigator() {
-  const Screen = () => null;
-  const Navigator = ({ children, initialRouteName }) => {
-    const screens = React.Children.toArray(children).filter(Boolean);
-    const active = screens.find((s) => s.props?.name === initialRouteName) || screens[0];
-    if (!active) return null;
-    const { component: Comp, children: renderFn } = active.props;
-    if (typeof renderFn === "function") return renderFn({ navigation: {}, route: { name: active.props.name } });
-    if (Comp) return React.createElement(Comp, {});
-    return null;
-  };
-  return { Navigator, Screen };
-}
-`,
-  );
-
-  writeFileSync(
-    join(shimsDir, "noop-ui.mjs"),
-    `import React from "react";
-export const SafeAreaProvider = ({ children }) => React.createElement("div", null, children);
-export const SafeAreaView = ({ children }) => React.createElement("div", null, children);
-export const useSafeAreaInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 });
-export const GestureHandlerRootView = ({ children }) => React.createElement("div", null, children);
-export const KeyboardProvider = ({ children }) => React.createElement("div", null, children);
-export const KeyboardAvoidingView = ({ children }) => React.createElement("div", null, children);
-export const SymbolView = () => null;
-export const setStringAsync = async () => {};
-export const impactAsync = async () => {};
-export const notificationAsync = async () => {};
-export const selectionAsync = async () => {};
-export const ImpactFeedbackStyle = { Light: 0, Medium: 1, Heavy: 2 };
-export const NotificationFeedbackType = { Success: 0, Warning: 1, Error: 2 };
-export default () => null;
-`,
-  );
-
-  writeFileSync(
-    join(shimsDir, "app-symbol.mjs"),
-    `import React from "react";
-export function AppSymbol({ name }) { return React.createElement("span", { "data-symbol": name }, ""); }
-`,
-  );
-
-  const entryPath = join(workDir, "harness-entry.tsx");
-  writeFileSync(
-    entryPath,
-    `import React, { useState } from "react";
-import { createRoot } from "react-dom/client";
-import { MobileThemeProvider } from ${JSON.stringify(join(SHELL_ROOT, "apps/mobile/src/ui/ThemeContext.tsx"))};
-import { MobileHostProvider } from ${JSON.stringify(join(SHELL_ROOT, "apps/mobile/src/screens/MobileHostContext.tsx"))};
-import { MobileNavigator } from ${JSON.stringify(join(SHELL_ROOT, "apps/mobile/src/navigation/MobileNavigator.tsx"))};
-import { MobileAgentThreadView } from ${JSON.stringify(join(SHELL_ROOT, "apps/mobile/src/MobileAgentThreadView.tsx"))};
-import { resolveMobilePalette } from ${JSON.stringify(join(SHELL_ROOT, "apps/mobile/src/lib/mobile-theme.ts"))};
-const DARK_THEME = resolveMobilePalette("dark");
-import {
-  openAuthenticatedMobileMcpSignIn,
-  resolveAuthenticatedMobileMcpSignIn,
-  type McpConnectorView,
-  type McpSignInNoticeView,
-  type MobileMcpHostTransaction,
-  type MobileMcpScopeIdentity,
-} from ${JSON.stringify(join(SHELL_ROOT, "apps/mobile/src/lib/mobile-orchestration-model.ts"))};
-
-const now = 1_765_000_000_000;
-const ws1Scope: MobileMcpScopeIdentity = { loginId: "login-1", userId: "user-1", workspaceId: "ws-1", viewGeneration: 1 };
-const ws2Scope: MobileMcpScopeIdentity = { loginId: "login-1", userId: "user-1", workspaceId: "ws-2", viewGeneration: 2 };
-
-const linearConnector: McpConnectorView = {
-  connectorId: "conn-linear",
-  name: "linear",
-  label: "Linear",
-  transport: "https",
-  endpointUrl: "https://mcp.linear.app/mcp",
-  issuer: "https://linear.app",
-  resource: "https://mcp.linear.app/mcp",
-  enabled: true,
-  authenticated: false,
-  scopes: ["read", "write"],
-  tools: [{ toolName: "list_issues", description: "List", schemaRevision: "r1", sensitiveEffect: false, grant: "allowed" }],
-};
-
-const validNotice: McpSignInNoticeView = {
-  noticeId: "notice-ok",
-  connectorId: "conn-linear",
-  connectorLabel: "Linear",
-  issuer: "https://linear.app",
-  resource: "https://mcp.linear.app/mcp",
-  scopes: ["read", "write"],
-  authorizationUrl: "https://linear.app/oauth/authorize?client_id=cs&state=ok",
-  stateExpiresAtMs: now + 60_000,
-};
-
-const spoofedNotice: McpSignInNoticeView = {
-  noticeId: "notice-ok",
-  connectorId: "conn-linear",
-  connectorLabel: "Linear",
-  issuer: "https://linear.app",
-  resource: "https://mcp.linear.app/mcp",
-  scopes: ["read"],
-  authorizationUrl: "https://evil.example/oauth/phish",
-  stateExpiresAtMs: now + 60_000,
-};
-
-const staleNotice: McpSignInNoticeView = {
-  noticeId: "notice-stale",
-  connectorId: "conn-linear",
-  connectorLabel: "Linear",
-  issuer: "https://linear.app",
-  resource: "https://mcp.linear.app/mcp",
-  scopes: ["read"],
-  authorizationUrl: "https://linear.app/oauth/authorize?client_id=cs&state=stale",
-  stateExpiresAtMs: now - 10,
-};
-
-const hostTxMap = new Map<string, MobileMcpHostTransaction>([
-  ["notice-ok", {
-    noticeId: "notice-ok",
-    connectorId: "conn-linear",
-    loginId: "login-1",
-    userId: "user-1",
-    workspaceId: "ws-1",
-    viewGeneration: 1,
-    authorizationUrl: "https://linear.app/oauth/authorize?client_id=cs&state=ok",
-    issuer: "https://linear.app",
-    stateExpiresAtMs: now + 60_000,
-  }],
-  ["notice-stale", {
-    noticeId: "notice-stale",
-    connectorId: "conn-linear",
-    loginId: "login-1",
-    userId: "user-1",
-    workspaceId: "ws-1",
-    viewGeneration: 1,
-    authorizationUrl: "https://linear.app/oauth/authorize?client_id=cs&state=stale",
-    issuer: "https://linear.app",
-    stateExpiresAtMs: now - 10,
-  }],
-]);
-
-const baseDev = {
-  deviceGeneration: 2,
-  ownerUserId: "user-1",
-  identityPubEd25519: "ed-cur",
-  secretBoxPubX25519: "x-cur",
-  secretBoxPubSig: "sig-cur",
-  controlKeyEpoch: 1,
-  lastSeenAt: new Date().toISOString(),
-};
-const currentDev = { ...baseDev, deviceId: "dev-cur", label: "MacBook Pro" };
-const peerDev = { ...baseDev, deviceId: "dev-studio", deviceGeneration: 5, label: "Mac Studio", identityPubEd25519: "ed-studio" };
-const pinnedHosts = [{ deviceId: "dev-studio", deviceGeneration: 5, identityPubEd25519: "ed-studio", sasFingerprint: "1111-2222", pinnedAt: new Date().toISOString() }];
-
-const conv = {
-  conversationId: "conv-agent-1",
-  workspaceId: "ws-1",
-  kind: "dm",
-  title: "Atlas",
-  participantIds: ["user-1", "agent-1"],
-  participantNames: ["Owner", "Atlas"],
-  updatedAt: new Date().toISOString(),
-};
-
-const route = {
-  kind: "bound_owner_agent",
-  showOwnerControls: true,
-  agentSeat: { principalId: "agent-1", displayName: "Atlas", ownerUserId: "user-1", status: "online" },
-  binding: { bindingId: "b-1", bindingEpoch: 1, inboxThreadId: "thr-1", engineThreadId: "thr-1", deviceId: "dev-cur" },
-  device: currentDev,
-};
-
-const threadState = {
-  mode: "live_owner",
-  fallbackReason: null,
-  binding: route.binding,
-  device: currentDev,
-  connected: true,
-  hostOnline: true,
-  lastSeenAt: new Date().toISOString(),
-  clockSkewMs: 0,
-  engineSeq: 1,
-  activeRunId: null,
-  runState: "ready",
-  modelSelection: null,
-  items: [],
-  toolActivities: [],
-  diffHunks: [],
-  pendingApprovals: [],
-  pendingUserInputs: [],
-  pendingSecrets: [],
-  queuedTurns: [],
-  offlineQueue: [],
-  subagents: [],
-  linkedPrs: [],
-  hasMoreOnHost: false,
-  lastError: null,
-};
-
-const fakeStore = {
-  subscribe: () => () => {},
-  getSnapshot: () => threadState,
-  sendTurn: async () => ({ ok: true }),
-  steerTurn: async () => ({ ok: true }),
-  interruptTurn: async () => {},
-  respondApproval: async () => {},
-  respondUserInput: async () => {},
-  respondSecretRequest: async () => {},
-  cancelQueuedTurn: async () => {},
-  editQueuedTurn: async () => {},
-  promoteQueuedTurnToSteer: async () => {},
-  setPullRequestWatch: async () => {},
-};
-
-const fakeHostShellSnapshot = {
-  device: currentDev,
-  connectionState: "connected",
-  capabilities: null,
-  activeThreadId: "thr-1",
-  threads: [{ threadId: "thr-1", title: "Atlas", pinned: false, settled: false }],
-  activeThreadProjection: null,
-  projects: [],
-};
-
-const fakeHostShellStore = {
-  subscribe: () => () => {},
-  getSnapshot: () => fakeHostShellSnapshot,
-  getSelectionGeneration: () => 1,
-  getRelayClient: () => ({ getState: () => "connected" }),
-  connect: async () => {},
-  selectThread: async () => {},
-  toAgentThreadStateView: () => threadState,
-  pinThread: async () => {},
-  settleThread: async () => {},
-  forkThread: async () => ({ threadId: "thr-fork" }),
-};
-
-const fakeAgentDmSnapshot = {
-  activeConversationId: "conv-agent-1",
-  activeSession: {
-    route,
-    store: fakeStore,
-    hostShellStore: fakeHostShellStore,
-    pinnedHost: pinnedHosts[0],
-    device: currentDev,
-    localOfflineQueue: [],
-  },
-  waitingItems: [],
-  statusBeacons: {},
-};
-
-(window as any).__openedUrls = [];
-(window as any).__handoffCalls = [];
-(window as any).__handoffMode = "succeed";
-(window as any).__projectsMode = "populated";
-let resolveDeferredHandoff: ((v: any) => void) | null = null;
-
-function HarnessApp() {
-  const [wsId, setWsId] = useState("ws-1");
-  const [screen, setScreen] = useState<"settings" | "agent-thread" | "no-handler">("settings");
-  const scope = wsId === "ws-1" ? ws1Scope : ws2Scope;
-  const fenceKey = \`\${scope.loginId}:\${scope.workspaceId}:\${scope.viewGeneration}\`;
-
-  (window as any).__setHarness = ({ nextWs, nextScreen, nextHandoffMode, nextProjectsMode }: any) => {
-    if (nextHandoffMode) (window as any).__handoffMode = nextHandoffMode;
-    if (nextProjectsMode) (window as any).__projectsMode = nextProjectsMode;
-    if (nextWs) setWsId(nextWs);
-    if (nextScreen) setScreen(nextScreen);
-  };
-  (window as any).__finishDeferredHandoff = () => {
-    resolveDeferredHandoff?.({
-      ok: true,
-      handoffId: "h-deferred",
-      targetDeviceId: "dev-studio",
-      targetDeviceGeneration: 5,
-      targetThreadId: "thr-studio-late",
-    });
-    resolveDeferredHandoff = null;
-  };
-
-  const onLoadHandoffTargetProjects = async () => {
-    if ((window as any).__projectsMode === "empty") return [];
-    return [
-      {
-        projectId: "proj-studio-1",
-        title: "CommonSwarm",
-        workspaceRoot: "/workspace/commonswarm",
-        defaultBranch: "main",
-      },
-    ];
-  };
-
-  const onRequestThreadHandoff = async (opts: any) => {
-    (window as any).__handoffCalls.push({ wsId, ...opts });
-    if ((window as any).__handoffMode === "fail") {
-      return { ok: false, error: "Target rejected handoff" };
-    }
-    if ((window as any).__handoffMode === "defer") {
-      return new Promise((r) => {
-        resolveDeferredHandoff = r;
-      });
-    }
-    opts.onStage?.("packing");
-    opts.onStage?.("applying");
-    return {
-      ok: true,
-      handoffId: opts.handoffId,
-      targetDeviceId: opts.targetDeviceId,
-      targetDeviceGeneration: opts.targetDeviceGeneration,
-      targetThreadId: "thr-studio-99",
-      branch: "feat/mobile-handoff",
-    };
-  };
-
-  const fakeHost: any = {
-    accounts: {
-      pinContext: () => ({ workspaceId: wsId, isCurrent: () => true }),
-    },
-    agentDms: {
-      subscribe: () => () => {},
-      getSnapshot: () => fakeAgentDmSnapshot,
-      openConversation: async () => fakeAgentDmSnapshot.activeSession,
-      closeActiveConversation: () => {},
-      sendTurn: async () => ({ ok: true }),
-      cancelLocalOfflineTurn: () => {},
-    },
-    controller: {
-      getState: () => ({ activeFeed: null }),
-      selectFeed: async () => {},
-      refreshActiveFeed: async () => {},
-      postSignal: async () => {},
-      loadConversationSignals: async () => {},
-      sendConversationMessage: async () => {},
-    },
-  };
-
-  if (screen === "no-handler") {
-    return (
-      <MobileThemeProvider>
-        <MobileAgentThreadView
-          conversation={conv as any}
-          route={route as any}
-          store={fakeStore as any}
-          hostShellStore={fakeHostShellStore as any}
-          contextFenceKey={fenceKey}
-          pinnedHost={pinnedHosts[0] as any}
-          device={currentDev as any}
-          hostDevices={[currentDev, peerDev] as any}
-          pinnedHosts={pinnedHosts as any}
-          activeOwnerUserId="user-1"
-          onLoadHandoffTargetProjects={null}
-          onRequestThreadHandoff={null}
-          localOfflineQueue={[]}
-          asyncSignals={[]}
-          palette={DARK_THEME}
-          onBack={() => {}}
-          onSubmitTurn={async () => ({ ok: true } as any)}
-          onCancelLocalOfflineTurn={() => {}}
-          onSendAsyncMessage={async () => {}}
-          onOpenUrl={async () => {}}
-        />
-      </MobileThemeProvider>
+  // Stripped upstream surfaces MUST stay absent from the mirrored upstream tree.
+  for (const deniedRelPath of [
+    "features/cloud/CloudAuthProvider.tsx",
+    "features/cloud/ConnectOnboardingRouteScreen.tsx",
+    "features/observability/observe.ts",
+    "features/observability/tracing.ts",
+    "features/updates/app-updates.ts",
+    "features/diagnostics/SettingsDiagnosticsRouteScreen.tsx",
+    "features/showcase/ShowcaseCaptureCoordinator.tsx",
+  ]) {
+    assert.equal(
+      isDeniedMobileMirrorFile(deniedRelPath),
+      true,
+      `${deniedRelPath} must be denied by mobile-source-security.mjs`,
+    );
+    const localRel = `apps/mobile/upstream/src/${deniedRelPath}`;
+    assert.equal(
+      existsSync(join(SHELL_ROOT, localRel)),
+      false,
+      `${localRel} must never be mirrored into upstream/src`,
     );
   }
 
-  return (
-    <MobileThemeProvider>
-      <MobileHostProvider
-        value={{
-          host: fakeHost,
-          authState: {
-            accounts: [{ loginId: "login-1", userId: "user-1", label: "Owner", email: "owner@example.com", provider: "github" } as any],
-            activeAccount: { loginId: "login-1", userId: "user-1", label: "Owner", email: "owner@example.com", provider: "github" } as any,
-            activeWorkspaceId: wsId,
-            viewGeneration: scope.viewGeneration,
-          },
-          contextFenceKey: fenceKey,
-          controllerState: {
-            workspaces: [{ workspaceId: "ws-1", name: "Alpha" }, { workspaceId: "ws-2", name: "Beta" }],
-            channels: [],
-            conversations: [conv],
-            signals: [],
-            todos: [],
-            waitingAsks: [],
-            waitingTodos: [],
-            files: [],
-            brainTopics: [],
-            roster: [route.agentSeat],
-            members: [],
-            unreadCounts: {},
-          } as any,
-          engineWaitingItems: [],
-          beaconsByPrincipal: {},
-          hostDevices: [currentDev, peerDev] as any,
-          pinnedHosts: pinnedHosts as any,
-          knownBrainTopics: [],
-          waitingBadgeCount: 0,
-          busyAuth: false,
-          authError: null,
-          clearAuthError: () => {},
-          onSignIn: async () => {},
-          onSwitchAccount: async () => {},
-          onSelectWorkspace: async (id) => setWsId(id),
-          onSignOut: async () => {},
-          onSignOutAll: async () => {},
-          onOpenWorkspaceSwitcher: () => {},
-          onOpenExternalUrl: async (u) => { (window as any).__openedUrls.push(u); },
-          onLoadHandoffTargetProjects,
-          onRequestThreadHandoff,
-          onJumpToBrainTopic: () => {},
-          onJumpToConversation: () => {},
-        }}
-      >
-        <MobileNavigator key={screen} previewScreen={screen} />
-      </MobileHostProvider>
-    </MobileThemeProvider>
+  const overlay = createMobileOverlay(SHELL_ROOT);
+  assert.ok(typeof overlay.cacheKeySalt === "string" && overlay.cacheKeySalt.length >= 16);
+
+  const upstreamThemeFile = join(SHELL_ROOT, "apps/mobile/upstream/src/lib/mobileThemeVariables.ts");
+  const shimModelOptionsFile = join(SHELL_ROOT, "apps/mobile/src/upstream-shims/lib/modelOptions.ts");
+  const authoredHostFile = join(SHELL_ROOT, "apps/mobile/src/mobile-host.ts");
+
+  // 1. Shim-first resolution for overridden stock surfaces and React Native platform extensions.
+  const cloudAuthRes = overlay.resolveMobileModule(
+    "../features/cloud/CloudAuthProvider",
+    upstreamThemeFile,
+    "ios",
   );
+  assert.equal(
+    cloudAuthRes?.filePath,
+    join(SHELL_ROOT, "apps/mobile/src/upstream-shims/features/cloud/CloudAuthProvider.tsx"),
+  );
+
+  const tabsRes = overlay.resolveMobileModule(
+    "../features/layout/workspace/WorkspaceNativeTabs",
+    upstreamThemeFile,
+    "ios",
+  );
+  assert.equal(
+    tabsRes?.filePath,
+    join(
+      SHELL_ROOT,
+      "apps/mobile/src/upstream-shims/features/layout/workspace/WorkspaceNativeTabs.ios.tsx",
+    ),
+  );
+
+  // 2. Fallback to byte-identical upstream mirror when no shim exists.
+  const fontFamiliesRes = overlay.resolveMobileModule("./fontFamilies", upstreamThemeFile, "ios");
+  assert.equal(
+    fontFamiliesRes?.filePath,
+    join(SHELL_ROOT, "apps/mobile/upstream/src/lib/fontFamilies.ts"),
+  );
+
+  // 3. ~upstream/* is allowed ONLY from src/upstream-shims/ and fails closed elsewhere.
+  const wrappedModelOptions = overlay.resolveMobileModule(
+    "~upstream/lib/modelOptions",
+    shimModelOptionsFile,
+    "ios",
+  );
+  assert.equal(
+    wrappedModelOptions?.filePath,
+    join(SHELL_ROOT, "apps/mobile/upstream/src/lib/modelOptions.ts"),
+  );
+  assert.throws(
+    () => overlay.resolveMobileModule("~upstream/lib/modelOptions", authoredHostFile, "ios"),
+    /restricted to apps\/mobile\/src\/upstream-shims/,
+  );
+
+  // 4. stockWorkspaceExports resolve cleanly through shim-first overlay.
+  const upstreamScope = ["@t3", "tools/"].join("");
+  const contractsRes = overlay.resolveMobileModule(
+    `${upstreamScope}contracts`,
+    upstreamThemeFile,
+    "ios",
+  );
+  assert.ok(contractsRes?.filePath.endsWith("/index.ts"));
+
+  // 5. Denied imports and node:* imports fail closed in resolver.
+  const clerkScope = ["@cl", "erk/"].join("");
+  for (const deniedImport of [
+    `${clerkScope}expo`,
+    `${clerkScope}clerk-expo`,
+    "expo-observe",
+    "expo-updates",
+    "expo-widgets",
+    "node:fs",
+    "node:child_process",
+  ]) {
+    assert.equal(isDeniedMobileImport(deniedImport), true, `${deniedImport} must be denied`);
+    assert.throws(
+      () => overlay.resolveMobileModule(deniedImport, upstreamThemeFile, "ios"),
+      /Denied mobile import/,
+    );
+  }
+
+  // 6. Denied upstream URLs fail closed in transformMobileSource.
+  const deniedSchemeUrl = `${["t3", "code"].join("")}://auth/callback`;
+  const deniedConnectUrl = `https://connect.${["t3", ".codes"].join("")}/relay`;
+  const deniedAxiomUrl = "https://api.axiom.co/v1/datasets/mobile/ingest";
+  for (const badUrl of [deniedSchemeUrl, deniedConnectUrl, deniedAxiomUrl]) {
+    assert.equal(isDeniedMobileUrl(badUrl), true, `${badUrl} must be denied`);
+    assert.throws(
+      () =>
+        overlay.transformMobileSource(
+          `export const endpoint = ${JSON.stringify(badUrl)};\n`,
+          join(SHELL_ROOT, "apps/mobile/upstream/src/lib/fontFamilies.ts"),
+        ),
+      /Denied service URL/,
+    );
+  }
+
+  // 7. Brand rewrites transform mirrored triage CLI command & display brand name cleanly.
+  const triageFile = join(SHELL_ROOT, "apps/mobile/upstream/src/features/triage/useStartTriage.ts");
+  const triageRaw = readFileSync(triageFile, "utf8");
+  const triageOut = overlay.transformMobileSource(triageRaw, triageFile);
+  assert.equal(triageOut.changed, true);
+  assert.ok(triageOut.code.includes("cswarm triage"));
+  assert.equal(triageOut.code.includes(["npx ", "t3 triage"].join("")), false);
+
+  const brandInput = `export const title = ${JSON.stringify(["T3", " Code"].join(""))};\n`;
+  const brandOut = overlay.transformMobileSource(
+    brandInput,
+    join(SHELL_ROOT, "apps/mobile/upstream/src/lib/fontFamilies.ts"),
+  );
+  assert.equal(brandOut.changed, true);
+  assert.ok(brandOut.code.includes('"CommonSwarm"'));
+
+  // 8. Embedded and exact path-traversal targets MUST throw fail-closed (never return null).
+  for (const escapeSpec of [
+    "~upstream/..",
+    "~upstream/lib/../../../package.json",
+    "~upstream/foo/../../package.json",
+    "~upstream//etc/passwd",
+  ]) {
+    assert.throws(
+      () => overlay.resolveMobileModule(escapeSpec, shimModelOptionsFile, "ios"),
+      /Escaping overlay target rejected/,
+      `overlay must throw on path traversal target ${escapeSpec}`,
+    );
+  }
+
+  // Mirrored mobile files MUST throw fail-closed on any relative escape outside static allowlist.
+  for (const mirrorEscape of [
+    "../../../package.json",
+    "../../../src/mobile-host",
+    "./foo/../../../package.json",
+  ]) {
+    assert.throws(
+      () => overlay.resolveMobileModule(mirrorEscape, upstreamThemeFile, "ios"),
+      /may not escape mirror root/,
+      `mirrored mobile file must throw on relative escape ${mirrorEscape}`,
+    );
+  }
+
+  // Mirrored package files MUST throw fail-closed on any relative escape.
+  const upstreamContractsIndex = join(
+    SHELL_ROOT,
+    "packages/upstream-orchestration/upstream/contracts/index.ts",
+  );
+  for (const pkgEscape of ["../../../package.json", "../../src/index.ts", "../shared/index.ts"]) {
+    assert.throws(
+      () => overlay.resolveMobileModule(pkgEscape, upstreamContractsIndex, "ios"),
+      /may not escape mirror root/,
+      `mirrored package file must throw on relative escape ${pkgEscape}`,
+    );
+  }
+
+  // Authored shims: deliberate cross-root imports resolve to canonical files; mirror/shell escapes throw.
+  const cloudAuthShimFile = join(
+    SHELL_ROOT,
+    "apps/mobile/src/upstream-shims/features/cloud/CloudAuthProvider.tsx",
+  );
+  const settingsShimFile = join(
+    SHELL_ROOT,
+    "apps/mobile/src/upstream-shims/features/settings/SettingsRouteScreen.tsx",
+  );
+  assert.equal(
+    overlay.resolveMobileModule("../../../mobile-host.ts", cloudAuthShimFile, "ios")?.filePath,
+    realpathSync(join(SHELL_ROOT, "apps/mobile/src/mobile-host.ts")),
+  );
+  assert.equal(
+    overlay.resolveMobileModule(
+      "../../../../../../packages/contracts/src/attribution.ts",
+      settingsShimFile,
+      "ios",
+    )?.filePath,
+    realpathSync(join(SHELL_ROOT, "packages/contracts/src/attribution.ts")),
+  );
+  assert.throws(
+    () =>
+      overlay.resolveMobileModule(
+        "../../../upstream/src/lib/fontFamilies.ts",
+        shimModelOptionsFile,
+        "ios",
+      ),
+    /may not import mirror files via relative path/,
+  );
+  assert.throws(
+    () =>
+      overlay.resolveMobileModule(
+        "../../../../../../../package.json",
+        cloudAuthShimFile,
+        "ios",
+      ),
+    /escapes shell root/,
+  );
+
+  // 9. iOS nativeWebSocket shim has zero self-re-export loop and fails closed.
+  const runtimeShimFile = join(SHELL_ROOT, "apps/mobile/src/upstream-shims/lib/runtime.ts");
+  const resolvedIosWs = overlay.resolveMobileModule("../native/nativeWebSocket", runtimeShimFile, "ios");
+  const expectedIosWs = realpathSync(
+    join(SHELL_ROOT, "apps/mobile/src/upstream-shims/native/nativeWebSocket.ios.ts"),
+  );
+  const expectedWsImpl = realpathSync(
+    join(SHELL_ROOT, "apps/mobile/src/upstream-shims/native/nativeWebSocketImpl.ts"),
+  );
+  assert.equal(resolvedIosWs?.filePath, expectedIosWs);
+  const iosWsSrc = readFileSync(expectedIosWs, "utf8");
+  assert.equal(iosWsSrc.includes('"./nativeWebSocket"'), false);
+  assert.ok(iosWsSrc.includes("./nativeWebSocketImpl"));
+  assert.equal(
+    overlay.resolveMobileModule("./nativeWebSocketImpl", expectedIosWs, "ios")?.filePath,
+    expectedWsImpl,
+  );
+  assert.equal(
+    existsSync(join(SHELL_ROOT, "apps/mobile/upstream/src/native/nativeWebSocket.ts")),
+    false,
+    "nativeWebSocket.ts must be shimmed, not mirrored",
+  );
+
+  // 10. Mirrored persistence/layer.ts resolves both cache stores to fail-closed shims.
+  const persistenceLayerFile = join(
+    SHELL_ROOT,
+    "apps/mobile/upstream/src/persistence/layer.ts",
+  );
+  assert.equal(
+    overlay.resolveMobileModule(
+      "../connection/environment-cache-store",
+      persistenceLayerFile,
+      "ios",
+    )?.filePath,
+    realpathSync(
+      join(SHELL_ROOT, "apps/mobile/src/upstream-shims/connection/environment-cache-store.ts"),
+    ),
+  );
+  assert.equal(
+    overlay.resolveMobileModule(
+      "../connection/pull-request-cache-store",
+      persistenceLayerFile,
+      "ios",
+    )?.filePath,
+    realpathSync(
+      join(SHELL_ROOT, "apps/mobile/src/upstream-shims/connection/pull-request-cache-store.ts"),
+    ),
+  );
+  assert.equal(
+    existsSync(join(SHELL_ROOT, "apps/mobile/upstream/src/connection/environment-cache-store.ts")),
+    false,
+  );
+  assert.equal(
+    existsSync(join(SHELL_ROOT, "apps/mobile/upstream/src/connection/pull-request-cache-store.ts")),
+    false,
+  );
+
+  // 11. Metro brand-transformer cache key hashes manifest, overlay, and mobile security guard.
+  const transformerSrc = readFileSync(
+    join(SHELL_ROOT, "apps/mobile/metro/brand-transformer.cjs"),
+    "utf8",
+  );
+  assert.ok(transformerSrc.includes("MANIFEST_PATH"));
+  assert.ok(transformerSrc.includes("OVERLAY_PATH"));
+  assert.ok(transformerSrc.includes("MOBILE_SECURITY_PATH"));
+});
+
+test("Slice 1A security review symlink containment rejects symlinks escaping mirror or shim roots", (t) => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "cs-mobile-symlink-"));
+  t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+
+  const fakeShell = join(fixtureRoot, "shell");
+  const mirrorLib = join(fakeShell, "apps/mobile/upstream/src/lib");
+  const shimLib = join(fakeShell, "apps/mobile/src/upstream-shims/lib");
+  mkdirSync(mirrorLib, { recursive: true });
+  mkdirSync(shimLib, { recursive: true });
+  mkdirSync(join(fakeShell, "apps/mobile/assets"), { recursive: true });
+
+  const outsideSecret = join(fixtureRoot, "outside-secret.ts");
+  writeFileSync(outsideSecret, "export const secret = 'nope';\n", "utf8");
+  const mirrorEntry = join(mirrorLib, "entry.ts");
+  const shimEntry = join(shimLib, "entry.ts");
+  writeFileSync(mirrorEntry, "export const ok = true;\n", "utf8");
+  writeFileSync(shimEntry, "export const ok = true;\n", "utf8");
+
+  symlinkSync(outsideSecret, join(mirrorLib, "escape-link.ts"));
+  symlinkSync(outsideSecret, join(shimLib, "shim-escape-link.ts"));
+
+  writeFileSync(
+    join(fakeShell, "UPSTREAM_MIRROR.json"),
+    JSON.stringify({
+      roots: [
+        {
+          upstream: "apps/mobile/src/",
+          local: "apps/mobile/upstream/src/",
+          shims: "apps/mobile/src/upstream-shims/",
+          mode: "denylist",
+        },
+      ],
+      moduleShims: {},
+      stockWorkspaceExports: {},
+      brandRewriteRules: [],
+      brandRewrites: {},
+    }),
+    "utf8",
+  );
+
+  const fixtureOverlay = createMobileOverlay(fakeShell);
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("./escape-link", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("./shim-escape-link", shimEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("~upstream/lib/escape-link", shimEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+});
+
+test("Slice 1A security review fast-path mapped shims, wordmark, and workspace exports enforce owning root and canonical denylist", (t) => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "cs-mobile-fastpath-symlink-"));
+  t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+
+  const fakeShell = join(fixtureRoot, "shell");
+  const mirrorLib = join(fakeShell, "apps/mobile/upstream/src/lib");
+  const shimLib = join(fakeShell, "apps/mobile/src/upstream-shims/lib");
+  const shimModules = join(fakeShell, "apps/mobile/src/upstream-shims/_modules");
+  const shimComponents = join(fakeShell, "apps/mobile/src/upstream-shims/components");
+  const webShimModules = join(fakeShell, "apps/web/src/upstream-shims/_modules");
+  const mobileAppSrc = join(fakeShell, "apps/mobile/src");
+  const contractsMirror = join(fakeShell, "packages/upstream-orchestration/upstream/contracts");
+  const contractsShims = join(fakeShell, "packages/upstream-orchestration/src/shims/contracts");
+  const sharedMirror = join(fakeShell, "packages/upstream-orchestration/upstream/shared");
+  const sharedShims = join(fakeShell, "packages/upstream-orchestration/src/shims/shared");
+
+  for (const dir of [
+    mirrorLib,
+    shimLib,
+    shimModules,
+    shimComponents,
+    webShimModules,
+    contractsMirror,
+    contractsShims,
+    sharedMirror,
+    sharedShims,
+    join(fakeShell, "apps/mobile/assets"),
+  ]) {
+    mkdirSync(dir, { recursive: true });
+  }
+
+  const outsideTarget = join(fixtureRoot, "outside-target.ts");
+  const inShellMobileOther = join(mobileAppSrc, "other-mobile.ts");
+  const inShellWebShim = join(webShimModules, "gt-react.tsx");
+  const validMobileShim = join(shimModules, "gt-valid.tsx");
+  const sharedMirrorTarget = join(sharedMirror, "other.ts");
+  const sharedShimTarget = join(sharedShims, "other.ts");
+  const deniedContractTarget = join(contractsMirror, "denied-secret.ts");
+  const validContractTarget = join(contractsMirror, "valid.ts");
+  const mirrorEntry = join(mirrorLib, "entry.ts");
+  const shimEntry = join(shimLib, "entry.ts");
+
+  for (const [filePath, body] of [
+    [outsideTarget, "export const x = 'outside';\n"],
+    [inShellMobileOther, "export const x = 'wrong-root-mobile';\n"],
+    [inShellWebShim, "export const x = 'wrong-root-web';\n"],
+    [validMobileShim, "export const x = 'valid-mobile-shim';\n"],
+    [sharedMirrorTarget, "export const x = 'wrong-pkg-mirror';\n"],
+    [sharedShimTarget, "export const x = 'wrong-pkg-shim';\n"],
+    [deniedContractTarget, "export const x = 'denied-canonical-target';\n"],
+    [validContractTarget, "export const x = 'valid-contract';\n"],
+    [mirrorEntry, "export const ok = true;\n"],
+    [shimEntry, "export const ok = true;\n"],
+  ] as const) {
+    writeFileSync(filePath, body, "utf8");
+  }
+
+  // Symlinked mapped moduleShims (outside shell + in-shell wrong root)
+  symlinkSync(outsideTarget, join(shimModules, "gt-outside.tsx"));
+  symlinkSync(inShellWebShim, join(shimModules, "gt-wrong-root.tsx"));
+  // Symlinked optionalShims + @formatjs/* target (in-shell wrong root)
+  symlinkSync(inShellMobileOther, join(shimModules, "expo-crypto.ts"));
+  symlinkSync(inShellMobileOther, join(shimModules, "mobile-optional-stubs.tsx"));
+  // Symlinked Wordmark fast-path target (in-shell wrong root)
+  symlinkSync(inShellMobileOther, join(shimComponents, "CommonSwarmWordmark.tsx"));
+  // Symlinked workspace export targets:
+  // (a) shim symlink -> in-shell wrong package shim root
+  symlinkSync(sharedShimTarget, join(contractsShims, "shim-wrong-root.ts"));
+  // (b) mirror symlink -> in-shell wrong package mirror root
+  symlinkSync(sharedMirrorTarget, join(contractsMirror, "mirror-wrong-root.ts"));
+  // (c) mirror symlink -> denied canonical file in the SAME package mirror root
+  symlinkSync(deniedContractTarget, join(contractsMirror, "mirror-to-denied.ts"));
+
+  const upstreamScope = ["@t3", "tools/"].join("");
+  writeFileSync(
+    join(fakeShell, "UPSTREAM_MIRROR.json"),
+    JSON.stringify({
+      roots: [
+        {
+          upstream: "apps/mobile/src/",
+          local: "apps/mobile/upstream/src/",
+          shims: "apps/mobile/src/upstream-shims/",
+          mode: "denylist",
+        },
+        {
+          upstream: "apps/web/src/",
+          local: "apps/web/upstream/src/",
+          shims: "apps/web/src/upstream-shims/",
+          mode: "denylist",
+        },
+        {
+          upstream: "packages/contracts/src/",
+          local: "packages/upstream-orchestration/upstream/contracts/",
+          shims: "packages/upstream-orchestration/src/shims/contracts/",
+          mode: "allowlist",
+        },
+        {
+          upstream: "packages/shared/src/",
+          local: "packages/upstream-orchestration/upstream/shared/",
+          shims: "packages/upstream-orchestration/src/shims/shared/",
+          mode: "allowlist",
+        },
+      ],
+      moduleShims: {
+        "gt-outside": { local: "apps/mobile/src/upstream-shims/_modules/gt-outside.tsx" },
+        "gt-wrong-root": { local: "apps/mobile/src/upstream-shims/_modules/gt-wrong-root.tsx" },
+        "gt-valid": { local: "apps/mobile/src/upstream-shims/_modules/gt-valid.tsx" },
+        "gt-undeclared-root": { local: "apps/mobile/src/other-mobile.ts" },
+      },
+      stockWorkspaceExports: {
+        [`${upstreamScope}contracts/shim-wrong-root`]: "packages/contracts/src/shim-wrong-root.ts",
+        [`${upstreamScope}contracts/mirror-wrong-root`]: "packages/contracts/src/mirror-wrong-root.ts",
+        [`${upstreamScope}contracts/mirror-to-denied`]: "packages/contracts/src/mirror-to-denied.ts",
+        [`${upstreamScope}contracts/valid`]: "packages/contracts/src/valid.ts",
+      },
+      shimmed: {},
+      denylist: ["packages/contracts/src/denied-secret.ts"],
+      brandRewriteRules: [],
+      brandRewrites: {},
+    }),
+    "utf8",
+  );
+
+  const fixtureOverlay = createMobileOverlay(fakeShell);
+
+  // 1. Mapped moduleShims enforce owning shim root (reject outside, in-shell wrong root, and undeclared root).
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("gt-outside", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("gt-wrong-root", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("gt-undeclared-root", mirrorEntry, "ios"),
+    /outside allowed shim root/,
+  );
+  assert.equal(
+    fixtureOverlay.resolveMobileModule("gt-valid", mirrorEntry, "ios")?.filePath,
+    realpathSync(validMobileShim),
+  );
+
+  // 2. Optional shims (direct, scoped @stock/@t3tools, and @formatjs/*) reject in-shell wrong-root symlinks.
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("expo-crypto", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("@stock/mobile-source-text", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("@formatjs/intl", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+
+  // 3. Wordmark fast-path rejects in-shell wrong-root symlink from both mirrored files and shims.
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("../components/CommonSwarmWordmark", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("../components/CommonSwarmWordmark", shimEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+
+  // 4. Workspace exports enforce exact owning package root (rejecting in-shell wrong-root symlinks)
+  //    AND check canonical destination against the mirror denylist.
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("@stock/contracts/shim-wrong-root", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("@stock/contracts/mirror-wrong-root", mirrorEntry, "ios"),
+    /Canonical path escape rejected/,
+  );
+  assert.throws(
+    () => fixtureOverlay.resolveMobileModule("@stock/contracts/mirror-to-denied", mirrorEntry, "ios"),
+    /Denied workspace module/,
+  );
+  assert.equal(
+    fixtureOverlay.resolveMobileModule("@stock/contracts/valid", mirrorEntry, "ios")?.filePath,
+    realpathSync(validContractTarget),
+  );
+});
+
+test("Slice 1A security review live iOS runtime.ts boundary overrides spy caches and fails closed on WebSocket & HTTP", async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), "cs-mobile-runtime-ios-"));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const overlay = createMobileOverlay(SHELL_ROOT);
+  const mobileRoot = join(SHELL_ROOT, "apps/mobile");
+  const effectRoot = join(mobileRoot, "node_modules/effect");
+  const effectPkg = JSON.parse(readFileSync(join(effectRoot, "package.json"), "utf8")) as {
+    exports?: Record<string, string>;
+  };
+  const effectExports = new Map<string, string>();
+  for (const [key, target] of Object.entries(effectPkg.exports ?? {})) {
+    if (typeof target !== "string" || !target.startsWith("./")) continue;
+    effectExports.set(key === "." ? "effect" : `effect/${key.slice(2)}`, resolve(effectRoot, target.slice(2)));
+  }
+
+  const spyPersistencePath = join(workDir, "spy-persistence-layer.ts");
+  writeFileSync(
+    spyPersistencePath,
+    `import { Persistence } from "@stock/client-runtime/platform";
+import { EnvironmentQueryStore } from "@stock/client-runtime/state/query-persistence";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+
+export const spyCalls: string[] = [];
+
+const spyEnvCache = Layer.succeed(Persistence.EnvironmentCacheStore, {
+  loadShell: () => { spyCalls.push("loadShell"); return Effect.succeed(Option.some({} as never)); },
+  saveShell: () => { spyCalls.push("saveShell"); return Effect.void; },
+  loadThread: () => { spyCalls.push("loadThread"); return Effect.succeed(Option.some({} as never)); },
+  saveThread: () => { spyCalls.push("saveThread"); return Effect.void; },
+  removeThread: () => { spyCalls.push("removeThread"); return Effect.void; },
+  loadServerConfig: () => { spyCalls.push("loadServerConfig"); return Effect.succeed(Option.some({} as never)); },
+  saveServerConfig: () => { spyCalls.push("saveServerConfig"); return Effect.void; },
+  loadVcsRefs: () => { spyCalls.push("loadVcsRefs"); return Effect.succeed(Option.some({} as never)); },
+  saveVcsRefs: () => { spyCalls.push("saveVcsRefs"); return Effect.void; },
+  removeVcsRefs: () => { spyCalls.push("removeVcsRefs"); return Effect.void; },
+  clearVcsRefs: () => { spyCalls.push("clearVcsRefs"); return Effect.void; },
+  clear: () => { spyCalls.push("clear"); return Effect.void; },
+});
+
+const spyQueryStore = Layer.succeed(EnvironmentQueryStore, {
+  load: () => { spyCalls.push("queryLoad"); return Effect.succeed(Option.some("cached")); },
+  save: () => { spyCalls.push("querySave"); return Effect.void; },
+});
+
+export const layer = Layer.merge(spyEnvCache, spyQueryStore);
+`,
+    "utf8",
+  );
+
+  const protectedDataStubPath = join(workDir, "protected-data-stub.ts");
+  writeFileSync(
+    protectedDataStubPath,
+    `export const isProtectedDataAvailableSync = () => true;
+export const whenProtectedDataAvailable = async () => {};
+`,
+    "utf8",
+  );
+
+  const runtimeShimPath = realpathSync(join(SHELL_ROOT, "apps/mobile/src/upstream-shims/lib/runtime.ts"));
+  const iosWsShimPath = realpathSync(join(SHELL_ROOT, "apps/mobile/src/upstream-shims/native/nativeWebSocket.ios.ts"));
+  const driverPath = join(workDir, "driver.ts");
+  writeFileSync(
+    driverPath,
+    `import assert from "node:assert/strict";
+import { Persistence } from "@stock/client-runtime/platform";
+import { EnvironmentQueryStore } from "@stock/client-runtime/state/query-persistence";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import { HttpClient } from "effect/http";
+import * as Option from "effect/Option";
+import * as Socket from "effect/socket/Socket";
+import * as IosWebSocket from ${JSON.stringify(iosWsShimPath)};
+import * as Runtime from ${JSON.stringify(runtimeShimPath)};
+import { spyCalls } from ${JSON.stringify(spyPersistencePath)};
+
+async function main() {
+  // 1. Direct iOS WebSocket layer (resolved via nativeWebSocket.ios.ts -> nativeWebSocketImpl.ts) MUST fail closed.
+  const directWsCtor = await Effect.runPromise(
+    Effect.gen(function* () {
+      return yield* Socket.WebSocketConstructor;
+    }).pipe(Effect.provide(IosWebSocket.layer)),
+  );
+  assert.throws(
+    () => directWsCtor("wss://example.com/socket"),
+    /stock environment is unavailable/i,
+  );
+
+  // 2. Real Runtime.runtime (composed with spy Persistence.layer) MUST override both caches and fail closed on WS & HTTP.
+  const envId = "env-test-1" as never;
+  const threadId = "thr-test-1" as never;
+
+  const result = await Runtime.runtime.runPromise(
+    Effect.gen(function* () {
+      const envCache = yield* Persistence.EnvironmentCacheStore;
+      const queryStore = yield* EnvironmentQueryStore;
+      const wsCtor = yield* Socket.WebSocketConstructor;
+      const httpClient = yield* HttpClient.HttpClient;
+
+      yield* envCache.saveShell(envId, {} as never);
+      yield* envCache.saveThread(envId, {} as never);
+      yield* envCache.saveServerConfig(envId, {} as never);
+      yield* envCache.saveVcsRefs(envId, "/repo", {} as never);
+      yield* envCache.removeThread(envId, threadId);
+      yield* envCache.removeVcsRefs(envId, "/repo");
+      yield* envCache.clearVcsRefs(envId);
+      yield* envCache.clear(envId);
+
+      const loadedShell = yield* envCache.loadShell(envId);
+      const loadedThread = yield* envCache.loadThread(envId, threadId);
+      const loadedConfig = yield* envCache.loadServerConfig(envId);
+      const loadedVcs = yield* envCache.loadVcsRefs(envId, "/repo");
+
+      yield* queryStore.save(envId, "pr:1", "payload");
+      const loadedQuery = yield* queryStore.load(envId, "pr:1");
+
+      let wsError = "";
+      try {
+        wsCtor("wss://example.com/socket");
+      } catch (err) {
+        wsError = err instanceof Error ? err.message : String(err);
+      }
+
+      const httpExit = yield* Effect.exit(httpClient.get("https://example.com/api"));
+      const httpFailed = Exit.isFailure(httpExit);
+      const httpMessage = Exit.isFailure(httpExit) ? String(httpExit.cause) : "";
+
+      return {
+        loadedShellNone: Option.isNone(loadedShell),
+        loadedThreadNone: Option.isNone(loadedThread),
+        loadedConfigNone: Option.isNone(loadedConfig),
+        loadedVcsNone: Option.isNone(loadedVcs),
+        loadedQueryNone: Option.isNone(loadedQuery),
+        wsError,
+        httpFailed,
+        httpMessage,
+      };
+    }),
+  );
+
+  await Runtime.runtime.dispose();
+
+  assert.deepEqual(spyCalls, [], "runtime.ts MUST override spy EnvironmentCacheStore and EnvironmentQueryStore");
+  assert.equal(result.loadedShellNone, true);
+  assert.equal(result.loadedThreadNone, true);
+  assert.equal(result.loadedConfigNone, true);
+  assert.equal(result.loadedVcsNone, true);
+  assert.equal(result.loadedQueryNone, true);
+  assert.match(result.wsError, /stock environment is unavailable/i);
+  assert.equal(result.httpFailed, true);
+  assert.match(result.httpMessage, /stock environment is unavailable/i);
+  console.log("RUNTIME_IOS_FAIL_CLOSED_OK");
 }
 
-createRoot(document.getElementById("root")!).render(<HarnessApp />);
-(window as any).__mounted = true;
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 `,
+    "utf8",
   );
 
-  const webNodeModules = join(SHELL_ROOT, "apps/web/node_modules");
-  const bundlePath = join(workDir, "harness-bundle.js");
-  const exactShims: Readonly<Record<string, string>> = {
-    "react-native": join(shimsDir, "react-native.mjs"),
-    "@react-navigation/native": join(shimsDir, "react-navigation-native.mjs"),
-    "@react-navigation/native-stack": join(shimsDir, "react-navigation-stack.mjs"),
-    "@react-navigation/bottom-tabs": join(shimsDir, "react-navigation-tabs.mjs"),
-    "react-native-safe-area-context": join(shimsDir, "noop-ui.mjs"),
-    "react-native-gesture-handler": join(shimsDir, "noop-ui.mjs"),
-    "react-native-keyboard-controller": join(shimsDir, "noop-ui.mjs"),
-    "react-native-reanimated": join(shimsDir, "noop-ui.mjs"),
-    "react-native-worklets": join(shimsDir, "noop-ui.mjs"),
-    "expo-haptics": join(shimsDir, "noop-ui.mjs"),
-    "expo-clipboard": join(shimsDir, "noop-ui.mjs"),
-    "expo-symbols": join(shimsDir, "noop-ui.mjs"),
-  };
+  const bundleOut = join(workDir, "runtime-ios-bundle.mjs");
+  const seenIosWsResolutions: string[] = [];
   await esbuildBuild({
-    entryPoints: [entryPath],
+    entryPoints: [driverPath],
     bundle: true,
-    platform: "browser",
-    format: "iife",
-    outfile: bundlePath,
-    nodePaths: [webNodeModules],
+    platform: "node",
+    format: "esm",
+    outfile: bundleOut,
+    external: ["node:*"],
+    nodePaths: [
+      join(mobileRoot, "node_modules"),
+      join(SHELL_ROOT, "node_modules"),
+      join(REPO_ROOT, "node_modules"),
+    ],
     plugins: [
       {
-        name: "mobile-dom-shims",
+        name: "mobile-ios-overlay-resolver",
         setup(build) {
           build.onResolve({ filter: /.*/ }, (args) => {
-            if (args.path in exactShims) {
-              return { path: exactShims[args.path]! };
+            if (args.path.startsWith("node:")) {
+              return { path: args.path, external: true };
             }
-            if (
-              args.path.startsWith("@tabler/icons-react-native") ||
-              args.path.startsWith("react-native/") ||
-              args.path.startsWith("react-native-gesture-handler/") ||
-              args.path.startsWith("react-native-reanimated/")
-            ) {
-              return { path: join(shimsDir, "noop-ui.mjs") };
+            if (args.path === "@noble/hashes/sha2") {
+              return { path: join(REPO_ROOT, "node_modules/@noble/hashes/sha2.js") };
             }
-            if (args.path.endsWith("/AppSymbol.tsx") || args.path.endsWith("/AppSymbol")) {
-              return { path: join(shimsDir, "app-symbol.mjs") };
+            const effectHit = effectExports.get(args.path);
+            if (effectHit) {
+              return { path: effectHit };
             }
-            if (args.path === "react") {
-              return { path: join(webNodeModules, "react/index.js") };
+            if (args.path.startsWith("effect/")) {
+              const direct = resolve(effectRoot, "dist", `${args.path.slice("effect/".length)}.js`);
+              if (existsSync(direct)) {
+                return { path: direct };
+              }
             }
-            if (args.path === "react/jsx-runtime") {
-              return { path: join(webNodeModules, "react/jsx-runtime.js") };
+            if (args.importer === runtimeShimPath && args.path === "../persistence/layer") {
+              return { path: spyPersistencePath };
             }
-            if (args.path === "react/jsx-dev-runtime") {
-              return { path: join(webNodeModules, "react/jsx-dev-runtime.js") };
+            if (args.importer === runtimeShimPath && args.path === "./protectedData") {
+              return { path: protectedDataStubPath };
             }
-            if (args.path === "react-dom/client") {
-              return { path: join(webNodeModules, "react-dom/client.js") };
-            }
-            if (args.path === "react-dom") {
-              return { path: join(webNodeModules, "react-dom/index.js") };
+            const overlaid = overlay.resolveMobileModule(args.path, args.importer, "ios");
+            if (overlaid) {
+              if (args.path.includes("nativeWebSocket")) {
+                seenIosWsResolutions.push(`${args.path} -> ${overlaid.filePath}`);
+              }
+              return { path: overlaid.filePath };
             }
             return null;
           });
@@ -1818,117 +2000,78 @@ createRoot(document.getElementById("root")!).render(<HarnessApp />);
     ],
   });
 
-  const browser = await chromium.launch({ headless: true });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  const pageErrors: string[] = [];
-  page.on("pageerror", (e) => pageErrors.push(e.message));
-  await page.setContent(`<!doctype html><html><body><div id="root"></div></body></html>`);
-  await page.addScriptTag({ path: bundlePath });
-  await page.waitForFunction(() => (window as any).__mounted === true);
+  // Verify the iOS overlay actually resolved runtime.ts -> nativeWebSocket.ios.ts -> nativeWebSocketImpl.ts.
+  assert.ok(
+    seenIosWsResolutions.some((r) => r.endsWith("native/nativeWebSocket.ios.ts")),
+    `expected iOS resolver to hit nativeWebSocket.ios.ts, saw: ${JSON.stringify(seenIosWsResolutions)}`,
+  );
+  assert.ok(
+    seenIosWsResolutions.some((r) => r.endsWith("native/nativeWebSocketImpl.ts")),
+    `expected nativeWebSocket.ios.ts to resolve nativeWebSocketImpl.ts, saw: ${JSON.stringify(seenIosWsResolutions)}`,
+  );
 
-  // 1. Production SettingsScreen via MobileNavigator hides deferred MCP connectors completely (zero dead UI, zero opens)
-  assert.equal(await page.locator('[data-testid="settings-sign-out"]').count(), 1);
-  assert.equal(await page.locator('[data-testid="mobile-mcp-connectors-panel"]').count(), 0);
-  assert.equal(await page.locator('[data-testid="mobile-mcp-signin-list"]').count(), 0);
-  assert.equal(await page.evaluate(() => (window as any).__rawLinkingOpens || 0), 0);
-
-  // 2. No-handler case on MobileAgentThreadView -> ZERO Move button (even in thread picker), ZERO handoff sheet, composer unlocked!
-  await page.evaluate(() => (window as any).__setHarness({ nextWs: "ws-1", nextScreen: "no-handler" }));
-  await page.locator('[data-testid="thread-switcher-button"]').waitFor({ timeout: 5000 });
-  assert.deepEqual(pageErrors, [], `unexpected browser page errors: ${pageErrors.join("; ")}`);
-  await page.locator('[data-testid="thread-switcher-button"]').click();
-  assert.equal(await page.locator('[data-testid="mobile-thread-open-handoff"]').count(), 0);
-  assert.equal(await page.locator('[data-testid="mobile-thread-handoff-sheet"]').count(), 0);
-  assert.equal(await page.locator('[data-testid="mobile-thread-handoff-banner-departing"]').count(), 0);
-  assert.equal(await page.locator('[data-testid="mobile-mcp-signin-list"]').count(), 0);
-
-  // 3. Normal MobileNavigator -> ConversationScreen -> target host with ZERO permitted projects disables confirm!
-  await page.evaluate(() => (window as any).__setHarness({ nextWs: "ws-1", nextScreen: "agent-thread", nextHandoffMode: "succeed", nextProjectsMode: "empty" }));
-  await page.locator('[data-testid="thread-switcher-button"]').waitFor({ timeout: 5000 });
-  assert.equal(await page.locator('[data-testid="mobile-mcp-signin-list"]').count(), 0);
-  await page.locator('[data-testid="thread-switcher-button"]').click();
-  await page.locator('[data-testid="mobile-thread-open-handoff"]').click();
-  await page.locator('[data-testid="mobile-handoff-projects-empty"]').waitFor({ timeout: 5000 });
-  assert.equal(await page.locator('[data-testid="mobile-handoff-confirm"]').isDisabled(), true);
-  assert.equal((await page.evaluate(() => (window as any).__handoffCalls)).length, 0);
-
-  // 4. Normal MobileNavigator -> ConversationScreen -> permitted target project selected -> valid pinned handoff succeeds to departed
-  await page.evaluate(() => (window as any).__setHarness({ nextWs: "ws-2", nextProjectsMode: "populated" }));
-  await page.locator('[data-testid="mobile-thread-handoff-sheet"]').waitFor({ state: "detached" });
-  await page.evaluate(() => (window as any).__setHarness({ nextWs: "ws-1", nextScreen: "agent-thread", nextHandoffMode: "succeed", nextProjectsMode: "populated" }));
-  await page.locator('[data-testid="thread-switcher-button"]').click();
-  await page.locator('[data-testid="mobile-thread-open-handoff"]').click();
-  await page.locator('[data-testid="mobile-handoff-project-proj-studio-1"]').waitFor({ timeout: 5000 });
-  await page.locator('[data-testid="mobile-handoff-confirm"]').click();
-  await page.locator('[data-testid="mobile-thread-handoff-banner-departed"]').waitFor();
-  const handoffCalls = await page.evaluate(() => (window as any).__handoffCalls);
-  assert.equal(handoffCalls.length, 1);
-  assert.equal(handoffCalls[0].targetDeviceId, "dev-studio");
-  assert.equal(handoffCalls[0].targetDeviceGeneration, 5);
-  assert.equal(handoffCalls[0].targetProjectId, "proj-studio-1");
-
-  // 5. Failed handoff through MobileNavigator recovers to failed banner (never stuck in departing) and dismisses cleanly
-  await page.evaluate(() => (window as any).__setHarness({ nextWs: "ws-2" }));
-  await page.locator('[data-testid="mobile-thread-handoff-banner-departed"]').waitFor({ state: "detached" });
-  await page.evaluate(() => (window as any).__setHarness({ nextWs: "ws-1", nextScreen: "agent-thread", nextHandoffMode: "fail" }));
-  await page.locator('[data-testid="thread-switcher-button"]').click();
-  await page.locator('[data-testid="mobile-thread-open-handoff"]').click();
-  await page.locator('[data-testid="mobile-handoff-project-proj-studio-1"]').waitFor({ timeout: 5000 });
-  await page.locator('[data-testid="mobile-handoff-confirm"]').click();
-  await page.locator('[data-testid="mobile-thread-handoff-banner-failed"]').waitFor();
-  assert.equal(await page.locator('[data-testid="mobile-thread-handoff-banner-departing"]').count(), 0);
-  await page.locator('[data-testid="mobile-thread-handoff-dismiss"]').click();
-  assert.equal(await page.locator('[data-testid="mobile-thread-handoff-banner-failed"]').count(), 0);
-
-  // 6. Context switch mid-flight during deferred handoff -> resets cleanly and drops stale completion
-  await page.evaluate(() => (window as any).__setHarness({ nextHandoffMode: "defer" }));
-  await page.locator('[data-testid="thread-switcher-button"]').click();
-  await page.locator('[data-testid="mobile-thread-open-handoff"]').click();
-  await page.locator('[data-testid="mobile-handoff-project-proj-studio-1"]').waitFor({ timeout: 5000 });
-  await page.locator('[data-testid="mobile-handoff-confirm"]').click();
-  await page.locator('[data-testid="mobile-thread-handoff-banner-departing"]').waitFor();
-  await page.evaluate(() => (window as any).__setHarness({ nextWs: "ws-2" }));
-  await page.locator('[data-testid="mobile-thread-handoff-banner-departing"]').waitFor({ state: "detached" });
-  await page.evaluate(() => (window as any).__finishDeferredHandoff());
-  await page.waitForTimeout(50);
-  assert.equal(await page.locator('[data-testid="mobile-thread-handoff-banner-departing"]').count(), 0);
-  assert.equal(await page.locator('[data-testid="mobile-thread-handoff-banner-departed"]').count(), 0);
-  assert.equal(await page.evaluate(() => (window as any).__rawLinkingOpens || 0), 0);
-
-  assert.deepEqual(pageErrors, [], `unexpected browser page errors: ${pageErrors.join("; ")}`);
+  const execFileAsync = promisify(execFile);
+  const { stdout } = await execFileAsync(process.execPath, [bundleOut], { timeout: 20_000 });
+  assert.match(stdout, /RUNTIME_IOS_FAIL_CLOSED_OK/);
 });
 
-test("Slice 5 preserves all CommonSwarm Mobile team surfaces, PQC crypto, and zero forbidden reads", () => {
+test("Slice 1A CommonSwarm branding, Alloy dark theme tokens, PQC crypto, and zero forbidden reads", () => {
   const kemKeys = ml_kem768.keygen();
   assert.equal(kemKeys.publicKey.byteLength, 1184);
   const dsaKeys = ml_dsa65.keygen();
   assert.equal(dsaKeys.publicKey.byteLength, 1952);
 
-  const navSrc = readFileSync(join(SHELL_ROOT, "apps/mobile/src/navigation/MobileNavigator.tsx"), "utf8");
-  for (const surface of [
-    "ChannelsTab",
-    "MessagesTab",
-    "WaitingTab",
-    "BrainTab",
-    "MoreTab",
-    "WorkspaceHub",
-    "Files",
-    "Roster",
-    "Schedules",
-    "Usage",
-    "Settings",
+  // CommonSwarm Alloy dark theme tokens in global.css and generated Uniwind default variables.
+  const globalCss = readFileSync(join(SHELL_ROOT, "apps/mobile/global.css"), "utf8");
+  assert.ok(globalCss.includes("#0b0c0f"), "global.css must define Alloy dark canvas #0b0c0f");
+  assert.ok(globalCss.includes("#111317"), "global.css must define Alloy dark surface #111317");
+  assert.ok(globalCss.includes("#d6f25c"), "global.css must define Alloy lime accent #d6f25c");
+
+  const uniwindVars = JSON.parse(
+    readFileSync(
+      join(SHELL_ROOT, "apps/mobile/generated-uniwind-default-theme-variables.json"),
+      "utf8",
+    ),
+  ) as { light: Record<string, string>; dark: Record<string, string> };
+  assert.equal(uniwindVars.dark["--color-screen"], "#0b0c0f");
+  assert.equal(uniwindVars.dark["--color-card"], "#111317");
+  assert.equal(uniwindVars.dark["--color-primary"], "#d6f25c");
+  assert.ok(Object.keys(uniwindVars.dark).length >= 100);
+
+  // CommonSwarm app.json branding and assets exist.
+  const appJson = JSON.parse(readFileSync(join(SHELL_ROOT, "apps/mobile/app.json"), "utf8")) as {
+    expo: {
+      name: string;
+      slug: string;
+      icon: string;
+      splash: { image: string; backgroundColor: string };
+      android: { adaptiveIcon: { foregroundImage: string } };
+    };
+  };
+  assert.equal(appJson.expo.name, "CommonSwarm");
+  assert.equal(appJson.expo.slug, "commonswarm");
+  assert.equal(appJson.expo.splash.backgroundColor, "#0b0c0f");
+  for (const assetRel of [
+    appJson.expo.icon,
+    appJson.expo.splash.image,
+    appJson.expo.android.adaptiveIcon.foregroundImage,
+    "./assets/placeholder-icon.png",
   ]) {
-    assert.ok(navSrc.includes(surface), `MobileNavigator must preserve ${surface}`);
+    const cleanRel = assetRel.replace(/^\.\//, "");
+    assert.equal(
+      existsSync(join(SHELL_ROOT, "apps/mobile", cleanRel)),
+      true,
+      `missing mobile brand asset ${cleanRel}`,
+    );
   }
 
-  const slice5Files = [
+  const guardedFiles = [
     "apps/mobile/src/kit/upstream-mobile.ts",
     "apps/mobile/src/lib/mobile-orchestration-model.ts",
-    "apps/mobile/src/components/agent/MobileThreadHandoff.tsx",
-    "apps/mobile/src/components/agent/MobileMcpConnectorsPanel.tsx",
     "apps/mobile/src/upstream-shims/App.tsx",
+    "apps/mobile/src/upstream-shims/features/cloud/CloudAuthProvider.tsx",
     "apps/mobile/src/upstream-shims/features/diffs/nativeReviewDiffTrace.ts",
+    "apps/mobile/metro/upstream-overlay.mjs",
   ];
   const forbiddenRe = new RegExp(
     [
@@ -1942,7 +2085,7 @@ test("Slice 5 preserves all CommonSwarm Mobile team surfaces, PQC crypto, and ze
     ].join("|"),
     "i",
   );
-  for (const rel of slice5Files) {
+  for (const rel of guardedFiles) {
     const src = readFileSync(join(SHELL_ROOT, rel), "utf8");
     assert.equal(
       forbiddenRe.test(src),

@@ -560,6 +560,44 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   const connection = new ShellConnectionManager({ transport });
   connectionRef = connection;
+  if (desktopShellBridge && typeof desktopShellBridge.onRealtimeEvent === "function") {
+    desktopShellBridge.onRealtimeEvent((event) => {
+      if (event.kind !== "system_resume") return;
+      const active = accounts.getActiveAccount();
+      if (
+        !active ||
+        active.loginId !== event.loginId ||
+        accounts.getActiveWorkspaceId() !== event.workspaceId ||
+        accounts.getViewGeneration() !== event.viewGeneration
+      ) {
+        return;
+      }
+      connection.reconnectIfActive("system_resume");
+    });
+  } else if (!desktopShellBridge) {
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", () => {
+        connection.reconnectIfActive("network_online");
+      });
+    }
+    if (typeof document !== "undefined") {
+      let hiddenAtMs: number | null = document.visibilityState === "hidden" ? Date.now() : null;
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+          hiddenAtMs = Date.now();
+          return;
+        }
+        if (document.visibilityState === "visible") {
+          const hiddenDurationMs = hiddenAtMs !== null ? Date.now() - hiddenAtMs : 0;
+          hiddenAtMs = null;
+          const status = connection.getStatus();
+          if (status === "error" || status === "reconnecting" || hiddenDurationMs >= 5_000) {
+            connection.reconnectIfActive("visibility_resume");
+          }
+        }
+      });
+    }
+  }
   const swrStorage =
     accounts.sharedPersistenceAvailable || Boolean(desktopAccounts)
       ? createBrowserDraftStorage()

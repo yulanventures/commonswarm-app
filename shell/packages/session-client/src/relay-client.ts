@@ -748,6 +748,37 @@ export class RelaySessionClient {
     }
   }
 
+  private closeWebSocketSafely(
+    socket: RelayWebSocketLike,
+    code?: number,
+    reason?: string,
+  ): void {
+    const safeReason = typeof reason === "string" ? reason.slice(0, 120) : undefined;
+    try {
+      if (code !== undefined) {
+        socket.close(code, safeReason);
+      } else {
+        socket.close();
+      }
+      return;
+    } catch {
+      // Browser WebSocket.close() throws InvalidAccessError for codes outside 1000 and 3000-4999
+      // (notably 1008 and 1009). Always fall back so fail-closed errors never leave zombie sockets.
+    }
+    try {
+      const fallbackCode = code === 1008 || code === 1009 ? 4408 : RELAY_CLOSE_NORMAL;
+      socket.close(fallbackCode, safeReason);
+      return;
+    } catch {
+      // ignore and fall through to parameterless close
+    }
+    try {
+      socket.close();
+    } catch {
+      // ignore
+    }
+  }
+
   private failClosedV2(err: unknown, wsOverride?: RelayWebSocketLike | null): void {
     const closeCode = err instanceof RelayE2eeV2Error ? err.closeCode : 1008;
     const reason = err instanceof RelayE2eeV2Error ? err.code : "relay_e2ee_v2_failed";
@@ -770,11 +801,15 @@ export class RelaySessionClient {
       this.callbacks.onError?.(sessionErr);
     }
     if (socket) {
-      try {
-        socket.close(closeCode, reason);
-      } catch {
-        // ignore
+      if (this.ws === socket) {
+        this.ws = null;
+        this.clearTimers();
+        this.activeTicket = null;
+        this.localDirectActive = false;
+        this.rejectPendingWork(sessionErr);
+        this.setState("closed", { code: clientCode, closeCode, reason });
       }
+      this.closeWebSocketSafely(socket, closeCode, reason);
     }
   }
 
@@ -1332,11 +1367,7 @@ export class RelaySessionClient {
         });
         if (utf8ByteLength(authFrame) > MAX_FIRST_AUTH_FRAME_BYTES) {
           const err = new SessionClientError("frame_too_large", "First-frame auth exceeds 4 KiB ceiling.");
-          try {
-            ws.close(1009, "auth_frame_too_large");
-          } catch {
-            // ignore
-          }
+          this.closeWebSocketSafely(ws, 1009, "auth_frame_too_large");
           rejectOnce(err);
           return;
         }
@@ -2052,7 +2083,7 @@ export class RelaySessionClient {
     if (utf8ByteLength(text) > MAX_WS_FRAME_BYTES) {
       const err = new SessionClientError("frame_too_large", "Inbound relay frame exceeded 64 KiB cap.");
       this.callbacks.onError?.(err);
-      this.ws?.close(1009, "frame_too_large");
+      if (this.ws) this.closeWebSocketSafely(this.ws, 1009, "frame_too_large");
       return;
     }
 

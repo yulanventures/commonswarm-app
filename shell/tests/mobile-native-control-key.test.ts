@@ -43,10 +43,12 @@ import {
   CONTROL_KEY_TAG_PREFIX,
   CRYPTO_UNAVAILABLE_ERROR_CODE,
   MOBILE_CRYPTO_UNAVAILABLE_CODE,
+  MOBILE_UNIVERSAL_LINK_ORIGIN,
   MobileHost,
   SecureStoreControlKeyStore,
   createExpoProductionMobileHost,
   createExpoSecureStorePort,
+  createMobileSessionCryptoProvider,
   createNativeControlKeyHandleProvider,
   createNativeKeyHandleCryptoKey,
   derEcdsaSignatureToP1363,
@@ -1103,32 +1105,54 @@ test("Local Expo native module manifest, iOS Swift / Android Kotlin implementati
     assert.doesNotMatch(codeOnly, /\bsessionStorage\b/, `${file} must never reference sessionStorage`);
   }
 
-  // 6. Vetted MIT Expo 58 UI/navigation dependencies only (zero Clerk, zero AsyncStorage, zero external crypto libs).
+  // 6. Vetted MIT Expo 58 + stock runtime dependencies only (zero Clerk, zero AsyncStorage, zero external crypto libs).
   const mobilePkg = JSON.parse(readFileSync(join(MOBILE_ROOT, "package.json"), "utf8")) as {
     dependencies: Record<string, string>;
   };
   const depNames = Object.keys(mobilePkg.dependencies).sort();
   assert.deepEqual(depNames, [
+    "@effect/atom-react",
     "@expo/ui",
     "@legendapp/list",
+    "@pierre/diffs",
+    "@pierre/highlights",
     "@react-navigation/bottom-tabs",
     "@react-navigation/elements",
     "@react-navigation/native",
     "@react-navigation/native-stack",
     "@tabler/icons-react-native",
     "clsx",
+    "diff",
+    "effect",
     "expo",
+    "expo-application",
+    "expo-asset",
     "expo-blur",
     "expo-clipboard",
     "expo-constants",
+    "expo-device",
+    "expo-file-system",
     "expo-font",
     "expo-glass-effect",
     "expo-haptics",
+    "expo-image",
     "expo-linking",
+    "expo-network",
     "expo-secure-store",
     "expo-splash-screen",
+    "expo-sqlite",
     "expo-symbols",
     "expo-web-browser",
+    "get-east-asian-width",
+    "hast-util-sanitize",
+    "jszip",
+    "mdast-util-directive",
+    "micromark-extension-directive",
+    "micromark-util-character",
+    "micromark-util-decode-string",
+    "micromark-util-types",
+    "pele",
+    "property-information",
     "react",
     "react-native",
     "react-native-gesture-handler",
@@ -1138,8 +1162,15 @@ test("Local Expo native module manifest, iOS Swift / Android Kotlin implementati
     "react-native-screens",
     "react-native-svg",
     "react-native-worklets",
+    "remark-gfm",
+    "remark-math",
+    "remark-parse",
+    "remark-rehype",
     "tailwind-merge",
+    "unbash",
+    "unified",
     "uniwind",
+    "yaml",
   ]);
   for (const dep of depNames) {
     assert.doesNotMatch(dep, /clerk|async-storage|crypto|keychain/i, `Disallowed mobile dependency: ${dep}`);
@@ -1148,4 +1179,94 @@ test("Local Expo native module manifest, iOS Swift / Android Kotlin implementati
   // 7. Trademark & OSS hygiene passes cleanly.
   const hygiene = checkShellTrademarkHygiene(SHELL_ROOT);
   assert.equal(hygiene.ok, true, `Trademark hygiene violations: ${JSON.stringify(hygiene.violations)}`);
+});
+
+test("Hermes crypto polyfill & relay Origin regressions: OS CSPRNG only (zero Math.random), partial WebCrypto + native verifyEd25519", async () => {
+  const polyfillSrc = readFileSync(join(MOBILE_SRC_DIR, "lib/install-crypto-polyfill.ts"), "utf8");
+  const polyfillCode = polyfillSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.doesNotMatch(polyfillCode, /\bMath\.random\b/, "Crypto polyfill must never call Math.random()");
+  assert.match(polyfillSrc, /getRandomBytes/);
+  assert.match(polyfillSrc, /Blob\.prototype/);
+
+  const swiftSrc = readFileSync(join(NATIVE_MOD_DIR, "ios/CommonSwarmControlKeyModule.swift"), "utf8");
+  assert.match(swiftSrc, /SecRandomCopyBytes/);
+  assert.match(swiftSrc, /import CryptoKit/);
+  assert.match(swiftSrc, /AsyncFunction\("verifyEd25519"\)/);
+
+  const kotlinSrc = readFileSync(
+    join(NATIVE_MOD_DIR, "android/src/main/java/com/commonswarm/controlkey/CommonSwarmControlKeyModule.kt"),
+    "utf8",
+  );
+  assert.match(kotlinSrc, /SecureRandom\(\)/);
+
+  const hermesCrypto = {
+    getRandomValues<T extends ArrayBufferView>(arr: T): T {
+      const view = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+      for (let i = 0; i < view.length; i += 1) view[i] = (i * 31 + 7) & 0xff;
+      return arr;
+    },
+    subtle: {
+      async digest(_alg: string, data: ArrayBuffer | ArrayBufferView): Promise<ArrayBuffer> {
+        const bytes =
+          data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        return sha256BytesSync(bytes).buffer as ArrayBuffer;
+      },
+    },
+  } as unknown as Crypto;
+
+  let verifyCalled = false;
+  const nativeProvider = createNativeControlKeyHandleProvider({
+    async generateNonExtractableP256Key(tag: string) {
+      return { keyHandleRef: tag, publicKeyP256: "", backedByHardware: true };
+    },
+    async getNonExtractableP256Key() {
+      return null;
+    },
+    async signP256() {
+      return "";
+    },
+    async deleteKey() {
+      return true;
+    },
+    async verifyEd25519(pubB64: string, sigB64: string, msgB64: string) {
+      verifyCalled = pubB64.length > 0 && sigB64.length > 0 && msgB64.length > 0;
+      return verifyCalled;
+    },
+  });
+
+  const provider = createMobileSessionCryptoProvider({
+    crypto: hermesCrypto,
+    nativeKeyHandleProvider: nativeProvider,
+  });
+
+  assert.equal(provider.randomBytes(16).byteLength, 16);
+  assert.match(provider.randomUuid(), /^[0-9a-f-]{36}$/);
+  assert.equal((await provider.sha256(new Uint8Array([1, 2, 3]))).byteLength, 32);
+  assert.equal(
+    await provider.verifyEd25519(
+      new Uint8Array(32).fill(1),
+      new Uint8Array(64).fill(2),
+      new Uint8Array([9, 8, 7]),
+    ),
+    true,
+  );
+  assert.equal(verifyCalled, true);
+
+  await assert.rejects(
+    () =>
+      provider.aesGcmEncrypt(
+        new Uint8Array(32),
+        new Uint8Array(12),
+        new Uint8Array([1]),
+        new Uint8Array(0),
+      ),
+    /WebCrypto/,
+  );
+
+  const nativeAdaptersSrc = readFileSync(join(MOBILE_SRC_DIR, "native-adapters.ts"), "utf8");
+  assert.match(nativeAdaptersSrc, /createMobileRelayWebSocketFactory/);
+  assert.match(nativeAdaptersSrc, /MOBILE_UNIVERSAL_LINK_ORIGIN/);
+  assert.equal(MOBILE_UNIVERSAL_LINK_ORIGIN, "https://commonswarm.com");
 });

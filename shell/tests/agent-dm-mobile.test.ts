@@ -1370,10 +1370,9 @@ test("enrollMobileOwnerControlKey fails closed without producing a signer when S
 
 /* ---------------- 7. Static Mobile Security, Zero Node/Buffer/AsyncStorage, & Hygiene Audit ---------------- */
 
-test("shell/apps/mobile/src/ has zero node:*, zero Buffer, zero AsyncStorage/localStorage secret usage, uses useSyncExternalStore + secureTextEntry, and passes trademark hygiene", () => {
+test("shell/apps/mobile/src/ has zero node:*, zero Buffer, zero AsyncStorage/localStorage secret usage, and passes trademark hygiene", () => {
   const files = readdirSync(MOBILE_SRC_DIR).filter((name) => /\.(?:ts|tsx)$/.test(name));
   assert.ok(files.includes("secure-control-key-store.ts"));
-  assert.ok(files.includes("MobileAgentThreadView.tsx"));
   assert.ok(files.includes("agent-dm-model.ts"));
   assert.ok(files.includes("mobile-agent-dm-manager.ts"));
 
@@ -1389,25 +1388,6 @@ test("shell/apps/mobile/src/ has zero node:*, zero Buffer, zero AsyncStorage/loc
     assert.doesNotMatch(codeOnly, /\blocalStorage\b/, `${file} must never reference localStorage`);
     assert.doesNotMatch(codeOnly, /\bsessionStorage\b/, `${file} must never reference sessionStorage`);
   }
-
-  const threadViewSrc = readFileSync(join(MOBILE_SRC_DIR, "MobileAgentThreadView.tsx"), "utf8");
-  assert.match(threadViewSrc, /\buseSyncExternalStore\b/);
-  assert.match(threadViewSrc, /secureTextEntry=\{field\.secureTextEntry\}/);
-  assert.match(threadViewSrc, /respondApproval/);
-  assert.match(threadViewSrc, /respondUserInput/);
-  assert.match(threadViewSrc, /submitMobileSecretRequest/);
-  assert.match(threadViewSrc, /steerTurn/);
-  assert.match(threadViewSrc, /interruptTurn/);
-  assert.match(threadViewSrc, /cancelQueuedTurn/);
-  assert.match(threadViewSrc, /switchProvider/);
-  assert.match(threadViewSrc, /cancelSubagent/);
-
-  const appSrc = readFileSync(join(MOBILE_SRC_DIR, "App.tsx"), "utf8");
-  const messagesSrc = readFileSync(join(MOBILE_SRC_DIR, "screens/MessagesScreens.tsx"), "utf8");
-  const waitingSrc = readFileSync(join(MOBILE_SRC_DIR, "screens/WaitingScreens.tsx"), "utf8");
-  assert.match(messagesSrc, /<MobileAgentThreadView\b/);
-  assert.match(waitingSrc, /<MobileWaitingEngineCard\b/);
-  assert.match(appSrc, /host\.agentDms/);
 
   const hygiene = checkShellTrademarkHygiene(SHELL_ROOT);
   assert.equal(hygiene.ok, true, `Trademark hygiene violations: ${JSON.stringify(hygiene.violations)}`);

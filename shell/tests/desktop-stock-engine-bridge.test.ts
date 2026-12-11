@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 
 import type { WebSocket, WebSocketServer } from "../apps/desktop/node_modules/@types/ws/index.d.ts";
 import { deriveDesktopReadinessProof } from "../../src/host/engine-adapter/embedded-launcher.ts";
+import { sanitizeLocalProviderSummary } from "../../src/host/engine-adapter/local-provider-auth.ts";
 import { STOCK_THREAD_ID } from "../../src/host/broker/stock-scope.ts";
 import {
   REMOTE_STOCK_MAX_QUEUED_EVENTS,
@@ -4847,4 +4848,88 @@ test("remoteSocket pipelines 24-frame read bursts in strict FIFO order, enforces
   for (const r of heldResolvers.splice(0)) r();
   assert.equal(REMOTE_SOCKET_MAX_INBOUND_QUEUED, 128);
   assert.equal(REMOTE_SOCKET_MAX_QUEUED_BYTES, 4 * 1024 * 1024);
+});
+
+test("provider status copy sanitizes upstream settings branding to CommonSwarm settings in engine adapter and StockEngineBridge", () => {
+  const upstreamBrand = ["T3", "Code"].join(" ");
+  const summary = sanitizeLocalProviderSummary(
+    {
+      instanceId: "antigravity",
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      message: `Antigravity is disabled in ${upstreamBrand} settings.`,
+      auth: { status: "unknown", canLogout: false },
+      setup: { canAuthenticate: false, canInstall: false },
+      models: [],
+    },
+    {},
+  );
+  assert.equal(summary?.message, "Antigravity is disabled in CommonSwarm settings.");
+
+  const bridge = new StockEngineBridge({
+    getWindow: () => null,
+    getContext: () => null,
+    origins: new Set([DESKTOP_APP_ORIGIN]),
+    assertSender: () => {},
+    resolveBinding: async () => null,
+    getLease: () => null,
+    send: () => {},
+  });
+  const sanitizeProviders = (bridge as unknown as {
+    sanitizeProviders: (
+      r: {
+        scope: StockBinding;
+        secretValues: Set<string>;
+      },
+      raw: unknown,
+      allowed?: readonly string[],
+    ) => Array<Record<string, unknown>>;
+  }).sanitizeProviders.bind(bridge);
+  const rows = sanitizeProviders(
+    {
+      scope: {
+        ownerId: "u1",
+        workspaceId: "w1",
+        seatId: "s1",
+        projectId: "p1",
+        threadId: "t1",
+        engineId: "local",
+        deviceId: "d1",
+        deviceGeneration: 1,
+        bindingId: "b1",
+        epoch: 1,
+        role: "owner",
+        canWrite: true,
+        localOwner: true,
+        provider: "grok",
+        allowedProviders: ["grok"],
+        runtimeCeiling: "auto",
+      },
+      secretValues: new Set(),
+    },
+    [
+      {
+        driver: "grok",
+        instanceId: "grok",
+        displayName: "Grok Build",
+        enabled: false,
+        installed: true,
+        version: "1.0.0",
+        status: "disabled",
+        checkedAt: "2026-12-11T00:00:00.000Z",
+        message: `Grok Build is disabled in ${upstreamBrand} settings.`,
+        unavailableReason: `Disabled in ${upstreamBrand} settings.`,
+        auth: { status: "unknown" },
+        models: [],
+        supportedRuntimeModes: ["auto"],
+      },
+    ],
+    ["grok"],
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.message, "Grok Build is disabled in CommonSwarm settings.");
+  assert.equal(rows[0]?.unavailableReason, "Disabled in CommonSwarm settings.");
 });

@@ -1254,13 +1254,29 @@ export class WorkspaceController {
     this.unsubAccounts = this.accounts.onChange(() => this.handleAccountManagerChange());
     this.unsubConnection = this.connection.onStatusChange((ev) => {
       if (ev.status === "auth_expired") {
+        this.wasRealtimeDisconnected = false;
         this.clearAllAccountCaches(this.lastSeenLoginId);
+      } else if (ev.status === "reconnecting" || ev.status === "error") {
+        this.wasRealtimeDisconnected = true;
+      }
+      const shouldCatchup = ev.status === "connected" && this.wasRealtimeDisconnected;
+      if (ev.status === "connected") {
+        this.wasRealtimeDisconnected = false;
       }
       this.patch({
         connectionStatus: ev.status,
         ...(ev.status === "auth_expired" ? { authRecoveryRequired: true } : {}),
         ...(ev.status === "connected" ? { authRecoveryRequired: false } : {}),
       });
+      if (shouldCatchup) {
+        const activeWs = this.state.activeWorkspaceId;
+        if (activeWs) {
+          const pinned = this.accounts.pinContext();
+          if (pinned && pinned.isCurrent(activeWs)) {
+            this.triggerRealtimeCatchup(pinned, activeWs);
+          }
+        }
+      }
     });
   }
 
@@ -1848,6 +1864,12 @@ export class WorkspaceController {
   private clearBackgroundRefreshTokens(): void {
     this.feedRefreshToken = null;
     this.conversationsRefreshToken = null;
+    this.conversationsRefreshPending = false;
+    this.newerSignalsInFlightKey = null;
+    this.newerSignalsPending = false;
+    this.reactionsRefreshInFlightKey = null;
+    this.reactionsRefreshPending = false;
+    this.wasRealtimeDisconnected = false;
     this.peopleRefreshToken = null;
     this.overviewRefreshToken = null;
     this.membersRefreshSeq += 1;
@@ -2251,9 +2273,22 @@ export class WorkspaceController {
 
         try {
           // Establish Realtime first synchronously so its scope setup precedes secondary reads.
-          const connectPromise = this.connection.connectWorkspace(pinned, workspaceId, (event: WorkspaceSignalEvent) => {
-            this.handleRealtimeSignal(pinned, workspaceId, event);
-          });
+          const connectPromise = this.connection.connectWorkspace(
+            pinned,
+            workspaceId,
+            (event: WorkspaceSignalEvent) => {
+              this.handleRealtimeSignal(pinned, workspaceId, event);
+            },
+            {
+              onSubscribed: () => {
+                if (!pinned.isCurrent(workspaceId)) return;
+                if (this.wasRealtimeDisconnected || this.newerCursor !== null) {
+                  this.wasRealtimeDisconnected = false;
+                  this.triggerRealtimeCatchup(pinned, workspaceId);
+                }
+              },
+            },
+          );
           const secondaryLists: readonly WorkspaceListName[] = ["files", "todos", "overview"];
           const needsFeedHistory = Boolean(activeFeed && activeConvId && initialConvId !== activeConvId);
           const feedHistoryPromise =
@@ -2484,9 +2519,22 @@ export class WorkspaceController {
     };
     try {
       // Launch Realtime connection in parallel with reads instead of waiting serially behind slow lists.
-      const connectPromise = this.connection.connectWorkspace(pinned, workspaceId, (event: WorkspaceSignalEvent) => {
-        this.handleRealtimeSignal(pinned, workspaceId, event);
-      });
+      const connectPromise = this.connection.connectWorkspace(
+        pinned,
+        workspaceId,
+        (event: WorkspaceSignalEvent) => {
+          this.handleRealtimeSignal(pinned, workspaceId, event);
+        },
+        {
+          onSubscribed: () => {
+            if (!pinned.isCurrent(workspaceId)) return;
+            if (this.wasRealtimeDisconnected || this.newerCursor !== null) {
+              this.wasRealtimeDisconnected = false;
+              this.triggerRealtimeCatchup(pinned, workspaceId);
+            }
+          },
+        },
+      );
 
       const convPromise = this.connection.read<Record<string, unknown>>(
         pinned,
@@ -2947,6 +2995,25 @@ export class WorkspaceController {
     }
   }
 
+  private markWorkspaceFeedsDirty(pinned: PinnedAccountContext, workspaceId: string): void {
+    const prefix = this.scopeCachePrefix(pinned, workspaceId);
+    for (const [key, entry] of this.feedCache.entries()) {
+      if (key.startsWith(prefix)) {
+        entry.needsRevalidate = true;
+      }
+    }
+  }
+
+  private triggerRealtimeCatchup(pinned: PinnedAccountContext, workspaceId: string): void {
+    if (!pinned.isCurrent(workspaceId) || this.state.authRecoveryRequired) return;
+    this.markWorkspaceFeedsDirty(pinned, workspaceId);
+    void this.refreshConversations();
+    const place = this.activePlace();
+    if (!place) return;
+    void this.readNewerSignals(pinned, workspaceId, place);
+    void this.refreshActiveReactions(pinned, workspaceId, place);
+  }
+
   /**
    * A realtime event says only that something was posted. The message itself is read from
    * history, so what appears is the real row and never a placeholder.
@@ -2960,12 +3027,17 @@ export class WorkspaceController {
     if (event.conversationId !== null) {
       const cached = this.feedCache.get(this.feedCacheKey(pinned, workspaceId, event.conversationId));
       if (cached) cached.needsRevalidate = true;
+    } else {
+      // Bare member-topic wake frames carry no conversation id: mark every cached feed in this
+      // workspace for revalidation so switching channels never paints stale cached history.
+      this.markWorkspaceFeedsDirty(pinned, workspaceId);
     }
     if (event.id && this.state.signals.some((s) => s.id === event.id)) return;
     const place = this.activePlace();
     if (!place) return;
     if (event.conversationId !== null && event.conversationId !== place.conversationId) return;
     void this.readNewerSignals(pinned, workspaceId, place);
+    void this.refreshActiveReactions(pinned, workspaceId, place);
   }
 
   /** The active channel or direct message as a place to read from and post to. */
@@ -2980,6 +3052,12 @@ export class WorkspaceController {
   /** One timed re-read per background surface at a time; cleared on account/workspace switch. */
   private feedRefreshToken: symbol | null = null;
   private conversationsRefreshToken: symbol | null = null;
+  private conversationsRefreshPending = false;
+  private newerSignalsInFlightKey: string | null = null;
+  private newerSignalsPending = false;
+  private reactionsRefreshInFlightKey: string | null = null;
+  private reactionsRefreshPending = false;
+  private wasRealtimeDisconnected = false;
   private peopleRefreshToken: symbol | null = null;
   private overviewRefreshToken: symbol | null = null;
   private membersRefreshSeq = 0;
@@ -3084,54 +3162,78 @@ export class WorkspaceController {
     workspaceId: string,
     place: PostPlace,
   ): Promise<void> {
-    const loaded = this.state.signals;
-    if (loaded.length === 0) return;
-    const idSet = new Set<string>();
-    const recentStart = Math.max(0, loaded.length - SIGNAL_REACTIONS_BATCH);
-    for (let i = recentStart; i < loaded.length; i += 1) {
-      const id = loaded[i]!.id;
-      if (isReactionSignalUuid(id)) idSet.add(id.toLowerCase());
+    const placeKey = `${workspaceId}:${place.conversationId}`;
+    if (this.reactionsRefreshInFlightKey === placeKey) {
+      this.reactionsRefreshPending = true;
+      return;
     }
-    const threadRootId = this.state.activeThreadRootId;
-    if (threadRootId) {
-      if (isReactionSignalUuid(threadRootId)) idSet.add(threadRootId.toLowerCase());
-      for (const signal of loaded) {
-        if (signal.parentSignalId === threadRootId && isReactionSignalUuid(signal.id)) {
-          idSet.add(signal.id.toLowerCase());
-        }
-      }
-    }
-    const signalIds = [...idSet];
-    if (signalIds.length === 0) return;
-
-    const seq = this.reactionMutationSeq;
+    this.reactionsRefreshInFlightKey = placeKey;
     try {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, {
-        resource: "signal_reactions",
-        workspaceId,
-        payload: { signalIds },
-      });
-      if (
-        !pinned.isCurrent(workspaceId) ||
-        this.activePlace()?.conversationId !== place.conversationId ||
-        seq !== this.reactionMutationSeq
-      ) {
-        return;
+      while (pinned.isCurrent(workspaceId) && this.activePlace()?.conversationId === place.conversationId) {
+        this.reactionsRefreshPending = false;
+        const loaded = this.state.signals;
+        if (loaded.length === 0) break;
+        const idSet = new Set<string>();
+        const recentStart = Math.max(0, loaded.length - SIGNAL_REACTIONS_BATCH);
+        for (let i = recentStart; i < loaded.length; i += 1) {
+          const id = loaded[i]!.id;
+          if (isReactionSignalUuid(id)) idSet.add(id.toLowerCase());
+        }
+        const threadRootId = this.state.activeThreadRootId;
+        if (threadRootId) {
+          if (isReactionSignalUuid(threadRootId)) idSet.add(threadRootId.toLowerCase());
+          for (const signal of loaded) {
+            if (signal.parentSignalId === threadRootId && isReactionSignalUuid(signal.id)) {
+              idSet.add(signal.id.toLowerCase());
+            }
+          }
+        }
+        const signalIds = [...idSet];
+        if (signalIds.length === 0) break;
+
+        const seq = this.reactionMutationSeq;
+        try {
+          const res = await this.connection.read<Record<string, unknown>>(
+            pinned,
+            {
+              resource: "signal_reactions",
+              workspaceId,
+              payload: { signalIds },
+            },
+            undefined,
+            { bypassSingleFlight: true },
+          );
+          if (
+            !pinned.isCurrent(workspaceId) ||
+            this.activePlace()?.conversationId !== place.conversationId ||
+            seq !== this.reactionMutationSeq
+          ) {
+            break;
+          }
+          if (Array.isArray(res.reactions)) {
+            const truncated = res.truncated === true;
+            const grouped = groupSignalReactionRows(res.reactions);
+            const updated = this.state.signals.map((signal) => {
+              const lower = signal.id.toLowerCase();
+              if (!idSet.has(lower)) return signal;
+              const fetched = grouped.get(lower);
+              if (fetched === undefined && truncated) return signal;
+              const base = this.withSignalReactions(signal, fetched);
+              return this.overlayPendingReactions(workspaceId, base);
+            });
+            this.patchIfChanged({ signals: updated });
+          }
+        } catch (error) {
+          this.handleBackgroundError(error, pinned, workspaceId);
+          break;
+        }
+        if (!this.reactionsRefreshPending) break;
       }
-      if (!Array.isArray(res.reactions)) return;
-      const truncated = res.truncated === true;
-      const grouped = groupSignalReactionRows(res.reactions);
-      const updated = this.state.signals.map((signal) => {
-        const lower = signal.id.toLowerCase();
-        if (!idSet.has(lower)) return signal;
-        const fetched = grouped.get(lower);
-        if (fetched === undefined && truncated) return signal;
-        const base = this.withSignalReactions(signal, fetched);
-        return this.overlayPendingReactions(workspaceId, base);
-      });
-      this.patchIfChanged({ signals: updated });
-    } catch (error) {
-      this.handleBackgroundError(error, pinned, workspaceId);
+    } finally {
+      if (this.reactionsRefreshInFlightKey === placeKey) {
+        this.reactionsRefreshInFlightKey = null;
+        this.reactionsRefreshPending = false;
+      }
     }
   }
 
@@ -3188,19 +3290,35 @@ export class WorkspaceController {
   /** Read the channel and direct-message lists again, for unread counts and new places. */
   async refreshConversations(): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
-    if (!workspaceId || this.state.authRecoveryRequired || this.conversationsRefreshToken !== null) return;
+    if (!workspaceId || this.state.authRecoveryRequired) return;
+    if (this.conversationsRefreshToken !== null) {
+      this.conversationsRefreshPending = true;
+      return;
+    }
     const token = Symbol("conversationsRefresh");
     this.conversationsRefreshToken = token;
     const pinned = this.requirePinned(workspaceId);
     try {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "conversations", workspaceId, payload: conversationsRequest() });
-      if (!pinned.isCurrent(workspaceId)) return;
-      const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
-      this.patchIfChanged({ channels: this.preserveChannelMetadata(channels), conversations });
+      while (pinned.isCurrent(workspaceId) && !this.state.authRecoveryRequired) {
+        this.conversationsRefreshPending = false;
+        const res = await this.connection.read<Record<string, unknown>>(
+          pinned,
+          { resource: "conversations", workspaceId, payload: conversationsRequest() },
+          undefined,
+          { bypassSingleFlight: true },
+        );
+        if (!pinned.isCurrent(workspaceId)) return;
+        const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
+        this.patchIfChanged({ channels: this.preserveChannelMetadata(channels), conversations });
+        if (!this.conversationsRefreshPending) break;
+      }
     } catch (error) {
       this.handleBackgroundError(error, pinned, workspaceId);
     } finally {
-      if (this.conversationsRefreshToken === token) this.conversationsRefreshToken = null;
+      if (this.conversationsRefreshToken === token) {
+        this.conversationsRefreshToken = null;
+        this.conversationsRefreshPending = false;
+      }
     }
   }
 
@@ -3211,51 +3329,74 @@ export class WorkspaceController {
    * over that one for good.
    */
   private async readNewerSignals(pinned: PinnedAccountContext, workspaceId: string, place: PostPlace): Promise<void> {
-    const after = this.newerCursor;
+    const placeKey = `${workspaceId}:${place.conversationId}`;
+    if (this.newerSignalsInFlightKey === placeKey) {
+      this.newerSignalsPending = true;
+      return;
+    }
+    this.newerSignalsInFlightKey = placeKey;
     try {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, {
-        resource: "conversation_history",
-        workspaceId,
-        payload: historyRequest(place.conversationId, after ? { after } : {}),
-      });
-      if (!pinned.isCurrent(workspaceId) || this.activePlace()?.conversationId !== place.conversationId) return;
-      const incoming = asArray(res.messages)
-        .map((row) => signalFromRow(row, { workspaceId, place, nameOf: this.nameOf }))
-        .filter((s): s is SignalRecord => s !== null)
-        .map((signal) => this.overlayPendingReactions(workspaceId, signal));
-      // An empty page has no position, so the one held stands.
-      this.newerCursor = laterCursor(this.newerCursor, newerCursorOf(res));
-      if (incoming.length === 0) {
-        const existing = this.getFeedCache(pinned, workspaceId, place.conversationId);
-        if (existing) {
-          this.putFeedCache(pinned, workspaceId, place.conversationId, {
-            ...existing,
-            newerCursor: this.newerCursor,
-            fetchedAtMs: this.now(),
-            needsRevalidate: false,
-          });
+      while (pinned.isCurrent(workspaceId) && this.activePlace()?.conversationId === place.conversationId) {
+        this.newerSignalsPending = false;
+        const after = this.newerCursor;
+        try {
+          const res = await this.connection.read<Record<string, unknown>>(
+            pinned,
+            {
+              resource: "conversation_history",
+              workspaceId,
+              payload: historyRequest(place.conversationId, after ? { after } : {}),
+            },
+            undefined,
+            { bypassSingleFlight: true },
+          );
+          if (!pinned.isCurrent(workspaceId) || this.activePlace()?.conversationId !== place.conversationId) return;
+          const incoming = asArray(res.messages)
+            .map((row) => signalFromRow(row, { workspaceId, place, nameOf: this.nameOf }))
+            .filter((s): s is SignalRecord => s !== null)
+            .map((signal) => this.overlayPendingReactions(workspaceId, signal));
+          // An empty page has no position, so the one held stands.
+          this.newerCursor = laterCursor(this.newerCursor, newerCursorOf(res));
+          if (incoming.length === 0) {
+            const existing = this.getFeedCache(pinned, workspaceId, place.conversationId);
+            if (existing) {
+              this.putFeedCache(pinned, workspaceId, place.conversationId, {
+                ...existing,
+                newerCursor: this.newerCursor,
+                fetchedAtMs: this.now(),
+                needsRevalidate: false,
+              });
+            }
+          } else {
+            const nextSignals = withReplyCounts(inServerOrder(mergeSignals(incoming, this.state.signals)));
+            const nextCursor = after ? this.state.signalsNextCursor : olderCursorOf(res);
+            this.putFeedCache(pinned, workspaceId, place.conversationId, {
+              place,
+              signals: nextSignals,
+              signalsNextCursor: nextCursor,
+              newerCursor: this.newerCursor,
+              fetchedAtMs: this.now(),
+              needsRevalidate: false,
+            });
+            this.patch({
+              // The server's copy comes first, so it replaces a row shown from an accepted reply: the
+              // stored mentions are on the server's copy.
+              signals: nextSignals,
+              // Asked with no position, this was the newest page, so it also says whether older ones exist.
+              ...(after ? {} : { signalsNextCursor: nextCursor }),
+            });
+          }
+        } catch (error) {
+          this.handleBackgroundError(error, pinned, workspaceId);
+          return;
         }
-        return;
+        if (!this.newerSignalsPending) break;
       }
-      const nextSignals = withReplyCounts(inServerOrder(mergeSignals(incoming, this.state.signals)));
-      const nextCursor = after ? this.state.signalsNextCursor : olderCursorOf(res);
-      this.putFeedCache(pinned, workspaceId, place.conversationId, {
-        place,
-        signals: nextSignals,
-        signalsNextCursor: nextCursor,
-        newerCursor: this.newerCursor,
-        fetchedAtMs: this.now(),
-        needsRevalidate: false,
-      });
-      this.patch({
-        // The server's copy comes first, so it replaces a row shown from an accepted reply: the
-        // stored mentions are on the server's copy.
-        signals: nextSignals,
-        // Asked with no position, this was the newest page, so it also says whether older ones exist.
-        ...(after ? {} : { signalsNextCursor: nextCursor }),
-      });
-    } catch (error) {
-      this.handleBackgroundError(error, pinned, workspaceId);
+    } finally {
+      if (this.newerSignalsInFlightKey === placeKey) {
+        this.newerSignalsInFlightKey = null;
+        this.newerSignalsPending = false;
+      }
     }
   }
 

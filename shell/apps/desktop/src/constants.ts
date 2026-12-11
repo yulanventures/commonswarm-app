@@ -27,6 +27,8 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   TRANSPORT_COMMAND: "commonswarm:transport:command",
   TRANSPORT_UPLOAD_STORAGE: "commonswarm:transport:uploadStorage",
   TRANSPORT_DOWNLOAD_STORAGE: "commonswarm:transport:downloadStorage",
+  REALTIME_SUBSCRIBE: "commonswarm:realtime:subscribe",
+  REALTIME_UNSUBSCRIBE: "commonswarm:realtime:unsubscribe",
   SESSION_DISCOVER_LOCAL: "commonswarm:session:discover-local",
   SESSION_OPEN: "commonswarm:session:open",
   SESSION_SEND: "commonswarm:session:send",
@@ -86,6 +88,7 @@ export type DesktopIpcChannel = (typeof DESKTOP_IPC_CHANNELS)[keyof typeof DESKT
 export const DESKTOP_EVENT_CHANNELS = Object.freeze({
   STATE_CHANGED: "commonswarm:event:stateChanged",
   CONNECTION_STATUS: "commonswarm:event:connectionStatus",
+  REALTIME_EVENT: "commonswarm:event:realtime",
   SESSION_EVENT: "commonswarm:event:sessionEvent",
   PROJECT_PROVIDERS: "commonswarm:event:projectProviders",
   LOCAL_PROVIDER_AUTH: "commonswarm:event:localProviderAuth",

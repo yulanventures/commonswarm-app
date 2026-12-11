@@ -64,6 +64,7 @@ const LazyInvitePersonDialog = lazy(() =>
 );
 import {
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
+  canKeepActiveRemoteStockRoute,
   canNavigateToRemoteStockEntry,
   countHostsNeedingAttention,
   findConnectingRemoteStockCandidate,
@@ -91,6 +92,7 @@ import {
   type StockSeatStage,
 } from "../../shell/stock-seat-stage.ts";
 import {
+  isStockSettingsRoutePath,
   readLocalStockEnvironments,
   readStockRegistration,
   releaseAllLocalStockSeats,
@@ -98,6 +100,7 @@ import {
   selectStockSeat,
   subscribeStockEnvironment,
   syncLocalStockSeats,
+  syncStockHostFallback,
 } from "../lib/stock-ipc";
 import { setStockDraftScope } from "../lib/stock-drafts";
 import { STOCK_NAV_PARTS, showStockMenu } from "../lib/stock-nav";
@@ -261,16 +264,47 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     contextScopeKey && rawHostDirectory.scopeKey === contextScopeKey && rawHostDirectory.directoryLoaded
       ? rawHostDirectory
       : EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
+  const mountedRemoteThreadRef = useRef<{
+    readonly scopeKey: string;
+    readonly environmentId: string;
+    readonly threadId: string;
+  } | null>(null);
   const rawRemoteMatch = remote.find((host) => host.id === routeEnvironment && host.threadId === routeThread);
+  const previouslyMountedRemote = Boolean(
+    contextScopeKey &&
+    routeEnvironment &&
+    routeThread &&
+    mountedRemoteThreadRef.current &&
+    mountedRemoteThreadRef.current.scopeKey === contextScopeKey &&
+    mountedRemoteThreadRef.current.environmentId === routeEnvironment &&
+    mountedRemoteThreadRef.current.threadId === routeThread,
+  );
   const remoteMatch =
     rawRemoteMatch &&
-    canNavigateToRemoteStockEntry({
+    (canNavigateToRemoteStockEntry({
       scopeKey: contextScopeKey,
       hostDirectory,
       entry: rawRemoteMatch,
-    })
+    }) ||
+      (previouslyMountedRemote &&
+        canKeepActiveRemoteStockRoute({
+          scopeKey: contextScopeKey,
+          hostDirectory,
+          entry: rawRemoteMatch,
+        })))
       ? rawRemoteMatch
       : undefined;
+  useLayoutEffect(() => {
+    if (contextScopeKey && remoteMatch && routeEnvironment && routeThread) {
+      mountedRemoteThreadRef.current = {
+        scopeKey: contextScopeKey,
+        environmentId: routeEnvironment,
+        threadId: routeThread,
+      };
+    } else {
+      mountedRemoteThreadRef.current = null;
+    }
+  }, [contextScopeKey, remoteMatch, routeEnvironment, routeThread]);
   const rawSeats = useMemo<readonly LocalSeatThread[]>(() => {
     if (!pendingLaunchedSeat || pendingLaunchedSeat.scopeKey !== contextScopeKey) {
       return fetchedSeats;
@@ -283,7 +317,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     return alreadyPresent ? fetchedSeats : [...fetchedSeats, pendingLaunchedSeat.seat];
   }, [contextScopeKey, fetchedSeats, pendingLaunchedSeat]);
   const seatsKey = useMemo(
-    () => JSON.stringify(rawSeats.map((seat) => [seat.seatId, seat.threadId, seat.label])),
+    () => JSON.stringify(rawSeats.map((seat) => [seat.seatId, seat.threadId, seat.label, Boolean(seat.channelWakeOnly)])),
     [rawSeats],
   );
   const seats = useMemo<readonly LocalSeatThread[]>(() => rawSeats, [seatsKey]);
@@ -494,11 +528,17 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   }, [heldRemovingSeat, seats]);
   const pooledBaseSeatsRef = useRef(pooledBaseSeats);
   pooledBaseSeatsRef.current = pooledBaseSeats;
-  // Keep up to 16 local bound seats pooled for live sidebar status, icons, and triage.
-  // Exclude the active foreground seat (owned by selectStockSeat; stock-ipc preserves foregroundKey)
-  // so foreground promotion never double-registers while demoted seats re-enter the pool cleanly.
+  // Keep up to 16 writable local bound seats pooled for live sidebar status, icons, and triage.
+  // Exclude channelWakeOnly read-only seats so they never populate background "Local" environments
+  // that hijack Settings -> Providers with limited permissions, and exclude the active foreground
+  // seat (owned by selectStockSeat; stock-ipc preserves foregroundKey).
   const backgroundPoolSeats = useMemo(
-    () => (stage.live ? pooledBaseSeats.filter((seat) => !sameStockSeat(seat, stage.live)) : pooledBaseSeats),
+    () =>
+      pooledBaseSeats.filter(
+        (seat) =>
+          seat.channelWakeOnly !== true &&
+          (!stage.live || !sameStockSeat(seat, stage.live)),
+      ),
     [pooledBaseSeats, stage.live],
   );
   const backgroundPoolKey = useMemo(
@@ -544,6 +584,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   useLayoutEffect(() => {
     if (seatScopeRef.current === contextScopeKey) return;
     seatScopeRef.current = contextScopeKey;
+    mountedRemoteThreadRef.current = null;
     setPendingLaunchedSeat(null);
     setPendingRemoteSelection(null);
     setRemovingSeatHoldState(null);
@@ -553,19 +594,28 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   }, [applySeatIntent, contextScopeKey]);
   // Settings or Usage reached some other way (the palette, a link) also takes the thread off
   // the stage. Keyed by the route alone, so opening a seat from Settings is not undone.
+  // If a read-only channelWakeOnly seat was foregrounded, release it on stock settings routes so
+  // the writable host fallback scope can take over Settings -> Providers immediately.
   useEffect(() => {
     if (
       routeKeepsStockRegistration(pathname) &&
       stageStateRef.current.scopeKey === contextScopeKey &&
-      stageStateRef.current.stage.staged
+      (stageStateRef.current.stage.staged || stageStateRef.current.stage.live)
     ) {
-      applySeatIntent({ kind: "park" });
+      if (isStockSettingsRoutePath(pathname) && stageStateRef.current.stage.live?.channelWakeOnly === true) {
+        applySeatIntent({ kind: "leave" });
+      } else if (stageStateRef.current.stage.staged) {
+        applySeatIntent({ kind: "park" });
+      }
+    }
+    if (isStockSettingsRoutePath(pathname)) {
+      syncStockHostFallback();
     }
   }, [applySeatIntent, contextScopeKey, pathname]);
   useLayoutEffect(() => {
     setStockDraftScope(draftScope);
     return () => setStockDraftScope(undefined);
-  }, [draftScope, remoteMatch?.marker, remoteMatch?.cacheEpoch]);
+  }, [draftScope, remoteMatch?.marker]);
   useEffect(() => {
     if (!showPage) void navigate({ to: "/company/channels", replace: true });
   }, [navigate, showPage]);

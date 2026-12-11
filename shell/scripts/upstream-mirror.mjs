@@ -30,10 +30,17 @@ import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserImports, htmlSinks, isDeniedBrowserImport, isDeniedBrowserUrl } from "./web-source-security.mjs";
 import { desktopSourceViolations, isDeniedDesktopMirrorFile } from "./desktop-source-security.mjs";
+import { isDeniedMobileMirrorFile, mobileSourceViolations } from "./mobile-source-security.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHELL_ROOT = resolve(SCRIPT_DIR, "..");
 export const MIRROR_MANIFEST = "UPSTREAM_MIRROR.json";
+export const MOBILE_MIRROR_ROOT = Object.freeze({
+  upstream: "apps/mobile/src/",
+  local: "apps/mobile/upstream/src/",
+  shims: "apps/mobile/src/upstream-shims/",
+  mode: "denylist",
+});
 export const DESKTOP_MIRROR_ROOT = Object.freeze({
   upstream: "apps/desktop/src/",
   local: "apps/desktop/upstream/src/",
@@ -56,11 +63,7 @@ export const FIXED_MIRROR_ROOTS = Object.freeze([
     local: "apps/web/upstream/src/",
     shims: "apps/web/src/upstream-shims/",
   }),
-  Object.freeze({
-    upstream: "apps/mobile/src/",
-    local: "apps/mobile/upstream/src/",
-    shims: "apps/mobile/src/upstream-shims/",
-  }),
+  MOBILE_MIRROR_ROOT,
   DESKTOP_MIRROR_ROOT,
   Object.freeze({
     upstream: "packages/contracts/src/",
@@ -145,6 +148,8 @@ export function localPathFor(manifest, upstreamPath, kind = "local") {
 export function isDeniedMirrorPath(manifest, upstreamPath) {
   return (upstreamPath.startsWith(DESKTOP_MIRROR_ROOT.upstream) &&
       isDeniedDesktopMirrorFile(upstreamPath.slice(DESKTOP_MIRROR_ROOT.upstream.length))) ||
+    (upstreamPath.startsWith(MOBILE_MIRROR_ROOT.upstream) &&
+      isDeniedMobileMirrorFile(upstreamPath.slice(MOBILE_MIRROR_ROOT.upstream.length))) ||
     Object.hasOwn(manifest.shimmed, upstreamPath) ||
     (manifest.denylist ?? []).some((path) => path.endsWith("/") ? upstreamPath.startsWith(path) : upstreamPath === path) ||
     /(?:^|\/)(?:tests|fixtures|__tests__|__fixtures__|__snapshots__)(?:\/|$)|\.(?:test|spec|story|stories|bench)(?:\.|\/)|\.(?:ico|svg|png|jpe?g|webp|gif|avif|mp[34]|woff2?|wasm|glb|ttf|otf|tgz|zip)$/i.test(upstreamPath);
@@ -157,7 +162,10 @@ function resolveImport(upstreamPath, specifier) {
 }
 
 export function mirrorSourceProblems(manifest, upstreamPath, source) {
-  if (upstreamPath.startsWith("apps/mobile/") || !/\.[cm]?[jt]sx?$/.test(upstreamPath)) return [];
+  if (!/\.[cm]?[jt]sx?$/.test(upstreamPath)) return [];
+  if (upstreamPath.startsWith(MOBILE_MIRROR_ROOT.upstream)) {
+    return mobileSourceViolations(manifest, upstreamPath, source);
+  }
   if (upstreamPath.startsWith(DESKTOP_MIRROR_ROOT.upstream)) {
     return desktopSourceViolations(source).map((problem) => `${upstreamPath}: ${problem}`);
   }

@@ -3,12 +3,6 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
-  BRAIN_SLUG_SEPARATORS,
-  FILE_CONTENT_WARNING,
-  SHELL_OPEN_SOURCE_ATTRIBUTION,
-  brainLinkSegments,
-  shellRegistryLockName,
-  shellSlotLockName,
   type EnvironmentCapabilities,
   type EnvironmentTransportPort,
   type ExclusiveLockPort,
@@ -18,13 +12,27 @@ import {
   type SubscriptionHandle,
   type TransportCommandRequest,
   type TransportReadRequest,
+  BRAIN_SLUG_SEPARATORS,
+  FILE_CONTENT_WARNING,
+  SHELL_OPEN_SOURCE_ATTRIBUTION,
+  brainLinkSegments,
+  shellRegistryLockName,
+  shellSlotLockName,
 } from "../packages/contracts/src/index.ts";
+import {
+  resolveControlKeyScope,
+  type HostDeviceDescriptor,
+  type HostScheduledTask,
+  type HostThreadSummary,
+  type PinnedHostIdentity,
+} from "../packages/session-client/src/index.ts";
 import {
   ShellAuthError,
   createInProcessLockPort,
   createMemoryKeyValueStorage,
 } from "../packages/runtime/src/index.ts";
 import {
+  AgentSheetFenceController,
   MOBILE_BUNDLE_ID,
   MOBILE_CLAIMED_HTTPS_CALLBACK_URL,
   MOBILE_CUSTOM_CALLBACK_URL,
@@ -37,15 +45,26 @@ import {
   MobilePushSecurityError,
   MobileSecureCredentialStore,
   MobileStorageSecurityError,
+  armDeleteScheduleConfirmation,
+  armRevokeControlKeyConfirmation,
+  armUnpinHostConfirmation,
   classifyMobileFilePreview,
   createExpoLinkingPort,
   createExpoSecureStorePort,
   createExpoWebBrowserPort,
   encodeSecureStoreKey,
+  executeTargetBoundConfirmation,
+  matchesDeleteScheduleConfirmation,
+  matchesRevokeControlKeyConfirmation,
+  matchesUnpinHostConfirmation,
   parseMobileDeepLink,
   parseOpaqueWakePayload,
+  readContextFencedWarmResume,
+  reconcileHostDirectorySnapshot,
+  reconcilePinnedHostSnapshot,
   resolveExpoPublicConfig,
   validateMobileAuthorizeUrl,
+  writeContextFencedWarmResume,
   type ExpoSecureStoreModuleLike,
   type MobileAuthSessionResult,
   type MobileDeepLinkOutcome,
@@ -834,8 +853,13 @@ test("Milestone A3 production Expo wiring: registered index.ts entry, expo-secur
   assert.match(nativeAdaptersSrc, /from\s+"expo-constants"/);
 
   const appSrc = readFileSync(join(SHELL_ROOT, "apps/mobile/src/App.tsx"), "utf8");
-  assert.match(appSrc, /createProductionMobileHost/);
-  assert.match(appSrc, /attachLinkingListener/);
+  assert.match(appSrc, /upstream-shims\/App\.tsx/);
+  const cloudAuthSrc = readFileSync(
+    join(SHELL_ROOT, "apps/mobile/src/upstream-shims/features/cloud/CloudAuthProvider.tsx"),
+    "utf8",
+  );
+  assert.match(cloudAuthSrc, /createProductionMobileHost/);
+  assert.match(cloudAuthSrc, /attachLinkingListener/);
 
   // 2. Exercise createExpoSecureStorePort against real expo-secure-store numeric accessibility constant & async deleteItemAsync.
   const ACCESS_CONSTANT = 2; // numeric expo-secure-store AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY
@@ -1132,4 +1156,723 @@ test("Phase C mobile store config: eas.json has development/preview/production p
   assert.equal(eas.submit.production.android.track, "internal");
   assert.deepEqual(eas.submit.production.ios, {}, "eas.json must never hardcode Apple IDs, Team IDs, or ASC app IDs");
   assert.doesNotMatch(raw, /serviceAccountKeyPath|appleId|ascAppId|appleTeamId|service_role|BEGIN PRIVATE KEY/i);
+});
+
+function makeFleetDevice(overrides: Partial<HostDeviceDescriptor> = {}): HostDeviceDescriptor {
+  return {
+    deviceId: "91000000-0000-4000-8000-000000000001",
+    deviceGeneration: 1,
+    ownerUserId: "00000000-0000-4000-8000-0000000000a1",
+    label: "Mac Studio",
+    identityPubEd25519: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    secretBoxPubX25519: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+    secretBoxPubSig:
+      "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==",
+    controlKeyEpoch: 1,
+    lastSeenAt: "2026-12-06T00:00:00.000Z",
+    revokedAt: null,
+    capabilities: { providers: ["codex", "gemini"] },
+    ...overrides,
+  };
+}
+
+function makePinnedHost(overrides: Partial<PinnedHostIdentity> = {}): PinnedHostIdentity {
+  return {
+    deviceId: "91000000-0000-4000-8000-000000000001",
+    deviceGeneration: 1,
+    identityPubEd25519: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    identityFingerprintSha256: "a4f921c89e3b0000000000000000000000000000000000000000000000000000",
+    identitySasFingerprint: "A4F9-21C8-9E3B",
+    pinnedAt: "2026-12-05T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeScheduleTask(overrides: Partial<HostScheduledTask> = {}): HostScheduledTask {
+  return {
+    id: "sched-1",
+    title: "Nightly test suite",
+    prompt: "Run unit tests",
+    enabled: true,
+    schedule: { type: "interval", everyMs: 60 * 60_000 },
+    projectId: "proj-1",
+    threadId: null,
+    threadMode: "new_thread",
+    workspaceStrategy: { type: "root" },
+    modelSelection: { provider: "codex", model: "gpt-6.2", runtimeMode: "approval-required" },
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-06T00:00:00.000Z",
+    nextRunAt: "2026-12-06T01:00:00.000Z",
+    lastRunAt: "2026-12-05T23:00:00.000Z",
+    lastRunStatus: "succeeded",
+    lastRunError: null,
+    runCount: 5,
+    blockedByPolicy: null,
+    isReadOnlyWebhook: false,
+    ...overrides,
+  };
+}
+
+function makeWarmResumeThread(
+  id: string,
+  overrides: Partial<HostThreadSummary> = {},
+): HostThreadSummary {
+  return {
+    threadId: id,
+    projectId: "proj-1",
+    title: `Thread ${id}`,
+    kind: "thread",
+    runState: "ready",
+    branch: "main",
+    settled: false,
+    pinned: false,
+    hasPendingRequest: false,
+    updatedAt: "2026-12-06T12:00:00.000Z",
+    modelSelection: {
+      provider: "openai",
+      model: "gpt-5.4",
+      runtimeMode: "approval-required",
+    },
+    ...overrides,
+  };
+}
+
+function createSignedInWarmResumeHost(options: {
+  readonly networkGetState: () => Promise<{ isConnected: boolean; isInternetReachable: boolean }>;
+  readonly directoryDevices: () => readonly HostDeviceDescriptor[];
+}) {
+  const entries = new Map<string, string>();
+  const secureStore: MobileSecureStorePort = {
+    isAvailable: () => true,
+    isAvailableAsync: async () => true,
+    getItem: (k, opts) => {
+      assert.equal(opts.keychainAccessible, MOBILE_KEYCHAIN_ACCESSIBILITY);
+      return entries.get(k) ?? null;
+    },
+    setItem: (k, v, opts) => {
+      assert.equal(opts.keychainAccessible, MOBILE_KEYCHAIN_ACCESSIBILITY);
+      entries.set(k, v);
+    },
+    deleteItem: (k) => {
+      entries.delete(k);
+    },
+  };
+
+  const host = new MobileHost({
+    config: {
+      apiUrl: API_URL,
+      anonKey: ANON_KEY,
+    },
+    secureStore,
+    prefsStorage: createMemoryKeyValueStorage(),
+    webBrowser: {
+      openAuthSessionAsync: async () => ({ type: "cancel" }),
+    },
+    networkAdapter: {
+      getNetworkState: options.networkGetState,
+      addNetworkStateListener: () => ({ remove() {} }),
+      addAppStateListener: () => ({ remove() {} }),
+    },
+    warmResumeHostTimeoutMs: 120,
+    agentDmFetch: (async (url: string | URL) => {
+      const urlStr = String(url);
+      if (urlStr.includes("my_host_devices")) {
+        const devices = options.directoryDevices();
+        return new Response(
+          JSON.stringify({
+            devices: devices.map((d) => ({
+              device_id: d.deviceId,
+              device_generation: d.deviceGeneration,
+              owner_user_id: d.ownerUserId,
+              label: d.label,
+              identity_pubkey_ed25519: d.identityPubEd25519,
+              secret_box_pubkey_x25519: d.secretBoxPubX25519,
+              secret_box_pubkey_sig: d.secretBoxPubSig,
+              control_key_epoch: d.controlKeyEpoch,
+              last_seen_at: d.lastSeenAt,
+              revoked_at: d.revokedAt,
+              capabilities: d.capabilities ?? {},
+              ...(d.pqProtocolFloor !== undefined ? { pq_protocol_floor: d.pqProtocolFloor } : {}),
+              ...(d.pqV2
+                ? {
+                    pq_suite: d.pqV2.suite,
+                    pq_identity_key_id: d.pqV2.identityKeyId,
+                    pq_identity_pubkey_ml_dsa_65: d.pqV2.identityMlDsa65Pk,
+                    pq_kem_key_id: d.pqV2.kemKeyId,
+                    pq_kem_pubkey_xwing: d.pqV2.xwingPk,
+                    pq_hybrid_fingerprint_sha384: d.pqV2.hybridFingerprintSha384,
+                    ...(d.pqV2.attestationCarrier
+                      ? { pq_device_attestation_v2: d.pqV2.attestationCarrier }
+                      : {}),
+                    ...(d.pqV2.devicePublicBundleV2
+                      ? { pq_device_public_bundle_v2: d.pqV2.devicePublicBundleV2 }
+                      : {}),
+                  }
+                : {}),
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (urlStr.includes("my_agent_thread_bindings")) {
+        return new Response(JSON.stringify({ bindings: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  const fakePinned = {
+    loginId: "login-1",
+    userId: "00000000-0000-4000-8000-0000000000a1",
+    workspaceId: "ws-1",
+    viewGeneration: 1,
+    isCurrent: (wsId?: string | null) => wsId === undefined || wsId === null || wsId === "ws-1",
+  };
+  (host.accounts as unknown as { pinContext: () => typeof fakePinned }).pinContext = () =>
+    fakePinned;
+  (
+    host.accounts as unknown as { getValidAccessToken: () => Promise<string> }
+  ).getValidAccessToken = async () => fakeJwt({ sub: fakePinned.userId });
+  return host;
+}
+
+test("security review AgentSheetFenceController.runSafe drops both late successes and late rejections on context switch", async () => {
+  const fence = new AgentSheetFenceController({
+    contextFenceKey: "acct-a:ws-1:1",
+    deviceId: "dev-1:1",
+    threadKey: null,
+  });
+
+  let rejectStale!: (err: Error) => void;
+  const inflightErr = fence.runSafe(
+    () =>
+      new Promise<string>((_resolve, reject) => {
+        rejectStale = reject;
+      }),
+  );
+
+  fence.updateAnchor({
+    contextFenceKey: "acct-b:ws-2:2",
+    deviceId: "dev-1:1",
+    threadKey: null,
+  });
+
+  rejectStale(new Error("Old account token expired"));
+  assert.deepEqual(await inflightErr, { status: "stale" });
+
+  const activeErr = await fence.runSafe(async () => {
+    throw new Error("Host busy");
+  });
+  assert.equal(activeErr.status, "error");
+});
+
+test("security review target-bound confirmations block Revoke, Unpin, and Schedule Delete when target drifts or account switches mid-flight", async () => {
+  const ctxA = "acct-a:ws-1:1";
+  const ctxB = "acct-b:ws-2:2";
+
+  const keyV1 = { keyId: "key-1", sasFingerprint: "1111-2222-3333" };
+  const keyV2 = { keyId: "key-2", sasFingerprint: "4444-5555-6666" };
+  let armedRevoke = armRevokeControlKeyConfirmation(ctxA, keyV1);
+  assert.ok(armedRevoke);
+  assert.equal(matchesRevokeControlKeyConfirmation(armedRevoke, ctxA, keyV1), true);
+  assert.equal(matchesRevokeControlKeyConfirmation(armedRevoke, ctxA, keyV2), false);
+  assert.equal(matchesRevokeControlKeyConfirmation(armedRevoke, ctxB, keyV1), false);
+
+  let revokeCalls = 0;
+  const revokeDrifted = await executeTargetBoundConfirmation({
+    isStillCurrent: () => true,
+    isTargetCurrent: () => matchesRevokeControlKeyConfirmation(armedRevoke, ctxA, keyV2),
+    onTargetChanged: () => {
+      armedRevoke = null;
+    },
+    mutate: async () => {
+      revokeCalls += 1;
+    },
+  });
+  assert.equal(revokeDrifted.status, "target_changed");
+  assert.equal(revokeCalls, 0);
+  assert.equal(armedRevoke, null);
+
+  armedRevoke = armRevokeControlKeyConfirmation(ctxA, keyV2);
+  const revokeFresh = await executeTargetBoundConfirmation({
+    isStillCurrent: () => true,
+    isTargetCurrent: () => matchesRevokeControlKeyConfirmation(armedRevoke, ctxA, keyV2),
+    onTargetChanged: () => {
+      armedRevoke = null;
+    },
+    mutate: async () => {
+      revokeCalls += 1;
+    },
+  });
+  assert.equal(revokeFresh.status, "executed");
+  assert.equal(revokeCalls, 1);
+
+  const deviceGen1 = makeFleetDevice({ deviceGeneration: 1 });
+  const pinnedGen1 = makePinnedHost({ deviceGeneration: 1 });
+  const deviceGen2 = makeFleetDevice({ deviceGeneration: 2 });
+  const pinnedGen2 = makePinnedHost({ deviceGeneration: 2 });
+  const pinnedDifferentSas = makePinnedHost({
+    deviceGeneration: 1,
+    identitySasFingerprint: "FFFF-EEEE-DDDD",
+  });
+
+  let armedUnpin = armUnpinHostConfirmation(ctxA, deviceGen1, pinnedGen1);
+  assert.ok(armedUnpin);
+  assert.equal(matchesUnpinHostConfirmation(armedUnpin, ctxA, deviceGen1, pinnedGen1), true);
+  assert.equal(matchesUnpinHostConfirmation(armedUnpin, ctxA, deviceGen2, pinnedGen2), false);
+  assert.equal(matchesUnpinHostConfirmation(armedUnpin, ctxA, deviceGen1, pinnedDifferentSas), false);
+  assert.equal(matchesUnpinHostConfirmation(armedUnpin, ctxB, deviceGen1, pinnedGen1), false);
+
+  let unpinCalls = 0;
+  const unpinDrifted = await executeTargetBoundConfirmation({
+    isStillCurrent: () => true,
+    isTargetCurrent: () => matchesUnpinHostConfirmation(armedUnpin, ctxA, deviceGen2, pinnedGen2),
+    onTargetChanged: () => {
+      armedUnpin = null;
+    },
+    mutate: async () => {
+      unpinCalls += 1;
+    },
+  });
+  assert.equal(unpinDrifted.status, "target_changed");
+  assert.equal(unpinCalls, 0);
+  assert.equal(armedUnpin, null);
+
+  const taskV1 = makeScheduleTask({ id: "sched-1", updatedAt: "2026-12-06T00:00:00.000Z" });
+  const taskV2 = makeScheduleTask({ id: "sched-1", updatedAt: "2026-12-06T00:05:00.000Z" });
+  let armedDelete = armDeleteScheduleConfirmation(ctxA, deviceGen1, taskV1);
+  assert.ok(armedDelete);
+  assert.equal(matchesDeleteScheduleConfirmation(armedDelete, ctxA, deviceGen1, taskV1), true);
+  assert.equal(matchesDeleteScheduleConfirmation(armedDelete, ctxA, deviceGen1, taskV2), false);
+  assert.equal(matchesDeleteScheduleConfirmation(armedDelete, ctxA, deviceGen2, taskV1), false);
+  assert.equal(matchesDeleteScheduleConfirmation(armedDelete, ctxB, deviceGen1, taskV1), false);
+
+  let deleteCalls = 0;
+  const deleteDrifted = await executeTargetBoundConfirmation({
+    isStillCurrent: () => true,
+    isTargetCurrent: () => matchesDeleteScheduleConfirmation(armedDelete, ctxA, deviceGen1, taskV2),
+    onTargetChanged: () => {
+      armedDelete = null;
+    },
+    mutate: async () => {
+      deleteCalls += 1;
+    },
+  });
+  assert.equal(deleteDrifted.status, "target_changed");
+  assert.equal(deleteCalls, 0);
+  assert.equal(armedDelete, null);
+
+  // Async account-switch race during in-flight readback must abort before mutating.
+  const fence = new AgentSheetFenceController({
+    contextFenceKey: ctxA,
+    deviceId: null,
+    threadKey: null,
+  });
+  let armedRaceUnpin = armUnpinHostConfirmation(ctxA, deviceGen1, pinnedGen1);
+  let resolveListPinned!: (pins: readonly PinnedHostIdentity[]) => void;
+  let raceUnpinMutateCalls = 0;
+
+  const pendingUnpin = executeTargetBoundConfirmation({
+    isStillCurrent: () => fence.getAnchor().contextFenceKey === armedRaceUnpin?.contextFenceKey,
+    isTargetCurrent: async () => {
+      const pins = await new Promise<readonly PinnedHostIdentity[]>((resolve) => {
+        resolveListPinned = resolve;
+      });
+      return matchesUnpinHostConfirmation(
+        armedRaceUnpin,
+        fence.getAnchor().contextFenceKey,
+        deviceGen1,
+        pins[0] ?? null,
+      );
+    },
+    onTargetChanged: () => {
+      armedRaceUnpin = null;
+    },
+    mutate: async () => {
+      raceUnpinMutateCalls += 1;
+    },
+  });
+
+  fence.updateAnchor({ contextFenceKey: ctxB, deviceId: null, threadKey: null });
+  resolveListPinned([pinnedGen1]);
+
+  const raceUnpinResult = await pendingUnpin;
+  assert.equal(raceUnpinResult.status, "target_changed");
+  assert.equal(raceUnpinMutateCalls, 0);
+  assert.equal(armedRaceUnpin, null);
+});
+
+test("security review MobileHost.unpinHostDevice and revokeClientControlKey reject stale expectedContext after account switch", async () => {
+  const sharedDeviceId = "91000000-0000-4000-8000-000000000001";
+  const userA = "00000000-0000-4000-8000-0000000000a1";
+  const userB = "00000000-0000-4000-8000-0000000000b2";
+  const wsA = "10000000-0000-4000-8000-000000000001";
+  const wsB = "10000000-0000-4000-8000-000000000002";
+
+  const entries = new Map<string, string>();
+  const secureStore: MobileSecureStorePort = {
+    isAvailable: () => true,
+    isAvailableAsync: async () => true,
+    getItem: (k, opts) => {
+      assert.equal(opts.keychainAccessible, MOBILE_KEYCHAIN_ACCESSIBILITY);
+      return entries.get(k) ?? null;
+    },
+    setItem: (k, v, opts) => {
+      assert.equal(opts.keychainAccessible, MOBILE_KEYCHAIN_ACCESSIBILITY);
+      entries.set(k, v);
+    },
+    deleteItem: (k) => {
+      entries.delete(k);
+    },
+  };
+
+  let signInCount = 0;
+  let fetchCalls = 0;
+  const host = new MobileHost({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    secureStore,
+    webBrowser: {
+      async openAuthSessionAsync(url, redirectUrl) {
+        const state = new URL(url).searchParams.get("state") ?? "";
+        return { type: "success", url: `${redirectUrl}?code=c&state=${encodeURIComponent(state)}` };
+      },
+    },
+    goTrue: {
+      buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
+        const u = new URL("/auth/v1/authorize", API_URL);
+        u.searchParams.set("provider", provider);
+        u.searchParams.set("redirect_to", redirectTo);
+        u.searchParams.set("code_challenge", codeChallenge);
+        u.searchParams.set("code_challenge_method", "S256");
+        u.searchParams.set("state", state);
+        return u.toString();
+      },
+      async exchangePkceCode() {
+        signInCount += 1;
+        const isFirst = signInCount === 1;
+        return {
+          accessToken: fakeJwt({ sub: isFirst ? userA : userB }),
+          refreshToken: isFirst ? "ref-a" : "ref-b",
+          expiresAt: Math.floor(Date.now() / 1000) + 3600,
+          user: {
+            id: isFirst ? userA : userB,
+            email: isFirst ? "a@example.test" : "b@example.test",
+            displayName: isFirst ? "Account A" : "Account B",
+          },
+        };
+      },
+      async verifyUser() {
+        const isFirst = signInCount === 1;
+        return {
+          id: isFirst ? userA : userB,
+          email: isFirst ? "a@example.test" : "b@example.test",
+          displayName: isFirst ? "Account A" : "Account B",
+        };
+      },
+      async refreshSession() {
+        return {
+          accessToken: fakeJwt({ sub: userB }),
+          refreshToken: "ref-b",
+          expiresAt: Math.floor(Date.now() / 1000) + 3600,
+          user: { id: userB, email: "b@example.test", displayName: "Account B" },
+        };
+      },
+      async signOutLocal() {
+        return { revoked: true };
+      },
+    },
+    transport: {
+      getCapabilities: () => ({
+        supportsCloudWorkspaces: true,
+        supportsRealtimeSignals: false,
+        supportsLocalWorktrees: false,
+        supportsInlineDiffs: true,
+        supportsTerminal: false,
+        supportsAcpProviders: false,
+      }),
+      connect: async () => {},
+      disconnect: async () => {},
+      read: async (pinned, req) => {
+        if (req.resource === "workspaces") {
+          const isA = pinned.userId === userA;
+          return {
+            workspaces: [
+              { workspace_id: isA ? wsA : wsB, name: isA ? "WS A" : "WS B", role: "owner" },
+            ],
+          } as never;
+        }
+        return {} as never;
+      },
+      command: async () => ({ status: "committed" }) as never,
+      subscribeWorkspaceSignals: async () => ({ unsubscribe() {} }),
+    },
+    agentDmFetch: (async () => {
+      fetchCalls += 1;
+      return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" } as Response;
+    }) as typeof globalThis.fetch,
+  });
+
+  try {
+    await host.initialize();
+    await host.signInWithOAuth({ provider: "github", purpose: "signed-out" });
+    await host.controller.loadAccountOverview();
+    await host.selectWorkspace(wsA);
+
+    const pinnedCtxA = host.accounts.pinContext();
+    assert.ok(pinnedCtxA);
+    assert.equal(pinnedCtxA.userId, userA);
+
+    await host.controlKeys.putPinnedHost(
+      resolveControlKeyScope(API_URL, userA),
+      makePinnedHost({ deviceId: sharedDeviceId }),
+    );
+    await host.controlKeys.putPinnedHost(
+      resolveControlKeyScope(API_URL, userB),
+      makePinnedHost({ deviceId: sharedDeviceId }),
+    );
+
+    await host.signInWithOAuth({ provider: "google", purpose: "add-account" });
+    await host.controller.loadAccountOverview();
+    await host.selectWorkspace(wsB);
+    assert.equal(host.getAuthStateSnapshot().activeAccount?.userId, userB);
+
+    await assert.rejects(
+      () => host.unpinHostDevice(sharedDeviceId, { expectedContext: pinnedCtxA }),
+      /stale_context|changed/i,
+    );
+    await assert.rejects(
+      () =>
+        host.unpinHostDevice(sharedDeviceId, {
+          expectedContext: { loginId: pinnedCtxA.loginId, workspaceId: wsA },
+        }),
+      /stale_context|changed/i,
+    );
+
+    const pinsOnB = await host.listPinnedHosts();
+    assert.equal(pinsOnB.length, 1);
+    assert.equal(pinsOnB[0]!.deviceId, sharedDeviceId);
+
+    await assert.rejects(
+      () =>
+        host.revokeClientControlKey("00000000-0000-4000-8000-000000000099", {
+          expectedContext: pinnedCtxA,
+        }),
+      /stale_context|changed/i,
+    );
+    await assert.rejects(
+      () =>
+        host.revokeClientControlKey("00000000-0000-4000-8000-000000000099", {
+          expectedContext: { loginId: pinnedCtxA.loginId, workspaceId: wsA },
+        }),
+      /stale_context|changed/i,
+    );
+    assert.equal(fetchCalls, 0);
+
+    assert.deepEqual(await host.listPinnedHosts({ expectedContext: pinnedCtxA }), []);
+    assert.equal(await host.getLocalControlKey({ expectedContext: pinnedCtxA }), null);
+  } finally {
+    host.destroy();
+  }
+});
+
+test("Warm resume: security-field mutations force host directory & pin refresh even when lastSeenAt is unchanged", async (t) => {
+  const FIXED_SEEN = "2026-12-06T12:00:00.000Z";
+  const FP_96_A = "a".repeat(96);
+  const FP_96_B = "b".repeat(96);
+  const makeFullPqV2 = (overrides: Partial<NonNullable<HostDeviceDescriptor["pqV2"]>> = {}) => ({
+    v: 2 as const,
+    suite: "ed25519+ml-dsa-65" as const,
+    identityKeyId: "id-k1",
+    identityMlDsa65Pk: "mldsa-pk-1",
+    kemKeyId: "kem-k1",
+    xwingPk: "xwing-pk-1",
+    hybridFingerprintSha384: FP_96_A,
+    attestationCarrier: { version: 2, controlKeyEpoch: 1, sigEd25519: "att-ed-1", sigMlDsa65: "att-ml-1" },
+    ...overrides,
+  });
+
+  const baseDev = makeFleetDevice({
+    deviceId: "91000000-0000-4000-8000-0000000000aa",
+    lastSeenAt: FIXED_SEEN,
+    pqProtocolFloor: 1,
+    pqV2: makeFullPqV2(),
+  });
+
+  assert.equal(reconcileHostDirectorySnapshot([baseDev], [{ ...baseDev, pqV2: makeFullPqV2() }]).rebuilt, false);
+  assert.equal(
+    reconcileHostDirectorySnapshot([baseDev], [{ ...baseDev, controlKeyEpoch: 2 }]).rebuilt,
+    true,
+  );
+  assert.equal(
+    reconcileHostDirectorySnapshot([baseDev], [{ ...baseDev, pqProtocolFloor: 2 }]).rebuilt,
+    true,
+  );
+
+  const basePin = makePinnedHost({
+    deviceId: "91000000-0000-4000-8000-0000000000aa",
+    pinnedAt: FIXED_SEEN,
+    protocolFloor: 1,
+    legacyPin: true,
+    pqV2: {
+      suite: "ed25519+ml-dsa-65",
+      identityKeyId: "id-k1",
+      identityClassicalPk: baseDev.identityPubEd25519,
+      identityMlDsa65Pk: "mldsa-pk-1",
+      kemKeyId: "kem-k1",
+      xwingPk: "xwing-pk-1",
+      hybridFingerprintSha384: FP_96_A,
+      hybridSasFingerprint: "AAAA-BBBB",
+      controlKeyEpoch: 1,
+      attestedExpiresAtMs: 1_900_000_000_000,
+    },
+  });
+  const upgradedPin: PinnedHostIdentity = {
+    ...basePin,
+    protocolFloor: 2,
+    legacyPin: false,
+    pqV2: { ...basePin.pqV2!, kemKeyId: "kem-k2", xwingPk: "xwing-pk-2" },
+  };
+  assert.equal(reconcilePinnedHostSnapshot([basePin], [{ ...basePin, pqV2: { ...basePin.pqV2! } }]).rebuilt, false);
+  const pinUpgradeRes = reconcilePinnedHostSnapshot([basePin], [upgradedPin]);
+  assert.equal(pinUpgradeRes.rebuilt, true);
+  assert.equal(pinUpgradeRes.pinnedHosts[0]!.protocolFloor, 2);
+
+  let currentDevice = baseDev;
+  const host = createSignedInWarmResumeHost({
+    networkGetState: async () => ({ isConnected: true, isInternetReachable: true }),
+    directoryDevices: () => [currentDevice],
+  });
+  t.after(async () => {
+    await host.destroy();
+  });
+
+  const s1 = await host.resumeAfterDrop({ targetDeviceIds: [] });
+  assert.equal(s1.status, "resumed");
+  assert.equal(s1.devices[0]!.controlKeyEpoch, 1);
+
+  currentDevice = { ...baseDev, controlKeyEpoch: 3 };
+  const s2 = await host.resumeAfterDrop({ targetDeviceIds: [] });
+  assert.equal(s2.directoryRebuilt, true);
+  assert.equal(s2.devices[0]!.controlKeyEpoch, 3);
+
+  currentDevice = {
+    ...currentDevice,
+    secretBoxPubX25519: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=",
+    secretBoxPubSig:
+      "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE==",
+  };
+  const s3 = await host.resumeAfterDrop({ targetDeviceIds: [] });
+  assert.equal(s3.directoryRebuilt, true);
+
+  currentDevice = { ...currentDevice, pqProtocolFloor: 2 };
+  const s4 = await host.resumeAfterDrop({ targetDeviceIds: [] });
+  assert.equal(s4.directoryRebuilt, true);
+  assert.equal(s4.devices[0]!.pqProtocolFloor, 2);
+
+  currentDevice = {
+    ...currentDevice,
+    pqV2: makeFullPqV2({
+      kemKeyId: "kem-k3",
+      xwingPk: "xwing-pk-3",
+      hybridFingerprintSha384: FP_96_B,
+      attestationCarrier: { version: 2, controlKeyEpoch: 3, sigEd25519: "att-ed-3", sigMlDsa65: "att-ml-3" },
+    }),
+  };
+  const s5 = await host.resumeAfterDrop({ targetDeviceIds: [] });
+  assert.equal(s5.directoryRebuilt, true);
+  assert.equal(s5.devices[0]!.pqV2?.kemKeyId, "kem-k3");
+});
+
+test("Warm resume: context-fenced summary returns null synchronously on A -> B switch and offline sign-out", async (t) => {
+  const ownerA = "00000000-0000-4000-8000-0000000000a1";
+  const ownerB = "00000000-0000-4000-8000-0000000000b2";
+  const devAId = "91000000-0000-4000-8000-0000000000a1";
+  let networkOnline = true;
+  let activeCtx: {
+    loginId: string;
+    userId: string;
+    workspaceId: string;
+    viewGeneration: number;
+  } | null = {
+    loginId: "login-A",
+    userId: ownerA,
+    workspaceId: "ws-A",
+    viewGeneration: 1,
+  };
+
+  const devA = makeFleetDevice({ deviceId: devAId, ownerUserId: ownerA, label: "Host A" });
+  const host = createSignedInWarmResumeHost({
+    networkGetState: async () => ({
+      isConnected: networkOnline,
+      isInternetReachable: networkOnline,
+    }),
+    directoryDevices: () => (activeCtx?.userId === ownerA ? [devA] : []),
+  });
+  t.after(async () => {
+    await host.destroy();
+  });
+
+  (host.accounts as unknown as { pinContext: () => unknown }).pinContext = () => {
+    const snap = activeCtx;
+    if (!snap) return null;
+    return {
+      loginId: snap.loginId,
+      userId: snap.userId,
+      workspaceId: snap.workspaceId,
+      viewGeneration: snap.viewGeneration,
+      isCurrent: (wsId?: string | null) =>
+        activeCtx !== null &&
+        activeCtx.loginId === snap.loginId &&
+        activeCtx.viewGeneration === snap.viewGeneration &&
+        (wsId === undefined || wsId === null || activeCtx.workspaceId === wsId),
+    };
+  };
+
+  const resA = await host.resumeAfterDrop({
+    targetDeviceIds: [devAId],
+    reconnectHost: async () => {},
+    readHostThreads: () => [makeWarmResumeThread("thr-secret-A", { title: "Secret A Thread" })],
+  });
+  assert.equal(resA.status, "resumed");
+  assert.equal(resA.contextFenceKey, "login-A:ws-A:1");
+  assert.equal(host.getLastWarmResumeSummary()?.contextFenceKey, "login-A:ws-A:1");
+
+  const stateA = writeContextFencedWarmResume("login-A:ws-A:1", resA);
+  assert.equal(readContextFencedWarmResume(stateA, "login-A:ws-A:1"), resA);
+  assert.equal(readContextFencedWarmResume(stateA, "login-B:ws-B:2"), null);
+  assert.equal(readContextFencedWarmResume(stateA, ""), null);
+  assert.equal(writeContextFencedWarmResume("login-B:ws-B:2", resA).summary, null);
+
+  networkOnline = false;
+  activeCtx = { loginId: "login-B", userId: ownerB, workspaceId: "ws-B", viewGeneration: 2 };
+  assert.equal(host.getLastWarmResumeSummary(), null);
+
+  const offlineResB = await host.resumeAfterDrop({ targetDeviceIds: [] });
+  assert.equal(offlineResB.status, "offline");
+  assert.equal(offlineResB.contextFenceKey, "login-B:ws-B:2");
+  assert.deepEqual(offlineResB.devices, []);
+  assert.deepEqual(offlineResB.pinnedHosts, []);
+  assert.deepEqual(offlineResB.threadsByDevice, {});
+
+  networkOnline = true;
+  activeCtx = { loginId: "login-A", userId: ownerA, workspaceId: "ws-A", viewGeneration: 3 };
+  const resA2 = await host.resumeAfterDrop({
+    targetDeviceIds: [devAId],
+    reconnectHost: async () => {},
+    readHostThreads: () => [makeWarmResumeThread("thr-secret-A2", { title: "Secret A2" })],
+  });
+  assert.equal(resA2.status, "resumed");
+  assert.equal(host.getLastWarmResumeSummary()?.contextFenceKey, "login-A:ws-A:3");
+
+  networkOnline = false;
+  activeCtx = null;
+  assert.equal(host.getLastWarmResumeSummary(), null);
 });

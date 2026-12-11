@@ -1,6 +1,4 @@
-import { installMobileCryptoPolyfill } from "./src/lib/install-crypto-polyfill.ts";
-installMobileCryptoPolyfill();
-
+import "./src/lib/bootstrap-hermes-polyfills.ts";
 import "react-native-gesture-handler";
 import "./global.css";
 import { registerRootComponent } from "expo";

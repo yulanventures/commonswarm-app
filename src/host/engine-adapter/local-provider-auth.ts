@@ -161,6 +161,10 @@ function boundedString(value: unknown, maxLen: number): string | null {
   return trimmed.slice(0, maxLen);
 }
 
+function normalizeProviderSettingsMessage(value: string | null): string | null {
+  return value ? value.replace(/\bin T3 Code settings\b/g, "in CommonSwarm settings") : null;
+}
+
 export function isBuiltinLocalProviderId(value: unknown): value is BuiltinLocalProviderId {
   return typeof value === "string" && BUILTIN_PROVIDER_SET.has(value);
 }
@@ -307,7 +311,7 @@ export function sanitizeLocalProviderSummary(
     installed: rec.installed === true,
     version: boundedString(rec.version, 64),
     status,
-    message: boundedString(rec.message, MAX_MESSAGE_CHARS),
+    message: normalizeProviderSettingsMessage(boundedString(rec.message, MAX_MESSAGE_CHARS)),
     hasCustomBinaryPath,
     auth: {
       status: normalizeAuthStatus(authRec?.status),

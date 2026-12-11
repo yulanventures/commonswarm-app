@@ -29,6 +29,9 @@ internal final class ControlKeyNotFoundException: GenericException<String> {
 public final class CommonSwarmControlKeyModule: Module {
   private static let tagPrefix = "com.commonswarm.controlkey."
   private static let maxTagLength = 128
+  private static let maxCryptoPayloadBytes = 2 * 1024 * 1024
+  private static let maxCryptoParamBytes = 64 * 1024
+  private static let maxHkdfSha384OutputBytes = 255 * 48
   private static let p256OrderN: [UInt8] = [
     0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -68,9 +71,9 @@ public final class CommonSwarmControlKeyModule: Module {
     }
 
     AsyncFunction("verifyEd25519") { (publicKeyBase64: String, signatureBase64: String, messageBase64: String) -> Bool in
-      guard let pubData = Data(base64Encoded: publicKeyBase64), pubData.count == 32,
-            let sigData = Data(base64Encoded: signatureBase64), sigData.count == 64,
-            let msgData = Data(base64Encoded: messageBase64)
+      guard let pubData = Self.decodeStrictBase64(publicKeyBase64, maxDecodedBytes: 32), pubData.count == 32,
+            let sigData = Self.decodeStrictBase64(signatureBase64, maxDecodedBytes: 64), sigData.count == 64,
+            let msgData = Self.decodeStrictBase64(messageBase64, maxDecodedBytes: Self.maxCryptoPayloadBytes)
       else {
         return false
       }
@@ -81,6 +84,139 @@ public final class CommonSwarmControlKeyModule: Module {
         return false
       }
     }
+
+    AsyncFunction("sha384") { (dataBase64: String) -> String in
+      guard let data = Self.decodeStrictBase64(dataBase64, maxDecodedBytes: Self.maxCryptoPayloadBytes) else {
+        throw ControlKeyOperationException("Invalid base64 input passed to sha384.")
+      }
+      let digest = SHA384.hash(data: data)
+      return Data(digest).base64EncodedString()
+    }
+
+    AsyncFunction("hkdfSha384") { (ikmBase64: String, saltBase64: String, infoBase64: String, lengthBytes: Int) -> String in
+      guard lengthBytes >= 1, lengthBytes <= Self.maxHkdfSha384OutputBytes else {
+        throw ControlKeyOperationException("HKDF-SHA384 output length must be between 1 and \(Self.maxHkdfSha384OutputBytes) bytes.")
+      }
+      guard let ikmData = Self.decodeStrictBase64(ikmBase64, maxDecodedBytes: Self.maxCryptoParamBytes),
+            !ikmData.isEmpty,
+            let saltData = Self.decodeStrictBase64(saltBase64, maxDecodedBytes: Self.maxCryptoParamBytes),
+            let infoData = Self.decodeStrictBase64(infoBase64, maxDecodedBytes: Self.maxCryptoParamBytes)
+      else {
+        throw ControlKeyOperationException("Invalid base64 parameters passed to hkdfSha384.")
+      }
+      let derived = HKDF<SHA384>.deriveKey(
+        inputKeyMaterial: SymmetricKey(data: ikmData),
+        salt: saltData,
+        info: infoData,
+        outputByteCount: lengthBytes
+      )
+      let raw = derived.withUnsafeBytes { Data($0) }
+      guard raw.count == lengthBytes else {
+        throw ControlKeyOperationException("HKDF-SHA384 returned unexpected output length.")
+      }
+      return raw.base64EncodedString()
+    }
+
+    AsyncFunction("aes256GcmEncrypt") { (keyBase64: String, nonceBase64: String, plaintextBase64: String, aadBase64: String) -> String in
+      guard let keyData = Self.decodeStrictBase64(keyBase64, maxDecodedBytes: 32), keyData.count == 32 else {
+        throw ControlKeyOperationException("AES-256-GCM key must be exactly 32 bytes.")
+      }
+      guard let nonceData = Self.decodeStrictBase64(nonceBase64, maxDecodedBytes: 12), nonceData.count == 12 else {
+        throw ControlKeyOperationException("AES-256-GCM nonce must be exactly 12 bytes.")
+      }
+      guard let plaintextData = Self.decodeStrictBase64(plaintextBase64, maxDecodedBytes: Self.maxCryptoPayloadBytes),
+            let aadData = Self.decodeStrictBase64(aadBase64, maxDecodedBytes: Self.maxCryptoParamBytes)
+      else {
+        throw ControlKeyOperationException("Invalid base64 plaintext or AAD passed to aes256GcmEncrypt.")
+      }
+      do {
+        let symmetricKey = SymmetricKey(data: keyData)
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let sealed = try AES.GCM.seal(plaintextData, using: symmetricKey, nonce: nonce, authenticating: aadData)
+        guard sealed.tag.count == 16 else {
+          throw ControlKeyOperationException("AES-256-GCM produced unexpected authentication tag length.")
+        }
+        var combined = Data(capacity: sealed.ciphertext.count + sealed.tag.count)
+        combined.append(sealed.ciphertext)
+        combined.append(sealed.tag)
+        return combined.base64EncodedString()
+      } catch let err as ControlKeyOperationException {
+        throw err
+      } catch {
+        throw ControlKeyOperationException("AES-256-GCM encryption failed: \(error.localizedDescription)")
+      }
+    }
+
+    AsyncFunction("aes256GcmDecrypt") { (keyBase64: String, nonceBase64: String, ciphertextBase64: String, aadBase64: String) -> String in
+      guard let keyData = Self.decodeStrictBase64(keyBase64, maxDecodedBytes: 32), keyData.count == 32 else {
+        throw ControlKeyOperationException("AES-256-GCM key must be exactly 32 bytes.")
+      }
+      guard let nonceData = Self.decodeStrictBase64(nonceBase64, maxDecodedBytes: 12), nonceData.count == 12 else {
+        throw ControlKeyOperationException("AES-256-GCM nonce must be exactly 12 bytes.")
+      }
+      guard let sealedInput = Self.decodeStrictBase64(ciphertextBase64, maxDecodedBytes: Self.maxCryptoPayloadBytes + 16),
+            sealedInput.count >= 16,
+            let aadData = Self.decodeStrictBase64(aadBase64, maxDecodedBytes: Self.maxCryptoParamBytes)
+      else {
+        throw ControlKeyOperationException("Invalid AES-256-GCM ciphertext or AAD input.")
+      }
+      do {
+        let symmetricKey = SymmetricKey(data: keyData)
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let ciphertextBody = sealedInput.dropLast(16)
+        let tag = sealedInput.suffix(16)
+        let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertextBody, tag: tag)
+        let plaintext = try AES.GCM.open(box, using: symmetricKey, authenticating: aadData)
+        return plaintext.base64EncodedString()
+      } catch {
+        throw ControlKeyOperationException("AES-256-GCM decryption failed: authentication tag mismatch or malformed ciphertext.")
+      }
+    }
+
+    AsyncFunction("verifyP256") { (publicKeyRaw65Base64: String, signatureP1363Base64: String, messageBase64: String) -> Bool in
+      guard let pubData = Self.decodeStrictBase64(publicKeyRaw65Base64, maxDecodedBytes: 65),
+            pubData.count == 65,
+            pubData.first == 0x04,
+            let sigData = Self.decodeStrictBase64(signatureP1363Base64, maxDecodedBytes: 64),
+            sigData.count == 64,
+            let msgData = Self.decodeStrictBase64(messageBase64, maxDecodedBytes: Self.maxCryptoPayloadBytes)
+      else {
+        return false
+      }
+      do {
+        let pubKey = try P256.Signing.PublicKey(x963Representation: pubData)
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: sigData)
+        return pubKey.isValidSignature(signature, for: msgData)
+      } catch {
+        return false
+      }
+    }
+  }
+
+  private static func decodeStrictBase64(_ encoded: String, maxDecodedBytes: Int) -> Data? {
+    if encoded.isEmpty {
+      return Data()
+    }
+    let maxEncodedChars = ((maxDecodedBytes + 2) / 3) * 4
+    guard encoded.utf8.count <= maxEncodedChars, encoded.utf8.count % 4 == 0 else {
+      return nil
+    }
+    // Reject any whitespace or non-standard base64 characters fail-closed.
+    for byte in encoded.utf8 {
+      let isUpper = byte >= 65 && byte <= 90
+      let isLower = byte >= 97 && byte <= 122
+      let isDigit = byte >= 48 && byte <= 57
+      let isSym = byte == 43 || byte == 47 || byte == 61 // '+', '/', '='
+      if !(isUpper || isLower || isDigit || isSym) {
+        return nil
+      }
+    }
+    guard let decoded = Data(base64Encoded: encoded, options: []),
+          decoded.count <= maxDecodedBytes
+    else {
+      return nil
+    }
+    return decoded
   }
 
   private func validatedTagData(_ tag: String) throws -> Data {

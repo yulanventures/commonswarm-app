@@ -432,12 +432,14 @@ export class LocalDaemonAdapter implements EnvironmentTransportPort, LocalExecut
     pinned: PinnedAccountContext,
     workspaceId: string,
     handlers: {
+      readonly signal?: AbortSignal;
+      onSubscribed?(): void;
       onSignal(event: WorkspaceSignalEvent): void;
       onDisconnect(reason: string): void;
       onAuthExpired(reason: string): void;
     },
   ): Promise<SubscriptionHandle> {
-    if (!pinned.isCurrent(workspaceId)) {
+    if (handlers.signal?.aborted || !pinned.isCurrent(workspaceId)) {
       throw new LocalDaemonAdapterError("stale_context", "Cannot subscribe signals with stale context.");
     }
     if (this.realtimeDelegate) {

@@ -279,6 +279,8 @@ export interface EnvironmentTransportPort {
     pinned: PinnedAccountContext,
     workspaceId: string,
     handlers: {
+      readonly signal?: AbortSignal;
+      onSubscribed?(): void;
       onSignal(event: WorkspaceSignalEvent): void;
       onDisconnect(reason: string): void;
       onAuthExpired(reason: string): void;

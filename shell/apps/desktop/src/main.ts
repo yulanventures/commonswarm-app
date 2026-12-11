@@ -18,6 +18,7 @@ import {
   type DesktopIpcChannel,
 } from "./constants.ts";
 import { DesktopHost, type DesktopHostOptions } from "./upstream-shims/app/DesktopApp.ts";
+import type { DesktopRealtimeEvent } from "./desktop-host.ts";
 import { DesktopCliCommandManager, type DesktopCliCommandPort } from "./cli-command.ts";
 import type { ElectronAutoUpdaterPort } from "./upstream-shims/updates/DesktopUpdates.ts";
 import type { DesktopUpdateState } from "./desktop-updates.ts";
@@ -79,6 +80,10 @@ export interface ElectronAppRuntimeLike {
   arch?: string;
   ipcMain: {
     handle(channel: string, listener: (event: IpcEventLike, ...payload: unknown[]) => Promise<unknown>): void;
+  };
+  powerMonitor?: {
+    on(event: "resume" | "suspend", listener: () => void): void;
+    removeListener?(event: "resume" | "suspend", listener: () => void): void;
   };
   shell: {
     openExternal(url: string): Promise<void>;
@@ -199,6 +204,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let pushProjectProviders: ((data: unknown) => void) | null = null;
   let pushLocalProviderAuth: ((data: unknown) => void) | null = null;
   let pushLocalProviderInstall: ((data: unknown) => void) | null = null;
+  let pushRealtimeEventToRenderer: ((data: DesktopRealtimeEvent) => void) | null = null;
   let pushSessionEventToRenderer: ((data: unknown) => void) | null = null;
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
   let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
@@ -290,6 +296,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     prepareForUpdateInstall: async () => {
       if (!shutdownStarted) {
         shutdownStarted = true;
+        electron.powerMonitor?.removeListener?.("resume", onPowerResume);
+        host.teardownRealtimeSubscriptions();
         host.invalidateStockBindingAuthorityCache();
         stockBridge.clearAll();
         await host.destroy({ forUpdateInstall: true });
@@ -369,6 +377,9 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     onProjectProviders: (event) => pushProjectProviders?.(event),
     onLocalProviderAuth: (event) => pushLocalProviderAuth?.(event),
     onLocalProviderInstall: (event) => pushLocalProviderInstall?.(event),
+    onRealtimeEvent: (event) => {
+      pushRealtimeEventToRenderer?.(event);
+    },
     onSessionEvent: (event) => {
       pushSessionEventToRenderer?.(event);
     },
@@ -514,6 +525,11 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     if (deepLink) handleDeepLink(deepLink);
   });
 
+  const onPowerResume = () => {
+    host.handleSystemResume();
+  };
+  electron.powerMonitor?.on("resume", onPowerResume);
+
   electron.app.on("before-quit", (event) => {
     if (shutdownCompleted) return;
     if (event && typeof event.preventDefault === "function") {
@@ -521,6 +537,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     }
     if (shutdownStarted) return;
     shutdownStarted = true;
+    electron.powerMonitor?.removeListener?.("resume", onPowerResume);
+    host.teardownRealtimeSubscriptions();
     host.invalidateStockBindingAuthorityCache();
     stockBridge.clearAll();
     stopWatchingStockHost?.();
@@ -562,6 +580,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
           details as { isMainFrame?: boolean; isSameDocument?: boolean } : null;
         if (navigation?.isMainFrame === true && navigation.isSameDocument !== true ||
             isMainFrame === true && inPlace !== true) {
+          host.teardownRealtimeSubscriptions();
           stockBridge.clearAll();
           shellGeneration += 1;
           downloads.clear();
@@ -569,6 +588,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         }
       });
       onWindowEvent?.call(win.webContents, "destroyed", () => {
+        host.teardownRealtimeSubscriptions();
+        pushRealtimeEventToRenderer = null;
         stockWindow = null;
         menuWindow = null;
         revealWindow = () => {};
@@ -619,6 +640,15 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       };
       pushLocalProviderInstall = (data) => {
         if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.LOCAL_PROVIDER_INSTALL, data);
+      };
+      pushRealtimeEventToRenderer = (data) => {
+        if (win.isDestroyed?.()) return;
+        try {
+          assertTrustedIpcSender({ senderFrame: win.webContents.mainFrame }, win.webContents.mainFrame, host.trustedOrigins);
+          win.webContents.send(DESKTOP_EVENT_CHANNELS.REALTIME_EVENT, data);
+        } catch {
+          // The window navigated to an untrusted origin or closed.
+        }
       };
       pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
       pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);

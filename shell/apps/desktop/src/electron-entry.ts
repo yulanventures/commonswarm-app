@@ -226,6 +226,7 @@ interface DynamicElectronModule {
   };
   WebContentsView?: new (options: { webPreferences: PreviewGuestWebPreferences }) => PreviewGuestViewLike;
   ipcMain: ElectronAppRuntimeLike["ipcMain"];
+  powerMonitor?: ElectronAppRuntimeLike["powerMonitor"];
   safeStorage: ElectronAppRuntimeLike["safeStorage"];
   session: {
     defaultSession: ElectronAppRuntimeLike["session"] & {
@@ -458,6 +459,7 @@ export async function launchElectronDesktop(options: {
     platform: process.platform,
     arch: process.arch,
     ipcMain: electronMod.ipcMain,
+    ...(electronMod.powerMonitor ? { powerMonitor: electronMod.powerMonitor } : {}),
     shell: electronMod.shell,
     ...(electronMod.clipboard ? { clipboard: electronMod.clipboard } : {}),
     dialog: electronMod.dialog,

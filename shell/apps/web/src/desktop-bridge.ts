@@ -77,6 +77,47 @@ export type DesktopIpcResult<T = unknown> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: DesktopSanitizedIpcError };
 
+export type DesktopRealtimeEvent =
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "subscribed";
+    }
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "signal";
+      readonly event: WorkspaceSignalEvent;
+    }
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "disconnect";
+      readonly reason: string;
+    }
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "auth_expired";
+      readonly reason: string;
+    }
+  | {
+      readonly subscriptionId: "*";
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "system_resume";
+      readonly reason: "system_resume";
+    };
+
 export interface DesktopSignOutIpcData extends DesktopAuthStateSnapshot {
   readonly signOutResult?: ShellSignOutResult;
 }
@@ -181,6 +222,14 @@ export interface DesktopShellBridge extends Partial<Omit<DesktopLocalOwnerBridge
     downloadPath: string;
     maxBytes?: number;
   }): Promise<DesktopIpcResult<{ readonly bytes: Uint8Array; readonly contentType: string }>>;
+  subscribeWorkspaceSignals?(input: {
+    context: DesktopAuthoritativeClaim;
+    workspaceId: string;
+  }): Promise<DesktopIpcResult<{ readonly subscriptionId: string }>>;
+  unsubscribeWorkspaceSignals?(input: {
+    subscriptionId: string;
+  }): Promise<DesktopIpcResult<{ readonly unsubscribed: boolean }>>;
+  onRealtimeEvent?(listener: (event: DesktopRealtimeEvent) => void): () => void;
   getDebugLog?(): Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>;
   onCopyDebugLogRequested?(
     listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
@@ -877,15 +926,146 @@ export function createSyncedDesktopTransport(
       return new Blob([copy], { type: res.data.contentType || "" });
     },
     async subscribeWorkspaceSignals(
-      _pinned: PinnedAccountContext,
-      _workspaceId: string,
-      _handlers: {
+      pinned: PinnedAccountContext,
+      workspaceId: string,
+      handlers: {
+        readonly signal?: AbortSignal;
+        onSubscribed?(): void;
         onSignal(event: WorkspaceSignalEvent): void;
         onDisconnect(reason: string): void;
         onAuthExpired(reason: string): void;
       },
     ): Promise<SubscriptionHandle> {
-      return { unsubscribe() {} };
+      if (
+        typeof bridge.subscribeWorkspaceSignals !== "function" ||
+        typeof bridge.onRealtimeEvent !== "function"
+      ) {
+        return { unsubscribe() {} };
+      }
+      if (handlers.signal?.aborted || !pinned.isCurrent(workspaceId)) {
+        throw new DesktopBridgeTransportError("stale_context", "Pinned desktop context is no longer current.", {
+          status: 409,
+        });
+      }
+      const context = await ensureSynced(pinned);
+      if (handlers.signal?.aborted || !pinned.isCurrent(workspaceId)) {
+        throw new DesktopBridgeTransportError("stale_context", "Pinned desktop context is no longer current.", {
+          status: 409,
+        });
+      }
+
+      const MAX_PENDING_EVENTS = 64;
+      let active = true;
+      let subscriptionId: string | null = null;
+      const pending: DesktopRealtimeEvent[] = [];
+      let detachListener: (() => void) | null = null;
+
+      const cleanup = (notifyMain: boolean): void => {
+        if (!active) return;
+        active = false;
+        pending.length = 0;
+        try {
+          detachListener?.();
+        } catch {
+          // Best-effort listener cleanup.
+        }
+        detachListener = null;
+        if (notifyMain && subscriptionId && typeof bridge.unsubscribeWorkspaceSignals === "function") {
+          const subId = subscriptionId;
+          void bridge.unsubscribeWorkspaceSignals({ subscriptionId: subId }).catch(() => {});
+        }
+      };
+
+      const matchesScope = (ev: DesktopRealtimeEvent): boolean =>
+        ev.loginId === pinned.loginId &&
+        ev.workspaceId === workspaceId &&
+        ev.viewGeneration === pinned.viewGeneration;
+
+      const deliver = (ev: DesktopRealtimeEvent): void => {
+        if (!active) return;
+        if (!pinned.isCurrent(workspaceId)) {
+          cleanup(true);
+          return;
+        }
+        if (!matchesScope(ev) || ev.subscriptionId !== subscriptionId) return;
+        if (ev.kind === "subscribed") {
+          handlers.onSubscribed?.();
+          return;
+        }
+        if (ev.kind === "signal") {
+          if (ev.event.workspaceId === workspaceId) {
+            handlers.onSignal(ev.event);
+          }
+          return;
+        }
+        if (ev.kind === "disconnect") {
+          cleanup(false);
+          handlers.onDisconnect(ev.reason);
+          return;
+        }
+        if (ev.kind === "auth_expired") {
+          cleanup(false);
+          handlers.onAuthExpired(ev.reason);
+        }
+      };
+
+      detachListener = bridge.onRealtimeEvent((ev) => {
+        if (!active) return;
+        if (subscriptionId === null) {
+          if (
+            ev.subscriptionId !== "*" &&
+            matchesScope(ev) &&
+            pinned.isCurrent(workspaceId) &&
+            pending.length < MAX_PENDING_EVENTS
+          ) {
+            pending.push(ev);
+          }
+          return;
+        }
+        deliver(ev);
+      });
+
+      let res: DesktopIpcResult<{ readonly subscriptionId: string }>;
+      try {
+        res = await bridge.subscribeWorkspaceSignals({ context, workspaceId });
+      } catch (error) {
+        cleanup(false);
+        throw error;
+      }
+
+      if (!res.ok) {
+        cleanup(false);
+        const err = new DesktopBridgeTransportError(res.error.code, res.error.message, {
+          status: res.error.status,
+          detail: res.error.detail,
+        });
+        recordRendererError("transport", "realtime_subscribe", err);
+        throw err;
+      }
+
+      const assignedSubId = res.data.subscriptionId;
+      if (!active || handlers.signal?.aborted || !pinned.isCurrent(workspaceId)) {
+        cleanup(false);
+        if (typeof bridge.unsubscribeWorkspaceSignals === "function") {
+          void bridge.unsubscribeWorkspaceSignals({ subscriptionId: assignedSubId }).catch(() => {});
+        }
+        throw new DesktopBridgeTransportError("stale_context", "Pinned desktop context changed while subscribing.", {
+          status: 409,
+        });
+      }
+
+      subscriptionId = assignedSubId;
+      const buffered = pending.splice(0, pending.length);
+      for (const ev of buffered) {
+        if (!active) break;
+        deliver(ev);
+      }
+
+      return {
+        unsubscribe() {
+          cleanup(true);
+        },
+      };
     },
   };
 }

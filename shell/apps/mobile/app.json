@@ -5,8 +5,14 @@
     "version": "0.1.0",
     "scheme": "commonswarm",
     "orientation": "default",
-    "userInterfaceStyle": "automatic",
-    "backgroundColor": "#ffffff",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0b0c0f",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0b0c0f"
+    },
     "ios": {
       "bundleIdentifier": "com.commonswarm.app",
       "supportsTablet": true,
@@ -22,6 +28,10 @@
     "android": {
       "package": "com.commonswarm.app",
       "usesCleartextTraffic": false,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0b0c0f"
+      },
       "intentFilters": [
         {
           "action": "VIEW",
@@ -50,6 +60,23 @@
         }
       ]
     },
+    "plugins": [
+      "expo-secure-store",
+      "expo-sqlite",
+      "expo-font",
+      "expo-web-browser",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#0b0c0f",
+          "image": "./assets/splash-icon.png",
+          "dark": {
+            "backgroundColor": "#0b0c0f",
+            "image": "./assets/splash-icon.png"
+          }
+        }
+      ]
+    ],
     "extra": {
       "apiUrl": "https://api.commonswarm.com",
       "mcpOrigin": "https://mcp.commonswarm.com"

@@ -292,7 +292,12 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
   );
 }
 
-export type LocalSeatThread = { readonly seatId: string; readonly threadId: string; readonly label: string };
+export type LocalSeatThread = {
+  readonly seatId: string;
+  readonly threadId: string;
+  readonly label: string;
+  readonly channelWakeOnly?: boolean;
+};
 
 export function useCompanyScopeKey(environmentId: string | undefined): string {
   const { state } = useCompanyWorkspace();
@@ -530,7 +535,13 @@ export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThrea
                   binding.deviceId === device.deviceId &&
                   binding.deviceGeneration === device.deviceGeneration &&
                   binding.primaryWorkspaceId === workspaceId
-                  ? [{ seatId: binding.principalId, threadId: binding.engineThreadId }]
+                  ? [
+                      {
+                        seatId: binding.principalId,
+                        threadId: binding.engineThreadId,
+                        ...(binding.channelWakeOnly === true ? { channelWakeOnly: true } : {}),
+                      },
+                    ]
                   : [];
               })
             : [],

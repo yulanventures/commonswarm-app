@@ -23,7 +23,7 @@ type ScopedTarget = {
 
 export type StockRelayOptions = Pick<RelaySessionClientOptions,
   "apiUrl" | "anonKey" | "pinned" | "getAccessToken" | "webSocketFactory" | "fetchFn" |
-  "relayUrl" | "allowInsecureLoopbackForTests" | "mainProcessAuth"> & {
+  "relayUrl" | "allowInsecureLoopbackForTests" | "mainProcessAuth" | "cryptoProvider"> & {
   readonly target: ScopedTarget;
   readonly relayE2eeV2: RelayE2eeV2ClientConfig;
   readonly onClosed: () => void;

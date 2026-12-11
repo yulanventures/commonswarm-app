@@ -1888,9 +1888,13 @@ export class StockEngineBridge {
         enabled: provider.enabled, installed: provider.installed, version: provider.version,
         ...(provider.installedVersion !== undefined ? { installedVersion: provider.installedVersion } : {}),
         status: provider.status, checkedAt: provider.checkedAt,
-        ...(typeof provider.message === "string" ? { message: provider.message } : {}),
+        ...(typeof provider.message === "string"
+          ? { message: provider.message.replace(/\bin T3 Code settings\b/g, "in CommonSwarm settings") }
+          : {}),
         ...(typeof provider.availability === "string" ? { availability: provider.availability } : {}),
-        ...(typeof provider.unavailableReason === "string" ? { unavailableReason: provider.unavailableReason } : {}),
+        ...(typeof provider.unavailableReason === "string"
+          ? { unavailableReason: provider.unavailableReason.replace(/\bin T3 Code settings\b/g, "in CommonSwarm settings") }
+          : {}),
         auth: { status: auth?.status, ...(manage && typeof auth?.canLogout === "boolean" ? { canLogout: auth.canLogout } : {}) },
         ...(delta && !Array.isArray(provider.models) ? {} : { models }),
         ...(Array.isArray(provider.subProviders) ? { subProviders: provider.subProviders } : {}),

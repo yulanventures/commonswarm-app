@@ -1926,7 +1926,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
           state: "running" as const,
           engineBundled: true,
           bundledEngineSha256: "a".repeat(64),
-          appVersion: "0.3.28",
+          appVersion: "0.3.29",
           deviceId: hostId.deviceId,
           deviceGeneration: 1,
           ownerUserId: USER_ID,

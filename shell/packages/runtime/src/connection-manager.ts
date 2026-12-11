@@ -104,8 +104,10 @@ export class ShellConnectionManager {
   private activePinned: PinnedAccountContext | null = null;
   private activeWorkspaceId: string | null = null;
   private activeOnSignal: ((event: WorkspaceSignalEvent) => void) | null = null;
+  private activeOnSubscribed: (() => void) | null = null;
   private lastReadScope: ActiveReadScope | null = null;
   private connectionEpoch = 0;
+  private subscriptionSeq = 0;
   private connectionGeneration = 0;
   private scopeGeneration = 0;
 
@@ -162,6 +164,10 @@ export class ShellConnectionManager {
     this.invalidateReadCache(true);
     this.lastReadScope = null;
     this.teardownActiveSubscription();
+    this.activePinned = null;
+    this.activeWorkspaceId = null;
+    this.activeOnSignal = null;
+    this.activeOnSubscribed = null;
     this.setStatus("auth_expired", this.reconnectAttempt, reason);
   }
 
@@ -357,6 +363,7 @@ export class ShellConnectionManager {
   }
 
   private teardownActiveSubscription(): void {
+    this.subscriptionSeq += 1;
     this.clearReconnectTimer();
     if (this.activeSub) {
       try {
@@ -376,6 +383,7 @@ export class ShellConnectionManager {
     pinned: PinnedAccountContext,
     workspaceId: string,
     onSignal: (event: WorkspaceSignalEvent) => void,
+    options?: { readonly onSubscribed?: () => void },
   ): Promise<void> {
     if (!pinned.isCurrent(workspaceId)) {
       throw new StaleContextError("Cannot connect workspace with a stale PinnedAccountContext.");
@@ -406,9 +414,38 @@ export class ShellConnectionManager {
     this.activePinned = pinned;
     this.activeWorkspaceId = workspaceId;
     this.activeOnSignal = onSignal;
+    this.activeOnSubscribed = options?.onSubscribed ?? null;
     this.reconnectAttempt = 0;
 
-    await this.establish(epoch, pinned, workspaceId, onSignal, false);
+    await this.establish(epoch, pinned, workspaceId, onSignal, false, this.activeOnSubscribed);
+  }
+
+  /**
+   * Immediately tear down any stale or half-open Realtime channel for the active workspace and
+   * re-establish it with a fresh token (e.g. after system sleep/wake, network online, or tab resume).
+   * Never bypasses terminal `auth_expired` recovery or stale-context fences.
+   */
+  reconnectIfActive(reason = "resume"): void {
+    if (this.status === "auth_expired") return;
+    const pinned = this.activePinned;
+    const workspaceId = this.activeWorkspaceId;
+    const onSignal = this.activeOnSignal;
+    const onSubscribed = this.activeOnSubscribed;
+    if (!pinned || !workspaceId || !onSignal) return;
+    if (!pinned.isCurrent(workspaceId)) {
+      this.teardownActiveSubscription();
+      this.activePinned = null;
+      this.activeWorkspaceId = null;
+      this.activeOnSignal = null;
+      this.activeOnSubscribed = null;
+      this.setStatus("disconnected", 0, "context_changed");
+      return;
+    }
+    this.teardownActiveSubscription();
+    this.reconnectAttempt = 0;
+    const epoch = this.connectionEpoch;
+    this.setStatus("reconnecting", 0, reason);
+    void this.establish(epoch, pinned, workspaceId, onSignal, true, onSubscribed);
   }
 
   private async establish(
@@ -417,50 +454,77 @@ export class ShellConnectionManager {
     workspaceId: string,
     onSignal: (event: WorkspaceSignalEvent) => void,
     isReconnect: boolean,
+    onSubscribed: (() => void) | null = null,
   ): Promise<void> {
     if (epoch !== this.connectionEpoch || !pinned.isCurrent(workspaceId)) {
       return;
     }
+    this.subscriptionSeq += 1;
+    const subSeq = this.subscriptionSeq;
     this.setStatus(isReconnect ? "reconnecting" : "connecting", this.reconnectAttempt);
-    this.activeAbort = new AbortController();
+    this.activeAbort?.abort();
+    const attemptAbort = new AbortController();
+    this.activeAbort = attemptAbort;
 
     try {
       await this.transport.connect(pinned);
-      if (epoch !== this.connectionEpoch || !pinned.isCurrent(workspaceId)) {
+      if (epoch !== this.connectionEpoch || subSeq !== this.subscriptionSeq) {
+        return;
+      }
+      if (!pinned.isCurrent(workspaceId)) {
         await this.transport.disconnect("context_changed").catch(() => {});
         return;
       }
       const handle = await this.transport.subscribeWorkspaceSignals(pinned, workspaceId, {
+        signal: attemptAbort.signal,
+        onSubscribed: () => {
+          if (epoch !== this.connectionEpoch || subSeq !== this.subscriptionSeq || !pinned.isCurrent(workspaceId)) {
+            return;
+          }
+          this.reconnectAttempt = 0;
+          onSubscribed?.();
+        },
         onSignal: (event) => {
-          // Strict F-05 fence: never deliver signals after epoch/account/workspace change.
-          if (epoch !== this.connectionEpoch || !pinned.isCurrent(workspaceId)) return;
+          // Strict F-05 fence: never deliver signals after epoch/subscription/account/workspace change.
+          if (epoch !== this.connectionEpoch || subSeq !== this.subscriptionSeq || !pinned.isCurrent(workspaceId)) {
+            return;
+          }
           if (event.workspaceId !== workspaceId) return;
+          this.reconnectAttempt = 0;
           onSignal(event);
         },
         onDisconnect: (reason) => {
-          if (epoch !== this.connectionEpoch) return;
+          if (epoch !== this.connectionEpoch || subSeq !== this.subscriptionSeq) return;
           if (!pinned.isCurrent(workspaceId)) {
             this.teardownActiveSubscription();
             this.setStatus("disconnected", 0, "context_changed");
             return;
           }
+          if (reason === "system_resume") {
+            this.reconnectIfActive("system_resume");
+            return;
+          }
           this.scheduleReconnect(epoch, reason);
         },
         onAuthExpired: (reason) => {
-          if (epoch !== this.connectionEpoch || !pinned.isCurrent(workspaceId)) return;
+          if (epoch !== this.connectionEpoch || subSeq !== this.subscriptionSeq || !pinned.isCurrent(workspaceId)) {
+            return;
+          }
           // Fail closed immediately on terminal auth expiry: zero retry loop.
           this.failClosedOnAuthError(reason);
         },
       });
-      if (epoch !== this.connectionEpoch || !pinned.isCurrent(workspaceId)) {
+      if (epoch !== this.connectionEpoch || subSeq !== this.subscriptionSeq || !pinned.isCurrent(workspaceId)) {
         handle.unsubscribe();
         return;
       }
       this.activeSub = handle;
-      this.reconnectAttempt = 0;
+      if (!isReconnect) {
+        this.reconnectAttempt = 0;
+      }
       this.setStatus("connected", 0);
     } catch (error) {
-      if (epoch !== this.connectionEpoch) return;
+      if (epoch !== this.connectionEpoch || subSeq !== this.subscriptionSeq) return;
       if (!pinned.isCurrent(workspaceId)) {
         this.teardownActiveSubscription();
         this.setStatus("disconnected", 0, "context_changed");
@@ -497,10 +561,11 @@ export class ShellConnectionManager {
     const pinned = this.activePinned;
     const workspaceId = this.activeWorkspaceId;
     const onSignal = this.activeOnSignal;
+    const onSubscribed = this.activeOnSubscribed;
 
     this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.reconnectTimer = null;
-      void this.establish(epoch, pinned, workspaceId, onSignal, true);
+      void this.establish(epoch, pinned, workspaceId, onSignal, true, onSubscribed);
     }, delayMs);
   }
 
@@ -824,6 +889,7 @@ export class ShellConnectionManager {
     this.activePinned = null;
     this.activeWorkspaceId = null;
     this.activeOnSignal = null;
+    this.activeOnSubscribed = null;
     this.reconnectAttempt = 0;
     await this.transport.disconnect(reason);
     if (epoch === this.connectionEpoch) {

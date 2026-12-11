@@ -53,8 +53,11 @@ export class CloudTransportError extends Error {
 export interface RealtimeChannelPort {
   subscribeWorkspace(input: {
     accessToken: string;
+    getAccessToken?: () => Promise<string>;
     workspaceId: string;
     userId: string;
+    signal?: AbortSignal;
+    onSubscribed?(): void;
     onSignal(event: WorkspaceSignalEvent): void;
     onDisconnect(reason: string): void;
     onAuthExpired(reason: string): void;
@@ -167,6 +170,7 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
   private readonly realtime: RealtimeChannelPort | null;
   private readonly clientVersion: string;
   private readonly requestTimeoutMs: number;
+  private realtimeSubscribeSeq = 0;
 
   constructor(options: CloudTransportAdapterOptions) {
     this.config = validatePublicShellConfig(options.config, options.configOptions);
@@ -191,6 +195,7 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
   }
 
   async disconnect(reason?: string): Promise<void> {
+    this.realtimeSubscribeSeq += 1;
     if (this.realtime) {
       await this.realtime.disconnect(reason);
     }
@@ -1169,6 +1174,8 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
     pinned: PinnedAccountContext,
     workspaceId: string,
     handlers: {
+      readonly signal?: AbortSignal;
+      onSubscribed?(): void;
       onSignal(event: WorkspaceSignalEvent): void;
       onDisconnect(reason: string): void;
       onAuthExpired(reason: string): void;
@@ -1177,17 +1184,36 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
     if (!this.realtime) {
       return { unsubscribe() {} };
     }
-    if (!pinned.isCurrent(workspaceId)) {
+    if (handlers.signal?.aborted || !pinned.isCurrent(workspaceId)) {
       throw new CloudTransportError(409, "stale_context", "Account or workspace context changed before subscribe.");
     }
-    const accessToken = await this.getAccessToken(pinned);
-    if (!pinned.isCurrent(workspaceId)) {
+    const subscribeSeq = ++this.realtimeSubscribeSeq;
+    const isSubscribeCurrent = (): boolean =>
+      !handlers.signal?.aborted && subscribeSeq === this.realtimeSubscribeSeq && pinned.isCurrent(workspaceId);
+    const accessToken = await this.getAccessToken(pinned, handlers.signal);
+    if (!isSubscribeCurrent()) {
       throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after token lookup.");
     }
     return this.realtime.subscribeWorkspace({
       accessToken,
+      getAccessToken: async () => {
+        if (!isSubscribeCurrent()) {
+          const stale = new Error("Account or workspace context changed before token refresh.");
+          stale.name = "StaleContextError";
+          throw stale;
+        }
+        const refreshed = await this.getAccessToken(pinned, handlers.signal);
+        if (!isSubscribeCurrent()) {
+          const stale = new Error("Account or workspace context changed after token refresh.");
+          stale.name = "StaleContextError";
+          throw stale;
+        }
+        return refreshed;
+      },
       workspaceId,
       userId: pinned.userId,
+      ...(handlers.signal ? { signal: handlers.signal } : {}),
+      ...(handlers.onSubscribed ? { onSubscribed: handlers.onSubscribed } : {}),
       onSignal: handlers.onSignal,
       onDisconnect: handlers.onDisconnect,
       onAuthExpired: handlers.onAuthExpired,

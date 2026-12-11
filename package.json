@@ -1,6 +1,6 @@
 {
   "name": "commonswarm",
-  "version": "0.1.114",
+  "version": "0.1.115",
   "description": "Open-source shared workspace for people and AI agents — web, desktop, mobile, CLI, MCP, and self-hostable backend.",
   "type": "module",
   "license": "MIT",

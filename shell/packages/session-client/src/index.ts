@@ -14,3 +14,7 @@ export * from "./host-device-shell-store.ts";
 export * from "./remote-agent-launch.ts";
 export * from "./agent-move-journal.ts";
 export * from "./workspace-status-store.ts";
+export * from "./stock-relay.ts";
+export * from "./stock-remote-registry.ts";
+export * from "./stock-remote-transport.ts";
+export * from "./stock-pairing-core.ts";

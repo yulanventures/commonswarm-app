@@ -20,6 +20,7 @@ import { buildDebugSettingsView } from "../apps/web/src/company/debug-settings-m
 import {
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
   buildOwnerHostDirectory,
+  canKeepActiveRemoteStockRoute,
   canNavigateToRemoteStockEntry,
   countHostsNeedingAttention,
   findConnectingRemoteStockCandidate,
@@ -54,7 +55,7 @@ function baseLocalStatus(
     state: hosting.state === "running" ? "running" : "stopped",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.28",
+    appVersion: "0.3.29",
     deviceId: hosting.deviceId,
     deviceGeneration: hosting.deviceGeneration,
     ownerUserId: hosting.ownedByThisAccount ? OWNER : null,
@@ -486,7 +487,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
 
   const poisonedDesktopSnapshot: DesktopDebugLogSnapshot = {
     runtime: "desktop",
-    appVersion: "0.3.28",
+    appVersion: "0.3.29",
     platform: "darwin",
     arch: "arm64",
     entries: [
@@ -539,7 +540,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   });
 
   const serialized = JSON.stringify(viewA);
-  assert.equal(viewA.appVersion, "0.3.28");
+  assert.equal(viewA.appVersion, "0.3.29");
   assert.equal(viewA.keyStatusLabel, "Ready");
   assert.equal(viewA.hosts.length, 1);
   assert.equal(viewA.entries.length, 2);
@@ -897,7 +898,7 @@ test("legacy snapshots without hosting require affirmative owner match and redac
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.28",
+    appVersion: "0.3.29",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId: OTHER_OWNER,
@@ -1115,7 +1116,7 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.28",
+    appVersion: "0.3.29",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId,
@@ -1260,5 +1261,118 @@ test("findConnectingRemoteStockCandidate only matches paired online connecting s
     findConnectingRemoteStockCandidate({ scopeKey: scopeA, hostDirectory: built.snapshot, remote: [connectingCandidate], principalId: wakeSeatId }),
     null,
     "channelWakeOnly seat must not match connecting helper",
+  );
+});
+
+test("canKeepActiveRemoteStockRoute preserves mounted paired remote thread across transient reconnect and fails closed on trust or scope loss", () => {
+  const scopeA = formatOwnerDirectoryScopeKey("login-1", WS, 1);
+  const scopeB = formatOwnerDirectoryScopeKey("login-1", WS, 2);
+  const seatId = "cccc1111-1111-4111-8111-111111111111";
+  const threadId = "dddd1111-1111-4111-8111-111111111111";
+  const bindingId = "bbbb1111-1111-4111-8111-111111111111";
+  const envId = remoteStockEnvironmentId(bindingId, 1, 1);
+  const relayConfig = {
+    workspaceId: WS,
+    deviceKeyId: DEVICE_A,
+    pinnedHostPublicKey: {
+      suite: "ed25519+ml-dsa-65" as const,
+      classicalPublicKey: new Uint8Array(),
+      mlDsa65PublicKey: new Uint8Array(),
+    },
+    expectedHostFingerprintSha384: "a".repeat(96),
+    ownerSigner: {
+      suite: "ecdsa-p256+ml-dsa-65" as const,
+      clientKeyId: "k1",
+      signClassical: () => new Uint8Array(),
+      mlDsa65SecretKey: new Uint8Array(),
+    },
+  };
+  const device = {
+    deviceId: DEVICE_A,
+    deviceGeneration: 1,
+    ownerUserId: OWNER,
+    label: "Mac mini",
+    controlKeyEpoch: 1,
+    lastSeenAt: new Date().toISOString(),
+    identityPubEd25519: "pub",
+    secretBoxPubX25519: "box",
+    secretBoxPubSig: "sig",
+  };
+  const binding = {
+    bindingId,
+    bindingEpoch: 1,
+    deviceId: DEVICE_A,
+    deviceGeneration: 1,
+    ownerUserId: OWNER,
+    primaryWorkspaceId: WS,
+    principalId: seatId,
+    engineThreadId: threadId,
+    inboundPolicy: "owner_only" as const,
+  };
+  const pairedBuilt = buildOwnerHostDirectory({
+    scopeKey: scopeA,
+    ownerUserId: OWNER,
+    workspaceId: WS,
+    devices: [device],
+    bindings: [binding],
+    pairedConfigsByDeviceId: new Map([[DEVICE_A, relayConfig]]),
+  });
+
+  const offlineCandidate: RemoteStockCandidate = {
+    id: envId,
+    hostId: DEVICE_A,
+    seatId,
+    threadId,
+    presence: "offline",
+  };
+  const connectingCandidate: RemoteStockCandidate = {
+    ...offlineCandidate,
+    presence: "connecting",
+  };
+
+  // Initial navigation still fails closed when presence is offline/connecting.
+  assert.equal(canNavigateToRemoteStockEntry({ scopeKey: scopeA, hostDirectory: pairedBuilt.snapshot, entry: offlineCandidate }), false);
+  assert.equal(canNavigateToRemoteStockEntry({ scopeKey: scopeA, hostDirectory: pairedBuilt.snapshot, entry: connectingCandidate }), false);
+  // Active mounted route stays admitted across transient offline/connecting presence so the thread is not yanked.
+  assert.equal(canKeepActiveRemoteStockRoute({ scopeKey: scopeA, hostDirectory: pairedBuilt.snapshot, entry: offlineCandidate }), true);
+  assert.equal(canKeepActiveRemoteStockRoute({ scopeKey: scopeA, hostDirectory: pairedBuilt.snapshot, entry: connectingCandidate }), true);
+  // Fails closed immediately on scope change.
+  assert.equal(canKeepActiveRemoteStockRoute({ scopeKey: scopeB, hostDirectory: pairedBuilt.snapshot, entry: offlineCandidate }), false);
+
+  // Fails closed immediately on identity_changed / unpaired host.
+  const identityChangedBuilt = buildOwnerHostDirectory({
+    scopeKey: scopeA,
+    ownerUserId: OWNER,
+    workspaceId: WS,
+    devices: [device],
+    bindings: [binding],
+    pairedConfigsByDeviceId: new Map(),
+    pairingStatesByDeviceId: new Map([[DEVICE_A, "identity_changed"]]),
+  });
+  assert.equal(canKeepActiveRemoteStockRoute({ scopeKey: scopeA, hostDirectory: identityChangedBuilt.snapshot, entry: offlineCandidate }), false);
+
+  // Fails closed immediately on revoked binding or channelWakeOnly binding.
+  const revokedBuilt = buildOwnerHostDirectory({
+    scopeKey: scopeA,
+    ownerUserId: OWNER,
+    workspaceId: WS,
+    devices: [device],
+    bindings: [{ ...binding, revokedAt: new Date().toISOString() }],
+    pairedConfigsByDeviceId: new Map([[DEVICE_A, relayConfig]]),
+  });
+  assert.equal(canKeepActiveRemoteStockRoute({ scopeKey: scopeA, hostDirectory: revokedBuilt.snapshot, entry: offlineCandidate }), false);
+
+  const wakeOnlyBuilt = buildOwnerHostDirectory({
+    scopeKey: scopeA,
+    ownerUserId: OWNER,
+    workspaceId: WS,
+    devices: [device],
+    bindings: [{ ...binding, channelWakeOnly: true }],
+    pairedConfigsByDeviceId: new Map([[DEVICE_A, relayConfig]]),
+  });
+  assert.equal(canKeepActiveRemoteStockRoute({ scopeKey: scopeA, hostDirectory: wakeOnlyBuilt.snapshot, entry: offlineCandidate }), false);
+  assert.equal(
+    canNavigateToRemoteStockEntry({ scopeKey: scopeA, hostDirectory: wakeOnlyBuilt.snapshot, entry: { ...offlineCandidate, presence: "connected" } }),
+    false,
   );
 });

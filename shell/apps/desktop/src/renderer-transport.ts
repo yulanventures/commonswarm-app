@@ -17,6 +17,7 @@ import {
   type TransportStorageUploadRequest,
   type WorkspaceSignalEvent,
 } from "../../../packages/contracts/src/index.ts";
+import type { DesktopRealtimeEvent } from "./desktop-host.ts";
 import type { CommonSwarmDesktopBridge } from "./preload.ts";
 
 export class DesktopIpcTransportError extends Error {
@@ -224,15 +225,140 @@ export class DesktopIpcTransportAdapter implements EnvironmentTransportPort {
   }
 
   async subscribeWorkspaceSignals(
-    _pinned: PinnedAccountContext,
-    _workspaceId: string,
-    _handlers: {
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    handlers: {
+      readonly signal?: AbortSignal;
+      onSubscribed?(): void;
       onSignal(event: WorkspaceSignalEvent): void;
       onDisconnect(reason: string): void;
       onAuthExpired(reason: string): void;
     },
   ): Promise<SubscriptionHandle> {
-    // Phase A desktop relays signals via main-process push events; returns clean handle.
-    return { unsubscribe() {} };
+    if (handlers.signal?.aborted || !pinned.isCurrent(workspaceId)) {
+      throw new DesktopIpcTransportError("stale_context", "Pinned desktop context is no longer current.", { status: 409 });
+    }
+    if (
+      typeof this.bridge.subscribeWorkspaceSignals !== "function" ||
+      typeof this.bridge.onRealtimeEvent !== "function"
+    ) {
+      return { unsubscribe() {} };
+    }
+
+    const MAX_PENDING_EVENTS = 64;
+    let active = true;
+    let subscriptionId: string | null = null;
+    const pending: DesktopRealtimeEvent[] = [];
+    let detachListener: (() => void) | null = null;
+
+    const cleanup = (notifyMain: boolean): void => {
+      if (!active) return;
+      active = false;
+      pending.length = 0;
+      try {
+        detachListener?.();
+      } catch {
+        // Best-effort listener cleanup.
+      }
+      detachListener = null;
+      if (notifyMain && subscriptionId && typeof this.bridge.unsubscribeWorkspaceSignals === "function") {
+        const subId = subscriptionId;
+        void this.bridge.unsubscribeWorkspaceSignals({ subscriptionId: subId }).catch(() => {});
+      }
+    };
+
+    const matchesScope = (ev: DesktopRealtimeEvent): boolean =>
+      ev.loginId === pinned.loginId &&
+      ev.workspaceId === workspaceId &&
+      ev.viewGeneration === pinned.viewGeneration;
+
+    const deliver = (ev: DesktopRealtimeEvent): void => {
+      if (!active) return;
+      if (!pinned.isCurrent(workspaceId)) {
+        cleanup(true);
+        return;
+      }
+      if (!matchesScope(ev) || ev.subscriptionId !== subscriptionId) return;
+      if (ev.kind === "subscribed") {
+        handlers.onSubscribed?.();
+        return;
+      }
+      if (ev.kind === "signal") {
+        if (ev.event.workspaceId === workspaceId) {
+          handlers.onSignal(ev.event);
+        }
+        return;
+      }
+      if (ev.kind === "disconnect") {
+        cleanup(false);
+        handlers.onDisconnect(ev.reason);
+        return;
+      }
+      if (ev.kind === "auth_expired") {
+        cleanup(false);
+        handlers.onAuthExpired(ev.reason);
+      }
+    };
+
+    detachListener = this.bridge.onRealtimeEvent((ev) => {
+      if (!active) return;
+      if (subscriptionId === null) {
+        if (
+          ev.subscriptionId !== "*" &&
+          matchesScope(ev) &&
+          pinned.isCurrent(workspaceId) &&
+          pending.length < MAX_PENDING_EVENTS
+        ) {
+          pending.push(ev);
+        }
+        return;
+      }
+      deliver(ev);
+    });
+
+    let res: Awaited<ReturnType<CommonSwarmDesktopBridge["subscribeWorkspaceSignals"]>>;
+    try {
+      res = await this.bridge.subscribeWorkspaceSignals({
+        context: {
+          loginId: pinned.loginId,
+          workspaceId: pinned.workspaceId,
+          viewGeneration: pinned.viewGeneration,
+        },
+        workspaceId,
+      });
+    } catch (error) {
+      cleanup(false);
+      throw error;
+    }
+
+    if (!res.ok) {
+      cleanup(false);
+      throw new DesktopIpcTransportError(res.error.code, res.error.message, {
+        status: res.error.status,
+        detail: res.error.detail,
+      });
+    }
+
+    const assignedSubId = res.data.subscriptionId;
+    if (!active || handlers.signal?.aborted || !pinned.isCurrent(workspaceId)) {
+      cleanup(false);
+      if (typeof this.bridge.unsubscribeWorkspaceSignals === "function") {
+        void this.bridge.unsubscribeWorkspaceSignals({ subscriptionId: assignedSubId }).catch(() => {});
+      }
+      throw new DesktopIpcTransportError("stale_context", "Pinned desktop context changed while subscribing.", { status: 409 });
+    }
+
+    subscriptionId = assignedSubId;
+    const buffered = pending.splice(0, pending.length);
+    for (const ev of buffered) {
+      if (!active) break;
+      deliver(ev);
+    }
+
+    return {
+      unsubscribe() {
+        cleanup(true);
+      },
+    };
   }
 }

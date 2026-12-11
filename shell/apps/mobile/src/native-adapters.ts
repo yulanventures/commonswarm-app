@@ -11,6 +11,10 @@ import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
+import {
+  createMobilePqCryptoProvider,
+  loadOptionalCommonSwarmControlKeyModule,
+} from "../modules/commonswarm-control-key/index.ts";
 import { MOBILE_UNIVERSAL_LINK_ORIGIN } from "./constants.ts";
 import {
   createExpoLinkingPort,
@@ -22,7 +26,11 @@ import {
 import { createProductionMobileBindingResolver } from "./mobile-agent-dm-manager.ts";
 import { MobileHost, type MobileHostOptions, type MobileLinkingPort } from "./mobile-host.ts";
 import type { NativeKeyHandleProvider } from "./secure-control-key-store.ts";
-import type { RelayWebSocketFactory, RelayWebSocketLike } from "../../../packages/session-client/src/index.ts";
+import type {
+  PqCryptoProvider,
+  RelayWebSocketFactory,
+  RelayWebSocketLike,
+} from "../../../packages/session-client/src/index.ts";
 
 /**
  * React Native's iOS `RCTWebSocketModule` synthesizes `Origin: https://<ws-host>`
@@ -67,6 +75,16 @@ export function createProductionLinkingPort(): MobileLinkingPort {
  */
 export function createProductionNativeKeyHandleProvider(): NativeKeyHandleProvider {
   return createExpoNativeKeyHandleProvider(requireOptionalNativeModule);
+}
+
+/**
+ * Bind the local `CommonSwarmControlKey` Apple CryptoKit PQ primitives into a Hermes-safe
+ * `PqCryptoProvider`. Fails closed if any native PQ primitive is unavailable.
+ */
+export function createProductionPqCryptoProvider(): PqCryptoProvider {
+  return createMobilePqCryptoProvider(
+    loadOptionalCommonSwarmControlKeyModule(requireOptionalNativeModule),
+  );
 }
 
 declare const process:

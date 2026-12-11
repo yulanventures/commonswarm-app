@@ -12,13 +12,16 @@
  *   ECDSA signatures (plus strict canonical ASN.1 DER -> IEEE P1363 conversion).
  */
 import {
+  PqCryptoError,
   SessionClientError,
   bytesToHex,
+  decodeBase64,
   decodeBase64Url,
   encodeBase64,
   toArrayBufferBytes,
   utf8Encode,
   type ControlKeyScope,
+  type PqCryptoProvider,
   type SessionClientErrorCode,
 } from "../../../../packages/session-client/src/index.ts";
 import type {
@@ -63,9 +66,34 @@ export interface CommonSwarmControlKeyNativeModule {
   getNonExtractableP256Key(tag: string): Promise<CommonSwarmControlKeyNativeRecord | null>;
   signP256(tag: string, preimageBase64: string): Promise<string>;
   deleteKey(tag: string): Promise<boolean | void>;
+  getRandomBytes?(count: number): string;
   verifyEd25519?(
     publicKeyBase64: string,
     signatureBase64: string,
+    messageBase64: string,
+  ): Promise<boolean>;
+  sha384?(dataBase64: string): Promise<string>;
+  hkdfSha384?(
+    ikmBase64: string,
+    saltBase64: string,
+    infoBase64: string,
+    lengthBytes: number,
+  ): Promise<string>;
+  aes256GcmEncrypt?(
+    keyBase64: string,
+    nonceBase64: string,
+    plaintextBase64: string,
+    aadBase64: string,
+  ): Promise<string>;
+  aes256GcmDecrypt?(
+    keyBase64: string,
+    nonceBase64: string,
+    ciphertextBase64: string,
+    aadBase64: string,
+  ): Promise<string>;
+  verifyP256?(
+    publicKeyRaw65Base64: string,
+    signatureP1363Base64: string,
     messageBase64: string,
   ): Promise<boolean>;
 }
@@ -429,6 +457,10 @@ export function createNativeControlKeyHandleProvider(
   const providerName = COMMONSWARM_CONTROL_KEY_MODULE_NAME;
   return Object.freeze({
     providerName,
+    deriveKeyHandleRef(scope: ControlKeyScope, keyId: string): string {
+      const normalizedKeyId = normalizeNonEmpty(keyId, "Control keyId");
+      return deriveControlKeyTag(scope, normalizedKeyId);
+    },
     async generateNonExtractableP256Key(
       scope: ControlKeyScope,
       keyId: string,
@@ -520,5 +552,239 @@ export function createNativeControlKeyHandleProvider(
           },
         }
       : {}),
+  });
+}
+
+const MAX_HKDF_SHA384_BYTES = 255 * 48;
+const MAX_RANDOM_BYTES = 65536;
+
+function decodeStrictNativeBase64(
+  raw: unknown,
+  label: string,
+  expectedBytes?: number,
+): Uint8Array<ArrayBuffer> {
+  if (typeof raw !== "string") {
+    throw new PqCryptoError("provider_unavailable", `${label} returned a non-string base64 result.`);
+  }
+  if (raw.length === 0) {
+    if (expectedBytes !== undefined && expectedBytes !== 0) {
+      throw new PqCryptoError(
+        "invalid_length",
+        `${label} returned empty output (expected ${expectedBytes} bytes).`,
+      );
+    }
+    return new Uint8Array(new ArrayBuffer(0));
+  }
+  const decoded = decodeBase64(raw);
+  if (!decoded) {
+    throw new PqCryptoError("invalid_encoding", `${label} returned malformed base64 output.`);
+  }
+  if (expectedBytes !== undefined && decoded.byteLength !== expectedBytes) {
+    throw new PqCryptoError(
+      "invalid_length",
+      `${label} returned ${decoded.byteLength} bytes (expected ${expectedBytes}).`,
+    );
+  }
+  return toArrayBufferBytes(decoded);
+}
+
+export function hasNativePqCryptoPrimitives(
+  mod: CommonSwarmControlKeyNativeModule | null | undefined,
+): mod is Required<
+  Pick<
+    CommonSwarmControlKeyNativeModule,
+    | "getRandomBytes"
+    | "sha384"
+    | "hkdfSha384"
+    | "aes256GcmEncrypt"
+    | "aes256GcmDecrypt"
+    | "verifyEd25519"
+    | "verifyP256"
+  >
+> &
+  CommonSwarmControlKeyNativeModule {
+  return Boolean(
+    mod &&
+      typeof mod.getRandomBytes === "function" &&
+      typeof mod.sha384 === "function" &&
+      typeof mod.hkdfSha384 === "function" &&
+      typeof mod.aes256GcmEncrypt === "function" &&
+      typeof mod.aes256GcmDecrypt === "function" &&
+      typeof mod.verifyEd25519 === "function" &&
+      typeof mod.verifyP256 === "function",
+  );
+}
+
+/**
+ * Create a Hermes-safe `PqCryptoProvider` backed strictly by the native `CommonSwarmControlKey`
+ * Apple CryptoKit primitives (zero `globalThis.crypto.subtle` or `Math.random()` fallback).
+ * Fails closed with `PqCryptoError("provider_unavailable", ...)` if any native primitive is absent.
+ */
+export function createMobilePqCryptoProvider(
+  nativeModule?: CommonSwarmControlKeyNativeModule | null,
+): PqCryptoProvider {
+  const resolved =
+    nativeModule !== undefined ? nativeModule : loadOptionalCommonSwarmControlKeyModule();
+  if (!hasNativePqCryptoPrimitives(resolved)) {
+    const unavailable = () => {
+      throw new PqCryptoError(
+        "provider_unavailable",
+        "Native CommonSwarmControlKey CryptoKit PQ primitives are unavailable in this mobile build.",
+      );
+    };
+    return Object.freeze({
+      randomBytes: unavailable,
+      sha384: async () => unavailable(),
+      hkdfSha384: async () => unavailable(),
+      aes256GcmEncrypt: async () => unavailable(),
+      aes256GcmDecrypt: async () => unavailable(),
+      verifyEd25519: async () => unavailable(),
+      verifyP256: async () => unavailable(),
+    });
+  }
+
+  return Object.freeze({
+    randomBytes(length: number): Uint8Array<ArrayBuffer> {
+      if (!Number.isInteger(length) || length < 0 || length > MAX_RANDOM_BYTES) {
+        throw new PqCryptoError("invalid_length", `Invalid randomBytes length: ${String(length)}`);
+      }
+      if (length === 0) {
+        return new Uint8Array(new ArrayBuffer(0));
+      }
+      return decodeStrictNativeBase64(resolved.getRandomBytes(length), "getRandomBytes", length);
+    },
+
+    async sha384(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+      const encoded = await resolved.sha384(encodeBase64(data));
+      return decodeStrictNativeBase64(encoded, "sha384", 48);
+    },
+
+    async hkdfSha384(
+      ikm: Uint8Array,
+      salt: Uint8Array,
+      info: Uint8Array,
+      lengthBytes: number,
+    ): Promise<Uint8Array<ArrayBuffer>> {
+      if (
+        !Number.isInteger(lengthBytes) ||
+        lengthBytes < 1 ||
+        lengthBytes > MAX_HKDF_SHA384_BYTES
+      ) {
+        throw new PqCryptoError(
+          "invalid_length",
+          `Invalid HKDF-SHA384 output length: ${String(lengthBytes)}`,
+        );
+      }
+      if (ikm.byteLength === 0) {
+        throw new PqCryptoError("invalid_length", "HKDF-SHA384 IKM must be non-empty.");
+      }
+      const encoded = await resolved.hkdfSha384(
+        encodeBase64(ikm),
+        encodeBase64(salt),
+        encodeBase64(info),
+        lengthBytes,
+      );
+      return decodeStrictNativeBase64(encoded, "hkdfSha384", lengthBytes);
+    },
+
+    async aes256GcmEncrypt(
+      key: Uint8Array,
+      nonce: Uint8Array,
+      plaintext: Uint8Array,
+      aad: Uint8Array,
+    ): Promise<Uint8Array<ArrayBuffer>> {
+      if (key.byteLength !== 32) {
+        throw new PqCryptoError("invalid_length", "AES-256-GCM key must be exactly 32 bytes.");
+      }
+      if (nonce.byteLength !== 12) {
+        throw new PqCryptoError("invalid_length", "AES-256-GCM nonce must be exactly 12 bytes.");
+      }
+      const encoded = await resolved.aes256GcmEncrypt(
+        encodeBase64(key),
+        encodeBase64(nonce),
+        encodeBase64(plaintext),
+        encodeBase64(aad),
+      );
+      return decodeStrictNativeBase64(encoded, "aes256GcmEncrypt", plaintext.byteLength + 16);
+    },
+
+    async aes256GcmDecrypt(
+      key: Uint8Array,
+      nonce: Uint8Array,
+      ciphertext: Uint8Array,
+      aad: Uint8Array,
+    ): Promise<Uint8Array<ArrayBuffer>> {
+      if (key.byteLength !== 32) {
+        throw new PqCryptoError("invalid_length", "AES-256-GCM key must be exactly 32 bytes.");
+      }
+      if (nonce.byteLength !== 12) {
+        throw new PqCryptoError("invalid_length", "AES-256-GCM nonce must be exactly 12 bytes.");
+      }
+      if (ciphertext.byteLength < 16) {
+        throw new PqCryptoError(
+          "invalid_length",
+          "AES-256-GCM ciphertext must include a 16-byte authentication tag.",
+        );
+      }
+      try {
+        const encoded = await resolved.aes256GcmDecrypt(
+          encodeBase64(key),
+          encodeBase64(nonce),
+          encodeBase64(ciphertext),
+          encodeBase64(aad),
+        );
+        return decodeStrictNativeBase64(encoded, "aes256GcmDecrypt", ciphertext.byteLength - 16);
+      } catch (err) {
+        if (err instanceof PqCryptoError) throw err;
+        throw new PqCryptoError(
+          "aead_failed",
+          err instanceof Error ? err.message : "AES-256-GCM decryption failed.",
+        );
+      }
+    },
+
+    async verifyEd25519(
+      publicKey: Uint8Array,
+      signature: Uint8Array,
+      message: Uint8Array,
+    ): Promise<boolean> {
+      if (publicKey.byteLength !== 32 || signature.byteLength !== 64) {
+        return false;
+      }
+      try {
+        const ok = await resolved.verifyEd25519(
+          encodeBase64(publicKey),
+          encodeBase64(signature),
+          encodeBase64(message),
+        );
+        return ok === true;
+      } catch {
+        return false;
+      }
+    },
+
+    async verifyP256(
+      publicKeyRaw65: Uint8Array,
+      signatureP1363_64: Uint8Array,
+      message: Uint8Array,
+    ): Promise<boolean> {
+      if (
+        publicKeyRaw65.byteLength !== 65 ||
+        publicKeyRaw65[0] !== 0x04 ||
+        signatureP1363_64.byteLength !== 64
+      ) {
+        return false;
+      }
+      try {
+        const ok = await resolved.verifyP256(
+          encodeBase64(publicKeyRaw65),
+          encodeBase64(signatureP1363_64),
+          encodeBase64(message),
+        );
+        return ok === true;
+      } catch {
+        return false;
+      }
+    },
   });
 }

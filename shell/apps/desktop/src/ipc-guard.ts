@@ -354,6 +354,39 @@ export function parseCommandPayload(raw: unknown): {
   };
 }
 
+export function parseRealtimeSubscribePayload(raw: unknown): {
+  context: DesktopAuthoritativeClaim;
+  workspaceId: string;
+} {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["context", "workspaceId"]),
+    "realtime:subscribe",
+  );
+  const context = parseAuthoritativeClaim(obj.context);
+  if (typeof obj.workspaceId !== "string" || !UUID_OR_ID_RE.test(obj.workspaceId)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "realtime:subscribe workspaceId must be a valid identifier.");
+  }
+  if (context.workspaceId !== obj.workspaceId) {
+    throw new DesktopIpcSecurityError("stale_context", "realtime:subscribe workspaceId must match active context workspace.");
+  }
+  return { context, workspaceId: obj.workspaceId };
+}
+
+export function parseRealtimeUnsubscribePayload(raw: unknown): {
+  subscriptionId: string;
+} {
+  const obj = assertStrictPayloadObject(
+    raw,
+    new Set(["subscriptionId"]),
+    "realtime:unsubscribe",
+  );
+  if (typeof obj.subscriptionId !== "string" || !/^rt_[A-Za-z0-9_-]{1,64}$/.test(obj.subscriptionId)) {
+    throw new DesktopIpcSecurityError("invalid_payload", "realtime:unsubscribe subscriptionId must be a valid identifier.");
+  }
+  return { subscriptionId: obj.subscriptionId };
+}
+
 export function parseSessionOpenPayload(raw: unknown): {
   context: DesktopAuthoritativeClaim;
   lane: "owner" | "workspace_status";

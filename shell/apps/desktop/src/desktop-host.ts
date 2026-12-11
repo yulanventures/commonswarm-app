@@ -79,12 +79,19 @@ import {
   type PublicShellConfig,
   type ShellAccountRecord,
   type ShellSignOutResult,
+  type SubscriptionHandle,
   type ValidatePublicShellConfigOptions,
+  type WorkspaceSignalEvent,
 } from "../../../packages/contracts/src/index.ts";
 import {
   CloudTransportAdapter,
   CloudTransportError,
   DirectGoTrueAuth,
+  SupabaseMemberRealtimeClient,
+  normalizeRealtimeReason,
+  type RealtimeChannelPort,
+  type RealtimeReasonCode,
+  type RealtimeWebSocketConstructor,
 } from "../../../packages/cloud-transport/src/index.ts";
 import {
   ShellAccountManager,
@@ -120,6 +127,8 @@ import {
   parseHostRenameLocalPayload,
   parseHostSetupLocalPayload,
   parseReadPayload,
+  parseRealtimeSubscribePayload,
+  parseRealtimeUnsubscribePayload,
   parseSessionClosePayload,
   parseSessionOpenPayload,
   parseSessionSendPayload,
@@ -263,6 +272,54 @@ export type DesktopIpcResult<T = unknown> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: SanitizedIpcError };
 
+export type DesktopRealtimeEvent =
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "subscribed";
+    }
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "signal";
+      readonly event: WorkspaceSignalEvent;
+    }
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "disconnect";
+      readonly reason: RealtimeReasonCode;
+    }
+  | {
+      readonly subscriptionId: string;
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "auth_expired";
+      readonly reason: RealtimeReasonCode;
+    }
+  | {
+      readonly subscriptionId: "*";
+      readonly loginId: string;
+      readonly workspaceId: string;
+      readonly viewGeneration: number;
+      readonly kind: "system_resume";
+      readonly reason: "system_resume";
+    };
+
+function sanitizeRealtimeReason(
+  raw: unknown,
+  fallback: RealtimeReasonCode = "realtime_disconnect",
+): RealtimeReasonCode {
+  return normalizeRealtimeReason(raw, fallback);
+}
+
 function parseOptionalPreviewBounds(raw: unknown): PreviewBounds | null {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -340,6 +397,7 @@ export interface DesktopHostOptions {
   readonly onProjectProviders?: (event: ProjectProviderEvent) => void;
   readonly onLocalProviderAuth?: (event: LocalProviderAuthState) => void;
   readonly onLocalProviderInstall?: (event: LocalProviderInstallState) => void;
+  readonly onRealtimeEvent?: (event: DesktopRealtimeEvent) => void;
   readonly onSessionEvent?: (event: DesktopSessionEvent) => void;
   readonly onLocalHostStatusChanged?: (status: DesktopLocalHostStatus) => void;
   readonly localBrokerSocketPath?: string | null;
@@ -365,6 +423,8 @@ export interface DesktopHostOptions {
   readonly allowInsecureLoopbackRelayForTests?: boolean;
   readonly goTrue?: GoTrueAuthPort;
   readonly transport?: EnvironmentTransportPort;
+  readonly realtime?: RealtimeChannelPort;
+  readonly realtimeWebSocketCtor?: RealtimeWebSocketConstructor;
   readonly locks?: ExclusiveLockPort;
   readonly now?: () => number;
   readonly mcpGatewayAllowedWorkspaceRoots?: readonly string[];
@@ -531,6 +591,19 @@ export class DesktopHost {
   readonly trustedOrigins: ReadonlySet<string>;
   readonly accounts: ShellAccountManager;
   readonly connection: ShellConnectionManager;
+  private readonly transport: EnvironmentTransportPort;
+  private readonly onRealtimeEvent: ((event: DesktopRealtimeEvent) => void) | null;
+  private realtimeSubEpoch = 0;
+  private realtimeSubscribeAbort: AbortController | null = null;
+  private lastRealtimeScopeKey = "";
+  private activeRealtime: {
+    readonly subscriptionId: string;
+    readonly epoch: number;
+    readonly pinned: PinnedAccountContext;
+    readonly workspaceId: string;
+    readonly handle: SubscriptionHandle;
+  } | null = null;
+  private destroyed = false;
   readonly sessionTransport: DesktopSessionTransportManager;
   readonly embeddedHost: EmbeddedHostSupervisor | null;
   private readonly localProviderAuth: DesktopLocalProviderAuthManager;
@@ -758,6 +831,7 @@ export class DesktopHost {
     this.openExternal = options.openExternal;
     this.clearCachePartition = options.clearCachePartition ?? null;
     this.onStateChanged = options.onStateChanged ?? null;
+    this.onRealtimeEvent = options.onRealtimeEvent ?? null;
     this.claimedHttpsCallbackUrl = options.claimedHttpsCallbackUrl ?? null;
     this.allowLoopbackCallback = options.allowLoopbackCallback ?? true;
     this.embeddedHost = options.embeddedHost ?? null;
@@ -946,14 +1020,36 @@ export class DesktopHost {
       now: options.now,
     });
 
+    let defaultRealtime: RealtimeChannelPort | undefined = options.realtime;
+    if (!defaultRealtime && !options.transport) {
+      const wsCtor =
+        options.realtimeWebSocketCtor ??
+        (typeof globalThis.WebSocket === "function"
+          ? (globalThis.WebSocket as unknown as RealtimeWebSocketConstructor)
+          : undefined);
+      if (wsCtor) {
+        try {
+          defaultRealtime = new SupabaseMemberRealtimeClient({
+            apiUrl: this.config.apiUrl,
+            anonKey: this.config.anonKey,
+            ...(options.now ? { now: options.now } : {}),
+            webSocketCtor: wsCtor,
+          });
+        } catch {
+          defaultRealtime = undefined;
+        }
+      }
+    }
+
     const transport =
       options.transport ??
       new CloudTransportAdapter({
         config: this.config,
         configOptions: options.configOptions,
         getAccessToken: (pinned, signal) => this.accounts.getValidAccessToken(pinned, { signal }),
+        ...(defaultRealtime ? { realtime: defaultRealtime } : {}),
       });
-
+    this.transport = transport;
     this.connection = new ShellConnectionManager({ transport });
     this.sessionTransport = new DesktopSessionTransportManager({
       config: this.config,
@@ -1003,6 +1099,11 @@ export class DesktopHost {
         owner => this.accounts.getAccounts().find(row => row.userId === owner)?.loginId);
     }
     this.unsubAccounts = this.accounts.onChange(() => {
+      const nextRealtimeScope = this.currentRealtimeScopeKey();
+      if (nextRealtimeScope !== this.lastRealtimeScopeKey) {
+        this.lastRealtimeScopeKey = nextRealtimeScope;
+        this.teardownActiveRealtime();
+      }
       this.invalidateStockBindingAuthorityCache();
       this.channelWake?.refreshInBackground();
       this.closeProviderSession();
@@ -4436,6 +4537,7 @@ export class DesktopHost {
           if (typeof obj.targetLoginId !== "string" || obj.targetLoginId.length === 0) {
             throw new DesktopIpcSecurityError("invalid_payload", "targetLoginId is required.");
           }
+          this.teardownActiveRealtime();
           this.sessionTransport.closeAll("account_switch");
           await this.connection.disconnect("account_switch");
           assertPinnedContextCurrent(pinned);
@@ -4451,6 +4553,7 @@ export class DesktopHost {
           const targetLoginId = typeof obj.targetLoginId === "string" && obj.targetLoginId.length > 0
             ? obj.targetLoginId
             : claim.loginId;
+          this.teardownActiveRealtime();
           this.sessionTransport.closeAll("sign_out");
           await this.connection.disconnect("sign_out");
           assertPinnedContextCurrent(pinned);
@@ -4489,6 +4592,7 @@ export class DesktopHost {
               pinned = assertAuthoritativeState(this.accounts, parseAuthoritativeClaim(obj.context));
             }
           }
+          this.teardownActiveRealtime();
           this.sessionTransport.closeAll("sign_out_all");
           await this.closeActiveLoopback();
           await this.connection.disconnect("sign_out_all");
@@ -4525,6 +4629,7 @@ export class DesktopHost {
           if (obj.workspaceId !== null && (typeof obj.workspaceId !== "string" || obj.workspaceId.length === 0)) {
             throw new DesktopIpcSecurityError("invalid_payload", "workspaceId must be a non-empty string or null.");
           }
+          this.teardownActiveRealtime();
           this.sessionTransport.closeAll("workspace_switch");
           await this.connection.disconnect("workspace_switch");
           assertPinnedContextCurrent(pinned);
@@ -4643,6 +4748,138 @@ export class DesktopHost {
               contentType: typeof blob.type === "string" ? blob.type.slice(0, 256) : "",
             },
           };
+        }
+
+        case DESKTOP_IPC_CHANNELS.REALTIME_SUBSCRIBE: {
+          if (this.destroyed) {
+            throw new DesktopIpcSecurityError("host_destroyed", "Desktop host is shutting down.", 503);
+          }
+          const req = parseRealtimeSubscribePayload(rawPayload);
+          const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
+          this.lastRealtimeScopeKey = this.currentRealtimeScopeKey();
+          this.teardownActiveRealtime();
+          const myEpoch = this.realtimeSubEpoch;
+          const attemptAbort = new AbortController();
+          this.realtimeSubscribeAbort = attemptAbort;
+          const subscriptionId = `rt_${randomUUID().replaceAll("-", "")}`;
+          let terminalEventEmitted = false;
+          const isLive = (): boolean =>
+            !this.destroyed &&
+            !attemptAbort.signal.aborted &&
+            this.realtimeSubEpoch === myEpoch &&
+            pinned.isCurrent(req.workspaceId);
+
+          let handle: SubscriptionHandle;
+          try {
+            handle = await this.transport.subscribeWorkspaceSignals(pinned, req.workspaceId, {
+              signal: attemptAbort.signal,
+              onSubscribed: () => {
+                if (!isLive()) return;
+                this.emitRealtimeEvent({
+                  subscriptionId,
+                  loginId: pinned.loginId,
+                  workspaceId: req.workspaceId,
+                  viewGeneration: pinned.viewGeneration,
+                  kind: "subscribed",
+                });
+              },
+              onSignal: (event) => {
+                if (!isLive() || event.workspaceId !== req.workspaceId) return;
+                const safeSignal: WorkspaceSignalEvent = {
+                  id: typeof event.id === "string" ? event.id.slice(0, 128) : "",
+                  workspaceId: req.workspaceId,
+                  conversationId: typeof event.conversationId === "string" ? event.conversationId.slice(0, 128) : null,
+                  threadRootId: typeof event.threadRootId === "string" ? event.threadRootId.slice(0, 128) : null,
+                  kind: typeof event.kind === "string" ? event.kind.slice(0, 64) : "signal",
+                  createdAt:
+                    typeof event.createdAt === "string"
+                      ? event.createdAt.slice(0, 64)
+                      : new Date(this.nowMs()).toISOString(),
+                };
+                this.emitRealtimeEvent({
+                  subscriptionId,
+                  loginId: pinned.loginId,
+                  workspaceId: req.workspaceId,
+                  viewGeneration: pinned.viewGeneration,
+                  kind: "signal",
+                  event: safeSignal,
+                });
+              },
+              onDisconnect: (reason) => {
+                if (!isLive()) return;
+                terminalEventEmitted = true;
+                this.teardownRealtimeEpoch(myEpoch);
+                this.emitRealtimeEvent({
+                  subscriptionId,
+                  loginId: pinned.loginId,
+                  workspaceId: req.workspaceId,
+                  viewGeneration: pinned.viewGeneration,
+                  kind: "disconnect",
+                  reason: sanitizeRealtimeReason(reason, "socket_disconnect"),
+                });
+              },
+              onAuthExpired: (reason) => {
+                if (!isLive()) return;
+                terminalEventEmitted = true;
+                this.teardownRealtimeEpoch(myEpoch);
+                this.emitRealtimeEvent({
+                  subscriptionId,
+                  loginId: pinned.loginId,
+                  workspaceId: req.workspaceId,
+                  viewGeneration: pinned.viewGeneration,
+                  kind: "auth_expired",
+                  reason: sanitizeRealtimeReason(reason, "auth_expired"),
+                });
+              },
+            });
+          } catch (error) {
+            if (!isLive()) {
+              throw new DesktopIpcSecurityError(
+                "stale_context",
+                "Account or workspace context changed while subscribing to realtime signals.",
+                409,
+              );
+            }
+            throw error;
+          }
+
+          if (terminalEventEmitted) {
+            try {
+              handle.unsubscribe();
+            } catch {
+              // Best-effort cleanup after synchronous terminal event.
+            }
+            return { ok: true, data: { subscriptionId } };
+          }
+          if (!isLive()) {
+            try {
+              handle.unsubscribe();
+            } catch {
+              // Best-effort cleanup on stale context.
+            }
+            throw new DesktopIpcSecurityError(
+              "stale_context",
+              "Account or workspace context changed while subscribing to realtime signals.",
+              409,
+            );
+          }
+          this.activeRealtime = {
+            subscriptionId,
+            epoch: myEpoch,
+            pinned,
+            workspaceId: req.workspaceId,
+            handle,
+          };
+          return { ok: true, data: { subscriptionId } };
+        }
+
+        case DESKTOP_IPC_CHANNELS.REALTIME_UNSUBSCRIBE: {
+          const req = parseRealtimeUnsubscribePayload(rawPayload);
+          if (this.activeRealtime?.subscriptionId === req.subscriptionId) {
+            this.teardownActiveRealtime();
+            return { ok: true, data: { unsubscribed: true } };
+          }
+          return { ok: true, data: { unsubscribed: false } };
         }
 
         case DESKTOP_IPC_CHANNELS.SESSION_DISCOVER_LOCAL: {
@@ -6753,7 +6990,96 @@ export class DesktopHost {
     await this.installationKeysVaultV2?.flushPendingWrites();
   }
 
+  private currentRealtimeScopeKey(): string {
+    const active = this.accounts.getActiveAccount();
+    return `${active?.loginId ?? ""}|${this.accounts.getActiveWorkspaceId() ?? ""}|${this.accounts.getViewGeneration()}`;
+  }
+
+  private emitRealtimeEvent(event: DesktopRealtimeEvent): void {
+    if (this.destroyed || !this.onRealtimeEvent) return;
+    try {
+      this.onRealtimeEvent(event);
+    } catch {
+      // Isolate event sink errors.
+    }
+  }
+
+  private teardownRealtimeEpoch(epoch: number): void {
+    if (this.realtimeSubEpoch === epoch) {
+      this.teardownActiveRealtime();
+    }
+  }
+
+  private teardownActiveRealtime(): void {
+    this.realtimeSubEpoch += 1;
+    const pendingAbort = this.realtimeSubscribeAbort;
+    this.realtimeSubscribeAbort = null;
+    if (pendingAbort) {
+      try {
+        pendingAbort.abort();
+      } catch {
+        // Best-effort abort of in-flight realtime subscribe.
+      }
+    }
+    const current = this.activeRealtime;
+    this.activeRealtime = null;
+    if (!current) return;
+    try {
+      current.handle.unsubscribe();
+    } catch {
+      // Best-effort realtime teardown.
+    }
+  }
+
+  /**
+   * Synchronously tear down any active main-process Realtime subscription (e.g. on
+   * top-level window navigation, window destruction, or shutdown).
+   */
+  teardownRealtimeSubscriptions(): void {
+    this.teardownActiveRealtime();
+  }
+
+  /**
+   * Called on OS power resume (`powerMonitor` `"resume"`). Tears down any half-open
+   * main-process Realtime socket and notifies the renderer to re-establish with a fresh
+   * JWT and catch up missed channel signals.
+   */
+  handleSystemResume(): void {
+    if (this.destroyed) return;
+    const current = this.activeRealtime;
+    if (current) {
+      const stillCurrent = current.pinned.isCurrent(current.workspaceId);
+      this.teardownActiveRealtime();
+      if (stillCurrent) {
+        this.emitRealtimeEvent({
+          subscriptionId: current.subscriptionId,
+          loginId: current.pinned.loginId,
+          workspaceId: current.workspaceId,
+          viewGeneration: current.pinned.viewGeneration,
+          kind: "disconnect",
+          reason: "system_resume",
+        });
+      }
+      return;
+    }
+    // Even if the renderer previously exhausted reconnect attempts while asleep (`status: "error"`),
+    // notify it so `ShellConnectionManager.reconnectIfActive("system_resume")` can recover.
+    this.teardownActiveRealtime();
+    const pinned = this.accounts.pinContext();
+    if (!pinned || !pinned.workspaceId) return;
+    this.emitRealtimeEvent({
+      subscriptionId: "*",
+      loginId: pinned.loginId,
+      workspaceId: pinned.workspaceId,
+      viewGeneration: pinned.viewGeneration,
+      kind: "system_resume",
+      reason: "system_resume",
+    });
+  }
+
   async destroy(options?: { readonly forUpdateInstall?: boolean }): Promise<void> {
+    this.destroyed = true;
+    this.teardownActiveRealtime();
     this.invalidateStockBindingAuthorityCache();
     closePooledOwnerSocket();
     invalidateDetectedLocalProvidersCache();

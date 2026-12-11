@@ -1348,3 +1348,22 @@ test("macOS ad-hoc signing plans Frameworks-only inside-out targets, excludes Re
   await symlink(outside, join(fwHelpers, "escape.dylib"));
   await assert.rejects(() => planMacAdhocSignTargets(appDir), /symlink escape/);
 });
+
+test("Desktop version is synchronized across package.json and packaged smoke verifiers", async () => {
+  const pkg = JSON.parse(
+    await readFile(join(SHELL_ROOT, "apps/desktop/package.json"), "utf8"),
+  ) as { version: string };
+  assert.match(pkg.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
+
+  const onboardingScript = await readFile(
+    join(SHELL_ROOT, "apps/desktop/scripts/verify-local-onboarding.mjs"),
+    "utf8",
+  );
+  assert.ok(onboardingScript.includes(`appVersion: "${pkg.version}"`));
+
+  const workerScript = await readFile(
+    join(SHELL_ROOT, "apps/desktop/scripts/verify-packaged-worker.mjs"),
+    "utf8",
+  );
+  assert.ok(workerScript.includes(`options.appVersion ?? "${pkg.version}"`));
+});

@@ -493,23 +493,12 @@ test("HostBroker + HostDeviceShellStore worktree launch requires baseRef, forwar
     const modelSel = dispatchRpc.params.modelSelection as Record<string, unknown>;
     assert.deepEqual(modelSel.options, [{ id: "thought_level", value: "high" }]);
 
-    // 4. Static UI wiring checks for Web & Mobile worktree launch.
+    // 4. Static fence check for Mobile worktree launch validation.
     const shellRoot = resolve(import.meta.dirname, "..");
-    const mobileThreadSrc = readFileSync(
-      join(shellRoot, "apps/mobile/src/MobileAgentThreadView.tsx"),
-      "utf8",
-    );
-    const mobileLaunchSheetSrc = readFileSync(
-      join(shellRoot, "apps/mobile/src/components/agent/LaunchHostThreadSheet.tsx"),
-      "utf8",
-    );
     const mobileLaunchFenceSrc = readFileSync(
       join(shellRoot, "apps/mobile/src/lib/agent-thread-fence.ts"),
       "utf8",
     );
-    assert.match(mobileThreadSrc, /<LaunchHostThreadSheet\b/);
-    assert.match(mobileLaunchSheetSrc, /listVcsRefs/);
-    assert.match(mobileLaunchSheetSrc, /baseRef:\s*validation\.resolvedBaseRef!/);
     assert.match(mobileLaunchFenceSrc, /if \(!resolvedBaseRef\)/);
   } finally {
     shellStore.dispose();

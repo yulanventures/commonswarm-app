@@ -645,7 +645,7 @@ export class MobileHost {
     await this.accounts.switchAccount(targetLoginId, { expectedContext: pinned });
     const nextActive = this.accounts.getActiveAccount();
     if (!nextActive || nextActive.userId !== pinned.userId) {
-      await this.controlKeys.clearAccount(pinned.userId);
+      await this.controlKeys.clearAccountControlKeyState(pinned.userId);
     }
     this.clearMemoryCachesCb?.();
     return this.getAuthStateSnapshot();
@@ -668,7 +668,7 @@ export class MobileHost {
     await this.accounts.signOut(loginToClear, { expectedContext: pinned });
     const remainingSameUser = this.accounts.getAccounts().some((a) => a.userId === userIdToClear);
     if (!remainingSameUser) {
-      await this.controlKeys.clearAccount(userIdToClear);
+      await this.controlKeys.clearAccountControlKeyState(userIdToClear);
     }
     await this.credentials.flushPendingDeletes();
     this.clearMemoryCachesCb?.();
@@ -689,7 +689,7 @@ export class MobileHost {
       this.assertStillCurrent(pinned);
     }
     await this.accounts.signOutAll(pinned ? { expectedContext: pinned } : undefined);
-    await this.controlKeys.clearAllAccounts();
+    await this.controlKeys.clearAllControlKeyState();
     await this.credentials.flushPendingDeletes();
     this.clearMemoryCachesCb?.();
     await this.clearImageAndHttpCachesCb?.();

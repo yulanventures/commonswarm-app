@@ -2583,6 +2583,19 @@ export class BrokerRelayE2eeV2Manager {
     return this.getActiveEntriesForBinding(bindingId, bindingEpoch).length > 0;
   }
 
+  hasActiveOrPendingSessionForBinding(bindingId: string, bindingEpoch?: number): boolean {
+    const normalized = bindingId === "-" ? "-" : bindingId.toLowerCase();
+    for (const map of [this.activeSessions, this.pendingSessions]) {
+      for (const entry of map.values()) {
+        if (entry.session.isClosed) continue;
+        if (entry.session.routing.binding_id !== normalized) continue;
+        if (bindingEpoch !== undefined && Number(entry.session.routing.binding_epoch) !== bindingEpoch) continue;
+        return true;
+      }
+    }
+    return false;
+  }
+
   getStats(): {
     readonly inFlightCount: number;
     readonly pendingCount: number;

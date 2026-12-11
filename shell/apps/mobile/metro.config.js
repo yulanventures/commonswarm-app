@@ -1,11 +1,25 @@
+import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDefaultConfig } from "expo/metro-config";
 import { withUniwindConfig } from "uniwind/metro";
+import { createMobileOverlay } from "./metro/upstream-overlay.mjs";
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
 const shellRoot = resolve(projectRoot, "..", "..");
 const repoRoot = resolve(shellRoot, "..");
+
+const overlay = createMobileOverlay(shellRoot);
+
+// Pin all `effect` / `effect/*` imports across workspace packages to mobile's single `effect` copy.
+const effectRoot = resolve(projectRoot, "node_modules/effect");
+const effectPkg = JSON.parse(readFileSync(resolve(effectRoot, "package.json"), "utf8"));
+const effectExports = new Map();
+for (const [key, target] of Object.entries(effectPkg.exports ?? {})) {
+  if (typeof target !== "string" || !target.startsWith("./")) continue;
+  const spec = key === "." ? "effect" : `effect/${key.slice(2)}`;
+  effectExports.set(spec, resolve(effectRoot, target.slice(2)));
+}
 
 const config = getDefaultConfig(projectRoot);
 config.watchFolders = [shellRoot, repoRoot];
@@ -21,6 +35,26 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
     upstreamResolveRequest
       ? upstreamResolveRequest(context, name, platform)
       : context.resolveRequest(context, name, platform);
+
+  const effectTarget = effectExports.get(moduleName);
+  if (effectTarget) {
+    return {
+      type: "sourceFile",
+      filePath: effectTarget,
+    };
+  }
+
+  if (moduleName.startsWith("@pierre/diffs/utils/")) {
+    return resolveDefault("@pierre/diffs");
+  }
+
+  const overlaid = overlay.resolveMobileModule(moduleName, context.originModulePath, platform);
+  if (overlaid) {
+    return {
+      type: "sourceFile",
+      filePath: overlaid.filePath,
+    };
+  }
 
   try {
     return resolveDefault(moduleName);
@@ -41,8 +75,16 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   }
 };
 
-export default withUniwindConfig(config, {
+const uniwindConfig = withUniwindConfig(config, {
   cssEntryFile: "./global.css",
   dtsFile: "./src/uniwind-types.d.ts",
   polyfills: { rem: 14 },
 });
+
+uniwindConfig.transformer = {
+  ...uniwindConfig.transformer,
+  commonswarmInnerTransformerPath: uniwindConfig.transformerPath,
+};
+uniwindConfig.transformerPath = resolve(projectRoot, "metro/brand-transformer.cjs");
+
+export default uniwindConfig;

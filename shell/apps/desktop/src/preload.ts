@@ -28,6 +28,7 @@ import { DESKTOP_EVENT_CHANNELS, DESKTOP_IPC_CHANNELS } from "./constants.ts";
 import type {
   DesktopAuthStateSnapshot,
   DesktopIpcResult,
+  DesktopRealtimeEvent,
   DesktopSignOutAllIpcData,
   DesktopSignOutIpcData,
 } from "./desktop-host.ts";
@@ -118,6 +119,14 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
     downloadPath: string;
     maxBytes?: number;
   }): Promise<DesktopIpcResult<{ readonly bytes: Uint8Array; readonly contentType: string }>>;
+  subscribeWorkspaceSignals(input: {
+    context: DesktopAuthoritativeClaim;
+    workspaceId: string;
+  }): Promise<DesktopIpcResult<{ readonly subscriptionId: string }>>;
+  unsubscribeWorkspaceSignals(input: {
+    subscriptionId: string;
+  }): Promise<DesktopIpcResult<{ readonly unsubscribed: boolean }>>;
+  onRealtimeEvent(listener: (event: DesktopRealtimeEvent) => void): () => void;
   discoverLocalHost(input: {
     readonly context: DesktopAuthoritativeClaim;
     readonly pins: readonly Pick<import("../../../packages/session-client/src/types.ts").PinnedHostIdentity,
@@ -601,6 +610,97 @@ function normalizePreloadDownloadStorageInput(input: unknown):
   };
 }
 
+const PRELOAD_REALTIME_SUB_ID_RE = /^rt_[A-Za-z0-9_-]{1,64}$/;
+
+function normalizePreloadRealtimeSubscribeInput(input: unknown):
+  | {
+      readonly ok: true;
+      readonly payload: {
+        readonly context: DesktopAuthoritativeClaim;
+        readonly workspaceId: string;
+      };
+    }
+  | { readonly ok: false; readonly result: DesktopIpcResult<{ readonly subscriptionId: string }> } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, result: preloadFail("invalid_payload", "realtime:subscribe payload must be an object.", 400) };
+  }
+  const obj = input as Record<string, unknown>;
+  const allowed = new Set(["context", "workspaceId"]);
+  for (const key of Object.keys(obj)) {
+    if (PRELOAD_FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      return {
+        ok: false,
+        result: preloadFail("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`, 400),
+      };
+    }
+    if (!allowed.has(key)) {
+      return {
+        ok: false,
+        result: preloadFail("unknown_field", `Unexpected field in realtime:subscribe payload: ${key}.`, 400),
+      };
+    }
+  }
+  const context = validatePreloadContext(obj.context);
+  if (!context) {
+    return { ok: false, result: preloadFail("invalid_payload", "realtime:subscribe context is invalid.", 400) };
+  }
+  if (typeof obj.workspaceId !== "string" || !PRELOAD_ID_RE.test(obj.workspaceId)) {
+    return {
+      ok: false,
+      result: preloadFail("invalid_payload", "realtime:subscribe workspaceId must be a valid identifier.", 400),
+    };
+  }
+  if (context.workspaceId !== obj.workspaceId) {
+    return {
+      ok: false,
+      result: preloadFail("stale_context", "realtime:subscribe workspaceId must match active context workspace.", 409),
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      context,
+      workspaceId: obj.workspaceId,
+    },
+  };
+}
+
+function normalizePreloadRealtimeUnsubscribeInput(input: unknown):
+  | {
+      readonly ok: true;
+      readonly payload: { readonly subscriptionId: string };
+    }
+  | { readonly ok: false; readonly result: DesktopIpcResult<{ readonly unsubscribed: boolean }> } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, result: preloadFail("invalid_payload", "realtime:unsubscribe payload must be an object.", 400) };
+  }
+  const obj = input as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (PRELOAD_FORBIDDEN_CREDENTIAL_KEYS.has(key)) {
+      return {
+        ok: false,
+        result: preloadFail("forbidden_credential_field", `Credentials are forbidden in IPC payloads (${key}).`, 400),
+      };
+    }
+    if (key !== "subscriptionId") {
+      return {
+        ok: false,
+        result: preloadFail("unknown_field", `Unexpected field in realtime:unsubscribe payload: ${key}.`, 400),
+      };
+    }
+  }
+  if (typeof obj.subscriptionId !== "string" || !PRELOAD_REALTIME_SUB_ID_RE.test(obj.subscriptionId)) {
+    return {
+      ok: false,
+      result: preloadFail("invalid_payload", "realtime:unsubscribe subscriptionId must be a valid identifier.", 400),
+    };
+  }
+  return {
+    ok: true,
+    payload: { subscriptionId: obj.subscriptionId },
+  };
+}
+
 export function createStockPreloadApi(ipc: ElectronPreloadBindings["ipcRenderer"]) {
   return Object.freeze({
     register: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.register, input),
@@ -665,6 +765,27 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       return ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.TRANSPORT_DOWNLOAD_STORAGE, checked.payload) as Promise<
         DesktopIpcResult<{ readonly bytes: Uint8Array; readonly contentType: string }>
       >;
+    },
+    subscribeWorkspaceSignals: (input) => {
+      const checked = normalizePreloadRealtimeSubscribeInput(input);
+      if (!checked.ok) return Promise.resolve(checked.result);
+      return ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.REALTIME_SUBSCRIBE, checked.payload) as Promise<
+        DesktopIpcResult<{ readonly subscriptionId: string }>
+      >;
+    },
+    unsubscribeWorkspaceSignals: (input) => {
+      const checked = normalizePreloadRealtimeUnsubscribeInput(input);
+      if (!checked.ok) return Promise.resolve(checked.result);
+      return ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.REALTIME_UNSUBSCRIBE, checked.payload) as Promise<
+        DesktopIpcResult<{ readonly unsubscribed: boolean }>
+      >;
+    },
+    onRealtimeEvent: (listener) => {
+      const wrapped = (_event: unknown, data: unknown) => {
+        listener(data as DesktopRealtimeEvent);
+      };
+      ipcRenderer.on(DESKTOP_EVENT_CHANNELS.REALTIME_EVENT, wrapped);
+      return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.REALTIME_EVENT, wrapped);
     },
     discoverLocalHost: (input) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.SESSION_DISCOVER_LOCAL, input) as ReturnType<CommonSwarmDesktopBridge["discoverLocalHost"]>,

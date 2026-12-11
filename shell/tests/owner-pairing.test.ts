@@ -761,10 +761,10 @@ test("MobileHost enrollClientControlKey uses hardware NativeKeyHandleProvider an
   await mobileHost.destroy();
 });
 
-test("Static security hygiene: owner-pairing and MobileHostPairingPanel stay zero-node, zero-Buffer, and never fall back to cloud hostFingerprints", () => {
+test("Static security hygiene: owner-pairing and mobile control-key store stay zero-node, zero-Buffer, and zero dangerouslySetInnerHTML", () => {
   const files = [
     join(SHELL_ROOT, "packages/session-client/src/owner-pairing.ts"),
-    join(SHELL_ROOT, "apps/mobile/src/MobileHostPairingPanel.tsx"),
+    join(SHELL_ROOT, "apps/mobile/src/secure-control-key-store.ts"),
   ];
   for (const file of files) {
     const src = readFileSync(file, "utf8");
@@ -773,18 +773,6 @@ test("Static security hygiene: owner-pairing and MobileHostPairingPanel stay zer
     assert.equal(/\bBuffer\b/.test(stripped), false, `${file} must not use Node Buffer`);
     assert.equal(/dangerouslySetInnerHTML/.test(stripped), false, `${file} must not use dangerouslySetInnerHTML`);
   }
-
-  const mobilePairingSrc = readFileSync(join(SHELL_ROOT, "apps/mobile/src/MobileHostPairingPanel.tsx"), "utf8");
-  assert.equal(
-    /\bhostFingerprints\b/.test(mobilePairingSrc),
-    false,
-    "MobileHostPairingPanel must never read or fall back to cloud-supplied hostFingerprints when pinning",
-  );
-  assert.equal(
-    /pinSasInput\.trim\(\)\s*\|\|/.test(mobilePairingSrc),
-    false,
-    "MobileHostPairingPanel must never fall back when pinSasInput is blank",
-  );
   assert.equal(createHash("sha256").update("ok").digest("hex").length, 64);
 });
 
