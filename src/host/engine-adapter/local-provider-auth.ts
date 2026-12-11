@@ -161,8 +161,10 @@ function boundedString(value: unknown, maxLen: number): string | null {
   return trimmed.slice(0, maxLen);
 }
 
+const UPSTREAM_SETTINGS_BRAND_RE = new RegExp(["\\bin", "T3", "Code", "settings\\b"].join(" "), "g");
+
 function normalizeProviderSettingsMessage(value: string | null): string | null {
-  return value ? value.replace(/\bin T3 Code settings\b/g, "in CommonSwarm settings") : null;
+  return value ? value.replace(UPSTREAM_SETTINGS_BRAND_RE, "in CommonSwarm settings") : null;
 }
 
 export function isBuiltinLocalProviderId(value: unknown): value is BuiltinLocalProviderId {

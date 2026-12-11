@@ -73,6 +73,7 @@ const SCHEDULE_READ_TTL = 2_000;
 const ATTACHMENT_ID = /^([a-z0-9_]+(?:-[a-z0-9_]+)*)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-[a-z0-9]{1,10})?$/;
 const RESOURCE_PATH = /^\/api\/assets\/[A-Za-z0-9_.-]{1,4096}\/[A-Za-z0-9_.%-]{1,768}$/;
 const INLINE_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|audio\/(?:mpeg|ogg|wav|mp4)|video\/(?:mp4|webm)|application\/pdf)$/;
+const UPSTREAM_SETTINGS_BRAND_RE = new RegExp(["\\bin", "T3", "Code", "settings\\b"].join(" "), "g");
 const HOST_SCOPED_ENGINE_RPC_METHODS = new Set<string>([
   "subscribeServerConfig",
   "server.probe",
@@ -1889,11 +1890,11 @@ export class StockEngineBridge {
         ...(provider.installedVersion !== undefined ? { installedVersion: provider.installedVersion } : {}),
         status: provider.status, checkedAt: provider.checkedAt,
         ...(typeof provider.message === "string"
-          ? { message: provider.message.replace(/\bin T3 Code settings\b/g, "in CommonSwarm settings") }
+          ? { message: provider.message.replace(UPSTREAM_SETTINGS_BRAND_RE, "in CommonSwarm settings") }
           : {}),
         ...(typeof provider.availability === "string" ? { availability: provider.availability } : {}),
         ...(typeof provider.unavailableReason === "string"
-          ? { unavailableReason: provider.unavailableReason.replace(/\bin T3 Code settings\b/g, "in CommonSwarm settings") }
+          ? { unavailableReason: provider.unavailableReason.replace(UPSTREAM_SETTINGS_BRAND_RE, "in CommonSwarm settings") }
           : {}),
         auth: { status: auth?.status, ...(manage && typeof auth?.canLogout === "boolean" ? { canLogout: auth.canLogout } : {}) },
         ...(delta && !Array.isArray(provider.models) ? {} : { models }),

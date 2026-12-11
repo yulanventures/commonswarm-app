@@ -56,6 +56,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "onLocalProviderAuth",
   "onLocalProviderInstall",
   "onProjectProviders",
+  "onRealtimeEvent",
   "onSessionEvent",
   "onSetupLocalHostRequested",
   "onStateChanged",
@@ -89,7 +90,9 @@ const EXPECTED_BRIDGE_METHODS = [
   "startLocalProviderAuth",
   "startLocalProviderInstall",
   "stopHostingOnThisMac",
+  "subscribeWorkspaceSignals",
   "switchAccount",
+  "unsubscribeWorkspaceSignals",
   "uploadStorage",
 ];
 

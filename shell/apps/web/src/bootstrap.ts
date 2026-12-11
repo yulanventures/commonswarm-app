@@ -575,12 +575,12 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
       connection.reconnectIfActive("system_resume");
     });
   } else if (!desktopShellBridge) {
-    if (typeof window !== "undefined") {
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("online", () => {
         connection.reconnectIfActive("network_online");
       });
     }
-    if (typeof document !== "undefined") {
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       let hiddenAtMs: number | null = document.visibilityState === "hidden" ? Date.now() : null;
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "hidden") {
