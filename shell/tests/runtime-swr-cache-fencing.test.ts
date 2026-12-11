@@ -1458,3 +1458,78 @@ test("CloudTransportAdapter bounds parallel ask_choices and signal_reactions bat
   );
   assert.ok(fetchCalls <= 4, `Mid-flight abort must stop queued batches from launching (launched ${fetchCalls})`);
 });
+
+test("ShellConnectionManager.read bypassSingleFlight skips active single-flight coalescing and aborts cleanly on scope switch", async () => {
+  const gates: Array<{ resolve: (v: Record<string, unknown>) => void; signal?: AbortSignal }> = [];
+  const transport = {
+    getCapabilities: () => ({
+      supportsCloudWorkspaces: true,
+      supportsRealtimeSignals: false,
+      supportsLocalWorktrees: false,
+      supportsInlineDiffs: false,
+      supportsTerminal: false,
+      supportsAcpProviders: false,
+    }),
+    connect: async () => {},
+    disconnect: async () => {},
+    read: async (_pinned: PinnedAccountContext, _req: unknown, signal?: AbortSignal) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason ?? new Error("Aborted"));
+          return;
+        }
+        const entry = { resolve, signal };
+        gates.push(entry);
+        signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("Aborted")), { once: true });
+      }),
+    command: async () => ({}),
+    subscribeWorkspaceSignals: async () => ({ unsubscribe: () => {} }),
+  };
+
+  const conn = new ShellConnectionManager({ transport: transport as never });
+  let activeWs = WS_A;
+  const pinnedA: PinnedAccountContext = {
+    loginId: "login-bypass",
+    userId: USER_1,
+    workspaceId: WS_A,
+    viewGeneration: 1,
+    isCurrent: (ws?: string | null) => ws === undefined || ws === activeWs,
+  };
+
+  // Start a coalesced read, then an overlapping bypassSingleFlight read on the exact same resource.
+  const sharedRead = conn.read(pinnedA, { resource: "members", workspaceId: WS_A });
+  const joinedRead = conn.read(pinnedA, { resource: "members", workspaceId: WS_A });
+  assert.equal(gates.length, 1, "Default concurrent reads coalesce into one transport call");
+
+  const bypassRead = conn.read(pinnedA, { resource: "members", workspaceId: WS_A }, undefined, {
+    bypassSingleFlight: true,
+  });
+  assert.equal(gates.length, 2, "bypassSingleFlight: true must issue an independent fresh transport call");
+
+  gates[1]!.resolve({ members: [{ user_id: USER_1, role: "owner" }], fresh: true });
+  const freshRes = await bypassRead;
+  assert.equal(freshRes.fresh, true);
+  gates[0]!.resolve({ members: [{ user_id: USER_1, role: "owner" }], fresh: false });
+  const [r1, r2] = await Promise.all([sharedRead, joinedRead]);
+  assert.equal(r1.fresh, false);
+  assert.equal(r2.fresh, false);
+
+  // Verify an in-flight bypassSingleFlight read aborts and rejects with StaleContextError on workspace switch.
+  const bypassToAbort = conn.read(pinnedA, { resource: "members", workspaceId: WS_A }, undefined, {
+    bypassSingleFlight: true,
+  });
+  assert.equal(gates.length, 3);
+  activeWs = WS_B;
+  const pinnedB: PinnedAccountContext = {
+    loginId: "login-bypass",
+    userId: USER_1,
+    workspaceId: WS_B,
+    viewGeneration: 2,
+    isCurrent: (ws?: string | null) => ws === undefined || ws === activeWs,
+  };
+  const wsBRead = conn.read(pinnedB, { resource: "members", workspaceId: WS_B });
+  assert.equal(gates[2]!.signal?.aborted, true, "Scope switch must abort in-flight bypassSingleFlight read");
+  await assert.rejects(bypassToAbort, (err: unknown) => err instanceof StaleContextError);
+  gates[3]!.resolve({ members: [] });
+  await wsBRead;
+});

@@ -508,6 +508,7 @@ export class ShellConnectionManager {
     pinned: PinnedAccountContext,
     request: TransportReadRequest,
     signal?: AbortSignal,
+    options?: { readonly bypassSingleFlight?: boolean },
   ): Promise<T> {
     if (!pinned.isCurrent(request.workspaceId)) {
       throw new StaleContextError("Read refused: PinnedAccountContext is stale.");
@@ -520,7 +521,9 @@ export class ShellConnectionManager {
     const startScopeGeneration = this.scopeGeneration;
     const startConnectionEpoch = this.connectionEpoch;
 
-    const canCoalesce = !NON_COALESCED_READ_RESOURCES.has(request.resource);
+    const canCoalesce =
+      options?.bypassSingleFlight !== true &&
+      !NON_COALESCED_READ_RESOURCES.has(request.resource);
     if (!canCoalesce) {
       const localController = new AbortController();
       this.uncoalescedControllers.add(localController);

@@ -2300,15 +2300,6 @@ test("StockBridgePool binds cached authority TTL to the exact source snapshot ev
                 : null,
             })}\n`);
           };
-          if (n === 2 && holdSeat2SecondConfirm) {
-            seat2ResolveCount += 1;
-            if (seat2ResolveCount === 2) {
-              const gate = holdSeat2SecondConfirm;
-              seat2SecondConfirmEntered?.resolve();
-              void gate.promise.then(() => sendReply());
-              continue;
-            }
-          }
           sendReply();
         }
       }
@@ -2409,9 +2400,19 @@ test("StockBridgePool binds cached authority TTL to the exact source snapshot ev
     origins: new Set([DESKTOP_APP_ORIGIN]),
     getContext: () => host.accounts.pinContext(),
     getLease: () => lease,
-    resolveBinding: (context, thread, signal, opts) => {
+    resolveBinding: async (context, thread, signal, opts) => {
       if (thread === threadIdFor(2)) resolveBindingCallsForSeat2 += 1;
-      return host.resolveStockBinding(context, thread, signal, opts?.bypassCache ? { bypassCloudCache: true } : undefined);
+      const resolved = await host.resolveStockBinding(
+        context,
+        thread,
+        signal,
+        opts?.bypassCache ? { bypassCloudCache: true } : undefined,
+      );
+      if (thread === threadIdFor(2) && holdSeat2SecondConfirm) {
+        seat2SecondConfirmEntered?.resolve();
+        await holdSeat2SecondConfirm.promise;
+      }
+      return resolved;
     },
     onInvalidateAuthorityCache: () => host.invalidateStockBindingAuthorityCache(),
     send: (target, event) => target.send(DESKTOP_STOCK_EVENT, event),
@@ -2487,4 +2488,643 @@ test("StockBridgePool binds cached authority TTL to the exact source snapshot ev
   });
   assert.equal(seat2AfterS1Expiry.ok, false, "seat 2 cached from S1 must expire at S1+2000ms, not borrow S2's newer timestamp");
   assert.equal(resolveBindingCallsForSeat2, 2, "expired S1 entry must re-query DesktopHost instead of serving stale cache");
+});
+
+test("DesktopHost cloud snapshot publication uses monotonic request sequence so an older fixed-clock read never overwrites newer downgraded authority", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "cs-pool-monoseq-"));
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ownerAuthToken = "owner-monoseq-token-0123456789abcdef";
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const identityPubEd25519 = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64url");
+  const identityPrivEd25519 = privateKey.export({ type: "pkcs8", format: "der" }).subarray(-32).toString("base64url");
+  const fingerprints = deriveHostIdentityFingerprints(identityPubEd25519);
+  const paths = resolveHostStatePaths(stateDir);
+  writeHostIdentityFile(paths, {
+    version: 1,
+    deviceId: DEVICE_ID,
+    deviceGeneration: 1,
+    identityPubEd25519,
+    identityPrivEd25519,
+    identityFingerprintSha256: fingerprints.fingerprintSha256,
+    identitySasFingerprint: fingerprints.sasFingerprint,
+    createdAt: DATE,
+  });
+  writeHostEnrollmentFile(paths, {
+    version: 1,
+    device_id: DEVICE_ID,
+    device_generation: 1,
+    owner_user_id: OWNER_USER_ID,
+    api_url: "https://api.commonswarm.com",
+    label: "MonoSeq Mac",
+    enrolled_at: DATE,
+  });
+
+  let brokerConfirmHold: ReturnType<typeof deferred<void>> | null = null;
+  let brokerConfirmEntered: ReturnType<typeof deferred<void>> | null = null;
+  let seat1ResolveCalls = 0;
+
+  const ownerSocketPath = join(dir, "owner.sock");
+  const server = createNetServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (;;) {
+        const idx = buffer.indexOf("\n");
+        if (idx === -1) break;
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as { id: string; method: string; params?: { thread_id?: string } };
+        if (req.method === "status") {
+          socket.write(`${JSON.stringify({
+            type: "response",
+            id: req.id,
+            ok: true,
+            result: {
+              device_id: DEVICE_ID,
+              device_generation: 1,
+              owner_user_id: OWNER_USER_ID,
+              approved_control_keys: [],
+            },
+          })}\n`);
+        } else if (req.method === "resolve_stock_binding") {
+          const isSeat1 = req.params?.thread_id === threadIdFor(1);
+          const sendBindingReply = () => {
+            socket.write(`${JSON.stringify({
+              type: "response",
+              id: req.id,
+              ok: true,
+              result: {
+                binding_id: bindingIdFor(isSeat1 ? 1 : 2),
+                binding_epoch: 1,
+                workspace_id: WORKSPACE_A,
+                principal_id: seatIdFor(isSeat1 ? 1 : 2),
+                owner_user_id: OWNER_USER_ID,
+                device_id: DEVICE_ID,
+                device_generation: 1,
+                engine_env_id: "local",
+                engine_project_id: "project-a",
+                engine_thread_id: threadIdFor(isSeat1 ? 1 : 2),
+                provider: "codex",
+                runtime_ceiling: "auto",
+                can_write: true,
+                local_owner: true,
+              },
+            })}\n`);
+          };
+          if (isSeat1 && brokerConfirmHold) {
+            seat1ResolveCalls += 1;
+            if (seat1ResolveCalls === 2) {
+              const gate = brokerConfirmHold;
+              brokerConfirmEntered?.resolve();
+              void gate.promise.then(sendBindingReply);
+              continue;
+            }
+          }
+          sendBindingReply();
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(ownerSocketPath, resolve));
+  t.after(() => server.close());
+
+  const fixedClock = 500_000;
+  let membersReadSeq = 0;
+  let currentCloudRole: "owner" | "viewer" = "owner";
+  let seat1Revoked = false;
+  let pauseFirstMembersRead = true;
+  const olderReadEntered = deferred<void>();
+  const releaseOlderRead = deferred<void>();
+
+  const transport: EnvironmentTransportPort = {
+    getCapabilities: () => ({
+      supportsCloudWorkspaces: true,
+      supportsRealtimeSignals: true,
+      supportsLocalWorktrees: false,
+      supportsInlineDiffs: false,
+      supportsTerminal: false,
+      supportsAcpProviders: false,
+    }),
+    connect: async () => {},
+    disconnect: async () => {},
+    read: async <T = Record<string, unknown>>(_pinned: PinnedAccountContext, request: TransportReadRequest): Promise<T> => {
+      if (request.resource === "members") {
+        membersReadSeq += 1;
+        if (pauseFirstMembersRead && membersReadSeq === 1) {
+          olderReadEntered.resolve();
+          await releaseOlderRead.promise;
+          return { members: [{ user_id: OWNER_USER_ID, role: "owner", revoked_at: null }] } as T;
+        }
+        return { members: [{ user_id: OWNER_USER_ID, role: currentCloudRole, revoked_at: null }] } as T;
+      }
+      if (request.resource === "roster") {
+        return {
+          agents: [1, 2].map((n) => ({
+            principal_id: seatIdFor(n),
+            owner_user_id: OWNER_USER_ID,
+            transport: "local",
+            revoked_at: null,
+          })),
+        } as T;
+      }
+      if (request.resource === "my_agent_thread_bindings") {
+        return {
+          bindings: [1, 2].map((n) => ({
+            binding_id: bindingIdFor(n),
+            binding_epoch: 1,
+            primary_workspace_id: WORKSPACE_A,
+            principal_id: seatIdFor(n),
+            owner_user_id: OWNER_USER_ID,
+            device_id: DEVICE_ID,
+            device_generation: 1,
+            engine_env_id: "local",
+            engine_project_id: "project-a",
+            engine_thread_id: threadIdFor(n),
+            revoked_at: n === 1 && seat1Revoked ? DATE : null,
+          })),
+        } as T;
+      }
+      return {} as T;
+    },
+    command: async <T = Record<string, unknown>>(_pinned: PinnedAccountContext, _request: TransportCommandRequest): Promise<T> => ({} as T),
+    subscribeWorkspaceSignals: async () => ({ unsubscribe() {} }),
+  };
+
+  const frame = { url: `${DESKTOP_APP_ORIGIN}/index.html` };
+  const fakeEmbeddedHost = {
+    stateDir,
+    getVerifiedOwnerSocketPath: () => ownerSocketPath,
+    getOwnerAuthToken: () => ownerAuthToken,
+    getStatus: () => ({ mode: "embedded", state: "running", ownerUserId: OWNER_USER_ID, deviceId: DEVICE_ID, deviceGeneration: 1 }),
+    addStatusListener: () => () => {},
+    stop: async () => {},
+  };
+  const host = new DesktopHost({
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: FAKE_ANON_JWT },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(`enc:${s}`, "utf8"),
+      decryptString: (buf) => buf.toString("utf8").replace(/^enc:/, ""),
+    },
+    dataDir: join(dir, "desktop-data"),
+    getMainFrame: () => frame,
+    openExternal: () => {},
+    transport,
+    embeddedHost: fakeEmbeddedHost as unknown as ConstructorParameters<typeof DesktopHost>[0]["embeddedHost"],
+    autoStartEmbeddedHost: false,
+    disableAutoUpdate: true,
+    now: () => fixedClock,
+  });
+  t.after(() => host.destroy());
+
+  const pinned: PinnedAccountContext = {
+    loginId: "login-monoseq",
+    userId: OWNER_USER_ID,
+    workspaceId: WORKSPACE_A,
+    viewGeneration: 1,
+    isCurrent: (ws?: string | null) => ws === undefined || ws === WORKSPACE_A,
+  };
+
+  // 1. Start older bypass read #1 (role: owner) and pause it while clock stays fixed.
+  const olderPromise = host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  await olderReadEntered.promise;
+
+  // 2. Start newer bypass read #2 (downgraded role: viewer) at the EXACT same fixedClock and finish it first.
+  currentCloudRole = "viewer";
+  const newerBinding = await host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  assert.ok(newerBinding, "newer downgraded read must resolve");
+  assert.equal(newerBinding.role, "viewer");
+  assert.equal(newerBinding.canWrite, false);
+  assert.equal(newerBinding.localOwner, false);
+
+  // 3. Release older delayed read #1 (stale role: owner) at the same fixedClock.
+  // It MUST adopt the newer viewer authority (never return stale owner/canWrite/localOwner).
+  releaseOlderRead.resolve();
+  const olderBinding = await olderPromise;
+  assert.ok(olderBinding === null || olderBinding.role === "viewer", "superseded older read must never return stale owner role");
+  if (olderBinding) {
+    assert.equal(olderBinding.canWrite, false, "superseded older read must never grant canWrite");
+    assert.equal(olderBinding.localOwner, false, "superseded older read must never grant localOwner");
+  }
+
+  // 4. Subsequent cacheable read MUST reuse newer downgraded authority (viewer), never stale owner.
+  const readsBeforeCached = membersReadSeq;
+  const cachedBinding = await host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: false,
+  });
+  assert.equal(membersReadSeq, readsBeforeCached, "subsequent non-bypass read should hit cached snapshot");
+  assert.ok(cachedBinding, "cached read must resolve");
+  assert.equal(cachedBinding.role, "viewer", "older fixed-clock read must never overwrite newer downgraded authority");
+  assert.equal(cachedBinding.canWrite, false);
+  assert.equal(cachedBinding.localOwner, false);
+
+  // 5. Downgrade happening DURING broker confirmation: seat 1 evaluates owner, pauses in broker confirmation,
+  // while seat 2 refreshes downgraded viewer at the same fixedClock -> seat 1 MUST return viewer (never owner/canWrite).
+  pauseFirstMembersRead = false;
+  currentCloudRole = "owner";
+  seat1ResolveCalls = 0;
+  brokerConfirmHold = deferred<void>();
+  brokerConfirmEntered = deferred<void>();
+  const downgradeConfirmPromise = host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  await brokerConfirmEntered.promise;
+
+  currentCloudRole = "viewer";
+  const seat2Downgraded = await host.resolveStockBinding(pinned, threadIdFor(2), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  assert.equal(seat2Downgraded?.role, "viewer");
+
+  brokerConfirmHold.resolve();
+  brokerConfirmHold = null;
+  brokerConfirmEntered = null;
+  const downgradeConfirmResult = await downgradeConfirmPromise;
+  assert.ok(
+    downgradeConfirmResult === null || downgradeConfirmResult.role === "viewer",
+    "downgrade published during broker confirmation must never return stale owner role",
+  );
+  if (downgradeConfirmResult) {
+    assert.equal(downgradeConfirmResult.canWrite, false);
+    assert.equal(downgradeConfirmResult.localOwner, false);
+  }
+
+  // 6. Seat revocation happening DURING broker confirmation -> paused seat 1 MUST return null.
+  currentCloudRole = "owner";
+  seat1ResolveCalls = 0;
+  brokerConfirmHold = deferred<void>();
+  brokerConfirmEntered = deferred<void>();
+  const revokeConfirmPromise = host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  await brokerConfirmEntered.promise;
+
+  seat1Revoked = true;
+  const seat2AfterRevoke = await host.resolveStockBinding(pinned, threadIdFor(2), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  assert.ok(seat2AfterRevoke, "seat 2 remains valid and publishes snapshot showing seat 1 revoked");
+
+  brokerConfirmHold.resolve();
+  brokerConfirmHold = null;
+  brokerConfirmEntered = null;
+  const revokeConfirmResult = await revokeConfirmPromise;
+  assert.equal(revokeConfirmResult, null, "seat revoked in newer snapshot during broker confirmation must return null");
+});
+
+test("DesktopHost retains per-scope publishedSeq high-water across TTL expiry so stale owner reads fail closed and never repopulate cache", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "cs-pool-ttl-highwater-"));
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ownerAuthToken = "owner-ttl-highwater-token-0123456789abcdef";
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const identityPubEd25519 = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64url");
+  const identityPrivEd25519 = privateKey.export({ type: "pkcs8", format: "der" }).subarray(-32).toString("base64url");
+  const fingerprints = deriveHostIdentityFingerprints(identityPubEd25519);
+  const paths = resolveHostStatePaths(stateDir);
+  writeHostIdentityFile(paths, {
+    version: 1,
+    deviceId: DEVICE_ID,
+    deviceGeneration: 1,
+    identityPubEd25519,
+    identityPrivEd25519,
+    identityFingerprintSha256: fingerprints.fingerprintSha256,
+    identitySasFingerprint: fingerprints.sasFingerprint,
+    createdAt: DATE,
+  });
+  writeHostEnrollmentFile(paths, {
+    version: 1,
+    device_id: DEVICE_ID,
+    device_generation: 1,
+    owner_user_id: OWNER_USER_ID,
+    api_url: "https://api.commonswarm.com",
+    label: "TTL HighWater Mac",
+    enrolled_at: DATE,
+  });
+
+  let trustedControlKey: { key_id: string; algorithm: string; public_key: string; revoked_at: null } | null = null;
+  let brokerConfirmHold: ReturnType<typeof deferred<void>> | null = null;
+  let brokerConfirmEntered: ReturnType<typeof deferred<void>> | null = null;
+  let seat1ResolveCalls = 0;
+
+  const ownerSocketPath = join(dir, "owner.sock");
+  const server = createNetServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (;;) {
+        const idx = buffer.indexOf("\n");
+        if (idx === -1) break;
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as { id: string; method: string; params?: { thread_id?: string } };
+        if (req.method === "status") {
+          socket.write(`${JSON.stringify({
+            type: "response",
+            id: req.id,
+            ok: true,
+            result: {
+              device_id: DEVICE_ID,
+              device_generation: 1,
+              owner_user_id: OWNER_USER_ID,
+              identity_pubkey_ed25519: identityPubEd25519,
+              trusted_control_keys: trustedControlKey ? [trustedControlKey] : [],
+            },
+          })}\n`);
+        } else if (req.method === "resolve_stock_binding") {
+          const isSeat1 = req.params?.thread_id === threadIdFor(1);
+          const sendBindingReply = () => {
+            socket.write(`${JSON.stringify({
+              type: "response",
+              id: req.id,
+              ok: true,
+              result: {
+                binding_id: bindingIdFor(isSeat1 ? 1 : 2),
+                binding_epoch: 1,
+                workspace_id: WORKSPACE_A,
+                principal_id: seatIdFor(isSeat1 ? 1 : 2),
+                owner_user_id: OWNER_USER_ID,
+                device_id: DEVICE_ID,
+                device_generation: 1,
+                engine_env_id: "local",
+                engine_project_id: "project-a",
+                engine_thread_id: threadIdFor(isSeat1 ? 1 : 2),
+                provider: "codex",
+                runtime_ceiling: "auto",
+                can_write: true,
+                local_owner: true,
+              },
+            })}\n`);
+          };
+          if (isSeat1 && brokerConfirmHold) {
+            seat1ResolveCalls += 1;
+            if (seat1ResolveCalls === 2) {
+              const gate = brokerConfirmHold;
+              brokerConfirmEntered?.resolve();
+              void gate.promise.then(sendBindingReply);
+              continue;
+            }
+          }
+          sendBindingReply();
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(ownerSocketPath, resolve));
+  t.after(() => server.close());
+
+  let clock = 600_000;
+  let membersReadCount = 0;
+  let currentCloudRole: "owner" | "viewer" = "owner";
+  const membersReadGates = new Map<
+    number,
+    {
+      readonly entered: ReturnType<typeof deferred<void>>;
+      readonly release: ReturnType<typeof deferred<void>>;
+      readonly role: "owner" | "viewer";
+    }
+  >();
+
+  const transport: EnvironmentTransportPort = {
+    getCapabilities: () => ({
+      supportsCloudWorkspaces: true,
+      supportsRealtimeSignals: true,
+      supportsLocalWorktrees: false,
+      supportsInlineDiffs: false,
+      supportsTerminal: false,
+      supportsAcpProviders: false,
+    }),
+    connect: async () => {},
+    disconnect: async () => {},
+    read: async <T = Record<string, unknown>>(_pinned: PinnedAccountContext, request: TransportReadRequest): Promise<T> => {
+      if (request.resource === "members") {
+        membersReadCount += 1;
+        const gate = membersReadGates.get(membersReadCount);
+        if (gate) {
+          gate.entered.resolve();
+          await gate.release.promise;
+          return { members: [{ user_id: OWNER_USER_ID, role: gate.role, revoked_at: null }] } as T;
+        }
+        return { members: [{ user_id: OWNER_USER_ID, role: currentCloudRole, revoked_at: null }] } as T;
+      }
+      if (request.resource === "roster") {
+        return {
+          agents: [1, 2].map((n) => ({
+            principal_id: seatIdFor(n),
+            owner_user_id: OWNER_USER_ID,
+            transport: "local",
+            revoked_at: null,
+          })),
+        } as T;
+      }
+      if (request.resource === "my_agent_thread_bindings") {
+        return {
+          bindings: [1, 2].map((n) => ({
+            binding_id: bindingIdFor(n),
+            binding_epoch: 1,
+            primary_workspace_id: WORKSPACE_A,
+            principal_id: seatIdFor(n),
+            owner_user_id: OWNER_USER_ID,
+            device_id: DEVICE_ID,
+            device_generation: 1,
+            engine_env_id: "local",
+            engine_project_id: "project-a",
+            engine_thread_id: threadIdFor(n),
+            revoked_at: null,
+          })),
+        } as T;
+      }
+      return {} as T;
+    },
+    command: async <T = Record<string, unknown>>(_pinned: PinnedAccountContext, _request: TransportCommandRequest): Promise<T> => ({} as T),
+    subscribeWorkspaceSignals: async () => ({ unsubscribe() {} }),
+  };
+
+  const frame = { url: `${DESKTOP_APP_ORIGIN}/index.html` };
+  const fakeEmbeddedHost = {
+    stateDir,
+    getVerifiedOwnerSocketPath: () => ownerSocketPath,
+    getOwnerAuthToken: () => ownerAuthToken,
+    getStatus: () => ({ mode: "embedded", state: "running", ownerUserId: OWNER_USER_ID, deviceId: DEVICE_ID, deviceGeneration: 1 }),
+    addStatusListener: () => () => {},
+    stop: async () => {},
+  };
+  const host = new DesktopHost({
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: FAKE_ANON_JWT },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(`enc:${s}`, "utf8"),
+      decryptString: (buf) => buf.toString("utf8").replace(/^enc:/, ""),
+    },
+    dataDir: join(dir, "desktop-data"),
+    getMainFrame: () => frame,
+    openExternal: () => {},
+    transport,
+    embeddedHost: fakeEmbeddedHost as unknown as ConstructorParameters<typeof DesktopHost>[0]["embeddedHost"],
+    autoStartEmbeddedHost: false,
+    disableAutoUpdate: true,
+    now: () => clock,
+  });
+  t.after(() => host.destroy());
+
+  // Pair a real installation control key so writable owner authority is genuinely reachable when allowed.
+  const installKeys = (host as unknown as {
+    installationKeys: {
+      getOrCreate(userId: string): { keyId: string; publicKeyP256: string };
+      rememberPairing(
+        userId: string,
+        keyId: string,
+        pairedHost: { deviceId: string; deviceGeneration: number; identityPubEd25519: string },
+      ): void;
+    };
+  }).installationKeys;
+  const controlKey = installKeys.getOrCreate(OWNER_USER_ID);
+  installKeys.rememberPairing(OWNER_USER_ID, controlKey.keyId, {
+    deviceId: DEVICE_ID,
+    deviceGeneration: 1,
+    identityPubEd25519,
+  });
+  trustedControlKey = {
+    key_id: controlKey.keyId,
+    algorithm: "ecdsa-p256",
+    public_key: controlKey.publicKeyP256,
+    revoked_at: null,
+  };
+
+  const pinned: PinnedAccountContext = {
+    loginId: "login-ttl-highwater",
+    userId: OWNER_USER_ID,
+    workspaceId: WORKSPACE_A,
+    viewGeneration: 1,
+    isCurrent: (ws?: string | null) => ws === undefined || ws === WORKSPACE_A,
+  };
+
+  // Baseline sanity check: owner role yields writable localOwner authority.
+  const baselineOwner = await host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  assert.ok(baselineOwner, "baseline owner read must resolve");
+  assert.equal(baselineOwner.role, "owner");
+  assert.equal(baselineOwner.canWrite, true);
+  assert.equal(baselineOwner.localOwner, true);
+
+  // Part A: TTL expiry clears stockBindingCloudCache while an older owner read is in flight.
+  // Read #2 (older owner) pauses in cloud members; Read #3 (newer viewer) completes first.
+  const olderOwnerGate = { entered: deferred<void>(), release: deferred<void>(), role: "owner" as const };
+  const replacementRefreshGate = { entered: deferred<void>(), release: deferred<void>(), role: "viewer" as const };
+  membersReadGates.set(2, olderOwnerGate);
+  membersReadGates.set(4, replacementRefreshGate);
+
+  const olderOwnerPromise = host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  await olderOwnerGate.entered.promise;
+
+  currentCloudRole = "viewer";
+  const newerViewer = await host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  assert.ok(newerViewer, "newer viewer downgrade must resolve");
+  assert.equal(newerViewer.role, "viewer");
+  assert.equal(newerViewer.canWrite, false);
+  assert.equal(newerViewer.localOwner, false);
+
+  // Advance clock past the 2,000ms cache TTL and start a cacheable replacement refresh (Read #4).
+  // This clears the expired cache entry and pauses in cloud I/O without changing generation.
+  clock += 2_500;
+  const replacementRefreshPromise = host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: false,
+  });
+  await replacementRefreshGate.entered.promise;
+  assert.equal(membersReadCount, 4, "replacement refresh must start a new cloud read after TTL expiry");
+
+  // Complete the older owner read while the replacement refresh is still pending.
+  // It MUST fail closed (null) and MUST NOT repopulate stockBindingCloudCache with owner.
+  olderOwnerGate.release.resolve();
+  const olderOwnerResult = await olderOwnerPromise;
+  assert.equal(olderOwnerResult, null, "superseded older owner read after TTL expiry must fail closed with null");
+
+  // Prove the cache was NOT repopulated with owner: another cacheable read must join the
+  // still-pending replacement refresh instead of returning immediately from a poisoned owner cache.
+  let joinedSettled = false;
+  const joinedCacheablePromise = host
+    .resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, { bypassCloudCache: false })
+    .then((binding) => {
+      joinedSettled = true;
+      return binding;
+    });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(joinedSettled, false, "cacheable read must not hit a repopulated owner cache while replacement refresh is pending");
+  assert.equal(membersReadCount, 4, "cacheable read must join the in-flight replacement refresh");
+
+  // Release the replacement refresh (viewer); both pending cacheable reads and a follow-up cached read see viewer.
+  replacementRefreshGate.release.resolve();
+  const [replacementResult, joinedResult] = await Promise.all([replacementRefreshPromise, joinedCacheablePromise]);
+  assert.ok(replacementResult && joinedResult, "replacement and joined reads must resolve");
+  for (const resolved of [replacementResult, joinedResult]) {
+    assert.equal(resolved.role, "viewer");
+    assert.equal(resolved.canWrite, false);
+    assert.equal(resolved.localOwner, false);
+  }
+  const readsBeforeCachedCheck = membersReadCount;
+  const cachedAfterReplacement = await host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: false,
+  });
+  assert.equal(membersReadCount, readsBeforeCachedCheck, "follow-up cacheable read must hit fresh viewer cache");
+  assert.equal(cachedAfterReplacement?.role, "viewer");
+  assert.equal(cachedAfterReplacement?.canWrite, false);
+  assert.equal(cachedAfterReplacement?.localOwner, false);
+
+  // Part B: Post-broker confirmation after a newer viewer snapshot expires and is cleared by a replacement refresh.
+  // Seat 1 evaluates owner (Read #5) and pauses in broker confirmation; seat 2 publishes viewer (Read #6);
+  // TTL expires and replacement refresh (Read #7) clears cache and pauses; seat 1 broker confirmation completes -> null.
+  const confirmReplacementGate = { entered: deferred<void>(), release: deferred<void>(), role: "viewer" as const };
+  membersReadGates.set(7, confirmReplacementGate);
+  currentCloudRole = "owner";
+  seat1ResolveCalls = 0;
+  brokerConfirmHold = deferred<void>();
+  brokerConfirmEntered = deferred<void>();
+
+  const confirmOwnerPromise = host.resolveStockBinding(pinned, threadIdFor(1), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  await brokerConfirmEntered.promise;
+
+  currentCloudRole = "viewer";
+  const seat2Viewer = await host.resolveStockBinding(pinned, threadIdFor(2), new AbortController().signal, {
+    bypassCloudCache: true,
+  });
+  assert.equal(seat2Viewer?.role, "viewer");
+  assert.equal(seat2Viewer?.canWrite, false);
+
+  clock += 2_500;
+  const confirmReplacementPromise = host.resolveStockBinding(pinned, threadIdFor(2), new AbortController().signal, {
+    bypassCloudCache: false,
+  });
+  await confirmReplacementGate.entered.promise;
+
+  brokerConfirmHold.resolve();
+  brokerConfirmHold = null;
+  brokerConfirmEntered = null;
+  const confirmOwnerResult = await confirmOwnerPromise;
+  assert.equal(
+    confirmOwnerResult,
+    null,
+    "post-broker confirmation after newer viewer snapshot expired must fail closed with null",
+  );
+
+  confirmReplacementGate.release.resolve();
+  const confirmReplacementResult = await confirmReplacementPromise;
+  assert.equal(confirmReplacementResult?.role, "viewer");
+  assert.equal(confirmReplacementResult?.canWrite, false);
+  assert.equal(confirmReplacementResult?.localOwner, false);
 });

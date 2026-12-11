@@ -1890,6 +1890,8 @@ test("P0-2: Desktop connects to hardened owner.sock under real kernel peercred w
         return {
           thread: {
             id: String(params.threadId),
+            projectId: "proj-local",
+            archivedAt: null,
             runtimeMode: "approval-required",
             interactionMode: "default",
             modelSelection: { instanceId: "codex", model: "gpt-6.2" },

@@ -36,6 +36,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "getAuthState",
   "getCapabilities",
   "getDebugLog",
+  "getLatestCliRelease",
   "getLocalHostStatus",
   "getPrefs",
   "launchNativeAgent",

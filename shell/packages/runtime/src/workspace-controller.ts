@@ -1850,6 +1850,8 @@ export class WorkspaceController {
     this.conversationsRefreshToken = null;
     this.peopleRefreshToken = null;
     this.overviewRefreshToken = null;
+    this.membersRefreshSeq += 1;
+    this.rosterRefreshSeq += 1;
     this.overviewRefreshSeq += 1;
     this.filesRefreshSeq += 1;
     this.brainOpenSeq += 1;
@@ -2096,6 +2098,8 @@ export class WorkspaceController {
 
     if (!this.workspaceBootstrapUnsupported) {
       const bootSignal = this.abortPending();
+      const bootMembersSeq = ++this.membersRefreshSeq;
+      const bootRosterSeq = ++this.rosterRefreshSeq;
       if (!this.state.listsLoaded) {
         this.patch({
           loading: true,
@@ -2154,6 +2158,11 @@ export class WorkspaceController {
           return;
         }
         const workspaceId = matchedWs.workspaceId;
+        const switchedWorkspace =
+          !this.state.activeWorkspaceId ||
+          this.state.activeWorkspaceId.toLowerCase() !== workspaceId.toLowerCase();
+        const membersSuperseded = !switchedWorkspace && bootMembersSeq !== this.membersRefreshSeq;
+        const rosterSuperseded = !switchedWorkspace && bootRosterSeq !== this.rosterRefreshSeq;
         this.accounts.setActiveWorkspace(workspaceId);
         const pinned = this.requirePinned(workspaceId);
         const signal = this.abortPending();
@@ -2162,11 +2171,15 @@ export class WorkspaceController {
         this.navigationSeq += 1;
 
         const members = asArray(bootRes.members).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null);
-        this.memberNames.clear();
-        for (const member of members) this.memberNames.set(member.userId, member.displayName);
+        if (!membersSuperseded) {
+          this.memberNames.clear();
+          for (const member of members) this.memberNames.set(member.userId, member.displayName);
+        }
 
         const everyAgent = asArray(bootRes.agents ?? bootRes.roster).map(normalizeAgentSeat).filter((x) => x !== null);
-        this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
+        if (!rosterSuperseded) {
+          this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
+        }
         const roster = everyAgent.filter((agent) => !agent.removed).map((agent) => agent.seat);
 
         const { channels, conversations } = splitConversations(asArray(bootRes.conversations), pinned.userId);
@@ -2210,8 +2223,8 @@ export class WorkspaceController {
           workspaces,
           channels,
           conversations,
-          members,
-          roster,
+          ...(!membersSuperseded ? { members } : {}),
+          ...(!rosterSuperseded ? { roster } : {}),
           activeFeed,
           signals,
           signalsNextCursor,
@@ -2363,6 +2376,8 @@ export class WorkspaceController {
     this.accounts.setActiveWorkspace(workspaceId);
     const pinned = this.requirePinned(workspaceId);
     const signal = this.abortPending();
+    const membersSeq = ++this.membersRefreshSeq;
+    const rosterSeq = ++this.rosterRefreshSeq;
     const overviewSeq = ++this.overviewRefreshSeq;
     const filesSeq = ++this.filesRefreshSeq;
     this.navigationSeq += 1;
@@ -2479,7 +2494,14 @@ export class WorkspaceController {
         signal,
       );
       const listPromises = WORKSPACE_LISTS.map((list) =>
-        this.readList(list, pinned, workspaceId, signal).catch(orRecord(list)),
+        this.readList(list, pinned, workspaceId, signal, {
+          expectedSeq:
+            list === "members"
+              ? membersSeq
+              : list === "roster"
+                ? rosterSeq
+                : undefined,
+        }).catch(orRecord(list)),
       );
       const waitingPromise = this.readWaitingQueues(pinned, workspaceId, signal);
 
@@ -2533,8 +2555,8 @@ export class WorkspaceController {
         this.patchIfChanged({
           channels,
           conversations,
-          ...membersPatch,
-          ...rosterPatch,
+          ...(membersSeq === this.membersRefreshSeq ? membersPatch : {}),
+          ...(rosterSeq === this.rosterRefreshSeq ? rosterPatch : {}),
           activeFeed,
           signals,
           signalsNextCursor: nextCursor,
@@ -2562,8 +2584,16 @@ export class WorkspaceController {
         : resolveRestoredFeed(channels, conversations, options.preferredFeed ?? null);
 
       const listPatch: Partial<WorkspaceControllerState> = Object.assign({}, ...lists);
+      const membersSuperseded = membersSeq !== this.membersRefreshSeq;
+      const rosterSuperseded = rosterSeq !== this.rosterRefreshSeq;
       const overviewSuperseded = overviewSeq !== this.overviewRefreshSeq;
       const filesSuperseded = filesSeq !== this.filesRefreshSeq;
+      if (membersSuperseded) {
+        delete (listPatch as { members?: readonly WorkspaceMemberRecord[] }).members;
+      }
+      if (rosterSuperseded) {
+        delete (listPatch as { roster?: readonly AgentSeatRecord[] }).roster;
+      }
       if (overviewSuperseded) {
         delete (listPatch as { overview?: WorkspaceOverview | null }).overview;
       }
@@ -2572,6 +2602,18 @@ export class WorkspaceController {
         delete (listPatch as { brainTopics?: readonly BrainTopicSummary[] }).brainTopics;
       }
       let failedReads: WorkspaceListName[] = [...failed];
+      if (membersSuperseded) {
+        failedReads = [
+          ...failedReads.filter((list) => list !== "members"),
+          ...(this.state.failedReads.includes("members") ? (["members"] as const) : []),
+        ];
+      }
+      if (rosterSuperseded) {
+        failedReads = [
+          ...failedReads.filter((list) => list !== "roster"),
+          ...(this.state.failedReads.includes("roster") ? (["roster"] as const) : []),
+        ];
+      }
       if (overviewSuperseded) {
         failedReads = [
           ...failedReads.filter((list) => list !== "overview"),
@@ -2642,21 +2684,31 @@ export class WorkspaceController {
     pinned: PinnedAccountContext,
     workspaceId: string,
     signal?: AbortSignal,
+    options?: { readonly bypassSingleFlight?: boolean; readonly expectedSeq?: number },
   ): Promise<Partial<WorkspaceControllerState>> {
+    const readOpts = options?.bypassSingleFlight ? { bypassSingleFlight: true } : undefined;
     if (list === "members") {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "members", workspaceId }, signal);
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "members", workspaceId }, signal, readOpts);
       const members = asArray(res.members ?? res.items).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null);
-      if (pinned.isCurrent(workspaceId)) {
+      if (
+        pinned.isCurrent(workspaceId) &&
+        (options?.expectedSeq === undefined || options.expectedSeq === this.membersRefreshSeq)
+      ) {
         this.memberNames.clear();
         for (const member of members) this.memberNames.set(member.userId, member.displayName);
       }
       return { members };
     }
     if (list === "roster") {
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId }, signal);
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId }, signal, readOpts);
       const everyAgent = asArray(res.agents ?? res.roster ?? res.items).map(normalizeAgentSeat).filter((x) => x !== null);
       // A removed agent is off the roster, but its old messages still carry its name.
-      if (pinned.isCurrent(workspaceId)) this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
+      if (
+        pinned.isCurrent(workspaceId) &&
+        (options?.expectedSeq === undefined || options.expectedSeq === this.rosterRefreshSeq)
+      ) {
+        this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
+      }
       return { roster: everyAgent.filter((agent) => !agent.removed).map((agent) => agent.seat) };
     }
     if (list === "todos") {
@@ -2664,6 +2716,7 @@ export class WorkspaceController {
         pinned,
         { resource: "household", workspaceId, payload: { tool: "todo_list", arguments: { seat: HOUSEHOLD_HUMAN_SEAT, scope: "all", offset: 0, limit: 50 } } },
         signal,
+        readOpts,
       );
       if (res.status === "refused") throw new HouseholdRefusedError(asString(res.reason, "refused"));
       // Only a list is a list. An answer without one is a failed read, never "no to-dos": the page
@@ -2677,12 +2730,12 @@ export class WorkspaceController {
       // answer that is malformed, or does not hold this workspace, is a failed read.
       // Stamp client clock before awaiting so slow responses never overstate freshness.
       const requestedAtMs = this.now();
-      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "home_overview" }, signal);
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "home_overview" }, signal, readOpts);
       const overview = workspaceOverviewFrom(res, workspaceId, requestedAtMs);
       if (!overview) throw new Error("The home overview did not describe this workspace.");
       return { overview };
     }
-    const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "files", workspaceId }, signal);
+    const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "files", workspaceId }, signal, readOpts);
     const files = asArray(res.files ?? res.items).map(normalizeFile).filter((x): x is WorkspaceFileRecord => x !== null);
     return { files, brainTopics: brainTopicsFromFiles(files) };
   }
@@ -2699,7 +2752,7 @@ export class WorkspaceController {
     const token = Symbol("peopleRefresh");
     this.peopleRefreshToken = token;
     try {
-      await this.refreshLists(["members", "roster"]);
+      await this.refreshLists(["members", "roster"], { bypassSingleFlight: options.ifIdle !== true });
     } finally {
       if (this.peopleRefreshToken === token) this.peopleRefreshToken = null;
     }
@@ -2732,7 +2785,14 @@ export class WorkspaceController {
     const seq = ++this.overviewRefreshSeq;
     this.overviewRefreshToken = token;
     try {
-      const patch = await this.readList("overview", pinned, workspaceId);
+      const explicitRefresh = options.ifIdle !== true && !(options.maxAgeMs && options.maxAgeMs > 0);
+      const patch = await this.readList(
+        "overview",
+        pinned,
+        workspaceId,
+        undefined,
+        explicitRefresh ? { bypassSingleFlight: true } : undefined,
+      );
       if (!pinned.isCurrent(workspaceId) || seq !== this.overviewRefreshSeq) return;
       this.overviewLoadedAtMs = this.now();
       this.patchIfChanged({
@@ -2758,14 +2818,33 @@ export class WorkspaceController {
     }
   }
 
-  private async refreshLists(lists: readonly WorkspaceListName[]): Promise<void> {
+  private async refreshLists(
+    lists: readonly WorkspaceListName[],
+    options?: { readonly bypassSingleFlight?: boolean },
+  ): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId || this.state.authRecoveryRequired) return;
     const pinned = this.requirePinned(workspaceId);
+    const membersSeq = lists.includes("members") ? ++this.membersRefreshSeq : null;
+    const rosterSeq = lists.includes("roster") ? ++this.rosterRefreshSeq : null;
+    const overviewSeq = lists.includes("overview") ? ++this.overviewRefreshSeq : null;
+    const filesSeq = lists.includes("files") ? ++this.filesRefreshSeq : null;
     const results = await Promise.all(
       lists.map(async (list) => {
         try {
-          return { list, patch: await this.readList(list, pinned, workspaceId) };
+          const expectedSeq =
+            list === "members"
+              ? (membersSeq ?? undefined)
+              : list === "roster"
+                ? (rosterSeq ?? undefined)
+                : undefined;
+          return {
+            list,
+            patch: await this.readList(list, pinned, workspaceId, undefined, {
+              ...(options?.bypassSingleFlight ? { bypassSingleFlight: true } : {}),
+              ...(expectedSeq !== undefined ? { expectedSeq } : {}),
+            }),
+          };
         } catch (error) {
           this.handleBackgroundError(error, pinned, workspaceId);
           return null;
@@ -2773,7 +2852,14 @@ export class WorkspaceController {
       }),
     );
     if (!pinned.isCurrent(workspaceId)) return;
-    const loaded = results.filter((r): r is { list: WorkspaceListName; patch: Partial<WorkspaceControllerState> } => r !== null);
+    const loaded = results.filter(
+      (r): r is { list: WorkspaceListName; patch: Partial<WorkspaceControllerState> } =>
+        r !== null &&
+        (r.list !== "members" || membersSeq === this.membersRefreshSeq) &&
+        (r.list !== "roster" || rosterSeq === this.rosterRefreshSeq) &&
+        (r.list !== "overview" || overviewSeq === this.overviewRefreshSeq) &&
+        (r.list !== "files" || filesSeq === this.filesRefreshSeq),
+    );
     if (loaded.length === 0) return;
     this.patchIfChanged({
       ...Object.assign({}, ...loaded.map((r) => r.patch)),
@@ -2794,6 +2880,8 @@ export class WorkspaceController {
     if (options.ifIdle && this.retryRefreshToken !== null) return;
     const token = Symbol("retryRefresh");
     this.retryRefreshToken = token;
+    const membersSeq = failed.includes("members") ? ++this.membersRefreshSeq : null;
+    const rosterSeq = failed.includes("roster") ? ++this.rosterRefreshSeq : null;
     const overviewSeq = failed.includes("overview") ? ++this.overviewRefreshSeq : null;
     const filesSeq = failed.includes("files") ? ++this.filesRefreshSeq : null;
     const pinned = this.requirePinned(workspaceId);
@@ -2801,7 +2889,22 @@ export class WorkspaceController {
       const results = await Promise.all(
         failed.map(async (list) => {
           try {
-            return { list, patch: await this.readList(list, pinned, workspaceId) };
+            const expectedSeq =
+              list === "members"
+                ? (membersSeq ?? undefined)
+                : list === "roster"
+                  ? (rosterSeq ?? undefined)
+                  : undefined;
+            return {
+              list,
+              patch: await this.readList(
+                list,
+                pinned,
+                workspaceId,
+                undefined,
+                expectedSeq !== undefined ? { expectedSeq } : undefined,
+              ),
+            };
           } catch (error) {
             // Refused again: the reason may have changed, and it is not an outage.
             if (error instanceof HouseholdRefusedError && list === "todos" && pinned.isCurrent(workspaceId) && this.state.todosRefusal !== error.reason) {
@@ -2826,6 +2929,8 @@ export class WorkspaceController {
       const loaded = results.filter(
         (r): r is { list: WorkspaceListName; patch: Partial<WorkspaceControllerState> } =>
           r !== null &&
+          (r.list !== "members" || membersSeq === this.membersRefreshSeq) &&
+          (r.list !== "roster" || rosterSeq === this.rosterRefreshSeq) &&
           (r.list !== "overview" || overviewSeq === this.overviewRefreshSeq) &&
           (r.list !== "files" || filesSeq === this.filesRefreshSeq),
       );
@@ -2877,6 +2982,8 @@ export class WorkspaceController {
   private conversationsRefreshToken: symbol | null = null;
   private peopleRefreshToken: symbol | null = null;
   private overviewRefreshToken: symbol | null = null;
+  private membersRefreshSeq = 0;
+  private rosterRefreshSeq = 0;
   private overviewRefreshSeq = 0;
   private filesRefreshSeq = 0;
   private brainOpenSeq = 0;
