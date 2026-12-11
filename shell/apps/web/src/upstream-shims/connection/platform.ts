@@ -5,7 +5,7 @@ import {
 } from "@stock/client-runtime/connection";
 import { TokenStore } from "@stock/client-runtime/authorization";
 import { ClientCapabilities, Persistence, PlatformConnectionSource } from "@stock/client-runtime/platform";
-import { EnvironmentId, type OrchestrationV2ThreadDetailSnapshot, type ServerConfig } from "@stock/contracts";
+import { EnvironmentId } from "@stock/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -16,16 +16,14 @@ import { APP_VERSION } from "../branding";
 import {
   observeLocalStockEnvironments,
   readLocalStockEnvironments,
-  readStockEnvironment,
-  readStockEnvironmentKind,
   readStockMarker,
-  readStockMarkerForEnvironment,
   readStockSocketUrl,
   stockHttpOrigin,
   type LocalStockEnvironment,
 } from "../lib/stock-ipc";
+import { stockEnvironmentCache } from "../lib/stock-cache-fence";
 import { clientPresentationMetadata } from "./clientMetadata";
-import { observeRemoteStock, remoteStockEnvironments } from "../lib/stock-remote";
+import { observeRemoteStock, remoteStockEnvironments, type RemoteStockEnvironment } from "../lib/stock-remote";
 
 export function currentClientMetadata() {
   return clientPresentationMetadata({
@@ -71,51 +69,87 @@ function bearerEnvironments(): readonly BearerEnvironmentDescriptor[] {
   return [...locals, ...remoteStockEnvironments()];
 }
 
+function registrationSignature(
+  locals: readonly LocalStockEnvironment[],
+  hosts: readonly RemoteStockEnvironment[],
+): string {
+  return JSON.stringify([
+    hosts.map((host) => [host.id, host.label, host.httpOrigin, host.socketUrl, host.marker]),
+    locals.map((local) => [
+      local.environmentId,
+      local.label,
+      local.foreground,
+      local.foreground ? stockHttpOrigin() : local.httpOrigin,
+      local.foreground ? readStockSocketUrl(local.environmentId) : local.socketUrl,
+      local.marker,
+    ]),
+  ]);
+}
+
+function buildPlatformRegistrations(
+  locals: readonly LocalStockEnvironment[],
+  hosts: readonly RemoteStockEnvironment[],
+): ReadonlyArray<PlatformConnectionRegistration> {
+  const registrations: PlatformConnectionRegistration[] = hosts.map(host => new BearerConnectionRegistration({
+    target: new BearerConnectionTarget({
+      connectionId: host.id, environmentId: EnvironmentId.make(host.id), label: host.label,
+    }),
+    profile: profile(host), credential: credential(host),
+  }));
+  for (const local of locals) {
+    if (local.foreground) {
+      registrations.unshift(new PrimaryConnectionRegistration({
+        target: new PrimaryConnectionTarget({
+          environmentId: EnvironmentId.make(local.environmentId), label: local.label,
+          httpBaseUrl: stockHttpOrigin(), wsBaseUrl: readStockSocketUrl(local.environmentId),
+        }),
+      }));
+    } else {
+      const descriptor = localAsBearer(local);
+      registrations.push(new BearerConnectionRegistration({
+        target: new BearerConnectionTarget({
+          connectionId: descriptor.id, environmentId: EnvironmentId.make(descriptor.id), label: descriptor.label,
+        }),
+        profile: profile(descriptor), credential: credential(descriptor),
+      }));
+    }
+  }
+  return registrations;
+}
+
 const connectionSource = Layer.succeed(PlatformConnectionSource.PlatformConnectionSource, {
-  registrations: Stream.callback<ReadonlyArray<PlatformConnectionRegistration>>((queue) =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        const publish = () => {
+  registrations: Stream.unwrap(
+    Effect.gen(function* () {
+      const dirty = yield* Queue.sliding<void>(1);
+      let lastSignature: string | undefined;
+      const onSourceChange = (force = false) => {
+        const locals = readLocalStockEnvironments();
+        const hosts = remoteStockEnvironments();
+        const signature = registrationSignature(locals, hosts);
+        if (!force && signature === lastSignature) return;
+        lastSignature = signature;
+        Queue.offerUnsafe(dirty, undefined);
+      };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const desktop = observeLocalStockEnvironments(() => onSourceChange(false), { allowHostFallback: true });
+          const remote = observeRemoteStock(() => onSourceChange(false));
+          onSourceChange(true);
+          return () => {
+            desktop();
+            remote();
+          };
+        }),
+        (unsubscribe) => Effect.sync(unsubscribe).pipe(Effect.andThen(Queue.shutdown(dirty))),
+      );
+      return Stream.fromQueue(dirty).pipe(
+        Stream.map(() => {
           const locals = readLocalStockEnvironments();
           const hosts = remoteStockEnvironments();
-          const live = new Map<string, string>();
-          for (const host of hosts) live.set(host.id, host.marker);
-          for (const local of locals) live.set(local.environmentId, local.marker);
-          for (const [environment, cached] of cache) {
-            if (cached.marker !== live.get(environment)) cache.delete(environment);
-          }
-          const registrations: PlatformConnectionRegistration[] = hosts.map(host => new BearerConnectionRegistration({
-            target: new BearerConnectionTarget({
-              connectionId: host.id, environmentId: EnvironmentId.make(host.id), label: host.label,
-            }),
-            profile: profile(host), credential: credential(host),
-          }));
-          for (const local of locals) {
-            if (local.foreground) {
-              registrations.unshift(new PrimaryConnectionRegistration({
-                target: new PrimaryConnectionTarget({
-                  environmentId: EnvironmentId.make(local.environmentId), label: local.label,
-                  httpBaseUrl: stockHttpOrigin(), wsBaseUrl: readStockSocketUrl(local.environmentId),
-                }),
-              }));
-            } else {
-              const descriptor = localAsBearer(local);
-              registrations.push(new BearerConnectionRegistration({
-                target: new BearerConnectionTarget({
-                  connectionId: descriptor.id, environmentId: EnvironmentId.make(descriptor.id), label: descriptor.label,
-                }),
-                profile: profile(descriptor), credential: credential(descriptor),
-              }));
-            }
-          }
-          Queue.offerUnsafe(queue, registrations);
-        };
-        const desktop = observeLocalStockEnvironments(publish, { allowHostFallback: true });
-        const remote = observeRemoteStock(publish);
-        return () => { desktop(); remote(); };
-      }),
-      (unsubscribe) => Effect.sync(unsubscribe),
-    ).pipe(Effect.asVoid),
+          return buildPlatformRegistrations(locals, hosts);
+        }),
+      );
+    }),
   ),
 });
 
@@ -132,48 +166,26 @@ const registrationStore = Layer.succeed(Persistence.ConnectionRegistrationStore,
   forgetRemoved: Effect.void, setPinned: readOnly,
 });
 
-// IDs are issued by main for one account, workspace, seat, device and binding epoch.
-interface ScopedCache {
-  readonly marker: string;
-  shell?: Persistence.CachedShellSnapshot;
-  thread?: OrchestrationV2ThreadDetailSnapshot;
-  config?: ServerConfig;
-}
-const cache = new Map<string, ScopedCache>();
-
-const withCache = <A>(id: EnvironmentId, use: (entry: ScopedCache | undefined) => A) =>
-  Effect.sync(() => {
-    const marker = readStockMarkerForEnvironment(id) ?? remoteStockEnvironments().find(host => host.id === id)?.marker;
-    if (!marker) return use(undefined);
-    let entry = cache.get(id);
-    if (!entry || entry.marker !== marker) {
-      entry = { marker };
-      cache.set(id, entry);
-    }
-    return use(entry);
-  });
-
 const clearCache = (id: EnvironmentId) => Effect.sync(() => {
-  cache.delete(id);
+  stockEnvironmentCache.clear(id);
 });
 
 const cacheStore = Layer.succeed(Persistence.EnvironmentCacheStore, {
-  loadShell: (id) => withCache(id, (entry) => Option.fromNullishOr(entry?.shell)),
-  saveShell: (id, snapshot, origin) => withCache(id, (entry) => {
-    if (entry) entry.shell = { ...snapshot, ...(origin ? { origin } : {}) };
+  loadShell: (id) => Effect.sync(() => Option.fromNullishOr(stockEnvironmentCache.loadShell(id))),
+  saveShell: (id, snapshot, origin) => Effect.sync(() => {
+    stockEnvironmentCache.saveShell(id, snapshot, origin);
   }),
-  loadThread: (id, threadId) => withCache(id, (entry) =>
-    id === readStockEnvironment() && readStockEnvironmentKind() === "host"
-      ? Option.none()
-      : Option.fromNullishOr(entry?.thread?.projection.thread.id === threadId ? entry.thread : undefined)),
-  saveThread: (id, snapshot) => withCache(id, (entry) => {
-    if (entry && !(id === readStockEnvironment() && readStockEnvironmentKind() === "host")) entry.thread = snapshot;
+  loadThread: (id, threadId) => Effect.sync(() => Option.fromNullishOr(stockEnvironmentCache.loadThread(id, threadId))),
+  saveThread: (id, snapshot) => Effect.sync(() => {
+    stockEnvironmentCache.saveThread(id, snapshot);
   }),
-  removeThread: (id, threadId) => withCache(id, (entry) => {
-    if (entry?.thread?.projection.thread.id === threadId) delete entry.thread;
+  removeThread: (id, threadId) => Effect.sync(() => {
+    stockEnvironmentCache.removeThread(id, threadId);
   }),
-  loadServerConfig: (id) => withCache(id, (entry) => Option.fromNullishOr(entry?.config)),
-  saveServerConfig: (id, config) => withCache(id, (entry) => { if (entry) entry.config = config; }),
+  loadServerConfig: (id) => Effect.sync(() => Option.fromNullishOr(stockEnvironmentCache.loadServerConfig(id))),
+  saveServerConfig: (id, config) => Effect.sync(() => {
+    stockEnvironmentCache.saveServerConfig(id, config);
+  }),
   loadVcsRefs: () => Effect.succeedNone, saveVcsRefs: () => Effect.void,
   removeVcsRefs: () => Effect.void, clearVcsRefs: () => Effect.void, clear: clearCache,
 });

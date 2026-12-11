@@ -6,6 +6,9 @@ import {
   STEADY_POLL_DELAY,
   TRANSIENT_ERROR_BASE_DELAY,
   TRANSIENT_ERROR_MAX_DELAY,
+  getRemoteStockHostUpdateTarget,
+  hasLiveRemoteConnection,
+  isRemoteStockCurrent,
   nextStockDirectoryPollDelayMs,
   openRemoteStock,
   releaseRemoteStock,
@@ -16,6 +19,10 @@ import {
   type RemoteStockEnvironment,
   type StockHostTarget,
 } from "../apps/web/src/upstream-shims/lib/stock-remote.ts";
+import {
+  createDisabledEnvironmentCacheStore,
+  stockEnvironmentCache,
+} from "../apps/web/src/upstream-shims/lib/stock-cache-fence.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/auth.ts";
 import {
   buildOwnerHostDirectory,
@@ -90,15 +97,26 @@ test("stock registrations follow paired host ownership, real heartbeat age, and 
   assert.deepEqual(remoteStockEnvironments().map(row => row.label), ["unrelated-host"]);
   assert.notEqual(remoteStockEnvironments()[0]?.marker, marker);
 
-  // Closing an open remote tunnel marks the host offline and rotates its marker immediately
-  // so platform.ts invalidates any cached snapshot without waiting for a directory refresh.
+  // Closing an open remote tunnel marks the host offline and increments cacheEpoch immediately
+  // so platform.ts invalidates any cached snapshot without rotating the bearer marker or causing
+  // stale-token ConnectionBlockedError storms.
   const openedEnv = remoteStockEnvironments()[0]!;
   const beforeCloseMarker = openedEnv.marker;
+  const beforeCloseCacheEpoch = openedEnv.cacheEpoch;
   const conn = openRemoteStock(openedEnv);
   await conn.registration.catch(() => {});
   conn.relay.dispose();
   assert.equal(remoteStockEnvironments()[0]?.presence, "offline");
+  assert.equal(remoteStockEnvironments()[0]?.marker, beforeCloseMarker);
+  assert.equal(remoteStockEnvironments()[0]?.cacheEpoch, beforeCloseCacheEpoch + 1);
+
+  // Rotating controlKeyEpoch is a real authority/key change: rotates marker and resets cacheEpoch.
+  updateRemoteStock(b, [{
+    ...other,
+    host: { ...other.host, controlKeyEpoch: other.host.controlKeyEpoch + 1 },
+  }]);
   assert.notEqual(remoteStockEnvironments()[0]?.marker, beforeCloseMarker);
+  assert.equal(remoteStockEnvironments()[0]?.cacheEpoch, 0);
 });
 
 test("multiple bound agents on the same remote host all register independently", (t) => {
@@ -658,4 +676,265 @@ test("createStockAutoPairingCoordinator memoizes attempts, applies 2s->60s expon
   await coordinator.sync([host], login2);
   assert.equal(ensureCalls, 5);
   assert.equal(pinCalls, 3);
+});
+
+test("rapid multi-binding onClosed and directory poll overlap keep markers stable, bump cacheEpoch, and filter channelWakeOnly", async (t) => {
+  t.after(() => releaseRemoteStock());
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const pinned: PinnedAccountContext = {
+    loginId: "login-burst",
+    userId: "owner-burst",
+    workspaceId: "ws-burst",
+    viewGeneration: 1,
+    isCurrent: () => true,
+  };
+  const makeTarget = (idx: number, opts?: { controlKeyEpoch?: number; channelWakeOnly?: boolean }): StockHostTarget => ({
+    host: {
+      deviceId: "dev-mac-mini",
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      label: "Mac mini",
+      controlKeyEpoch: opts?.controlKeyEpoch ?? 1,
+      lastSeenAt: new Date(now).toISOString(),
+      identityPubEd25519: "",
+      secretBoxPubX25519: "",
+      secretBoxPubSig: "",
+    },
+    binding: {
+      bindingId: `bind-${idx}`,
+      bindingEpoch: 1,
+      deviceId: "dev-mac-mini",
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      primaryWorkspaceId: pinned.workspaceId!,
+      principalId: `seat-${idx}`,
+      engineThreadId: `thread-${idx}`,
+      inboundPolicy: "owner_only",
+      ...(opts?.channelWakeOnly ? { channelWakeOnly: true } : {}),
+    },
+    options: {
+      apiUrl: "https://api.commonswarm.com",
+      anonKey: "fixture-anon",
+      getAccessToken: async () => {
+        throw new Error("Simulated transient relay failure.");
+      },
+      relayE2eeV2: {
+        workspaceId: pinned.workspaceId!,
+        deviceKeyId: "dev-mac-mini",
+        expectedHostFingerprintSha384: "fixture",
+        pinnedHostPublicKey: {
+          suite: "ed25519+ml-dsa-65",
+          classicalPublicKey: new Uint8Array(),
+          mlDsa65PublicKey: new Uint8Array(),
+        },
+        ownerSigner: {
+          suite: "ecdsa-p256+ml-dsa-65",
+          clientKeyId: "fixture",
+          signClassical: () => {
+            throw new Error("Not used.");
+          },
+          mlDsa65SecretKey: new Uint8Array(),
+        },
+      },
+    },
+  });
+
+  // 5 active bindings + 1 channelWakeOnly binding (which must be filtered out immediately).
+  const initialTargets = [1, 2, 3, 4, 5].map((idx) => makeTarget(idx));
+  updateRemoteStock(pinned, [...initialTargets, makeTarget(6, { channelWakeOnly: true })]);
+  const initialEnvs = remoteStockEnvironments();
+  assert.equal(initialEnvs.length, 5, "channelWakeOnly binding must be excluded from remote stock environments");
+  const initialMarkers = new Map(initialEnvs.map((e) => [e.id, e.marker]));
+
+  // Rapidly open + close all 5 bindings overlapping with heartbeat directory refreshes.
+  for (let round = 1; round <= 3; round += 1) {
+    const conns = remoteStockEnvironments().map((env) => openRemoteStock(env));
+    await Promise.all(conns.map((c) => c.registration.catch(() => {})));
+    for (const c of conns) c.relay.dispose();
+    now += 1_000;
+    updateRemoteStock(pinned, [1, 2, 3, 4, 5].map((idx) => makeTarget(idx)));
+    const after = remoteStockEnvironments();
+    assert.equal(after.length, 5);
+    for (const env of after) {
+      assert.equal(env.marker, initialMarkers.get(env.id), `marker must stay stable across transient onClosed round ${round}`);
+      assert.equal(env.cacheEpoch, round, `cacheEpoch must increment on each onClosed round ${round}`);
+    }
+  }
+
+  // Real controlKeyEpoch rotation rotates every marker and resets cacheEpoch to 0.
+  now += 1_000;
+  updateRemoteStock(pinned, [1, 2, 3, 4, 5].map((idx) => makeTarget(idx, { controlKeyEpoch: 2 })));
+  for (const env of remoteStockEnvironments()) {
+    assert.notEqual(env.marker, initialMarkers.get(env.id), "controlKeyEpoch rotation must mint fresh marker");
+    assert.equal(env.cacheEpoch, 0, "controlKeyEpoch rotation must reset cacheEpoch");
+  }
+});
+
+test("unchanged directory poll retains connected relay target identity and never rolls back cacheEpoch after real close", async (t) => {
+  t.after(() => releaseRemoteStock());
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const pinned: PinnedAccountContext = {
+    loginId: "login-connected-poll",
+    userId: "owner-connected-poll",
+    workspaceId: "ws-connected-poll",
+    viewGeneration: 1,
+    isCurrent: () => true,
+  };
+  let updateCallTag = "";
+  let stopPendingToken: (() => void) | undefined;
+  t.after(() => stopPendingToken?.());
+  const makeTarget = (tag?: string): StockHostTarget => ({
+    host: {
+      deviceId: "dev-connected-poll",
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      label: "Mac mini",
+      controlKeyEpoch: 1,
+      lastSeenAt: new Date(now).toISOString(),
+      identityPubEd25519: "",
+      secretBoxPubX25519: "",
+      secretBoxPubSig: "",
+    },
+    binding: {
+      bindingId: "bind-connected-poll",
+      bindingEpoch: 1,
+      deviceId: "dev-connected-poll",
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      primaryWorkspaceId: pinned.workspaceId!,
+      principalId: "seat-connected-poll",
+      engineThreadId: "thread-connected-poll",
+      inboundPolicy: "owner_only",
+    },
+    options: {
+      apiUrl: "https://api.commonswarm.com",
+      anonKey: "fixture-anon",
+      getAccessToken: async () => new Promise<string>((_resolve, reject) => {
+        stopPendingToken = () => reject(new Error("test_done"));
+      }),
+      relayE2eeV2: {
+        workspaceId: pinned.workspaceId!,
+        deviceKeyId: "dev-connected-poll",
+        expectedHostFingerprintSha384: "fixture",
+        pinnedHostPublicKey: {
+          suite: "ed25519+ml-dsa-65",
+          classicalPublicKey: new Uint8Array(),
+          mlDsa65PublicKey: new Uint8Array(),
+        },
+        ownerSigner: {
+          suite: "ecdsa-p256+ml-dsa-65",
+          clientKeyId: "fixture",
+          signClassical: () => { throw new Error("unused"); },
+          mlDsa65SecretKey: new Uint8Array(),
+        },
+      },
+    },
+    ...(tag !== undefined
+      ? {
+          sendHostUpdate: async (targetVersion) => {
+            updateCallTag = tag;
+            return { ok: true, commandId: "cmd-1", fromVersion: "0.1.113", targetVersion, restartScheduled: true };
+          },
+        }
+      : {}),
+  });
+
+  updateRemoteStock(pinned, [makeTarget("v1")]);
+  const env = remoteStockEnvironments()[0]!;
+  const conn = openRemoteStock(env);
+  let disposeCount = 0;
+  const origDispose = conn.relay.dispose.bind(conn.relay);
+  conn.relay.dispose = () => {
+    disposeCount += 1;
+    origDispose();
+  };
+  assert.equal(isRemoteStockCurrent(conn), true);
+  assert.equal(hasLiveRemoteConnection(env.id), true);
+
+  // Unchanged directory poll with a brand-new StockHostTarget object and refreshed sendHostUpdate callback
+  // MUST retain target identity, keep the healthy connection alive, and refresh sendHostUpdate.
+  now += 5_000;
+  updateRemoteStock(pinned, [makeTarget("v2")]);
+  assert.equal(disposeCount, 0, "unchanged directory poll must not dispose an active connection");
+  assert.equal(isRemoteStockCurrent(conn), true);
+  assert.equal(hasLiveRemoteConnection(env.id), true);
+  assert.equal(remoteStockEnvironments()[0]?.marker, env.marker);
+  assert.equal(remoteStockEnvironments()[0]?.cacheEpoch, 0);
+  const updateTarget = getRemoteStockHostUpdateTarget(env.id);
+  assert.ok(updateTarget);
+  await updateTarget.sendHostUpdate("0.1.114");
+  assert.equal(updateCallTag, "v2");
+
+  // Unchanged directory poll that intentionally omits sendHostUpdate must clear host update capability
+  // without falling back to the retained prior target's stale callback, while keeping the relay alive.
+  now += 5_000;
+  updateRemoteStock(pinned, [makeTarget(undefined)]);
+  assert.equal(disposeCount, 0, "omitting sendHostUpdate on unchanged poll must not dispose active relay");
+  assert.equal(isRemoteStockCurrent(conn), true);
+  assert.equal(
+    getRemoteStockHostUpdateTarget(env.id),
+    null,
+    "omitted sendHostUpdate must not fall back to retained prior target callback",
+  );
+
+  // Real close increments cacheEpoch to 1; subsequent unchanged poll must NEVER roll cacheEpoch back to 0.
+  conn.relay.dispose();
+  assert.equal(remoteStockEnvironments()[0]?.presence, "offline");
+  assert.equal(remoteStockEnvironments()[0]?.cacheEpoch, 1);
+  assert.equal(hasLiveRemoteConnection(env.id), false);
+  updateRemoteStock(pinned, [makeTarget("v3")]);
+  assert.equal(remoteStockEnvironments()[0]?.cacheEpoch, 1, "unchanged poll must never roll back incremented cacheEpoch");
+  assert.equal(remoteStockEnvironments()[0]?.marker, env.marker);
+});
+
+test("stockEnvironmentCache disables cross-close/re-admission retention against delayed saves, same-ID/sequence content drift, and empty provider inventories", () => {
+  const envId = "stock-remote-env-1";
+  const stores = [stockEnvironmentCache, createDisabledEnvironmentCacheStore()];
+
+  const oldShell = {
+    snapshotSequence: 10,
+    projects: [{ id: "proj-1" }],
+    threads: [{ id: "thread-1", title: "old-secret-title" }],
+    archivedThreads: [],
+  };
+  const newShellSameIdsSeq = {
+    snapshotSequence: 10,
+    projects: [{ id: "proj-1" }],
+    threads: [{ id: "thread-1", title: "new-sanitized-title" }],
+    archivedThreads: [],
+  };
+  const oldThreadSameIdSeq = {
+    snapshotSequence: 10,
+    projection: { thread: { id: "thread-1", title: "old-secret-thread-body" } },
+  };
+  const newThreadSameIdSeq = {
+    snapshotSequence: 10,
+    projection: { thread: { id: "thread-1", title: "new-thread-body" } },
+  };
+  const oldConfigWithProviders = {
+    cwd: "/work/a",
+    providers: [{ instanceId: "codex", provider: "codex", status: "ready", enabled: true }],
+  };
+  const newConfigEmptyProviders = {
+    cwd: "/work/a",
+    providers: [],
+  };
+
+  for (const store of stores) {
+    // Live save, delayed save after close/reconnect, same-(id,seq) different-content delayed save,
+    // and delayed save with old providers after a fresh empty provider inventory must all never retain data.
+    assert.equal(store.saveShell(envId, newShellSameIdsSeq), false);
+    assert.equal(store.saveShell(envId, oldShell), false);
+    assert.equal(store.loadShell(envId), undefined);
+
+    assert.equal(store.saveThread(envId, newThreadSameIdSeq), false);
+    assert.equal(store.saveThread(envId, oldThreadSameIdSeq), false);
+    assert.equal(store.loadThread(envId, "thread-1"), undefined);
+
+    assert.equal(store.saveServerConfig(envId, newConfigEmptyProviders), false);
+    assert.equal(store.saveServerConfig(envId, oldConfigWithProviders), false);
+    assert.equal(store.loadServerConfig(envId), undefined);
+  }
 });

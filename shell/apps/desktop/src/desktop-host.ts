@@ -625,6 +625,25 @@ export class DesktopHost {
       readonly cachedAtMs: number;
     } | null>;
   } | null = null;
+  private readonly stockHostMembersPublishedHighWater = new Map<string, number>();
+  private stockHostMembersCache: {
+    readonly key: string;
+    readonly generation: number;
+    readonly publishedSeq: number;
+    readonly cachedAtMs: number;
+    readonly members: readonly unknown[];
+  } | null = null;
+  private stockHostMembersInFlight: {
+    readonly key: string;
+    readonly generation: number;
+    readonly stop: AbortController;
+    readonly promise: Promise<{
+      readonly members: readonly unknown[];
+      readonly generation: number;
+      readonly publishedSeq: number;
+      readonly cachedAtMs: number;
+    } | null>;
+  } | null = null;
   /** Read-only (`write === false`) stock settings authority cache & single-flight map. */
   private stockSettingsCacheGeneration = 0;
   private readonly stockSettingsReadCache = new Map<
@@ -1507,6 +1526,11 @@ export class DesktopHost {
     const inFlight = this.stockBindingCloudInFlight;
     this.stockBindingCloudInFlight = null;
     inFlight?.stop.abort();
+    this.stockHostMembersPublishedHighWater.clear();
+    this.stockHostMembersCache = null;
+    const hostMembersInFlight = this.stockHostMembersInFlight;
+    this.stockHostMembersInFlight = null;
+    hostMembersInFlight?.stop.abort();
     this.invalidateStockSettingsReadCache();
     this.invalidateLocalHostStatusCache();
     this.invalidateLocalEngineLaunchMetaCache();
@@ -1588,7 +1612,7 @@ export class DesktopHost {
             host.getVerifiedOwnerSocketPath() !== socket ||
             host.getOwnerAuthToken() !== token) throw new Error("Stock settings authority changed.");
       };
-      const live = await this.resolveStockHostBinding(pinned, signal);
+      const live = await this.resolveStockHostBinding(pinned, signal, { bypassCache: write });
       assertHostCurrent();
       if (!live || !sameStockBinding(scope, live)) throw new Error("Stock settings authority changed.");
       const paths = assertDesktopProviderEnrollment(this.effectiveLocalHostStateDir(host), {
@@ -2282,8 +2306,232 @@ export class DesktopHost {
     }, effectiveCachedAtMs);
   }
 
+  private readStockHostMembersHighWater(generation: number, cacheKey: string): number {
+    return this.stockHostMembersPublishedHighWater.get(this.stockBindingCloudHighWaterKey(generation, cacheKey)) ?? 0;
+  }
+
+  private recordStockHostMembersHighWater(generation: number, cacheKey: string, publishedSeq: number): void {
+    const key = this.stockBindingCloudHighWaterKey(generation, cacheKey);
+    const current = this.stockHostMembersPublishedHighWater.get(key) ?? 0;
+    if (publishedSeq > current) {
+      this.stockHostMembersPublishedHighWater.set(key, publishedSeq);
+    }
+  }
+
+  private readFreshStockHostMembersCache(
+    generation: number,
+    cacheKey: string,
+    minPublishedSeq: number,
+  ): NonNullable<DesktopHost["stockHostMembersCache"]> | null {
+    const cached = this.stockHostMembersCache;
+    if (
+      !cached ||
+      cached.generation !== generation ||
+      cached.key !== cacheKey ||
+      cached.publishedSeq < minPublishedSeq
+    ) {
+      return null;
+    }
+    const age = this.nowMs() - cached.cachedAtMs;
+    if (age < 0 || age >= STOCK_BINDING_CLOUD_CACHE_TTL_MS) {
+      this.stockHostMembersCache = null;
+      return null;
+    }
+    return cached;
+  }
+
+  private async readStockHostMembersSnapshot(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    verified: { readonly ownerUserId: string; readonly deviceId: string; readonly deviceGeneration: number },
+    token: string,
+    signal: AbortSignal,
+    bypassCache: boolean,
+  ): Promise<{
+    readonly members: readonly unknown[];
+    readonly generation: number;
+    readonly cacheKey: string;
+    readonly publishedSeq: number;
+    readonly cachedAtMs: number;
+  } | null> {
+    if (signal.aborted || !pinned.isCurrent(workspaceId) || this.embeddedHost?.getOwnerAuthToken() !== token) {
+      return null;
+    }
+
+    const cacheKey = JSON.stringify([
+      pinned.loginId,
+      pinned.userId,
+      workspaceId,
+      pinned.viewGeneration,
+      verified.deviceId,
+      verified.deviceGeneration,
+      token,
+    ]);
+
+    if (!bypassCache) {
+      const generation = this.stockBindingCloudCacheGeneration;
+      const highWater = this.readStockHostMembersHighWater(generation, cacheKey);
+      const cached = this.readFreshStockHostMembersCache(generation, cacheKey, highWater);
+      if (cached) {
+        return {
+          members: cached.members,
+          generation: cached.generation,
+          cacheKey,
+          publishedSeq: cached.publishedSeq,
+          cachedAtMs: cached.cachedAtMs,
+        };
+      }
+    }
+
+    let flight = !bypassCache ? this.stockHostMembersInFlight : null;
+    if (
+      !flight ||
+      flight.key !== cacheKey ||
+      flight.generation !== this.stockBindingCloudCacheGeneration ||
+      flight.stop.signal.aborted
+    ) {
+      const generation = this.stockBindingCloudCacheGeneration;
+      const requestSeq = ++this.stockBindingCloudRequestSeq;
+      const fetchStartedAtMs = this.nowMs();
+      const stop = new AbortController();
+      const flightSignal = AbortSignal.any([stop.signal, AbortSignal.timeout(10_000)]);
+      const startedFlight = {
+        key: cacheKey,
+        generation,
+        stop,
+        promise: (async () => {
+          try {
+            const readOpts = bypassCache ? { bypassSingleFlight: true } : undefined;
+            const membership = await this.connection.read(
+              pinned,
+              { resource: "members", workspaceId },
+              flightSignal,
+              readOpts,
+            );
+            if (
+              stop.signal.aborted ||
+              generation !== this.stockBindingCloudCacheGeneration ||
+              !pinned.isCurrent(workspaceId) ||
+              this.embeddedHost?.getOwnerAuthToken() !== token
+            ) {
+              return null;
+            }
+            const members = membership.members;
+            if (!Array.isArray(members)) {
+              return null;
+            }
+            const highWater = this.readStockHostMembersHighWater(generation, cacheKey);
+            if (requestSeq <= highWater) {
+              const existing = this.readFreshStockHostMembersCache(generation, cacheKey, highWater);
+              if (!existing) {
+                return null;
+              }
+              return {
+                members: existing.members,
+                generation: existing.generation,
+                publishedSeq: existing.publishedSeq,
+                cachedAtMs: existing.cachedAtMs,
+              };
+            }
+            this.recordStockHostMembersHighWater(generation, cacheKey, requestSeq);
+            this.stockHostMembersCache = {
+              key: cacheKey,
+              generation,
+              publishedSeq: requestSeq,
+              cachedAtMs: fetchStartedAtMs,
+              members,
+            };
+            return {
+              members,
+              generation,
+              publishedSeq: requestSeq,
+              cachedAtMs: fetchStartedAtMs,
+            };
+          } catch {
+            return null;
+          } finally {
+            if (this.stockHostMembersInFlight?.stop === stop) {
+              this.stockHostMembersInFlight = null;
+            }
+          }
+        })(),
+      };
+      if (!bypassCache) {
+        this.stockHostMembersInFlight = startedFlight;
+      }
+      flight = startedFlight;
+    }
+
+    const waitSignal = AbortSignal.any([signal, flight.stop.signal]);
+    const result = await new Promise<{
+      readonly members: readonly unknown[];
+      readonly generation: number;
+      readonly publishedSeq: number;
+      readonly cachedAtMs: number;
+    } | null>((resolve) => {
+      if (waitSignal.aborted) {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        resolve(null);
+      };
+      waitSignal.addEventListener("abort", onAbort, { once: true });
+      flight.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          waitSignal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          waitSignal.removeEventListener("abort", onAbort);
+          resolve(null);
+        },
+      );
+    });
+    if (
+      !result ||
+      signal.aborted ||
+      flight.stop.signal.aborted ||
+      result.generation !== this.stockBindingCloudCacheGeneration ||
+      !pinned.isCurrent(workspaceId) ||
+      this.embeddedHost?.getOwnerAuthToken() !== token
+    ) {
+      return null;
+    }
+    const currentHighWater = this.readStockHostMembersHighWater(result.generation, cacheKey);
+    if (result.publishedSeq < currentHighWater) {
+      const existing = this.readFreshStockHostMembersCache(result.generation, cacheKey, currentHighWater);
+      if (!existing) {
+        return null;
+      }
+      return {
+        members: existing.members,
+        generation: existing.generation,
+        cacheKey,
+        publishedSeq: existing.publishedSeq,
+        cachedAtMs: existing.cachedAtMs,
+      };
+    }
+    return {
+      members: result.members,
+      generation: result.generation,
+      cacheKey,
+      publishedSeq: result.publishedSeq,
+      cachedAtMs: result.cachedAtMs,
+    };
+  }
+
   async resolveStockHostBinding(
-    pinned: PinnedAccountContext, signal: AbortSignal,
+    pinned: PinnedAccountContext,
+    signal: AbortSignal,
+    options?: { readonly bypassCache?: boolean },
   ): Promise<StockBinding | null> {
     const workspaceId = pinned.workspaceId;
     if (!workspaceId || !pinned.isCurrent(workspaceId) || signal.aborted) return null;
@@ -2305,19 +2553,21 @@ export class DesktopHost {
     ) {
       return null;
     }
+    const bypassCache = options?.bypassCache !== false;
     let brokerStatus: BrokerOwnerStatusResult;
-    let membership: Record<string, unknown>;
+    let membersSnapshot: Awaited<ReturnType<DesktopHost["readStockHostMembersSnapshot"]>>;
     try {
-      [brokerStatus, membership] = await Promise.all([
+      [brokerStatus, membersSnapshot] = await Promise.all([
         callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(
           socket, token, "status", {}, 1_500, signal,
         ),
-        this.connection.read(pinned, { resource: "members", workspaceId }, signal, { bypassSingleFlight: true }),
+        this.readStockHostMembersSnapshot(pinned, workspaceId, verified, token, signal, bypassCache),
       ]);
     } catch {
       return null;
     }
     if (
+      !membersSnapshot ||
       signal.aborted ||
       !pinned.isCurrent(workspaceId) ||
       this.embeddedHost !== host ||
@@ -2326,10 +2576,25 @@ export class DesktopHost {
     ) {
       return null;
     }
-    const members = membership.members;
-    if (!Array.isArray(members)) return null;
-    const member = members.map(stockRecord).find((row) => row?.user_id === pinned.userId && !row.revoked_at);
-    if (member?.role !== "owner") return null;
+    const isOwnerMember = (rows: readonly unknown[]): boolean =>
+      rows.map(stockRecord).find((row) => row?.user_id === pinned.userId && !row.revoked_at)?.role === "owner";
+    if (!isOwnerMember(membersSnapshot.members)) return null;
+    let effectiveCachedAtMs = membersSnapshot.cachedAtMs;
+    const latestHighWater = this.readStockHostMembersHighWater(membersSnapshot.generation, membersSnapshot.cacheKey);
+    if (membersSnapshot.generation !== this.stockBindingCloudCacheGeneration) {
+      return null;
+    }
+    if (membersSnapshot.publishedSeq < latestHighWater) {
+      const latestCache = this.readFreshStockHostMembersCache(
+        membersSnapshot.generation,
+        membersSnapshot.cacheKey,
+        latestHighWater,
+      );
+      if (!latestCache || !isOwnerMember(latestCache.members)) {
+        return null;
+      }
+      effectiveCachedAtMs = latestCache.cachedAtMs;
+    }
     const liveStatus = this.readEmbeddedHostStatus();
     const verifiedAfter = this.resolveVerifiedHostIdentity(pinned.userId);
     if (
@@ -2356,8 +2621,27 @@ export class DesktopHost {
         keyId: installationKey.keyId,
       });
       const policy = validateHostPolicy(readPrivateBrokerJsonSync(paths.policyPath));
-      if (signal.aborted || !pinned.isCurrent(workspaceId) || host.getOwnerAuthToken() !== token) return null;
-      return {
+      if (
+        signal.aborted ||
+        !pinned.isCurrent(workspaceId) ||
+        host.getOwnerAuthToken() !== token ||
+        membersSnapshot.generation !== this.stockBindingCloudCacheGeneration
+      ) {
+        return null;
+      }
+      const postHighWater = this.readStockHostMembersHighWater(membersSnapshot.generation, membersSnapshot.cacheKey);
+      if (membersSnapshot.publishedSeq < postHighWater) {
+        const latestCache = this.readFreshStockHostMembersCache(
+          membersSnapshot.generation,
+          membersSnapshot.cacheKey,
+          postHighWater,
+        );
+        if (!latestCache || !isOwnerMember(latestCache.members)) {
+          return null;
+        }
+        effectiveCachedAtMs = latestCache.cachedAtMs;
+      }
+      return recordStockBindingSnapshotTimestamp({
         kind: "host",
         ownerId: verifiedAfter.ownerUserId,
         workspaceId,
@@ -2374,7 +2658,7 @@ export class DesktopHost {
         localOwner: true,
         keyId: installationKey.keyId,
         allowedProviders: [...policy.allowed_providers],
-      };
+      }, effectiveCachedAtMs);
     } catch {
       return null;
     }

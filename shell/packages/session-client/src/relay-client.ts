@@ -625,6 +625,7 @@ export class RelaySessionClient {
   private v2RekeyReject: ((err: SessionClientError) => void) | null = null;
   private readonly v2SeenServerRandoms = new Set<string>();
   private v2InboundChain: Promise<void> = Promise.resolve();
+  private v2SendChain: Promise<void> = Promise.resolve();
 
   constructor(options: RelaySessionClientOptions) {
     const allowLoopback = options.allowInsecureLoopbackForTests === true;
@@ -726,6 +727,7 @@ export class RelaySessionClient {
       this.v2Session.close(reason);
       this.v2Session = null;
     }
+    this.v2SendChain = Promise.resolve();
     if (this.v2RekeyReject) {
       const rejectRekey = this.v2RekeyReject;
       this.v2RekeyResolve = null;
@@ -846,28 +848,61 @@ export class RelaySessionClient {
     });
   }
 
-  private async sendV2EncryptedInner(inner: RelayV2InnerOwnerMessage): Promise<void> {
+  private sendV2EncryptedInner(inner: RelayV2InnerOwnerMessage): Promise<void> {
+    const expectedSession = this.v2Session;
+    const expectedWs = this.ws;
+    const run = () => this.sendV2EncryptedInnerLocked(inner, expectedSession, expectedWs);
+    const next = this.v2SendChain.then(run, run);
+    this.v2SendChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async sendV2EncryptedInnerLocked(
+    inner: RelayV2InnerOwnerMessage,
+    expectedSession: RelayE2eeV2Session | null,
+    expectedWs: RelayWebSocketLike | null,
+  ): Promise<void> {
     this.assertContextCurrent();
     if (!this.relayE2eeV2) {
       throw new SessionClientError("invalid_request", "Relay E2EE v2 is not enabled.");
     }
-    if (!this.ws || this.state !== "connected" || !this.v2Session || !this.v2Session.isEstablished) {
+    if (
+      !expectedWs ||
+      !expectedSession ||
+      this.ws !== expectedWs ||
+      this.v2Session !== expectedSession ||
+      this.state !== "connected" ||
+      !expectedSession.isEstablished
+    ) {
       throw new SessionClientError("transport_closed", "Relay E2EE v2 session is not established.");
     }
-    const ws = this.ws;
-    const session = this.v2Session;
+    const ws = expectedWs;
+    const session = expectedSession;
     const plaintext = encodeRelayV2InnerOwnerMessage(inner);
     let records;
     try {
       records = await session.encryptApplicationPayload(plaintext, {
-        beforeEncrypt: () => this.assertV2LiveAuthority(),
+        beforeEncrypt: () => {
+          if (this.ws !== ws || this.v2Session !== session || session.isClosed) {
+            throw new SessionClientError("transport_closed", "Relay E2EE v2 session was replaced before encrypt.");
+          }
+          this.assertV2LiveAuthority();
+        },
       });
     } catch (err) {
+      if (this.ws !== ws || this.v2Session !== session) {
+        throw new SessionClientError("transport_closed", "Relay E2EE v2 session was replaced before encrypt completed.");
+      }
       if (err instanceof RelayE2eeV2Error && err.code === "rekey_required") {
         const stats = session.getStats();
         const reason = stats.rekeyReason ?? "session_age_exceeded";
         this.relayE2eeV2.onRekeyRequired?.({ sessionId: session.sessionId, reason });
-        this.clearV2Session(`rekey_required:${reason}`);
+        if (this.ws === ws && this.v2Session === session) {
+          this.clearV2Session(`rekey_required:${reason}`);
+        }
         throw new SessionClientError(
           "transport_closed",
           `Relay E2EE v2 session requires fresh rekey (${reason}).`,

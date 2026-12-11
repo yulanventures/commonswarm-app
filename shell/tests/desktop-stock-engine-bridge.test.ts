@@ -8,7 +8,11 @@ import test, { type TestContext } from "node:test";
 import type { WebSocket, WebSocketServer } from "../apps/desktop/node_modules/@types/ws/index.d.ts";
 import { deriveDesktopReadinessProof } from "../../src/host/engine-adapter/embedded-launcher.ts";
 import { STOCK_THREAD_ID } from "../../src/host/broker/stock-scope.ts";
-import { RemoteStockSession } from "../../src/host/broker/remote-stock-session.ts";
+import {
+  REMOTE_STOCK_MAX_QUEUED_EVENTS,
+  REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES,
+  RemoteStockSession,
+} from "../../src/host/broker/remote-stock-session.ts";
 import { STOCK_DENIAL_REASONS } from "../../src/host/broker/stock-engine-bridge.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/index.ts";
 import type { StockBinding } from "../packages/contracts/src/stock-scope.ts";
@@ -31,8 +35,18 @@ import {
 } from "../packages/upstream-orchestration/src/generated/contracts/pullRequest.ts";
 
 import {
+  REMOTE_SOCKET_MAX_INBOUND_QUEUED,
+  REMOTE_SOCKET_MAX_INFLIGHT_SENDS,
+  REMOTE_SOCKET_MAX_OUTBOUND_QUEUED,
+  REMOTE_SOCKET_MAX_QUEUED_BYTES,
   readStockEnvironment, readStockMarker, readStockSocketUrl, selectStockSeat, stockFetch, stockSocket,
 } from "../apps/web/src/upstream-shims/lib/stock-ipc.ts";
+import {
+  openRemoteStock,
+  releaseRemoteStock,
+  remoteStockEnvironments,
+  updateRemoteStock,
+} from "../apps/web/src/upstream-shims/lib/stock-remote.ts";
 
 const require = createRequire(new URL("../apps/desktop/package.json", import.meta.url));
 const { WebSocketServer: Server } = require("ws") as { WebSocketServer: typeof WebSocketServer };
@@ -4514,4 +4528,323 @@ test("remote writable owner and admin sessions admit pause and delete via writeR
   await localUi.send(localReg.reference, 1, "scheduledTasks.delete", { id: "task-own" });
   assert.deepEqual((await localUi.rpcReply(1)).exit, genericFailure);
   assert.equal(remoteFallbackCalls, 0);
+});
+
+test("RemoteStockSession survives 24-frame burst while gated and revokes fail-closed on count or byte queue caps", { timeout: 10_000 }, async (t) => {
+  const host = await engine(t);
+  const scope: StockBinding = {
+    ownerId: "owner-burst",
+    workspaceId: "ws-burst",
+    deviceId: "dev-burst",
+    deviceGeneration: 1,
+    bindingId: "bind-burst",
+    epoch: 1,
+    seatId: "seat-burst",
+    projectId: "project-a",
+    threadId: "thread-a",
+    engineId: "local",
+    role: "owner",
+    runtimeCeiling: "auto",
+    canWrite: true,
+    allowTerminal: false,
+    allowAcceptAlways: false,
+    localOwner: false,
+    provider: "codex",
+    allowedProviders: ["codex"],
+    keyId: "key-burst",
+  };
+
+  // 1. 24-frame outbound burst queued while send is held behind a gate delivers all 24 in exact order with 0 revocations.
+  let revoked = 0;
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  let resolveOpen!: () => void;
+  const opened = new Promise<void>((resolve) => { resolveOpen = resolve; });
+  const deliveredFrames: number[] = [];
+  const session = new RemoteStockSession({
+    scope,
+    getLease: () => host.lease,
+    current: () => revoked === 0,
+    resolve: async () => scope,
+    watch: () => () => {},
+    dispatchCommand: async () => ({ sequence: 1 }),
+    revoke: () => {
+      revoked += 1;
+      session.close();
+    },
+    send: async (event) => {
+      if (event.kind === "open") {
+        resolveOpen();
+        return;
+      }
+      if (event.kind === "message" && event.frame) {
+        await gate;
+        const parsed = JSON.parse(event.frame) as { requestId?: string };
+        deliveredFrames.push(Number(parsed.requestId));
+      }
+    },
+  });
+  t.after(() => session.close());
+
+  const reg = await session.invoke("register", {}) as { ok: true; data: { reference: string; environmentId: string } };
+  assert.equal(reg.ok, true);
+  const openRes = await session.invoke("open", { reference: reg.data.reference, id: "sock-burst", path: "ws" });
+  assert.equal(openRes.ok, true);
+  await opened;
+  const sendRes = await session.invoke("send", {
+    reference: reg.data.reference,
+    id: "sock-burst",
+    frame: JSON.stringify({ _tag: "Request", id: "1", tag: "orchestration.subscribeThread", payload: { threadId: "thread-a" }, headers: [] }),
+  });
+  assert.equal(sendRes.ok, true);
+  for (let i = 1; i <= 24; i += 1) {
+    (session as unknown as { emit: (e: StockSocketEvent) => void }).emit({
+      id: "sock-burst",
+      kind: "message",
+      frame: JSON.stringify({ _tag: "Exit", requestId: String(i) }),
+    });
+  }
+  assert.equal(revoked, 0, "24-frame hydration burst must not trigger RemoteStockSession queue revocation");
+  releaseGate();
+  const waitUntil = async (fn: () => boolean) => {
+    const end = Date.now() + 3_000;
+    while (!fn() && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fn(), true);
+  };
+  await waitUntil(() => deliveredFrames.length === 24);
+  assert.equal(revoked, 0);
+  assert.deepEqual(deliveredFrames, Array.from({ length: 24 }, (_, idx) => idx + 1));
+
+  // 2. Count cap (REMOTE_STOCK_MAX_QUEUED_EVENTS + 1 = 129) revokes fail-closed.
+  let countRevoked = 0;
+  let holdCountSend!: () => void;
+  const countGate = new Promise<void>((resolve) => { holdCountSend = resolve; });
+  const countSession = new RemoteStockSession({
+    scope,
+    getLease: () => host.lease,
+    current: () => countRevoked === 0,
+    resolve: async () => scope,
+    watch: () => () => {},
+    dispatchCommand: async () => ({ sequence: 1 }),
+    revoke: () => {
+      countRevoked += 1;
+      countSession.close();
+    },
+    send: async () => { await countGate; },
+  });
+  t.after(() => { holdCountSend(); countSession.close(); });
+  for (let i = 0; i <= REMOTE_STOCK_MAX_QUEUED_EVENTS; i += 1) {
+    (countSession as unknown as { emit: (e: StockSocketEvent) => void }).emit({
+      id: "sock-cap",
+      kind: "message",
+      frame: JSON.stringify({ _tag: "Exit", requestId: String(i + 1) }),
+    });
+  }
+  assert.ok(countRevoked >= 1, "exceeding REMOTE_STOCK_MAX_QUEUED_EVENTS must revoke fail-closed");
+
+  // 3. Total-queued-bytes cap (> REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES = 4 MiB) revokes fail-closed well below 128 frames.
+  let bytesRevoked = 0;
+  let holdBytesSend!: () => void;
+  const bytesGate = new Promise<void>((resolve) => { holdBytesSend = resolve; });
+  const bytesSession = new RemoteStockSession({
+    scope,
+    getLease: () => host.lease,
+    current: () => bytesRevoked === 0,
+    resolve: async () => scope,
+    watch: () => () => {},
+    dispatchCommand: async () => ({ sequence: 1 }),
+    revoke: () => {
+      bytesRevoked += 1;
+      bytesSession.close();
+    },
+    send: async () => { await bytesGate; },
+  });
+  t.after(() => { holdBytesSend(); bytesSession.close(); });
+  const bigFrame = "x".repeat(300 * 1024); // under 384 KiB per-frame cap; 15 frames > 4 MiB
+  const framesNeededToExceedBytes = Math.floor(REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES / (300 * 1024)) + 1;
+  assert.ok(framesNeededToExceedBytes < REMOTE_STOCK_MAX_QUEUED_EVENTS);
+  for (let i = 0; i < framesNeededToExceedBytes; i += 1) {
+    (bytesSession as unknown as { emit: (e: StockSocketEvent) => void }).emit({
+      id: "sock-bytes",
+      kind: "message",
+      frame: bigFrame,
+    });
+  }
+  assert.ok(bytesRevoked >= 1, "exceeding REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES must revoke fail-closed before count cap");
+});
+
+test("remoteSocket pipelines 24-frame read bursts in strict FIFO order, enforces mutation/Interrupt barriers, and caps queues", { timeout: 10_000 }, async (t) => {
+  t.after(() => releaseRemoteStock());
+  const pinned: PinnedAccountContext = {
+    loginId: "login-remote-sock",
+    userId: "owner-remote-sock",
+    workspaceId: "ws-remote-sock",
+    viewGeneration: 1,
+    isCurrent: () => true,
+  };
+  updateRemoteStock(pinned, [{
+    host: {
+      deviceId: "dev-remote-sock",
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      label: "Mac mini",
+      controlKeyEpoch: 1,
+      lastSeenAt: new Date().toISOString(),
+      identityPubEd25519: "",
+      secretBoxPubX25519: "",
+      secretBoxPubSig: "",
+    },
+    binding: {
+      bindingId: "11111111-1111-4111-8111-111111111111",
+      bindingEpoch: 1,
+      deviceId: "dev-remote-sock",
+      deviceGeneration: 1,
+      ownerUserId: pinned.userId,
+      primaryWorkspaceId: pinned.workspaceId!,
+      principalId: "seat-remote-sock",
+      engineThreadId: "thread-remote-sock",
+      inboundPolicy: "owner_only",
+    },
+    options: {
+      apiUrl: "https://api.commonswarm.com",
+      anonKey: "fixture-anon",
+      getAccessToken: async () => "unused",
+      relayE2eeV2: {
+        workspaceId: pinned.workspaceId!,
+        deviceKeyId: "dev-remote-sock",
+        expectedHostFingerprintSha384: "fixture",
+        pinnedHostPublicKey: {
+          suite: "ed25519+ml-dsa-65",
+          classicalPublicKey: new Uint8Array(),
+          mlDsa65PublicKey: new Uint8Array(),
+        },
+        ownerSigner: {
+          suite: "ecdsa-p256+ml-dsa-65",
+          clientKeyId: "fixture",
+          signClassical: () => { throw new Error("unused"); },
+          mlDsa65SecretKey: new Uint8Array(),
+        },
+      },
+    },
+  }]);
+  const env = remoteStockEnvironments()[0]!;
+  const conn = openRemoteStock(env);
+  let emitRelayEvent!: (event: { id: string; kind: "open" | "close" | "message" | "reset"; frame?: string }) => void;
+  let socketId = "";
+  let activeSends = 0;
+  let peakSends = 0;
+  const startedOrder: Array<{ tag: string; id: string | null }> = [];
+  const pendingSendResolvers = new Map<string, () => void>();
+  let holdAllSends = false;
+  const heldResolvers: Array<() => void> = [];
+
+  (conn as { registration: Promise<{ reference: string; environmentId: string }> }).registration =
+    Promise.resolve({ reference: "ref-remote-1", environmentId: env.id });
+  (conn.relay as unknown as {
+    onEvent: (fn: (event: { id: string; kind: "open" | "close" | "message" | "reset"; frame?: string }) => void) => () => void;
+    invoke: (method: string, payload: Record<string, unknown>) => Promise<{ ok: boolean; data?: unknown }>;
+  }).onEvent = (fn) => {
+    emitRelayEvent = fn;
+    return () => {};
+  };
+  (conn.relay as unknown as {
+    invoke: (method: string, payload: Record<string, unknown>) => Promise<{ ok: boolean; data?: unknown }>;
+  }).invoke = async (method, payload) => {
+    if (method === "open") {
+      socketId = String(payload.id);
+      queueMicrotask(() => emitRelayEvent({ id: socketId, kind: "open" }));
+      return { ok: true };
+    }
+    if (method === "send") {
+      activeSends += 1;
+      peakSends = Math.max(peakSends, activeSends);
+      const parsed = JSON.parse(String(payload.frame)) as { _tag: string; id?: unknown; requestId?: unknown; tag?: string };
+      const key = parsed._tag === "Request" ? `req:${parsed.id}` : `${parsed._tag}:${parsed.requestId ?? "none"}`;
+      startedOrder.push({ tag: parsed.tag ?? parsed._tag, id: parsed.id != null ? String(parsed.id) : parsed.requestId != null ? String(parsed.requestId) : null });
+      if (holdAllSends) {
+        await new Promise<void>((resolve) => heldResolvers.push(resolve));
+      } else {
+        await new Promise<void>((resolve) => pendingSendResolvers.set(key, resolve));
+      }
+      activeSends -= 1;
+      return { ok: true };
+    }
+    return { ok: true };
+  };
+
+  const ws = stockSocket(env.socketUrl);
+  await new Promise<void>((resolve) => ws.addEventListener("open", () => resolve(), { once: true }));
+  assert.equal(ws.readyState, 1);
+
+  // 1. 24-frame outbound hydration read burst stays open, pipelines up to 16 concurrently, and starts in exact wire-ID order 1..24.
+  for (let i = 1; i <= 24; i += 1) {
+    ws.send(JSON.stringify({ _tag: "Request", id: i, tag: "orchestration.getThreadProjection", payload: { threadId: "thread-remote-sock" } }));
+  }
+  assert.equal(ws.readyState, 1);
+  assert.equal(peakSends, REMOTE_SOCKET_MAX_INFLIGHT_SENDS, "outbound reads should pipeline up to REMOTE_SOCKET_MAX_INFLIGHT_SENDS");
+  for (let i = 1; i <= 24; i += 1) {
+    const finish = pendingSendResolvers.get(`req:${i}`);
+    assert.ok(finish, `request ${i} should have started in FIFO order`);
+    pendingSendResolvers.delete(`req:${i}`);
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  assert.deepEqual(
+    startedOrder.slice(0, 24).map((x) => Number(x.id)),
+    Array.from({ length: 24 }, (_, idx) => idx + 1),
+  );
+
+  // 2. Mutation barrier: reads 25..26 -> mutation 27 -> read 28. Mutation waits for 25..26; read 28 waits for 27.
+  startedOrder.length = 0;
+  ws.send(JSON.stringify({ _tag: "Request", id: 25, tag: "orchestration.getThreadProjection", payload: {} }));
+  ws.send(JSON.stringify({ _tag: "Request", id: 26, tag: "orchestration.getThreadProjection", payload: {} }));
+  ws.send(JSON.stringify({ _tag: "Request", id: 27, tag: "orchestration.dispatchCommand", payload: {} }));
+  ws.send(JSON.stringify({ _tag: "Request", id: 28, tag: "orchestration.getThreadProjection", payload: {} }));
+  assert.deepEqual(startedOrder.map((x) => x.id), ["25", "26"], "mutation 27 must wait for prior in-flight reads");
+  pendingSendResolvers.get("req:25")!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(startedOrder.map((x) => x.id), ["25", "26"], "mutation 27 must wait until ALL prior reads settle");
+  pendingSendResolvers.get("req:26")!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(startedOrder.map((x) => x.id), ["25", "26", "27"], "read 28 must wait while mutation 27 is in flight");
+  pendingSendResolvers.get("req:27")!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(startedOrder.map((x) => x.id), ["25", "26", "27", "28"], "read 28 starts immediately after mutation 27 settles");
+  pendingSendResolvers.get("req:28")!();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 3. Interrupt ordering: Request id: 30 followed immediately by Interrupt requestId: "30" waits for Request 30 to settle.
+  startedOrder.length = 0;
+  ws.send(JSON.stringify({ _tag: "Request", id: 30, tag: "orchestration.subscribeThread", payload: {} }));
+  ws.send(JSON.stringify({ _tag: "Interrupt", requestId: "30" }));
+  assert.deepEqual(startedOrder.map((x) => x.tag), ["orchestration.subscribeThread"]);
+  pendingSendResolvers.get("req:30")!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(startedOrder.map((x) => x.tag), ["orchestration.subscribeThread", "Interrupt"]);
+  pendingSendResolvers.get("Interrupt:30")!();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 4. 24-frame inbound burst stays open and delivers all 24 frames in exact order.
+  const inboundIds: number[] = [];
+  ws.addEventListener("message", (event) => {
+    const parsed = JSON.parse(String((event as MessageEvent).data)) as { requestId: number };
+    inboundIds.push(parsed.requestId);
+  });
+  for (let i = 1; i <= 24; i += 1) {
+    emitRelayEvent({ id: socketId, kind: "message", frame: JSON.stringify({ _tag: "Exit", requestId: i }) });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ws.readyState, 1);
+  assert.deepEqual(inboundIds, Array.from({ length: 24 }, (_, idx) => idx + 1));
+
+  // 5. Outbound queue cap (> REMOTE_SOCKET_MAX_OUTBOUND_QUEUED = 128) closes fail-closed.
+  holdAllSends = true;
+  for (let i = 100; i <= 100 + REMOTE_SOCKET_MAX_OUTBOUND_QUEUED; i += 1) {
+    if (ws.readyState !== 1) break;
+    ws.send(JSON.stringify({ _tag: "Request", id: i, tag: "orchestration.getThreadProjection", payload: {} }));
+  }
+  assert.equal(ws.readyState, 3, "exceeding REMOTE_SOCKET_MAX_OUTBOUND_QUEUED must close socket fail-closed");
+  for (const r of heldResolvers.splice(0)) r();
+  assert.equal(REMOTE_SOCKET_MAX_INBOUND_QUEUED, 128);
+  assert.equal(REMOTE_SOCKET_MAX_QUEUED_BYTES, 4 * 1024 * 1024);
 });

@@ -5,6 +5,7 @@ import {
   type LocalProviderInstallStateInfo,
   type LocalProviderSummaryInfo,
 } from "../agents/desktop-onboarding.ts";
+import { formatOwnerDirectoryScopeKey } from "./host-directory-view.ts";
 import { useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
 
 interface ScopedLocalProvidersState {
@@ -89,7 +90,7 @@ export function LocalProvidersSettings() {
   const pin = useCallback(() => {
     const pinned = runtime.accounts.pinContext();
     if (!pinned?.workspaceId) return null;
-    const pinnedScopeKey = `${pinned.loginId}::${pinned.workspaceId}::${pinned.viewGeneration}`;
+    const pinnedScopeKey = formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration);
     return {
       pinned,
       scopeKey: pinnedScopeKey,
@@ -139,7 +140,7 @@ export function LocalProvidersSettings() {
     const isScopeActive = () => {
       const current = runtime.accounts.pinContext();
       if (!current?.workspaceId) return false;
-      return `${current.loginId}::${current.workspaceId}::${current.viewGeneration}` === scopeKey;
+      return formatOwnerDirectoryScopeKey(current.loginId, current.workspaceId, current.viewGeneration) === scopeKey;
     };
     const stopAuth = bridge.onLocalProviderAuth((event) => {
       if (!isScopeActive()) return;

@@ -3039,6 +3039,14 @@ export class HostBroker {
     let session = this.remoteStockSessions.get(id);
     if (!session) {
       if (method !== "register" || this.remoteStockSessions.size >= 32) return revoke();
+      if (this.isAuthorizedChannelWakeOnlyRemoteBinding(entry)) {
+        void this.encryptAndEmitInnerForV2Session(
+          entry,
+          { kind: "stock_response", payload: { id: requestId, ok: false, reason: "channel_wake_only" } },
+          () => !entry.session.isClosed && this.isAuthorizedChannelWakeOnlyRemoteBinding(entry),
+        ).catch(() => undefined).finally(revoke);
+        return;
+      }
       try {
         session = this.admitRemoteStock(entry, revoke);
         this.remoteStockSessions.set(id, session);
@@ -3047,7 +3055,7 @@ export class HostBroker {
       }
     }
     const scoped = session;
-    if (scoped.pending.size >= 16 || scoped.pending.has(requestId) || !scoped.current()) return revoke();
+    if (scoped.pending.size >= 64 || scoped.pending.has(requestId) || !scoped.current()) return revoke();
     scoped.pending.add(requestId);
     void scoped.tunnel.invoke(method, message.payload).then(async (result) => {
       if (!scoped.current()) return revoke();
@@ -3055,6 +3063,23 @@ export class HostBroker {
         kind: "stock_response", payload: { id: requestId, ...result },
       }, scoped.current);
     }).catch(revoke).finally(() => scoped.pending.delete(requestId));
+  }
+
+  private isAuthorizedChannelWakeOnlyRemoteBinding(entry: BrokerRelayE2eeV2ManagedEntry): boolean {
+    try {
+      const routing = entry.session.routing;
+      if (entry.session.isClosed || !this.ownerUserId || routing.owner_user_id !== this.ownerUserId) return false;
+      this.validateRelayE2eeV2Authority(routing, entry.trustSource, entry.pinnedOwnerFingerprintSha384);
+      const ticket = this.assertFreshProducerTicket();
+      const index = ticket.owner_workspace_ids?.indexOf(routing.workspace_id) ?? -1;
+      if (index < 0 || !ticket.stock_workspace_roles?.[index]) return false;
+      const epoch = Number(routing.binding_epoch);
+      if (!Number.isSafeInteger(epoch) || epoch < 1) return false;
+      const { local } = this.assertDualAuthorizedBinding(routing.binding_id, epoch);
+      return local.channel_wake_only === true && local.workspace_id === routing.workspace_id;
+    } catch {
+      return false;
+    }
   }
 
   private admitRemoteStock(entry: BrokerRelayE2eeV2ManagedEntry, revoke: () => void) {

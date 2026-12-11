@@ -30,9 +30,19 @@ export type StockRelayOptions = Pick<RelaySessionClientOptions,
   readonly onRotate?: () => void;
 };
 
-type Reply = { ok: true; data: unknown } | { ok: false };
+export class StockRelayUnsupportedBindingError extends Error {
+  readonly reason: "channel_wake_only";
+
+  constructor(reason: "channel_wake_only") {
+    super(`Remote stock is unsupported for this binding (${reason}).`);
+    this.name = "StockRelayUnsupportedBindingError";
+    this.reason = reason;
+  }
+}
+
+type Reply = { ok: true; data: unknown } | { ok: false; reason?: "channel_wake_only" };
 const DENIED: Reply = { ok: false };
-const MAX_PENDING = 16;
+const MAX_PENDING = 64;
 const MAX_MESSAGE_BYTES = 384 * 1024;
 const DEADLINE_MS = 10_000;
 
@@ -80,7 +90,13 @@ export class StockRelayConnection {
       onStockMessage: (kind, payload) => {
         if (!this.current() || typeof payload?.id !== "string" || !STOCK_ID.test(payload.id)) return;
         if (kind === "stock_response") {
-          this.pending.get(payload.id)?.(payload.ok === true ? { ok: true, data: payload.data } : DENIED);
+          this.pending.get(payload.id)?.(
+            payload.ok === true
+              ? { ok: true, data: payload.data }
+              : payload.reason === "channel_wake_only"
+                ? { ok: false, reason: "channel_wake_only" }
+                : DENIED,
+          );
         } else if (payload.kind === "open" || payload.kind === "close" ||
             (payload.kind === "message" && typeof payload.frame === "string")) {
           const event: StockRelayEvent = {
@@ -105,6 +121,9 @@ export class StockRelayConnection {
       });
       const attempt = this.client.connect().then(async () => {
         const result = await this.invoke("register", {});
+        if (!result.ok && result.reason === "channel_wake_only") {
+          throw new StockRelayUnsupportedBindingError("channel_wake_only");
+        }
         const row = result.ok ? stockRecord(result.data) : null;
         if (!this.current() || typeof row?.reference !== "string" || !STOCK_ID.test(row.reference) ||
             typeof row?.environmentId !== "string" || !STOCK_ID.test(row.environmentId)) {

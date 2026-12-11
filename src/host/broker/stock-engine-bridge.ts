@@ -133,7 +133,11 @@ export interface StockBridgeOptions {
    * first-run provider setup). Never set for relayed sessions: its absence alone refuses host
    * registration fail-closed.
    */
-  readonly resolveHostBinding?: (context: StockAccountContext, signal: AbortSignal) => Promise<StockBinding | null>;
+  readonly resolveHostBinding?: (
+    context: StockAccountContext,
+    signal: AbortSignal,
+    options?: { readonly bypassCache?: boolean },
+  ) => Promise<StockBinding | null>;
   readonly getLease: () => StockEngineLease | null;
   readonly send: (target: StockWindow, event: StockSocketEvent) => void;
   readonly dispatchCommand?: (scope: StockBinding, command: StockRecord, signal: AbortSignal) => Promise<{ sequence: number }>;
@@ -406,7 +410,7 @@ export class StockEngineBridge {
         context.isCurrent() && this.options.getWindow() === window && window.mainFrame === frame &&
         origin(frame.url) === frameOrigin && this.options.origins.has(frameOrigin);
       const resolveScope = () => isHostRequest
-        ? this.options.resolveHostBinding!(context, signal)
+        ? this.options.resolveHostBinding!(context, signal, { bypassCache: true })
         : this.options.resolveBinding(context, thread, signal, { bypassCache: true });
       const validScope = (candidate: StockBinding | null): candidate is StockBinding => {
         if (!candidate || candidate.ownerId !== context.userId) return false;
@@ -511,7 +515,7 @@ export class StockEngineBridge {
       const hostScoped = isHostScopedStockBinding(r.scope);
       const scope = hostScoped
         ? (this.options.resolveHostBinding
-            ? await this.options.resolveHostBinding(r.context, signal).catch(() => null)
+            ? await this.options.resolveHostBinding(r.context, signal, { bypassCache }).catch(() => null)
             : null)
         : await this.options.resolveBinding(
             r.context,

@@ -22,6 +22,8 @@ import {
   buildOwnerHostDirectory,
   canNavigateToRemoteStockEntry,
   countHostsNeedingAttention,
+  findConnectingRemoteStockCandidate,
+  formatOwnerDirectoryScopeKey,
   hostAwaitsIdentity,
   resolveDirectAgentRemoteNavigation,
   resolveRemoteRowNavigation,
@@ -52,7 +54,7 @@ function baseLocalStatus(
     state: hosting.state === "running" ? "running" : "stopped",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.27",
+    appVersion: "0.3.28",
     deviceId: hosting.deviceId,
     deviceGeneration: hosting.deviceGeneration,
     ownerUserId: hosting.ownedByThisAccount ? OWNER : null,
@@ -484,7 +486,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
 
   const poisonedDesktopSnapshot: DesktopDebugLogSnapshot = {
     runtime: "desktop",
-    appVersion: "0.3.27",
+    appVersion: "0.3.28",
     platform: "darwin",
     arch: "arm64",
     entries: [
@@ -537,7 +539,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   });
 
   const serialized = JSON.stringify(viewA);
-  assert.equal(viewA.appVersion, "0.3.27");
+  assert.equal(viewA.appVersion, "0.3.28");
   assert.equal(viewA.keyStatusLabel, "Ready");
   assert.equal(viewA.hosts.length, 1);
   assert.equal(viewA.entries.length, 2);
@@ -895,7 +897,7 @@ test("legacy snapshots without hosting require affirmative owner match and redac
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.27",
+    appVersion: "0.3.28",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId: OTHER_OWNER,
@@ -1113,7 +1115,7 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.27",
+    appVersion: "0.3.28",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId,
@@ -1158,4 +1160,105 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
   // 4. Affirmatively owned legacy snapshot returns exact keyId.
   const ownLegacy = makeLegacyWithInstallKey(OWNER.toUpperCase(), OWNED_KEY_ID);
   assert.equal(selectOwnedInstallationKeyId(ownLegacy, OWNER), OWNED_KEY_ID);
+});
+
+test("findConnectingRemoteStockCandidate only matches paired online connecting seats and excludes channelWakeOnly", () => {
+  const scopeA = formatOwnerDirectoryScopeKey("login-a", WS, 1);
+  const scopeB = formatOwnerDirectoryScopeKey("login-b", WS, 2);
+  const seatId = "bbbb1111-1111-4111-8111-111111111111";
+  const wakeSeatId = "cccc1111-1111-4111-8111-111111111111";
+  const threadId = "thread-connecting-1";
+  const binding = {
+    bindingId: "aaaa1111-1111-4111-8111-111111111111",
+    bindingEpoch: 2,
+    principalId: seatId,
+    primaryWorkspaceId: WS,
+    ownerUserId: OWNER,
+    deviceId: DEVICE_A,
+    deviceGeneration: 3,
+    inboundPolicy: "owner_only" as const,
+    engineThreadId: threadId,
+  };
+  const wakeBinding = {
+    bindingId: "aaaa2222-2222-4222-8222-222222222222",
+    bindingEpoch: 1,
+    principalId: wakeSeatId,
+    primaryWorkspaceId: WS,
+    ownerUserId: OWNER,
+    deviceId: DEVICE_A,
+    deviceGeneration: 3,
+    inboundPolicy: "owner_only" as const,
+    engineThreadId: "thread-wake-1",
+    channelWakeOnly: true,
+  };
+  const device = {
+    deviceId: DEVICE_A,
+    deviceGeneration: 3,
+    ownerUserId: OWNER,
+    label: "Mac mini",
+    identityPubEd25519: "ed",
+    secretBoxPubX25519: "x",
+    secretBoxPubSig: "sig",
+    controlKeyEpoch: 1,
+    lastSeenAt: new Date().toISOString(),
+  };
+  const relayConfig = {
+    workspaceId: WS,
+    deviceKeyId: DEVICE_A,
+    expectedHostFingerprintSha384: "a".repeat(96),
+    pinnedHostPublicKey: {
+      suite: "ed25519+ml-dsa-65" as const,
+      classicalPublicKey: new Uint8Array(),
+      mlDsa65PublicKey: new Uint8Array(),
+    },
+    ownerSigner: {
+      suite: "ecdsa-p256+ml-dsa-65" as const,
+      clientKeyId: "k1",
+      signClassical: () => new Uint8Array(),
+      mlDsa65SecretKey: new Uint8Array(),
+    },
+  };
+  const built = buildOwnerHostDirectory({
+    scopeKey: scopeA,
+    ownerUserId: OWNER,
+    workspaceId: WS,
+    devices: [device],
+    bindings: [binding, wakeBinding],
+    pairedConfigsByDeviceId: new Map([[DEVICE_A, relayConfig]]),
+  });
+  assert.equal(built.pairedTargets.length, 1, "channelWakeOnly binding must be excluded from pairedTargets");
+  assert.equal(built.pairedTargets[0]?.binding.principalId, seatId);
+
+  const envId = remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, binding.deviceGeneration);
+  const connectingCandidate = {
+    id: envId,
+    hostId: DEVICE_A,
+    seatId,
+    threadId,
+    presence: "connecting" as const,
+  };
+  assert.equal(
+    findConnectingRemoteStockCandidate({ scopeKey: scopeA, hostDirectory: built.snapshot, remote: [connectingCandidate], principalId: seatId }),
+    connectingCandidate,
+  );
+  assert.equal(
+    findConnectingRemoteStockCandidate({ scopeKey: scopeB, hostDirectory: built.snapshot, remote: [connectingCandidate], principalId: seatId }),
+    null,
+    "stale scope must fail closed",
+  );
+  assert.equal(
+    findConnectingRemoteStockCandidate({
+      scopeKey: scopeA,
+      hostDirectory: built.snapshot,
+      remote: [{ ...connectingCandidate, presence: "offline" }],
+      principalId: seatId,
+    }),
+    null,
+    "offline remote entry must not match connecting helper",
+  );
+  assert.equal(
+    findConnectingRemoteStockCandidate({ scopeKey: scopeA, hostDirectory: built.snapshot, remote: [connectingCandidate], principalId: wakeSeatId }),
+    null,
+    "channelWakeOnly seat must not match connecting helper",
+  );
 });

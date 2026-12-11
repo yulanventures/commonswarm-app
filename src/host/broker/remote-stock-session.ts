@@ -8,7 +8,8 @@ import {
 
 const ORIGIN = "app://commonswarm";
 const MAX_OUTPUT_BYTES = 384 * 1024;
-const MAX_QUEUED_EVENTS = 8;
+export const REMOTE_STOCK_MAX_QUEUED_EVENTS = 128;
+export const REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES = 4 * 1024 * 1024;
 
 interface RemoteStockOptions {
   readonly scope: StockBinding;
@@ -49,6 +50,7 @@ export class RemoteStockSession {
   private registering = false;
   private tail = Promise.resolve();
   private queued = 0;
+  private queuedBytes = 0;
   private readonly unwatch: () => void;
 
   constructor(private readonly options: RemoteStockOptions) {
@@ -106,15 +108,24 @@ export class RemoteStockSession {
 
   private emit(event: StockSocketEvent): void {
     if (this.stop.signal.aborted) return;
-    if (event.kind === "reset" || this.queued >= MAX_QUEUED_EVENTS ||
-        (event.frame && Buffer.byteLength(event.frame) > MAX_OUTPUT_BYTES)) {
+    const frameBytes = event.frame ? Buffer.byteLength(event.frame) : 0;
+    if (
+      event.kind === "reset" ||
+      frameBytes > MAX_OUTPUT_BYTES ||
+      this.queued >= REMOTE_STOCK_MAX_QUEUED_EVENTS ||
+      this.queuedBytes + frameBytes > REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES
+    ) {
       this.options.revoke();
       return;
     }
     ++this.queued;
+    this.queuedBytes += frameBytes;
     this.tail = this.tail.then(async () => {
       if (!this.stop.signal.aborted) await this.options.send(event);
-    }).catch(this.options.revoke).finally(() => { --this.queued; });
+    }).catch(this.options.revoke).finally(() => {
+      --this.queued;
+      this.queuedBytes -= frameBytes;
+    });
   }
 
   async invoke(method: StockTunnelMethod, payload: unknown) {

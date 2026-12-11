@@ -308,7 +308,7 @@ test("Desktop attaches locally to verified external daemon, preserves live engin
   // 2. Desktop instance #1 starts on the same stateDir (zero env vars required) -> attaches cleanly.
   const desktop1 = new EmbeddedHostSupervisor({
     stateDir,
-    appVersion: "0.3.27",
+    appVersion: "0.3.28",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,

@@ -216,6 +216,7 @@ export function parseAgentThreadBindingRow(raw: unknown): AgentThreadBindingDesc
     ...(engineThreadId !== null ? { engineThreadId } : {}),
     ...(inboxThreadId !== null || raw.inbox_thread_id === null ? { inboxThreadId } : {}),
     ...(raw.wake_thread_mode !== undefined ? { wakeThreadMode } : {}),
+    ...(raw.channel_wake_only === true ? { channelWakeOnly: true } : {}),
     lastSeenAt: readNullableString(raw.updated_at ?? raw.last_seen_at),
     revokedAt: null,
   });

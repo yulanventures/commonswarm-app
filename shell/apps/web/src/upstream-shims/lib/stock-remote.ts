@@ -1,6 +1,10 @@
 import type { PinnedAccountContext } from "../../../../../packages/contracts/src/auth.ts";
 import type { AgentThreadBindingDescriptor, HostDeviceDescriptor } from "../../../../../packages/session-client/src/types.ts";
-import { StockRelayConnection, type StockRelayOptions } from "../../../../../packages/session-client/src/stock-relay.ts";
+import {
+  StockRelayConnection,
+  StockRelayUnsupportedBindingError,
+  type StockRelayOptions,
+} from "../../../../../packages/session-client/src/stock-relay.ts";
 import type { RelayE2eeV2ClientConfig } from "../../../../../packages/session-client/src/relay-e2ee-v2.ts";
 import { remoteStockEnvironmentId } from "../../../../../packages/contracts/src/stock-scope.ts";
 
@@ -101,6 +105,7 @@ export interface RemoteStockEnvironment {
   readonly httpOrigin: string;
   readonly socketUrl: string;
   readonly marker: string;
+  readonly cacheEpoch: number;
   readonly lastSeenAt: string | null;
   readonly presence: "connecting" | "offline" | "connected";
 }
@@ -120,6 +125,9 @@ const replacements = new Map<string, StockRelayConnection>();
 let entries = NO_ENVIRONMENTS;
 const observers = new Set<() => void>();
 const targets = new Map<string, StockHostTarget>();
+const hostUpdateHandlers = new Map<string, (targetVersion: string) => Promise<RemoteHostUpdateAck>>();
+const cacheEpochById = new Map<string, number>();
+const unsupportedRemoteIds = new Set<string>();
 
 function publish(list: readonly RemoteStockEnvironment[]) {
   entries = list;
@@ -130,6 +138,9 @@ export function releaseRemoteStock(pinned?: PinnedAccountContext) {
   if (pinned && active !== pinned) return;
   active = undefined;
   targets.clear();
+  hostUpdateHandlers.clear();
+  cacheEpochById.clear();
+  unsupportedRemoteIds.clear();
   for (const replacement of replacements.values()) replacement.dispose();
   replacements.clear();
   for (const connection of connections.values()) connection.relay.dispose();
@@ -152,7 +163,8 @@ export function getRemoteStockHostUpdateTarget(environmentId: string): {
 } | null {
   if (!active || !active.isCurrent(active.workspaceId)) return null;
   const target = targets.get(environmentId);
-  if (!target?.sendHostUpdate) return null;
+  const sendHostUpdate = hostUpdateHandlers.get(environmentId);
+  if (!target || !sendHostUpdate) return null;
   if (
     target.host.revokedAt ||
     target.host.ownerUserId.toLowerCase() !== active.userId.toLowerCase()
@@ -161,8 +173,13 @@ export function getRemoteStockHostUpdateTarget(environmentId: string): {
   }
   return {
     host: target.host,
-    sendHostUpdate: target.sendHostUpdate,
+    sendHostUpdate,
   };
+}
+
+export function hasLiveRemoteConnection(environmentId: string): boolean {
+  const connection = connections.get(environmentId);
+  return Boolean(connection && live(connection));
 }
 
 function live(connection: RemoteConnection): boolean {
@@ -194,9 +211,15 @@ function start(environment: RemoteStockEnvironment, previous?: RemoteConnection)
       if (replacements.get(environment.id) === relay) replacements.delete(environment.id);
       if (connections.get(environment.id)?.relay !== relay) return;
       connections.delete(environment.id);
-      if (active === pinned) publish(entries.map(entry => entry.id === environment.id ? {
-        ...entry, presence: "offline", marker: `commonswarm-host-managed:${crypto.randomUUID()}`,
-      } : entry));
+      // Only bump cacheEpoch and publish offline when this target is still the active target
+      // for environment.id (never roll forward a brand-new replaced target's epoch=0).
+      if (active === pinned && targets.get(environment.id) === target) {
+        const nextEpoch = (cacheEpochById.get(environment.id) ?? environment.cacheEpoch) + 1;
+        cacheEpochById.set(environment.id, nextEpoch);
+        publish(entries.map(entry => entry.id === environment.id ? {
+          ...entry, presence: "offline", cacheEpoch: nextEpoch,
+        } : entry));
+      }
     },
   });
   const registration = relay.connect();
@@ -213,9 +236,26 @@ function start(environment: RemoteStockEnvironment, previous?: RemoteConnection)
         previous.relay.dispose();
       }
       if (!live(connection)) return relay.dispose();
-      publish(entries.map(entry => entry.id === environment.id ? { ...entry, presence: "connected" } : entry));
+      const liveEpoch = cacheEpochById.get(environment.id);
+      publish(entries.map(entry => entry.id === environment.id ? {
+        ...entry,
+        presence: "connected",
+        ...(liveEpoch !== undefined ? { cacheEpoch: liveEpoch } : {}),
+      } : entry));
     },
-    () => relay.dispose(),
+    (error) => {
+      relay.dispose();
+      if (
+        error instanceof StockRelayUnsupportedBindingError &&
+        active === pinned &&
+        targets.get(environment.id) === target
+      ) {
+        unsupportedRemoteIds.add(environment.id);
+        if (entries.some((entry) => entry.id === environment.id)) {
+          publish(entries.filter((entry) => entry.id !== environment.id));
+        }
+      }
+    },
   );
   return connection;
 }
@@ -264,49 +304,81 @@ export function updateRemoteStock(pinned: PinnedAccountContext, available: reado
     active = pinned;
   }
   const next = new Map<string, StockHostTarget>();
-  const now = Date.now();
-  const rows = available.flatMap((target): RemoteStockEnvironment[] => {
+  const nextUpdateHandlers = new Map<string, (targetVersion: string) => Promise<RemoteHostUpdateAck>>();
+  const pendingRows: Array<{
+    readonly id: string;
+    readonly unchanged: boolean;
+    readonly target: StockHostTarget;
+  }> = [];
+  for (const target of available) {
     const { host, binding } = target;
     if (host.ownerUserId !== pinned.userId || binding.ownerUserId !== pinned.userId ||
         binding.primaryWorkspaceId !== pinned.workspaceId || binding.deviceId !== host.deviceId || host.revokedAt ||
-        binding.revokedAt || binding.deviceGeneration !== host.deviceGeneration || !binding.engineThreadId) return [];
+        binding.revokedAt || binding.channelWakeOnly === true ||
+        binding.deviceGeneration !== host.deviceGeneration || !binding.engineThreadId) continue;
     const id = remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration);
-    if (next.has(id)) return [];
+    if (next.has(id)) continue;
     const prior = targets.get(id);
-    const unchanged = prior?.binding.bindingId === binding.bindingId &&
-      prior.binding.bindingEpoch === binding.bindingEpoch && prior.host.deviceGeneration === host.deviceGeneration &&
+    const unchanged = Boolean(
+      prior &&
+      prior.binding.bindingId === binding.bindingId &&
+      prior.binding.bindingEpoch === binding.bindingEpoch &&
+      prior.host.deviceGeneration === host.deviceGeneration &&
       prior.host.controlKeyEpoch === host.controlKeyEpoch &&
       prior.options.relayE2eeV2.expectedHostFingerprintSha384 === target.options.relayE2eeV2.expectedHostFingerprintSha384 &&
-      prior.options.relayE2eeV2.ownerSigner.clientKeyId === target.options.relayE2eeV2.ownerSigner.clientKeyId;
-    const nextTarget: StockHostTarget = unchanged
-      ? {
-          host: prior.host,
-          binding: prior.binding,
-          options: prior.options,
-          ...(target.sendHostUpdate ? { sendHostUpdate: target.sendHostUpdate } : {}),
-        }
-      : target;
+      prior.options.relayE2eeV2.ownerSigner.clientKeyId === target.options.relayE2eeV2.ownerSigner.clientKeyId,
+    );
+    if (!unchanged) {
+      unsupportedRemoteIds.delete(id);
+      cacheEpochById.set(id, 0);
+    } else if (!cacheEpochById.has(id)) {
+      cacheEpochById.set(id, 0);
+    }
+    // Retain exact prior StockHostTarget object identity on unchanged polls so live(connection)
+    // stays true and healthy connected relays are never disposed during directory refreshes.
+    const nextTarget = unchanged ? prior! : target;
     next.set(id, nextTarget);
+    if (target.sendHostUpdate) {
+      nextUpdateHandlers.set(id, target.sendHostUpdate);
+    }
+    if (!unsupportedRemoteIds.has(id)) {
+      pendingRows.push({ id, unchanged, target });
+    }
+  }
+  targets.clear();
+  for (const [id, target] of next) targets.set(id, target);
+  hostUpdateHandlers.clear();
+  for (const [id, handler] of nextUpdateHandlers) hostUpdateHandlers.set(id, handler);
+  for (const id of [...cacheEpochById.keys()]) {
+    if (!next.has(id)) cacheEpochById.delete(id);
+  }
+  // Dispose stale connections BEFORE building published rows so any real close updates
+  // entries/cacheEpochById first and publish(rows) can never roll back a bumped cacheEpoch.
+  for (const connection of [...connections.values()]) {
+    if (!live(connection)) {
+      replacements.get(connection.environment.id)?.dispose();
+      connection.relay.dispose();
+    }
+  }
+  const now = Date.now();
+  const rows: RemoteStockEnvironment[] = pendingRows.map(({ id, unchanged, target }) => {
+    const { host, binding } = target;
     const authority = `${id}.stock.invalid`;
     const old = entries.find(entry => entry.id === id);
     const heartbeat = host.lastSeenAt ? Date.parse(host.lastSeenAt) : NaN;
     const recent = Number.isFinite(heartbeat) && now - heartbeat < PRESENCE_WINDOW;
-    const presence = unchanged && old?.presence === "connected" ? "connected" :
+    const hasConnectedLive = Boolean(unchanged && old?.presence === "connected" && hasLiveRemoteConnection(id));
+    const presence = hasConnectedLive ? "connected" :
       recent && !(unchanged && old?.presence === "offline" && old.lastSeenAt === host.lastSeenAt)
         ? "connecting" : "offline";
-    return [{
-      id, label: host.label, hostId: host.deviceId, seatId: binding.principalId, threadId: binding.engineThreadId,
+    return {
+      id, label: host.label, hostId: host.deviceId, seatId: binding.principalId, threadId: binding.engineThreadId!,
       httpOrigin: `https://${authority}`, socketUrl: `wss://${authority}/ws`,
       marker: unchanged && old ? old.marker : `commonswarm-host-managed:${crypto.randomUUID()}`,
+      cacheEpoch: unchanged ? (cacheEpochById.get(id) ?? old?.cacheEpoch ?? 0) : 0,
       lastSeenAt: host.lastSeenAt, presence,
-    }];
+    };
   });
-  targets.clear();
-  for (const [id, target] of next) targets.set(id, target);
-  for (const connection of connections.values()) if (!live(connection)) {
-    replacements.get(connection.environment.id)?.dispose();
-    connection.relay.dispose();
-  }
   publish(rows);
 }
 

@@ -380,7 +380,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     getContext: () => host.accounts.pinContext(),
     resolveBinding: (context, thread, signal, options) =>
       host.resolveStockBinding(context, thread, signal, options?.bypassCache ? { bypassCloudCache: true } : undefined),
-    resolveHostBinding: (context, signal) => host.resolveStockHostBinding(context, signal),
+    resolveHostBinding: (context, signal, options) => host.resolveStockHostBinding(context, signal, options),
     getLease: () => embeddedHost?.getStockEngineLease?.() ?? null,
     dispatchCommand: (scope, command, signal) => host.dispatchStockCommand(scope, command, signal),
     authorizeSettings: (context, scope, write, signal) => host.authorizeStockSettings(context, scope, write, signal),

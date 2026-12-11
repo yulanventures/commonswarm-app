@@ -296,7 +296,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
       if (!existing || binding.bindingEpoch > existing.binding.bindingEpoch) {
         bindingsByPrincipalId.set(principalKey, { host: hostEntry, binding });
       }
-      if (!isLocalMac && validConfig && binding.engineThreadId) {
+      if (!isLocalMac && validConfig && binding.engineThreadId && !binding.channelWakeOnly) {
         pairedTargets.push({
           host: displayLabel === device.label ? device : { ...device, label: displayLabel },
           binding,
@@ -460,4 +460,42 @@ export function resolveDirectAgentRemoteNavigation(input: {
     return { kind: "stock", environmentId: matchedRemote.id, threadId: matchedRemote.threadId };
   }
   return { kind: "none" };
+}
+
+/**
+ * Finds a paired, online remote stock entry that is currently connecting for `principalId` in the
+ * active scope so direct-agent clicks can wait for the tunnel instead of falling through to DMs.
+ * Never admits navigation directly; callers must still gate navigation with `canNavigateToRemoteStockEntry`.
+ */
+export function findConnectingRemoteStockCandidate<T extends RemoteStockCandidate>(input: {
+  readonly scopeKey: string;
+  readonly hostDirectory: OwnerHostDirectorySnapshot;
+  readonly remote: readonly T[];
+  readonly principalId: string;
+}): T | null {
+  const { scopeKey, hostDirectory, remote, principalId } = input;
+  if (!scopeKey || hostDirectory.scopeKey !== scopeKey || !hostDirectory.directoryLoaded) {
+    return null;
+  }
+  const key = principalId.toLowerCase();
+  const bindingEntry = hostDirectory.bindingsByPrincipalId.get(key);
+  if (!bindingEntry || bindingEntry.host.isLocalMac) {
+    return null;
+  }
+  const { host, binding } = bindingEntry;
+  if (!host.paired || host.presenceKind !== "online" || binding.revokedAt || binding.channelWakeOnly || !binding.engineThreadId) {
+    return null;
+  }
+  const expectedEnvId = remoteStockEnvironmentId(binding.bindingId, binding.bindingEpoch, host.deviceGeneration);
+  const hostIdKey = host.deviceId.toLowerCase();
+  return (
+    remote.find(
+      (entry) =>
+        entry.presence === "connecting" &&
+        entry.id === expectedEnvId &&
+        entry.hostId.toLowerCase() === hostIdKey &&
+        entry.seatId.toLowerCase() === key &&
+        entry.threadId === binding.engineThreadId,
+    ) ?? null
+  );
 }

@@ -66,6 +66,7 @@ import {
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
   canNavigateToRemoteStockEntry,
   countHostsNeedingAttention,
+  findConnectingRemoteStockCandidate,
   hostAwaitsIdentity,
   resolveDirectAgentRemoteNavigation,
 } from "../../company/host-directory-view.ts";
@@ -100,7 +101,7 @@ import {
 } from "../lib/stock-ipc";
 import { setStockDraftScope } from "../lib/stock-drafts";
 import { STOCK_NAV_PARTS, showStockMenu } from "../lib/stock-nav";
-import { observeRemoteStock, remoteStockEnvironments } from "../lib/stock-remote";
+import { observeRemoteStock, openRemoteStock, remoteStockEnvironments } from "../lib/stock-remote";
 import {
   registerCommonSwarmNewAgentHandler,
   registerCommonSwarmThreadMenuHandler,
@@ -331,6 +332,18 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   const localDeviceIdRef = useRef<string | null>(localHostStatus?.deviceId ?? null);
   localDeviceIdRef.current = localHostStatus?.deviceId ?? null;
 
+  const [pendingRemoteSelectionState, setPendingRemoteSelection] = useState<{
+    readonly scopeKey: string;
+    readonly originPathname: string;
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly principalId: string;
+  } | null>(null);
+  const pendingRemoteSelection =
+    pendingRemoteSelectionState && pendingRemoteSelectionState.scopeKey === contextScopeKey
+      ? pendingRemoteSelectionState
+      : null;
+
   // Synchronously fence dialog states by (loginId, workspaceId, viewGeneration).
   const [dialogState, setDialogState] = useState<{
     readonly scopeKey: string;
@@ -532,6 +545,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     if (seatScopeRef.current === contextScopeKey) return;
     seatScopeRef.current = contextScopeKey;
     setPendingLaunchedSeat(null);
+    setPendingRemoteSelection(null);
     setRemovingSeatHoldState(null);
     removalArchiveTargetsRef.current.clear();
     releaseAllLocalStockSeats();
@@ -551,25 +565,29 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   useLayoutEffect(() => {
     setStockDraftScope(draftScope);
     return () => setStockDraftScope(undefined);
-  }, [draftScope, remoteMatch?.marker]);
+  }, [draftScope, remoteMatch?.marker, remoteMatch?.cacheEpoch]);
   useEffect(() => {
     if (!showPage) void navigate({ to: "/company/channels", replace: true });
   }, [navigate, showPage]);
 
   const clearStockSeatSelection = useCallback(() => {
+    setPendingRemoteSelection(null);
     applySeatIntent({ kind: "leave" });
   }, [applySeatIntent]);
 
   /** Settings and Usage: off the stage, registration kept. */
   const parkStockSeat = useCallback(() => {
+    setPendingRemoteSelection(null);
     applySeatIntent({ kind: "park" });
   }, [applySeatIntent]);
 
   const selectLocalSeat = useCallback((seat: LocalSeatThread) => {
+    setPendingRemoteSelection(null);
     applySeatIntent({ kind: "open", seat });
   }, [applySeatIntent]);
 
   const selectRemoteHost = useCallback((hostId: string, threadId: string) => {
+    setPendingRemoteSelection(null);
     const candidate = remote.find((entry) => entry.id === hostId && entry.threadId === threadId);
     if (!canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry: candidate })) {
       return;
@@ -580,6 +598,32 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       params: { environmentId: EnvironmentId.make(hostId), threadId: ThreadId.make(threadId) },
     });
   }, [clearStockSeatSelection, contextScopeKey, hostDirectory, navigate, remote]);
+
+  useEffect(() => {
+    if (!pendingRemoteSelection || !contextScopeKey) return;
+    if (pathname !== pendingRemoteSelection.originPathname) {
+      setPendingRemoteSelection(null);
+      return;
+    }
+    const candidate = remote.find(
+      (entry) =>
+        entry.id === pendingRemoteSelection.environmentId &&
+        entry.threadId === pendingRemoteSelection.threadId,
+    );
+    if (canNavigateToRemoteStockEntry({ scopeKey: contextScopeKey, hostDirectory, entry: candidate })) {
+      selectRemoteHost(pendingRemoteSelection.environmentId, pendingRemoteSelection.threadId);
+      return;
+    }
+    const stillConnecting = findConnectingRemoteStockCandidate({
+      scopeKey: contextScopeKey,
+      hostDirectory,
+      remote,
+      principalId: pendingRemoteSelection.principalId,
+    });
+    if (!stillConnecting || stillConnecting.id !== pendingRemoteSelection.environmentId) {
+      setPendingRemoteSelection(null);
+    }
+  }, [contextScopeKey, hostDirectory, pathname, pendingRemoteSelection, remote, selectRemoteHost]);
 
   const archiveBoundThreadAfterRemoval = useCallback(
     async (placement: ResolvedArchivePlacement, expectedScopeKey: string): Promise<void> => {
@@ -1272,7 +1316,30 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         return;
       }
       if (remoteDecision.kind === "hosts_settings") {
+        setPendingRemoteSelection(null);
         openHostsSettings();
+        return;
+      }
+      const connectingRemote = findConnectingRemoteStockCandidate({
+        scopeKey: contextScopeKey,
+        hostDirectory,
+        remote,
+        principalId,
+      });
+      if (connectingRemote) {
+        applySeatIntent({ kind: "leave" });
+        setPendingRemoteSelection({
+          scopeKey: contextScopeKey,
+          originPathname: pathname,
+          environmentId: connectingRemote.id,
+          threadId: connectingRemote.threadId,
+          principalId,
+        });
+        try {
+          openRemoteStock(connectingRemote);
+        } catch {
+          setPendingRemoteSelection(null);
+        }
         return;
       }
       clearStockSeatSelection();
@@ -1291,12 +1358,14 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       void navigate({ to: "/company/dms" });
     },
     [
+      applySeatIntent,
       clearStockSeatSelection,
       contextScopeKey,
       hostDirectory,
       localSeatByPrincipalId,
       navigate,
       openHostsSettings,
+      pathname,
       remote,
       runtime,
       selectLocalSeat,

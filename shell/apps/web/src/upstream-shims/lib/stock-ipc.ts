@@ -19,6 +19,62 @@ const PREOPEN_WS_IDLE_MS = 30_000;
 const UNCLAIMED_PREWARM_INTERRUPT_MS = 5_000;
 const MAX_PREWARMED_SLOT_FRAMES = 64;
 const MAX_PREOPEN_QUEUED_FRAMES = 32;
+export const REMOTE_SOCKET_MAX_OUTBOUND_QUEUED = 128;
+export const REMOTE_SOCKET_MAX_INBOUND_QUEUED = 128;
+export const REMOTE_SOCKET_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
+export const REMOTE_SOCKET_MAX_INFLIGHT_SENDS = 16;
+const REMOTE_SOCKET_MAX_FRAME_BYTES = 384 * 1024;
+
+const REMOTE_PIPELINED_READ_RPC_TAGS = new Set<string>([
+  "server.getConfig",
+  "server.getSettings",
+  "server.probe",
+  "server.getProviderRuntimeModeLimits",
+  "subscribeServerConfig",
+  "subscribeServerLifecycle",
+  "subscribeAuthAccess",
+  "orchestration.subscribeShell",
+  "orchestration.subscribeThread",
+  "orchestration.getThreadProjection",
+  "orchestration.getThreadFamily",
+  "orchestration.getFullThreadDiff",
+  "orchestration.getTurnDiff",
+  "orchestration.getTurnItem",
+  "orchestration.searchThread",
+  "scheduledTasks.subscribe",
+  "subscribeTerminalMetadata",
+  "subscribeVcsBranch",
+  "subscribeVcsStatus",
+  "subscribeWorktreeSetup",
+  "git.status",
+  "vcs.listRefs",
+  "vcs.refreshStatus",
+  "pullRequests.subscribeRefreshes",
+  "pullRequests.subscribeLinkedThreadRefreshes",
+  "pullRequests.list",
+  "pullRequests.listStats",
+  "pullRequests.filterOptions",
+  "pullRequests.routing",
+  "pullRequests.summary",
+  "pullRequests.preview",
+  "pullRequests.detail",
+  "pullRequests.checks",
+  "pullRequests.stack",
+  "pullRequests.changeBreakdown",
+  "pullRequests.activity",
+  "pullRequests.threadComments",
+  "pullRequests.linkedThreads",
+  "pullRequests.diffFileContents",
+  "pullRequests.filesViewed",
+  "projects.listEntries",
+  "projects.searchEntries",
+  "projects.readFile",
+  "projects.searchContents",
+  "projects.listIgnoredFiles",
+  "review.getBranchCommits",
+  "review.getDiffFileContents",
+  "review.getDiffPreview",
+]);
 
 const PIPELINED_READ_RPC_TAGS = new Set<string>([
   "server.getConfig",
@@ -612,12 +668,12 @@ function foregroundRegistration(): LocalStockEnvironment | undefined {
   return isEntryLive(entry) ? entry : undefined;
 }
 
-function hasAnySeatDesiredOrActive(): boolean {
-  for (const desired of desiredEntries.values()) {
-    if (desired.kind === "seat") return true;
-  }
+function hasForegroundSeatActiveOrPending(): boolean {
   for (const entry of byKey.values()) {
-    if (entry.kind === "seat") return true;
+    if (entry.kind === "seat" && entry.foreground && isEntryLive(entry)) return true;
+  }
+  for (const desired of desiredEntries.values()) {
+    if (desired.kind === "seat" && desired.foreground && pendingByKey.has(desired.key)) return true;
   }
   return false;
 }
@@ -862,11 +918,8 @@ export async function registerLocalStockSeat(
   ensureEventBridge(bridge);
   pruneStaleRegistrations();
 
-  if (desiredEntries.has(HOST_KEY) || byKey.has(HOST_KEY)) {
-    const existingHost = desiredEntries.get(HOST_KEY);
-    if (options?.foreground === true || existingHost?.kind === "host" && existingHost.auto) {
-      releaseEntryByKey(HOST_KEY, false);
-    }
+  if (options?.foreground === true && (desiredEntries.has(HOST_KEY) || byKey.has(HOST_KEY))) {
+    releaseEntryByKey(HOST_KEY, false);
   }
 
   const key = seatKey(seatId, threadId);
@@ -985,7 +1038,7 @@ export function syncStockHostFallback(): void {
   ensureEventBridge(bridge);
   pruneStaleRegistrations();
   const existingHost = desiredEntries.get(HOST_KEY);
-  if (hasAnySeatDesiredOrActive()) {
+  if (hasForegroundSeatActiveOrPending()) {
     if (existingHost?.kind === "host" && existingHost.auto) {
       releaseEntryByKey(HOST_KEY, true);
     }
@@ -1002,7 +1055,7 @@ export function syncStockHostFallback(): void {
         auto: true,
       };
       desiredEntries.set(HOST_KEY, desired);
-      foregroundKey = HOST_KEY;
+      updateForegroundFlags(HOST_KEY);
       void registerDesired(desired);
     } else if (existingHost.kind === "host" && existingHost.scopeKey !== activeScopeKey) {
       releaseEntryByKey(HOST_KEY, false);
@@ -1015,9 +1068,10 @@ export function syncStockHostFallback(): void {
         auto: true,
       };
       desiredEntries.set(HOST_KEY, desired);
-      foregroundKey = HOST_KEY;
+      updateForegroundFlags(HOST_KEY);
       void registerDesired(desired);
     } else if (existingHost.kind === "host" && !isEntryLive(byKey.get(HOST_KEY))) {
+      updateForegroundFlags(HOST_KEY);
       void registerDesired(existingHost);
     }
   } else if (existingHost?.kind === "host" && (existingHost.auto || existingHost.scopeKey !== activeScopeKey)) {
@@ -1828,26 +1882,87 @@ function remoteSocket(environment: RemoteStockEnvironment, url: URL,
   const connection = openRemoteStock(environment);
   const listeners = new EventTarget();
   const id = crypto.randomUUID();
+  const encoder = new TextEncoder();
   let reference: string | undefined;
   let ready = 0;
-  let queued = 0;
-  let tail = Promise.resolve();
+  let outboundQueued = 0;
+  let outboundQueuedBytes = 0;
+  let inFlightSends = 0;
+  let inFlightOrdered = 0;
+  const inFlightCallerKeys = new Map<string, number>();
+  const sendQueue: Array<{
+    readonly frame: string;
+    readonly bytes: number;
+    readonly kind: "read_request" | "ack_or_interrupt" | "ordered";
+    readonly callerKey: string | null;
+    readonly requestKey: string | null;
+  }> = [];
   let incoming = Promise.resolve();
   let incomingCount = 0;
+  let incomingBytes = 0;
   const assetRequests = new Set<string>();
   const rpcWireIdKey = (raw: unknown): string | null => {
     if (typeof raw === "number") {
-      return Number.isSafeInteger(raw) && raw >= 0 && !Object.is(raw, -0) ? `n:${raw}` : null;
+      return Number.isSafeInteger(raw) && raw >= 0 && !Object.is(raw, -0) ? String(raw) : null;
     }
-    return typeof raw === "string" && /^\d{1,20}$/.test(raw) ? `s:${raw}` : null;
+    if (typeof raw === "string" && /^\d{1,20}$/.test(raw)) {
+      try {
+        return BigInt(raw).toString();
+      } catch {
+        return null;
+      }
+    }
+    return null;
   };
   const stop = () => {
     if (ready === 3) return;
     ready = 3;
+    for (const pending of sendQueue.splice(0)) {
+      outboundQueued = Math.max(0, outboundQueued - 1);
+      outboundQueuedBytes = Math.max(0, outboundQueuedBytes - pending.bytes);
+    }
     assetRequests.clear();
     unsubscribe();
     if (reference) void connection.relay.invoke("closeFromRenderer", { reference, id });
     listeners.dispatchEvent(new Event("close"));
+  };
+  const pumpSendQueue = () => {
+    while (ready === 1 && isRemoteStockCurrent(connection) && sendQueue.length > 0) {
+      if (inFlightSends >= REMOTE_SOCKET_MAX_INFLIGHT_SENDS || inFlightOrdered > 0) {
+        return;
+      }
+      const head = sendQueue[0]!;
+      if (head.kind === "ordered" && inFlightSends > 0) {
+        return;
+      }
+      if (head.kind === "ack_or_interrupt" && head.requestKey && inFlightCallerKeys.has(head.requestKey)) {
+        return;
+      }
+      sendQueue.shift();
+      inFlightSends += 1;
+      if (head.kind === "ordered") inFlightOrdered += 1;
+      if (head.callerKey) {
+        inFlightCallerKeys.set(head.callerKey, (inFlightCallerKeys.get(head.callerKey) ?? 0) + 1);
+      }
+      void connection.relay
+        .invoke("send", { reference, id, frame: head.frame })
+        .then((result) => {
+          if (!result.ok) stop();
+        })
+        .catch(stop)
+        .finally(() => {
+          inFlightSends = Math.max(0, inFlightSends - 1);
+          if (head.kind === "ordered") inFlightOrdered = Math.max(0, inFlightOrdered - 1);
+          if (head.callerKey) {
+            const remaining = (inFlightCallerKeys.get(head.callerKey) ?? 1) - 1;
+            if (remaining <= 0) inFlightCallerKeys.delete(head.callerKey);
+            else inFlightCallerKeys.set(head.callerKey, remaining);
+          }
+          outboundQueued = Math.max(0, outboundQueued - 1);
+          outboundQueuedBytes = Math.max(0, outboundQueuedBytes - head.bytes);
+          pumpSendQueue();
+        });
+    }
   };
   const unsubscribe = connection.relay.onEvent(event => {
     if (event.kind === "reset" || !isRemoteStockCurrent(connection)) return stop();
@@ -1856,8 +1971,17 @@ function remoteSocket(environment: RemoteStockEnvironment, url: URL,
       ready = 1;
       listeners.dispatchEvent(new Event("open"));
     } else if (event.kind === "message" && ready === 1 && typeof event.frame === "string") {
-      if (++incomingCount > 16) return stop();
       const frame = event.frame;
+      const frameBytes = encoder.encode(frame).byteLength;
+      if (
+        frameBytes > REMOTE_SOCKET_MAX_FRAME_BYTES ||
+        incomingCount >= REMOTE_SOCKET_MAX_INBOUND_QUEUED ||
+        incomingBytes + frameBytes > REMOTE_SOCKET_MAX_QUEUED_BYTES
+      ) {
+        return stop();
+      }
+      incomingCount += 1;
+      incomingBytes += frameBytes;
       incoming = incoming.then(async () => {
         if (ready !== 1 || !isRemoteStockCurrent(connection)) return stop();
         const raw = stockRecord(JSON.parse(frame));
@@ -1877,7 +2001,10 @@ function remoteSocket(environment: RemoteStockEnvironment, url: URL,
           }
         }
         if (ready === 1 && isRemoteStockCurrent(connection)) listeners.dispatchEvent(new MessageEvent("message", { data: frame }));
-      }).catch(stop).finally(() => { --incomingCount; });
+      }).catch(stop).finally(() => {
+        incomingCount = Math.max(0, incomingCount - 1);
+        incomingBytes = Math.max(0, incomingBytes - frameBytes);
+      });
     } else if (event.kind === "close") stop();
   });
   void connection.registration.then(async (registration) => {
@@ -1893,27 +2020,51 @@ function remoteSocket(environment: RemoteStockEnvironment, url: URL,
     send: (frame) => {
       if (ready !== 1 || !isRemoteStockCurrent(connection)) throw unavailable();
       const text = typeof frame === "string" ? frame : new TextDecoder("utf-8", { fatal: true }).decode(frame);
-      if (queued >= 16 || new TextEncoder().encode(text).byteLength > 384 * 1024) return stop();
-      const decoded = JSON.parse(text);
+      if (encoder.encode(text).byteLength > REMOTE_SOCKET_MAX_FRAME_BYTES) return stop();
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(text);
+      } catch {
+        return stop();
+      }
       if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return stop();
-      if (decoded._tag === "Request" && decoded.tag === "assets.createUrl") {
-        const key = rpcWireIdKey(decoded.id);
-        if (key) {
-          if (assetRequests.size >= 16) return stop();
-          assetRequests.add(key);
+      const record = decoded as Record<string, unknown>;
+      let kind: "read_request" | "ack_or_interrupt" | "ordered" = "ordered";
+      let callerKey: string | null = null;
+      let requestKey: string | null = null;
+      if (record._tag === "Request") {
+        callerKey = rpcWireIdKey(record.id);
+        if (record.tag === "assets.createUrl") {
+          if (callerKey) {
+            if (assetRequests.size >= 16) return stop();
+            assetRequests.add(callerKey);
+          }
+        } else if (typeof record.tag === "string" && REMOTE_PIPELINED_READ_RPC_TAGS.has(record.tag)) {
+          kind = "read_request";
         }
+      } else if (record._tag === "Ack" || record._tag === "Interrupt") {
+        requestKey = rpcWireIdKey(record.requestId);
+        if (record._tag === "Interrupt" && requestKey) {
+          assetRequests.delete(requestKey);
+        }
+        kind = requestKey ? "ack_or_interrupt" : "ordered";
+      } else if (record._tag === "Ping") {
+        kind = "read_request";
       }
-      if (decoded._tag === "Interrupt") {
-        const key = rpcWireIdKey(decoded.requestId);
-        if (key) assetRequests.delete(key);
+      delete record.headers;
+      const serialized = JSON.stringify(record);
+      const bytes = encoder.encode(serialized).byteLength;
+      if (
+        bytes > REMOTE_SOCKET_MAX_FRAME_BYTES ||
+        outboundQueued >= REMOTE_SOCKET_MAX_OUTBOUND_QUEUED ||
+        outboundQueuedBytes + bytes > REMOTE_SOCKET_MAX_QUEUED_BYTES
+      ) {
+        return stop();
       }
-      delete decoded.headers;
-      ++queued;
-      tail = tail.then(async () => {
-        if (ready !== 1 || !isRemoteStockCurrent(connection)) return stop();
-        const result = await connection.relay.invoke("send", { reference, id, frame: JSON.stringify(decoded) });
-        if (!result.ok) stop();
-      }).catch(stop).finally(() => { --queued; });
+      outboundQueued += 1;
+      outboundQueuedBytes += bytes;
+      sendQueue.push({ frame: serialized, bytes, kind, callerKey, requestKey });
+      pumpSendQueue();
     },
     close: stop,
   };

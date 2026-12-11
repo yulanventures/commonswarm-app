@@ -649,6 +649,7 @@ export interface AgentThreadBindingDescriptor {
   readonly engineThreadId?: string | null;
   readonly inboxThreadId?: string | null;
   readonly wakeThreadMode?: HostBindingWakeThreadMode;
+  readonly channelWakeOnly?: boolean;
   readonly lastSeenAt?: string | null;
   readonly revokedAt?: string | null;
 }

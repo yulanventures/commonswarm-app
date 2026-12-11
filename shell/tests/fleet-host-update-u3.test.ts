@@ -45,7 +45,7 @@ test("Desktop checkLatestCommonSwarmCliRelease pins strictly to yulanventures/co
   // Case 1: /releases/latest directly returns a CLI tag.
   const directUrls: string[] = [];
   const direct = await checkLatestCommonSwarmCliRelease({
-    userAgentVersion: "0.3.27",
+    userAgentVersion: "0.3.28",
     fetchFn: async (input, init) => {
       directUrls.push(String(input));
       assert.equal(init?.redirect, "error");
@@ -64,7 +64,7 @@ test("Desktop checkLatestCommonSwarmCliRelease pins strictly to yulanventures/co
   // Case 2: /releases/latest returns a desktop-v* tag -> falls back to releases list and picks highest non-draft CLI tag.
   const fallbackUrls: string[] = [];
   const fallback = await checkLatestCommonSwarmCliRelease({
-    userAgentVersion: "0.3.27",
+    userAgentVersion: "0.3.28",
     fetchFn: async (input) => {
       const url = String(input);
       fallbackUrls.push(url);

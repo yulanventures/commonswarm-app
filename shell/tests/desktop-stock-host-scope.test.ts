@@ -35,9 +35,9 @@ import { createStockPreloadApi } from "../apps/desktop/src/preload.ts";
 import { StockEngineBridge, type StockEngineLease, type StockSocketEvent } from "../apps/desktop/src/stock-engine-bridge.ts";
 import { createStockProviderSetupPort } from "../apps/desktop/src/stock-provider-setup-port.ts";
 import {
-  isStockSettingsRoutePath, observeStockEnvironment, readStockEnvironment, readStockEnvironmentKind,
-  readStockMarker, readStockSocketUrl, releaseStockSeat, selectStockHost, selectStockSeat,
-  setStockContextScopeKey, stockFetch, stockSocket, syncStockHostFallback,
+  isStockSettingsRoutePath, observeStockEnvironment, readLocalStockEnvironments, readStockEnvironment,
+  readStockEnvironmentKind, readStockMarker, readStockSocketUrl, releaseStockSeat, selectStockHost, selectStockSeat,
+  setStockContextScopeKey, stockFetch, stockSocket, syncLocalStockSeats, syncStockHostFallback,
 } from "../apps/web/src/upstream-shims/lib/stock-ipc.ts";
 import {
   OrchestrationV2ShellHttpSnapshot, OrchestrationV2ShellStreamItem,
@@ -1169,6 +1169,9 @@ test("DesktopHost.resolveStockHostBinding and authorizeStockSettings verify owne
   });
 
   let hostRunning = true;
+  let clockMs = 1_700_000_000_000;
+  let memberReadCount = 0;
+  let holdNextMemberRead: ReturnType<typeof deferred<Record<string, unknown>>> | null = null;
   const activeWorkspaceId = randomUUID();
   let activeMemberRole: "owner" | "admin" | "member" | "viewer" | null = "owner";
   let activeMemberRevokedAt: string | null = null;
@@ -1177,6 +1180,7 @@ test("DesktopHost.resolveStockHostBinding and authorizeStockSettings verify owne
     dataDir,
     safeStorage,
     platform: "darwin",
+    nowMs: () => clockMs,
     openExternal: () => {},
     getMainFrame: () => ({ url: DESKTOP_APP_ORIGIN + "/index.html" }),
     autoStartEmbeddedHost: false,
@@ -1208,6 +1212,12 @@ test("DesktopHost.resolveStockHostBinding and authorizeStockSettings verify owne
     };
   }).connection.read = async (_pinned, req) => {
     if (req.resource === "members" && req.workspaceId === activeWorkspaceId) {
+      memberReadCount += 1;
+      if (holdNextMemberRead) {
+        const held = holdNextMemberRead;
+        holdNextMemberRead = null;
+        return await held.promise;
+      }
       return {
         members: activeMemberRole
           ? [{ user_id: ownerUserId, role: activeMemberRole, revoked_at: activeMemberRevokedAt }]
@@ -1260,6 +1270,36 @@ test("DesktopHost.resolveStockHostBinding and authorizeStockSettings verify owne
 
   const access = await host.authorizeStockSettings(pinnedOwner, binding, true, AbortSignal.timeout(5_000));
   assert.deepEqual(access, { allowedProviders: ["codex", "claudeAgent"], projectSettingsAllowed: false });
+
+  // Read-only calls within <=2s reuse the fenced members cache; writes ALWAYS bypass it.
+  const readsAfterWrite = memberReadCount;
+  clockMs += 500;
+  const cachedReadBinding = await host.resolveStockHostBinding(pinnedOwner, AbortSignal.timeout(5_000), { bypassCache: false });
+  assert.ok(cachedReadBinding);
+  assert.equal(memberReadCount, readsAfterWrite, "read-only resolveStockHostBinding reuses <=2s members cache");
+  const readOnlyAccess = await host.authorizeStockSettings(pinnedOwner, binding, false, AbortSignal.timeout(5_000));
+  assert.deepEqual(readOnlyAccess, { allowedProviders: ["codex", "claudeAgent"], projectSettingsAllowed: false });
+  assert.equal(memberReadCount, readsAfterWrite, "read-only authorizeStockSettings reuses <=2s members cache");
+  await host.authorizeStockSettings(pinnedOwner, binding, true, AbortSignal.timeout(5_000));
+  assert.equal(memberReadCount, readsAfterWrite + 1, "write authorizeStockSettings must bypass members cache");
+
+  // Older delayed owner read completing AFTER a newer viewer downgrade AND TTL expiry must NEVER resurrect owner authority.
+  const delayedOwnerRead = deferred<Record<string, unknown>>();
+  holdNextMemberRead = delayedOwnerRead;
+  const readsBeforeRace = memberReadCount;
+  const olderCall = host.resolveStockHostBinding(pinnedOwner, AbortSignal.timeout(5_000), { bypassCache: true });
+  await until(() => memberReadCount === readsBeforeRace + 1, "older members read in flight");
+  activeMemberRole = "viewer";
+  assert.equal(await host.resolveStockHostBinding(pinnedOwner, AbortSignal.timeout(5_000), { bypassCache: true }), null);
+  clockMs += 2_500; // expire cached viewer snapshot while retaining monotonic high-water seq
+  delayedOwnerRead.resolve({ members: [{ user_id: ownerUserId, role: "owner", revoked_at: null }] });
+  assert.equal(await olderCall, null, "stale older owner read must fail closed after viewer downgrade + TTL expiry");
+  assert.equal(
+    await host.resolveStockHostBinding(pinnedOwner, AbortSignal.timeout(5_000), { bypassCache: false }),
+    null,
+    "expired high-water fence must prevent stale owner resurrection",
+  );
+  activeMemberRole = "owner";
 
   // Downgrading the workspace role to viewer fails closed immediately on reauthorization.
   activeMemberRole = "viewer";
@@ -1465,4 +1505,18 @@ test("renderer stock-ipc falls back to host-scoped registration on stock setting
   rendererWindow.location.hash = "#/company/channels";
   syncStockHostFallback();
   assert.equal(readStockEnvironmentKind(), "seat");
+
+  // Background / failed desired seats (foreground: false) must NOT suppress automatic host fallback on /settings/providers,
+  // and syncing background seats while on /settings/providers must NOT release active host fallback.
+  releaseStockSeat();
+  rendererWindow.location.hash = "#/settings/providers";
+  await syncLocalStockSeats([{ seatId: "seat-a", threadId: threadA, label: "Builder" }], scopeB);
+  syncStockHostFallback();
+  await until(() => readStockEnvironmentKind() === "host", "host fallback registers despite desired background/failed seats");
+  const activeHostEnvId = readStockEnvironment();
+  assert.ok(activeHostEnvId);
+  await syncLocalStockSeats([{ seatId: "seat-a", threadId: threadA, label: "Builder" }], scopeB);
+  assert.equal(readStockEnvironmentKind(), "host", "background syncLocalStockSeats must preserve active host fallback");
+  assert.equal(readStockEnvironment(), activeHostEnvId);
+  assert.ok(readLocalStockEnvironments().some((e) => e.kind === "host" && e.foreground));
 });
