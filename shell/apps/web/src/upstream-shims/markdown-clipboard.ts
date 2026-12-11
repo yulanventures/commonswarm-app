@@ -4,6 +4,8 @@
  * `innerHTML` or parsing untrusted HTML.
  */
 
+export const MARKDOWN_CHROME_SELECTOR = ".select-none, .sr-only";
+
 /**
  * Shared literal-cell policy for spreadsheet-consumable table formats (CSV, HTML, and Chat rich
  * copy). Collapses line breaks and prefixes any cell starting with a spreadsheet formula trigger

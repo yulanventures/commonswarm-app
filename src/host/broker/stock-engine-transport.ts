@@ -54,9 +54,34 @@ export async function requestStockEngine(
   lease: StockEngineLease, path: string, method: string, signal: AbortSignal,
   authorize: () => Promise<void>, range?: string, upload?: { bytes: Uint8Array; mimeType: string },
 ): Promise<Response> {
-  const agent = await authenticate(lease, signal);
+  signal.throwIfAborted();
+  const authStop = new AbortController();
+  const authSignal = AbortSignal.any([signal, authStop.signal]);
+  const [agentOutcome, authorizeOutcome] = await Promise.all([
+    authenticate(lease, authSignal).then(
+      (agent) => ({ ok: true as const, agent }),
+      (reason) => ({ ok: false as const, reason }),
+    ),
+    authorize().then(
+      () => ({ ok: true as const }),
+      (reason) => {
+        authStop.abort();
+        return { ok: false as const, reason };
+      },
+    ),
+  ]);
+  if (!agentOutcome.ok) {
+    if (!authorizeOutcome.ok && authStop.signal.aborted) {
+      throw new Error("Local engine request failed.");
+    }
+    throw agentOutcome.reason;
+  }
+  const agent = agentOutcome.agent;
+  if (!authorizeOutcome.ok || signal.aborted) {
+    agent.destroy();
+    throw new Error("Local engine request failed.");
+  }
   try {
-    await authorize();
     signal.throwIfAborted();
     const response = await get(lease, agent, method, path, signal, {
       authorization: `Bearer ${lease.token}`, "x-t3-orchestration-protocol": "2", "cache-control": "no-store", ...(range ? { range } : {}),
@@ -85,9 +110,33 @@ export async function connectAuthenticatedEngine(
 ) {
   const { default: WebSocket } = await import("ws");
   signal.throwIfAborted();
-  const agent = await authenticate(lease, signal);
+  const authStop = new AbortController();
+  const authSignal = AbortSignal.any([signal, authStop.signal]);
+  const [agentOutcome, authorizeOutcome] = await Promise.all([
+    authenticate(lease, authSignal).then(
+      (agent) => ({ ok: true as const, agent }),
+      (reason) => ({ ok: false as const, reason }),
+    ),
+    authorize().then(
+      () => ({ ok: true as const }),
+      (reason) => {
+        authStop.abort();
+        return { ok: false as const, reason };
+      },
+    ),
+  ]);
+  if (!agentOutcome.ok) {
+    if (!authorizeOutcome.ok && authStop.signal.aborted) {
+      throw new Error("Local engine socket failed.");
+    }
+    throw agentOutcome.reason;
+  }
+  const agent = agentOutcome.agent;
+  if (!authorizeOutcome.ok || signal.aborted) {
+    agent.destroy();
+    throw new Error("Local engine socket failed.");
+  }
   try {
-    await authorize();
     signal.throwIfAborted();
     const host = `127.0.0.1:${lease.port}`;
     const socket = new WebSocket(`ws://${host}/ws?orchestrationProtocol=2`, [], {

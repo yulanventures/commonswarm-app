@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "~/components/ui/sidebar";
@@ -113,7 +114,15 @@ export function NavSection({ title, action, className, children }: {
   );
 }
 
-export interface NavRowProps extends Omit<ComponentProps<typeof SidebarMenuButton>, "isActive" | "size" | "variant"> {
+/** Where and how a row's menu was asked for. A keyboard menu opens under the row. */
+export interface NavMenuRequest {
+  readonly position: { readonly x: number; readonly y: number };
+  readonly source: "mouse" | "keyboard";
+  /** The row itself, for anchoring whatever answers the menu. */
+  readonly anchor: HTMLElement;
+}
+
+export interface NavRowProps extends Omit<ComponentProps<typeof SidebarMenuButton>, "isActive" | "size" | "variant" | "onContextMenu"> {
   readonly active?: boolean;
   /** Unread rows carry ink weight so they stand out from read rows without a colour change. */
   readonly unread?: boolean;
@@ -122,10 +131,17 @@ export interface NavRowProps extends Omit<ComponentProps<typeof SidebarMenuButto
   readonly trailing?: ReactNode;
   /** Optional nested sub-menu (e.g. mirrored `SidebarMenuSub`) rendered inside the same `SidebarMenuItem`. */
   readonly subItems?: ReactNode;
+  /**
+   * The row has a menu: a right-click, Shift+F10 or the Menu key asks for it. The browser's own
+   * menu is suppressed, so a row never shows two.
+   */
+  readonly onMenu?: (request: NavMenuRequest) => void;
+  /** Wraps the row's button, for example in a hover card trigger. It must render the element it is given. */
+  readonly wrap?: (row: ReactElement) => ReactElement;
   readonly children: ReactNode;
 }
 
-export function NavRow({ active = false, unread = false, leading, subtitle, trailing, subItems, className, children, ...props }: NavRowProps) {
+export function NavRow({ active = false, unread = false, leading, subtitle, trailing, subItems, onMenu, wrap, className, children, onKeyDown, ...props }: NavRowProps) {
   const glide = use(GlideContext);
   const rowRef = useRef<HTMLButtonElement>(null);
 
@@ -135,14 +151,37 @@ export function NavRow({ active = false, unread = false, leading, subtitle, trai
     return () => glide.setActiveRow(null);
   }, [glide, active]);
 
-  return (
-    <SidebarMenuItem>
+  const button = (
       <SidebarMenuButton
         ref={rowRef}
         isActive={active}
         aria-current={active ? "page" : undefined}
         data-nav-row=""
+        data-nav-menu={onMenu ? "" : undefined}
         data-unread={unread || undefined}
+        onContextMenu={
+          onMenu
+            ? (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                // Chromium reports no button for a menu asked for from the keyboard.
+                onMenu({ position: { x: event.clientX, y: event.clientY }, source: event.button === -1 ? "keyboard" : "mouse", anchor: event.currentTarget });
+              }
+            : undefined
+        }
+        onKeyDown={
+          onMenu
+            ? (event) => {
+                onKeyDown?.(event);
+                if (event.defaultPrevented) return;
+                // Chromium on macOS turns neither key into a `contextmenu` event.
+                if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+                event.preventDefault();
+                const box = event.currentTarget.getBoundingClientRect();
+                onMenu({ position: { x: box.left, y: box.bottom }, source: "keyboard", anchor: event.currentTarget });
+              }
+            : onKeyDown
+        }
         className={cn(
           "relative z-1 gap-2 rounded-row px-2 font-normal text-ink-secondary text-row",
           subtitle ? "h-auto min-h-row-md py-1" : "h-row-md",
@@ -169,6 +208,11 @@ export function NavRow({ active = false, unread = false, leading, subtitle, trai
         )}
         {trailing}
       </SidebarMenuButton>
+  );
+
+  return (
+    <SidebarMenuItem>
+      {wrap ? wrap(button) : button}
       {subItems}
     </SidebarMenuItem>
   );

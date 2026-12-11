@@ -1,5 +1,5 @@
 import { CheckIcon, CopyIcon, LaptopIcon, MonitorIcon, RefreshCwIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import type { DesktopDebugLogSnapshot } from "../../../../packages/contracts/src/index.ts";
 import { canRenameWorkspace } from "../../../../packages/runtime/src/index.ts";
 import {
@@ -15,6 +15,10 @@ import {
 import { Button, Input, SettingsGroup, StatusPill, Switch } from "../kit/index.ts";
 import { copySanitizedDebugLog, rendererDebugLog } from "../lib/debug-log.ts";
 import { renameActiveSettingsWorkspace } from "../settings/workspace-settings-model.ts";
+import { copyTextToClipboard } from "../shell/clipboard.ts";
+import { hostMenu } from "../shell/nav-menus.ts";
+import { NavConfirmDialog } from "../shell/NavRowDialogs.tsx";
+import { releaseStockSeat } from "../upstream-shims/lib/stock-ipc.ts";
 import {
   observeRemoteStock,
   remoteStockEnvironments,
@@ -30,6 +34,7 @@ import { EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT } from "./host-directory-view.ts";
 import {
   formatShortOpaqueId,
   mapLocalOwnerActionError,
+  presentHostRemovalConfirm,
   presentLocalHostingCard,
   presentOwnerHostRow,
   selectOwnedInstallationKeyId,
@@ -436,9 +441,10 @@ function HostsAndDevicesSettings() {
     }
   };
 
-  const handleRemoveHost = async (deviceId: string) => {
+  /** Rejects with what to tell the person; the question that asked shows it. */
+  const handleRemoveHost = async (deviceId: string, isLocalMac: boolean) => {
     const pinned = runtime.accounts.pinContext();
-    if (!pinned?.workspaceId || busyAction) return;
+    if (!pinned?.workspaceId || busyAction) throw new Error("Could not remove the host.");
     const workspaceId = pinned.workspaceId;
     setBusyAction(`remove:${deviceId}`);
     patchUi({ errorMessage: null, statusMessage: null });
@@ -460,12 +466,12 @@ function HostsAndDevicesSettings() {
         deviceId,
       });
       if (!pinned.isCurrent(workspaceId)) return;
+      // This Mac hosts nothing now, so the registration of its open thread has nothing behind it.
+      if (isLocalMac) releaseStockSeat();
       patchUi({ confirmRemoveDeviceId: null, statusMessage: "Host removed." });
       refreshAll();
     } catch {
-      if (pinned.isCurrent(workspaceId)) {
-        patchUi({ errorMessage: "Could not remove the host." });
-      }
+      if (pinned.isCurrent(workspaceId)) throw new Error("Could not remove the host.");
     } finally {
       setBusyAction(null);
     }
@@ -486,6 +492,55 @@ function HostsAndDevicesSettings() {
   const localHostRow = hostRows.find((row) => row.isLocalMac) ?? null;
   const remoteRows = hostRows.filter((row) => !row.isLocalMac);
   const visibleRows = bridge ? remoteRows : hostRows;
+  /** This Mac is removed only by the account that hosts on it. */
+  const mayRemove = (row: (typeof hostRows)[number]) =>
+    row.canRemove && (!(bridge && row.isLocalMac) || Boolean(localCard?.ownedByThisAccount));
+
+  // The question names the agents of this workspace that lose the host, and says it is permanent.
+  const removalRow = scopedUi.confirmRemoveDeviceId
+    ? (hostRows.find((row) => row.deviceId === scopedUi.confirmRemoveDeviceId && mayRemove(row)) ?? null)
+    : null;
+  const removalBindings = removalRow
+    ? (directorySnapshot.hosts.find((host) => host.deviceId === removalRow.deviceId)?.bindings.filter((binding) => !binding.revokedAt) ?? [])
+    : [];
+  const removalView = removalRow
+    ? presentHostRemovalConfirm({
+        hostLabel: removalRow.label,
+        agentNames: removalBindings.flatMap((binding) => {
+          const name = state.roster.find((seat) => seat.principalId.toLowerCase() === binding.principalId.toLowerCase())?.name;
+          return name ? [name] : [];
+        }),
+        agentCount: removalBindings.length,
+      })
+    : null;
+
+  const scopeRef = useRef(scopeKey);
+  scopeRef.current = scopeKey;
+  /** A host's right-click menu, when the shell has a menu to show. */
+  const hostMenuFor = (row: (typeof hostRows)[number]) => {
+    const showMenu = shellActions?.showMenu;
+    if (!showMenu) return undefined;
+    return (event: MouseEvent<HTMLElement>) => {
+      event.preventDefault();
+      const scope = scopeKey;
+      void showMenu(hostMenu({ canRemove: mayRemove(row) }), {
+        position: { x: event.clientX, y: event.clientY },
+        source: event.button === -1 ? "keyboard" : "mouse",
+      })
+        .then((picked) => {
+          // A menu left open across an account or workspace switch answers for nothing.
+          if (scopeRef.current !== scope) return;
+          if (picked === "copy-id") {
+            void copyTextToClipboard(row.deviceId).then((copied) => {
+              if (scopeRef.current !== scope) return;
+              patchUi(copied ? { statusMessage: "Copied host ID.", errorMessage: null } : { errorMessage: "Could not copy the host ID." });
+            });
+          }
+          if (picked === "remove") patchUi({ confirmRemoveDeviceId: row.deviceId, errorMessage: null });
+        })
+        .catch(() => {});
+    };
+  };
 
   return (
     <Section
@@ -511,7 +566,11 @@ function HostsAndDevicesSettings() {
 
       {bridge && localCard ? (
         <GroupBlock title="This Mac">
-          <SettingsGroup data-slot="local-host-card" data-hosting-state={localCard.state}>
+          <SettingsGroup
+            data-slot="local-host-card"
+            data-hosting-state={localCard.state}
+            onContextMenu={localCard.ownedByThisAccount && localHostRow ? hostMenuFor(localHostRow) : undefined}
+          >
             <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
               <div className="flex min-w-0 items-center gap-3">
                 <LaptopIcon className="size-4 shrink-0 text-ink-muted" aria-hidden="true" />
@@ -615,39 +674,17 @@ function HostsAndDevicesSettings() {
                   </Button>
                 ) : null}
 
-                {localCard.ownedByThisAccount && localHostRow?.canRemove ? (
-                  scopedUi.confirmRemoveDeviceId === localHostRow.deviceId ? (
-                    <>
-                      <Button
-                        type="button"
-                        tone="danger"
-                        size="xs"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleRemoveHost(localHostRow.deviceId)}
-                      >
-                        Confirm remove
-                      </Button>
-                      <Button
-                        type="button"
-                        tone="quiet"
-                        size="xs"
-                        disabled={busyAction !== null}
-                        onClick={() => patchUi({ confirmRemoveDeviceId: null })}
-                      >
-                        Cancel
-                      </Button>
-                    </>
-                  ) : (
-                    <Button
-                      type="button"
-                      tone="quiet"
-                      size="xs"
-                      disabled={busyAction !== null}
-                      onClick={() => patchUi({ confirmRemoveDeviceId: localHostRow.deviceId })}
-                    >
-                      Remove
-                    </Button>
-                  )
+                {localHostRow && mayRemove(localHostRow) ? (
+                  <Button
+                    type="button"
+                    tone="quiet"
+                    size="xs"
+                    data-action="remove-host"
+                    disabled={busyAction !== null}
+                    onClick={() => patchUi({ confirmRemoveDeviceId: localHostRow.deviceId, errorMessage: null })}
+                  >
+                    Remove
+                  </Button>
                 ) : null}
               </div>
             </div>
@@ -694,6 +731,7 @@ function HostsAndDevicesSettings() {
                 data-device-id={row.deviceId}
                 data-presence={row.presenceKind}
                 className="flex flex-col gap-2 px-4 py-3"
+                onContextMenu={hostMenuFor(row)}
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex min-w-0 items-center gap-3">
@@ -753,39 +791,17 @@ function HostsAndDevicesSettings() {
                       </Button>
                     ) : null}
 
-                    {row.canRemove ? (
-                      scopedUi.confirmRemoveDeviceId === row.deviceId ? (
-                        <>
-                          <Button
-                            type="button"
-                            tone="danger"
-                            size="xs"
-                            disabled={busyAction !== null}
-                            onClick={() => void handleRemoveHost(row.deviceId)}
-                          >
-                            Confirm remove
-                          </Button>
-                          <Button
-                            type="button"
-                            tone="quiet"
-                            size="xs"
-                            disabled={busyAction !== null}
-                            onClick={() => patchUi({ confirmRemoveDeviceId: null })}
-                          >
-                            Cancel
-                          </Button>
-                        </>
-                      ) : (
-                        <Button
-                          type="button"
-                          tone="quiet"
-                          size="xs"
-                          disabled={busyAction !== null}
-                          onClick={() => patchUi({ confirmRemoveDeviceId: row.deviceId })}
-                        >
-                          Remove
-                        </Button>
-                      )
+                    {mayRemove(row) ? (
+                      <Button
+                        type="button"
+                        tone="quiet"
+                        size="xs"
+                        data-action="remove-host"
+                        disabled={busyAction !== null}
+                        onClick={() => patchUi({ confirmRemoveDeviceId: row.deviceId, errorMessage: null })}
+                      >
+                        Remove
+                      </Button>
                     ) : null}
                   </div>
                 </div>
@@ -820,6 +836,21 @@ function HostsAndDevicesSettings() {
           onPaired={refreshAll}
         />
       </div>
+
+      <NavConfirmDialog
+        request={
+          removalRow && removalView
+            ? {
+                key: `host:${removalRow.deviceId}`,
+                title: removalView.title,
+                detail: removalView.detail,
+                action: removalView.confirmLabel,
+                onConfirm: () => handleRemoveHost(removalRow.deviceId, removalRow.isLocalMac),
+              }
+            : null
+        }
+        onClose={() => patchUi({ confirmRemoveDeviceId: null })}
+      />
     </Section>
   );
 }
@@ -1005,11 +1036,19 @@ function ControlKeysSettings() {
     const load = async () => {
       await runtime.desktopAuth?.waitForPendingSync();
       if (stop.signal.aborted || !pinned.isCurrent(workspaceId)) return;
-      const result = await runtime.connection.read<Record<string, unknown>>(
-        pinned,
-        { resource: "my_owner_control_keys" },
-        stop.signal,
-      );
+      const result =
+        refreshTick === 0 && typeof runtime.connection.readCached === "function"
+          ? await runtime.connection.readCached<Record<string, unknown>>(
+              pinned,
+              { resource: "my_owner_control_keys" },
+              10_000,
+              stop.signal,
+            )
+          : await runtime.connection.read<Record<string, unknown>>(
+              pinned,
+              { resource: "my_owner_control_keys" },
+              stop.signal,
+            );
       if (stop.signal.aborted || !pinned.isCurrent(workspaceId)) return;
       const rows = result.keys ?? result.control_keys;
       const parsed = Array.isArray(rows)

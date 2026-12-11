@@ -1,4 +1,6 @@
-import { sameStockBinding, stockRecord, type StockBinding } from "../../../packages/contracts/src/stock-scope.js";
+import {
+  isAdmittedHostScopedStockBinding, isHostScopedStockBinding, sameStockBinding, stockRecord, type StockBinding,
+} from "../../../packages/contracts/src/stock-scope.js";
 import type { HostBroker } from "../../../../src/host/broker/broker.js";
 /**
  * Main-process authoritative DesktopHost for CommonSwarm Desktop (Milestone A2).
@@ -43,8 +45,10 @@ import type {
   McpConnectorView,
   McpToolGrantMode,
 } from "../../../packages/upstream-orchestration/src/index.ts";
-import { openLocalProject, readLocalEngineProjects, readLocalEngineShell } from "../../../../src/host/engine-adapter/local-project.js";
-import { enableLocalProjectProvider } from "../../../../src/host/engine-adapter/local-provider-settings.js";
+import { openLocalProject, readLocalEngineProjects, readLocalEngineShell, type EngineProject } from "../../../../src/host/engine-adapter/local-project.js";
+import { enableLocalProjectProvider, type LocalProviderSettingsSnapshot } from "../../../../src/host/engine-adapter/local-provider-settings.js";
+import type { EngineTransport } from "../../../../src/host/engine-adapter/client.js";
+import { stockEngineLeaseSignal } from "../../../../src/host/broker/stock-engine-lease.js";
 import { readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
 import {
   readHostEnrollmentFile,
@@ -57,6 +61,7 @@ import { InstallationControlKeys } from "./installation-control-key.js";
 import {
   ALLOWED_DIAGNOSTIC_COMMAND_KINDS,
   ALLOWED_DIAGNOSTIC_READ_RESOURCES,
+  ALLOWED_DIAGNOSTIC_STOCK_METHODS,
   CHAT_ATTACHMENT_MAX_BYTES,
   DiagnosticLogBuffer,
   SIGN_IN_ATTEMPT_TTL_MS,
@@ -92,6 +97,10 @@ import {
   DESKTOP_IPC_CHANNELS,
   type DesktopIpcChannel,
 } from "./constants.ts";
+import {
+  readStockBindingSnapshotTimestamp,
+  recordStockBindingSnapshotTimestamp,
+} from "./stock-bridge-pool.ts";
 import {
   DesktopIpcSecurityError,
   assertAuthoritativeState,
@@ -187,6 +196,8 @@ import {
 import { readAccountControlKeyCacheSync } from "../../../../src/host/broker/control-key-authority.js";
 import {
   callAuthenticatedOwnerSocket,
+  closePooledOwnerSocket,
+  invalidateDetectedLocalProvidersCache,
   type BrokerOwnerIpcPort,
   type ConfigureEmbeddedRuntimeLimitOptions,
   type ConfigureEmbeddedRuntimeLimitResult,
@@ -207,6 +218,8 @@ import {
 import {
   DesktopLocalProviderAuthManager,
 } from "./local-provider-auth.ts";
+import { createStockProviderSetupPort } from "./stock-provider-setup-port.js";
+import type { StockProviderSetupPort } from "../../../../src/host/broker/stock-engine-bridge.js";
 import type {
   LocalProviderAuthState,
   LocalProviderInstallState,
@@ -220,6 +233,7 @@ import {
   normalizeDesktopVersion,
   readBundledEngineSummary,
   type DesktopAppInfo,
+  type DesktopCliReleaseInfo,
   type DesktopUpdateCheckResult,
   type ElectronAutoUpdaterPort,
 } from "./desktop-updates.ts";
@@ -379,6 +393,11 @@ const MAX_DOWNLOAD_GRANT_TTL_SEC = 3600;
 const DEFAULT_UPLOAD_GRANT_TTL_SEC = 7200;
 const MAX_RELAY_AUTH_RESPONSE_BYTES = 16_384;
 const DEFAULT_RELAY_AUTH_TIMEOUT_MS = 15_000;
+const STOCK_BINDING_CLOUD_CACHE_TTL_MS = 2_000;
+const STOCK_SETTINGS_READ_CACHE_TTL_MS = 2_000;
+const LOCAL_HOST_STATUS_CACHE_TTL_MS = 3_000;
+const LOCAL_ENGINE_LAUNCH_META_TTL_MS = 15_000;
+const POOLED_OWNER_ENGINE_IDLE_MS = 15_000;
 const MAX_INLINE_DOWNLOAD_B64_CHARS = Math.ceil(CHAT_ATTACHMENT_MAX_BYTES / 3) * 4;
 
 /**
@@ -515,6 +534,8 @@ export class DesktopHost {
   readonly sessionTransport: DesktopSessionTransportManager;
   readonly embeddedHost: EmbeddedHostSupervisor | null;
   private readonly localProviderAuth: DesktopLocalProviderAuthManager;
+  /** Provider setup for the stock bridge: the local owner gate around `localProviderAuth`. */
+  readonly stockProviderSetup: StockProviderSetupPort;
   readonly credentials: KeyValueStoragePort & { wipeAll(): void };
   readonly prefs: DesktopPrefsStore;
   readonly mcpGateway: HostMcpGatewayService;
@@ -577,6 +598,96 @@ export class DesktopHost {
     }
   >();
   private readonly nowMs: () => number;
+  private lastStockDenial: { readonly key: string; readonly at: number } | undefined;
+  private stockBindingCloudCacheGeneration = 0;
+  private stockBindingCloudCache: {
+    readonly key: string;
+    readonly generation: number;
+    readonly cachedAtMs: number;
+    readonly members: readonly unknown[];
+    readonly agents: readonly unknown[];
+    readonly bindings: readonly unknown[];
+    readonly refreshedMissingBindings: Set<string>;
+  } | null = null;
+  private stockBindingCloudInFlight: {
+    readonly key: string;
+    readonly generation: number;
+    readonly stop: AbortController;
+    readonly promise: Promise<{
+      readonly members: readonly unknown[];
+      readonly agents: readonly unknown[];
+      readonly bindings: readonly unknown[];
+      readonly generation: number;
+      readonly cachedAtMs: number;
+    } | null>;
+  } | null = null;
+  /** Read-only (`write === false`) stock settings authority cache & single-flight map. */
+  private stockSettingsCacheGeneration = 0;
+  private readonly stockSettingsReadCache = new Map<
+    string,
+    {
+      readonly generation: number;
+      readonly access: Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>;
+      readonly cachedAtMs: number;
+    }
+  >();
+  private readonly stockSettingsReadInFlight = new Map<
+    string,
+    {
+      readonly generation: number;
+      readonly stop: AbortController;
+      readonly promise: Promise<Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>>;
+      waiters: number;
+    }
+  >();
+  /** Short-TTL (<=3s) fenced cache for authorized local host status reads. */
+  private localHostStatusCacheGeneration = 0;
+  private readonly localHostStatusCache = new Map<
+    string,
+    {
+      readonly generation: number;
+      readonly status: DesktopLocalHostStatus;
+      readonly fetchedAtMs: number;
+    }
+  >();
+  private readonly localHostStatusInFlight = new Map<
+    string,
+    {
+      readonly generation: number;
+      readonly promise: Promise<DesktopLocalHostStatus>;
+    }
+  >();
+  /** Origins whose Edge command function returned 400 / invalid_request for `create_and_bind_agent_thread`. */
+  private readonly atomicCreateAndBindUnsupportedOrigins = new Set<string>();
+  /** Boot-fenced reusable owner engine transports keyed by `(ownerAuthToken, leaseGeneration, scopes)`. */
+  private readonly pooledOwnerEngineSessions = new Map<
+    string,
+    {
+      readonly key: string;
+      readonly transport: EngineTransport;
+      readonly close: () => Promise<void>;
+      readonly abortCleanup: (() => void) | null;
+      idleTimer: ReturnType<typeof setTimeout> | null;
+      queue: Promise<unknown>;
+      closed: boolean;
+    }
+  >();
+  /** Boot-fenced read-only cache of opened local projects, enabled project providers, and default models. */
+  private localEngineLaunchMetaGeneration = 0;
+  private localEngineLaunchMetaCache: {
+    readonly generation: number;
+    readonly bootKey: string;
+    readonly fetchedAtMs: number;
+    readonly projectsByRoot: Map<string, EngineProject>;
+    readonly enabledProjectProviders: Set<string>;
+    readonly defaultModelsByProvider: Map<string, string>;
+  } | null = null;
+  private localEngineLaunchWarmInFlight: {
+    readonly generation: number;
+    readonly bootKey: string;
+    readonly promise: Promise<void>;
+  } | null = null;
+  private lastObservedEmbeddedOwnerToken: string | null = null;
   private readonly relayAuthFetchFn: typeof fetch;
   private readonly relayAuthTimeoutMs: number;
   private readonly storageGrants = new Map<string, DesktopStorageGrant>();
@@ -631,6 +742,11 @@ export class DesktopHost {
       getHost: () => this.embeddedHost,
       onAuthEvent: (event) => options.onLocalProviderAuth?.(event),
       onInstallEvent: (event) => options.onLocalProviderInstall?.(event),
+      ...(options.now ? { now: options.now } : {}),
+    });
+    this.stockProviderSetup = createStockProviderSetupPort({
+      manager: this.localProviderAuth,
+      authorizeSettings: (pinned, scope, write, signal) => this.authorizeStockSettings(pinned, scope, write, signal),
     });
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch?.trim() || process.arch;
@@ -864,6 +980,7 @@ export class DesktopHost {
         owner => this.accounts.getAccounts().find(row => row.userId === owner)?.loginId);
     }
     this.unsubAccounts = this.accounts.onChange(() => {
+      this.invalidateStockBindingAuthorityCache();
       this.channelWake?.refreshInBackground();
       this.closeProviderSession();
       void this.localProviderAuth.reset();
@@ -876,7 +993,20 @@ export class DesktopHost {
       this.embeddedHost.setProviderMcpIssuer(() => this.ensureProviderMcpIssuanceBridge());
     }
     if (this.embeddedHost && typeof this.embeddedHost.addStatusListener === "function") {
+      this.lastObservedEmbeddedOwnerToken =
+        typeof this.embeddedHost.getOwnerAuthToken === "function" ? this.embeddedHost.getOwnerAuthToken() : null;
       this.unsubEmbeddedHostStatus = this.embeddedHost.addStatusListener((status) => {
+        const liveToken =
+          this.embeddedHost && typeof this.embeddedHost.getOwnerAuthToken === "function"
+            ? this.embeddedHost.getOwnerAuthToken()
+            : null;
+        const tokenChanged = liveToken !== this.lastObservedEmbeddedOwnerToken;
+        this.lastObservedEmbeddedOwnerToken = liveToken;
+        this.invalidateStockBindingAuthorityCache();
+        if (status?.state !== "running" || tokenChanged) {
+          closePooledOwnerSocket();
+          invalidateDetectedLocalProvidersCache();
+        }
         this.channelWake?.refreshInBackground();
         if (status?.state === "error") {
           this.debugLog.record({
@@ -1035,16 +1165,32 @@ export class DesktopHost {
     return outcome;
   }
 
+  private isLocalOwnerHostMode(
+    host: Pick<EmbeddedHostSupervisor, "isLocalOwnerAttached"> | null | undefined,
+    mode: DesktopLocalHostStatus["mode"],
+  ): boolean {
+    if (!host) return false;
+    if (mode === "embedded") return true;
+    return mode === "external" && host.isLocalOwnerAttached?.() === true;
+  }
+
+  private effectiveLocalHostStateDir(
+    host: Pick<EmbeddedHostSupervisor, "stateDir" | "getEffectiveStateDir">,
+  ): string {
+    return host.getEffectiveStateDir?.() ?? host.stateDir;
+  }
+
   /** One fixed notice per new account trusted key the running embedded host has taken in. */
   private reportNewAccountDevices(): void {
     const host = this.embeddedHost;
     if (!host || !this.notifyNewAccountDevice) return;
     try {
       const status = host.getStatus();
-      if (status.mode !== "embedded" || status.state !== "running" || !status.deviceId) return;
-      const admitted = readAccountControlKeyCacheSync(host.stateDir, new Date(this.nowMs()).toISOString())
+      if (!this.isLocalOwnerHostMode(host, status.mode) || status.state !== "running" || !status.deviceId) return;
+      const stateDir = this.effectiveLocalHostStateDir(host);
+      const admitted = readAccountControlKeyCacheSync(stateDir, new Date(this.nowMs()).toISOString())
         .map((material) => material.key_id);
-      if (takeNewlyAdmittedAccountDevices(host.stateDir, status.deviceId, admitted) > 0) {
+      if (takeNewlyAdmittedAccountDevices(stateDir, status.deviceId, admitted) > 0) {
         this.notifyNewAccountDevice();
       }
     } catch {
@@ -1052,16 +1198,332 @@ export class DesktopHost {
     }
   }
 
+  private closePooledOwnerEngineSessionEntry(entry: {
+    readonly key: string;
+    readonly close: () => Promise<void>;
+    readonly abortCleanup: (() => void) | null;
+    idleTimer: ReturnType<typeof setTimeout> | null;
+    closed: boolean;
+  }): void {
+    if (this.pooledOwnerEngineSessions.get(entry.key) === entry) {
+      this.pooledOwnerEngineSessions.delete(entry.key);
+    }
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    entry.abortCleanup?.();
+    if (entry.closed) return;
+    entry.closed = true;
+    void entry.close().catch(() => {});
+  }
+
+  private closePooledOwnerEngineSessions(): void {
+    const entries = [...this.pooledOwnerEngineSessions.values()];
+    this.pooledOwnerEngineSessions.clear();
+    for (const entry of entries) {
+      this.closePooledOwnerEngineSessionEntry(entry);
+    }
+  }
+
+  private invalidateStockSettingsReadCache(): void {
+    this.stockSettingsCacheGeneration += 1;
+    this.stockSettingsReadCache.clear();
+    const flights = [...this.stockSettingsReadInFlight.values()];
+    this.stockSettingsReadInFlight.clear();
+    for (const flight of flights) {
+      flight.stop.abort();
+    }
+  }
+
+  private invalidateLocalHostStatusCache(): void {
+    this.localHostStatusCacheGeneration += 1;
+    this.localHostStatusCache.clear();
+    this.localHostStatusInFlight.clear();
+  }
+
+  private invalidateLocalEngineLaunchMetaCache(): void {
+    this.localEngineLaunchMetaGeneration += 1;
+    this.localEngineLaunchMetaCache = null;
+    this.localEngineLaunchWarmInFlight = null;
+  }
+
+  private async withPooledOwnerEngineTransport<T>(
+    host: EmbeddedHostSupervisor,
+    scopes: readonly ("orchestration:read" | "orchestration:operate" | "settings:write" | "providers:manage")[],
+    action: (transport: EngineTransport) => Promise<T>,
+  ): Promise<T> {
+    if (typeof host.openLocalOwnerEngineTransport !== "function") {
+      return host.withOwnerEngineTransport(scopes, action);
+    }
+    const ownerAuth = host.getOwnerAuthToken();
+    const lease = typeof host.getStockEngineLease === "function" ? host.getStockEngineLease() : null;
+    if (!ownerAuth) {
+      return host.withOwnerEngineTransport(scopes, action);
+    }
+    if (lease && stockEngineLeaseSignal(lease).aborted) {
+      this.closePooledOwnerEngineSessions();
+      throw new DesktopIpcSecurityError("local_host_unavailable", "Local engine restarted. Try again.");
+    }
+    const scopeKey = [...new Set(scopes)].sort().join(",");
+    const leaseGeneration = lease
+      ? `${lease.generation}:${lease.port}:${lease.engineEnvironmentId ?? ""}`
+      : "no-lease";
+    const bootPrefix = `${ownerAuth}\0${leaseGeneration}\0`;
+    const key = `${bootPrefix}${scopeKey}`;
+
+    // Synchronously close and evict any pooled sessions from a different owner token or lease generation.
+    for (const [existingKey, existing] of [...this.pooledOwnerEngineSessions.entries()]) {
+      if (!existingKey.startsWith(bootPrefix)) {
+        this.closePooledOwnerEngineSessionEntry(existing);
+      }
+    }
+
+    let entry = this.pooledOwnerEngineSessions.get(key);
+    if (!entry || entry.closed) {
+      const opened = await host.openLocalOwnerEngineTransport(scopes);
+      const liveLease = typeof host.getStockEngineLease === "function" ? host.getStockEngineLease() : null;
+      const liveLeaseGeneration = liveLease
+        ? `${liveLease.generation}:${liveLease.port}:${liveLease.engineEnvironmentId ?? ""}`
+        : "no-lease";
+      if (
+        host.getOwnerAuthToken() !== ownerAuth ||
+        liveLeaseGeneration !== leaseGeneration ||
+        (lease && stockEngineLeaseSignal(lease).aborted) ||
+        (liveLease && stockEngineLeaseSignal(liveLease).aborted)
+      ) {
+        await opened.close().catch(() => {});
+        throw new DesktopIpcSecurityError("local_host_unavailable", "Local host restarted. Try again.");
+      }
+      const created: {
+        readonly key: string;
+        readonly transport: EngineTransport;
+        readonly close: () => Promise<void>;
+        abortCleanup: (() => void) | null;
+        idleTimer: ReturnType<typeof setTimeout> | null;
+        queue: Promise<unknown>;
+        closed: boolean;
+      } = {
+        key,
+        transport: opened.transport,
+        close: opened.close,
+        abortCleanup: null,
+        idleTimer: null,
+        queue: Promise.resolve(),
+        closed: false,
+      };
+      if (lease) {
+        const leaseSignal = stockEngineLeaseSignal(lease);
+        const onLeaseAbort = () => {
+          this.closePooledOwnerEngineSessionEntry(created);
+        };
+        leaseSignal.addEventListener("abort", onLeaseAbort, { once: true });
+        created.abortCleanup = () => leaseSignal.removeEventListener("abort", onLeaseAbort);
+      }
+      entry = created;
+      this.pooledOwnerEngineSessions.set(key, entry);
+    }
+
+    const activeEntry = entry;
+    const run = async (): Promise<T> => {
+      if (activeEntry.idleTimer) {
+        clearTimeout(activeEntry.idleTimer);
+        activeEntry.idleTimer = null;
+      }
+      const liveLease = typeof host.getStockEngineLease === "function" ? host.getStockEngineLease() : null;
+      const liveLeaseGeneration = liveLease
+        ? `${liveLease.generation}:${liveLease.port}:${liveLease.engineEnvironmentId ?? ""}`
+        : "no-lease";
+      if (
+        activeEntry.closed ||
+        host.getOwnerAuthToken() !== ownerAuth ||
+        liveLeaseGeneration !== leaseGeneration ||
+        (lease && stockEngineLeaseSignal(lease).aborted)
+      ) {
+        this.closePooledOwnerEngineSessionEntry(activeEntry);
+        throw new DesktopIpcSecurityError("local_host_unavailable", "Local host restarted. Try again.");
+      }
+      try {
+        const result = await action(activeEntry.transport);
+        if (!activeEntry.closed && this.pooledOwnerEngineSessions.get(key) === activeEntry) {
+          activeEntry.idleTimer = setTimeout(() => {
+            if (this.pooledOwnerEngineSessions.get(key) === activeEntry) {
+              this.closePooledOwnerEngineSessionEntry(activeEntry);
+            }
+          }, POOLED_OWNER_ENGINE_IDLE_MS);
+          activeEntry.idleTimer.unref?.();
+        }
+        return result;
+      } catch (err) {
+        this.closePooledOwnerEngineSessionEntry(activeEntry);
+        throw err;
+      }
+    };
+
+    const next = activeEntry.queue.then(run, run);
+    activeEntry.queue = next.catch(() => {});
+    return next;
+  }
+
+  private warmLocalEngineLaunchMeta(host: EmbeddedHostSupervisor, pinned: PinnedAccountContext): void {
+    if (typeof host.openLocalOwnerEngineTransport !== "function") return;
+    if (!pinned.isCurrent(pinned.workspaceId)) return;
+    const ownerAuth = host.getOwnerAuthToken();
+    const status = host.getStatus();
+    if (
+      !ownerAuth ||
+      status.state !== "running" ||
+      !this.isLocalOwnerHostMode(host, status.mode) ||
+      (status.ownerUserId ?? "").toLowerCase() !== pinned.userId.toLowerCase()
+    ) {
+      return;
+    }
+    const lease = typeof host.getStockEngineLease === "function" ? host.getStockEngineLease() : null;
+    if (lease && stockEngineLeaseSignal(lease).aborted) return;
+    const bootKey = `${ownerAuth}\0${lease ? `${lease.generation}:${lease.port}:${lease.engineEnvironmentId ?? ""}` : "no-lease"}`;
+    const warmGeneration = this.localEngineLaunchMetaGeneration;
+    if (
+      this.localEngineLaunchMetaCache &&
+      this.localEngineLaunchMetaCache.generation === warmGeneration &&
+      this.localEngineLaunchMetaCache.bootKey === bootKey
+    ) {
+      const age = this.nowMs() - this.localEngineLaunchMetaCache.fetchedAtMs;
+      if (age >= 0 && age < LOCAL_ENGINE_LAUNCH_META_TTL_MS) {
+        return;
+      }
+    }
+    if (
+      this.localEngineLaunchWarmInFlight &&
+      this.localEngineLaunchWarmInFlight.generation === warmGeneration &&
+      this.localEngineLaunchWarmInFlight.bootKey === bootKey
+    ) {
+      return;
+    }
+
+    const fetchStartedAtMs = this.nowMs();
+    const work = this.withPooledOwnerEngineTransport(
+      host,
+      ["orchestration:read"],
+      async (transport) => {
+        if (
+          warmGeneration !== this.localEngineLaunchMetaGeneration ||
+          !pinned.isCurrent(pinned.workspaceId) ||
+          host.getOwnerAuthToken() !== ownerAuth
+        ) {
+          return;
+        }
+        const [shell, settings, config] = await Promise.all([
+          readLocalEngineShell(transport),
+          transport.call<LocalProviderSettingsSnapshot>("server.getSettings", {}).catch(() => null),
+          transport.call<Record<string, unknown>>("server.getConfig", {}).catch(() => null),
+        ]);
+        if (
+          warmGeneration !== this.localEngineLaunchMetaGeneration ||
+          !pinned.isCurrent(pinned.workspaceId) ||
+          host.getOwnerAuthToken() !== ownerAuth ||
+          (lease && stockEngineLeaseSignal(lease).aborted)
+        ) {
+          return;
+        }
+        const projectsByRoot = new Map<string, EngineProject>();
+        for (const project of shell.projects) {
+          if (project?.id && project.workspaceRoot) {
+            projectsByRoot.set(project.workspaceRoot, project);
+          }
+        }
+        const defaultModelsByProvider = new Map<string, string>();
+        const providers = Array.isArray(config?.providers) ? config.providers : [];
+        const knownProviderIds = new Set<string>(["codex", "claudeAgent"]);
+        for (const raw of providers) {
+          const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+          const id = typeof rec?.instanceId === "string" ? rec.instanceId : typeof rec?.driver === "string" ? rec.driver : "";
+          if (!id) continue;
+          knownProviderIds.add(id);
+          const models = Array.isArray(rec?.models) ? (rec.models as unknown[]) : [];
+          const preferred =
+            models.find((m) => m && typeof m === "object" && (m as Record<string, unknown>).isDefault === true) ?? models[0];
+          const slug =
+            preferred && typeof preferred === "object" && typeof (preferred as Record<string, unknown>).slug === "string"
+              ? (preferred as Record<string, string>).slug
+              : "";
+          if (slug) defaultModelsByProvider.set(id, slug);
+        }
+        const enabledProjectProviders = new Set<string>();
+        if (settings) {
+          for (const project of projectsByRoot.values()) {
+            const projSettings = settings.projectSettingsOverrides?.[project.id] ?? {};
+            for (const provider of knownProviderIds) {
+              const instance = settings.providerInstances?.[provider];
+              const override = projSettings.providerInstances?.[provider]?.enabled;
+              const enabledByDefault = provider === "codex" || provider === "claudeAgent";
+              const enabled =
+                instance?.enabled !== false &&
+                instance?.config?.enabled !== false &&
+                (instance?.enabled === true || instance?.config?.enabled === true || enabledByDefault);
+              if (override !== false && Boolean(override ?? enabled)) {
+                enabledProjectProviders.add(`${project.id}:${provider}`);
+              }
+            }
+          }
+        }
+        const age = this.nowMs() - fetchStartedAtMs;
+        if (age >= 0 && age < LOCAL_ENGINE_LAUNCH_META_TTL_MS) {
+          this.localEngineLaunchMetaCache = {
+            generation: warmGeneration,
+            bootKey,
+            fetchedAtMs: fetchStartedAtMs,
+            projectsByRoot,
+            enabledProjectProviders,
+            defaultModelsByProvider,
+          };
+        }
+      },
+    )
+      .catch(() => {})
+      .finally(() => {
+        if (
+          this.localEngineLaunchWarmInFlight?.generation === warmGeneration &&
+          this.localEngineLaunchWarmInFlight?.bootKey === bootKey
+        ) {
+          this.localEngineLaunchWarmInFlight = null;
+        }
+      });
+    this.localEngineLaunchWarmInFlight = { generation: warmGeneration, bootKey, promise: work };
+  }
+
+  /**
+   * Synchronously clears the workspace-pinned stock binding cloud authority cache,
+   * read-only settings authority cache, local host status cache, engine launch metadata cache,
+   * provider list cache, and pooled owner engine sessions, aborting in-flight shared reads.
+   */
+  invalidateStockBindingAuthorityCache(): void {
+    this.stockBindingCloudCacheGeneration += 1;
+    this.stockBindingCloudCache = null;
+    const inFlight = this.stockBindingCloudInFlight;
+    this.stockBindingCloudInFlight = null;
+    inFlight?.stop.abort();
+    this.invalidateStockSettingsReadCache();
+    this.invalidateLocalHostStatusCache();
+    this.invalidateLocalEngineLaunchMetaCache();
+    this.localProviderAuth.invalidateProviderListCache();
+    this.closePooledOwnerEngineSessions();
+  }
+
   async watchStockBinding(scope: StockBinding, signal: AbortSignal, revoked: () => void): Promise<void> {
+    if (isHostScopedStockBinding(scope)) throw new Error("Stock binding is unavailable.");
     const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
     const token = this.embeddedHost?.getOwnerAuthToken();
     if (!socket || !token || signal.aborted) throw new Error("Stock binding is unavailable.");
+    const onRevoked = () => {
+      this.invalidateStockBindingAuthorityCache();
+      revoked();
+    };
     const client = new BrokerIpcClient(socket, {
-      authField: "owner_auth_token", authToken: token, onDisconnect: revoked,
+      authField: "owner_auth_token", authToken: token, onDisconnect: onRevoked,
     });
     const close = () => client.close();
     signal.addEventListener("abort", close, { once: true });
-    const deadline = setTimeout(() => { close(); revoked(); }, 1_500);
+    const deadline = setTimeout(() => { close(); onRevoked(); }, 1_500);
     deadline.unref();
     try {
       await client.connect();
@@ -1078,7 +1540,22 @@ export class DesktopHost {
     }
   }
 
+  // Notes which scoped engine request the bridge refused and why, for Settings > Debug. Only a name on the
+  // closed diagnostic allowlist and a closed reason code are kept. A repeat within five seconds is skipped.
+  recordStockDenial(method: string, reasonCode: string): void {
+    const name = typeof method === "string" ? method.toLowerCase() : "";
+    const action = `stock:${ALLOWED_DIAGNOSTIC_STOCK_METHODS.has(name) ? name : "other"}`;
+    const code = `stock_${reasonCode}`;
+    const key = `${action} ${code}`;
+    const now = this.nowMs();
+    if (this.lastStockDenial?.key === key && now - this.lastStockDenial.at >= 0 &&
+        now - this.lastStockDenial.at < 5_000) return;
+    this.lastStockDenial = { key, at: now };
+    this.debugLog.record({ level: "warn", category: "host", action, code });
+  }
+
   async dispatchStockCommand(scope: StockBinding, command: Record<string, unknown>, signal: AbortSignal) {
+    if (isHostScopedStockBinding(scope)) throw new Error("Stock binding is unavailable.");
     const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
     const token = this.embeddedHost?.getOwnerAuthToken();
     if (!socket || !token || !scope.canWrite || scope.role === "viewer" || !scope.keyId) {
@@ -1090,52 +1567,282 @@ export class DesktopHost {
     }, 9_000, signal);
   }
 
-  async authorizeStockSettings(pinned: PinnedAccountContext, scope: StockBinding, write: boolean, signal: AbortSignal) {
+  async authorizeStockSettings(
+    pinned: PinnedAccountContext, scope: StockBinding, write: boolean, signal: AbortSignal,
+  ): Promise<{ readonly workspaceRoot?: string; readonly allowedProviders: readonly string[]; readonly projectSettingsAllowed?: boolean }> {
     const host = this.embeddedHost;
     const socket = host?.getVerifiedOwnerSocketPath();
     const token = host?.getOwnerAuthToken();
     if (!host || !socket || !token || !scope.keyId ||
         (write && (!scope.canWrite || scope.role === "viewer"))) throw new Error("Stock settings are unavailable.");
+    if (isHostScopedStockBinding(scope)) {
+      if (!isAdmittedHostScopedStockBinding(scope)) throw new Error("Stock settings are unavailable.");
+      const assertHostCurrent = () => {
+        signal.throwIfAborted();
+        if (!pinned.isCurrent(scope.workspaceId) || this.embeddedHost !== host ||
+            host.getVerifiedOwnerSocketPath() !== socket ||
+            host.getOwnerAuthToken() !== token) throw new Error("Stock settings authority changed.");
+      };
+      const live = await this.resolveStockHostBinding(pinned, signal);
+      assertHostCurrent();
+      if (!live || !sameStockBinding(scope, live)) throw new Error("Stock settings authority changed.");
+      const paths = assertDesktopProviderEnrollment(this.effectiveLocalHostStateDir(host), {
+        ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId: scope.keyId,
+      });
+      const policy = validateHostPolicy(readPrivateBrokerJsonSync(paths.policyPath));
+      if (JSON.stringify(policy.allowed_providers) !== JSON.stringify(live.allowedProviders)) {
+        throw new Error("Stock settings authority changed.");
+      }
+      return { allowedProviders: [...policy.allowed_providers], projectSettingsAllowed: false };
+    }
     const assertCurrent = () => {
       signal.throwIfAborted();
-      if (!pinned.isCurrent(scope.workspaceId) || host.getVerifiedOwnerSocketPath() !== socket ||
+      if (!pinned.isCurrent(scope.workspaceId) || this.embeddedHost !== host ||
+          host.getVerifiedOwnerSocketPath() !== socket ||
           host.getOwnerAuthToken() !== token) throw new Error("Stock settings authority changed.");
     };
-    const cloud = await this.resolveStockBinding(pinned, scope.threadId, signal);
+    const verifyLocalPolicy = (access: Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>) => {
+      const local = authorizeDesktopProviderProject(this.effectiveLocalHostStateDir(host), {
+        ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId: scope.keyId!,
+      }, scope.projectId, access.workspaceRoot, scope.seatId);
+      if (local.workspaceRoot !== access.workspaceRoot ||
+          JSON.stringify(local.allowedProviders) !== JSON.stringify(access.allowedProviders)) {
+        throw new Error("Stock settings authority changed.");
+      }
+      return access;
+    };
+
+    // Write checks ALWAYS bypass cache and NEVER share an in-flight read-only check.
+    if (write) {
+      assertCurrent();
+      const cloud = await this.resolveStockBinding(pinned, scope.threadId, signal, { bypassCloudCache: true });
+      assertCurrent();
+      if (!cloud || !sameStockBinding(scope, cloud)) throw new Error("Stock settings authority changed.");
+      const access = await callAuthenticatedOwnerSocket<Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>>(
+        socket, token, "authorize_stock_settings", {
+          thread_id: scope.threadId, workspace_id: scope.workspaceId, binding_id: scope.bindingId,
+          binding_epoch: scope.epoch, key_id: scope.keyId, write: true,
+        }, 9_000, signal,
+      );
+      assertCurrent();
+      return verifyLocalPolicy(access);
+    }
+
     assertCurrent();
-    if (!cloud || !sameStockBinding(scope, cloud)) throw new Error("Stock settings authority changed.");
-    const access = await callAuthenticatedOwnerSocket<Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>>(
-      socket, token, "authorize_stock_settings", {
-        thread_id: scope.threadId, workspace_id: scope.workspaceId, binding_id: scope.bindingId,
-        binding_epoch: scope.epoch, key_id: scope.keyId, write,
-      }, 2_500, signal,
-    );
+    const generation = this.stockSettingsCacheGeneration;
+    const cacheKey = JSON.stringify([
+      pinned.loginId,
+      pinned.userId,
+      scope.workspaceId,
+      pinned.viewGeneration,
+      token,
+      scope.threadId,
+      scope.bindingId,
+      scope.epoch,
+      scope.keyId,
+      generation,
+    ]);
+
+    const cached = this.stockSettingsReadCache.get(cacheKey);
+    if (cached && cached.generation === this.stockSettingsCacheGeneration) {
+      const age = this.nowMs() - cached.cachedAtMs;
+      if (age >= 0 && age < STOCK_SETTINGS_READ_CACHE_TTL_MS) {
+        const cloud = await this.resolveStockBinding(pinned, scope.threadId, signal, { bypassCloudCache: false });
+        assertCurrent();
+        if (
+          generation !== this.stockSettingsCacheGeneration ||
+          !cloud ||
+          !sameStockBinding(scope, cloud)
+        ) {
+          this.stockSettingsReadCache.delete(cacheKey);
+          throw new Error("Stock settings authority changed.");
+        }
+        const ageAfter = this.nowMs() - cached.cachedAtMs;
+        if (ageAfter >= 0 && ageAfter < STOCK_SETTINGS_READ_CACHE_TTL_MS) {
+          return verifyLocalPolicy(cached.access);
+        }
+        this.stockSettingsReadCache.delete(cacheKey);
+      } else {
+        this.stockSettingsReadCache.delete(cacheKey);
+      }
+    }
+
+    let flight = this.stockSettingsReadInFlight.get(cacheKey);
+    if (
+      !flight ||
+      flight.generation !== this.stockSettingsCacheGeneration ||
+      flight.stop.signal.aborted
+    ) {
+      const fetchStartedAtMs = this.nowMs();
+      const stop = new AbortController();
+      const flightSignal = AbortSignal.any([stop.signal, AbortSignal.timeout(9_000)]);
+      const started = {
+        generation,
+        stop,
+        waiters: 0,
+        promise: (async () => {
+          try {
+            const assertFlightCurrent = () => {
+              if (
+                stop.signal.aborted ||
+                generation !== this.stockSettingsCacheGeneration ||
+                !pinned.isCurrent(scope.workspaceId) ||
+                this.embeddedHost !== host ||
+                host.getVerifiedOwnerSocketPath() !== socket ||
+                host.getOwnerAuthToken() !== token
+              ) {
+                throw new Error("Stock settings authority changed.");
+              }
+            };
+            assertFlightCurrent();
+            const cloud = await this.resolveStockBinding(pinned, scope.threadId, flightSignal, { bypassCloudCache: false });
+            assertFlightCurrent();
+            if (!cloud || !sameStockBinding(scope, cloud)) {
+              throw new Error("Stock settings authority changed.");
+            }
+            const access = await callAuthenticatedOwnerSocket<Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>>(
+              socket, token, "authorize_stock_settings", {
+                thread_id: scope.threadId, workspace_id: scope.workspaceId, binding_id: scope.bindingId,
+                binding_epoch: scope.epoch, key_id: scope.keyId, write: false,
+              }, 9_000, flightSignal,
+            );
+            assertFlightCurrent();
+            const verifiedAccess = verifyLocalPolicy(access);
+            const sourceSnapshotMs = readStockBindingSnapshotTimestamp(cloud);
+            const effectiveCachedAtMs =
+              sourceSnapshotMs !== null ? Math.min(fetchStartedAtMs, sourceSnapshotMs) : fetchStartedAtMs;
+            const effectiveAge = this.nowMs() - effectiveCachedAtMs;
+            if (
+              !stop.signal.aborted &&
+              generation === this.stockSettingsCacheGeneration &&
+              effectiveAge >= 0 &&
+              effectiveAge < STOCK_SETTINGS_READ_CACHE_TTL_MS
+            ) {
+              if (this.stockSettingsReadCache.size >= 64) {
+                const oldest = this.stockSettingsReadCache.keys().next().value;
+                if (oldest !== undefined) this.stockSettingsReadCache.delete(oldest);
+              }
+              this.stockSettingsReadCache.set(cacheKey, {
+                generation,
+                access: verifiedAccess,
+                cachedAtMs: effectiveCachedAtMs,
+              });
+            }
+            return verifiedAccess;
+          } finally {
+            if (this.stockSettingsReadInFlight.get(cacheKey)?.stop === stop) {
+              this.stockSettingsReadInFlight.delete(cacheKey);
+            }
+          }
+        })(),
+      };
+      // Prevent unhandled rejections if every caller aborts before the shared flight settles.
+      void started.promise.catch(() => {});
+      this.stockSettingsReadInFlight.set(cacheKey, started);
+      flight = started;
+    }
+
+    const activeFlight = flight;
+    activeFlight.waiters += 1;
+    let releasedWaiter = false;
+    const releaseWaiter = (abortIfLast: boolean) => {
+      if (releasedWaiter) return;
+      releasedWaiter = true;
+      activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+      if (abortIfLast && activeFlight.waiters === 0) {
+        if (this.stockSettingsReadInFlight.get(cacheKey) === activeFlight) {
+          this.stockSettingsReadInFlight.delete(cacheKey);
+        }
+        activeFlight.stop.abort();
+      }
+    };
+    let access: Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>;
+    try {
+      access = await new Promise<Awaited<ReturnType<HostBroker["authorizeStockSettings"]>>>((resolveWait, rejectWait) => {
+        if (signal.aborted) {
+          releaseWaiter(true);
+          rejectWait(signal.reason ?? new Error("Aborted"));
+          return;
+        }
+        if (activeFlight.stop.signal.aborted || activeFlight.generation !== this.stockSettingsCacheGeneration) {
+          releaseWaiter(false);
+          rejectWait(new Error("Stock settings authority changed."));
+          return;
+        }
+        let settled = false;
+        const cleanup = () => {
+          signal.removeEventListener("abort", onCallerAbort);
+          activeFlight.stop.signal.removeEventListener("abort", onInvalidated);
+        };
+        const onCallerAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          releaseWaiter(true);
+          rejectWait(signal.reason ?? new Error("Aborted"));
+        };
+        const onInvalidated = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          releaseWaiter(false);
+          rejectWait(new Error("Stock settings authority changed."));
+        };
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+        activeFlight.stop.signal.addEventListener("abort", onInvalidated, { once: true });
+        activeFlight.promise.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            releaseWaiter(false);
+            resolveWait(value);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            releaseWaiter(false);
+            rejectWait(err);
+          },
+        );
+      });
+    } catch (err) {
+      releaseWaiter(false);
+      throw err;
+    }
     assertCurrent();
-    const local = authorizeDesktopProviderProject(host.stateDir, {
-      ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId: scope.keyId,
-    }, scope.projectId, access.workspaceRoot, scope.seatId);
-    if (local.workspaceRoot !== access.workspaceRoot ||
-        JSON.stringify(local.allowedProviders) !== JSON.stringify(access.allowedProviders)) {
+    if (activeFlight.stop.signal.aborted || activeFlight.generation !== this.stockSettingsCacheGeneration) {
       throw new Error("Stock settings authority changed.");
     }
-    return access;
+    return verifyLocalPolicy(access);
   }
 
   async writeStockSchedule(
     pinned: PinnedAccountContext, scope: StockBinding, method: string, input: Record<string, unknown>, signal: AbortSignal,
   ) {
+    this.invalidateStockSettingsReadCache();
+    if (isHostScopedStockBinding(scope)) throw new Error("Stock schedule is unavailable.");
     const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
     const token = this.embeddedHost?.getOwnerAuthToken();
-    if (!socket || !token || !scope.keyId) throw new Error("Stock schedule is unavailable.");
+    const requiresLocalOwner =
+      method === "scheduledTasks.runNow" ||
+      ((method === "scheduledTasks.setEnabled" || method === "scheduledTasks.upsert") && input.enabled === true);
+    if (!socket || !token || !scope.keyId || !scope.canWrite || scope.role === "viewer" ||
+        (requiresLocalOwner && !scope.localOwner)) {
+      throw new Error("Stock schedule is unavailable.");
+    }
     await this.authorizeStockSettings(pinned, scope, true, signal);
     signal.throwIfAborted();
-    if (this.embeddedHost?.getVerifiedOwnerSocketPath() !== socket || this.embeddedHost?.getOwnerAuthToken() !== token) {
+    if (!pinned.isCurrent(scope.workspaceId) ||
+        this.embeddedHost?.getVerifiedOwnerSocketPath() !== socket || this.embeddedHost?.getOwnerAuthToken() !== token) {
       throw new Error("Stock schedule authority changed.");
     }
     const result = await callAuthenticatedOwnerSocket<Record<string, unknown>>(socket, token, "dispatch_stock_schedule", {
       thread_id: scope.threadId, workspace_id: scope.workspaceId, binding_id: scope.bindingId,
       binding_epoch: scope.epoch, key_id: scope.keyId, method, input,
     }, 9_000, signal);
+    this.invalidateStockSettingsReadCache();
     await this.authorizeStockSettings(pinned, scope, true, signal);
     return result;
   }
@@ -1143,16 +1850,19 @@ export class DesktopHost {
   async writeStockProviderOverride(
     pinned: PinnedAccountContext, scope: StockBinding, provider: string, enabled: boolean | null, signal: AbortSignal,
   ) {
+    this.invalidateStockSettingsReadCache();
+    this.invalidateLocalEngineLaunchMetaCache();
+    if (isHostScopedStockBinding(scope)) throw new Error("Stock settings are unavailable.");
     const host = this.embeddedHost;
     const keyId = scope.keyId;
     const token = host?.getOwnerAuthToken();
     if (!host || !token || !keyId) throw new Error("Stock settings are unavailable.");
     const admitted = await this.authorizeStockSettings(pinned, scope, true, signal);
-    if (!admitted.projectSettingsAllowed) throw new Error("Project settings are shared by another workspace.");
+    if (!admitted.projectSettingsAllowed || !admitted.workspaceRoot) throw new Error("Project settings are shared by another workspace.");
     const authorize = (root: string) => {
       signal.throwIfAborted();
       if (!pinned.isCurrent(scope.workspaceId) || host.getOwnerAuthToken() !== token) throw new Error("Stock settings authority changed.");
-      const live = authorizeDesktopProviderProject(host.stateDir, {
+      const live = authorizeDesktopProviderProject(this.effectiveLocalHostStateDir(host), {
         ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId,
       }, scope.projectId, root, scope.seatId);
       if (live.workspaceRoot !== admitted.workspaceRoot ||
@@ -1164,16 +1874,198 @@ export class DesktopHost {
     await host.withOwnerEngineTransport(["orchestration:read", "settings:write"], transport =>
       setProjectProviderOverride(transport, scope.projectId, provider, enabled, authorize, async () => {
         const live = await this.authorizeStockSettings(pinned, scope, true, signal);
-        if (!live.projectSettingsAllowed) throw new Error("Stock settings authority changed.");
+        if (!live.projectSettingsAllowed || !live.workspaceRoot) throw new Error("Stock settings authority changed.");
         authorize(live.workspaceRoot);
       }));
+    this.invalidateStockSettingsReadCache();
+    this.invalidateLocalEngineLaunchMetaCache();
     const live = await this.authorizeStockSettings(pinned, scope, true, signal);
-    if (!live.projectSettingsAllowed) throw new Error("Stock settings authority changed.");
+    if (!live.projectSettingsAllowed || !live.workspaceRoot) throw new Error("Stock settings authority changed.");
     authorize(live.workspaceRoot);
   }
 
+  private async readStockBindingCloudSnapshot(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    verified: { readonly ownerUserId: string; readonly deviceId: string; readonly deviceGeneration: number },
+    token: string,
+    signal: AbortSignal,
+    bypassCache: boolean,
+  ): Promise<{
+    readonly members: readonly unknown[];
+    readonly agents: readonly unknown[];
+    readonly bindings: readonly unknown[];
+    readonly generation: number;
+    readonly cachedAtMs: number;
+    readonly fromCache: boolean;
+    readonly cacheEntry: DesktopHost["stockBindingCloudCache"];
+  } | null> {
+    if (signal.aborted || !pinned.isCurrent(workspaceId) || this.embeddedHost?.getOwnerAuthToken() !== token) {
+      return null;
+    }
+
+    const cacheKey = JSON.stringify([
+      pinned.loginId,
+      pinned.userId,
+      workspaceId,
+      pinned.viewGeneration,
+      verified.deviceId,
+      verified.deviceGeneration,
+      token,
+    ]);
+
+    if (!bypassCache) {
+      const cached = this.stockBindingCloudCache;
+      if (cached && cached.key === cacheKey && cached.generation === this.stockBindingCloudCacheGeneration) {
+        const age = this.nowMs() - cached.cachedAtMs;
+        if (age >= 0 && age < STOCK_BINDING_CLOUD_CACHE_TTL_MS) {
+          return {
+            members: cached.members,
+            agents: cached.agents,
+            bindings: cached.bindings,
+            generation: cached.generation,
+            cachedAtMs: cached.cachedAtMs,
+            fromCache: true,
+            cacheEntry: cached,
+          };
+        }
+        this.stockBindingCloudCache = null;
+      }
+    }
+
+    let flight = !bypassCache ? this.stockBindingCloudInFlight : null;
+    if (
+      !flight ||
+      flight.key !== cacheKey ||
+      flight.generation !== this.stockBindingCloudCacheGeneration ||
+      flight.stop.signal.aborted
+    ) {
+      const generation = this.stockBindingCloudCacheGeneration;
+      const fetchStartedAtMs = this.nowMs();
+      const stop = new AbortController();
+      const flightSignal = AbortSignal.any([stop.signal, AbortSignal.timeout(10_000)]);
+      const startedFlight = {
+        key: cacheKey,
+        generation,
+        stop,
+        promise: (async () => {
+          try {
+            const [membership, roster, cloud] = await Promise.all([
+              this.connection.read(pinned, { resource: "members", workspaceId }, flightSignal),
+              this.connection.read(
+                pinned,
+                { resource: "roster", workspaceId, payload: { ownerUserId: pinned.userId } },
+                flightSignal,
+              ),
+              this.connection.read(pinned, { resource: "my_agent_thread_bindings" }, flightSignal),
+            ]);
+            if (
+              stop.signal.aborted ||
+              generation !== this.stockBindingCloudCacheGeneration ||
+              !pinned.isCurrent(workspaceId) ||
+              this.embeddedHost?.getOwnerAuthToken() !== token
+            ) {
+              return null;
+            }
+            const members = membership.members;
+            const agents = roster.agents;
+            const bindings = cloud.bindings;
+            if (!Array.isArray(members) || !Array.isArray(agents) || !Array.isArray(bindings)) {
+              return null;
+            }
+            const existing = this.stockBindingCloudCache;
+            if (
+              !existing ||
+              existing.generation !== generation ||
+              existing.key !== cacheKey ||
+              fetchStartedAtMs >= existing.cachedAtMs
+            ) {
+              this.stockBindingCloudCache = {
+                key: cacheKey,
+                generation,
+                cachedAtMs: fetchStartedAtMs,
+                members,
+                agents,
+                bindings,
+                refreshedMissingBindings: new Set(),
+              };
+            }
+            return { members, agents, bindings, generation, cachedAtMs: fetchStartedAtMs };
+          } catch {
+            return null;
+          } finally {
+            if (this.stockBindingCloudInFlight?.stop === stop) {
+              this.stockBindingCloudInFlight = null;
+            }
+          }
+        })(),
+      };
+      if (!bypassCache) {
+        this.stockBindingCloudInFlight = startedFlight;
+      }
+      flight = startedFlight;
+    }
+
+    const waitSignal = AbortSignal.any([signal, flight.stop.signal]);
+    const result = await new Promise<{
+      readonly members: readonly unknown[];
+      readonly agents: readonly unknown[];
+      readonly bindings: readonly unknown[];
+      readonly generation: number;
+      readonly cachedAtMs: number;
+    } | null>((resolve) => {
+      if (waitSignal.aborted) {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        resolve(null);
+      };
+      waitSignal.addEventListener("abort", onAbort, { once: true });
+      flight.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          waitSignal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          waitSignal.removeEventListener("abort", onAbort);
+          resolve(null);
+        },
+      );
+    });
+
+    if (
+      !result ||
+      signal.aborted ||
+      result.generation !== this.stockBindingCloudCacheGeneration ||
+      !pinned.isCurrent(workspaceId) ||
+      this.embeddedHost?.getOwnerAuthToken() !== token
+    ) {
+      return null;
+    }
+    return {
+      members: result.members,
+      agents: result.agents,
+      bindings: result.bindings,
+      generation: result.generation,
+      cachedAtMs: result.cachedAtMs,
+      fromCache: false,
+      cacheEntry: this.stockBindingCloudCache,
+    };
+  }
+
   async resolveStockBinding(
-    pinned: PinnedAccountContext, threadId: string, signal: AbortSignal,
+    pinned: PinnedAccountContext,
+    threadId: string,
+    signal: AbortSignal,
+    options?: { readonly bypassCloudCache?: boolean },
   ): Promise<StockBinding | null> {
     const workspaceId = pinned.workspaceId;
     const verified = this.resolveVerifiedHostIdentity(pinned.userId);
@@ -1183,45 +2075,73 @@ export class DesktopHost {
 
     const [binding, brokerStatus] = await Promise.all([
       callAuthenticatedOwnerSocket<ReturnType<HostBroker["resolveStockBinding"]>>(
-        socket, token, "resolve_stock_binding", { thread_id: threadId }, 1_500,
+        socket, token, "resolve_stock_binding", { thread_id: threadId }, 1_500, signal,
       ),
       callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(
-        socket, token, "status", {}, 1_500,
+        socket, token, "status", {}, 1_500, signal,
       ),
     ]);
     if (!binding || binding.owner_user_id !== verified.ownerUserId ||
         binding.device_id !== verified.deviceId || binding.device_generation !== verified.deviceGeneration ||
         binding.workspace_id !== workspaceId || binding.engine_thread_id !== threadId) return null;
     const installationKey = this.installationKeys.approvedMetadata(pinned.userId, brokerStatus);
-    const [membership, roster, cloud] = await Promise.all([
-      this.connection.read(pinned, { resource: "members", workspaceId }, signal),
-      this.connection.read(pinned, { resource: "roster", workspaceId, payload: { principalId: binding.principal_id } }, signal),
-      this.connection.read(pinned, { resource: "my_agent_thread_bindings" }, signal),
-    ]);
-    const members = membership.members;
-    const seats = roster.agents;
-    if (!Array.isArray(members) || !Array.isArray(seats)) return null;
-    const member = members.map(stockRecord).find((row) => row?.user_id === pinned.userId && !row.revoked_at);
-    const seat = seats.map(stockRecord).find((row) => row?.principal_id === binding.principal_id &&
-      row.owner_user_id === pinned.userId && row.transport === "local" && !row.revoked_at);
-    const cloudBinding = Array.isArray(cloud.bindings) && cloud.bindings.map(stockRecord).some((row) =>
-      row?.binding_id === binding.binding_id && row.binding_epoch === binding.binding_epoch &&
-      row.primary_workspace_id === workspaceId && row.principal_id === binding.principal_id &&
-      row.owner_user_id === pinned.userId && row.device_id === binding.device_id &&
-      row.device_generation === binding.device_generation && row.engine_env_id === binding.engine_env_id &&
-      row.engine_project_id === binding.engine_project_id && row.engine_thread_id === threadId && !row.revoked_at,
-    );
-    const role = member?.role;
+
+    const evaluateSnapshot = (snapshot: {
+      readonly members: readonly unknown[];
+      readonly agents: readonly unknown[];
+      readonly bindings: readonly unknown[];
+    }) => {
+      const member = snapshot.members.map(stockRecord).find((row) => row?.user_id === pinned.userId && !row.revoked_at);
+      const seat = snapshot.agents.map(stockRecord).find((row) => row?.principal_id === binding.principal_id &&
+        row.owner_user_id === pinned.userId && row.transport === "local" && !row.revoked_at);
+      const cloudBinding = snapshot.bindings.map(stockRecord).some((row) =>
+        row?.binding_id === binding.binding_id && row.binding_epoch === binding.binding_epoch &&
+        row.primary_workspace_id === workspaceId && row.principal_id === binding.principal_id &&
+        row.owner_user_id === pinned.userId && row.device_id === binding.device_id &&
+        row.device_generation === binding.device_generation && row.engine_env_id === binding.engine_env_id &&
+        row.engine_project_id === binding.engine_project_id && row.engine_thread_id === threadId && !row.revoked_at,
+      );
+      const role = member?.role;
+      return { seat, cloudBinding, role };
+    };
+
+    const bypassCache = options?.bypassCloudCache === true;
+    let cloudSnapshot = await this.readStockBindingCloudSnapshot(pinned, workspaceId, verified, token, signal, bypassCache);
+    if (!cloudSnapshot) return null;
+    let verdict = evaluateSnapshot(cloudSnapshot);
+    if (
+      cloudSnapshot.fromCache &&
+      (!verdict.cloudBinding || !verdict.seat) &&
+      cloudSnapshot.cacheEntry
+    ) {
+      const missingKey = `${binding.binding_id}:${binding.binding_epoch}`;
+      if (!cloudSnapshot.cacheEntry.refreshedMissingBindings.has(missingKey)) {
+        cloudSnapshot.cacheEntry.refreshedMissingBindings.add(missingKey);
+        cloudSnapshot = await this.readStockBindingCloudSnapshot(pinned, workspaceId, verified, token, signal, true);
+        if (!cloudSnapshot) return null;
+        verdict = evaluateSnapshot(cloudSnapshot);
+      }
+    }
+    const { seat, cloudBinding, role } = verdict;
     if (!cloudBinding || !seat || (role !== "owner" && role !== "admin" && role !== "member" && role !== "viewer") ||
-        signal.aborted || !pinned.isCurrent(workspaceId) || this.embeddedHost?.getOwnerAuthToken() !== token) return null;
+        signal.aborted || !pinned.isCurrent(workspaceId) || this.embeddedHost?.getOwnerAuthToken() !== token) {
+      if (bypassCache && (!cloudBinding || !seat || (role !== "owner" && role !== "admin" && role !== "member" && role !== "viewer"))) {
+        this.invalidateStockBindingAuthorityCache();
+      }
+      return null;
+    }
 
     // The binding could have changed while cloud membership was resolving.
     const confirmed = await callAuthenticatedOwnerSocket<typeof binding>(
-      socket, token, "resolve_stock_binding", { thread_id: threadId }, 1_500,
+      socket, token, "resolve_stock_binding", { thread_id: threadId }, 1_500, signal,
     );
     if (signal.aborted || !pinned.isCurrent(workspaceId) || this.embeddedHost?.getOwnerAuthToken() !== token ||
+        cloudSnapshot.generation !== this.stockBindingCloudCacheGeneration ||
         JSON.stringify(confirmed) !== JSON.stringify(binding)) return null;
-    return {
+    if (binding.local_owner === true && role !== "viewer" && Boolean(installationKey?.keyId) && this.embeddedHost) {
+      this.warmLocalEngineLaunchMeta(this.embeddedHost, pinned);
+    }
+    return recordStockBindingSnapshotTimestamp({
       ownerId: verified.ownerUserId, deviceId: verified.deviceId, deviceGeneration: verified.deviceGeneration,
       workspaceId, seatId: binding.principal_id, bindingId: binding.binding_id, epoch: binding.binding_epoch,
       engineId: binding.engine_env_id, projectId: binding.engine_project_id, threadId, role,
@@ -1229,12 +2149,111 @@ export class DesktopHost {
       canWrite: binding.can_write && role !== "viewer" && Boolean(installationKey?.keyId),
       allowTerminal: binding.allow_terminal === true && role !== "viewer" && Boolean(installationKey?.keyId),
       allowAcceptAlways: binding.allow_accept_always === true,
+      localOwner: binding.local_owner === true && role !== "viewer" && Boolean(installationKey?.keyId),
       ...(typeof binding.workspace_root === "string" && binding.workspace_root ? { workspaceRoot: binding.workspace_root } : {}),
       ...(Array.isArray(binding.allowed_providers) && binding.allowed_providers.length
         ? { allowedProviders: [...binding.allowed_providers] } : {}),
       ...(installationKey?.keyId ? { keyId: installationKey.keyId } : {}),
       provider: binding.provider,
-    };
+    }, cloudSnapshot.cachedAtMs);
+  }
+
+  async resolveStockHostBinding(
+    pinned: PinnedAccountContext, signal: AbortSignal,
+  ): Promise<StockBinding | null> {
+    const workspaceId = pinned.workspaceId;
+    if (!workspaceId || !pinned.isCurrent(workspaceId) || signal.aborted) return null;
+    const host = this.embeddedHost;
+    const status = this.readEmbeddedHostStatus();
+    const verified = this.resolveVerifiedHostIdentity(pinned.userId);
+    const socket = host?.getVerifiedOwnerSocketPath();
+    const token = host?.getOwnerAuthToken();
+    const isAllowedLocalHostMode = (mode: string): boolean =>
+      mode === "embedded" || (mode === "external" && host?.isLocalOwnerAttached?.() === true);
+    if (
+      !host ||
+      !status ||
+      status.state !== "running" ||
+      !isAllowedLocalHostMode(status.mode) ||
+      !verified ||
+      !socket ||
+      !token
+    ) {
+      return null;
+    }
+    let brokerStatus: BrokerOwnerStatusResult;
+    let membership: Record<string, unknown>;
+    try {
+      [brokerStatus, membership] = await Promise.all([
+        callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(
+          socket, token, "status", {}, 1_500, signal,
+        ),
+        this.connection.read(pinned, { resource: "members", workspaceId }, signal),
+      ]);
+    } catch {
+      return null;
+    }
+    if (
+      signal.aborted ||
+      !pinned.isCurrent(workspaceId) ||
+      this.embeddedHost !== host ||
+      host.getVerifiedOwnerSocketPath() !== socket ||
+      host.getOwnerAuthToken() !== token
+    ) {
+      return null;
+    }
+    const members = membership.members;
+    if (!Array.isArray(members)) return null;
+    const member = members.map(stockRecord).find((row) => row?.user_id === pinned.userId && !row.revoked_at);
+    if (member?.role !== "owner") return null;
+    const liveStatus = this.readEmbeddedHostStatus();
+    const verifiedAfter = this.resolveVerifiedHostIdentity(pinned.userId);
+    if (
+      !liveStatus ||
+      liveStatus.state !== "running" ||
+      !isAllowedLocalHostMode(liveStatus.mode) ||
+      !verifiedAfter ||
+      verifiedAfter.ownerUserId !== verified.ownerUserId ||
+      verifiedAfter.deviceId !== verified.deviceId ||
+      verifiedAfter.deviceGeneration !== verified.deviceGeneration ||
+      brokerStatus.owner_user_id?.trim().toLowerCase() !== verifiedAfter.ownerUserId ||
+      brokerStatus.device_id?.trim().toLowerCase() !== verifiedAfter.deviceId ||
+      brokerStatus.device_generation !== verifiedAfter.deviceGeneration
+    ) {
+      return null;
+    }
+    const installationKey = this.installationKeys.approvedMetadata(pinned.userId, brokerStatus);
+    if (!installationKey?.keyId) return null;
+    try {
+      const paths = assertDesktopProviderEnrollment(verifiedAfter.stateDir, {
+        ownerUserId: verifiedAfter.ownerUserId,
+        deviceId: verifiedAfter.deviceId,
+        deviceGeneration: verifiedAfter.deviceGeneration,
+        keyId: installationKey.keyId,
+      });
+      const policy = validateHostPolicy(readPrivateBrokerJsonSync(paths.policyPath));
+      if (signal.aborted || !pinned.isCurrent(workspaceId) || host.getOwnerAuthToken() !== token) return null;
+      return {
+        kind: "host",
+        ownerId: verifiedAfter.ownerUserId,
+        workspaceId,
+        seatId: "",
+        projectId: "",
+        threadId: "",
+        engineId: "local",
+        deviceId: verifiedAfter.deviceId,
+        deviceGeneration: verifiedAfter.deviceGeneration,
+        bindingId: "",
+        epoch: 0,
+        role: "owner",
+        canWrite: true,
+        localOwner: true,
+        keyId: installationKey.keyId,
+        allowedProviders: [...policy.allowed_providers],
+      };
+    } catch {
+      return null;
+    }
   }
 
   private readEmbeddedHostStatus(): DesktopLocalHostStatus | null {
@@ -1256,7 +2275,8 @@ export class DesktopHost {
     readonly deviceId: string;
     readonly deviceGeneration: number;
   } | null {
-    const stateDir = this.embeddedHost?.stateDir;
+    const host = this.embeddedHost;
+    const stateDir = host ? this.effectiveLocalHostStateDir(host) : undefined;
     if (!stateDir) return null;
     const status = this.readEmbeddedHostStatus();
     if (!status || status.state !== "running") return null;
@@ -2058,10 +3078,10 @@ export class DesktopHost {
     const verify = async () => {
       const status = await this.getAuthorizedLocalHostStatus(context);
       assertPinnedContextCurrent(pinned);
-      if (status.mode !== "embedded" || status.state !== "running" || !status.installationKey ||
+      if (!this.isLocalOwnerHostMode(host, status.mode) || status.state !== "running" || !status.installationKey ||
           status.ownerUserId !== pinned.userId || status.deviceId !== deviceId || status.deviceGeneration !== deviceGeneration ||
           host.getOwnerAuthToken() !== token) throw new Error("Local host authorization changed.");
-      assertDesktopProviderEnrollment(host.stateDir,
+      assertDesktopProviderEnrollment(this.effectiveLocalHostStateDir(host),
         { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: status.installationKey.keyId });
       return status.installationKey;
     };
@@ -2082,7 +3102,7 @@ export class DesktopHost {
         const owner = { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: key.keyId };
         const snapshot = await client.call<BrokerProviderUsageSnapshot>("read_local_provider_usage", { ...owner, projectId });
         if ((await verify()).keyId !== key.keyId || socket !== host.getVerifiedOwnerSocketPath()) throw new Error("Local pairing changed.");
-        const access = authorizeDesktopProviderProject(host.stateDir, owner, projectId, snapshot.workspaceRoot);
+        const access = authorizeDesktopProviderProject(this.effectiveLocalHostStateDir(host), owner, projectId, snapshot.workspaceRoot);
         return snapshot.providers.map(({ instanceId, ...row }) => {
           if (!access.allowedProviders.includes(row.driver) || !access.allowedProviders.includes(instanceId)) throw new Error("Provider access changed.");
           return row;
@@ -2119,7 +3139,7 @@ export class DesktopHost {
       const authorize = (root: string) => {
         const live = assertView();
         if (live.keyId !== key.keyId) throw new Error("The installation key changed.");
-        const access = authorizeDesktopProviderProject(host.stateDir,
+        const access = authorizeDesktopProviderProject(this.effectiveLocalHostStateDir(host),
           { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: key.keyId }, projectId, root);
         if (live.root !== access.workspaceRoot) throw new Error("The authorized host project changed.");
         return access.allowedProviders;
@@ -2151,7 +3171,7 @@ export class DesktopHost {
           }
           try {
             // The policy, enrollment or folder may have changed in flight.
-            const access = authorizeDesktopProviderProject(host.stateDir,
+            const access = authorizeDesktopProviderProject(this.effectiveLocalHostStateDir(host),
               { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: key.keyId }, projectId, snapshot.workspaceRoot);
             if ((session.root !== null && session.root !== access.workspaceRoot) ||
                 snapshot.providers.some(row => !access.allowedProviders.includes(row.driver) || !access.allowedProviders.includes(row.instanceId))) {
@@ -2310,15 +3330,17 @@ export class DesktopHost {
         pairingModeExplicit: null,
       });
     if (!host) return only("uninitialized");
-    if (hostProfile !== "embedded" || base.mode !== "embedded") {
-      // A hardened or external host is not managed here; nothing about its owner is known.
+    const isVerifiedExternal = hostProfile === "external" && base.mode === "external" && host.isLocalOwnerAttached?.() === true;
+    if ((hostProfile !== "embedded" || base.mode !== "embedded") && !isVerifiedExternal) {
+      // A hardened or unattached external host is not managed here; nothing about its owner is known.
       return only(base.state === "running" ? "running" : "stopped");
     }
+    const effectiveStateDir = this.effectiveLocalHostStateDir(host);
     const userId = pinned.userId.toLowerCase();
-    retryPendingHostRevocation(host.stateDir);
+    retryPendingHostRevocation(effectiveStateDir);
     let snapshot: ReturnType<typeof classifyLocalInstall>;
     try {
-      snapshot = classifyLocalInstall(host.stateDir);
+      snapshot = classifyLocalInstall(effectiveStateDir);
     } catch {
       return only("ambiguous_state");
     }
@@ -2531,63 +3553,147 @@ export class DesktopHost {
    * confirms the running host belongs to that exact account before and after await.
    */
   async getAuthorizedLocalHostStatus(context?: DesktopAuthoritativeClaim): Promise<DesktopLocalHostStatus> {
-    const bare = this.getLocalHostStatus();
     if (!context) {
-      return bare;
+      return this.getLocalHostStatus();
     }
-    const pinned = assertAuthoritativeState(this.accounts, context);
-    const hosting = await this.readLocalHostingStatus(pinned, bare);
-    assertPinnedContextCurrent(pinned);
-    const base: DesktopLocalHostStatus = Object.freeze({ ...bare, hosting });
-    if (!this.embeddedHost || base.state !== "running") {
-      return base;
-    }
-    const verifiedSocket = this.embeddedHost.getVerifiedOwnerSocketPath();
-    if (!verifiedSocket) {
-      return base;
-    }
-    const brokerIpc = this.onboardingBrokerIpc ?? defaultBrokerOwnerIpcPort;
-    let brokerStatus;
-    try {
-      brokerStatus = await brokerIpc.getStatus(verifiedSocket);
-    } catch {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const bare = this.getLocalHostStatus();
+      const pinned = assertAuthoritativeState(this.accounts, context);
+      const token = this.embeddedHost?.getOwnerAuthToken() ?? "";
+      const initialSocket = this.embeddedHost?.getVerifiedOwnerSocketPath() ?? "";
+      const statusCacheKey = JSON.stringify([
+        pinned.loginId,
+        pinned.userId,
+        pinned.workspaceId ?? "",
+        pinned.viewGeneration,
+        token,
+        initialSocket,
+        bare.mode,
+        bare.state,
+        bare.ownerUserId ?? "",
+        bare.deviceId ?? "",
+        bare.deviceGeneration ?? "",
+        this.embeddedHost ? this.effectiveLocalHostStateDir(this.embeddedHost) : "",
+      ]);
+      // Only use short-TTL status cache when not running under a custom injected test broker IPC port.
+      const allowStatusCache = !this.onboardingBrokerIpc && bare.state === "running";
+      if (allowStatusCache) {
+        const cached = this.localHostStatusCache.get(statusCacheKey);
+        if (cached && cached.generation === this.localHostStatusCacheGeneration) {
+          const age = this.nowMs() - cached.fetchedAtMs;
+          if (age >= 0 && age < LOCAL_HOST_STATUS_CACHE_TTL_MS) {
+            assertPinnedContextCurrent(pinned);
+            return cached.status;
+          }
+          this.localHostStatusCache.delete(statusCacheKey);
+        }
+        const inFlight = this.localHostStatusInFlight.get(statusCacheKey);
+        if (inFlight && inFlight.generation === this.localHostStatusCacheGeneration) {
+          const sharedStatus = await inFlight.promise;
+          assertPinnedContextCurrent(pinned);
+          if (inFlight.generation === this.localHostStatusCacheGeneration) {
+            return sharedStatus;
+          }
+          // Mid-flight invalidation superseded the shared lookup; restart the entire scoped lookup.
+          continue;
+        }
+      }
+      const generation = this.localHostStatusCacheGeneration;
+      const fetchStartedAtMs = this.nowMs();
+      const compute = async (): Promise<DesktopLocalHostStatus> => {
+        const hosting = await this.readLocalHostingStatus(pinned, bare);
+        assertPinnedContextCurrent(pinned);
+        const base: DesktopLocalHostStatus = Object.freeze({ ...bare, hosting });
+        if (!this.embeddedHost || base.state !== "running") {
+          return base;
+        }
+        const verifiedSocket = this.embeddedHost.getVerifiedOwnerSocketPath();
+        if (!verifiedSocket) {
+          return base;
+        }
+        const brokerIpc = this.onboardingBrokerIpc ?? defaultBrokerOwnerIpcPort;
+        let brokerStatus;
+        try {
+          brokerStatus = await brokerIpc.getStatus(verifiedSocket);
+        } catch {
+          assertPinnedContextCurrent(pinned);
+          return base;
+        }
+        assertPinnedContextCurrent(pinned);
+        if (this.embeddedHost.getVerifiedOwnerSocketPath() !== verifiedSocket) {
+          return base;
+        }
+        if ((brokerStatus.owner_user_id ?? "").toLowerCase() !== pinned.userId.toLowerCase()) {
+          return base;
+        }
+        if (typeof brokerStatus.identity_pubkey_ed25519 !== "string" || brokerStatus.identity_pubkey_ed25519.length === 0) {
+          return base;
+        }
+        let hostSas: string | null = null;
+        try {
+          hostSas = deriveHostIdentityFingerprints(brokerStatus.identity_pubkey_ed25519).sasFingerprint;
+        } catch {
+          return base;
+        }
+        const approvedControlKeyIds = Object.freeze(
+          (Array.isArray(brokerStatus.trusted_control_keys) ? brokerStatus.trusted_control_keys : [])
+            .filter((entry) => entry && typeof entry.key_id === "string" && !entry.revoked_at)
+            .map((entry) => entry.key_id.toLowerCase()),
+        );
+        const result = Object.freeze({
+          ...base,
+          deviceId: brokerStatus.device_id.toLowerCase(),
+          deviceGeneration: brokerStatus.device_generation,
+          ownerUserId: (brokerStatus.owner_user_id ?? pinned.userId).toLowerCase(),
+          identityPubEd25519: brokerStatus.identity_pubkey_ed25519,
+          identitySasFingerprint: hostSas,
+          approvedControlKeyIds,
+          maxRuntimeMode: isRuntimeMode(brokerStatus.policy?.max_runtime_mode)
+            ? brokerStatus.policy.max_runtime_mode
+            : null,
+          installationKey: this.installationKeys.approvedMetadata(pinned.userId, brokerStatus),
+        });
+        const age = this.nowMs() - fetchStartedAtMs;
+        if (
+          allowStatusCache &&
+          generation === this.localHostStatusCacheGeneration &&
+          pinned.isCurrent() &&
+          this.embeddedHost.getOwnerAuthToken() === token &&
+          this.embeddedHost.getVerifiedOwnerSocketPath() === initialSocket &&
+          age >= 0 &&
+          age < LOCAL_HOST_STATUS_CACHE_TTL_MS
+        ) {
+          this.localHostStatusCache.set(statusCacheKey, {
+            generation,
+            status: result,
+            fetchedAtMs: fetchStartedAtMs,
+          });
+        }
+        return result;
+      };
+      let status: DesktopLocalHostStatus;
+      if (!allowStatusCache) {
+        status = await compute();
+      } else {
+        const promise = compute().finally(() => {
+          if (this.localHostStatusInFlight.get(statusCacheKey)?.promise === promise) {
+            this.localHostStatusInFlight.delete(statusCacheKey);
+          }
+        });
+        this.localHostStatusInFlight.set(statusCacheKey, { generation, promise });
+        status = await promise;
+      }
       assertPinnedContextCurrent(pinned);
-      return base;
+      if (generation === this.localHostStatusCacheGeneration) {
+        return status;
+      }
+      // Mid-flight invalidation occurred; loop once to restart the entire scoped lookup with fresh bare/context.
     }
-    assertPinnedContextCurrent(pinned);
-    if (this.embeddedHost.getVerifiedOwnerSocketPath() !== verifiedSocket) {
-      return base;
-    }
-    if ((brokerStatus.owner_user_id ?? "").toLowerCase() !== pinned.userId.toLowerCase()) {
-      return base;
-    }
-    if (typeof brokerStatus.identity_pubkey_ed25519 !== "string" || brokerStatus.identity_pubkey_ed25519.length === 0) {
-      return base;
-    }
-    let hostSas: string | null = null;
-    try {
-      hostSas = deriveHostIdentityFingerprints(brokerStatus.identity_pubkey_ed25519).sasFingerprint;
-    } catch {
-      return base;
-    }
-    const approvedControlKeyIds = Object.freeze(
-      (Array.isArray(brokerStatus.trusted_control_keys) ? brokerStatus.trusted_control_keys : [])
-        .filter((entry) => entry && typeof entry.key_id === "string" && !entry.revoked_at)
-        .map((entry) => entry.key_id.toLowerCase()),
+    throw new DesktopIpcSecurityError(
+      "local_host_status_changed",
+      "Local host status changed while loading. Try again.",
+      409,
     );
-    return Object.freeze({
-      ...base,
-      deviceId: brokerStatus.device_id.toLowerCase(),
-      deviceGeneration: brokerStatus.device_generation,
-      ownerUserId: (brokerStatus.owner_user_id ?? pinned.userId).toLowerCase(),
-      identityPubEd25519: brokerStatus.identity_pubkey_ed25519,
-      identitySasFingerprint: hostSas,
-      approvedControlKeyIds,
-      maxRuntimeMode: isRuntimeMode(brokerStatus.policy?.max_runtime_mode)
-        ? brokerStatus.policy.max_runtime_mode
-        : null,
-      installationKey: this.installationKeys.approvedMetadata(pinned.userId, brokerStatus),
-    });
   }
 
   /**
@@ -2727,6 +3833,10 @@ export class DesktopHost {
 
   async checkForUpdates(): Promise<DesktopUpdateCheckResult> {
     return await this.updater.checkForUpdates();
+  }
+
+  async getLatestCliRelease(): Promise<DesktopCliReleaseInfo | null> {
+    return await this.updater.getLatestCliRelease();
   }
 
   async downloadUpdate(): Promise<DesktopUpdateActionResult> {
@@ -2936,7 +4046,9 @@ export class DesktopHost {
           this.sessionTransport.closeAll("sign_out");
           await this.connection.disconnect("sign_out");
           assertPinnedContextCurrent(pinned);
+          this.invalidateStockBindingAuthorityCache();
           const signOutResult = await this.accounts.signOut(targetLoginId, { expectedContext: pinned });
+          this.invalidateStockBindingAuthorityCache();
           for (const [tid, binding] of this.authorizedThreadBindings.entries()) {
             if (binding.ownerUserId === pinned.userId.trim().toLowerCase()) {
               this.authorizedThreadBindings.delete(tid);
@@ -2975,7 +4087,12 @@ export class DesktopHost {
           if (pinned) {
             assertPinnedContextCurrent(pinned);
           }
+          this.invalidateStockBindingAuthorityCache();
+          closePooledOwnerSocket();
+          invalidateDetectedLocalProvidersCache();
           const signOutAllResult = await this.accounts.signOutAll(pinned ? { expectedContext: pinned } : undefined);
+          this.invalidateStockBindingAuthorityCache();
+          closePooledOwnerSocket();
           this.authorizedThreadBindings.clear();
           this.storageGrants.clear();
           this.mcpGateway.revokeProviderTokensByMatch({ all: true });
@@ -3230,19 +4347,29 @@ export class DesktopHost {
         case DESKTOP_IPC_CHANNELS.HOST_STOP_HOSTING: {
           const req = parseLocalOwnerActionPayload(rawPayload, "host:stopHosting");
           const pinned = assertAuthoritativeState(this.accounts, req.context);
-          return { ok: true, data: await this.stopHostingOnThisMac(pinned) };
+          this.invalidateStockBindingAuthorityCache();
+          closePooledOwnerSocket();
+          const data = await this.stopHostingOnThisMac(pinned);
+          this.invalidateStockBindingAuthorityCache();
+          return { ok: true, data };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_RESUME_HOSTING: {
           const req = parseLocalOwnerActionPayload(rawPayload, "host:resumeHosting");
           const pinned = assertAuthoritativeState(this.accounts, req.context);
-          return { ok: true, data: await this.resumeHostingOnThisMac(pinned) };
+          this.invalidateStockBindingAuthorityCache();
+          const data = await this.resumeHostingOnThisMac(pinned);
+          this.invalidateStockBindingAuthorityCache();
+          return { ok: true, data };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_SET_PAIRING_MODE: {
           const req = parseHostSetPairingModePayload(rawPayload);
           const pinned = assertAuthoritativeState(this.accounts, req.context);
-          return { ok: true, data: await this.setLocalPairingMode(pinned, req.pairingMode) };
+          this.invalidateStockBindingAuthorityCache();
+          const data = await this.setLocalPairingMode(pinned, req.pairingMode);
+          this.invalidateStockBindingAuthorityCache();
+          return { ok: true, data };
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_CONFIGURE_RUNTIME_LIMIT: {
@@ -3250,6 +4377,7 @@ export class DesktopHost {
             assertStrictPayloadObject(rawPayload, new Set(), "host:configureRuntimeLimit");
           }
           const result = await this.configureLocalHostRuntimeLimit();
+          this.invalidateStockBindingAuthorityCache();
           return { ok: true, data: stripSecretsFromIpcResponse(result) };
         }
 
@@ -3279,7 +4407,7 @@ export class DesktopHost {
           const host = this.embeddedHost;
           const status = await this.getAuthorizedLocalHostStatus(context);
           assertPinnedContextCurrent(pinned);
-          if (!host || status.mode !== "embedded" || status.state !== "running" || !status.installationKey ||
+          if (!host || !this.isLocalOwnerHostMode(host, status.mode) || status.state !== "running" || !status.installationKey ||
               !status.deviceId || status.deviceId !== req.deviceId || status.ownerUserId !== pinned.userId || !context.workspaceId) {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Select your paired local host first.");
           }
@@ -3295,18 +4423,19 @@ export class DesktopHost {
             return { ok: true, data: { configured: false } };
           }
           const token = host.getOwnerAuthToken();
+          const enableProviderStateDir = this.effectiveLocalHostStateDir(host);
           const assertCurrent = (workspaceRoot?: string) => {
             assertPinnedContextCurrent(pinned);
             if (!token || host.getOwnerAuthToken() !== token) throw new Error("Local host restarted. Try again.");
-            const policy = validateHostPolicy(readPrivateBrokerJsonSync(resolveHostStatePaths(host.stateDir).policyPath));
+            const policy = validateHostPolicy(readPrivateBrokerJsonSync(resolveHostStatePaths(enableProviderStateDir).policyPath));
             if (workspaceRoot) {
-              const grant = readDesktopProjectFolder(host.stateDir, {
+              const grant = readDesktopProjectFolder(enableProviderStateDir, {
                 ownerUserId: pinned.userId, deviceId: status.deviceId!, deviceGeneration: status.deviceGeneration!,
               }, projectId);
               resolveAllowedWorkspacePath({
                 candidatePath: workspaceRoot,
                 devicePolicy: policy.allowed_workspace_roots.length ? policy : {
-                  ...policy, allowed_workspace_roots: [grant ?? join(host.stateDir, "Workspace")],
+                  ...policy, allowed_workspace_roots: [grant ?? join(enableProviderStateDir, "Workspace")],
                 },
               });
             }
@@ -3319,6 +4448,8 @@ export class DesktopHost {
             assertCurrent();
             await enableLocalProjectProvider(transport, projectId, provider, assertCurrent);
           });
+          this.invalidateStockSettingsReadCache();
+          this.invalidateLocalEngineLaunchMetaCache();
           return { ok: true, data: { configured: true } };
         }
 
@@ -3368,6 +4499,8 @@ export class DesktopHost {
             enabled: req.enabled,
             ...(req.binaryPath !== undefined ? { binaryPath: req.binaryPath } : {}),
           });
+          this.invalidateLocalEngineLaunchMetaCache();
+          invalidateDetectedLocalProvidersCache();
           return { ok: true, data: stripSecretsFromIpcResponse(data) };
         }
 
@@ -3492,22 +4625,24 @@ export class DesktopHost {
           const token = host?.getOwnerAuthToken();
           const status = await this.getAuthorizedLocalHostStatus(context);
           const { deviceId, deviceGeneration, installationKey } = status;
-          if (!host || !token || !context.workspaceId || status.mode !== "embedded" || status.state !== "running" ||
+          if (!host || !token || !context.workspaceId || !this.isLocalOwnerHostMode(host, status.mode) || status.state !== "running" ||
               !installationKey || !deviceId || !deviceGeneration || status.ownerUserId !== pinned.userId ||
               deviceId !== req.deviceId || deviceGeneration !== req.deviceGeneration || typeof req.projectId !== "string") {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Select your paired local host first.");
           }
           const projectId = req.projectId;
           const owner = { ownerUserId: pinned.userId, deviceId, deviceGeneration, keyId: installationKey.keyId };
+          const effectiveStateDir = this.effectiveLocalHostStateDir(host);
           await host.withOwnerEngineTransport(["orchestration:read", "orchestration:operate"], async transport => {
             const projects = await readLocalEngineProjects(transport);
             const project = projects.find(p => p.id === projectId);
             if (!project) throw new Error("This project is no longer available.");
             assertPinnedContextCurrent(pinned);
             if (host.getOwnerAuthToken() !== token) throw new Error("Local host restarted. Try again.");
-            authorizeDesktopProviderProject(host.stateDir, owner, projectId, project.workspaceRoot);
+            authorizeDesktopProviderProject(effectiveStateDir, owner, projectId, project.workspaceRoot);
             await transport.call("projects.mutate", { type: "project.update", commandId: randomUUID(), projectId, archived: true });
           });
+          this.invalidateLocalEngineLaunchMetaCache();
           return { ok: true, data: null };
         }
 
@@ -3518,29 +4653,30 @@ export class DesktopHost {
           const host = this.embeddedHost;
           const status = await this.getAuthorizedLocalHostStatus(context);
           assertPinnedContextCurrent(pinned);
-          if (!host || !this.pickProjectDirectory || !context.workspaceId || status.mode !== "embedded" ||
+          if (!host || !this.pickProjectDirectory || !context.workspaceId || !this.isLocalOwnerHostMode(host, status.mode) ||
               status.state !== "running" || !status.installationKey || !status.deviceId ||
               !status.deviceGeneration || status.deviceGeneration !== req.deviceGeneration || status.ownerUserId !== pinned.userId || status.deviceId !== req.deviceId) {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Select your paired local host first.");
           }
           const token = host.getOwnerAuthToken();
           if (!token) throw new DesktopIpcSecurityError("local_host_unavailable", "Local host is unavailable.");
+          const effectiveStateDir = this.effectiveLocalHostStateDir(host);
           const owner = { ownerUserId: pinned.userId, deviceId: status.deviceId, deviceGeneration: status.deviceGeneration,
             keyId: status.installationKey.keyId };
-          assertDesktopProviderEnrollment(host.stateDir, owner);
+          assertDesktopProviderEnrollment(effectiveStateDir, owner);
           const selected = await this.pickProjectDirectory();
           const assertCurrent = () => {
             assertPinnedContextCurrent(pinned);
             if (host.getOwnerAuthToken() !== token) throw new Error("Local host restarted. Pick the folder again.");
-            assertDesktopProviderEnrollment(host.stateDir, owner);
+            assertDesktopProviderEnrollment(effectiveStateDir, owner);
           };
           assertCurrent();
           if (!selected) return { ok: true, data: null };
-          const folder = inspectDesktopProjectFolder(host.stateDir, selected);
-          const policyPath = resolveHostStatePaths(host.stateDir).policyPath;
+          const folder = inspectDesktopProjectFolder(effectiveStateDir, selected);
+          const policyPath = resolveHostStatePaths(effectiveStateDir).policyPath;
           const assertFolderAllowed = () => {
             assertCurrent();
-            const current = inspectDesktopProjectFolder(host.stateDir, folder.root);
+            const current = inspectDesktopProjectFolder(effectiveStateDir, folder.root);
             if (current.root !== folder.root || current.dev !== folder.dev || current.ino !== folder.ino) {
               throw new Error("The selected directory changed. Pick the folder again.");
             }
@@ -3554,7 +4690,7 @@ export class DesktopHost {
             (transport) => openLocalProject(transport, folder.root, assertFolderAllowed));
           if (!created?.id || created.workspaceRoot !== folder.root) throw new Error("Engine could not confirm the project folder.");
           assertFolderAllowed();
-          rememberDesktopProjectFolder(host.stateDir, {
+          rememberDesktopProjectFolder(effectiveStateDir, {
             ownerUserId: pinned.userId, deviceId: status.deviceId, deviceGeneration: status.deviceGeneration,
           }, created.id, folder);
           return { ok: true, data: { projectId: created.id, workspaceRoot: folder.root } };
@@ -3781,13 +4917,14 @@ export class DesktopHost {
             opencode: "openai/gpt-5",
           };
           const canLaunchEngineThread =
-            embeddedStatus.mode === "embedded" &&
+            this.isLocalOwnerHostMode(host, embeddedStatus.mode) &&
             embeddedStatus.state === "running" &&
             typeof host.withOwnerEngineTransport === "function";
+          const launchHostStateDir = this.effectiveLocalHostStateDir(host);
           const defaultEmbeddedWorkspace = canLaunchEngineThread
             ? (() => {
                 try {
-                  return join(realpathSync(host.stateDir), "Workspace");
+                  return join(realpathSync(launchHostStateDir), "Workspace");
                 } catch {
                   return undefined;
                 }
@@ -3805,6 +4942,10 @@ export class DesktopHost {
             ...(req.model ? { model: req.model } : {}),
             ...(req.effort ? { effort: req.effort } : {}),
             ...(req.runtimeMode ? { runtimeMode: req.runtimeMode } : {}),
+            preferAtomicCloudBind: !this.atomicCreateAndBindUnsupportedOrigins.has(this.config.apiUrl),
+            onAtomicCloudBindUnsupported: () => {
+              this.atomicCreateAndBindUnsupportedOrigins.add(this.config.apiUrl);
+            },
             ...(canLaunchEngineThread
               ? {
                   launchEngineThread: async (input) => {
@@ -3824,12 +4965,13 @@ export class DesktopHost {
                           port: initialLease.port,
                         }
                       : null;
-                    const canonicalState = realpathSync(host.stateDir);
+                    const bootKey = `${ownerAuth}\0${initialBoot ? `${initialBoot.generation}:${initialBoot.port}:${initialBoot.engineEnvironmentId ?? ""}` : "no-lease"}`;
+                    const canonicalState = realpathSync(launchHostStateDir);
                     const embeddedWorkspace = join(canonicalState, "Workspace");
                     const isEmbeddedWorkspace = realpathSync(input.cwd) === embeddedWorkspace;
-                    const folder = isEmbeddedWorkspace ? null : inspectDesktopProjectFolder(host.stateDir, input.cwd);
+                    const folder = isEmbeddedWorkspace ? null : inspectDesktopProjectFolder(launchHostStateDir, input.cwd);
                     const targetRoot = folder ? folder.root : embeddedWorkspace;
-                    const policyPath = resolveHostStatePaths(host.stateDir).policyPath;
+                    const policyPath = resolveHostStatePaths(launchHostStateDir).policyPath;
                     const assertLaunchAllowed = () => {
                       assertPinnedContextCurrent(pinned, req.workspaceId);
                       if (host.getOwnerAuthToken() !== ownerAuth) {
@@ -3849,7 +4991,7 @@ export class DesktopHost {
                       }
                       const liveStatus = host.getStatus();
                       if (
-                        liveStatus.mode !== "embedded" ||
+                        !this.isLocalOwnerHostMode(host, liveStatus.mode) ||
                         liveStatus.state !== "running" ||
                         (liveStatus.ownerUserId ?? "").toLowerCase() !== pinned.userId.toLowerCase() ||
                         (liveStatus.deviceId ?? "").toLowerCase() !== input.deviceId.toLowerCase() ||
@@ -3858,7 +5000,7 @@ export class DesktopHost {
                         throw new DesktopIpcSecurityError("local_host_unavailable", "Local host state changed. Try again.");
                       }
                       if (folder) {
-                        const current = inspectDesktopProjectFolder(host.stateDir, folder.root);
+                        const current = inspectDesktopProjectFolder(launchHostStateDir, folder.root);
                         if (current.root !== folder.root || current.dev !== folder.dev || current.ino !== folder.ino) {
                           throw new DesktopIpcSecurityError("invalid_cwd", "The selected folder changed.");
                         }
@@ -3875,109 +5017,196 @@ export class DesktopHost {
                       return policy;
                     };
                     assertLaunchAllowed();
-                    const launched = await host.withOwnerEngineTransport(
+
+                    const launched = await this.withPooledOwnerEngineTransport(
+                      host,
                       ["orchestration:read", "orchestration:operate", "settings:write"],
                       async (transport) => {
                         assertLaunchAllowed();
-                        const project = await openLocalProject(transport, targetRoot, assertLaunchAllowed);
-                        if (!project?.id || project.workspaceRoot !== targetRoot) {
-                          throw new DesktopIpcSecurityError("local_host_unavailable", "Engine could not open the project folder.");
-                        }
-                        assertLaunchAllowed();
-                        if (folder) {
-                          rememberDesktopProjectFolder(
-                            host.stateDir,
-                            {
-                              ownerUserId: pinned.userId,
-                              deviceId: input.deviceId,
-                              deviceGeneration: input.deviceGeneration,
-                            },
-                            project.id,
-                            folder,
-                          );
-                        }
-                        // Crash-safe retry reconciliation: if a previous attempt committed this
-                        // pre-persisted threadId before losing the reply or crashing, verify its
-                        // authoritative engine runtimeMode against the live host policy ceiling
-                        // and reuse it instead of dispatching a second thread creation.
-                        if (input.existingThreadId && input.existingThreadId !== input.engineThreadId) {
-                          throw new DesktopIpcSecurityError(
-                            "local_host_unavailable",
-                            "Journaled engine thread identity does not match the launch record.",
-                          );
-                        }
-                        if (input.expectedProjectId && project.id !== input.expectedProjectId) {
-                          throw new DesktopIpcSecurityError(
-                            "local_host_unavailable",
-                            "Existing engine project identity does not match the launch record.",
-                          );
-                        }
-                        const shell = await readLocalEngineShell(transport);
-                        const existingThread = shell.threads.find((thread) => thread.id === input.engineThreadId);
-                        if (existingThread) {
-                          if (existingThread.projectId !== project.id || existingThread.deletedAt) {
-                            throw new DesktopIpcSecurityError(
-                              "local_host_unavailable",
-                              "Existing engine thread identity does not match the selected project.",
+                        const metaGeneration = this.localEngineLaunchMetaGeneration;
+                        const canUseBootMetaCache =
+                          !input.existingThreadId &&
+                          !input.expectedProjectId &&
+                          typeof host.openLocalOwnerEngineTransport === "function" &&
+                          this.localEngineLaunchMetaCache !== null &&
+                          this.localEngineLaunchMetaCache.generation === metaGeneration &&
+                          this.localEngineLaunchMetaCache.bootKey === bootKey &&
+                          this.nowMs() - this.localEngineLaunchMetaCache.fetchedAtMs >= 0 &&
+                          this.nowMs() - this.localEngineLaunchMetaCache.fetchedAtMs < LOCAL_ENGINE_LAUNCH_META_TTL_MS;
+                        const cachedMeta = canUseBootMetaCache ? this.localEngineLaunchMetaCache : null;
+                        const cachedProject = cachedMeta?.projectsByRoot.get(targetRoot) ?? null;
+                        const cachedProviderEnabled = Boolean(
+                          cachedProject &&
+                            cachedProject.workspaceRoot === targetRoot &&
+                            cachedMeta?.enabledProjectProviders.has(`${cachedProject.id}:${input.provider}`),
+                        );
+                        const cachedModel = input.model ?? cachedMeta?.defaultModelsByProvider.get(input.provider) ?? null;
+
+                        let project: EngineProject;
+                        let resolvedModel = input.model;
+                        if (cachedProject && cachedProviderEnabled && cachedModel) {
+                          project = cachedProject;
+                          resolvedModel = cachedModel;
+                          if (folder) {
+                            rememberDesktopProjectFolder(
+                              launchHostStateDir,
+                              {
+                                ownerUserId: pinned.userId,
+                                deviceId: input.deviceId,
+                                deviceGeneration: input.deviceGeneration,
+                              },
+                              project.id,
+                              folder,
                             );
                           }
-                          const livePolicy = assertLaunchAllowed();
-                          if (
-                            typeof existingThread.runtimeMode !== "string" ||
-                            !isRuntimeMode(existingThread.runtimeMode)
-                          ) {
-                            throw new DesktopIpcSecurityError(
-                              "runtime_mode_unavailable",
-                              "Existing engine thread runtime mode is missing or invalid; refusing to bind.",
-                            );
-                          }
-                          const existingMode = existingThread.runtimeMode;
-                          if (minRuntimeMode(existingMode, livePolicy.max_runtime_mode) !== existingMode) {
-                            throw new DesktopIpcSecurityError(
-                              "runtime_mode_exceeds_policy",
-                              `Existing engine thread runs in "${existingMode}" mode, which exceeds the current host policy ceiling ("${livePolicy.max_runtime_mode}").`,
-                            );
-                          }
-                          return {
-                            projectId: project.id,
-                            threadId: existingThread.id,
-                            workspaceRoot: targetRoot,
-                            runtimeMode: existingMode,
-                          };
-                        }
-                        if (input.existingThreadId) {
-                          throw new DesktopIpcSecurityError(
-                            "local_host_unavailable",
-                            "Previously committed engine thread is no longer available; refusing duplicate launch.",
-                          );
-                        }
-                        await enableLocalProjectProvider(transport, project.id, input.provider, (workspaceRoot) => {
-                          if (workspaceRoot !== targetRoot) {
-                            throw new DesktopIpcSecurityError("invalid_cwd", "Engine project folder changed.");
+                        } else {
+                          const metaFetchStartedAtMs = this.nowMs();
+                          const [shell, prefetchedSettings, prefetchedConfig] = await Promise.all([
+                            readLocalEngineShell(transport),
+                            input.existingThreadId
+                              ? Promise.resolve<LocalProviderSettingsSnapshot | null>(null)
+                              : transport.call<LocalProviderSettingsSnapshot>("server.getSettings", {}).catch(() => null),
+                            !input.existingThreadId && !input.model
+                              ? transport.call<Record<string, unknown>>("server.getConfig", {}).catch(() => null)
+                              : Promise.resolve<Record<string, unknown> | null>(null),
+                          ]);
+                          assertLaunchAllowed();
+                          project = await openLocalProject(transport, targetRoot, assertLaunchAllowed, shell.projects);
+                          if (!project?.id || project.workspaceRoot !== targetRoot) {
+                            throw new DesktopIpcSecurityError("local_host_unavailable", "Engine could not open the project folder.");
                           }
                           assertLaunchAllowed();
-                        });
-                        assertLaunchAllowed();
-                        let resolvedModel = input.model;
-                        if (!resolvedModel) {
-                          const toRecord = (value: unknown): Record<string, unknown> | null =>
-                            value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-                          const cfg = await transport.call<Record<string, unknown>>("server.getConfig", {}).catch(() => null);
-                          const providers = Array.isArray(cfg?.providers) ? cfg.providers : [];
-                          const matched = toRecord(
-                            providers.find((p) => {
-                              const rec = toRecord(p);
-                              return rec?.instanceId === input.provider || rec?.driver === input.provider;
-                            }),
+                          if (folder) {
+                            rememberDesktopProjectFolder(
+                              launchHostStateDir,
+                              {
+                                ownerUserId: pinned.userId,
+                                deviceId: input.deviceId,
+                                deviceGeneration: input.deviceGeneration,
+                              },
+                              project.id,
+                              folder,
+                            );
+                          }
+                          // Crash-safe retry reconciliation: if a previous attempt committed this
+                          // pre-persisted threadId before losing the reply or crashing, verify its
+                          // authoritative engine runtimeMode against the live host policy ceiling
+                          // and reuse it instead of dispatching a second thread creation.
+                          if (input.existingThreadId && input.existingThreadId !== input.engineThreadId) {
+                            throw new DesktopIpcSecurityError(
+                              "local_host_unavailable",
+                              "Journaled engine thread identity does not match the launch record.",
+                            );
+                          }
+                          if (input.expectedProjectId && project.id !== input.expectedProjectId) {
+                            throw new DesktopIpcSecurityError(
+                              "local_host_unavailable",
+                              "Existing engine project identity does not match the launch record.",
+                            );
+                          }
+                          const existingThread = shell.threads.find((thread) => thread.id === input.engineThreadId);
+                          if (existingThread) {
+                            if (existingThread.projectId !== project.id || existingThread.deletedAt) {
+                              throw new DesktopIpcSecurityError(
+                                "local_host_unavailable",
+                                "Existing engine thread identity does not match the selected project.",
+                              );
+                            }
+                            const livePolicy = assertLaunchAllowed();
+                            if (
+                              typeof existingThread.runtimeMode !== "string" ||
+                              !isRuntimeMode(existingThread.runtimeMode)
+                            ) {
+                              throw new DesktopIpcSecurityError(
+                                "runtime_mode_unavailable",
+                                "Existing engine thread runtime mode is missing or invalid; refusing to bind.",
+                              );
+                            }
+                            const existingMode = existingThread.runtimeMode;
+                            if (minRuntimeMode(existingMode, livePolicy.max_runtime_mode) !== existingMode) {
+                              throw new DesktopIpcSecurityError(
+                                "runtime_mode_exceeds_policy",
+                                `Existing engine thread runs in "${existingMode}" mode, which exceeds the current host policy ceiling ("${livePolicy.max_runtime_mode}").`,
+                              );
+                            }
+                            return {
+                              projectId: project.id,
+                              threadId: existingThread.id,
+                              workspaceRoot: targetRoot,
+                              runtimeMode: existingMode,
+                            };
+                          }
+                          if (input.existingThreadId) {
+                            throw new DesktopIpcSecurityError(
+                              "local_host_unavailable",
+                              "Previously committed engine thread is no longer available; refusing duplicate launch.",
+                            );
+                          }
+                          await enableLocalProjectProvider(
+                            transport,
+                            project.id,
+                            input.provider,
+                            (workspaceRoot) => {
+                              if (workspaceRoot !== targetRoot) {
+                                throw new DesktopIpcSecurityError("invalid_cwd", "Engine project folder changed.");
+                              }
+                              assertLaunchAllowed();
+                            },
+                            { project, settings: prefetchedSettings },
                           );
-                          const models = Array.isArray(matched?.models) ? (matched.models as unknown[]) : [];
-                          const preferred = toRecord(models.find((m) => toRecord(m)?.isDefault === true) ?? models[0]);
-                          const preferredSlug = typeof preferred?.slug === "string" ? preferred.slug : "";
-                          resolvedModel = preferredSlug || defaultModelByProvider[input.provider] || "default";
+                          assertLaunchAllowed();
+                          if (!resolvedModel) {
+                            const toRecord = (value: unknown): Record<string, unknown> | null =>
+                              value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+                            const cfg = prefetchedConfig;
+                            const providers = Array.isArray(cfg?.providers) ? cfg.providers : [];
+                            const matched = toRecord(
+                              providers.find((p) => {
+                                const rec = toRecord(p);
+                                return rec?.instanceId === input.provider || rec?.driver === input.provider;
+                              }),
+                            );
+                            const models = Array.isArray(matched?.models) ? (matched.models as unknown[]) : [];
+                            const preferred = toRecord(models.find((m) => toRecord(m)?.isDefault === true) ?? models[0]);
+                            const preferredSlug = typeof preferred?.slug === "string" ? preferred.slug : "";
+                            resolvedModel = preferredSlug || defaultModelByProvider[input.provider] || "default";
+                          }
+                          if (
+                            typeof host.openLocalOwnerEngineTransport === "function" &&
+                            metaGeneration === this.localEngineLaunchMetaGeneration &&
+                            this.nowMs() - metaFetchStartedAtMs >= 0 &&
+                            this.nowMs() - metaFetchStartedAtMs < LOCAL_ENGINE_LAUNCH_META_TTL_MS
+                          ) {
+                            const existingMeta =
+                              this.localEngineLaunchMetaCache?.generation === metaGeneration &&
+                              this.localEngineLaunchMetaCache.bootKey === bootKey
+                                ? this.localEngineLaunchMetaCache
+                                : null;
+                            const nextMeta = existingMeta
+                              ? existingMeta
+                              : {
+                                  generation: metaGeneration,
+                                  bootKey,
+                                  fetchedAtMs: metaFetchStartedAtMs,
+                                  projectsByRoot: new Map<string, EngineProject>(),
+                                  enabledProjectProviders: new Set<string>(),
+                                  defaultModelsByProvider: new Map<string, string>(),
+                                };
+                            nextMeta.projectsByRoot.set(targetRoot, project);
+                            nextMeta.enabledProjectProviders.add(`${project.id}:${input.provider}`);
+                            if (resolvedModel && !input.model) {
+                              nextMeta.defaultModelsByProvider.set(input.provider, resolvedModel);
+                            }
+                            this.localEngineLaunchMetaCache = {
+                              ...nextMeta,
+                              fetchedAtMs: Math.min(nextMeta.fetchedAtMs, metaFetchStartedAtMs),
+                            };
+                          }
                         }
+
                         const modelSelection = {
                           instanceId: input.provider,
-                          model: resolvedModel,
+                          model: resolvedModel!,
                           ...(input.effort ? { options: [{ id: "reasoningEffort", value: input.effort }] } : {}),
                         };
                         // Revalidate pinned account/workspace/boot/folder/provider and derive
@@ -4605,6 +5834,14 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(this.getAppInfo()) };
         }
 
+        case DESKTOP_IPC_CHANNELS.APP_GET_LATEST_CLI_RELEASE: {
+          if (rawPayload !== undefined) {
+            assertStrictPayloadObject(rawPayload, new Set(), "app:getLatestCliRelease");
+          }
+          const release = await this.getLatestCliRelease();
+          return { ok: true, data: release ? stripSecretsFromIpcResponse(release) : null };
+        }
+
         case DESKTOP_IPC_CHANNELS.APP_GET_DEBUG_LOG: {
           if (rawPayload !== undefined) {
             assertStrictPayloadObject(rawPayload, new Set(), "app:getDebugLog");
@@ -5109,6 +6346,9 @@ export class DesktopHost {
   }
 
   async destroy(options?: { readonly forUpdateInstall?: boolean }): Promise<void> {
+    this.invalidateStockBindingAuthorityCache();
+    closePooledOwnerSocket();
+    invalidateDetectedLocalProvidersCache();
     if (options?.forUpdateInstall) {
       this.updater.stopBackgroundPolling();
     } else {

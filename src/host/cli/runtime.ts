@@ -20,9 +20,17 @@
  *   `ownerUid`), and spawns Broker and Bridge as two separate OS child processes with
  *   explicit service identities (`uid`/`gid`) and scrubbed environments.
  */
-import { brokerEngineScopes, type HostProfile } from "../broker/policy.js";
+import {
+  brokerEngineScopes,
+  CODEX_CHANNEL_WAKE_ENGINE,
+  CODEX_CHANNEL_WAKE_OVERLAY,
+  type HostPolicy,
+  type HostProfile,
+  resolveEffectiveProviderUpdateChecks,
+} from "../broker/policy.js";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import {
   chmodSync,
   constants as fsConstants,
@@ -56,33 +64,67 @@ import {
 } from "../bridge/relay-bridge.js";
 import {
   type BridgeWakeSeatConfig,
+  ensurePrivateBridgeDir,
   readBridgeWakeSeatsConfig,
   writePrivateBridgeJsonSync,
 } from "../bridge/wake-journal.js";
 import { HostWakeRouter } from "../bridge/wake-router.js";
 import { type BrokerOutboundEvent, HostBroker, HostBrokerError, type HostBrokerOptions } from "../broker/broker.js";
+import type { HostBrokerUpdateRuntime, HostUpdateRestartDetail } from "../broker/host-update.js";
 import { type RelayVerifyJwks, validateRelayVerifyJwks } from "../broker/crypto.js";
 import {
   BrokerIpcClient,
   BrokerIpcServer,
+  type LocalOwnerEngineAttachPayload,
   type PeerUidVerifier,
   defaultPeerUidVerifier,
 } from "../broker/ipc.js";
+import {
+  invalidateStockEngineLease,
+  isStockEngineEnvironmentId,
+  stockEngineLeaseSignal,
+  type StockEngineLease,
+} from "../broker/stock-engine-lease.js";
+import { requestStockEngine } from "../broker/stock-engine-transport.js";
+import { stockRecord } from "../broker/stock-scope.js";
 import { parseEngineBootstrapSecrets, StandaloneEngineSession, type EngineBootstrapSecrets } from "../engine-adapter/standalone-lease.js";
-import { buildBundledEngineSpawnSpec } from "../engine-adapter/embedded-launcher.js";
+import {
+  allocateLoopbackPort,
+  buildBundledEngineSpawnSpec,
+  prepareIsolatedEngineHome,
+  readBoundedResponseText,
+  spawnBundledEngine,
+  verifyBundledEngineDirectory,
+  verifyReadinessAndExchangeOnSingleConnection,
+  type VerifiedEngineManifest,
+} from "../engine-adapter/embedded-launcher.js";
 import {
   EngineAdapter,
   type EngineTransport,
   LoopbackWsEffectRpcTransport,
   assertLoopbackEngineEndpoint,
 } from "../engine-adapter/client.js";
+import type { EngineScope } from "../engine-adapter/types.js";
 import {
   assertIsolatedEngineHome,
   buildScrubbedBridgeEnv,
   buildScrubbedBrokerEnv,
   buildScrubbedEngineEnv,
+  ENGINE_HARDENED_HEADLESS_ENV,
+  ENGINE_LOCK_PROVIDER_UPDATE_CHECKS_ENV,
 } from "../parity-env.js";
 import { isBrokerUnavailableError } from "./owner-ipc.js";
+import {
+  OWNER_ATTACH_FILENAME,
+  SUPERVISOR_LOCK_FILENAME,
+  canonicalAttachCloudOrigin,
+  defaultIsHostPidAlive,
+  readCurrentHostBootId,
+  readHostProcessIdentity,
+  readPrivateOwnerJson0600,
+  removePrivateOwnerFileIfMatches,
+  writeLocalOwnerAttachFile,
+} from "./owner-attach.js";
 import {
   type HostStatePaths,
   type PersistedBridgeRuntimeStatus,
@@ -90,7 +132,9 @@ import {
   ensureHostStateDir,
   readHostEnrollmentFile,
   readHostIdentityFile,
+  readPersistedRuntimeStatus,
   readRequiredHostPolicyFile,
+  resolveHostStatePaths,
   writeBridgeStatusFile,
   writePersistedRuntimeStatus,
 } from "./state.js";
@@ -1151,7 +1195,8 @@ export interface HostBrokerSupervisorOptions {
   readonly apiUrl: string;
   readonly anonKey?: string;
   readonly relayUrl?: string;
-  readonly engineUrl: string;
+  readonly engineUrl?: string;
+  readonly engineDir?: string;
   readonly engineToken?: string;
   readonly getStockEngineLease?: HostBrokerOptions["getStockEngineLease"];
   readonly engineTokenFile?: string;
@@ -1162,6 +1207,8 @@ export interface HostBrokerSupervisorOptions {
   readonly ownerUserId?: string;
   readonly relayTicketVerifyJwks?: RelayVerifyJwks;
   readonly jwksFile?: string;
+  readonly hostUpdate?: HostBrokerUpdateRuntime;
+  readonly onHostUpdateRestart?: (detail: HostUpdateRestartDetail) => void | Promise<void>;
   readonly requestProducerTicketRefresh?: () => Promise<void>;
   /**
    * Set only by an entry point that knows what it starts. `HostRuntimeSupervisor` names
@@ -1171,6 +1218,16 @@ export interface HostBrokerSupervisorOptions {
   readonly hostProfile?: HostProfile;
   readonly fetcher?: typeof fetch;
   readonly hardened?: boolean;
+  /**
+   * Enable same-UID local Desktop owner attachment (`0600` `owner_attach.json` +
+   * `get_local_owner_engine_lease` over `owner.sock` + `.supervisor.lock` `kind: "external_daemon"`).
+   * Strictly forbidden when `hardened === true`.
+   */
+  readonly enableLocalOwnerAttach?: boolean;
+  readonly wakeStateDir?: string;
+  readonly verifyEngineDirFn?: typeof verifyBundledEngineDirectory;
+  readonly allocatePortFn?: () => Promise<number>;
+  readonly spawnBundledEngineFn?: typeof spawnBundledEngine;
   readonly expectedBrokerUid?: number;
   readonly expectedOwnerUid?: number;
   readonly expectedBridgeUid?: number;
@@ -1202,17 +1259,41 @@ export class HostBrokerSupervisor {
   private readonly options: HostBrokerSupervisorOptions;
   private readonly nowMs: () => number;
   private readonly fetcher: typeof fetch;
-  private readonly engineUrl: string;
-  private readonly enginePort: number;
+  private engineUrl: string;
+  private enginePort: number;
   private readonly engineHome: string;
+  private pinnedEngineHomeIdentity: {
+    readonly engine_home: string;
+    readonly engine_home_dev: number;
+    readonly engine_home_ino: number;
+  } | null = null;
   private readonly expectedOwnerUid: number | undefined;
   private readonly expectedBridgeUid: number | undefined;
+  private readonly effectiveCloudOrigin: string | null;
+  private readonly lockInstanceId = randomUUID();
 
   private engineChild: ChildProcess | null = null;
   private engineTransport: EngineTransport | null = null;
   private ownsEngineTransport = false;
   private engineAdapter: EngineAdapter | null = null;
   private standaloneSession: StandaloneEngineSession | null = null;
+  private managedEngineManifest: VerifiedEngineManifest | null = null;
+  private managedEngineWorkspace: string | null = null;
+  private managedVerifiedCodexChannelWake = false;
+  private managedStockEngineLease: (StockEngineLease & { readonly engineEnvironmentId: string }) | null = null;
+  private managedStockEngineGeneration = 0;
+  private managedEngineTransport: LoopbackWsEffectRpcTransport | null = null;
+  private managedLeaseRefreshPromise: Promise<(StockEngineLease & { readonly engineEnvironmentId: string }) | null> | null = null;
+  private managedOwnerEngineBoot: {
+    readonly port: number;
+    readonly readinessSecret: string;
+    readonly bootstrapSecret: string;
+  } | null = null;
+  private standaloneEnvironmentId: string | null = null;
+  private localOwnerAuthToken: string | null = null;
+  private lockHeld = false;
+  private lockPath: string | null = null;
+  private attachFilePath: string | null = null;
   private broker: HostBroker | null = null;
   private ipcServer: BrokerIpcServer | null = null;
   private relayVerifyJwks: RelayVerifyJwks | null = null;
@@ -1234,10 +1315,29 @@ export class HostBrokerSupervisor {
     this.hardened = options.hardened === true;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.fetcher = options.fetcher ?? fetch;
+    this.effectiveCloudOrigin = canonicalAttachCloudOrigin(options.apiUrl);
 
-    const parsedEngine = assertLoopbackEngineEndpoint(options.engineUrl);
-    this.engineUrl = parsedEngine.toString();
-    this.enginePort = Number(parsedEngine.port);
+    if (this.hardened && (options.engineDir || options.enableLocalOwnerAttach)) {
+      throw new HostBrokerError(
+        "hardened_local_owner_attach_forbidden",
+        "Hardened Host Broker forbids --engine-dir and --owner-attach local owner attachment.",
+        400,
+      );
+    }
+    if (options.engineUrl) {
+      const parsedEngine = assertLoopbackEngineEndpoint(options.engineUrl);
+      this.engineUrl = parsedEngine.toString();
+      this.enginePort = Number(parsedEngine.port);
+    } else if (options.engineDir) {
+      this.engineUrl = "http://127.0.0.1:0";
+      this.enginePort = 0;
+    } else {
+      throw new HostBrokerError(
+        "engine_url_required",
+        "Host Broker requires --engine-url <http://127.0.0.1:port> or --engine-dir <path>.",
+        400,
+      );
+    }
     this.engineHome = assertIsolatedEngineHome(options.engineHome ?? this.paths.engineHomeDir);
 
     const actualUid = defaultGetProcessUid();
@@ -1346,12 +1446,308 @@ export class HostBrokerSupervisor {
     return this.broker;
   }
 
+  getOwnerAuthToken(): string | null {
+    return this.localOwnerAuthToken;
+  }
+
+  getManagedStockEngineLease(): (StockEngineLease & { readonly engineEnvironmentId: string }) | null {
+    const child = this.engineChild;
+    const lease = this.managedStockEngineLease;
+    if (
+      !child ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      !lease ||
+      lease.expiresAt <= this.nowMs() ||
+      stockEngineLeaseSignal(lease).aborted
+    ) {
+      return null;
+    }
+    return lease;
+  }
+
+  private acquireExternalDaemonLock(engineSha256: string | null): void {
+    const lockPath = join(this.paths.stateDir, SUPERVISOR_LOCK_FILENAME);
+    this.lockPath = lockPath;
+    const currentBootId = readCurrentHostBootId();
+    const selfIdentity = readHostProcessIdentity(process.pid);
+    const writeLock = (): boolean => {
+      const payload = {
+        version: 1,
+        kind: "external_daemon",
+        pid: process.pid,
+        instanceId: this.lockInstanceId,
+        startedAt: new Date(this.nowMs()).toISOString(),
+        appVersion: "external-daemon",
+        engineSha256,
+        bootId: currentBootId,
+        processStartTime: selfIdentity?.startTime ?? null,
+        commandHint: basename(process.execPath || "node"),
+      };
+      const flags =
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      let fd: number | null = null;
+      try {
+        fd = openSync(lockPath, flags, 0o600);
+        writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+        closeSync(fd);
+        fd = null;
+        if (process.platform !== "win32") chmodSync(lockPath, 0o600);
+        this.lockHeld = true;
+        return true;
+      } catch (err) {
+        if (fd !== null) {
+          try {
+            closeSync(fd);
+          } catch {
+            // ignore
+          }
+        }
+        if ((err as NodeJS.ErrnoException)?.code === "EEXIST") return false;
+        throw err;
+      }
+    };
+    if (writeLock()) return;
+
+    const existing = readPrivateOwnerJson0600<{
+      pid?: number;
+      bootId?: string | null;
+      instanceId?: string;
+    }>(lockPath);
+    const existingPid = typeof existing?.pid === "number" ? existing.pid : -1;
+    const alive =
+      existingPid > 1 &&
+      existingPid !== process.pid &&
+      defaultIsHostPidAlive(existingPid) &&
+      (!existing?.bootId || !currentBootId || existing.bootId === currentBootId);
+    if (alive) {
+      throw new HostBrokerError(
+        "host_lock_held",
+        `Another CommonSwarm host supervisor is already running in ${this.paths.stateDir} (pid ${existingPid}).`,
+        409,
+      );
+    }
+    removePrivateOwnerFileIfMatches(lockPath);
+    if (!writeLock()) {
+      throw new HostBrokerError(
+        "host_lock_held",
+        `Could not acquire host supervisor lock in ${this.paths.stateDir}.`,
+        409,
+      );
+    }
+  }
+
+  private releaseExternalDaemonLock(): void {
+    if (this.lockHeld && this.lockPath) {
+      removePrivateOwnerFileIfMatches(this.lockPath, (current) => {
+        const rec = current as { instanceId?: unknown } | null;
+        return !rec || rec.instanceId === this.lockInstanceId;
+      });
+    }
+    this.lockHeld = false;
+  }
+
+  private async resolveLocalOwnerEngineAttach(): Promise<LocalOwnerEngineAttachPayload | null> {
+    if (
+      this.hardened ||
+      !this.options.enableLocalOwnerAttach ||
+      !this.localOwnerAuthToken ||
+      !this.effectiveCloudOrigin
+    ) {
+      return null;
+    }
+    const liveEnrollment = readHostEnrollmentFile(this.paths);
+    const liveEnrollmentOrigin = canonicalAttachCloudOrigin(liveEnrollment?.cloud_url);
+    if (!liveEnrollmentOrigin || liveEnrollmentOrigin !== this.effectiveCloudOrigin) {
+      return null;
+    }
+    const managedLease = this.getManagedStockEngineLease();
+    if (managedLease) {
+      return {
+        cloudOrigin: this.effectiveCloudOrigin,
+        lease: {
+          port: managedLease.port,
+          readinessSecret: managedLease.readinessSecret,
+          token: managedLease.token,
+          expiresAt: managedLease.expiresAt,
+          generation: managedLease.generation,
+          engineEnvironmentId: managedLease.engineEnvironmentId,
+        },
+        ownerEngineBoot: this.managedOwnerEngineBoot
+          ? { ...this.managedOwnerEngineBoot }
+          : null,
+        wakeStateDir: this.options.wakeStateDir ?? null,
+      };
+    }
+    if (this.managedOwnerEngineBoot && this.engineChild && this.engineChild.exitCode === null && this.engineChild.signalCode === null) {
+      // Refresh an expired managed lease while the bundled engine child is still healthy,
+      // rotating the broker's own WS transport in lockstep so both share the single live bearer.
+      const refreshed = await this.refreshManagedBundledEngineLease();
+      if (refreshed) {
+        return {
+          cloudOrigin: this.effectiveCloudOrigin,
+          lease: {
+            port: refreshed.port,
+            readinessSecret: refreshed.readinessSecret,
+            token: refreshed.token,
+            expiresAt: refreshed.expiresAt,
+            generation: refreshed.generation,
+            engineEnvironmentId: refreshed.engineEnvironmentId,
+          },
+          ownerEngineBoot: { ...this.managedOwnerEngineBoot },
+          wakeStateDir: this.options.wakeStateDir ?? null,
+        };
+      }
+    }
+    const standaloneLease = this.standaloneSession?.getLease();
+    if (standaloneLease && this.options.engineTokenFile) {
+      let envId = this.standaloneEnvironmentId;
+      if (!envId) {
+        const resp = await requestStockEngine(
+          standaloneLease,
+          "/.well-known/t3/environment",
+          "GET",
+          AbortSignal.timeout(3_000),
+          async () => {},
+        ).catch(() => null);
+        const envBody = resp && resp.status === 200
+          ? await readBoundedResponseText(resp, 32 * 1024).then((b) => stockRecord(JSON.parse(b))).catch(() => null)
+          : null;
+        if (envBody?.orchestrationProtocolVersion === 2 && isStockEngineEnvironmentId(envBody.environmentId)) {
+          envId = envBody.environmentId;
+          this.standaloneEnvironmentId = envId;
+        }
+      }
+      if (envId) {
+        const secrets = parseEngineBootstrapSecrets(readPrivateEngineTokenFile(this.options.engineTokenFile));
+        return {
+          cloudOrigin: this.effectiveCloudOrigin,
+          lease: {
+            port: standaloneLease.port,
+            readinessSecret: standaloneLease.readinessSecret,
+            token: standaloneLease.token,
+            expiresAt: standaloneLease.expiresAt,
+            generation: standaloneLease.generation,
+            engineEnvironmentId: envId,
+          },
+          ownerEngineBoot: secrets
+            ? {
+                port: standaloneLease.port,
+                readinessSecret: secrets.readinessSecret,
+                bootstrapSecret: secrets.bootstrapSecret,
+              }
+            : null,
+          wakeStateDir: this.options.wakeStateDir ?? null,
+        };
+      }
+    }
+    return null;
+  }
+
+  private async refreshManagedBundledEngineLease(): Promise<(StockEngineLease & { readonly engineEnvironmentId: string }) | null> {
+    const existing = this.getManagedStockEngineLease();
+    if (existing) return existing;
+    if (this.managedLeaseRefreshPromise) {
+      return await this.managedLeaseRefreshPromise;
+    }
+    const boot = this.managedOwnerEngineBoot;
+    const child = this.engineChild;
+    if (!boot || !child || child.exitCode !== null || child.signalCode !== null) {
+      return null;
+    }
+    const scopes = brokerEngineScopes(readRequiredHostPolicyFile(this.paths));
+    const run = (async () => {
+      const lease = await this.exchangeManagedBundledEngineLease(
+        boot.port,
+        boot.readinessSecret,
+        boot.bootstrapSecret,
+        scopes,
+      );
+      if (!lease) return null;
+      const prevTransport = this.managedEngineTransport;
+      const nextTransport = new LoopbackWsEffectRpcTransport({
+        endpointUrl: this.engineUrl,
+        sessionToken: lease.token,
+        grantedScopes: scopes,
+        authenticatedLease: lease,
+      });
+      this.managedEngineTransport = nextTransport;
+      if (prevTransport) {
+        void prevTransport.close().catch(() => undefined);
+      }
+      this.broker?.refreshStockBindingAuthority();
+      return lease;
+    })().finally(() => {
+      if (this.managedLeaseRefreshPromise === run) {
+        this.managedLeaseRefreshPromise = null;
+      }
+    });
+    this.managedLeaseRefreshPromise = run;
+    return await run;
+  }
+
+  private async exchangeManagedBundledEngineLease(
+    port: number,
+    readinessSecret: string,
+    bootstrapSecret: string,
+    scopes: readonly EngineScope[],
+  ): Promise<(StockEngineLease & { readonly engineEnvironmentId: string }) | null> {
+    const child = this.engineChild;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return null;
+    const issued = this.nowMs();
+    const exchanged = await verifyReadinessAndExchangeOnSingleConnection({
+      port,
+      readinessSecret,
+      bootstrapSecret,
+      requiredScopes: scopes,
+      nowMs: issued,
+      timeoutMs: this.options.engineStartupTimeoutMs ?? 20_000,
+      isChildAlive: () => this.engineChild === child && child.exitCode === null && child.signalCode === null,
+    });
+    const baseLease = {
+      port,
+      readinessSecret,
+      token: exchanged.accessToken,
+      expiresAt: issued + exchanged.expiresInSec * 1_000,
+      generation: ++this.managedStockEngineGeneration,
+    };
+    const response = await requestStockEngine(
+      baseLease,
+      "/.well-known/t3/environment",
+      "GET",
+      AbortSignal.timeout(this.options.engineStartupTimeoutMs ?? 20_000),
+      async () => {
+        if (this.engineChild !== child || child.exitCode !== null || child.signalCode !== null) {
+          throw new Error("Managed bundled engine exited before environment discovery.");
+        }
+      },
+    );
+    const environment = await readBoundedResponseText(response, 32 * 1024)
+      .then((body) => stockRecord(JSON.parse(body)))
+      .catch(() => null);
+    const engineEnvironmentId = environment?.environmentId;
+    if (
+      response.status !== 200 ||
+      environment?.orchestrationProtocolVersion !== 2 ||
+      !isStockEngineEnvironmentId(engineEnvironmentId) ||
+      this.engineChild !== child ||
+      child.exitCode !== null ||
+      child.signalCode !== null
+    ) {
+      throw new HostBrokerError("engine_identity_unavailable", "Managed engine environment identity is unavailable.", 503);
+    }
+    const frozenLease = Object.freeze({ ...baseLease, engineEnvironmentId });
+    this.managedStockEngineLease = frozenLease;
+    return frozenLease;
+  }
+
   async start(): Promise<PersistedHostRuntimeStatus> {
     if (this.state === "running") {
       return this.getStatus();
     }
     this.state = "starting";
     this.startedAt = new Date(this.nowMs()).toISOString();
+    this.pinnedEngineHomeIdentity = null;
 
     const identity = readHostIdentityFile(this.paths);
     if (!identity) {
@@ -1369,6 +1765,16 @@ export class HostBrokerSupervisor {
     this.ownerUserId = ownerUserId.toLowerCase();
     this.deviceId = identity.deviceId;
     this.deviceGeneration = identity.deviceGeneration;
+    if (this.options.enableLocalOwnerAttach) {
+      const enrollmentOrigin = canonicalAttachCloudOrigin(enrollment?.cloud_url);
+      if (!this.effectiveCloudOrigin || !enrollmentOrigin || this.effectiveCloudOrigin !== enrollmentOrigin) {
+        throw new HostBrokerError(
+          "cloud_origin_mismatch",
+          `External host API origin (${this.effectiveCloudOrigin ?? "invalid"}) must match host enrollment cloud_url origin (${enrollmentOrigin ?? "invalid"}).`,
+          400,
+        );
+      }
+    }
     const scopes = brokerEngineScopes(readRequiredHostPolicyFile(this.paths));
 
     try {
@@ -1408,10 +1814,119 @@ export class HostBrokerSupervisor {
           fetcher: this.fetcher,
         });
 
-      // 2. Launch (if --engine-bin specified) or attach to pinned loopback Engine over WS Effect RPC.
+      // 2. Launch (if --engine-dir or --engine-bin specified) or attach to pinned loopback Engine over WS Effect RPC.
+      if (this.options.enableLocalOwnerAttach) {
+        this.acquireExternalDaemonLock(null);
+        this.localOwnerAuthToken = this.options.ownerAuthToken ?? randomBytes(32).toString("hex");
+      } else {
+        this.localOwnerAuthToken = this.options.ownerAuthToken ?? null;
+      }
+
       if (this.options.engineTransport) {
+        this.pinExistingEngineHomeIdentity();
         this.engineTransport = this.options.engineTransport;
         this.ownsEngineTransport = false;
+      } else if (this.options.engineDir) {
+        const verifyDir = this.options.verifyEngineDirFn ?? verifyBundledEngineDirectory;
+        const manifest = verifyDir({
+          engineDir: this.options.engineDir,
+          allowMissingSourceMaps: true,
+        });
+        this.managedEngineManifest = manifest;
+        this.managedVerifiedCodexChannelWake =
+          manifest.pinnedCommit === CODEX_CHANNEL_WAKE_ENGINE &&
+          manifest.providerOverlaySha256 === CODEX_CHANNEL_WAKE_OVERLAY;
+        const port =
+          this.enginePort > 0
+            ? this.enginePort
+            : await (this.options.allocatePortFn ?? allocateLoopbackPort)();
+        this.enginePort = port;
+        this.engineUrl = `http://127.0.0.1:${port}`;
+        const readinessSecret = randomBytes(32).toString("hex");
+        const bootstrapSecret = randomBytes(32).toString("hex");
+        const workspaceDir = join(this.paths.stateDir, "Workspace");
+        mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
+        const wsStat = lstatSync(workspaceDir);
+        if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+          throw new HostBrokerError("invalid_workspace_dir", `Workspace dir must not be a symlink: ${workspaceDir}`, 403);
+        }
+        if (process.platform !== "win32") chmodSync(workspaceDir, 0o700);
+        const canonicalWorkspaceDir = realpathSync(workspaceDir);
+        this.managedEngineWorkspace = canonicalWorkspaceDir;
+        const policy = readRequiredHostPolicyFile(this.paths);
+        const providerUpdatePolicy = resolveEffectiveProviderUpdateChecks(policy, this.resolveHostProfile());
+        const defaultWorktreesDirectory = join(
+          policy.allowed_workspace_roots[0] ?? canonicalWorkspaceDir,
+          ".commonswarm-worktrees",
+        );
+        const pinnedEngineHome = this.prepareAndPinEngineHomeIdentity({
+          defaultWorktreesDirectory,
+          enableProviderUpdateChecks: providerUpdatePolicy.enableProviderUpdateChecks,
+          locked: providerUpdatePolicy.locked,
+        });
+        const spawnBundled = this.options.spawnBundledEngineFn ?? spawnBundledEngine;
+        const { child } = spawnBundled({
+          nodeExecPath: process.execPath,
+          engineEntryPath: manifest.entryPath,
+          engineHome: pinnedEngineHome.engine_home,
+          defaultWorktreesDirectory,
+          workspaceDir: canonicalWorkspaceDir,
+          port,
+          readinessSecret,
+          bootstrapSecret,
+          enableProviderUpdateChecks: providerUpdatePolicy.enableProviderUpdateChecks,
+          lockProviderUpdateChecks: providerUpdatePolicy.locked,
+          nowMs: this.nowMs(),
+          parentEnv: process.env,
+          userHome: homedir(),
+          runAsNode: false,
+        });
+        this.engineChild = child;
+        child.once("exit", (code, signal) => {
+          if (this.engineChild === child) {
+            this.engineReady = false;
+            this.engineLastError = `Managed bundled engine exited (${signal ?? code ?? "unknown"})`;
+            if (this.managedStockEngineLease) {
+              invalidateStockEngineLease(this.managedStockEngineLease);
+              this.managedStockEngineLease = null;
+            }
+            this.managedOwnerEngineBoot = null;
+            this.persistStatus();
+          }
+        });
+        const lease = await this.exchangeManagedBundledEngineLease(port, readinessSecret, bootstrapSecret, scopes);
+        if (!lease) {
+          throw new HostBrokerError("engine_startup_failed", "Managed bundled engine lease exchange failed.", 503);
+        }
+        this.managedOwnerEngineBoot = Object.freeze({ port, readinessSecret, bootstrapSecret });
+        const initialTransport = new LoopbackWsEffectRpcTransport({
+          endpointUrl: this.engineUrl,
+          sessionToken: lease.token,
+          grantedScopes: scopes,
+          authenticatedLease: lease,
+        });
+        this.managedEngineTransport = initialTransport;
+        const getActiveTransport = async (): Promise<LoopbackWsEffectRpcTransport> => {
+          if (!this.getManagedStockEngineLease()) {
+            await this.refreshManagedBundledEngineLease();
+          }
+          if (!this.managedEngineTransport) {
+            throw new HostBrokerError("engine_unavailable", "Managed engine transport is unavailable.", 503);
+          }
+          return this.managedEngineTransport;
+        };
+        this.engineTransport = {
+          call: async <TResult>(method: string, params: Record<string, unknown>, beforeDispatch?: () => void) =>
+            (await getActiveTransport()).call<TResult>(method, params, beforeDispatch),
+          subscribe: async (method, params, handlers) =>
+            (await getActiveTransport()).subscribe(method, params, handlers),
+          close: async () => {
+            const current = this.managedEngineTransport;
+            this.managedEngineTransport = null;
+            if (current) await current.close();
+          },
+        };
+        this.ownsEngineTransport = true;
       } else {
         const token = this.options.engineToken ??
           (this.options.engineTokenFile ? readPrivateEngineTokenFile(this.options.engineTokenFile) : null);
@@ -1422,6 +1937,9 @@ export class HostBrokerSupervisor {
         }
         const bootstrap = this.options.engineTokenFile && !this.options.engineToken
           ? parseEngineBootstrapSecrets(token) : null;
+        if (!this.options.engineBin) {
+          this.pinExistingEngineHomeIdentity();
+        }
         if (bootstrap) {
           this.standaloneSession = new StandaloneEngineSession({
             port: this.enginePort, scopes, now: this.nowMs,
@@ -1455,7 +1973,9 @@ export class HostBrokerSupervisor {
         grantedScopes: scopes,
       });
 
-      if (this.options.engineBin) {
+      if (this.options.engineDir) {
+        await this.probeEngineReadiness(this.options.engineStartupTimeoutMs ?? 15_000);
+      } else if (this.options.engineBin) {
         if (!this.standaloneSession) this.spawnPinnedEngine(this.options.engineBin, this.options.engineArgs ?? []);
         const ready = await this.probeEngineReadiness(this.options.engineStartupTimeoutMs ?? 15_000);
         if (!ready) {
@@ -1471,6 +1991,29 @@ export class HostBrokerSupervisor {
 
       // 3. Start HostBroker + kernel-peer-authenticated UDS BrokerIpcServer (ZERO RelayBridge).
       await this.startBrokerAndIpc();
+
+      if (this.options.enableLocalOwnerAttach && this.localOwnerAuthToken && !this.hardened && this.effectiveCloudOrigin) {
+        const uid = this.processUid ?? process.getuid?.();
+        if (typeof uid === "number" && uid > 0) {
+          const selfIdentity = readHostProcessIdentity(process.pid);
+          this.attachFilePath = writeLocalOwnerAttachFile(this.paths.stateDir, {
+            version: 1,
+            mode: "external_daemon",
+            pid: process.pid,
+            uid,
+            bootId: readCurrentHostBootId(),
+            processStartTime: selfIdentity?.startTime ?? null,
+            commandHint: basename(process.execPath || "node"),
+            cloudOrigin: this.effectiveCloudOrigin,
+            deviceId: this.deviceId,
+            deviceGeneration: this.deviceGeneration,
+            ownerUserId: this.ownerUserId,
+            ownerSocketPath: this.ownerSocketPath,
+            ownerAuthToken: this.localOwnerAuthToken,
+            wakeStateDir: this.options.wakeStateDir ?? null,
+          });
+        }
+      }
 
       this.state = "running";
       this.persistStatus();
@@ -1490,15 +2033,52 @@ export class HostBrokerSupervisor {
     }
   }
 
+  private resolveHostProfile(): HostProfile | undefined {
+    // A hardened install is hardened whatever else was passed. An embedded host is known by its
+    // embedded workspace. Only then does a caller-named profile count; otherwise there is none.
+    return this.hardened
+      ? "hardened"
+      : this.options.embeddedWorkspace
+        ? "embedded"
+        : this.options.hostProfile === "standard"
+          ? "standard"
+          : undefined;
+  }
+
   private spawnPinnedEngine(engineBin: string, extraArgs: readonly string[], bootstrap?: EngineBootstrapSecrets): void {
     const parsed = assertLoopbackEngineEndpoint(this.engineUrl);
-    const scrubbedEnv = buildScrubbedEngineEnv(process.env, { engineHome: this.engineHome });
+    let policy: HostPolicy | null = null;
+    try {
+      policy = readRequiredHostPolicyFile(this.paths);
+    } catch {
+      policy = null;
+    }
+    const providerUpdatePolicy = resolveEffectiveProviderUpdateChecks(policy, this.resolveHostProfile());
+    const verifiedEngineHome = this.pinnedEngineHomeIdentity
+      ? this.resolveCanonicalEngineHomeIdentity()
+      : this.prepareAndPinEngineHomeIdentity({
+        enableProviderUpdateChecks: providerUpdatePolicy.enableProviderUpdateChecks,
+        locked: providerUpdatePolicy.locked,
+      });
+    if (!verifiedEngineHome) {
+      throw new HostBrokerError(
+        "invalid_engine_home",
+        `Pinned engine home identity changed or became unavailable before launch: ${this.engineHome}`,
+        403,
+      );
+    }
+    const scrubbedEnv = buildScrubbedEngineEnv(process.env, {
+      engineHome: verifiedEngineHome.engine_home,
+      lockProviderUpdateChecks: providerUpdatePolicy.locked,
+    });
     const args = extraArgs.length > 0
       ? [...extraArgs]
-      : ["--base-dir", this.engineHome, "--host", "127.0.0.1", "--port", parsed.port];
+      : ["--base-dir", verifiedEngineHome.engine_home, "--host", "127.0.0.1", "--port", parsed.port];
     const spec = bootstrap && buildBundledEngineSpawnSpec({
       ...bootstrap, nodeExecPath: process.execPath, engineEntryPath: engineBin,
-      engineHome: this.engineHome, port: this.enginePort, runAsNode: false,
+      engineHome: verifiedEngineHome.engine_home, port: this.enginePort, runAsNode: false,
+      enableProviderUpdateChecks: providerUpdatePolicy.enableProviderUpdateChecks,
+      lockProviderUpdateChecks: providerUpdatePolicy.locked,
     });
     const engineArgs = spec && extraArgs.length === 0 ? spec.args.slice(1)
       : spec ? [...args, "--mode", "desktop", "--no-browser", "--bootstrap-fd", "3"]
@@ -1585,25 +2165,21 @@ export class HostBrokerSupervisor {
       throw new Error("Engine adapter and Relay JWKS must be initialized before starting HostBroker.");
     }
 
-    // A hardened install is hardened whatever else was passed. An embedded host is known by its
-    // embedded workspace. Only then does a caller-named profile count; otherwise there is none.
-    const hostProfile: HostProfile | undefined = this.hardened
-      ? "hardened"
-      : this.options.embeddedWorkspace
-        ? "embedded"
-        : this.options.hostProfile === "standard"
-          ? "standard"
-          : undefined;
+    const hostProfile = this.resolveHostProfile();
+    const effectiveStockLeaseGetter =
+      this.options.getStockEngineLease ??
+      (this.managedStockEngineLease ? () => this.getManagedStockEngineLease() : undefined) ??
+      this.standaloneSession?.getLease;
     const broker = new HostBroker({
-      verifiedCodexChannelWake: this.options.verifiedCodexChannelWake,
-      embeddedWorkspace: this.options.embeddedWorkspace,
+      verifiedCodexChannelWake: this.options.verifiedCodexChannelWake === true || this.managedVerifiedCodexChannelWake,
+      embeddedWorkspace: this.options.embeddedWorkspace ?? this.managedEngineWorkspace ?? undefined,
       stateDir: this.paths.stateDir,
       ownerUserId: this.ownerUserId,
       engineAdapter: this.engineAdapter,
-      getStockEngineLease: this.options.getStockEngineLease ?? this.standaloneSession?.getLease,
+      getStockEngineLease: effectiveStockLeaseGetter,
       // Keep owner-lane events flowing to co-connected Mobile signed-command clients while a
       // hybrid v2 stock tunnel is active; stock tunnel frames themselves traverse v2 only.
-      suppressPlaintextOwnerEventsWhenV2Active: this.options.getStockEngineLease || this.standaloneSession ? false : undefined,
+      suppressPlaintextOwnerEventsWhenV2Active: effectiveStockLeaseGetter ? false : undefined,
       relayTicketVerifyJwks: this.relayVerifyJwks,
       ...(this.options.jwksFile
         ? {
@@ -1616,8 +2192,19 @@ export class HostBrokerSupervisor {
         ? { requestProducerTicketRefresh: this.options.requestProducerTicketRefresh }
         : {}),
       ...(hostProfile !== undefined ? { hostProfile } : {}),
+      ...(!this.hardened && hostProfile === "standard" && (this.options.hostUpdate || this.options.onHostUpdateRestart)
+        ? {
+            hostUpdate: {
+              ...this.options.hostUpdate,
+              ...(this.options.onHostUpdateRestart && !this.options.hostUpdate?.requestRestart
+                ? { requestRestart: this.options.onHostUpdateRestart }
+                : {}),
+            },
+          }
+        : {}),
     });
 
+    const effectiveOwnerAuthToken = this.localOwnerAuthToken ?? this.options.ownerAuthToken;
     const ipcServer = new BrokerIpcServer({
       broker,
       bridgeSocketPath: this.bridgeSocketPath,
@@ -1625,8 +2212,12 @@ export class HostBrokerSupervisor {
       hardened: this.hardened,
       expectedOwnerUid: this.expectedOwnerUid,
       expectedBridgeUid: this.expectedBridgeUid,
-      ...(this.options.ownerAuthToken ? { ownerAuthToken: this.options.ownerAuthToken } : {}),
+      ...(effectiveOwnerAuthToken ? { ownerAuthToken: effectiveOwnerAuthToken } : {}),
       ...(this.options.bridgeAuthToken ? { bridgeAuthToken: this.options.bridgeAuthToken } : {}),
+      ...(this.effectiveCloudOrigin ? { cloudOrigin: this.effectiveCloudOrigin } : {}),
+      ...(!this.hardened && this.options.enableLocalOwnerAttach
+        ? { getLocalOwnerEngineAttach: () => this.resolveLocalOwnerEngineAttach() }
+        : {}),
       peerUidVerifier: this.options.peerUidVerifier ?? defaultPeerUidVerifier,
       socketMode: this.hardened ? 0o660 : 0o600,
     });
@@ -1667,8 +2258,91 @@ export class HostBrokerSupervisor {
     };
   }
 
+  private readCanonicalEngineHomeIdentity(): {
+    readonly engine_home: string;
+    readonly engine_home_dev: number;
+    readonly engine_home_ino: number;
+  } | null {
+    try {
+      const st = lstatSync(this.engineHome);
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      const canonical = realpathSync(this.engineHome);
+      const canonicalStat = lstatSync(canonical);
+      if (canonicalStat.isSymbolicLink() || !canonicalStat.isDirectory()) return null;
+      if (canonicalStat.dev !== st.dev || canonicalStat.ino !== st.ino) return null;
+      return {
+        engine_home: canonical,
+        engine_home_dev: canonicalStat.dev,
+        engine_home_ino: canonicalStat.ino,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private prepareAndPinEngineHomeIdentity(options: {
+    readonly defaultWorktreesDirectory?: string;
+    readonly enableProviderUpdateChecks: boolean;
+    readonly locked: boolean;
+  }): {
+    readonly engine_home: string;
+    readonly engine_home_dev: number;
+    readonly engine_home_ino: number;
+  } {
+    const effectiveLocked =
+      options.locked ||
+      process.env[ENGINE_HARDENED_HEADLESS_ENV] === "1" ||
+      process.env[ENGINE_LOCK_PROVIDER_UPDATE_CHECKS_ENV] === "1";
+    const effectiveEnable = effectiveLocked ? false : options.enableProviderUpdateChecks;
+    prepareIsolatedEngineHome(this.engineHome, homedir(), options.defaultWorktreesDirectory, {
+      enableProviderUpdateChecks: effectiveEnable,
+    });
+    const captured = this.readCanonicalEngineHomeIdentity();
+    if (!captured) {
+      throw new HostBrokerError(
+        "invalid_engine_home",
+        `Engine home must be a non-symlink directory: ${this.engineHome}`,
+        403,
+      );
+    }
+    this.pinnedEngineHomeIdentity = captured;
+    return captured;
+  }
+
+  private pinExistingEngineHomeIdentity(): void {
+    this.pinnedEngineHomeIdentity = this.readCanonicalEngineHomeIdentity();
+  }
+
+  private resolveCanonicalEngineHomeIdentity(): {
+    readonly engine_home: string;
+    readonly engine_home_dev: number;
+    readonly engine_home_ino: number;
+  } | null {
+    const pinned = this.pinnedEngineHomeIdentity;
+    if (!pinned) return null;
+    try {
+      const st = lstatSync(pinned.engine_home);
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      const canonical = realpathSync(pinned.engine_home);
+      const canonicalStat = lstatSync(canonical);
+      if (
+        canonical !== pinned.engine_home ||
+        canonicalStat.isSymbolicLink() ||
+        !canonicalStat.isDirectory() ||
+        canonicalStat.dev !== pinned.engine_home_dev ||
+        canonicalStat.ino !== pinned.engine_home_ino
+      ) {
+        return null;
+      }
+      return pinned;
+    } catch {
+      return null;
+    }
+  }
+
   getStatus(): PersistedHostRuntimeStatus {
     const activeBindingIds = this.broker?.getActiveAuthorizedBindingIds() ?? [];
+    const engineHomeIdentity = this.resolveCanonicalEngineHomeIdentity();
     return {
       version: 1,
       pid: process.pid,
@@ -1685,6 +2359,7 @@ export class HostBrokerSupervisor {
         ready: this.engineReady,
         endpoint: this.engineUrl,
         managed: this.engineChild !== null,
+        ...(engineHomeIdentity ?? {}),
         last_error: this.engineLastError,
       },
       broker: {
@@ -1725,6 +2400,21 @@ export class HostBrokerSupervisor {
       this.statusTimer = null;
     }
     this.brokerReady = false;
+    if (this.attachFilePath) {
+      const myToken = this.localOwnerAuthToken;
+      removePrivateOwnerFileIfMatches(this.attachFilePath, (current) => {
+        const rec = current as { pid?: unknown; ownerAuthToken?: unknown } | null;
+        return !rec || (rec.pid === process.pid && (!myToken || rec.ownerAuthToken === myToken));
+      });
+      this.attachFilePath = null;
+    }
+    if (this.managedStockEngineLease) {
+      invalidateStockEngineLease(this.managedStockEngineLease);
+      this.managedStockEngineLease = null;
+    }
+    this.managedOwnerEngineBoot = null;
+    this.managedLeaseRefreshPromise = null;
+    this.localOwnerAuthToken = null;
     if (this.ipcServer) {
       await this.ipcServer.close().catch(() => undefined);
       this.ipcServer = null;
@@ -1755,6 +2445,7 @@ export class HostBrokerSupervisor {
         ]);
       }
     }
+    this.releaseExternalDaemonLock();
     this.engineReady = false;
     this.state = "stopped";
     if (this.deviceId) {
@@ -2140,7 +2831,8 @@ export interface HostRuntimeSupervisorOptions {
   readonly apiUrl: string;
   readonly anonKey?: string;
   readonly relayUrl: string;
-  readonly engineUrl: string;
+  readonly engineUrl?: string;
+  readonly engineDir?: string;
   readonly engineToken?: string;
   readonly engineTokenFile?: string;
   readonly engineBin?: string;
@@ -2150,11 +2842,17 @@ export interface HostRuntimeSupervisorOptions {
   readonly ownerUserId?: string;
   readonly relayTicketVerifyJwks?: RelayVerifyJwks;
   readonly jwksFile?: string;
+  readonly hostUpdate?: HostBrokerUpdateRuntime;
+  readonly onHostUpdateRestart?: (detail: HostUpdateRestartDetail) => void | Promise<void>;
   readonly requestProducerTicketRefresh?: () => Promise<void>;
   readonly fetcher?: typeof fetch;
   readonly webSocketFactory?: RelayWebSocketFactory;
   readonly allowInsecureLocalhostWsForTests?: boolean;
   readonly hardened?: boolean;
+  readonly enableLocalOwnerAttach?: boolean;
+  readonly verifyEngineDirFn?: typeof verifyBundledEngineDirectory;
+  readonly allocatePortFn?: () => Promise<number>;
+  readonly spawnBundledEngineFn?: typeof spawnBundledEngine;
   readonly expectedOwnerUid?: number;
   readonly expectedBridgeUid?: number;
   readonly peerUidVerifier?: PeerUidVerifier;
@@ -2196,8 +2894,34 @@ export class HostRuntimeSupervisor {
     }
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.statusRefreshMs = options.statusRefreshMs ?? 5_000;
+    const resolvedPaths = ensureHostStateDir(options.stateDir);
+    let managedWakeStateDir = options.wakeStateDir;
+    let managedWakeSeatsFile = options.wakeSeatsFile;
+    let manageEmbeddedWakeSeats = false;
+    if (options.enableLocalOwnerAttach && !managedWakeStateDir && !managedWakeSeatsFile) {
+      const identity = readHostIdentityFile(resolvedPaths);
+      const enrollment = readHostEnrollmentFile(resolvedPaths);
+      if (identity && enrollment) {
+        const scope = createHash("sha256")
+          .update(JSON.stringify([enrollment.owner_user_id, identity.deviceId, identity.deviceGeneration]))
+          .digest("hex");
+        const bridgeRoot = ensurePrivateBridgeDir(resolvedPaths.stateDir + ".bridge");
+        managedWakeStateDir = ensurePrivateBridgeDir(join(bridgeRoot, scope));
+        managedWakeSeatsFile = join(managedWakeStateDir, "wake-seats.json");
+        try {
+          lstatSync(managedWakeSeatsFile);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            writePrivateBridgeJsonSync(managedWakeSeatsFile, { version: 1, seats: [] });
+          }
+        }
+        manageEmbeddedWakeSeats = true;
+      }
+    }
     this.brokerSupervisor = new HostBrokerSupervisor({
       ...options,
+      stateDir: resolvedPaths.stateDir,
+      ...(managedWakeStateDir ? { wakeStateDir: managedWakeStateDir } : {}),
       hardened: false,
       // The one entry point that runs broker and bridge in a single unhardened process.
       hostProfile: "standard",
@@ -2217,9 +2941,15 @@ export class HostRuntimeSupervisor {
       reauthIntervalMs: options.reauthIntervalMs,
       reconnectBaseMs: options.reconnectBaseMs,
       reconnectMaxMs: options.reconnectMaxMs,
-      ...(options.wakeSeatsFile ? { wakeSeatsFile: options.wakeSeatsFile } : {}),
+      ...(managedWakeSeatsFile ? { wakeSeatsFile: managedWakeSeatsFile } : {}),
       ...(options.wakeSeats ? { wakeSeats: options.wakeSeats } : {}),
-      ...(options.wakeStateDir ? { wakeStateDir: options.wakeStateDir } : {}),
+      ...(managedWakeStateDir ? { wakeStateDir: managedWakeStateDir } : {}),
+      ...(manageEmbeddedWakeSeats
+        ? {
+            bridgeStatusPath: join(managedWakeStateDir!, "bridge_status.json"),
+            manageEmbeddedWakeSeats: true,
+          }
+        : {}),
       statusRefreshMs: 0,
       nowMs: this.nowMs,
     });
@@ -2231,6 +2961,14 @@ export class HostRuntimeSupervisor {
 
   getRelayBridge(): RelayBridge | null {
     return this.bridgeRunner.getRelayBridge();
+  }
+
+  getOwnerAuthToken(): string | null {
+    return this.brokerSupervisor.getOwnerAuthToken();
+  }
+
+  async reloadWakeSeats(): Promise<void> {
+    await this.bridgeRunner.reloadWakeSeats();
   }
 
   async probeEngineReadiness(waitBudgetMs = 0): Promise<boolean> {
@@ -2994,7 +3732,10 @@ export class HardenedHostLauncher {
 
 /* ---------------- Foreground Runners for CLI ---------------- */
 
-async function waitForShutdownSignal(onShutdown: () => Promise<void>): Promise<void> {
+async function waitForShutdownSignal(
+  onShutdown: () => Promise<void>,
+  registerExternalTrigger?: (trigger: () => void) => void,
+): Promise<void> {
   await new Promise<void>((resolveDone) => {
     let shuttingDown = false;
     const shutdown = () => {
@@ -3004,6 +3745,7 @@ async function waitForShutdownSignal(onShutdown: () => Promise<void>): Promise<v
       process.off("SIGTERM", shutdown);
       void onShutdown().finally(resolveDone);
     };
+    registerExternalTrigger?.(shutdown);
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
   });
@@ -3012,7 +3754,16 @@ async function waitForShutdownSignal(onShutdown: () => Promise<void>): Promise<v
 export async function runHostForeground(
   options: HostRuntimeSupervisorOptions & { readonly json?: boolean },
 ): Promise<void> {
-  const supervisor = new HostRuntimeSupervisor(options);
+  let triggerHostUpdateShutdown: (() => void) | null = null;
+  let hostUpdateShutdownRequested = false;
+  const supervisor = new HostRuntimeSupervisor({
+    ...options,
+    onHostUpdateRestart: async (detail) => {
+      await options.onHostUpdateRestart?.(detail);
+      hostUpdateShutdownRequested = true;
+      triggerHostUpdateShutdown?.();
+    },
+  });
   const status = await supervisor.start();
 
   if (options.json) {
@@ -3028,7 +3779,31 @@ export async function runHostForeground(
     );
   }
 
-  await waitForShutdownSignal(() => supervisor.stop());
+  const onSighup = () => {
+    void supervisor.reloadWakeSeats().catch((err) => {
+      process.stderr.write(
+        `Host wake-seat reload failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    });
+  };
+  if (process.platform !== "win32") {
+    process.on("SIGHUP", onSighup);
+  }
+  try {
+    await waitForShutdownSignal(
+      () => supervisor.stop(),
+      (trigger) => {
+        triggerHostUpdateShutdown = trigger;
+        if (hostUpdateShutdownRequested) {
+          trigger();
+        }
+      },
+    );
+  } finally {
+    if (process.platform !== "win32") {
+      process.off("SIGHUP", onSighup);
+    }
+  }
 }
 
 export async function runHostBrokerForeground(
@@ -3163,4 +3938,202 @@ export async function runHardenedLauncherForeground(
       process.off("SIGHUP", onSighup);
     }
   }
+}
+
+/**
+ * Resolve the authoritative offline host profile and effective `enableProviderUpdateChecks`
+ * value for CLI commands (`cswarm host mcp-attach`, `cswarm host add-acp-agent`).
+ *
+ * Fails closed to `false` whenever the host is hardened, locked via environment variables,
+ * or lacks a verified `policy.json`.
+ */
+export function resolveOfflineHostProviderUpdatePolicy(options: {
+  readonly stateDir?: string;
+  readonly settingsFile?: string;
+  readonly env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
+} = {}): {
+  readonly hostProfile?: HostProfile;
+  readonly enableProviderUpdateChecks: boolean;
+} {
+  const env = options.env ?? process.env;
+  if (
+    env.COMMONSWARM_HARDENED_HEADLESS === "1" ||
+    env.COMMONSWARM_LOCK_PROVIDER_UPDATE_CHECKS === "1"
+  ) {
+    return { hostProfile: "hardened", enableProviderUpdateChecks: false };
+  }
+  const paths = resolveHostStatePaths(options.stateDir);
+  const hardenedRoots = ["/var/lib/commonswarm-host", "/Library/Application Support/CommonSwarm"];
+  const canonicalizeExistingDirOrPath = (candidate: string): string => {
+    const normalized = resolve(candidate);
+    try {
+      return realpathSync(normalized);
+    } catch {
+      const parent = dirname(normalized);
+      if (parent === normalized) return normalized;
+      return join(canonicalizeExistingDirOrPath(parent), basename(normalized));
+    }
+  };
+  const canonicalizeSettingsLeaf = (candidate: string): string => {
+    const normalized = resolve(candidate);
+    return join(canonicalizeExistingDirOrPath(dirname(normalized)), basename(normalized));
+  };
+  const isUnderHardenedRoot = (candidate?: string): boolean => {
+    if (!candidate) return false;
+    const normalized = resolve(candidate);
+    const canonical = canonicalizeExistingDirOrPath(candidate);
+    return hardenedRoots.some((root) => {
+      const canonicalRoot = canonicalizeExistingDirOrPath(root);
+      return (
+        normalized === root ||
+        normalized.startsWith(`${root}/`) ||
+        canonical === canonicalRoot ||
+        canonical.startsWith(`${canonicalRoot}/`)
+      );
+    });
+  };
+  if (isUnderHardenedRoot(paths.stateDir) || isUnderHardenedRoot(options.settingsFile)) {
+    return { hostProfile: "hardened", enableProviderUpdateChecks: false };
+  }
+  if (!options.settingsFile) {
+    return { hostProfile: undefined, enableProviderUpdateChecks: false };
+  }
+  let runtimeStatus: PersistedHostRuntimeStatus | null = null;
+  try {
+    runtimeStatus = readPersistedRuntimeStatus(paths);
+  } catch {
+    runtimeStatus = null;
+  }
+  if (runtimeStatus?.hardened === true) {
+    return { hostProfile: "hardened", enableProviderUpdateChecks: false };
+  }
+  let policy: HostPolicy;
+  try {
+    policy = readRequiredHostPolicyFile(paths);
+  } catch {
+    return { hostProfile: undefined, enableProviderUpdateChecks: false };
+  }
+
+  // Require an exact, symlink-free association between `stateDir` and the target engine home's
+  // `userdata/settings.json` before permitting `enableProviderUpdateChecks: true`.
+  const verifySymlinkFreeDescendant = (
+    baseDir: string,
+    segments: readonly string[],
+  ): string | null => {
+    try {
+      const baseStat = lstatSync(baseDir);
+      if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) return null;
+    } catch {
+      return null;
+    }
+    const canonicalBase = canonicalizeExistingDirOrPath(baseDir);
+    let current = canonicalBase;
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i]!;
+      const isLeaf = i === segments.length - 1;
+      current = join(current, segment);
+      try {
+        const st = lstatSync(current);
+        if (st.isSymbolicLink()) return null;
+        if (!isLeaf && !st.isDirectory()) return null;
+        if (isLeaf && !st.isFile()) return null;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          // A not-yet-created directory or settings file under a verified symlink-free prefix is allowed.
+          continue;
+        }
+        return null;
+      }
+    }
+    return current;
+  };
+
+  const targetSettingsStat = (() => {
+    try {
+      return lstatSync(resolve(options.settingsFile));
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? null : "error";
+    }
+  })();
+  if (targetSettingsStat === "error" || (targetSettingsStat !== null && (targetSettingsStat.isSymbolicLink() || !targetSettingsStat.isFile()))) {
+    return { hostProfile: undefined, enableProviderUpdateChecks: false };
+  }
+  const canonicalTargetSettings = canonicalizeSettingsLeaf(options.settingsFile);
+  let hostProfile: HostProfile | undefined;
+
+  // 1. Desktop embedded engine home (`<stateDir>/engine-home/userdata/settings.json` with Workspace dir).
+  try {
+    const stateStat = lstatSync(paths.stateDir);
+    const wsStat = lstatSync(join(paths.stateDir, "Workspace"));
+    if (!stateStat.isSymbolicLink() && stateStat.isDirectory() && !wsStat.isSymbolicLink() && wsStat.isDirectory()) {
+      const embeddedSettings = verifySymlinkFreeDescendant(paths.stateDir, ["engine-home", "userdata", "settings.json"]);
+      if (embeddedSettings && canonicalTargetSettings === embeddedSettings) {
+        hostProfile = "embedded";
+      }
+    }
+  } catch {
+    // Not a Desktop embedded state dir.
+  }
+
+  // 2. Managed standard host default engine home (`<stateDir>/engine/userdata/settings.json`).
+  if (!hostProfile) {
+    const defaultEngineSettings = verifySymlinkFreeDescendant(paths.stateDir, ["engine", "userdata", "settings.json"]);
+    if (defaultEngineSettings && canonicalTargetSettings === defaultEngineSettings) {
+      hostProfile = "standard";
+    }
+  }
+
+  // 3. Verified custom `--engine-home` recorded in owner-private `runtime_status.json` for this host.
+  //    Requires canonical path plus verified (dev, ino) identity so ancestor symlink/directory
+  //    redirection after status publication fails closed.
+  if (
+    !hostProfile &&
+    runtimeStatus &&
+    typeof runtimeStatus.engine?.engine_home === "string" &&
+    typeof runtimeStatus.engine?.engine_home_dev === "number" &&
+    Number.isSafeInteger(runtimeStatus.engine.engine_home_dev) &&
+    runtimeStatus.engine.engine_home_dev >= 0 &&
+    typeof runtimeStatus.engine?.engine_home_ino === "number" &&
+    Number.isSafeInteger(runtimeStatus.engine.engine_home_ino) &&
+    runtimeStatus.engine.engine_home_ino >= 0
+  ) {
+    const recordedHome = runtimeStatus.engine.engine_home;
+    const recordedDev = runtimeStatus.engine.engine_home_dev;
+    const recordedIno = runtimeStatus.engine.engine_home_ino;
+    if (isAbsolute(recordedHome) && !isUnderHardenedRoot(recordedHome)) {
+      try {
+        const homeLstat = lstatSync(recordedHome);
+        if (!homeLstat.isSymbolicLink() && homeLstat.isDirectory()) {
+          const canonicalHome = realpathSync(recordedHome);
+          const canonicalStat = lstatSync(canonicalHome);
+          if (
+            canonicalHome === recordedHome &&
+            !canonicalStat.isSymbolicLink() &&
+            canonicalStat.isDirectory() &&
+            canonicalStat.dev === recordedDev &&
+            canonicalStat.ino === recordedIno &&
+            !isUnderHardenedRoot(canonicalHome)
+          ) {
+            const isolated = assertIsolatedEngineHome(canonicalHome, env.HOME ?? homedir());
+            const recordedSettings = verifySymlinkFreeDescendant(isolated, ["userdata", "settings.json"]);
+            if (recordedSettings && canonicalTargetSettings === recordedSettings) {
+              hostProfile = "standard";
+            }
+          }
+        }
+      } catch {
+        // Ignore missing, redirected, or non-isolated recorded engine home.
+      }
+    }
+  }
+
+  if (!hostProfile) {
+    return { hostProfile: undefined, enableProviderUpdateChecks: false };
+  }
+  const effective = resolveEffectiveProviderUpdateChecks(policy, hostProfile);
+  return {
+    hostProfile,
+    enableProviderUpdateChecks: effective.enableProviderUpdateChecks,
+  };
 }

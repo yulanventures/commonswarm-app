@@ -1,4 +1,5 @@
-import { StockEngineBridge, type StockWindow } from "./stock-engine-bridge.ts";
+import { StockBridgePool } from "./stock-bridge-pool.ts";
+import type { StockWindow } from "./stock-engine-bridge.ts";
 /**
  * Electron main process bootstrap wiring `DesktopHost`, single-instance protocol handling
  * (`commonswarm://auth/callback`), hardened BrowserWindow, CSP headers, and quarantined
@@ -17,6 +18,7 @@ import {
   type DesktopIpcChannel,
 } from "./constants.ts";
 import { DesktopHost, type DesktopHostOptions } from "./upstream-shims/app/DesktopApp.ts";
+import { DesktopCliCommandManager, type DesktopCliCommandPort } from "./cli-command.ts";
 import type { ElectronAutoUpdaterPort } from "./upstream-shims/updates/DesktopUpdates.ts";
 import type { DesktopUpdateState } from "./desktop-updates.ts";
 import {
@@ -37,6 +39,7 @@ import type { DesktopPreviewManagerOptions } from "./upstream-shims/preview/Mana
 import { ATTACHMENT_DOWNLOAD_CHANNEL } from "./upstream-shims/download-channels.ts";
 import { desktopBranding } from "./upstream-shims/app/DesktopAppIdentity.ts";
 import { desktopFolderDialogTitle } from "./upstream-shims/i18n/messages.ts";
+import { showDesktopContextMenu } from "./context-menu.ts";
 import { STOCK_FULLSCREEN_EVENT, STOCK_UPDATE_EVENT, registerStockDesktopBridge, stockUpdateState } from "./upstream-shims/stock-desktop.ts";
 import { DOWNLOAD_WARNING, ShellDownloads } from "./upstream-shims/downloads.ts";
 import { assertShellIpcSender, assertTrustedIpcSender, DesktopIpcSecurityError, sanitizeIpcError, type IpcEventLike, type IpcFrameLike } from "./ipc-guard.ts";
@@ -141,6 +144,8 @@ export interface DesktopApplicationOptions {
   readonly claimedHttpsCallbackUrl?: string | null;
   readonly appVersion?: string;
   readonly engineDir?: string | null;
+  readonly cliDir?: string | null;
+  readonly cliCommand?: DesktopCliCommandPort;
   readonly updateFetchFn?: typeof fetch;
   readonly disableAutoUpdate?: boolean;
   readonly embeddedHost?: EmbeddedHostSupervisor | null;
@@ -163,7 +168,7 @@ export interface DesktopApplicationOptions {
 
 export interface DesktopMainHandle {
   readonly host: DesktopHost;
-  readonly stockBridge: StockEngineBridge;
+  readonly stockBridge: StockBridgePool;
   readonly downloads: ShellDownloads;
   start(): Promise<{ host: DesktopHost }>;
 }
@@ -186,6 +191,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   const appOrigin = new URL(appUrl).protocol === "app:" ? DESKTOP_APP_ORIGIN : new URL(appUrl).origin;
   const navOptions = { appPathPrefix: deriveHttpAppPathPrefix(appUrl) };
   let stockWindow: StockWindow | null = null;
+  /** The window a context menu opens on, and how to read its zoom. */
+  let menuWindow: { readonly window: unknown; zoomFactor(): number } | null = null;
   let downloadWindow: ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]>["webContents"] | null = null;
   let stockView = "";
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
@@ -219,7 +226,9 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       : options.embeddedHostOptions
         ? new EmbeddedHostSupervisor({
             ...options.embeddedHostOptions,
-            stateDir: options.embeddedHostOptions.stateDir ?? join(userDataDir, "host"),
+            stateDir:
+              options.embeddedHostOptions.stateDir ??
+              (options.embeddedHostOptions.env?.CS_HOST_STATE_DIR?.trim() || join(userDataDir, "host")),
             appVersion: resolvedAppVersion ?? "0.0.0",
             apiUrl: typeof options.config.apiUrl === "string" ? options.config.apiUrl : "https://api.commonswarm.com",
             ...(typeof options.config.anonKey === "string" ? { anonKey: options.config.anonKey } : {}),
@@ -281,7 +290,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     prepareForUpdateInstall: async () => {
       if (!shutdownStarted) {
         shutdownStarted = true;
-        stockBridge.clear();
+        host.invalidateStockBindingAuthorityCache();
+        stockBridge.clearAll();
         await host.destroy({ forUpdateInstall: true });
       }
       shutdownCompleted = true;
@@ -343,7 +353,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       const view = JSON.stringify([snapshot.activeAccount?.loginId, snapshot.activeWorkspaceId, snapshot.viewGeneration]);
       if (view !== stockView) {
         stockView = view;
-        stockBridge.clear();
+        host.invalidateStockBindingAuthorityCache();
+        stockBridge.clearAll();
         downloads.clear();
         if (stockWindow) {
           try {
@@ -363,22 +374,30 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     },
   });
 
-  const stockBridge = new StockEngineBridge({
+  const stockBridge = new StockBridgePool({
     getWindow: () => stockWindow,
     origins: host.trustedOrigins,
     getContext: () => host.accounts.pinContext(),
-    resolveBinding: (context, thread, signal) => host.resolveStockBinding(context, thread, signal),
+    resolveBinding: (context, thread, signal, options) =>
+      host.resolveStockBinding(context, thread, signal, options?.bypassCache ? { bypassCloudCache: true } : undefined),
+    resolveHostBinding: (context, signal) => host.resolveStockHostBinding(context, signal),
     getLease: () => embeddedHost?.getStockEngineLease?.() ?? null,
     dispatchCommand: (scope, command, signal) => host.dispatchStockCommand(scope, command, signal),
     authorizeSettings: (context, scope, write, signal) => host.authorizeStockSettings(context, scope, write, signal),
     writeSchedule: (context, scope, method, input, signal) => host.writeStockSchedule(context, scope, method, input, signal),
     writeProviderOverride: (context, scope, provider, enabled, signal) =>
       host.writeStockProviderOverride(context, scope, provider, enabled, signal),
+    providerSetup: host.stockProviderSetup,
     acquireLease: () => embeddedHost?.acquireStockEngineLease?.() ?? Promise.resolve(null),
     watchBinding: (scope, signal, revoked) => host.watchStockBinding(scope, signal, revoked),
+    onInvalidateAuthorityCache: () => host.invalidateStockBindingAuthorityCache(),
+    onDenied: (method, reasonCode) => host.recordStockDenial(method, reasonCode),
     send: (target, event) => target.send(DESKTOP_STOCK_EVENT, event),
   });
-  const stopWatchingStockHost = embeddedHost?.addStatusListener?.(() => stockBridge.handleChange());
+  const stopWatchingStockHost = embeddedHost?.addStatusListener?.(() => {
+    host.invalidateStockBindingAuthorityCache();
+    stockBridge.handleChange();
+  });
   const downloads = new ShellDownloads(host.connection, host.config.apiUrl);
   let shellGeneration = 0;
   electron.ipcMain.handle(ATTACHMENT_DOWNLOAD_CHANNEL, async (event, ...args) => {
@@ -434,14 +453,29 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     });
   }
 
+  const cliCommand =
+    options.cliCommand ??
+    new DesktopCliCommandManager({
+      cliDir: options.cliDir ?? null,
+      isPackaged: electron.app.isPackaged === true,
+      platform: resolvedPlatform,
+    });
+
   registerStockDesktopBridge({
     handle: (channel, handler) => electron.ipcMain.handle(channel, handler),
     getShell: () => stockWindow,
     origins: host.trustedOrigins,
     dispatch: (channel, event, payload) => host.handleIpc(channel, event, payload, stockBridge.connectorAuthorization()),
     updater: host,
+    cliCommand,
     revealWindow: () => revealWindow(),
     pickFolder,
+    showContextMenu: async (request) => {
+      const target = menuWindow;
+      const menu = electron.menu;
+      if (!target || !menu) return null;
+      return showDesktopContextMenu(menu, request, { window: target.window, zoomFactor: target.zoomFactor() });
+    },
   });
 
   const matchesAllowedDeepLink = (rawUrl: string): boolean => {
@@ -487,7 +521,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     }
     if (shutdownStarted) return;
     shutdownStarted = true;
-    stockBridge.clear();
+    host.invalidateStockBindingAuthorityCache();
+    stockBridge.clearAll();
     stopWatchingStockHost?.();
     void host.destroy().finally(() => {
       shutdownCompleted = true;
@@ -515,6 +550,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         webPreferences: createHardenedWebPreferences(options.preloadPath),
       });
       stockWindow = win.webContents;
+      menuWindow = { window: win, zoomFactor: () => win.webContents.getZoomFactor?.() ?? 1 };
       revealWindow = () => {
         win.show?.();
         win.focus();
@@ -526,7 +562,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
           details as { isMainFrame?: boolean; isSameDocument?: boolean } : null;
         if (navigation?.isMainFrame === true && navigation.isSameDocument !== true ||
             isMainFrame === true && inPlace !== true) {
-          stockBridge.clear();
+          stockBridge.clearAll();
           shellGeneration += 1;
           downloads.clear();
           void host.previewPanel.teardownAll("shell_navigation");
@@ -534,12 +570,13 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       });
       onWindowEvent?.call(win.webContents, "destroyed", () => {
         stockWindow = null;
+        menuWindow = null;
         revealWindow = () => {};
         downloadWindow = null;
         shellGeneration += 1;
         downloads.clear();
         stopWatchingStockHost?.();
-        stockBridge.clear();
+        stockBridge.clearAll();
         void host.previewPanel.teardownAll("shell_destroyed");
       });
       windowFullScreen = win.isFullScreen?.() === true;

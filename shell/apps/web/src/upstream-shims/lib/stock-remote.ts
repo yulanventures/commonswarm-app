@@ -76,10 +76,20 @@ export type StockRelayPairing = (
   pinned: PinnedAccountContext,
 ) => Promise<StockRelayPairingResult | RelayE2eeV2ClientConfig | null>;
 
+export interface RemoteHostUpdateAck {
+  readonly ok: true;
+  readonly commandId: string;
+  readonly fromVersion: string;
+  readonly targetVersion: string;
+  readonly restartScheduled: boolean;
+  readonly restartMode?: string;
+}
+
 export interface StockHostTarget {
   readonly host: HostDeviceDescriptor;
   readonly binding: AgentThreadBindingDescriptor;
   readonly options: ConnectionOptions;
+  readonly sendHostUpdate?: (targetVersion: string) => Promise<RemoteHostUpdateAck>;
 }
 
 export interface RemoteStockEnvironment {
@@ -134,6 +144,25 @@ export function remoteStockEnvironments(): readonly RemoteStockEnvironment[] {
 export function observeRemoteStock(notify: () => void): () => void {
   observers.add(notify);
   return () => { observers.delete(notify); };
+}
+
+export function getRemoteStockHostUpdateTarget(environmentId: string): {
+  readonly host: HostDeviceDescriptor;
+  readonly sendHostUpdate: (targetVersion: string) => Promise<RemoteHostUpdateAck>;
+} | null {
+  if (!active || !active.isCurrent(active.workspaceId)) return null;
+  const target = targets.get(environmentId);
+  if (!target?.sendHostUpdate) return null;
+  if (
+    target.host.revokedAt ||
+    target.host.ownerUserId.toLowerCase() !== active.userId.toLowerCase()
+  ) {
+    return null;
+  }
+  return {
+    host: target.host,
+    sendHostUpdate: target.sendHostUpdate,
+  };
 }
 
 function live(connection: RemoteConnection): boolean {
@@ -249,7 +278,15 @@ export function updateRemoteStock(pinned: PinnedAccountContext, available: reado
       prior.host.controlKeyEpoch === host.controlKeyEpoch &&
       prior.options.relayE2eeV2.expectedHostFingerprintSha384 === target.options.relayE2eeV2.expectedHostFingerprintSha384 &&
       prior.options.relayE2eeV2.ownerSigner.clientKeyId === target.options.relayE2eeV2.ownerSigner.clientKeyId;
-    next.set(id, unchanged ? prior : target);
+    const nextTarget: StockHostTarget = unchanged
+      ? {
+          host: prior.host,
+          binding: prior.binding,
+          options: prior.options,
+          ...(target.sendHostUpdate ? { sendHostUpdate: target.sendHostUpdate } : {}),
+        }
+      : target;
+    next.set(id, nextTarget);
     const authority = `${id}.stock.invalid`;
     const old = entries.find(entry => entry.id === id);
     const heartbeat = host.lastSeenAt ? Date.parse(host.lastSeenAt) : NaN;

@@ -3,10 +3,15 @@ import { stockRecord } from "../../../../packages/contracts/src/stock-scope.ts";
 import type { ShellConnectionManager } from "../../../../packages/runtime/src/index.ts";
 import {
   generateOwnerControlKeyPair,
+  signOwnerCommandV2Envelope,
   type ControlKeyStore,
   type StoredControlKeyRecord,
   webCryptoSessionProvider,
 } from "../../../../packages/session-client/src/crypto.ts";
+import {
+  RelaySessionClient,
+  type RelayWebSocketFactory,
+} from "../../../../packages/session-client/src/relay-client.ts";
 import {
   parseOwnerControlKeyRow,
   pinHostDeviceIdentityV2,
@@ -29,6 +34,7 @@ import type {
   PinnedHostIdentity,
 } from "../../../../packages/session-client/src/types.ts";
 import type {
+  RemoteHostUpdateAck,
   StockRelayPairingResult,
 } from "../upstream-shims/lib/stock-remote.ts";
 
@@ -669,8 +675,13 @@ export function createStockPairing(
     pinned: PinnedAccountContext,
     identity: PinnedHostIdentity,
     record: StoredControlKeyRecord,
+    options?: {
+      readonly deviceScoped?: boolean;
+      readonly onSessionEstablished?: (detail: { readonly sessionId: string }) => void;
+    },
   ): RelayE2eeV2ClientConfig => {
     const pin = identity.pqV2!;
+    const deviceScoped = options?.deviceScoped === true;
     return {
       workspaceId: pinned.workspaceId!,
       deviceKeyId: pin.identityKeyId,
@@ -684,6 +695,9 @@ export function createStockPairing(
         suite: "ecdsa-p256+ml-dsa-65",
         clientKeyId: record.metadata.keyId,
         signHello: async (hello) => {
+          const validScope = deviceScoped
+            ? hello.binding_id === "-" && BigInt(hello.binding_epoch) === 0n
+            : hello.binding_id !== "-";
           if (
             hello.owner_user_id !== pinned.userId ||
             hello.workspace_id !== pinned.workspaceId ||
@@ -692,7 +706,7 @@ export function createStockPairing(
             BigInt(hello.control_key_epoch) !== BigInt(host.controlKeyEpoch) ||
             hello.device_key_id !== pin.identityKeyId ||
             hello.client_key_id !== record.metadata.keyId ||
-            hello.binding_id === "-"
+            !validScope
           ) {
             throw new Error("Stock scope changed.");
           }
@@ -712,6 +726,7 @@ export function createStockPairing(
           }
         },
       },
+      ...(options?.onSessionEstablished ? { onSessionEstablished: options.onSessionEstablished } : {}),
       checkLiveAuthority: () => pinned.isCurrent(pinned.workspaceId),
     };
   };
@@ -873,7 +888,136 @@ export function createStockPairing(
     return { proof: registered.proof.carrier, sas: registered.proof.sasFingerprint };
   }
 
-  return { ensureKey, pinHost, resolve, pair, isActive };
+  async function sendHostUpdate(input: {
+    readonly pinned: PinnedAccountContext;
+    readonly host: HostDeviceDescriptor;
+    readonly targetVersion: string;
+    readonly getAccessToken: (context: PinnedAccountContext) => Promise<string>;
+    readonly webSocketFactory?: RelayWebSocketFactory;
+    readonly mainProcessAuth?: boolean;
+    readonly relayUrl?: string;
+    readonly allowInsecureLoopbackForTests?: boolean;
+    readonly commandTimeoutMs?: number;
+  }): Promise<RemoteHostUpdateAck> {
+    const { pinned, host } = input;
+    requireCurrent(pinned);
+    const targetVersion = input.targetVersion.trim();
+    if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(targetVersion)) {
+      throw new Error("Host update target version must be an exact x.y.z semver string.");
+    }
+    if (host.revokedAt || host.ownerUserId.toLowerCase() !== pinned.userId.toLowerCase()) {
+      throw new Error("Only the host owner can trigger host updates.");
+    }
+    const workspaceId = pinned.workspaceId;
+    if (!workspaceId) {
+      throw new Error("An active workspace context is required to update a host.");
+    }
+    const keyScope = scope(pinned);
+    const [record, sasPin, accountPin] = await Promise.all([
+      readKey(pinned),
+      store.getPinnedHost(keyScope, host.deviceId),
+      store.getAccountPinnedHost ? store.getAccountPinnedHost(keyScope, host.deviceId) : Promise.resolve(null),
+    ]);
+    requireCurrent(pinned);
+    if (!record) {
+      throw new Error("No active owner control key is available to sign host.update.");
+    }
+    const effectiveSasPin = sasPin && sasPin.trustSource !== "account" ? sasPin : null;
+    const effectiveAccountPin = accountPin ?? (sasPin?.trustSource === "account" ? sasPin : null);
+    const matchedPin =
+      evaluatePinAgainstHost(effectiveSasPin, host) === "matches"
+        ? effectiveSasPin
+        : evaluatePinAgainstHost(effectiveAccountPin, host) === "matches"
+          ? effectiveAccountPin
+          : null;
+    if (!matchedPin?.pqV2) {
+      throw new Error("Host identity is not pinned for owner-signed updates.");
+    }
+
+    let establishedSessionId: string | null = null;
+    const relayConfig = buildRelayConfig(host, pinned, matchedPin, record, {
+      deviceScoped: true,
+      onSessionEstablished: ({ sessionId }) => {
+        establishedSessionId = sessionId;
+      },
+    });
+    const commandTimeoutMs = input.commandTimeoutMs ?? 120_000;
+    const client = new RelaySessionClient({
+      apiUrl: config.apiUrl,
+      anonKey: config.anonKey,
+      ...(input.relayUrl ? { relayUrl: input.relayUrl } : {}),
+      ...(input.allowInsecureLoopbackForTests ? { allowInsecureLoopbackForTests: true } : {}),
+      pinned,
+      expectedWorkspaceId: workspaceId,
+      target: { lane: "owner", deviceId: host.deviceId },
+      getAccessToken: input.getAccessToken,
+      ...(input.webSocketFactory ? { webSocketFactory: input.webSocketFactory } : {}),
+      ...(input.mainProcessAuth ? { mainProcessAuth: true } : {}),
+      autoReconnect: false,
+      sendHelloOnConnect: false,
+      preferLocalDirect: false,
+      commandTimeoutMs,
+      relayE2eeV2: relayConfig,
+    });
+
+    try {
+      await client.connect();
+      requireCurrent(pinned);
+      if (!establishedSessionId) {
+        throw new Error("Relay E2EE v2 session did not establish before signing host.update.");
+      }
+      const clientSeq = await store.nextClientSeq(keyScope, host.deviceId, record.metadata.keyId);
+      requireCurrent(pinned);
+      const issuedAtMs = nowMs();
+      const expiresAtMs = issuedAtMs + 30_000;
+      const commandId = crypto.randomUUID();
+      const canonicalPayloadUtf8 = JSON.stringify({ target_version: targetVersion });
+      const secret = await unseal(pinned, record);
+      let signedCarrier;
+      try {
+        const signed = await signOwnerCommandV2Envelope({
+          suite: "ecdsa-p256+ml-dsa-65",
+          workspaceId,
+          deviceId: host.deviceId.toLowerCase(),
+          deviceGeneration: host.deviceGeneration,
+          controlKeyEpoch: host.controlKeyEpoch,
+          keyId: record.metadata.keyId,
+          bindingId: "-",
+          bindingEpoch: 0,
+          sessionId: establishedSessionId,
+          commandId,
+          clientSeq,
+          issuedAtMs,
+          expiresAtMs,
+          commandKind: "host.update",
+          canonicalPayloadUtf8,
+          signClassical: (message) => webCryptoSessionProvider.signP256(record.privateKey, message),
+          mlDsa65SecretKey: secret,
+        });
+        signedCarrier = signed.carrier;
+      } finally {
+        secret.fill(0);
+      }
+      requireCurrent(pinned);
+      const result = await client.sendOwnerCommand(signedCarrier, { timeoutMs: commandTimeoutMs });
+      const ack = result.ack;
+      if (ack.ok !== true || ack.updated !== true || ack.target_version !== targetVersion) {
+        throw new Error("Host did not confirm the requested CLI update.");
+      }
+      return {
+        ok: true,
+        commandId: result.commandId,
+        fromVersion: typeof ack.from_version === "string" ? ack.from_version : "",
+        targetVersion,
+        restartScheduled: ack.restart_scheduled === true,
+        ...(typeof ack.restart_mode === "string" ? { restartMode: ack.restart_mode } : {}),
+      };
+    } finally {
+      client.dispose();
+    }
+  }
+
+  return { ensureKey, pinHost, resolve, pair, isActive, sendHostUpdate };
 }
 
 export type StockPairingController = ReturnType<typeof createStockPairing>;

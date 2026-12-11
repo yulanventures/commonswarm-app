@@ -308,6 +308,9 @@
   --contrast-sidebar-foreground: var(--sidebar-foreground);
   --contrast-sidebar-muted-foreground: var(--sidebar-muted-foreground);
   --contrast-sidebar-border: var(--sidebar-border);
+  --contrast-sidebar-row-hover: var(--sidebar-row-hover);
+  --contrast-sidebar-row-active: var(--sidebar-row-active);
+  --contrast-sidebar-row-selected: var(--sidebar-row-selected);
   --contrast-toolbar-foreground: var(--toolbar-foreground);
   --contrast-toolbar-border: var(--toolbar-border);
   --contrast-toolbar-control-foreground: var(--toolbar-control-foreground);
@@ -915,6 +918,32 @@ pre,
 
 [data-slot="sidebar-rail"]::after {
   background: var(--cs-color-hairline);
+}
+
+/* Unified four-section sidebar: upstream Agents thread list flows inside the same scroll column. */
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-agents-header"] > [data-slot="sidebar-group"] {
+  padding: 0;
+}
+
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"] > [data-slot="sidebar-group"] {
+  flex: 0 0 auto;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"] ul[role="presentation"] {
+  flex: 0 0 auto;
+}
+
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"] [data-testid="sidebar-working-header"],
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"] [data-testid="sidebar-snoozed-header"],
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"] [data-testid="sidebar-settled-header"] {
+  margin-top: 4px;
+}
+
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"][data-cs-has-threads="false"]:not(:has([role="listbox"], [role="status"])),
+[data-slot="sidebar-content"][data-cs-unified="true"] [data-slot="sidebar-upstream-threads"][data-cs-hide-threads="true"] {
+  display: none;
 }
 
 /* ---- 6. CommonSwarm kit parts whose values depend on data, not class names ------------------ */

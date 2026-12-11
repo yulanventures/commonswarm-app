@@ -26,7 +26,6 @@ export function createStockDesktopApi(ipc: ElectronPreloadBindings["ipcRenderer"
   };
   let fullscreen = false;
   ipc.on(channels.WINDOW_FULLSCREEN_STATE_CHANNEL, (_event, value) => { fullscreen = value === true; });
-  const cliState = async () => ({ supported: false, installedPath: null, launcherPath: null, onPath: false });
   const preview = Object.freeze<DesktopPreviewBridge>({
     setForwardedShortcuts: ignore,
     createTab: unavailable,
@@ -89,6 +88,8 @@ export function createStockDesktopApi(ipc: ElectronPreloadBindings["ipcRenderer"
     onTrackpadScrollBegin: unsubscribe,
     onTrackpadScrollEnd: unsubscribe,
     revealWindow: invoke(channels.REVEAL_WINDOW_CHANNEL),
+    allowThreadPopout: unavailable,
+    revealThreadPopout: ignore,
     getSystemLocale: () => metadata.languages[0] ?? null,
     getPreferredSystemLanguages: () => metadata.languages,
     getLocalEnvironmentBootstraps: () => [],
@@ -135,7 +136,13 @@ export function createStockDesktopApi(ipc: ElectronPreloadBindings["ipcRenderer"
     pickProjectFavicon: none,
     pickThemeFiles: none,
     setTheme: ignore,
-    showContextMenu: none,
+    // One object, so the main process reads the whole request strictly.
+    showContextMenu: <T extends string>(items: unknown, position?: unknown, source?: unknown) =>
+      ipc.invoke(channels.CONTEXT_MENU_CHANNEL, {
+        items,
+        ...(position === undefined ? {} : { position }),
+        ...(source === undefined ? {} : { source }),
+      }) as Promise<T | null>,
     receiveProviderAuthCallback: unavailable,
     cancelProviderAuthCallback: ignore,
     startFileDrag: no,
@@ -158,7 +165,12 @@ export function createStockDesktopApi(ipc: ElectronPreloadBindings["ipcRenderer"
     downloadUpdate: invoke(channels.UPDATE_DOWNLOAD_CHANNEL),
     installUpdate: invoke(channels.UPDATE_INSTALL_CHANNEL),
     onUpdateState: on(channels.UPDATE_STATE_CHANNEL),
-    cliCommand: Object.freeze({ getState: cliState, install: unavailable, uninstall: unavailable, addToPath: unavailable }),
+    cliCommand: Object.freeze({
+      getState: invoke(channels.CLI_COMMAND_GET_STATE_CHANNEL),
+      install: invoke(channels.CLI_COMMAND_INSTALL_CHANNEL),
+      uninstall: invoke(channels.CLI_COMMAND_UNINSTALL_CHANNEL),
+      addToPath: invoke(channels.CLI_COMMAND_ADD_TO_PATH_CHANNEL),
+    }),
     webLinks: Object.freeze({ setReady: ignore, onOpen: unsubscribe }),
     appActivation: Object.freeze({ setReady: ignore, complete: ignore, onRequest: unsubscribe }),
     preview,

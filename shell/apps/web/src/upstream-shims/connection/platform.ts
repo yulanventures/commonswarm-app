@@ -13,9 +13,19 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
 import { APP_VERSION } from "../branding";
-import { observeStockEnvironment, readStockEnvironment, readStockMarker, readStockSocketUrl, stockHttpOrigin } from "../lib/stock-ipc";
+import {
+  observeLocalStockEnvironments,
+  readLocalStockEnvironments,
+  readStockEnvironment,
+  readStockEnvironmentKind,
+  readStockMarker,
+  readStockMarkerForEnvironment,
+  readStockSocketUrl,
+  stockHttpOrigin,
+  type LocalStockEnvironment,
+} from "../lib/stock-ipc";
 import { clientPresentationMetadata } from "./clientMetadata";
-import { observeRemoteStock, remoteStockEnvironments, type RemoteStockEnvironment } from "../lib/stock-remote";
+import { observeRemoteStock, remoteStockEnvironments } from "../lib/stock-remote";
 
 export function currentClientMetadata() {
   return clientPresentationMetadata({
@@ -30,21 +40,47 @@ const unavailable = () => Effect.fail(new ConnectionBlockedError({
   reason: "unsupported", detail: "This environment connection is unavailable.",
 }));
 
-const profile = (host: RemoteStockEnvironment) => new BearerConnectionProfile({
+interface BearerEnvironmentDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly httpOrigin: string;
+  readonly socketUrl: string;
+  readonly marker: string;
+}
+
+const profile = (host: BearerEnvironmentDescriptor) => new BearerConnectionProfile({
   connectionId: host.id, environmentId: EnvironmentId.make(host.id), label: host.label,
   httpBaseUrl: host.httpOrigin, wsBaseUrl: host.socketUrl,
 });
-const credential = (host: RemoteStockEnvironment) => new BearerConnectionCredential({ token: host.marker });
+const credential = (host: BearerEnvironmentDescriptor) => new BearerConnectionCredential({ token: host.marker });
+
+function localAsBearer(local: LocalStockEnvironment): BearerEnvironmentDescriptor {
+  return {
+    id: local.environmentId,
+    label: local.label,
+    httpOrigin: local.httpOrigin,
+    socketUrl: local.socketUrl,
+    marker: local.marker,
+  };
+}
+
+function bearerEnvironments(): readonly BearerEnvironmentDescriptor[] {
+  const locals = readLocalStockEnvironments()
+    .filter((entry) => !entry.foreground)
+    .map(localAsBearer);
+  return [...locals, ...remoteStockEnvironments()];
+}
 
 const connectionSource = Layer.succeed(PlatformConnectionSource.PlatformConnectionSource, {
   registrations: Stream.callback<ReadonlyArray<PlatformConnectionRegistration>>((queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {
         const publish = () => {
-          const id = readStockEnvironment();
+          const locals = readLocalStockEnvironments();
           const hosts = remoteStockEnvironments();
-          const live = new Map(hosts.map(host => [host.id, host.marker]));
-          if (id) live.set(id, readStockMarker() ?? "");
+          const live = new Map<string, string>();
+          for (const host of hosts) live.set(host.id, host.marker);
+          for (const local of locals) live.set(local.environmentId, local.marker);
           for (const [environment, cached] of cache) {
             if (cached.marker !== live.get(environment)) cache.delete(environment);
           }
@@ -54,15 +90,27 @@ const connectionSource = Layer.succeed(PlatformConnectionSource.PlatformConnecti
             }),
             profile: profile(host), credential: credential(host),
           }));
-          if (id) registrations.unshift(new PrimaryConnectionRegistration({
-            target: new PrimaryConnectionTarget({
-              environmentId: EnvironmentId.make(id), label: "Local",
-              httpBaseUrl: stockHttpOrigin(), wsBaseUrl: readStockSocketUrl(id),
-            }),
-          }));
+          for (const local of locals) {
+            if (local.foreground) {
+              registrations.unshift(new PrimaryConnectionRegistration({
+                target: new PrimaryConnectionTarget({
+                  environmentId: EnvironmentId.make(local.environmentId), label: local.label,
+                  httpBaseUrl: stockHttpOrigin(), wsBaseUrl: readStockSocketUrl(local.environmentId),
+                }),
+              }));
+            } else {
+              const descriptor = localAsBearer(local);
+              registrations.push(new BearerConnectionRegistration({
+                target: new BearerConnectionTarget({
+                  connectionId: descriptor.id, environmentId: EnvironmentId.make(descriptor.id), label: descriptor.label,
+                }),
+                profile: profile(descriptor), credential: credential(descriptor),
+              }));
+            }
+          }
           Queue.offerUnsafe(queue, registrations);
         };
-        const desktop = observeStockEnvironment(publish);
+        const desktop = observeLocalStockEnvironments(publish, { allowHostFallback: true });
         const remote = observeRemoteStock(publish);
         return () => { desktop(); remote(); };
       }),
@@ -95,7 +143,7 @@ const cache = new Map<string, ScopedCache>();
 
 const withCache = <A>(id: EnvironmentId, use: (entry: ScopedCache | undefined) => A) =>
   Effect.sync(() => {
-    const marker = id === readStockEnvironment() ? readStockMarker() : remoteStockEnvironments().find(host => host.id === id)?.marker;
+    const marker = readStockMarkerForEnvironment(id) ?? remoteStockEnvironments().find(host => host.id === id)?.marker;
     if (!marker) return use(undefined);
     let entry = cache.get(id);
     if (!entry || entry.marker !== marker) {
@@ -115,8 +163,12 @@ const cacheStore = Layer.succeed(Persistence.EnvironmentCacheStore, {
     if (entry) entry.shell = { ...snapshot, ...(origin ? { origin } : {}) };
   }),
   loadThread: (id, threadId) => withCache(id, (entry) =>
-    Option.fromNullishOr(entry?.thread?.projection.thread.id === threadId ? entry.thread : undefined)),
-  saveThread: (id, snapshot) => withCache(id, (entry) => { if (entry) entry.thread = snapshot; }),
+    id === readStockEnvironment() && readStockEnvironmentKind() === "host"
+      ? Option.none()
+      : Option.fromNullishOr(entry?.thread?.projection.thread.id === threadId ? entry.thread : undefined)),
+  saveThread: (id, snapshot) => withCache(id, (entry) => {
+    if (entry && !(id === readStockEnvironment() && readStockEnvironmentKind() === "host")) entry.thread = snapshot;
+  }),
   removeThread: (id, threadId) => withCache(id, (entry) => {
     if (entry?.thread?.projection.thread.id === threadId) delete entry.thread;
   }),
@@ -129,14 +181,14 @@ const cacheStore = Layer.succeed(Persistence.EnvironmentCacheStore, {
 export const layer = Layer.mergeAll(
   connectionSource, targetStore, registrationStore, cacheStore,
   Layer.succeed(CredentialStore.ConnectionCredentialStore, {
-    get: id => Effect.sync(() => Option.fromNullishOr(remoteStockEnvironments().find(host => host.id === id)).pipe(Option.map(credential))),
+    get: id => Effect.sync(() => Option.fromNullishOr(bearerEnvironments().find(host => host.id === id)).pipe(Option.map(credential))),
     put: (id, value) => Effect.suspend(() => value._tag === "BearerConnectionCredential" &&
-      remoteStockEnvironments().some(host => host.id === id && host.marker === value.token) ? Effect.void : unavailable()),
+      bearerEnvironments().some(host => host.id === id && host.marker === value.token) ? Effect.void : unavailable()),
     remove: () => Effect.void,
   }),
   Layer.succeed(ProfileStore.ConnectionProfileStore, {
-    get: id => Effect.sync(() => Option.fromNullishOr(remoteStockEnvironments().find(host => host.id === id)).pipe(Option.map(profile))),
-    put: value => Effect.suspend(() => value._tag === "BearerConnectionProfile" && remoteStockEnvironments().some(host =>
+    get: id => Effect.sync(() => Option.fromNullishOr(bearerEnvironments().find(host => host.id === id)).pipe(Option.map(profile))),
+    put: value => Effect.suspend(() => value._tag === "BearerConnectionProfile" && bearerEnvironments().some(host =>
       host.id === value.connectionId && host.httpOrigin === value.httpBaseUrl && host.socketUrl === value.wsBaseUrl
     ) ? Effect.void : unavailable()),
     remove: () => Effect.void,

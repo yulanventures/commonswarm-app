@@ -83,6 +83,9 @@ function runtimeArch(value: string): DesktopRuntimeArch {
 
 export const DESKTOP_GITHUB_RELEASES_API_URL =
   "https://api.github.com/repos/yulanventures/commonswarm-app/releases?per_page=20";
+export const CLI_GITHUB_LATEST_RELEASE_API_URL =
+  "https://api.github.com/repos/yulanventures/commonswarm-app/releases/latest";
+export const CLI_RELEASE_SOURCE_REPO = "yulanventures/commonswarm-app" as const;
 export const DESKTOP_GITHUB_RELEASES_WEB_URL =
   "https://github.com/yulanventures/commonswarm-app/releases";
 export const DESKTOP_DOWNLOAD_PAGE_URL = "https://commonswarm.com/download";
@@ -173,6 +176,7 @@ export async function inspectMacAppCodeSigning(execPath = process.execPath): Pro
 }
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const CLI_RELEASE_TAG_RE = /^v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;
 const DESKTOP_RELEASE_TAG_RE = /^desktop-v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;
 const ALLOWED_GITHUB_RELEASE_TAG_PATH_RE =
   /^\/yulanventures\/commonswarm-app\/releases\/tag\/desktop-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
@@ -212,6 +216,13 @@ export interface DesktopAppInfo {
   readonly arch: string;
   readonly releasesUrl: string;
   readonly downloadPageUrl: string;
+}
+
+export interface DesktopCliReleaseInfo {
+  readonly version: string;
+  readonly tagName: string;
+  readonly sourceRepo: typeof CLI_RELEASE_SOURCE_REPO;
+  readonly checkedAt: string;
 }
 
 export interface DesktopUpdateCheckResult {
@@ -271,6 +282,13 @@ export function parseSemver(raw: unknown): ParsedSemver | null {
 export function parseDesktopReleaseTag(rawTag: unknown): string | null {
   if (typeof rawTag !== "string") return null;
   const match = DESKTOP_RELEASE_TAG_RE.exec(rawTag.trim());
+  if (!match) return null;
+  return parseSemver(match[1]) ? match[1]! : null;
+}
+
+export function parseCliReleaseTag(rawTag: unknown): string | null {
+  if (typeof rawTag !== "string") return null;
+  const match = CLI_RELEASE_TAG_RE.exec(rawTag.trim());
   if (!match) return null;
   return parseSemver(match[1]) ? match[1]! : null;
 }
@@ -572,6 +590,96 @@ async function fetchWithPinnedRedirects(options: {
     return response;
   }
   throw new Error("Update download exceeded redirect limit.");
+}
+
+function selectLatestCliRelease(
+  releases: unknown,
+): { readonly version: string; readonly tagName: string } | null {
+  if (!Array.isArray(releases)) return null;
+  let best: { readonly version: string; readonly tagName: string } | null = null;
+  for (const item of releases) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rel = item as GitHubReleaseLike;
+    if (rel.draft === true || rel.prerelease === true) continue;
+    const version = parseCliReleaseTag(rel.tag_name);
+    if (!version) continue;
+    if (!best || compareSemver(version, best.version) === 1) {
+      best = { version, tagName: `v${version}` };
+    }
+  }
+  return best;
+}
+
+export interface CheckLatestCliReleaseOptions {
+  readonly userAgentVersion?: string;
+  readonly fetchFn?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
+  readonly now?: () => Date;
+}
+
+/**
+ * Fetch the latest published non-draft, non-prerelease `cswarm` CLI release strictly from
+ * `yulanventures/commonswarm-app` (`releases/latest`, falling back to `releases?per_page=20`
+ * if `releases/latest` points to a `desktop-v*` release).
+ */
+export async function checkLatestCommonSwarmCliRelease(
+  options: CheckLatestCliReleaseOptions = {},
+): Promise<DesktopCliReleaseInfo | null> {
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DESKTOP_UPDATE_FETCH_TIMEOUT_MS;
+  const maxBytes = options.maxResponseBytes ?? DESKTOP_UPDATE_MAX_RESPONSE_BYTES;
+  const checkedAt = (options.now ? options.now() : new Date()).toISOString();
+  const userAgent = `CommonSwarm-Desktop/${normalizeDesktopVersion(options.userAgentVersion ?? "0.0.0")}`;
+
+  const fetchJson = async (url: string): Promise<unknown> => {
+    const response = await fetchFn(url, {
+      method: "GET",
+      redirect: "error",
+      credentials: "omit",
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": userAgent,
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new Error(`Could not check CommonSwarm CLI releases (HTTP ${response.status}).`);
+    }
+    const text = await readBoundedResponseText(response, maxBytes);
+    return JSON.parse(text) as unknown;
+  };
+
+  const latestRaw = await fetchJson(CLI_GITHUB_LATEST_RELEASE_API_URL);
+  if (latestRaw && typeof latestRaw === "object" && !Array.isArray(latestRaw)) {
+    const rel = latestRaw as GitHubReleaseLike;
+    if (rel.draft !== true && rel.prerelease !== true) {
+      const version = parseCliReleaseTag(rel.tag_name);
+      if (version) {
+        return Object.freeze({
+          version,
+          tagName: `v${version}`,
+          sourceRepo: CLI_RELEASE_SOURCE_REPO,
+          checkedAt,
+        });
+      }
+    }
+  }
+
+  const listRaw = await fetchJson(DESKTOP_GITHUB_RELEASES_API_URL);
+  const selected = selectLatestCliRelease(listRaw);
+  if (!selected) {
+    return null;
+  }
+  return Object.freeze({
+    version: selected.version,
+    tagName: selected.tagName,
+    sourceRepo: CLI_RELEASE_SOURCE_REPO,
+    checkedAt,
+  });
 }
 
 export interface CheckDesktopUpdatesOptions {
@@ -1664,6 +1772,40 @@ export class DesktopAutoUpdaterController {
         this.installFailure(message, requiresManualDownload),
       );
       return Object.freeze({ accepted: true, completed: false, state: next });
+    }
+  }
+
+  private cachedCliRelease: { readonly info: DesktopCliReleaseInfo; readonly expiresAtMs: number } | null = null;
+  private cliReleaseInFlight: Promise<DesktopCliReleaseInfo | null> | null = null;
+
+  async getLatestCliRelease(): Promise<DesktopCliReleaseInfo | null> {
+    const nowMs = this.now().getTime();
+    if (this.cachedCliRelease && this.cachedCliRelease.expiresAtMs > nowMs) {
+      return this.cachedCliRelease.info;
+    }
+    if (this.cliReleaseInFlight) {
+      return await this.cliReleaseInFlight;
+    }
+    const pending = checkLatestCommonSwarmCliRelease({
+      userAgentVersion: this.currentVersion,
+      fetchFn: this.fetchFn,
+      now: this.now,
+    }).then((info) => {
+      if (info) {
+        this.cachedCliRelease = {
+          info,
+          expiresAtMs: this.now().getTime() + 60_000,
+        };
+      }
+      return info;
+    });
+    this.cliReleaseInFlight = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.cliReleaseInFlight === pending) {
+        this.cliReleaseInFlight = null;
+      }
     }
   }
 

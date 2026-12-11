@@ -1,6 +1,18 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import {
+  createContext,
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
-import { bootstrapWebShell, type WebShellRuntime } from "../bootstrap.ts";
+import type { WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider, TooltipProvider } from "../kit/index.ts";
 import { useWorkspaceSession } from "./session.ts";
 import { useCompanyPaletteGroups as usePaletteGroups } from "./palette.ts";
@@ -8,12 +20,8 @@ import { useCompanyPaletteRegistration } from "./palette-source.ts";
 import { AuthScreen, StageNotice, SystemNotice } from "../shell/AuthScreen.tsx";
 import { StageFeedSkeleton, WorkspaceSkeletonFrame } from "../shell/WorkspaceSkeleton.tsx";
 import { CompanyWorkspace, useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
-import { prepareCompanyLocation as prepareLocation, takeCompanyCallback } from "./callback.ts";
+import { prepareCompanyLocationBoot, startCompanyBootstrap } from "./bootstrap-singleton.ts";
 import { CompanyChat } from "./CompanyChat.tsx";
-import { CompanyBrain } from "./CompanyBrain.tsx";
-import { CompanyFiles } from "./CompanyFiles.tsx";
-import { CompanyRoster } from "./CompanyRoster.tsx";
-import { CompanyTodos } from "./CompanyTodos.tsx";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
 import { detectDesktopOnboardingBridge } from "../agents/desktop-onboarding.ts";
 import { fetchOwnerHostDirectoryResult, parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
@@ -23,7 +31,8 @@ import {
   subscribeStockDirectory,
   type StockRelayPairingKind,
 } from "../upstream-shims/lib/stock-remote.ts";
-import { createStockAutoPairingCoordinator } from "./stock-pairing.ts";
+import { setStockContextScopeKey } from "../upstream-shims/lib/stock-ipc.ts";
+import type { createStockAutoPairingCoordinator } from "./stock-pairing.ts";
 import {
   buildOwnerHostDirectory,
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
@@ -35,16 +44,55 @@ import {
   type OwnerHostPresenceKind,
   type OwnerHostTrustSource,
 } from "./host-directory-view.ts";
+import type { CompanySettingsSectionId } from "./host-directory-context.tsx";
 import type { ChannelContextTab } from "../chat/ChannelContextPane.tsx";
 
+const loadCompanyBrain = () => import("./CompanyBrain.tsx");
+const loadCompanyFiles = () => import("./CompanyFiles.tsx");
+const loadCompanyRoster = () => import("./CompanyRoster.tsx");
+const loadCompanyTodos = () => import("./CompanyTodos.tsx");
+const loadCompanySettings = () => import("./CompanySettings.tsx");
+const loadCompanyConnectors = () => import("./CompanyConnectors.tsx");
+
+const LazyCompanyBrain = lazy(() => loadCompanyBrain().then((m) => ({ default: m.CompanyBrain })));
+const LazyCompanyFiles = lazy(() => loadCompanyFiles().then((m) => ({ default: m.CompanyFiles })));
+const LazyCompanyRoster = lazy(() => loadCompanyRoster().then((m) => ({ default: m.CompanyRoster })));
+const LazyCompanyTodos = lazy(() => loadCompanyTodos().then((m) => ({ default: m.CompanyTodos })));
+const LazyCompanySettingsPage = lazy(() => loadCompanySettings().then((m) => ({ default: m.CompanySettingsPage })));
+const LazyCompanyConnectors = lazy(() => loadCompanyConnectors().then((m) => ({ default: m.CompanyConnectors })));
+
+export function warmupCompanyBootstrap(): void {
+  void startCompanyBootstrap().catch(() => {});
+}
+
+export function preloadCompanySurface(surface: CompanySurface | "settings"): void {
+  switch (surface) {
+    case "channels":
+    case "dms":
+      break;
+    case "brain":
+      void loadCompanyBrain();
+      break;
+    case "files":
+      void loadCompanyFiles();
+      break;
+    case "roster":
+      void loadCompanyRoster();
+      break;
+    case "todos":
+      void loadCompanyTodos();
+      break;
+    case "settings":
+      void loadCompanySettings();
+      break;
+  }
+}
+
 export function prepareCompanyLocation(): void {
-  prepareLocation();
+  prepareCompanyLocationBoot();
 }
 
 export type CompanySurface = "channels" | "dms" | "todos" | "files" | "brain" | "roster";
-
-// A single account manager owns storage listeners and the active desktop session across route visits.
-let bootstrap: ReturnType<typeof bootstrapWebShell> | undefined;
 
 const DesktopCompanyContext = createContext(false);
 const CompanyAuthErrorContext = createContext<(message: string | null) => void>(() => {});
@@ -91,13 +139,7 @@ export function CompanyLayout({ children, desktopNavigation, desktopLayout, upda
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
   useEffect(() => {
     let current = true;
-    bootstrap ??= bootstrapWebShell({ capturedCallbackUrl: takeCompanyCallback() }).catch(
-      (error: unknown) => {
-        bootstrap = undefined;
-        throw error;
-      },
-    );
-    void bootstrap.then(
+    void startCompanyBootstrap().then(
       (result) => {
         if (!current) return;
         if (result.status === "ready") setRuntime(result.runtime);
@@ -142,6 +184,36 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
   const { state, signInProps, setAuthError } = useWorkspaceSession(runtime);
   useCompanyPaletteRegistration(state?.activeAccount && !state.authRecoveryRequired ? runtime.controller : null);
   const key = workspaceViewContextKey(state?.activeAccount?.loginId, state?.activeWorkspaceId);
+  const computeStockScopeKey = useCallback((): string => {
+    if (!state?.activeAccount || state.authRecoveryRequired || !state.activeWorkspaceId || !state.listsLoaded) {
+      return "";
+    }
+    const activeLoginId = state.activeAccount.loginId;
+    const activeWsId = state.activeWorkspaceId;
+    const pinned = runtime.accounts.pinContext?.();
+    if (pinned) {
+      if (pinned.loginId !== activeLoginId || pinned.workspaceId !== activeWsId) return "";
+      return formatOwnerDirectoryScopeKey(activeLoginId, activeWsId, pinned.viewGeneration);
+    }
+    const vg = typeof runtime.accounts.getViewGeneration === "function" ? runtime.accounts.getViewGeneration() : 0;
+    return formatOwnerDirectoryScopeKey(activeLoginId, activeWsId, vg);
+  }, [runtime, state?.activeAccount, state?.authRecoveryRequired, state?.activeWorkspaceId, state?.listsLoaded]);
+  setStockContextScopeKey(computeStockScopeKey());
+  useEffect(() => {
+    setStockContextScopeKey(computeStockScopeKey());
+    const unsub = runtime.accounts.onChange?.(() => {
+      const pinned = runtime.accounts.pinContext?.();
+      if (!pinned || !pinned.workspaceId) {
+        setStockContextScopeKey("");
+        return;
+      }
+      setStockContextScopeKey(formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration));
+    });
+    return () => {
+      unsub?.();
+      setStockContextScopeKey("");
+    };
+  }, [runtime, computeStockScopeKey]);
   const initialSelection = useRef<string | null>(null);
   const loginId = state?.activeAccount?.loginId;
   const workspaceId = state?.activeWorkspaceId ?? state?.workspaces[0]?.workspaceId;
@@ -161,6 +233,13 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
     initialSelection.current = target;
     void runtime.controller.selectWorkspace(workspaceId);
   }, [runtime, loginId, workspaceId, state?.loading, state?.listsLoaded]);
+  useEffect(() => {
+    if (!loginId || !state?.activeWorkspaceId || !state.listsLoaded || state.authRecoveryRequired) return;
+    const timer = window.setTimeout(() => {
+      void runtime.controller.warmWorkspaceNavigation?.();
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [runtime, loginId, state?.activeWorkspaceId, state?.listsLoaded, state?.authRecoveryRequired]);
   if (!state?.activeAccount || state.authRecoveryRequired) {
     return (
       <KitProvider>
@@ -241,11 +320,21 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
     const pairing = runtime.stockRelayPairing;
     const stockPairing = runtime.stockPairing;
     const useAutoPairing = Boolean(stockPairing && pairing === stockPairing.resolve);
-    const autoCoordinator = useAutoPairing && stockPairing
-      ? createStockAutoPairingCoordinator(stockPairing, {
-          clientKind: runtime.desktopAuth ? "desktop" : "web",
-        })
-      : null;
+    let autoCoordinatorPromise: Promise<ReturnType<typeof createStockAutoPairingCoordinator>> | null = null;
+    const getAutoCoordinator = (): Promise<ReturnType<typeof createStockAutoPairingCoordinator>> | null => {
+      if (!useAutoPairing || !stockPairing) return null;
+      autoCoordinatorPromise ??= import("./stock-pairing.ts")
+        .then(({ createStockAutoPairingCoordinator }) =>
+          createStockAutoPairingCoordinator(stockPairing, {
+            clientKind: runtime.desktopAuth ? "desktop" : "web",
+          }),
+        )
+        .catch((error: unknown) => {
+          autoCoordinatorPromise = null;
+          throw error;
+        });
+      return autoCoordinatorPromise;
+    };
     const desktop = detectDesktopOnboardingBridge();
     let disposed = false;
     let retriedPendingRevocations = false;
@@ -294,17 +383,23 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
       let pairingStatesByDeviceId = new Map<string, StockRelayPairingKind>();
       const trustSourcesByDeviceId = new Map<string, "account" | "sas">();
       let keyStatusKind: OwnerControlKeyStatusKind = null;
-      if (autoCoordinator) {
-        const synced = await autoCoordinator.sync(result.directory.devices, pinned, {
-          localDeviceId: localId ?? null,
-          signal,
-        });
-        pairedConfigsByDeviceId = new Map(synced.pairedConfigsByDeviceId);
-        pairingStatesByDeviceId = new Map(synced.pairingStatesByDeviceId);
-        keyStatusKind = synced.keyStatus?.kind ?? null;
-        for (const [deviceId, resolved] of synced.resolvedByDeviceId) {
-          if (resolved.kind === "ready") {
-            trustSourcesByDeviceId.set(deviceId, resolved.trustSource);
+      if (useAutoPairing && stockPairing) {
+        const hasRemoteDevices = result.directory.devices.some((host) => host.deviceId !== localId);
+        if (hasRemoteDevices || autoCoordinatorPromise !== null) {
+          const autoCoordinator = await getAutoCoordinator();
+          if (autoCoordinator) {
+            const synced = await autoCoordinator.sync(result.directory.devices, pinned, {
+              localDeviceId: localId ?? null,
+              signal,
+            });
+            pairedConfigsByDeviceId = new Map(synced.pairedConfigsByDeviceId);
+            pairingStatesByDeviceId = new Map(synced.pairingStatesByDeviceId);
+            keyStatusKind = synced.keyStatus?.kind ?? null;
+            for (const [deviceId, resolved] of synced.resolvedByDeviceId) {
+              if (resolved.kind === "ready") {
+                trustSourcesByDeviceId.set(deviceId, resolved.trustSource);
+              }
+            }
           }
         }
       } else if (pairing) {
@@ -354,6 +449,20 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
             ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory }
             : {}),
         },
+        ...(stockPairing
+          ? {
+              sendHostUpdate: (targetVersion: string) =>
+                stockPairing.sendHostUpdate({
+                  pinned,
+                  host,
+                  targetVersion,
+                  getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
+                  ...(runtime.sessionWebSocketFactory
+                    ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory }
+                    : {}),
+                }),
+            }
+          : {}),
       }));
     });
     const unwatch = runtime.accounts.onChange(() => {
@@ -375,11 +484,24 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
 
 export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThread[] {
   const { runtime, state } = useCompanyWorkspace();
-  const [bindings, setBindings] = useState<readonly Omit<LocalSeatThread, "label">[]>([]);
+  const loginId = state.activeAccount?.loginId ?? null;
+  const activeWorkspaceId = state.activeWorkspaceId ?? null;
+  const scopeKey = useCompanyContextScopeKey();
+  const [scopedBindings, setScopedBindings] = useState<{
+    readonly scopeKey: string;
+    readonly bindings: readonly Omit<LocalSeatThread, "label">[];
+  }>({ scopeKey, bindings: [] });
   useEffect(() => {
+    if (!scopeKey || !loginId || !activeWorkspaceId) {
+      setScopedBindings({ scopeKey: "", bindings: [] });
+      return;
+    }
     const bridge = detectDesktopOnboardingBridge();
     const pinned = bridge && runtime.accounts.pinContext();
-    if (!bridge || !pinned?.workspaceId) return;
+    if (!bridge || !pinned?.workspaceId) {
+      setScopedBindings({ scopeKey, bindings: [] });
+      return;
+    }
     const workspaceId = pinned.workspaceId;
     const stop = new AbortController();
     let read = 0;
@@ -395,25 +517,43 @@ export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThrea
         ]);
         if (stop.signal.aborted || serial !== read || !pinned.isCurrent(workspaceId)) return;
         const device = local.ok ? local.data : null;
-        if (device?.state !== "running") return;
-        setBindings(Array.isArray(cloud.bindings) ? cloud.bindings.flatMap((raw) => {
-          const binding = parseAgentThreadBindingRow(raw);
-          return binding?.engineThreadId && binding.deviceId === device.deviceId &&
-            binding.deviceGeneration === device.deviceGeneration && binding.primaryWorkspaceId === workspaceId
-            ? [{ seatId: binding.principalId, threadId: binding.engineThreadId }] : [];
-        }) : []);
+        if (device?.state !== "running") {
+          setScopedBindings({ scopeKey, bindings: [] });
+          return;
+        }
+        setScopedBindings({
+          scopeKey,
+          bindings: Array.isArray(cloud.bindings)
+            ? cloud.bindings.flatMap((raw) => {
+                const binding = parseAgentThreadBindingRow(raw);
+                return binding?.engineThreadId &&
+                  binding.deviceId === device.deviceId &&
+                  binding.deviceGeneration === device.deviceGeneration &&
+                  binding.primaryWorkspaceId === workspaceId
+                  ? [{ seatId: binding.principalId, threadId: binding.engineThreadId }]
+                  : [];
+              })
+            : [],
+        });
       } catch {
-        if (!stop.signal.aborted && serial === read) setBindings([]);
+        if (!stop.signal.aborted && serial === read && pinned.isCurrent(workspaceId)) {
+          setScopedBindings({ scopeKey, bindings: [] });
+        }
       }
     };
     void refresh();
     const unsubscribe = bridge.onLocalHostStatusChanged(() => void refresh());
     return () => { stop.abort(); unsubscribe(); };
-  }, [runtime, state.roster, refreshVersion]);
-  return bindings.flatMap((binding) => {
-    const seat = state.roster.find((row) => row.principalId === binding.seatId);
-    return seat ? [{ ...binding, label: seat.name }] : [];
-  });
+  }, [runtime, loginId, activeWorkspaceId, scopeKey, refreshVersion]);
+  const bindings = scopeKey && scopedBindings.scopeKey === scopeKey ? scopedBindings.bindings : [];
+  return useMemo(() => {
+    if (bindings.length === 0 || state.roster.length === 0) return [];
+    const rosterById = new Map(state.roster.map((row) => [row.principalId, row.name]));
+    return bindings.flatMap((binding) => {
+      const label = rosterById.get(binding.seatId);
+      return label ? [{ ...binding, label }] : [];
+    });
+  }, [bindings, state.roster]);
 }
 
 export function CompanyPage({
@@ -430,39 +570,51 @@ export function CompanyPage({
   useEffect(() => {
     const section = surface === "dms" ? "channels" : surface;
     if (controller.getState().section !== section) controller.setSection(section);
-    if (surface === "roster") void controller.refreshOverview();
-    if (surface === "todos") void controller.refreshWaiting();
+    if (surface === "roster") void controller.refreshOverview({ maxAgeMs: 15_000 });
+    if (surface === "todos") void controller.refreshWaiting({ maxAgeMs: 15_000 });
   }, [controller, surface]);
   switch (surface) {
     case "channels":
     case "dms":
       return <CompanyFeed key={surface} direct={surface === "dms"} navigate={navigate} />;
     case "brain":
-      return <CompanyBrain />;
+      return (
+        <Suspense fallback={<StageFeedSkeleton />}>
+          <LazyCompanyBrain />
+        </Suspense>
+      );
     case "files":
-      return <CompanyFiles />;
+      return (
+        <Suspense fallback={<StageFeedSkeleton />}>
+          <LazyCompanyFiles />
+        </Suspense>
+      );
     case "roster":
       return (
-        <CompanyRoster
-          overview={
-            state.failedReads.includes("overview") || state.overview?.workspaceId !== state.activeWorkspaceId
-              ? null
-              : state.overview
-          }
-        />
+        <Suspense fallback={<StageFeedSkeleton />}>
+          <LazyCompanyRoster
+            overview={
+              state.failedReads.includes("overview") || state.overview?.workspaceId !== state.activeWorkspaceId
+                ? null
+                : state.overview
+            }
+          />
+        </Suspense>
       );
     case "todos":
       return (
-        <CompanyTodos
-          onOpenFeed={(target) => {
-            void controller.selectFeed(target);
-            navigate(target.kind === "channel" ? "channels" : "dms");
-          }}
-          onOpenBrainTopic={(topic) => {
-            void controller.openBrainTopic({ topic, channelId: null });
-            navigate("brain");
-          }}
-        />
+        <Suspense fallback={<StageFeedSkeleton />}>
+          <LazyCompanyTodos
+            onOpenFeed={(target) => {
+              void controller.selectFeed(target);
+              navigate(target.kind === "channel" ? "channels" : "dms");
+            }}
+            onOpenBrainTopic={(topic) => {
+              void controller.openBrainTopic({ topic, channelId: null });
+              navigate("brain");
+            }}
+          />
+        </Suspense>
       );
   }
 }
@@ -523,8 +675,21 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
   );
 }
 
-export { CompanySettingsPage } from "./CompanySettings.tsx";
-export { CompanyConnectors } from "./CompanyConnectors.tsx";
+export function CompanySettingsPage({ section }: { readonly section: CompanySettingsSectionId }): ReactElement {
+  return (
+    <Suspense fallback={<StageFeedSkeleton />}>
+      <LazyCompanySettingsPage section={section} />
+    </Suspense>
+  );
+}
+
+export function CompanyConnectors({ connector }: { readonly connector: string | undefined }): ReactElement {
+  return (
+    <Suspense fallback={<StageFeedSkeleton />}>
+      <LazyCompanyConnectors connector={connector} />
+    </Suspense>
+  );
+}
 
 
 export type CompanyPaletteRoute = `/company/${CompanySurface}` | "/settings";

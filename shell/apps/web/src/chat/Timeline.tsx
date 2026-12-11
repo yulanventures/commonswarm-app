@@ -13,12 +13,11 @@ import type { LoadAttachmentBlob } from "./MessageAttachments.tsx";
 import type { ToggleReactionHandler } from "./MessageReactions.tsx";
 import type { MarkdownContext } from "./Markdown.tsx";
 import {
-  buildTimeline,
-  dayLabel,
-  firstIncomingUnreadId,
-  jumpPillKind,
-  newlyRepliedThreadRoots,
-} from "./timeline-model.ts";
+  pruneRememberedTimelineScroll,
+  rememberedTimelineScroll as remembered,
+} from "./timeline-scroll-memory.ts";
+
+export { pruneRememberedTimelineScroll };
 
 export interface TimelineProps {
   /** Identity of the place shown. The parent keys this component by it, so each place mounts fresh. */
@@ -61,24 +60,15 @@ export interface TimelineProps {
   readonly coverSignal?: unknown;
 }
 
-/** Where each scoped place was last left: its offset, or that it was following the end. */
-const remembered = new Map<string, { readonly top: number; readonly atEnd: boolean }>();
-const END_SLACK = 48;
+import {
+  buildTimeline,
+  dayLabel,
+  firstIncomingUnreadId,
+  jumpPillKind,
+  newlyRepliedThreadRoots,
+} from "./timeline-model.ts";
 
-/** Purge remembered scroll positions for signed-out or removed accounts. */
-export function pruneRememberedTimelineScroll(ownedLoginIds: ReadonlySet<string>): void {
-  if (ownedLoginIds.size === 0) {
-    remembered.clear();
-    return;
-  }
-  for (const key of [...remembered.keys()]) {
-    const colon = key.indexOf(":");
-    const loginId = colon > 0 ? key.slice(0, colon) : "";
-    if (!loginId || !ownedLoginIds.has(loginId)) {
-      remembered.delete(key);
-    }
-  }
-}
+const END_SLACK = 48;
 
 function visibleSignalsFrom(signals: readonly SignalRecord[]): SignalRecord[] {
   const rootIds = new Set<string>();

@@ -60,6 +60,7 @@ import {
   type WorkspaceMemberRecord,
   type WorkspaceSignalEvent,
   type WorkspaceSummary,
+  type KeyValueStoragePort,
 } from "../../contracts/src/index.ts";
 import type { ShellAccountManager } from "./account-manager.ts";
 import { StaleContextError, type ShellConnectionManager } from "./connection-manager.ts";
@@ -132,7 +133,9 @@ import {
   historyRequest,
   inServerOrder,
   laterCursor,
+  channelStarCommand,
   markReadCommand,
+  markReadNowCommand,
   mentionsForBody,
   mergeSignals,
   newerCursorOf,
@@ -153,6 +156,22 @@ import type { HouseholdContentRole } from "../../../../src/protocol/household-ob
 import { listsAccessAnswer, listsAccessCommand } from "./lists-access.ts";
 import { removalCommand, removalScopeFrom, type AgentRemovalScope } from "./agent-removal.ts";
 import { workspaceOverviewFrom, type WorkspaceOverview } from "./overview.ts";
+
+/**
+ * Requires an affirmative `{ status: "accepted", ok: true }` receipt from the command Edge
+ * function before treating a cloud agent mutation as committed. Empty, malformed, or ambiguous
+ * HTTP 2xx payloads throw TypeError so rename refuses to touch local/engine state and removal
+ * routes through the unknown-outcome roster settlement path.
+ */
+function assertAcceptedCommandReceipt(body: unknown, label: string): void {
+  const record =
+    body !== null && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : null;
+  if (!record || record.status !== "accepted" || record.ok !== true) {
+    throw new TypeError(`The ${label} answer was not one this app can read.`);
+  }
+}
 
 /** The lists a workspace loads beside its channels. */
 /** One opening of "add an agent", bound to the context it was opened in (`beginAgentAdd`). */
@@ -334,8 +353,459 @@ export interface WorkspaceControllerState {
 export interface WorkspaceControllerOptions {
   readonly accounts: ShellAccountManager;
   readonly connection: ShellConnectionManager;
+  readonly storage?: KeyValueStoragePort;
   readonly generateId?: () => string;
   readonly now?: () => number;
+}
+
+const MAX_CACHED_WORKSPACES = 8;
+const MAX_CACHED_FEEDS_PER_WORKSPACE = 24;
+const MAX_CACHED_BRAIN_PAGES = 30;
+const MAX_CACHED_TODO_DETAILS = 40;
+const MAX_CACHED_ATTACHMENT_BLOBS = 16;
+const MAX_CACHED_ATTACHMENT_BLOB_BYTES = 24 * 1024 * 1024;
+const PERSISTED_SWR_PREFIX = "cs:swr:v1:";
+const PERSISTED_SWR_GLOBAL_INDEX_KEY = `${PERSISTED_SWR_PREFIX}index`;
+const PERSISTED_SWR_SCHEMA_VERSION = 3;
+const MAX_PERSISTED_SWR_ITEMS = 500;
+const FEED_REVALIDATE_MIN_AGE_MS = 2_000;
+
+interface PersistedChannelMetadata {
+  readonly channelId: string;
+  readonly conversationId: string;
+  readonly name: string;
+  readonly slug: string;
+  readonly isGeneral: boolean;
+  readonly isPrivate: boolean;
+  readonly unreadCount: number;
+  readonly starred: boolean;
+  readonly readThroughAt: string | null;
+  readonly readThroughId: string | null;
+  readonly archivedAt: string | null;
+  readonly leadMode: "workspace" | "agent" | "none";
+  readonly leadAgentPrincipalId: string | null;
+  readonly createdByKind: "user" | "agent" | null;
+  readonly createdByPrincipal: string | null;
+}
+
+interface PersistedConversationMetadata {
+  readonly conversationId: string;
+  readonly kind: "dm" | "group_dm";
+  readonly peerAgentId: string | null;
+  readonly peerUserId: string | null;
+  readonly soleActiveAgentId: string | null;
+  readonly unreadCount: number;
+  readonly readThroughAt: string | null;
+  readonly readThroughId: string | null;
+  readonly lastActivityAt: string | null;
+}
+
+interface PersistedMemberMetadata {
+  readonly userId: string;
+  readonly role: "owner" | "admin" | "member";
+  readonly revokedAt: string | null;
+}
+
+interface PersistedAgentSeatMetadata {
+  readonly principalId: string;
+  readonly name: string;
+  readonly ownerUserId: string;
+  readonly turnOnly: boolean;
+  readonly transport: "local" | "hosted_mcp";
+  readonly model: string | null;
+}
+
+/**
+ * Strict closed metadata-only schema written to durable browser storage (`cs:swr:v1:*`).
+ * Contains workspace/channel/conversation/member/roster structural metadata and badge counts ONLY:
+ * zero free-text message bodies, Brain topics/memories, waiting item content, todos, file URLs,
+ * emails, or live overview payloads are ever persisted to disk.
+ */
+interface PersistedWorkspaceSwrMetadata {
+  readonly schemaVersion: typeof PERSISTED_SWR_SCHEMA_VERSION;
+  readonly loginId: string;
+  readonly userId: string;
+  readonly workspaceId: string;
+  readonly savedAtMs: number;
+  readonly channels: readonly PersistedChannelMetadata[];
+  readonly conversations: readonly PersistedConversationMetadata[];
+  readonly members: readonly PersistedMemberMetadata[];
+  readonly roster: readonly PersistedAgentSeatMetadata[];
+  readonly agentNames: readonly (readonly [string, string])[];
+  readonly activeFeed: ActiveFeedTarget | null;
+  readonly waitingAsksTotal: number;
+  readonly waitingTodosTotal: number;
+}
+
+const PERSISTED_SWR_ROOT_KEYS = new Set<string>([
+  "schemaVersion",
+  "loginId",
+  "userId",
+  "workspaceId",
+  "savedAtMs",
+  "channels",
+  "conversations",
+  "members",
+  "roster",
+  "agentNames",
+  "activeFeed",
+  "waitingAsksTotal",
+  "waitingTodosTotal",
+]);
+
+const PERSISTED_CHANNEL_KEYS = new Set<string>([
+  "channelId",
+  "conversationId",
+  "name",
+  "slug",
+  "isGeneral",
+  "isPrivate",
+  "unreadCount",
+  "starred",
+  "readThroughAt",
+  "readThroughId",
+  "archivedAt",
+  "leadMode",
+  "leadAgentPrincipalId",
+  "createdByKind",
+  "createdByPrincipal",
+]);
+
+const PERSISTED_CONVERSATION_KEYS = new Set<string>([
+  "conversationId",
+  "kind",
+  "peerAgentId",
+  "peerUserId",
+  "soleActiveAgentId",
+  "unreadCount",
+  "readThroughAt",
+  "readThroughId",
+  "lastActivityAt",
+]);
+
+const PERSISTED_MEMBER_KEYS = new Set<string>(["userId", "role", "revokedAt"]);
+
+const PERSISTED_AGENT_SEAT_KEYS = new Set<string>([
+  "principalId",
+  "name",
+  "ownerUserId",
+  "turnOnly",
+  "transport",
+  "model",
+]);
+
+const PERSISTED_ACTIVE_CHANNEL_KEYS = new Set<string>(["kind", "channelId"]);
+const PERSISTED_ACTIVE_CONVERSATION_KEYS = new Set<string>(["kind", "conversationId"]);
+
+function isPlainObjectWithExactKeys(
+  value: unknown,
+  allowedKeys: ReadonlySet<string>,
+): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== allowedKeys.size) return false;
+  for (const key of keys) {
+    if (!allowedKeys.has(key)) return false;
+  }
+  return true;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isNullableStringValue(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function parsePersistedChannelMetadata(raw: unknown): ChannelRecord | null {
+  if (!isPlainObjectWithExactKeys(raw, PERSISTED_CHANNEL_KEYS)) return null;
+  if (
+    !isNonEmptyString(raw.channelId) ||
+    !isNonEmptyString(raw.conversationId) ||
+    typeof raw.name !== "string" ||
+    typeof raw.slug !== "string" ||
+    typeof raw.isGeneral !== "boolean" ||
+    typeof raw.isPrivate !== "boolean" ||
+    !isNonNegativeInt(raw.unreadCount) ||
+    typeof raw.starred !== "boolean" ||
+    !isNullableStringValue(raw.readThroughAt) ||
+    !isNullableStringValue(raw.readThroughId) ||
+    !isNullableStringValue(raw.archivedAt) ||
+    (raw.leadMode !== "workspace" && raw.leadMode !== "agent" && raw.leadMode !== "none") ||
+    !isNullableStringValue(raw.leadAgentPrincipalId) ||
+    (raw.createdByKind !== null && raw.createdByKind !== "user" && raw.createdByKind !== "agent") ||
+    !isNullableStringValue(raw.createdByPrincipal)
+  ) {
+    return null;
+  }
+  return {
+    channelId: raw.channelId,
+    conversationId: raw.conversationId,
+    name: raw.name,
+    slug: raw.slug,
+    isGeneral: raw.isGeneral,
+    isPrivate: raw.isPrivate,
+    unreadCount: raw.unreadCount,
+    starred: raw.starred,
+    readThroughAt: raw.readThroughAt,
+    readThroughId: raw.readThroughId,
+    archivedAt: raw.archivedAt,
+    leadMode: raw.leadMode,
+    leadAgentPrincipalId: raw.leadAgentPrincipalId,
+    createdByKind: raw.createdByKind,
+    createdByPrincipal: raw.createdByPrincipal,
+  };
+}
+
+function parsePersistedConversationMetadata(raw: unknown): ConversationRecord | null {
+  if (!isPlainObjectWithExactKeys(raw, PERSISTED_CONVERSATION_KEYS)) return null;
+  if (
+    !isNonEmptyString(raw.conversationId) ||
+    (raw.kind !== "dm" && raw.kind !== "group_dm") ||
+    !isNullableStringValue(raw.peerAgentId) ||
+    !isNullableStringValue(raw.peerUserId) ||
+    !isNullableStringValue(raw.soleActiveAgentId) ||
+    !isNonNegativeInt(raw.unreadCount) ||
+    !isNullableStringValue(raw.readThroughAt) ||
+    !isNullableStringValue(raw.readThroughId) ||
+    !isNullableStringValue(raw.lastActivityAt)
+  ) {
+    return null;
+  }
+  return {
+    conversationId: raw.conversationId,
+    kind: raw.kind,
+    title: raw.kind === "group_dm" ? "Group message" : "Direct message",
+    participantNames: [],
+    peerAgentId: raw.peerAgentId,
+    peerUserId: raw.peerUserId,
+    soleActiveAgentId: raw.soleActiveAgentId,
+    unreadCount: raw.unreadCount,
+    readThroughAt: raw.readThroughAt,
+    readThroughId: raw.readThroughId,
+    lastActivityAt: raw.lastActivityAt,
+  };
+}
+
+function parsePersistedMemberMetadata(raw: unknown): WorkspaceMemberRecord | null {
+  if (!isPlainObjectWithExactKeys(raw, PERSISTED_MEMBER_KEYS)) return null;
+  if (
+    !isNonEmptyString(raw.userId) ||
+    (raw.role !== "owner" && raw.role !== "admin" && raw.role !== "member") ||
+    !isNullableStringValue(raw.revokedAt)
+  ) {
+    return null;
+  }
+  return {
+    userId: raw.userId,
+    displayName: "Member",
+    email: null,
+    role: raw.role,
+    revokedAt: raw.revokedAt,
+  };
+}
+
+function parsePersistedAgentSeatMetadata(raw: unknown): AgentSeatRecord | null {
+  if (!isPlainObjectWithExactKeys(raw, PERSISTED_AGENT_SEAT_KEYS)) return null;
+  if (
+    !isNonEmptyString(raw.principalId) ||
+    typeof raw.name !== "string" ||
+    !isNonEmptyString(raw.ownerUserId) ||
+    typeof raw.turnOnly !== "boolean" ||
+    (raw.transport !== "local" && raw.transport !== "hosted_mcp") ||
+    !isNullableStringValue(raw.model)
+  ) {
+    return null;
+  }
+  return {
+    principalId: raw.principalId,
+    name: raw.name,
+    ownerUserId: raw.ownerUserId,
+    turnOnly: raw.turnOnly,
+    transport: raw.transport,
+    model: raw.model,
+  };
+}
+
+function parsePersistedActiveFeed(raw: unknown): ActiveFeedTarget | null | undefined {
+  if (raw === null) return null;
+  if (isPlainObjectWithExactKeys(raw, PERSISTED_ACTIVE_CHANNEL_KEYS)) {
+    if (raw.kind === "channel" && isNonEmptyString(raw.channelId)) {
+      return { kind: "channel", channelId: raw.channelId };
+    }
+    return undefined;
+  }
+  if (isPlainObjectWithExactKeys(raw, PERSISTED_ACTIVE_CONVERSATION_KEYS)) {
+    if (raw.kind === "conversation" && isNonEmptyString(raw.conversationId)) {
+      return { kind: "conversation", conversationId: raw.conversationId };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function parsePersistedWorkspaceSwrMetadata(
+  raw: unknown,
+  expectedLoginId: string,
+  expectedUserId: string,
+  expectedWorkspaceId: string,
+): CachedWorkspaceSnapshot | null {
+  if (!isPlainObjectWithExactKeys(raw, PERSISTED_SWR_ROOT_KEYS)) return null;
+  if (
+    raw.schemaVersion !== PERSISTED_SWR_SCHEMA_VERSION ||
+    raw.loginId !== expectedLoginId ||
+    raw.userId !== expectedUserId ||
+    !isNonEmptyString(raw.workspaceId) ||
+    raw.workspaceId.toLowerCase() !== expectedWorkspaceId.toLowerCase() ||
+    !isNonNegativeInt(raw.savedAtMs) ||
+    !isNonNegativeInt(raw.waitingAsksTotal) ||
+    !isNonNegativeInt(raw.waitingTodosTotal) ||
+    !Array.isArray(raw.channels) ||
+    raw.channels.length > MAX_PERSISTED_SWR_ITEMS ||
+    !Array.isArray(raw.conversations) ||
+    raw.conversations.length > MAX_PERSISTED_SWR_ITEMS ||
+    !Array.isArray(raw.members) ||
+    raw.members.length > MAX_PERSISTED_SWR_ITEMS ||
+    !Array.isArray(raw.roster) ||
+    raw.roster.length > MAX_PERSISTED_SWR_ITEMS ||
+    !Array.isArray(raw.agentNames) ||
+    raw.agentNames.length > MAX_PERSISTED_SWR_ITEMS
+  ) {
+    return null;
+  }
+  const activeFeed = parsePersistedActiveFeed(raw.activeFeed);
+  if (activeFeed === undefined) return null;
+
+  const channels: ChannelRecord[] = [];
+  for (const item of raw.channels) {
+    const parsed = parsePersistedChannelMetadata(item);
+    if (!parsed) return null;
+    channels.push(parsed);
+  }
+  const conversations: ConversationRecord[] = [];
+  for (const item of raw.conversations) {
+    const parsed = parsePersistedConversationMetadata(item);
+    if (!parsed) return null;
+    conversations.push(parsed);
+  }
+  const members: WorkspaceMemberRecord[] = [];
+  for (const item of raw.members) {
+    const parsed = parsePersistedMemberMetadata(item);
+    if (!parsed) return null;
+    members.push(parsed);
+  }
+  const roster: AgentSeatRecord[] = [];
+  for (const item of raw.roster) {
+    const parsed = parsePersistedAgentSeatMetadata(item);
+    if (!parsed) return null;
+    roster.push(parsed);
+  }
+  const agentNames: [string, string][] = [];
+  for (const entry of raw.agentNames) {
+    if (
+      !Array.isArray(entry) ||
+      entry.length !== 2 ||
+      !isNonEmptyString(entry[0]) ||
+      typeof entry[1] !== "string"
+    ) {
+      return null;
+    }
+    agentNames.push([entry[0], entry[1]]);
+  }
+
+  return {
+    loginId: raw.loginId,
+    userId: raw.userId,
+    workspaceId: raw.workspaceId,
+    savedAtMs: raw.savedAtMs,
+    channels,
+    conversations,
+    members,
+    roster,
+    agentNames,
+    // Full content surfaces remain strictly in memory and are re-fetched authoritatively on cold start.
+    files: [],
+    brainTopics: [],
+    brainMemories: [],
+    brainMemoriesLoaded: false,
+    todos: [],
+    todosRefusal: null,
+    overview: null,
+    waitingAsks: [],
+    waitingAsksTotal: raw.waitingAsksTotal,
+    waitingAsksTruncated: false,
+    waitingAsksLoaded: false,
+    waitingAskChoices: {},
+    waitingTodos: [],
+    waitingTodosTotal: raw.waitingTodosTotal,
+    waitingTodosTruncated: false,
+    waitingTodosLoaded: false,
+    activeFeed,
+    activeSignals: [],
+    activeSignalsNextCursor: null,
+    activeNewerCursor: null,
+  };
+}
+
+interface CachedFeedSnapshot {
+  readonly place: PostPlace;
+  readonly signals: readonly SignalRecord[];
+  readonly signalsNextCursor: string | null;
+  readonly newerCursor: HistoryCursor | null;
+  readonly fetchedAtMs: number;
+  needsRevalidate: boolean;
+}
+
+interface CachedWorkspaceSnapshot {
+  readonly loginId: string;
+  readonly userId: string;
+  readonly workspaceId: string;
+  readonly savedAtMs: number;
+  readonly channels: readonly ChannelRecord[];
+  readonly conversations: readonly ConversationRecord[];
+  readonly members: readonly WorkspaceMemberRecord[];
+  readonly roster: readonly AgentSeatRecord[];
+  readonly agentNames: readonly (readonly [string, string])[];
+  readonly files: readonly WorkspaceFileRecord[];
+  readonly brainTopics: readonly BrainTopicSummary[];
+  readonly brainMemories: readonly BrainMemoryRecord[];
+  readonly brainMemoriesLoaded: boolean;
+  readonly todos: readonly TodoItem[];
+  readonly todosRefusal: string | null;
+  readonly overview: WorkspaceOverview | null;
+  readonly waitingAsks: readonly DecisionAsk[];
+  readonly waitingAsksTotal: number;
+  readonly waitingAsksTruncated: boolean;
+  readonly waitingAsksLoaded: boolean;
+  readonly waitingAskChoices: Readonly<Record<string, AskChoiceState>>;
+  readonly waitingTodos: readonly WaitingTodoEntry[];
+  readonly waitingTodosTotal: number;
+  readonly waitingTodosTruncated: boolean;
+  readonly waitingTodosLoaded: boolean;
+  readonly activeFeed: ActiveFeedTarget | null;
+  readonly activeSignals: readonly SignalRecord[];
+  readonly activeSignalsNextCursor: string | null;
+  readonly activeNewerCursor: HistoryCursor | null;
+}
+
+interface CachedTodoDetailEntry {
+  readonly version: number;
+  readonly detail: TodoItem;
+  readonly comments: readonly TodoCommentRecord[];
+}
+
+interface CachedAttachmentBlobEntry {
+  readonly blob: Blob;
+  readonly contentWarning: string;
+  readonly bytes: number;
+  objectUrl?: string;
 }
 
 export type ReactionToggleResult =
@@ -692,25 +1162,45 @@ export function stagedPostSignalTimeoutMs(stagedCount: number): number | undefin
 export class WorkspaceController {
   private readonly accounts: ShellAccountManager;
   private readonly connection: ShellConnectionManager;
+  private readonly storage: KeyValueStoragePort | null;
   private readonly generateId: () => string;
   private readonly now: () => number;
   private readonly listeners = new Set<() => void>();
   private readonly unsubAccounts: () => void;
   private readonly unsubConnection: () => void;
   private readonly previewUrlCache = new ChatImagePreviewCache();
+  /** Strictly account-and-workspace-scoped warm snapshots; cleared on account switch, sign-out, or auth expiry. */
+  private readonly workspaceSnapshots = new Map<string, CachedWorkspaceSnapshot>();
+  /** Workspace-and-account-scoped LRU caches; cleared synchronously on workspace/account switch, sign-out, or auth expiry. */
+  private readonly feedCache = new Map<string, CachedFeedSnapshot>();
+  private readonly brainPageCache = new Map<string, BrainPageDetail>();
+  private readonly todoDetailCache = new Map<string, CachedTodoDetailEntry>();
+  private readonly attachmentBlobCache = new Map<string, CachedAttachmentBlobEntry>();
+  private attachmentBlobCacheBytes = 0;
+  private readonly touchedSwrKeys = new Set<string>();
+  private readonly memberNames = new Map<string, string>();
+  private filesLoadedAtMs = 0;
+  private brainMemoriesLoadedAtMs = 0;
+  private waitingLoadedAtMs = 0;
+  private overviewLoadedAtMs = 0;
+  private workspaceBootstrapUnsupported = false;
 
+  private knownLoginIds: Set<string>;
   private lastSeenLoginId: string | null;
   private lastSeenWorkspaceId: string | null;
   private activeAbort: AbortController | null = null;
+  private accountOverviewAbort: AbortController | null = null;
   private state: WorkspaceControllerState;
 
   constructor(options: WorkspaceControllerOptions) {
     this.accounts = options.accounts;
     this.connection = options.connection;
+    this.storage = options.storage ?? null;
     this.generateId = options.generateId ?? (() => globalThis.crypto.randomUUID());
     this.now = options.now ?? (() => Date.now());
 
     const activeAccount = this.accounts.getActiveAccount();
+    this.knownLoginIds = new Set(this.accounts.getAccounts().map((account) => account.loginId));
     this.lastSeenLoginId = activeAccount?.loginId ?? null;
     this.lastSeenWorkspaceId = this.accounts.getActiveWorkspaceId();
 
@@ -763,6 +1253,9 @@ export class WorkspaceController {
 
     this.unsubAccounts = this.accounts.onChange(() => this.handleAccountManagerChange());
     this.unsubConnection = this.connection.onStatusChange((ev) => {
+      if (ev.status === "auth_expired") {
+        this.clearAllAccountCaches(this.lastSeenLoginId);
+      }
       this.patch({
         connectionStatus: ev.status,
         ...(ev.status === "auth_expired" ? { authRecoveryRequired: true } : {}),
@@ -812,6 +1305,546 @@ export class WorkspaceController {
     this.patch(delta);
   }
 
+  private revokeBlobObjectUrl(url?: string | null): void {
+    if (!url || !url.startsWith("blob:")) return;
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Best-effort revocation.
+      }
+    }
+  }
+
+  private clearAttachmentBlobCache(): void {
+    for (const entry of this.attachmentBlobCache.values()) {
+      this.revokeBlobObjectUrl(entry.objectUrl);
+    }
+    this.attachmentBlobCache.clear();
+    this.attachmentBlobCacheBytes = 0;
+  }
+
+  private clearWorkspaceLocalCaches(): void {
+    this.feedCache.clear();
+    this.brainPageCache.clear();
+    this.todoDetailCache.clear();
+    this.clearAttachmentBlobCache();
+    this.previewUrlCache.clear();
+    this.memberNames.clear();
+    this.filesLoadedAtMs = 0;
+    this.brainMemoriesLoadedAtMs = 0;
+    this.waitingLoadedAtMs = 0;
+    this.overviewLoadedAtMs = 0;
+  }
+
+  private enumeratePersistedSwrKeys(): string[] {
+    if (!this.storage) return [];
+    const found = new Set<string>(this.touchedSwrKeys);
+    const readIndex = (indexKey: string) => {
+      try {
+        const raw = this.storage!.getItem(indexKey);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (typeof entry === "string" && entry.startsWith(PERSISTED_SWR_PREFIX)) {
+              found.add(entry);
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupted index; best-effort sweep continues below.
+      }
+    };
+    readIndex(PERSISTED_SWR_GLOBAL_INDEX_KEY);
+    const maybeStorage = this.storage as KeyValueStoragePort & {
+      readonly length?: number;
+      key?: (index: number) => string | null;
+      keys?: () => Iterable<string>;
+    };
+    try {
+      if (typeof maybeStorage.keys === "function") {
+        for (const k of maybeStorage.keys()) {
+          if (typeof k === "string" && k.startsWith(PERSISTED_SWR_PREFIX)) found.add(k);
+        }
+      } else if (typeof maybeStorage.length === "number" && typeof maybeStorage.key === "function") {
+        for (let i = 0; i < maybeStorage.length; i += 1) {
+          const k = maybeStorage.key(i);
+          if (typeof k === "string" && k.startsWith(PERSISTED_SWR_PREFIX)) found.add(k);
+        }
+      }
+    } catch {
+      // Storage enumeration is best-effort.
+    }
+    return [...found];
+  }
+
+  private purgeAllPersistedSwr(extraLoginIds: readonly (string | null | undefined)[] = []): void {
+    if (!this.storage) {
+      this.touchedSwrKeys.clear();
+      return;
+    }
+    const keysToRemove = new Set<string>(this.enumeratePersistedSwrKeys());
+    const loginIds = new Set<string>([
+      ...this.knownLoginIds,
+      ...this.accounts.getAccounts().map((account) => account.loginId),
+    ]);
+    if (this.lastSeenLoginId) loginIds.add(this.lastSeenLoginId);
+    for (const id of extraLoginIds) {
+      if (id) loginIds.add(id);
+    }
+    for (const loginId of loginIds) {
+      const loginIndexKey = `${PERSISTED_SWR_PREFIX}index:${loginId}`;
+      keysToRemove.add(loginIndexKey);
+      try {
+        const raw = this.storage.getItem(loginIndexKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const entry of parsed) {
+              if (typeof entry === "string" && entry.startsWith(PERSISTED_SWR_PREFIX)) {
+                keysToRemove.add(entry);
+              }
+            }
+          }
+        }
+      } catch {
+        // Best-effort cleanup of corrupted per-login index.
+      }
+    }
+    keysToRemove.add(PERSISTED_SWR_GLOBAL_INDEX_KEY);
+    for (const key of keysToRemove) {
+      try {
+        this.storage.removeItem(key);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    this.touchedSwrKeys.clear();
+  }
+
+  private clearAllAccountCaches(previousLoginId?: string | null): void {
+    this.clearWorkspaceLocalCaches();
+    this.workspaceSnapshots.clear();
+    this.purgeAllPersistedSwr([previousLoginId]);
+    this.connection.invalidateReadCache(true);
+  }
+
+  private scopeCachePrefix(pinned: PinnedAccountContext, workspaceId: string): string {
+    return `${pinned.loginId}::${pinned.userId}::${workspaceId.toLowerCase()}::`;
+  }
+
+  private feedCacheKey(pinned: PinnedAccountContext, workspaceId: string, conversationId: string): string {
+    return `${this.scopeCachePrefix(pinned, workspaceId)}${conversationId.toLowerCase()}`;
+  }
+
+  private brainPageCacheKey(pinned: PinnedAccountContext, workspaceId: string, fileId: string, version: number): string {
+    return `${this.scopeCachePrefix(pinned, workspaceId)}${fileId.toLowerCase()}:${version}`;
+  }
+
+  private todoDetailCacheKey(pinned: PinnedAccountContext, workspaceId: string, todoId: string, version: number): string {
+    return `${this.scopeCachePrefix(pinned, workspaceId)}${todoId.toLowerCase()}:${version}`;
+  }
+
+  private attachmentBlobCacheKey(pinned: PinnedAccountContext, workspaceId: string, fileId: string, versionN: number): string {
+    return `${this.scopeCachePrefix(pinned, workspaceId)}${fileId.toLowerCase()}:${versionN}`;
+  }
+
+  private workspaceSnapshotKey(loginId: string, userId: string, workspaceId: string): string {
+    return `${loginId}::${userId}::${workspaceId.toLowerCase()}`;
+  }
+
+  private persistedSwrKey(loginId: string, userId: string, workspaceId: string): string {
+    return `${PERSISTED_SWR_PREFIX}${loginId}:${userId}:${workspaceId.toLowerCase()}`;
+  }
+
+  private hasDurableAccountOwnership(loginId: string, userId: string): boolean {
+    return this.accounts
+      .getAccounts()
+      .some((account) => account.loginId === loginId && account.userId === userId);
+  }
+
+  private projectSnapshotForPersistence(snapshot: CachedWorkspaceSnapshot): PersistedWorkspaceSwrMetadata {
+    const channels: PersistedChannelMetadata[] = snapshot.channels.slice(0, MAX_PERSISTED_SWR_ITEMS).map((ch) => ({
+      channelId: ch.channelId,
+      conversationId: ch.conversationId,
+      name: ch.name,
+      slug: ch.slug,
+      isGeneral: Boolean(ch.isGeneral),
+      isPrivate: Boolean(ch.isPrivate),
+      unreadCount: Number.isInteger(ch.unreadCount) && ch.unreadCount >= 0 ? ch.unreadCount : 0,
+      starred: Boolean(ch.starred),
+      readThroughAt: typeof ch.readThroughAt === "string" ? ch.readThroughAt : null,
+      readThroughId: typeof ch.readThroughId === "string" ? ch.readThroughId : null,
+      archivedAt: typeof ch.archivedAt === "string" ? ch.archivedAt : null,
+      leadMode: ch.leadMode === "agent" || ch.leadMode === "none" ? ch.leadMode : "workspace",
+      leadAgentPrincipalId: typeof ch.leadAgentPrincipalId === "string" ? ch.leadAgentPrincipalId : null,
+      createdByKind: ch.createdByKind === "user" || ch.createdByKind === "agent" ? ch.createdByKind : null,
+      createdByPrincipal: typeof ch.createdByPrincipal === "string" ? ch.createdByPrincipal : null,
+    }));
+    const conversations: PersistedConversationMetadata[] = snapshot.conversations
+      .slice(0, MAX_PERSISTED_SWR_ITEMS)
+      .map((conv) => ({
+        conversationId: conv.conversationId,
+        kind: conv.kind === "group_dm" ? "group_dm" : "dm",
+        peerAgentId: typeof conv.peerAgentId === "string" ? conv.peerAgentId : null,
+        peerUserId: typeof conv.peerUserId === "string" ? conv.peerUserId : null,
+        soleActiveAgentId: typeof conv.soleActiveAgentId === "string" ? conv.soleActiveAgentId : null,
+        unreadCount: Number.isInteger(conv.unreadCount) && conv.unreadCount >= 0 ? conv.unreadCount : 0,
+        readThroughAt: typeof conv.readThroughAt === "string" ? conv.readThroughAt : null,
+        readThroughId: typeof conv.readThroughId === "string" ? conv.readThroughId : null,
+        lastActivityAt: typeof conv.lastActivityAt === "string" ? conv.lastActivityAt : null,
+      }));
+    const members: PersistedMemberMetadata[] = snapshot.members.slice(0, MAX_PERSISTED_SWR_ITEMS).map((member) => ({
+      userId: member.userId,
+      role: member.role === "owner" || member.role === "admin" ? member.role : "member",
+      revokedAt: typeof member.revokedAt === "string" ? member.revokedAt : null,
+    }));
+    const roster: PersistedAgentSeatMetadata[] = snapshot.roster.slice(0, MAX_PERSISTED_SWR_ITEMS).map((seat) => ({
+      principalId: seat.principalId,
+      name: seat.name,
+      ownerUserId: seat.ownerUserId,
+      turnOnly: Boolean(seat.turnOnly),
+      transport: seat.transport === "hosted_mcp" ? "hosted_mcp" : "local",
+      model: typeof seat.model === "string" ? seat.model : null,
+    }));
+    const agentNames: readonly (readonly [string, string])[] = snapshot.agentNames
+      .filter((entry) => isNonEmptyString(entry[0]) && typeof entry[1] === "string")
+      .slice(0, MAX_PERSISTED_SWR_ITEMS)
+      .map(([id, name]) => [id, name] as const);
+    const activeFeed: ActiveFeedTarget | null =
+      snapshot.activeFeed?.kind === "channel" && isNonEmptyString(snapshot.activeFeed.channelId)
+        ? { kind: "channel", channelId: snapshot.activeFeed.channelId }
+        : snapshot.activeFeed?.kind === "conversation" && isNonEmptyString(snapshot.activeFeed.conversationId)
+          ? { kind: "conversation", conversationId: snapshot.activeFeed.conversationId }
+          : null;
+    return {
+      schemaVersion: PERSISTED_SWR_SCHEMA_VERSION,
+      loginId: snapshot.loginId,
+      userId: snapshot.userId,
+      workspaceId: snapshot.workspaceId,
+      savedAtMs: Math.max(0, Math.floor(snapshot.savedAtMs)),
+      channels,
+      conversations,
+      members,
+      roster,
+      agentNames,
+      activeFeed,
+      waitingAsksTotal:
+        Number.isInteger(snapshot.waitingAsksTotal) && snapshot.waitingAsksTotal >= 0 ? snapshot.waitingAsksTotal : 0,
+      waitingTodosTotal:
+        Number.isInteger(snapshot.waitingTodosTotal) && snapshot.waitingTodosTotal >= 0 ? snapshot.waitingTodosTotal : 0,
+    };
+  }
+
+  private saveCurrentWorkspaceSnapshot(pinned: PinnedAccountContext, workspaceId: string): void {
+    if (
+      !pinned.isCurrent(workspaceId) ||
+      !this.hasDurableAccountOwnership(pinned.loginId, pinned.userId) ||
+      !this.state.listsLoaded ||
+      this.state.authRecoveryRequired
+    ) {
+      return;
+    }
+    const key = this.workspaceSnapshotKey(pinned.loginId, pinned.userId, workspaceId);
+    const snapshot: CachedWorkspaceSnapshot = {
+      loginId: pinned.loginId,
+      userId: pinned.userId,
+      workspaceId,
+      savedAtMs: this.now(),
+      channels: this.state.channels,
+      conversations: this.state.conversations,
+      members: this.state.members,
+      roster: this.state.roster,
+      agentNames: [...this.agentNames.entries()],
+      files: this.state.files,
+      brainTopics: this.state.brainTopics,
+      brainMemories: this.state.brainMemories,
+      brainMemoriesLoaded: this.state.brainMemoriesLoaded,
+      todos: this.state.todos,
+      todosRefusal: this.state.todosRefusal,
+      overview: this.state.overview,
+      waitingAsks: this.state.waitingAsks,
+      waitingAsksTotal: this.state.waitingAsksTotal,
+      waitingAsksTruncated: this.state.waitingAsksTruncated,
+      waitingAsksLoaded: this.state.waitingAsksLoaded,
+      waitingAskChoices: this.state.waitingAskChoices,
+      waitingTodos: this.state.waitingTodos,
+      waitingTodosTotal: this.state.waitingTodosTotal,
+      waitingTodosTruncated: this.state.waitingTodosTruncated,
+      waitingTodosLoaded: this.state.waitingTodosLoaded,
+      activeFeed: this.state.activeFeed,
+      activeSignals: this.state.signals,
+      activeSignalsNextCursor: this.state.signalsNextCursor,
+      activeNewerCursor: this.newerCursor,
+    };
+    this.workspaceSnapshots.delete(key);
+    this.workspaceSnapshots.set(key, snapshot);
+    while (this.workspaceSnapshots.size > MAX_CACHED_WORKSPACES) {
+      const oldest = this.workspaceSnapshots.keys().next().value;
+      if (oldest === undefined) break;
+      this.workspaceSnapshots.delete(oldest);
+    }
+
+    if (
+      this.storage &&
+      (this.state.channels.length > 0 ||
+        this.state.conversations.length > 0 ||
+        this.state.members.length > 0 ||
+        this.state.roster.length > 0)
+    ) {
+      try {
+        const persistKey = this.persistedSwrKey(pinned.loginId, pinned.userId, workspaceId);
+        const metadataOnly = this.projectSnapshotForPersistence(snapshot);
+        this.storage.setItem(persistKey, JSON.stringify(metadataOnly));
+        this.touchedSwrKeys.add(persistKey);
+        const updateIndex = (indexKey: string, limit: number) => {
+          const existingRaw = this.storage!.getItem(indexKey);
+          const existing = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
+          const keys = Array.isArray(existing)
+            ? existing.filter((k): k is string => typeof k === "string" && k.startsWith(PERSISTED_SWR_PREFIX))
+            : [];
+          const nextKeys = [...keys.filter((k) => k !== persistKey), persistKey];
+          while (nextKeys.length > limit) {
+            const evicted = nextKeys.shift();
+            if (evicted && evicted !== persistKey) {
+              this.storage!.removeItem(evicted);
+              this.touchedSwrKeys.delete(evicted);
+            }
+          }
+          this.storage!.setItem(indexKey, JSON.stringify(nextKeys));
+          this.touchedSwrKeys.add(indexKey);
+        };
+        updateIndex(`${PERSISTED_SWR_PREFIX}index:${pinned.loginId}`, MAX_CACHED_WORKSPACES);
+        updateIndex(PERSISTED_SWR_GLOBAL_INDEX_KEY, MAX_CACHED_WORKSPACES * 2);
+      } catch {
+        // Ignore storage quota errors; in-memory SWR still works.
+      }
+    }
+  }
+
+  private readWorkspaceSnapshot(pinned: PinnedAccountContext, workspaceId: string): CachedWorkspaceSnapshot | null {
+    if (!pinned.isCurrent() || !this.hasDurableAccountOwnership(pinned.loginId, pinned.userId)) {
+      return null;
+    }
+    const wsLower = workspaceId.toLowerCase();
+    const key = this.workspaceSnapshotKey(pinned.loginId, pinned.userId, workspaceId);
+    const mem = this.workspaceSnapshots.get(key);
+    if (
+      mem &&
+      mem.loginId === pinned.loginId &&
+      mem.userId === pinned.userId &&
+      mem.workspaceId.toLowerCase() === wsLower
+    ) {
+      return mem;
+    }
+    if (!this.storage) return null;
+    const persistKey = this.persistedSwrKey(pinned.loginId, pinned.userId, workspaceId);
+    try {
+      const raw = this.storage.getItem(persistKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as unknown;
+      const restored = parsePersistedWorkspaceSwrMetadata(parsed, pinned.loginId, pinned.userId, workspaceId);
+      if (!restored) {
+        this.storage.removeItem(persistKey);
+        return null;
+      }
+      this.touchedSwrKeys.add(persistKey);
+      return restored;
+    } catch {
+      try {
+        this.storage.removeItem(persistKey);
+      } catch {
+        // Best-effort cleanup of corrupted entry.
+      }
+      return null;
+    }
+  }
+
+  private putFeedCache(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    conversationId: string,
+    entry: CachedFeedSnapshot,
+  ): void {
+    if (!pinned.isCurrent(workspaceId)) return;
+    const key = this.feedCacheKey(pinned, workspaceId, conversationId);
+    this.feedCache.delete(key);
+    this.feedCache.set(key, entry);
+    while (this.feedCache.size > MAX_CACHED_FEEDS_PER_WORKSPACE) {
+      const oldest = this.feedCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.feedCache.delete(oldest);
+    }
+  }
+
+  private getFeedCache(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    conversationId: string,
+  ): CachedFeedSnapshot | undefined {
+    if (!pinned.isCurrent(workspaceId)) return undefined;
+    const key = this.feedCacheKey(pinned, workspaceId, conversationId);
+    const entry = this.feedCache.get(key);
+    if (!entry) return undefined;
+    this.feedCache.delete(key);
+    this.feedCache.set(key, entry);
+    return entry;
+  }
+
+  private putBrainPageCache(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    fileId: string,
+    version: number | undefined,
+    detail: BrainPageDetail,
+  ): void {
+    if (version === undefined || !pinned.isCurrent(workspaceId)) return;
+    const key = this.brainPageCacheKey(pinned, workspaceId, fileId, version);
+    this.brainPageCache.delete(key);
+    this.brainPageCache.set(key, detail);
+    while (this.brainPageCache.size > MAX_CACHED_BRAIN_PAGES) {
+      const oldest = this.brainPageCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.brainPageCache.delete(oldest);
+    }
+  }
+
+  private getBrainPageCache(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    fileId: string,
+    version: number,
+  ): BrainPageDetail | undefined {
+    if (!pinned.isCurrent(workspaceId)) return undefined;
+    const key = this.brainPageCacheKey(pinned, workspaceId, fileId, version);
+    const detail = this.brainPageCache.get(key);
+    if (!detail) return undefined;
+    this.brainPageCache.delete(key);
+    this.brainPageCache.set(key, detail);
+    return detail;
+  }
+
+  private invalidateFileCaches(pinned: PinnedAccountContext, workspaceId: string, fileId: string): void {
+    const prefix = `${this.scopeCachePrefix(pinned, workspaceId)}${fileId.toLowerCase()}:`;
+    for (const key of [...this.brainPageCache.keys()]) {
+      if (key.startsWith(prefix)) this.brainPageCache.delete(key);
+    }
+    for (const [key, entry] of [...this.attachmentBlobCache.entries()]) {
+      if (key.startsWith(prefix)) {
+        this.revokeBlobObjectUrl(entry.objectUrl);
+        this.attachmentBlobCacheBytes = Math.max(0, this.attachmentBlobCacheBytes - entry.bytes);
+        this.attachmentBlobCache.delete(key);
+      }
+    }
+  }
+
+  private putTodoDetailCache(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    detail: TodoItem,
+    comments: readonly TodoCommentRecord[],
+  ): void {
+    if (!pinned.isCurrent(workspaceId)) return;
+    const key = this.todoDetailCacheKey(pinned, workspaceId, detail.todoId, detail.version);
+    this.todoDetailCache.delete(key);
+    this.todoDetailCache.set(key, { version: detail.version, detail, comments });
+    while (this.todoDetailCache.size > MAX_CACHED_TODO_DETAILS) {
+      const oldest = this.todoDetailCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.todoDetailCache.delete(oldest);
+    }
+  }
+
+  private getTodoDetailCache(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    todoId: string,
+    version: number,
+  ): CachedTodoDetailEntry | undefined {
+    if (!pinned.isCurrent(workspaceId)) return undefined;
+    const key = this.todoDetailCacheKey(pinned, workspaceId, todoId, version);
+    const entry = this.todoDetailCache.get(key);
+    if (!entry) return undefined;
+    this.todoDetailCache.delete(key);
+    this.todoDetailCache.set(key, entry);
+    return entry;
+  }
+
+  private invalidateTodoDetailCache(todoId?: string): void {
+    if (!todoId) {
+      this.todoDetailCache.clear();
+      return;
+    }
+    const marker = `::${todoId.toLowerCase()}:`;
+    for (const key of [...this.todoDetailCache.keys()]) {
+      if (key.includes(marker)) this.todoDetailCache.delete(key);
+    }
+  }
+
+  private putAttachmentBlobCache(
+    pinned: PinnedAccountContext,
+    workspaceId: string,
+    fileId: string,
+    versionN: number,
+    blob: Blob,
+    contentWarning: string,
+  ): void {
+    if (!pinned.isCurrent(workspaceId)) return;
+    const bytes = blob.size;
+    if (bytes > MAX_CACHED_ATTACHMENT_BLOB_BYTES / 2) return;
+    const cacheKey = this.attachmentBlobCacheKey(pinned, workspaceId, fileId, versionN);
+    const existing = this.attachmentBlobCache.get(cacheKey);
+    if (existing) {
+      this.revokeBlobObjectUrl(existing.objectUrl);
+      this.attachmentBlobCacheBytes = Math.max(0, this.attachmentBlobCacheBytes - existing.bytes);
+      this.attachmentBlobCache.delete(cacheKey);
+    }
+    while (
+      this.attachmentBlobCache.size >= MAX_CACHED_ATTACHMENT_BLOBS ||
+      this.attachmentBlobCacheBytes + bytes > MAX_CACHED_ATTACHMENT_BLOB_BYTES
+    ) {
+      const oldest = this.attachmentBlobCache.entries().next().value as [string, CachedAttachmentBlobEntry] | undefined;
+      if (!oldest) break;
+      this.revokeBlobObjectUrl(oldest[1].objectUrl);
+      this.attachmentBlobCacheBytes = Math.max(0, this.attachmentBlobCacheBytes - oldest[1].bytes);
+      this.attachmentBlobCache.delete(oldest[0]);
+    }
+    this.attachmentBlobCache.set(cacheKey, { blob, contentWarning, bytes });
+    this.attachmentBlobCacheBytes += bytes;
+  }
+
+  /**
+   * Associates a `blob:` object URL with a cached attachment blob so LRU eviction, file
+   * invalidation, workspace/account switch, sign-out, auth expiry, or controller destroy
+   * synchronously calls `URL.revokeObjectURL`.
+   */
+  registerAttachmentObjectUrl(fileId: string, versionN: number, objectUrl: string): void {
+    if (!objectUrl.startsWith("blob:")) return;
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId) {
+      this.revokeBlobObjectUrl(objectUrl);
+      return;
+    }
+    let pinned: PinnedAccountContext;
+    try {
+      pinned = this.requirePinned(workspaceId);
+    } catch {
+      this.revokeBlobObjectUrl(objectUrl);
+      return;
+    }
+    const cacheKey = this.attachmentBlobCacheKey(pinned, workspaceId, fileId, versionN);
+    const entry = this.attachmentBlobCache.get(cacheKey);
+    if (!entry) {
+      this.revokeBlobObjectUrl(objectUrl);
+      return;
+    }
+    if (entry.objectUrl && entry.objectUrl !== objectUrl) {
+      this.revokeBlobObjectUrl(entry.objectUrl);
+    }
+    entry.objectUrl = objectUrl;
+  }
+
   private clearBackgroundRefreshTokens(): void {
     this.feedRefreshToken = null;
     this.conversationsRefreshToken = null;
@@ -829,6 +1862,7 @@ export class WorkspaceController {
     this.reactionMutationSeq += 1;
     this.navigationSeq += 1;
     this.previewUrlCache.clear();
+    this.clearWorkspaceLocalCaches();
   }
 
   private abortPending(): AbortSignal {
@@ -840,25 +1874,41 @@ export class WorkspaceController {
   }
 
   private handleAccountManagerChange(): void {
+    const accounts = this.accounts.getAccounts();
+    const ownedLoginIds = new Set(accounts.map((account) => account.loginId));
     const activeAccount = this.accounts.getActiveAccount();
     const loginId = activeAccount?.loginId ?? null;
     const workspaceId = this.accounts.getActiveWorkspaceId();
-    const loginChanged = loginId !== this.lastSeenLoginId;
+    const previousLoginId = this.lastSeenLoginId;
+    const loginChanged = loginId !== previousLoginId;
     const workspaceChanged = workspaceId !== this.lastSeenWorkspaceId;
+    const anyAccountRemoved = [...this.knownLoginIds].some((id) => !ownedLoginIds.has(id));
+    const switchedBetweenAccounts = previousLoginId !== null && loginId !== previousLoginId;
+    const signedOutAll = this.knownLoginIds.size > 0 && ownedLoginIds.size === 0;
+    this.knownLoginIds = ownedLoginIds;
     this.lastSeenLoginId = loginId;
     this.lastSeenWorkspaceId = workspaceId;
+
+    if (anyAccountRemoved || signedOutAll || switchedBetweenAccounts) {
+      this.workspaceSnapshots.clear();
+      this.purgeAllPersistedSwr([previousLoginId]);
+    }
 
     if (loginChanged || workspaceChanged) {
       if (this.activeAbort) {
         this.activeAbort.abort();
         this.activeAbort = null;
       }
+      if (loginChanged && this.accountOverviewAbort) {
+        this.accountOverviewAbort.abort();
+        this.accountOverviewAbort = null;
+      }
       void this.connection.disconnect("context_changed");
       this.newerCursor = null;
       this.clearBackgroundRefreshTokens();
       this.patch({
         activeAccount,
-        accounts: this.accounts.getAccounts(),
+        accounts,
         activeWorkspaceId: workspaceId,
         ...(loginChanged ? { workspaces: [], authRecoveryRequired: false } : {}),
         loading: false,
@@ -932,6 +1982,7 @@ export class WorkspaceController {
     if (error instanceof StaleContextError) return;
     const name = error instanceof Error ? error.name : "";
     if (name === "CloudAuthExpiredError" || name === "ShellAuthError") {
+      this.clearAllAccountCaches(pinned.loginId);
       this.patch({ loading: false, authRecoveryRequired: true, error: error instanceof Error ? error.message : String(error) });
       return;
     }
@@ -943,6 +1994,7 @@ export class WorkspaceController {
    * session expired. The app shows the same sign-in-again state as for any other request.
    */
   noteSessionExpired(): void {
+    this.clearAllAccountCaches(this.lastSeenLoginId);
     if (!this.state.authRecoveryRequired) this.patch({ authRecoveryRequired: true });
   }
 
@@ -963,18 +2015,27 @@ export class WorkspaceController {
    */
   async loadAccountOverview(): Promise<void> {
     const pinned = this.requirePinned();
-    const signal = this.abortPending();
-    this.patch({ loading: true, error: null });
+    if (this.accountOverviewAbort) {
+      this.accountOverviewAbort.abort();
+    }
+    const abort = new AbortController();
+    this.accountOverviewAbort = abort;
+    if (!this.state.listsLoaded) {
+      this.patch({ loading: true, error: null });
+    }
     try {
-      const wsRes = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" }, signal);
+      const wsRes = await this.connection.read<Record<string, unknown>>(pinned, { resource: "workspaces" }, abort.signal);
       if (!pinned.isCurrent()) return;
       this.patch({
         workspaces: workspacesFrom(wsRes).filter((workspace) => !workspace.archivedAt),
-        loading: false,
+        ...(this.state.listsLoaded || !this.activeAbort ? { loading: false } : {}),
         authRecoveryRequired: false,
       });
     } catch (error) {
+      if (abort.signal.aborted) return;
       this.handleError(error, pinned);
+    } finally {
+      if (this.accountOverviewAbort === abort) this.accountOverviewAbort = null;
     }
   }
 
@@ -1003,6 +2064,284 @@ export class WorkspaceController {
   }
 
   /**
+   * Single-RTT cold startup and instant returning-user SWR bootstrap.
+   *
+   * - Returning users with a persisted workspace SWR snapshot paint immediately (<1ms) while
+   *   authoritative lists and Realtime revalidate in parallel.
+   * - Cold startups issue one `workspace_bootstrap` Edge read to hydrate workspaces, channels,
+   *   members, roster, and initial feed messages in a single network RTT, then finish secondary
+   *   surfaces (files, to-dos, overview, waiting queues, Realtime) in parallel.
+   * - Automatically falls back to `loadAccountOverview()` + `selectWorkspace()` with zero
+   *   user-visible errors if an older deployed Edge function returns HTTP 400.
+   */
+  async bootstrapInitialWorkspace(
+    options: {
+      readonly preferredWorkspaceId?: string | null;
+      readonly preferredFeed?: ActiveFeedTarget | null;
+      readonly preferredSection?: ShellWorkspaceSection | null;
+    } = {},
+  ): Promise<void> {
+    const preferredWs = options.preferredWorkspaceId ?? this.state.activeWorkspaceId ?? null;
+    const initialPinned = this.requirePinned();
+    if (preferredWs && !this.state.listsLoaded && this.readWorkspaceSnapshot(initialPinned, preferredWs)) {
+      await Promise.all([
+        this.selectWorkspace(preferredWs, {
+          ...(options.preferredFeed !== undefined ? { preferredFeed: options.preferredFeed } : {}),
+          ...(options.preferredSection !== undefined ? { preferredSection: options.preferredSection } : {}),
+        }),
+        this.loadAccountOverview(),
+      ]);
+      return;
+    }
+
+    if (!this.workspaceBootstrapUnsupported) {
+      const bootSignal = this.abortPending();
+      if (!this.state.listsLoaded) {
+        this.patch({
+          loading: true,
+          error: null,
+          ...(options.preferredSection ? { section: options.preferredSection } : {}),
+        });
+      }
+      const preferredConvId =
+        options.preferredFeed?.kind === "channel"
+          ? options.preferredFeed.channelId
+          : options.preferredFeed?.kind === "conversation"
+            ? options.preferredFeed.conversationId
+            : null;
+      let bootRes: Record<string, unknown> | null = null;
+      let fallbackToLegacy = false;
+      try {
+        bootRes = await this.connection.read<Record<string, unknown>>(
+          initialPinned,
+          {
+            resource: "workspace_bootstrap",
+            payload: {
+              ...(preferredWs ? { workspace_id: preferredWs } : {}),
+              ...(preferredConvId ? { conversation_id: preferredConvId } : {}),
+              limit: 50,
+            },
+          },
+          bootSignal,
+        );
+      } catch (error) {
+        if (bootSignal.aborted || !initialPinned.isCurrent()) return;
+        const status = (error as { readonly status?: unknown }).status;
+        const code = (error as { readonly code?: unknown }).code;
+        if (
+          status === 400 &&
+          (code === "invalid_request" || code === "http_400" || code === "unknown_resource")
+        ) {
+          this.workspaceBootstrapUnsupported = true;
+          fallbackToLegacy = true;
+        } else {
+          this.handleError(error, initialPinned);
+          return;
+        }
+      }
+      if (!fallbackToLegacy && bootRes) {
+        if (!initialPinned.isCurrent() || bootSignal.aborted) return;
+        const workspaces = workspacesFrom(bootRes).filter((workspace) => !workspace.archivedAt);
+        const rawTargetWs =
+          typeof bootRes.workspace_id === "string" && bootRes.workspace_id.trim().length > 0
+            ? bootRes.workspace_id.trim().toLowerCase()
+            : null;
+        const matchedWs = rawTargetWs
+          ? workspaces.find((w) => w.workspaceId.toLowerCase() === rawTargetWs)
+          : workspaces[0];
+        if (!matchedWs) {
+          this.patchIfChanged({ workspaces, loading: false, authRecoveryRequired: false });
+          return;
+        }
+        const workspaceId = matchedWs.workspaceId;
+        this.accounts.setActiveWorkspace(workspaceId);
+        const pinned = this.requirePinned(workspaceId);
+        const signal = this.abortPending();
+        const overviewSeq = ++this.overviewRefreshSeq;
+        const filesSeq = ++this.filesRefreshSeq;
+        this.navigationSeq += 1;
+
+        const members = asArray(bootRes.members).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null);
+        this.memberNames.clear();
+        for (const member of members) this.memberNames.set(member.userId, member.displayName);
+
+        const everyAgent = asArray(bootRes.agents ?? bootRes.roster).map(normalizeAgentSeat).filter((x) => x !== null);
+        this.agentNames = new Map(everyAgent.map((agent) => [agent.seat.principalId, agent.seat.name]));
+        const roster = everyAgent.filter((agent) => !agent.removed).map((agent) => agent.seat);
+
+        const { channels, conversations } = splitConversations(asArray(bootRes.conversations), pinned.userId);
+        const activeFeed = resolveRestoredFeed(channels, conversations, options.preferredFeed ?? null);
+        const initialConvId =
+          typeof bootRes.initial_conversation_id === "string" ? bootRes.initial_conversation_id.toLowerCase() : null;
+        const activeConvId =
+          activeFeed?.kind === "channel"
+            ? activeFeed.channelId.toLowerCase()
+            : activeFeed?.kind === "conversation"
+              ? activeFeed.conversationId.toLowerCase()
+              : null;
+
+        let signals: readonly SignalRecord[] = [];
+        let signalsNextCursor: string | null = null;
+        if (activeFeed && activeConvId && initialConvId === activeConvId) {
+          const place: PostPlace =
+            activeFeed.kind === "channel"
+              ? { kind: "channel", conversationId: activeFeed.channelId }
+              : { kind: "conversation", conversationId: activeFeed.conversationId };
+          const page = asArray(bootRes.messages)
+            .map((row) => signalFromRow(row, { workspaceId, place, nameOf: this.nameOf }))
+            .filter((s): s is SignalRecord => s !== null)
+            .map((sig) => this.overlayPendingReactions(workspaceId, sig));
+          signals = withReplyCounts(page);
+          signalsNextCursor = olderCursorOf(bootRes);
+          const newer = newerCursorOf(bootRes);
+          this.newerCursor = laterCursor(this.newerCursor, newer);
+          this.putFeedCache(pinned, workspaceId, place.conversationId, {
+            place,
+            signals,
+            signalsNextCursor,
+            newerCursor: newer,
+            fetchedAtMs: this.now(),
+            needsRevalidate: false,
+          });
+        }
+
+        // First interactive paint immediately after the single bootstrap RTT.
+        this.patchIfChanged({
+          workspaces,
+          channels,
+          conversations,
+          members,
+          roster,
+          activeFeed,
+          signals,
+          signalsNextCursor,
+          ...(options.preferredSection ? { section: options.preferredSection } : {}),
+          loading: false,
+          listsLoaded: true,
+          authRecoveryRequired: false,
+        });
+
+        const failed: WorkspaceListName[] = [];
+        const orRecord = (list: WorkspaceListName) => (error: unknown): Partial<WorkspaceControllerState> => {
+          const name = error instanceof Error ? error.name : "";
+          if (name === "CloudAuthExpiredError" || name === "ShellAuthError" || error instanceof StaleContextError) {
+            throw error;
+          }
+          failed.push(list);
+          if (list === "todos") {
+            return { todos: [], todosRefusal: error instanceof HouseholdRefusedError ? error.reason : null };
+          }
+          if (list === "overview") return { overview: null };
+          if (list === "files") return { files: [], brainTopics: [] };
+          return { [list]: [] };
+        };
+
+        try {
+          // Establish Realtime first synchronously so its scope setup precedes secondary reads.
+          const connectPromise = this.connection.connectWorkspace(pinned, workspaceId, (event: WorkspaceSignalEvent) => {
+            this.handleRealtimeSignal(pinned, workspaceId, event);
+          });
+          const secondaryLists: readonly WorkspaceListName[] = ["files", "todos", "overview"];
+          const needsFeedHistory = Boolean(activeFeed && activeConvId && initialConvId !== activeConvId);
+          const feedHistoryPromise =
+            needsFeedHistory && activeFeed
+              ? (async () => {
+                  const place: PostPlace =
+                    activeFeed.kind === "channel"
+                      ? { kind: "channel", conversationId: activeFeed.channelId }
+                      : { kind: "conversation", conversationId: activeFeed.conversationId };
+                  const historyRes = await this.connection.read<Record<string, unknown>>(
+                    pinned,
+                    { resource: "conversation_history", workspaceId, payload: historyRequest(place.conversationId, {}) },
+                    signal,
+                  );
+                  if (!pinned.isCurrent(workspaceId)) return null;
+                  const page = asArray(historyRes.messages)
+                    .map((row) => signalFromRow(row, { workspaceId, place, nameOf: this.nameOf }))
+                    .filter((s): s is SignalRecord => s !== null)
+                    .map((sig) => this.overlayPendingReactions(workspaceId, sig));
+                  const nextSignals = withReplyCounts(page);
+                  const nextCursor = olderCursorOf(historyRes);
+                  const newer = newerCursorOf(historyRes);
+                  this.newerCursor = laterCursor(this.newerCursor, newer);
+                  this.putFeedCache(pinned, workspaceId, place.conversationId, {
+                    place,
+                    signals: nextSignals,
+                    signalsNextCursor: nextCursor,
+                    newerCursor: newer,
+                    fetchedAtMs: this.now(),
+                    needsRevalidate: false,
+                  });
+                  return { signals: nextSignals, signalsNextCursor: nextCursor };
+                })()
+              : Promise.resolve(null);
+
+          const [lists, waitingPatch, extraFeed] = await Promise.all([
+            Promise.all(secondaryLists.map((list) => this.readList(list, pinned, workspaceId, signal).catch(orRecord(list)))),
+            this.readWaitingQueues(pinned, workspaceId, signal),
+            feedHistoryPromise,
+            connectPromise,
+          ]);
+          if (!pinned.isCurrent(workspaceId)) return;
+
+          const listPatch: Partial<WorkspaceControllerState> = Object.assign({}, ...lists);
+          const overviewSuperseded = overviewSeq !== this.overviewRefreshSeq;
+          const filesSuperseded = filesSeq !== this.filesRefreshSeq;
+          if (overviewSuperseded) delete (listPatch as { overview?: WorkspaceOverview | null }).overview;
+          if (filesSuperseded) {
+            delete (listPatch as { files?: readonly WorkspaceFileRecord[] }).files;
+            delete (listPatch as { brainTopics?: readonly BrainTopicSummary[] }).brainTopics;
+          }
+          let failedReads: WorkspaceListName[] = [...failed];
+          if (overviewSuperseded) {
+            failedReads = [
+              ...failedReads.filter((list) => list !== "overview"),
+              ...(this.state.failedReads.includes("overview") ? (["overview"] as const) : []),
+            ];
+          }
+          if (filesSuperseded) {
+            failedReads = [
+              ...failedReads.filter((list) => list !== "files"),
+              ...(this.state.failedReads.includes("files") ? (["files"] as const) : []),
+            ];
+          }
+          const nowMs = this.now();
+          if (!filesSuperseded && !failedReads.includes("files")) this.filesLoadedAtMs = nowMs;
+          if (!overviewSuperseded && !failedReads.includes("overview")) this.overviewLoadedAtMs = nowMs;
+          if (waitingPatch.waitingAsksFailed !== true && waitingPatch.waitingTodosFailed !== true) {
+            this.waitingLoadedAtMs = nowMs;
+          }
+
+          this.patchIfChanged({
+            ...listPatch,
+            ...waitingPatch,
+            ...(extraFeed ?? {}),
+            failedReads,
+            loading: false,
+            listsLoaded: true,
+          });
+          this.saveCurrentWorkspaceSnapshot(pinned, workspaceId);
+        } catch (error) {
+          this.handleError(error, pinned, workspaceId);
+        }
+        return;
+      }
+    }
+
+    await this.loadAccountOverview();
+    const fallbackWs =
+      (preferredWs && this.state.workspaces.find((w) => w.workspaceId.toLowerCase() === preferredWs.toLowerCase())?.workspaceId) ??
+      this.state.workspaces[0]?.workspaceId ??
+      null;
+    if (fallbackWs) {
+      await this.selectWorkspace(fallbackWs, {
+        ...(options.preferredFeed !== undefined ? { preferredFeed: options.preferredFeed } : {}),
+        ...(options.preferredSection !== undefined ? { preferredSection: options.preferredSection } : {}),
+      });
+    }
+  }
+
+  /**
    * Select and hydrate a workspace across all Phase A surfaces + connect Realtime signals.
    */
   async selectWorkspace(
@@ -1012,17 +2351,107 @@ export class WorkspaceController {
       readonly preferredSection?: ShellWorkspaceSection | null;
     } = {},
   ): Promise<void> {
+    // Save the departing workspace's live snapshot before switching away (same account only).
+    const departingWorkspaceId = this.state.activeWorkspaceId;
+    if (departingWorkspaceId && departingWorkspaceId.toLowerCase() !== workspaceId.toLowerCase()) {
+      const departingPinned = this.accounts.pinContext();
+      if (departingPinned && departingPinned.isCurrent(departingWorkspaceId)) {
+        this.saveCurrentWorkspaceSnapshot(departingPinned, departingWorkspaceId);
+      }
+    }
+
     this.accounts.setActiveWorkspace(workspaceId);
     const pinned = this.requirePinned(workspaceId);
     const signal = this.abortPending();
     const overviewSeq = ++this.overviewRefreshSeq;
     const filesSeq = ++this.filesRefreshSeq;
     this.navigationSeq += 1;
-    this.patch({
-      loading: true,
-      error: null,
-      ...(options.preferredSection ? { section: options.preferredSection } : {}),
-    });
+
+    // Warm SWR restore: strictly scoped to exact (loginId, userId, workspaceId).
+    // Explicit same-workspace re-selection (once already loaded) bypasses the cached snapshot so
+    // authoritative reloads replace state cleanly, while cold startup restores persisted SWR immediately.
+    const isSameWorkspaceReload =
+      this.state.listsLoaded &&
+      Boolean(departingWorkspaceId) &&
+      departingWorkspaceId!.toLowerCase() === workspaceId.toLowerCase();
+    const cached = isSameWorkspaceReload ? null : this.readWorkspaceSnapshot(pinned, workspaceId);
+    const restoredFeed = cached
+      ? resolveRestoredFeed(cached.channels, cached.conversations, options.preferredFeed ?? cached.activeFeed)
+      : null;
+    const restoredMatchesFeed = Boolean(
+      cached &&
+        restoredFeed &&
+        cached.activeFeed &&
+        cached.activeFeed.kind === restoredFeed.kind &&
+        ((cached.activeFeed.kind === "channel" &&
+          restoredFeed.kind === "channel" &&
+          cached.activeFeed.channelId === restoredFeed.channelId) ||
+          (cached.activeFeed.kind === "conversation" &&
+            restoredFeed.kind === "conversation" &&
+            cached.activeFeed.conversationId === restoredFeed.conversationId)),
+    );
+    if (cached) {
+      this.agentNames = new Map(cached.agentNames);
+      this.memberNames.clear();
+      for (const member of cached.members) {
+        this.memberNames.set(member.userId, member.displayName);
+      }
+      const restoredOverview = cached.overview;
+      if (cached.files.length > 0 || cached.brainTopics.length > 0) this.filesLoadedAtMs = cached.savedAtMs;
+      if (cached.brainMemoriesLoaded) this.brainMemoriesLoadedAtMs = cached.savedAtMs;
+      if (restoredOverview) this.overviewLoadedAtMs = cached.savedAtMs;
+      if (cached.waitingAsksLoaded && cached.waitingTodosLoaded) this.waitingLoadedAtMs = cached.savedAtMs;
+      if (restoredMatchesFeed && restoredFeed && cached.activeSignals.length > 0) {
+        const restoredPlace: PostPlace =
+          restoredFeed.kind === "channel"
+            ? { kind: "channel", conversationId: restoredFeed.channelId }
+            : { kind: "conversation", conversationId: restoredFeed.conversationId };
+        this.newerCursor = cached.activeNewerCursor;
+        this.putFeedCache(pinned, workspaceId, restoredPlace.conversationId, {
+          place: restoredPlace,
+          signals: cached.activeSignals,
+          signalsNextCursor: cached.activeSignalsNextCursor,
+          newerCursor: cached.activeNewerCursor,
+          fetchedAtMs: cached.savedAtMs,
+          needsRevalidate: true,
+        });
+      }
+      this.patch({
+        loading: false,
+        error: null,
+        ...(options.preferredSection ? { section: options.preferredSection } : {}),
+        channels: cached.channels,
+        conversations: cached.conversations,
+        members: cached.members,
+        roster: cached.roster,
+        files: cached.files,
+        brainTopics: cached.brainTopics,
+        brainMemories: cached.brainMemories,
+        brainMemoriesLoaded: cached.brainMemoriesLoaded,
+        todos: cached.todos,
+        todosRefusal: cached.todosRefusal,
+        overview: restoredOverview,
+        waitingAsks: cached.waitingAsks,
+        waitingAsksTotal: cached.waitingAsksTotal,
+        waitingAsksTruncated: cached.waitingAsksTruncated,
+        waitingAsksLoaded: cached.waitingAsksLoaded,
+        waitingAskChoices: cached.waitingAskChoices,
+        waitingTodos: cached.waitingTodos,
+        waitingTodosTotal: cached.waitingTodosTotal,
+        waitingTodosTruncated: cached.waitingTodosTruncated,
+        waitingTodosLoaded: cached.waitingTodosLoaded,
+        activeFeed: restoredFeed,
+        signals: restoredMatchesFeed ? cached.activeSignals : [],
+        signalsNextCursor: restoredMatchesFeed ? cached.activeSignalsNextCursor : null,
+        listsLoaded: true,
+      });
+    } else {
+      this.patch({
+        loading: true,
+        error: null,
+        ...(options.preferredSection ? { section: options.preferredSection } : {}),
+      });
+    }
 
     // A list that fails to load is recorded, so its section says it did not load. Turning the
     // failure into an empty list would tell the person there is nothing there. An expired
@@ -1039,22 +2468,98 @@ export class WorkspaceController {
       return { [list]: [] };
     };
     try {
-      const [convRes, lists, waitingPatch] = await Promise.all([
-        // Channels, #general, direct messages and groups all come from this one read. A failure
-        // here is the workspace failing to load, so it is not turned into an empty list.
-        this.connection.read<Record<string, unknown>>(pinned, { resource: "conversations", workspaceId, payload: conversationsRequest() }, signal),
-        Promise.all(WORKSPACE_LISTS.map((list) => this.readList(list, pinned, workspaceId, signal).catch(orRecord(list)))),
-        this.readWaitingQueues(pinned, workspaceId, signal),
+      // Launch Realtime connection in parallel with reads instead of waiting serially behind slow lists.
+      const connectPromise = this.connection.connectWorkspace(pinned, workspaceId, (event: WorkspaceSignalEvent) => {
+        this.handleRealtimeSignal(pinned, workspaceId, event);
+      });
+
+      const convPromise = this.connection.read<Record<string, unknown>>(
+        pinned,
+        { resource: "conversations", workspaceId, payload: conversationsRequest() },
+        signal,
+      );
+      const listPromises = WORKSPACE_LISTS.map((list) =>
+        this.readList(list, pinned, workspaceId, signal).catch(orRecord(list)),
+      );
+      const waitingPromise = this.readWaitingQueues(pinned, workspaceId, signal);
+
+      // Start active feed history as soon as conversations arrive, overlapping overview/files/todos/waiting/realtime.
+      const membersIdx = WORKSPACE_LISTS.indexOf("members");
+      const rosterIdx = WORKSPACE_LISTS.indexOf("roster");
+      const firstFeedPromise = Promise.all([
+        convPromise,
+        membersIdx >= 0 ? listPromises[membersIdx]! : Promise.resolve({} as Partial<WorkspaceControllerState>),
+        rosterIdx >= 0 ? listPromises[rosterIdx]! : Promise.resolve({} as Partial<WorkspaceControllerState>),
+      ]).then(async ([convRes, membersPatch, rosterPatch]) => {
+        if (!pinned.isCurrent(workspaceId)) return null;
+        const { channels, conversations } = splitConversations(asArray(convRes.conversations), pinned.userId);
+        const activeFeed = resolveRestoredFeed(channels, conversations, options.preferredFeed ?? null);
+        if (!activeFeed) return { channels, conversations, activeFeed: null, historyRes: null as Record<string, unknown> | null, place: null as PostPlace | null };
+        const place: PostPlace =
+          activeFeed.kind === "channel"
+            ? { kind: "channel", conversationId: activeFeed.channelId }
+            : { kind: "conversation", conversationId: activeFeed.conversationId };
+        const historyRes = await this.connection.read<Record<string, unknown>>(
+          pinned,
+          { resource: "conversation_history", workspaceId, payload: historyRequest(place.conversationId, {}) },
+          signal,
+        );
+        if (!pinned.isCurrent(workspaceId)) return null;
+        // Progressive first-paint emission: show channels + active messages immediately before slower lists finish.
+        const nameMap = new Map<string, string>(this.memberNames);
+        if (membersPatch.members) {
+          for (const m of membersPatch.members) nameMap.set(m.userId, m.displayName);
+        }
+        const lookupName = (kind: "user" | "agent", id: string): string => {
+          if (kind === "agent") return this.agentNames.get(id) ?? "Agent";
+          return nameMap.get(id) ?? "Member";
+        };
+        const page = asArray(historyRes.messages)
+          .map((row) => signalFromRow(row, { workspaceId, place, nameOf: lookupName }))
+          .filter((s): s is SignalRecord => s !== null)
+          .map((sig) => this.overlayPendingReactions(workspaceId, sig));
+        const signals = withReplyCounts(page);
+        const nextCursor = olderCursorOf(historyRes);
+        const newer = newerCursorOf(historyRes);
+        this.newerCursor = laterCursor(this.newerCursor, newer);
+        this.putFeedCache(pinned, workspaceId, place.conversationId, {
+          place,
+          signals,
+          signalsNextCursor: nextCursor,
+          newerCursor: newer,
+          fetchedAtMs: this.now(),
+          needsRevalidate: false,
+        });
+        this.patchIfChanged({
+          channels,
+          conversations,
+          ...membersPatch,
+          ...rosterPatch,
+          activeFeed,
+          signals,
+          signalsNextCursor: nextCursor,
+          loading: false,
+          listsLoaded: true,
+        });
+        return { channels, conversations, activeFeed, historyRes, place };
+      });
+
+      const [convRes, lists, waitingPatch, feedHydrated] = await Promise.all([
+        convPromise,
+        Promise.all(listPromises),
+        waitingPromise,
+        firstFeedPromise,
+        connectPromise,
       ]);
       if (!pinned.isCurrent(workspaceId)) return;
 
-      const { channels, conversations } = splitConversations(asArray(convRes.conversations), pinned.userId);
+      const { channels, conversations } = feedHydrated
+        ? { channels: feedHydrated.channels, conversations: feedHydrated.conversations }
+        : splitConversations(asArray(convRes.conversations), pinned.userId);
 
-      const activeFeed: ActiveFeedTarget | null = resolveRestoredFeed(
-        channels,
-        conversations,
-        options.preferredFeed ?? null,
-      );
+      const activeFeed: ActiveFeedTarget | null = feedHydrated
+        ? feedHydrated.activeFeed
+        : resolveRestoredFeed(channels, conversations, options.preferredFeed ?? null);
 
       const listPatch: Partial<WorkspaceControllerState> = Object.assign({}, ...lists);
       const overviewSuperseded = overviewSeq !== this.overviewRefreshSeq;
@@ -1080,7 +2585,14 @@ export class WorkspaceController {
         ];
       }
 
-      this.patch({
+      const nowMs = this.now();
+      if (!filesSuperseded && !failedReads.includes("files")) this.filesLoadedAtMs = nowMs;
+      if (!overviewSuperseded && !failedReads.includes("overview")) this.overviewLoadedAtMs = nowMs;
+      if (waitingPatch.waitingAsksFailed !== true && waitingPatch.waitingTodosFailed !== true) {
+        this.waitingLoadedAtMs = nowMs;
+      }
+
+      this.patchIfChanged({
         channels,
         conversations,
         ...listPatch,
@@ -1091,14 +2603,35 @@ export class WorkspaceController {
         listsLoaded: true,
       });
 
-      await this.connection.connectWorkspace(pinned, workspaceId, (event: WorkspaceSignalEvent) => {
-        this.handleRealtimeSignal(pinned, workspaceId, event);
-      });
-
-      if (activeFeed && pinned.isCurrent(workspaceId)) {
-        await this.selectFeed(activeFeed);
-      }
+      this.saveCurrentWorkspaceSnapshot(pinned, workspaceId);
     } catch (error) {
+      if (pinned.isCurrent(workspaceId) && !(error instanceof StaleContextError)) {
+        this.workspaceSnapshots.delete(this.workspaceSnapshotKey(pinned.loginId, pinned.userId, workspaceId));
+        if (this.storage) {
+          try {
+            const persistKey = this.persistedSwrKey(pinned.loginId, pinned.userId, workspaceId);
+            this.storage.removeItem(persistKey);
+            this.touchedSwrKeys.delete(persistKey);
+          } catch {
+            // Best-effort eviction.
+          }
+        }
+        this.clearWorkspaceLocalCaches();
+        this.patch({
+          channels: [],
+          conversations: [],
+          activeFeed: null,
+          signals: [],
+          signalsNextCursor: null,
+          roster: [],
+          members: [],
+          files: [],
+          brainTopics: [],
+          todos: [],
+          overview: null,
+          listsLoaded: false,
+        });
+      }
       this.handleError(error, pinned, workspaceId);
     }
   }
@@ -1112,7 +2645,12 @@ export class WorkspaceController {
   ): Promise<Partial<WorkspaceControllerState>> {
     if (list === "members") {
       const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "members", workspaceId }, signal);
-      return { members: asArray(res.members ?? res.items).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null) };
+      const members = asArray(res.members ?? res.items).map(normalizeMember).filter((x): x is WorkspaceMemberRecord => x !== null);
+      if (pinned.isCurrent(workspaceId)) {
+        this.memberNames.clear();
+        for (const member of members) this.memberNames.set(member.userId, member.displayName);
+      }
+      return { members };
     }
     if (list === "roster") {
       const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "roster", workspaceId }, signal);
@@ -1174,10 +2712,21 @@ export class WorkspaceController {
    * workspace's cached overview and records `"overview"` in `failedReads` so stale `Working`
    * indicators and cached `Doing` titles cannot persist across outages or revoked access.
    */
-  async refreshOverview(options: { readonly ifIdle?: boolean } = {}): Promise<void> {
+  async refreshOverview(options: { readonly ifIdle?: boolean; readonly maxAgeMs?: number } = {}): Promise<void> {
     if (options.ifIdle && this.overviewRefreshToken !== null) return;
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId || this.state.authRecoveryRequired) return;
+    if (
+      options.maxAgeMs &&
+      options.maxAgeMs > 0 &&
+      this.state.overview !== null &&
+      this.state.overview.workspaceId.toLowerCase() === workspaceId.toLowerCase() &&
+      !this.state.failedReads.includes("overview") &&
+      this.overviewLoadedAtMs > 0 &&
+      this.now() - this.overviewLoadedAtMs <= options.maxAgeMs
+    ) {
+      return;
+    }
     const pinned = this.requirePinned(workspaceId);
     const token = Symbol("overviewRefresh");
     const seq = ++this.overviewRefreshSeq;
@@ -1185,6 +2734,7 @@ export class WorkspaceController {
     try {
       const patch = await this.readList("overview", pinned, workspaceId);
       if (!pinned.isCurrent(workspaceId) || seq !== this.overviewRefreshSeq) return;
+      this.overviewLoadedAtMs = this.now();
       this.patchIfChanged({
         ...patch,
         failedReads: this.state.failedReads.filter((list) => list !== "overview"),
@@ -1192,6 +2742,7 @@ export class WorkspaceController {
     } catch (error) {
       this.handleBackgroundError(error, pinned, workspaceId);
       if (!pinned.isCurrent(workspaceId) || error instanceof StaleContextError || seq !== this.overviewRefreshSeq) return;
+      this.overviewLoadedAtMs = 0;
       const matchesWorkspace =
         this.state.overview !== null &&
         this.state.overview.workspaceId.toLowerCase() === workspaceId.toLowerCase();
@@ -1298,9 +2849,13 @@ export class WorkspaceController {
   private handleRealtimeSignal(pinned: PinnedAccountContext, workspaceId: string, event: WorkspaceSignalEvent): void {
     if (!pinned.isCurrent(workspaceId) || event.workspaceId !== workspaceId) return;
     // Member-topic realtime frames announce new channels, invites, DMs, and unread changes in
-    // addition to feed posts — refresh the sidebar conversation list right away so newly created
+    // addition to feed posts: refresh the sidebar conversation list right away so newly created
     // or invited channels appear live with zero manual browser reload.
     void this.refreshConversations();
+    if (event.conversationId !== null) {
+      const cached = this.feedCache.get(this.feedCacheKey(pinned, workspaceId, event.conversationId));
+      if (cached) cached.needsRevalidate = true;
+    }
     if (event.id && this.state.signals.some((s) => s.id === event.id)) return;
     const place = this.activePlace();
     if (!place) return;
@@ -1355,7 +2910,7 @@ export class WorkspaceController {
   /** A person's or an agent's name from what is loaded; history rows carry only ids. */
   private nameOf = (kind: "user" | "agent", id: string): string => {
     if (kind === "agent") return this.agentNames.get(id) ?? "Agent";
-    return this.state.members.find((member) => member.userId === id)?.displayName ?? "Member";
+    return this.memberNames.get(id) ?? this.state.members.find((member) => member.userId === id)?.displayName ?? "Member";
   };
 
   /** Re-apply any in-flight optimistic reaction toggles for `(workspaceId, signal.id)` onto a server copy. */
@@ -1563,13 +3118,34 @@ export class WorkspaceController {
         .map((signal) => this.overlayPendingReactions(workspaceId, signal));
       // An empty page has no position, so the one held stands.
       this.newerCursor = laterCursor(this.newerCursor, newerCursorOf(res));
-      if (incoming.length === 0) return;
+      if (incoming.length === 0) {
+        const existing = this.getFeedCache(pinned, workspaceId, place.conversationId);
+        if (existing) {
+          this.putFeedCache(pinned, workspaceId, place.conversationId, {
+            ...existing,
+            newerCursor: this.newerCursor,
+            fetchedAtMs: this.now(),
+            needsRevalidate: false,
+          });
+        }
+        return;
+      }
+      const nextSignals = withReplyCounts(inServerOrder(mergeSignals(incoming, this.state.signals)));
+      const nextCursor = after ? this.state.signalsNextCursor : olderCursorOf(res);
+      this.putFeedCache(pinned, workspaceId, place.conversationId, {
+        place,
+        signals: nextSignals,
+        signalsNextCursor: nextCursor,
+        newerCursor: this.newerCursor,
+        fetchedAtMs: this.now(),
+        needsRevalidate: false,
+      });
       this.patch({
         // The server's copy comes first, so it replaces a row shown from an accepted reply: the
         // stored mentions are on the server's copy.
-        signals: withReplyCounts(inServerOrder(mergeSignals(incoming, this.state.signals))),
+        signals: nextSignals,
         // Asked with no position, this was the newest page, so it also says whether older ones exist.
-        ...(after ? {} : { signalsNextCursor: olderCursorOf(res) }),
+        ...(after ? {} : { signalsNextCursor: nextCursor }),
       });
     } catch (error) {
       this.handleBackgroundError(error, pinned, workspaceId);
@@ -1577,6 +3153,51 @@ export class WorkspaceController {
   }
 
   // --- Channels, DMs & Threads ---
+
+  /**
+   * Prefetch one channel or DM into the account-and-workspace-scoped LRU feed cache (hover/focus
+   * or idle). Never mutates visible state and silently drops results if context changes in flight.
+   */
+  async prefetchFeed(target: ActiveFeedTarget): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId || this.state.authRecoveryRequired) return;
+    const place: PostPlace =
+      target.kind === "channel"
+        ? { kind: "channel", conversationId: target.channelId }
+        : { kind: "conversation", conversationId: target.conversationId };
+    let pinned: PinnedAccountContext;
+    try {
+      pinned = this.requirePinned(workspaceId);
+    } catch {
+      return;
+    }
+    const existing = this.feedCache.get(this.feedCacheKey(pinned, workspaceId, place.conversationId));
+    if (existing && !existing.needsRevalidate && this.now() - existing.fetchedAtMs < 30_000) {
+      return;
+    }
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, {
+        resource: "conversation_history",
+        workspaceId,
+        payload: historyRequest(place.conversationId, {}),
+      });
+      if (!pinned.isCurrent(workspaceId)) return;
+      const page = asArray(res.messages)
+        .map((row) => signalFromRow(row, { workspaceId, place, nameOf: this.nameOf }))
+        .filter((s): s is SignalRecord => s !== null)
+        .map((signal) => this.overlayPendingReactions(workspaceId, signal));
+      this.putFeedCache(pinned, workspaceId, place.conversationId, {
+        place,
+        signals: withReplyCounts(page),
+        signalsNextCursor: olderCursorOf(res),
+        newerCursor: newerCursorOf(res),
+        fetchedAtMs: this.now(),
+        needsRevalidate: false,
+      });
+    } catch (error) {
+      this.handleBackgroundError(error, pinned, workspaceId);
+    }
+  }
 
   /**
    * Open a channel or a direct message, or load the page before `cursor`.
@@ -1592,9 +3213,27 @@ export class WorkspaceController {
         : { kind: "conversation", conversationId: target.conversationId };
     const before = parseOlderCursor(cursor);
     if (!before) {
-      this.newerCursor = null;
+      const switchingPlace = this.activePlace()?.conversationId !== place.conversationId;
       this.reactionMutationSeq += 1;
       this.navigationSeq += 1;
+      const cached = switchingPlace ? this.getFeedCache(pinned, workspaceId, place.conversationId) : undefined;
+      if (cached) {
+        this.newerCursor = cached.newerCursor;
+        const overlaid = cached.signals.map((signal) => this.overlayPendingReactions(workspaceId, signal));
+        this.patch({
+          activeFeed: target,
+          signals: overlaid,
+          signalsNextCursor: cached.signalsNextCursor,
+          activeThreadRootId: null,
+          error: null,
+        });
+        // Revalidate incrementally in the background when realtime flagged new activity or cache aged.
+        if (cached.needsRevalidate || this.now() - cached.fetchedAtMs >= FEED_REVALIDATE_MIN_AGE_MS) {
+          void this.readNewerSignals(pinned, workspaceId, place);
+        }
+        return;
+      }
+      this.newerCursor = null;
     }
     this.patch({
       activeFeed: target,
@@ -1614,8 +3253,18 @@ export class WorkspaceController {
         .map((signal) => this.overlayPendingReactions(workspaceId, signal));
       // A page is oldest first, so an older page goes on top.
       const signals = withReplyCounts(before ? inServerOrder(mergeSignals(page, this.state.signals)) : page);
+      const nextCursor = olderCursorOf(res);
       if (!before) this.newerCursor = laterCursor(this.newerCursor, newerCursorOf(res));
-      this.patch({ signals, signalsNextCursor: olderCursorOf(res) });
+      this.putFeedCache(pinned, workspaceId, place.conversationId, {
+        place,
+        signals,
+        signalsNextCursor: nextCursor,
+        newerCursor: this.newerCursor,
+        fetchedAtMs: this.now(),
+        needsRevalidate: false,
+      });
+      this.patch({ signals, signalsNextCursor: nextCursor });
+      this.saveCurrentWorkspaceSnapshot(pinned, workspaceId);
     } catch (error) {
       this.handleError(error, pinned, workspaceId);
     }
@@ -2021,7 +3670,16 @@ export class WorkspaceController {
               ],
             }
           : created;
-      this.patch({ signals: withReplyCounts(inServerOrder(mergeSignals(this.state.signals, [hydrated]))) });
+      const nextSignals = withReplyCounts(inServerOrder(mergeSignals(this.state.signals, [hydrated])));
+      this.patch({ signals: nextSignals });
+      this.putFeedCache(pinned, workspaceId, place.conversationId, {
+        place,
+        signals: nextSignals,
+        signalsNextCursor: this.state.signalsNextCursor,
+        newerCursor: this.newerCursor,
+        fetchedAtMs: this.now(),
+        needsRevalidate: false,
+      });
     }
     finishSideEffects();
     return true;
@@ -2173,6 +3831,15 @@ export class WorkspaceController {
         ? input.versionN
         : null;
     const pinned = this.requirePinned(workspaceId);
+    const cacheKey = versionN !== null ? this.attachmentBlobCacheKey(pinned, workspaceId, input.fileId, versionN) : null;
+    if (cacheKey) {
+      const cached = this.attachmentBlobCache.get(cacheKey);
+      if (cached) {
+        this.attachmentBlobCache.delete(cacheKey);
+        this.attachmentBlobCache.set(cacheKey, cached);
+        return { blob: cached.blob, contentWarning: cached.contentWarning };
+      }
+    }
     try {
       const res = await this.connection.command<Record<string, unknown>>(
         pinned,
@@ -2195,6 +3862,9 @@ export class WorkspaceController {
         const blob = new Blob([bytes], {
           type: asString(res.content_type, "application/octet-stream"),
         });
+        if (versionN !== null) {
+          this.putAttachmentBlobCache(pinned, workspaceId, input.fileId, versionN, blob, contentWarning);
+        }
         return { blob, contentWarning };
       }
       const downloadPath = typeof res.download_path === "string" ? res.download_path : "";
@@ -2206,6 +3876,9 @@ export class WorkspaceController {
       );
       if (!pinned.isCurrent(workspaceId)) {
         throw new StaleContextError("Download cancelled because account or workspace changed.");
+      }
+      if (versionN !== null) {
+        this.putAttachmentBlobCache(pinned, workspaceId, input.fileId, versionN, blob, contentWarning);
       }
       return { blob, contentWarning };
     } catch (error) {
@@ -2237,6 +3910,149 @@ export class WorkspaceController {
     const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
     this.patch({ channels: this.preserveChannelMetadata(channels), conversations });
     return channels.find((channel) => channel.slug === slug) ?? null;
+  }
+
+  /**
+   * Read the channel and direct-message lists after a channel command the server accepted.
+   * A failed read leaves the lists as they were; the next refresh brings them up to date.
+   */
+  private async readConversationsAfterCommand(pinned: PinnedAccountContext, workspaceId: string): Promise<void> {
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, { resource: "conversations", workspaceId, payload: conversationsRequest() });
+      if (!pinned.isCurrent(workspaceId)) return;
+      const { channels, conversations } = splitConversations(asArray(res.conversations), pinned.userId);
+      this.patchIfChanged({ channels: this.preserveChannelMetadata(channels), conversations });
+    } catch (error) {
+      this.handleBackgroundError(error, pinned, workspaceId);
+    }
+  }
+
+  /** After the open channel is archived or left, the person stands in #general. */
+  private async leaveOpenChannel(channelId: string, pinned: PinnedAccountContext, workspaceId: string): Promise<void> {
+    if (!pinned.isCurrent(workspaceId)) return;
+    if (this.state.activeFeed?.kind !== "channel" || this.state.activeFeed.channelId !== channelId) return;
+    const general = this.state.channels.find((channel) => channel.isGeneral) ?? this.state.channels[0] ?? null;
+    if (general) await this.selectFeed({ kind: "channel", channelId: general.channelId });
+  }
+
+  /**
+   * Star or unstar a channel for the signed-in person (`channel_preference_set`). The star is
+   * shown at once and taken back if the server refuses.
+   */
+  async setChannelStarred(channelId: string, starred: boolean): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    const channel = this.state.channels.find((entry) => entry.channelId === channelId);
+    if (!workspaceId || !channel) return;
+    const pinned = this.requirePinned(workspaceId);
+    const mark = (value: boolean) =>
+      this.patchIfChanged({
+        channels: this.state.channels.map((entry) => {
+          if (entry.channelId !== channelId) return entry;
+          const { starred: _starred, ...rest } = entry;
+          return value ? { ...rest, starred: true } : rest;
+        }),
+      });
+    mark(starred);
+    try {
+      await this.connection.command<Record<string, unknown>>(pinned, {
+        commandId: this.generateId(),
+        workspaceId,
+        command: channelStarCommand(channel, starred),
+      });
+    } catch (error) {
+      if (pinned.isCurrent(workspaceId)) mark(channel.starred === true);
+      throw error;
+    }
+    await this.readConversationsAfterCommand(pinned, workspaceId);
+  }
+
+  /**
+   * Mark channels or direct messages read through their newest message. A sidebar row for an
+   * agent or a person can stand for more than one conversation, so this takes each of them.
+   */
+  async markConversationsRead(conversationIds: readonly string[]): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    const ids = [...new Set(conversationIds.map((id) => id.toLowerCase()))];
+    if (!workspaceId || ids.length === 0) return;
+    const pinned = this.requirePinned(workspaceId);
+    const settled = await Promise.allSettled(
+      ids.map((conversationId) =>
+        this.connection.command<Record<string, unknown>>(pinned, {
+          commandId: this.generateId(),
+          workspaceId,
+          command: markReadNowCommand(conversationId),
+        }),
+      ),
+    );
+    if (!pinned.isCurrent(workspaceId)) return;
+    const read = new Set(ids.filter((_, index) => settled[index]?.status === "fulfilled"));
+    if (read.size > 0) {
+      this.patchIfChanged({
+        channels: this.state.channels.map((entry) =>
+          read.has(entry.conversationId.toLowerCase()) && entry.unreadCount > 0 ? { ...entry, unreadCount: 0 } : entry,
+        ),
+        conversations: this.state.conversations.map((entry) =>
+          read.has(entry.conversationId.toLowerCase()) && entry.unreadCount > 0 ? { ...entry, unreadCount: 0 } : entry,
+        ),
+      });
+    }
+    const refused = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (refused) throw refused.reason;
+  }
+
+  /** Rename a channel (`channel_rename`). The server judges who may and what name is free. */
+  async renameChannel(channelId: string, name: string): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    const slug = channelSlugFrom(name);
+    if (!workspaceId || !slug) return;
+    const pinned = this.requirePinned(workspaceId);
+    await this.connection.command<Record<string, unknown>>(pinned, {
+      commandId: this.generateId(),
+      workspaceId,
+      command: { kind: "channel_rename", channel_id: channelId.toLowerCase(), slug },
+    });
+    if (!pinned.isCurrent(workspaceId)) return;
+    this.patchIfChanged({
+      channels: this.state.channels.map((entry) => (entry.channelId === channelId ? { ...entry, name: slug, slug } : entry)),
+    });
+    await this.readConversationsAfterCommand(pinned, workspaceId);
+  }
+
+  /** Archive a channel for everyone (`channel_archive`). The server judges who may. */
+  async archiveChannel(channelId: string): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId) return;
+    const pinned = this.requirePinned(workspaceId);
+    await this.connection.command<Record<string, unknown>>(pinned, {
+      commandId: this.generateId(),
+      workspaceId,
+      command: { kind: "channel_archive", channel_id: channelId.toLowerCase() },
+    });
+    if (!pinned.isCurrent(workspaceId)) return;
+    this.feedCache.delete(this.feedCacheKey(pinned, workspaceId, channelId));
+    this.patchIfChanged({ channels: this.state.channels.filter((entry) => entry.channelId !== channelId) });
+    await this.leaveOpenChannel(channelId, pinned, workspaceId);
+    await this.readConversationsAfterCommand(pinned, workspaceId);
+  }
+
+  /**
+   * Leave a private channel (`channel_leave`). An open channel holds everyone in the workspace,
+   * so the server refuses to let anyone leave one.
+   */
+  async leaveChannel(channelId: string): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId) return;
+    const pinned = this.requirePinned(workspaceId);
+    await this.connection.command<Record<string, unknown>>(pinned, {
+      commandId: this.generateId(),
+      workspaceId,
+      command: { kind: "channel_leave", channel_id: channelId.toLowerCase() },
+    });
+    if (!pinned.isCurrent(workspaceId)) return;
+    this.feedCache.delete(this.feedCacheKey(pinned, workspaceId, channelId));
+    this.patchIfChanged({ channels: this.state.channels.filter((entry) => entry.channelId !== channelId) });
+    await this.leaveOpenChannel(channelId, pinned, workspaceId);
+    await this.readConversationsAfterCommand(pinned, workspaceId);
   }
 
   /**
@@ -2782,6 +4598,79 @@ export class WorkspaceController {
    * Workspace base and channel scopes) or by `(topic, channelId)` using strict scoped lookup
    * (`[channel C > workspace base]` inside channel `C`; workspace base only outside `C`).
    */
+  private resolveBrainMatch(
+    target:
+      | string
+      | {
+          readonly topic?: string;
+          readonly fileId?: string | null;
+          readonly channelId?: string | null;
+        },
+  ): BrainTopicSummary | null {
+    const request = typeof target === "string" ? { topic: target } : target;
+    if (request.fileId) {
+      const wantId = request.fileId.toLowerCase();
+      return this.state.brainTopics.find((item) => item.fileId?.toLowerCase() === wantId) ?? null;
+    }
+    if (request.topic) {
+      const channelId = request.channelId ?? null;
+      const channel = channelId ? this.state.channels.find((c) => c.channelId.toLowerCase() === channelId.toLowerCase()) : null;
+      const effectiveChannelId = channel?.isGeneral ? null : channelId;
+      return resolveBrainLinkTarget(request.topic, this.state.brainTopics, effectiveChannelId);
+    }
+    return null;
+  }
+
+  /** Prefetch one Brain Wiki page into the account-and-workspace-scoped version-keyed cache without opening it. */
+  async prefetchBrainTopic(
+    target:
+      | string
+      | {
+          readonly topic?: string;
+          readonly fileId?: string | null;
+          readonly channelId?: string | null;
+        },
+  ): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId || this.state.authRecoveryRequired) return;
+    const match = this.resolveBrainMatch(target);
+    if (!match || !match.fileId || match.currentVersion === undefined) return;
+    let pinned: PinnedAccountContext;
+    try {
+      pinned = this.requirePinned(workspaceId);
+    } catch {
+      return;
+    }
+    const cacheKey = this.brainPageCacheKey(pinned, workspaceId, match.fileId, match.currentVersion);
+    if (this.brainPageCache.has(cacheKey)) return;
+    try {
+      const { blob } = await this.loadAttachmentBlob({
+        fileId: match.fileId,
+        versionN: match.currentVersion,
+      });
+      if (!pinned.isCurrent(workspaceId)) return;
+      const body = await blob.text();
+      if (!pinned.isCurrent(workspaceId)) return;
+      const detail: BrainPageDetail = {
+        fileId: match.fileId,
+        topic: match.topic,
+        title: brainPageTitleFromMarkdown(match.topic, body),
+        body,
+        currentVersion: match.currentVersion,
+        updatedAt: match.updatedAt,
+        ...(match.updatedByKind !== undefined ? { updatedByKind: match.updatedByKind } : {}),
+        updatedBy: match.updatedBy,
+        backlinks: [],
+        scope: match.scope,
+        channelId: match.channelId,
+        channelSlug: match.channelSlug,
+      };
+      this.putBrainPageCache(pinned, workspaceId, match.fileId, match.currentVersion, detail);
+    } catch (error) {
+      this.handleBackgroundError(error, pinned, workspaceId);
+    }
+  }
+
   async openBrainTopic(
     target:
       | string
@@ -2794,18 +4683,17 @@ export class WorkspaceController {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId) return null;
     const pinned = this.requirePinned(workspaceId);
-    const request = typeof target === "string" ? { topic: target } : target;
-    let match: BrainTopicSummary | null = null;
-    if (request.fileId) {
-      const wantId = request.fileId.toLowerCase();
-      match = this.state.brainTopics.find((item) => item.fileId?.toLowerCase() === wantId) ?? null;
-    } else if (request.topic) {
-      const channelId = request.channelId ?? null;
-      const channel = channelId ? this.state.channels.find((c) => c.channelId.toLowerCase() === channelId.toLowerCase()) : null;
-      const effectiveChannelId = channel?.isGeneral ? null : channelId;
-      match = resolveBrainLinkTarget(request.topic, this.state.brainTopics, effectiveChannelId);
-    }
+    const match = this.resolveBrainMatch(target);
     if (!match || !match.fileId) return null;
+
+    if (match.currentVersion !== undefined) {
+      const cached = this.getBrainPageCache(pinned, workspaceId, match.fileId, match.currentVersion);
+      if (cached) {
+        this.brainOpenSeq += 1;
+        this.patch({ activeBrainPage: cached });
+        return cached;
+      }
+    }
 
     const seq = ++this.brainOpenSeq;
     const { blob } = await this.loadAttachmentBlob({
@@ -2830,6 +4718,7 @@ export class WorkspaceController {
       channelId: match.channelId,
       channelSlug: match.channelSlug,
     };
+    this.putBrainPageCache(pinned, workspaceId, match.fileId, match.currentVersion, detail);
     this.patch({ activeBrainPage: detail });
     return detail;
   }
@@ -2897,6 +4786,8 @@ export class WorkspaceController {
       channelId: effectiveChannelId ? effectiveChannelId.toLowerCase() : null,
       channelSlug: refreshed?.channelSlug ?? targetChannel?.slug ?? null,
     };
+    this.invalidateFileCaches(pinned, workspaceId, uploaded.fileId);
+    this.putBrainPageCache(pinned, workspaceId, uploaded.fileId, uploaded.versionN, detail);
     this.patch({ activeBrainPage: detail });
     return detail;
   }
@@ -2912,6 +4803,7 @@ export class WorkspaceController {
       readonly scope?: ArtifactReadScope;
       readonly channelId?: string | null;
       readonly limit?: number;
+      readonly maxAgeMs?: number;
     } = {},
   ): Promise<readonly BrainMemoryRecord[]> {
     const workspaceId = this.state.activeWorkspaceId;
@@ -2921,6 +4813,16 @@ export class WorkspaceController {
       !options.query &&
       (!options.scope || options.scope === "merged") &&
       !options.channelId;
+    if (
+      unfiltered &&
+      options.maxAgeMs &&
+      options.maxAgeMs > 0 &&
+      this.state.brainMemoriesLoaded &&
+      this.brainMemoriesLoadedAtMs > 0 &&
+      this.now() - this.brainMemoriesLoadedAtMs <= options.maxAgeMs
+    ) {
+      return this.state.brainMemories;
+    }
     const seq = unfiltered ? ++this.memoriesRefreshSeq : null;
     try {
       const payload: Record<string, unknown> = {};
@@ -2938,6 +4840,7 @@ export class WorkspaceController {
         .map(normalizeBrainMemory)
         .filter((item): item is BrainMemoryRecord => item !== null);
       if (unfiltered && seq === this.memoriesRefreshSeq) {
+        this.brainMemoriesLoadedAtMs = this.now();
         this.patchIfChanged({ brainMemories: memories, brainMemoriesLoaded: true });
       }
       return memories;
@@ -2960,16 +4863,18 @@ export class WorkspaceController {
   /**
    * Rename an agent. The server judges it (the agent's owner, or an owner or admin of the
    * workspace; a name no other agent uses) and a refusal is thrown with the server's reason.
+   * Requires an affirmative `{ status: "accepted", ok: true }` receipt before patching local state.
    */
   async renameAgent(principalId: string, name: string): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId || !name.trim()) return;
     const pinned = this.requirePinned(workspaceId);
-    await this.connection.command(pinned, {
+    const res = await this.connection.command<Record<string, unknown>>(pinned, {
       commandId: this.generateId(),
       workspaceId,
       command: { kind: "rename_agent", principal_id: principalId, name: name.trim() },
     });
+    assertAcceptedCommandReceipt(res, "agent rename");
     if (!pinned.isCurrent(workspaceId)) return;
     this.patch({
       roster: this.state.roster.map((a) => (a.principalId === principalId ? { ...a, name: name.trim() } : a)),
@@ -3133,10 +5038,16 @@ export class WorkspaceController {
         // current takes nothing out: the connection refuses its command before sending it.
         const taken = pinned.isCurrent(workspaceId) ? this.takeAgentOut(principalId) : null;
         try {
-          await this.connection.command(pinned, { commandId, workspaceId, command: removalCommand(scope, principalId) });
+          const res = await this.connection.command<Record<string, unknown>>(pinned, {
+            commandId,
+            workspaceId,
+            command: removalCommand(scope, principalId),
+          });
+          assertAcceptedCommandReceipt(res, "agent removal");
         } catch (error) {
-          // Refused, or the answer was lost: the rows come back, and the error goes on to the
-          // dialog as it was thrown. Never into another account or workspace.
+          // Refused, or the answer was lost or unreadable: the rows come back, and the error goes on
+          // to the dialog as it was thrown so workspace removals settle through outcome(). Never into
+          // another account or workspace.
           if (taken && pinned.isCurrent(workspaceId)) this.putAgentBack(taken);
           throw error;
         }
@@ -3343,9 +5254,21 @@ export class WorkspaceController {
    * (`waiting_todos_page`). Keeps prior data if a timed refresh fails transiently, and skips
    * emissions when unchanged.
    */
-  async refreshWaiting(options: { readonly ifIdle?: boolean } = {}): Promise<void> {
+  async refreshWaiting(options: { readonly ifIdle?: boolean; readonly maxAgeMs?: number } = {}): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId || this.state.authRecoveryRequired) return;
+    if (
+      options.maxAgeMs &&
+      options.maxAgeMs > 0 &&
+      this.state.waitingAsksLoaded &&
+      this.state.waitingTodosLoaded &&
+      !this.state.waitingAsksFailed &&
+      !this.state.waitingTodosFailed &&
+      this.waitingLoadedAtMs > 0 &&
+      this.now() - this.waitingLoadedAtMs <= options.maxAgeMs
+    ) {
+      return;
+    }
     if (options.ifIdle && this.waitingRefreshToken !== null) return;
     const token = Symbol("waitingRefresh");
     this.waitingRefreshToken = token;
@@ -3353,6 +5276,9 @@ export class WorkspaceController {
     try {
       const patch = await this.readWaitingQueues(pinned, workspaceId);
       if (!pinned.isCurrent(workspaceId) || this.waitingRefreshToken !== token) return;
+      if (patch.waitingAsksFailed !== true && patch.waitingTodosFailed !== true) {
+        this.waitingLoadedAtMs = this.now();
+      }
       this.patchIfChanged(patch);
     } catch (error) {
       this.handleBackgroundError(error, pinned, workspaceId);
@@ -3579,10 +5505,72 @@ export class WorkspaceController {
     });
   }
 
+  private knownTodoVersion(todoId: string): number | null {
+    const lower = todoId.toLowerCase();
+    const full = this.state.todos.find((t) => t.todoId.toLowerCase() === lower);
+    if (full) return full.version;
+    const waiting = this.state.waitingTodos.find((t) => t.todo_id.toLowerCase() === lower);
+    return typeof waiting?.version === "number" ? waiting.version : null;
+  }
+
+  /** Prefetch a to-do's full detail and comments into the account-and-workspace-scoped version-keyed cache. */
+  async prefetchTodoDetail(todoId: string): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId || this.state.authRecoveryRequired) return;
+    let pinned: PinnedAccountContext;
+    try {
+      pinned = this.requirePinned(workspaceId);
+    } catch {
+      return;
+    }
+    const knownVersion = this.knownTodoVersion(todoId);
+    if (knownVersion !== null && this.todoDetailCache.has(this.todoDetailCacheKey(pinned, workspaceId, todoId, knownVersion))) {
+      return;
+    }
+    try {
+      const res = await this.connection.read<Record<string, unknown>>(pinned, {
+        resource: "household",
+        workspaceId,
+        payload: { tool: "todo_read", arguments: { seat: HOUSEHOLD_HUMAN_SEAT, todo_id: todoId } },
+      });
+      if (!pinned.isCurrent(workspaceId)) return;
+      const detail = normalizeTodoItem(res.todo);
+      if (!detail) return;
+      const comments = asArray(res.comments).map((c): TodoCommentRecord => {
+        const r = asRecord(c);
+        const author = asRecord(r.author);
+        return {
+          commentId: asString(r.comment_id),
+          authorName: asString(author.display_name ?? author.user_id, "Member"),
+          body: asString(r.body),
+          createdAt: asString(r.created_at),
+        };
+      });
+      this.putTodoDetailCache(pinned, workspaceId, detail, comments);
+    } catch (error) {
+      this.handleBackgroundError(error, pinned, workspaceId);
+    }
+  }
+
   async readTodoDetail(todoId: string, openDetail = true): Promise<TodoItem | null> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId) return null;
     const pinned = this.requirePinned(workspaceId);
+    const knownVersion = this.knownTodoVersion(todoId);
+    if (knownVersion !== null) {
+      const cached = this.getTodoDetailCache(pinned, workspaceId, todoId, knownVersion);
+      if (cached) {
+        if (!openDetail) return cached.detail.todoId === todoId ? cached.detail : null;
+        this.patch({
+          activeTodoDetail: cached.detail,
+          activeTodoComments: cached.comments,
+          todos: this.state.todos.some((t) => t.todoId === cached.detail.todoId)
+            ? this.state.todos.map((t) => (t.todoId === cached.detail.todoId ? cached.detail : t))
+            : [cached.detail, ...this.state.todos],
+        });
+        return cached.detail;
+      }
+    }
     const res = await this.connection.read<Record<string, unknown>>(pinned, {
       resource: "household",
       workspaceId,
@@ -3590,7 +5578,6 @@ export class WorkspaceController {
     });
     if (!pinned.isCurrent(workspaceId)) return null;
     const detail = normalizeTodoItem(res.todo);
-    if (!openDetail) return detail?.todoId === todoId ? detail : null;
     const comments = asArray(res.comments).map((c): TodoCommentRecord => {
       const r = asRecord(c);
       const author = asRecord(r.author);
@@ -3601,6 +5588,10 @@ export class WorkspaceController {
         createdAt: asString(r.created_at),
       };
     });
+    if (detail) {
+      this.putTodoDetailCache(pinned, workspaceId, detail, comments);
+    }
+    if (!openDetail) return detail?.todoId === todoId ? detail : null;
     if (detail) {
       this.patch({
         activeTodoDetail: detail,
@@ -3617,12 +5608,14 @@ export class WorkspaceController {
     if (res.status === "conflict") {
       const current = res.current ? normalizeTodoItem(res.current) : null;
       if (current) {
+        this.invalidateTodoDetailCache(current.todoId);
         this.patch({
           todos: this.state.todos.map((t) => (t.todoId === current.todoId ? current : t)),
           ...(this.state.activeTodoDetail?.todoId === current.todoId ? { activeTodoDetail: current } : {}),
           error: TODO_CONFLICT_MESSAGE,
         });
       } else {
+        this.invalidateTodoDetailCache();
         this.patch({ error: TODO_CONFLICT_MESSAGE });
       }
       return { status: "conflict", message: TODO_CONFLICT_MESSAGE, current };
@@ -3661,6 +5654,8 @@ export class WorkspaceController {
       return true;
     });
     const removedWaiting = this.state.waitingTodos.length - nextWaitingTodos.length;
+    this.invalidateTodoDetailCache(updated.todoId);
+    this.waitingLoadedAtMs = 0;
     this.patch({
       todos: exists
         ? this.state.todos.map((t) => (t.todoId === updated.todoId ? updated : t))
@@ -3852,6 +5847,7 @@ export class WorkspaceController {
       readonly scope?: ArtifactReadScope;
       readonly channelId?: string | null;
       readonly channel?: string | null;
+      readonly maxAgeMs?: number;
     },
   ): Promise<readonly WorkspaceFileRecord[]> {
     const workspaceId = this.state.activeWorkspaceId;
@@ -3863,6 +5859,17 @@ export class WorkspaceController {
           (filter.channelId !== undefined && filter.channelId !== null) ||
           (filter.channel !== undefined && filter.channel !== null)),
     );
+    if (
+      !hasFilter &&
+      filter?.maxAgeMs &&
+      filter.maxAgeMs > 0 &&
+      this.state.listsLoaded &&
+      !this.state.failedReads.includes("files") &&
+      this.filesLoadedAtMs > 0 &&
+      this.now() - this.filesLoadedAtMs <= filter.maxAgeMs
+    ) {
+      return this.state.files;
+    }
     const seq = hasFilter ? null : ++this.filesRefreshSeq;
     try {
       const payload: Record<string, unknown> = {};
@@ -3877,6 +5884,7 @@ export class WorkspaceController {
       if (!pinned.isCurrent(workspaceId)) return [];
       const files = asArray(res.files ?? res.items).map(normalizeFile).filter((x): x is WorkspaceFileRecord => x !== null);
       if (!hasFilter && seq === this.filesRefreshSeq) {
+        this.filesLoadedAtMs = this.now();
         this.patch({
           files,
           brainTopics: brainTopicsFromFiles(files),
@@ -4046,6 +6054,7 @@ export class WorkspaceController {
     const normalizedId = fileId.toLowerCase();
     const pruneFile = () => {
       this.filesRefreshSeq += 1;
+      this.invalidateFileCaches(pinned, workspaceId, normalizedId);
       const nextFiles = this.state.files.filter((file) => file.fileId.toLowerCase() !== normalizedId);
       this.patch({
         files: nextFiles,
@@ -4102,13 +6111,73 @@ export class WorkspaceController {
     });
   }
 
+  /**
+   * Gently pre-warms likely next navigation targets inside the active workspace with bounded
+   * concurrency so first-time clicks on sidebar channels, DMs, Brain pages, and To-Do details
+   * render instantaneously. Strictly fenced to the active pinned context and never mutates UI.
+   */
+  async warmWorkspaceNavigation(options: { readonly maxFeeds?: number; readonly includeSections?: boolean } = {}): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId;
+    if (!workspaceId || !this.state.listsLoaded || this.state.authRecoveryRequired) return;
+    let pinned: PinnedAccountContext;
+    try {
+      pinned = this.requirePinned(workspaceId);
+    } catch {
+      return;
+    }
+    const activeConvId = this.activePlace()?.conversationId?.toLowerCase() ?? null;
+    const maxFeeds = options.maxFeeds ?? 5;
+    const targets: ActiveFeedTarget[] = [];
+    for (const ch of this.state.channels) {
+      if (ch.archivedAt || ch.channelId.toLowerCase() === activeConvId) continue;
+      targets.push({ kind: "channel", channelId: ch.channelId });
+      if (targets.length >= maxFeeds) break;
+    }
+    for (const dm of this.state.conversations) {
+      if (dm.conversationId.toLowerCase() === activeConvId) continue;
+      targets.push({ kind: "conversation", conversationId: dm.conversationId });
+      if (targets.length >= maxFeeds + 2) break;
+    }
+    const jobs: Array<() => Promise<unknown>> = targets.map((t) => () => this.prefetchFeed(t));
+    if (options.includeSections !== false) {
+      if (!this.state.brainMemoriesLoaded) {
+        jobs.push(() => this.refreshBrainMemories({ maxAgeMs: 30_000 }));
+      }
+      const firstBrain = this.state.brainTopics.find((t) => Boolean(t.fileId));
+      if (firstBrain?.fileId) {
+        jobs.push(() => this.prefetchBrainTopic({ fileId: firstBrain.fileId }));
+      }
+      const firstTodo = this.state.waitingTodos[0]?.todo_id ?? this.state.todos[0]?.todoId;
+      if (firstTodo) {
+        jobs.push(() => this.prefetchTodoDetail(firstTodo));
+      }
+    }
+    // Bounded concurrency of 3 so we never starve interactive requests.
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < jobs.length) {
+        if (!pinned.isCurrent(workspaceId) || this.state.authRecoveryRequired) return;
+        const idx = cursor;
+        cursor += 1;
+        await jobs[idx]!().catch(() => {});
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  }
+
   destroy(): void {
     if (this.activeAbort) {
       this.activeAbort.abort();
       this.activeAbort = null;
     }
+    if (this.accountOverviewAbort) {
+      this.accountOverviewAbort.abort();
+      this.accountOverviewAbort = null;
+    }
     this.unsubAccounts();
     this.unsubConnection();
+    this.clearWorkspaceLocalCaches();
+    this.workspaceSnapshots.clear();
     this.listeners.clear();
   }
 }

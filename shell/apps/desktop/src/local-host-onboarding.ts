@@ -136,6 +136,18 @@ function isExecutableFile(candidate: string): boolean {
   }
 }
 
+let cachedDetectedProviders: {
+  readonly pathEnv: string;
+  readonly home: string;
+  readonly expiresAtMs: number;
+  readonly providers: readonly DetectedLocalProvider[];
+} | null = null;
+const DETECT_LOCAL_PROVIDERS_TTL_MS = 10_000;
+
+export function invalidateDetectedLocalProvidersCache(): void {
+  cachedDetectedProviders = null;
+}
+
 /**
  * Inspect standard executable directories for supported local agent CLIs without
  * ever executing any discovered binary or exposing host filesystem paths to the renderer.
@@ -144,13 +156,25 @@ export function detectInstalledLocalProviders(options: {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly userHome?: string;
   readonly isExecutableFn?: (candidatePath: string) => boolean;
+  readonly refresh?: boolean;
 } = {}): readonly DetectedLocalProvider[] {
+  const isDefaultCall = !options.env && !options.userHome && !options.isExecutableFn;
   const env = options.env ?? process.env;
   const home = options.userHome ?? homedir();
+  const pathEnv = env.PATH ?? "";
+  if (
+    isDefaultCall &&
+    options.refresh !== true &&
+    cachedDetectedProviders &&
+    cachedDetectedProviders.pathEnv === pathEnv &&
+    cachedDetectedProviders.home === home &&
+    cachedDetectedProviders.expiresAtMs > Date.now()
+  ) {
+    return cachedDetectedProviders.providers;
+  }
   const checkExec = options.isExecutableFn ?? isExecutableFile;
   const searchDirs = new Set<string>();
 
-  const pathEnv = env.PATH ?? "";
   for (const rawDir of pathEnv.split(delimiter)) {
     const dir = rawDir.trim();
     if (dir.length > 0 && isAbsolute(dir)) {
@@ -170,7 +194,7 @@ export function detectInstalledLocalProviders(options: {
   }
 
   const dirs = [...searchDirs];
-  return Object.freeze(
+  const providers = Object.freeze(
     LOCAL_PROVIDER_CATALOG.map((entry) => {
       const installed = entry.binaries.some((bin) =>
         dirs.some((dir) => checkExec(join(dir, bin))),
@@ -183,6 +207,15 @@ export function detectInstalledLocalProviders(options: {
       });
     }),
   );
+  if (isDefaultCall) {
+    cachedDetectedProviders = {
+      pathEnv,
+      home,
+      expiresAtMs: Date.now() + DETECT_LOCAL_PROVIDERS_TTL_MS,
+      providers,
+    };
+  }
+  return providers;
 }
 
 export interface OnboardingCommandPort {
@@ -233,6 +266,166 @@ export interface BrokerOwnerIpcPort {
   ): Promise<{ readonly pairing_mode: "account_auto" | "manual_sas"; readonly explicit: boolean }>;
 }
 
+interface PooledOwnerSocketEntry {
+  readonly key: string;
+  readonly socketPath: string;
+  readonly ownerAuthToken: string | null;
+  readonly client: BrokerIpcClient;
+  readonly connectPromise: Promise<void>;
+  inFlight: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  closed: boolean;
+}
+
+const POOLED_OWNER_SOCKET_IDLE_MS = 15_000;
+const pooledOwnerSockets = new Map<string, PooledOwnerSocketEntry>();
+const IDEMPOTENT_OWNER_IPC_METHODS = new Set<string>([
+  "status",
+  "resolve_stock_binding",
+  "authorize_stock_settings",
+  "list_bindings",
+  "resolve_live_thread_binding",
+]);
+
+function ownerSocketPoolKey(socketPath: string, ownerAuthToken: string | null): string {
+  return `${socketPath}\0${ownerAuthToken === null ? "null" : `tok:${ownerAuthToken}`}`;
+}
+
+function closePooledOwnerSocketEntry(entry: PooledOwnerSocketEntry): void {
+  if (pooledOwnerSockets.get(entry.key) === entry) {
+    pooledOwnerSockets.delete(entry.key);
+  }
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  if (entry.closed) return;
+  entry.closed = true;
+  entry.client.close();
+}
+
+export function closePooledOwnerSocket(socketPath?: string): void {
+  if (!socketPath) {
+    for (const entry of [...pooledOwnerSockets.values()]) {
+      closePooledOwnerSocketEntry(entry);
+    }
+    pooledOwnerSockets.clear();
+    return;
+  }
+  for (const entry of [...pooledOwnerSockets.values()]) {
+    if (entry.socketPath === socketPath) {
+      closePooledOwnerSocketEntry(entry);
+    }
+  }
+}
+
+function borrowPooledOwnerSocket(socketPath: string, ownerAuthToken: string | null): PooledOwnerSocketEntry {
+  const key = ownerSocketPoolKey(socketPath, ownerAuthToken);
+  // On any auth-token change (including null <-> token rotation) for the same socketPath,
+  // immediately close and drop stale sockets bound to that exact socketPath.
+  for (const candidate of [...pooledOwnerSockets.values()]) {
+    if (candidate.socketPath === socketPath && candidate.ownerAuthToken !== ownerAuthToken) {
+      closePooledOwnerSocketEntry(candidate);
+    }
+  }
+  const existing = pooledOwnerSockets.get(key);
+  if (existing && !existing.closed) {
+    if (existing.idleTimer) {
+      clearTimeout(existing.idleTimer);
+      existing.idleTimer = null;
+    }
+    return existing;
+  }
+  const entry: PooledOwnerSocketEntry = {
+    key,
+    socketPath,
+    ownerAuthToken,
+    client: null as unknown as BrokerIpcClient,
+    connectPromise: Promise.resolve(),
+    inFlight: 0,
+    idleTimer: null,
+    closed: false,
+  };
+  const evict = () => {
+    closePooledOwnerSocketEntry(entry);
+  };
+  const client = new BrokerIpcClient(
+    socketPath,
+    ownerAuthToken !== null
+      ? { authField: "owner_auth_token", authToken: ownerAuthToken, onDisconnect: evict }
+      : { onDisconnect: evict },
+  );
+  const connectPromise = client.connect().catch((err) => {
+    evict();
+    throw err;
+  });
+  Object.assign(entry, { client, connectPromise });
+  pooledOwnerSockets.set(key, entry);
+  return entry;
+}
+
+async function callViaPooledOwnerSocket<TResult>(
+  socketPath: string,
+  ownerAuthToken: string | null,
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<TResult> {
+  signal?.throwIfAborted();
+  const entry = borrowPooledOwnerSocket(socketPath, ownerAuthToken);
+  entry.inFlight += 1;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    const work = (async () => {
+      await entry.connectPromise;
+      signal?.throwIfAborted();
+      return await entry.client.call<TResult>(method, params);
+    })();
+    // Prevent unhandled rejections if timeout or caller abort wins the race.
+    void work.catch(() => {});
+    const timeout = new Promise<never>((_, rejectTimeout) => {
+      timer = setTimeout(() => {
+        closePooledOwnerSocketEntry(entry);
+        rejectTimeout(new LocalHostOnboardingError("broker_timeout", `Local broker ${method} timed out.`));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    const abortPromise = signal
+      ? new Promise<never>((_, rejectAbort) => {
+          onAbort = () => rejectAbort(signal.reason ?? new Error("Aborted"));
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      : null;
+    return await Promise.race(abortPromise ? [work, timeout, abortPromise] : [work, timeout]);
+  } catch (err) {
+    if (!signal?.aborted || entry.closed) {
+      closePooledOwnerSocketEntry(entry);
+    }
+    throw err;
+  } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (timer) clearTimeout(timer);
+    entry.inFlight = Math.max(0, entry.inFlight - 1);
+    if (!entry.closed && entry.inFlight === 0 && pooledOwnerSockets.get(entry.key) === entry) {
+      if (entry.idleTimer) clearTimeout(entry.idleTimer);
+      entry.idleTimer = setTimeout(() => {
+        if (entry.inFlight === 0 && pooledOwnerSockets.get(entry.key) === entry) {
+          closePooledOwnerSocketEntry(entry);
+        }
+      }, POOLED_OWNER_SOCKET_IDLE_MS);
+      entry.idleTimer.unref?.();
+    }
+  }
+}
+
 export async function callAuthenticatedOwnerSocket<TResult>(
   socketPath: string,
   ownerAuthToken: string | null,
@@ -241,34 +434,17 @@ export async function callAuthenticatedOwnerSocket<TResult>(
   timeoutMs = 5_000,
   signal?: AbortSignal,
 ): Promise<TResult> {
-  const client = new BrokerIpcClient(
-    socketPath,
-    ownerAuthToken
-      ? { authField: "owner_auth_token", authToken: ownerAuthToken }
-      : undefined,
-  );
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const abort = () => client.close();
-  signal?.addEventListener("abort", abort, { once: true });
   try {
-    signal?.throwIfAborted();
-    const work = (async () => {
-      await client.connect();
-      signal?.throwIfAborted();
-      return await client.call<TResult>(method, params);
-    })();
-    const timeout = new Promise<never>((_, rejectTimeout) => {
-      timer = setTimeout(() => {
-        client.close();
-        rejectTimeout(new LocalHostOnboardingError("broker_timeout", `Local broker ${method} timed out.`));
-      }, timeoutMs);
-      timer.unref?.();
-    });
-    return await Promise.race([work, timeout]);
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    if (timer) clearTimeout(timer);
-    client.close();
+    return await callViaPooledOwnerSocket<TResult>(socketPath, ownerAuthToken, method, params, timeoutMs, signal);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    const retryable =
+      !signal?.aborted &&
+      IDEMPOTENT_OWNER_IPC_METHODS.has(method) &&
+      /closed|disconnect|EPIPE|ECONNRESET/i.test(msg);
+    if (!retryable) throw err;
+    closePooledOwnerSocket(socketPath);
+    return await callViaPooledOwnerSocket<TResult>(socketPath, ownerAuthToken, method, params, timeoutMs, signal);
   }
 }
 
@@ -401,7 +577,8 @@ export async function configureEmbeddedRuntimeLimit(
 }
 
 export const defaultBrokerOwnerIpcPort: BrokerOwnerIpcPort = Object.freeze({
-  getStatus: (socketPath: string) => getBrokerOwnerStatus(socketPath, 5_000),
+  getStatus: (socketPath: string) =>
+    callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(socketPath, null, "status", {}, 5_000),
   setPairingMode: (
     socketPath: string,
     ownerAuthToken: string | null,
@@ -770,6 +947,11 @@ function loadOrInitializePendingLaunchRecord(
     }
     return existing;
   }
+  const seatCommandId = randomUUID();
+  let bindCommandId = randomUUID();
+  while (bindCommandId.toLowerCase() === seatCommandId.toLowerCase()) {
+    bindCommandId = randomUUID();
+  }
   const fresh: PendingNativeAgentLaunchRecord = {
     operation_id: params.operationId,
     user_id: params.userId,
@@ -779,8 +961,8 @@ function loadOrInitializePendingLaunchRecord(
     cwd: params.cwd,
     device_id: params.deviceId,
     device_generation: params.deviceGeneration,
-    seat_command_id: randomUUID(),
-    bind_command_id: randomUUID(),
+    seat_command_id: seatCommandId,
+    bind_command_id: bindCommandId,
     binding_id: randomUUID(),
     engine_launch_command_id: randomUUID(),
     engine_launch_thread_id: randomUUID(),
@@ -899,6 +1081,15 @@ function removePendingLaunchRecord(stateDir: string, operationId: string, nowMs:
   const existing = readPendingLaunchJournal(stateDir, nowMs).filter(
     (entry) => entry.operation_id.toLowerCase() !== operationId.toLowerCase(),
   );
+  if (existing.length === 0) {
+    const filePath = pendingLaunchJournalPath(stateDir);
+    try {
+      if (existsSync(filePath)) unlinkSync(filePath);
+    } catch {
+      writePendingLaunchJournal(stateDir, existing);
+    }
+    return;
+  }
   writePendingLaunchJournal(stateDir, existing);
 }
 
@@ -1865,6 +2056,13 @@ export interface LaunchNativeLocalAgentOptions {
   readonly brokerIpc?: BrokerOwnerIpcPort;
   readonly userHome?: string;
   readonly nowMs?: () => number;
+  /**
+   * When true, attempt the single-RTT atomic `create_and_bind_agent_thread` cloud command
+   * first and fall back transparently to 2-step `create_agent_principal` + `bind_agent_thread`
+   * if the server returns 400 / invalid_request or does not recognize it.
+   */
+  readonly preferAtomicCloudBind?: boolean;
+  readonly onAtomicCloudBindUnsupported?: () => void;
 }
 
 export interface LaunchNativeLocalAgentResult {
@@ -2080,10 +2278,120 @@ export async function launchNativeLocalAgent(
     };
     await runEngineLaunchOrReconcile(Boolean(record.engine_thread_id));
     const hadPrincipalBeforeCloud = Boolean(record.principal_id);
-    const hadCloudBoundBeforeCloud = Boolean(record.cloud_bound);
+
+    const boundProjectId = record.engine_project_id ?? resolvedCwd;
+    const boundThreadId = record.engine_thread_id ?? null;
+    const wakeThreadMode = boundThreadId ? "inbox" : "new_thread";
+
+    let principalId = record.principal_id;
+    let confirmedBindingId = record.binding_id.toLowerCase();
+    let bindingEpoch = record.binding_epoch ?? 1;
+
+    // Fast path: when neither the seat nor binding has committed yet and atomic cloud bind is
+    // enabled with distinct seat/bind command IDs, commit both in a single atomic Edge transaction.
+    // Older servers that return 400 / invalid_request fall back seamlessly to the 2-step flow below.
+    if (
+      options.preferAtomicCloudBind &&
+      !principalId &&
+      !record.cloud_bound &&
+      record.bind_command_id.toLowerCase() !== record.seat_command_id.toLowerCase()
+    ) {
+      let atomicResponse: Record<string, unknown> | null = null;
+      let fallbackToTwoStep = false;
+      try {
+        atomicResponse = await options.transport.command({
+          commandId: record.seat_command_id,
+          workspaceId: options.workspaceId,
+          scope: "workspace",
+          command: {
+            kind: "create_and_bind_agent_thread",
+            name,
+            bind_command_id: record.bind_command_id,
+            binding_id: record.binding_id,
+            device_id: normalizedDeviceId,
+            device_generation: brokerStatus.device_generation,
+            engine_env_id: "local",
+            engine_project_id: boundProjectId,
+            ...(boundThreadId ? { engine_thread_id: boundThreadId } : {}),
+            wake_thread_mode: wakeThreadMode,
+            inbound_policy: "owner_only",
+          },
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && "status" in err && typeof (err as { status?: unknown }).status === "number"
+            ? (err as { status: number }).status
+            : null;
+        const code =
+          err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+            ? (err as { code: string }).code
+            : "";
+        const message = err instanceof Error ? err.message : String(err);
+        const isUnsupportedAtomicCommand =
+          status === 400 &&
+          (code === "unknown_command" ||
+            code === "unsupported_command" ||
+            ((code === "" || code === "invalid_request" || code === "http_400") &&
+              /unknown\s+command(?:\s+kind)?|unsupported\s+command|unexpected(?:\s+cloud)?\s+command/i.test(message)));
+        if (isUnsupportedAtomicCommand) {
+          fallbackToTwoStep = true;
+          options.onAtomicCloudBindUnsupported?.();
+        } else {
+          throw err;
+        }
+      }
+      options.assertCurrent();
+      if (!fallbackToTwoStep) {
+        const seatObj = atomicResponse
+          ? (asRecord(atomicResponse.principal) ?? asRecord(atomicResponse.agent) ?? atomicResponse)
+          : null;
+        const parsedPrincipalId = (
+          typeof seatObj?.principal_id === "string" && UUID_RE.test(seatObj.principal_id)
+            ? seatObj.principal_id
+            : typeof seatObj?.id === "string" && UUID_RE.test(seatObj.id)
+              ? seatObj.id
+              : ""
+        ).toLowerCase();
+        const cloudBinding = atomicResponse ? asRecord(atomicResponse.binding) : null;
+        const returnedBindingId =
+          typeof cloudBinding?.binding_id === "string" && UUID_RE.test(cloudBinding.binding_id)
+            ? cloudBinding.binding_id.toLowerCase()
+            : "";
+        const returnedBindingEpoch =
+          typeof cloudBinding?.binding_epoch === "number" &&
+          Number.isSafeInteger(cloudBinding.binding_epoch) &&
+          cloudBinding.binding_epoch >= 1
+            ? cloudBinding.binding_epoch
+            : null;
+        if (
+          !parsedPrincipalId ||
+          !cloudBinding ||
+          !returnedBindingId ||
+          returnedBindingId !== record.binding_id.toLowerCase() ||
+          returnedBindingEpoch === null
+        ) {
+          throw new LocalHostOnboardingError(
+            "agent_bind_failed",
+            "Cloud returned a malformed create_and_bind_agent_thread response.",
+          );
+        }
+        principalId = parsedPrincipalId;
+        confirmedBindingId = returnedBindingId;
+        bindingEpoch = returnedBindingEpoch;
+        record = {
+          ...record,
+          principal_id: principalId,
+          binding_id: confirmedBindingId,
+          binding_epoch: bindingEpoch,
+          cloud_bound: true,
+        };
+        if (journalDir) {
+          upsertPendingLaunchRecord(journalDir, record, (options.nowMs ?? Date.now)());
+        }
+      }
+    }
 
     // 1. Create the agent principal seat inside the active workspace (or resume from journal / idempotent command_id).
-    let principalId = record.principal_id;
     if (!principalId) {
       const seatResponse = await options.transport.command({
         commandId: record.seat_command_id,
@@ -2113,15 +2421,9 @@ export async function launchNativeLocalAgent(
       }
     }
 
-    const boundProjectId = record.engine_project_id ?? resolvedCwd;
-    const boundThreadId = record.engine_thread_id ?? null;
-    const wakeThreadMode = boundThreadId ? "inbox" : "new_thread";
-
     // 2. Register the cloud agent thread binding against this verified host device (or resume).
     //    If seat creation ran above, re-verify live engine mode and policy ceiling immediately
     //    before committing the cloud binding.
-    let confirmedBindingId = record.binding_id.toLowerCase();
-    let bindingEpoch = record.binding_epoch ?? 1;
     if (!record.cloud_bound) {
       if (!hadPrincipalBeforeCloud && (options.launchEngineThread || record.engine_thread_id)) {
         await runEngineLaunchOrReconcile(true);

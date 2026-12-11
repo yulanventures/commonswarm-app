@@ -68,6 +68,13 @@ import {
   type ReviewCheckReadRequest,
 } from "./review-checks.ts";
 import {
+  authorizeWorkspaceBootstrapHuman,
+  executeWorkspaceBootstrapRead,
+  parseWorkspaceBootstrapRequest,
+  WORKSPACE_BOOTSTRAP_RESOURCE,
+  type WorkspaceBootstrapReadRequest,
+} from "./workspace-bootstrap.ts";
+import {
   hostedCapabilityTool,
   revalidateHostedSeatRead,
   resolveHostedConnectionContext,
@@ -663,13 +670,14 @@ function parseBody(
   value: unknown,
 ): SignalReadRequest | MemberReadRequest | FileReadRequest | ReceiptReadRequest |
   RenewalGrantReadRequest | PendingAccessReadRequest | SystemAlertsReadRequest | ChannelReadRequest | ChannelMembersReadRequest |
-  WakeLeaseReadRequest | AdminReadRequest | HumanInvitationsReadRequest | SeatAdminStatusReadRequest | SeatAdminSelfReadRequest | {resource:"workspaces";workspace_id:string} |
+  WakeLeaseReadRequest | AdminReadRequest | HumanInvitationsReadRequest | SeatAdminStatusReadRequest | SeatAdminSelfReadRequest | WorkspaceBootstrapReadRequest | {resource:"workspaces";workspace_id:string} |
   {resource:"roster";workspace_id:string} | ChannelMessagesReadRequest | MemoryReadRequest | ConversationReadRequest | ReviewCheckReadRequest | MyOpenAsksReadRequest | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const body = value as Record<string, unknown>;
   if (body.resource === "workspaces" && exactKeys(body,["resource","workspace_id"]) && typeof body.workspace_id === "string" && UUID_RE.test(body.workspace_id)) return {resource:"workspaces",workspace_id:body.workspace_id.toLowerCase()};
   if (body.resource === "human_invitations" && exactKeys(body, ["resource"])) return { resource: "human_invitations" };
   if (body.resource === "seat_admin_status" && exactKeys(body, ["resource"])) return { resource: "seat_admin_status" };
+  if (body.resource === WORKSPACE_BOOTSTRAP_RESOURCE) return parseWorkspaceBootstrapRequest(body);
   if (body.resource === "seat_admin_self" && exactKeys(body, ["resource", "workspace_id"]) && typeof body.workspace_id === "string"
     && UUID_RE.test(body.workspace_id)) return { resource: "seat_admin_self", workspace_id: body.workspace_id.toLowerCase() };
   if (isAdminReadResource(body.resource)) return adminReadRequest(body);
@@ -1102,6 +1110,27 @@ async function handle(
       const [row] = await tx<{ status: { agents: unknown[] } | null }[]>`SELECT swarm_read.my_seat_admin_status() AS status`;
       if (!row?.status) return json(401, { error: 'unauthenticated' });
       return json(200, { enabled: true, registry_version: 3, agents: row.status.agents });
+    });
+  }
+  if (body.resource === WORKSPACE_BOOTSTRAP_RESOURCE) {
+    setPhase("auth");
+    const authorized = await authorizeWorkspaceBootstrapHuman(token, (jwt) => authClient.auth.getUser(jwt));
+    if (!authorized.ok) {
+      return json(authorized.status, authorized.body);
+    }
+    return await withReadTransaction(async (tx) => {
+      setPhase("session_setup");
+      await setReadTransaction(tx);
+      await tx`
+        SELECT set_config(
+          'request.jwt.claims',
+          ${JSON.stringify({ sub: authorized.userId, role: "authenticated" })},
+          true
+        )
+      `;
+      setPhase("query");
+      const payload = await executeWorkspaceBootstrapRead(tx, body);
+      return json(200, payload);
     });
   }
   const agentCredential = AGENT_TOKEN_RE.test(token);

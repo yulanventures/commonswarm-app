@@ -273,7 +273,7 @@ export default defineConfig(({ command, mode }) => ({
     sourcemap: false,
     outDir: captureBuild ? "dist-capture" : "dist",
     emptyOutDir: true,
-    rollupOptions: {
+    rolldownOptions: {
       input: captureBuild
         ? { capture: resolve(import.meta.dirname, "capture.html") }
         : { index: resolve(import.meta.dirname, "index.html") },

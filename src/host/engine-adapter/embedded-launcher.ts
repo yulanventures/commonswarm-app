@@ -4,8 +4,9 @@
  *
  * Security invariants:
  * - Engine state lives strictly inside an isolated `0700` directory (never `~/.t3`),
- *   with a verified non-symlink `0600` `userdata/settings.json` setting
- *   `enableProviderUpdateChecks: false`.
+ *   with a verified non-symlink `0600` `userdata/settings.json` whose
+ *   `enableProviderUpdateChecks` value is driven by the host profile/policy
+ *   (defaulting fail-closed to `false` and locked unless enabled by profile/policy).
  * - Engine binds strictly to `127.0.0.1:<port>` using `ELECTRON_RUN_AS_NODE=1` and a
  *   scrubbed environment (`buildScrubbedEngineEnv`, `T3CODE_OTEL_SDK_DISABLED=1`).
  * - Per-boot 256-bit `desktopReadinessSecret` and `desktopBootstrapToken` are passed
@@ -148,11 +149,22 @@ function atomicWritePrivate0600(targetPath: string, content: string): void {
   }
 }
 
+export interface PrepareIsolatedEngineHomeOptions {
+  /** Policy/profile value for `enableProviderUpdateChecks`. Defaults fail-closed to `false`. */
+  readonly enableProviderUpdateChecks?: boolean;
+}
+
 /**
  * Prepare isolated `0700` engine state directory and enforce non-symlink `0600`
- * `userdata/settings.json` with `enableProviderUpdateChecks: false`.
+ * `userdata/settings.json` with the policy-driven `enableProviderUpdateChecks` setting
+ * (defaulting fail-closed to `false`).
  */
-export function prepareIsolatedEngineHome(engineHome: string, userHome?: string, defaultWorktreesDirectory?: string): {
+export function prepareIsolatedEngineHome(
+  engineHome: string,
+  userHome?: string,
+  defaultWorktreesDirectory?: string,
+  options?: PrepareIsolatedEngineHomeOptions,
+): {
   readonly engineHome: string;
   readonly settingsPath: string;
 } {
@@ -222,11 +234,16 @@ export function prepareIsolatedEngineHome(engineHome: string, userHome?: string,
     }
   }
 
+  const targetProviderUpdateChecks = options?.enableProviderUpdateChecks === true;
   const setWorktreesDirectory = defaultWorktreesDirectory && !existing?.worktreesDirectory;
-  if (existing === null || existing.enableProviderUpdateChecks !== false || setWorktreesDirectory) {
+  if (
+    existing === null ||
+    existing.enableProviderUpdateChecks !== targetProviderUpdateChecks ||
+    setWorktreesDirectory
+  ) {
     const next = {
       ...existing,
-      enableProviderUpdateChecks: false,
+      enableProviderUpdateChecks: targetProviderUpdateChecks,
       ...(setWorktreesDirectory ? { worktreesDirectory: defaultWorktreesDirectory } : {}),
     };
     atomicWritePrivate0600(settingsPath, `${JSON.stringify(next, null, 2)}\n`);
@@ -949,6 +966,16 @@ export interface SpawnBundledEngineOptions {
   readonly bootstrapSecret?: string;
   readonly bootstrapToken?: string;
   readonly providerMcpIssuance?: ProviderMcpIssuancePipeConfig;
+  /**
+   * Policy/profile setting for `enableProviderUpdateChecks` in `userdata/settings.json`.
+   * Defaults fail-closed to `false` unless explicitly enabled (e.g. Desktop embedded profile).
+   */
+  readonly enableProviderUpdateChecks?: boolean;
+  /**
+   * Lock `enableProviderUpdateChecks` to `false` inside the engine process via
+   * `COMMONSWARM_LOCK_PROVIDER_UPDATE_CHECKS=1`. Defaults to `!enableProviderUpdateChecks`.
+   */
+  readonly lockProviderUpdateChecks?: boolean;
   /** Optional app-owned version-scoped 0700 V8 compile cache dir passed as NODE_COMPILE_CACHE. */
   readonly compileCacheDir?: string;
   readonly nowMs?: number;
@@ -973,7 +1000,20 @@ export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOpti
   if (!isAbsolute(options.engineEntryPath) || /[\x00-\x1f\x7f]/.test(options.engineEntryPath)) {
     throw new EmbeddedEngineError("invalid_engine_entry", "Engine entry path must be a clean absolute path.");
   }
-  const { engineHome } = prepareIsolatedEngineHome(options.engineHome, options.userHome, options.defaultWorktreesDirectory);
+  const parentEnv = options.parentEnv ?? process.env;
+  const parentForcedLock =
+    parentEnv.COMMONSWARM_LOCK_PROVIDER_UPDATE_CHECKS === "1" ||
+    parentEnv.COMMONSWARM_HARDENED_HEADLESS === "1";
+  const requestedEnableUpdateChecks = options.enableProviderUpdateChecks === true;
+  const lockProviderUpdateChecks =
+    parentForcedLock || (options.lockProviderUpdateChecks ?? !requestedEnableUpdateChecks);
+  const effectiveEnableUpdateChecks = lockProviderUpdateChecks ? false : requestedEnableUpdateChecks;
+  const { engineHome } = prepareIsolatedEngineHome(
+    options.engineHome,
+    options.userHome,
+    options.defaultWorktreesDirectory,
+    { enableProviderUpdateChecks: effectiveEnableUpdateChecks },
+  );
   if (!Number.isInteger(options.port) || options.port < 1024 || options.port > 65535) {
     throw new EmbeddedEngineError("invalid_port", `Invalid engine port: ${String(options.port)}`);
   }
@@ -1031,9 +1071,10 @@ export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOpti
     providerMcpIssuanceJson = JSON.stringify({ endpoint, authToken });
   }
 
-  const scrubbed = buildScrubbedEngineEnv(options.parentEnv ?? process.env, {
+  const scrubbed = buildScrubbedEngineEnv(parentEnv, {
     engineHome,
     ...(options.userHome ? { userHome: options.userHome } : {}),
+    lockProviderUpdateChecks,
   });
   if (options.runAsNode !== false) {
     scrubbed.ELECTRON_RUN_AS_NODE = "1";

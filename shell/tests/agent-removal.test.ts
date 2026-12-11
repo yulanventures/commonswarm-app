@@ -279,7 +279,7 @@ async function openRemovalWorkspace(t: TestContext) {
       if (req.resource === "waiting_todos") return { queue: null } as T;
       return {} as T;
     },
-    command: <T,>(): Promise<T> => new Promise<T>((resolve, reject) => sent.push({ resolve: () => resolve({ status: "committed" } as T), reject })),
+    command: <T,>(): Promise<T> => new Promise<T>((resolve, reject) => sent.push({ resolve: () => resolve({ status: "accepted", ok: true, event_ids: [] } as T), reject })),
   };
   const controller = new WorkspaceController({ accounts, connection: new ShellConnectionManager({ transport }) });
   t.after(() => controller.destroy());
@@ -373,4 +373,122 @@ test("a refusal that arrives after the person opened another workspace restores 
   assert.equal(back.roster.includes(AGENT), true, "the workspace is as the server has it");
   await assert.rejects(question.remove("permanent"), (error: Error) => error.name === "StaleContextError");
   assert.deepEqual(rows(), back);
+});
+
+test("CloudTransportAdapter.command rejects empty, unparseable, and ok:false HTTP 2xx responses", async () => {
+  for (const response of [
+    new Response("", { status: 200 }),
+    new Response("<html>ok</html>", { status: 200 }),
+    Response.json(null),
+    Response.json([]),
+  ]) {
+    const transport = new CloudTransportAdapter({
+      config,
+      getAccessToken: async () => "person-token",
+      fetcher: (async () => response) as typeof fetch,
+    });
+    const thrown = await transport
+      .command(pinned, { commandId: "cmd-malformed-1", workspaceId: WS, command: removalCommand("workspace", AGENT) })
+      .then(() => null, (error: unknown) => error);
+    assert.ok(thrown instanceof CloudTransportError);
+    assert.equal(thrown.status, 502);
+    assert.equal(thrown.code, "malformed_response");
+    assert.equal(removalNeedsRoster("workspace", thrown, false), true);
+    assert.deepEqual(settleRemoval("workspace", thrown, false, "still_here"), {
+      removed: false,
+      message: REMOVAL_UNCONFIRMED,
+      unknown: true,
+    });
+    assert.deepEqual(settleRemoval("workspace", thrown, false, "removed"), { removed: true });
+    assert.deepEqual(settleRemoval("permanent", thrown, false, null), {
+      removed: false,
+      message: REMOVAL_UNCONFIRMED,
+      unknown: true,
+    });
+  }
+
+  const okFalseTransport = new CloudTransportAdapter({
+    config,
+    getAccessToken: async () => "person-token",
+    fetcher: (async () => Response.json({ ok: false, reason: "forbidden" })) as typeof fetch,
+  });
+  await assert.rejects(
+    okFalseTransport.command(pinned, {
+      commandId: "cmd-ok-false",
+      workspaceId: WS,
+      command: { kind: "rename_agent", principal_id: AGENT, name: "Renamed" },
+    }),
+    (error: unknown) => error instanceof CloudTransportError && error.status === 409 && error.code === "forbidden",
+  );
+});
+
+test("WorkspaceController renameAgent and beginAgentRemoval reject empty/unconfirmed 2xx receipts and restore rows", async (t) => {
+  const OWNER = "00000000-0000-4000-8000-00000000000a";
+  const jwt = (role: string) => `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: OWNER, role, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+  const session = () => ({ accessToken: jwt("authenticated"), refreshToken: "refresh-token", expiresAt: Math.floor(Date.now() / 1000) + 3600, user: { id: OWNER, email: "owner@example.com", displayName: "The Owner" } });
+  const accounts = new ShellAccountManager({
+    config: { apiUrl: config.apiUrl, anonKey: jwt("anon") },
+    registeredCallbackUrls: ["https://commonswarm.com/app"],
+    goTrue: {
+      buildPkceAuthorizeUrl: (input) => `https://auth.example/authorize?state=${encodeURIComponent(input.state)}`,
+      exchangePkceCode: async () => session(),
+      refreshSession: async () => session(),
+      verifyUser: async () => session().user,
+      signOutLocal: async () => ({ revoked: true }),
+    },
+  });
+  t.after(() => accounts.destroy());
+  const { authorizeUrl } = await accounts.beginOAuthSignIn({ provider: "github", purpose: "signed-out", callbackUrl: "https://commonswarm.com/app" });
+  await accounts.completeOAuthCallback({ rawCallbackUrl: `https://commonswarm.com/app?code=receipt-code&state=${encodeURIComponent(new URL(authorizeUrl).searchParams.get("state")!)}` });
+
+  let nextReceipt: unknown = {};
+  let rosterRevokedAt: string | null = null;
+  const transport: EnvironmentTransportPort = {
+    getCapabilities: () => ({ supportsCloudWorkspaces: true, supportsRealtimeSignals: false, supportsLocalWorktrees: false, supportsInlineDiffs: false, supportsTerminal: false, supportsAcpProviders: false }),
+    connect: async () => {},
+    disconnect: async () => {},
+    read: async <T,>(_p: PinnedAccountContext, req: { readonly resource: string }): Promise<T> => {
+      if (req.resource === "workspaces") return { workspaces: [{ workspace_id: WS, name: "Home", slug: "home" }] } as T;
+      if (req.resource === "roster") return { agents: [{ principal_id: AGENT, name: "Scout", transport: "host", model: "codex", owner_user_id: OWNER, revoked_at: rosterRevokedAt }] } as T;
+      if (req.resource === "channels") return { channels: [] } as T;
+      if (req.resource === "conversations") return { conversations: [] } as T;
+      if (req.resource === "members") return { members: [] } as T;
+      if (req.resource === "files") return { files: [] } as T;
+      if (req.resource === "home_overview") return { viewer_user_id: OWNER, generated_at: "2026-12-08T10:00:00Z", workspaces: [] } as T;
+      if (req.resource === "decision_queue") return { queue: { workspace_id: WS, total: 0, truncated: false, asks: [] } } as T;
+      if (req.resource === "waiting_todos") return { queue: null } as T;
+      return {} as T;
+    },
+    command: async <T,>(): Promise<T> => nextReceipt as T,
+  };
+  const controller = new WorkspaceController({ accounts, connection: new ShellConnectionManager({ transport }) });
+  t.after(() => controller.destroy());
+  await controller.selectWorkspace(WS);
+
+  // Empty/unconfirmed 2xx receipts must NEVER patch roster on renameAgent.
+  for (const bad of [{}, { status: "ok" }, { status: "accepted" }, { ok: true }, null]) {
+    nextReceipt = bad;
+    await assert.rejects(() => controller.renameAgent(AGENT, "Renamed"), TypeError);
+    assert.equal(controller.getState().roster[0]?.name, "Scout");
+  }
+
+  // Empty/unconfirmed 2xx receipts on remove must restore roster and trigger unknown-outcome settlement.
+  for (const bad of [{}, { status: "ok" }, { status: "accepted" }, { ok: true }, null]) {
+    nextReceipt = bad;
+    const q = controller.beginAgentRemoval(AGENT);
+    const err = await q.remove("workspace").then(() => null, (e: unknown) => e);
+    assert.ok(err instanceof TypeError);
+    assert.equal(controller.getState().roster.length, 1, "optimistic removal rolled back on unreadable 2xx");
+    assert.equal(removalNeedsRoster("workspace", err, false), true);
+    rosterRevokedAt = null;
+    assert.equal(await q.outcome(), "still_here");
+    rosterRevokedAt = "2026-12-10T21:00:00Z";
+    assert.equal(await q.outcome(), "removed");
+    assert.deepEqual(settleRemoval("workspace", err, false, "removed"), { removed: true });
+  }
+
+  // Affirmative accepted receipt commits cleanly.
+  nextReceipt = { status: "accepted", ok: true, event_ids: ["ev-1"] };
+  await controller.renameAgent(AGENT, "Renamed");
+  assert.equal(controller.getState().roster[0]?.name, "Renamed");
 });

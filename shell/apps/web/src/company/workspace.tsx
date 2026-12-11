@@ -70,10 +70,11 @@ export function useFileActions() {
       uploadWorkspaceFile: (...args: Parameters<WorkspaceController["uploadWorkspaceFile"]>) =>
         controller.uploadWorkspaceFile(...args),
       removeWorkspaceFile: (id: string) => controller.tombstoneWorkspaceFile(id),
-      refreshFiles: async () => {
-        await controller.refreshFiles();
+      refreshFiles: async (filter?: Parameters<WorkspaceController["refreshFiles"]>[0]) => {
+        await controller.refreshFiles(filter);
       },
-      refreshBrainMemories: () => controller.refreshBrainMemories(),
+      refreshBrainMemories: (options?: Parameters<WorkspaceController["refreshBrainMemories"]>[0]) =>
+        controller.refreshBrainMemories(options),
       closeBrainPage: () => controller.closeBrainPage(),
       saveBrainTopic: (...args: Parameters<WorkspaceController["saveBrainTopic"]>) =>
         controller.saveBrainTopic(...args),

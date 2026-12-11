@@ -14,6 +14,7 @@ const stockSections = [
   { to: "/settings/providers", title: "Providers" },
   { to: "/settings/tools", title: "Tools" },
   { to: "/settings/scheduled-tasks", title: "Scheduled tasks" },
+  { to: "/settings/about", title: "About" },
 ] as const;
 
 const stockPaths = new Set<string>(stockSections.map(({ to }) => to));

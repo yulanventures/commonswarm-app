@@ -21,6 +21,8 @@ import {
   EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
   buildOwnerHostDirectory,
   canNavigateToRemoteStockEntry,
+  countHostsNeedingAttention,
+  hostAwaitsIdentity,
   resolveDirectAgentRemoteNavigation,
   resolveRemoteRowNavigation,
   type OwnerHostDirectorySnapshot,
@@ -30,6 +32,7 @@ import {
 } from "../apps/web/src/company/host-directory-view.ts";
 import {
   mapLocalOwnerActionError,
+  presentHostRemovalConfirm,
   presentLocalHostingCard,
   presentOwnerHostRow,
   selectOwnedInstallationKeyId,
@@ -49,7 +52,7 @@ function baseLocalStatus(
     state: hosting.state === "running" ? "running" : "stopped",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.26",
+    appVersion: "0.3.27",
     deviceId: hosting.deviceId,
     deviceGeneration: hosting.deviceGeneration,
     ownerUserId: hosting.ownedByThisAccount ? OWNER : null,
@@ -282,7 +285,7 @@ test("presentOwnerHostRow hides manual Pair for connecting hosts, keeps identity
   );
   assert.equal(manual.actionKind, "pair");
   assert.equal(manual.pairingModeLabel, "Manual code");
-  assert.equal(manual.canRemove, false, "online host cannot be removed");
+  assert.equal(manual.canRemove, true, "an online host can be removed: a duplicate enrollment is online");
 
   // Stale/unloaded directory blocks Remove even for offline hosts.
   const staleDir = presentOwnerHostRow(
@@ -291,7 +294,7 @@ test("presentOwnerHostRow hides manual Pair for connecting hosts, keeps identity
   );
   assert.equal(staleDir.canRemove, false, "Remove must stay disabled when directory is not loaded");
 
-  // Active relay connection also blocks Remove.
+  // A host with a live relay connection can be removed as well.
   const relayConnected = presentOwnerHostRow(
     sampleHostEntry({
       paired: true,
@@ -302,7 +305,12 @@ test("presentOwnerHostRow hides manual Pair for connecting hosts, keeps identity
     { directoryLoaded: true, remotePresence: "connected" },
   );
   assert.equal(relayConnected.presenceKind, "online");
-  assert.equal(relayConnected.canRemove, false);
+  assert.equal(relayConnected.canRemove, true);
+  const relayConnectedStale = presentOwnerHostRow(
+    sampleHostEntry({ paired: true, online: true, presenceKind: "online", presenceLabel: "Online" }),
+    { directoryLoaded: false, remotePresence: "connected" },
+  );
+  assert.equal(relayConnectedStale.canRemove, false, "an online host still needs a loaded directory");
 
   // Recovery states map cleanly without auto-approving changed identity.
   const cases: readonly [OwnerHostPresenceKind, string, boolean][] = [
@@ -319,6 +327,134 @@ test("presentOwnerHostRow hides manual Pair for connecting hosts, keeps identity
     assert.equal(row.actionKind, expectedAction, `action for ${kind}`);
     assert.equal(Boolean(row.note), expectNote, `note for ${kind}`);
   }
+});
+
+test("host removal confirm names the agents that lose the host and says it is permanent", () => {
+  assert.deepEqual(presentHostRemovalConfirm({ hostLabel: "Mac mini", agentNames: [], agentCount: 0 }), {
+    title: "Remove Mac mini?",
+    detail: "This is permanent. Any agent bound to it in another workspace loses it.",
+    confirmLabel: "Remove host",
+  });
+  assert.equal(
+    presentHostRemovalConfirm({ hostLabel: "Mac mini", agentNames: ["Scout"], agentCount: 1 }).detail,
+    "This is permanent. Scout loses this host, and so does any agent bound to it in another workspace.",
+  );
+  assert.equal(
+    presentHostRemovalConfirm({ hostLabel: "Mac mini", agentNames: ["Scout", " Builder "], agentCount: 2 }).detail,
+    "This is permanent. Scout and Builder lose this host, and so does any agent bound to it in another workspace.",
+  );
+  assert.equal(
+    presentHostRemovalConfirm({ hostLabel: "Mac mini", agentNames: ["A", "B", "C"], agentCount: 3 }).detail,
+    "This is permanent. A, B and C lose this host, and so does any agent bound to it in another workspace.",
+  );
+  // More than three names, or bound agents whose name is not known here, are counted.
+  assert.equal(
+    presentHostRemovalConfirm({ hostLabel: "Mac mini", agentNames: ["A", "B", "C", "D"], agentCount: 6 }).detail,
+    "This is permanent. A, B, C and 3 more lose this host, and so does any agent bound to it in another workspace.",
+  );
+  assert.equal(
+    presentHostRemovalConfirm({ hostLabel: "Mac mini", agentNames: [], agentCount: 1 }).detail,
+    "This is permanent. 1 agent here loses this host, and so does any agent bound to it in another workspace.",
+  );
+  assert.equal(
+    presentHostRemovalConfirm({ hostLabel: "Mac mini", agentNames: ["", "  "], agentCount: 2 }).detail,
+    "This is permanent. 2 agents here lose this host, and so does any agent bound to it in another workspace.",
+  );
+});
+
+test("Update host is shown only when the directory proves an old build; otherwise the row waits for the host", () => {
+  const device = {
+    deviceId: DEVICE_B,
+    deviceGeneration: 1,
+    ownerUserId: OWNER,
+    label: "Studio",
+    identityPubEd25519: "pub",
+    secretBoxPubX25519: "box",
+    secretBoxPubSig: "sig",
+    controlKeyEpoch: 1,
+    lastSeenAt: "2026-12-10T03:00:00.000Z",
+    revokedAt: null,
+  };
+  const build = (pqV2: unknown) =>
+    buildOwnerHostDirectory({
+      scopeKey: JSON.stringify(["login-a", WS, 1]),
+      ownerUserId: OWNER,
+      workspaceId: WS,
+      devices: [{ ...device, ...(pqV2 ? { pqV2 } : {}) } as never],
+      bindings: [],
+      pairedConfigsByDeviceId: new Map(),
+      pairingStatesByDeviceId: new Map([[DEVICE_B, "host_update_required"]]),
+      keyStatusKind: "ready",
+      nowMs: Date.parse("2026-12-10T03:00:10.000Z"),
+    }).snapshot.hosts[0]!;
+
+  // No hybrid identity at all: the build predates account connection.
+  const old = build(null);
+  assert.equal(old.presenceKind, "host_update_required");
+  assert.equal(old.updateProven, true);
+  assert.equal(old.presenceLabel, "Update host");
+  assert.equal(hostAwaitsIdentity(old), false);
+  const oldRow = presentOwnerHostRow(old, { directoryLoaded: true });
+  assert.equal(oldRow.badgeLabel, "Update host");
+  assert.equal(oldRow.badgeTone, "needs-you");
+
+  // A hybrid identity with no published account identity: a current build does that too.
+  const pending = build({ identityKeyId: "kid", hybridFingerprintSha384: "fp" });
+  assert.equal(pending.presenceKind, "host_update_required");
+  assert.equal(pending.updateProven, false);
+  assert.equal(pending.presenceLabel, "Waiting for host");
+  assert.equal(hostAwaitsIdentity(pending), true);
+  const pendingRow = presentOwnerHostRow(pending, { directoryLoaded: true });
+  assert.equal(pendingRow.badgeLabel, "Waiting for host");
+  assert.equal(pendingRow.badgeTone, "idle");
+  assert.doesNotMatch(`${pendingRow.badgeLabel} ${pendingRow.note}`, /update/i);
+
+  // A caller that does not say reads as proven, and no other state awaits identity.
+  assert.equal(hostAwaitsIdentity(sampleHostEntry({ presenceKind: "host_update_required" })), false);
+  assert.equal(hostAwaitsIdentity(sampleHostEntry({ presenceKind: "offline", updateProven: false })), false);
+});
+
+test("countHostsNeedingAttention counts only hosts that need the person and run an agent here", () => {
+  const scopeKey = JSON.stringify(["login-a", WS, 1]);
+  const binding = (deviceId: string, revokedAt: string | null = null) =>
+    ({ principalId: `agent-${deviceId}`, deviceId, revokedAt }) as never;
+  const host = (deviceId: string, over: Partial<OwnerHostEntry>) =>
+    sampleHostEntry({ deviceId, bindings: [binding(deviceId)], ...over });
+  const snapshot = (hosts: readonly OwnerHostEntry[], over: Partial<OwnerHostDirectorySnapshot> = {}) => ({
+    ...EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
+    scopeKey,
+    workspaceId: WS,
+    directoryLoaded: true,
+    hosts,
+    ...over,
+  });
+
+  const hosts: OwnerHostEntry[] = [
+    host("h-pair", { presenceKind: "not_paired", presenceLabel: "Pair host" }),
+    host("h-update", { presenceKind: "host_update_required", updateProven: true }),
+    host("h-identity", { presenceKind: "identity_changed" }),
+    host("h-key", { presenceKind: "key_revoked" }),
+    host("h-limit", { presenceKind: "device_limit" }),
+    host("h-sign-in", { presenceKind: "sign_in_required" }),
+    // Quiet: only the host can change these, or nothing is wrong.
+    host("h-waiting", { presenceKind: "host_update_required", updateProven: false }),
+    host("h-connecting", { presenceKind: "connecting" }),
+    host("h-offline", { presenceKind: "offline", paired: true }),
+    host("h-online", { presenceKind: "online", paired: true, online: true }),
+    // No agent of this workspace runs there.
+    sampleHostEntry({ deviceId: "h-empty", presenceKind: "not_paired", bindings: [] }),
+    sampleHostEntry({ deviceId: "h-revoked", presenceKind: "not_paired", bindings: [binding("h-revoked", "2026-12-01T00:00:00Z")] }),
+    // This computer is managed from its own card.
+    host("h-local", { presenceKind: "not_paired", isLocalMac: true }),
+  ];
+  assert.equal(countHostsNeedingAttention(snapshot(hosts), scopeKey), 6);
+  assert.equal(countHostsNeedingAttention(snapshot(hosts.slice(6)), scopeKey), 0);
+
+  // Another scope, an unloaded directory and a missing scope all count nothing.
+  assert.equal(countHostsNeedingAttention(snapshot(hosts), JSON.stringify(["login-a", WS, 2])), 0);
+  assert.equal(countHostsNeedingAttention(snapshot(hosts, { directoryLoaded: false }), scopeKey), 0);
+  assert.equal(countHostsNeedingAttention(snapshot(hosts), ""), 0);
+  assert.equal(countHostsNeedingAttention(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT, scopeKey), 0);
 });
 
 test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner details, and fences scope synchronously", () => {
@@ -348,7 +484,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
 
   const poisonedDesktopSnapshot: DesktopDebugLogSnapshot = {
     runtime: "desktop",
-    appVersion: "0.3.26",
+    appVersion: "0.3.27",
     platform: "darwin",
     arch: "arm64",
     entries: [
@@ -401,7 +537,7 @@ test("buildDebugSettingsView redacts secrets/paths/emails, hides foreign_owner d
   });
 
   const serialized = JSON.stringify(viewA);
-  assert.equal(viewA.appVersion, "0.3.26");
+  assert.equal(viewA.appVersion, "0.3.27");
   assert.equal(viewA.keyStatusLabel, "Ready");
   assert.equal(viewA.hosts.length, 1);
   assert.equal(viewA.entries.length, 2);
@@ -759,7 +895,7 @@ test("legacy snapshots without hosting require affirmative owner match and redac
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.26",
+    appVersion: "0.3.27",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId: OTHER_OWNER,
@@ -977,7 +1113,7 @@ test("selectOwnedInstallationKeyId redacts foreign and unverified legacy install
     state: "running",
     engineBundled: true,
     bundledEngineSha256: "abc123",
-    appVersion: "0.3.26",
+    appVersion: "0.3.27",
     deviceId: DEVICE_A,
     deviceGeneration: 7,
     ownerUserId,

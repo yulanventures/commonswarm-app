@@ -4,6 +4,13 @@ import {
   isHostControlPlaneCommandKind,
 } from "./host-control-plane.ts";
 import {
+  CREATE_AND_BIND_AGENT_THREAD_KIND,
+  authorizeAtomicCreateAndBindHuman,
+  executeAtomicCreateAndBind,
+  parseAtomicCreateAndBindRequest,
+  type AtomicCreateAndBindSpec,
+} from "./atomic-agent-bind.ts";
+import {
   handleLeadHostGrantCommand,
   isLeadHostGrantCommandKind,
 } from "./lead-host-grants.ts";
@@ -973,6 +980,7 @@ interface StoredResponse {
   restored?: boolean;
   invitation_id?: string;
   principal_id?: string;
+  binding?: Record<string, unknown>;
   token_id?: string;
   run_id?: string;
   join_credential_id?: string;
@@ -1628,6 +1636,7 @@ const WORKSPACE_COMMAND_KINDS = [
 /** Every command kind this edge handles, for the slow-command log: anything else is logged as "other". */
 const SLOW_LOG_COMMAND_KINDS: ReadonlySet<string> = new Set<string>([
   ...COMMAND_KINDS, ...TASK_COMMAND_KINDS, ...CONNECT_COMMAND_KINDS, ...WORKSPACE_COMMAND_KINDS, ...HOSTED_MANAGEMENT_KINDS,
+  CREATE_AND_BIND_AGENT_THREAD_KIND,
 ]);
 import { P0_AGENT_SCOPES } from "./worker-scopes.ts";
 import { ADMIN_RESOURCE, ADMIN_WORKSPACE_CREATE_PER_DAY, ADMIN_INVITATION_ISSUE_PER_DAY, ADMIN_INVITATIONS_LIVE_PER_PERSON } from "../_shared/protocol.js";
@@ -4303,6 +4312,9 @@ function storedResponse(value: unknown): StoredResponse {
       : {}),
     ...(typeof response.principal_id === "string"
       ? { principal_id: response.principal_id }
+      : {}),
+    ...(record(response.binding) !== null
+      ? { binding: record(response.binding)! }
       : {}),
     ...(typeof response.token_id === "string"
       ? { token_id: response.token_id }
@@ -17551,6 +17563,31 @@ async function handleTransaction(
   hostedSeatCapability: HostedSeatCapability | null = null,
   brainTransport: BrainTouchTransport = "cli",
 ): Promise<HttpResult> {
+  const originalBody = body;
+  const rawKind = commandKind(body);
+  let atomicBindSpec: AtomicCreateAndBindSpec | null = null;
+  if (rawKind === CREATE_AND_BIND_AGENT_THREAD_KIND) {
+    if (
+      !authorizeAtomicCreateAndBindHuman({
+        verifiedHuman,
+        agentTokenHash,
+        joinCredentialHash,
+        hostedSeatCapability,
+      })
+    ) {
+      return { status: 403, body: { error: "forbidden" } };
+    }
+    const parsedAtomic = parseAtomicCreateAndBindRequest(body);
+    if (!parsedAtomic.ok) {
+      return { status: parsedAtomic.status, body: parsedAtomic.body };
+    }
+    atomicBindSpec = parsedAtomic.spec;
+    body = {
+      ...body,
+      workspace_id: atomicBindSpec.workspaceId,
+      command: atomicBindSpec.createCommand,
+    };
+  }
   const kind = commandKind(body);
   const commandId = String(body.command_id);
   let recoverSavedPending = false;
@@ -18007,6 +18044,9 @@ async function handleTransaction(
 
     // The canonical discovery locks above survive validation rollback; use and
     // all later business effects belong to this savepoint.
+    let atomicAuth: AuthContext | null = null;
+    let atomicIgnoredIdentity: string | null = null;
+    let atomicHash: string | null = null;
     try {
     const executeAuthenticated = async (tx: Sql): Promise<HttpResult> => {
     pendingRenewalSupersededHooks.set(tx, captureRenewalSuperseded);
@@ -18093,6 +18133,8 @@ async function handleTransaction(
 
     await beforeStep(4);
     const ignoredIdentity = forgedActorDetail(body);
+    atomicAuth = auth;
+    atomicIgnoredIdentity = ignoredIdentity;
     await afterStep(4);
 
     const routeClassification = presenceRoute(record(body.command));
@@ -18759,7 +18801,11 @@ async function handleTransaction(
       });
       return { status: 403, body: { error: "forbidden" } };
     }
-    const hash = requestHash(auth.actor, command);
+    const hash = requestHash(
+      auth.actor,
+      atomicBindSpec !== null ? (atomicBindSpec.idempotencyCommand as never) : command,
+    );
+    atomicHash = hash;
     await afterStep(6);
 
     if (command.kind === MINT_AGENT_JOIN_CREDENTIAL_KIND) {
@@ -20068,7 +20114,7 @@ async function handleTransaction(
       if (command.conversation_id !== undefined) {
         const conversationId = command.conversation_id;
         const routed = await routeConversationPost(tx, route.workspaceId, authActorIdentity(auth), conversationId,
-          (command.to ?? []) as ConversationMember[]);
+          (command.to ?? []) as ConversationMember[], command.body);
         const direct = routed.ok && (routed.kind === "dm" || routed.kind === "group_dm");
         const problem = !routed.ok
           ? routed
@@ -22572,6 +22618,53 @@ async function handleTransaction(
     timer.mark("body_end");
     return !outcome.decision.ok ? decided(result) : result;
     };
+    if (atomicBindSpec !== null) {
+      const spec = atomicBindSpec;
+      return await executeAtomicCreateAndBind<Sql, AuthContext>({
+        spec,
+        clientVersion: body.client_version,
+        clientBuild: body.client_build,
+        runInSavepoint: (fn) => tx.savepoint((sp) => fn(sp)),
+        executeSeat: (sp) => executeAuthenticated(sp),
+        getAuth: () => atomicAuth,
+        getHash: () => atomicHash,
+        executeBind: (sp, envelope, authCtx) =>
+          handleHostControlPlaneCommand({
+            tx: sp,
+            body: envelope,
+            auth: authCtx,
+            ignoredIdentity: atomicIgnoredIdentity,
+            pqDsaBackend: getEdgePqDsa65Backend(),
+            insertAudit: async (audit) => {
+              await insertAudit(sp, { ...audit, auth: authCtx });
+            },
+          }),
+        persistBindingReceipt: async (sp, receipt) => {
+          const updated = await sp<{ command_id: string }[]>`
+            UPDATE swarm.idempotency_keys
+            SET response = response || ${sp.json({ binding: receipt.binding } as unknown as postgres.JSONValue)}::jsonb
+            WHERE principal_kind = ${receipt.auth.ledgerCredentialKind}
+              AND principal_id = ${receipt.auth.ledgerPrincipalId}
+              AND command_id = ${receipt.commandId}
+              AND request_hash = ${receipt.requestHash}
+            RETURNING command_id
+          `;
+          return updated.length;
+        },
+        onBindRefusedAudit: async (refusal, authCtx, hashValue) => {
+          if (authCtx === null) return;
+          await insertAudit(tx, {
+            auth: authCtx,
+            commandKind: CREATE_AND_BIND_AGENT_THREAD_KIND,
+            workspaceId: spec.workspaceId,
+            outcome: refusal.status === 403 ? "authz" : "validation",
+            reason: typeof refusal.body.error === "string" ? refusal.body.error : "bind_refused",
+            detail: atomicIgnoredIdentity,
+            ...(hashValue !== null ? { hash: hashValue } : {}),
+          });
+        },
+      });
+    }
     return agentTokenHash === null ? await executeAuthenticated(tx) : await tx.savepoint(executeAuthenticated);
     } catch (error) {
       if (!(error instanceof LocalAuditedRefused)) throw error;
@@ -22826,8 +22919,8 @@ async function handleTransaction(
     }
   }
   timer.mark("end");
-  const slow = slowCommandLine({ commandKind: kind, knownKinds: SLOW_LOG_COMMAND_KINDS, timer, status: response.status,
-    requestId: commandRequestIds.get(body) ?? crypto.randomUUID() });
+  const slow = slowCommandLine({ commandKind: rawKind, knownKinds: SLOW_LOG_COMMAND_KINDS, timer, status: response.status,
+    requestId: commandRequestIds.get(originalBody) ?? crypto.randomUUID() });
   if (slow !== null) console.log(slow);
   if (refusedAudit !== null) {
     const auditToRecord = refusedAudit;

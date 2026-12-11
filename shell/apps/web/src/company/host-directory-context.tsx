@@ -1,4 +1,6 @@
 import { createContext, useContext, type ReactElement, type ReactNode } from "react";
+import type { AgentRemovalQuestion } from "../../../../packages/runtime/src/index.ts";
+import type { NavMenuActionId, NavMenuItem, NavMenuPlace } from "../shell/nav-menus.ts";
 import type { OwnerHostDirectorySnapshot } from "./host-directory-view.ts";
 
 export type CompanySettingsSectionId = "workspace" | "accounts" | "hosts" | "local-providers" | "control-keys" | "debug";
@@ -9,6 +11,17 @@ export interface CompanyShellDialogActions {
   readonly openInvitePerson: () => void;
   readonly openDirectAgent: (principalId: string) => void;
   readonly openSettingsSection?: (section: CompanySettingsSectionId) => void;
+  /** Cloud-first rename that also syncs a bound live engine thread title when present. */
+  readonly renameAgent?: (principalId: string, name: string) => Promise<void>;
+  /** Server-scoped agent removal that archives the exact bound placement (or unique placement) after confirmed cloud removal. */
+  readonly beginAgentRemoval?: (
+    principalId: string,
+    targetThreadRef?: { readonly environmentId: string; readonly threadId: string } | null,
+  ) => AgentRemovalQuestion;
+  /** Best-effort post-removal archive hook when removal settles after an unknown-outcome roster check. */
+  readonly archiveRemovedAgentThread?: (principalId: string) => Promise<void>;
+  /** The engine's context menu (native on Desktop), when the shell has one. */
+  readonly showMenu?: (items: readonly NavMenuItem[], place: NavMenuPlace) => Promise<NavMenuActionId | null>;
 }
 
 export interface OwnerHostDirectoryContextValue {

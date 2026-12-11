@@ -66,31 +66,28 @@ export interface BrainViewProps {
   readonly agents?: readonly AgentSeatRecord[];
   readonly onRefresh?: () => Promise<void>;
   readonly onOpenTopic: (target: BrainTopicOpenTarget) => Promise<BrainPageDetail | null | void>;
+  readonly onPrefetchTopic?: (target: BrainTopicOpenTarget) => void;
   readonly onClosePage?: () => void;
   readonly onSaveTopic: (input: BrainTopicSaveInput) => Promise<BrainPageDetail | null | void>;
   /** Populated synchronously so the stage header's New page button opens the page editor. */
   readonly newPageOpenerRef?: MutableRefObject<(() => void) | null>;
 }
 
-function resolveAuthorName(
+function resolveAuthorNameFromMaps(
   kind: "user" | "agent" | null | undefined,
   id: string | null,
-  members: readonly WorkspaceMemberRecord[],
-  agents: readonly AgentSeatRecord[],
+  memberNamesById: ReadonlyMap<string, string>,
+  agentNamesById: ReadonlyMap<string, string>,
 ): string | null {
   if (!id) return null;
   const lower = id.toLowerCase();
   if (kind === "agent") {
-    return agents.find((a) => a.principalId.toLowerCase() === lower)?.name ?? id;
+    return agentNamesById.get(lower) ?? id;
   }
   if (kind === "user") {
-    return members.find((m) => m.userId.toLowerCase() === lower)?.displayName ?? id;
+    return memberNamesById.get(lower) ?? id;
   }
-  const member = members.find((m) => m.userId.toLowerCase() === lower);
-  if (member) return member.displayName;
-  const agent = agents.find((a) => a.principalId.toLowerCase() === lower);
-  if (agent) return agent.name;
-  return id;
+  return memberNamesById.get(lower) ?? agentNamesById.get(lower) ?? id;
 }
 
 /**
@@ -109,6 +106,7 @@ export function BrainView({
   agents = [],
   onRefresh,
   onOpenTopic,
+  onPrefetchTopic,
   onClosePage,
   onSaveTopic,
   newPageOpenerRef,
@@ -136,6 +134,22 @@ export function BrainView({
     }
     return map;
   }, [channels]);
+
+  const memberNamesById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of members) {
+      map.set(member.userId.toLowerCase(), member.displayName);
+    }
+    return map;
+  }, [members]);
+
+  const agentNamesById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const agent of agents) {
+      map.set(agent.principalId.toLowerCase(), agent.name);
+    }
+    return map;
+  }, [agents]);
 
   const writableChannels = useMemo(
     () =>
@@ -457,11 +471,16 @@ export function BrainView({
                         ? activePage.fileId.toLowerCase() === item.fileId.toLowerCase()
                         : activePage.topic === item.topic && activePage.channelId === item.channelId);
                     const ch = item.channelId ? channelById.get(item.channelId.toLowerCase()) ?? null : null;
-                    const author = resolveAuthorName(item.updatedByKind, item.updatedBy, members, agents);
+                    const author = resolveAuthorNameFromMaps(item.updatedByKind, item.updatedBy, memberNamesById, agentNamesById);
                     const age = formatWorkspaceFileAge(item.updatedAt, now);
                     const showVersion = typeof item.currentVersion === "number" && item.currentVersion > 1;
                     const isOpening = openingId === rowKey;
 
+                    const target: BrainTopicOpenTarget = {
+                      ...(item.fileId ? { fileId: item.fileId } : {}),
+                      topic: item.topic,
+                      channelId: item.channelId,
+                    };
                     return (
                       <li key={rowKey} data-slot="brain-row-item">
                         <button
@@ -471,13 +490,9 @@ export function BrainView({
                           data-brain-scope={item.scope}
                           data-active={isSelected ? "" : undefined}
                           disabled={isOpening}
-                          onClick={() =>
-                            void handleOpenTopic({
-                              ...(item.fileId ? { fileId: item.fileId } : {}),
-                              topic: item.topic,
-                              channelId: item.channelId,
-                            })
-                          }
+                          onPointerEnter={() => onPrefetchTopic?.(target)}
+                          onFocus={() => onPrefetchTopic?.(target)}
+                          onClick={() => void handleOpenTopic(target)}
                         >
                           <BookOpenIcon data-slot="brain-row-glyph" aria-hidden="true" />
                           <span data-slot="brain-row-body">
@@ -697,7 +712,7 @@ export function BrainView({
                 {activePage.updatedBy ? (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span>{resolveAuthorName(activePage.updatedByKind, activePage.updatedBy, members, agents)}</span>
+                    <span>{resolveAuthorNameFromMaps(activePage.updatedByKind, activePage.updatedBy, memberNamesById, agentNamesById)}</span>
                   </>
                 ) : null}
                 {activePage.updatedAt ? (

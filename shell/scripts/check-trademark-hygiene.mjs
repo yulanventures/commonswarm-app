@@ -332,6 +332,25 @@ export function checkShellTrademarkHygiene(rootDir = DEFAULT_SHELL_ROOT) {
 }
 
 /**
+ * Bare upstream CLI command/package patterns forbidden in built web/desktop output.
+ * Tuned to catch user-facing CLI copy (`npx t3`, `t3@`, backticked/quoted CLI names,
+ * and CLI action messages) without false-positiving on internal identifiers such as
+ * `t3-code-direct`, `/.well-known/t3/`, `primarySource:"t3"`, or CSS `t3-thread-find`.
+ */
+const BUILT_OUTPUT_CLI_PATTERNS = [
+  { name: "npx t3 CLI command", re: /\bnpx\s+t3\b/i },
+  { name: "t3@ package reference", re: /\bt3@/ },
+  {
+    name: "backticked t3 CLI copy",
+    re: /(?:\\`t3\\`|["'][^"'`\r\n]*`t3`[^"'`\r\n]*["']|[A-Za-z](?<!\b(?:return|case|throw|yield|await|in|of|else|do|typeof|void|delete|new))\s+`t3`(?=[\s.,;:!?)"]|$))/,
+  },
+  {
+    name: "bare t3 CLI copy",
+    re: /\b(?:Could not (?:install|remove|add) t3\b|Another t3 at\b|(?:restart|Stop|installed) t3\b|t3 (?:command|update|pair|auth|browser|triage)\b)/,
+  },
+];
+
+/**
  * Audit a built web bundle: the files users actually download.
  *
  * The only upstream names allowed in built output are the exact attribution strings shown in
@@ -371,6 +390,10 @@ export function checkBuiltOutputHygiene(distDir, allowedStrings = []) {
     let text = rawText;
     for (const allowed of allowedStrings) text = text.split(allowed).join("");
     for (const rule of FORBIDDEN_PATTERNS) {
+      const match = rule.re.exec(text);
+      if (match) violations.push({ file: rel, rule: rule.name, index: match.index });
+    }
+    for (const rule of BUILT_OUTPUT_CLI_PATTERNS) {
       const match = rule.re.exec(text);
       if (match) violations.push({ file: rel, rule: rule.name, index: match.index });
     }

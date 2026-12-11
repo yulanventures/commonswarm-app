@@ -21,6 +21,8 @@ import { auditDesktopRuntimeFiles, isAuditedDesktopRuntimeJsPath } from "./runti
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ENGINE_PIN_PATH = resolve(SCRIPT_DIR, "../../../../deploy/host-engine/engine-pin.json");
 const ENGINE_MANIFEST_BASENAME = "engine-artifact-manifest.json";
+const CLI_MANIFEST_BASENAME = "cli-artifact-manifest.json";
+const NODE_SHEBANG_PREFIX = Buffer.from("#!/usr/bin/env node", "utf8");
 
 const FORBIDDEN_FILE_RE = /(?:^\.env(?:\.|$)|\.(?:p12|pfx|key|pem|mobileprovision|map)$)/i;
 const SCANNABLE_EXTS = new Set([".js", ".mjs", ".cjs", ".json", ".html", ".css", ".txt", ".plist"]);
@@ -234,6 +236,70 @@ async function auditBundledEngineExtraResource(engineDir, canonicalAppRoot, engi
   await walkEngineDir(engineDir);
 }
 
+async function auditBundledCliExtraResource(cliDir, canonicalAppRoot, violations) {
+  const relCliDir = relative(canonicalAppRoot, cliDir).replaceAll("\\", "/");
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(join(cliDir, CLI_MANIFEST_BASENAME), "utf8"));
+  } catch {
+    violations.push(`cli_manifest_invalid:${relCliDir}`);
+    return;
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || manifest.schemaVersion !== 1) {
+    violations.push(`cli_manifest_schema:${relCliDir}`);
+    return;
+  }
+  if (!manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)) {
+    violations.push(`cli_manifest_files_missing:${relCliDir}`);
+    return;
+  }
+  const expectedSha = manifest.files.cswarm;
+  if (typeof expectedSha !== "string" || !/^[0-9a-f]{64}$/.test(expectedSha)) {
+    violations.push(`cli_bad_digest_entry:${relCliDir}/cswarm`);
+    return;
+  }
+  if (typeof manifest.sha256 === "string" && manifest.sha256 !== expectedSha) {
+    violations.push(`cli_manifest_digest_mismatch:${relCliDir}`);
+  }
+  const cswarmPath = resolve(cliDir, "cswarm");
+  try {
+    const st = await lstat(cswarmPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      violations.push(`cli_non_regular_file:${relCliDir}/cswarm`);
+    } else {
+      const bytes = await readFile(cswarmPath);
+      if (
+        bytes.length < NODE_SHEBANG_PREFIX.length ||
+        !bytes.subarray(0, NODE_SHEBANG_PREFIX.length).equals(NODE_SHEBANG_PREFIX)
+      ) {
+        violations.push(`cli_missing_shebang:${relCliDir}/cswarm`);
+      }
+      const actualSha = createHash("sha256").update(bytes).digest("hex");
+      if (actualSha !== expectedSha) {
+        violations.push(`cli_digest_mismatch:${relCliDir}/cswarm`);
+      }
+      if (hasServiceRoleJwt(bytes.toString("utf8"))) {
+        violations.push(`service_role_jwt:${relCliDir}/cswarm`);
+      }
+    }
+  } catch {
+    violations.push(`cli_missing_file:${relCliDir}/cswarm`);
+  }
+  const allowedRelPaths = new Set([CLI_MANIFEST_BASENAME, "cswarm"]);
+  const entries = await readdir(cliDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = join(cliDir, entry.name);
+    const st = await lstat(fullPath);
+    if (st.isSymbolicLink()) {
+      violations.push(`cli_symlink_forbidden:${relCliDir}/${entry.name}`);
+      continue;
+    }
+    if (st.isDirectory() || !allowedRelPaths.has(entry.name)) {
+      violations.push(`cli_unmanifested_file:${relCliDir}/${entry.name}`);
+    }
+  }
+}
+
 export async function auditPackedDesktopBundle(appOutDir, options = {}) {
   const maxScanBytes = options.maxScanFileBytes ?? DEFAULT_MAX_SCAN_FILE_BYTES;
   const enginePinPath = options.enginePinPath ?? DEFAULT_ENGINE_PIN_PATH;
@@ -243,11 +309,13 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
   const violations = [];
   let asarArchivesAudited = 0;
   let engineDirsAudited = 0;
+  let cliDirsAudited = 0;
   let scannedFiles = 0;
   let runtimeJsFilesAudited = 0;
   let runtimeAppAsarPublicConfigValid = false;
   let runtimeAppAsarRuntimeEntriesAudited = false;
   const discoveredEngineDirs = new Set();
+  const discoveredCliDirs = new Set();
 
   let expectedRuntimeAppAsarPath = null;
   if (requirePublicConfig || requireRuntimeEntries) {
@@ -286,6 +354,9 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
 
       if (st.isFile() && entry.name === ENGINE_MANIFEST_BASENAME) {
         discoveredEngineDirs.add(dirname(fullPath));
+      }
+      if (st.isFile() && entry.name === CLI_MANIFEST_BASENAME) {
+        discoveredCliDirs.add(dirname(fullPath));
       }
 
       const ext = extname(entry.name).toLowerCase();
@@ -339,6 +410,10 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
     engineDirsAudited += 1;
     await auditBundledEngineExtraResource(engineDir, canonicalRoot, enginePinPath, violations);
   }
+  for (const cliDir of discoveredCliDirs) {
+    cliDirsAudited += 1;
+    await auditBundledCliExtraResource(cliDir, canonicalRoot, violations);
+  }
   if (requireRuntimeEntries && !runtimeAppAsarRuntimeEntriesAudited) {
     violations.push("missing_runtime_app_asar");
   }
@@ -353,6 +428,7 @@ export async function auditPackedDesktopBundle(appOutDir, options = {}) {
     root: canonicalRoot,
     asarArchivesAudited,
     engineDirsAudited,
+    cliDirsAudited,
     scannedFiles,
     runtimeJsFilesAudited,
     runtimeAppAsarPublicConfigValid,
@@ -414,6 +490,20 @@ export default async function afterPack(context) {
     await rm(targetEngineDir, { recursive: true, force: true });
     await cp(stagedEngineDir, targetEngineDir, { recursive: true, dereference: false });
   }
+  const stagedCliDir =
+    typeof process.env.CS_DESKTOP_STAGED_CLI_DIR === "string"
+      ? process.env.CS_DESKTOP_STAGED_CLI_DIR.trim()
+      : "";
+  if (stagedCliDir) {
+    const st = await lstat(stagedCliDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`CS_DESKTOP_STAGED_CLI_DIR must be a real directory: ${stagedCliDir}`);
+    }
+    const resourcesDir = await resolvePackedResourcesDir(context.appOutDir);
+    const targetCliDir = join(resourcesDir, "cli");
+    await rm(targetCliDir, { recursive: true, force: true });
+    await cp(stagedCliDir, targetCliDir, { recursive: true, dereference: false });
+  }
   // Unsigned macOS builds (`CS_DESKTOP_SIGN !== "1"`) must re-seal the bundle with an inside-out
   // ad-hoc signature so Info.plist and Sealed Resources are bound (preventing macOS Gatekeeper
   // from reporting `"is damaged and can't be opened"`). Runs BEFORE `auditPackedDesktopBundle`
@@ -434,5 +524,8 @@ export default async function afterPack(context) {
   });
   if (stagedEngineDir && result.engineDirsAudited < 1) {
     throw new Error("Desktop afterPack expected bundled engine directory to be audited.");
+  }
+  if (stagedCliDir && result.cliDirsAudited < 1) {
+    throw new Error("Desktop afterPack expected bundled CLI directory to be audited.");
   }
 }

@@ -424,7 +424,7 @@ test("Slice 3 mirrored chat/markdown, PR, review guide, issue, and usage modules
     "../packages/upstream-orchestration/src/generated/shared/fileLinks.ts"
   );
   const { matchesIssueFilterQuery } = await import(
-    "../apps/web/upstream/src/components/issue/IssueListFilterPickers.logic.ts"
+    "../apps/web/src/upstream-generated/components/issue/IssueListFilterPickers.logic.ts"
   );
   const { countViewedFiles, toFileViewedStates } = await import(
     "../apps/web/src/upstream-generated/components/pullRequest/pullRequestFilesViewed.logic.ts"

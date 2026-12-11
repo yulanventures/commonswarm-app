@@ -8,8 +8,8 @@ export function CompanyBrain(props: Pick<ComponentProps<typeof BrainView>, "newP
   const { refreshFiles, refreshBrainMemories, saveBrainTopic, closeBrainPage } = useFileActions();
   useEffect(() => {
     if (!state.listsLoaded || !state.activeWorkspaceId) return;
-    void refreshFiles().catch(() => {});
-    void refreshBrainMemories().catch(() => {});
+    void refreshFiles({ maxAgeMs: 15_000 }).catch(() => {});
+    void refreshBrainMemories({ maxAgeMs: 15_000 }).catch(() => {});
   }, [state.listsLoaded, state.activeWorkspaceId, refreshFiles, refreshBrainMemories]);
   if (!state.listsLoaded) return null;
   if (state.failedReads.includes("files")) {
@@ -33,6 +33,7 @@ export function CompanyBrain(props: Pick<ComponentProps<typeof BrainView>, "newP
         await Promise.all([refreshFiles(), refreshBrainMemories()]);
       }}
       onOpenTopic={(target) => runtime.controller.openBrainTopic(target)}
+      onPrefetchTopic={(target) => void runtime.controller.prefetchBrainTopic?.(target)}
       onClosePage={closeBrainPage}
       onSaveTopic={saveBrainTopic}
     />

@@ -55,7 +55,7 @@ import {
   type CloudControlKeyRevoker,
   type PendingControlKeyRevocation,
 } from "./agent-dm/fenced-control-key-store.ts";
-import { createStockPairing } from "./company/stock-pairing.ts";
+import type { StockPairingController } from "./company/stock-pairing.ts";
 import type { StockRelayPairing } from "./upstream-shims/lib/stock-remote.ts";
 import { clearStockUiLocalStorage } from "./upstream-shims/lib/stock-settings-storage.ts";
 import {
@@ -107,7 +107,7 @@ export interface WebShellRuntime {
   /** Optional desktop-main-backed WebSocket factory for Cloud Relay & local Host Broker UDS sessions. */
   readonly sessionWebSocketFactory?: RelayWebSocketFactory;
   readonly stockRelayPairing?: StockRelayPairing;
-  readonly stockPairing?: ReturnType<typeof createStockPairing>;
+  readonly stockPairing?: StockPairingController;
   /** Sign out one account and await tracked IndexedDB private control-key erasure (retaining D5 public pins/floors; rejects if cleanup fails). */
   readonly signOutAccount?: (loginId: string) => Promise<void>;
   /** Sign out all accounts and await tracked IndexedDB private control-key erasure (retaining D5 public pins/floors; rejects if any cleanup fails). */
@@ -560,14 +560,41 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
 
   const connection = new ShellConnectionManager({ transport });
   connectionRef = connection;
-  const controller = new WorkspaceController({ accounts, connection });
-  const stockPairing = createStockPairing(config, controlKeyStore, connection, {
-    locks: keyLocks,
-    clientKind: desktopAccounts ? "desktop" : "web",
-    awaitScopeErasure: (userId) => controlKeyLifecycle.awaitScopeErasureIfPending(userId),
-    onCloudKeysObserved: (userId, keys) =>
-      controlKeyLifecycle.reconcilePendingControlKeyRevocations(userId, keys),
+  const swrStorage =
+    accounts.sharedPersistenceAvailable || Boolean(desktopAccounts)
+      ? createBrowserDraftStorage()
+      : null;
+  const controller = new WorkspaceController({
+    accounts,
+    connection,
+    ...(swrStorage ? { storage: swrStorage } : {}),
   });
+  let stockPairingPromise: Promise<StockPairingController> | null = null;
+  const loadStockPairing = (): Promise<StockPairingController> => {
+    stockPairingPromise ??= import("./company/stock-pairing.ts")
+      .then(({ createStockPairing }) =>
+        createStockPairing(config, controlKeyStore, connection, {
+          locks: keyLocks,
+          clientKind: desktopAccounts ? "desktop" : "web",
+          awaitScopeErasure: (userId) => controlKeyLifecycle.awaitScopeErasureIfPending(userId),
+          onCloudKeysObserved: (userId, keys) =>
+            controlKeyLifecycle.reconcilePendingControlKeyRevocations(userId, keys),
+        }),
+      )
+      .catch((error: unknown) => {
+        stockPairingPromise = null;
+        throw error;
+      });
+    return stockPairingPromise;
+  };
+  const stockPairing: StockPairingController = {
+    ensureKey: (...args) => loadStockPairing().then((p) => p.ensureKey(...args)),
+    pinHost: (...args) => loadStockPairing().then((p) => p.pinHost(...args)),
+    resolve: (...args) => loadStockPairing().then((p) => p.resolve(...args)),
+    pair: (...args) => loadStockPairing().then((p) => p.pair(...args)),
+    isActive: (...args) => loadStockPairing().then((p) => p.isActive(...args)),
+    sendHostUpdate: (...args) => loadStockPairing().then((p) => p.sendHostUpdate(...args)),
+  };
 
   // Invitations have their own client: the edge takes a different envelope for them, and each
   // request must be tied to one account. A different account gets a different client.
@@ -633,13 +660,13 @@ export async function bootstrapWebShell(options: WebShellBootstrapOptions = {}):
     if (localDaemonAdapter && pinned) {
       await localDaemonAdapter.connect(pinned).catch(() => {});
     }
-    void controller.loadAccountOverview().then(async () => {
-      const workspace = pinned?.workspaceId;
-      if (desktopAccounts && workspace && pinned.isCurrent(workspace) &&
-          controller.getState().workspaces.some((w) => w.workspaceId === workspace)) {
-        await controller.selectWorkspace(workspace);
-      }
-    });
+    const workspace = pinned?.workspaceId;
+    if (workspace && pinned?.isCurrent(workspace)) {
+      // Single-RTT cold bootstrap or instant returning-user SWR restore + background revalidation.
+      void controller.bootstrapInitialWorkspace({ preferredWorkspaceId: workspace });
+    } else {
+      void controller.bootstrapInitialWorkspace();
+    }
   }
 
   return {

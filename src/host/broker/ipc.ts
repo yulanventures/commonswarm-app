@@ -104,6 +104,7 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "dispatch_stock_command",
     "authorize_stock_settings",
     "dispatch_stock_schedule",
+    "get_local_owner_engine_lease",
     "commit_channel_wake_policy",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -139,6 +140,7 @@ export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "dispatch_stock_command",
     "authorize_stock_settings",
     "dispatch_stock_schedule",
+    "get_local_owner_engine_lease",
     "commit_channel_wake_policy",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -167,6 +169,24 @@ function constantTimeAuthTokenEqual(expected: string, candidate: unknown): boole
   return timingSafeEqual(expectedDigest, candidateDigest);
 }
 
+export interface LocalOwnerEngineAttachPayload {
+  readonly cloudOrigin: string;
+  readonly lease: {
+    readonly port: number;
+    readonly readinessSecret: string;
+    readonly token: string;
+    readonly expiresAt: number;
+    readonly generation: number;
+    readonly engineEnvironmentId: string;
+  };
+  readonly ownerEngineBoot: {
+    readonly port: number;
+    readonly readinessSecret: string;
+    readonly bootstrapSecret: string;
+  } | null;
+  readonly wakeStateDir: string | null;
+}
+
 export interface BrokerIpcServerOptions {
   readonly broker: HostBroker;
   readonly bridgeSocketPath: string;
@@ -190,6 +210,14 @@ export interface BrokerIpcServerOptions {
    * dispatching RPCs or subscribing the socket to outbound Broker events.
    */
   readonly bridgeAuthToken?: string;
+  /**
+   * Non-hardened same-UID local-owner engine lease supplier served strictly over
+   * `owner.sock` (`get_local_owner_engine_lease`) after peer-UID + `ownerAuthToken` verification.
+   * Strictly forbidden in hardened mode.
+   */
+  readonly getLocalOwnerEngineAttach?: () => Promise<LocalOwnerEngineAttachPayload | null> | LocalOwnerEngineAttachPayload | null;
+  /** Canonical cloud API origin this broker runtime is bound to (exposed on owner `status`). */
+  readonly cloudOrigin?: string;
   readonly peerUidVerifier?: PeerUidVerifier;
   readonly socketMode?: number;
 }
@@ -280,6 +308,8 @@ export class BrokerIpcServer {
   private readonly hardened: boolean;
   private readonly ownerAuthToken: string | null;
   private readonly bridgeAuthToken: string | null;
+  private readonly getLocalOwnerEngineAttach: BrokerIpcServerOptions["getLocalOwnerEngineAttach"];
+  private readonly cloudOrigin: string | null;
   private readonly peerUidVerifier: PeerUidVerifier;
   private readonly socketMode: number;
   private bridgeServer: Server | null = null;
@@ -341,6 +371,13 @@ export class BrokerIpcServer {
         400,
       );
     }
+    if (hardened && options.getLocalOwnerEngineAttach) {
+      throw new HostBrokerError(
+        "hardened_engine_lease_forbidden",
+        "Hardened Broker IPC forbids local owner engine attach.",
+        403,
+      );
+    }
     this.broker = options.broker;
     this.bridgeSocketPath = options.bridgeSocketPath;
     this.ownerSocketPath = options.ownerSocketPath;
@@ -349,6 +386,8 @@ export class BrokerIpcServer {
     this.hardened = hardened;
     this.ownerAuthToken = options.ownerAuthToken ?? null;
     this.bridgeAuthToken = options.bridgeAuthToken ?? null;
+    this.getLocalOwnerEngineAttach = options.getLocalOwnerEngineAttach;
+    this.cloudOrigin = options.cloudOrigin ?? null;
     this.peerUidVerifier = options.peerUidVerifier ?? defaultPeerUidVerifier;
     this.socketMode = socketMode;
   }
@@ -451,6 +490,9 @@ export class BrokerIpcServer {
       unlinkSync(socketPath);
     }
     const server = createServer((socket) => {
+      socket.on("error", () => {
+        socket.destroy();
+      });
       if (this.hardened || expectedUid !== undefined) {
         if (expectedUid === undefined || !this.peerUidVerifier(socket, expectedUid, role)) {
           socket.destroy();
@@ -940,6 +982,7 @@ export class BrokerIpcServer {
               device_id: this.broker.identity.deviceId,
               device_generation: this.broker.identity.deviceGeneration,
               owner_user_id: this.broker.ownerUserId,
+              ...(this.cloudOrigin ? { cloud_origin: this.cloudOrigin } : {}),
               identity_pubkey_ed25519: this.broker.identity.identityPubEd25519,
               identity_fingerprint_sha256: this.broker.identity.identityFingerprintSha256,
               identity_sas: this.broker.identity.identitySasFingerprint,
@@ -983,7 +1026,7 @@ export class BrokerIpcServer {
               result = method === "authorize_stock_settings"
                 ? await this.broker.authorizeStockSettings(params, stop.signal)
                 : method === "dispatch_stock_schedule"
-                  ? await this.broker.dispatchStockSchedule(params, stop.signal)
+                  ? await this.broker.dispatchStockSchedule(params, stop.signal, "local-owner")
                   : await this.broker.dispatchStockCommand(params, stop.signal, undefined, "local-owner");
             } finally {
               socket.off("close", abort);
@@ -998,6 +1041,20 @@ export class BrokerIpcServer {
               typeof params.thread_id === "string" ? params.thread_id : "",
               "local-owner",
             );
+            break;
+          }
+          case "get_local_owner_engine_lease": {
+            if (this.hardened) {
+              throw new HostBrokerError("hardened_engine_lease_forbidden", "Engine lease attach is forbidden on hardened hosts.", 403);
+            }
+            if (!this.ownerAuthToken || !this.getLocalOwnerEngineAttach) {
+              throw new HostBrokerError("local_owner_engine_unavailable", "Local owner engine attach is unavailable.", 503);
+            }
+            const attach = await this.getLocalOwnerEngineAttach();
+            if (!attach) {
+              throw new HostBrokerError("local_owner_engine_unavailable", "Local owner engine lease is unavailable.", 503);
+            }
+            result = attach;
             break;
           }
           case "resolve_live_thread_binding": {
@@ -1099,7 +1156,7 @@ export class BrokerIpcServer {
   }
 
   private writeResponse(socket: Socket, response: BrokerIpcResponse): void {
-    if (!socket.destroyed) {
+    if (!socket.destroyed && !socket.writableEnded && socket.writable) {
       socket.write(`${JSON.stringify(response)}\n`);
     }
   }

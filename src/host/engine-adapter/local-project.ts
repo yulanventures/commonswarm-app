@@ -53,8 +53,14 @@ export async function readLocalEngineProjects(transport: EngineTransport): Promi
   return (await readLocalEngineShell(transport)).projects;
 }
 
-export async function openLocalProject(transport: EngineTransport, root: string, assertCurrent: () => void): Promise<EngineProject> {
-  const existing = (await readLocalEngineProjects(transport)).find((project) => project.workspaceRoot === root);
+export async function openLocalProject(
+  transport: EngineTransport,
+  root: string,
+  assertCurrent: () => void,
+  prefetchedProjects?: readonly EngineProject[],
+): Promise<EngineProject> {
+  const projects = prefetchedProjects ?? (await readLocalEngineProjects(transport));
+  const existing = projects.find((project) => project.workspaceRoot === root);
   assertCurrent();
   if (existing?.archivedAt) {
     return transport.call<EngineProject>("projects.mutate", {

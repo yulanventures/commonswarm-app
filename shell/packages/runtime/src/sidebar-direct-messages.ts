@@ -1,5 +1,5 @@
 /**
- * Pure sidebar "Agents and People" resolver for `/app`.
+ * Pure resolver for the sidebar's Agents and People sections of `/app`.
  *
  * Unifies all active workspace agents (`roster`) and human workspace members (`members`)
  * with existing DM and group-DM conversations so every workspace agent and teammate with
@@ -17,6 +17,7 @@ import type {
   WorkspaceMemberRecord,
 } from "../../contracts/src/index.ts";
 import type { AgentStatusIndicator } from "./agent-status-indicator.ts";
+import { agentProviderLabel, resolveAgentProviderKind } from "./agent-thread-status.ts";
 
 export type SidebarAgentKind = "thread" | "mcp" | "external";
 
@@ -38,6 +39,14 @@ export interface SidebarAgentRowDetail {
   readonly hostPresenceLabel?: string;
   readonly isLocalMac?: boolean;
   readonly modelLabel?: string | null;
+  /**
+   * Provider driver that runs the agent ("claudeAgent", "codex", ...), from its live thread when
+   * one is known, else from the roster's model text. Absent when neither names one: no icon then.
+   */
+  readonly providerKind?: string | null;
+  readonly providerLabel?: string | null;
+  /** Bound engine thread this row opens, when the viewer owns one on a host. */
+  readonly threadId?: string | null;
   readonly branchLabel?: string | null;
   readonly threadTitle?: string | null;
   /** Number of active workspaces this owned agent has access to (>1 shows multi-workspace badge). */
@@ -59,6 +68,11 @@ export interface SidebarDirectMessageItem {
   readonly model: string | null;
   readonly agentDetail: SidebarAgentRowDetail | null;
   readonly unreadCount: number;
+  /**
+   * Every conversation whose unread messages make up `unreadCount`. One row can stand for
+   * several conversations with the same agent or person, and marking the row read marks them all.
+   */
+  readonly unreadConversationIds: readonly string[];
   readonly needsAttention: boolean;
   readonly lastActivityAt: string | null;
   readonly status: AgentStatusIndicator | null;
@@ -163,8 +177,10 @@ export function resolveSidebarDirectMessages(params: {
   // and collect multi-person / ambiguous / legacy conversations separately.
   const bestConvByAgentId = new Map<string, ConversationRecord>();
   const unreadSumByAgentId = new Map<string, number>();
+  const unreadIdsByAgentId = new Map<string, string[]>();
   const bestConvByUserId = new Map<string, ConversationRecord>();
   const unreadSumByUserId = new Map<string, number>();
+  const unreadIdsByUserId = new Map<string, string[]>();
   const otherConversations: ConversationRecord[] = [];
 
   for (const conv of params.conversations) {
@@ -185,6 +201,9 @@ export function resolveSidebarDirectMessages(params: {
         matchedAgentId,
         (unreadSumByAgentId.get(matchedAgentId) ?? 0) + conv.unreadCount,
       );
+      if (conv.unreadCount > 0) {
+        unreadIdsByAgentId.set(matchedAgentId, [...(unreadIdsByAgentId.get(matchedAgentId) ?? []), conv.conversationId]);
+      }
       const current = bestConvByAgentId.get(matchedAgentId);
       if (
         !current ||
@@ -203,6 +222,9 @@ export function resolveSidebarDirectMessages(params: {
           matchedUserId,
           (unreadSumByUserId.get(matchedUserId) ?? 0) + conv.unreadCount,
         );
+        if (conv.unreadCount > 0) {
+          unreadIdsByUserId.set(matchedUserId, [...(unreadIdsByUserId.get(matchedUserId) ?? []), conv.conversationId]);
+        }
         const current = bestConvByUserId.get(matchedUserId);
         if (
           !current ||
@@ -233,15 +255,21 @@ export function resolveSidebarDirectMessages(params: {
 
   const items: SidebarDirectMessageItem[] = [];
 
-  // Every active workspace agent appears once in "Agents and People".
+  // Every active workspace agent appears once, in Agents.
   for (const [agentIdLower, agent] of activeAgentsById.entries()) {
     const conv = bestConvByAgentId.get(agentIdLower) ?? null;
     const status = params.agentStatusFor?.(agent.principalId) ?? null;
     const suppliedDetail = params.agentDetailFor?.(agent.principalId) ?? null;
-    const agentDetail: SidebarAgentRowDetail = suppliedDetail ?? {
+    const baseDetail: SidebarAgentRowDetail = suppliedDetail ?? {
       agentKind: classifySidebarAgentKind(agent, false),
       modelLabel: agent.model,
     };
+    // A live thread names its provider itself. Without one, the roster's model text may name
+    // it. When neither does, the row has no provider mark.
+    const namedProvider = baseDetail.providerKind ? null : resolveAgentProviderKind(agent.model);
+    const agentDetail: SidebarAgentRowDetail = namedProvider
+      ? { ...baseDetail, providerKind: namedProvider, providerLabel: agentProviderLabel(namedProvider) }
+      : baseDetail;
     const unreadCount = unreadSumByAgentId.get(agentIdLower) ?? 0;
     const needsAttention = unreadCount > 0 || statusNeedsAttention(status);
     items.push({
@@ -256,13 +284,14 @@ export function resolveSidebarDirectMessages(params: {
       model: agent.model,
       agentDetail,
       unreadCount,
+      unreadConversationIds: unreadIdsByAgentId.get(agentIdLower) ?? [],
       needsAttention,
       lastActivityAt: conv?.lastActivityAt ?? null,
       status,
     });
   }
 
-  // Every other active human member in this workspace appears once in "Agents and People".
+  // Every other active human member in this workspace appears once, in People.
   for (const [userIdLower, member] of activeMembersById.entries()) {
     const conv = bestConvByUserId.get(userIdLower) ?? null;
     const unreadCount = unreadSumByUserId.get(userIdLower) ?? 0;
@@ -279,6 +308,7 @@ export function resolveSidebarDirectMessages(params: {
       model: null,
       agentDetail: null,
       unreadCount,
+      unreadConversationIds: unreadIdsByUserId.get(userIdLower) ?? [],
       needsAttention,
       lastActivityAt: conv?.lastActivityAt ?? null,
       status: null,
@@ -309,6 +339,7 @@ export function resolveSidebarDirectMessages(params: {
       model: null,
       agentDetail: null,
       unreadCount: conv.unreadCount,
+      unreadConversationIds: conv.unreadCount > 0 ? [conv.conversationId] : [],
       needsAttention,
       lastActivityAt: conv.lastActivityAt,
       status,

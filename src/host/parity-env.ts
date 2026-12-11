@@ -30,6 +30,8 @@ export const PARITY_ENV_ALLOWLIST: ReadonlySet<string> = Object.freeze(
 export const ENGINE_ENV_PREFIX = ["T3", "CODE_"].join("");
 const ENGINE_HOME_ENV = `${ENGINE_ENV_PREFIX}HOME`;
 const ENGINE_DISABLE_TELEMETRY_ENV = `${ENGINE_ENV_PREFIX}OTEL_SDK_DISABLED`;
+export const ENGINE_LOCK_PROVIDER_UPDATE_CHECKS_ENV = "COMMONSWARM_LOCK_PROVIDER_UPDATE_CHECKS";
+export const ENGINE_HARDENED_HEADLESS_ENV = "COMMONSWARM_HARDENED_HEADLESS";
 
 /** Exact environment variable names explicitly scrubbed across all host roles. */
 export const PARITY_ENV_SCRUB_EXACT: ReadonlySet<string> = Object.freeze(
@@ -65,7 +67,12 @@ const SENSITIVE_NAME_RE =
 
 /** Controlled variables injected exclusively by the Engine launcher (never inherited). */
 export const ENGINE_CONTROLLED_ENV_KEYS: ReadonlySet<string> = Object.freeze(
-  new Set([ENGINE_HOME_ENV, ENGINE_DISABLE_TELEMETRY_ENV]),
+  new Set([
+    ENGINE_HOME_ENV,
+    ENGINE_DISABLE_TELEMETRY_ENV,
+    ENGINE_LOCK_PROVIDER_UPDATE_CHECKS_ENV,
+    ENGINE_HARDENED_HEADLESS_ENV,
+  ]),
 );
 
 export function isParityEnvKeyScrubbed(key: string, role: HostProcessRole = "broker"): boolean {
@@ -128,18 +135,31 @@ export function assertIsolatedEngineHome(engineHome: string, userHome: string = 
 }
 
 /**
- * Build the Engine process environment: strict allowlist + controlled `T3CODE_HOME` and
- * `T3CODE_OTEL_SDK_DISABLED=1`. Any inherited `T3CODE_*` (including `T3CODE_HOME`,
- * `T3CODE_RELAY_URL`, `T3CODE_LAN`) is ignored and replaced cleanly.
+ * Build the Engine process environment: strict allowlist + controlled `T3CODE_HOME`,
+ * `T3CODE_OTEL_SDK_DISABLED=1`, and optional `COMMONSWARM_LOCK_PROVIDER_UPDATE_CHECKS=1`.
+ * Any inherited `T3CODE_*` (including `T3CODE_HOME`, `T3CODE_RELAY_URL`, `T3CODE_LAN`) or
+ * `COMMONSWARM_*` is ignored and replaced cleanly.
  */
 export function buildScrubbedEngineEnv(
   parentEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
-  options: { readonly engineHome: string; readonly userHome?: string },
+  options: {
+    readonly engineHome: string;
+    readonly userHome?: string;
+    readonly lockProviderUpdateChecks?: boolean;
+  },
 ): Record<string, string> {
   const safeHome = assertIsolatedEngineHome(options.engineHome, options.userHome ?? parentEnv.HOME ?? homedir());
   const out = buildBaseScrubbedEnv(parentEnv);
   out[ENGINE_HOME_ENV] = safeHome;
   out[ENGINE_DISABLE_TELEMETRY_ENV] = "1";
+  const parentHardened = parentEnv[ENGINE_HARDENED_HEADLESS_ENV] === "1";
+  const parentLocked = parentEnv[ENGINE_LOCK_PROVIDER_UPDATE_CHECKS_ENV] === "1";
+  if (options.lockProviderUpdateChecks === true || parentLocked || parentHardened) {
+    out[ENGINE_LOCK_PROVIDER_UPDATE_CHECKS_ENV] = "1";
+  }
+  if (parentHardened) {
+    out[ENGINE_HARDENED_HEADLESS_ENV] = "1";
+  }
   return out;
 }
 

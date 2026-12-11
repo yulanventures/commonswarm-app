@@ -1,11 +1,29 @@
 import { scrubAuthCallbackUrlOnArrival } from "../lib/auth-callback.ts";
-import { detectDesktopShellBridge } from "../desktop-bridge.ts";
 
 const publicAppBase = (import.meta.env?.BASE_URL ?? "/") !== "/";
 let initialCallback: string | null = null;
 
+function hasDesktopShellBridge(): boolean {
+  if (typeof window === "undefined") return false;
+  const candidate = (window as { commonswarmDesktop?: Record<string, unknown> }).commonswarmDesktop;
+  if (!candidate || typeof candidate !== "object") return false;
+  return (
+    typeof candidate.getAuthState === "function" &&
+    typeof candidate.beginOAuthSignIn === "function" &&
+    typeof candidate.completeManualOAuthCallback === "function" &&
+    typeof candidate.switchAccount === "function" &&
+    typeof candidate.signOut === "function" &&
+    typeof candidate.signOutAll === "function" &&
+    typeof candidate.setActiveWorkspace === "function" &&
+    typeof candidate.getCapabilities === "function" &&
+    typeof candidate.read === "function" &&
+    typeof candidate.command === "function" &&
+    typeof candidate.onStateChanged === "function"
+  );
+}
+
 export function prepareCompanyLocation() {
-  const desktop = Boolean(detectDesktopShellBridge());
+  const desktop = hasDesktopShellBridge();
   initialCallback = scrubAuthCallbackUrlOnArrival(desktop || publicAppBase);
   const url = new URL(window.location.href);
   if (desktop && url.hash.startsWith("#/")) {
@@ -24,5 +42,5 @@ export function prepareCompanyLocation() {
 export function takeCompanyCallback() {
   const callback = initialCallback;
   initialCallback = null;
-  return callback ?? scrubAuthCallbackUrlOnArrival(Boolean(detectDesktopShellBridge()) || publicAppBase);
+  return callback ?? scrubAuthCallbackUrlOnArrival(hasDesktopShellBridge() || publicAppBase);
 }

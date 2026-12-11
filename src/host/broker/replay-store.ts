@@ -972,7 +972,7 @@ export class BrokerReplayStore {
   }
 
   clearBindingFenced(bindingId: string): void {
-    if (!bindingId) return;
+    if (!bindingId || !this.isBindingFenced(bindingId)) return;
     this.db.prepare(`DELETE FROM fenced_bindings WHERE binding_id = ?`).run(bindingId);
   }
 
@@ -1176,6 +1176,10 @@ export class BrokerReplayStore {
   }
 
   retirePrivateThread(threadId: string): void {
+    const active = this.db
+      .prepare("SELECT 1 AS hit FROM owner_private_threads WHERE thread_id = ? AND retired = 0 LIMIT 1")
+      .get(threadId) as { hit?: number } | undefined;
+    if (active?.hit !== 1) return;
     this.db.prepare("UPDATE owner_private_threads SET retired = 1 WHERE thread_id = ?").run(threadId);
   }
 

@@ -21,6 +21,7 @@ import { auditPackedDesktopBundle } from "./after-pack.mjs";
 import { packDirectoryToAsar } from "./asar-util.mjs";
 import { buildDesktopMain } from "./build.mjs";
 import { buildDesktopRenderer, stageDesktopRenderer } from "./web-renderer.mjs";
+import { stageBundledCliArtifact } from "./stage-cli.mjs";
 import { stageBundledEngineArtifact } from "./stage-engine.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -70,11 +71,25 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
     });
   }
 
+  // 3b. Optionally verify & stage the single-file cswarm CLI into extraResources/cli.
+  const cliDir =
+    options.cliDir ?? (typeof process.env.CS_DESKTOP_CLI_DIR === "string" ? process.env.CS_DESKTOP_CLI_DIR.trim() : "");
+  let stagedCli = null;
+  let stagedCliDir = null;
+  if (cliDir) {
+    stagedCliDir = join(releaseOutDir, "staged-cli");
+    stagedCli = await stageBundledCliArtifact({
+      cliDir: resolve(cliDir),
+      targetDir: stagedCliDir,
+    });
+  }
+
   // 4. Validate unsigned electron-builder config.
   const config = buildElectronBuilderConfig({
     ...process.env,
     CS_DESKTOP_SIGN: "0",
     ...(stagedEngineDir ? { CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir } : {}),
+    ...(stagedCliDir ? { CS_DESKTOP_STAGED_CLI_DIR: stagedCliDir } : {}),
   });
   if (config.mac.identity !== null || config.dmg.sign !== false || config.publish !== null) {
     throw new Error("Unsigned desktop packaging config violated unsigned/no-publish defaults.");
@@ -107,12 +122,14 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
         CS_DESKTOP_NOTARIZE: "0",
         ...(requirePublicConfig ? { CS_DESKTOP_REQUIRE_PUBLIC_CONFIG: "1" } : {}),
         ...(stagedEngineDir ? { CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir } : {}),
+        ...(stagedCliDir ? { CS_DESKTOP_STAGED_CLI_DIR: stagedCliDir } : {}),
       },
     });
     return {
       mode: "electron-builder",
       config,
       stagedEngine,
+      stagedCli,
       outputDir: options.outDir ?? join(desktopRoot, config.directories.output),
     };
   }
@@ -135,6 +152,9 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
   if (stagedEngineDir) {
     await cp(stagedEngineDir, join(packedResourcesDir, "engine"), { recursive: true });
   }
+  if (stagedCliDir) {
+    await cp(stagedCliDir, join(packedResourcesDir, "cli"), { recursive: true });
+  }
 
   // 5. Run the real `afterPack` security audit on the assembled `packed/` directory (including `app.asar` and `resources/engine`).
   const audit = await auditPackedDesktopBundle(packedDir, {
@@ -150,6 +170,7 @@ export async function assembleUnsignedDesktopPackage(options = {}) {
     workerEntryPath: join(appPayloadDir, "dist/embedded-host-worker.js"),
     webDistDir: join(appPayloadDir, "dist/web-dist"),
     stagedEngine,
+    stagedCli,
     asarPath,
     asarStats,
     audit,
@@ -167,6 +188,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const electronVersion = evIdx >= 0 ? argv[evIdx + 1] : undefined;
   const engIdx = argv.indexOf("--engine-dir");
   const engineDir = engIdx >= 0 ? argv[engIdx + 1] : undefined;
+  const cliIdx = argv.indexOf("--cli-dir");
+  const cliDir = cliIdx >= 0 ? argv[cliIdx + 1] : undefined;
 
   const result = await assembleUnsignedDesktopPackage({
     useElectronBuilder,
@@ -175,6 +198,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     platformFlag,
     electronVersion,
     ...(engineDir ? { engineDir } : {}),
+    ...(cliDir ? { cliDir } : {}),
   });
   if (result.mode === "electron-builder") {
     console.log(`Built genuine unsigned Electron artifact via electron-builder in ${result.outputDir}`);

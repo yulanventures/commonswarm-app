@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { ShellAuthProvider } from "../../../../packages/contracts/src/index.ts";
 import { resolveWebOAuthCallbackUrl, type WebShellRuntime } from "../bootstrap.ts";
-import { pruneRememberedTimelineScroll } from "../chat/Timeline.tsx";
+import { pruneRememberedTimelineScroll } from "../chat/timeline-scroll-memory.ts";
 
 export function useWorkspaceSession(runtime: WebShellRuntime | null) {
   const [authError, setAuthError] = useState<string | null>(runtime?.authCallbackError ?? null);

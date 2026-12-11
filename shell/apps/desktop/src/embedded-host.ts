@@ -41,7 +41,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { ensurePrivateBridgeDir, writePrivateBridgeJsonSync } from "../../../../src/host/bridge/wake-journal.js";
-import { brokerEngineScopes, CODEX_CHANNEL_WAKE_OVERLAY, CODEX_CHANNEL_WAKE_ENGINE } from "../../../../src/host/broker/policy.js";
+import {
+  brokerEngineScopes,
+  CODEX_CHANNEL_WAKE_OVERLAY,
+  CODEX_CHANNEL_WAKE_ENGINE,
+  resolveEffectiveProviderUpdateChecks,
+} from "../../../../src/host/broker/policy.js";
 import {
   STOCK_ENGINE_IDENTITY_DRIFT, invalidateStockEngineLease, isStockEngineEnvironmentId, stockEngineLeaseSignal,
   type StockEngineLease,
@@ -66,6 +71,20 @@ import {
   type ProviderMcpIssuancePipeConfig,
   type VerifiedEngineManifest,
 } from "../../../../src/host/engine-adapter/embedded-launcher.js";
+import {
+  BrokerIpcClient,
+  type LocalOwnerEngineAttachPayload,
+} from "../../../../src/host/broker/ipc.js";
+import type { BrokerOwnerStatusResult } from "../../../../src/host/cli/owner-ipc.js";
+import {
+  canonicalAttachCloudOrigin,
+  hasOwnerAttachFile,
+  readLaunchdAgentMarker,
+  SUPERVISOR_LOCK_FILENAME,
+  verifyLocalOwnerAttachFile,
+  type LocalOwnerAttachRecord,
+  type VerifiedLocalOwnerAttach,
+} from "../../../../src/host/cli/owner-attach.js";
 import {
   ensureHostStateDir,
   hostIdentityKeyTupleEquals,
@@ -153,6 +172,8 @@ export interface DesktopLocalHostingStatus {
 export interface ResolvedDesktopHostMode {
   readonly mode: DesktopLocalHostMode;
   readonly verifiedSocketPath: string | null;
+  readonly externalStateDir?: string | null;
+  readonly externalAttach?: VerifiedLocalOwnerAttach | null;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
 }
@@ -160,20 +181,27 @@ export interface ResolvedDesktopHostMode {
 export interface ResolveDesktopHostModeOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly platform?: NodeJS.Platform;
+  readonly stateDir?: string;
+  readonly expectedApiUrl?: string;
   readonly existsFn?: (path: string) => boolean;
   readonly readInstalledBrokerUidFn?: () => number | null;
   readonly resolveSecureSocketFn?: (
     socketPath: string,
     opts?: ResolveSecureLocalBrokerSocketOptions,
   ) => string | null;
+  readonly isPidAliveFn?: (pid: number) => boolean;
+  readonly readBootIdFn?: () => string | null;
+  readonly readProcessIdentityFn?: (pid: number) => ProcessIdentity | null;
 }
 
 /**
  * Determine Desktop host attachment mode with strict fail-closed semantics:
- * - Explicit socket env var -> `external` (fail closed if unverified; never downgrade).
+ * - Explicit socket/state-dir env var -> `external` (fail closed if unverified; never downgrade).
  * - Detected hardened `/opt/commonswarm` install -> `hardened` (fail closed if unverified;
  *   never downgrade).
- * - Genuine absence of both -> `embedded`.
+ * - Live verified external daemon or installed LaunchAgent in `stateDir` -> `external`
+ *   (fail closed if unavailable; never spawn a competing embedded host).
+ * - Genuine absence of all -> `embedded`.
  */
 export function resolveDesktopHostMode(
   options: ResolveDesktopHostModeOptions = {},
@@ -197,6 +225,8 @@ export function resolveDesktopHostMode(
       return {
         mode: "external",
         verifiedSocketPath: null,
+        externalStateDir: explicitStateDir ? resolve(explicitStateDir) : null,
+        externalAttach: null,
         errorCode: "external_socket_unverified",
         errorMessage: "Configured host broker socket could not be verified; refusing embedded fallback.",
       };
@@ -204,6 +234,8 @@ export function resolveDesktopHostMode(
     return {
       mode: "external",
       verifiedSocketPath: verified,
+      externalStateDir: explicitStateDir ? resolve(explicitStateDir) : dirname(verified),
+      externalAttach: null,
       errorCode: null,
       errorMessage: null,
     };
@@ -222,6 +254,8 @@ export function resolveDesktopHostMode(
       return {
         mode: "hardened",
         verifiedSocketPath: null,
+        externalStateDir: null,
+        externalAttach: null,
         errorCode: "hardened_host_unverified",
         errorMessage: "Hardened host installation detected but owner socket could not be verified; refusing embedded fallback.",
       };
@@ -229,14 +263,80 @@ export function resolveDesktopHostMode(
     return {
       mode: "hardened",
       verifiedSocketPath: verified,
+      externalStateDir: null,
+      externalAttach: null,
       errorCode: null,
       errorMessage: null,
     };
   }
 
+  if (options.stateDir && isAbsolute(options.stateDir)) {
+    const attachBaseOptions = {
+      platform,
+      isPidAliveFn: options.isPidAliveFn,
+      readBootIdFn: options.readBootIdFn,
+      readProcessIdentityFn: options.readProcessIdentityFn,
+      resolveSecureSocketFn: (sock: string) => resolveSocket(sock, { trustedBrokerUid: null }),
+    };
+    const attach = verifyLocalOwnerAttachFile(options.stateDir, {
+      ...attachBaseOptions,
+      ...(options.expectedApiUrl !== undefined ? { expectedApiUrl: options.expectedApiUrl } : {}),
+    });
+    if (attach) {
+      return {
+        mode: "external",
+        verifiedSocketPath: attach.verifiedSocketPath,
+        externalStateDir: attach.stateDir,
+        externalAttach: attach,
+        errorCode: null,
+        errorMessage: null,
+      };
+    }
+    // Fail closed if an active external attach exists for a different cloud origin.
+    if (options.expectedApiUrl !== undefined && hasOwnerAttachFile(options.stateDir)) {
+      const originAgnosticAttach = verifyLocalOwnerAttachFile(options.stateDir, attachBaseOptions);
+      if (originAgnosticAttach) {
+        return {
+          mode: "external",
+          verifiedSocketPath: null,
+          externalStateDir: originAgnosticAttach.stateDir,
+          externalAttach: null,
+          errorCode: "external_owner_origin_mismatch",
+          errorMessage: "External host daemon is bound to a different cloud origin; refusing attach and embedded fallback.",
+        };
+      }
+    }
+    // Fail closed if a per-user LaunchAgent or live external daemon owns this stateDir.
+    const marker = readLaunchdAgentMarker(options.stateDir);
+    let liveExternalLock = false;
+    try {
+      const lock = readPrivateJsonNoFollow<SupervisorLockRecord>(join(options.stateDir, SUPERVISOR_LOCK_FILENAME));
+      if (lock && lock.kind === "external_daemon" && typeof lock.pid === "number" && lock.pid > 1) {
+        const isAlive = options.isPidAliveFn ?? defaultIsPidAlive;
+        const currentBootId = (options.readBootIdFn ?? (() => defaultReadBootId(platform)))();
+        liveExternalLock =
+          isAlive(lock.pid) && (!lock.bootId || !currentBootId || lock.bootId === currentBootId);
+      }
+    } catch {
+      liveExternalLock = false;
+    }
+    if (marker || liveExternalLock) {
+      return {
+        mode: "external",
+        verifiedSocketPath: null,
+        externalStateDir: resolve(options.stateDir),
+        externalAttach: null,
+        errorCode: "external_daemon_unavailable",
+        errorMessage: "External host daemon is installed for this state directory but is not ready; refusing embedded fallback.",
+      };
+    }
+  }
+
   return {
     mode: "embedded",
     verifiedSocketPath: null,
+    externalStateDir: null,
+    externalAttach: null,
     errorCode: null,
     errorMessage: null,
   };
@@ -257,6 +357,7 @@ interface VerifiableProcessTarget {
 
 interface SupervisorLockRecord {
   readonly version: 1;
+  readonly kind?: "embedded" | "external_daemon";
   readonly pid: number;
   readonly instanceId: string;
   readonly startedAt: string;
@@ -655,6 +756,9 @@ export class EmbeddedHostSupervisor {
   private mode: DesktopLocalHostMode = "embedded";
   private state: DesktopLocalHostState = "idle";
   private verifiedExternalSocketPath: string | null = null;
+  private externalOwnerAttached = false;
+  private externalOwnerRecord: LocalOwnerAttachRecord | null = null;
+  private externalAttachStateDir: string | null = null;
   private verifiedEngineManifest: VerifiedEngineManifest | null = null;
   private activeOwnerSocketPath: string | null = null;
   // Only the main process retains the per-boot authority to request short-lived
@@ -802,34 +906,96 @@ export class EmbeddedHostSupervisor {
    */
   private wakeStateDir: string | null = null;
 
+  getEffectiveStateDir(): string {
+    return this.externalAttachStateDir ?? this.stateDir;
+  }
+
+  private isExternalDaemonPidAlive(): boolean {
+    const rec = this.externalOwnerRecord;
+    return rec !== null && this.isPidAlive(rec.pid);
+  }
+
+  /**
+   * True when Desktop holds verified same-UID local-owner authority, either over its own
+   * embedded runtime or attached to a verified per-user external `cswarm host run` daemon.
+   * Always false for hardened (3-UID) installs and unattached external sockets.
+   */
+  isLocalOwnerAttached(): boolean {
+    if (this.state !== "running") return false;
+    if (this.mode === "embedded") return true;
+    return this.mode === "external" && this.externalOwnerAttached && this.isExternalDaemonPidAlive();
+  }
+
   getWakeStateDir(): string | null {
-    return this.state === "running" ? this.wakeStateDir : null;
+    return this.state === "running" && this.isLocalOwnerAttached() ? this.wakeStateDir : null;
   }
 
   reloadWakeSeats(): void {
-    if (this.state === "running") this.bridgeChild?.kill("SIGHUP");
+    if (this.state !== "running") return;
+    if (this.mode === "embedded") {
+      this.bridgeChild?.kill("SIGHUP");
+      return;
+    }
+    if (this.mode === "external" && this.externalOwnerAttached && this.externalOwnerRecord) {
+      const rec = this.externalOwnerRecord;
+      if (
+        verifyPersistedProcessMatches(
+          {
+            pid: rec.pid,
+            bootId: rec.bootId,
+            processStartTime: rec.processStartTime,
+            commandHint: rec.commandHint,
+          },
+          this.readBootId(),
+          this.readProcessIdentity,
+        )
+      ) {
+        this.killPid(rec.pid, "SIGHUP");
+      }
+    }
   }
 
   getOwnerAuthToken(): string | null {
-    return this.mode === "embedded" && this.state === "running" ? this.ownerAuthToken : null;
+    return this.isLocalOwnerAttached() ? this.ownerAuthToken : null;
   }
 
   getStockEngineLease() {
-    const child = this.engineChild;
     const lease = this.stockEngineLease;
-    if (!child || child.exitCode !== null || child.signalCode !== null || !lease ||
-        this.state !== "running" || this.mode !== "embedded" || !this.brokerReady ||
-        lease.expiresAt <= this.nowMs() || stockEngineLeaseSignal(lease).aborted) return null;
-    return lease;
+    if (
+      !lease ||
+      this.state !== "running" ||
+      !this.brokerReady ||
+      lease.expiresAt <= this.nowMs() ||
+      stockEngineLeaseSignal(lease).aborted
+    ) {
+      return null;
+    }
+    if (this.mode === "embedded") {
+      const child = this.engineChild;
+      if (!child || child.exitCode !== null || child.signalCode !== null) return null;
+      return lease;
+    }
+    if (this.mode === "external" && this.externalOwnerAttached && this.isExternalDaemonPidAlive()) {
+      return lease;
+    }
+    return null;
   }
 
   acquireStockEngineLease() {
     return this.serialize(async () => {
       const lease = this.stockEngineLease;
-      if (lease && (lease.expiresAt <= this.nowMs() || stockEngineLeaseSignal(lease).aborted) &&
-          this.state === "running" && this.mode === "embedded") {
+      if (
+        lease &&
+        (lease.expiresAt <= this.nowMs() || stockEngineLeaseSignal(lease).aborted) &&
+        this.state === "running" &&
+        this.mode === "embedded"
+      ) {
         await this.stopUnlocked();
         await this.startUnlocked();
+      } else if (this.state === "running" && this.mode === "external" && this.externalOwnerAttached) {
+        if (!this.getStockEngineLease()) {
+          await this.refreshExternalOwnerLeaseUnlocked();
+        }
       }
       return this.getStockEngineLease();
     });
@@ -840,43 +1006,60 @@ export class EmbeddedHostSupervisor {
     action: (transport: EngineTransport) => Promise<T>,
   ): Promise<T> {
     return this.serialize(async () => {
-      const child = this.engineChild;
-      const boot = this.ownerEngineBoot;
-      if (!child || !boot || this.mode !== "embedded" || this.state !== "running") {
-        throw new Error("Local engine is unavailable.");
-      }
-      const transport = await openLocalOwnerSession({
-        ...boot, requiredScopes: scopes,
-        isChildAlive: () => this.engineChild === child && child.exitCode === null && child.signalCode === null,
-      });
-      this.activeOwnerTransports.add(transport);
+      const opened = await this.openLocalOwnerEngineTransport(scopes);
       try {
-        return await action(transport);
+        return await action(opened.transport);
       } finally {
-        this.activeOwnerTransports.delete(transport);
-        await transport.close().catch(() => undefined);
+        await opened.close();
       }
     });
   }
 
   /**
    * Open an untracked-by-start-mutex DPoP loopback engine session for long-lived local-owner
-   * provider sign-in or installation streams. Automatically closed when the host stops.
+   * provider sign-in or installation streams. Automatically closed when the host stops/detaches.
    */
   async openLocalOwnerEngineTransport(
-    scopes: readonly ("orchestration:read" | "settings:write" | "providers:manage")[],
+    scopes: readonly ("orchestration:read" | "orchestration:operate" | "settings:write" | "providers:manage")[],
   ): Promise<{ readonly transport: EngineTransport; readonly close: () => Promise<void> }> {
-    const child = this.engineChild;
     const boot = this.ownerEngineBoot;
-    if (!child || !boot || this.mode !== "embedded" || this.state !== "running") {
+    if (!boot || !this.isLocalOwnerAttached()) {
       throw new Error("Local engine is unavailable.");
+    }
+    let isAlive: () => boolean;
+    let isSameInstance: () => boolean;
+    if (this.mode === "embedded") {
+      const child = this.engineChild;
+      if (!child) throw new Error("Local engine is unavailable.");
+      isAlive = () => this.engineChild === child && child.exitCode === null && child.signalCode === null;
+      isSameInstance = () => this.engineChild === child && this.ownerEngineBoot === boot && this.state === "running";
+    } else {
+      const rec = this.externalOwnerRecord;
+      const attachDir = this.externalAttachStateDir;
+      if (!rec || !attachDir) throw new Error("Local engine is unavailable.");
+      const verifiedNow = this.verifyExternalAttachRecord(attachDir);
+      if (
+        !verifiedNow ||
+        verifiedNow.record.ownerAuthToken !== rec.ownerAuthToken ||
+        verifiedNow.record.pid !== rec.pid ||
+        verifiedNow.record.cloudOrigin !== rec.cloudOrigin
+      ) {
+        this.clearExternalAttachState();
+        throw new Error("External local host state changed.");
+      }
+      isAlive = () => this.externalOwnerAttached && this.externalOwnerRecord === rec && this.isPidAlive(rec.pid);
+      isSameInstance = () =>
+        this.externalOwnerAttached &&
+        this.externalOwnerRecord === rec &&
+        this.ownerEngineBoot === boot &&
+        this.state === "running";
     }
     const transport = await openLocalOwnerSession({
       ...boot,
       requiredScopes: scopes,
-      isChildAlive: () => this.engineChild === child && child.exitCode === null && child.signalCode === null,
+      isChildAlive: isAlive,
     });
-    if (this.engineChild !== child || this.ownerEngineBoot !== boot || this.state !== "running") {
+    if (!isSameInstance()) {
       await transport.close().catch(() => undefined);
       throw new Error("Local engine restarted.");
     }
@@ -896,9 +1079,14 @@ export class EmbeddedHostSupervisor {
     return resolveDesktopHostMode({
       env: this.options.env,
       platform: this.options.platform,
+      stateDir: this.stateDir,
+      expectedApiUrl: this.options.apiUrl,
       existsFn: this.options.existsFn,
       readInstalledBrokerUidFn: this.options.readInstalledBrokerUidFn,
       resolveSecureSocketFn: this.options.resolveSecureSocketFn,
+      isPidAliveFn: this.isPidAlive,
+      readBootIdFn: this.readBootId,
+      readProcessIdentityFn: this.readProcessIdentity,
     }).mode;
   }
 
@@ -1028,6 +1216,7 @@ export class EmbeddedHostSupervisor {
     const writeExclusiveLock = (): boolean => {
       const payload: SupervisorLockRecord = {
         version: 1,
+        kind: "embedded",
         pid: process.pid,
         instanceId: this.instanceId,
         startedAt: new Date(this.nowMs()).toISOString(),
@@ -1084,6 +1273,12 @@ export class EmbeddedHostSupervisor {
         (engineSha256 !== null && existing.engineSha256 !== engineSha256));
 
     if (lockAlive) {
+      if (existing?.kind === "external_daemon") {
+        throw Object.assign(
+          new Error(`An external CommonSwarm host daemon is active (pid ${existingPid}); refusing to kill or replace it.`),
+          { code: "host_lock_held" },
+        );
+      }
       if (this.options.allowReplaceOlderVersion !== false && isOlderVersion) {
         await this.cleanupOrphanedPids(managedPidsPath, {
           pid: existingPid,
@@ -1192,6 +1387,196 @@ export class EmbeddedHostSupervisor {
     this.restartTimer.unref?.();
   }
 
+  private clearExternalAttachState(): void {
+    this.externalOwnerAttached = false;
+    this.externalOwnerRecord = null;
+    this.externalAttachStateDir = null;
+    this.ownerAuthToken = null;
+    this.stockEngineLease = null;
+    this.ownerEngineBoot = null;
+    this.wakeStateDir = null;
+    this.engineReady = false;
+    this.relayReady = false;
+  }
+
+  private verifyExternalAttachRecord(stateDir: string): VerifiedLocalOwnerAttach | null {
+    const expectedOrigin = canonicalAttachCloudOrigin(this.options.apiUrl);
+    if (!expectedOrigin) {
+      return null;
+    }
+    const resolveSocket = this.options.resolveSecureSocketFn ?? resolveSecureLocalBrokerSocketPath;
+    return verifyLocalOwnerAttachFile(stateDir, {
+      expectedApiUrl: expectedOrigin,
+      platform: this.options.platform ?? process.platform,
+      isPidAliveFn: this.isPidAlive,
+      readBootIdFn: this.readBootId,
+      readProcessIdentityFn: this.readProcessIdentity,
+      resolveSecureSocketFn: (sock) => resolveSocket(sock, { trustedBrokerUid: null }),
+    });
+  }
+
+  private async fetchAndVerifyExternalLease(
+    attach: VerifiedLocalOwnerAttach,
+  ): Promise<{
+    readonly lease: StockEngineLease & { readonly engineEnvironmentId: string };
+    readonly ownerEngineBoot: { readonly port: number; readonly readinessSecret: string; readonly bootstrapSecret: string } | null;
+    readonly wakeStateDir: string | null;
+  }> {
+    // Bind Desktop's configured API origin and live enrollment cloud_url origin before touching owner.sock.
+    const expectedOrigin = canonicalAttachCloudOrigin(this.options.apiUrl);
+    if (!expectedOrigin || attach.record.cloudOrigin !== expectedOrigin) {
+      throw new Error("External host cloud origin does not match Desktop API origin.");
+    }
+    const liveEnrollment = readHostEnrollmentFile(resolveHostStatePaths(attach.stateDir));
+    const liveEnrollmentOrigin = canonicalAttachCloudOrigin(liveEnrollment?.cloud_url);
+    if (!liveEnrollmentOrigin || liveEnrollmentOrigin !== expectedOrigin) {
+      throw new Error("External host enrollment cloud origin does not match Desktop API origin.");
+    }
+
+    const client = new BrokerIpcClient(attach.verifiedSocketPath, {
+      authField: "owner_auth_token",
+      authToken: attach.record.ownerAuthToken,
+    });
+    const timeoutTimer = setTimeout(() => client.close(), Math.min(this.startupTimeoutMs, 5_000));
+    timeoutTimer.unref?.();
+    let brokerStatus: BrokerOwnerStatusResult;
+    let payload: LocalOwnerEngineAttachPayload;
+    try {
+      await client.connect();
+      brokerStatus = await client.call<BrokerOwnerStatusResult>("status", {});
+      const daemonOrigin = canonicalAttachCloudOrigin(brokerStatus.cloud_origin);
+      if (
+        brokerStatus.device_id.trim().toLowerCase() !== attach.record.deviceId ||
+        brokerStatus.device_generation !== attach.record.deviceGeneration ||
+        (brokerStatus.owner_user_id ?? "").trim().toLowerCase() !== attach.record.ownerUserId ||
+        !daemonOrigin ||
+        daemonOrigin !== expectedOrigin ||
+        daemonOrigin !== attach.record.cloudOrigin
+      ) {
+        throw new Error("External broker identity or cloud origin does not match Desktop configuration.");
+      }
+      payload = await client.call<LocalOwnerEngineAttachPayload>("get_local_owner_engine_lease", {});
+    } finally {
+      clearTimeout(timeoutTimer);
+      client.close();
+    }
+
+    if (canonicalAttachCloudOrigin(payload?.cloudOrigin) !== expectedOrigin) {
+      throw new Error("External host lease cloud origin does not match Desktop API origin.");
+    }
+
+    const rawLease = payload?.lease;
+    if (
+      !rawLease ||
+      !Number.isSafeInteger(rawLease.port) ||
+      rawLease.port < 1 ||
+      rawLease.port > 65535 ||
+      !/^[0-9a-f]{64}$/i.test(rawLease.readinessSecret) ||
+      typeof rawLease.token !== "string" ||
+      rawLease.token.length === 0 ||
+      !Number.isSafeInteger(rawLease.expiresAt) ||
+      rawLease.expiresAt <= this.nowMs() ||
+      !isStockEngineEnvironmentId(rawLease.engineEnvironmentId)
+    ) {
+      throw new Error("External host returned an invalid or expired engine lease.");
+    }
+
+    const rawBoot = payload.ownerEngineBoot ?? null;
+    let verifiedBoot: { readonly port: number; readonly readinessSecret: string; readonly bootstrapSecret: string } | null = null;
+    if (rawBoot !== null) {
+      if (
+        rawBoot.port !== rawLease.port ||
+        rawBoot.readinessSecret !== rawLease.readinessSecret ||
+        !/^[0-9a-f]{64}$/i.test(rawBoot.bootstrapSecret) ||
+        rawBoot.bootstrapSecret === rawBoot.readinessSecret
+      ) {
+        throw new Error("External host returned invalid local-owner engine boot credentials.");
+      }
+      verifiedBoot = Object.freeze({
+        port: rawBoot.port,
+        readinessSecret: rawBoot.readinessSecret,
+        bootstrapSecret: rawBoot.bootstrapSecret,
+      });
+    }
+
+    const candidateLease = Object.freeze({
+      port: rawLease.port,
+      readinessSecret: rawLease.readinessSecret,
+      token: rawLease.token,
+      expiresAt: rawLease.expiresAt,
+      generation: ++this.stockEngineGeneration,
+      engineEnvironmentId: rawLease.engineEnvironmentId,
+    });
+
+    // Verify the live loopback engine matches the lease's cryptographic readiness secret + environmentId.
+    const response = await requestStockEngine(
+      candidateLease,
+      "/.well-known/t3/environment",
+      "GET",
+      AbortSignal.timeout(Math.min(this.startupTimeoutMs, 5_000)),
+      async () => {
+        if (!this.isPidAlive(attach.record.pid)) {
+          throw new Error("External host daemon exited during engine verification.");
+        }
+      },
+    );
+    const environment = await readBoundedResponseText(response, 32 * 1024)
+      .then((body) => stockRecord(JSON.parse(body)))
+      .catch(() => null);
+    if (
+      response.status !== 200 ||
+      environment?.orchestrationProtocolVersion !== 2 ||
+      environment.environmentId !== candidateLease.engineEnvironmentId
+    ) {
+      throw new Error("External host engine identity verification failed.");
+    }
+
+    const wakeStateDir =
+      typeof payload.wakeStateDir === "string" && isAbsolute(payload.wakeStateDir)
+        ? payload.wakeStateDir
+        : attach.record.wakeStateDir;
+    return { lease: candidateLease, ownerEngineBoot: verifiedBoot, wakeStateDir };
+  }
+
+  private async refreshExternalOwnerLeaseUnlocked(): Promise<void> {
+    if (this.mode !== "external" || !this.externalAttachStateDir || !this.verifiedExternalSocketPath) {
+      return;
+    }
+    const attach = this.verifyExternalAttachRecord(this.externalAttachStateDir);
+    if (!attach || resolve(attach.verifiedSocketPath) !== resolve(this.verifiedExternalSocketPath)) {
+      this.clearExternalAttachState();
+      this.verifiedExternalSocketPath = null;
+      this.brokerReady = false;
+      this.state = "error";
+      this.errorCode = "external_owner_attach_lost";
+      this.errorMessage = "External host daemon is no longer reachable.";
+      this.emitStatus();
+      return;
+    }
+    try {
+      const verified = await this.fetchAndVerifyExternalLease(attach);
+      this.externalOwnerRecord = attach.record;
+      this.ownerAuthToken = attach.record.ownerAuthToken;
+      this.stockEngineLease = verified.lease;
+      this.ownerEngineBoot = verified.ownerEngineBoot;
+      this.wakeStateDir = verified.wakeStateDir;
+      this.deviceId = attach.record.deviceId;
+      this.deviceGeneration = attach.record.deviceGeneration;
+      this.ownerUserId = attach.record.ownerUserId;
+      this.engineReady = true;
+      this.brokerReady = true;
+      this.externalOwnerAttached = true;
+    } catch {
+      this.clearExternalAttachState();
+      this.verifiedExternalSocketPath = null;
+      this.brokerReady = false;
+      this.state = "error";
+      this.errorCode = "external_owner_attach_lost";
+      this.errorMessage = "Could not refresh engine lease from external host daemon.";
+      this.emitStatus();
+    }
+  }
+
   private async startUnlocked(isCurrent?: () => boolean): Promise<DesktopLocalHostStatus> {
     // The queued start begins here. A context that went away while this start waited behind
     // another operation changes nothing: no state, no status event, no process. A host that is
@@ -1211,27 +1596,76 @@ export class EmbeddedHostSupervisor {
     this.engineReady = false;
     this.brokerReady = false;
     this.relayReady = false;
+    this.clearExternalAttachState();
 
     const resolvedMode = resolveDesktopHostMode({
       env: this.options.env,
       platform: this.options.platform,
+      stateDir: this.stateDir,
+      expectedApiUrl: this.options.apiUrl,
       existsFn: this.options.existsFn,
       readInstalledBrokerUidFn: this.options.readInstalledBrokerUidFn,
       resolveSecureSocketFn: this.options.resolveSecureSocketFn,
+      isPidAliveFn: this.isPidAlive,
+      readBootIdFn: this.readBootId,
+      readProcessIdentityFn: this.readProcessIdentity,
     });
     this.mode = resolvedMode.mode;
     this.verifiedExternalSocketPath = resolvedMode.verifiedSocketPath;
 
-    // Fail closed if explicit external socket or detected hardened install failed verification.
+    // Fail closed if explicit external socket, installed external daemon, or detected hardened install failed verification.
     if (resolvedMode.mode !== "embedded") {
       if (resolvedMode.errorCode) {
         this.state = "error";
         this.errorCode = resolvedMode.errorCode;
         this.errorMessage = resolvedMode.errorMessage;
-      } else {
-        this.state = "running";
-        this.brokerReady = true;
+        return this.emitStatus();
       }
+      if (resolvedMode.mode === "external" && resolvedMode.verifiedSocketPath) {
+        const candidateStateDir = resolvedMode.externalStateDir ?? dirname(resolvedMode.verifiedSocketPath);
+        const shouldAttach =
+          resolvedMode.externalAttach !== null && resolvedMode.externalAttach !== undefined
+            ? true
+            : Boolean(candidateStateDir && hasOwnerAttachFile(candidateStateDir));
+        if (shouldAttach && candidateStateDir) {
+          try {
+            const attach = resolvedMode.externalAttach ?? this.verifyExternalAttachRecord(candidateStateDir);
+            if (!attach || resolve(attach.verifiedSocketPath) !== resolve(resolvedMode.verifiedSocketPath)) {
+              throw new Error("External host owner attach descriptor failed verification.");
+            }
+            const verified = await this.fetchAndVerifyExternalLease(attach);
+            assertStartCurrent();
+            this.externalOwnerAttached = true;
+            this.externalOwnerRecord = attach.record;
+            this.externalAttachStateDir = attach.stateDir;
+            this.ownerAuthToken = attach.record.ownerAuthToken;
+            this.stockEngineLease = verified.lease;
+            this.ownerEngineBoot = verified.ownerEngineBoot;
+            this.deviceId = attach.record.deviceId;
+            this.deviceGeneration = attach.record.deviceGeneration;
+            this.ownerUserId = attach.record.ownerUserId;
+            this.wakeStateDir = verified.wakeStateDir;
+            this.engineReady = true;
+            this.brokerReady = true;
+            this.relayReady = true;
+            this.state = "running";
+            return this.emitStatus();
+          } catch (err) {
+            this.clearExternalAttachState();
+            this.verifiedExternalSocketPath = null;
+            if (err instanceof StartFencedError) {
+              this.state = "stopped";
+              return Object.freeze({ ...this.emitStatus(), startFenced: true as const });
+            }
+            this.state = "error";
+            this.errorCode = "external_owner_attach_failed";
+            this.errorMessage = err instanceof Error ? err.message : "Failed to attach to external host daemon.";
+            return this.emitStatus();
+          }
+        }
+      }
+      this.state = "running";
+      this.brokerReady = true;
       return this.emitStatus();
     }
 
@@ -1362,6 +1796,7 @@ export class EmbeddedHostSupervisor {
 
       const workspaceDir = assertClean0700Dir(join(canonicalStateDir, "Workspace"));
       const policy = readRequiredHostPolicyFile(hostPaths);
+      const providerUpdatePolicy = resolveEffectiveProviderUpdateChecks(policy, "embedded");
       const providerMcpIssuance = this.providerMcpIssuer ? await this.providerMcpIssuer() : undefined;
       // Last look before the first process of this run exists.
       assertStartCurrent();
@@ -1376,6 +1811,8 @@ export class EmbeddedHostSupervisor {
         port,
         readinessSecret,
         bootstrapSecret,
+        enableProviderUpdateChecks: providerUpdatePolicy.enableProviderUpdateChecks,
+        lockProviderUpdateChecks: providerUpdatePolicy.locked,
         ...(providerMcpIssuance ? { providerMcpIssuance } : {}),
         nowMs: this.nowMs(),
         parentEnv: this.options.env ?? process.env,
@@ -1636,6 +2073,18 @@ export class EmbeddedHostSupervisor {
   private async stopUnlocked(): Promise<void> {
     this.stopping = true;
     this.state = "stopping";
+    if (this.mode !== "embedded") {
+      // Detach cleanly without ever signalling or stopping an external/hardened host daemon
+      // so active agent turns survive Desktop quit and app updates.
+      const transports = [...this.activeOwnerTransports];
+      this.activeOwnerTransports.clear();
+      await Promise.allSettled(transports.map((transport) => Promise.resolve(transport.close?.())));
+      this.clearExternalAttachState();
+      this.brokerReady = false;
+      this.state = "stopped";
+      this.emitStatus();
+      return;
+    }
     await this.stopChildrenUnlocked();
     this.releaseStateLock();
     this.state = "stopped";

@@ -134,6 +134,27 @@ export const ALLOWED_DIAGNOSTIC_COMMAND_KINDS: ReadonlySet<string> = new Set([
   "invitation_decline",
 ]);
 
+/**
+ * Closed allowlist of scoped engine request names that may appear in diagnostic actions as `stock:<name>`.
+ * Any other refused request is recorded as `stock:other`.
+ */
+export const ALLOWED_DIAGNOSTIC_STOCK_METHODS: ReadonlySet<string> = new Set([
+  "scheduledtasks.subscribe",
+  "scheduledtasks.upsert",
+  "scheduledtasks.setenabled",
+  "scheduledtasks.delete",
+  "scheduledtasks.runnow",
+  "orchestration.dispatchcommand",
+  "subscribeserverconfig",
+  "server.getconfig",
+  "server.getsettings",
+  "server.refreshproviders",
+  "server.updatesettings",
+  "server.upsertkeybinding",
+  "server.removekeybinding",
+  "other",
+]);
+
 /** Closed allowlist of known main-process and renderer diagnostic actions. */
 const ALLOWED_DIAGNOSTIC_ACTIONS: ReadonlySet<string> = new Set([
   // Renderer actions
@@ -237,6 +258,7 @@ const ALLOWED_DIAGNOSTIC_ACTIONS: ReadonlySet<string> = new Set([
   ...Array.from(ALLOWED_DIAGNOSTIC_READ_RESOURCES, (r) => `transport:read:${r}`),
   ...Array.from(ALLOWED_DIAGNOSTIC_COMMAND_KINDS, (k) => `command:${k}`),
   ...Array.from(ALLOWED_DIAGNOSTIC_COMMAND_KINDS, (k) => `transport:command:${k}`),
+  ...Array.from(ALLOWED_DIAGNOSTIC_STOCK_METHODS, (m) => `stock:${m}`),
 ]);
 
 /**
@@ -290,6 +312,12 @@ const TRUSTED_CODE_SUMMARIES: Readonly<Record<string, string>> = Object.freeze({
   rate_limited: "Request was rate limited.",
   rejected: "Server rejected the command.",
   malformed_response: "Server returned an unexpected response.",
+  stock_unauthorized: "A live authority check refused the scoped engine request.",
+  stock_unavailable: "The scoped engine request is not available in this session.",
+  stock_invalid_input: "The scoped engine request input was refused.",
+  stock_write_failed: "The scoped engine write did not complete.",
+  stock_engine_error: "The engine reported a failure for the scoped request.",
+  stock_filtered_output: "The scope filter withheld the engine result.",
   ipc_error: "Desktop IPC operation failed.",
   unknown_error: "Operation failed with an unrecognized error code.",
 });

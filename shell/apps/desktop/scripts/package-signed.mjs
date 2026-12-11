@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { buildElectronBuilderConfig } from "../electron-builder.config.mjs";
 import { buildDesktopMain } from "./build.mjs";
 import { buildDesktopRenderer, stageDesktopRenderer } from "./web-renderer.mjs";
+import { stageBundledCliArtifact } from "./stage-cli.mjs";
 import { stageBundledEngineArtifact } from "./stage-engine.mjs";
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -199,10 +200,22 @@ export async function assembleSignedMacDesktopPackage(options = {}) {
       });
     }
 
+    const cliDir =
+      options.cliDir ?? (typeof env.CS_DESKTOP_CLI_DIR === "string" ? env.CS_DESKTOP_CLI_DIR.trim() : "");
+    let stagedCliDir = null;
+    if (cliDir) {
+      stagedCliDir = join(options.outDir ?? join(desktopRoot, validated.config.directories.output), "staged-cli");
+      await stageBundledCliArtifact({
+        cliDir: resolve(cliDir),
+        targetDir: stagedCliDir,
+      });
+    }
+
     const effectiveSigningEnv = {
       ...signingEnv,
       ...(requirePublicConfig ? { CS_DESKTOP_REQUIRE_PUBLIC_CONFIG: "1" } : {}),
       ...(stagedEngineDir ? { CS_DESKTOP_STAGED_ENGINE_DIR: stagedEngineDir } : {}),
+      ...(stagedCliDir ? { CS_DESKTOP_STAGED_CLI_DIR: stagedCliDir } : {}),
     };
 
     const ebBin = options.electronBuilderBin ?? env.ELECTRON_BUILDER_BIN ?? "electron-builder";

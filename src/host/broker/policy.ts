@@ -111,6 +111,12 @@ export interface HostPolicy {
   readonly allow_remote_provider_manage: boolean;
   readonly allow_remote_terminal: boolean;
   /**
+   * Explicit host-wide local opt-in permitting owner-signed `host.update` commands to run
+   * verified `cswarm update` and restart a managed host service. Defaults fail-closed (false)
+   * and is unconditionally refused on hardened and embedded hosts.
+   */
+  readonly allow_host_update?: boolean;
+  /**
    * Explicit host-wide local opt-in permitting cryptographically attested same-owner inbox
    * wakes across eligible non-mandatory-owner-only seats. Defaults fail-closed (false).
    */
@@ -129,6 +135,12 @@ export interface HostPolicy {
    * through the local owner socket or the local CLI.
    */
   readonly pairing_mode?: HostPairingMode;
+  /**
+   * Whether the local engine checks for provider CLI updates and refreshes the
+   * CommonSwarm-hosted model manifest. Omitted means the host profile decides
+   * (see `resolveEffectiveProviderUpdateChecks`). On hardened hosts this stays locked false.
+   */
+  readonly enable_provider_update_checks?: boolean;
 }
 
 export const HOST_PAIRING_MODES = ["account_auto", "manual_sas"] as const;
@@ -156,6 +168,41 @@ export function resolveEffectivePairingMode(
 ): HostPairingMode {
   if (isHostPairingMode(policy.pairing_mode)) return policy.pairing_mode;
   return profile === "standard" || profile === "embedded" ? "account_auto" : "manual_sas";
+}
+
+export interface EffectiveProviderUpdateChecksPolicy {
+  readonly enableProviderUpdateChecks: boolean;
+  readonly locked: boolean;
+}
+
+/**
+ * Effective engine `enableProviderUpdateChecks` setting and runtime lock state.
+ * - `hardened`: always `false` and locked immutable regardless of `policy.json`.
+ * - `embedded` (Desktop): defaults to `true`; explicit `enable_provider_update_checks: false`
+ *   disables and locks it off.
+ * - `standard` (non-hardened headless): defaults to `false` and locked; explicit
+ *   `enable_provider_update_checks: true` opts in.
+ * - Unknown or omitted profile: fails closed to `false` and locked.
+ */
+export function resolveEffectiveProviderUpdateChecks(
+  policy: Pick<HostPolicy, "enable_provider_update_checks"> | null | undefined,
+  profile: unknown,
+): EffectiveProviderUpdateChecksPolicy {
+  if (profile === "hardened") {
+    return { enableProviderUpdateChecks: false, locked: true };
+  }
+  if (profile === "embedded") {
+    const enabled =
+      typeof policy?.enable_provider_update_checks === "boolean"
+        ? policy.enable_provider_update_checks
+        : true;
+    return { enableProviderUpdateChecks: enabled, locked: !enabled };
+  }
+  if (profile === "standard") {
+    const enabled = policy?.enable_provider_update_checks === true;
+    return { enableProviderUpdateChecks: enabled, locked: !enabled };
+  }
+  return { enableProviderUpdateChecks: false, locked: true };
 }
 
 export type LocalBindingWakeThreadMode = "inbox" | "new_thread";
@@ -691,6 +738,9 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     };
   }
 
+  if (obj.allow_host_update !== undefined && typeof obj.allow_host_update !== "boolean") {
+    throw new BrokerPolicyError("invalid_policy", "allow_host_update must be a boolean.", 400);
+  }
   if (obj.allow_same_owner_wake !== undefined && typeof obj.allow_same_owner_wake !== "boolean") {
     throw new BrokerPolicyError("invalid_policy", "allow_same_owner_wake must be a boolean.", 400);
   }
@@ -700,6 +750,12 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
   // An unreadable pairing mode never falls back to the profile default: the file is refused.
   if (obj.pairing_mode !== undefined && !isHostPairingMode(obj.pairing_mode)) {
     throw new BrokerPolicyError("invalid_policy", 'pairing_mode must be "account_auto" or "manual_sas".', 400);
+  }
+  if (
+    obj.enable_provider_update_checks !== undefined &&
+    typeof obj.enable_provider_update_checks !== "boolean"
+  ) {
+    throw new BrokerPolicyError("invalid_policy", "enable_provider_update_checks must be a boolean.", 400);
   }
 
   return {
@@ -712,6 +768,7 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     allow_remote_provider_manage: obj.allow_remote_provider_manage === true,
     // Interactive PTY terminal remains unconditionally disabled in Phase 0-3.
     allow_remote_terminal: false,
+    ...(obj.allow_host_update === true ? { allow_host_update: true } : {}),
     ...(obj.allow_same_owner_wake === true ? { allow_same_owner_wake: true } : {}),
     allow_delegated_lead_orchestration: obj.allow_delegated_lead_orchestration === true,
     ...(obj.pq_protocol_floor !== undefined ? { pq_protocol_floor: obj.pq_protocol_floor } : {}),
@@ -719,6 +776,9 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     max_dm_image_bytes: maxDmImageBytes,
     seat_policies: seatPolicies,
     ...(obj.pairing_mode !== undefined ? { pairing_mode: obj.pairing_mode } : {}),
+    ...(obj.enable_provider_update_checks !== undefined
+      ? { enable_provider_update_checks: obj.enable_provider_update_checks }
+      : {}),
   };
 }
 

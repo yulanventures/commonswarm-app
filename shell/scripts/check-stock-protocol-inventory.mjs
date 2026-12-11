@@ -12,7 +12,23 @@ const inventoryPrefix = "export default ";
 const inventorySuffix = ";\n";
 const mirrorContracts = "packages/upstream-orchestration/upstream/contracts";
 const kinds = ["http", "rpc", "event", "subscription"];
-const dispositions = new Set(["denied", "unavailable", "scoped_read", "scoped_write", "scoped_stream", "host_only"]);
+// `local_owner_write` and `local_owner_stream` are served only by the Desktop owner session for the
+// local owner. Every other reader compares for an exact `scoped_*` value, so they stay denied there.
+const dispositions = new Set([
+  "denied", "unavailable", "scoped_read", "scoped_write", "scoped_stream", "host_only",
+  "local_owner_write", "local_owner_stream",
+]);
+const localOwnerOnly = new Map([
+  ["local_owner_write", new Set([
+    "provider.auth.cancel", "provider.auth.complete", "provider.auth.logout", "provider.auth.removeMethod",
+    "provider.auth.respond", "provider.auth.start", "provider.install.cancel", "provider.install.remove",
+    "provider.install.start", "server.updateProvider",
+  ])],
+  ["local_owner_stream", new Set(["provider.auth.subscribe", "provider.install.subscribe"])],
+]);
+const neverAdmitted = [
+  "server.updateServer", "server.updateServerWithProgress", "server.getNpmRelease", "server.commitDesktopUpdate",
+];
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sort = (keys) => [...keys].sort();
 const sourceFiles = (root) => readdirSync(root, { recursive: true, withFileTypes: true })
@@ -119,6 +135,15 @@ export function assertClassified(surface, classifications) {
     for (const entry of sort(surface[kind])) {
       if (!Object.hasOwn(classifications[kind], entry)) problems.push(`unclassified ${kind}: ${entry}`);
       else if (!dispositions.has(classifications[kind][entry])) problems.push(`invalid disposition for ${kind}: ${entry}`);
+    }
+    for (const [entry, disposition] of Object.entries(classifications[kind])) {
+      const allowed = localOwnerOnly.get(disposition);
+      if (allowed && ((kind !== "rpc" && kind !== "subscription") || !allowed.has(entry))) {
+        problems.push(`local owner disposition is not reviewed for ${kind}: ${entry}`);
+      }
+      if (neverAdmitted.includes(entry) && disposition !== "unavailable") {
+        problems.push(`host update surface must stay unavailable for ${kind}: ${entry}`);
+      }
     }
     for (const entry of Object.keys(classifications[kind])) {
       if (!surface[kind].has(entry)) problems.push(`stale ${kind}: ${entry}`);

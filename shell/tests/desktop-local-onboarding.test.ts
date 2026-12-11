@@ -1745,7 +1745,7 @@ test("paired desktop can close and reopen a project after a cold engine and brok
     engine_version: null, enrolled_at: now, updated_at: now });
   writePrivateBrokerJsonSync(paths.policyPath, { ...createDefaultHostPolicy(), allowed_workspace_roots: [projects, permittedParent] });
   const supervisor = new EmbeddedHostSupervisor({ stateDir, appVersion: "0.3.6", apiUrl: `http://127.0.0.1:${address.port}`,
-    engineDir: process.env.CS_TEST_ENGINE_DIR, expectedEngineCommit: "2a3ba0c7b76c95857715f72f166f24ba1d4ea13b",
+    engineDir: process.env.CS_TEST_ENGINE_DIR, expectedEngineCommit: "bf1adc825c4bb49a94a6bd0abcabc8e58073b8d5",
     workerEntryPath: join(import.meta.dirname, "../../dist/host/cli/embedded-worker.js"),
     runAsNode: false, nodeExecPath: process.execPath, userHome: root, env: { PATH: process.env.PATH } });
   const frame = { url: DESKTOP_APP_ORIGIN + "/" };
@@ -1926,7 +1926,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
           state: "running" as const,
           engineBundled: true,
           bundledEngineSha256: "a".repeat(64),
-          appVersion: "0.3.26",
+          appVersion: "0.3.27",
           deviceId: hostId.deviceId,
           deviceGeneration: 1,
           ownerUserId: USER_ID,
@@ -2048,6 +2048,12 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
             ok: true,
             binding: { binding_id: input.command.binding_id, binding_epoch: 1 },
           };
+        }
+        if (input.command.kind === "create_and_bind_agent_thread") {
+          const err = new Error("unknown command kind") as Error & { status?: number; code?: string };
+          err.status = 400;
+          err.code = "invalid_request";
+          throw err;
         }
         throw new Error(`Unexpected cloud command: ${String(input.command.kind)}`);
       },

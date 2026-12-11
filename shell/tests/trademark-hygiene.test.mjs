@@ -274,3 +274,56 @@ test("built output may carry the attribution text and no other upstream name, an
   assert.ok(cssRules.includes("assets/nested.css: CSS url() with no matching built file"));
   assert.ok(!cssRules.some((r) => r.startsWith("assets/ok.css")));
 });
+
+test("built output hygiene catches bare t3 CLI strings without false positives on internal identifiers", (t) => {
+  const allowed = attributionStrings(SHELL_ROOT);
+  const badCases = [
+    { name: "npx t3 browser setup", snippet: 'const cmd="sudo npx t3 browser setup";', expectRule: "npx t3 CLI command" },
+    { name: "npx t3 triage", snippet: 'const cmd="npx t3 triage";', expectRule: "npx t3 CLI command" },
+    { name: "t3@ release spec", snippet: 'const msg="Reconnected on t3@1.2.3.";', expectRule: "t3@ package reference" },
+    { name: "Could not install t3", snippet: 'const a="Could not install t3";', expectRule: "bare t3 CLI copy" },
+    { name: "Could not remove t3", snippet: 'const a="Could not remove t3";', expectRule: "bare t3 CLI copy" },
+    { name: "Could not add t3 to PATH", snippet: 'const a="Could not add t3 to PATH";', expectRule: "bare t3 CLI copy" },
+    { name: "Another t3 at path", snippet: 'const a=`Another t3 at ${p} runs first.`;', expectRule: "bare t3 CLI copy" },
+    { name: "backticked t3 in double quotes", snippet: 'const a="Run CommonSwarm CLI as `t3` from any terminal.";', expectRule: "backticked t3 CLI copy" },
+    { name: "escaped backticked t3 in template", snippet: 'const a=`Add folder to PATH to run \\`t3\\`.`;', expectRule: "backticked t3 CLI copy" },
+    { name: "t3 command label", snippet: 'const a="t3 command";', expectRule: "bare t3 CLI copy" },
+    { name: "t3 update instruction", snippet: 'const a=`t3 update --channel stable`;', expectRule: "bare t3 CLI copy" },
+  ];
+
+  for (const tc of badCases) {
+    const dir = mkdtempSync(join(tmpdir(), "commonswarm-hygiene-cli-bad-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, "assets"));
+    writeFileSync(join(dir, "assets/chunk.js"), tc.snippet);
+    const res = checkBuiltOutputHygiene(dir, allowed);
+    assert.equal(res.ok, false, `${tc.name} must fail built-output hygiene`);
+    assert.ok(
+      res.violations.some((v) => v.rule === tc.expectRule),
+      `${tc.name} expected rule ${tc.expectRule}, got ${JSON.stringify(res.violations)}`,
+    );
+  }
+
+  // Legitimate identifiers, routes, CSS highlight names, and attribution strings must NOT false-positive.
+  const okDir = mkdtempSync(join(tmpdir(), "commonswarm-hygiene-cli-ok-"));
+  t.after(() => rmSync(okDir, { recursive: true, force: true }));
+  mkdirSync(join(okDir, "assets"));
+  writeFileSync(
+    join(okDir, "assets/clean.js"),
+    [
+      'const server="t3-code-direct";',
+      'const route="/.well-known/t3/bootstrap";',
+      'const obj={primarySource:"t3"};',
+      'const alt={primarySource:`t3`};',
+      'const fn=(x)=>{switch(x){case `t3`:return "t3";default:return "cswarm";}};',
+      'const cssName="t3-thread-find";',
+      `const attr=${JSON.stringify(allowed[0])};`,
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(okDir, "assets/clean.css"),
+    "::highlight(t3-thread-find),::highlight(t3-thread-find-active){color:inherit}",
+  );
+  const okRes = checkBuiltOutputHygiene(okDir, allowed);
+  assert.deepEqual(okRes.violations, [], `Expected zero false positives, got ${JSON.stringify(okRes.violations)}`);
+});

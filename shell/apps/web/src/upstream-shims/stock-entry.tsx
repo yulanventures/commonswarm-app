@@ -1,31 +1,51 @@
-import "@fontsource-variable/inter";
 import { installStockThemeSync } from "../dark.ts";
-import "../styles/index.css";
-import { StrictMode } from "react";
-import { BrowserUpdateNotice } from "../shell/BrowserUpdateNotice.tsx";
+import "../styles/boot.css";
 import { installMacOSInset } from "../shell/macos-inset.ts";
-import { createRoot } from "react-dom/client";
-import { prepareCompanyLocation } from "#company";
-import { startAppServices } from "~/appInit";
-import { AppRoot } from "~/AppRoot";
-import { whenLocaleReady } from "~/i18n/runtime";
+import { prepareCompanyLocation } from "../company/callback.ts";
 import { showBootError } from "~/lib/bootError";
 
-async function mount() {
+function renderBootFrame(element: HTMLElement): void {
+  const frame = document.createElement("div");
+  frame.className = "cs-boot-frame";
+  frame.dataset.bootStage = "shell";
+  frame.setAttribute("aria-busy", "true");
+  const sidebar = document.createElement("div");
+  sidebar.className = "cs-boot-sidebar";
+  const main = document.createElement("div");
+  main.className = "cs-boot-main";
+  frame.append(sidebar, main);
+  element.replaceChildren(frame);
+}
+
+function mount() {
   const element = document.getElementById("root");
   if (!element || window.self !== window.top) return;
   installStockThemeSync();
   installMacOSInset();
   prepareCompanyLocation();
-  const router = startAppServices();
-  await router.load();
-  await whenLocaleReady();
-  createRoot(element).render(
-    <StrictMode>
-      <AppRoot router={router} />
-      {window.location.protocol !== "app:" && !window.desktopBridge && <BrowserUpdateNotice />}
-    </StrictMode>,
-  );
+  renderBootFrame(element);
+
+  // Let the browser paint the minimal Stage 1 boot shell before appending
+  // Stage 2 modulepreload links and full CSS/JS runtime chunks.
+  const startStage2 = () => {
+    void import("#company")
+      .then((m) => m.warmupCompanyBootstrap())
+      .catch(() => {});
+    void import("./stock-app-runtime.tsx")
+      .then((m) => m.mountStockAppRuntime(element))
+      .catch((error) => {
+        showBootError(error);
+      });
+  };
+  if (typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(() => window.setTimeout(startStage2, 0));
+  } else {
+    window.setTimeout(startStage2, 0);
+  }
 }
 
-void mount().catch(showBootError);
+try {
+  mount();
+} catch (error) {
+  showBootError(error);
+}

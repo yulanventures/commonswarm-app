@@ -23,6 +23,7 @@ export interface BrokerOwnerStatusResult {
   readonly device_id: string;
   readonly device_generation: number;
   readonly owner_user_id?: string;
+  readonly cloud_origin?: string;
   readonly identity_pubkey_ed25519?: string;
   readonly identity_fingerprint_sha256?: string;
   readonly identity_sas: string;

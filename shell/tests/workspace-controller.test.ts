@@ -96,7 +96,7 @@ class FakeWorkspaceTransport implements EnvironmentTransportPort {
   onSignalHandler: ((ev: WorkspaceSignalEvent) => void) | null = null;
   onAuthExpiredHandler: ((reason: string) => void) | null = null;
   readResponder: (req: TransportReadRequest, pinned: PinnedAccountContext) => Promise<Record<string, unknown>> = async () => ({});
-  commandResponder: (req: TransportCommandRequest, pinned: PinnedAccountContext) => Promise<Record<string, unknown>> = async () => ({ status: "ok" });
+  commandResponder: (req: TransportCommandRequest, pinned: PinnedAccountContext) => Promise<Record<string, unknown>> = async () => ({ status: "accepted", ok: true, event_ids: [] });
 
   getCapabilities(): EnvironmentCapabilities {
     return {
@@ -387,7 +387,7 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     if (cmd.kind === "household_todo_answer") {
       return { status: "committed", value: { todo_id: String(cmd.todo_id), version: Number(cmd.base_version) + 1, kind: "task", title: "Answered", state: "open", offer: null } };
     }
-    return { status: "ok" };
+    return { status: "accepted", ok: true, event_ids: [] };
   };
 
   const connection = new ShellConnectionManager({ transport });

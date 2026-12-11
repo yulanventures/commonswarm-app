@@ -35,7 +35,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { isProviderMandatoryOwnerOnly } from "../broker/policy.js";
+import { type HostProfile, isProviderMandatoryOwnerOnly } from "../broker/policy.js";
 import {
   assertLoopbackEngineEndpoint,
   type EngineTransport,
@@ -85,6 +85,10 @@ export interface AttachCommonswarmMcpOptions {
   /** Required to overwrite an existing `mcpServers[serverName]` entry on the same project with different seat credentials. */
   readonly forceReplace?: boolean;
   readonly verifyToolsList?: boolean;
+  /** Optional host profile for offline `settings.json` writes (`hardened` forces `enableProviderUpdateChecks: false`). */
+  readonly hostProfile?: HostProfile;
+  /** Optional explicit override for `enableProviderUpdateChecks` in offline `settings.json` writes. */
+  readonly enableProviderUpdateChecks?: boolean;
 }
 
 export interface AttachCommonswarmMcpResult {
@@ -218,8 +222,20 @@ function readAndPatchLocalSettingsFile(params: {
   readonly forceReplace: boolean;
   readonly stdioCommand: string | null;
   readonly stdioArgs: readonly string[];
+  readonly hostProfile?: HostProfile;
+  readonly enableProviderUpdateChecks?: boolean;
 }): void {
-  const { settingsFile, projectId, serverName, detach, forceReplace, stdioCommand, stdioArgs } = params;
+  const {
+    settingsFile,
+    projectId,
+    serverName,
+    detach,
+    forceReplace,
+    stdioCommand,
+    stdioArgs,
+    hostProfile,
+    enableProviderUpdateChecks,
+  } = params;
   if (!isAbsolute(settingsFile) || /[\x00-\x1f\x7f]/.test(settingsFile)) {
     throw new HostMcpAttachError("invalid_settings_file", "--settings-file must be a clean absolute path.");
   }
@@ -312,9 +328,11 @@ function readAndPatchLocalSettingsFile(params: {
       },
     };
   }
+  const nextEnableProviderUpdateChecks =
+    (hostProfile === "embedded" || hostProfile === "standard") && enableProviderUpdateChecks === true;
   const nextSettings: Record<string, unknown> = {
     ...existingSettings,
-    enableProviderUpdateChecks: false,
+    enableProviderUpdateChecks: nextEnableProviderUpdateChecks,
     projectSettingsOverrides: {
       ...allProjectOverrides,
       [projectId]: {
@@ -446,6 +464,10 @@ export async function attachCommonswarmMcpToEngine(
       forceReplace,
       stdioCommand,
       stdioArgs,
+      ...(options.hostProfile ? { hostProfile: options.hostProfile } : {}),
+      ...(typeof options.enableProviderUpdateChecks === "boolean"
+        ? { enableProviderUpdateChecks: options.enableProviderUpdateChecks }
+        : {}),
     });
     return {
       ok: true,

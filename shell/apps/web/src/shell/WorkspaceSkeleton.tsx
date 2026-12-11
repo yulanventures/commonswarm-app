@@ -252,10 +252,10 @@ export function WorkspaceSkeletonFrame({
                 </div>
               </section>
 
-              {/* Agents and People skeleton section */}
+              {/* Agents skeleton section */}
               <section data-slot="nav-section" className="flex flex-col px-2 pt-3">
                 <header className="flex h-row-sm items-center justify-between pr-0.5 pl-2">
-                  <h2 className="font-medium text-ink-muted text-xs tracking-label">Agents and People</h2>
+                  <h2 className="font-medium text-ink-muted text-xs tracking-label">Agents</h2>
                 </header>
                 <div data-slot="nav-agents-skeleton" className="flex flex-col gap-1.5 px-2 pt-1">
                   {AGENT_SKELETON_ROWS.map((row, index) => (

@@ -289,6 +289,7 @@ export interface EngineTransport {
     method: string,
     params: Record<string, unknown>,
     handlers: EngineSubscriptionHandlers,
+    beforeDispatch?: () => void,
   ): Promise<EngineUnsubscribeHandle>;
   close?(): Promise<void> | void;
 }
@@ -786,8 +787,13 @@ export class LoopbackWsEffectRpcTransport implements EngineTransport {
     method: string,
     params: Record<string, unknown>,
     handlers: EngineSubscriptionHandlers,
+    beforeDispatch?: () => void,
   ): Promise<EngineUnsubscribeHandle> {
     const ws = await this.ensureConnected();
+    if (this.closed) {
+      throw new EngineAdapterError("engine_transport_closed", "Engine WebSocket transport is closed.", 502, "definite_rejected");
+    }
+    beforeDispatch?.();
     const id = String(++this.nextRequestId);
     const stream: ActiveRpcStream = {
       id,
@@ -1241,32 +1247,41 @@ export class EngineAdapter {
    * Translate CommonSwarm turn commands to exact pinned `31d0c2fb` discriminated
    * `OrchestrationV2Command` payloads via `orchestration.dispatchCommand`.
    */
-  async dispatchTurn(params: {
-    readonly engineThreadId: string;
-    readonly commandId: string;
-    readonly kind: "turn.start" | "turn.steer" | "turn.interrupt" | "turn.queue.cancel";
-    readonly text?: string;
-    readonly messageId?: string;
-    readonly attachments?: readonly ChatAttachmentRef[];
-    readonly runtimeMode: RuntimeMode;
-    readonly allowAcceptAlways: boolean;
-    readonly provenance: "owner" | "teammate";
-    readonly approvalRecipientUserId: string;
-    readonly senderPrincipalId?: string;
-    readonly queueId?: string;
-    readonly targetRunId?: string;
-    readonly reason?: string;
-    readonly freshContext?: boolean;
-  }): Promise<Record<string, unknown>> {
+  async dispatchTurn(
+    params: {
+      readonly engineThreadId: string;
+      readonly commandId: string;
+      readonly kind: "turn.start" | "turn.steer" | "turn.interrupt" | "turn.queue.cancel";
+      readonly text?: string;
+      readonly messageId?: string;
+      readonly attachments?: readonly ChatAttachmentRef[];
+      readonly runtimeMode: RuntimeMode;
+      readonly allowAcceptAlways: boolean;
+      readonly provenance: "owner" | "teammate";
+      readonly approvalRecipientUserId: string;
+      readonly senderPrincipalId?: string;
+      readonly queueId?: string;
+      readonly targetRunId?: string;
+      readonly reason?: string;
+      readonly freshContext?: boolean;
+    },
+    beforeDispatch?: () => void,
+    afterRuntimeModeSet?: () => Promise<void> | void,
+  ): Promise<Record<string, unknown>> {
     if (params.kind === "turn.start" || params.kind === "turn.steer") {
       // Synchronize thread runtimeMode ceiling before dispatching the turn so the engine never
       // executes above Host Broker's clamped runtimeMode.
-      await this.invokeRpc("orchestration.dispatchCommand", {
-        type: "thread.runtime-mode.set",
-        commandId: `${params.commandId}:runtime-mode`,
-        threadId: params.engineThreadId,
-        runtimeMode: params.runtimeMode,
-      });
+      await this.invokeRpc(
+        "orchestration.dispatchCommand",
+        {
+          type: "thread.runtime-mode.set",
+          commandId: `${params.commandId}:runtime-mode`,
+          threadId: params.engineThreadId,
+          runtimeMode: params.runtimeMode,
+        },
+        beforeDispatch,
+      );
+      await afterRuntimeModeSet?.();
 
       const attachments = (params.attachments ?? []).map((att) => ({
         type: att.type,
@@ -1294,37 +1309,53 @@ export class EngineAdapter {
         ...(params.kind === "turn.steer" ? { deliveryIntent: "steer" } : {}),
         ...(params.freshContext ? { freshContext: true } : {}),
       };
-      return this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", messageCommand);
+      return this.invokeRpc<Record<string, unknown>>(
+        "orchestration.dispatchCommand",
+        messageCommand,
+        beforeDispatch,
+      );
     }
 
     if (params.kind === "turn.interrupt") {
       if (params.targetRunId) {
-        return this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", {
-          type: "run.interrupt",
+        return this.invokeRpc<Record<string, unknown>>(
+          "orchestration.dispatchCommand",
+          {
+            type: "run.interrupt",
+            commandId: params.commandId,
+            threadId: params.engineThreadId,
+            runId: params.targetRunId,
+            ...(params.reason ? { reason: params.reason } : {}),
+          },
+          beforeDispatch,
+        );
+      }
+      return this.invokeRpc<Record<string, unknown>>(
+        "orchestration.dispatchCommand",
+        {
+          type: "thread.stop",
           commandId: params.commandId,
           threadId: params.engineThreadId,
-          runId: params.targetRunId,
           ...(params.reason ? { reason: params.reason } : {}),
-        });
-      }
-      return this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", {
-        type: "thread.stop",
-        commandId: params.commandId,
-        threadId: params.engineThreadId,
-        ...(params.reason ? { reason: params.reason } : {}),
-      });
+        },
+        beforeDispatch,
+      );
     }
 
     // turn.queue.cancel -> upstream queued-run.cancel
     if (!params.queueId) {
       throw new EngineAdapterError("missing_queue_id", "turn.queue.cancel requires queueId (runId).", 400);
     }
-    return this.invokeRpc<Record<string, unknown>>("orchestration.dispatchCommand", {
-      type: "queued-run.cancel",
-      commandId: params.commandId,
-      threadId: params.engineThreadId,
-      runId: params.queueId,
-    });
+    return this.invokeRpc<Record<string, unknown>>(
+      "orchestration.dispatchCommand",
+      {
+        type: "queued-run.cancel",
+        commandId: params.commandId,
+        threadId: params.engineThreadId,
+        runId: params.queueId,
+      },
+      beforeDispatch,
+    );
   }
 
   /**
@@ -1846,20 +1877,20 @@ export class EngineAdapter {
     });
   }
 
-  async upsertSchedule(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.upsert", params);
+  async upsertSchedule(params: Record<string, unknown>, beforeDispatch?: () => void): Promise<Record<string, unknown>> {
+    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.upsert", params, beforeDispatch);
   }
 
-  async toggleSchedule(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.setEnabled", params);
+  async toggleSchedule(params: Record<string, unknown>, beforeDispatch?: () => void): Promise<Record<string, unknown>> {
+    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.setEnabled", params, beforeDispatch);
   }
 
-  async deleteSchedule(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.delete", params);
+  async deleteSchedule(params: Record<string, unknown>, beforeDispatch?: () => void): Promise<Record<string, unknown>> {
+    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.delete", params, beforeDispatch);
   }
 
-  async runScheduleNow(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.runNow", params);
+  async runScheduleNow(params: Record<string, unknown>, beforeDispatch?: () => void): Promise<Record<string, unknown>> {
+    return this.invokeRpc<Record<string, unknown>>("scheduledTasks.runNow", params, beforeDispatch);
   }
 
   /**

@@ -1,6 +1,7 @@
 import inventory from "./stock-protocol-inventory.js";
 
 export interface StockBinding {
+  readonly kind?: "thread" | "host";
   readonly ownerId: string;
   readonly workspaceId: string;
   readonly seatId: string;
@@ -18,9 +19,78 @@ export interface StockBinding {
   readonly allowTerminal?: boolean;
   readonly allowAcceptAlways?: boolean;
   readonly canWrite?: boolean;
+  readonly localOwner?: boolean;
   readonly keyId?: string;
   readonly role: "owner" | "admin" | "member" | "viewer";
 }
+
+export function isHostScopedStockBinding(scope: StockBinding): boolean {
+  return scope.kind === "host";
+}
+
+export function isAdmittedHostScopedStockBinding(scope: StockBinding): boolean {
+  return (
+    scope.kind === "host" &&
+    scope.localOwner === true &&
+    scope.role === "owner" &&
+    scope.canWrite === true &&
+    typeof scope.keyId === "string" &&
+    scope.keyId.trim().length > 0 &&
+    typeof scope.ownerId === "string" &&
+    scope.ownerId.trim().length > 0 &&
+    typeof scope.workspaceId === "string" &&
+    scope.workspaceId.trim().length > 0 &&
+    typeof scope.deviceId === "string" &&
+    scope.deviceId.trim().length > 0 &&
+    Number.isSafeInteger(scope.deviceGeneration) &&
+    scope.deviceGeneration >= 1 &&
+    scope.engineId === "local" &&
+    scope.seatId === "" &&
+    scope.projectId === "" &&
+    scope.threadId === "" &&
+    scope.bindingId === "" &&
+    scope.epoch === 0 &&
+    scope.workspaceRoot === undefined &&
+    scope.allowTerminal !== true &&
+    scope.allowAcceptAlways !== true &&
+    Array.isArray(scope.allowedProviders) &&
+    scope.allowedProviders.every((provider) => typeof provider === "string" && provider.length > 0)
+  );
+}
+
+export function isLocalOwnerStockScope(scope: StockBinding): boolean {
+  if (isHostScopedStockBinding(scope)) return isAdmittedHostScopedStockBinding(scope);
+  return scope.localOwner === true && scope.role !== "viewer";
+}
+
+export const STOCK_HOST_EMPTY_SHELL: Readonly<{
+  readonly schemaVersion: 2;
+  readonly snapshotSequence: 0;
+  readonly projects: readonly [];
+  readonly threads: readonly [];
+  readonly archivedThreads: readonly [];
+}> = Object.freeze({
+  schemaVersion: 2,
+  snapshotSequence: 0,
+  projects: Object.freeze([] as const),
+  threads: Object.freeze([] as const),
+  archivedThreads: Object.freeze([] as const),
+});
+
+const HOST_SCOPED_HTTP_ROUTES = new Set<string>([
+  "GET /api/auth/session",
+  "GET /.well-known/t3/environment",
+  "GET /api/orchestration/shell",
+]);
+
+const HOST_SCOPED_RPC_METHODS = new Set<string>([
+  "orchestration.subscribeShell",
+  "subscribeServerConfig",
+  "server.probe",
+  "server.getConfig",
+  "server.getSettings",
+  "server.refreshProviders",
+]);
 
 export const STOCK_UPLOAD_PREFIX = "/api/attachments/upload/";
 export const STOCK_RESOURCE_PREFIX = "/api/assets/scoped/";
@@ -60,13 +130,15 @@ function sameStringList(a: readonly string[] | undefined, b: readonly string[] |
 }
 
 export function sameStockBinding(a: StockBinding, b: StockBinding): boolean {
-  return a.ownerId === b.ownerId && a.workspaceId === b.workspaceId &&
+  return (a.kind ?? "thread") === (b.kind ?? "thread") &&
+    a.ownerId === b.ownerId && a.workspaceId === b.workspaceId &&
     a.seatId === b.seatId && a.projectId === b.projectId && a.threadId === b.threadId &&
     a.engineId === b.engineId && a.deviceId === b.deviceId && a.deviceGeneration === b.deviceGeneration &&
     a.bindingId === b.bindingId && a.epoch === b.epoch && a.role === b.role &&
     a.runtimeCeiling === b.runtimeCeiling && a.provider === b.provider && a.canWrite === b.canWrite &&
     a.workspaceRoot === b.workspaceRoot && a.allowTerminal === b.allowTerminal &&
-    a.allowAcceptAlways === b.allowAcceptAlways && sameStringList(a.allowedProviders, b.allowedProviders) &&
+    a.allowAcceptAlways === b.allowAcceptAlways && Boolean(a.localOwner) === Boolean(b.localOwner) &&
+    sameStringList(a.allowedProviders, b.allowedProviders) &&
     a.keyId === b.keyId;
 }
 
@@ -89,8 +161,10 @@ export function stockHttpRequest(raw: unknown, scope: StockBinding): {
       !Array.isArray(input.segments) || input.segments.length < 2 || input.segments.length > 5) return null;
   if (!validRendererHeaders(input.headers)) return null;
 
+  if (isHostScopedStockBinding(scope) && !isAdmittedHostScopedStockBinding(scope)) return null;
   const isThread = input.segments[0] === "api" && input.segments[1] === "orchestration" &&
     input.segments[2] === "threads";
+  if (isThread && isHostScopedStockBinding(scope)) return null;
   const validSegments = input.segments.every((part, index) => {
     if (typeof part !== "string") return false;
     if (!isThread || index !== 3) return STOCK_ID.test(part) || part === ".well-known";
@@ -103,6 +177,7 @@ export function stockHttpRequest(raw: unknown, scope: StockBinding): {
   const route = "GET " + (isThread ?
     "/api/orchestration/threads/:threadId" + suffix : path);
   if (stockDisposition("http", route) !== "scoped_read") return null;
+  if (isHostScopedStockBinding(scope) && !HOST_SCOPED_HTTP_ROUTES.has(route)) return null;
 
   const query = new URLSearchParams();
   if (input.query !== undefined) {
@@ -134,7 +209,7 @@ function normalizeRoot(value: string): string {
 export function scopedWorkspaceCwd(
   raw: unknown, scope: StockBinding, canonicalizePath?: (path: string) => string | null,
 ): string | null {
-  if (typeof raw !== "string" || !scope.workspaceRoot) return null;
+  if (isHostScopedStockBinding(scope) || typeof raw !== "string" || !scope.workspaceRoot) return null;
   const root = normalizeRoot(scope.workspaceRoot);
   const candidate = normalizeRoot(raw);
   if (!candidate || /[\x00-\x1f\x7f]/.test(candidate)) return null;
@@ -151,6 +226,184 @@ export function scopedWorkspaceCwd(
     }
   }
   return null;
+}
+
+export function scopedWorktreePath(
+  raw: unknown,
+  scope: StockBinding,
+  canonicalizePath?: (path: string) => string | null,
+): string | null {
+  if (isHostScopedStockBinding(scope) || typeof raw !== "string" || !scope.workspaceRoot) return null;
+  const root = normalizeRoot(scope.workspaceRoot);
+  const candidate = normalizeRoot(raw);
+  if (
+    !candidate ||
+    !candidate.startsWith("/") ||
+    /[\x00-\x1f\x7f\\]/.test(candidate) ||
+    candidate.split("/").some((segment) => segment === "..")
+  ) {
+    return null;
+  }
+  if (candidate === root) return scope.workspaceRoot;
+  if (!isLocalOwnerStockScope(scope)) {
+    return scopedWorkspaceCwd(raw, scope, canonicalizePath);
+  }
+  if (canonicalizePath) {
+    try {
+      const realRoot = canonicalizePath(root);
+      if (!realRoot) return null;
+      const normRealRoot = normalizeRoot(realRoot);
+      if (normRealRoot === "/") return null;
+      let probe = candidate;
+      const suffix: string[] = [];
+      let realProbe: string | null = null;
+      for (let depth = 0; depth < 64; depth++) {
+        realProbe = canonicalizePath(probe);
+        if (realProbe !== null) break;
+        const slash = probe.lastIndexOf("/");
+        if (slash <= 0) break;
+        const tail = probe.slice(slash + 1);
+        if (!tail || tail === "." || tail === "..") return null;
+        suffix.unshift(tail);
+        probe = probe.slice(0, slash);
+      }
+      if (!realProbe) return null;
+      const normRealProbe = normalizeRoot(realProbe);
+      if (normRealProbe !== normRealRoot && !normRealProbe.startsWith(normRealRoot + "/")) {
+        return null;
+      }
+      return suffix.length ? `${normRealProbe}/${suffix.join("/")}` : normRealProbe;
+    } catch {
+      return null;
+    }
+  }
+  if (root === "/" || !candidate.startsWith(root + "/")) return null;
+  return candidate;
+}
+
+const PR_LIST_STATES = new Set(["all", "open", "closed", "merged"]);
+const PR_INVOLVEMENTS = new Set(["all", "reviewing", "authored"]);
+const PR_FILTER_OPTION_KINDS = new Set(["labels", "authors", "references"]);
+const PR_LINK_SOURCES = new Set(["manual", "created", "agent", "stack", "stack-dismissed"]);
+const PR_FILTER_DRAFTS = new Set(["only", "hide"]);
+const PR_FILTER_REVIEWS = new Set(["approved", "changes-requested", "review-required", "none"]);
+const PR_FILTER_CHECKS = new Set(["passing", "failing"]);
+const PR_SIGILS = new Set(["#", "!"]);
+
+function safePrHost(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 255 || !/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(trimmed) || trimmed.includes("..")) {
+    return null;
+  }
+  return trimmed;
+}
+
+function safePrRepo(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 255 ||
+    trimmed.includes("..") ||
+    !/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function safeHttpsPrUrl(raw: unknown, expectedHost?: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
+  const hostLower = parsed.hostname.toLowerCase();
+  if (!hostLower || hostLower === "localhost" || hostLower === "127.0.0.1" || hostLower === "[::1]" || hostLower === "::1") {
+    return null;
+  }
+  if (expectedHost && parsed.host.toLowerCase() !== expectedHost.toLowerCase() && hostLower !== expectedHost.toLowerCase()) {
+    return null;
+  }
+  return parsed.toString();
+}
+
+function scopedPullRequestRef(raw: unknown, scope: StockBinding): StockRecord | null {
+  if (!isLocalOwnerStockScope(scope)) return null;
+  const input = stockRecord(raw);
+  if (!input || input.projectId !== scope.projectId) return null;
+  const repository = safePrRepo(input.repository);
+  const number = safeBoundInt(input.number, 1, 2_147_483_647);
+  if (!repository || number === null) return null;
+  const out: StockRecord = { projectId: scope.projectId, repository, number };
+  if (input.host !== undefined) {
+    const host = safePrHost(input.host);
+    if (!host) return null;
+    out.host = host;
+  }
+  if (typeof input.allowStale === "boolean") out.allowStale = input.allowStale;
+  return out;
+}
+
+function safeQualifierValue(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= 200 && !/[\x00-\x1f\x7f]/.test(trimmed) ? trimmed : null;
+}
+
+function scopedPullRequestListFilters(raw: unknown): StockRecord | null {
+  const filters = stockRecord(raw);
+  if (!filters) return null;
+  const out: StockRecord = {};
+  if (filters.draft !== undefined) {
+    if (typeof filters.draft !== "string" || !PR_FILTER_DRAFTS.has(filters.draft)) return null;
+    out.draft = filters.draft;
+  }
+  if (filters.review !== undefined) {
+    if (typeof filters.review !== "string" || !PR_FILTER_REVIEWS.has(filters.review)) return null;
+    out.review = filters.review;
+  }
+  if (filters.checks !== undefined) {
+    if (typeof filters.checks !== "string" || !PR_FILTER_CHECKS.has(filters.checks)) return null;
+    out.checks = filters.checks;
+  }
+  if (filters.author !== undefined) {
+    const author = safeQualifierValue(filters.author);
+    if (!author) return null;
+    out.author = author;
+  }
+  if (filters.excludedLabels !== undefined) {
+    if (!Array.isArray(filters.excludedLabels) || filters.excludedLabels.length > 10) return null;
+    const excluded: string[] = [];
+    for (const item of filters.excludedLabels) {
+      const val = safeQualifierValue(item);
+      if (!val) return null;
+      excluded.push(val);
+    }
+    out.excludedLabels = excluded;
+  }
+  if (filters.labels !== undefined) {
+    if (!Array.isArray(filters.labels) || filters.labels.length > 10) return null;
+    const groups: string[][] = [];
+    for (const group of filters.labels) {
+      if (!Array.isArray(group) || group.length > 10) return null;
+      const safeGroup: string[] = [];
+      for (const item of group) {
+        const val = safeQualifierValue(item);
+        if (!val) return null;
+        safeGroup.push(val);
+      }
+      groups.push(safeGroup);
+    }
+    out.labels = groups;
+  }
+  return out;
 }
 
 function safeRelPath(raw: unknown, allowEmpty = false): string | null {
@@ -208,7 +461,11 @@ export function scopedRpcInput(
   scope: StockBinding,
   hasAttachment: (id: string) => boolean,
   canonicalizePath?: (path: string) => string | null,
+  resolvePrCursor?: (key: string, value: string) => { readonly key: string; readonly value: string } | null,
 ): StockRecord | null {
+  if (isHostScopedStockBinding(scope)) {
+    if (!isAdmittedHostScopedStockBinding(scope) || !HOST_SCOPED_RPC_METHODS.has(method)) return null;
+  }
   const disposition = stockDisposition("rpc", method);
   const input = stockRecord(raw);
   if (!input || (disposition !== "scoped_read" && disposition !== "scoped_stream" && disposition !== "scoped_write")) {
@@ -332,8 +589,8 @@ export function scopedRpcInput(
           if (entries.length === 0 || entries.length > 32) return null;
           const safeValues: Record<string, string> = {};
           for (const [k, v] of entries) {
-            if (!k || k.length > 128 || k in Object.prototype || typeof v !== "string" ||
-                !v.trim() || v.length > 16_384) return null;
+            if (!k || k.length > 128 || k in Object.prototype || /[\x00-\x1f\x7f]/.test(k) ||
+                typeof v !== "string" || !v.trim() || v.length > 16_384) return null;
             safeValues[k] = v.trim();
           }
           return { threadId: scope.threadId, turnItemId, answer: { type: "save", values: safeValues } };
@@ -666,6 +923,128 @@ export function scopedRpcInput(
         ...(typeof input.deleteHistory === "boolean" ? { deleteHistory: input.deleteHistory } : {}),
       };
     }
+    case "pullRequests.list": {
+      if (!isLocalOwnerStockScope(scope)) return null;
+      if (typeof input.state !== "string" || !PR_LIST_STATES.has(input.state)) return null;
+      if (input.projectId !== undefined && input.projectId !== scope.projectId) return null;
+      if (input.projectIds !== undefined) {
+        if (!Array.isArray(input.projectIds) || input.projectIds.length === 0 ||
+            input.projectIds.some((id) => id !== scope.projectId)) return null;
+      }
+      const out: StockRecord = { state: input.state, projectId: scope.projectId, projectIds: [scope.projectId] };
+      if (input.involvement !== undefined) {
+        if (typeof input.involvement !== "string" || !PR_INVOLVEMENTS.has(input.involvement)) return null;
+        out.involvement = input.involvement;
+      }
+      if (input.host !== undefined) {
+        const host = safePrHost(input.host);
+        if (!host) return null;
+        out.host = host;
+      }
+      if (input.limit !== undefined) {
+        const limit = safeBoundInt(input.limit, 1, 500);
+        if (limit === null) return null;
+        out.limit = limit;
+      }
+      if (input.query !== undefined) {
+        if (typeof input.query !== "string" || input.query.length > 200 || /[\x00-\x1f\x7f]/.test(input.query)) return null;
+        if (input.query.trim()) out.query = input.query.trim();
+      }
+      if (input.filters !== undefined) {
+        const filters = scopedPullRequestListFilters(input.filters);
+        if (!filters) return null;
+        out.filters = filters;
+      }
+      if (input.cursors !== undefined) {
+        if (!resolvePrCursor) return null;
+        const cursors = stockRecord(input.cursors);
+        if (!cursors) return null;
+        const entries = Object.entries(cursors);
+        if (entries.length === 0 || entries.length > 16) return null;
+        const safeCursors: Record<string, string> = {};
+        for (const [k, v] of entries) {
+          if (!k || k.length > 256 || k in Object.prototype || /[\x00-\x1f\x7f]/.test(k) ||
+              typeof v !== "string" || !v.trim() || v.length > 4096 || /[\x00-\x1f\x7f]/.test(v)) return null;
+          const resolved = resolvePrCursor(k, v.trim());
+          if (!resolved || !resolved.key || resolved.key in Object.prototype || !resolved.value) return null;
+          safeCursors[resolved.key] = resolved.value;
+        }
+        out.cursors = safeCursors;
+      }
+      return out;
+    }
+    case "pullRequests.listStats": {
+      if (!isLocalOwnerStockScope(scope) || !Array.isArray(input.refs) || input.refs.length === 0 || input.refs.length > 500) {
+        return null;
+      }
+      const refs: StockRecord[] = [];
+      for (const rawRef of input.refs) {
+        const safeRef = scopedPullRequestRef(rawRef, scope);
+        if (!safeRef) return null;
+        refs.push(safeRef);
+      }
+      return { refs };
+    }
+    case "pullRequests.filterOptions": {
+      if (!isLocalOwnerStockScope(scope)) return null;
+      if (typeof input.kind !== "string" || !PR_FILTER_OPTION_KINDS.has(input.kind)) return null;
+      if (input.projectId !== undefined && input.projectId !== scope.projectId) return null;
+      if (input.projectIds !== undefined) {
+        if (!Array.isArray(input.projectIds) || input.projectIds.length === 0 ||
+            input.projectIds.some((id) => id !== scope.projectId)) return null;
+      }
+      const out: StockRecord = { kind: input.kind, projectId: scope.projectId, projectIds: [scope.projectId] };
+      if (input.host !== undefined) {
+        const host = safePrHost(input.host);
+        if (!host) return null;
+        out.host = host;
+      }
+      if (input.query !== undefined) {
+        if (typeof input.query !== "string" || input.query.length > 100 || /[\x00-\x1f\x7f]/.test(input.query)) return null;
+        if (input.query.trim()) out.query = input.query.trim();
+      }
+      if (input.sigil !== undefined) {
+        if (typeof input.sigil !== "string" || !PR_SIGILS.has(input.sigil)) return null;
+        out.sigil = input.sigil;
+      }
+      return out;
+    }
+    case "pullRequests.summary":
+    case "pullRequests.detail":
+    case "pullRequests.preview":
+    case "pullRequests.checks":
+    case "pullRequests.activity":
+    case "pullRequests.stack":
+    case "pullRequests.linkedThreads":
+    case "pullRequests.filesViewed":
+    case "pullRequests.changeBreakdown":
+    case "pullRequests.routing":
+      return scopedPullRequestRef(input, scope);
+    case "pullRequests.threadComments": {
+      const ref = scopedPullRequestRef(input, scope);
+      if (!ref || typeof input.threadId !== "string" || !input.threadId.trim() || input.threadId.length > 256 ||
+          /[\x00-\x1f\x7f]/.test(input.threadId) || typeof input.cursor !== "string" || !input.cursor.trim() ||
+          input.cursor.length > 4096 || /[\x00-\x1f\x7f]/.test(input.cursor)) return null;
+      return { ...ref, threadId: input.threadId.trim(), cursor: input.cursor.trim() };
+    }
+    case "pullRequests.diffFileContents": {
+      const ref = scopedPullRequestRef(input, scope);
+      const oldPath = safeRelPath(input.oldPath, false);
+      const newPath = safeRelPath(input.newPath, false);
+      if (!ref || !oldPath || !newPath || typeof input.changeType !== "string" || !REVIEW_CHANGE_TYPES.has(input.changeType)) {
+        return null;
+      }
+      const out: StockRecord = { ...ref, changeType: input.changeType, oldPath, newPath };
+      if (input.commit !== undefined) {
+        if (typeof input.commit !== "string" || !/^[0-9a-f]{7,64}$/.test(input.commit)) return null;
+        out.commit = input.commit;
+      }
+      return out;
+    }
+    case "pullRequests.subscribeRefreshes":
+      return isLocalOwnerStockScope(scope) ? { scoped: true } : null;
+    case "pullRequests.subscribeLinkedThreadRefreshes":
+      return isLocalOwnerStockScope(scope) ? {} : null;
     default:
       return null;
   }
@@ -714,13 +1093,323 @@ export function cleanStockValue(
 
 export type StockClean = (value: unknown) => unknown;
 
+export interface StockScopeContext {
+  readonly environmentId?: string;
+  readonly engineEnvironmentId?: string;
+  readonly admittedFamilyIds?: ReadonlySet<string>;
+  readonly canonicalizePath?: (path: string) => string | null;
+  /**
+   * Set for a registration that holds provider setup. Upstream then offers a connector sign-in on the
+   * notice, and that sign-in stays denied here, so the notice is projected as a plain row.
+   */
+  readonly withholdConnectorSignIn?: boolean;
+}
+
+const MAX_FAMILY_THREADS = 128;
+const MAX_BACKGROUND_TASKS = 64;
+const MAX_THREAD_PRS = 256;
+const BACKGROUND_TASK_KINDS = new Set(["subagent", "command", "monitor", "background_task"]);
+const GOAL_STATUSES = new Set(["active", "paused", "blocked", "usage_limited", "budget_limited", "complete"]);
+const STRICT_ISO_TIMESTAMP =
+  /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+const PIN_ORDER_KEY = /^[A-Za-z0-9_-]{1,128}$/;
+const TRIAGE_TIMESTAMP_KEYS = [
+  "unsettledAt",
+  "snoozedUntil",
+  "snoozedAt",
+  "pinnedAt",
+  "autoSettleDisabledAt",
+] as const;
+
 function selectFields(row: StockRecord, keys: string): StockRecord {
   return Object.fromEntries(keys.split(" ").filter((key) => Object.hasOwn(row, key)).map((key) => [key, row[key]]));
 }
 
-export function scopedThread(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
+function safeIsoTimestamp(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 40 || !STRICT_ISO_TIMESTAMP.test(raw)) return null;
+  return Number.isFinite(Date.parse(raw)) ? raw : null;
+}
+
+function safePinOrderKey(raw: unknown): string | null {
+  return typeof raw === "string" && PIN_ORDER_KEY.test(raw) ? raw : null;
+}
+
+function applyScopedTriageFields(source: StockRecord, target: StockRecord, clean: StockClean): void {
+  for (const key of TRIAGE_TIMESTAMP_KEYS) {
+    if (!Object.hasOwn(source, key)) continue;
+    const raw = source[key];
+    if (raw === null) {
+      target[key] = null;
+      continue;
+    }
+    const valid = safeIsoTimestamp(raw);
+    if (valid === null) continue;
+    const cleaned = clean(valid);
+    if (typeof cleaned === "string" && safeIsoTimestamp(cleaned) === cleaned) {
+      target[key] = cleaned;
+    }
+  }
+  if (Object.hasOwn(source, "pinOrderKey")) {
+    const raw = source.pinOrderKey;
+    if (raw === null) {
+      target.pinOrderKey = null;
+    } else {
+      const valid = safePinOrderKey(raw);
+      if (valid !== null) {
+        const cleaned = clean(valid);
+        if (typeof cleaned === "string" && safePinOrderKey(cleaned) === cleaned) {
+          target.pinOrderKey = cleaned;
+        }
+      }
+    }
+  }
+}
+
+function scopedThreadGoal(raw: unknown, clean: StockClean): StockRecord | null {
   const row = stockRecord(raw);
-  if (!row || row.id !== scope.threadId || row.projectId !== scope.projectId) return null;
+  if (!row || typeof row.objective !== "string" || !row.objective.trim() ||
+      typeof row.status !== "string" || !GOAL_STATUSES.has(row.status)) {
+    return null;
+  }
+  const cleanedObjective = clean(row.objective);
+  if (typeof cleanedObjective !== "string" || !cleanedObjective.trim()) {
+    return null;
+  }
+  const out: StockRecord = {
+    objective: cleanedObjective,
+    status: row.status,
+  };
+  if (row.resumeOnWake === true) {
+    out.resumeOnWake = true;
+  }
+  const tokensUsed = safeBoundInt(row.tokensUsed, 0, Number.MAX_SAFE_INTEGER);
+  if (tokensUsed !== null) {
+    out.tokensUsed = tokensUsed;
+  }
+  if (row.tokenBudget === null) {
+    out.tokenBudget = null;
+  } else {
+    const tokenBudget = safeBoundInt(row.tokenBudget, 0, Number.MAX_SAFE_INTEGER);
+    if (tokenBudget !== null) {
+      out.tokenBudget = tokenBudget;
+    }
+  }
+  const timeUsedSeconds = safeBoundInt(row.timeUsedSeconds, 0, Number.MAX_SAFE_INTEGER);
+  if (timeUsedSeconds !== null) {
+    out.timeUsedSeconds = timeUsedSeconds;
+  }
+  const checks = safeBoundInt(row.checks, 0, Number.MAX_SAFE_INTEGER);
+  if (checks !== null) {
+    out.checks = checks;
+  }
+  if (typeof row.lastCheck === "string") {
+    const cleanedLastCheck = clean(row.lastCheck);
+    if (typeof cleanedLastCheck === "string") {
+      out.lastCheck = cleanedLastCheck;
+    }
+  }
+  return out;
+}
+
+function scopedLinkedPullRequest(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
+  if (!isLocalOwnerStockScope(scope)) return null;
+  const row = stockRecord(raw);
+  if (!row || row.projectId !== scope.projectId) return null;
+  const repository = safePrRepo(row.repository);
+  const number = safeBoundInt(row.number, 1, 2_147_483_647);
+  const url = safeHttpsPrUrl(row.url);
+  if (!repository || number === null || !url) return null;
+  const safe = stockRecord(clean({ projectId: scope.projectId, repository, number, url }));
+  return safe && safe.url === url ? safe : null;
+}
+
+export function scopedThreadPullRequestLink(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
+  if (!isLocalOwnerStockScope(scope)) return null;
+  const row = stockRecord(raw);
+  if (!row) return null;
+  const host = safePrHost(row.host);
+  const repository = safePrRepo(row.repository);
+  const number = safeBoundInt(row.number, 1, 2_147_483_647);
+  const url = safeHttpsPrUrl(row.url, host ?? undefined);
+  const source = typeof row.source === "string" && PR_LINK_SOURCES.has(row.source) ? row.source : null;
+  if (!host || !repository || number === null || !url || !source || typeof row.linkedAt !== "string") return null;
+  const repoUrl = row.repositoryWebUrl === undefined ? undefined : safeHttpsPrUrl(row.repositoryWebUrl, host);
+  if (row.repositoryWebUrl !== undefined && !repoUrl) return null;
+  const base = stockRecord(clean({
+    host,
+    repository,
+    number,
+    url,
+    ...(repoUrl ? { repositoryWebUrl: repoUrl } : {}),
+    source,
+    linkedAt: row.linkedAt,
+    snapshot: row.snapshot === null ? null : (stockRecord(row.snapshot) ?? null),
+    stack: row.stack === null ? null : (stockRecord(row.stack) ?? null),
+    ...(row.watch !== undefined ? { watch: stockRecord(row.watch) ?? undefined } : {}),
+    ...(row.endedWatch !== undefined ? { endedWatch: stockRecord(row.endedWatch) ?? undefined } : {}),
+  }));
+  return base && base.url === url ? base : null;
+}
+
+function scopedPendingBackgroundTasks(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  admittedFamilyIds?: ReadonlySet<string>,
+): StockRecord[] {
+  if (!isLocalOwnerStockScope(scope) || !Array.isArray(raw)) return [];
+  const out: StockRecord[] = [];
+  for (const entry of raw) {
+    if (out.length >= MAX_BACKGROUND_TASKS) break;
+    const task = stockRecord(entry);
+    if (!task) continue;
+    const kind = typeof task.kind === "string" && BACKGROUND_TASK_KINDS.has(task.kind) ? task.kind : null;
+    const taskId = typeof task.taskId === "string" && task.taskId.trim().length > 0 && task.taskId.length <= 256
+      ? task.taskId.trim() : null;
+    if (!kind || !taskId) continue;
+    let sourceThreadId: string | undefined;
+    if (task.sourceThreadId !== undefined) {
+      if (typeof task.sourceThreadId !== "string" || !STOCK_THREAD_ID.test(task.sourceThreadId)) continue;
+      const inFamily = task.sourceThreadId === scope.threadId || Boolean(admittedFamilyIds?.has(task.sourceThreadId));
+      if (!inFamily) continue;
+      sourceThreadId = task.sourceThreadId;
+    }
+    const baseFields = selectFields(
+      task,
+      "command itemId description parentTaskId nativeItemId runId awaited needsUserAction needsUserActionAt",
+    );
+    const cleaned = stockRecord(clean({ ...baseFields, taskId, kind }));
+    if (!cleaned) continue;
+    if (sourceThreadId !== undefined) cleaned.sourceThreadId = sourceThreadId;
+    if (kind === "subagent") {
+      if (task.providerInstanceId !== undefined) {
+        const provider = allowedProvider(task.providerInstanceId, scope);
+        if (provider) cleaned.providerInstanceId = provider;
+      }
+      if (typeof task.childThreadId === "string" && STOCK_THREAD_ID.test(task.childThreadId)) {
+        cleaned.childThreadId = task.childThreadId;
+      }
+    }
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function scopedDelegatedFrom(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  ctx?: StockScopeContext,
+): StockRecord | null {
+  if (!isLocalOwnerStockScope(scope) || !ctx?.environmentId || !ctx.engineEnvironmentId) return null;
+  const df = stockRecord(raw);
+  if (!df || typeof df.threadId !== "string" || !STOCK_THREAD_ID.test(df.threadId) || typeof df.title !== "string") {
+    return null;
+  }
+  if (df.environmentId !== ctx.engineEnvironmentId) return null;
+  const inFamily = df.threadId === scope.threadId || Boolean(ctx.admittedFamilyIds?.has(df.threadId));
+  if (!inFamily) return null;
+  const title = clean(df.title);
+  if (typeof title !== "string") return null;
+  return { environmentId: ctx.environmentId, threadId: df.threadId, title };
+}
+
+export function isAdmittedSubagentChild(
+  row: StockRecord,
+  scope: StockBinding,
+  admitted: ReadonlySet<string>,
+  engineEnvironmentId?: string,
+): boolean {
+  if (!isLocalOwnerStockScope(scope)) return false;
+  if (typeof row.id !== "string" || !STOCK_THREAD_ID.test(row.id) || row.projectId !== scope.projectId) {
+    return false;
+  }
+  if (row.id === scope.threadId) return true;
+  const hasLineage = row.lineage !== undefined && row.lineage !== null;
+  const lineage = stockRecord(row.lineage);
+  if (hasLineage && !lineage) return false;
+  const hasDelegatedFrom = row.delegatedFrom !== undefined && row.delegatedFrom !== null;
+  const delegatedFrom = stockRecord(row.delegatedFrom);
+  if (hasDelegatedFrom && !delegatedFrom) return false;
+
+  const rawParentId = lineage?.parentThreadId;
+  const rawRootId = lineage?.rootThreadId;
+  const rawRel = lineage?.relationshipToParent;
+  if (rawParentId !== undefined && rawParentId !== null && typeof rawParentId !== "string") return false;
+  if (rawRootId !== undefined && rawRootId !== null && typeof rawRootId !== "string") return false;
+  if (rawRel !== undefined && rawRel !== null && typeof rawRel !== "string") return false;
+  const parentId = typeof rawParentId === "string" ? rawParentId : null;
+  const rootId = typeof rawRootId === "string" ? rawRootId : null;
+  const relationship = typeof rawRel === "string" ? rawRel : null;
+
+  const delegatedParent = typeof delegatedFrom?.threadId === "string" ? delegatedFrom.threadId : null;
+  const delegatedEnvId = typeof delegatedFrom?.environmentId === "string" ? delegatedFrom.environmentId : null;
+
+  // Any present delegatedFrom must carry authoritative same-engine provenance and point into the admitted family.
+  if (hasDelegatedFrom) {
+    if (
+      typeof engineEnvironmentId !== "string" ||
+      !engineEnvironmentId ||
+      delegatedEnvId !== engineEnvironmentId ||
+      !delegatedParent ||
+      !STOCK_THREAD_ID.test(delegatedParent) ||
+      !admitted.has(delegatedParent)
+    ) {
+      return false;
+    }
+  }
+
+  // Reject any contradictory lineage parent, relationship, or root evidence.
+  if (parentId !== null) {
+    if (!admitted.has(parentId) || relationship !== "subagent") return false;
+    if (delegatedParent !== null && delegatedParent !== parentId) return false;
+    if (rootId === null || !admitted.has(rootId)) return false;
+    return true;
+  }
+  if (relationship !== null) return false;
+  if (rootId !== null && rootId !== row.id && !admitted.has(rootId)) return false;
+
+  // Delegated-only edge: requires verified same-engine delegatedFrom validated above.
+  return hasDelegatedFrom;
+}
+
+export function admitLocalOwnerThreadFamily(
+  rawThreads: readonly unknown[],
+  scope: StockBinding,
+  engineEnvironmentId?: string,
+): Set<string> {
+  const admitted = new Set<string>([scope.threadId]);
+  if (!isLocalOwnerStockScope(scope)) return admitted;
+  const rows = rawThreads.map(stockRecord).filter((row): row is StockRecord => row !== null);
+  let grew = true;
+  while (grew && admitted.size < MAX_FAMILY_THREADS) {
+    grew = false;
+    for (const row of rows) {
+      if (admitted.size >= MAX_FAMILY_THREADS) break;
+      const id = typeof row.id === "string" ? row.id : "";
+      if (!id || admitted.has(id)) continue;
+      if (isAdmittedSubagentChild(row, scope, admitted, engineEnvironmentId)) {
+        admitted.add(id);
+        grew = true;
+      }
+    }
+  }
+  return admitted;
+}
+
+export function scopedThread(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  ctx?: StockScopeContext,
+): StockRecord | null {
+  const row = stockRecord(raw);
+  if (!row || row.projectId !== scope.projectId || typeof row.id !== "string") return null;
+  const isPrimary = row.id === scope.threadId;
+  const localOwner = isLocalOwnerStockScope(scope);
+  if (!isPrimary) {
+    if (!localOwner || !ctx?.admittedFamilyIds?.has(row.id) || !STOCK_THREAD_ID.test(row.id)) return null;
+  }
   const fields = selectFields(row, "id projectId title providerInstanceId modelSelection runtimeMode interactionMode branch " +
     "activeProviderThreadId latestRunId latestRunRequestedAt latestRunStartedAt latestRunCompletedAt latestRunStopRequested " +
     "activeRunId activityRunStartedAt activityRunStatus status lastError lastErrorClass lastErrorCode usageLimitResetAt " +
@@ -736,17 +1425,62 @@ export function scopedThread(raw: unknown, scope: StockBinding, clean: StockClea
   const latestVisibleMessage = rawLatest
     ? stockRecord(clean(selectFields(rawLatest, "id role text updatedAt")))
     : null;
-  const worktreePath = typeof scope.workspaceRoot === "string" && row.worktreePath === scope.workspaceRoot
-    ? scope.workspaceRoot : null;
-  return {
+  const worktreePath = scopedWorktreePath(row.worktreePath, scope, ctx?.canonicalizePath);
+  const rawLineage = stockRecord(row.lineage);
+  const rawParentId = typeof rawLineage?.parentThreadId === "string" ? rawLineage.parentThreadId : null;
+  const lineage = isPrimary
+    ? { parentThreadId: null, relationshipToParent: null, rootThreadId: scope.threadId }
+    : {
+        parentThreadId: rawParentId && ctx?.admittedFamilyIds?.has(rawParentId) ? rawParentId : scope.threadId,
+        relationshipToParent: "subagent" as const,
+        rootThreadId: scope.threadId,
+      };
+  const out: StockRecord = {
     ...result,
     worktreePath,
     deletedAt: result.deletedAt ?? null,
-    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: scope.threadId },
+    lineage,
     forkedFrom: null,
     pendingRuntimeRequest: pendingRuntimeRequest ?? null,
     latestVisibleMessage: latestVisibleMessage ?? null,
   };
+  applyScopedTriageFields(row, out, clean);
+  if (row.goal !== undefined) {
+    out.goal = row.goal === null ? null : scopedThreadGoal(row.goal, clean);
+  }
+  if (localOwner) {
+    const delegatedFrom = scopedDelegatedFrom(row.delegatedFrom, scope, clean, ctx);
+    if (delegatedFrom) out.delegatedFrom = delegatedFrom;
+    if (Array.isArray(row.pendingBackgroundTasks)) {
+      out.pendingBackgroundTasks = scopedPendingBackgroundTasks(
+        row.pendingBackgroundTasks,
+        scope,
+        clean,
+        ctx?.admittedFamilyIds,
+      );
+    }
+    const runningCount = safeBoundInt(row.runningSubagentCount, 0, 10_000);
+    if (runningCount !== null) out.runningSubagentCount = runningCount;
+    if (isPrimary) {
+      if (row.linkedPullRequest !== undefined) {
+        out.linkedPullRequest = row.linkedPullRequest === null
+          ? null
+          : scopedLinkedPullRequest(row.linkedPullRequest, scope, clean);
+      }
+      if (row.branchPullRequest !== undefined) {
+        out.branchPullRequest = row.branchPullRequest === null
+          ? null
+          : scopedLinkedPullRequest(row.branchPullRequest, scope, clean);
+      }
+      if (Array.isArray(row.pullRequests)) {
+        out.pullRequests = row.pullRequests
+          .slice(0, MAX_THREAD_PRS)
+          .map((link) => scopedThreadPullRequestLink(link, scope, clean))
+          .filter((link): link is StockRecord => link !== null);
+      }
+    }
+  }
+  return out;
 }
 
 function scopedProject(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
@@ -767,18 +1501,46 @@ function scopedProject(raw: unknown, scope: StockBinding, clean: StockClean): St
   return sanitized ? { ...sanitized, workspaceRoot: scope.workspaceRoot ?? "/" } : null;
 }
 
-export function scopedShell(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
+export function scopedShell(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  ctx?: StockScopeContext,
+): StockRecord | null {
+  if (isHostScopedStockBinding(scope)) return null;
   const snapshot = stockRecord(raw);
   if (!snapshot || !Array.isArray(snapshot.projects) || !Array.isArray(snapshot.threads) ||
       !Array.isArray(snapshot.archivedThreads)) return null;
-  const threads = snapshot.threads.map((row) => scopedThread(row, scope, clean)).filter(Boolean);
-  const archivedThreads = snapshot.archivedThreads.map((row) => scopedThread(row, scope, clean)).filter(Boolean);
+  const admittedFamilyIds = isLocalOwnerStockScope(scope)
+    ? admitLocalOwnerThreadFamily([...snapshot.threads, ...snapshot.archivedThreads], scope, ctx?.engineEnvironmentId)
+    : undefined;
+  const nextCtx: StockScopeContext | undefined = admittedFamilyIds
+    ? { ...ctx, admittedFamilyIds }
+    : ctx;
+  const threads = snapshot.threads.map((row) => scopedThread(row, scope, clean, nextCtx)).filter(Boolean);
+  const archivedThreads = snapshot.archivedThreads.map((row) => scopedThread(row, scope, clean, nextCtx)).filter(Boolean);
   return {
     schemaVersion: 2, snapshotSequence: 0,
     projects: threads.length || archivedThreads.length
       ? snapshot.projects.map((row) => scopedProject(row, scope, clean)).filter(Boolean) : [],
     threads, archivedThreads,
   };
+}
+
+export function scopedThreadFamily(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  ctx?: StockScopeContext,
+): { readonly snapshotSequence: 0; readonly threads: StockRecord[]; readonly admittedFamilyIds: Set<string> } {
+  const fam = stockRecord(raw);
+  const rawThreads = Array.isArray(fam?.threads) ? fam.threads : [];
+  const admittedFamilyIds = admitLocalOwnerThreadFamily(rawThreads, scope, ctx?.engineEnvironmentId);
+  const nextCtx: StockScopeContext = { ...ctx, admittedFamilyIds };
+  const threads = rawThreads
+    .map((row) => scopedThread(row, scope, clean, nextCtx))
+    .filter((row): row is StockRecord => row !== null);
+  return { snapshotSequence: 0, threads, admittedFamilyIds };
 }
 
 const messageFields = "id threadId runId nodeId role text streaming createdAt updatedAt createdBy creationSource context";
@@ -821,14 +1583,25 @@ function sanitizeAttachmentsField(raw: unknown): StockRecord[] {
   }) : [];
 }
 
-export function scopedTurnItem(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
+export function scopedTurnItem(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  ctx?: StockScopeContext,
+): StockRecord | null {
   const row = stockRecord(raw);
   if (!row) return null;
-  const item = ownedContent(row, scope, clean, "item");
+  const item = ownedContent(row, scope, clean, "item", ctx);
   return stockRecord(item);
 }
 
-function ownedContent(row: StockRecord, scope: StockBinding, clean: StockClean, kind: "message" | "item" | "run"): unknown {
+function ownedContent(
+  row: StockRecord,
+  scope: StockBinding,
+  clean: StockClean,
+  kind: "message" | "item" | "run",
+  ctx?: StockScopeContext,
+): unknown {
   if (row.threadId !== scope.threadId || (row.senderThreadId != null && row.senderThreadId !== scope.threadId)) return undefined;
   if (kind === "item") {
     const type = typeof row.type === "string" ? row.type : "";
@@ -843,7 +1616,10 @@ function ownedContent(row: StockRecord, scope: StockBinding, clean: StockClean, 
           mcpSignIn: { server: signIn.server, requested: true },
         }));
         if (!stockRecord(item?.mcpSignIn)?.server) return undefined;
-        return { ...item, providerThreadId: scope.threadId, providerTurnId: null, nativeItemRef: null, parentItemId: null };
+        return {
+          ...item, providerThreadId: ctx?.withholdConnectorSignIn ? null : scope.threadId,
+          providerTurnId: null, nativeItemRef: null, parentItemId: null,
+        };
       }
       const item = stockRecord(clean(selectFields(row, baseItemFields + " message level")));
       if (!item || typeof item.message !== "string") return undefined;
@@ -861,7 +1637,17 @@ function ownedContent(row: StockRecord, scope: StockBinding, clean: StockClean, 
     const sanitized = stockRecord(clean(fields));
     if (!sanitized) return undefined;
     if (type === "subagent") {
-      sanitized.childThreadId = null;
+      const localChild =
+        isLocalOwnerStockScope(scope) &&
+        typeof row.childThreadId === "string" &&
+        STOCK_THREAD_ID.test(row.childThreadId)
+          ? row.childThreadId
+          : null;
+      sanitized.childThreadId = localChild;
+      if (isLocalOwnerStockScope(scope) && row.worktreePath !== undefined) {
+        const wt = scopedWorktreePath(row.worktreePath, scope, ctx?.canonicalizePath);
+        if (wt !== null) sanitized.worktreePath = wt;
+      }
     }
     const defaults = {
       providerThreadId: null, providerTurnId: null, nativeItemRef: null, parentItemId: null,
@@ -881,14 +1667,34 @@ function ownedContent(row: StockRecord, scope: StockBinding, clean: StockClean, 
   return sanitized;
 }
 
-function scopedOwnedRecord(raw: unknown, scope: StockBinding, clean: StockClean, subagent = false): StockRecord | null {
+function scopedOwnedRecord(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  subagent = false,
+  ctx?: StockScopeContext,
+): StockRecord | null {
   const row = stockRecord(raw);
   if (!row) return null;
   if (Object.hasOwn(row, "threadId") && row.threadId !== scope.threadId) return null;
   if (subagent) {
-    const { childThreadId: _child, remoteChild: _remote, ...rest } = row;
+    const { childThreadId: rawChild, remoteChild: _remote, ...rest } = row;
     const safe = stockRecord(clean(rest));
-    return safe ? { ...safe, childThreadId: null } : null;
+    if (!safe) return null;
+    const localChild =
+      isLocalOwnerStockScope(scope) &&
+      typeof rawChild === "string" &&
+      STOCK_THREAD_ID.test(rawChild)
+        ? rawChild
+        : null;
+    const wt = isLocalOwnerStockScope(scope) && row.worktreePath !== undefined
+      ? scopedWorktreePath(row.worktreePath, scope, ctx?.canonicalizePath)
+      : null;
+    return {
+      ...safe,
+      childThreadId: localChild,
+      ...(wt !== null ? { worktreePath: wt } : {}),
+    };
   }
   const source: StockRecord = Object.hasOwn(row, "startupPhaseThreadId") && row.startupPhaseThreadId !== scope.threadId
     ? (() => {
@@ -905,16 +1711,29 @@ function scopedOwnedRecord(raw: unknown, scope: StockBinding, clean: StockClean,
       row.repositoryPath === scope.workspaceRoot) {
     safe.repositoryPath = scope.workspaceRoot;
   }
+  if (isLocalOwnerStockScope(scope) && Array.isArray(row.pendingBackgroundTasks)) {
+    safe.pendingBackgroundTasks = scopedPendingBackgroundTasks(
+      row.pendingBackgroundTasks,
+      scope,
+      clean,
+      ctx?.admittedFamilyIds,
+    );
+  }
   return safe;
 }
 
-export function scopedHistoryItems(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord[] {
+export function scopedHistoryItems(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  ctx?: StockScopeContext,
+): StockRecord[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((value) => {
     const row = stockRecord(value);
     const item = stockRecord(row?.item);
     if (!row || !item || row.sourceThreadId !== scope.threadId || row.visibility !== "local") return [];
-    const content = ownedContent(item, scope, clean, "item");
+    const content = ownedContent(item, scope, clean, "item", ctx);
     const meta = content ? stockRecord(clean(selectFields(row, "position visibility sourceThreadId sourceItemId"))) : null;
     return meta ? [{ ...meta, item: content }] : [];
   });
@@ -926,9 +1745,15 @@ const genericProjectionKeys = new Set([
   "contextHandoffs", "contextTransfers",
 ]);
 
-export function scopedProjection(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
+export function scopedProjection(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  ctx?: StockScopeContext,
+): StockRecord | null {
+  if (isHostScopedStockBinding(scope)) return null;
   const projection = stockRecord(raw);
-  const thread = scopedThread(projection?.thread, scope, clean);
+  const thread = scopedThread(projection?.thread, scope, clean, ctx);
   if (!projection || !thread) return null;
   const result: StockRecord = { thread, updatedAt: clean(projection.updatedAt) };
   for (const key of ["runs", "attempts", "nodes", "subagents", "providerSessions", "providerThreads", "providerTurns",
@@ -936,7 +1761,7 @@ export function scopedProjection(raw: unknown, scope: StockBinding, clean: Stock
     "contextHandoffs", "contextTransfers", "visibleTurnItems"]) {
     const rows = projection[key];
     if (key === "visibleTurnItems") {
-      result[key] = scopedHistoryItems(rows, scope, clean);
+      result[key] = scopedHistoryItems(rows, scope, clean, ctx);
       continue;
     }
     if (!Array.isArray(rows)) {
@@ -947,17 +1772,17 @@ export function scopedProjection(raw: unknown, scope: StockBinding, clean: Stock
       const kind = key === "messages" ? "message" : key === "turnItems" ? "item" : "run";
       result[key] = rows.flatMap((value) => {
         const row = stockRecord(value);
-        const sanitized = row && ownedContent(row, scope, clean, kind);
+        const sanitized = row && ownedContent(row, scope, clean, kind, ctx);
         return sanitized ? [sanitized] : [];
       });
     } else if (key === "subagents") {
       result[key] = rows.flatMap((value) => {
-        const safe = scopedOwnedRecord(value, scope, clean, true);
+        const safe = scopedOwnedRecord(value, scope, clean, true, ctx);
         return safe ? [safe] : [];
       });
     } else if (genericProjectionKeys.has(key)) {
       result[key] = rows.flatMap((value) => {
-        const safe = scopedOwnedRecord(value, scope, clean, false);
+        const safe = scopedOwnedRecord(value, scope, clean, false, ctx);
         return safe ? [safe] : [];
       });
     } else {
@@ -974,12 +1799,22 @@ const threadPatchFields = "title status providerInstanceId modelSelection runtim
   "providerInstanceHistory itemCount visibleItemCount updatedAt archivedAt settledAt settledOverride lastVisitedAt";
 
 const threadDomainEventTypes = new Set([
+  "thread.archived",
+  "thread.unarchived",
   "thread.metadata-updated",
   "thread.runtime-mode-updated",
   "thread.interaction-mode-updated",
   "thread.model-selection-updated",
   "thread.provider-switched",
   "thread.visited",
+  "thread.settled",
+  "thread.unsettled",
+  "thread.snoozed",
+  "thread.unsnoozed",
+  "thread.pinned",
+  "thread.unpinned",
+  "thread.auto-settle-set",
+  "thread.marked-unread",
 ]);
 
 const ownedRecordDomainEventTypes = new Set([
@@ -1006,34 +1841,91 @@ const ownedRecordDomainEventTypes = new Set([
 export function scopedStreamItem(
   method: string, raw: unknown, scope: StockBinding, clean: StockClean, sequence: number,
   makeCursor?: (raw: unknown) => string | null,
+  ctx?: StockScopeContext,
 ): StockRecord | null {
   const item = stockRecord(raw);
   if (typeof item?.kind !== "string" || stockDisposition("event", `orchestrationV2.ts:${item.kind}`) !== "scoped_stream") return null;
   if (item.kind === "synchronized") return { kind: "synchronized" };
+  const localOwner = isLocalOwnerStockScope(scope);
   if (method === "orchestration.subscribeShell") {
     if (item.kind === "snapshot") {
       // Enrichment snapshots carry partial repository-identity refreshes (often with empty threads)
       // and must never overwrite the authoritative scoped shell snapshot.
       if (item.resolvedRepositoryIdentityRoots !== undefined) return null;
-      const snapshot = scopedShell(item.snapshot, scope, clean);
+      const snapshot = scopedShell(item.snapshot, scope, clean, ctx);
       return snapshot ? { kind: "snapshot", snapshot: { ...snapshot, snapshotSequence: sequence } } : null;
     }
     if (item.kind === "thread.updated") {
-      const thread = scopedThread(item.thread, scope, clean);
+      const incoming = stockRecord(item.thread);
+      let nextCtx = ctx;
+      if (localOwner && incoming && typeof incoming.id === "string" && incoming.id !== scope.threadId) {
+        const baseAdmitted = new Set<string>(ctx?.admittedFamilyIds ?? [scope.threadId]);
+        baseAdmitted.delete(incoming.id);
+        if (!isAdmittedSubagentChild(incoming, scope, baseAdmitted, ctx?.engineEnvironmentId)) {
+          return null;
+        }
+        baseAdmitted.add(incoming.id);
+        nextCtx = { ...ctx, admittedFamilyIds: baseAdmitted };
+      }
+      const thread = scopedThread(item.thread, scope, clean, nextCtx);
       return thread ? { kind: item.kind, sequence, location: item.location === "archive" ? "archive" : "active", thread } : null;
     }
-    if (item.kind === "thread.patched" && item.threadId === scope.threadId) {
+    if (item.kind === "thread.patched" && typeof item.threadId === "string" &&
+        (item.threadId === scope.threadId || (localOwner && Boolean(ctx?.admittedFamilyIds?.has(item.threadId))))) {
       const patch = stockRecord(item.patch);
       const safe = patch && stockRecord(clean(selectFields(patch, threadPatchFields)));
-      return safe ? { kind: item.kind, sequence, threadId: scope.threadId,
-        location: item.location === "archive" ? "archive" : "active", patch: safe } : null;
+      if (!safe) return null;
+      if (patch) {
+        applyScopedTriageFields(patch, safe, clean);
+      }
+      if (patch && patch.goal !== undefined) {
+        safe.goal = patch.goal === null ? null : scopedThreadGoal(patch.goal, clean);
+      }
+      if (localOwner && patch) {
+        if (Object.hasOwn(patch, "worktreePath")) {
+          safe.worktreePath = patch.worktreePath === null ? null : scopedWorktreePath(patch.worktreePath, scope, ctx?.canonicalizePath);
+        }
+        if (Array.isArray(patch.pendingBackgroundTasks)) {
+          safe.pendingBackgroundTasks = scopedPendingBackgroundTasks(
+            patch.pendingBackgroundTasks,
+            scope,
+            clean,
+            ctx?.admittedFamilyIds,
+          );
+        }
+        const runningCount = safeBoundInt(patch.runningSubagentCount, 0, 10_000);
+        if (runningCount !== null) safe.runningSubagentCount = runningCount;
+        if (item.threadId === scope.threadId) {
+          if (Object.hasOwn(patch, "linkedPullRequest")) {
+            safe.linkedPullRequest = patch.linkedPullRequest === null
+              ? null
+              : scopedLinkedPullRequest(patch.linkedPullRequest, scope, clean);
+          }
+          if (Object.hasOwn(patch, "branchPullRequest")) {
+            safe.branchPullRequest = patch.branchPullRequest === null
+              ? null
+              : scopedLinkedPullRequest(patch.branchPullRequest, scope, clean);
+          }
+          if (Array.isArray(patch.pullRequests)) {
+            safe.pullRequests = patch.pullRequests
+              .slice(0, MAX_THREAD_PRS)
+              .map((link) => scopedThreadPullRequestLink(link, scope, clean))
+              .filter((link): link is StockRecord => link !== null);
+          }
+        }
+      }
+      return {
+        kind: item.kind, sequence, threadId: item.threadId,
+        location: item.location === "archive" ? "archive" : "active", patch: safe,
+      };
     }
     if (item.kind === "project.updated") {
       const project = scopedProject(item.project, scope, clean);
       return project ? { kind: item.kind, sequence, project } : null;
     }
-    if (item.kind === "thread.removed" && item.threadId === scope.threadId) {
-      return { kind: item.kind, sequence, threadId: scope.threadId, location: item.location === "archive" ? "archive" : "active" };
+    if (item.kind === "thread.removed" && typeof item.threadId === "string" &&
+        (item.threadId === scope.threadId || (localOwner && Boolean(ctx?.admittedFamilyIds?.has(item.threadId))))) {
+      return { kind: item.kind, sequence, threadId: item.threadId, location: item.location === "archive" ? "archive" : "active" };
     }
     if (item.kind === "project.removed" && item.projectId === scope.projectId) {
       return { kind: item.kind, sequence, projectId: scope.projectId };
@@ -1041,7 +1933,7 @@ export function scopedStreamItem(
     return null;
   }
   if (item.kind === "snapshot") {
-    const projection = scopedProjection(item.projection, scope, clean);
+    const projection = scopedProjection(item.projection, scope, clean, ctx);
     if (!projection) return null;
     const historyCursor = makeCursor ? makeCursor(item.historyCursor) : null;
     return {
@@ -1066,12 +1958,14 @@ export function scopedStreamItem(
   const row = stockRecord(event.payload);
   if (!row) return null;
   let payload: unknown = null;
-  if (event.type === "message.updated") payload = ownedContent(row, scope, clean, "message");
-  else if (event.type === "turn-item.updated") payload = ownedContent(row, scope, clean, "item");
-  else if (event.type === "run.created" || event.type === "run.updated") payload = ownedContent(row, scope, clean, "run");
-  else if (threadDomainEventTypes.has(event.type)) payload = scopedThread(row, scope, clean);
-  else if (event.type === "subagent.updated") payload = scopedOwnedRecord(row, scope, clean, true);
-  else if (ownedRecordDomainEventTypes.has(event.type)) payload = scopedOwnedRecord(row, scope, clean, false);
+  if (event.type === "message.updated") payload = ownedContent(row, scope, clean, "message", ctx);
+  else if (event.type === "turn-item.updated") payload = ownedContent(row, scope, clean, "item", ctx);
+  else if (event.type === "run.created" || event.type === "run.updated") payload = ownedContent(row, scope, clean, "run", ctx);
+  else if (threadDomainEventTypes.has(event.type)) payload = row.id === scope.threadId ? scopedThread(row, scope, clean, ctx) : null;
+  else if (event.type === "thread.pull-request-synced") payload = localOwner && row.id === scope.threadId ? scopedThread(row, scope, clean, ctx) : null;
+  else if (event.type === "thread.pull-request-link-updated") payload = localOwner ? scopedThreadPullRequestLink(row, scope, clean) : null;
+  else if (event.type === "subagent.updated") payload = scopedOwnedRecord(row, scope, clean, true, ctx);
+  else if (ownedRecordDomainEventTypes.has(event.type)) payload = scopedOwnedRecord(row, scope, clean, false, ctx);
   if (!payload) return null;
   const sanitized = stockRecord(clean({
     id: event.id, threadId: scope.threadId, runId: event.runId, nodeId: event.nodeId,
@@ -1163,7 +2057,12 @@ export function scopedGitActionEvent(raw: unknown, scope: StockBinding, clean: S
   return safe ? { ...safe, cwd: scope.workspaceRoot } : null;
 }
 
-export function scopedWorktreeSetupEvent(raw: unknown, scope: StockBinding, clean: StockClean): StockRecord | null {
+export function scopedWorktreeSetupEvent(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  canonicalizePath?: (path: string) => string | null,
+): StockRecord | null {
   if (raw === null) return null;
   const row = stockRecord(raw);
   if (!row || row.threadId !== scope.threadId) return null;
@@ -1171,8 +2070,7 @@ export function scopedWorktreeSetupEvent(raw: unknown, scope: StockBinding, clea
   if (!safe) return null;
   return {
     ...safe,
-    worktreePath: typeof scope.workspaceRoot === "string" && row.worktreePath === scope.workspaceRoot
-      ? scope.workspaceRoot : null,
+    worktreePath: scopedWorktreePath(row.worktreePath, scope, canonicalizePath),
   };
 }
 
@@ -1238,4 +2136,448 @@ export function scopedTerminalAttachEvent(raw: unknown, scope: StockBinding, cle
     return base ? { ...base, snapshot } : null;
   }
   return stockRecord(clean(row));
+}
+
+export type ScopedPullRequestOutcome =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false };
+
+const PR_REFRESH_REASONS = new Set(["turn", "turn-pushed", "mutation", "checks-rerun", "invalidate"]);
+
+function readOnlyPullRequestCapabilities(raw: unknown): StockRecord {
+  const caps = stockRecord(raw);
+  return {
+    diff: false,
+    comment: false,
+    actions: [],
+    mergeMethods: [],
+    deleteBranch: false,
+    updateMethods: [],
+    search: caps?.search === true,
+    reactions: false,
+    review: {
+      inlineComment: false,
+      rangeComment: false,
+      reply: false,
+      resolve: false,
+      verdicts: [],
+    },
+    reviewers: {
+      request: false,
+      listCandidates: false,
+      searchCandidates: false,
+    },
+    edit: {
+      changeRequest: false,
+      comment: false,
+      maintainerEdits: false,
+    },
+    stacks: caps?.stacks === true,
+    stackActions: false,
+    stackAutoMerge: false,
+    labels: false,
+    mentions: false,
+    ...(caps?.checksAlwaysReport === true ? { checksAlwaysReport: true } : {}),
+    withheldFileDiff: false,
+  };
+}
+
+function readOnlyPullRequestViewerPermissions(): StockRecord {
+  return {
+    stackRebase: false,
+    actions: [],
+    comment: false,
+    resolve: false,
+    verdicts: [],
+    requestReviewers: false,
+    updateMethods: [],
+    labels: false,
+    editChangeRequest: false,
+    maintainerEdits: false,
+  };
+}
+
+function sanitizeReadOnlyPrComment(raw: unknown, clean: StockClean): StockRecord | null {
+  const safe = stockRecord(clean(raw));
+  if (!safe || typeof safe.id !== "string" || typeof safe.body !== "string") return null;
+  return { ...safe, canEdit: false };
+}
+
+function sanitizeReadOnlyPrThread(raw: unknown, clean: StockClean): StockRecord | null {
+  const row = stockRecord(raw);
+  if (!row || !Array.isArray(row.comments)) return null;
+  const safe = stockRecord(clean(row));
+  if (!safe || typeof safe.id !== "string") return null;
+  const comments = row.comments
+    .map((entry) => sanitizeReadOnlyPrComment(entry, clean))
+    .filter((entry): entry is StockRecord => entry !== null);
+  return { ...safe, comments, canResolve: false };
+}
+
+function isProjectBoundPrCursorKey(
+  key: string,
+  projectId: string,
+  admittedRepos: ReadonlyArray<{ readonly host: string; readonly repository: string }>,
+): boolean {
+  if (!key || key.length > 256 || key in Object.prototype || /[\x00-\x1f\x7f]/.test(key)) return false;
+  if (key === projectId) return true;
+  if (key.startsWith(projectId)) {
+    const next = key[projectId.length];
+    if (next === " " || next === ":" || next === "/" || next === "|") return true;
+  }
+  const keyLower = key.toLowerCase();
+  for (const { host, repository } of admittedRepos) {
+    const hostLower = host.toLowerCase();
+    const repoLower = repository.toLowerCase();
+    for (const sep of [" ", ":", "/"]) {
+      const exact = `${hostLower}${sep}${repoLower}`;
+      if (keyLower === exact) return true;
+      if (keyLower.startsWith(exact)) {
+        const next = keyLower[exact.length];
+        if (next === " " || next === ":" || next === "|" || next === "?" || next === "#") return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function scopedPullRequestResult(
+  method: string,
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+  admittedFamilyIds?: ReadonlySet<string>,
+  mintPrCursor?: (rawKey: string, rawValue: string) => { readonly key: string; readonly value: string } | null,
+): ScopedPullRequestOutcome {
+  if (!isLocalOwnerStockScope(scope) || stockDisposition("rpc", method) !== "scoped_read") {
+    return { ok: false };
+  }
+  switch (method) {
+    case "pullRequests.list": {
+      const row = stockRecord(raw);
+      if (!row) return { ok: false };
+      const rawProviders = Array.isArray(row.providers) ? row.providers : [];
+      const providers: StockRecord[] = rawProviders.flatMap((entry) => {
+        const provider = stockRecord(entry);
+        if (!provider) return [];
+        const rawProjectIds = provider.projectIds;
+        if (
+          !Array.isArray(rawProjectIds) ||
+          rawProjectIds.length === 0 ||
+          !rawProjectIds.every((id) => typeof id === "string" && id.trim().length > 0) ||
+          !rawProjectIds.includes(scope.projectId)
+        ) {
+          return [];
+        }
+        const { projectIds: _pids, actions: _actions, ...rest } = provider;
+        const safe = stockRecord(clean(rest));
+        if (!safe || typeof safe.host !== "string") return [];
+        return [{ ...safe, projectCount: 1, projectIds: [scope.projectId], actions: [] }];
+      });
+      const rawEntries = Array.isArray(row.entries) ? row.entries : [];
+      const entries = rawEntries.flatMap((entry) => {
+        const pr = stockRecord(entry);
+        if (!pr || pr.projectId !== scope.projectId) return [];
+        const safe = stockRecord(clean(pr));
+        if (!safe || safe.projectId !== scope.projectId || typeof safe.url !== "string") return [];
+        return [safe];
+      });
+      const rawErrors = Array.isArray(row.errors) ? row.errors : [];
+      const errors = rawErrors.flatMap((entry) => {
+        const err = stockRecord(entry);
+        if (!err || err.projectId !== scope.projectId) return [];
+        const safe = stockRecord(clean(err));
+        return safe && safe.projectId === scope.projectId ? [safe] : [];
+      });
+      const allowedHosts = new Set<string>();
+      for (const p of providers) {
+        if (typeof p.host === "string") allowedHosts.add(p.host);
+      }
+      const admittedRepos: Array<{ readonly host: string; readonly repository: string }> = [];
+      for (const e of entries) {
+        if (typeof e.host === "string") {
+          allowedHosts.add(e.host);
+          if (typeof e.repository === "string") {
+            admittedRepos.push({ host: e.host, repository: e.repository });
+          }
+        }
+      }
+      const viewers: Record<string, string> = {};
+      const rawViewers = stockRecord(row.viewers);
+      if (rawViewers) {
+        for (const [host, viewer] of Object.entries(rawViewers)) {
+          if (!allowedHosts.has(host)) continue;
+          const safeViewer = clean(viewer);
+          if (typeof safeViewer === "string" && safeViewer.trim().length > 0) {
+            viewers[host] = safeViewer;
+          }
+        }
+      }
+      const nextCursors: Record<string, string> = {};
+      const rawCursors = stockRecord(row.nextCursors);
+      if (rawCursors) {
+        for (const [key, cursor] of Object.entries(rawCursors)) {
+          if (!isProjectBoundPrCursorKey(key, scope.projectId, admittedRepos)) continue;
+          const safeCursor = clean(cursor);
+          if (typeof safeCursor !== "string" || safeCursor.trim().length === 0) continue;
+          if (mintPrCursor) {
+            const minted = mintPrCursor(key, safeCursor.trim());
+            if (minted && minted.key && !(minted.key in Object.prototype) && minted.value) {
+              nextCursors[minted.key] = minted.value;
+            }
+          } else {
+            nextCursors[key] = safeCursor.trim();
+          }
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          viewers,
+          providers,
+          entries,
+          errors,
+          truncated: row.truncated === true,
+          nextCursors,
+        },
+      };
+    }
+    case "pullRequests.listStats": {
+      const row = stockRecord(raw);
+      if (!row || !Array.isArray(row.stats)) return { ok: false };
+      const stats = row.stats.flatMap((entry) => {
+        const stat = stockRecord(entry);
+        if (!stat || stat.projectId !== scope.projectId) return [];
+        const safe = stockRecord(clean(stat));
+        return safe && safe.projectId === scope.projectId ? [safe] : [];
+      });
+      return { ok: true, value: { stats } };
+    }
+    case "pullRequests.filterOptions": {
+      const row = stockRecord(raw);
+      if (!row) return { ok: false };
+      const labels = Array.isArray(row.labels)
+        ? row.labels.map((item) => stockRecord(clean(item))).filter((item): item is StockRecord => item !== null)
+        : [];
+      const authors = Array.isArray(row.authors)
+        ? row.authors.map((item) => stockRecord(clean(item))).filter((item): item is StockRecord => item !== null)
+        : [];
+      const references = Array.isArray(row.references)
+        ? row.references.map((item) => stockRecord(clean(item))).filter((item): item is StockRecord => item !== null)
+        : [];
+      return {
+        ok: true,
+        value: {
+          labels,
+          authors,
+          references,
+          truncated: row.truncated === true,
+        },
+      };
+    }
+    case "pullRequests.routing": {
+      const row = stockRecord(raw);
+      if (!row) return { ok: false };
+      const safe = stockRecord(clean(row));
+      if (!safe || typeof safe.accountId !== "string" || typeof safe.host !== "string" ||
+          typeof safe.provider !== "string" || typeof safe.viewer !== "string" ||
+          typeof safe.projectTitle !== "string") {
+        return { ok: false };
+      }
+      return { ok: true, value: { ...safe, workspaceRoot: scope.workspaceRoot ?? "/" } };
+    }
+    case "pullRequests.summary":
+    case "pullRequests.preview": {
+      const row = stockRecord(raw);
+      if (!row || row.projectId !== scope.projectId) return { ok: false };
+      const safe = stockRecord(clean(row));
+      if (!safe || safe.projectId !== scope.projectId || typeof safe.url !== "string") return { ok: false };
+      return { ok: true, value: safe };
+    }
+    case "pullRequests.detail": {
+      const row = stockRecord(raw);
+      if (!row || row.projectId !== scope.projectId) return { ok: false };
+      const safe = stockRecord(clean(row));
+      if (!safe || safe.projectId !== scope.projectId || typeof safe.url !== "string") return { ok: false };
+      return {
+        ok: true,
+        value: {
+          ...safe,
+          workspaceRoot: scope.workspaceRoot ?? "/",
+          capabilities: readOnlyPullRequestCapabilities(row.capabilities),
+          viewerPermissions: readOnlyPullRequestViewerPermissions(),
+        },
+      };
+    }
+    case "pullRequests.checks": {
+      if (raw === null) return { ok: true, value: null };
+      const row = stockRecord(raw);
+      if (!row) return { ok: false };
+      const safe = stockRecord(clean(row));
+      if (!safe || !Array.isArray(safe.checks)) return { ok: false };
+      return { ok: true, value: safe };
+    }
+    case "pullRequests.stack": {
+      if (raw === null) return { ok: true, value: null };
+      const row = stockRecord(raw);
+      if (!row) return { ok: false };
+      const safe = stockRecord(clean(row));
+      if (!safe || !Array.isArray(safe.layers) || typeof safe.url !== "string") return { ok: false };
+      return { ok: true, value: safe };
+    }
+    case "pullRequests.changeBreakdown": {
+      if (raw === null) return { ok: true, value: null };
+      const row = stockRecord(raw);
+      if (!row) return { ok: false };
+      const safe = stockRecord(clean(row));
+      return safe ? { ok: true, value: safe } : { ok: false };
+    }
+    case "pullRequests.activity": {
+      const row = stockRecord(raw);
+      if (!row) return { ok: false };
+      const safe = stockRecord(clean(row));
+      if (!safe) return { ok: false };
+      const comments = Array.isArray(row.comments)
+        ? row.comments
+          .map((entry) => sanitizeReadOnlyPrComment(entry, clean))
+          .filter((entry): entry is StockRecord => entry !== null)
+        : [];
+      const reviewThreads = Array.isArray(row.reviewThreads)
+        ? row.reviewThreads
+          .map((entry) => sanitizeReadOnlyPrThread(entry, clean))
+          .filter((entry): entry is StockRecord => entry !== null)
+        : [];
+      const overviewThreads = Array.isArray(row.overviewThreads)
+        ? row.overviewThreads
+          .map((entry) => sanitizeReadOnlyPrThread(entry, clean))
+          .filter((entry): entry is StockRecord => entry !== null)
+        : undefined;
+      return {
+        ok: true,
+        value: {
+          ...safe,
+          comments,
+          reviewThreads,
+          ...(overviewThreads !== undefined ? { overviewThreads } : {}),
+        },
+      };
+    }
+    case "pullRequests.threadComments": {
+      const row = stockRecord(raw);
+      if (!row || !Array.isArray(row.comments)) return { ok: false };
+      const comments = row.comments
+        .map((entry) => sanitizeReadOnlyPrComment(entry, clean))
+        .filter((entry): entry is StockRecord => entry !== null);
+      const nextCursor = row.nextCursor === null
+        ? null
+        : (typeof clean(row.nextCursor) === "string" ? clean(row.nextCursor) as string : null);
+      const hiddenCount = safeBoundInt(row.hiddenCount, 0, Number.MAX_SAFE_INTEGER);
+      return {
+        ok: true,
+        value: {
+          comments,
+          nextCursor,
+          ...(hiddenCount !== null ? { hiddenCount } : {}),
+        },
+      };
+    }
+    case "pullRequests.linkedThreads": {
+      const row = stockRecord(raw);
+      if (!row || !Array.isArray(row.threads)) return { ok: false };
+      const threads = row.threads.flatMap((entry) => {
+        const thread = stockRecord(entry);
+        if (!thread || thread.projectId !== scope.projectId || typeof thread.id !== "string") return [];
+        const admitted = thread.id === scope.threadId || Boolean(admittedFamilyIds?.has(thread.id));
+        if (!admitted) return [];
+        const safe = stockRecord(clean(selectFields(thread, "id projectId title archivedAt settled")));
+        return safe && safe.id === thread.id && safe.projectId === scope.projectId ? [safe] : [];
+      });
+      return { ok: true, value: { threads } };
+    }
+    case "pullRequests.diffFileContents": {
+      const row = stockRecord(raw);
+      if (!row || typeof row.oldContents !== "string" || typeof row.newContents !== "string") {
+        return { ok: false };
+      }
+      const oldContents = clean(row.oldContents);
+      const newContents = clean(row.newContents);
+      if (typeof oldContents !== "string" || typeof newContents !== "string") return { ok: false };
+      return { ok: true, value: { oldContents, newContents } };
+    }
+    case "pullRequests.filesViewed": {
+      const row = stockRecord(raw);
+      if (!row || !Array.isArray(row.files)) return { ok: false };
+      const safe = stockRecord(clean(row));
+      if (!safe || !Array.isArray(safe.files)) return { ok: false };
+      return { ok: true, value: { files: safe.files, truncated: safe.truncated === true } };
+    }
+    default:
+      return { ok: false };
+  }
+}
+
+export function scopedPullRequestRefreshEvent(
+  raw: unknown,
+  scope: StockBinding,
+  clean: StockClean,
+): StockRecord | number | null {
+  if (!isLocalOwnerStockScope(scope)) return null;
+  if (typeof raw === "number") {
+    return safeBoundInt(raw, 0, Number.MAX_SAFE_INTEGER);
+  }
+  const row = stockRecord(raw);
+  const revision = safeBoundInt(row?.revision, 0, Number.MAX_SAFE_INTEGER);
+  if (!row || revision === null) return null;
+  const out: StockRecord = { revision };
+  if (typeof row.streamId === "string") {
+    const streamId = clean(row.streamId);
+    if (typeof streamId === "string" && streamId.trim().length > 0) out.streamId = streamId;
+  }
+  if (typeof row.reason === "string" && PR_REFRESH_REASONS.has(row.reason)) {
+    out.reason = row.reason;
+  }
+  if (row.scope !== undefined) {
+    const refreshScope = stockRecord(row.scope);
+    if (!refreshScope) return null;
+    const hasProjectFilter =
+      refreshScope.projectId !== undefined ||
+      refreshScope.projectIds !== undefined ||
+      refreshScope.reference !== undefined;
+    if (hasProjectFilter) {
+      const refObj = stockRecord(refreshScope.reference);
+      const matchesProject =
+        refreshScope.projectId === scope.projectId ||
+        (Array.isArray(refreshScope.projectIds) && refreshScope.projectIds.includes(scope.projectId)) ||
+        refObj?.projectId === scope.projectId;
+      if (!matchesProject) return null;
+      const outScope: StockRecord = { projectId: scope.projectId };
+      if (Array.isArray(refreshScope.projectIds)) {
+        outScope.projectIds = [scope.projectId];
+      }
+      if (Array.isArray(refreshScope.repositories)) {
+        const repositories = refreshScope.repositories.flatMap((entry) => {
+          const repo = stockRecord(entry);
+          const host = safePrHost(repo?.host);
+          const repository = safePrRepo(repo?.repository);
+          if (!host || !repository) return [];
+          const safe = stockRecord(clean({ host, repository }));
+          return safe && typeof safe.host === "string" && typeof safe.repository === "string" ? [safe] : [];
+        });
+        if (repositories.length > 0) outScope.repositories = repositories;
+      }
+      if (refObj && refObj.projectId === scope.projectId) {
+        const safeRef = scopedPullRequestRef(refObj, scope);
+        if (safeRef) outScope.reference = safeRef;
+      }
+      out.scope = outScope;
+    }
+    // If refreshScope had only repositories and no project identity, drop scope so foreign
+    // repository names cannot leak across projects while keeping the revision wake signal.
+  }
+  return out;
+}
+
+export function scopedPullRequestLinkedThreadRefreshEvent(raw: unknown, scope: StockBinding): number | null {
+  if (!isLocalOwnerStockScope(scope)) return null;
+  return safeBoundInt(raw, 0, Number.MAX_SAFE_INTEGER);
 }

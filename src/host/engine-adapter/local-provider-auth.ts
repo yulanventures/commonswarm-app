@@ -4,7 +4,10 @@
  *
  * Security invariants:
  * - Strictly invoked by the local Desktop owner process (`openLocalOwnerSession`);
- *   never exposed on the Broker RPC allowlist, remote relay, or stock tunnel.
+ *   never exposed on the Broker RPC allowlist or remote relay.
+ * - The stock tunnel admits provider setup for the local owner alone, through the reviewed
+ *   `local_owner_write` and `local_owner_stream` calls in `stock-protocol-inventory.ts`. The
+ *   Desktop owner process executes them; the lease socket and relayed sessions never carry them.
  * - Closed built-in provider allowlist intersected with the host's `policy.allowed_providers`.
  * - Optional custom `binaryPath` is validated fail-closed (absolute path, no traversal or
  *   control characters, regular executable file on disk, non-group/world-writable, owned by
@@ -472,7 +475,7 @@ export async function configureLocalEngineProvider(
   transport: EngineTransport,
   input: {
     readonly instanceId: string;
-    readonly enabled: boolean;
+    readonly enabled?: boolean;
     readonly binaryPath?: string | null;
   },
   allowedProviders: readonly string[],
@@ -481,6 +484,9 @@ export async function configureLocalEngineProvider(
 ): Promise<LocalProviderSummary> {
   assertCurrent();
   const instanceId = assertAllowedLocalProvider(input.instanceId, allowedProviders);
+  if (input.enabled === undefined && input.binaryPath === undefined) {
+    throw new LocalProviderAuthError("invalid_provider_config", "Specify enabled or binaryPath.");
+  }
   let verifiedBinaryPath: string | null | undefined = undefined;
   if (input.binaryPath !== undefined) {
     if (input.binaryPath === null || input.binaryPath.trim() === "") {
@@ -489,32 +495,44 @@ export async function configureLocalEngineProvider(
       verifiedBinaryPath = verifyTrustedLocalBinaryPath(input.binaryPath, binaryOptions);
     }
   }
-  const settings = await transport.call<Record<string, unknown>>("server.getSettings", {});
+  const settings = await transport.call<Record<string, unknown>>("server.getSettings", {}, assertCurrent);
   assertCurrent();
   const providerInstances = asRecord(settings?.providerInstances) ?? {};
   const existingInstance = asRecord(providerInstances[instanceId]) ?? {};
   const existingConfig = asRecord(existingInstance.config) ?? {};
+  const resolvedEnabled =
+    typeof input.enabled === "boolean"
+      ? input.enabled
+      : typeof existingInstance.enabled === "boolean"
+        ? existingInstance.enabled
+        : typeof existingConfig.enabled === "boolean"
+          ? existingConfig.enabled
+          : undefined;
   const nextConfig: Record<string, unknown> = {
     ...existingConfig,
-    enabled: input.enabled,
+    ...(resolvedEnabled !== undefined ? { enabled: resolvedEnabled } : {}),
   };
   if (verifiedBinaryPath === null) {
     delete nextConfig.binaryPath;
   } else if (typeof verifiedBinaryPath === "string") {
     nextConfig.binaryPath = verifiedBinaryPath;
   }
-  await transport.call("server.updateSettings", {
-    patch: {
-      providerInstances: {
-        [instanceId]: {
-          ...existingInstance,
-          driver: instanceId,
-          enabled: input.enabled,
-          config: nextConfig,
+  await transport.call(
+    "server.updateSettings",
+    {
+      patch: {
+        providerInstances: {
+          [instanceId]: {
+            ...existingInstance,
+            driver: instanceId,
+            ...(resolvedEnabled !== undefined ? { enabled: resolvedEnabled } : {}),
+            config: nextConfig,
+          },
         },
       },
     },
-  });
+    assertCurrent,
+  );
   assertCurrent();
   const providers = await listLocalEngineProviders(transport, allowedProviders, assertCurrent, {
     refresh: true,

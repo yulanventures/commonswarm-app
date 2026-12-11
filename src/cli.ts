@@ -27,6 +27,7 @@ import { NO_LISTENER_STATUS, NO_LISTENER_STATUS_SENTENCE } from "./listener/main
 import { signalDuration } from "./cloud/signal-duration.js";
 import { choiceOptions, markRecommended, parseChoiceOptionFlag, type ChoiceOption } from "./cloud/choices.js";
 import { CLI_BUILD_VERSION } from "./cloud/client-build.js";
+import { formatUpdateResult, runSelfUpdate } from "./cli-update.js";
 import { pendingAccessAge, readPendingAccessOptional, type PendingAgentAccess } from "./cloud/pending-access.js";
 import {
   AGENT_PRESENCE_LABELS,
@@ -814,7 +815,8 @@ export const KNOWN_FLAGS = new Set([
   "conversation", "mentions", "after", "after-created-at", "after-id", "timeout",
   "check-id", "subject-repo", "pr", "seat", "verdict", "note", "conversation-id", "thread-root-id",
   "daemon-home", "transport", "port", "workspace-root", "allow-origin", "allow-terminal",
-  "label", "relay-url", "engine-version", "engine-url", "engine-token-file", "engine-bin", "engine-home",
+  "label", "relay-url", "engine-version", "engine-url", "engine-token-file", "engine-bin", "engine-dir", "engine-home",
+  "owner-attach", "desktop", "node-bin", "no-load",
   "jwks-file", "role", "broker-uid", "broker-gid", "bridge-uid", "bridge-gid", "owner-uid",
   "bridge-socket", "owner-socket", "bridge-status-file", "pf-preflight-stamp",
   "key-id", "confirm-sas", "stock-challenge", "stock-proof", "binding-id", "expected-epoch",
@@ -823,6 +825,7 @@ export const KNOWN_FLAGS = new Set([
   "project-id", "seat-profile", "settings-file", "profile-owner-uid", "cswarm-bin", "server-name", "detach", "force-replace",
   "provider-id", "binary", "anchor-root",
   "hardened", "host-identity", "client-key", "list",
+  "check", "allow-downgrade",
 ]);
 
 export const BOOLEAN_FLAGS = new Set([
@@ -836,6 +839,7 @@ export const BOOLEAN_FLAGS = new Set([
   "broadcast-to-channel",
   "confirm-standing", "clear-pending", "clear-purpose",
   "detach",
+  "desktop",
   "dry-run",
   "force-file-store",
   "force-replace",
@@ -861,6 +865,8 @@ export const BOOLEAN_FLAGS = new Set([
   "exit-on-arrival",
   "take-over",
   "no-browser",
+  "no-load",
+  "owner-attach",
   "reveal-anon-key",
   "repo",
   "standing",
@@ -883,6 +889,8 @@ export const BOOLEAN_FLAGS = new Set([
   "escalated",
   "archived",
   "new-group",
+  "check",
+  "allow-downgrade",
 ]);
 
 const UUID_RE =
@@ -7825,9 +7833,8 @@ export function listenerStatusJson(
   };
 }
 
-const CSWARM_UPDATE_INSTALLER = "curl -fsSL https://commonswarm.com/install.sh | sh";
-const CSWARM_UPDATE_NPM = "npm install -g commonswarm";
-const CSWARM_UPGRADE_STOP = `The command edge requires a newer cswarm (upgrade_required). Update with ${CSWARM_UPDATE_INSTALLER} or ${CSWARM_UPDATE_NPM}. ${RENEWAL_UPGRADE_LISTENER_ACTION}`;
+const CSWARM_UPDATE_COMMAND = "cswarm update";
+const CSWARM_UPGRADE_STOP = `The command edge requires a newer cswarm (upgrade_required). Run ${CSWARM_UPDATE_COMMAND}. ${RENEWAL_UPGRADE_LISTENER_ACTION}`;
 
 function credentialStoppedSentence(edge: "read" | "command" | null = null): string {
   const codes = (edge === "command"
@@ -13708,13 +13715,13 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
       handler: traced("runHost:mcp-attach", runHostCommand),
       description: "Attach or detach a seat-bound CommonSwarm MCP server on a local Engine project.",
       mutates: true,
-      flags: ["engine-url", "engine-token-file", "settings-file", "profile-owner-uid", "project-id", "seat-profile", "agent-token-file", "workspace-id", "host-session-id", "provider", "cswarm-bin", "server-name", "detach", "force-replace", "json"],
+      flags: ["engine-url", "engine-token-file", "settings-file", "state-dir", "profile-owner-uid", "project-id", "seat-profile", "agent-token-file", "workspace-id", "host-session-id", "provider", "cswarm-bin", "server-name", "detach", "force-replace", "json"],
       transports: STDIO_ONLY,
       ...REFUSE_PROFILE,
       visible: true,
       help: [
-        "cswarm host mcp-attach (--settings-file <userdata/settings.json> | --engine-url <ws://127.0.0.1:port> --engine-token-file <path>) --project-id <id> (--seat-profile <abs-path> | --agent-token-file <abs-path> --workspace-id <uuid>) [--profile-owner-uid <uid>] [--host-session-id <id>] [--provider <name>] [--cswarm-bin <path>] [--server-name <name>] [--force-replace] [--json]",
-        "cswarm host mcp-attach (--settings-file <userdata/settings.json> | --engine-url <ws://127.0.0.1:port> --engine-token-file <path>) --project-id <id> --detach [--server-name <name>] [--json]",
+        "cswarm host mcp-attach (--settings-file <userdata/settings.json> | --engine-url <ws://127.0.0.1:port> --engine-token-file <path>) --project-id <id> (--seat-profile <abs-path> | --agent-token-file <abs-path> --workspace-id <uuid>) [--state-dir <dir>] [--profile-owner-uid <uid>] [--host-session-id <id>] [--provider <name>] [--cswarm-bin <path>] [--server-name <name>] [--force-replace] [--json]",
+        "cswarm host mcp-attach (--settings-file <userdata/settings.json> | --engine-url <ws://127.0.0.1:port> --engine-token-file <path>) --project-id <id> --detach [--state-dir <dir>] [--server-name <name>] [--json]",
       ],
     }),
     "discover-acp": commandEntry({
@@ -13761,15 +13768,29 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
       handler: traced("runHost:run", runHostCommand),
       description: "Run the host broker, isolated relay bridge, or hardened split-process launcher.",
       mutates: true,
-      flags: [...TARGET_FLAGS, "role", "state-dir", "bridge-socket", "owner-socket", "bridge-status-file", "wake-seats-file", "wake-state-dir", "relay-url", "engine-url", "engine-token-file", "engine-bin", "engine-home", "jwks-file", "pf-preflight-stamp", "hardened", "broker-uid", "broker-gid", "bridge-uid", "bridge-gid", "owner-uid", "json"],
+      flags: [...TARGET_FLAGS, "role", "state-dir", "bridge-socket", "owner-socket", "bridge-status-file", "wake-seats-file", "wake-state-dir", "relay-url", "engine-url", "engine-token-file", "engine-bin", "engine-dir", "engine-home", "owner-attach", "jwks-file", "pf-preflight-stamp", "hardened", "broker-uid", "broker-gid", "bridge-uid", "bridge-gid", "owner-uid", "json"],
       transports: STDIO_ONLY,
       ...REFUSE_PROFILE,
       visible: true,
       help: [
-        "cswarm host run --relay-url <wss-url> --engine-url <http://127.0.0.1:port> --engine-token-file <path> [--engine-bin <path>] [--engine-home <path>] [--jwks-file <path>] [--wake-seats-file <path>] [--wake-state-dir <path>] [--state-dir <path>] [--url <url> --anon-key <key>] [--json]",
-        "cswarm host run --role broker [--hardened --broker-uid <uid> --bridge-uid <uid> --owner-uid <uid> --bridge-socket <path> --owner-socket <path> --jwks-file <path>] --engine-url <http://127.0.0.1:port> --engine-token-file <path> [--state-dir <path>] [--url <url> --anon-key <key>] [--json]",
+        "cswarm host run --relay-url <wss-url> (--engine-dir <path> | --engine-url <http://127.0.0.1:port> --engine-token-file <path>) [--owner-attach] [--engine-bin <path>] [--engine-home <path>] [--jwks-file <path>] [--wake-seats-file <path>] [--wake-state-dir <path>] [--state-dir <path>] [--url <url> --anon-key <key>] [--json]",
+        "cswarm host run --role broker [--hardened --broker-uid <uid> --bridge-uid <uid> --owner-uid <uid> --bridge-socket <path> --owner-socket <path> --jwks-file <path>] (--engine-dir <path> | --engine-url <http://127.0.0.1:port> --engine-token-file <path>) [--owner-attach] [--state-dir <path>] [--url <url> --anon-key <key>] [--json]",
         "cswarm host run --role bridge [--hardened --bridge-uid <uid> [--broker-uid <uid>] [--owner-uid <uid>]] --bridge-socket <path> --relay-url <wss-url> --url <url> [--anon-key <key>] [--bridge-status-file <path>] [--wake-seats-file <path>] [--wake-state-dir <path>] [--json]",
         "cswarm host run --role launcher --hardened --broker-uid <uid> --bridge-uid <uid> --owner-uid <uid> [--broker-gid <gid>] [--bridge-gid <gid>] --state-dir <path> --bridge-socket <path> --owner-socket <path> --jwks-file <path> --relay-url <wss-url> --engine-url <http://127.0.0.1:port> --engine-token-file <path> [--pf-preflight-stamp <path>] [--bridge-status-file <path>] [--wake-seats-file <path>] [--wake-state-dir <path>] --url <url> [--anon-key <key>] [--json]",
+      ],
+    }),
+    daemon: commandEntry({
+      ...noTool("installs or controls an unprivileged per-user macOS LaunchAgent for the local host daemon; never a model tool"),
+      handler: traced("runHost:daemon", runHostCommand),
+      description: "Install, control, or inspect the unprivileged per-user LaunchAgent host daemon (macOS).",
+      mutates: true,
+      flags: [...TARGET_FLAGS, "state-dir", "desktop", "engine-dir", "relay-url", "label", "node-bin", "cswarm-bin", "no-load", "json"],
+      transports: STDIO_ONLY,
+      ...REFUSE_PROFILE,
+      visible: true,
+      help: [
+        "cswarm host daemon install [--state-dir <path> | --desktop] [--engine-dir <path>] [--url <url>] [--relay-url <wss-url>] [--label <launchd-label>] [--node-bin <path>] [--cswarm-bin <path>] [--no-load] [--json]",
+        "cswarm host daemon (start | stop | restart | status | uninstall) [--state-dir <path> | --desktop] [--label <launchd-label>] [--json]",
       ],
     }),
     status: commandEntry({
@@ -13783,7 +13804,7 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
       visible: true,
       help: ["cswarm host status [--state-dir <path>] [--owner-socket <path>] [--bridge-status-file <path>] [--engine-url <http://127.0.0.1:port> --engine-token-file <path>] [--json]"],
     }),
-  }, (args) => args.positionals[1], () => new UsageError("host requires enroll, pair, keys, bind, move, unbind, mcp-attach, jwks-sync, run, or status"), {
+  }, (args) => args.positionals[1], () => new UsageError("host requires enroll, pair, keys, bind, move, unbind, mcp-attach, jwks-sync, run, daemon, or status"), {
     refusalPolicy: { flags: [...TARGET_FLAGS, "state-dir", "json"], ...REFUSE_PROFILE },
     refusalTrace: "runHost",
   }),
@@ -13983,7 +14004,24 @@ export const AGENT_COMMANDS: Record<string, AgentCommandRoot> = {
   command: commandEntry({ ...noTool("open protocol command surface; not a bounded MCP tool"), handler: traced("runTaskCommand", runTaskCommand), description: "Send an open protocol task command.", mutates: true, flags: [...agentFlags, ...TASK_FLAGS], transports: ALL_TRANSPORTS, ...REFUSE_PROFILE, visible: true, help: ["cswarm command <kind> [--url <url> --anon-key <key>] [--workspace-id <uuid>] [--agent-token-file <path> | --agent-token-stdin] [command fields]"] }),
   dogfood: commandEntry({ ...noTool("internal development workflow; not a model coordination tool"), handler: traced("runDogfood", runDogfood), description: "Submit dogfood evidence.", mutates: true, flags: [...agentFlags, ...TASK_FLAGS], transports: STDIO_ONLY, ...REFUSE_PROFILE, visible: true, help: ["cswarm dogfood [--url <url> --anon-key <key>] [--workspace-id <uuid>] [--agent-token-file <path> | --agent-token-stdin] --slug <slug> --branch <branch> --head-sha <sha> --evidence <ref>"] }),
   "seed-fixture": commandEntry({ ...noTool("test fixture bridge; never a model tool"), handler: traced("runSeed", runSeed), description: "Seed a local test fixture.", mutates: true, flags: ["uid", "device-id", "workspace-id", "display-name", "workspace-name", "agent-name"], transports: STDIO_ONLY, ...REFUSE_PROFILE, visible: true, help: ["cswarm seed-fixture --uid <auth-user-uuid> [--device-id <uuid>] [--workspace-id <uuid>]"] }),
+  update: commandEntry({ ...noTool("local CLI self-update; never an MCP tool"), handler: traced("runUpdate", runUpdate), description: "Check for or install a newer release of cswarm.", mutates: true, flags: ["check", "version", "allow-downgrade", "json"], transports: STDIO_ONLY, ...REFUSE_PROFILE, visible: true, help: ["cswarm update [--check] [--version <x.y.z>] [--allow-downgrade] [--json]"] }),
 };
+
+export const RUN_UPDATE_ACCEPTED_FLAGS = ["check", "version", "allow-downgrade", "json"] as const;
+
+async function runUpdate(args: Arguments): Promise<void> {
+  args.assertShape(RUN_UPDATE_ACCEPTED_FLAGS, 1);
+  const result = await runSelfUpdate({
+    check: args.has("check"),
+    version: args.optional("version"),
+    allowDowngrade: args.has("allow-downgrade"),
+  });
+  if (args.has("json")) {
+    printJson({ ...result });
+    return;
+  }
+  process.stdout.write(`${formatUpdateResult(result)}\n`);
+}
 
 function mergeHelpFlags(...lists: readonly (readonly string[])[]): readonly string[] {
   return [...new Set(lists.flat())];
@@ -14019,7 +14057,7 @@ const HOST_UNBIND_ACCEPTED_FLAGS: readonly string[] = [
   ...TARGET_FLAGS, "state-dir", "owner-socket", "bridge-status-file", "binding-id", "expected-epoch", "force", "json",
 ];
 const HOST_MCP_ATTACH_ACCEPTED_FLAGS: readonly string[] = [
-  "engine-url", "engine-token-file", "settings-file", "profile-owner-uid", "project-id", "seat-profile", "agent-token-file",
+  "engine-url", "engine-token-file", "settings-file", "state-dir", "profile-owner-uid", "project-id", "seat-profile", "agent-token-file",
   "workspace-id", "host-session-id", "provider", "cswarm-bin", "server-name", "detach", "force-replace", "json",
 ];
 const HOST_DISCOVER_ACP_ACCEPTED_FLAGS: readonly string[] = [
@@ -14036,8 +14074,11 @@ const HOST_JWKS_SYNC_ACCEPTED_FLAGS: readonly string[] = [
 const HOST_RUN_ACCEPTED_FLAGS: readonly string[] = [
   ...TARGET_FLAGS, "role", "state-dir", "bridge-socket", "owner-socket", "bridge-status-file",
   "wake-seats-file", "wake-state-dir",
-  "relay-url", "engine-url", "engine-token-file", "engine-bin", "engine-home", "jwks-file", "pf-preflight-stamp",
+  "relay-url", "engine-url", "engine-token-file", "engine-bin", "engine-dir", "engine-home", "owner-attach", "jwks-file", "pf-preflight-stamp",
   "hardened", "broker-uid", "broker-gid", "bridge-uid", "bridge-gid", "owner-uid", "json",
+];
+const HOST_DAEMON_ACCEPTED_FLAGS: readonly string[] = [
+  ...TARGET_FLAGS, "state-dir", "desktop", "engine-dir", "relay-url", "label", "node-bin", "cswarm-bin", "no-load", "json",
 ];
 const HOST_STATUS_ACCEPTED_FLAGS: readonly string[] = [
   "state-dir", "owner-socket", "bridge-status-file", "engine-url", "engine-token-file", "json",
@@ -14093,6 +14134,7 @@ export const HANDLER_HELP_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "host.add-acp-agent": HOST_ADD_ACP_AGENT_ACCEPTED_FLAGS,
   "host.jwks-sync": HOST_JWKS_SYNC_ACCEPTED_FLAGS,
   "host.run": HOST_RUN_ACCEPTED_FLAGS,
+  "host.daemon": HOST_DAEMON_ACCEPTED_FLAGS,
   "host.status": HOST_STATUS_ACCEPTED_FLAGS,
   get "session.start"() { return SESSION_START_ACCEPTED_FLAGS.filter(flag => !(SESSION_START_REFUSED_FLAGS as readonly string[]).includes(flag)); },
   "session.status": SESSION_PROFILE_STATUS_ACCEPTED_FLAGS,
@@ -14187,6 +14229,7 @@ export const HANDLER_HELP_FLAGS: Readonly<Record<string, readonly string[]>> = {
   command: RUN_TASK_COMMAND_1_ACCEPTED_FLAGS,
   dogfood: RUN_DOGFOOD_1_ACCEPTED_FLAGS,
   "seed-fixture": RUN_SEED_1_ACCEPTED_FLAGS,
+  update: RUN_UPDATE_ACCEPTED_FLAGS,
 };
 
 export const VARIANT_HELP_FLAGS: Readonly<Record<string, readonly string[]>> = {
@@ -14307,6 +14350,7 @@ function shouldSkipLocalWakeHealthNotice(verb: string, args: Arguments): boolean
     verb === "hook" ||
     verb === "receive" ||
     verb === "mcp" ||
+    verb === "update" ||
     verb === "__listen-supervisor"
   ) {
     return true;
@@ -15407,6 +15451,10 @@ async function runHostCommand(args: Arguments): Promise<void> {
     const detach = args.has("detach");
     const workspaceId = args.optional("workspace-id");
     if (workspaceId !== undefined) uuid(workspaceId, "--workspace-id");
+    const offlinePolicy = hostCli.resolveOfflineHostProviderUpdatePolicy({
+      stateDir,
+      settingsFile,
+    });
     const result = await hostCli.attachCommonswarmMcpToEngine({
       ...(settingsFile ? { settingsFile } : {}),
       ...(engineUrl ? { engineUrl } : {}),
@@ -15422,6 +15470,8 @@ async function runHostCommand(args: Arguments): Promise<void> {
       serverName: args.optional("server-name"),
       detach,
       forceReplace: args.has("force-replace"),
+      ...(offlinePolicy.hostProfile ? { hostProfile: offlinePolicy.hostProfile } : {}),
+      enableProviderUpdateChecks: offlinePolicy.enableProviderUpdateChecks,
     });
     if (args.has("json")) {
       printJson({ ...result });
@@ -15478,13 +15528,18 @@ async function runHostCommand(args: Arguments): Promise<void> {
       (Boolean(engineThreadId) || rawWakeMode === "new_thread");
     const client = wantsBind && !dryRun ? await openCloudClient() : undefined;
 
+    const settingsFile = args.optional("settings-file");
+    const offlinePolicy = hostCli.resolveOfflineHostProviderUpdatePolicy({
+      stateDir,
+      settingsFile,
+    });
     const result = await hostCli.addLocalAcpAgent({
       kind: rawKind,
       name: args.optional("name"),
       providerId: args.optional("provider-id"),
       binaryPath: args.optional("binary"),
       anchorRoot: args.optional("anchor-root"),
-      settingsFile: args.optional("settings-file"),
+      settingsFile,
       projectId: args.optional("project-id"),
       stateDir,
       ownerSocketPath: args.optional("owner-socket"),
@@ -15495,6 +15550,8 @@ async function runHostCommand(args: Arguments): Promise<void> {
       wakeThreadMode: rawWakeMode,
       client,
       dryRun,
+      ...(offlinePolicy.hostProfile ? { hostProfile: offlinePolicy.hostProfile } : {}),
+      enableProviderUpdateChecks: offlinePolicy.enableProviderUpdateChecks,
     });
     if (args.has("json")) {
       printJson({ ...result });
@@ -15568,7 +15625,9 @@ async function runHostCommand(args: Arguments): Promise<void> {
         "engine-url",
         "engine-token-file",
         "engine-bin",
+        "engine-dir",
         "engine-home",
+        "owner-attach",
         "jwks-file",
         "pf-preflight-stamp",
         "broker-gid",
@@ -15615,6 +15674,9 @@ async function runHostCommand(args: Arguments): Promise<void> {
       // require explicit CLI configuration so UID-ownership checks never fail on 3-UID hosts.
       if (!hardened) {
         throw new UsageError("--role launcher requires --hardened with distinct --broker-uid, --bridge-uid, and --owner-uid");
+      }
+      if (args.has("engine-dir") || args.has("owner-attach")) {
+        throw new UsageError("--engine-dir and --owner-attach are forbidden with --role launcher --hardened");
       }
       if (brokerUid === undefined || bridgeUid === undefined || ownerUid === undefined) {
         throw new UsageError("--role launcher --hardened requires --broker-uid, --bridge-uid, and --owner-uid");
@@ -15664,10 +15726,24 @@ async function runHostCommand(args: Arguments): Promise<void> {
       const resolvedTarget = await target(args);
       apiUrl = resolvedTarget.url;
       anonKey = anonKey ?? resolvedTarget.anonKey;
+    } else if (!anonKey && !hardened) {
+      try {
+        const resolvedTarget = await target(args);
+        if (resolvedTarget.url.replace(/\/+$/, "") === apiUrl.replace(/\/+$/, "")) {
+          anonKey = resolvedTarget.anonKey;
+        }
+      } catch {
+        // Public relay-auth endpoints can proceed without a local target file when explicit --url is set.
+      }
     }
     const relayUrl = args.optional("relay-url") ?? enrollment?.relay_url ?? undefined;
-    const engineUrl = args.required("engine-url");
-    const engineTokenFile = args.required("engine-token-file");
+    const engineDir = args.optional("engine-dir");
+    const enableLocalOwnerAttach = args.has("owner-attach");
+    if (hardened && (engineDir || enableLocalOwnerAttach)) {
+      throw new UsageError("--engine-dir and --owner-attach are forbidden with --hardened");
+    }
+    const engineUrl = engineDir ? args.optional("engine-url") : args.required("engine-url");
+    const engineTokenFile = engineDir ? args.optional("engine-token-file") : args.required("engine-token-file");
 
     if (role === "broker") {
       if (args.has("wake-seats-file") || args.has("wake-state-dir")) {
@@ -15680,8 +15756,10 @@ async function runHostCommand(args: Arguments): Promise<void> {
         apiUrl,
         anonKey,
         relayUrl,
-        engineUrl,
-        engineTokenFile,
+        ...(engineUrl ? { engineUrl } : {}),
+        ...(engineDir ? { engineDir } : {}),
+        ...(engineTokenFile ? { engineTokenFile } : {}),
+        ...(enableLocalOwnerAttach ? { enableLocalOwnerAttach: true } : {}),
         engineBin: args.optional("engine-bin"),
         engineHome: args.optional("engine-home"),
         jwksFile: args.optional("jwks-file"),
@@ -15705,8 +15783,10 @@ async function runHostCommand(args: Arguments): Promise<void> {
       apiUrl,
       anonKey,
       relayUrl,
-      engineUrl,
-      engineTokenFile,
+      ...(engineUrl ? { engineUrl } : {}),
+      ...(engineDir ? { engineDir } : {}),
+      ...(engineTokenFile ? { engineTokenFile } : {}),
+      ...(enableLocalOwnerAttach ? { enableLocalOwnerAttach: true } : {}),
       engineBin: args.optional("engine-bin"),
       engineHome: args.optional("engine-home"),
       jwksFile: args.optional("jwks-file"),
@@ -15718,6 +15798,74 @@ async function runHostCommand(args: Arguments): Promise<void> {
       json: args.has("json"),
     });
     return;
+  }
+
+  if (action === "daemon") {
+    args.assertShape(HOST_DAEMON_ACCEPTED_FLAGS, 3);
+    const subaction = args.positionals[2];
+    const daemonBaseOpts = {
+      ...(stateDir ? { stateDir } : {}),
+      desktop: args.has("desktop"),
+      label: args.optional("label"),
+    };
+    if (subaction === "install") {
+      const result = hostCli.installHostLaunchAgent({
+        ...daemonBaseOpts,
+        engineDir: args.optional("engine-dir"),
+        apiUrl: args.optional("url") ?? process.env.SWARM_CLOUD_URL,
+        anonKey: args.optional("anon-key") ?? process.env.SWARM_CLOUD_ANON_KEY,
+        relayUrl: args.optional("relay-url"),
+        nodeExecPath: args.optional("node-bin"),
+        cliEntryPath: args.optional("cswarm-bin"),
+        load: !args.has("no-load"),
+      });
+      if (args.has("json")) {
+        printJson({ ...result });
+      } else {
+        process.stdout.write(
+          `Installed per-user LaunchAgent ${result.label}\n` +
+            `  Plist: ${result.plistPath}\n` +
+            `  State dir: ${result.stateDir}\n` +
+            `  Engine dir: ${result.engineDir} (${result.enginePinnedCommit})\n` +
+            `  Loaded: ${result.loaded ? "yes" : "no (--no-load)"}\n`,
+        );
+      }
+      return;
+    }
+    if (subaction === "uninstall") {
+      const result = hostCli.uninstallHostLaunchAgent(daemonBaseOpts);
+      if (args.has("json")) {
+        printJson({ ...result });
+      } else {
+        process.stdout.write(`Uninstalled per-user LaunchAgent ${result.label} (${result.plistPath})\n`);
+      }
+      return;
+    }
+    if (subaction === "start" || subaction === "stop" || subaction === "restart") {
+      const result = hostCli.controlHostLaunchAgent(subaction, daemonBaseOpts);
+      if (args.has("json")) {
+        printJson({ ...result });
+      } else {
+        process.stdout.write(`LaunchAgent ${result.label}: ${result.action} (${result.domainTarget})\n`);
+      }
+      return;
+    }
+    if (subaction === "status") {
+      const result = await hostCli.inspectHostLaunchAgentStatus(daemonBaseOpts);
+      if (args.has("json")) {
+        printJson({ ...result });
+      } else {
+        process.stdout.write(
+          `LaunchAgent ${result.label}\n` +
+            `  Installed: ${result.installed ? "yes" : "no"} (${result.plistPath})\n` +
+            `  Loaded: ${result.launchdLoaded ? "yes" : "no"}${result.launchdPid ? ` (pid ${result.launchdPid})` : ""}\n` +
+            `  Owner attach: ${result.ownerAttachReady ? "ready" : "not ready"}${result.ownerAttachPid ? ` (pid ${result.ownerAttachPid})` : ""}\n` +
+            `  Broker reachable: ${result.brokerReachable ? "yes" : "no"}\n`,
+        );
+      }
+      return;
+    }
+    throw new UsageError("host daemon requires install, uninstall, start, stop, restart, or status");
   }
 
   if (action === "status") {
@@ -15737,5 +15885,5 @@ async function runHostCommand(args: Arguments): Promise<void> {
     return;
   }
 
-  throw new UsageError("host requires enroll, pair, keys, bind, move, unbind, mcp-attach, jwks-sync, run, or status");
+  throw new UsageError("host requires enroll, pair, keys, bind, move, unbind, mcp-attach, jwks-sync, run, daemon, or status");
 }

@@ -277,6 +277,8 @@ export function setChannelMessage(body: string, scope: "current" | "foreign", pr
   }));
 }
 
+/** Every row menu action that reached the controller, in order. */
+const menuCalls: Array<readonly [string, ...unknown[]]> = [];
 const launches: string[] = [];
 const attachmentReads: Array<{ fileId: string; purpose?: string; forceFresh?: boolean }> = [];
 const imageBytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6u8AAAAASUVORK5CYII="), (character) => character.charCodeAt(0));
@@ -301,6 +303,7 @@ Object.assign(window, {
   showAttachments,
   attachmentReads,
   fixtureLaunches: launches,
+  fixtureMenuCalls: menuCalls,
   relayPairingChecks,
   relaySocketAttempts,
   installExternalBridge: () => {
@@ -425,6 +428,45 @@ export async function bootstrapWebShell() {
           open: async () => ({ status: "refused" as const, reason: "Fixture connect refused." }),
         }),
         markActiveRead: async () => {},
+        setChannelStarred: async (channelId: string, starred: boolean) => {
+          menuCalls.push(["star", channelId, starred]);
+          patch({ channels: state.channels.map((channel) => channel.channelId === channelId ? { ...channel, starred } : channel) });
+        },
+        markConversationsRead: async (conversationIds: readonly string[]) => {
+          menuCalls.push(["read", ...conversationIds]);
+          patch({
+            channels: state.channels.map((channel) => conversationIds.includes(channel.conversationId) ? { ...channel, unreadCount: 0 } : channel),
+            conversations: state.conversations.map((conversation) =>
+              conversationIds.includes(conversation.conversationId) ? { ...conversation, unreadCount: 0 } : conversation),
+          });
+        },
+        renameChannel: async (channelId: string, name: string) => {
+          menuCalls.push(["rename-channel", channelId, name]);
+          if (name === "refused") throw new Error("Fixture rename refused.");
+          patch({ channels: state.channels.map((channel) => channel.channelId === channelId ? { ...channel, name, slug: name } : channel) });
+        },
+        leaveChannel: async (channelId: string) => {
+          menuCalls.push(["leave-channel", channelId]);
+          patch({ channels: state.channels.filter((channel) => channel.channelId !== channelId) });
+        },
+        archiveChannel: async (channelId: string) => {
+          menuCalls.push(["archive-channel", channelId]);
+          patch({ channels: state.channels.map((channel) => channel.channelId === channelId ? { ...channel, archivedAt: new Date().toISOString() } : channel) });
+        },
+        renameAgent: async (principalId: string, name: string) => {
+          menuCalls.push(["rename-agent", principalId, name]);
+          patch({ roster: state.roster.map((agent) => agent.principalId === principalId ? { ...agent, name } : agent) });
+        },
+        beginAgentRemoval: (principalId: string) => ({
+          principalId,
+          isCurrent: () => true,
+          readScope: async () => "workspace" as const,
+          remove: async () => {
+            menuCalls.push(["remove-agent", principalId]);
+            patch({ roster: state.roster.filter((agent) => agent.principalId !== principalId) });
+          },
+          outcome: async () => "unknown" as const,
+        }),
         postSignal: async () => { throw new Error("Fixture send refused."); },
         loadAttachmentMedia: async (input: SignalAttachmentRecord & { purpose?: string; forceFresh?: boolean }) => {
           attachmentReads.push({ fileId: input.fileId, purpose: input.purpose, forceFresh: input.forceFresh });

@@ -58,6 +58,7 @@ function inspectStockStores() {
 Object.assign(window, {
   openPalette: () => dispatchCommandPalette({ _tag: "SetOpen", open: true }),
   matchRoute: (path: string) => router.matchRoutes(path).at(-1)?.routeId,
+  navigateTo: (path: string) => router.history.push(path),
   inspectStockStores,
   populateStockStores() {
     usePromptStashStore.getState().stashEntry({

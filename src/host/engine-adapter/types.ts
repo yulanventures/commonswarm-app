@@ -80,6 +80,7 @@ export const OWNER_COMMAND_KINDS = [
   "schedule.toggle",
   "schedule.delete",
   "schedule.run_now",
+  "host.update",
   "attachment.upload.init",
   "orchestration.dispatchCommand",
   "orchestration.subscribeThread",
@@ -109,6 +110,7 @@ export const DEVICE_SCOPED_COMMAND_KINDS: ReadonlySet<OwnerCommandKind> = Object
     "schedule.toggle",
     "schedule.delete",
     "schedule.run_now",
+    "host.update",
   ]),
 );
 

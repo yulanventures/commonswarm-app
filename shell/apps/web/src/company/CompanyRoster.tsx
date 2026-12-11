@@ -32,12 +32,21 @@ export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
       viewerUserId={state.activeAccount?.userId ?? null}
       statusFailed={state.failedReads.includes("overview")}
       onRetryStatus={retry}
-      onRenameAgent={(id, name) => runtime.controller.renameAgent(id, name)}
+      onRenameAgent={(id, name) =>
+        shellActions?.renameAgent ? shellActions.renameAgent(id, name) : runtime.controller.renameAgent(id, name)
+      }
       onReload={() => runtime.controller.refreshPeople()}
       workspaceName={
         state.workspaces.find((workspace) => workspace.workspaceId === state.activeWorkspaceId)?.name ?? null
       }
-      onBeginRemoval={(id) => runtime.controller.beginAgentRemoval(id)}
+      onBeginRemoval={(id) =>
+        shellActions?.beginAgentRemoval ? shellActions.beginAgentRemoval(id) : runtime.controller.beginAgentRemoval(id)
+      }
+      onAgentRemoved={
+        shellActions?.archiveRemovedAgentThread
+          ? ({ agent }) => shellActions.archiveRemovedAgentThread?.(agent.principalId)
+          : undefined
+      }
       onAddAgent={shellActions?.openNewAgent}
       onOpenAgent={shellActions?.openDirectAgent}
       {...actions}

@@ -26,6 +26,9 @@ export type OwnerHostPresenceKind =
   | "device_limit"
   | "key_revoked";
 
+/** A host with a hybrid identity that has published no account identity: an update may not change that. */
+export const HOST_IDENTITY_PENDING_LABEL = "Waiting for host";
+
 export function presenceLabelForOwnerHostKind(kind: OwnerHostPresenceKind): string {
   switch (kind) {
     case "online":
@@ -92,6 +95,14 @@ export interface OwnerHostEntry {
   readonly trustSource: OwnerHostTrustSource;
   readonly presenceKind: OwnerHostPresenceKind;
   readonly presenceLabel: string;
+  /**
+   * Only read for `host_update_required`. True when the directory proves the host build is too
+   * old to connect by account: it carries no hybrid identity at all. False when it carries one
+   * and has published no account identity, which a current build can also do, so the row must
+   * not tell the person to update. Absent means the caller did not say, and reads as proven.
+   */
+  readonly updateProven?: boolean;
+  /** Agents bound to this host in the active workspace only. */
   readonly bindings: readonly AgentThreadBindingDescriptor[];
 }
 
@@ -239,7 +250,11 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
         : online
           ? "online"
           : "offline";
-    const presenceLabel = presenceLabelForOwnerHostKind(presenceKind);
+    const updateProven = !device.pqV2;
+    const presenceLabel =
+      presenceKind === "host_update_required" && !updateProven
+        ? HOST_IDENTITY_PENDING_LABEL
+        : presenceLabelForOwnerHostKind(presenceKind);
 
     // Include ALL non-revoked bindings on this host for the active workspace.
     const hostBindings = input.bindings.filter(
@@ -270,6 +285,7 @@ export function buildOwnerHostDirectory(input: BuildOwnerHostDirectoryInput): Bu
       trustSource,
       presenceKind,
       presenceLabel,
+      ...(presenceKind === "host_update_required" ? { updateProven } : {}),
       bindings: hostBindings,
     };
     hosts.push(hostEntry);
@@ -316,13 +332,38 @@ export type RemoteStockNavigationDecision =
   | { readonly kind: "hosts_settings" }
   | { readonly kind: "none" };
 
-function hostNeedsSettingsAttention(host: OwnerHostEntry): boolean {
+/** The host cannot be reached until something changes that Settings > Hosts & devices shows. */
+export function hostNeedsSettingsAttention(host: Pick<OwnerHostEntry, "paired" | "presenceKind">): boolean {
   return (
     !host.paired &&
     host.presenceKind !== "online" &&
     host.presenceKind !== "connecting" &&
     host.presenceKind !== "offline"
   );
+}
+
+/**
+ * The host has a hybrid identity and has published no account identity yet. Only the host can
+ * change that, so nothing here asks the person to act.
+ */
+export function hostAwaitsIdentity(host: Pick<OwnerHostEntry, "presenceKind" | "updateProven">): boolean {
+  return host.presenceKind === "host_update_required" && host.updateProven === false;
+}
+
+/**
+ * Hosts that need the person and run an agent of this workspace. The count sits on the Settings
+ * row of the navigation column. A host with no agent here is not counted: it is somebody
+ * else's business in this workspace, and it still shows in Settings > Hosts & devices.
+ */
+export function countHostsNeedingAttention(snapshot: OwnerHostDirectorySnapshot, scopeKey: string): number {
+  if (!scopeKey || snapshot.scopeKey !== scopeKey || !snapshot.directoryLoaded) return 0;
+  return snapshot.hosts.filter(
+    (host) =>
+      !host.isLocalMac &&
+      host.bindings.some((binding) => !binding.revokedAt) &&
+      hostNeedsSettingsAttention(host) &&
+      !hostAwaitsIdentity(host),
+  ).length;
 }
 
 /**
@@ -358,7 +399,7 @@ export function canNavigateToRemoteStockEntry(input: {
 }
 
 /**
- * Resolve click navigation for a remote row in `Agent threads`.
+ * Resolve click navigation for a host-bound agent's row.
  * Never routes `connecting`, `identity_changed`, unpaired, offline, or stale-scope rows into stock.
  */
 export function resolveRemoteRowNavigation(input: {

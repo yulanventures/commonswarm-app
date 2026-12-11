@@ -70,7 +70,64 @@ function scopedStockSource(file: string, source: string): string {
   if (file === "appInit.tsx") {
     const history = "isElectron ? createHashHistory() : createBrowserHistory()";
     if (source.split(history).length !== 2) throw new Error("Review stock history setup.");
-    return source.replace(history, 'isElectron || import.meta.env.BASE_URL !== "/" ? createHashHistory() : createBrowserHistory()');
+    source = source.replace(history, 'isElectron || import.meta.env.BASE_URL !== "/" ? createHashHistory() : createBrowserHistory()');
+    // Defer non-critical background coordinators until after initial mount so initial bundle
+    // does not eagerly parse PR guide/toast/migration/browser-profile modules on cold start.
+    const deferImport = (line: string) => {
+      if (source.split(line).length !== 2) throw new Error(`Review deferred appInit import: ${line}`);
+      source = source.replace(line, "");
+    };
+    deferImport('import { startGuideRunNotifications } from "./components/pullRequest/guide/PullRequestGuideRunCoordinator";');
+    deferImport('import { startGitHubStarPromptSync } from "./components/GitHubStarPrompt";');
+    deferImport('import { startLegacyThreadMigrationToast } from "./components/LegacyThreadMigrationToast";');
+    deferImport('import { startHostFreezeToasts } from "./components/HostFreezeToastCoordinator";');
+    deferImport('import { startSlowRpcRequestToasts } from "./components/SlowRpcRequestToastCoordinator";');
+    deferImport('import { startKeybindingsUpdateToasts } from "./components/KeybindingsUpdateToast";');
+    deferImport('import { startSshPasswordPromptQueue } from "./components/desktop/SshPasswordPromptDialog";');
+    deferImport('import { startBrowserProfileReporting } from "./browser/BrowserProfileReporter";');
+    deferImport('import { startAgentOpenedPreviews } from "./components/preview/agentOpenedPreviews";');
+    const deferredBlock = `  startGitHubStarPromptSync();
+  startAgentOpenedPreviews();
+  if (isElectron) startElectronBrowserHost();
+  startPreviewTitleRecording();
+  startBrowserProfileReporting();`;
+    if (source.split(deferredBlock).length !== 2) throw new Error("Review deferred appInit startup block 1.");
+    source = source.replace(
+      deferredBlock,
+      `  if (isElectron) startElectronBrowserHost();
+  startPreviewTitleRecording();
+  queueMicrotask(() => {
+    void import("./components/GitHubStarPrompt").then((m) => m.startGitHubStarPromptSync());
+    void import("./components/preview/agentOpenedPreviews").then((m) => m.startAgentOpenedPreviews());
+    void import("./browser/BrowserProfileReporter").then((m) => m.startBrowserProfileReporting());
+  });`,
+    );
+    const deferredBlock2 = `  startSshPasswordPromptQueue();
+
+  startKeybindingsUpdateToasts();
+  startSlowRpcRequestToasts();
+  startHostFreezeToasts();
+  startLegacyThreadMigrationToast();
+  startPermissionUpdateNotices(router);
+  startThreadNotifications(appAtomRegistry, router);
+  startGuideRunNotifications(appAtomRegistry, router);`;
+    if (source.split(deferredBlock2).length !== 2) throw new Error("Review deferred appInit startup block 2.");
+    source = source.replace(
+      deferredBlock2,
+      `  startPermissionUpdateNotices(router);
+  startThreadNotifications(appAtomRegistry, router);
+  queueMicrotask(() => {
+    void import("./components/desktop/SshPasswordPromptDialog").then((m) => m.startSshPasswordPromptQueue());
+    void import("./components/KeybindingsUpdateToast").then((m) => m.startKeybindingsUpdateToasts());
+    void import("./components/SlowRpcRequestToastCoordinator").then((m) => m.startSlowRpcRequestToasts());
+    void import("./components/HostFreezeToastCoordinator").then((m) => m.startHostFreezeToasts());
+    void import("./components/LegacyThreadMigrationToast").then((m) => m.startLegacyThreadMigrationToast());
+    void import("./components/pullRequest/guide/PullRequestGuideRunCoordinator").then((m) =>
+      m.startGuideRunNotifications(appAtomRegistry, router),
+    );
+  });`,
+    );
+    return source;
   }
   const places = stockSettingsStorageSites[file];
   if (places !== undefined) {
@@ -96,6 +153,51 @@ function scopedStockSource(file: string, source: string): string {
   if (file === "localApi.ts") {
     replace('        if (window.desktopBridge) {\n          return window.desktopBridge.getClientSettings();\n        }\n', "");
     replace('        if (window.desktopBridge) {\n          return window.desktopBridge.setClientSettings(settings);\n        }\n', "");
+  }
+  if (file === "routes/__root.tsx") {
+    replace(
+      'import { useEffect, useEffectEvent, useRef, useState } from "react";',
+      'import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";',
+    );
+    replace(
+      'import { CommandPalette } from "../components/CommandPalette";',
+      'import { LazyCommandPalette as CommandPalette } from "~/components/LazyCommandPalette";',
+    );
+    replace(
+      'import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";',
+      'const AddProjectToMachineDialogHost = lazy(() => import("../components/AddProjectToMachineDialog").then((m) => ({ default: m.AddProjectToMachineDialogHost })));',
+    );
+    replace(
+      'import { ThreadHandoffDialogHost } from "../components/chat/ThreadHandoffDialog";',
+      'const ThreadHandoffDialogHost = lazy(() => import("../components/chat/ThreadHandoffDialog").then((m) => ({ default: m.ThreadHandoffDialogHost })));',
+    );
+    replace(
+      'import { ThreadGroupDialogHost } from "../components/ThreadGroupDialog";',
+      'const ThreadGroupDialogHost = lazy(() => import("../components/ThreadGroupDialog").then((m) => ({ default: m.ThreadGroupDialogHost })));',
+    );
+    replace(
+      'import { ThreadPopoutHost } from "../components/ThreadPopoutHost";',
+      'const ThreadPopoutHost = lazy(() => import("../components/ThreadPopoutHost").then((m) => ({ default: m.ThreadPopoutHost })));',
+    );
+    replace(
+      'import { ThreadWorkspaceDialogHost } from "../components/chat/ThreadWorkspaceDialog";',
+      'const ThreadWorkspaceDialogHost = lazy(() => import("../components/chat/ThreadWorkspaceDialog").then((m) => ({ default: m.ThreadWorkspaceDialogHost })));',
+    );
+    replace(
+      'import { WorktreeLayoutApprovalDialogHost } from "../components/WorktreeLayoutApprovalDialogHost";',
+      'const WorktreeLayoutApprovalDialogHost = lazy(() => import("../components/WorktreeLayoutApprovalDialogHost").then((m) => ({ default: m.WorktreeLayoutApprovalDialogHost })));',
+    );
+    replace(
+      'import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";',
+      'const ThemeEditorHost = lazy(() => import("../components/settings/ThemeEditorHost").then((m) => ({ default: m.ThemeEditorHost })));',
+    );
+    replace('<WorktreeLayoutApprovalDialogHost />', '<Suspense fallback={null}><WorktreeLayoutApprovalDialogHost /></Suspense>');
+    replace('<ThreadGroupDialogHost />', '<Suspense fallback={null}><ThreadGroupDialogHost /></Suspense>');
+    replace('<ThreadHandoffDialogHost />', '<Suspense fallback={null}><ThreadHandoffDialogHost /></Suspense>');
+    replace('<ThreadWorkspaceDialogHost />', '<Suspense fallback={null}><ThreadWorkspaceDialogHost /></Suspense>');
+    replace('<AddProjectToMachineDialogHost />', '<Suspense fallback={null}><AddProjectToMachineDialogHost /></Suspense>');
+    replace('<ThreadPopoutHost />', '<Suspense fallback={null}><ThreadPopoutHost /></Suspense>');
+    replace('<ThemeEditorHost />', '<Suspense fallback={null}><ThemeEditorHost /></Suspense>');
   }
   if (file === "hooks/useSettings.ts") {
     replace('function emitClientSettingsChange()', `subscribeStockSettingsReset(() => {
@@ -144,14 +246,16 @@ export function upstreamOverlayPlugin(shellRoot: string, { stockEntry = false, w
   const patternRules = [...compileBrandRewriteRules(manifest.brandRewriteRules, "vite"),
     ...(stockEntry ? compileBrandRewriteRules(manifest.brandRewriteRules?.filter((rule) => rule.scope === "stock"), "stock") : []),
   ];
-  const rewrites = new Map(
-    Object.entries(manifest.brandRewrites ?? {})
-      .filter(([upstreamPath]) => upstreamPath.startsWith(root.upstream))
-      .map(([upstreamPath, list]) => [
-        resolve(mirrorRoot, upstreamPath.slice(root.upstream.length)),
+  const rewrites = new Map<string, ReadonlyArray<FileBrandRewriteSpec>>();
+  for (const [upstreamPath, list] of Object.entries(manifest.brandRewrites ?? {})) {
+    const matchedRoot = [root, ...packageRoots].find((entry) => upstreamPath.startsWith(entry.upstream));
+    if (matchedRoot) {
+      rewrites.set(
+        resolve(shellRoot, matchedRoot.local, upstreamPath.slice(matchedRoot.upstream.length)),
         list,
-      ]),
-  );
+      );
+    }
+  }
   const inside = (file: string, dir: string) => file.startsWith(dir + sep);
 
   return {

@@ -1,11 +1,13 @@
 {
   "schemaVersion": 1,
   "upstreamRepository": "pingdotgg/t3code",
-  "pinnedCommit": "2a3ba0c7b76c95857715f72f166f24ba1d4ea13b",
-  "pinnedDate": "2026-12-08",
+  "pinnedCommit": "bf1adc825c4bb49a94a6bd0abcabc8e58073b8d5",
+  "pinnedDate": "2026-12-10",
   "upstreamLicense": "MIT",
   "unmodifiedUpstream": true,
-  "providerMcpOverlayCommit": "2a3ba0c7b76c95857715f72f166f24ba1d4ea13b",
+  "providerMcpOverlayCommit": "bf1adc825c4bb49a94a6bd0abcabc8e58073b8d5",
+  "providerMcpOverlaySha256": "026d6a409bdffbe66bc598a52bd725e3e3cb2b8997e6b7887076451d5f74b51e",
+  "modelManifestUrl": "https://raw.githubusercontent.com/yulanventures/commonswarm-app/main/deploy/host-engine/model-manifest.json",
   "buildCommand": ["pnpm", "--filter", "t3", "run", "build:bundle"],
   "bundleRelativeDir": "apps/server/dist",
   "bundleEntryRelativePath": "apps/server/dist/bin.mjs",
@@ -18,6 +20,20 @@
     },
     "requiredSettings": {
       "enableProviderUpdateChecks": false
+    },
+    "profileSettings": {
+      "embedded": {
+        "enableProviderUpdateChecks": true,
+        "lockProviderUpdateChecks": false
+      },
+      "hardened": {
+        "enableProviderUpdateChecks": false,
+        "lockProviderUpdateChecks": true
+      },
+      "standard": {
+        "enableProviderUpdateChecks": false,
+        "lockProviderUpdateChecks": false
+      }
     },
     "forbiddenEnvExact": [
       "T3CODE_RELAY_URL",

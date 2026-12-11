@@ -26,6 +26,64 @@ const safeString = (value: unknown, maxLength: number): value is string =>
   typeof value === "string" && value.length <= maxLength && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value);
 
 const APPROVAL_DECISIONS = new Set(["accept", "acceptForSession", "acceptAlways", "decline", "cancel"]);
+const PR_LINK_SOURCES = new Set(["manual", "created", "agent", "stack", "stack-dismissed"]);
+const PR_WATCH_UNTIL = new Set(["checks", "merged"]);
+const STRICT_ISO_TIMESTAMP =
+  /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function safeIsoTimestamp(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 40 || !STRICT_ISO_TIMESTAMP.test(raw)) return null;
+  return Number.isFinite(Date.parse(raw)) ? raw : null;
+}
+
+function safePinOrderKey(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 128) return null;
+  return /^[A-Za-z0-9_-]+$/.test(raw) ? raw : null;
+}
+
+function safePrHost(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 255 || !/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(trimmed) || trimmed.includes("..")) {
+    return null;
+  }
+  return trimmed;
+}
+
+function safePrRepo(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 255 ||
+    trimmed.includes("..") ||
+    !/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function safeHttpsPrUrl(raw: unknown, expectedHost?: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
+  const hostLower = parsed.hostname.toLowerCase();
+  if (!hostLower || hostLower === "localhost" || hostLower === "127.0.0.1" || hostLower === "[::1]" || hostLower === "::1") {
+    return null;
+  }
+  if (expectedHost && parsed.host.toLowerCase() !== expectedHost.toLowerCase() && hostLower !== expectedHost.toLowerCase()) {
+    return null;
+  }
+  return parsed.toString();
+}
 
 export function sanitizeStockModelSelection(
   raw: unknown,
@@ -245,7 +303,11 @@ export function stockCommand(
   threadId: string,
   ceiling: RuntimeMode,
   hasAttachment: (attachment: string) => boolean,
-  options?: { readonly allowedProviders?: readonly string[]; readonly allowAcceptAlways?: boolean },
+  options?: {
+    readonly allowedProviders?: readonly string[];
+    readonly allowAcceptAlways?: boolean;
+    readonly localOwner?: boolean;
+  },
 ): Record<string, unknown> | null {
   const input = record(raw);
   if (input?.threadId !== threadId || !id(input.commandId)) return null;
@@ -361,6 +423,47 @@ export function stockCommand(
         : null;
     case "run.interrupt":
       return id(input.runId) ? { ...command, runId: input.runId, holdQueue: true } : null;
+    case "subagent.stop":
+      return options?.localOwner === true && id(input.runId) && id(input.subagentId)
+        ? { ...command, runId: input.runId, subagentId: input.subagentId }
+        : null;
+    case "thread.pull-request.watch": {
+      if (options?.localOwner !== true) return null;
+      const host = safePrHost(input.host);
+      const repository = safePrRepo(input.repository);
+      const number =
+        typeof input.number === "number" && Number.isSafeInteger(input.number) && input.number >= 1 && input.number <= 2_147_483_647
+          ? input.number
+          : null;
+      if (!host || !repository || number === null || typeof input.watching !== "boolean") return null;
+      const out: Record<string, unknown> = { ...command, host, repository, number, watching: input.watching };
+      if (input.until !== undefined) {
+        if (typeof input.until !== "string" || !PR_WATCH_UNTIL.has(input.until)) return null;
+        out.until = input.until;
+      }
+      if (input.checksPending !== undefined) {
+        if (typeof input.checksPending !== "boolean") return null;
+        out.checksPending = input.checksPending;
+      }
+      if (input.expectedEndedWatch !== undefined) {
+        if (
+          input.expectedEndedWatch !== null &&
+          (typeof input.expectedEndedWatch !== "string" || input.expectedEndedWatch.length > 40 || !Number.isFinite(Date.parse(input.expectedEndedWatch)))
+        ) {
+          return null;
+        }
+        out.expectedEndedWatch = input.expectedEndedWatch;
+      }
+      if (input.link !== undefined) {
+        const link = record(input.link);
+        const url = safeHttpsPrUrl(link?.url, host);
+        const source = typeof link?.source === "string" && PR_LINK_SOURCES.has(link.source) ? link.source : null;
+        const repoUrl = link?.repositoryWebUrl === undefined ? undefined : safeHttpsPrUrl(link.repositoryWebUrl, host);
+        if (!link || !url || !source || (link.repositoryWebUrl !== undefined && !repoUrl)) return null;
+        out.link = { url, source, ...(repoUrl ? { repositoryWebUrl: repoUrl } : {}) };
+      }
+      return out;
+    }
     case "thread.stop":
     case "queue.resume":
       return command;
@@ -380,11 +483,42 @@ export function stockCommand(
       return input.interactionMode === "default" || input.interactionMode === "plan"
         ? { ...command, interactionMode: input.interactionMode } : null;
     case "thread.metadata.update":
+      if (input.regenerateTitle !== undefined) return null;
       return typeof input.title === "string" && input.title.trim().length > 0 && input.title.length <= 255
         ? { ...command, title: input.title.trim() } : null;
     case "thread.visit":
       return typeof input.visitedAt === "string" && input.visitedAt.length <= 40 && Number.isFinite(Date.parse(input.visitedAt))
         ? { ...command, visitedAt: input.visitedAt, opened: input.opened === true } : null;
+    case "thread.pin": {
+      if (input.orderKey === undefined) return command;
+      const orderKey = safePinOrderKey(input.orderKey);
+      return orderKey ? { ...command, orderKey } : null;
+    }
+    case "thread.unpin":
+    case "thread.settle":
+    case "thread.mark-unread":
+      return command;
+    case "thread.archive":
+    case "thread.unarchive":
+      return Object.keys(input).length === 3 &&
+        Object.keys(input).every((key) => key === "type" || key === "commandId" || key === "threadId")
+        ? command
+        : null;
+    case "thread.unsettle": {
+      if (input.reason !== "user") return null;
+      if (input.restoreUnsettledAt === undefined) return { ...command, reason: "user" };
+      if (input.restoreUnsettledAt === null) return { ...command, reason: "user", restoreUnsettledAt: null };
+      const restoreUnsettledAt = safeIsoTimestamp(input.restoreUnsettledAt);
+      return restoreUnsettledAt ? { ...command, reason: "user", restoreUnsettledAt } : null;
+    }
+    case "thread.snooze": {
+      const snoozedUntil = safeIsoTimestamp(input.snoozedUntil);
+      return snoozedUntil ? { ...command, snoozedUntil } : null;
+    }
+    case "thread.unsnooze":
+      return input.reason === "user" ? { ...command, reason: "user" } : null;
+    case "thread.auto-settle.set":
+      return typeof input.enabled === "boolean" ? { ...command, enabled: input.enabled } : null;
     default:
       return null;
   }
@@ -392,7 +526,8 @@ export function stockCommand(
 
 export function stockCommandCanRun(command: Record<string, unknown>): boolean {
   return command.type === "message.dispatch" || command.type === "queue.resume" ||
-    command.type === "queued-run.start" || command.type === "queued-message.promote-to-steer";
+    command.type === "queued-run.start" || command.type === "queued-message.promote-to-steer" ||
+    (command.type === "thread.pull-request.watch" && command.watching === true);
 }
 
 export function stockProviderOverride(
@@ -442,24 +577,67 @@ export function stockScheduleTarget(
   const schedule = record(task?.schedule);
   const strategy = record(task?.workspaceStrategy);
   if (!task || task.projectId !== projectId || task.threadId !== threadId ||
-      (task.threadMode !== undefined && task.threadMode !== "continue") ||
+      task.unbindThread === true ||
+      (task.threadMode !== undefined && task.threadMode !== "continue" && task.threadMode !== "fresh_session") ||
       typeof model?.instanceId !== "string" || !allowed.includes(model.instanceId) ||
       !schedule || !["fixed_time", "interval", "once"].includes(String(schedule.type)) ||
-      strategy?.type !== "root" || strategy.branch !== undefined) return null;
+      strategy?.type !== "root" || strategy.branch !== undefined ||
+      strategy.worktreePath !== undefined || strategy.baseRef !== undefined ||
+      strategy.repositories !== undefined) return null;
   return task;
 }
 
-export function stockScheduleWrite(method: string, raw: unknown): Record<string, unknown> | null {
+export function stockScheduleWrite(
+  method: string,
+  raw: unknown,
+  options?: { readonly localOwner?: boolean },
+): Record<string, unknown> | null {
   const input = record(raw);
   if (!input) return null;
-  if (method === "scheduledTasks.delete") return id(input.id) ? { id: input.id } : null;
-  if (method === "scheduledTasks.setEnabled") {
-    return id(input.id) && input.enabled === false ? { id: input.id, enabled: false } : null;
+  const localOwner = options?.localOwner === true;
+  if (method === "scheduledTasks.delete") {
+    return Object.keys(input).length === 1 && id(input.id) ? { id: input.id } : null;
   }
-  if (method !== "scheduledTasks.upsert" || input.enabled !== false || input.unbindThread === true ||
+  if (method === "scheduledTasks.runNow") {
+    return localOwner && Object.keys(input).length === 1 && id(input.id) ? { id: input.id } : null;
+  }
+  if (method === "scheduledTasks.setEnabled") {
+    if (Object.keys(input).length !== 2 || !id(input.id) || typeof input.enabled !== "boolean") return null;
+    if (input.enabled === true && !localOwner) return null;
+    return { id: input.id, enabled: input.enabled };
+  }
+  if (method !== "scheduledTasks.upsert" || !localOwner || typeof input.enabled !== "boolean" ||
+      input.unbindThread === true ||
       (input.id !== undefined && !id(input.id)) || !id(input.projectId) || !id(input.threadId) ||
+      (input.threadMode !== undefined && input.threadMode !== "continue" && input.threadMode !== "fresh_session") ||
       !isRuntimeMode(input.runtimeMode) || (input.interactionMode !== "default" && input.interactionMode !== "plan") ||
-      typeof input.title !== "string" || !input.title.trim() || input.title.length > 200 ||
-      typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 64_000) return null;
-  return input;
+      typeof input.title !== "string" || !input.title.trim() || input.title.length > 200 || /[\x00-\x1f\x7f]/.test(input.title) ||
+      typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 64_000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(input.prompt)) {
+    return null;
+  }
+  const modelSelection = sanitizeStockModelSelection(input.modelSelection);
+  const schedule = record(input.schedule);
+  const strategy = record(input.workspaceStrategy);
+  if (!modelSelection || !schedule || !["fixed_time", "interval", "once"].includes(String(schedule.type)) ||
+      strategy?.type !== "root" || strategy.branch !== undefined ||
+      strategy.worktreePath !== undefined || strategy.baseRef !== undefined ||
+      strategy.repositories !== undefined) {
+    return null;
+  }
+  return {
+    ...(typeof input.id === "string" ? { id: input.id } : {}),
+    ...(input.requireExisting === true ? { requireExisting: true } : {}),
+    ...(typeof input.commandId === "string" && id(input.commandId) ? { commandId: input.commandId } : {}),
+    title: input.title.trim(),
+    prompt: input.prompt.trim(),
+    enabled: input.enabled,
+    schedule,
+    projectId: input.projectId,
+    threadId: input.threadId,
+    threadMode: input.threadMode === "fresh_session" ? "fresh_session" : "continue",
+    workspaceStrategy: { type: "root" },
+    modelSelection,
+    runtimeMode: input.runtimeMode,
+    interactionMode: input.interactionMode,
+  };
 }

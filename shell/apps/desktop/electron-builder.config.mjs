@@ -37,6 +37,8 @@ export function buildElectronBuilderConfig(env = process.env) {
     }
   }
 
+  const stagedCliDir = typeof env.CS_DESKTOP_STAGED_CLI_DIR === "string" ? env.CS_DESKTOP_STAGED_CLI_DIR.trim() : "";
+
   return {
     appId: "com.commonswarm.desktop",
     productName: "CommonSwarm",
@@ -52,6 +54,16 @@ export function buildElectronBuilderConfig(env = process.env) {
       "package.json",
       ...FORBIDDEN_PACK_GLOBS,
     ],
+    ...(stagedCliDir
+      ? {
+          extraResources: [
+            {
+              from: stagedCliDir,
+              to: "cli",
+            },
+          ],
+        }
+      : {}),
     protocols: [
       {
         name: "CommonSwarm",

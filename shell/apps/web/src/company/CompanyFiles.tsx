@@ -10,7 +10,7 @@ export function CompanyFiles(
   const { refreshFiles, loadAttachment, uploadWorkspaceFile, removeWorkspaceFile } = useFileActions();
   useEffect(() => {
     if (!state.listsLoaded || !state.activeWorkspaceId) return;
-    void refreshFiles().catch(() => {});
+    void refreshFiles({ maxAgeMs: 15_000 }).catch(() => {});
   }, [state.listsLoaded, state.activeWorkspaceId, refreshFiles]);
   if (!state.listsLoaded) return null;
   if (state.failedReads.includes("files")) {

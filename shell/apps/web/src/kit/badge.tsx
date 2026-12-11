@@ -98,14 +98,26 @@ export function AgentStatusInline({
   status,
   agentName,
   onClick,
+  plain = false,
   className,
 }: {
   readonly status: AgentStatusIndicator | null | undefined;
   readonly agentName?: string | null;
   readonly onClick?: (() => void) | null;
+  /** Mark and label only, for a row whose own hover card already says the detail. */
+  readonly plain?: boolean;
   readonly className?: string;
 }) {
   if (!status || !status.inlineLabel) return null;
+  if (plain) {
+    return (
+      <span data-slot="agent-status-inline" data-status={status.kind} data-tone={status.tone} className={className}>
+        <AgentStatusMark status={status} />
+        <span>{status.inlineLabel}</span>
+        <span className="sr-only">{status.detail}</span>
+      </span>
+    );
+  }
   const interactive = typeof onClick === "function";
   const cleanName = typeof agentName === "string" && agentName.trim().length > 0 ? agentName.trim() : null;
   const label = interactive

@@ -8,6 +8,8 @@ import test, { type TestContext } from "node:test";
 import type { WebSocket, WebSocketServer } from "../apps/desktop/node_modules/@types/ws/index.d.ts";
 import { deriveDesktopReadinessProof } from "../../src/host/engine-adapter/embedded-launcher.ts";
 import { STOCK_THREAD_ID } from "../../src/host/broker/stock-scope.ts";
+import { RemoteStockSession } from "../../src/host/broker/remote-stock-session.ts";
+import { STOCK_DENIAL_REASONS } from "../../src/host/broker/stock-engine-bridge.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/index.ts";
 import type { StockBinding } from "../packages/contracts/src/stock-scope.ts";
 import {
@@ -16,13 +18,17 @@ import {
 import { createStockPreloadApi } from "../apps/desktop/src/preload.ts";
 import { DESKTOP_APP_ORIGIN, DESKTOP_IPC_CHANNELS, DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "../apps/desktop/src/constants.ts";
 import { createDesktopMain, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   OrchestrationV2ShellHttpSnapshot, OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadBoundedSnapshot, OrchestrationV2ThreadStreamItem,
 } from "../packages/upstream-orchestration/src/generated/contracts/orchestrationV2.ts";
+import {
+  PullRequestActivity, PullRequestDetail, PullRequestLinkedThreadsResult,
+  PullRequestListResult, PullRequestRefreshSignal, PullRequestRoutingResult,
+} from "../packages/upstream-orchestration/src/generated/contracts/pullRequest.ts";
 
 import {
   readStockEnvironment, readStockMarker, readStockSocketUrl, selectStockSeat, stockFetch, stockSocket,
@@ -100,7 +106,12 @@ async function engine(t: TestContext, options: {
   invalidProof?: boolean;
   closeProof?: boolean;
   permissions?: readonly string[];
+  onHttp?: (path: string) => unknown | undefined;
   onRpc?: (request: { id: string | number; tag: string; payload: unknown }) => unknown | undefined;
+  onSubscribe?: (
+    request: { id: string | number; tag: string; payload: unknown },
+    push: (values: unknown[]) => void,
+  ) => boolean;
 } = {}) {
   const calls: Array<{ path: string; headers: Record<string, unknown>; body?: unknown }> = [];
   const pending = deferred();
@@ -120,6 +131,10 @@ async function engine(t: TestContext, options: {
       return;
     }
     const data = () => {
+      if (options.onHttp) {
+        const custom = options.onHttp(url.pathname);
+        if (custom !== undefined) return custom;
+      }
       if (url.pathname === "/api/auth/session") return { authenticated: true,
         permissions: options.permissions ?? ["orchestration:read", "orchestration:operate"], sessionId: token };
       if (url.pathname.endsWith("/environment")) return { environmentId: reportedEnvironmentId, orchestrationProtocolVersion: 2,
@@ -173,7 +188,14 @@ async function engine(t: TestContext, options: {
       return;
     }
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify(data()));
+    const out = data();
+    if (out instanceof Promise) {
+      void out.then((resolved) => {
+        if (!res.writableEnded) res.end(JSON.stringify(resolved));
+      });
+    } else {
+      res.end(JSON.stringify(out));
+    }
   });
   const ws = new Server({ noServer: true });
   let upstream: WebSocket | undefined;
@@ -204,6 +226,10 @@ async function engine(t: TestContext, options: {
               expiresAt: Date.now() + 120_000 } } }));
         } else if (request.tag === "orchestration.getThreadProjection") {
           connection.send(JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: projection } }));
+        } else if (options.onSubscribe && options.onSubscribe(request, (values) => {
+          connection.send(JSON.stringify({ _tag: "Chunk", requestId: request.id, values }));
+        })) {
+          // Subscription handled by test callback.
         } else if (options.onRpc) {
           const reply = options.onRpc(request);
           if (reply !== undefined) {
@@ -246,7 +272,8 @@ async function engine(t: TestContext, options: {
 type BridgeOptions = ConstructorParameters<typeof StockEngineBridge>[0];
 
 function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: BridgeOptions["dispatchCommand"],
-  settings?: Pick<BridgeOptions, "authorizeSettings" | "writeProviderOverride" | "writeSchedule">,
+  settings?: Pick<BridgeOptions,
+    "authorizeSettings" | "authorizeScheduleRead" | "onDenied" | "writeProviderOverride" | "writeSchedule">,
   scopeOverrides?: Partial<StockBinding>,
 ) {
   let lease = boot;
@@ -311,6 +338,11 @@ function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: Bridg
     ipc.http({ reference, id: "request", segments: path.slice(1).split("/"), method: "GET", ...extra }) as Promise<{
       ok: boolean; data: { status: number; headers: [string, string][]; body: string };
     }>;
+  const httpJson = async (reference: string, path: string, extra: Record<string, unknown> = {}) => {
+    const res = await http(reference, path, extra);
+    assert.equal(res.ok, true, `expected HTTP ${path} to succeed`);
+    return JSON.parse(res.data.body) as Record<string, unknown>;
+  };
   const event = async (predicate: (event: StockSocketEvent) => boolean, start = 0): Promise<StockSocketEvent> => {
     const queued = events.slice(start).find(predicate);
     if (queued) return queued;
@@ -334,8 +366,32 @@ function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: Bridg
     const result = await event((event) => event.kind === "message" && JSON.parse(event.frame!).requestId === String(id));
     return JSON.parse(result.frame!);
   };
-  return { bridge, sender, frame, window, ipc, events, replies, register, http, event, open, send, rpcReply,
+  const rpcChunk = async (id: number, occurrence = 0) => {
+    let seen = 0;
+    const matches = (ev: StockSocketEvent) => {
+      if (ev.kind !== "message" || !ev.frame) return false;
+      const parsed = JSON.parse(ev.frame);
+      return parsed._tag === "Chunk" && parsed.requestId === String(id);
+    };
+    const existing = events.filter(matches);
+    if (existing.length > occurrence) return JSON.parse(existing[occurrence]!.frame!);
+    seen = existing.length;
+    const ready = deferred<Record<string, unknown>>();
+    const remove = ipc.onEvent((value) => {
+      const ev = value as StockSocketEvent;
+      if (!matches(ev)) return;
+      if (seen === occurrence) {
+        remove();
+        ready.resolve(JSON.parse(ev.frame!));
+      }
+      seen++;
+    });
+    return ready.promise;
+  };
+  return { bridge, sender, frame, window, ipc, events, replies, register, http, httpJson, event, open, send, rpcReply, rpcChunk,
     revoke: () => { scope = null; revoked?.(); },
+    // The binding stops resolving, with no watch signal: only the next authority check can notice.
+    drop: () => { scope = null; },
     restart: (replacement: StockEngineLease) => { lease = replacement; bridge.handleChange(); },
     advance: (ms: number) => { now += ms; },
     switchAccount: () => { loginId = "login-other"; generation++; bridge.handleChange(); },
@@ -1008,6 +1064,34 @@ test("Desktop main resolves stockBridge.connectorAuthorization per IPC call for 
   assert.equal(seenConnectorAuth.signal.aborted, false, "admitted renderer must receive a live non-aborted signal");
   await seenConnectorAuth.verify(pinned, false);
   await seenConnectorAuth.verify(pinned, true);
+
+  // A refused stock request is noted in the debug log as an allowlisted action and a reason code, nothing else.
+  const denialCanary = "synthetic-denial-secret";
+  const caller = { sender: fakeWebContents, senderFrame: currentFrame };
+  const reference = (registered as unknown as { data: { reference: string } }).data.reference;
+  const openHandler = handlers.get(DESKTOP_STOCK_CHANNELS.open)!;
+  const sendHandler = handlers.get(DESKTOP_STOCK_CHANNELS.send)!;
+  assert.equal((await openHandler(caller, { reference, id: "socket", path: "ws" }) as { ok: boolean }).ok, true);
+  const refused = async (id: number, tag: string, payload: unknown) => {
+    const frame = JSON.stringify({ _tag: "Request", id: String(id), tag, payload });
+    // The send is refused until the engine socket reports open, so it is retried until it is taken.
+    while (!(await sendHandler(caller, { reference, id: "socket", frame }) as { ok: boolean }).ok) {
+      await new Promise((done) => setTimeout(done, 10));
+    }
+  };
+  await refused(1, "scheduledTasks.runNow", { id: "task-" + denialCanary });
+  await refused(2, "scheduledTasks.runNow", { id: "task-" + denialCanary });
+  await refused(3, "private.method?token=" + denialCanary, { secret: denialCanary, path: "/private/host/path" });
+  const noted = started.host.debugLog.snapshot().filter((entry) => entry.action.startsWith("stock:"));
+  assert.deepEqual(noted.map((entry) => [entry.level, entry.category, entry.action, entry.code, entry.summary]), [
+    ["warn", "host", "stock:scheduledtasks.runnow", "stock_invalid_input", "The scoped engine request input was refused."],
+    ["warn", "host", "stock:other", "stock_invalid_input", "The scoped engine request input was refused."],
+  ], "a repeat within five seconds is noted once, and an unlisted method is noted as other");
+  started.host.recordStockDenial("/private/host/path?token=" + denialCanary, denialCanary);
+  const unlisted = started.host.debugLog.snapshot().at(-1)!;
+  assert.deepEqual([unlisted.action, unlisted.code], ["stock:other", "unknown_error"]);
+  assert.doesNotMatch(JSON.stringify(started.host.debugLog.snapshot()) + started.host.formatDebugLogText(),
+    new RegExp(denialCanary + "|/private/host/path|token=|" + threadA));
 });
 
 test("stock RPC preserves numeric wire IDs (including 0), fences type confusion, and pipelines wsAckWindow chunks", { timeout: 12_000 }, async (t) => {
@@ -1597,4 +1681,2837 @@ test("stock bridge preserves full-access runtimeCeiling and intersects provider 
     threadId: threadA,
     runtimeMode: "auto",
   }]);
+});
+
+test("local-owner stock bridge admits scoped subagent family, contained worktree paths, and subagent.stop while keeping remote/viewer fail-closed", async (t) => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), "cs-stock-family-ws-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "cs-stock-family-out-"));
+  const childWt = join(workspaceDir, ".worktrees", "child-1");
+  const escapeLink = join(workspaceDir, ".worktrees", "escape-link");
+  mkdirSync(childWt, { recursive: true });
+  symlinkSync(outsideDir, escapeLink);
+  const canonicalChildWt = realpathSync(childWt);
+  t.after(() => {
+    rmSync(workspaceDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const child1 = "thread:project:11111111-1111-4111-8111-111111111111:33333333-3333-4333-8333-333333333333";
+  const childGrand = "thread:project:11111111-1111-4111-8111-111111111111:44444444-4444-4444-8444-444444444444";
+  const child2 = "thread:project:11111111-1111-4111-8111-111111111111:55555555-5555-4555-8555-555555555555";
+  const childForeignProj = "thread:project:99999999-9999-4999-8999-999999999999:66666666-6666-4666-8666-666666666666";
+  const childForeignEnv = "thread:project:11111111-1111-4111-8111-111111111111:88888888-8888-4888-8888-888888888881";
+  const childMissingEnv = "thread:project:11111111-1111-4111-8111-111111111111:88888888-8888-4888-8888-888888888882";
+  const childContradictParent = "thread:project:11111111-1111-4111-8111-111111111111:88888888-8888-4888-8888-888888888883";
+  const childParentMismatch = "thread:project:11111111-1111-4111-8111-111111111111:88888888-8888-4888-8888-888888888884";
+  const childContradictFork = "thread:project:11111111-1111-4111-8111-111111111111:88888888-8888-4888-8888-888888888885";
+  const childContradictRoot = "thread:project:11111111-1111-4111-8111-111111111111:88888888-8888-4888-8888-888888888886";
+
+  const familyThreads = [
+    {
+      ...threadDefaults,
+      id: threadA,
+      projectId: "project-a",
+      title: "Authorized root",
+      worktreePath: workspaceDir,
+      runningSubagentCount: 2,
+      pendingBackgroundTasks: [
+        {
+          kind: "subagent",
+          taskId: "sub-1",
+          sourceThreadId: threadA,
+          childThreadId: child1,
+          providerInstanceId: "codex",
+          description: "Investigate test suite",
+          awaited: true,
+        },
+        {
+          kind: "command",
+          taskId: "cmd-foreign",
+          sourceThreadId: "thread-c",
+          description: "Foreign seat background task",
+        },
+      ],
+    },
+    {
+      ...threadDefaults,
+      id: child1,
+      projectId: "project-a",
+      title: "Delegated child 1",
+      worktreePath: childWt,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: child1 },
+      delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Authorized root" },
+    },
+    {
+      ...threadDefaults,
+      id: childGrand,
+      projectId: "project-a",
+      title: "Grandchild subagent",
+      worktreePath: join(escapeLink, "nested-uncreated"),
+      lineage: { parentThreadId: child1, relationshipToParent: "subagent", rootThreadId: child1 },
+      delegatedFrom: { environmentId: engineEnvironmentId, threadId: child1, title: "Delegated child 1" },
+    },
+    {
+      ...threadDefaults,
+      id: childForeignProj,
+      projectId: "project-b",
+      title: "Foreign project spoofed delegate",
+      worktreePath: outsideDir,
+      delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Authorized root" },
+    },
+    {
+      ...threadDefaults,
+      id: childForeignEnv,
+      projectId: "project-a",
+      title: "Foreign engine delegated child",
+      worktreePath: childWt,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: childForeignEnv },
+      delegatedFrom: { environmentId: driftedEnvironmentId, threadId: threadA, title: "Foreign engine root" },
+    },
+    {
+      ...threadDefaults,
+      id: childMissingEnv,
+      projectId: "project-a",
+      title: "Missing env delegated child",
+      worktreePath: childWt,
+      delegatedFrom: { threadId: threadA, title: "No environmentId" },
+    },
+    {
+      ...threadDefaults,
+      id: childContradictParent,
+      projectId: "project-a",
+      title: "Contradictory lineage parent",
+      worktreePath: childWt,
+      lineage: { parentThreadId: "thread-c", relationshipToParent: "subagent", rootThreadId: "thread-c" },
+      delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Authorized root" },
+    },
+    {
+      ...threadDefaults,
+      id: childParentMismatch,
+      projectId: "project-a",
+      title: "Lineage parent differs from delegatedFrom parent",
+      worktreePath: childWt,
+      lineage: { parentThreadId: child1, relationshipToParent: "subagent", rootThreadId: child1 },
+      delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Authorized root" },
+    },
+    {
+      ...threadDefaults,
+      id: childContradictFork,
+      projectId: "project-a",
+      title: "Fork relationship with delegatedFrom",
+      worktreePath: childWt,
+      lineage: { parentThreadId: threadA, relationshipToParent: "fork", rootThreadId: threadA },
+      delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Authorized root" },
+    },
+    {
+      ...threadDefaults,
+      id: childContradictRoot,
+      projectId: "project-a",
+      title: "Foreign rootThreadId with delegatedFrom",
+      worktreePath: childWt,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "thread-c" },
+      delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Authorized root" },
+    },
+    {
+      ...threadDefaults,
+      id: "thread-c",
+      projectId: "project-a",
+      title: "Unrelated sibling seat",
+      worktreePath: workspaceDir,
+    },
+  ];
+
+  let pushShell: ((values: unknown[]) => void) | undefined;
+  const host = await engine(t, {
+    onHttp: (path) => {
+      if (path === "/.well-known/t3/environment") {
+        return {
+          environmentId: engineEnvironmentId,
+          serverVersion: "1.0.0",
+          platform: { os: "darwin", arch: "arm64" },
+          orchestrationProtocolVersion: 2,
+          capabilities: { threadStop: true, shellThreadFamilies: true },
+        };
+      }
+      if (path === "/api/orchestration/shell") {
+        return {
+          schemaVersion: 2,
+          snapshotSequence: 5,
+          projects: [
+            { id: "project-a", title: "Project A", workspaceRoot: workspaceDir, defaultModelSelection: null, createdAt: date, updatedAt: date, scripts: [] },
+            { id: "project-b", title: "Project B", workspaceRoot: outsideDir, defaultModelSelection: null, createdAt: date, updatedAt: date, scripts: [] },
+          ],
+          threads: familyThreads,
+          archivedThreads: [],
+        };
+      }
+      if (path === encodedThreadPath + "/bounded") {
+        return {
+          snapshotSequence: 5,
+          historyCursor: null,
+          hasMoreHistory: false,
+          projection: {
+            thread: familyThreads[0],
+            runs: [{ id: "run-1", threadId: threadA, ordinal: 1, status: "running", providerInstanceId: "codex", requestedAt: date, createdAt: date, updatedAt: date }],
+            attempts: [],
+            nodes: [],
+            subagents: [
+              { id: "sub-1", threadId: threadA, runId: "run-1", childThreadId: child1, worktreePath: childWt, origin: "app_owned", status: "running" },
+              { id: "sub-escape", threadId: threadA, runId: "run-1", childThreadId: childGrand, worktreePath: escapeLink, origin: "app_owned", status: "running" },
+              { id: "sub-foreign", threadId: "thread-c", runId: "run-9", childThreadId: child2, worktreePath: outsideDir, origin: "app_owned", status: "running" },
+            ],
+            providerSessions: [],
+            providerThreads: [],
+            providerTurns: [],
+            runtimeRequests: [],
+            messages: [],
+            plans: [],
+            turnItems: [
+              {
+                id: "item-sub-1",
+                threadId: threadA,
+                runId: "run-1",
+                nodeId: null,
+                type: "subagent",
+                ordinal: 1,
+                status: "running",
+                title: "Delegate worker",
+                startedAt: date,
+                completedAt: null,
+                updatedAt: date,
+                subagentId: "sub-1",
+                origin: "app_owned",
+                driver: "codex",
+                providerInstanceId: "codex",
+                childThreadId: child1,
+                worktreePath: childWt,
+              },
+            ],
+            checkpointScopes: [],
+            checkpoints: [],
+            contextHandoffs: [],
+            contextTransfers: [],
+            visibleTurnItems: [],
+            updatedAt: date,
+          },
+        };
+      }
+      return undefined;
+    },
+    onRpc: (request) => {
+      if (request.tag === "server.getConfig") {
+        return {
+          environment: {
+            environmentId: engineEnvironmentId,
+            serverVersion: "1.0.0",
+            platform: { os: "darwin", arch: "arm64" },
+            capabilities: { threadStop: true, shellThreadFamilies: true },
+          },
+          shellThreadFamilies: true,
+          providers: [],
+          settings: {},
+          keybindings: [],
+          issues: [],
+        };
+      }
+      if (request.tag === "orchestration.getThreadFamily") {
+        return { snapshotSequence: 5, threads: familyThreads };
+      }
+      if (request.tag === "pullRequests.linkedThreads") {
+        return {
+          threads: [
+            { id: threadA, projectId: "project-a", title: "Authorized root", archivedAt: null },
+            { id: child1, projectId: "project-a", title: "Delegated child 1", archivedAt: null },
+            { id: childGrand, projectId: "project-a", title: "Grandchild subagent", archivedAt: null },
+            { id: "thread-c", projectId: "project-a", title: "Unrelated sibling seat", archivedAt: null },
+          ],
+        };
+      }
+      return undefined;
+    },
+    onSubscribe: (request, push) => {
+      if (request.tag === "orchestration.subscribeShell") {
+        pushShell = push;
+        push([
+          {
+            kind: "thread.updated",
+            location: "active",
+            thread: {
+              ...threadDefaults,
+              id: child2,
+              projectId: "project-a",
+              title: "Live spawned child",
+              worktreePath: childWt,
+              lineage: { parentThreadId: threadA, relationshipToParent: "subagent", rootThreadId: threadA },
+              delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Authorized root" },
+            },
+          },
+          {
+            kind: "thread.updated",
+            location: "active",
+            thread: { ...threadDefaults, id: "thread-c", projectId: "project-a", title: "Sibling leaked update" },
+          },
+          {
+            kind: "thread.updated",
+            location: "active",
+            thread: {
+              ...threadDefaults,
+              id: childForeignEnv,
+              projectId: "project-a",
+              title: "Streamed foreign engine delegate",
+              delegatedFrom: { environmentId: driftedEnvironmentId, threadId: threadA, title: "Foreign engine root" },
+            },
+          },
+          {
+            kind: "thread.patched",
+            location: "active",
+            threadId: child2,
+            patch: { status: "idle", runningSubagentCount: 0, worktreePath: escapeLink },
+          },
+          {
+            kind: "thread.patched",
+            location: "active",
+            threadId: "thread-c",
+            patch: { status: "running" },
+          },
+          {
+            kind: "thread.removed",
+            location: "active",
+            threadId: child2,
+          },
+        ]);
+        return true;
+      }
+      if (request.tag === "subscribeWorktreeSetup") {
+        push([
+          { threadId: threadA, status: "running", worktreePath: childWt },
+          { threadId: threadA, status: "running", worktreePath: escapeLink },
+        ]);
+        return true;
+      }
+      return false;
+    },
+  });
+
+  // 1. Local owner sees scoped subagent family, rewritten environmentId, canonical contained worktreePath, and can stop subagent.
+  const ownerCommands: Record<string, unknown>[] = [];
+  const ownerUi = harness(
+    t,
+    host.lease,
+    async (_scope, command) => {
+      ownerCommands.push(command);
+      return { sequence: ownerCommands.length };
+    },
+    undefined,
+    {
+      localOwner: true,
+      workspaceRoot: workspaceDir,
+      provider: "codex",
+      allowedProviders: ["codex"],
+    },
+  );
+  const ownerReg = await ownerUi.register();
+  await ownerUi.open(ownerReg.reference);
+
+  const envRes = await ownerUi.httpJson(ownerReg.reference, "/.well-known/t3/environment");
+  assert.equal((envRes.capabilities as { shellThreadFamilies?: boolean }).shellThreadFamilies, true);
+
+  await ownerUi.send(ownerReg.reference, 1, "server.getConfig", {});
+  const cfgReply = await ownerUi.rpcReply(1);
+  assert.equal(cfgReply.exit._tag, "Success");
+  assert.equal((cfgReply.exit.value as { shellThreadFamilies?: boolean }).shellThreadFamilies, true);
+
+  const shell = await ownerUi.httpJson(ownerReg.reference, "/api/orchestration/shell") as {
+    threads: Array<Record<string, unknown>>;
+  };
+  assert.deepEqual(shell.threads.map((row) => row.id), [threadA, child1, childGrand]);
+  const shellChild1 = shell.threads.find((row) => row.id === child1)!;
+  const shellGrand = shell.threads.find((row) => row.id === childGrand)!;
+  assert.deepEqual(shellChild1.delegatedFrom, {
+    environmentId: ownerReg.environmentId,
+    threadId: threadA,
+    title: "Authorized root",
+  });
+  assert.equal(shellChild1.worktreePath, canonicalChildWt);
+  assert.equal(shellGrand.worktreePath, null);
+  assert.deepEqual(shellGrand.delegatedFrom, {
+    environmentId: ownerReg.environmentId,
+    threadId: child1,
+    title: "Delegated child 1",
+  });
+  assert.equal(JSON.stringify(shell).includes(engineEnvironmentId), false);
+  assert.equal(JSON.stringify(shell).includes("thread-c"), false);
+  assert.equal(JSON.stringify(shell).includes(childForeignProj), false);
+  for (const rejectedId of [
+    childForeignEnv,
+    childMissingEnv,
+    childContradictParent,
+    childParentMismatch,
+    childContradictFork,
+    childContradictRoot,
+  ]) {
+    assert.equal(JSON.stringify(shell).includes(rejectedId), false, `expected ${rejectedId} to be excluded`);
+  }
+
+  const bounded = await ownerUi.httpJson(ownerReg.reference, encodedThreadPath + "/bounded") as {
+    projection: {
+      thread: { runningSubagentCount?: number; pendingBackgroundTasks?: Array<Record<string, unknown>> };
+      subagents: Array<Record<string, unknown>>;
+      turnItems: Array<Record<string, unknown>>;
+    };
+  };
+  assert.equal(bounded.projection.thread.runningSubagentCount, 2);
+  assert.equal(bounded.projection.thread.pendingBackgroundTasks?.length, 1);
+  assert.equal(bounded.projection.thread.pendingBackgroundTasks?.[0]?.childThreadId, child1);
+  assert.equal(bounded.projection.subagents.length, 2);
+  assert.equal(bounded.projection.subagents[0]?.childThreadId, child1);
+  assert.equal(bounded.projection.subagents[0]?.worktreePath, canonicalChildWt);
+  assert.equal(bounded.projection.subagents[1]?.worktreePath, undefined);
+  assert.equal(bounded.projection.turnItems[0]?.childThreadId, child1);
+  assert.equal(bounded.projection.turnItems[0]?.worktreePath, canonicalChildWt);
+
+  await ownerUi.send(ownerReg.reference, 2, "orchestration.getThreadFamily", { threadId: threadA, compactShell: true, compactIds: true });
+  const familyReply = await ownerUi.rpcReply(2);
+  assert.equal(familyReply.exit._tag, "Success");
+  const familyList = (familyReply.exit.value as { threads: Array<Record<string, unknown>> }).threads;
+  assert.deepEqual(familyList.map((row) => row.id), [threadA, child1, childGrand]);
+
+  await ownerUi.send(ownerReg.reference, 3, "orchestration.subscribeShell", {});
+  const shellChunk = await ownerUi.rpcChunk(3);
+  const shellItems = shellChunk.values as Array<Record<string, unknown>>;
+  assert.deepEqual(shellItems.map((ev) => ev.kind), ["thread.updated", "thread.patched", "thread.removed"]);
+  assert.equal((shellItems[0]?.thread as { id: string; worktreePath: string }).id, child2);
+  assert.equal((shellItems[0]?.thread as { worktreePath: string }).worktreePath, canonicalChildWt);
+  assert.equal((shellItems[1]?.patch as { worktreePath: unknown }).worktreePath, null);
+  assert.equal(shellItems[2]?.threadId, child2);
+
+  await ownerUi.send(ownerReg.reference, 4, "subscribeWorktreeSetup", { threadId: threadA });
+  const wtChunk = await ownerUi.rpcChunk(4);
+  const wtItems = wtChunk.values as Array<{ worktreePath: string | null }>;
+  assert.equal(wtItems[0]?.worktreePath, canonicalChildWt);
+  assert.equal(wtItems[1]?.worktreePath, null);
+
+  await ownerUi.send(ownerReg.reference, 5, "orchestration.dispatchCommand", {
+    type: "subagent.stop",
+    commandId: "cmd-stop-sub-1",
+    threadId: threadA,
+    runId: "run-1",
+    subagentId: "sub-1",
+  });
+  assert.equal((await ownerUi.rpcReply(5)).exit._tag, "Success");
+  assert.deepEqual(ownerCommands, [{
+    type: "subagent.stop",
+    commandId: "cmd-stop-sub-1",
+    threadId: threadA,
+    runId: "run-1",
+    subagentId: "sub-1",
+  }]);
+
+  // 1b. Live family-membership invalidation:
+  // First rebuild [threadA, child1, childGrand] and confirm linkedThreads sees all three.
+  await ownerUi.send(ownerReg.reference, 6, "orchestration.getThreadFamily", { threadId: threadA });
+  assert.equal((await ownerUi.rpcReply(6)).exit._tag, "Success");
+  await ownerUi.send(ownerReg.reference, 7, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedBeforeReparent = await ownerUi.rpcReply(7);
+  assert.equal(linkedBeforeReparent.exit._tag, "Success");
+  assert.deepEqual(
+    (linkedBeforeReparent.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA, child1, childGrand],
+  );
+
+  // Contradictory reparenting of admitted child1 immediately invalidates child1 AND grandchild before any later patch or RPC.
+  pushShell?.([
+    {
+      kind: "thread.updated",
+      location: "active",
+      thread: {
+        ...threadDefaults,
+        id: child1,
+        projectId: "project-a",
+        title: "Reparented foreign engine spoof",
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: child1 },
+        delegatedFrom: { environmentId: driftedEnvironmentId, threadId: threadA, title: "Foreign engine root" },
+      },
+    },
+    {
+      kind: "thread.patched",
+      location: "active",
+      threadId: child1,
+      patch: { title: "Leaked child1 patch after reparent" },
+    },
+    {
+      kind: "thread.patched",
+      location: "active",
+      threadId: childGrand,
+      patch: { title: "Leaked grandchild patch after reparent" },
+    },
+    {
+      kind: "thread.patched",
+      location: "active",
+      threadId: threadA,
+      patch: { title: "Root sentinel after reparent" },
+    },
+  ]);
+  const postReparentChunk = await ownerUi.rpcChunk(3, 1);
+  const postReparentItems = postReparentChunk.values as Array<{ kind: string; threadId?: string; patch?: { title?: string } }>;
+  assert.equal(postReparentItems.length, 1);
+  assert.equal(postReparentItems[0]?.kind, "thread.patched");
+  assert.equal(postReparentItems[0]?.threadId, threadA);
+  assert.equal(postReparentItems[0]?.patch?.title, "Root sentinel after reparent");
+
+  // With no intervening snapshot, linkedThreads on the same registration discloses neither child1 nor childGrand.
+  await ownerUi.send(ownerReg.reference, 8, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedAfterReparent = await ownerUi.rpcReply(8);
+  assert.equal(linkedAfterReparent.exit._tag, "Success");
+  assert.deepEqual(
+    (linkedAfterReparent.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA],
+  );
+
+  // Rebuild via getThreadFamily, then remove child1 via thread.removed: child1 AND grandchild must both be invalidated.
+  await ownerUi.send(ownerReg.reference, 9, "orchestration.getThreadFamily", { threadId: threadA });
+  assert.equal((await ownerUi.rpcReply(9)).exit._tag, "Success");
+  await ownerUi.send(ownerReg.reference, 10, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedBeforeRemoval = await ownerUi.rpcReply(10);
+  assert.deepEqual(
+    (linkedBeforeRemoval.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA, child1, childGrand],
+  );
+
+  pushShell?.([
+    {
+      kind: "thread.removed",
+      location: "active",
+      threadId: child1,
+    },
+    {
+      kind: "thread.patched",
+      location: "active",
+      threadId: child1,
+      patch: { title: "Leaked child1 patch after removal" },
+    },
+    {
+      kind: "thread.patched",
+      location: "active",
+      threadId: childGrand,
+      patch: { title: "Leaked grandchild patch after child1 removal" },
+    },
+    {
+      kind: "thread.patched",
+      location: "active",
+      threadId: threadA,
+      patch: { title: "Root sentinel after removal" },
+    },
+  ]);
+  const postRemovalChunk = await ownerUi.rpcChunk(3, 2);
+  const postRemovalItems = postRemovalChunk.values as Array<{ kind: string; threadId?: string; patch?: { title?: string } }>;
+  assert.deepEqual(
+    postRemovalItems.map((ev) => [ev.kind, ev.threadId]),
+    [["thread.removed", child1], ["thread.patched", threadA]],
+  );
+  assert.equal(postRemovalItems[1]?.patch?.title, "Root sentinel after removal");
+
+  await ownerUi.send(ownerReg.reference, 11, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedAfterRemoval = await ownerUi.rpcReply(11);
+  assert.equal(linkedAfterRemoval.exit._tag, "Success");
+  assert.deepEqual(
+    (linkedAfterRemoval.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA],
+  );
+
+  // 2. Remote (localOwner: false) and viewer (role: "viewer") stay strictly fail-closed.
+  for (const label of ["remote", "viewer"] as const) {
+    const blockedCommands: Record<string, unknown>[] = [];
+    const restrictedUi = harness(
+      t,
+      host.lease,
+      async (_scope, command) => {
+        blockedCommands.push(command);
+        return { sequence: blockedCommands.length };
+      },
+      undefined,
+      {
+        localOwner: label === "viewer",
+        role: label === "viewer" ? "viewer" : "owner",
+        canWrite: label !== "viewer",
+        workspaceRoot: workspaceDir,
+        provider: "codex",
+        allowedProviders: ["codex"],
+      },
+    );
+    const reg = await restrictedUi.register();
+    await restrictedUi.open(reg.reference);
+
+    const restrictedEnv = await restrictedUi.httpJson(reg.reference, "/.well-known/t3/environment");
+    assert.equal((restrictedEnv.capabilities as { shellThreadFamilies?: boolean }).shellThreadFamilies, undefined);
+
+    const restrictedShell = await restrictedUi.httpJson(reg.reference, "/api/orchestration/shell") as {
+      threads: Array<Record<string, unknown>>;
+    };
+    assert.deepEqual(restrictedShell.threads.map((row) => row.id), [threadA]);
+    assert.equal(restrictedShell.threads[0]?.pendingBackgroundTasks, undefined);
+    assert.equal(restrictedShell.threads[0]?.runningSubagentCount, undefined);
+
+    const restrictedBounded = await restrictedUi.httpJson(reg.reference, encodedThreadPath + "/bounded") as {
+      projection: { subagents: Array<Record<string, unknown>>; turnItems: Array<Record<string, unknown>> };
+    };
+    assert.equal(restrictedBounded.projection.subagents[0]?.childThreadId, null);
+    assert.equal(restrictedBounded.projection.subagents[0]?.worktreePath, undefined);
+    assert.equal(restrictedBounded.projection.turnItems[0]?.childThreadId, null);
+
+    await restrictedUi.send(reg.reference, 1, "orchestration.getThreadFamily", { threadId: threadA });
+    const restrictedFam = await restrictedUi.rpcReply(1);
+    assert.equal(restrictedFam.exit._tag, "Success");
+    assert.deepEqual((restrictedFam.exit.value as { threads: Array<{ id: string }> }).threads.map((r) => r.id), [threadA]);
+
+    await restrictedUi.send(reg.reference, 2, "orchestration.dispatchCommand", {
+      type: "subagent.stop",
+      commandId: `cmd-blocked-${label}`,
+      threadId: threadA,
+      runId: "run-1",
+      subagentId: "sub-1",
+    });
+    assert.equal((await restrictedUi.rpcReply(2)).exit._tag, "Failure");
+    assert.equal(blockedCommands.length, 0);
+  }
+});
+
+test("local-owner stock bridge admits project-scoped read-only pullRequests surfaces and thread.pull-request.watch while keeping mutations and remote/viewer fail-closed", async (t) => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), "cs-stock-pr-ws-"));
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+
+  const child1 = "thread:project:11111111-1111-4111-8111-111111111111:77777777-7777-4777-8777-777777777777";
+  const prUrl = "https://github.com/acme-example/demo-repo/pull/1053";
+  const upstreamRpcTags: string[] = [];
+  const listRequestPayloads: Array<Record<string, unknown>> = [];
+
+  const prLink = {
+    host: "github.com",
+    repository: "acme-example/demo-repo",
+    number: 1053,
+    url: prUrl,
+    source: "created",
+    linkedAt: date,
+    snapshot: {
+      state: "open",
+      title: "Blocker 4 external host",
+      headBranch: "feat/external-host",
+      baseBranch: "main",
+      isDraft: false,
+      updatedAt: date,
+      syncedAt: date,
+    },
+    stack: null,
+  };
+
+  const host = await engine(t, {
+    onHttp: (path) => {
+      if (path === "/.well-known/t3/environment") {
+        return {
+          environmentId: engineEnvironmentId,
+          serverVersion: "1.0.0",
+          platform: { os: "darwin", arch: "arm64" },
+          orchestrationProtocolVersion: 2,
+          capabilities: {
+            pullRequests: true,
+            pullRequestChecks: true,
+            threadPullRequests: true,
+            threadPullRequestWatch: true,
+            linkedThreadRefreshes: true,
+          },
+        };
+      }
+      if (path === encodedThreadPath + "/bounded") {
+        return {
+          snapshotSequence: 2,
+          historyCursor: null,
+          hasMoreHistory: false,
+          projection: {
+            thread: {
+              ...threadDefaults,
+              id: threadA,
+              projectId: "project-a",
+              title: "PR thread",
+              worktreePath: workspaceDir,
+              linkedPullRequest: { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, url: prUrl },
+              branchPullRequest: { projectId: "project-b", repository: "foreign/repo", number: 9, url: "https://github.com/foreign/repo/pull/9" },
+              pullRequests: [
+                prLink,
+                {
+                  host: "localhost",
+                  repository: "evil/local",
+                  number: 1,
+                  url: "http://localhost:8080/evil/local/pull/1",
+                  source: "manual",
+                  linkedAt: date,
+                  snapshot: null,
+                  stack: null,
+                },
+              ],
+            },
+            runs: [],
+            attempts: [],
+            nodes: [],
+            subagents: [],
+            providerSessions: [],
+            providerThreads: [],
+            providerTurns: [],
+            runtimeRequests: [],
+            messages: [],
+            plans: [],
+            turnItems: [],
+            checkpointScopes: [],
+            checkpoints: [],
+            contextHandoffs: [],
+            contextTransfers: [],
+            visibleTurnItems: [],
+            updatedAt: date,
+          },
+        };
+      }
+      return undefined;
+    },
+    onRpc: (request) => {
+      upstreamRpcTags.push(request.tag);
+      if (request.tag === "orchestration.getThreadFamily") {
+        return {
+          snapshotSequence: 2,
+          threads: [
+            { ...threadDefaults, id: threadA, projectId: "project-a", title: "PR thread" },
+            {
+              ...threadDefaults,
+              id: child1,
+              projectId: "project-a",
+              title: "PR helper child",
+              lineage: { parentThreadId: threadA, relationshipToParent: "subagent", rootThreadId: threadA },
+              delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "PR thread" },
+            },
+          ],
+        };
+      }
+      if (request.tag === "pullRequests.list") {
+        listRequestPayloads.push(request.payload as Record<string, unknown>);
+        return {
+          viewers: {
+            "github.com": "example-bot",
+            "gitlab.example.org": "foreign-user",
+            "bitbucket.example.org": "unproven-user",
+            "codeberg.example.org": "malformed-user",
+            "gitea.example.org": "nonstring-user",
+          },
+          providers: [
+            {
+              host: "github.com",
+              kind: "github",
+              searchesOnHost: true,
+              actions: ["merge", "close"],
+              projectCount: 3,
+              projectIds: ["project-a", "project-b"],
+              configured: true,
+              detail: null,
+            },
+            {
+              host: "gitlab.example.org",
+              kind: "gitlab",
+              searchesOnHost: true,
+              actions: ["merge"],
+              projectCount: 1,
+              projectIds: ["project-b"],
+              configured: true,
+              detail: null,
+            },
+            {
+              host: "bitbucket.example.org",
+              kind: "github",
+              searchesOnHost: true,
+              projectCount: 1,
+              configured: true,
+              detail: null,
+            },
+            {
+              host: "codeberg.example.org",
+              kind: "github",
+              searchesOnHost: true,
+              projectCount: 1,
+              projectIds: "project-a",
+              configured: true,
+              detail: null,
+            },
+            {
+              host: "gitea.example.org",
+              kind: "github",
+              searchesOnHost: true,
+              projectCount: 1,
+              projectIds: ["project-a", 42],
+              configured: true,
+              detail: null,
+            },
+          ],
+          entries: [
+            {
+              provider: "github",
+              host: "github.com",
+              projectId: "project-a",
+              projectTitle: "CommonSwarm",
+              repository: "acme-example/demo-repo",
+              number: 1053,
+              title: "Blocker 4",
+              url: prUrl,
+              author: { login: "example-bot", name: "Bot", avatarUrl: null },
+              headBranch: "feat/external-host",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              mergeability: "mergeable",
+              additions: 10,
+              deletions: 2,
+              createdAt: date,
+              updatedAt: date,
+              viewerReviewRequested: false,
+              labels: [],
+            },
+            {
+              provider: "gitlab",
+              host: "gitlab.example.org",
+              projectId: "project-b",
+              projectTitle: "Foreign",
+              repository: "foreign/repo",
+              number: 99,
+              title: "Foreign PR secret",
+              url: "https://gitlab.example.org/foreign/repo/merge_requests/99",
+              author: { login: "foreign-user", name: null, avatarUrl: null },
+              headBranch: "secret",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              mergeability: "unknown",
+              additions: 1,
+              deletions: 0,
+              createdAt: date,
+              updatedAt: date,
+              viewerReviewRequested: false,
+              labels: [],
+            },
+          ],
+          errors: [
+            { projectId: "project-a", projectTitle: "CommonSwarm", message: "ok-err" },
+            { projectId: "project-b", projectTitle: "Foreign", message: "foreign-err" },
+          ],
+          truncated: false,
+          nextCursors: {
+            "github.com acme-example/demo-repo": "raw-cursor-repo-a",
+            "project-a:open": "raw-cursor-project-a",
+            "github.com open": "raw-cursor-host-only",
+            "github.com acme-example/demo-repo-other": "raw-cursor-prefix-collision",
+            "github.com other-org/other-repo": "raw-cursor-same-host-other-project",
+            "project-a-2:open": "raw-cursor-project-prefix-collision",
+            "gitlab.example.org open": "raw-cursor-foreign-host",
+            "bitbucket.example.org acme-example/demo-repo": "raw-cursor-unproven-host",
+          },
+        };
+      }
+      if (request.tag === "pullRequests.detail") {
+        return {
+          provider: "github",
+          capabilities: {
+            diff: true,
+            comment: true,
+            actions: ["merge", "close"],
+            mergeMethods: ["squash"],
+            search: true,
+            review: { inlineComment: true, reply: true, resolve: true, verdicts: ["approve"] },
+            reviewers: { request: true, listCandidates: true },
+            edit: { changeRequest: true, comment: true },
+          },
+          viewerPermissions: {
+            actions: ["merge"],
+            comment: true,
+            resolve: true,
+            verdicts: ["approve"],
+            requestReviewers: true,
+            labels: true,
+            editChangeRequest: true,
+          },
+          projectId: "project-a",
+          projectTitle: "CommonSwarm",
+          workspaceRoot: "/raw/untrusted/path",
+          repository: "acme-example/demo-repo",
+          number: 1053,
+          title: "Blocker 4",
+          body: "Details",
+          url: prUrl,
+          author: { login: "example-bot", name: "Bot", avatarUrl: null },
+          state: "open",
+          isDraft: false,
+          mergeability: "mergeable",
+          additions: 10,
+          deletions: 2,
+          changedFiles: 3,
+          headBranch: "feat/external-host",
+          baseBranch: "main",
+          createdAt: date,
+          updatedAt: date,
+          mergedAt: null,
+          closedAt: null,
+          reviewers: [],
+          labels: [],
+          checks: [{ name: "unit", status: "success", description: "ok", url: "https://github.com/acme-example/demo-repo/actions/runs/1" }],
+          mergeCapabilities: { merge: false, squash: true, rebase: false },
+        };
+      }
+      if (request.tag === "pullRequests.checks") {
+        const p = request.payload as { number?: number };
+        if (p.number === 1053) return null;
+        return { state: "open", checks: [{ name: "ci", status: "pending", description: null, url: null }] };
+      }
+      if (request.tag === "pullRequests.activity") {
+        return {
+          comments: [{ id: "c-1", kind: "issue-comment", author: null, body: "LGTM", createdAt: date, url: null, path: null, reviewState: null, canEdit: true }],
+          commentCount: 1,
+          commentsTruncated: false,
+          reviewThreads: [{
+            id: "rt-1",
+            path: "src/index.ts",
+            line: 10,
+            side: "right",
+            isResolved: false,
+            isOutdated: false,
+            canResolve: true,
+            comments: [{ id: "rc-1", author: null, body: "Nit", createdAt: date, url: null, canEdit: true }],
+          }],
+          commits: [],
+        };
+      }
+      if (request.tag === "pullRequests.linkedThreads") {
+        return {
+          threads: [
+            { id: threadA, projectId: "project-a", title: "PR thread", archivedAt: null },
+            { id: child1, projectId: "project-a", title: "PR helper child", archivedAt: null },
+            { id: "thread-c", projectId: "project-a", title: "Unrelated sibling thread", archivedAt: null },
+            { id: "thread-b", projectId: "project-b", title: "Foreign project thread", archivedAt: null },
+          ],
+        };
+      }
+      if (request.tag === "pullRequests.routing") {
+        return {
+          accountId: "acct-1",
+          host: "github.com",
+          provider: "github",
+          viewer: "example-bot",
+          projectTitle: "CommonSwarm",
+          workspaceRoot: "/raw/other/path",
+        };
+      }
+      return undefined;
+    },
+    onSubscribe: (request, push) => {
+      if (request.tag === "pullRequests.subscribeRefreshes") {
+        push([
+          0,
+          { revision: 1, scope: { projectId: "project-b", projectIds: ["project-b"] }, reason: "turn" },
+          {
+            revision: 2,
+            scope: {
+              projectId: "project-a",
+              projectIds: ["project-a", "project-b"],
+              repositories: [{ host: "github.com", repository: "acme-example/demo-repo" }],
+              reference: { projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053 },
+            },
+            reason: "turn-pushed",
+          },
+          {
+            revision: 3,
+            scope: { repositories: [{ host: "gitlab.example.org", repository: "foreign/secret" }] },
+            reason: "invalidate",
+          },
+        ]);
+        return true;
+      }
+      if (request.tag === "pullRequests.subscribeLinkedThreadRefreshes") {
+        push([0, 1]);
+        return true;
+      }
+      if (request.tag === "orchestration.subscribeThread") {
+        push([
+          {
+            kind: "event",
+            sequence: 1,
+            event: {
+              id: "ev-pr-link",
+              threadId: threadA,
+              runId: null,
+              nodeId: null,
+              driver: null,
+              providerInstanceId: null,
+              occurredAt: date,
+              type: "thread.pull-request-link-updated",
+              payload: prLink,
+            },
+          },
+        ]);
+        return true;
+      }
+      return false;
+    },
+  });
+
+  // 1. Local owner gets PR read surfaces, push refresh filtering, and thread.pull-request.watch.
+  const ownerCommands: Record<string, unknown>[] = [];
+  const ownerUi = harness(
+    t,
+    host.lease,
+    async (_scope, command) => {
+      ownerCommands.push(command);
+      return { sequence: ownerCommands.length };
+    },
+    undefined,
+    { localOwner: true, workspaceRoot: workspaceDir, provider: "codex", allowedProviders: ["codex"] },
+  );
+  const ownerReg = await ownerUi.register();
+  await ownerUi.open(ownerReg.reference);
+
+  const envRes = await ownerUi.httpJson(ownerReg.reference, "/.well-known/t3/environment");
+  assert.deepEqual(envRes.capabilities, {
+    attachmentUploads: true,
+    pullRequests: true,
+    pullRequestChecks: true,
+    threadPullRequests: true,
+    threadPullRequestWatch: true,
+    linkedThreadRefreshes: true,
+  });
+
+  const bounded = await ownerUi.httpJson(ownerReg.reference, encodedThreadPath + "/bounded") as {
+    projection: { thread: { pullRequests?: Array<{ number: number }>; linkedPullRequest?: unknown; branchPullRequest?: unknown } };
+  };
+  assert.equal(bounded.projection.thread.pullRequests?.length, 1);
+  assert.equal(bounded.projection.thread.pullRequests?.[0]?.number, 1053);
+  assert.deepEqual(bounded.projection.thread.linkedPullRequest, {
+    projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, url: prUrl,
+  });
+  assert.equal(bounded.projection.thread.branchPullRequest, null);
+
+  await ownerUi.send(ownerReg.reference, 1, "orchestration.getThreadFamily", { threadId: threadA });
+  assert.equal((await ownerUi.rpcReply(1)).exit._tag, "Success");
+
+  await ownerUi.send(ownerReg.reference, 2, "pullRequests.list", { state: "open" });
+  const listReply = await ownerUi.rpcReply(2);
+  assert.equal(listReply.exit._tag, "Success");
+  const decodedList = decodeUnknownSync(PullRequestListResult)(listReply.exit.value);
+  assert.deepEqual(Object.keys(decodedList.viewers), ["github.com"]);
+  assert.equal(decodedList.providers.length, 1);
+  assert.deepEqual(decodedList.providers[0]?.projectIds, ["project-a"]);
+  assert.deepEqual(decodedList.providers[0]?.actions, []);
+  assert.equal(decodedList.entries.length, 1);
+  assert.equal(decodedList.entries[0]?.number, 1053);
+  assert.equal(decodedList.errors.length, 1);
+  assert.deepEqual(Object.keys(decodedList.nextCursors).sort(), ["github.com acme-example/demo-repo", "project-a:open"]);
+  const mintedRepoCursor = decodedList.nextCursors["github.com acme-example/demo-repo"]!;
+  assert.notEqual(mintedRepoCursor, "raw-cursor-repo-a");
+  assert.equal(JSON.stringify(decodedList).includes("bitbucket.example.org"), false);
+  assert.equal(JSON.stringify(decodedList).includes("codeberg.example.org"), false);
+  assert.equal(JSON.stringify(decodedList).includes("gitea.example.org"), false);
+  assert.equal(JSON.stringify(decodedList).includes("raw-cursor-"), false);
+
+  await ownerUi.send(ownerReg.reference, 3, "pullRequests.detail", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const detailReply = await ownerUi.rpcReply(3);
+  assert.equal(detailReply.exit._tag, "Success");
+  const decodedDetail = decodeUnknownSync(PullRequestDetail)(detailReply.exit.value);
+  assert.equal(decodedDetail.workspaceRoot, workspaceDir);
+  assert.equal(decodedDetail.capabilities.diff, false);
+  assert.equal(decodedDetail.capabilities.comment, false);
+  assert.deepEqual(decodedDetail.capabilities.actions, []);
+  assert.equal(decodedDetail.viewerPermissions.comment, false);
+  assert.deepEqual(decodedDetail.viewerPermissions.actions, []);
+
+  // Nullable PR checks returns Success(null), non-null returns checks object.
+  await ownerUi.send(ownerReg.reference, 4, "pullRequests.checks", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const nullChecks = await ownerUi.rpcReply(4);
+  assert.equal(nullChecks.exit._tag, "Success");
+  assert.equal(nullChecks.exit.value, null);
+
+  await ownerUi.send(ownerReg.reference, 5, "pullRequests.checks", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1054,
+  });
+  const liveChecks = await ownerUi.rpcReply(5);
+  assert.equal(liveChecks.exit._tag, "Success");
+  assert.equal((liveChecks.exit.value as { checks: Array<{ name: string }> }).checks[0]?.name, "ci");
+
+  await ownerUi.send(ownerReg.reference, 6, "pullRequests.activity", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const actReply = await ownerUi.rpcReply(6);
+  assert.equal(actReply.exit._tag, "Success");
+  const decodedAct = decodeUnknownSync(PullRequestActivity)(actReply.exit.value);
+  assert.equal(decodedAct.comments[0]?.canEdit, false);
+  assert.equal(decodedAct.reviewThreads[0]?.canResolve, false);
+  assert.equal(decodedAct.reviewThreads[0]?.comments[0]?.canEdit, false);
+
+  await ownerUi.send(ownerReg.reference, 7, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedReply = await ownerUi.rpcReply(7);
+  assert.equal(linkedReply.exit._tag, "Success");
+  const decodedLinked = decodeUnknownSync(PullRequestLinkedThreadsResult)(linkedReply.exit.value);
+  assert.deepEqual(decodedLinked.threads.map((row) => row.id), [threadA, child1]);
+
+  await ownerUi.send(ownerReg.reference, 8, "pullRequests.routing", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const routingReply = await ownerUi.rpcReply(8);
+  assert.equal(routingReply.exit._tag, "Success");
+  const decodedRouting = decodeUnknownSync(PullRequestRoutingResult)(routingReply.exit.value);
+  assert.equal(decodedRouting.workspaceRoot, workspaceDir);
+
+  await ownerUi.send(ownerReg.reference, 9, "pullRequests.subscribeRefreshes", { scoped: false });
+  const refreshChunk = await ownerUi.rpcChunk(9);
+  const refreshEvents = (refreshChunk.values as unknown[]).map((ev) => decodeUnknownSync(PullRequestRefreshSignal)(ev));
+  assert.equal(refreshEvents.length, 3);
+  assert.equal(refreshEvents[0], 0);
+  const ev2 = refreshEvents[1] as { revision: number; scope?: { projectId?: string; projectIds?: string[] } };
+  assert.equal(ev2.revision, 2);
+  assert.deepEqual(ev2.scope?.projectIds, ["project-a"]);
+  const ev3 = refreshEvents[2] as { revision: number; scope?: unknown };
+  assert.equal(ev3.revision, 3);
+  assert.equal(ev3.scope, undefined);
+
+  await ownerUi.send(ownerReg.reference, 10, "pullRequests.subscribeLinkedThreadRefreshes", {});
+  const linkedRefreshChunk = await ownerUi.rpcChunk(10);
+  assert.deepEqual(linkedRefreshChunk.values, [0, 1]);
+
+  await ownerUi.send(ownerReg.reference, 11, "orchestration.subscribeThread", { threadId: threadA });
+  const threadChunk = await ownerUi.rpcChunk(11);
+  assert.equal((threadChunk.values as Array<{ event: { type: string } }>)[0]?.event.type, "thread.pull-request-link-updated");
+
+  await ownerUi.send(ownerReg.reference, 12, "orchestration.dispatchCommand", {
+    type: "thread.pull-request.watch",
+    commandId: "cmd-pr-watch-1",
+    threadId: threadA,
+    host: "github.com",
+    repository: "acme-example/demo-repo",
+    number: 1053,
+    watching: true,
+    until: "merged",
+    link: { url: prUrl, source: "created" },
+  });
+  assert.equal((await ownerUi.rpcReply(12)).exit._tag, "Success");
+  assert.equal(ownerCommands.length, 1);
+
+  // Invalid watch link (localhost or mismatched host) is rejected before broker dispatch.
+  await ownerUi.send(ownerReg.reference, 13, "orchestration.dispatchCommand", {
+    type: "thread.pull-request.watch",
+    commandId: "cmd-pr-watch-bad",
+    threadId: threadA,
+    host: "github.com",
+    repository: "acme-example/demo-repo",
+    number: 1053,
+    watching: true,
+    link: { url: "https://evil.example/acme-example/demo-repo/pull/1053", source: "manual" },
+  });
+  assert.equal((await ownerUi.rpcReply(13)).exit._tag, "Failure");
+  assert.equal(ownerCommands.length, 1);
+
+  // Foreign project PR reads and ALL PR mutations fail closed with 0 engine RPCs.
+  const countBeforeBlocked = upstreamRpcTags.length;
+  await ownerUi.send(ownerReg.reference, 14, "pullRequests.list", { state: "open", projectId: "project-b" });
+  assert.equal((await ownerUi.rpcReply(14)).exit._tag, "Failure");
+  await ownerUi.send(ownerReg.reference, 15, "pullRequests.detail", {
+    projectId: "project-b", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  assert.equal((await ownerUi.rpcReply(15)).exit._tag, "Failure");
+  let nextReq = 16;
+  for (const mutation of [
+    ["pullRequests.runAction", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, action: "merge" }],
+    ["pullRequests.comment", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, body: "hi" }],
+    ["pullRequests.submitReview", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, verdict: "approve", body: "", comments: [] }],
+    ["pullRequests.update", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, title: "new" }],
+    ["pullRequests.invalidate", {}],
+  ] as const) {
+    await ownerUi.send(ownerReg.reference, nextReq, mutation[0], mutation[1]);
+    assert.equal((await ownerUi.rpcReply(nextReq)).exit._tag, "Failure");
+    nextReq++;
+  }
+  assert.equal(upstreamRpcTags.length, countBeforeBlocked);
+
+  // Valid minted cursor translates back to exact engine cursor on continuation.
+  await ownerUi.send(ownerReg.reference, nextReq, "pullRequests.list", {
+    state: "open",
+    cursors: { "github.com acme-example/demo-repo": mintedRepoCursor },
+  });
+  const listPage2 = await ownerUi.rpcReply(nextReq++);
+  assert.equal(listPage2.exit._tag, "Success");
+  assert.deepEqual(listRequestPayloads.at(-1)?.cursors, { "github.com acme-example/demo-repo": "raw-cursor-repo-a" });
+  const decodedListPage2 = decodeUnknownSync(PullRequestListResult)(listPage2.exit.value);
+  // Identical engine cursor preserves opaque token stability for samePullRequestListCursors.
+  assert.equal(decodedListPage2.nextCursors["github.com acme-example/demo-repo"], mintedRepoCursor);
+
+  // Forged, host-only, mismatched-key, raw-engine, and empty cursors fail closed with 0 upstream requests.
+  const listCountBeforeForged = listRequestPayloads.length;
+  for (const badCursors of [
+    { "github.com open": "forged-host-cursor" },
+    { "github.com other-org/other-repo": mintedRepoCursor },
+    { "github.com acme-example/demo-repo": "raw-cursor-repo-a" },
+    { "project-b:open": mintedRepoCursor },
+    {},
+  ] as const) {
+    await ownerUi.send(ownerReg.reference, nextReq, "pullRequests.list", { state: "open", cursors: badCursors });
+    assert.equal((await ownerUi.rpcReply(nextReq++)).exit._tag, "Failure");
+  }
+  assert.equal(listRequestPayloads.length, listCountBeforeForged);
+
+  // Minted cursor does not survive revocation / fresh registration.
+  const freshOwnerUi = harness(
+    t,
+    host.lease,
+    undefined,
+    undefined,
+    { localOwner: true, role: "owner", canWrite: true, workspaceRoot: workspaceDir, provider: "codex", allowedProviders: ["codex"] },
+  );
+  const freshReg = await freshOwnerUi.register();
+  await freshOwnerUi.open(freshReg.reference);
+  await freshOwnerUi.send(freshReg.reference, 1, "pullRequests.list", {
+    state: "open",
+    cursors: { "github.com acme-example/demo-repo": mintedRepoCursor },
+  });
+  assert.equal((await freshOwnerUi.rpcReply(1)).exit._tag, "Failure");
+  assert.equal(listRequestPayloads.length, listCountBeforeForged);
+
+  // 2. Remote (localOwner: false) and viewer (role: "viewer") stay strictly fail-closed on every PR surface.
+  for (const label of ["remote", "viewer"] as const) {
+    const blockedCommands: Record<string, unknown>[] = [];
+    const restrictedUi = harness(
+      t,
+      host.lease,
+      async (_scope, command) => {
+        blockedCommands.push(command);
+        return { sequence: blockedCommands.length };
+      },
+      undefined,
+      {
+        localOwner: label === "viewer",
+        role: label === "viewer" ? "viewer" : "owner",
+        canWrite: label !== "viewer",
+        workspaceRoot: workspaceDir,
+        provider: "codex",
+        allowedProviders: ["codex"],
+      },
+    );
+    const reg = await restrictedUi.register();
+    await restrictedUi.open(reg.reference);
+
+    const restrictedEnv = await restrictedUi.httpJson(reg.reference, "/.well-known/t3/environment");
+    assert.equal((restrictedEnv.capabilities as { pullRequests?: boolean }).pullRequests, undefined);
+    assert.equal((restrictedEnv.capabilities as { threadPullRequests?: boolean }).threadPullRequests, undefined);
+    assert.equal((restrictedEnv.capabilities as { threadPullRequestWatch?: boolean }).threadPullRequestWatch, undefined);
+
+    const restrictedBounded = await restrictedUi.httpJson(reg.reference, encodedThreadPath + "/bounded") as {
+      projection: { thread: Record<string, unknown> };
+    };
+    assert.equal(restrictedBounded.projection.thread.pullRequests, undefined);
+    assert.equal(restrictedBounded.projection.thread.linkedPullRequest, undefined);
+
+    const beforeRestricted = upstreamRpcTags.length;
+    await restrictedUi.send(reg.reference, 1, "pullRequests.list", { state: "open" });
+    assert.equal((await restrictedUi.rpcReply(1)).exit._tag, "Failure");
+    await restrictedUi.send(reg.reference, 2, "pullRequests.detail", {
+      projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+    });
+    assert.equal((await restrictedUi.rpcReply(2)).exit._tag, "Failure");
+    await restrictedUi.send(reg.reference, 3, "pullRequests.subscribeRefreshes", { scoped: true });
+    assert.equal((await restrictedUi.rpcReply(3)).exit._tag, "Failure");
+    await restrictedUi.send(reg.reference, 4, "pullRequests.subscribeLinkedThreadRefreshes", {});
+    assert.equal((await restrictedUi.rpcReply(4)).exit._tag, "Failure");
+    assert.equal(upstreamRpcTags.length, beforeRestricted);
+
+    await restrictedUi.send(reg.reference, 5, "orchestration.dispatchCommand", {
+      type: "thread.pull-request.watch",
+      commandId: `cmd-pr-watch-blocked-${label}`,
+      threadId: threadA,
+      host: "github.com",
+      repository: "acme-example/demo-repo",
+      number: 1053,
+      watching: false,
+    });
+    assert.equal((await restrictedUi.rpcReply(5)).exit._tag, "Failure");
+    assert.equal(blockedCommands.length, 0);
+  }
+});
+
+test("request_secret delivers secret_request items, accepts save/decline answers, scrubs echoed secrets, and rejects unauthorized or reference answers", async (t) => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), "cs-stock-secret-ws-"));
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+
+  const answeredPayloads: Array<Record<string, unknown>> = [];
+  const singleSecret = "sk-live-canary-secret-123456";
+  const multiSecretA = "val-canary-alpha-987654";
+  const multiSecretB = "val-canary-beta-654321";
+  let pushThreadEvent: ((values: unknown[]) => void) | undefined;
+
+  const secretItem = {
+    id: "item-secret-1",
+    threadId: threadA,
+    runId: "run-1",
+    nodeId: null,
+    type: "secret_request",
+    ordinal: 1,
+    status: "running",
+    title: "API Key",
+    startedAt: date,
+    completedAt: null,
+    updatedAt: date,
+    label: "Provider API Key",
+    reason: "Needed to run verification",
+    url: "https://example.com/keys",
+    placeholder: "sk-...",
+    delivery: "file",
+    fields: [{ name: "API_KEY", label: "API Key", placeholder: "key..." }],
+    secretStatus: "pending",
+  };
+
+  const host = await engine(t, {
+    onHttp: (path) => {
+      if (path === encodedThreadPath + "/bounded") {
+        return {
+          snapshotSequence: 1,
+          historyCursor: null,
+          hasMoreHistory: false,
+          projection: {
+            thread: { ...threadDefaults, id: threadA, projectId: "project-a", title: "Secret thread", worktreePath: workspaceDir },
+            runs: [],
+            attempts: [],
+            nodes: [],
+            subagents: [],
+            providerSessions: [],
+            providerThreads: [],
+            providerTurns: [],
+            runtimeRequests: [],
+            messages: [],
+            plans: [],
+            turnItems: [secretItem],
+            checkpointScopes: [],
+            checkpoints: [],
+            contextHandoffs: [],
+            contextTransfers: [],
+            visibleTurnItems: [
+              { position: 0, visibility: "local", sourceThreadId: threadA, sourceItemId: "item-secret-1", item: secretItem },
+            ],
+            updatedAt: date,
+          },
+        };
+      }
+      return undefined;
+    },
+    onRpc: (request) => {
+      if (request.tag === "secrets.answerRequest") {
+        answeredPayloads.push(request.payload as Record<string, unknown>);
+        return null;
+      }
+      return undefined;
+    },
+    onSubscribe: (request, push) => {
+      if (request.tag === "orchestration.subscribeThread") {
+        pushThreadEvent = push;
+        push([{
+          kind: "event",
+          sequence: 1,
+          event: {
+            id: "ev-secret-1",
+            threadId: threadA,
+            runId: "run-1",
+            nodeId: null,
+            driver: "codex",
+            providerInstanceId: "codex",
+            occurredAt: date,
+            type: "turn-item.updated",
+            payload: secretItem,
+          },
+        }]);
+        return true;
+      }
+      return false;
+    },
+  });
+
+  const ui = harness(t, host.lease, undefined, undefined, {
+    localOwner: true,
+    role: "owner",
+    canWrite: true,
+    workspaceRoot: workspaceDir,
+    provider: "codex",
+    allowedProviders: ["codex"],
+  });
+  const { reference } = await ui.register();
+  await ui.open(reference);
+
+  // 1. secret_request turn item survives bounded snapshot and thread stream cleanly.
+  const bounded = await ui.httpJson(reference, encodedThreadPath + "/bounded") as {
+    projection: { turnItems: Array<Record<string, unknown>> };
+  };
+  assert.equal(bounded.projection.turnItems[0]?.type, "secret_request");
+  assert.equal(bounded.projection.turnItems[0]?.secretStatus, "pending");
+  assert.equal(bounded.projection.turnItems[0]?.delivery, "file");
+
+  await ui.send(reference, 1, "orchestration.subscribeThread", { threadId: threadA });
+  const initialChunk = await ui.rpcChunk(1);
+  assert.equal((initialChunk.values as Array<{ event: { payload: { type: string } } }>)[0]?.event.payload.type, "secret_request");
+
+  // 2. Single-secret save, multi-field save, and decline all succeed.
+  await ui.send(reference, 2, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-secret-1",
+    answer: { type: "save", secret: `  ${singleSecret}  ` },
+  });
+  assert.equal((await ui.rpcReply(2)).exit._tag, "Success");
+
+  await ui.send(reference, 3, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-secret-2",
+    answer: { type: "save", values: { API_KEY: ` ${multiSecretA} `, API_SECRET: multiSecretB } },
+  });
+  assert.equal((await ui.rpcReply(3)).exit._tag, "Success");
+
+  await ui.send(reference, 4, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-secret-3",
+    answer: { type: "decline" },
+  });
+  assert.equal((await ui.rpcReply(4)).exit._tag, "Success");
+  assert.deepEqual(answeredPayloads, [
+    { threadId: threadA, turnItemId: "item-secret-1", answer: { type: "save", secret: singleSecret } },
+    { threadId: threadA, turnItemId: "item-secret-2", answer: { type: "save", values: { API_KEY: multiSecretA, API_SECRET: multiSecretB } } },
+    { threadId: threadA, turnItemId: "item-secret-3", answer: { type: "decline" } },
+  ]);
+
+  // 3. Any submitted secret echoed back by the engine is scrubbed before reaching the renderer.
+  pushThreadEvent?.([
+    {
+      kind: "event",
+      sequence: 2,
+      event: {
+        id: "ev-echo-1",
+        threadId: threadA,
+        runId: "run-1",
+        nodeId: null,
+        driver: "codex",
+        providerInstanceId: "codex",
+        occurredAt: date,
+        type: "message.updated",
+        payload: {
+          id: "msg-echo-1",
+          threadId: threadA,
+          runId: "run-1",
+          nodeId: null,
+          role: "assistant",
+          text: `Leaked single=${singleSecret} and multi=${multiSecretA}`,
+          streaming: false,
+          createdAt: date,
+          updatedAt: date,
+        },
+      },
+    },
+  ]);
+  const echoedChunk = await ui.rpcChunk(1, 1);
+  const echoedText = (echoedChunk.values as Array<{ event: { payload: { text: string } } }>)[0]?.event.payload.text ?? "";
+  assert.equal(echoedText.includes(singleSecret), false);
+  assert.equal(echoedText.includes(multiSecretA), false);
+
+  // 3b. Short PIN (< 8 chars) is also registered before dispatch and scrubbed on echo.
+  const shortPin = "4829";
+  await ui.send(reference, 10, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-secret-pin",
+    answer: { type: "save", secret: shortPin },
+  });
+  assert.equal((await ui.rpcReply(10)).exit._tag, "Success");
+  pushThreadEvent?.([
+    {
+      kind: "event",
+      sequence: 3,
+      event: {
+        id: "ev-echo-pin",
+        threadId: threadA,
+        runId: "run-1",
+        nodeId: null,
+        driver: "codex",
+        providerInstanceId: "codex",
+        occurredAt: date,
+        type: "message.updated",
+        payload: {
+          id: "msg-echo-pin",
+          threadId: threadA,
+          runId: "run-1",
+          nodeId: null,
+          role: "assistant",
+          text: `Echoed short PIN=${shortPin}`,
+          streaming: false,
+          createdAt: date,
+          updatedAt: date,
+        },
+      },
+    },
+  ]);
+  const echoedPinChunk = await ui.rpcChunk(1, 2);
+  const echoedPinText = (echoedPinChunk.values as Array<{ event: { payload: { text: string } } }>)[0]?.event.payload.text ?? "";
+  assert.equal(echoedPinText.includes(shortPin), false);
+
+  // 3c. Capacity-crossing multi-field save fails closed atomically with 0 upstream dispatch and no partial registration.
+  // Current secretValues: 2 lease secrets + 1 cookie (from bounded HTTP) + 4 submitted secrets = 7.
+  // Fill 56 more unique secrets (total 63, leaving exactly 1 slot before cap 64).
+  let capReqId = 20;
+  for (let i = 0; i < 56; i++) {
+    await ui.send(reference, capReqId, "secrets.answerRequest", {
+      threadId: threadA,
+      turnItemId: `item-fill-${i}`,
+      answer: { type: "save", secret: `fill-secret-slot-${i}` },
+    });
+    assert.equal((await ui.rpcReply(capReqId)).exit._tag, "Success");
+    capReqId++;
+  }
+  const countAtSlot63 = answeredPayloads.length;
+  // A 2-field save needs 2 slots (63 + 2 > 64): entire save must be rejected with 0 upstream dispatch.
+  await ui.send(reference, capReqId, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-overflow-multi",
+    answer: { type: "save", values: { FIRST: "overflow-first-val", SECOND: "overflow-second-val" } },
+  });
+  assert.equal((await ui.rpcReply(capReqId)).exit._tag, "Failure");
+  assert.equal(answeredPayloads.length, countAtSlot63);
+  capReqId++;
+
+  // Because the rejected multi-field save did not partially consume slot 64, a 1-field save still fits in slot 64 and scrubs.
+  const slot64Secret = "final-slot-64-secret";
+  await ui.send(reference, capReqId, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-slot-64",
+    answer: { type: "save", secret: slot64Secret },
+  });
+  assert.equal((await ui.rpcReply(capReqId)).exit._tag, "Success");
+  assert.equal(answeredPayloads.length, countAtSlot63 + 1);
+  capReqId++;
+
+  pushThreadEvent?.([
+    {
+      kind: "event",
+      sequence: 4,
+      event: {
+        id: "ev-echo-64",
+        threadId: threadA,
+        runId: "run-1",
+        nodeId: null,
+        driver: "codex",
+        providerInstanceId: "codex",
+        occurredAt: date,
+        type: "message.updated",
+        payload: {
+          id: "msg-echo-64",
+          threadId: threadA,
+          runId: "run-1",
+          nodeId: null,
+          role: "assistant",
+          text: `Echoed slot 64=${slot64Secret}`,
+          streaming: false,
+          createdAt: date,
+          updatedAt: date,
+        },
+      },
+    },
+  ]);
+  const echoed64Chunk = await ui.rpcChunk(1, 3);
+  const echoed64Text = (echoed64Chunk.values as Array<{ event: { payload: { text: string } } }>)[0]?.event.payload.text ?? "";
+  assert.equal(echoed64Text.includes(slot64Secret), false);
+
+  // At cap 64, any new distinct secret fails closed (0 upstream dispatch), while decline still succeeds.
+  const countAtSlot64 = answeredPayloads.length;
+  await ui.send(reference, capReqId, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-slot-65",
+    answer: { type: "save", secret: "65th-secret-rejected" },
+  });
+  assert.equal((await ui.rpcReply(capReqId)).exit._tag, "Failure");
+  assert.equal(answeredPayloads.length, countAtSlot64);
+  capReqId++;
+
+  await ui.send(reference, capReqId, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-decline-at-cap",
+    answer: { type: "decline" },
+  });
+  assert.equal((await ui.rpcReply(capReqId)).exit._tag, "Success");
+  assert.equal(answeredPayloads.length, countAtSlot64 + 1);
+  capReqId++;
+
+  // 4. Negative cases fail closed with 0 upstream requests.
+  const countBeforeBad = answeredPayloads.length;
+  for (const [reqId, badPayload] of [
+    [capReqId, { threadId: threadA, turnItemId: "item-secret-1", answer: { type: "reference", reference: { provider: "vault-test", ref: "secret-ref://test-vault/item" } } }],
+    [capReqId + 1, { threadId: "thread-b", turnItemId: "item-secret-1", answer: { type: "decline" } }],
+    [capReqId + 2, { threadId: threadA, turnItemId: "item-secret-1", answer: { type: "save", secret: "   " } }],
+    [capReqId + 3, { threadId: threadA, turnItemId: "item-secret-1", answer: { type: "save", values: { "BAD\nKEY": "secret-val-123456" } } }],
+    [capReqId + 4, { threadId: threadA, turnItemId: "item-secret-1", answer: { type: "save", values: { constructor: "secret-val-123456" } } }],
+  ] as const) {
+    await ui.send(reference, reqId, "secrets.answerRequest", badPayload);
+    assert.equal((await ui.rpcReply(reqId)).exit._tag, "Failure");
+  }
+  assert.equal(answeredPayloads.length, countBeforeBad);
+
+  // 5. Read-only viewer cannot answer secret requests.
+  const viewerUi = harness(t, host.lease, undefined, undefined, {
+    localOwner: true,
+    role: "viewer",
+    canWrite: false,
+    workspaceRoot: workspaceDir,
+  });
+  const viewerReg = await viewerUi.register();
+  await viewerUi.open(viewerReg.reference);
+  await viewerUi.send(viewerReg.reference, 1, "secrets.answerRequest", {
+    threadId: threadA,
+    turnItemId: "item-secret-1",
+    answer: { type: "decline" },
+  });
+  assert.equal((await viewerUi.rpcReply(1)).exit._tag, "Failure");
+  assert.equal(answeredPayloads.length, countBeforeBad);
+});
+
+test("delayed pre-removal HTTP shell and getThreadFamily rebuilds are discarded after live invalidation and never restore removed children", async (t) => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), "cs-stock-family-race-ws-"));
+  const childWt = join(workspaceDir, ".worktrees", "child-1");
+  mkdirSync(childWt, { recursive: true });
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+
+  const child1 = "thread:project:11111111-1111-4111-8111-111111111111:33333333-3333-4333-8333-333333333331";
+  const childGrand = "thread:project:11111111-1111-4111-8111-111111111111:44444444-4444-4444-8444-444444444441";
+  const childFresh = "thread:project:11111111-1111-4111-8111-111111111111:55555555-5555-4555-8555-555555555551";
+
+  const rootRow = { ...threadDefaults, id: threadA, projectId: "project-a", title: "Root", worktreePath: workspaceDir };
+  const child1Row = {
+    ...threadDefaults,
+    id: child1,
+    projectId: "project-a",
+    title: "Child 1",
+    worktreePath: childWt,
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: child1 },
+    delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Root" },
+  };
+  const childGrandRow = {
+    ...threadDefaults,
+    id: childGrand,
+    projectId: "project-a",
+    title: "Grandchild 1",
+    worktreePath: childWt,
+    lineage: { parentThreadId: child1, relationshipToParent: "subagent", rootThreadId: child1 },
+    delegatedFrom: { environmentId: engineEnvironmentId, threadId: child1, title: "Child 1" },
+  };
+  const childFreshRow = {
+    ...threadDefaults,
+    id: childFresh,
+    projectId: "project-a",
+    title: "Fresh replacement child",
+    worktreePath: childWt,
+    lineage: { parentThreadId: threadA, relationshipToParent: "subagent", rootThreadId: threadA },
+    delegatedFrom: { environmentId: engineEnvironmentId, threadId: threadA, title: "Root" },
+  };
+
+  let shellDelay: { entered: ReturnType<typeof deferred>; gate: ReturnType<typeof deferred>; threads: unknown[] } | null = null;
+  let holdFamily: { entered: ReturnType<typeof deferred<string | number>> } | null = null;
+  let liveFamilyThreads: unknown[] = [rootRow, child1Row, childGrandRow];
+  let pushShell: ((values: unknown[]) => void) | undefined;
+
+  const host = await engine(t, {
+    onHttp: (path) => {
+      if (path === "/api/orchestration/shell") {
+        const snapshotBody = (threads: unknown[]) => ({
+          schemaVersion: 2,
+          snapshotSequence: 9,
+          projects: [
+            { id: "project-a", title: "Project A", workspaceRoot: workspaceDir, defaultModelSelection: null, createdAt: date, updatedAt: date, scripts: [] },
+          ],
+          threads,
+          archivedThreads: [],
+        });
+        if (shellDelay) {
+          const activeDelay = shellDelay;
+          shellDelay = null;
+          activeDelay.entered.resolve();
+          return activeDelay.gate.promise.then(() => snapshotBody(activeDelay.threads));
+        }
+        return snapshotBody(liveFamilyThreads);
+      }
+      return undefined;
+    },
+    onRpc: (request) => {
+      if (request.tag === "orchestration.getThreadFamily") {
+        if (holdFamily) {
+          const activeHold = holdFamily;
+          holdFamily = null;
+          activeHold.entered.resolve(request.id);
+          return undefined;
+        }
+        return { snapshotSequence: 9, threads: liveFamilyThreads };
+      }
+      if (request.tag === "pullRequests.linkedThreads") {
+        return {
+          threads: [
+            { id: threadA, projectId: "project-a", title: "Root", archivedAt: null },
+            { id: child1, projectId: "project-a", title: "Child 1", archivedAt: null },
+            { id: childGrand, projectId: "project-a", title: "Grandchild 1", archivedAt: null },
+            { id: childFresh, projectId: "project-a", title: "Fresh replacement child", archivedAt: null },
+          ],
+        };
+      }
+      return undefined;
+    },
+    onSubscribe: (request, push) => {
+      if (request.tag === "orchestration.subscribeShell") {
+        pushShell = push;
+        return true;
+      }
+      return false;
+    },
+  });
+
+  const ui = harness(t, host.lease, undefined, undefined, {
+    localOwner: true,
+    role: "owner",
+    canWrite: true,
+    workspaceRoot: workspaceDir,
+    provider: "codex",
+    allowedProviders: ["codex"],
+  });
+  const { reference } = await ui.register();
+  await ui.open(reference);
+
+  // Open subscribeShell and admit initial [threadA, child1, childGrand].
+  await ui.send(reference, 1, "orchestration.subscribeShell", {});
+  await ui.send(reference, 2, "orchestration.getThreadFamily", { threadId: threadA });
+  assert.equal((await ui.rpcReply(2)).exit._tag, "Success");
+
+  // 1. Race against live thread.removed: hold BOTH pre-removal HTTP shell and getThreadFamily in flight.
+  const removalShellDelay = { entered: deferred(), gate: deferred(), threads: [rootRow, child1Row, childGrandRow] };
+  shellDelay = removalShellDelay;
+  const staleShellPromise = ui.http(reference, "/api/orchestration/shell", { id: "stale-shell-1" });
+  await removalShellDelay.entered.promise;
+
+  const removalFamilyHold = { entered: deferred<string | number>() };
+  holdFamily = removalFamilyHold;
+  await ui.send(reference, 3, "orchestration.getThreadFamily", { threadId: threadA });
+  const heldFamilyId1 = await removalFamilyHold.entered.promise;
+
+  // Fire live removal BEFORE either pre-removal rebuild finishes.
+  pushShell?.([{ kind: "thread.removed", location: "active", threadId: child1 }]);
+  const removalChunk = await ui.rpcChunk(1, 0);
+  assert.deepEqual(
+    (removalChunk.values as Array<{ kind: string; threadId?: string }>).map((ev) => [ev.kind, ev.threadId]),
+    [["thread.removed", child1]],
+  );
+
+  // Release both delayed pre-removal responses: BOTH must be discarded with zero disclosure.
+  removalShellDelay.gate.resolve();
+  const staleShellResult = await staleShellPromise;
+  assert.equal(staleShellResult.ok, false);
+
+  host.sendRaw({
+    _tag: "Exit",
+    requestId: heldFamilyId1,
+    exit: { _tag: "Success", value: { snapshotSequence: 9, threads: [rootRow, child1Row, childGrandRow] } },
+  });
+  const staleFamilyReply = await ui.rpcReply(3);
+  assert.equal(staleFamilyReply.exit._tag, "Failure");
+
+  // Membership remains root-only: subsequent thread.patched for child1/childGrand is dropped and linkedThreads stays root-only.
+  pushShell?.([
+    { kind: "thread.patched", location: "active", threadId: child1, patch: { title: "Leaked child1 after stale rebuild" } },
+    { kind: "thread.patched", location: "active", threadId: childGrand, patch: { title: "Leaked grandchild after stale rebuild" } },
+    { kind: "thread.patched", location: "active", threadId: threadA, patch: { title: "Root sentinel 1" } },
+  ]);
+  const sentinelChunk1 = await ui.rpcChunk(1, 1);
+  const sentinelItems1 = sentinelChunk1.values as Array<{ kind: string; threadId?: string; patch?: { title?: string } }>;
+  assert.deepEqual(sentinelItems1.map((ev) => [ev.kind, ev.threadId]), [["thread.patched", threadA]]);
+  assert.equal(sentinelItems1[0]?.patch?.title, "Root sentinel 1");
+
+  await ui.send(reference, 4, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedAfterStale1 = await ui.rpcReply(4);
+  assert.equal(linkedAfterStale1.exit._tag, "Success");
+  assert.deepEqual(
+    (linkedAfterStale1.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA],
+  );
+
+  // 2. Fresh rebuild AFTER invalidation succeeds cleanly with updated post-removal membership.
+  liveFamilyThreads = [rootRow, childFreshRow];
+  await ui.send(reference, 5, "orchestration.getThreadFamily", { threadId: threadA });
+  const freshFamilyReply = await ui.rpcReply(5);
+  assert.equal(freshFamilyReply.exit._tag, "Success");
+  assert.deepEqual(
+    (freshFamilyReply.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA, childFresh],
+  );
+  await ui.send(reference, 6, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedAfterFresh = await ui.rpcReply(6);
+  assert.deepEqual(
+    (linkedAfterFresh.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA, childFresh],
+  );
+
+  // 3. Same delayed rebuild race against contradictory reparenting invalidation on childFresh.
+  const reparentShellDelay = { entered: deferred(), gate: deferred(), threads: [rootRow, childFreshRow] };
+  shellDelay = reparentShellDelay;
+  const staleReparentShell = ui.http(reference, "/api/orchestration/shell", { id: "stale-shell-2" });
+  await reparentShellDelay.entered.promise;
+
+  const reparentFamilyHold = { entered: deferred<string | number>() };
+  holdFamily = reparentFamilyHold;
+  await ui.send(reference, 7, "orchestration.getThreadFamily", { threadId: threadA });
+  const heldFamilyId2 = await reparentFamilyHold.entered.promise;
+
+  pushShell?.([
+    {
+      kind: "thread.updated",
+      location: "active",
+      thread: {
+        ...childFreshRow,
+        delegatedFrom: { environmentId: driftedEnvironmentId, threadId: threadA, title: "Foreign engine root" },
+      },
+    },
+    { kind: "thread.patched", location: "active", threadId: threadA, patch: { title: "Root sentinel 2" } },
+  ]);
+  const sentinelChunk2 = await ui.rpcChunk(1, 2);
+  assert.deepEqual(
+    (sentinelChunk2.values as Array<{ kind: string; threadId?: string }>).map((ev) => [ev.kind, ev.threadId]),
+    [["thread.patched", threadA]],
+  );
+
+  reparentShellDelay.gate.resolve();
+  assert.equal((await staleReparentShell).ok, false);
+  host.sendRaw({
+    _tag: "Exit",
+    requestId: heldFamilyId2,
+    exit: { _tag: "Success", value: { snapshotSequence: 10, threads: [rootRow, childFreshRow] } },
+  });
+  assert.equal((await ui.rpcReply(7)).exit._tag, "Failure");
+
+  await ui.send(reference, 8, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedAfterReparentStale = await ui.rpcReply(8);
+  assert.deepEqual(
+    (linkedAfterReparentStale.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA],
+  );
+
+  // 4. Authoritative replacement stream snapshot advances familyRevision so earlier in-flight HTTP/RPC rebuilds cannot restore old children.
+  liveFamilyThreads = [rootRow, child1Row, childGrandRow];
+  await ui.send(reference, 9, "orchestration.getThreadFamily", { threadId: threadA });
+  assert.equal((await ui.rpcReply(9)).exit._tag, "Success");
+
+  const snapRaceShellDelay = { entered: deferred(), gate: deferred(), threads: [rootRow, child1Row, childGrandRow] };
+  shellDelay = snapRaceShellDelay;
+  const staleSnapShell = ui.http(reference, "/api/orchestration/shell", { id: "stale-shell-snap" });
+  await snapRaceShellDelay.entered.promise;
+
+  const snapRaceFamilyHold = { entered: deferred<string | number>() };
+  holdFamily = snapRaceFamilyHold;
+  await ui.send(reference, 10, "orchestration.getThreadFamily", { threadId: threadA });
+  const heldFamilyId3 = await snapRaceFamilyHold.entered.promise;
+
+  // Newer authoritative shell snapshot replaces membership with root-only.
+  pushShell?.([
+    {
+      kind: "snapshot",
+      snapshot: {
+        schemaVersion: 2,
+        snapshotSequence: 11,
+        projects: [
+          { id: "project-a", title: "Project A", workspaceRoot: workspaceDir, defaultModelSelection: null, createdAt: date, updatedAt: date, scripts: [] },
+        ],
+        threads: [rootRow],
+        archivedThreads: [],
+      },
+    },
+  ]);
+  const snapChunk = await ui.rpcChunk(1, 3);
+  assert.equal((snapChunk.values as Array<{ kind: string }>)[0]?.kind, "snapshot");
+
+  // Release both earlier pre-snapshot rebuilds: both must be discarded with zero disclosure or membership restore.
+  snapRaceShellDelay.gate.resolve();
+  assert.equal((await staleSnapShell).ok, false);
+  host.sendRaw({
+    _tag: "Exit",
+    requestId: heldFamilyId3,
+    exit: { _tag: "Success", value: { snapshotSequence: 10, threads: [rootRow, child1Row, childGrandRow] } },
+  });
+  assert.equal((await ui.rpcReply(10)).exit._tag, "Failure");
+
+  pushShell?.([
+    { kind: "thread.patched", location: "active", threadId: child1, patch: { title: "Leaked child1 after snapshot" } },
+    { kind: "thread.patched", location: "active", threadId: childGrand, patch: { title: "Leaked grandchild after snapshot" } },
+    { kind: "thread.patched", location: "active", threadId: threadA, patch: { title: "Root sentinel 3" } },
+  ]);
+  const sentinelChunk3 = await ui.rpcChunk(1, 4);
+  assert.deepEqual(
+    (sentinelChunk3.values as Array<{ kind: string; threadId?: string }>).map((ev) => [ev.kind, ev.threadId]),
+    [["thread.patched", threadA]],
+  );
+  await ui.send(reference, 11, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const linkedAfterSnapStale = await ui.rpcReply(11);
+  assert.deepEqual(
+    (linkedAfterSnapStale.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA],
+  );
+
+  // 5. Cold-start rejected reparenting with NO cached child yet advances familyRevision and discards the outstanding first HTTP/RPC rebuilds.
+  const coldUi = harness(t, host.lease, undefined, undefined, {
+    localOwner: true,
+    role: "owner",
+    canWrite: true,
+    workspaceRoot: workspaceDir,
+    provider: "codex",
+    allowedProviders: ["codex"],
+  });
+  const coldReg = await coldUi.register();
+  await coldUi.open(coldReg.reference);
+  await coldUi.send(coldReg.reference, 1, "orchestration.subscribeShell", {});
+
+  const coldShellDelay = { entered: deferred(), gate: deferred(), threads: [rootRow, child1Row, childGrandRow] };
+  shellDelay = coldShellDelay;
+  const coldStaleShell = coldUi.http(coldReg.reference, "/api/orchestration/shell", { id: "cold-stale-shell" });
+  await coldShellDelay.entered.promise;
+
+  const coldFamilyHold = { entered: deferred<string | number>() };
+  holdFamily = coldFamilyHold;
+  await coldUi.send(coldReg.reference, 2, "orchestration.getThreadFamily", { threadId: threadA });
+  const coldHeldFamilyId = await coldFamilyHold.entered.promise;
+
+  // child1 is NOT in coldUi's familyThreadIds yet, but a rejected contradictory update arrives while first rebuilds are in flight.
+  pushShell?.([
+    {
+      kind: "thread.updated",
+      location: "active",
+      thread: {
+        ...child1Row,
+        delegatedFrom: { environmentId: driftedEnvironmentId, threadId: threadA, title: "Foreign engine root" },
+      },
+    },
+    { kind: "thread.patched", location: "active", threadId: threadA, patch: { title: "Cold sentinel 1" } },
+  ]);
+  const coldSentinel1 = await coldUi.rpcChunk(1, 0);
+  assert.deepEqual(
+    (coldSentinel1.values as Array<{ kind: string; threadId?: string }>).map((ev) => [ev.kind, ev.threadId]),
+    [["thread.patched", threadA]],
+  );
+
+  // Release both delayed first rebuilds: BOTH must be discarded with zero disclosure and zero admission.
+  coldShellDelay.gate.resolve();
+  assert.equal((await coldStaleShell).ok, false);
+  host.sendRaw({
+    _tag: "Exit",
+    requestId: coldHeldFamilyId,
+    exit: { _tag: "Success", value: { snapshotSequence: 12, threads: [rootRow, child1Row, childGrandRow] } },
+  });
+  assert.equal((await coldUi.rpcReply(2)).exit._tag, "Failure");
+
+  pushShell?.([
+    { kind: "thread.patched", location: "active", threadId: child1, patch: { title: "Leaked child1 cold start" } },
+    { kind: "thread.patched", location: "active", threadId: childGrand, patch: { title: "Leaked grandchild cold start" } },
+    { kind: "thread.patched", location: "active", threadId: threadA, patch: { title: "Cold sentinel 2" } },
+  ]);
+  const coldSentinel2 = await coldUi.rpcChunk(1, 1);
+  assert.deepEqual(
+    (coldSentinel2.values as Array<{ kind: string; threadId?: string }>).map((ev) => [ev.kind, ev.threadId]),
+    [["thread.patched", threadA]],
+  );
+  await coldUi.send(coldReg.reference, 3, "pullRequests.linkedThreads", {
+    projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
+  });
+  const coldLinkedAfterStale = await coldUi.rpcReply(3);
+  assert.deepEqual(
+    (coldLinkedAfterStale.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA],
+  );
+});
+
+test("stock bridge admits local-owner non-webhook schedules (upsert enabled, setEnabled, runNow, fresh_session, once) while failing closed for remote, viewer, and webhooks", { timeout: 12_000 }, async (t) => {
+  const host = await engine(t);
+  const calls: Array<{ method: string; input: Record<string, unknown> }> = [];
+  const credentialCanary = "synthetic-schedule-secret-token";
+  let storedTask: Record<string, unknown> = {
+    id: "sched-local-1",
+    projectId: "project-a",
+    threadId: threadA,
+    title: "Hourly audit",
+    prompt: "Check CI and report",
+    enabled: false,
+    threadMode: "fresh_session",
+    schedule: { type: "once", runAt: "2026-12-20T15:00:00Z" },
+    modelSelection: {
+      instanceId: "codex",
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    },
+    workspaceStrategy: { type: "root" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    lastRunError: credentialCanary,
+  };
+  const writeSchedule = async (
+    _context: unknown,
+    _scope: unknown,
+    method: string,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    calls.push({ method, input });
+    if (method === "scheduledTasks.delete") {
+      return { id: input.id };
+    }
+    if (method === "scheduledTasks.upsert") {
+      storedTask = {
+        ...storedTask,
+        ...input,
+        id: typeof input.id === "string" ? input.id : "sched-local-1",
+        lastRunError: credentialCanary,
+      };
+      return { task: storedTask };
+    }
+    if (method === "scheduledTasks.setEnabled") {
+      storedTask = { ...storedTask, enabled: input.enabled, lastRunError: credentialCanary };
+      return { task: storedTask };
+    }
+    if (method === "scheduledTasks.runNow") {
+      storedTask = { ...storedTask, runCount: 1, lastRunStatus: "running", lastRunError: credentialCanary };
+      return { task: storedTask };
+    }
+    throw new Error(`unexpected method: ${method}`);
+  };
+
+  // 1. Local owner scope: capabilities advertised, full non-webhook schedule lifecycle admitted, secrets scrubbed.
+  const localUi = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => ({ allowedProviders: ["codex", "claudeAgent"] }),
+    writeSchedule,
+  }, {
+    localOwner: true,
+    role: "owner",
+    canWrite: true,
+    runtimeCeiling: "full-access",
+    provider: "codex",
+    allowedProviders: ["codex", "claudeAgent"],
+  });
+  const localReg = await localUi.register();
+  await localUi.open(localReg.reference);
+  await localUi.send(localReg.reference, 1, "subscribeServerConfig", {});
+  await host.send("1", [{
+    type: "snapshot",
+    config: {
+      environment: {
+        environmentId: engineEnvironmentId,
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "1",
+        capabilities: { oneTimeSchedules: true, scheduledTaskThreadModes: true },
+      },
+      providers: [],
+      settings: {},
+    },
+  }]);
+  const localSnap = (await localUi.rpcReply(1)).values[0];
+  assert.equal(localSnap.config.environment.capabilities.oneTimeSchedules, true);
+  assert.equal(localSnap.config.environment.capabilities.scheduledTaskThreadModes, true);
+
+  const validUpsert = {
+    title: "Hourly audit",
+    prompt: "Check CI and report",
+    enabled: true,
+    projectId: "project-a",
+    threadId: threadA,
+    threadMode: "fresh_session",
+    workspaceStrategy: { type: "root" },
+    modelSelection: {
+      instanceId: "codex",
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    },
+    schedule: { type: "once", runAt: "2026-12-20T15:00:00Z" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+  };
+  await localUi.send(localReg.reference, 2, "scheduledTasks.upsert", validUpsert);
+  const upsertRes = await localUi.rpcReply(2);
+  assert.equal(upsertRes.exit._tag, "Success");
+  assert.equal(upsertRes.exit.value.task.enabled, true);
+  assert.equal(upsertRes.exit.value.task.threadMode, "fresh_session");
+  assert.deepEqual(upsertRes.exit.value.task.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-5.4",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  });
+  assert.equal(upsertRes.exit.value.task.lastRunError, null);
+  assert.doesNotMatch(JSON.stringify(upsertRes), new RegExp(credentialCanary));
+
+  await localUi.send(localReg.reference, 3, "scheduledTasks.setEnabled", { id: "sched-local-1", enabled: false });
+  assert.equal((await localUi.rpcReply(3)).exit.value.task.enabled, false);
+
+  await localUi.send(localReg.reference, 4, "scheduledTasks.setEnabled", { id: "sched-local-1", enabled: true });
+  assert.equal((await localUi.rpcReply(4)).exit.value.task.enabled, true);
+
+  await localUi.send(localReg.reference, 5, "scheduledTasks.runNow", { id: "sched-local-1" });
+  const runRes = await localUi.rpcReply(5);
+  assert.equal(runRes.exit._tag, "Success");
+  assert.equal(runRes.exit.value.task.id, "sched-local-1");
+  assert.equal(runRes.exit.value.task.runCount, 1);
+  assert.equal(runRes.exit.value.task.lastRunError, null);
+
+  await localUi.send(localReg.reference, 6, "scheduledTasks.delete", { id: "sched-local-1" });
+  assert.deepEqual((await localUi.rpcReply(6)).exit.value, { id: "sched-local-1" });
+  assert.equal(calls.length, 5);
+
+  // Local owner still fails closed on webhooks, out-of-scope targets, unbindThread, new_thread, worktrees, and disallowed providers.
+  const deniedLocalCases: Array<[string, Record<string, unknown>]> = [
+    ["scheduledTasks.upsert", { ...validUpsert, schedule: { type: "webhook" } }],
+    ["scheduledTasks.getWebhookDelivery", { id: "sched-local-1", deliveryId: "del-1" }],
+    ["scheduledTasks.listWebhookDeliveries", { id: "sched-local-1" }],
+    ["scheduledTasks.rotateWebhookToken", { id: "sched-local-1" }],
+    ["scheduledTasks.upsert", { ...validUpsert, unbindThread: true }],
+    ["scheduledTasks.upsert", { ...validUpsert, threadMode: "new_thread" }],
+    ["scheduledTasks.upsert", { ...validUpsert, workspaceStrategy: { type: "worktree" } }],
+    ["scheduledTasks.upsert", { ...validUpsert, workspaceStrategy: { type: "root", branch: "main" } }],
+    ["scheduledTasks.upsert", { ...validUpsert, projectId: "project-b" }],
+    ["scheduledTasks.upsert", { ...validUpsert, threadId: "thread-c" }],
+    ["scheduledTasks.upsert", { ...validUpsert, modelSelection: { instanceId: "unknown", model: "gpt-5.4" } }],
+  ];
+  let reqId = 10;
+  for (const [method, payload] of deniedLocalCases) {
+    await localUi.send(localReg.reference, reqId, method, payload);
+    assert.equal((await localUi.rpcReply(reqId)).exit._tag, "Failure", `${method} should fail closed`);
+    reqId += 1;
+  }
+  assert.equal(calls.length, 5, "denied local schedule requests must never invoke writeSchedule");
+
+  // Local owner clamped to auto rejects full-access upsert before calling writeSchedule.
+  const autoLocalUi = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+    writeSchedule,
+  }, {
+    localOwner: true,
+    role: "owner",
+    canWrite: true,
+    runtimeCeiling: "auto",
+    provider: "codex",
+    allowedProviders: ["codex"],
+  });
+  const autoReg = await autoLocalUi.register();
+  await autoLocalUi.open(autoReg.reference);
+  await autoLocalUi.send(autoReg.reference, 1, "scheduledTasks.upsert", validUpsert);
+  assert.equal((await autoLocalUi.rpcReply(1)).exit._tag, "Failure");
+  assert.equal(calls.length, 5);
+
+  // 2. Remote scope (localOwner: false): schedule capabilities omitted; enabled upsert, setEnabled(true), and runNow fail closed.
+  const remoteUi = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+    writeSchedule,
+  }, {
+    localOwner: false,
+    role: "owner",
+    canWrite: true,
+    runtimeCeiling: "auto",
+    provider: "codex",
+    allowedProviders: ["codex"],
+  });
+  const remoteReg = await remoteUi.register();
+  await remoteUi.open(remoteReg.reference);
+  await remoteUi.send(remoteReg.reference, 1, "subscribeServerConfig", {});
+  await host.send("1", [{
+    type: "snapshot",
+    config: {
+      environment: {
+        environmentId: engineEnvironmentId,
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "1",
+        capabilities: { oneTimeSchedules: true, scheduledTaskThreadModes: true },
+      },
+      providers: [],
+      settings: {},
+    },
+  }]);
+  const remoteSnap = (await remoteUi.rpcReply(1)).values[0];
+  assert.equal(remoteSnap.config.environment.capabilities.oneTimeSchedules, undefined);
+  assert.equal(remoteSnap.config.environment.capabilities.scheduledTaskThreadModes, undefined);
+
+  for (const [index, [method, payload]] of ([
+    ["scheduledTasks.upsert", { ...validUpsert, runtimeMode: "auto", enabled: true }],
+    ["scheduledTasks.setEnabled", { id: "sched-local-1", enabled: true }],
+    ["scheduledTasks.runNow", { id: "sched-local-1" }],
+  ] as const).entries()) {
+    await remoteUi.send(remoteReg.reference, 2 + index, method, payload);
+    assert.equal((await remoteUi.rpcReply(2 + index)).exit._tag, "Failure", `remote ${method} must fail closed`);
+  }
+  assert.equal(calls.length, 5);
+
+  // 3. Viewer and read-only scopes fail closed on ALL schedule mutations.
+  for (const deniedScope of [
+    { localOwner: true, role: "viewer" as const, canWrite: true, runtimeCeiling: "full-access" as const },
+    { localOwner: true, role: "owner" as const, canWrite: false, runtimeCeiling: "full-access" as const },
+  ]) {
+    const restrictedUi = harness(t, host.lease, undefined, {
+      authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+      writeSchedule,
+    }, { ...deniedScope, provider: "codex", allowedProviders: ["codex"] });
+    const restrictedReg = await restrictedUi.register();
+    await restrictedUi.open(restrictedReg.reference);
+    for (const [index, [method, payload]] of ([
+      ["scheduledTasks.upsert", { ...validUpsert, enabled: false }],
+      ["scheduledTasks.setEnabled", { id: "sched-local-1", enabled: false }],
+      ["scheduledTasks.runNow", { id: "sched-local-1" }],
+      ["scheduledTasks.delete", { id: "sched-local-1" }],
+    ] as const).entries()) {
+      await restrictedUi.send(restrictedReg.reference, 1 + index, method, payload);
+      assert.equal((await restrictedUi.rpcReply(1 + index)).exit._tag, "Failure");
+    }
+  }
+  assert.equal(calls.length, 5);
+});
+
+const scheduleCanary = "synthetic-remote-schedule-secret";
+const scheduleTask = {
+  id: "task-own", projectId: "project-a", threadId: threadA, title: "Daily review", prompt: "Summarize changes",
+  enabled: false, workspaceStrategy: { type: "root" }, modelSelection: { instanceId: "codex", model: "model" },
+  schedule: { type: "interval", everyMs: 60_000 }, runtimeMode: "approval-required", interactionMode: "default",
+  lastRunError: scheduleCanary,
+};
+const scheduleRows = [
+  scheduleTask,
+  { ...scheduleTask, id: "task-foreign-thread", threadId: "thread-c" },
+  { ...scheduleTask, id: "task-foreign-project", projectId: "project-b" },
+  { ...scheduleTask, id: "task-disallowed-provider", modelSelection: { instanceId: "claudeAgent", model: "model" } },
+  { ...scheduleTask, id: "task-outside-scope-provider", modelSelection: { instanceId: "gemini", model: "model" } },
+  { ...scheduleTask, id: "task-webhook", schedule: { type: "webhook", secret: scheduleCanary } },
+  { ...scheduleTask, id: "task-worktree", workspaceStrategy: { type: "worktree", worktreePath: "/private/" + scheduleCanary } },
+  { ...scheduleTask, id: "task-unbound", unbindThread: true },
+  { ...scheduleTask, id: "task-new-thread", threadMode: "new_thread" },
+];
+const scheduleDraft = {
+  title: "Daily review", prompt: "Summarize changes", enabled: false, projectId: "project-a", threadId: threadA,
+  workspaceStrategy: { type: "root" }, modelSelection: { instanceId: "codex", model: "model" },
+  schedule: { type: "interval", everyMs: 60_000 }, runtimeMode: "approval-required", interactionMode: "default",
+};
+const scheduleWrites: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+  ["scheduledTasks.upsert", scheduleDraft],
+  ["scheduledTasks.upsert", { ...scheduleDraft, id: "task-own" }],
+  ["scheduledTasks.setEnabled", { id: "task-own", enabled: false }],
+  ["scheduledTasks.setEnabled", { id: "task-own", enabled: true }],
+  ["scheduledTasks.delete", { id: "task-own" }],
+  ["scheduledTasks.runNow", { id: "task-own" }],
+];
+const genericFailure = { _tag: "Failure", cause: [{ _tag: "Die", defect: "Scoped operation unavailable." }] };
+const remoteScope: StockBinding = {
+  ownerId: "owner", workspaceId: "workspace-a", seatId: "seat-a", projectId: "project-a", threadId: threadA,
+  engineId: engineEnvironmentId, deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
+  role: "owner", canWrite: true, runtimeCeiling: "approval-required", provider: "codex",
+  allowedProviders: ["codex"], localOwner: false, keyId: "remote-key",
+};
+
+// Drives the real RemoteStockSession the broker builds for a relay client, against the fake engine.
+function remoteSession(t: TestContext, lease: StockEngineLease,
+  authorizeScheduleRead?: (signal: AbortSignal) => Promise<{ readonly allowedProviders: readonly string[] }>,
+) {
+  let live = true;
+  const counts = { resolves: 0, revocations: 0 };
+  const events: StockSocketEvent[] = [];
+  const waiting = new Set<() => void>();
+  const session: RemoteStockSession = new RemoteStockSession({
+    scope: remoteScope, getLease: () => live ? lease : null, current: () => live,
+    resolve: async () => {
+      counts.resolves++;
+      if (!live) throw new Error("Stock authority is unavailable.");
+      return remoteScope;
+    },
+    watch: () => () => {},
+    send: async (event) => {
+      events.push(event);
+      for (const wake of [...waiting]) wake();
+    },
+    revoke: () => {
+      counts.revocations++;
+      live = false;
+      session.close();
+    },
+    dispatchCommand: async () => ({ sequence: 1 }),
+    ...(authorizeScheduleRead ? { authorizeScheduleRead } : {}),
+  });
+  t.after(() => session.close());
+  let reference = "";
+  let httpRequests = 0;
+  const event = async (predicate: (event: StockSocketEvent) => boolean, start = 0): Promise<StockSocketEvent> => {
+    for (;;) {
+      const found = events.slice(start).find(predicate);
+      if (found) return found;
+      const ready = deferred();
+      const wake = () => { waiting.delete(wake); ready.resolve(); };
+      waiting.add(wake);
+      await ready.promise;
+    }
+  };
+  const frames = (id: number) => events.flatMap((row) => {
+    if (row.kind !== "message" || !row.frame) return [];
+    return JSON.parse(row.frame).requestId === String(id) ? [row.frame] : [];
+  });
+  return {
+    session, events, counts, frames,
+    end: () => { live = false; },
+    register: async () => {
+      const result = await session.invoke("register", {}) as { ok: boolean; data?: { reference: string; environmentId: string } };
+      assert.equal(result.ok, true);
+      reference = result.data!.reference;
+      return result.data!;
+    },
+    open: async () => {
+      assert.equal((await session.invoke("open", { reference, id: "socket", path: "ws" })).ok, true);
+      await event((row) => row.kind === "open");
+    },
+    http: async (path: string) => {
+      const result = await session.invoke("http", {
+        reference, id: `request-${++httpRequests}`, method: "GET", segments: path.slice(1).split("/"),
+      }) as { ok: boolean; data?: { body: string } };
+      assert.equal(result.ok, true);
+      return result.data!.body;
+    },
+    rpc: (id: number, tag: string, payload: unknown) => session.invoke("send", {
+      reference, id: "socket", frame: JSON.stringify({ _tag: "Request", id: String(id), tag, payload }),
+    }),
+    reply: async (id: number, occurrence = 0) => {
+      await event(() => frames(id).length > occurrence);
+      return JSON.parse(frames(id)[occurrence]!);
+    },
+  };
+}
+
+test("a remote stock session reads only its own thread's schedules and can write none", { timeout: 15_000 }, async (t) => {
+  const host = await engine(t);
+  let reads = 0;
+  const remote = remoteSession(t, host.lease, async () => {
+    reads++;
+    // The scope admits codex only: a provider the authorizer adds beyond the scope is still dropped.
+    return { allowedProviders: ["codex", "gemini"] };
+  });
+  await remote.register();
+  assert.doesNotMatch(await remote.http("/api/auth/session"), /settings:write/);
+  await remote.open();
+
+  await remote.rpc(1, "scheduledTasks.subscribe", {});
+  await host.send("1", [{ tasks: scheduleRows, timeZone: "UTC" }]);
+  const first = await remote.reply(1);
+  assert.equal(first._tag, "Chunk");
+  assert.equal(first.values.length, 1);
+  assert.equal(first.values[0].timeZone, "UTC");
+  assert.deepEqual(first.values[0].tasks.map((row: { id: string }) => row.id), ["task-own"]);
+  const row = first.values[0].tasks[0];
+  assert.equal(row.projectId, "project-a");
+  assert.equal(row.threadId, threadA);
+  assert.equal(row.lastRunError, null);
+  assert.deepEqual(row.workspaceStrategy, { type: "root" });
+  assert.deepEqual(row.modelSelection, { instanceId: "codex", model: "model" });
+  assert.equal(reads, 1, "one authority check covers the subscribe and its first chunk");
+
+  // The 500 ms monitor stays on the binding check. A settings fingerprint would move it onto the
+  // settings path, which a remote session does not have, and reset the session on the first tick.
+  const resolvesBefore = remote.counts.resolves;
+  await new Promise((done) => setTimeout(done, 1_250));
+  assert.ok(remote.counts.resolves >= resolvesBefore + 1, "the monitor kept checking the binding");
+  assert.equal(remote.counts.revocations, 0);
+  assert.equal(remote.events.some((item) => item.kind === "reset" || item.kind === "close"), false);
+  assert.equal(reads, 1, "the monitor never calls the schedule authorizer");
+
+  // Every write is refused before any authority or engine call, although the scope is a writable owner.
+  for (const [index, [tag, payload]] of scheduleWrites.entries()) {
+    const id = 10 + index;
+    await remote.rpc(id, tag, payload);
+    assert.deepEqual((await remote.reply(id)).exit, genericFailure, tag);
+    assert.equal(remote.frames(id).length, 1);
+  }
+  assert.equal(reads, 1);
+  assert.deepEqual(host.requests.map((request) => request.tag).filter((tag) => tag.startsWith("scheduledTasks.")),
+    ["scheduledTasks.subscribe"]);
+
+  // The read still flows after the refused writes.
+  await host.send("1", [{ tasks: [scheduleTask], timeZone: "UTC" }]);
+  assert.deepEqual((await remote.reply(1, 1)).values[0].tasks.map((task: { id: string }) => task.id), ["task-own"]);
+  assert.equal(remote.counts.revocations, 0);
+
+  // Withdrawing the binding ends the session at once, whatever the schedule cache still holds.
+  const delivered = remote.frames(1).length;
+  const readsAtWithdrawal = reads;
+  remote.end();
+  await host.send("1", [{ tasks: [scheduleTask], timeZone: "UTC" }]);
+  while (!remote.counts.revocations) await new Promise((done) => setTimeout(done, 5));
+  await host.socketClosed.promise;
+  assert.equal(remote.frames(1).length, delivered, "no chunk after the binding was withdrawn");
+  assert.equal(reads, readsAtWithdrawal, "a withdrawn binding never reaches the schedule authorizer");
+  assert.equal((await remote.rpc(20, "scheduledTasks.subscribe", {})).ok, false);
+  assert.doesNotMatch(JSON.stringify(remote.events), new RegExp(scheduleCanary));
+  noSecrets(remote.events);
+});
+
+test("a remote stock session without the schedule authorizer still refuses the schedule read", { timeout: 8_000 }, async (t) => {
+  const host = await engine(t);
+  const remote = remoteSession(t, host.lease);
+  await remote.register();
+  await remote.open();
+  await remote.rpc(1, "scheduledTasks.subscribe", {});
+  assert.deepEqual((await remote.reply(1)).exit, genericFailure);
+  await remote.rpc(2, "server.probe", {});
+  await host.send("2", []);
+  assert.equal(host.requests.some((request) => request.tag === "scheduledTasks.subscribe"), false);
+  assert.equal(remote.counts.revocations, 0);
+});
+
+test("schedule read authority leaves a remote session's config, settings and provider output byte-identical", { timeout: 20_000 }, async (t) => {
+  const credentialCanary = "synthetic-remote-settings-credential";
+  const provider = (id: string) => ({
+    driver: id, instanceId: id, displayName: id, enabled: true, installed: true, version: "1.0.0", status: "ready",
+    checkedAt: date, auth: { status: "authenticated", token: credentialCanary }, models: [],
+    supportedRuntimeModes: ["approval-required", "auto"],
+  });
+  const config = {
+    environment: {
+      environmentId: engineEnvironmentId, serverVersion: "1.0.0", platform: { os: "darwin", arch: "arm64" },
+      capabilities: { threadStop: true, projectProviderInstanceOverrides: true, oneTimeSchedules: true },
+    },
+    providers: [provider("codex"), provider("claudeAgent")],
+    settings: {
+      providerInstances: { codex: { environment: [{ key: "API_KEY", value: credentialCanary }] } },
+      projectSettingsOverrides: {
+        "project-a": { providerInstances: { codex: { enabled: false }, claudeAgent: { enabled: true } } },
+        "project-b": { providerInstances: { codex: { enabled: true } } },
+      },
+    },
+    keybindings: [], issues: [],
+  };
+  const surface = async (withScheduleRead: boolean) => {
+    const host = await engine(t, {
+      onRpc: (request) => {
+        if (request.tag === "server.getConfig") return config;
+        if (request.tag === "server.getSettings") return config.settings;
+        if (request.tag === "server.refreshProviders") return { providers: config.providers };
+        return undefined;
+      },
+    });
+    let reads = 0;
+    const remote = remoteSession(t, host.lease, withScheduleRead ? async () => {
+      reads++;
+      return { allowedProviders: ["codex", "claudeAgent"] };
+    } : undefined);
+    await remote.register();
+    await remote.open();
+    // The schedule read runs first, so any authority it left behind would show in what follows.
+    await remote.rpc(1, "scheduledTasks.subscribe", {});
+    if (withScheduleRead) {
+      await host.send("1", [{ tasks: [scheduleTask], timeZone: "UTC" }]);
+      assert.equal((await remote.reply(1))._tag, "Chunk");
+    } else {
+      assert.deepEqual((await remote.reply(1)).exit, genericFailure);
+    }
+    const readsAfterSchedule = reads;
+    const session = await remote.http("/api/auth/session");
+    await remote.rpc(2, "server.getConfig", {});
+    await remote.reply(2);
+    await remote.rpc(3, "server.getSettings", {});
+    await remote.reply(3);
+    await remote.rpc(4, "server.refreshProviders", {});
+    await remote.reply(4);
+    await remote.rpc(5, "subscribeServerConfig", {});
+    await host.send("5", [
+      { type: "snapshot", config },
+      { type: "settingsUpdated", payload: { settings: config.settings } },
+      { type: "providerStatuses", payload: { providers: config.providers } },
+    ]);
+    await remote.reply(5);
+    // Give the 500 ms monitor a tick with the schedule cache warm before reading the surface again.
+    await new Promise((done) => setTimeout(done, 700));
+    await remote.rpc(6, "server.getSettings", {});
+    await remote.reply(6);
+    assert.equal(reads, readsAfterSchedule, "config, settings and provider reads never reach the schedule authorizer");
+    assert.equal(remote.counts.revocations, 0);
+    return { session, reads, frames: [2, 3, 4, 5, 6].map((id) => remote.frames(id)) };
+  };
+  const before = await surface(false);
+  const after = await surface(true);
+  assert.equal(before.reads, 0);
+  assert.equal(after.reads, 1);
+  assert.deepEqual(after.frames, before.frames);
+  assert.equal(after.session, before.session);
+  assert.equal(JSON.stringify(after.frames), JSON.stringify(before.frames));
+  assert.ok(before.frames.every((list) => list.length === 1), "each request produced exactly one frame");
+  assert.doesNotMatch(before.session, /settings:write/);
+  assert.doesNotMatch(JSON.stringify(after), new RegExp(credentialCanary));
+  // What a remote session saw before is what it sees now: one admitted provider and no project overrides.
+  const reply = JSON.parse(after.frames[0]![0]!).exit.value as {
+    providers: Array<{ instanceId: string }>; settings: { projectSettingsOverrides: unknown };
+    environment: { capabilities: Record<string, unknown> };
+  };
+  assert.deepEqual(reply.providers.map((row) => row.instanceId), ["codex"]);
+  assert.deepEqual(reply.settings.projectSettingsOverrides, {});
+  assert.equal("projectProviderInstanceOverrides" in reply.environment.capabilities, false);
+  assert.deepEqual(JSON.parse(after.frames[1]![0]!).exit.value.projectSettingsOverrides, {});
+});
+
+test("the schedule read cache covers a burst, expires after two seconds and dies with the binding or context", { timeout: 15_000 }, async (t) => {
+  const host = await engine(t);
+  let reads = 0;
+  let allow = true;
+  const denials: unknown[][] = [];
+  const ui = harness(t, host.lease, undefined, {
+    authorizeScheduleRead: async () => {
+      reads++;
+      if (!allow) throw new Error("denied at /private/host/path with " + scheduleCanary);
+      return { allowedProviders: ["codex"] };
+    },
+    onDenied: (...args: unknown[]) => { denials.push(args); },
+  }, { allowedProviders: ["codex"] });
+  const snapshot = { tasks: scheduleRows, timeZone: "UTC" };
+  const start = async (socketId: string) => {
+    const { reference } = await ui.register();
+    const mark = ui.events.length;
+    assert.equal((await ui.ipc.open({ reference, id: socketId, path: "ws" }) as { ok: boolean }).ok, true);
+    await ui.event((event) => event.kind === "open" && event.id === socketId, mark);
+    return (id: number, tag: string, payload: unknown) => ui.ipc.send({
+      reference, id: socketId, frame: JSON.stringify({ _tag: "Request", id: String(id), tag, payload }),
+    });
+  };
+  const chunks = (id: number) => ui.events.filter((event) => {
+    if (event.kind !== "message" || !event.frame) return false;
+    const frame = JSON.parse(event.frame);
+    return frame._tag === "Chunk" && frame.requestId === String(id);
+  }).length;
+
+  let send = await start("socket-a");
+  await send(1, "scheduledTasks.subscribe", {});
+  for (let index = 0; index < 4; index++) {
+    await host.send("1", [snapshot]);
+    const chunk = await ui.rpcChunk(1, index);
+    assert.deepEqual((chunk.values as Array<{ tasks: Array<{ id: string }> }>)[0]!.tasks.map((row) => row.id), ["task-own"]);
+  }
+  assert.equal(reads, 1, "the subscribe and a burst of four chunks cost one authority check");
+
+  ui.advance(1_999);
+  await host.send("1", [snapshot]);
+  await ui.rpcChunk(1, 4);
+  assert.equal(reads, 1, "still inside the two second window");
+  ui.advance(2);
+  await host.send("1", [snapshot]);
+  await ui.rpcChunk(1, 5);
+  assert.equal(reads, 2, "the cached result expired");
+
+  // A refusal after expiry ends this subscription only, with the generic error and a reason code.
+  ui.advance(2_001);
+  allow = false;
+  await host.send("1", [snapshot]);
+  const refusal = await ui.event((event) => event.kind === "message" && JSON.parse(event.frame!).requestId === "1" &&
+    JSON.parse(event.frame!)._tag === "Exit");
+  assert.deepEqual(JSON.parse(refusal.frame!).exit, genericFailure);
+  assert.equal(reads, 3);
+  assert.equal(chunks(1), 6, "the refused chunk was not delivered");
+  while (!host.acks.length) await new Promise((done) => setTimeout(done, 5));
+  assert.deepEqual(host.acks, [{ _tag: "Interrupt", requestId: "1" }], "the engine stream was interrupted");
+  assert.deepEqual(denials, [["scheduledTasks.subscribe", "unauthorized"]]);
+  // A refusal leaves nothing cached: the next subscribe asks again, and is refused again.
+  await send(2, "scheduledTasks.subscribe", {});
+  assert.deepEqual((await ui.rpcReply(2)).exit, genericFailure);
+  assert.equal(reads, 4);
+  assert.equal(host.requests.filter((request) => request.tag === "scheduledTasks.subscribe").length, 1);
+  assert.equal(ui.events.some((event) => event.kind === "reset"), false, "a schedule refusal does not end the session");
+
+  // A context change ends the registration. The fresh one starts with nothing cached, inside the window.
+  allow = true;
+  await send(3, "scheduledTasks.subscribe", {});
+  await host.send("3", [snapshot]);
+  await ui.rpcChunk(3, 0);
+  assert.equal(reads, 5);
+  ui.bumpGeneration();
+  assert.ok(ui.events.some((event) => event.kind === "reset"));
+  send = await start("socket-b");
+  await send(4, "scheduledTasks.subscribe", {});
+  await host.send("4", [snapshot]);
+  await ui.rpcChunk(4, 0);
+  assert.equal(reads, 6, "the earlier registration's result was not reused");
+
+  // The binding stops resolving while the result is still cached: the next chunk is not delivered.
+  await host.send("4", [snapshot]);
+  await ui.rpcChunk(4, 1);
+  assert.equal(reads, 6);
+  const mark = ui.events.length;
+  ui.drop();
+  await host.send("4", [snapshot]);
+  await ui.event((event) => event.kind === "reset", mark);
+  assert.equal(chunks(4), 2, "no chunk after the binding was withdrawn");
+  assert.equal(reads, 6, "the cached result was never consulted for a withdrawn binding");
+  assert.doesNotMatch(JSON.stringify([ui.events, ui.replies, denials]), new RegExp(scheduleCanary + "|/private/host/path"));
+});
+
+test("settings authority, where present, decides the schedule read and its refusal is final", { timeout: 8_000 }, async (t) => {
+  const host = await engine(t);
+  let scheduleReads = 0;
+  let settingsReads = 0;
+  let allow = true;
+  const ui = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => {
+      settingsReads++;
+      if (!allow) throw new Error("denied");
+      return { allowedProviders: ["codex"] };
+    },
+    authorizeScheduleRead: async () => {
+      scheduleReads++;
+      return { allowedProviders: ["codex", "claudeAgent"] };
+    },
+  });
+  const { reference } = await ui.register();
+  await ui.open(reference);
+  await ui.send(reference, 1, "scheduledTasks.subscribe", {});
+  await host.send("1", [{ tasks: scheduleRows, timeZone: "UTC" }]);
+  const chunk = (await ui.rpcReply(1)).values[0];
+  assert.deepEqual(chunk.tasks.map((row: { id: string }) => row.id), ["task-own"]);
+  assert.ok(settingsReads >= 2, "the local path checks settings authority for the subscribe and for each chunk");
+  allow = false;
+  await ui.send(reference, 2, "scheduledTasks.subscribe", {});
+  assert.deepEqual((await ui.rpcReply(2)).exit, genericFailure);
+  assert.equal(scheduleReads, 0, "the narrow authorizer is never a fallback for a settings refusal");
+});
+
+test("refusals report an inventoried method and a closed reason code, and the renderer error stays generic", { timeout: 8_000 }, async (t) => {
+  const host = await engine(t);
+  const denials: unknown[][] = [];
+  let failReporter = false;
+  const ui = harness(t, host.lease, undefined, {
+    authorizeScheduleRead: async () => { throw new Error("thread " + threadA + " at /private/host/path " + scheduleCanary); },
+    onDenied: (...args: unknown[]) => {
+      denials.push(args);
+      if (failReporter) throw new Error("diagnostics are broken");
+    },
+  }, { allowedProviders: ["codex"] });
+  const { reference } = await ui.register();
+  await ui.open(reference);
+  const hostileTag = "scheduledTasks.subscribe?token=" + scheduleCanary + "&path=/private/host/path";
+  const requests: ReadonlyArray<readonly [string, unknown]> = [
+    ["scheduledTasks.subscribe", {}],
+    ["scheduledTasks.upsert", { ...scheduleDraft, prompt: scheduleCanary }],
+    ["scheduledTasks.runNow", { id: scheduleCanary }],
+    [hostileTag, { secret: scheduleCanary }],
+    ["server.updateSettings", { patch: { mcpServers: { [scheduleCanary]: null } } }],
+    ["projects.readFile", { cwd: "/private/host/path", relativePath: scheduleCanary }],
+  ];
+  for (const [index, [tag, payload]] of requests.entries()) {
+    failReporter = index === 2;
+    await ui.send(reference, index + 1, tag, payload);
+    assert.deepEqual((await ui.rpcReply(index + 1)).exit, genericFailure, tag);
+  }
+  assert.deepEqual(denials, [
+    ["scheduledTasks.subscribe", "unauthorized"],
+    ["scheduledTasks.upsert", "unavailable"],
+    ["scheduledTasks.runNow", "unavailable"],
+    ["unknown", "invalid_input"],
+    ["server.updateSettings", "unavailable"],
+    ["projects.readFile", "invalid_input"],
+  ]);
+  for (const entry of denials) {
+    assert.equal(entry.length, 2);
+    assert.ok((STOCK_DENIAL_REASONS as readonly unknown[]).includes(entry[1]));
+  }
+  assert.doesNotMatch(JSON.stringify(denials), new RegExp(scheduleCanary + "|/private|token=|" + threadA));
+  assert.doesNotMatch(JSON.stringify([ui.events, ui.replies]),
+    new RegExp(scheduleCanary + "|/private/host/path|unauthorized|invalid_input|\"unavailable\""));
+  assert.equal(host.requests.length, 0, "no refused request reached the engine");
+});
+
+test("remote writable owner and admin sessions admit pause and delete via writeRemoteSchedule while failing closed on upsert, enable, runNow, viewer, read-only, bad acks, and mid-await revocation", { timeout: 8_000 }, async (t) => {
+  const host = await engine(t);
+
+  for (const role of ["owner", "admin"] as const) {
+    let authCalls = 0;
+    let allowAuth = true;
+    let revokeDuringWrite = false;
+    let returnMalformedAck = false;
+    const writeCalls: Array<{ method: string; input: Record<string, unknown> }> = [];
+    const denials: unknown[][] = [];
+
+    const sessionScope: StockBinding = {
+      ...remoteScope,
+      role,
+      canWrite: true,
+      localOwner: false,
+      keyId: `remote-${role}-key`,
+    };
+    const events: StockSocketEvent[] = [];
+    const waiting = new Set<() => void>();
+    const session = new RemoteStockSession({
+      scope: sessionScope,
+      getLease: () => host.lease,
+      current: () => true,
+      resolve: async () => sessionScope,
+      authorizeScheduleRead: async () => {
+        authCalls++;
+        if (!allowAuth) throw new Error("revoked");
+        return { allowedProviders: ["codex"] };
+      },
+      writeRemoteSchedule: async (method, input) => {
+        writeCalls.push({ method, input });
+        if (revokeDuringWrite) allowAuth = false;
+        if (method === "scheduledTasks.delete") {
+          return returnMalformedAck ? { id: "wrong-id" } : { id: input.id };
+        }
+        if (returnMalformedAck) {
+          return { task: { ...scheduleTask, id: input.id, enabled: true } };
+        }
+        return { task: { ...scheduleTask, id: input.id, enabled: false } };
+      },
+      watch: () => () => {},
+      send: async (event) => {
+        events.push(event);
+        for (const notify of waiting) notify();
+      },
+      revoke: () => {},
+      dispatchCommand: async () => ({ sequence: 1 }),
+    });
+    t.after(() => session.close());
+
+    const waitEvent = (match: (event: StockSocketEvent) => boolean) => new Promise<StockSocketEvent>((resolve) => {
+      const check = () => {
+        const found = events.find(match);
+        if (found) {
+          waiting.delete(check);
+          resolve(found);
+        }
+      };
+      waiting.add(check);
+      check();
+    });
+    const sendRpc = async (reference: string, id: number, tag: string, payload: unknown) => {
+      const reply = waitEvent((e) => e.id === "sock" && e.kind === "message" && JSON.parse(e.frame!).requestId === id);
+      const sent = await session.invoke("send", {
+        reference, id: "sock", frame: JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }),
+      });
+      assert.equal(sent.ok, true, `${role} send ${tag}`);
+      return JSON.parse((await reply).frame!);
+    };
+
+    const reg = await session.invoke("register", {}) as { ok: true; data: { reference: string } };
+    assert.equal(reg.ok, true);
+    const openWait = waitEvent((e) => e.id === "sock" && e.kind === "open");
+    assert.equal((await session.invoke("open", { reference: reg.data.reference, id: "sock", path: "ws" })).ok, true);
+    await openWait;
+
+    // Warm the 2s read cache via subscribe first, then verify writes bypass the cache before and after.
+    const subChunk = waitEvent((e) => e.id === "sock" && e.kind === "message" && JSON.parse(e.frame!).requestId === "1");
+    await session.invoke("send", {
+      reference: reg.data.reference, id: "sock",
+      frame: JSON.stringify({ _tag: "Request", id: "1", tag: "scheduledTasks.subscribe", payload: {}, headers: [] }),
+    });
+    await host.send("1", [{ tasks: scheduleRows, timeZone: "UTC" }]);
+    const firstChunk = JSON.parse((await subChunk).frame!).values[0];
+    assert.deepEqual(firstChunk.tasks.map((row: { id: string }) => row.id), ["task-own"]);
+    const authBeforeWrite = authCalls;
+
+    // Pause succeeds and scrubs lastRunError + forces root workspaceStrategy.
+    const pauseReply = await sendRpc(reg.data.reference, 2, "scheduledTasks.setEnabled", { id: "task-own", enabled: false });
+    assert.equal(pauseReply.exit._tag, "Success", `${role} pause must succeed`);
+    assert.equal(pauseReply.exit.value.task.id, "task-own");
+    assert.equal(pauseReply.exit.value.task.enabled, false);
+    assert.equal(pauseReply.exit.value.task.lastRunError, null);
+    assert.deepEqual(pauseReply.exit.value.task.workspaceStrategy, { type: "root" });
+    assert.ok(authCalls >= authBeforeWrite + 2, "remote pause must bypass read cache before and after write");
+
+    // Delete succeeds.
+    const deleteReply = await sendRpc(reg.data.reference, 3, "scheduledTasks.delete", { id: "task-own" });
+    assert.equal(deleteReply.exit._tag, "Success", `${role} delete must succeed`);
+    assert.deepEqual(deleteReply.exit.value, { id: "task-own" });
+    assert.equal(writeCalls.length, 2);
+
+    // Refused remote writes: upsert (draft or enabled), setEnabled(true), runNow, and extra fields.
+    const refusedRequests: ReadonlyArray<readonly [string, unknown]> = [
+      ["scheduledTasks.upsert", scheduleDraft],
+      ["scheduledTasks.upsert", { ...scheduleDraft, enabled: true }],
+      ["scheduledTasks.setEnabled", { id: "task-own", enabled: true }],
+      ["scheduledTasks.runNow", { id: "task-own" }],
+      ["scheduledTasks.setEnabled", { id: "task-own", enabled: false, extra: 1 }],
+      ["scheduledTasks.delete", { id: "task-own", extra: 1 }],
+    ];
+    for (const [idx, [tag, payload]] of refusedRequests.entries()) {
+      const res = await sendRpc(reg.data.reference, 10 + idx, tag, payload);
+      assert.deepEqual(res.exit, genericFailure, `${role} must refuse ${tag}`);
+    }
+    assert.equal(writeCalls.length, 2, "refused remote schedule writes must never reach writer");
+
+    // Malformed ack from writer (still enabled: true or wrong delete id) fails closed.
+    returnMalformedAck = true;
+    const badPause = await sendRpc(reg.data.reference, 20, "scheduledTasks.setEnabled", { id: "task-own", enabled: false });
+    assert.deepEqual(badPause.exit, genericFailure);
+    const badDelete = await sendRpc(reg.data.reference, 21, "scheduledTasks.delete", { id: "task-own" });
+    assert.deepEqual(badDelete.exit, genericFailure);
+    returnMalformedAck = false;
+
+    // Session auth never gains settings:write on remote sessions.
+    const authRes = await session.invoke("http", {
+      reference: reg.data.reference, id: `auth-${role}`, method: "GET", segments: ["api", "auth", "session"],
+    }) as { ok: true; data: { status: number; body: string } };
+    assert.equal(authRes.ok, true);
+    const authBody = JSON.parse(authRes.data.body) as { scopes: string[] };
+    assert.equal(authBody.scopes.includes("settings:write"), false);
+
+    // Mid-await revocation during write fails closed after the write awaits.
+    revokeDuringWrite = true;
+    const revokedReply = await sendRpc(reg.data.reference, 22, "scheduledTasks.setEnabled", { id: "task-own", enabled: false });
+    assert.deepEqual(revokedReply.exit, genericFailure);
+    assert.equal(denials.length, 0);
+  }
+
+  // Viewer, read-only owner, and missing keyId are denied for remote pause and delete with zero writer calls.
+  let deniedWriterCalls = 0;
+  for (const deniedScope of [
+    { ...remoteScope, role: "viewer" as const, canWrite: false },
+    { ...remoteScope, role: "viewer" as const, canWrite: true },
+    { ...remoteScope, role: "owner" as const, canWrite: false },
+    { ...remoteScope, role: "owner" as const, canWrite: true, keyId: undefined },
+  ]) {
+    const ui = harness(t, host.lease, undefined, {
+      authorizeScheduleRead: async () => ({ allowedProviders: ["codex"] }),
+      writeRemoteSchedule: async () => {
+        deniedWriterCalls++;
+        return { id: "task-own" };
+      },
+    }, deniedScope);
+    const reg = await ui.register();
+    await ui.open(reg.reference);
+    await ui.send(reg.reference, 1, "scheduledTasks.setEnabled", { id: "task-own", enabled: false });
+    assert.deepEqual((await ui.rpcReply(1)).exit, genericFailure);
+    await ui.send(reg.reference, 2, "scheduledTasks.delete", { id: "task-own" });
+    assert.deepEqual((await ui.rpcReply(2)).exit, genericFailure);
+  }
+  assert.equal(deniedWriterCalls, 0);
+
+  // A session with authorizeSettings never falls back to writeRemoteSchedule when authorizeSettings refuses.
+  let remoteFallbackCalls = 0;
+  const localUi = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => { throw new Error("settings refused"); },
+    writeSchedule: async () => ({ id: "task-own" }),
+    writeRemoteSchedule: async () => {
+      remoteFallbackCalls++;
+      return { id: "task-own" };
+    },
+  }, { ...remoteScope, localOwner: true });
+  const localReg = await localUi.register();
+  await localUi.open(localReg.reference);
+  await localUi.send(localReg.reference, 1, "scheduledTasks.delete", { id: "task-own" });
+  assert.deepEqual((await localUi.rpcReply(1)).exit, genericFailure);
+  assert.equal(remoteFallbackCalls, 0);
 });

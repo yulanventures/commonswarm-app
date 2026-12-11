@@ -3,7 +3,7 @@
  * Agent Roster & H0 Link-Join, Todos & Waiting-on-You, Files, Human Invitations).
  *
  * All UI shells read and mutate exclusively through @commonswarm/shell-runtime
- * backed by these contracts and EnvironmentTransportPort — zero raw PostgREST/fetch
+ * backed by these contracts and EnvironmentTransportPort: zero raw PostgREST/fetch
  * in UI components.
  */
 
@@ -35,6 +35,8 @@ export interface ChannelRecord {
   readonly isGeneral: boolean;
   readonly isPrivate: boolean;
   readonly unreadCount: number;
+  /** The signed-in person's own star on this channel (`channel_preference_set`). */
+  readonly starred?: boolean;
   /** Server read cursor (`swarm.conversation_reads`), used for honest unread boundaries. */
   readonly readThroughAt?: string | null;
   readonly readThroughId?: string | null;

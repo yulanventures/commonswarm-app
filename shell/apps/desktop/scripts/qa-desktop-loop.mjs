@@ -1576,7 +1576,7 @@ async function clickNavItem(page, label) {
 /**
  * Launches a real thread on the real embedded T3 engine via DesktopOwnerCommand (`thread.launch`),
  * creates the workspace agent seat + cloud thread binding, and binds it on the real broker via
- * `binding.bind` so it appears live under `Agent threads` in the sidebar.
+ * `binding.bind` so its row under `Agents` in the sidebar opens the live thread.
  */
 async function launchAndBindRealLocalAgent(page, projectDir) {
   return page.evaluate(async ({ cwd }) => {
@@ -2141,7 +2141,7 @@ async function runLocalQaMode(opts, prepared, outDir, report) {
       });
     }
 
-    // 4. Launch & Bind Real Local Agent Thread on Real Embedded Engine + Click Sidebar `Agent threads` Row!
+    // 4. Launch & Bind Real Local Agent Thread on Real Embedded Engine + Click Its Sidebar `Agents` Row!
     let launchedAgent = null;
     if (localHostReady) {
       try {
@@ -2178,19 +2178,19 @@ async function runLocalQaMode(opts, prepared, outDir, report) {
       });
     }
 
-    // Refresh roster/sidebar bindings so the newly bound local agent appears under `Agent threads`.
+    // Refresh roster/sidebar bindings so the newly bound local agent's row under `Agents` opens its thread.
     if (launchedAgent) {
       try {
         // Reload renderer cleanly so WorkspaceController & useLocalSeatThreads pull the updated roster + bindings.
         await page.reload({ waitUntil: "domcontentloaded" });
         await waitForWorkspaceShell(page, 20_000);
 
-        const agentThreadsHeading = page.getByText("Agent threads", { exact: true }).first();
-        await agentThreadsHeading.waitFor({ state: "visible", timeout: 15_000 });
-
-        // Find the row under Agent threads (by agent label "QA Local Agent" or engine thread title).
-        const threadRow = page.locator("aside button, nav button").filter({ hasText: /QA Local Agent/i }).last();
-        await threadRow.waitFor({ state: "visible", timeout: 10_000 });
+        // Each agent has one row. A host-bound agent's row carries data-agent-kind="thread".
+        const threadRow = page
+          .locator('[data-nav-row][data-agent-kind="thread"]')
+          .filter({ hasText: /QA Local Agent/i })
+          .first();
+        await threadRow.waitFor({ state: "visible", timeout: 25_000 });
         await threadRow.click();
 
         // Wait up to 8s for the real stock thread view (ChatView) to render inside the stage,
@@ -2426,14 +2426,11 @@ async function runLiveQaMode(opts, prepared, outDir, report) {
 
     await runNavigationAndGeometrySuite({ page, outDir, report, isLocalMode: false });
 
-    // Non-destructively click any existing real sidebar row under `Agent threads`.
-    const hasAgentThreads = await page.getByText("Agent threads", { exact: true }).first().isVisible().catch(() => false);
+    // Non-destructively click any existing real sidebar row of a host-bound agent.
+    const firstThreadRow = page.locator('[data-nav-row][data-agent-kind="thread"]').first();
+    const hasAgentThreads = await firstThreadRow.isVisible().catch(() => false);
     if (hasAgentThreads) {
-      const firstThreadRow = page.locator("aside nav section, aside [data-slot='nav-section']")
-        .filter({ hasText: "Agent threads" })
-        .locator("button")
-        .first();
-      if (await firstThreadRow.isVisible().catch(() => false)) {
+      {
         await firstThreadRow.click();
         await page.waitForTimeout(2500);
         const unavailableVisible = await page.evaluate(() => (document.body?.innerText ?? "").includes("Local thread unavailable"));

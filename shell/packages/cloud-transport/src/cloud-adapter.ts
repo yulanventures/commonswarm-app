@@ -78,6 +78,69 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const FILES_PAGE_SIZE = 1000;
 const FILES_MAX_PAGES = 10;
 const FILES_LIST_ORDER = "committed_at.desc.nullslast,created_at.desc,file_id.desc";
+/** Upper bound on concurrent chunked read batches so multi-batch reads stay fast without saturating sockets. */
+const READ_BATCH_CONCURRENCY = 4;
+
+async function mapWithBoundedConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  signal: AbortSignal | undefined,
+  fn: (item: T, batchSignal: AbortSignal) => Promise<R>,
+): Promise<R[]> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error("Aborted");
+  }
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const batchAbort = new AbortController();
+  const onOuterAbort = () => {
+    batchAbort.abort(signal?.reason ?? new Error("Aborted"));
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onOuterAbort();
+      throw batchAbort.signal.reason;
+    }
+    signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  let firstError: unknown = null;
+  let hasError = false;
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (hasError || batchAbort.signal.aborted) return;
+      const index = cursor;
+      if (index >= items.length) return;
+      cursor += 1;
+      try {
+        results[index] = await fn(items[index]!, batchAbort.signal);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+          batchAbort.abort(error);
+        }
+        return;
+      }
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: limit }, () => worker()));
+    if (hasError) throw firstError;
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error("Aborted");
+    }
+    return results;
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onOuterAbort);
+    }
+  }
+}
 
 const SWARM_READ_WORKSPACE_VIEWS: Readonly<Record<string, { table: string; responseKey: string }>> = Object.freeze({
   channels: { table: "channels", responseKey: "channels" },
@@ -442,28 +505,39 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
         uniqueIds.push(lower);
       }
       if (uniqueIds.length === 0) return { asks: [] } as T;
-      const out: AskChoiceState[] = [];
+      const chunks: string[][] = [];
       for (let offset = 0; offset < uniqueIds.length; offset += ASK_CHOICES_BATCH) {
-        if (!pinned.isCurrent(request.workspaceId)) {
-          throw new CloudTransportError(409, "stale_context", "Account or workspace context changed before ask_choices batch.");
-        }
-        const chunk = uniqueIds.slice(offset, offset + ASK_CHOICES_BATCH);
-        const raw = await this.callSwarmReadFunction(
-          pinned,
-          "ask_choices",
-          { p_workspace_id: ws, p_signal_ids: chunk },
-          accessToken,
-          signal,
-        );
-        if (!pinned.isCurrent(request.workspaceId)) {
-          throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after ask_choices batch.");
-        }
-        const parsed = parseAskChoices(raw);
-        if (!parsed) {
-          throw new CloudTransportError(502, "malformed_response", "The ask_choices read answered with malformed data.");
-        }
-        out.push(...parsed);
+        chunks.push(uniqueIds.slice(offset, offset + ASK_CHOICES_BATCH));
       }
+      const batchResults = await mapWithBoundedConcurrency(
+        chunks,
+        READ_BATCH_CONCURRENCY,
+        signal,
+        async (chunk, batchSignal) => {
+          if (batchSignal.aborted) {
+            throw batchSignal.reason ?? new Error("Aborted");
+          }
+          if (!pinned.isCurrent(request.workspaceId)) {
+            throw new CloudTransportError(409, "stale_context", "Account or workspace context changed before ask_choices batch.");
+          }
+          const raw = await this.callSwarmReadFunction(
+            pinned,
+            "ask_choices",
+            { p_workspace_id: ws, p_signal_ids: chunk },
+            accessToken,
+            batchSignal,
+          );
+          if (!pinned.isCurrent(request.workspaceId)) {
+            throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after ask_choices batch.");
+          }
+          const parsed = parseAskChoices(raw);
+          if (!parsed) {
+            throw new CloudTransportError(502, "malformed_response", "The ask_choices read answered with malformed data.");
+          }
+          return parsed;
+        },
+      );
+      const out: AskChoiceState[] = batchResults.flat();
       return { asks: out } as T;
     }
     // Message reactions readback (`swarm_read.signal_reactions`, batched at 50 signal ids,
@@ -487,61 +561,79 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       const BATCH_SIZE = 50;
       const PAGE_LIMIT = 500;
       const MAX_PAGES = 10;
-      const rows: unknown[] = [];
-      let truncated = false;
+      const chunks: string[][] = [];
       for (let offset = 0; offset < uniqueIds.length; offset += BATCH_SIZE) {
-        const chunk = uniqueIds.slice(offset, offset + BATCH_SIZE);
-        for (let page = 0; page < MAX_PAGES; page += 1) {
-          if (!pinned.isCurrent(request.workspaceId)) {
-            throw new CloudTransportError(409, "stale_context", "Account or workspace context changed before signal_reactions read.");
-          }
-          const endpoint = new URL("/rest/v1/signal_reactions", this.config.apiUrl);
-          endpoint.searchParams.set("select", "reaction_id,signal_id,kind,id,emoji,created_at");
-          endpoint.searchParams.set("workspace_id", `eq.${ws}`);
-          endpoint.searchParams.set("signal_id", `in.(${chunk.join(",")})`);
-          endpoint.searchParams.set("order", "created_at.asc,reaction_id.asc");
-          endpoint.searchParams.set("limit", String(PAGE_LIMIT));
-          endpoint.searchParams.set("offset", String(page * PAGE_LIMIT));
-          const { response, body } = await runWithTimeout(this.requestTimeoutMs, signal, async (reqSignal) => {
-            const response = await this.fetcher(endpoint, {
-              method: "GET",
-              signal: reqSignal,
-              headers: {
-                apikey: this.config.anonKey,
-                authorization: `Bearer ${accessToken}`,
-                "accept-profile": "swarm_read",
-              },
+        chunks.push(uniqueIds.slice(offset, offset + BATCH_SIZE));
+      }
+      const batchOutputs = await mapWithBoundedConcurrency(
+        chunks,
+        READ_BATCH_CONCURRENCY,
+        signal,
+        async (chunk, batchSignal) => {
+          const chunkRows: unknown[] = [];
+          let chunkTruncated = false;
+          for (let page = 0; page < MAX_PAGES; page += 1) {
+            if (batchSignal.aborted) {
+              throw batchSignal.reason ?? new Error("Aborted");
+            }
+            if (!pinned.isCurrent(request.workspaceId)) {
+              throw new CloudTransportError(409, "stale_context", "Account or workspace context changed before signal_reactions read.");
+            }
+            const endpoint = new URL("/rest/v1/signal_reactions", this.config.apiUrl);
+            endpoint.searchParams.set("select", "reaction_id,signal_id,kind,id,emoji,created_at");
+            endpoint.searchParams.set("workspace_id", `eq.${ws}`);
+            endpoint.searchParams.set("signal_id", `in.(${chunk.join(",")})`);
+            endpoint.searchParams.set("order", "created_at.asc,reaction_id.asc");
+            endpoint.searchParams.set("limit", String(PAGE_LIMIT));
+            endpoint.searchParams.set("offset", String(page * PAGE_LIMIT));
+            const { response, body } = await runWithTimeout(this.requestTimeoutMs, batchSignal, async (reqSignal) => {
+              const response = await this.fetcher(endpoint, {
+                method: "GET",
+                signal: reqSignal,
+                headers: {
+                  apikey: this.config.anonKey,
+                  authorization: `Bearer ${accessToken}`,
+                  "accept-profile": "swarm_read",
+                },
+              });
+              if (!pinned.isCurrent(request.workspaceId)) {
+                throw new CloudTransportError(409, "stale_context", "Account or workspace context changed during signal_reactions read.");
+              }
+              const body = await response.json().catch(() => null);
+              if (reqSignal.aborted) throw reqSignal.reason;
+              return { response, body };
             });
             if (!pinned.isCurrent(request.workspaceId)) {
-              throw new CloudTransportError(409, "stale_context", "Account or workspace context changed during signal_reactions read.");
+              throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after signal_reactions read.");
             }
-            const body = await response.json().catch(() => null);
-            if (reqSignal.aborted) throw reqSignal.reason;
-            return { response, body };
-          });
-          if (!pinned.isCurrent(request.workspaceId)) {
-            throw new CloudTransportError(409, "stale_context", "Account or workspace context changed after signal_reactions read.");
+            if (response.status === 401) {
+              const msg =
+                body && typeof body === "object" && !Array.isArray(body) && typeof (body as Record<string, unknown>).message === "string"
+                  ? String((body as Record<string, unknown>).message)
+                  : "Read rejected with 401 Unauthorized.";
+              throw new CloudAuthExpiredError(msg);
+            }
+            if (!response.ok) {
+              const obj = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+              const code = typeof obj?.code === "string" ? obj.code : `http_${response.status}`;
+              const message = typeof obj?.message === "string" ? obj.message : `Cloud read failed (${code}).`;
+              throw new CloudTransportError(response.status, code, message);
+            }
+            if (!Array.isArray(body)) {
+              throw new CloudTransportError(502, "malformed_response", "The signal_reactions read did not answer with a list.");
+            }
+            chunkRows.push(...body);
+            if (body.length < PAGE_LIMIT) break;
+            if (page === MAX_PAGES - 1) chunkTruncated = true;
           }
-          if (response.status === 401) {
-            const msg =
-              body && typeof body === "object" && !Array.isArray(body) && typeof (body as Record<string, unknown>).message === "string"
-                ? String((body as Record<string, unknown>).message)
-                : "Read rejected with 401 Unauthorized.";
-            throw new CloudAuthExpiredError(msg);
-          }
-          if (!response.ok) {
-            const obj = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
-            const code = typeof obj?.code === "string" ? obj.code : `http_${response.status}`;
-            const message = typeof obj?.message === "string" ? obj.message : `Cloud read failed (${code}).`;
-            throw new CloudTransportError(response.status, code, message);
-          }
-          if (!Array.isArray(body)) {
-            throw new CloudTransportError(502, "malformed_response", "The signal_reactions read did not answer with a list.");
-          }
-          rows.push(...body);
-          if (body.length < PAGE_LIMIT) break;
-          if (page === MAX_PAGES - 1) truncated = true;
-        }
+          return { chunkRows, chunkTruncated };
+        },
+      );
+      const rows: unknown[] = [];
+      let truncated = false;
+      for (const batch of batchOutputs) {
+        rows.push(...batch.chunkRows);
+        if (batch.chunkTruncated) truncated = true;
       }
       return { reactions: rows, truncated } as T;
     }
@@ -898,8 +990,12 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
         ),
       });
 
-      const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+      const rawBody: unknown = await response.json().catch(() => null);
       if (reqSignal.aborted) throw reqSignal.reason;
+      const body =
+        rawBody !== null && typeof rawBody === "object" && !Array.isArray(rawBody)
+          ? (rawBody as Record<string, unknown>)
+          : null;
       return { response, body };
     });
     if (response.status === 401) {
@@ -919,16 +1015,23 @@ export class CloudTransportAdapter implements EnvironmentTransportPort {
       const said = typeof body?.message === "string" ? body.message : null;
       throw new CloudTransportError(response.status, code, said ?? `Cloud command failed (${code}).`, said);
     }
-    // The server answers a command it will not apply with HTTP 200 and `status: "rejected"`.
+    if (body === null) {
+      throw new CloudTransportError(
+        502,
+        "malformed_response",
+        "The server returned an unreadable command response.",
+      );
+    }
+    // The server answers a command it will not apply with HTTP 200 and `status: "rejected"` (or `ok: false`).
     // That is a failure: nothing changed, and the caller must not act as if it had.
-    if (body?.status === "rejected") {
+    if (body.status === "rejected" || body.ok === false) {
       const code = typeof body.error === "string" ? body.error : typeof body.reason === "string" ? body.reason : "rejected";
       const message = typeof body.message === "string" ? body.message : `The server rejected the command (${code}).`;
       // A reducer's refusal carries its sentence in `detail` (for a rename: the name is in use).
       const said = typeof body.detail === "string" ? body.detail : typeof body.message === "string" ? body.message : null;
       throw new CloudTransportError(409, code, message, said);
     }
-    return (body ?? {}) as T;
+    return body as T;
   }
 
   async uploadStorageBytes(

@@ -300,6 +300,26 @@ export function markReadCommand(conversationId: string, throughSignalId: string)
   };
 }
 
+/** The person has read a place through its newest message, whichever that is by now. */
+export function markReadNowCommand(conversationId: string): Record<string, unknown> {
+  return { kind: "conversation_mark_read", conversation_id: conversationId.toLowerCase() };
+}
+
+/**
+ * The person's own star on a channel. #general has no channel id on the server, so its
+ * preference is addressed with `null`.
+ */
+export function channelStarCommand(
+  channel: { readonly channelId: string; readonly isGeneral: boolean },
+  starred: boolean,
+): Record<string, unknown> {
+  return {
+    kind: "channel_preference_set",
+    channel_id: channel.isGeneral ? null : channel.channelId.toLowerCase(),
+    starred,
+  };
+}
+
 /**
  * The `conversations` read returns every kind in one list: #general, channels, direct messages
  * and groups. A channel's conversation id is its channel id; #general has its own id and no
@@ -327,6 +347,7 @@ export function splitConversations(
         isGeneral: kind === "general",
         isPrivate: kind === "private_channel",
         unreadCount: count(row.unread_count),
+        ...(row.starred === true ? { starred: true } : {}),
         readThroughAt: textOrNull(row.read_through_at),
         readThroughId: textOrNull(row.read_through_id),
         archivedAt: null,
@@ -358,7 +379,13 @@ export function splitConversations(
       });
     }
   }
-  channels.sort((a, b) => Number(b.isGeneral) - Number(a.isGeneral) || a.slug.localeCompare(b.slug));
+  // #general first, then the person's starred channels, then the rest by name.
+  channels.sort(
+    (a, b) =>
+      Number(b.isGeneral) - Number(a.isGeneral) ||
+      Number(b.starred === true) - Number(a.starred === true) ||
+      a.slug.localeCompare(b.slug),
+  );
   conversations.sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
   return { channels, conversations };
 }
@@ -564,7 +591,7 @@ function parseTimestampMicros(iso: string): bigint | null {
  * authoritative read cursor (`read_through_at`, `read_through_id`, `unread_count`), matching
  * `swarm.conversation_summary_json` in Postgres.
  *
- * Honesty invariants (fail closed — never fabricates unread state):
+ * Honesty invariants (fail closed, never fabricates unread state):
  * - Returns `null` when `unreadCount <= 0` or no valid `readThroughAt` cursor exists.
  * - Viewer-authored messages are never marked unread.
  * - If `hasEarlier` is true and every loaded visible message is already strictly after the read

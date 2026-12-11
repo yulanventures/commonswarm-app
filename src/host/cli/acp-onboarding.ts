@@ -44,6 +44,7 @@ import { HostBrokerError } from "../broker/broker.js";
 import {
   BrokerPolicyError,
   type HostPolicy,
+  type HostProfile,
   type LocalBindingWakeThreadMode,
   createDefaultHostPolicy,
   isProviderMandatoryOwnerOnly,
@@ -528,8 +529,19 @@ function patchEngineSettingsForAcpAgent(params: {
   readonly binaryPath: string;
   readonly projectId: string;
   readonly dryRun: boolean;
+  readonly hostProfile?: HostProfile;
+  readonly enableProviderUpdateChecks?: boolean;
 }): { readonly createdSettingsFile: boolean; readonly providerConfigured: boolean; readonly mcpServersCleared: boolean } {
-  const { settingsFile, providerId, displayName, binaryPath, projectId, dryRun } = params;
+  const {
+    settingsFile,
+    providerId,
+    displayName,
+    binaryPath,
+    projectId,
+    dryRun,
+    hostProfile,
+    enableProviderUpdateChecks,
+  } = params;
   if (!isAbsolute(settingsFile) || CONTROL_CHARS_RE.test(settingsFile) || hasParentTraversal(settingsFile)) {
     throw new HostAcpOnboardingError("invalid_settings_file", "--settings-file must be a clean absolute path.");
   }
@@ -609,8 +621,11 @@ function patchEngineSettingsForAcpAgent(params: {
   const existingOverrides = asRecord(existingSettings.projectSettingsOverrides) ?? {};
   const existingProjectOverride = asRecord(existingOverrides[projectId]) ?? {};
 
+  const nextEnableProviderUpdateChecks =
+    (hostProfile === "embedded" || hostProfile === "standard") && enableProviderUpdateChecks === true;
   const nextSettings: Record<string, unknown> = {
     ...existingSettings,
+    enableProviderUpdateChecks: nextEnableProviderUpdateChecks,
     providerInstances: {
       ...existingProviders,
       [providerId]: {
@@ -790,6 +805,8 @@ export interface AddLocalAcpAgentOptions {
   readonly envPath?: string;
   readonly expectedOwnerUid?: number;
   readonly dryRun?: boolean;
+  readonly hostProfile?: HostProfile;
+  readonly enableProviderUpdateChecks?: boolean;
 }
 
 export interface AddLocalAcpAgentResult {
@@ -891,6 +908,10 @@ export async function addLocalAcpAgent(options: AddLocalAcpAgentOptions): Promis
     binaryPath: verifiedBinary,
     projectId,
     dryRun,
+    ...(options.hostProfile ? { hostProfile: options.hostProfile } : {}),
+    ...(typeof options.enableProviderUpdateChecks === "boolean"
+      ? { enableProviderUpdateChecks: options.enableProviderUpdateChecks }
+      : {}),
   });
 
   const { policyPath } = updateHostPolicyForAcpAgent({

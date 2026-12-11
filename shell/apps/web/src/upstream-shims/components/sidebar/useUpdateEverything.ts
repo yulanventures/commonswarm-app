@@ -1,23 +1,20 @@
 import { msg, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
-import { connectionErrorText } from "@t3tools/client-runtime/connection";
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
-import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import { connectionErrorText } from "@stock/client-runtime/connection";
+import { PROVIDER_DISPLAY_NAMES } from "@stock/contracts";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { Atom } from "effect/reactivity";
 
-import { APP_VERSION } from "~/branding";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isElectron } from "~/env";
 import { useEnvironments } from "~/state/environments";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { npmReleaseAtom } from "~/state/npmRelease";
-import { environmentUpdateStatesAtom, serverEnvironment } from "~/state/server";
-import { environmentSessionStatesAtom } from "~/state/session";
-import { useAtomCommand } from "~/state/use-atom-command";
+import { environmentUpdateStatesAtom } from "~/state/server";
+import { canUpdateFleetHost } from "../../lib/fleet-host-update";
 import { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
 import { useProviderUpdates } from "../ProviderUpdatesAction";
-import { canUpdateServer, type ServerUpdateOutcome, useServerUpdate } from "../ServerUpdateAction";
+import { type ServerUpdateOutcome, useServerUpdate } from "../ServerUpdateAction";
 import {
   type ChannelSwitchRelease,
   closeFinishedUpdateRun,
@@ -26,7 +23,6 @@ import {
   collectServerUpdateTargets,
   collectUpdateEverythingResult,
   describeUpdateEverything,
-  resolveFleetTargetVersion,
   runUpdateEverything,
   type UpdateRunMachine,
 } from "./updateEverything.logic";
@@ -58,9 +54,15 @@ export type ReportLocalUpdateError = (title: string, description: string) => voi
 const noRegistryLookupAtom = Atom.make(AsyncResult.initial<null>());
 
 /**
- * `channelSwitch` makes the run move the fleet to that release's track instead of updating it.
- * `lookUpNewest` asks the registry for the newest release while the confirm dialog is open, so
- * servers get the build this app's download will resolve, not the one its last check found.
+ * CommonSwarm fleet update planner wired into upstream `UpdateEverythingDialog`.
+ *
+ * Differences from upstream:
+ * - Remote fleet hosts run `cswarm` CLI (`v0.1.x`), tracked via the shimmed `~/state/npmRelease`
+ *   atom (`yulanventures/commonswarm-app` releases), independent of Desktop's `desktop-v0.3.x`
+ *   version series.
+ * - Remote host update permission comes from CommonSwarm's pinned owner control key authority
+ *   (`canUpdateFleetHost`), keeping engine `environment:maintain` and `server.updateServer`
+ *   strictly denied.
  */
 export function useUpdateEverything(
   localUpdateVersion: string | null,
@@ -70,47 +72,41 @@ export function useUpdateEverything(
   const { environments } = useEnvironments();
   const resolve = useMessages();
   const environmentIds = environmentIdsKey(environments.map(({ environmentId }) => environmentId));
-  const sessionStates = useAtomValue(environmentSessionStatesAtom(environmentIds));
   const updateStates = useAtomValue(environmentUpdateStatesAtom(environmentIds));
-  const machines = environments.map((environment, index) => ({
-    environmentId: environment.environmentId,
-    label: environment.label,
-    serverConfig: environment.serverConfig,
-    connected: environment.connection.phase === "connected",
-    connectionError: connectionErrorText(environment.connection, resolve),
-    turnedOff: !environment.entry.enabled,
-    hostedByThisApp: isHostedByThisApp(environment),
-    canMaintain: canUpdateServer(sessionStates[index]!),
-    updateState: updateStates[index]!,
-  }));
-  // Servers follow the registry only when this app updates in the same run, so they never move
-  // ahead of it. Preview builds have no registry track. A managed fleet can install from an update
-  // mirror that trails the registry, so it keeps the version this app found.
-  const registry = useAtomValue(
-    lookUpNewest &&
-      localUpdateVersion !== null &&
-      cliReleaseChannelOf(APP_VERSION) !== "preview" &&
+  const machines = environments.map((environment, index) => {
+    const hostedByThisApp = isHostedByThisApp(environment);
+    return {
+      environmentId: environment.environmentId,
+      label: environment.label,
+      serverConfig: environment.serverConfig,
+      connected: environment.connection.phase === "connected",
+      connectionError: connectionErrorText(environment.connection, resolve),
+      turnedOff: !environment.entry.enabled,
+      hostedByThisApp,
+      canMaintain: !hostedByThisApp && canUpdateFleetHost(environment.environmentId),
+      updateState: updateStates[index]!,
+    };
+  });
+  const hasRemoteMachines = machines.some((machine) => !machine.hostedByThisApp);
+  const cliRelease = useAtomValue(
+    (hasRemoteMachines || lookUpNewest) &&
       machines.every((machine) => machine.serverConfig?.managedPolicy === undefined)
-      ? npmReleaseAtom(desktopUpdateChannelOf(APP_VERSION))
+      ? npmReleaseAtom("latest")
       : noRegistryLookupAtom,
   );
-  const targetVersion = resolveFleetTargetVersion(
-    localUpdateVersion ?? APP_VERSION,
-    AsyncResult.isSuccess(registry) ? (registry.value?.version ?? null) : null,
-  );
+  const cliTargetVersion = AsyncResult.isSuccess(cliRelease)
+    ? (cliRelease.value?.version ?? null)
+    : null;
   const { targets: servers, skipped } = channelSwitch
     ? collectChannelSwitchTargets(machines, channelSwitch, resolve)
-    : collectServerUpdateTargets(machines, targetVersion, resolve);
-  // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
+    : cliTargetVersion !== null
+      ? collectServerUpdateTargets(machines, cliTargetVersion, resolve)
+      : { targets: [], skipped: [] };
   const moving = servers.filter((server) => server.trackOnly !== true);
   const restarts = collectRestartingMachines(machines, moving, localUpdateVersion !== null);
   const providerUpdates = useProviderUpdates();
-  // A track switch moves app and servers only; provider updates stay a separate choice.
   const providers = channelSwitch ? { machines: [], updateAll: async () => [] } : providerUpdates;
   const updateServer = useServerUpdate();
-  const stageServerUpdate = useAtomCommand(serverEnvironment.stageServerUpdate, {
-    reportFailure: false,
-  });
 
   const view = describeUpdateEverything(
     {
@@ -222,29 +218,8 @@ export function useUpdateEverything(
             );
             return outcomes;
           },
-          ...(providers.machines.length > 0
-            ? {
-                stageServers: () =>
-                  new Map(
-                    servers
-                      .filter(
-                        (server) =>
-                          machines.find((machine) => machine.environmentId === server.environmentId)
-                            ?.serverConfig?.environment.capabilities.serverUpdateStaging === true,
-                      )
-                      .map((server) => [
-                        server.environmentId,
-                        stageServerUpdate({
-                          environmentId: server.environmentId,
-                          input: { targetVersion: server.targetVersion, stageOnly: true },
-                        }),
-                      ]),
-                  ),
-              }
-            : {}),
-          updateServers: async (staged) => {
+          updateServers: async () => {
             const runs = servers.map(async (server) => {
-              await staged.get(server.environmentId);
               const serverOutcome = await updateServer(server, { quiet: true });
               settleUpdateRunMachine(
                 server.environmentId,

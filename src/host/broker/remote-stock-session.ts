@@ -15,6 +15,16 @@ interface RemoteStockOptions {
   readonly getLease: () => StockEngineLease | null;
   readonly current: () => boolean;
   readonly resolve: (signal: AbortSignal) => Promise<StockBinding | null>;
+  /** Read-only schedule authority. A remote session never receives `authorizeSettings` or local `writeSchedule`. */
+  readonly authorizeScheduleRead?: (signal: AbortSignal) => Promise<{ readonly allowedProviders: readonly string[] }>;
+  /** Narrow remote schedule pause/delete writer. Never admits upsert, enable, or runNow. */
+  readonly writeRemoteSchedule?: (
+    method: "scheduledTasks.setEnabled" | "scheduledTasks.delete",
+    input: Record<string, unknown>,
+    signal: AbortSignal,
+  ) => Promise<Record<string, unknown>>;
+  /** Read-only host CLI version and eligibility metadata for owner-signed fleet `host.update`. */
+  readonly fleetHostUpdate?: () => { readonly cliVersion: string; readonly eligible: boolean } | null;
   readonly watch: (revoked: () => void) => () => void;
   readonly send: (event: StockSocketEvent) => Promise<void>;
   readonly revoke: () => void;
@@ -55,6 +65,25 @@ export class RemoteStockSession {
         if (caller !== this.caller || frame !== window.mainFrame) throw new Error("Stock caller changed.");
       },
       resolveBinding: (_context, _thread, signal) => options.resolve(signal),
+      ...(options.authorizeScheduleRead
+        ? { authorizeScheduleRead: (_context, _scope, signal) => options.authorizeScheduleRead!(signal) }
+        : {}),
+      ...(options.writeRemoteSchedule &&
+          scope.canWrite === true &&
+          (scope.role === "owner" || scope.role === "admin") &&
+          scope.keyId
+        ? {
+            writeRemoteSchedule: (_context, _scope, method, input, signal) =>
+              options.writeRemoteSchedule!(method, input, signal),
+          }
+        : {}),
+      ...(options.fleetHostUpdate &&
+          scope.canWrite === true &&
+          scope.role === "owner" &&
+          !scope.localOwner &&
+          scope.keyId
+        ? { fleetHostUpdate: options.fleetHostUpdate }
+        : {}),
       getLease: options.getLease,
       label: "Remote",
       environmentId: (scope) => remoteStockEnvironmentId(scope.bindingId, scope.epoch, scope.deviceGeneration),

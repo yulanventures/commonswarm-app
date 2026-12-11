@@ -125,8 +125,13 @@ export class StandaloneEngineSession implements EngineTransport {
     return (await this.adapter()).call<TResult>(method, params, beforeDispatch);
   }
 
-  async subscribe(method: string, params: Record<string, unknown>, handlers: EngineSubscriptionHandlers) {
-    return (await this.adapter()).subscribe(method, params, handlers);
+  async subscribe(
+    method: string,
+    params: Record<string, unknown>,
+    handlers: EngineSubscriptionHandlers,
+    beforeDispatch?: () => void,
+  ) {
+    return (await this.adapter()).subscribe(method, params, handlers, beforeDispatch);
   }
 
   async close() {

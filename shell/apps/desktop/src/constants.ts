@@ -77,6 +77,7 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   PREFS_SET: "commonswarm:prefs:set",
   SHELL_OPEN_EXTERNAL: "commonswarm:shell:openExternal",
   APP_GET_INFO: "commonswarm:app:getInfo",
+  APP_GET_LATEST_CLI_RELEASE: "commonswarm:app:getLatestCliRelease",
   APP_GET_DEBUG_LOG: "commonswarm:app:getDebugLog",
 } as const);
 

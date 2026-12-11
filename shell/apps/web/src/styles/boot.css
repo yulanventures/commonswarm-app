@@ -1,0 +1,48 @@
+/*
+ * Minimal Stage 1 boot stylesheet: loads only canonical palette tokens and
+ * structural shell frame rules so first paint happens immediately without
+ * waiting on the full application CSS bundle or webfont declarations.
+ */
+@import "../../../../packages/ui/src/yulan-palette.css";
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  background: var(--yv-chrome-ground);
+  color: var(--yv-chrome-ink);
+}
+
+.cs-boot-frame {
+  display: flex;
+  height: 100dvh;
+  width: 100vw;
+  overflow: hidden;
+  background: var(--yv-chrome-ground);
+  color: var(--yv-chrome-ink);
+}
+
+.cs-boot-sidebar {
+  display: none;
+  width: 15rem;
+  flex-shrink: 0;
+  border-right: 1px solid var(--yv-chrome-hairline);
+  background: var(--yv-chrome-sidebar);
+}
+
+@media (min-width: 640px) {
+  .cs-boot-sidebar {
+    display: block;
+  }
+}
+
+.cs-boot-main {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0%;
+  flex-direction: column;
+  background: var(--yv-chrome-ground);
+}

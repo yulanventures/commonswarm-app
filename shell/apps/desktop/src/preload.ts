@@ -40,7 +40,7 @@ import type {
 } from "../../../../src/host/engine-adapter/local-provider-auth.js";
 import type { DesktopUiPrefs } from "./credential-vault.ts";
 import type { DesktopLocalHostStatus, DesktopLocalHostingStatus } from "./embedded-host.ts";
-import type { DesktopAppInfo } from "./desktop-updates.ts";
+import type { DesktopAppInfo, DesktopCliReleaseInfo } from "./desktop-updates.ts";
 import type {
   ConfigureEmbeddedRuntimeLimitResult,
   DetectedLocalProvider,
@@ -333,6 +333,7 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   setPrefs(patch: Partial<DesktopUiPrefs>): Promise<DesktopIpcResult<DesktopUiPrefs>>;
   openExternal(url: string): Promise<DesktopIpcResult<{ opened: boolean }>>;
   getAppInfo(): Promise<DesktopIpcResult<DesktopAppInfo>>;
+  getLatestCliRelease(): Promise<DesktopIpcResult<DesktopCliReleaseInfo | null>>;
   getDebugLog(): Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>;
   onCopyDebugLogRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
   onSetupLocalHostRequested(listener: (event: { readonly source: string; readonly requestedAt: string }) => void): () => void;
@@ -825,6 +826,8 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     setPrefs: (patch) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.PREFS_SET, patch) as Promise<DesktopIpcResult<DesktopUiPrefs>>,
     openExternal: (url) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.SHELL_OPEN_EXTERNAL, { url }) as Promise<DesktopIpcResult<{ opened: boolean }>>,
     getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_INFO) as Promise<DesktopIpcResult<DesktopAppInfo>>,
+    getLatestCliRelease: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_LATEST_CLI_RELEASE) as Promise<DesktopIpcResult<DesktopCliReleaseInfo | null>>,
     getDebugLog: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.APP_GET_DEBUG_LOG) as Promise<DesktopIpcResult<DesktopDebugLogSnapshot>>,
     onCopyDebugLogRequested: (listener) => {

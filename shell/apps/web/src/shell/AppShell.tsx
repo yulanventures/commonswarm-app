@@ -76,8 +76,8 @@ export interface AppShellProps {
   readonly hideInvitations?: boolean;
   /** Additional primary navigation items in the sidebar. */
   readonly extraNavItems?: NavColumnProps["extraNavItems"];
-  /** Optional local and remote stock agent threads section in the sidebar. */
-  readonly stockThreadsSection?: ReactNode;
+  /** The engine's own menu, provider mark and hover card for navigation rows. */
+  readonly navParts?: NavColumnProps["parts"];
   /** Optional footer slot content (for example the desktop update pill). */
   readonly footerExtra?: ReactNode;
   /** When true, children supply their own SidebarInset (stock thread views and route modals). */
@@ -88,6 +88,10 @@ export interface AppShellProps {
   readonly scopeKey?: string;
   /** Optional extra host machine filter choices (for example online hosts before DMs exist). */
   readonly hostFilterOptions?: readonly SidebarHostFilterOption[];
+  /** Lowercase principal IDs already rendered by the mounted upstream thread sidebar. */
+  readonly excludedAgentPrincipalIds?: ReadonlySet<string>;
+  /** True when the mounted upstream thread sidebar has visible threads. */
+  readonly hasUpstreamThreads?: boolean;
   /** When true, actions.selectFeed navigates directly to the channel or DM route. */
   readonly selectFeedOwnsNavigation?: boolean;
   readonly children: ReactNode;
@@ -192,7 +196,7 @@ function AppStageHeader(props: {
  * The upstream sidebar supplies resize, collapse and the phone drawer; the rail, the channel
  * and direct-message lists and the phone tab bar are CommonSwarm's multiplayer layer.
  */
-export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, scopeKey, hostFilterOptions, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, hideInvitations = false, extraNavItems, stockThreadsSection, footerExtra, rawStage = false, showSidebar = true, selectFeedOwnsNavigation = false, children }: AppShellProps) {
+export function AppShell({ state, actions, invitationCount, extraWaitingCount = 0, directAgent = null, liveOverview = null, agentStatusFor, agentHostFor, agentDetailFor, agentStatusActionFor, scopeKey, hostFilterOptions, excludedAgentPrincipalIds, hasUpstreamThreads = false, onOpenDirectAgent, onOpenDirectPerson, onOpenAgentSubThread, onAddNewAgent, onAddExistingAgent, onInvitePerson, stageMeta, channelLead, headerActions, aside, hideInvitations = false, extraNavItems, navParts, footerExtra, rawStage = false, showSidebar = true, selectFeedOwnsNavigation = false, children }: AppShellProps) {
   const macosInset = hasMacOSInset();
   // Restore the width the person last dragged to; the upstream sidebar only writes it.
   const [geometry] = useState<CSSProperties>(() => {
@@ -237,6 +241,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
         {showSidebar ? (
         <Sidebar
           aria-label="Navigation"
+          data-app-sidebar=""
           collapsible="offcanvas"
           resizable={SIDEBAR_RESIZE}
         >
@@ -280,7 +285,7 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               hideHeader={macosInset}
               hideInvitations={hideInvitations}
               extraNavItems={extraNavItems}
-              stockThreadsSection={stockThreadsSection}
+              {...(navParts ? { parts: navParts } : {})}
               footerExtra={footerExtra}
               selectFeedOwnsNavigation={selectFeedOwnsNavigation}
               section={state.section}
@@ -300,6 +305,8 @@ export function AppShell({ state, actions, invitationCount, extraWaitingCount = 
               {...(agentDetailFor ? { agentDetailFor } : {})}
               {...(agentStatusActionFor ? { agentStatusActionFor } : {})}
               {...(hostFilterOptions ? { hostFilterOptions } : {})}
+              {...(excludedAgentPrincipalIds ? { excludedAgentPrincipalIds } : {})}
+              hasUpstreamThreads={hasUpstreamThreads}
               {...(onOpenDirectAgent ? { onOpenDirectAgent } : {})}
               {...(onOpenDirectPerson ? { onOpenDirectPerson } : {})}
               {...(onOpenAgentSubThread ? { onOpenAgentSubThread } : {})}

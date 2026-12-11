@@ -1,10 +1,15 @@
 // Only the local Desktop owner process uses this operation. The broker RPC
 // allowlist and the broker's token exclude settings writes.
-import { readLocalEngineProjects } from "./local-project.js";
+import { readLocalEngineProjects, type EngineProject } from "./local-project.js";
 import type { EngineTransport } from "./client.js";
 
 interface ProjectSettings {
   providerInstances?: Record<string, { enabled?: boolean }>;
+}
+
+export interface LocalProviderSettingsSnapshot {
+  readonly projectSettingsOverrides: Record<string, ProjectSettings>;
+  readonly providerInstances: Record<string, { enabled?: boolean; config?: { enabled?: boolean } }>;
 }
 
 export async function enableLocalProjectProvider(
@@ -12,14 +17,20 @@ export async function enableLocalProjectProvider(
   projectId: string,
   provider: string,
   assertCurrent: (workspaceRoot: string) => void,
+  prefetched?: {
+    readonly project?: EngineProject;
+    readonly settings?: LocalProviderSettingsSnapshot | null;
+  },
 ): Promise<void> {
-  const selected = (await readLocalEngineProjects(transport)).find(project => project.id === projectId);
+  const selected =
+    prefetched?.project && prefetched.project.id === projectId
+      ? prefetched.project
+      : (await readLocalEngineProjects(transport)).find(project => project.id === projectId);
   if (!selected) throw new Error("Select a project on the current host.");
   assertCurrent(selected.workspaceRoot);
-  const settings = await transport.call<{
-    projectSettingsOverrides: Record<string, ProjectSettings>;
-    providerInstances: Record<string, { enabled?: boolean; config?: { enabled?: boolean } }>;
-  }>("server.getSettings", {});
+  const settings =
+    prefetched?.settings ??
+    (await transport.call<LocalProviderSettingsSnapshot>("server.getSettings", {}));
   const project = settings.projectSettingsOverrides[projectId] ?? {};
   const instance = settings.providerInstances[provider];
   const override = project.providerInstances?.[provider]?.enabled;

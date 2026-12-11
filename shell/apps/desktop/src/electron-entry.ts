@@ -23,7 +23,7 @@ import { DESKTOP_APP_ORIGIN } from "./constants.ts";
 import { normalizeLinuxPasswordStorePreference, resolveLinuxPasswordStoreSwitch } from "../upstream/src/linuxSecretStorage.ts";
 import { createDesktopMain, type ElectronAppRuntimeLike } from "./main.ts";
 import { STOCK_RESOURCE_PREFIX, STOCK_UPLOAD_PREFIX } from "../../../packages/contracts/src/stock-scope.ts";
-import type { StockEngineBridge } from "./stock-engine-bridge.ts";
+import type { StockBridgePool } from "./stock-bridge-pool.ts";
 import type { PreviewGuestViewLike, PreviewGuestWebPreferences } from "./upstream-shims/preview/Manager.ts";
 import { DesktopPrefsStore } from "./credential-vault.ts";
 
@@ -294,6 +294,7 @@ export async function launchElectronDesktop(options: {
   readonly publicConfigPath?: string;
   readonly workerEntryPath?: string;
   readonly engineDir?: string | null;
+  readonly cliDir?: string | null;
   readonly disableEmbeddedHost?: boolean;
   readonly configOptions?: ValidatePublicShellConfigOptions;
   readonly loadElectron?: () => Promise<DynamicElectronModule>;
@@ -383,7 +384,7 @@ export async function launchElectronDesktop(options: {
   const preloadPath = options.preloadPath ?? resolve(here, "../dist/preload-entry.cjs");
 
   let downloads: ShellDownloads | undefined;
-  let stockBridge: StockEngineBridge | undefined;
+  let stockBridge: StockBridgePool | undefined;
   const resourceAdmissions = new Map<string, { count: number; expires: number }>();
   const resourcePrefix = DESKTOP_APP_ORIGIN + STOCK_RESOURCE_PREFIX;
   const uploadPrefix = DESKTOP_APP_ORIGIN + STOCK_UPLOAD_PREFIX;
@@ -516,6 +517,12 @@ export async function launchElectronDesktop(options: {
       : resourcesPath
         ? join(resourcesPath, "engine")
         : null;
+  const resolvedCliDir =
+    options.cliDir !== undefined
+      ? options.cliDir
+      : resourcesPath
+        ? join(resourcesPath, "cli")
+        : null;
 
   const main = createDesktopMain({
     electron: runtime,
@@ -525,6 +532,7 @@ export async function launchElectronDesktop(options: {
     preloadPath,
     claimedHttpsCallbackUrl: env.CS_DESKTOP_CLAIMED_CALLBACK_URL?.trim() || null,
     engineDir: resolvedEngineDir,
+    cliDir: resolvedCliDir,
     disableAutoUpdate: env.CS_DESKTOP_DISABLE_AUTO_UPDATE === "1",
     ...(options.disableEmbeddedHost
       ? {}

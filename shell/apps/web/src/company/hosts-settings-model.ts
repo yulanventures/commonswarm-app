@@ -3,15 +3,22 @@
  *
  * Security invariants:
  * - `foreign_owner` never exposes deviceId, deviceGeneration, pairingMode, fingerprint, or actions.
- * - Host removal is enabled ONLY when the host directory is freshly loaded for the active scope
- *   and the host is not online.
+ * - Host removal is enabled ONLY when the host directory is freshly loaded for the active scope.
+ *   The directory lists the signed-in owner's devices alone, and the server checks the owner
+ *   again. An online host can be removed: a duplicate enrollment is online by nature. Removal
+ *   revokes the device and every agent binding on it for good, so the caller must confirm it
+ *   with `presentHostRemovalConfirm`.
  * - Manual pairing is surfaced only for `manual_pairing_required` (`not_paired`) or fail-closed
  *   `identity_changed` verification, never forced onto `account_auto` hosts.
  */
 import type { DesktopLocalHostStatusSnapshot } from "../agents/desktop-onboarding.ts";
 import type { DesktopLocalHostingState, DesktopLocalHostingStatus } from "../desktop-bridge.ts";
 import type { StatusTone } from "../kit/index.ts";
-import type { OwnerHostEntry, OwnerHostPresenceKind } from "./host-directory-view.ts";
+import {
+  HOST_IDENTITY_PENDING_LABEL,
+  type OwnerHostEntry,
+  type OwnerHostPresenceKind,
+} from "./host-directory-view.ts";
 
 export function formatShortOpaqueId(id: string | null | undefined): string | null {
   if (typeof id !== "string") return null;
@@ -547,9 +554,17 @@ export function presentOwnerHostRow(
       actionKind = "pair";
       break;
     case "host_update_required":
-      badgeLabel = "Update host";
-      badgeTone = "needs-you";
-      note = "Update this host to connect automatically.";
+      if (host.updateProven === false) {
+        // The host has a hybrid identity and has published no account identity. A current build
+        // does that too, so "Update host" would be a guess.
+        badgeLabel = HOST_IDENTITY_PENDING_LABEL;
+        badgeTone = "idle";
+        note = "This host has not published its identity yet.";
+      } else {
+        badgeLabel = "Update host";
+        badgeTone = "needs-you";
+        note = "Update this host to connect automatically.";
+      }
       break;
     case "identity_changed":
       badgeLabel = "Identity changed";
@@ -597,7 +612,56 @@ export function presentOwnerHostRow(
     presenceKind: effectiveKind,
     actionKind,
     note,
-    canRemove: Boolean(options.directoryLoaded && !host.online && effectiveKind !== "online"),
+    canRemove: Boolean(options.directoryLoaded),
+  };
+}
+
+export interface HostRemovalConfirmView {
+  readonly title: string;
+  readonly detail: string;
+  readonly confirmLabel: string;
+}
+
+function joinNames(names: readonly string[]): string {
+  if (names.length <= 1) return names[0] ?? "";
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * The question asked before a host is removed. Removal revokes the device and every agent
+ * binding on it and cannot be undone, so the question says so and names who is affected.
+ * `agentNames` are the agents bound to the host in the active workspace, the only ones the
+ * directory lists; an agent bound to it from another workspace loses it as well and is
+ * mentioned without a name. `agentCount` covers bound agents whose name is not known here.
+ */
+export function presentHostRemovalConfirm(input: {
+  readonly hostLabel: string;
+  readonly agentNames: readonly string[];
+  readonly agentCount: number;
+}): HostRemovalConfirmView {
+  const names = input.agentNames.map((name) => name.trim()).filter(Boolean);
+  const count = Math.max(input.agentCount, names.length);
+  const unnamed = count - names.length;
+  let who: string;
+  if (count === 0) {
+    who = "Any agent bound to it in another workspace loses it.";
+  } else {
+    const shown = names.slice(0, 3);
+    const rest = unnamed + (names.length - shown.length);
+    const subject =
+      shown.length === 0
+        ? `${count} ${count === 1 ? "agent" : "agents"} here`
+        : rest > 0
+          ? `${shown.join(", ")} and ${rest} more`
+          : joinNames(shown);
+    const verb = count === 1 ? "loses" : "lose";
+    who = `${subject} ${verb} this host, and so does any agent bound to it in another workspace.`;
+  }
+  return {
+    title: `Remove ${input.hostLabel}?`,
+    detail: `This is permanent. ${who}`,
+    confirmLabel: "Remove host",
   };
 }
 

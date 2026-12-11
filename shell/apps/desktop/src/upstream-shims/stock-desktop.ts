@@ -1,6 +1,8 @@
 import type { DesktopUpdateState as StockUpdateState } from "../../../../packages/upstream-orchestration/src/generated/contracts/ipc.ts";
 import * as channel from "../../upstream/src/ipc/channels.ts";
+import { DesktopCliCommandManager, type DesktopCliCommandPort } from "../cli-command.ts";
 import { DESKTOP_IPC_CHANNELS, type DesktopIpcChannel } from "../constants.ts";
+import { parseContextMenuRequest, type DesktopContextMenuRequest } from "../context-menu.ts";
 import type { DesktopHost, DesktopIpcResult } from "../desktop-host.ts";
 import type { DesktopUpdateActionResult, DesktopUpdateState } from "../desktop-updates.ts";
 import { parseSemver } from "../desktop-updates.ts";
@@ -28,8 +30,11 @@ export function registerStockDesktopBridge(options: {
   origins: ReadonlySet<string>;
   dispatch: (channel: DesktopIpcChannel, event: IpcEventLike, payload?: unknown) => Promise<DesktopIpcResult>;
   updater: Pick<DesktopHost, "getUpdateState" | "checkForUpdates" | "downloadUpdate" | "installUpdate">;
+  cliCommand?: DesktopCliCommandPort;
   revealWindow: () => void;
   pickFolder: () => Promise<string | null>;
+  /** Draw a system context menu and answer with the picked id. Absent: every menu answers null. */
+  showContextMenu?: (request: DesktopContextMenuRequest) => Promise<string | null>;
 }): void {
   const register = (
     name: string,
@@ -67,6 +72,11 @@ export function registerStockDesktopBridge(options: {
     }
     return options.pickFolder();
   });
+  // The renderer decides what a picked item means; this only draws the menu it described.
+  register(channel.CONTEXT_MENU_CHANNEL, async (_event, payload) => {
+    const request = parseContextMenuRequest(payload);
+    return (await options.showContextMenu?.(request)) ?? null;
+  });
   register(channel.OPEN_EXTERNAL_CHANNEL, async (event, payload) => {
     await dispatch(DESKTOP_IPC_CHANNELS.SHELL_OPEN_EXTERNAL, event, { url: payload });
     return true;
@@ -95,4 +105,9 @@ export function registerStockDesktopBridge(options: {
     }
     return actionResult(await updater.installUpdate(version?.trim()));
   });
+  const cliCommand = options.cliCommand ?? new DesktopCliCommandManager();
+  register(channel.CLI_COMMAND_GET_STATE_CHANNEL, async () => stripSecretsFromIpcResponse(await cliCommand.getState()), 0);
+  register(channel.CLI_COMMAND_INSTALL_CHANNEL, async () => stripSecretsFromIpcResponse(await cliCommand.install()), 0);
+  register(channel.CLI_COMMAND_UNINSTALL_CHANNEL, async () => stripSecretsFromIpcResponse(await cliCommand.uninstall()), 0);
+  register(channel.CLI_COMMAND_ADD_TO_PATH_CHANNEL, async () => stripSecretsFromIpcResponse(await cliCommand.addToPath()), 0);
 }

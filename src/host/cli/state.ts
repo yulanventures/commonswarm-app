@@ -137,6 +137,9 @@ export interface PersistedHostRuntimeStatus {
     readonly ready: boolean;
     readonly endpoint: string;
     readonly managed: boolean;
+    readonly engine_home?: string;
+    readonly engine_home_dev?: number;
+    readonly engine_home_ino?: number;
     readonly last_error: string | null;
   };
   readonly broker: {

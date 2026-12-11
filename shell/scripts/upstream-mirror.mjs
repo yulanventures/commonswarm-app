@@ -505,6 +505,25 @@ export function syncMirror(shellRoot, { from, add = [], advance = false }) {
     }));
     manifest.pinnedCommit = head;
   }
+  const repoRoot = resolve(shellRoot, "..");
+  const upstreamModelManifestPath = join(from, "apps/server/src/provider/model-manifest.json");
+  const localHostEngineDir = join(repoRoot, "deploy/host-engine");
+  if (
+    existsSync(localHostEngineDir) &&
+    existsSync(upstreamModelManifestPath) &&
+    lstatSync(upstreamModelManifestPath).isFile()
+  ) {
+    const manifestBytes = readFileSync(upstreamModelManifestPath);
+    const localModelManifestPath = join(localHostEngineDir, "model-manifest.json");
+    if (
+      !existsSync(localModelManifestPath) ||
+      !lstatSync(localModelManifestPath).isFile() ||
+      !manifestBytes.equals(readFileSync(localModelManifestPath))
+    ) {
+      writeFileSync(localModelManifestPath, manifestBytes);
+      pinUpdatedFiles.push("deploy/host-engine/model-manifest.json");
+    }
+  }
   for (const root of manifest.roots) {
     for (const full of walk(join(shellRoot, root.local))) {
       const local = relative(shellRoot, full).replaceAll("\\", "/");

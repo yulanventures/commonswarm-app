@@ -1,5 +1,5 @@
 /**
- * Host Broker — Sole authoritative host write gate, crypto verifier, local policy ceiling
+ * Host Broker: Sole authoritative host write gate, crypto verifier, local policy ceiling
  * enforcer, elevated-session restart barrier, E2EE secret unsealer, and native `OrchestrationV2`
  * pass-through / two-lane projector.
  *
@@ -19,7 +19,9 @@
  * - Immediately cuts off locally removed bindings even if a compromised Bridge drops the
  *   outbound `fence_binding` frame.
  */
-import { stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWrite } from "./stock-commands.js";
+import {
+  sanitizeStockModelSelection, stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWrite,
+} from "./stock-commands.js";
 import { RemoteStockSession } from "./remote-stock-session.js";
 import { STOCK_ID, STOCK_TUNNEL_METHODS, sameStockBinding, type StockBinding, type StockTunnelMethod } from "./stock-scope.js";
 import type { StockEngineLease } from "./stock-engine-bridge.js";
@@ -134,6 +136,11 @@ import {
   verifyProducerRelayTicketWithPqAuthority,
   verifyWakeAttestationJwt,
 } from "./crypto.js";
+import {
+  HostUpdateCoordinator,
+  HostUpdateRefusalError,
+  type HostBrokerUpdateRuntime,
+} from "./host-update.js";
 import {
   PQ_ED25519_PUBLIC_KEY_BYTES,
   PQ_ML_DSA_65_PUBLIC_KEY_BYTES,
@@ -555,6 +562,18 @@ interface ShellStreamState {
   activeSubscribePromise: Promise<void> | null;
   lastShellSequence: number;
   lastShellSnapshot: Record<string, unknown> | null;
+  /** True once this subscription has sent its `synchronized` marker: any replay is over and the rows are live. */
+  caughtUp: boolean;
+  /** Set when a stream item was dropped unapplied, which leaves every cached row suspect. A snapshot clears it. */
+  missedItems: boolean;
+  /** Threads whose row was replaced whole after the last dropped item, so that row is current again. */
+  readonly rowsSinceMiss: Set<string>;
+  /** Threads mutated by a sparse `thread.patched` delta whose cached snapshot row is no longer whole. */
+  readonly staleThreads: Set<string>;
+  /** Monotonic counter bumped on stream/snapshot/project invalidations to fence in-flight projections. */
+  authorityRevision: number;
+  /** Per-thread monotonic counters bumped on thread stream events; cleared on global authorityRevision bump. */
+  readonly threadRevisions: Map<string, number>;
 }
 
 interface SchedulesStreamState {
@@ -633,6 +652,10 @@ export interface HostBrokerOptions {
   readonly accountAuthorityWaitMs?: number;
   /** Lowest spacing (ms) between two producer ticket refresh frames. Defaults to, and is at least, 3 s. */
   readonly producerTicketRefreshMinIntervalMs?: number;
+  /** Initial retry delay (ms) for incomplete stock-schedule quarantine or pending disables (`10..15_000 ms`, default `250`). */
+  readonly stockScheduleRetryBaseMs?: number;
+  /** Maximum bounded retry backoff (ms) for incomplete stock-schedule quarantine or pending disables (`base..60_000 ms`, default `15_000`). */
+  readonly stockScheduleRetryMaxMs?: number;
   /**
    * Optional persistence writer override for `bindings.json` (defaults to `writePrivateBrokerJsonSync`).
    * Used by fault-injection tests to verify fail-closed persistence and zero in-memory publication on write error.
@@ -704,6 +727,8 @@ export interface HostBrokerOptions {
    * envelopes to this host. Fail closed when empty or mismatched.
    */
   readonly authorizedHandoffPeerHosts?: readonly HandoffAuthorizedSourcePin[];
+  /** Optional host self-update runtime wiring for owner-signed `host.update` commands. */
+  readonly hostUpdate?: HostBrokerUpdateRuntime;
   readonly onAfterBindingFilePersistBeforeReceiptForTest?: () => void;
 }
 
@@ -734,6 +759,29 @@ function validateNativeComposerCommand(command: Record<string, unknown>, threadI
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+const ACTIVE_ARCHIVE_BLOCKING_STATUSES = new Set(["preparing", "starting", "running"]);
+
+function threadHasActiveRunningTurn(
+  thread: Record<string, unknown>,
+  runs: readonly unknown[],
+  threadId: string,
+): boolean {
+  if (typeof thread.activeRunId === "string" && thread.activeRunId.length > 0) return true;
+  if (typeof thread.status === "string" && ACTIVE_ARCHIVE_BLOCKING_STATUSES.has(thread.status)) return true;
+  if (typeof thread.activityRunStatus === "string" && ACTIVE_ARCHIVE_BLOCKING_STATUSES.has(thread.activityRunStatus)) {
+    return true;
+  }
+  return runs.some((raw) => {
+    const run = asRecord(raw);
+    return Boolean(
+      run &&
+      (run.threadId === undefined || run.threadId === threadId) &&
+      typeof run.status === "string" &&
+      ACTIVE_ARCHIVE_BLOCKING_STATUSES.has(run.status),
+    );
+  });
 }
 
 function hasForbiddenKeysDeep(value: unknown, depth = 0): boolean {
@@ -935,6 +983,7 @@ interface VerifiedOwnerCommandV2Context {
   readonly commandVersion: 2;
   readonly suite: PqSigSuiteV2;
   readonly workspaceId: string;
+  readonly expectedWorkspaceId?: string;
   readonly controlKeyEpoch: number;
   readonly sessionId: string;
   readonly revalidateLiveAuthority: () => {
@@ -959,6 +1008,90 @@ const PRODUCER_TICKET_REFRESH_MIN_INTERVAL_MS = 3_000;
 /** Most remote admissions that may wait on a refresh at once. */
 const MAX_ACCOUNT_AUTHORITY_WAITERS = 64;
 const MAX_PRODUCER_TICKET_LIFETIME_MS = MAX_PRODUCER_TICKET_TTL_SEC * 1000;
+const MAX_STOCK_ENABLED_SCHEDULES = 256;
+const STOCK_ENABLED_SCHEDULES_FILE = "stock_enabled_schedules.json";
+const STOCK_SCHEDULE_RETRY_MIN_MS = 10;
+const STOCK_SCHEDULE_RETRY_DEFAULT_BASE_MS = 250;
+const STOCK_SCHEDULE_RETRY_DEFAULT_MAX_MS = 15_000;
+const STOCK_SCHEDULE_RETRY_HARD_MAX_MS = 60_000;
+const STOCK_ISO_WITH_OFFSET =
+  /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+const STOCK_ISO_YEAR_0000 = Date.parse("0000-01-01T00:00:00Z");
+const STOCK_ISO_YEAR_10000 = Date.parse("+010000-01-01T00:00:00Z");
+
+function isIsoDateTimeWithOffset(value: string): boolean {
+  const match = STOCK_ISO_WITH_OFFSET.exec(value);
+  const time = Date.parse(value);
+  if (!match || !(time >= STOCK_ISO_YEAR_0000 && time < STOCK_ISO_YEAR_10000)) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return daysInMonth !== undefined && day >= 1 && day <= daysInMonth;
+}
+
+interface StockEnabledScheduleRecord {
+  readonly task_id: string;
+  readonly owner_user_id: string;
+  readonly workspace_id: string;
+  readonly binding_id: string;
+  readonly binding_epoch: number;
+  readonly principal_id: string;
+  readonly key_id: string;
+  readonly engine_env_id: string;
+  readonly engine_project_id: string;
+  readonly engine_thread_id: string;
+  readonly workspace_root: string;
+  readonly provider: string;
+  readonly runtime_mode: RuntimeMode;
+  readonly device_generation: number;
+  readonly enabled_at: string;
+  pending_disable?: boolean;
+}
+
+function parsePersistedStockScheduleRecord(raw: unknown): StockEnabledScheduleRecord | null {
+  const rec = asRecord(raw);
+  if (
+    !rec ||
+    typeof rec.task_id !== "string" || !rec.task_id.trim() ||
+    typeof rec.owner_user_id !== "string" || !rec.owner_user_id.trim() ||
+    typeof rec.workspace_id !== "string" || !rec.workspace_id.trim() ||
+    typeof rec.binding_id !== "string" || !rec.binding_id.trim() ||
+    typeof rec.binding_epoch !== "number" || !Number.isSafeInteger(rec.binding_epoch) || rec.binding_epoch < 1 ||
+    typeof rec.principal_id !== "string" || !rec.principal_id.trim() ||
+    typeof rec.key_id !== "string" || !rec.key_id.trim() ||
+    typeof rec.engine_env_id !== "string" || !rec.engine_env_id.trim() ||
+    typeof rec.engine_project_id !== "string" || !rec.engine_project_id.trim() ||
+    typeof rec.engine_thread_id !== "string" || !rec.engine_thread_id.trim() ||
+    typeof rec.workspace_root !== "string" || !rec.workspace_root.trim() ||
+    typeof rec.provider !== "string" || !rec.provider.trim() ||
+    !isRuntimeMode(rec.runtime_mode) ||
+    typeof rec.device_generation !== "number" || !Number.isSafeInteger(rec.device_generation) || rec.device_generation < 1 ||
+    typeof rec.enabled_at !== "string" || !rec.enabled_at.trim() ||
+    (rec.pending_disable !== undefined && typeof rec.pending_disable !== "boolean")
+  ) {
+    return null;
+  }
+  return {
+    task_id: rec.task_id.trim(),
+    owner_user_id: rec.owner_user_id.trim(),
+    workspace_id: rec.workspace_id.trim(),
+    binding_id: rec.binding_id.trim(),
+    binding_epoch: rec.binding_epoch,
+    principal_id: rec.principal_id.trim(),
+    key_id: rec.key_id.trim(),
+    engine_env_id: rec.engine_env_id.trim(),
+    engine_project_id: rec.engine_project_id.trim(),
+    engine_thread_id: rec.engine_thread_id.trim(),
+    workspace_root: rec.workspace_root.trim(),
+    provider: rec.provider.trim(),
+    runtime_mode: rec.runtime_mode,
+    device_generation: rec.device_generation,
+    enabled_at: rec.enabled_at.trim(),
+    ...(rec.pending_disable === true ? { pending_disable: true } : {}),
+  };
+}
 
 export class HostBroker {
   private readonly stateDir: string;
@@ -1018,6 +1151,7 @@ export class HostBroker {
   private readonly ticketRefreshWaiters = new Set<() => void>();
   private readonly requestProducerTicketRefresh: (() => Promise<void>) | null;
   private readonly hostProfile: HostProfile | null;
+  private readonly hostUpdateCoordinator: HostUpdateCoordinator;
   /** Verified account key material by lower-case key id. A cache: it grants nothing by itself. */
   private readonly accountControlKeys = new Map<string, VerifiedAccountControlKey>();
   private accountControlKeysReady: Promise<void> = Promise.resolve();
@@ -1067,6 +1201,12 @@ export class HostBroker {
     activeSubscribePromise: null,
     lastShellSequence: 0,
     lastShellSnapshot: null,
+    caughtUp: false,
+    missedItems: false,
+    rowsSinceMiss: new Set(),
+    staleThreads: new Set(),
+    authorityRevision: 0,
+    threadRevisions: new Map(),
   };
   private readonly schedulesState: SchedulesStreamState = {
     subscribed: false,
@@ -1077,6 +1217,15 @@ export class HostBroker {
     lastSchedulesSnapshot: null,
     lastRawTasksById: null,
   };
+  private readonly stockEnabledSchedules = new Map<string, StockEnabledScheduleRecord>();
+  private stockEnabledSchedulesUnreadable = false;
+  private stockScheduleQuarantineActive = false;
+  private readonly stockScheduleRetryBaseMs: number;
+  private readonly stockScheduleRetryMaxMs: number;
+  private stockScheduleRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private stockScheduleRetryAttempts = 0;
+  private stockScheduleReconcileScheduled = false;
+  private stockScheduleStreamRevision = 0;
   private scheduleMutationChain: Promise<unknown> = Promise.resolve();
   private bindingMutationChain: Promise<unknown> = Promise.resolve();
   private currentProducerTicket: ProducerRelayTicketClaims | null = null;
@@ -2200,9 +2349,22 @@ export class HostBroker {
             403,
           );
         }
+        const sessionWorkspaceId = handledEntry.session.routing.workspace_id.toLowerCase();
+        const envWorkspaceId = typeof env.workspace_id === "string" ? env.workspace_id.toLowerCase() : "";
+        if (env.v === 2 && envWorkspaceId !== sessionWorkspaceId) {
+          throw new HostBrokerError(
+            "relay_e2ee_v2_command_workspace_mismatch",
+            "Inner OwnerCommand workspace_id does not match authenticated Relay E2EE v2 session.",
+            403,
+          );
+        }
         const ack =
           env.v === 2
-            ? await this.handleRemoteOwnerCommandV2(env, { trustSource, desktopAuthorized })
+            ? await this.handleRemoteOwnerCommandV2(env, {
+                trustSource,
+                desktopAuthorized,
+                expectedWorkspaceId: handledEntry.session.routing.workspace_id,
+              })
             : await this.handleRemoteOwnerCommand(env, { trustSource, desktopAuthorized });
         await this.encryptAndEmitInnerForV2Session(handledEntry, {
           kind: "command_ack",
@@ -2322,6 +2484,12 @@ export class HostBroker {
       options.hostProfile !== undefined && (HOST_PROFILES as readonly unknown[]).includes(options.hostProfile)
         ? options.hostProfile
         : null;
+    this.hostUpdateCoordinator = new HostUpdateCoordinator({
+      stateDir: this.stateDir,
+      ...(this.hostProfile ? { hostProfile: this.hostProfile } : {}),
+      getPolicy: () => this.policy,
+      ...(options.hostUpdate ? { runtime: options.hostUpdate } : {}),
+    });
     const rawAuthorityWaitMs = options.accountAuthorityWaitMs ?? ACCOUNT_AUTHORITY_MAX_WAIT_MS;
     this.accountAuthorityWaitMs = Math.min(
       ACCOUNT_AUTHORITY_MAX_WAIT_MS,
@@ -2331,6 +2499,22 @@ export class HostBroker {
     this.producerTicketRefreshMinIntervalMs = Math.max(
       PRODUCER_TICKET_REFRESH_MIN_INTERVAL_MS,
       Number.isFinite(rawRefreshIntervalMs) ? Math.floor(rawRefreshIntervalMs) : PRODUCER_TICKET_REFRESH_MIN_INTERVAL_MS,
+    );
+    const rawScheduleRetryBaseMs = options.stockScheduleRetryBaseMs ?? STOCK_SCHEDULE_RETRY_DEFAULT_BASE_MS;
+    this.stockScheduleRetryBaseMs = Math.min(
+      STOCK_SCHEDULE_RETRY_DEFAULT_MAX_MS,
+      Math.max(
+        STOCK_SCHEDULE_RETRY_MIN_MS,
+        Number.isFinite(rawScheduleRetryBaseMs) ? Math.floor(rawScheduleRetryBaseMs) : STOCK_SCHEDULE_RETRY_DEFAULT_BASE_MS,
+      ),
+    );
+    const rawScheduleRetryMaxMs = options.stockScheduleRetryMaxMs ?? STOCK_SCHEDULE_RETRY_DEFAULT_MAX_MS;
+    this.stockScheduleRetryMaxMs = Math.min(
+      STOCK_SCHEDULE_RETRY_HARD_MAX_MS,
+      Math.max(
+        this.stockScheduleRetryBaseMs,
+        Number.isFinite(rawScheduleRetryMaxMs) ? Math.floor(rawScheduleRetryMaxMs) : STOCK_SCHEDULE_RETRY_DEFAULT_MAX_MS,
+      ),
     );
     this.persistBindingsFileFn = options.persistBindingsFile ?? writePrivateBrokerJsonSync;
     this.persistDeniedControlKeysFn = options.persistDeniedControlKeys ?? writeDeniedControlKeysSync;
@@ -2575,6 +2759,46 @@ export class HostBroker {
             }
           }
         }
+      }
+
+      const stockSchedulesPath = join(this.stateDir, STOCK_ENABLED_SCHEDULES_FILE);
+      try {
+        const entry = readPrivateBrokerJsonEntrySync<unknown>(stockSchedulesPath);
+        if (entry.exists) {
+          const parsed = asRecord(entry.value);
+          const tasks =
+            parsed?.version === 1 &&
+            Array.isArray(parsed.tasks) &&
+            Object.keys(parsed).every((key) => key === "version" || key === "tasks")
+              ? parsed.tasks
+              : null;
+          if (!tasks || tasks.length > MAX_STOCK_ENABLED_SCHEDULES) {
+            this.stockEnabledSchedulesUnreadable = true;
+            this.stockScheduleQuarantineActive = true;
+          } else {
+            let valid = true;
+            for (const rawTask of tasks) {
+              const rec = parsePersistedStockScheduleRecord(rawTask);
+              if (!rec) {
+                valid = false;
+                break;
+              }
+              this.stockEnabledSchedules.set(rec.task_id, rec);
+            }
+            if (!valid) {
+              this.stockEnabledSchedules.clear();
+              this.stockEnabledSchedulesUnreadable = true;
+              this.stockScheduleQuarantineActive = true;
+            }
+          }
+        }
+      } catch {
+        this.stockEnabledSchedules.clear();
+        this.stockEnabledSchedulesUnreadable = true;
+        this.stockScheduleQuarantineActive = true;
+      }
+      if (this.stockEnabledSchedules.size > 0 || this.stockScheduleQuarantineActive) {
+        this.scheduleStockScheduleReconciliation();
       }
     } catch (err) {
       authorityLease.release();
@@ -2866,6 +3090,7 @@ export class HostBroker {
       workspaceRoot,
       allowTerminal: binding.allow_terminal && (role === "owner" || role === "admin"),
       allowAcceptAlways: binding.allow_accept_always,
+      localOwner: false,
       keyId: routing.client_key_id,
     });
     const passive = new AbortController().signal;
@@ -2876,23 +3101,65 @@ export class HostBroker {
       try { return JSON.stringify(access(passive)) === fingerprint; }
       catch { return false; }
     };
+    const resolve = async (signal: AbortSignal) => {
+      const live = access(signal);
+      const revBefore = this.shellAuthorityRevision(scope.threadId);
+      const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+        "orchestration.getThreadProjection", { threadId: scope.threadId }, () => { access(signal); },
+      );
+      const thread = asRecord(projection.thread);
+      if (this.shellAuthorityRevision(scope.threadId) !== revBefore ||
+          !thread || thread.deletedAt != null || thread.id !== scope.threadId || thread.projectId !== scope.projectId ||
+          (thread.worktreePath != null && thread.worktreePath !== live.workspaceRoot) ||
+          !live.allowedProviders.includes(String(thread.providerInstanceId))) throw deny();
+      signal.throwIfAborted();
+      const confirmed = access(signal);
+      if (JSON.stringify(confirmed) !== fingerprint || !sameStockBinding(scope, toScope(confirmed))) throw deny();
+      return scope;
+    };
     const tunnel = new RemoteStockSession({
       scope, current, revoke,
       getLease: () => current() ? lease : null,
-      resolve: async (signal) => {
-        const live = access(signal);
-        const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
-          "orchestration.getThreadProjection", { threadId: scope.threadId }, () => { access(signal); },
-        );
-        const thread = asRecord(projection.thread);
-        if (!thread || thread.id !== scope.threadId || thread.projectId !== scope.projectId ||
-            (thread.worktreePath != null && thread.worktreePath !== live.workspaceRoot) ||
-            !live.allowedProviders.includes(String(thread.providerInstanceId))) throw deny();
+      resolve,
+      // Schedule reads run the full binding check and return provider ids only. Remote writable
+      // owner/admin sessions also receive a narrow pause/delete-only schedule writer; settings
+      // authority, upsert, enable, and runNow remain strictly local-owner-only.
+      authorizeScheduleRead: async (signal) => {
+        await resolve(signal);
         signal.throwIfAborted();
         const confirmed = access(signal);
-        if (JSON.stringify(confirmed) !== fingerprint || !sameStockBinding(scope, toScope(confirmed))) throw deny();
-        return scope;
+        if (JSON.stringify(confirmed) !== fingerprint) throw deny();
+        return { allowedProviders: [...confirmed.allowedProviders] };
       },
+      ...(scope.canWrite && (scope.role === "owner" || scope.role === "admin") && scope.keyId
+        ? {
+            writeRemoteSchedule: (method, input, signal) => {
+              signal.throwIfAborted();
+              if (
+                !scope.canWrite ||
+                (scope.role !== "owner" && scope.role !== "admin") ||
+                !scope.keyId ||
+                !current() ||
+                (method !== "scheduledTasks.delete" &&
+                  !(method === "scheduledTasks.setEnabled" && input.enabled === false))
+              ) {
+                throw deny();
+              }
+              return this.dispatchStockSchedule(
+                { ...params, method, input },
+                signal,
+                "remote",
+                () => {
+                  signal.throwIfAborted();
+                  if (!current()) throw deny();
+                },
+              );
+            },
+          }
+        : {}),
+      ...(scope.canWrite && scope.role === "owner" && !scope.localOwner && scope.keyId
+        ? { fleetHostUpdate: () => this.getFleetHostUpdateDescriptor() }
+        : {}),
       watch: (revoked) => this.watchStockBinding(scope.threadId, scope.bindingId, scope.epoch, revoked),
       dispatchCommand: (command, signal) => {
         signal.throwIfAborted();
@@ -2953,6 +3220,7 @@ export class HostBroker {
       can_write: canWrite,
       allow_terminal: access === "local-owner" ? canWrite : (canWrite && this.policy.allow_remote_terminal === true),
       allow_accept_always: !local.channel_wake_only && !untrustedActive && this.policy.allow_accept_always === true,
+      local_owner: access === "local-owner" && !untrustedActive,
       runtime_ceiling: runtimeCeiling,
     };
   }
@@ -3001,16 +3269,61 @@ export class HostBroker {
     };
   }
 
+  private bumpShellAuthorityRevision(): void {
+    this.shellState.authorityRevision += 1;
+    this.shellState.threadRevisions.clear();
+  }
+
+  private bumpShellThreadRevision(threadId: string): void {
+    this.shellState.threadRevisions.set(threadId, (this.shellState.threadRevisions.get(threadId) ?? 0) + 1);
+  }
+
+  private shellAuthorityRevision(threadId: string): string {
+    return `${this.shellState.authorityRevision}:${this.shellState.threadRevisions.get(threadId) ?? 0}`;
+  }
+
+  // A stream item that was dropped unapplied. The marker carries no row, so it still counts as received.
+  private noteMissedShellItem(rawItem: Record<string, unknown>): void {
+    if (rawItem.kind === "synchronized") {
+      this.shellState.caughtUp = true;
+      return;
+    }
+    this.shellState.missedItems = true;
+    this.shellState.rowsSinceMiss.clear();
+    this.bumpShellAuthorityRevision();
+  }
+
+  // The row the live shell stream holds for one active thread. Null whenever that stream cannot vouch for
+  // the row: not subscribed, still replaying after a subscribe, an item was dropped and this row has not
+  // been replaced whole since, a sparse patch invalidated the cached row, no single match, or the row is
+  // archived or deleted.
+  private liveShellThread(threadId: string): Record<string, unknown> | null {
+    const threads = this.shellState.lastShellSnapshot?.threads;
+    if (!this.shellState.subscribed || !this.shellState.caughtUp || !Array.isArray(threads) ||
+        this.shellState.staleThreads.has(threadId) ||
+        (this.shellState.missedItems && !this.shellState.rowsSinceMiss.has(threadId))) return null;
+    const rows = threads.map(asRecord).filter(row => row?.id === threadId);
+    const row = rows[0];
+    return rows.length === 1 && row && !row.archivedAt && !row.deletedAt ? row : null;
+  }
+
   async authorizeStockSettings(params: Record<string, unknown>, signal: AbortSignal) {
     const write = params.write === true;
     const admitted = this.stockBindingAccess(params, signal, write, "local-owner");
-    const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
-      "orchestration.getThreadProjection", { threadId: admitted.binding.engine_thread_id },
-    );
+    const threadId = admitted.binding.engine_thread_id;
+    const revBefore = this.shellAuthorityRevision(threadId);
+    // A long thread makes the projection slow. The live shell row carries the same four fields, so the
+    // engine is asked only when that row is absent. The checks below are the same for either source.
+    const liveRow = this.liveShellThread(threadId);
+    const thread = liveRow ??
+      asRecord((await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+        "orchestration.getThreadProjection", { threadId },
+      )).thread);
     const confirmed = this.stockBindingAccess(params, signal, write, "local-owner");
-    const thread = asRecord(projection.thread);
     if (JSON.stringify(admitted) !== JSON.stringify(confirmed) ||
-        thread?.id !== admitted.binding.engine_thread_id || thread.projectId !== admitted.binding.engine_project_id ||
+        (!liveRow && this.shellAuthorityRevision(threadId) !== revBefore) ||
+        !thread || thread.archivedAt || thread.deletedAt ||
+        thread.id !== threadId || thread.projectId !== admitted.binding.engine_project_id ||
         (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot)) {
       throw new HostBrokerError("stock_binding_unavailable", "Stock settings authority changed.", 403);
     }
@@ -3023,55 +3336,898 @@ export class HostBroker {
     return { workspaceRoot: confirmed.workspaceRoot, allowedProviders: confirmed.allowedProviders, projectSettingsAllowed: !shared };
   }
 
-  dispatchStockSchedule(params: Record<string, unknown>, signal: AbortSignal) {
+  private persistStockEnabledSchedules(): void {
+    const payload = {
+      version: 1 as const,
+      tasks: [...this.stockEnabledSchedules.values()],
+    };
+    writePrivateBrokerJsonSync(join(this.stateDir, STOCK_ENABLED_SCHEDULES_FILE), payload);
+  }
+
+  private buildStockEnabledScheduleRecord(
+    admitted: ReturnType<HostBroker["stockBindingAccess"]>,
+    keyId: string,
+    taskId: string,
+    provider: string,
+    runtimeMode: RuntimeMode,
+    pendingDisable = false,
+  ): StockEnabledScheduleRecord {
+    return {
+      task_id: taskId,
+      owner_user_id: admitted.binding.owner_user_id ?? this.ownerUserId,
+      workspace_id: admitted.binding.workspace_id,
+      binding_id: admitted.binding.binding_id,
+      binding_epoch: admitted.binding.binding_epoch,
+      principal_id: admitted.binding.principal_id,
+      key_id: keyId,
+      engine_env_id: admitted.binding.engine_env_id,
+      engine_project_id: admitted.binding.engine_project_id,
+      engine_thread_id: admitted.binding.engine_thread_id,
+      workspace_root: admitted.workspaceRoot,
+      provider,
+      runtime_mode: runtimeMode,
+      device_generation: admitted.binding.device_generation,
+      enabled_at: new Date(this.nowMs()).toISOString(),
+      ...(pendingDisable ? { pending_disable: true } : {}),
+    };
+  }
+
+  private buildVerifiedStockScheduleUpsert(
+    source: Record<string, unknown>,
+    binding: NonNullable<ReturnType<HostBroker["resolveStockBinding"]>>,
+    allowedProviders: readonly string[],
+    enabled: boolean,
+    options?: { readonly id?: string; readonly requireExisting?: boolean; readonly commandId?: string },
+  ): { readonly upsert: Record<string, unknown>; readonly provider: string; readonly runtimeMode: RuntimeMode } {
+    const deny = () => new HostBrokerError("stock_schedule_unavailable", "Stock schedule operation is unavailable.", 403);
+    if (!stockScheduleTarget(source, binding.engine_project_id, binding.engine_thread_id, allowedProviders)) throw deny();
+    if (source.blockedByPolicy !== undefined && source.blockedByPolicy !== null) throw deny();
+    const title = typeof source.title === "string" ? source.title.trim() : "";
+    const prompt = typeof source.prompt === "string" ? source.prompt.trim() : "";
+    if (!title || title.length > 200 || /[\x00-\x1f\x7f]/.test(title) ||
+        !prompt || prompt.length > 64_000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(prompt)) {
+      throw deny();
+    }
+    const modelSelection = sanitizeStockModelSelection(source.modelSelection, allowedProviders);
+    if (!modelSelection) throw deny();
+    const runtimeMode = source.runtimeMode;
+    if (!isRuntimeMode(runtimeMode) || minRuntimeMode(runtimeMode, binding.runtime_ceiling) !== runtimeMode) throw deny();
+    const interactionMode = source.interactionMode === "plan"
+      ? "plan"
+      : source.interactionMode === "default"
+        ? "default"
+        : null;
+    if (!interactionMode) throw deny();
+    let schedule: Record<string, unknown>;
+    try {
+      schedule = this.validateScheduleDefinition(source.schedule);
+    } catch {
+      throw deny();
+    }
+    const threadMode =
+      source.threadMode === "fresh_session"
+        ? "fresh_session"
+        : source.threadMode === "continue"
+          ? "continue"
+          : source.freshSession === true
+            ? "fresh_session"
+            : "continue";
+    const upsert: Record<string, unknown> = {
+      title,
+      prompt,
+      enabled,
+      projectId: binding.engine_project_id,
+      threadId: binding.engine_thread_id,
+      threadMode,
+      workspaceStrategy: { type: "root" },
+      modelSelection,
+      schedule,
+      interactionMode,
+      runtimeMode,
+      ...(typeof options?.id === "string" ? { id: options.id, requireExisting: options.requireExisting ?? true } : {}),
+      ...(typeof options?.commandId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(options.commandId)
+        ? { commandId: options.commandId }
+        : {}),
+    };
+    return { upsert, provider: modelSelection.instanceId, runtimeMode };
+  }
+
+  private isExactPausedScheduleAck(
+    result: unknown,
+    expectedTaskId: string,
+  ): { readonly confirmed: true; readonly task: Record<string, unknown> } | { readonly confirmed: false } {
+    const task = asRecord(asRecord(result)?.task);
+    if (!task || typeof task.id !== "string" || task.id.trim() !== expectedTaskId || task.enabled !== false) {
+      return { confirmed: false };
+    }
+    return { confirmed: true, task };
+  }
+
+  private isScheduleNotFoundError(err: unknown): boolean {
+    if (err instanceof EngineAdapterError || err instanceof HostBrokerError) {
+      if (err.httpStatus === 404) return true;
+      const code = err.code.toLowerCase();
+      if (code === "not_found" || code === "schedule_not_found" || code === "scheduled_task_not_found") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isDeterministicScheduleFailure(err: unknown): boolean {
+    return (
+      (err instanceof HostBrokerError || err instanceof EngineAdapterError) &&
+      err.httpStatus >= 400 &&
+      err.httpStatus < 500 &&
+      err.httpStatus !== 408 &&
+      err.httpStatus !== 429
+    );
+  }
+
+  private isStockEnabledScheduleAuthorized(
+    rec: Pick<
+      StockEnabledScheduleRecord,
+      | "owner_user_id"
+      | "workspace_id"
+      | "binding_id"
+      | "binding_epoch"
+      | "principal_id"
+      | "key_id"
+      | "engine_env_id"
+      | "engine_project_id"
+      | "engine_thread_id"
+      | "workspace_root"
+      | "provider"
+      | "runtime_mode"
+      | "device_generation"
+    > & { readonly pending_disable?: boolean },
+    liveTask?: Record<string, unknown>,
+  ): boolean {
+    if (this.stockEnabledSchedulesUnreadable || rec.pending_disable === true) return false;
+    if (!this.ownerUserId || this.ownerUserId !== rec.owner_user_id) return false;
+    if (this.identity.deviceGeneration !== rec.device_generation) return false;
+    const key = this.admittedControlKey(rec.key_id);
+    if (!key || key.revoked_at) return false;
+    let liveBinding: ReturnType<HostBroker["resolveStockBinding"]>;
+    try {
+      liveBinding = this.resolveStockBinding(rec.engine_thread_id, "local-owner");
+    } catch {
+      return false;
+    }
+    if (
+      !liveBinding ||
+      !liveBinding.local_owner ||
+      !liveBinding.can_write ||
+      liveBinding.binding_id !== rec.binding_id ||
+      liveBinding.binding_epoch !== rec.binding_epoch ||
+      liveBinding.workspace_id !== rec.workspace_id ||
+      liveBinding.owner_user_id !== rec.owner_user_id ||
+      liveBinding.engine_env_id !== rec.engine_env_id ||
+      liveBinding.engine_project_id !== rec.engine_project_id ||
+      liveBinding.engine_thread_id !== rec.engine_thread_id ||
+      liveBinding.workspace_root !== rec.workspace_root ||
+      minRuntimeMode(rec.runtime_mode, liveBinding.runtime_ceiling) !== rec.runtime_mode
+    ) {
+      return false;
+    }
+    let placement: { readonly workspaceRoot: string; readonly allowedProviders: readonly string[] };
+    try {
+      placement = authorizeDesktopProviderProject(
+        this.stateDir,
+        {
+          ownerUserId: this.ownerUserId,
+          deviceId: this.identity.deviceId,
+          deviceGeneration: this.identity.deviceGeneration,
+          keyId: rec.key_id,
+        },
+        rec.engine_project_id,
+        rec.workspace_root,
+        rec.principal_id,
+        this.desktopProviderKeyAdmission,
+      );
+    } catch {
+      return false;
+    }
+    if (placement.workspaceRoot !== rec.workspace_root || !placement.allowedProviders.includes(rec.provider)) {
+      return false;
+    }
+    if (liveTask) {
+      if (!stockScheduleTarget(liveTask, rec.engine_project_id, rec.engine_thread_id, placement.allowedProviders)) {
+        return false;
+      }
+      if (liveTask.blockedByPolicy !== undefined && liveTask.blockedByPolicy !== null) return false;
+      if (!isRuntimeMode(liveTask.runtimeMode) ||
+          liveTask.runtimeMode !== rec.runtime_mode ||
+          minRuntimeMode(liveTask.runtimeMode, liveBinding.runtime_ceiling) !== liveTask.runtimeMode) {
+        return false;
+      }
+      const liveModel = sanitizeStockModelSelection(liveTask.modelSelection, placement.allowedProviders);
+      if (!liveModel || liveModel.instanceId !== rec.provider) return false;
+      try {
+        this.validateScheduleDefinition(liveTask.schedule);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private hasPendingStockScheduleDisables(): boolean {
+    for (const rec of this.stockEnabledSchedules.values()) {
+      if (rec.pending_disable === true) return true;
+    }
+    return false;
+  }
+
+  private clearStockScheduleRetryTimer(): void {
+    if (this.stockScheduleRetryTimer !== null) {
+      clearTimeout(this.stockScheduleRetryTimer);
+      this.stockScheduleRetryTimer = null;
+    }
+  }
+
+  private scheduleStockScheduleRetry(): void {
+    if (this.closed) return;
+    if (!this.stockScheduleQuarantineActive && !this.hasPendingStockScheduleDisables()) {
+      this.clearStockScheduleRetryTimer();
+      this.stockScheduleRetryAttempts = 0;
+      return;
+    }
+    if (this.stockScheduleRetryTimer !== null) return;
+    const attempt = this.stockScheduleRetryAttempts;
+    this.stockScheduleRetryAttempts = Math.min(attempt + 1, 16);
+    const delayMs = Math.min(
+      this.stockScheduleRetryMaxMs,
+      this.stockScheduleRetryBaseMs * Math.pow(2, Math.min(attempt, 10)),
+    );
+    const timer = setTimeout(() => {
+      if (this.stockScheduleRetryTimer !== timer) return;
+      this.stockScheduleRetryTimer = null;
+      if (this.closed) return;
+      this.scheduleStockScheduleReconciliation();
+    }, delayMs);
+    timer.unref?.();
+    this.stockScheduleRetryTimer = timer;
+  }
+
+  private async rollbackUnexpectedEnabledStockSchedule(
+    taskId: string,
+    record: StockEnabledScheduleRecord,
+  ): Promise<void> {
+    const tombstone: StockEnabledScheduleRecord = { ...record, task_id: taskId, pending_disable: true };
+    this.stockEnabledSchedules.set(taskId, tombstone);
+    try {
+      this.persistStockEnabledSchedules();
+    } catch {
+      // Best-effort durable tombstone before compensating disable.
+    }
+    try {
+      const disabled = await this.engineAdapter.toggleSchedule({ id: taskId, enabled: false });
+      const ack = this.isExactPausedScheduleAck(disabled, taskId);
+      if (ack.confirmed) {
+        this.schedulesState.lastRawTasksById?.set(taskId, ack.task);
+        this.stockEnabledSchedules.delete(taskId);
+        this.persistStockEnabledSchedules();
+      } else {
+        this.scheduleStockScheduleRetry();
+      }
+    } catch (err) {
+      if (this.isScheduleNotFoundError(err)) {
+        this.stockEnabledSchedules.delete(taskId);
+        this.schedulesState.lastRawTasksById?.delete(taskId);
+        try {
+          this.persistStockEnabledSchedules();
+        } catch {
+          // ignore
+        }
+      } else {
+        this.scheduleStockScheduleRetry();
+      }
+    }
+  }
+
+  private async quarantineCorruptJournalSchedulesLocked(): Promise<boolean> {
+    if (this.closed) return false;
+    if (this.schedulesState.subscribed && !this.schedulesState.subscribing && !this.schedulesState.lastRawTasksById) {
+      await this.teardownSchedulesSubscription();
+    }
+    let liveSubscribed = this.schedulesState.subscribed;
+    let snapshot = this.schedulesState.lastRawTasksById;
+    if (!liveSubscribed || !snapshot) {
+      try {
+        snapshot = await this.ensureLiveSchedulesSnapshotForPolicy();
+        liveSubscribed = this.schedulesState.subscribed;
+      } catch {
+        liveSubscribed = false;
+        if (!snapshot) return false;
+      }
+    }
+    const snapshotRevision = this.stockScheduleStreamRevision;
+    const snapshotRef = snapshot;
+    let allConfirmed =
+      liveSubscribed &&
+      this.schedulesState.subscribed &&
+      this.schedulesState.lastRawTasksById === snapshotRef;
+    for (const liveTask of [...snapshotRef.values()]) {
+      if (this.closed) return false;
+      if (liveTask.enabled !== true) continue;
+      const taskId = typeof liveTask.id === "string" ? liveTask.id.trim() : "";
+      if (!taskId) {
+        allConfirmed = false;
+        continue;
+      }
+      try {
+        const disabled = await this.engineAdapter.toggleSchedule({ id: taskId, enabled: false });
+        const ack = this.isExactPausedScheduleAck(disabled, taskId);
+        if (ack.confirmed) {
+          if (this.schedulesState.lastRawTasksById === snapshotRef) {
+            snapshotRef.set(taskId, ack.task);
+          }
+        } else {
+          allConfirmed = false;
+        }
+      } catch (err) {
+        if (this.isScheduleNotFoundError(err)) {
+          if (this.schedulesState.lastRawTasksById === snapshotRef) {
+            snapshotRef.delete(taskId);
+          }
+        } else {
+          allConfirmed = false;
+        }
+      }
+    }
+    // Re-verify live subscription, live inventory identity, and zero intervening stream drops/snapshots
+    // AFTER all awaited pauses finish so an in-flight onEnd/onError retry is never cancelled.
+    const streamUnchangedAndLive =
+      !this.closed &&
+      this.schedulesState.subscribed &&
+      this.schedulesState.lastRawTasksById === snapshotRef &&
+      this.stockScheduleStreamRevision === snapshotRevision &&
+      ![...snapshotRef.values()].some((task) => task.enabled === true);
+    return allConfirmed && streamUnchangedAndLive;
+  }
+
+  private async reconcileStockEnabledSchedulesLocked(): Promise<void> {
+    await this.accountControlKeysReady;
+    if (this.closed) return;
+    if (this.stockEnabledSchedules.size === 0 && !this.stockScheduleQuarantineActive) {
+      this.clearStockScheduleRetryTimer();
+      this.stockScheduleRetryAttempts = 0;
+      return;
+    }
+
+    let needsRetry = false;
+    let quarantineStreamRevision = this.stockScheduleStreamRevision;
+    if (this.stockScheduleQuarantineActive) {
+      const quarantined = await this.quarantineCorruptJournalSchedulesLocked();
+      quarantineStreamRevision = this.stockScheduleStreamRevision;
+      if (!quarantined) needsRetry = true;
+    }
+
+    let changed = false;
+    const snapshot = this.schedulesState.lastRawTasksById;
+    for (const [taskId, rec] of [...this.stockEnabledSchedules.entries()]) {
+      if (this.closed) return;
+      const liveTask = snapshot ? snapshot.get(taskId) : undefined;
+      const activeLiveTask = liveTask && liveTask.enabled === true ? liveTask : undefined;
+      // Never drop a tracked schedule on a passive snapshot alone: a stale pre-enable snapshot
+      // could otherwise hide an enabled task from future revocation. Only an exact Engine disable
+      // acknowledgement or verified not-found clears the tracked record.
+      if (rec.pending_disable === true || !this.isStockEnabledScheduleAuthorized(rec, activeLiveTask)) {
+        if (!rec.pending_disable) {
+          rec.pending_disable = true;
+          try {
+            this.persistStockEnabledSchedules();
+          } catch {
+            // Continue pausing on Engine even if disk write fails.
+          }
+        }
+        try {
+          const disabled = await this.engineAdapter.toggleSchedule({ id: taskId, enabled: false });
+          const ack = this.isExactPausedScheduleAck(disabled, taskId);
+          if (ack.confirmed) {
+            this.schedulesState.lastRawTasksById?.set(taskId, ack.task);
+            this.stockEnabledSchedules.delete(taskId);
+            changed = true;
+          } else {
+            needsRetry = true;
+          }
+        } catch (err) {
+          if (this.isScheduleNotFoundError(err)) {
+            this.stockEnabledSchedules.delete(taskId);
+            this.schedulesState.lastRawTasksById?.delete(taskId);
+            changed = true;
+          } else {
+            needsRetry = true;
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      try {
+        this.persistStockEnabledSchedules();
+      } catch {
+        // ignore persistence error after reconciliation state change
+      }
+    }
+
+    const quarantineStreamLiveAndClean =
+      !this.stockScheduleQuarantineActive ||
+      (this.schedulesState.subscribed &&
+        this.schedulesState.lastRawTasksById !== null &&
+        this.stockScheduleStreamRevision === quarantineStreamRevision &&
+        ![...this.schedulesState.lastRawTasksById.values()].some((task) => task.enabled === true));
+
+    if (needsRetry || !quarantineStreamLiveAndClean) {
+      this.scheduleStockScheduleRetry();
+    } else if (!this.hasPendingStockScheduleDisables()) {
+      this.clearStockScheduleRetryTimer();
+      this.stockScheduleRetryAttempts = 0;
+    }
+  }
+
+  reconcileStockEnabledSchedules(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (this.stockEnabledSchedules.size === 0 && !this.stockScheduleQuarantineActive) {
+      return Promise.resolve();
+    }
+    return this.runSerializedScheduleOp(() => this.reconcileStockEnabledSchedulesLocked());
+  }
+
+  private scheduleStockScheduleReconciliation(): void {
+    if (this.closed) return;
+    if (this.stockEnabledSchedules.size === 0 && !this.stockScheduleQuarantineActive) return;
+    if (this.stockScheduleReconcileScheduled) return;
+    this.stockScheduleReconcileScheduled = true;
+    void this.runSerializedScheduleOp(async () => {
+      this.stockScheduleReconcileScheduled = false;
+      await this.reconcileStockEnabledSchedulesLocked();
+    }).catch(() => {
+      this.stockScheduleReconcileScheduled = false;
+    });
+  }
+
+  /** Wait for any queued stock-schedule reconciliations or mutations to settle. */
+  drainStockScheduleReconciliation(): Promise<void> {
+    return this.scheduleMutationChain.then(() => undefined, () => undefined);
+  }
+
+  private async pauseStockSchedulesForUntrustedTurn(bindingId: string, threadId: string): Promise<void> {
+    if (this.stockEnabledSchedulesUnreadable || this.stockScheduleQuarantineActive) {
+      await this.runSerializedScheduleOp(async () => {
+        const quarantined = await this.quarantineCorruptJournalSchedulesLocked();
+        if (!quarantined) this.scheduleStockScheduleRetry();
+      });
+      throw new HostBrokerError(
+        "stock_schedule_pause_failed",
+        "Cannot start an untrusted turn while stock schedule tracking is unreadable.",
+        503,
+      );
+    }
+    const hasMatchingTask = [...this.stockEnabledSchedules.values()].some(
+      (rec) => rec.binding_id === bindingId || rec.engine_thread_id === threadId,
+    );
+    if (!hasMatchingTask) return;
+
+    await this.runSerializedScheduleOp(async () => {
+      for (const [taskId, rec] of [...this.stockEnabledSchedules.entries()]) {
+        if (rec.binding_id !== bindingId && rec.engine_thread_id !== threadId) continue;
+        rec.pending_disable = true;
+        this.persistStockEnabledSchedules();
+        try {
+          const disabled = await this.engineAdapter.toggleSchedule({ id: taskId, enabled: false });
+          const ack = this.isExactPausedScheduleAck(disabled, taskId);
+          if (!ack.confirmed) {
+            this.scheduleStockScheduleRetry();
+            throw new HostBrokerError(
+              "stock_schedule_pause_failed",
+              "Engine did not return an exact pause acknowledgement for the active scheduled task.",
+              502,
+            );
+          }
+          this.schedulesState.lastRawTasksById?.set(taskId, ack.task);
+          this.stockEnabledSchedules.delete(taskId);
+          this.persistStockEnabledSchedules();
+        } catch (err) {
+          if (this.isScheduleNotFoundError(err)) {
+            this.stockEnabledSchedules.delete(taskId);
+            this.schedulesState.lastRawTasksById?.delete(taskId);
+            this.persistStockEnabledSchedules();
+            continue;
+          }
+          this.scheduleStockScheduleRetry();
+          throw err instanceof HostBrokerError
+            ? err
+            : new HostBrokerError(
+                "stock_schedule_pause_failed",
+                "Could not pause active scheduled task before starting an untrusted turn.",
+                502,
+              );
+        }
+      }
+    });
+  }
+
+  dispatchStockSchedule(
+    params: Record<string, unknown>,
+    signal: AbortSignal,
+    access: "remote" | "local-owner" = "remote",
+    verifyScope?: () => void,
+  ) {
     return this.runSerializedBindingOp(() => this.runSerializedScheduleOp(async () => {
       const method = String(params.method);
-      const input = stockScheduleWrite(method, params.input);
       const deny = () => new HostBrokerError("stock_schedule_unavailable", "Stock schedule operation is unavailable.", 403);
-      if (!input) throw deny();
-      const admitted = this.stockBindingAccess(params, signal, true);
+      verifyScope?.();
+      const admitted = this.stockBindingAccess(params, signal, true, access);
       const { binding, allowedProviders } = admitted;
-      const stockTarget = (raw: unknown) => stockScheduleTarget(raw, binding.engine_project_id, binding.engine_thread_id, allowedProviders);
-      await this.authorizeStockSettings({ ...params, write: true }, signal);
-      if (typeof input.id === "string") {
-        const stored = (await this.ensureLiveSchedulesSnapshotForPolicy()).get(input.id);
-        if (!stockTarget(stored)) throw deny();
+      const localOwner = access === "local-owner" && binding.local_owner === true;
+      const input = stockScheduleWrite(method, params.input, { localOwner });
+      if (!input) throw deny();
+      if (
+        access !== "local-owner" &&
+        method !== "scheduledTasks.delete" &&
+        !(method === "scheduledTasks.setEnabled" && input.enabled === false)
+      ) {
+        throw deny();
       }
-      let upsert: Record<string, unknown> | undefined;
-      if (method === "scheduledTasks.upsert") {
-        if (!stockTarget(input)) throw deny();
-        const model = asRecord(input.modelSelection);
-        if (!model || typeof model.model !== "string" || !model.model.trim() || model.model.length > 200) throw deny();
-        const runtimeMode = input.runtimeMode;
-        if (!isRuntimeMode(runtimeMode) || minRuntimeMode(runtimeMode, binding.runtime_ceiling) !== runtimeMode) throw deny();
-        // The engine cannot reauthorize a binding when an unattended task runs.
-        // Only persist a draft here; pause and delete are available for existing tasks.
-        upsert = {
-          title: input.title, prompt: input.prompt, enabled: false,
-          projectId: binding.engine_project_id, threadId: binding.engine_thread_id, threadMode: "continue",
-          workspaceStrategy: { type: "root" }, modelSelection: { instanceId: model.instanceId, model: model.model },
-          schedule: this.validateScheduleDefinition(input.schedule), interactionMode: input.interactionMode, runtimeMode,
-          ...(typeof input.id === "string" ? { id: input.id, requireExisting: true } : {}),
-          ...(typeof input.commandId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(input.commandId)
-            ? { commandId: input.commandId } : {}),
-        };
-      }
+      const keyId = String(params.key_id);
+      const stockTarget = (raw: unknown) =>
+        stockScheduleTarget(raw, binding.engine_project_id, binding.engine_thread_id, allowedProviders);
       const confirm = () => {
-        if (JSON.stringify(this.stockBindingAccess(params, signal, true)) !== JSON.stringify(admitted)) throw deny();
+        verifyScope?.();
+        if (JSON.stringify(this.stockBindingAccess(params, signal, true, access)) !== JSON.stringify(admitted)) {
+          throw deny();
+        }
       };
-      confirm();
-      const raw = upsert ? await this.engineAdapter.upsertSchedule(upsert)
-        : method === "scheduledTasks.delete" ? await this.engineAdapter.deleteSchedule(input)
-        : await this.engineAdapter.toggleSchedule(input);
-      confirm();
+
+      const projectionShellRev = this.shellAuthorityRevision(binding.engine_thread_id);
+      if (access === "local-owner") {
+        await this.authorizeStockSettings({ ...params, write: true }, signal);
+        confirm();
+        if (this.shellAuthorityRevision(binding.engine_thread_id) !== projectionShellRev) {
+          throw deny();
+        }
+      } else {
+        const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection",
+          { threadId: binding.engine_thread_id },
+          confirm,
+        );
+        confirm();
+        const thread = asRecord(projection.thread);
+        if (
+          this.shellAuthorityRevision(binding.engine_thread_id) !== projectionShellRev ||
+          !thread ||
+          thread.deletedAt != null ||
+          thread.id !== binding.engine_thread_id ||
+          thread.projectId !== binding.engine_project_id ||
+          (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot) ||
+          !allowedProviders.includes(String(thread.providerInstanceId))
+        ) {
+          throw deny();
+        }
+      }
+
+      let stored: Record<string, unknown> | undefined;
+      let scheduleStreamRev: number | undefined;
+      if (typeof input.id === "string") {
+        const snapshot = await this.ensureLiveSchedulesSnapshotForPolicy();
+        scheduleStreamRev = this.stockScheduleStreamRevision;
+        confirm();
+        if (this.shellAuthorityRevision(binding.engine_thread_id) !== projectionShellRev) {
+          throw deny();
+        }
+        const liveStored = snapshot.get(input.id);
+        const checked = stockTarget(liveStored);
+        if (!checked) throw deny();
+        stored = checked;
+      }
+
+      const confirmScheduleMutationSend = (taskId: string) => {
+        confirm();
+        if (this.shellAuthorityRevision(binding.engine_thread_id) !== projectionShellRev) {
+          throw deny();
+        }
+        if (scheduleStreamRev !== undefined && this.stockScheduleStreamRevision !== scheduleStreamRev) {
+          throw deny();
+        }
+        const liveMap = this.schedulesState.lastRawTasksById;
+        if (!this.schedulesState.subscribed || !liveMap || !stockTarget(liveMap.get(taskId))) {
+          throw deny();
+        }
+      };
+
       if (method === "scheduledTasks.delete") {
-        if (raw.id !== input.id) throw deny();
-        this.schedulesState.lastRawTasksById?.delete(String(raw.id));
+        const taskId = String(input.id);
+        confirmScheduleMutationSend(taskId);
+        let raw: Record<string, unknown>;
+        try {
+          raw = await this.engineAdapter.deleteSchedule({ id: taskId }, () => confirmScheduleMutationSend(taskId));
+        } catch (err) {
+          if (this.isScheduleNotFoundError(err)) {
+            this.schedulesState.lastRawTasksById?.delete(taskId);
+            if (!this.stockEnabledSchedulesUnreadable && this.stockEnabledSchedules.delete(taskId)) {
+              this.persistStockEnabledSchedules();
+            }
+          }
+          throw err;
+        }
+        if (raw.id !== taskId) throw deny();
+        this.schedulesState.lastRawTasksById?.delete(taskId);
+        if (!this.stockEnabledSchedulesUnreadable && this.stockEnabledSchedules.delete(taskId)) {
+          this.persistStockEnabledSchedules();
+        }
+        confirm();
         return { id: raw.id };
       }
-      const task = stockTarget(raw.task);
-      if (!task || typeof task.id !== "string" || task.enabled !== false) throw deny();
-      this.schedulesState.lastRawTasksById?.set(task.id, task);
+
+      if (method === "scheduledTasks.setEnabled" && input.enabled === false) {
+        const taskId = String(input.id);
+        confirmScheduleMutationSend(taskId);
+        let raw: Record<string, unknown>;
+        try {
+          raw = await this.engineAdapter.toggleSchedule(
+            { id: taskId, enabled: false },
+            () => confirmScheduleMutationSend(taskId),
+          );
+        } catch (err) {
+          if (this.isScheduleNotFoundError(err)) {
+            this.schedulesState.lastRawTasksById?.delete(taskId);
+            if (!this.stockEnabledSchedulesUnreadable && this.stockEnabledSchedules.delete(taskId)) {
+              this.persistStockEnabledSchedules();
+            }
+          }
+          throw err;
+        }
+        const ack = this.isExactPausedScheduleAck(raw, taskId);
+        const task = ack.confirmed ? stockTarget(ack.task) : null;
+        if (!task) throw deny();
+        this.schedulesState.lastRawTasksById?.set(taskId, task);
+        if (!this.stockEnabledSchedulesUnreadable && this.stockEnabledSchedules.delete(taskId)) {
+          this.persistStockEnabledSchedules();
+        }
+        confirm();
+        return this.sanitizeScheduledTasksPayload({ task });
+      }
+
+      if (method === "scheduledTasks.runNow") {
+        if (!localOwner || !stored || this.stockEnabledSchedulesUnreadable || this.stockScheduleQuarantineActive) {
+          throw deny();
+        }
+        const taskId = String(input.id);
+        const preserveEnabled = stored.enabled === true;
+        if (preserveEnabled && !this.stockEnabledSchedules.has(taskId) &&
+            this.stockEnabledSchedules.size >= MAX_STOCK_ENABLED_SCHEDULES) {
+          throw deny();
+        }
+        const verified = this.buildVerifiedStockScheduleUpsert(stored, binding, allowedProviders, preserveEnabled, {
+          id: taskId,
+          requireExisting: true,
+        });
+        const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection",
+          { threadId: binding.engine_thread_id },
+          confirm,
+        );
+        confirm();
+        const thread = asRecord(projection.thread);
+        if (
+          !thread ||
+          thread.id !== binding.engine_thread_id ||
+          thread.projectId !== binding.engine_project_id ||
+          (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot) ||
+          !allowedProviders.includes(String(thread.providerInstanceId))
+        ) {
+          throw deny();
+        }
+        if (
+          !isRuntimeMode(thread.runtimeMode) ||
+          minRuntimeMode(thread.runtimeMode, binding.runtime_ceiling) !== thread.runtimeMode
+        ) {
+          if (thread.activeRunId) {
+            throw new HostBrokerError("stock_schedule_unavailable", "Stop the active run before continuing.", 403);
+          }
+          await this.engineAdapter.dispatchCommand({
+            type: "thread.runtime-mode.set",
+            commandId: randomUUID(),
+            threadId: binding.engine_thread_id,
+            runtimeMode: binding.runtime_ceiling,
+            createdAt: new Date(this.nowMs()).toISOString(),
+          }, confirm);
+          confirm();
+        }
+        const seatState = this.runtimeStates.get(binding.binding_id);
+        const deviceState = this.deviceThreadStates.get(binding.engine_thread_id);
+        if (seatState && RUNTIME_MODE_RANK[verified.runtimeMode] > RUNTIME_MODE_RANK[seatState.activeSessionHighWaterMode]) {
+          seatState.activeSessionHighWaterMode = verified.runtimeMode;
+        }
+        if (deviceState && RUNTIME_MODE_RANK[verified.runtimeMode] > RUNTIME_MODE_RANK[deviceState.activeSessionHighWaterMode]) {
+          deviceState.activeSessionHighWaterMode = verified.runtimeMode;
+        }
+
+        const authRecord = this.buildStockEnabledScheduleRecord(
+          admitted, keyId, taskId, verified.provider, verified.runtimeMode,
+        );
+        confirm();
+        const pinnedRaw = await this.engineAdapter.upsertSchedule(verified.upsert, confirm);
+        const pinnedTask = stockTarget(pinnedRaw?.task);
+        let pinnedStillAuthorized = true;
+        try {
+          confirm();
+        } catch {
+          pinnedStillAuthorized = false;
+        }
+        if (
+          !pinnedStillAuthorized ||
+          !pinnedTask ||
+          pinnedTask.id !== taskId ||
+          pinnedTask.enabled !== preserveEnabled ||
+          pinnedTask.runtimeMode !== verified.runtimeMode ||
+          (pinnedTask.blockedByPolicy !== undefined && pinnedTask.blockedByPolicy !== null)
+        ) {
+          if (!this.isExactPausedScheduleAck(pinnedRaw, taskId).confirmed) {
+            await this.rollbackUnexpectedEnabledStockSchedule(taskId, authRecord);
+          }
+          throw deny();
+        }
+        this.schedulesState.lastRawTasksById?.set(taskId, pinnedTask);
+
+        confirm();
+        const raw = await this.engineAdapter.runScheduleNow({ id: taskId }, confirm);
+        let stillAuthorized = true;
+        try {
+          confirm();
+        } catch {
+          stillAuthorized = false;
+        }
+        const rawTask = asRecord(raw?.task);
+        const task = stockTarget(rawTask);
+        if (!stillAuthorized || !task || task.id !== taskId || (!preserveEnabled && task.enabled === true)) {
+          if (!this.isExactPausedScheduleAck(raw, taskId).confirmed) {
+            await this.rollbackUnexpectedEnabledStockSchedule(taskId, authRecord);
+          }
+          throw deny();
+        }
+        if (task.enabled === true) {
+          this.stockEnabledSchedules.set(taskId, authRecord);
+          this.persistStockEnabledSchedules();
+          this.ensureSchedulesSubscribedAsync();
+        } else if (this.stockEnabledSchedules.delete(taskId)) {
+          this.persistStockEnabledSchedules();
+        }
+        this.schedulesState.lastRawTasksById?.set(taskId, task);
+        return this.sanitizeScheduledTasksPayload({ task });
+      }
+
+      // `scheduledTasks.upsert` (draft or local-owner enabled) or `scheduledTasks.setEnabled({ id, enabled: true })`.
+      const willEnable = input.enabled === true;
+      if (willEnable && (!localOwner || this.stockEnabledSchedulesUnreadable || this.stockScheduleQuarantineActive)) {
+        throw deny();
+      }
+      let targetId = typeof input.id === "string" ? input.id : undefined;
+      if (willEnable && (!targetId || !this.stockEnabledSchedules.has(targetId)) &&
+          this.stockEnabledSchedules.size >= MAX_STOCK_ENABLED_SCHEDULES) {
+        throw deny();
+      }
+      const source = method === "scheduledTasks.setEnabled" ? stored : input;
+      if (!source) throw deny();
+
+      // Crash-safe two-phase creation for brand-new enabled tasks:
+      // 1. Create the task disabled (`enabled: false`) in Engine so a crash before journaling
+      //    never leaves an untracked runnable schedule.
+      // 2. Durably persist the exact returned task ID in `stock_enabled_schedules.json` BEFORE
+      //    sending the atomic `requireExisting: true, enabled: true` enable write.
+      if (willEnable && !targetId) {
+        const draftVerified = this.buildVerifiedStockScheduleUpsert(source, binding, allowedProviders, false);
+        confirm();
+        const draftRaw = await this.engineAdapter.upsertSchedule(draftVerified.upsert, confirm);
+        const draftRawTask = asRecord(draftRaw?.task);
+        const createdId =
+          typeof draftRawTask?.id === "string" && draftRawTask.id.trim().length > 0 ? draftRawTask.id.trim() : null;
+        const draftTask = stockTarget(draftRawTask);
+        let draftStillAuthorized = true;
+        try {
+          confirm();
+        } catch {
+          draftStillAuthorized = false;
+        }
+        if (!draftStillAuthorized || !draftTask || !createdId || draftTask.enabled !== false) {
+          if (createdId && !this.isExactPausedScheduleAck(draftRaw, createdId).confirmed) {
+            const rollbackRec = this.buildStockEnabledScheduleRecord(
+              admitted, keyId, createdId, draftVerified.provider, draftVerified.runtimeMode, true,
+            );
+            await this.rollbackUnexpectedEnabledStockSchedule(createdId, rollbackRec);
+          }
+          throw deny();
+        }
+        this.schedulesState.lastRawTasksById?.set(createdId, draftTask);
+        targetId = createdId;
+      }
+
+      const verified = this.buildVerifiedStockScheduleUpsert(source, binding, allowedProviders, willEnable, {
+        ...(targetId ? { id: targetId, requireExisting: true } : {}),
+        ...(typeof input.commandId === "string" ? { commandId: input.commandId } : {}),
+      });
+
+      const previousRecord = targetId ? this.stockEnabledSchedules.get(targetId) : undefined;
+      const preCommitRecord = willEnable && targetId
+        ? this.buildStockEnabledScheduleRecord(admitted, keyId, targetId, verified.provider, verified.runtimeMode)
+        : undefined;
+      if (preCommitRecord && targetId) {
+        this.stockEnabledSchedules.set(targetId, preCommitRecord);
+        this.persistStockEnabledSchedules();
+      }
+
+      let raw: Record<string, unknown>;
+      try {
+        confirm();
+        raw = await this.engineAdapter.upsertSchedule(verified.upsert, confirm);
+      } catch (err) {
+        if (preCommitRecord && targetId) {
+          if (this.isDeterministicScheduleFailure(err)) {
+            if (previousRecord) this.stockEnabledSchedules.set(targetId, previousRecord);
+            else this.stockEnabledSchedules.delete(targetId);
+            this.persistStockEnabledSchedules();
+          } else {
+            this.ensureSchedulesSubscribedAsync();
+            this.scheduleStockScheduleReconciliation();
+          }
+        }
+        throw err;
+      }
+
+      const rawTask = asRecord(raw?.task);
+      const returnedId = typeof rawTask?.id === "string" && rawTask.id.trim().length > 0 ? rawTask.id.trim() : null;
+      const task = stockTarget(rawTask);
+      let stillAuthorized = true;
+      try {
+        confirm();
+      } catch {
+        stillAuthorized = false;
+      }
+      const validResult = Boolean(
+        stillAuthorized &&
+        task &&
+        returnedId &&
+        (!targetId || returnedId === targetId) &&
+        task.enabled === willEnable &&
+        (!willEnable || (
+          isRuntimeMode(task.runtimeMode) &&
+          minRuntimeMode(task.runtimeMode, binding.runtime_ceiling) === task.runtimeMode &&
+          (task.blockedByPolicy === undefined || task.blockedByPolicy === null)
+        )),
+      );
+      if (!validResult) {
+        const rollbackId = targetId ?? returnedId;
+        if (rollbackId && (willEnable || rawTask?.enabled === true)) {
+          if (this.isExactPausedScheduleAck(raw, rollbackId).confirmed) {
+            if (preCommitRecord && targetId) {
+              if (previousRecord) this.stockEnabledSchedules.set(targetId, previousRecord);
+              else this.stockEnabledSchedules.delete(targetId);
+              this.persistStockEnabledSchedules();
+            }
+          } else {
+            const rollbackRec = this.buildStockEnabledScheduleRecord(
+              admitted, keyId, rollbackId, verified.provider, verified.runtimeMode, true,
+            );
+            await this.rollbackUnexpectedEnabledStockSchedule(rollbackId, rollbackRec);
+          }
+        }
+        throw deny();
+      }
+
+      if (willEnable) {
+        const finalRecord = this.buildStockEnabledScheduleRecord(
+          admitted, keyId, returnedId!, verified.provider, verified.runtimeMode,
+        );
+        this.stockEnabledSchedules.set(returnedId!, finalRecord);
+        this.persistStockEnabledSchedules();
+        this.ensureSchedulesSubscribedAsync();
+      } else if (this.stockEnabledSchedules.delete(returnedId!)) {
+        this.persistStockEnabledSchedules();
+      }
+      this.schedulesState.lastRawTasksById?.set(returnedId!, task!);
       return this.sanitizeScheduledTasksPayload({ task });
     }));
   }
@@ -3089,9 +4245,11 @@ export class HostBroker {
         return this.stockBindingAccess(params, signal, true, access);
       };
       const admitted = authorize();
+      const localOwner = access === "local-owner" && admitted.binding.local_owner === true;
       const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true, {
         allowedProviders: admitted.allowedProviders,
         allowAcceptAlways: admitted.binding.allow_accept_always,
+        localOwner,
       });
       if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
       const confirm = () => {
@@ -3105,16 +4263,25 @@ export class HostBroker {
         command.manualContinuationOfRunId, asRecord(command.dispatchMode)?.targetRunId]
         .filter((id): id is string => typeof id === "string");
       const canRun = stockCommandCanRun(command);
+      let fencedShellRev = this.shellAuthorityRevision(threadId);
+      const confirmWithPlacement = () => {
+        const current = confirm();
+        if (this.shellAuthorityRevision(threadId) !== fencedShellRev) {
+          throw new HostBrokerError("stock_binding_unavailable", "Bound thread placement or lifecycle state changed.", 403);
+        }
+        return current;
+      };
       const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
         "orchestration.getThreadProjection", { threadId }, confirm,
       );
-      confirm();
+      confirmWithPlacement();
       const thread = asRecord(projection.thread);
       const runs = Array.isArray(projection.runs) ? projection.runs : [];
       const runtimeRequests = Array.isArray(projection.runtimeRequests) ? projection.runtimeRequests : [];
       const checkpoints = Array.isArray(projection.checkpoints) ? projection.checkpoints : [];
       const checkpointScopes = Array.isArray(projection.checkpointScopes) ? projection.checkpointScopes : [];
       if (thread?.id !== threadId || thread.projectId !== admitted.binding.engine_project_id ||
+          thread.deletedAt != null ||
           (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot) ||
           targets.some(
             id => !runs.some(raw => {
@@ -3122,6 +4289,9 @@ export class HostBroker {
               return run?.id === id && run.threadId === threadId;
             }),
           )) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      if (command.type === "thread.archive" && threadHasActiveRunningTurn(thread, runs, threadId)) {
+        throw new HostBrokerError("stock_command_unavailable", "Stop the active run before archiving.", 403);
+      }
       if ((command.type === "runtime-request.respond" || command.type === "thread.user-input.dismiss") &&
           !runtimeRequests.some((raw) => {
             const req = asRecord(raw);
@@ -3139,6 +4309,65 @@ export class HostBroker {
           }))) {
         throw new HostBrokerError("stock_command_unavailable", "Checkpoint is unavailable.", 403);
       }
+      if (command.type === "subagent.stop") {
+        const subagents = Array.isArray(projection.subagents) ? projection.subagents : [];
+        const turnItems = Array.isArray(projection.turnItems) ? projection.turnItems : [];
+        const knownSubagent =
+          subagents.some((raw) => {
+            const sub = asRecord(raw);
+            return Boolean(
+              sub &&
+              sub.threadId === threadId &&
+              sub.runId === command.runId &&
+              (sub.id === command.subagentId || sub.subagentId === command.subagentId),
+            );
+          }) ||
+          turnItems.some((raw) => {
+            const item = asRecord(raw);
+            return Boolean(
+              item &&
+              item.type === "subagent" &&
+              item.threadId === threadId &&
+              item.runId === command.runId &&
+              item.subagentId === command.subagentId,
+            );
+          });
+        if (!localOwner || !knownSubagent) {
+          throw new HostBrokerError("stock_command_unavailable", "Subagent is unavailable.", 403);
+        }
+      }
+      if (command.type === "thread.pull-request.watch") {
+        const existingLinks = Array.isArray(thread.pullRequests) ? thread.pullRequests : [];
+        const hostLower = String(command.host).toLowerCase();
+        const repoLower = String(command.repository).toLowerCase();
+        const matchesLinked = (raw: unknown): boolean => {
+          const pr = asRecord(raw);
+          if (!pr || pr.projectId !== admitted.binding.engine_project_id || pr.number !== command.number) return false;
+          if (typeof pr.repository !== "string" || pr.repository.toLowerCase() !== repoLower) return false;
+          if (typeof pr.url !== "string") return false;
+          try {
+            const parsed = new URL(pr.url);
+            return parsed.protocol === "https:" && parsed.host.toLowerCase() === hostLower;
+          } catch {
+            return false;
+          }
+        };
+        const alreadyOnThread =
+          existingLinks.some((raw) => {
+            const pr = asRecord(raw);
+            return Boolean(
+              pr &&
+              typeof pr.host === "string" && pr.host.toLowerCase() === hostLower &&
+              typeof pr.repository === "string" && pr.repository.toLowerCase() === repoLower &&
+              pr.number === command.number,
+            );
+          }) ||
+          matchesLinked(thread.linkedPullRequest) ||
+          matchesLinked(thread.branchPullRequest);
+        if (!localOwner || !alreadyOnThread) {
+          throw new HostBrokerError("stock_command_unavailable", "Pull request watch is unavailable.", 403);
+        }
+      }
       const requestedModel = asRecord(command.modelSelection);
       if (requestedModel && !admitted.allowedProviders.includes(String(requestedModel.instanceId))) {
         throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
@@ -3153,6 +4382,9 @@ export class HostBroker {
         Boolean(deviceState?.activeUntrustedTurn) ||
         this.replayStore.isUntrustedTurnActive(admitted.binding.binding_id, threadId) ||
         this.replayStore.isUntrustedTurnActiveByThread(threadId);
+      if (untrustedActive && (command.type === "subagent.stop" || command.type === "thread.pull-request.watch")) {
+        throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable during an untrusted turn.", 403);
+      }
       if (command.type === "runtime-request.respond") {
         const decision = typeof command.decision === "string" ? command.decision : "";
         if (untrustedActive && (decision === "acceptForSession" || decision === "acceptAlways")) {
@@ -3174,21 +4406,68 @@ export class HostBroker {
       if (command.type === "thread.runtime-mode.set" && isRuntimeMode(command.runtimeMode)) {
         recordHighWaterMode(command.runtimeMode);
       }
-      if (canRun && (!isRuntimeMode(thread.runtimeMode) ||
-          minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling) !== thread.runtimeMode)) {
-        if (thread.activeRunId) {
-          throw new HostBrokerError("stock_command_unavailable", "Stop the active run before continuing.", 403);
+      const reverifyProjectionAfterMutation = async (postcondition?: {
+        readonly requireUnarchived?: boolean;
+        readonly maxRuntimeMode?: RuntimeMode;
+      }): Promise<void> => {
+        confirm();
+        const nextRev = this.shellAuthorityRevision(threadId);
+        const nextProjection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId }, confirm,
+        );
+        confirm();
+        if (this.shellAuthorityRevision(threadId) !== nextRev) {
+          throw new HostBrokerError("stock_binding_unavailable", "Bound thread placement or lifecycle state changed.", 403);
         }
+        const nextThread = asRecord(nextProjection?.thread);
+        const modeSatisfied =
+          !postcondition?.maxRuntimeMode ||
+          (isRuntimeMode(nextThread?.runtimeMode) &&
+            minRuntimeMode(nextThread.runtimeMode, postcondition.maxRuntimeMode) === nextThread.runtimeMode);
+        if (
+          !nextThread ||
+          nextThread.id !== threadId ||
+          nextThread.projectId !== admitted.binding.engine_project_id ||
+          nextThread.deletedAt != null ||
+          (postcondition?.requireUnarchived && nextThread.archivedAt != null) ||
+          !modeSatisfied ||
+          (nextThread.worktreePath != null && nextThread.worktreePath !== admitted.workspaceRoot) ||
+          (canRun && !requestedModel && !admitted.allowedProviders.includes(String(nextThread.providerInstanceId)))
+        ) {
+          throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+        }
+        fencedShellRev = nextRev;
+      };
+      let needsRuntimeClamp = canRun && (!isRuntimeMode(thread.runtimeMode) ||
+          minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling) !== thread.runtimeMode);
+      if (needsRuntimeClamp && thread.activeRunId) {
+        throw new HostBrokerError("stock_command_unavailable", "Stop the active run before continuing.", 403);
+      }
+      if (canRun && thread.archivedAt != null) {
+        await this.engineAdapter.dispatchCommand({
+          type: "thread.unarchive",
+          commandId: randomUUID(),
+          threadId,
+        }, confirmWithPlacement);
+        await reverifyProjectionAfterMutation({
+          requireUnarchived: true,
+          ...(!needsRuntimeClamp ? { maxRuntimeMode: admitted.binding.runtime_ceiling } : {}),
+        });
+      }
+      if (needsRuntimeClamp) {
         await this.engineAdapter.dispatchCommand({
           type: "thread.runtime-mode.set", commandId: randomUUID(), threadId,
           runtimeMode: admitted.binding.runtime_ceiling,
-        }, confirm);
-        confirm();
+        }, confirmWithPlacement);
+        await reverifyProjectionAfterMutation({
+          requireUnarchived: canRun,
+          maxRuntimeMode: admitted.binding.runtime_ceiling,
+        });
         recordHighWaterMode(admitted.binding.runtime_ceiling);
       } else if (canRun && isRuntimeMode(thread.runtimeMode)) {
         recordHighWaterMode(minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling));
       }
-      const result = await this.engineAdapter.dispatchCommand(command, confirm);
+      const result = await this.engineAdapter.dispatchCommand(command, confirmWithPlacement);
       confirm();
       if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
         if (seatState) seatState.sessionStateUnknown = true;
@@ -3199,6 +4478,129 @@ export class HostBroker {
       }
       return { sequence: result.sequence };
     });
+  }
+
+  private async unarchiveBoundThreadIfNeeded(params: {
+    readonly threadId: string;
+    readonly expectedProjectId?: string | null;
+    readonly expectedWorkspaceRoot?: string | null;
+    readonly commandId: string;
+    readonly verifyBeforeDispatch: () => void;
+    readonly projectionThread?: Record<string, unknown> | null;
+    readonly projectionRev?: string;
+    readonly maxRuntimeModeAfterUnarchive?: () => RuntimeMode;
+  }): Promise<{
+    readonly unarchived: boolean;
+    readonly thread: Record<string, unknown>;
+    readonly verifyBeforeSend: () => void;
+    readonly refreshAfterIntentionalMutation: (postcondition?: {
+      readonly requireUnarchived?: boolean;
+      readonly maxRuntimeMode?: RuntimeMode;
+    }) => Promise<void>;
+  }> {
+    const validateThreadPlacement = (candidate: Record<string, unknown>): void => {
+      if (
+        candidate.id !== params.threadId ||
+        (params.expectedProjectId ? candidate.projectId !== params.expectedProjectId : false) ||
+        (params.expectedWorkspaceRoot && candidate.worktreePath != null && candidate.worktreePath !== params.expectedWorkspaceRoot) ||
+        candidate.deletedAt != null
+      ) {
+        throw new HostBrokerError("thread_not_available", "Bound thread placement or lifecycle state is unavailable.", 403);
+      }
+    };
+
+    const readAndVerifyThread = async (): Promise<{
+      readonly thread: Record<string, unknown>;
+      readonly rev: string;
+    }> => {
+      params.verifyBeforeDispatch();
+      const revBefore = this.shellAuthorityRevision(params.threadId);
+      let projection: Record<string, unknown> | null = null;
+      if (typeof this.engineAdapter.invokeRpc === "function") {
+        projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection",
+          { threadId: params.threadId },
+          params.verifyBeforeDispatch,
+        );
+      } else if (typeof this.engineAdapter.getThreadProjection === "function") {
+        projection = await this.engineAdapter.getThreadProjection(params.threadId);
+      } else {
+        throw new HostBrokerError("thread_not_available", "Bound thread projection lookup is unavailable.", 403);
+      }
+      params.verifyBeforeDispatch();
+      if (this.shellAuthorityRevision(params.threadId) !== revBefore) {
+        throw new HostBrokerError("thread_not_available", "Bound thread placement or lifecycle state changed.", 403);
+      }
+      const projRec = asRecord(projection);
+      if (!projRec) {
+        throw new HostBrokerError("thread_not_available", "Bound thread projection is unavailable.", 403);
+      }
+      const resolved = "thread" in projRec ? asRecord(projRec.thread) : projRec;
+      if (!resolved) {
+        throw new HostBrokerError("thread_not_available", "Bound thread placement or lifecycle state is unavailable.", 403);
+      }
+      validateThreadPlacement(resolved);
+      return { thread: resolved, rev: revBefore };
+    };
+
+    params.verifyBeforeDispatch();
+    let thread: Record<string, unknown>;
+    let fencedRev: string;
+    if (params.projectionThread && params.projectionRev !== undefined) {
+      if (this.shellAuthorityRevision(params.threadId) !== params.projectionRev) {
+        throw new HostBrokerError("thread_not_available", "Bound thread placement or lifecycle state changed.", 403);
+      }
+      validateThreadPlacement(params.projectionThread);
+      thread = params.projectionThread;
+      fencedRev = params.projectionRev;
+    } else {
+      const verified = await readAndVerifyThread();
+      thread = verified.thread;
+      fencedRev = verified.rev;
+    }
+
+    const verifyBeforeSend = (): void => {
+      params.verifyBeforeDispatch();
+      if (this.shellAuthorityRevision(params.threadId) !== fencedRev) {
+        throw new HostBrokerError("thread_not_available", "Bound thread placement or lifecycle state changed.", 403);
+      }
+    };
+
+    const refreshAfterIntentionalMutation = async (postcondition?: {
+      readonly requireUnarchived?: boolean;
+      readonly maxRuntimeMode?: RuntimeMode;
+    }): Promise<void> => {
+      const verified = await readAndVerifyThread();
+      if (postcondition?.requireUnarchived && verified.thread.archivedAt != null) {
+        throw new HostBrokerError("thread_not_available", "Bound thread was re-archived before dispatch.", 403);
+      }
+      if (postcondition?.maxRuntimeMode) {
+        const mode = verified.thread.runtimeMode;
+        if (!isRuntimeMode(mode) || minRuntimeMode(mode, postcondition.maxRuntimeMode) !== mode) {
+          throw new HostBrokerError("thread_not_available", "Bound thread runtime mode exceeds permitted ceiling.", 403);
+        }
+      }
+      thread = verified.thread;
+      fencedRev = verified.rev;
+    };
+
+    let unarchived = false;
+    if (thread.archivedAt != null) {
+      await this.engineAdapter.dispatchCommand(
+        {
+          type: "thread.unarchive",
+          commandId: params.commandId,
+          threadId: params.threadId,
+        },
+        verifyBeforeSend,
+      );
+      await refreshAfterIntentionalMutation({
+        requireUnarchived: true,
+        ...(params.maxRuntimeModeAfterUnarchive ? { maxRuntimeMode: params.maxRuntimeModeAfterUnarchive() } : {}),
+      });
+      unarchived = true;
+    }
+    return { unarchived, thread, verifyBeforeSend, refreshAfterIntentionalMutation };
   }
 
   private privateThreadHost(): OwnerThreadHost {
@@ -3290,6 +4692,10 @@ export class HostBroker {
     return { ...base, binding: null, error_code: "thread_binding_missing" };
   }
 
+  getFleetHostUpdateDescriptor(): { readonly cliVersion: string; readonly eligible: boolean } | null {
+    return this.hostUpdateCoordinator.getFleetDescriptor();
+  }
+
   hasFreshProducerTicket(): boolean {
     return this.isProducerTicketFresh();
   }
@@ -3335,7 +4741,9 @@ export class HostBroker {
       if (key === "-") {
         if (!this.isProducerTicketFresh()) {
           void this.teardownShellSubscription();
-          void this.teardownSchedulesSubscription();
+          if (this.stockEnabledSchedules.size === 0 && !this.stockScheduleQuarantineActive) {
+            void this.teardownSchedulesSubscription();
+          }
           for (const state of this.deviceThreadStates.values()) {
             void this.teardownThreadSubscription(state);
           }
@@ -3812,6 +5220,7 @@ export class HostBroker {
   private sweepControlKeyAuthority(): void {
     this.refreshStockBindingAuthority();
     this.sweepRelayE2eeV2Sessions();
+    this.scheduleStockScheduleReconciliation();
   }
 
   /**
@@ -3821,14 +5230,19 @@ export class HostBroker {
    * keep their existing behaviour.
    */
   enforceProducerTicketExpiry(): number {
-    if (!this.relayE2eeV2Manager || this.isProducerTicketFresh()) return 0;
-    const closed = this.relayE2eeV2Manager.sweep((entry) => {
-      const authority = this.resolveControlKeyAuthority(entry.session.routing.client_key_id);
-      return authority.ok && authority.source === "local_sas";
-    });
-    if (closed.length > 0) this.emitRelayV2ClosedEvents(closed);
+    if (this.isProducerTicketFresh()) return 0;
+    let closedCount = 0;
+    if (this.relayE2eeV2Manager) {
+      const closed = this.relayE2eeV2Manager.sweep((entry) => {
+        const authority = this.resolveControlKeyAuthority(entry.session.routing.client_key_id);
+        return authority.ok && authority.source === "local_sas";
+      });
+      if (closed.length > 0) this.emitRelayV2ClosedEvents(closed);
+      closedCount = closed.length;
+    }
     for (const notify of [...this.stockAuthorityListeners]) notify();
-    return closed.length;
+    this.scheduleStockScheduleReconciliation();
+    return closedCount;
   }
 
   private scheduleProducerTicketExpiry(expSec: number): void {
@@ -4016,6 +5430,7 @@ export class HostBroker {
       this.sweepControlKeyAuthority();
       this.requestAccountIdentityPublication();
     }
+    this.scheduleStockScheduleReconciliation();
     return this.policy;
   }
 
@@ -4684,6 +6099,8 @@ export class HostBroker {
     this.shellState.subscriptionGen += 1;
     this.shellState.subscribed = false;
     this.shellState.subscribing = false;
+    this.shellState.caughtUp = false;
+    this.bumpShellAuthorityRevision();
 
     const handle = this.takeUnsubscribeHandle(this.shellState);
     if (handle) {
@@ -4715,6 +6132,7 @@ export class HostBroker {
   }
 
   private async teardownSchedulesSubscription(): Promise<void> {
+    this.stockScheduleStreamRevision += 1;
     this.schedulesState.subscriptionGen += 1;
     this.schedulesState.subscribed = false;
     this.schedulesState.subscribing = false;
@@ -4805,6 +6223,7 @@ export class HostBroker {
     if (existing && needsReset) {
       this.currentTicketAuthorizedBindings.delete(normalized.binding_id);
       this.refreshStockBindingAuthority();
+      await this.reconcileStockEnabledSchedules();
       const oldState = this.runtimeStates.get(normalized.binding_id);
       if (oldState) {
         oldState.fenced = true;
@@ -4841,6 +6260,7 @@ export class HostBroker {
     ) {
       await this.requestProducerTicketRefresh().catch(() => undefined);
     }
+    await this.reconcileStockEnabledSchedules();
     return normalized;
   }
 
@@ -4979,7 +6399,9 @@ export class HostBroker {
     writePrivateBrokerJsonSync(join(this.stateDir, "device_identity.json"), pending);
     this._identity = pending;
     this.pendingIdentityRotation = null;
+    this.refreshStockBindingAuthority();
     this.sweepRelayE2eeV2Sessions();
+    this.scheduleStockScheduleReconciliation();
     // The new generation is published with the first ticket minted for it.
     this.accountIdentityPublicationPending = true;
     try {
@@ -5026,6 +6448,7 @@ export class HostBroker {
     this.currentTicketAuthorizedBindings.delete(bindingId);
     this.replayStore.markBindingFenced(existing.binding_id, reason, this.nowMs());
     this.refreshStockBindingAuthority();
+    await this.reconcileStockEnabledSchedules();
     const state = this.runtimeStates.get(bindingId);
     if (state) {
       state.fenced = true;
@@ -5372,6 +6795,7 @@ export class HostBroker {
     for (const finish of [...this.ticketRefreshWaiters]) finish();
     this.currentTicketAuthorizedBindings = nextAuthorized;
     this.refreshStockBindingAuthority();
+    await this.reconcileStockEnabledSchedules();
     this.sweepRelayE2eeV2Sessions();
     this.flushAccountIdentityPublication();
 
@@ -5418,6 +6842,7 @@ export class HostBroker {
 
     const gen = this.shellState.subscriptionGen;
     this.shellState.subscribing = true;
+    this.shellState.caughtUp = false;
 
     const isStillCurrent = (): boolean =>
       this.shellState.subscriptionGen === gen &&
@@ -5429,19 +6854,26 @@ export class HostBroker {
         const unsubscribe = await this.engineAdapter.subscribeShell(
           {
             onItem: (rawItem) => {
-              if (!isStillCurrent()) return;
+              if (!isStillCurrent()) {
+                if (this.shellState.subscriptionGen === gen) this.noteMissedShellItem(rawItem);
+                return;
+              }
               this.handleNativeShellStreamItem(rawItem);
             },
             onError: () => {
               if (this.shellState.subscriptionGen === gen) {
                 this.shellState.subscribed = false;
+                this.shellState.caughtUp = false;
                 this.shellState.unsubscribeHandle = null;
+                this.bumpShellAuthorityRevision();
               }
             },
             onEnd: () => {
               if (this.shellState.subscriptionGen === gen) {
                 this.shellState.subscribed = false;
+                this.shellState.caughtUp = false;
                 this.shellState.unsubscribeHandle = null;
+                this.bumpShellAuthorityRevision();
               }
             },
           },
@@ -5459,7 +6891,9 @@ export class HostBroker {
       } catch {
         if (this.shellState.subscriptionGen === gen) {
           this.shellState.subscribed = false;
+          this.shellState.caughtUp = false;
           this.shellState.unsubscribeHandle = null;
+          this.bumpShellAuthorityRevision();
         }
       } finally {
         if (this.shellState.subscriptionGen === gen) {
@@ -5482,6 +6916,7 @@ export class HostBroker {
    */
   handleNativeShellStreamItem(rawItem: Record<string, unknown>): OrchestrationV2ShellFrame | null {
     if (!this.isProducerTicketFresh() && !this.hasLocalOwnerSubscriber("-")) {
+      this.noteMissedShellItem(rawItem);
       return null;
     }
 
@@ -5490,24 +6925,38 @@ export class HostBroker {
       this.shellState.lastShellSequence = Math.max(this.shellState.lastShellSequence, rawItem.sequence);
     }
 
-    if (kind === "snapshot") {
-      const snapshot = asRecord(rawItem.snapshot);
-      if (snapshot) {
-        if (typeof snapshot.snapshotSequence === "number" && Number.isSafeInteger(snapshot.snapshotSequence)) {
-          this.shellState.lastShellSequence = Math.max(this.shellState.lastShellSequence, snapshot.snapshotSequence);
-        }
-        this.shellState.lastShellSnapshot = {
-          ...snapshot,
-          snapshotSequence: this.shellState.lastShellSequence,
-          projects: Array.isArray(snapshot.projects) ? [...snapshot.projects] : [],
-          threads: Array.isArray(snapshot.threads) ? [...snapshot.threads] : [],
-        };
-        const threads = Array.isArray(snapshot.threads) ? snapshot.threads : [];
-        for (const rawThread of threads) {
-          this.emitWorkspaceBeaconsForShellThread(asRecord(rawThread));
+    if (kind === "synchronized") {
+      this.shellState.caughtUp = true;
+    } else if (kind === "cursor") {
+      // Sequence heartbeat only; no cached thread row changes.
+    } else if (kind === "snapshot") {
+      // Enrichment snapshots only carry incremental repository metadata and never replace authoritative state.
+      if (rawItem.resolvedRepositoryIdentityRoots === undefined) {
+        this.bumpShellAuthorityRevision();
+        const snapshot = asRecord(rawItem.snapshot);
+        if (snapshot && Array.isArray(snapshot.threads)) {
+          if (typeof snapshot.snapshotSequence === "number" && Number.isSafeInteger(snapshot.snapshotSequence)) {
+            this.shellState.lastShellSequence = Math.max(this.shellState.lastShellSequence, snapshot.snapshotSequence);
+          }
+          this.shellState.lastShellSnapshot = {
+            ...snapshot,
+            snapshotSequence: this.shellState.lastShellSequence,
+            projects: Array.isArray(snapshot.projects) ? [...snapshot.projects] : [],
+            threads: [...snapshot.threads],
+          };
+          this.shellState.missedItems = false;
+          this.shellState.rowsSinceMiss.clear();
+          this.shellState.staleThreads.clear();
+          for (const rawThread of snapshot.threads) {
+            this.emitWorkspaceBeaconsForShellThread(asRecord(rawThread));
+          }
+        } else {
+          this.shellState.missedItems = true;
+          this.shellState.rowsSinceMiss.clear();
         }
       }
     } else if (kind === "project.updated" || kind === "project.created") {
+      this.bumpShellAuthorityRevision();
       const project = asRecord(rawItem.project);
       if (project && typeof project.id === "string" && this.shellState.lastShellSnapshot) {
         const existingProjects = Array.isArray(this.shellState.lastShellSnapshot.projects)
@@ -5525,56 +6974,116 @@ export class HostBroker {
           projects: existingProjects,
         };
       }
-    } else if (kind === "project.removed" && typeof rawItem.projectId === "string") {
-      if (this.shellState.lastShellSnapshot) {
-        const existingProjects = Array.isArray(this.shellState.lastShellSnapshot.projects)
-          ? this.shellState.lastShellSnapshot.projects.filter((p) => asRecord(p)?.id !== rawItem.projectId)
-          : [];
-        this.shellState.lastShellSnapshot = {
-          ...this.shellState.lastShellSnapshot,
-          snapshotSequence: this.shellState.lastShellSequence,
-          projects: existingProjects,
-        };
+    } else if (kind === "project.removed") {
+      this.bumpShellAuthorityRevision();
+      if (typeof rawItem.projectId === "string") {
+        if (this.shellState.lastShellSnapshot) {
+          const existingProjects = Array.isArray(this.shellState.lastShellSnapshot.projects)
+            ? this.shellState.lastShellSnapshot.projects.filter((p) => asRecord(p)?.id !== rawItem.projectId)
+            : [];
+          const existingThreads = Array.isArray(this.shellState.lastShellSnapshot.threads)
+            ? this.shellState.lastShellSnapshot.threads
+            : [];
+          const retainedThreads: unknown[] = [];
+          for (const entry of existingThreads) {
+            const threadRec = asRecord(entry);
+            if (threadRec?.projectId === rawItem.projectId) {
+              if (typeof threadRec.id === "string") {
+                this.shellState.rowsSinceMiss.delete(threadRec.id);
+                this.shellState.staleThreads.add(threadRec.id);
+              }
+              continue;
+            }
+            retainedThreads.push(entry);
+          }
+          this.shellState.lastShellSnapshot = {
+            ...this.shellState.lastShellSnapshot,
+            snapshotSequence: this.shellState.lastShellSequence,
+            projects: existingProjects,
+            threads: retainedThreads,
+          };
+        }
+      } else {
+        this.shellState.missedItems = true;
+        this.shellState.rowsSinceMiss.clear();
       }
     } else if (kind === "thread.updated" || kind === "thread.created") {
       const threadRec = asRecord(rawItem.thread);
       if (threadRec && typeof threadRec.id === "string" && this.shellState.lastShellSnapshot) {
+        this.bumpShellThreadRevision(threadRec.id);
         const existingThreads = Array.isArray(this.shellState.lastShellSnapshot.threads)
           ? [...this.shellState.lastShellSnapshot.threads]
           : [];
         const idx = existingThreads.findIndex((t) => asRecord(t)?.id === threadRec.id);
+        this.shellState.staleThreads.delete(threadRec.id);
         if (rawItem.location === "archive") {
           if (idx >= 0) existingThreads.splice(idx, 1);
-        } else if (idx >= 0) {
-          existingThreads[idx] = threadRec;
+          this.shellState.rowsSinceMiss.delete(threadRec.id);
         } else {
-          existingThreads.push(threadRec);
+          if (idx >= 0) existingThreads[idx] = threadRec;
+          else existingThreads.push(threadRec);
+          if (this.shellState.missedItems) this.shellState.rowsSinceMiss.add(threadRec.id);
         }
         this.shellState.lastShellSnapshot = {
           ...this.shellState.lastShellSnapshot,
           snapshotSequence: this.shellState.lastShellSequence,
           threads: existingThreads,
         };
+      } else {
+        this.bumpShellAuthorityRevision();
+        this.shellState.missedItems = true;
+        this.shellState.rowsSinceMiss.clear();
       }
       this.emitWorkspaceBeaconsForShellThread(threadRec);
-    } else if (kind === "thread.removed" && typeof rawItem.threadId === "string") {
-      if (this.shellState.lastShellSnapshot) {
-        const existingThreads = Array.isArray(this.shellState.lastShellSnapshot.threads)
-          ? this.shellState.lastShellSnapshot.threads.filter((t) => asRecord(t)?.id !== rawItem.threadId)
-          : [];
-        this.shellState.lastShellSnapshot = {
-          ...this.shellState.lastShellSnapshot,
-          snapshotSequence: this.shellState.lastShellSequence,
-          threads: existingThreads,
-        };
+    } else if (kind === "thread.patched") {
+      if (typeof rawItem.threadId === "string") {
+        this.bumpShellThreadRevision(rawItem.threadId);
+        this.shellState.staleThreads.add(rawItem.threadId);
+        this.shellState.rowsSinceMiss.delete(rawItem.threadId);
+      } else {
+        this.bumpShellAuthorityRevision();
+        this.shellState.missedItems = true;
+        this.shellState.rowsSinceMiss.clear();
       }
-      for (const local of this.findLocalBindingsByEngineThreadId(rawItem.threadId)) {
-        if (this.isBindingCloudAuthorized(local.binding_id)) {
-          this.emitWorkspaceStatusBeacon(local.binding_id, "offline");
+    } else if (kind === "thread.removed") {
+      if (typeof rawItem.threadId === "string") {
+        this.bumpShellThreadRevision(rawItem.threadId);
+        this.shellState.rowsSinceMiss.delete(rawItem.threadId);
+        this.shellState.staleThreads.delete(rawItem.threadId);
+        if (this.shellState.lastShellSnapshot) {
+          const existingThreads = Array.isArray(this.shellState.lastShellSnapshot.threads)
+            ? this.shellState.lastShellSnapshot.threads.filter((t) => asRecord(t)?.id !== rawItem.threadId)
+            : [];
+          this.shellState.lastShellSnapshot = {
+            ...this.shellState.lastShellSnapshot,
+            snapshotSequence: this.shellState.lastShellSequence,
+            threads: existingThreads,
+          };
         }
+        for (const local of this.findLocalBindingsByEngineThreadId(rawItem.threadId)) {
+          if (this.isBindingCloudAuthorized(local.binding_id)) {
+            this.emitWorkspaceStatusBeacon(local.binding_id, "offline");
+          }
+        }
+      } else {
+        this.bumpShellAuthorityRevision();
+        this.shellState.missedItems = true;
+        this.shellState.rowsSinceMiss.clear();
       }
+    } else {
+      // Unknown item or `snapshot-required`: fail closed until an authoritative replacement arrives.
+      this.bumpShellAuthorityRevision();
+      if (kind === "snapshot-required") {
+        this.shellState.caughtUp = false;
+      }
+      this.shellState.missedItems = true;
+      this.shellState.rowsSinceMiss.clear();
     }
 
+    return this.emitRedactedShellOwnerFrame(rawItem);
+  }
+
+  private emitRedactedShellOwnerFrame(rawItem: Record<string, unknown>): OrchestrationV2ShellFrame {
     const redactedItem = this.hostRedactor.redactOrchestrationValue(rawItem);
     const frame: OrchestrationV2ShellFrame = {
       version: ORCHESTRATION_V2_ENVELOPE_VERSION,
@@ -5660,14 +7169,19 @@ export class HostBroker {
 
   private ensureSchedulesSubscribedAsync(): void {
     if (this.schedulesState.subscribed || this.schedulesState.subscribing) return;
-    if (!this.isProducerTicketFresh() && !this.hasLocalOwnerSubscriber("-")) return;
+    const hasTrackedStockSchedules =
+      this.stockEnabledSchedules.size > 0 || this.stockScheduleQuarantineActive;
+    if (!this.isProducerTicketFresh() && !this.hasLocalOwnerSubscriber("-") && !hasTrackedStockSchedules) return;
 
     const gen = this.schedulesState.subscriptionGen;
     this.schedulesState.subscribing = true;
 
     const isStillCurrent = (): boolean =>
       this.schedulesState.subscriptionGen === gen &&
-      (this.isProducerTicketFresh() || this.hasLocalOwnerSubscriber("-"));
+      (this.isProducerTicketFresh() ||
+        this.hasLocalOwnerSubscriber("-") ||
+        this.stockEnabledSchedules.size > 0 ||
+        this.stockScheduleQuarantineActive);
 
     let task!: Promise<void>;
     task = (async () => {
@@ -5679,16 +7193,24 @@ export class HostBroker {
           },
           onError: () => {
             if (this.schedulesState.subscriptionGen === gen) {
+              this.stockScheduleStreamRevision += 1;
               this.schedulesState.subscribed = false;
               this.schedulesState.unsubscribeHandle = null;
               this.schedulesState.lastRawTasksById = null;
+              if (this.stockScheduleQuarantineActive || this.hasPendingStockScheduleDisables()) {
+                this.scheduleStockScheduleRetry();
+              }
             }
           },
           onEnd: () => {
             if (this.schedulesState.subscriptionGen === gen) {
+              this.stockScheduleStreamRevision += 1;
               this.schedulesState.subscribed = false;
               this.schedulesState.unsubscribeHandle = null;
               this.schedulesState.lastRawTasksById = null;
+              if (this.stockScheduleQuarantineActive || this.hasPendingStockScheduleDisables()) {
+                this.scheduleStockScheduleRetry();
+              }
             }
           },
         });
@@ -5701,8 +7223,12 @@ export class HostBroker {
         this.schedulesState.subscribed = true;
       } catch {
         if (this.schedulesState.subscriptionGen === gen) {
+          this.stockScheduleStreamRevision += 1;
           this.schedulesState.subscribed = false;
           this.schedulesState.unsubscribeHandle = null;
+          if (this.stockScheduleQuarantineActive || this.hasPendingStockScheduleDisables()) {
+            this.scheduleStockScheduleRetry();
+          }
         }
       } finally {
         if (this.schedulesState.subscriptionGen === gen) {
@@ -5724,7 +7250,10 @@ export class HostBroker {
    * 3. Emit a device-scoped `OrchestrationV2SchedulesFrame` (`binding_id: "-"`, `binding_epoch: 0`).
    */
   handleNativeSchedulesSnapshot(rawSnapshot: Record<string, unknown>): OrchestrationV2SchedulesFrame | null {
-    if (!this.isProducerTicketFresh() && !this.hasLocalOwnerSubscriber("-")) {
+    const canEmitOwnerFrame = this.isProducerTicketFresh() || this.hasLocalOwnerSubscriber("-");
+    const hasTrackedStockSchedules =
+      this.stockEnabledSchedules.size > 0 || this.stockScheduleQuarantineActive;
+    if (!canEmitOwnerFrame && !hasTrackedStockSchedules) {
       return null;
     }
 
@@ -5736,7 +7265,14 @@ export class HostBroker {
         rawTasksById.set(rec.id.trim(), rec);
       }
     }
+    this.stockScheduleStreamRevision += 1;
     this.schedulesState.lastRawTasksById = rawTasksById;
+    if (hasTrackedStockSchedules) {
+      this.scheduleStockScheduleReconciliation();
+    }
+    if (!canEmitOwnerFrame) {
+      return null;
+    }
 
     const normalized: Record<string, unknown> = {
       tasks: rawTasks,
@@ -6115,8 +7651,8 @@ export class HostBroker {
     }
     if (schedule.type === "once") {
       const runAt = typeof schedule.runAt === "string" ? schedule.runAt.trim() : "";
-      if (!runAt || Number.isNaN(Date.parse(runAt))) {
-        throw new HostBrokerError("invalid_schedule_run_at", "One-time schedule requires a valid ISO runAt timestamp.", 400);
+      if (!runAt || !isIsoDateTimeWithOffset(runAt)) {
+        throw new HostBrokerError("invalid_schedule_run_at", "One-time schedule requires a valid ISO runAt timestamp with offset.", 400);
       }
       return { type: "once", runAt };
     }
@@ -6993,15 +8529,16 @@ export class HostBroker {
       this.emitOutbound({ lane: "owner", frame: ack });
 
       let resyncDispatched = false;
-      if (this.shellState.lastShellSnapshot) {
-        const shellFrame = this.handleNativeShellStreamItem({
+      if (this.shellState.lastShellSnapshot && (this.isProducerTicketFresh() || this.hasLocalOwnerSubscriber("-"))) {
+        // Resync replays the cached snapshot to the newly attached owner without laundering missed/stale trust flags.
+        this.emitRedactedShellOwnerFrame({
           kind: "snapshot",
           snapshot: {
             ...this.shellState.lastShellSnapshot,
             snapshotSequence: this.shellState.lastShellSequence,
           },
         });
-        if (shellFrame) resyncDispatched = true;
+        resyncDispatched = true;
       }
       if (this.schedulesState.lastSchedulesSnapshot) {
         const resyncFrame: OrchestrationV2SchedulesFrame = {
@@ -7208,6 +8745,14 @@ export class HostBroker {
       throw new HostBrokerError("command_expired", "Command expires_at_ms has passed.", 403);
     }
 
+    if (envelope.command_kind === "host.update") {
+      throw new HostBrokerError(
+        "host_update_workspace_required",
+        "host.update requires an authenticated workspace-scoped hybrid-PQ v2 command.",
+        403,
+      );
+    }
+
     const isDeviceOnly = DEVICE_SCOPED_COMMAND_KINDS.has(envelope.command_kind);
     const allowsDeviceScope = isDeviceOnly || DUAL_SCOPED_COMMAND_KINDS.has(envelope.command_kind);
     let bindingContext:
@@ -7258,7 +8803,7 @@ export class HostBroker {
       throw new HostBrokerError("thread_session_denied", "Invalid native thread target.", 403);
     }
     if (nativeTarget) this.authorizeNativeThread(envelope, nativeTarget, trustSource);
-    const revalidateV1HandoffAuthority = (): void => {
+    const revalidateV1OwnerAuthority = (): void => {
       if (trustSource !== "local_owner_ipc") {
         const liveTicket = this.assertFreshProducerTicket();
         if (!liveTicket.active_control_key_ids.includes(envelope.key_id)) {
@@ -7268,8 +8813,6 @@ export class HostBroker {
             403,
           );
         }
-      } else {
-        this.assertLiveHandoffTicketFresh();
       }
       const liveKey = this.admittedControlKey(envelope.key_id);
       if (!liveKey || liveKey.revoked_at) {
@@ -7278,6 +8821,12 @@ export class HostBroker {
           `OwnerControlKey "${envelope.key_id}" is not locally approved on this host.`,
           403,
         );
+      }
+    };
+    const revalidateV1HandoffAuthority = (): void => {
+      revalidateV1OwnerAuthority();
+      if (trustSource === "local_owner_ipc") {
+        this.assertLiveHandoffTicketFresh();
       }
     };
     const execute = () => nativeTarget
@@ -7289,6 +8838,7 @@ export class HostBroker {
           trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined,
           undefined,
           revalidateV1HandoffAuthority,
+          revalidateV1OwnerAuthority,
         );
     // Signed retries re-read current data. Never persist projection or config contents for this client.
     const nativeRead = !!nativeTarget && envelope.command_kind === "orchestration.read";
@@ -7429,7 +8979,11 @@ export class HostBroker {
    */
   async handleRemoteOwnerCommandV2(
     rawEnvelope: unknown,
-    options?: { readonly trustSource?: OwnerRequestTrustSource; readonly desktopAuthorized?: boolean },
+    options?: {
+      readonly trustSource?: OwnerRequestTrustSource;
+      readonly desktopAuthorized?: boolean;
+      readonly expectedWorkspaceId?: string;
+    },
   ): Promise<Record<string, unknown>> {
     const trustSource: OwnerRequestTrustSource = options?.trustSource ?? "bridge";
 
@@ -7489,6 +9043,8 @@ export class HostBroker {
     const isDeviceOnly = DEVICE_SCOPED_COMMAND_KINDS.has(command.command_kind);
     const allowsDeviceScope = isDeviceOnly || DUAL_SCOPED_COMMAND_KINDS.has(command.command_kind);
     const signedWorkspaceId = command.workspace_id.toLowerCase();
+    const expectedWorkspaceId =
+      typeof options?.expectedWorkspaceId === "string" ? options.expectedWorkspaceId.trim().toLowerCase() : undefined;
 
     await this.awaitControlKeyAuthority(command.key_id);
 
@@ -7501,6 +9057,13 @@ export class HostBroker {
       readonly nowMs: number;
     } => {
       const liveTicket = trustSource === "local_owner_ipc" ? null : this.assertFreshProducerTicket();
+      if (expectedWorkspaceId !== undefined && (!expectedWorkspaceId || signedWorkspaceId !== expectedWorkspaceId)) {
+        throw new HostBrokerError(
+          "relay_e2ee_v2_command_workspace_mismatch",
+          "Signed v2 owner command workspace_id does not match the authenticated routing workspace.",
+          403,
+        );
+      }
 
       if (command.device_id !== this.identity.deviceId || deviceGeneration !== this.identity.deviceGeneration) {
         throw new HostBrokerError(
@@ -7717,10 +9280,14 @@ export class HostBroker {
         commandVersion: 2,
         suite: sigCheck.command.suite,
         workspaceId: sigCheck.command.workspace_id,
+        ...(expectedWorkspaceId !== undefined ? { expectedWorkspaceId } : {}),
         controlKeyEpoch: Number(controlKeyEpochBig),
         sessionId: sigCheck.command.session_id,
         revalidateLiveAuthority: () => revalidateLiveOwnerAuthority(verifiedKeyPin),
       };
+      if (envelope.command_kind === "host.update") {
+        this.assertLiveHostUpdateWorkspaceOwner(v2AuthContext.workspaceId, v2AuthContext.expectedWorkspaceId);
+      }
 
       const revalidateV2HandoffAuthority = (): void => {
         revalidateLiveOwnerAuthority(verifiedKeyPin);
@@ -7736,6 +9303,9 @@ export class HostBroker {
               trustSource === "local_owner_ipc" && options?.desktopAuthorized === true ? this.embeddedWorkspace : undefined,
               v2AuthContext,
               revalidateV2HandoffAuthority,
+              () => {
+                revalidateLiveOwnerAuthority(verifiedKeyPin);
+              },
             );
 
       const replay = this.replayStore.checkAndReserveCommand({
@@ -7873,7 +9443,11 @@ export class HostBroker {
       if (command.type === "message.dispatch" && !isRuntimeMode(payload.runtime_mode)) {
         throw new HostBrokerError("invalid_runtime_mode", "Sending requires the current thread mode.", 400);
       }
+      const projectionRev = this.shellAuthorityRevision(threadId);
       const projection = await this.engineAdapter.getThreadProjection(threadId);
+      if (this.shellAuthorityRevision(threadId) !== projectionRev) {
+        throw new HostBrokerError("thread_session_denied", "The engine thread placement changed.", 403);
+      }
       const thread = checkPlacement(projection);
       const recheck = () => {
         const current = authorize();
@@ -7882,7 +9456,7 @@ export class HostBroker {
         }
       };
       recheck();
-      return this.executeNativeOrchestrationV2Command(envelope, payload, { local, state }, recheck);
+      return this.executeNativeOrchestrationV2Command(envelope, payload, { local, state }, recheck, thread, projectionRev);
     }
     const params = asRecord(payload.params);
     if (envelope.command_kind !== "orchestration.read" || params?.threadId !== threadId) {
@@ -8097,6 +9671,48 @@ export class HostBroker {
     }
   }
 
+  private assertLiveHostUpdateWorkspaceOwner(
+    workspaceId: string | undefined,
+    expectedWorkspaceId?: string,
+  ): void {
+    const normalizedWorkspaceId = typeof workspaceId === "string" ? workspaceId.trim().toLowerCase() : "";
+    if (!normalizedWorkspaceId) {
+      throw new HostBrokerError(
+        "host_update_workspace_required",
+        "host.update requires an authenticated workspace-scoped hybrid-PQ v2 command.",
+        403,
+      );
+    }
+    if (expectedWorkspaceId !== undefined) {
+      const normalizedExpected = expectedWorkspaceId.trim().toLowerCase();
+      if (!normalizedExpected || normalizedWorkspaceId !== normalizedExpected) {
+        throw new HostBrokerError(
+          "host_update_workspace_mismatch",
+          "Signed host.update workspace_id does not match the authenticated routing workspace.",
+          403,
+        );
+      }
+    }
+    const ticket = this.assertFreshProducerTicket();
+    const workspaceIds = ticket.owner_workspace_ids ?? [];
+    const index = workspaceIds.findIndex((id) => id.toLowerCase() === normalizedWorkspaceId);
+    if (index < 0) {
+      throw new HostBrokerError(
+        "host_update_workspace_forbidden",
+        "Signed host.update workspace is not authorized on the fresh Producer Ticket.",
+        403,
+      );
+    }
+    const role = ticket.stock_workspace_roles?.[index];
+    if (role !== "owner") {
+      throw new HostBrokerError(
+        "host_update_owner_role_required",
+        "host.update requires live workspace owner role on the authenticated workspace.",
+        403,
+      );
+    }
+  }
+
   private ownerRuntimeCeiling(binding: LocalBindingRecord): RuntimeMode {
     const seatMode = this.policy.seat_policies[binding.principal_id]?.max_runtime_mode
       ?? binding.owner_launch_runtime_mode ?? "approval-required";
@@ -8245,6 +9861,8 @@ export class HostBroker {
     payload: Record<string, unknown>,
     bindingContext: { readonly local: LocalBindingRecord; readonly state: ThreadSecurityState } | null,
     recheck?: () => void,
+    projectionThread?: Record<string, unknown> | null,
+    projectionRev?: string,
   ): Promise<Record<string, unknown>> {
     const rawCmd = asRecord(payload.command) ?? (typeof payload.type === "string" ? payload : null);
     if (!rawCmd || typeof rawCmd.type !== "string" || rawCmd.type.length === 0) {
@@ -8490,12 +10108,78 @@ export class HostBroker {
       let effectiveMode: RuntimeMode | undefined;
       if (requestedMode !== undefined) {
         effectiveMode = minRuntimeMode(requestedMode, target.maxRuntimeMode);
+      }
+      let verifiedThreadMode: RuntimeMode | undefined;
+      const resolveLiveMaxRuntimeMode = (
+        currentBinding: ReturnType<HostBroker["assertLocalOwnerBinding"]> | null,
+      ): RuntimeMode => this.resolveTargetThreadContext(payload, currentBinding, target.engineThreadId).maxRuntimeMode;
+      const verifyOwnerMessageDispatch = () => {
+        recheck?.();
+        const key = this.admittedControlKey(envelope.key_id);
+        if (!key || key.revoked_at) {
+          throw new HostBrokerError("key_revoked", "Owner control key is unavailable.", 403);
+        }
+        const currentBinding = bindingContext ? this.assertLocalOwnerBinding(envelope.binding_id, envelope.binding_epoch) : null;
+        if (bindingContext && currentBinding) {
+          if (
+            currentBinding.local.engine_thread_id !== target.engineThreadId ||
+            currentBinding.local.engine_project_id !== bindingContext.local.engine_project_id ||
+            currentBinding.local.workspace_root !== bindingContext.local.workspace_root
+          ) {
+            throw new HostBrokerError("binding_changed", "Bound thread placement changed.", 403);
+          }
+        }
+        const modeToEnforce = effectiveMode ?? verifiedThreadMode;
+        if (modeToEnforce !== undefined) {
+          const liveCeiling = resolveLiveMaxRuntimeMode(currentBinding);
+          if (RUNTIME_MODE_RANK[modeToEnforce] > RUNTIME_MODE_RANK[liveCeiling]) {
+            throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed. Retry the message under the current limit.", 403);
+          }
+        }
+      };
+      let sendFence: (() => void) = verifyOwnerMessageDispatch;
+      let refreshFenceAfterMutation: ((postcondition?: {
+        readonly requireUnarchived?: boolean;
+        readonly maxRuntimeMode?: RuntimeMode;
+      }) => Promise<void>) | undefined;
+      if (target.local) {
+        const currentLiveCeiling = () =>
+          resolveLiveMaxRuntimeMode(bindingContext ? this.assertLocalOwnerBinding(envelope.binding_id, envelope.binding_epoch) : null);
+        const fence = await this.unarchiveBoundThreadIfNeeded({
+          threadId: target.engineThreadId,
+          expectedProjectId: target.local.engine_project_id,
+          expectedWorkspaceRoot: target.local.workspace_root ?? null,
+          commandId: `${envelope.command_id}:unarchive`,
+          verifyBeforeDispatch: verifyOwnerMessageDispatch,
+          projectionThread,
+          projectionRev,
+          ...(effectiveMode === undefined ? { maxRuntimeModeAfterUnarchive: currentLiveCeiling } : {}),
+        });
+        if (effectiveMode === undefined) {
+          const liveCeiling = currentLiveCeiling();
+          const observedMode = fence.thread.runtimeMode;
+          if (
+            fence.thread.archivedAt != null ||
+            !isRuntimeMode(observedMode) ||
+            minRuntimeMode(observedMode, liveCeiling) !== observedMode
+          ) {
+            throw new HostBrokerError("thread_not_available", "Bound thread runtime mode exceeds permitted ceiling.", 403);
+          }
+          verifiedThreadMode = observedMode;
+        }
+        sendFence = fence.verifyBeforeSend;
+        refreshFenceAfterMutation = fence.refreshAfterIntentionalMutation;
+      }
+      if (effectiveMode !== undefined) {
         await this.engineAdapter.dispatchCommand({
           type: "thread.runtime-mode.set",
           commandId: `${envelope.command_id}:runtime-mode`,
           threadId: target.engineThreadId,
           runtimeMode: effectiveMode,
-        });
+        }, sendFence);
+        if (refreshFenceAfterMutation) {
+          await refreshFenceAfterMutation({ requireUnarchived: true, maxRuntimeMode: effectiveMode });
+        }
         if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[target.state.activeSessionHighWaterMode]) {
           target.state.activeSessionHighWaterMode = effectiveMode;
         }
@@ -8506,16 +10190,8 @@ export class HostBroker {
           }
         }
       }
-      recheck?.();
-      if (effectiveMode !== undefined) {
-        // The engine may acknowledge the mode write after a policy or seat change.
-        const currentBinding = bindingContext && this.assertLocalOwnerBinding(envelope.binding_id, envelope.binding_epoch);
-        const currentTarget = this.resolveTargetThreadContext(payload, currentBinding, target.engineThreadId);
-        if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[currentTarget.maxRuntimeMode]) {
-          throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed. Retry the message under the current limit.", 403);
-        }
-      }
-      const engineResult = await this.engineAdapter.dispatchCommand(sanitized);
+      sendFence();
+      const engineResult = await this.engineAdapter.dispatchCommand(sanitized, sendFence);
       await this.clearUntrustedProvenanceIfSafe(target);
       return {
         ok: true,
@@ -8621,6 +10297,7 @@ export class HostBroker {
     localWorkspace?: string,
     v2AuthContext?: VerifiedOwnerCommandV2Context,
     assertLiveHandoffAuthority?: () => void,
+    assertLiveOwnerAuthority?: () => void,
   ): Promise<Record<string, unknown>> {
     const resolveLaunchPath = (path: string, projectId = envelope.command_kind === "binding.bind" ? payload.engine_project_id : payload.project_id) => {
       if (localWorkspace && !this.policy.allowed_workspace_roots.length &&
@@ -8866,6 +10543,47 @@ export class HostBroker {
         if (localWorkspace && !bindingContext && envelope.command_kind === "turn.start" && !target.local) {
           this.authorizeSelectedPrivateThread(target.engineThreadId, envelope.key_id);
         }
+        let ownerTurnFence: {
+          readonly verifyBeforeSend: () => void;
+          readonly refreshAfterIntentionalMutation: (postcondition?: {
+            readonly requireUnarchived?: boolean;
+            readonly maxRuntimeMode?: RuntimeMode;
+          }) => Promise<void>;
+        } | undefined;
+        if (target.local && (envelope.command_kind === "turn.start" || envelope.command_kind === "turn.steer")) {
+          const boundLocal = target.local;
+          const verifyTurnUnarchive = () => {
+            const liveKey = this.admittedControlKey(envelope.key_id);
+            if (!liveKey || liveKey.revoked_at) {
+              throw new HostBrokerError("key_revoked", "Owner control key is unavailable.", 403);
+            }
+            const currentBinding = bindingContext && this.assertLocalOwnerBinding(envelope.binding_id, envelope.binding_epoch);
+            const liveLocal = currentBinding?.local ?? this.localBindings.get(boundLocal.binding_id);
+            const liveState = currentBinding?.state ?? this.runtimeStates.get(boundLocal.binding_id);
+            if (
+              !liveLocal ||
+              !liveState ||
+              liveState.fenced ||
+              liveLocal.binding_epoch !== boundLocal.binding_epoch ||
+              liveLocal.engine_thread_id !== target.engineThreadId ||
+              liveLocal.engine_project_id !== boundLocal.engine_project_id ||
+              liveLocal.workspace_root !== boundLocal.workspace_root
+            ) {
+              throw new HostBrokerError("binding_changed", "Bound thread authority changed.", 403);
+            }
+            const currentTarget = this.resolveTargetThreadContext(payload, currentBinding, target.engineThreadId);
+            if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[currentTarget.maxRuntimeMode]) {
+              throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
+            }
+          };
+          ownerTurnFence = await this.unarchiveBoundThreadIfNeeded({
+            threadId: target.engineThreadId,
+            expectedProjectId: boundLocal.engine_project_id,
+            expectedWorkspaceRoot: boundLocal.workspace_root ?? null,
+            commandId: `${envelope.command_id}:unarchive`,
+            verifyBeforeDispatch: verifyTurnUnarchive,
+          });
+        }
         const engineResult = await this.engineAdapter.dispatchTurn({
           engineThreadId: target.engineThreadId,
           commandId: envelope.command_id,
@@ -8881,7 +10599,9 @@ export class HostBroker {
           allowAcceptAlways: this.policy.allow_accept_always,
           provenance: "owner",
           approvalRecipientUserId: this.ownerUserId,
-        });
+        }, ownerTurnFence?.verifyBeforeSend, ownerTurnFence
+          ? () => ownerTurnFence!.refreshAfterIntentionalMutation({ requireUnarchived: true, maxRuntimeMode: effectiveMode })
+          : undefined);
         if (envelope.command_kind === "turn.start") {
           await this.clearUntrustedProvenanceIfSafe(target);
         }
@@ -10639,8 +12359,19 @@ export class HostBroker {
           }
           const engineResult = await this.engineAdapter.upsertSchedule(sanitized);
           const returnedTask = asRecord(engineResult?.task);
-          if (returnedTask && typeof returnedTask.id === "string" && this.schedulesState.lastRawTasksById) {
-            this.schedulesState.lastRawTasksById.set(returnedTask.id.trim(), returnedTask);
+          if (returnedTask && typeof returnedTask.id === "string") {
+            const taskId = returnedTask.id.trim();
+            if (this.schedulesState.lastRawTasksById) {
+              this.schedulesState.lastRawTasksById.set(taskId, returnedTask);
+            }
+            if (this.stockEnabledSchedules.has(taskId)) {
+              if (returnedTask.enabled === false) {
+                this.stockEnabledSchedules.delete(taskId);
+                this.persistStockEnabledSchedules();
+              } else {
+                this.scheduleStockScheduleReconciliation();
+              }
+            }
           }
           return {
             ok: true,
@@ -10664,6 +12395,9 @@ export class HostBroker {
             const returnedTask = asRecord(engineResult?.task);
             if (returnedTask && typeof returnedTask.id === "string" && this.schedulesState.lastRawTasksById) {
               this.schedulesState.lastRawTasksById.set(returnedTask.id.trim(), returnedTask);
+            }
+            if (this.isExactPausedScheduleAck(engineResult, id).confirmed && this.stockEnabledSchedules.delete(id)) {
+              this.persistStockEnabledSchedules();
             }
             return {
               ok: true,
@@ -10710,6 +12444,9 @@ export class HostBroker {
           // Delete stays unconditionally available for cleanup of pre-existing/out-of-policy tasks.
           const engineResult = await this.engineAdapter.deleteSchedule({ id });
           this.schedulesState.lastRawTasksById?.delete(id);
+          if (this.stockEnabledSchedules.delete(id)) {
+            this.persistStockEnabledSchedules();
+          }
           return {
             ok: true,
             command_id: envelope.command_id,
@@ -10727,6 +12464,39 @@ export class HostBroker {
           "Remote schedule.run_now is disabled until the host Engine supports atomic policy-bound conditional runNow.",
           403,
         );
+      }
+
+      case "host.update": {
+        this.assertDeviceScopedEnvelope(envelope, bindingContext, "host.update");
+        const revalidateHostUpdateAuthority = (): void => {
+          if (assertLiveOwnerAuthority) {
+            assertLiveOwnerAuthority();
+          } else if (v2AuthContext) {
+            v2AuthContext.revalidateLiveAuthority();
+          } else {
+            throw new HostBrokerError(
+              "host_update_workspace_required",
+              "host.update requires an authenticated workspace-scoped hybrid-PQ v2 command.",
+              403,
+            );
+          }
+          this.assertLiveHostUpdateWorkspaceOwner(v2AuthContext?.workspaceId, v2AuthContext?.expectedWorkspaceId);
+        };
+        revalidateHostUpdateAuthority();
+        try {
+          const ack = await this.hostUpdateCoordinator.execute({
+            commandId: envelope.command_id,
+            rawPayload: payload,
+            revalidateAuthority: revalidateHostUpdateAuthority,
+          });
+          return { ...ack };
+        } catch (err) {
+          if (err instanceof HostBrokerError) throw err;
+          if (err instanceof HostUpdateRefusalError) {
+            throw new HostBrokerError(err.code, err.message, err.httpStatus);
+          }
+          throw err;
+        }
       }
 
       case "attachment.upload.init": {
@@ -11029,6 +12799,35 @@ export class HostBroker {
 
     ctx.state.activeUntrustedTurn = true;
     this.replayStore.setUntrustedTurnActive(ctx.local.binding_id, boundThreadId, true, this.nowMs());
+    await this.pauseStockSchedulesForUntrustedTurn(ctx.local.binding_id, boundThreadId);
+    const verifyTeammateTurn = () => {
+      const live = this.assertDualAuthorizedBinding(ctx.local.binding_id, ctx.local.binding_epoch);
+      const liveSeatPolicy = getEffectiveSeatPolicy(this.policy, live.local.principal_id);
+      if (
+        live.state.fenced ||
+        live.local.channel_wake_only === true ||
+        live.local.engine_thread_id !== boundThreadId ||
+        live.local.engine_project_id !== ctx.local.engine_project_id ||
+        live.local.workspace_root !== ctx.local.workspace_root ||
+        live.local.inbound_policy !== "workspace_untrusted" ||
+        liveSeatPolicy.inbound_policy !== "workspace_untrusted" ||
+        !this.policy.allowed_providers.includes(live.local.provider) ||
+        !this.verifiedUntrustedProviders.has(live.local.provider)
+      ) {
+        throw new HostBrokerError("binding_not_authorized", "Teammate turn binding authority changed.", 403);
+      }
+      const liveCeiling = minRuntimeMode(liveSeatPolicy.max_runtime_mode, this.policy.max_runtime_mode, "approval-required");
+      if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[liveCeiling]) {
+        throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
+      }
+    };
+    const teammateFence = await this.unarchiveBoundThreadIfNeeded({
+      threadId: boundThreadId,
+      expectedProjectId: ctx.local.engine_project_id,
+      expectedWorkspaceRoot: ctx.local.workspace_root ?? null,
+      commandId: `${req.command_id}:unarchive`,
+      verifyBeforeDispatch: verifyTeammateTurn,
+    });
     const engineResult = await this.engineAdapter.dispatchTurn({
       engineThreadId: boundThreadId,
       commandId: req.command_id,
@@ -11040,7 +12839,10 @@ export class HostBroker {
       approvalRecipientUserId: this.ownerUserId,
       senderPrincipalId: req.sender_principal_id,
       freshContext: sessionRestarted,
-    });
+    }, teammateFence.verifyBeforeSend, () => teammateFence.refreshAfterIntentionalMutation({
+      requireUnarchived: true,
+      maxRuntimeMode: effectiveMode,
+    }));
 
     return {
       ok: true,
@@ -11356,8 +13158,43 @@ export class HostBroker {
       const wakeScope = claims.channel_id ? `channel ${claims.signal_kind}` : claims.signal_kind;
       const brokerPrompt = `CommonSwarm wake (same-owner ${wakeScope}): run cswarm check and handle the new message.`;
 
+      const verifySameOwnerWake = () => {
+        const live = this.assertDualAuthorizedBinding(local.binding_id, local.binding_epoch);
+        const liveSeatPolicy = getEffectiveSeatPolicy(this.policy, live.local.principal_id);
+        const liveMirror = this.deviceThreadStates.get(boundThreadId) ?? null;
+        const liveUntrusted =
+          live.state.activeUntrustedTurn ||
+          (liveMirror?.activeUntrustedTurn ?? false) ||
+          this.replayStore.isUntrustedTurnActiveByThread(boundThreadId);
+        if (
+          live.state.fenced ||
+          liveUntrusted ||
+          live.local.channel_wake_only === true ||
+          live.local.engine_thread_id !== boundThreadId ||
+          live.local.engine_project_id !== local.engine_project_id ||
+          live.local.workspace_root !== local.workspace_root ||
+          !this.policy.allowed_providers.includes(live.local.provider) ||
+          !this.isSameOwnerWakeAllowed(live.local, liveSeatPolicy)
+        ) {
+          throw new HostBrokerError("binding_not_authorized", "Same-owner wake binding authority changed.", 403);
+        }
+        const liveCeiling = live.local.owner_launch_runtime_mode !== undefined
+          ? minRuntimeMode(this.ownerRuntimeCeiling(live.local), live.local.owner_launch_runtime_mode)
+          : this.ownerRuntimeCeiling(live.local);
+        if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[liveCeiling]) {
+          throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
+        }
+      };
+
       let engineResult: Record<string, unknown>;
       try {
+        const sameOwnerFence = await this.unarchiveBoundThreadIfNeeded({
+          threadId: boundThreadId,
+          expectedProjectId: local.engine_project_id,
+          expectedWorkspaceRoot: local.workspace_root ?? null,
+          commandId: `${canonicalCommandId}:unarchive`,
+          verifyBeforeDispatch: verifySameOwnerWake,
+        });
         engineResult = await this.engineAdapter.dispatchTurn({
           engineThreadId: boundThreadId,
           commandId: canonicalCommandId,
@@ -11369,7 +13206,10 @@ export class HostBroker {
           approvalRecipientUserId: this.ownerUserId,
           senderPrincipalId: claims.sender_principal_id,
           freshContext: false,
-        });
+        }, sameOwnerFence.verifyBeforeSend, () => sameOwnerFence.refreshAfterIntentionalMutation({
+          requireUnarchived: true,
+          maxRuntimeMode: effectiveMode,
+        }));
       } catch (err) {
         const isDeterministic =
           (err instanceof HostBrokerError || err instanceof EngineAdapterError) &&
@@ -11623,8 +13463,37 @@ export class HostBroker {
 
       state.activeUntrustedTurn = true;
       this.replayStore.setUntrustedTurnActive(local.binding_id, boundThreadId, true, this.nowMs());
+      await this.pauseStockSchedulesForUntrustedTurn(local.binding_id, boundThreadId);
+      const verifyUntrustedInboxWake = () => {
+        const live = this.assertDualAuthorizedBinding(local.binding_id, local.binding_epoch);
+        const liveSeatPolicy = getEffectiveSeatPolicy(this.policy, live.local.principal_id);
+        if (
+          live.state.fenced ||
+          live.local.channel_wake_only === true ||
+          live.local.engine_thread_id !== boundThreadId ||
+          live.local.engine_project_id !== local.engine_project_id ||
+          live.local.workspace_root !== local.workspace_root ||
+          live.local.inbound_policy !== "workspace_untrusted" ||
+          liveSeatPolicy.inbound_policy !== "workspace_untrusted" ||
+          !this.policy.allowed_providers.includes(live.local.provider) ||
+          !this.verifiedUntrustedProviders.has(live.local.provider)
+        ) {
+          throw new HostBrokerError("binding_not_authorized", "Wake binding authority changed.", 403);
+        }
+        const liveCeiling = minRuntimeMode(liveSeatPolicy.max_runtime_mode, this.policy.max_runtime_mode, "approval-required");
+        if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[liveCeiling]) {
+          throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
+        }
+      };
       let engineResult: Record<string, unknown>;
       try {
+        const untrustedFence = await this.unarchiveBoundThreadIfNeeded({
+          threadId: boundThreadId,
+          expectedProjectId: local.engine_project_id,
+          expectedWorkspaceRoot: local.workspace_root ?? null,
+          commandId: `${engineCommandId}:unarchive`,
+          verifyBeforeDispatch: verifyUntrustedInboxWake,
+        });
         engineResult = await this.engineAdapter.dispatchTurn({
           engineThreadId: boundThreadId,
           commandId: engineCommandId,
@@ -11636,7 +13505,10 @@ export class HostBroker {
           approvalRecipientUserId: this.ownerUserId,
           senderPrincipalId,
           freshContext: sessionRestarted,
-        });
+        }, untrustedFence.verifyBeforeSend, () => untrustedFence.refreshAfterIntentionalMutation({
+          requireUnarchived: true,
+          maxRuntimeMode: effectiveMode,
+        }));
       } catch (err) {
         const isDeterministic =
           (err instanceof HostBrokerError || err instanceof EngineAdapterError) &&
@@ -11949,12 +13821,16 @@ export class HostBroker {
 
   close(): void {
     this.closed = true;
+    this.hostUpdateCoordinator.close();
     if (this.producerTicketExpiryTimer) clearTimeout(this.producerTicketExpiryTimer);
     this.producerTicketExpiryTimer = null;
+    this.clearStockScheduleRetryTimer();
     for (const finish of [...this.ticketRefreshWaiters, ...this.controlKeyMaterialWaiters.keys()]) finish();
     this.shellState.subscriptionGen += 1;
     this.shellState.subscribed = false;
     this.shellState.subscribing = false;
+    this.shellState.caughtUp = false;
+    this.bumpShellAuthorityRevision();
     const shellHandle = this.shellState.unsubscribeHandle;
     this.shellState.unsubscribeHandle = null;
     if (shellHandle) {
@@ -14008,6 +15884,39 @@ export class HostBroker {
           workspace_id: liveGrant.workspace_id,
           correlation_id: correlationId,
         });
+        const verifyDelegatedSend = () => {
+          const liveTarget = this.findAuthorizedDelegatedBinding({
+            bindingId: target.binding_id,
+            engineThreadId: target.engine_thread_id!,
+            localKey,
+            liveGrant,
+          });
+          if (
+            liveTarget.binding_epoch !== target.binding_epoch ||
+            liveTarget.engine_thread_id !== target.engine_thread_id ||
+            liveTarget.engine_project_id !== target.engine_project_id ||
+            liveTarget.workspace_root !== target.workspace_root
+          ) {
+            throw new HostBrokerError("binding_changed", "Delegated target binding changed.", 403);
+          }
+          const liveCeiling = clampDelegatedRuntimeMode({
+            requestedMode: payload.runtime_mode,
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+            seatPolicy: getEffectiveSeatPolicy(this.policy, liveTarget.principal_id),
+          });
+          if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[liveCeiling]) {
+            throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
+          }
+        };
+        const delegatedFence = await this.unarchiveBoundThreadIfNeeded({
+          threadId: target.engine_thread_id,
+          expectedProjectId: target.engine_project_id,
+          expectedWorkspaceRoot: target.workspace_root ?? null,
+          commandId: `${commandId}:unarchive`,
+          verifyBeforeDispatch: verifyDelegatedSend,
+        });
         const engineResult = await this.engineAdapter.dispatchTurn({
           engineThreadId: target.engine_thread_id,
           commandId,
@@ -14018,7 +15927,10 @@ export class HostBroker {
           provenance: "teammate",
           approvalRecipientUserId: this.ownerUserId,
           senderPrincipalId: liveGrant.lead_principal_id,
-        });
+        }, delegatedFence.verifyBeforeSend, () => delegatedFence.refreshAfterIntentionalMutation({
+          requireUnarchived: true,
+          maxRuntimeMode: effectiveMode,
+        }));
         return {
           ok: true,
           correlation_id: correlationId,

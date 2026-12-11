@@ -6,7 +6,14 @@ import type { KeybindingRule } from "../../../packages/upstream-orchestration/sr
 import { assertTrustedIpcSender } from "./ipc-guard.ts";
 import { editStockKeybindings, stockKeybindingsResult } from "./stock-keybindings.ts";
 
-export type { StockEngineLease, StockSocket, StockWindow } from "../../../../src/host/broker/stock-engine-bridge.js";
+export type {
+  StockAccountContext,
+  StockCaller,
+  StockEngineLease,
+  StockSocket,
+  StockSocketEvent,
+  StockWindow,
+} from "../../../../src/host/broker/stock-engine-bridge.js";
 
 export class StockEngineBridge extends ScopedEngineBridge {
   constructor(options: Omit<ScopedEngineOptions, "assertSender" | "keybindings">) {
