@@ -15,6 +15,8 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
+  type CallToolResult,
+  type Tool,
   ErrorCode,
   ListToolsRequestSchema,
   McpError,
@@ -34,6 +36,7 @@ import {
 } from "./destination.js";
 import { McpOAuthManager } from "./oauth.js";
 import {
+  MAX_TOOL_RESULT_CHARS,
   McpGatewayPolicyEngine,
   sanitizeUntrustedToolResult,
 } from "./policy-engine.js";
@@ -87,7 +90,16 @@ export type LiveProviderSessionAuthorityVerifier = (
   session: ScopedProviderSession,
 ) => Promise<boolean> | boolean;
 
+export const SEAT_TOOL_PREFIX = "cswarm_";
+
+export interface SeatToolsProvider {
+  list(session: ScopedProviderSession): Promise<readonly Tool[]>;
+  call(session: ScopedProviderSession, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult>;
+  release(session: ScopedProviderSession): void;
+}
+
 export interface HostMcpGatewayServiceOptions {
+  readonly seatTools?: SeatToolsProvider;
   readonly stateDir: string;
   readonly vaultMasterKey: Uint8Array;
   readonly allowedWorkspaceRoots: readonly string[];
@@ -269,12 +281,15 @@ export class HostMcpGatewayService {
   private readonly sandboxBinaryOverride?: string;
 
   private readonly connectors = new Map<string, McpConnectorConfig>();
+  private readonly seatTools?: SeatToolsProvider;
+  private readonly expiryTimers = new Map<string, NodeJS.Timeout>();
   private readonly providerSessions = new Map<string, ScopedProviderSession>();
   private readonly activeStdioChildren = new Map<string, Set<ManagedStdioChild>>();
   private activeContextScope: McpScopeBinding | null = null;
   private providerBridge: { readonly endpoint: string; readonly close: () => Promise<void> } | null = null;
 
   constructor(options: HostMcpGatewayServiceOptions) {
+    this.seatTools = options.seatTools;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.allowedWorkspaceRoots = [...options.allowedWorkspaceRoots];
     if (options.allowedWorkspaceRootsResolver) {
@@ -723,16 +738,26 @@ export class HostMcpGatewayService {
       revoked: false,
     };
     this.providerSessions.set(token, session);
+    if (this.seatTools && bindingId) {
+      const timer = setTimeout(() => this.revokeProviderToken(token), session.expiresAtMs - now);
+      this.expiryTimers.set(token, timer.unref());
+    }
     return session;
+  }
+
+  private retireProviderSession(session: ScopedProviderSession, reason: string): number {
+    const { token } = session;
+    session.revoked = true;
+    this.providerSessions.delete(token);
+    clearTimeout(this.expiryTimers.get(token));
+    this.expiryTimers.delete(token);
+    this.seatTools?.release(session);
+    return this.limiter.abortMatching((key) => key.startsWith(`${token}|`), reason);
   }
 
   revokeProviderToken(token: string): void {
     const session = this.providerSessions.get(token);
-    if (session) {
-      session.revoked = true;
-      this.providerSessions.delete(token);
-      this.limiter.abortMatching((key) => key.startsWith(`${token}|`), "provider_token_revoked");
-    }
+    if (session) this.retireProviderSession(session, "provider_token_revoked");
   }
 
   revokeProviderTokensByMatch(filter: {
@@ -743,16 +768,14 @@ export class HostMcpGatewayService {
   }): number {
     const normalizedBindingId = filter.bindingId?.trim() ? normalizeId(filter.bindingId) : undefined;
     let revoked = 0;
-    for (const [token, session] of this.providerSessions.entries()) {
+    for (const session of this.providerSessions.values()) {
       const matched =
         filter.all === true ||
         (filter.threadId !== undefined && session.threadId === filter.threadId) ||
         (filter.providerSessionId !== undefined && session.providerSessionId === filter.providerSessionId) ||
         (normalizedBindingId !== undefined && session.bindingId === normalizedBindingId);
       if (!matched) continue;
-      session.revoked = true;
-      this.providerSessions.delete(token);
-      this.limiter.abortMatching((key) => key.startsWith(`${token}|`), "provider_session_revoked");
+      this.retireProviderSession(session, "provider_session_revoked");
       revoked += 1;
     }
     return revoked;
@@ -760,7 +783,9 @@ export class HostMcpGatewayService {
 
   validateProviderToken(token: string): ScopedProviderSession | null {
     const session = this.providerSessions.get(token);
-    if (!session || session.revoked || this.nowMs() >= session.expiresAtMs) {
+    if (!session) return null;
+    if (session.revoked || this.nowMs() >= session.expiresAtMs) {
+      this.revokeProviderToken(token);
       return null;
     }
     if (this.activeContextScope && !sameScope(this.activeContextScope, session.scope)) {
@@ -1094,6 +1119,7 @@ export class HostMcpGatewayService {
   }
 
   async stopTrustedProviderMcpBridge(): Promise<void> {
+    if (this.seatTools) this.revokeProviderTokensByMatch({ all: true });
     const active = this.providerBridge;
     this.providerBridge = null;
     if (active) {
@@ -1439,11 +1465,23 @@ export class HostMcpGatewayService {
           { code: "invalid_provider_token" },
         );
       }
+      let seatTools: readonly Tool[] = [];
+      if (this.seatTools && liveForList.bindingId && !directOnlyRequested) {
+        try {
+          seatTools = await this.seatTools.list(liveForList);
+        } catch {
+          // A missing or unavailable seat does not affect connector grants.
+        }
+        if (!await this.validateProviderTokenLive(providerToken)) {
+          gatewayHttpStatus = 401;
+          throw new McpError(-32001, "Scoped provider MCP binding is no longer authorized.", { code: "invalid_provider_token" });
+        }
+      }
       const advertised = this.listAuthorizedProviderTools(liveForList.scope, {
         directOnly: directOnlyRequested,
       });
       return {
-        tools: advertised.map((entry) => entry.tool),
+        tools: [...advertised.map((entry) => entry.tool), ...seatTools],
       };
     });
 
@@ -1485,6 +1523,27 @@ export class HostMcpGatewayService {
       extra.signal.addEventListener("abort", onExtraAbort, { once: true });
 
       try {
+        if (requestedName.startsWith(SEAT_TOOL_PREFIX) && this.seatTools) {
+          const denied = new McpGatewayError("tool_denied", "Seat tool is unavailable.", 403);
+          if (directOnlyRequested || !liveForCall.bindingId || explicitConnectorId) throw denied;
+          let result: CallToolResult;
+          try {
+            result = await this.seatTools.call(liveForCall, requestedName,
+              (rawArgs ?? {}) as Record<string, unknown>, abortController.signal);
+          } catch {
+            // Do not expose SDK, profile or filesystem errors across the provider boundary.
+            throw denied;
+          }
+          if (!await this.validateProviderTokenLive(providerToken)) {
+            throw new McpGatewayError("invalid_provider_token", "Scoped provider MCP binding is no longer authorized.", 401);
+          }
+          // Seat results come from our own cswarm handlers, which already mark workspace content
+          // untrusted_content, so they skip the connector sanitizer and keep only the size cap.
+          if (JSON.stringify(result).length > MAX_TOOL_RESULT_CHARS) {
+            throw new McpGatewayError("response_too_large", "Seat tool result exceeds the gateway limit.", 413);
+          }
+          return result;
+        }
         let targetConnectorId: string;
         let targetToolName: string;
         if (explicitConnectorId) {
@@ -1593,11 +1652,9 @@ export class HostMcpGatewayService {
 
   private fenceOutsideScope(activeScope: McpScopeBinding, reason: string): number {
     let total = 0;
-    for (const [token, session] of this.providerSessions.entries()) {
+    for (const session of this.providerSessions.values()) {
       if (!sameScope(session.scope, activeScope)) {
-        session.revoked = true;
-        this.providerSessions.delete(token);
-        total += this.limiter.abortMatching((key) => key.startsWith(`${token}|`), reason);
+        total += this.retireProviderSession(session, reason);
       }
     }
     for (const connector of this.connectors.values()) {

@@ -641,6 +641,14 @@ export function parseLocalOwnerActionPayload(raw: unknown, label: string): Parse
   return { context: parseAuthoritativeClaim(obj.context) };
 }
 
+export function parseHostSetSeatToolsPayload(raw: unknown) {
+  const obj = assertStrictPayloadObject(raw, new Set(["context", "principalId", "enabled"]), "host:setSeatTools");
+  if (typeof obj.principalId !== "string" || !UUID_OR_ID_RE.test(obj.principalId) || typeof obj.enabled !== "boolean") {
+    throw new DesktopIpcSecurityError("invalid_payload", "An agent identifier and boolean enabled are required.");
+  }
+  return { context: parseAuthoritativeClaim(obj.context), principalId: obj.principalId, enabled: obj.enabled };
+}
+
 export interface ParsedHostSetPairingModePayload {
   readonly context: DesktopAuthoritativeClaim;
   readonly pairingMode: "account_auto" | "manual_sas";

@@ -133,7 +133,7 @@
   padding: 0 4px;
 }
 
-[data-slot="agent-row"]:has([data-slot="agent-memberships"]) {
+[data-slot="agent-row"]:has([data-slot="agent-memberships"], [data-slot="agent-tools-failed"]) {
   flex-wrap: wrap;
   row-gap: 2px;
   padding-block: 8px;
@@ -302,6 +302,12 @@
 }
 
 /* The server's sentence for a refusal, on its own line under the field, in full. */
+[data-slot="agent-tools-failed"] {
+  order: 7;
+  padding-left: 46px;
+}
+
+[data-slot="agent-tools-failed"],
 [data-slot="agent-rename-failed"] {
   flex-basis: 100%;
   margin: 0;

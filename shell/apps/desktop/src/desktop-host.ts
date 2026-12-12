@@ -18,6 +18,8 @@ import type { HostBroker } from "../../../../src/host/broker/broker.js";
  *   disconnect transport, and clear the Electron HTTP/storage cache partition.
  */
 import { DesktopHostDrain } from "./host-drain.js";
+import { DesktopSeatTools } from "./seat-tools.js";
+import { DesktopSeatAccess, SeatAccessRefused } from "./seat-access.js";
 import { DesktopChannelWake } from "./channel-wake.js";
 import { ChannelWakeMcp } from "./channel-wake-mcp.js";
 import { cloudTarget } from "../../../../src/cloud/config.js";
@@ -127,6 +129,7 @@ import {
   parseHostSetPairingModePayload,
   parseLocalOwnerActionPayload,
   parseHostLaunchNativeAgentPayload,
+  parseHostSetSeatToolsPayload,
   parseHostPairLocalPayload,
   parseHostRenameLocalPayload,
   parseHostSetupLocalPayload,
@@ -826,6 +829,8 @@ export class DesktopHost {
     projectId: string; keyId: string | null; root: string | null; pinned: PinnedAccountContext;
   };
   private readonly onProjectProviders: DesktopHostOptions["onProjectProviders"];
+  private readonly seatTools: DesktopSeatTools;
+  private readonly seatAccess?: DesktopSeatAccess;
   private readonly channelWake?: DesktopChannelWake;
   private readonly channelWakeMcp?: ChannelWakeMcp;
   private readonly unsubAccounts: () => void;
@@ -1023,6 +1028,10 @@ export class DesktopHost {
       mcpMasterStore.setItem("mcp_gateway_master_key_v1", mcpMasterKey.toString("base64url"));
     }
 
+    const seatAccessRoot = join(options.dataDir, "seat-access");
+    this.seatTools = new DesktopSeatTools(() => this.seatAccess, code => {
+      this.debugLog.record({ level: "warn", category: "host", action: "seat_tools", code });
+    });
     this.mcpGateway = new HostMcpGatewayService({
       stateDir: join(options.dataDir, "mcp-gateway"),
       vaultMasterKey: mcpMasterKey,
@@ -1034,9 +1043,11 @@ export class DesktopHost {
       allowedWorkspaceRootsResolver: () => this.resolveApprovedMcpWorkspaceRoots(),
       excludedPrivateRoots: [
         options.dataDir,
+        seatAccessRoot,
         join(options.dataDir, "mcp-gateway"),
         ...(this.embeddedHost?.stateDir ? [this.embeddedHost.stateDir] : []),
       ],
+      seatTools: this.seatTools,
       verifyLiveProviderSessionAuthority: (session) => this.verifyLiveProviderMcpSessionAuthority(session),
       ...(options.mcpGatewayDestinationPolicy ? { destinationPolicy: options.mcpGatewayDestinationPolicy } : {}),
       ...(options.mcpGatewayTransport ? { transport: options.mcpGatewayTransport } : {}),
@@ -1139,6 +1150,13 @@ export class DesktopHost {
       },
       nowMs: options.now,
     });
+    if (this.embeddedHost) {
+      this.seatAccess = new DesktopSeatAccess({
+        root: seatAccessRoot, host: this.embeddedHost, accounts: this.accounts, connection: this.connection,
+        verify: owner => this.resolveVerifiedHostIdentity(owner), broker: this.onboardingBrokerIpc,
+        target: cloudTarget(this.config.apiUrl, this.config.anonKey),
+      });
+    }
     if (this.embeddedHost?.getWakeStateDir) {
       this.channelWake = new DesktopChannelWake(this.embeddedHost, this.accounts, this.connection,
         cloudTarget(this.config.apiUrl, this.config.anonKey), this.confirmLocalHostAction);
@@ -1177,6 +1195,11 @@ export class DesktopHost {
         if (status?.state !== "running" || tokenChanged) {
           closePooledOwnerSocket();
           invalidateDetectedLocalProvidersCache();
+        }
+        if (status?.state === "running" && liveToken && tokenChanged) {
+          void this.seatAccess?.onHostStarted().catch(() => {
+            this.debugLog.record({ level: "warn", category: "host", action: "seat_access:cleanup", code: "seat_access_failed" });
+          });
         }
         this.channelWake?.refreshInBackground();
         if (status?.state === "error") {
@@ -5587,6 +5610,42 @@ export class DesktopHost {
           return { ok: true, data: stripSecretsFromIpcResponse(result) };
         }
 
+        case DESKTOP_IPC_CHANNELS.HOST_LIST_SEAT_TOOLS:
+        case DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS: {
+          const change = channel === DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS
+            ? parseHostSetSeatToolsPayload(rawPayload) : null;
+          const context = change?.context ?? parseLocalOwnerActionPayload(rawPayload, "host:listSeatTools").context;
+          try {
+            const pinned = assertAuthoritativeState(this.accounts, context);
+            const access = this.seatAccess;
+            if (!access || !this.resolveVerifiedHostIdentity(pinned.userId)) throw new SeatAccessRefused("host_changed");
+            const rows = await access.list();
+            assertPinnedContextCurrent(pinned);
+            if (!change) {
+              return { ok: true, data: { rows: rows.map(({ principalId, enabled }) => ({ principalId, enabled })) } };
+            }
+            const row = rows.find(r => r.principalId === change.principalId);
+            if (!row) throw new SeatAccessRefused("not_found");
+            const { bindingId, bindingEpoch, principalId } = row;
+            try {
+              const result = change.enabled
+                ? await access.ensure({ bindingId, bindingEpoch, principalId })
+                : await access.disable({ bindingId, bindingEpoch, principalId });
+              assertPinnedContextCurrent(pinned);
+              if ("code" in result) throw new SeatAccessRefused(result.code);
+              return { ok: true, data: { enabled: change.enabled } };
+            } finally {
+              this.seatTools.releaseBinding(bindingId);
+            }
+          } catch (error) {
+            const code = error instanceof SeatAccessRefused && error.code !== "not_enabled" ? error.code
+              : error instanceof DesktopIpcSecurityError && error.code === "unauthenticated" ? "signed_out"
+              : error instanceof DesktopIpcSecurityError && error.code === "stale_context" ? "account_changed"
+              : "setup_failed";
+            throw new DesktopIpcSecurityError(code, "Seat tools unavailable.");
+          }
+        }
+
         case DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT: {
           const req = parseHostLaunchNativeAgentPayload(rawPayload);
           const pinned = assertAuthoritativeState(this.accounts, req.context, req.workspaceId);
@@ -5848,6 +5907,16 @@ export class DesktopHost {
             },
             assertCurrent: () => assertPinnedContextCurrent(pinned, req.workspaceId),
             ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
+          });
+          const { bindingId, bindingEpoch } = result;
+          setImmediate(() => {
+            if (this.destroyed) return;
+            const failed = () => this.debugLog.record({
+              level: "warn", category: "host", action: "seat_access:ensure", code: "seat_access_failed",
+            });
+            void this.seatAccess?.ensure({ bindingId, bindingEpoch }).then(access => {
+              if ("code" in access) failed();
+            }, failed).finally(() => this.seatTools.releaseBinding(bindingId));
           });
           return { ok: true, data: stripSecretsFromIpcResponse(result) };
         }

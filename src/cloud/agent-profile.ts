@@ -6,7 +6,7 @@ import { cloudTarget, type CloudTarget } from "./config.js";
 import { parseAgentCredentialInput, type AgentCredentialInput } from "./agent-credential-input.js";
 import { agentCredentialStore, credentialLineageKey } from "./agent-credential.js";
 import { AgentCredentialSession } from "./renewal.js";
-import { assertLocalSessionBinding, listSessionContextFiles, sessionProofOf } from "./session-context.js";
+import { assertLocalSessionBinding, listSessionContextFiles, readSessionContext, sessionProofOf } from "./session-context.js";
 import { readSecureJsonFileIfPresent, writeSecureJsonFile, writeSecureJsonFileExclusive, withFileLock } from "./storage.js";
 import { CONNECT_PROFILE_FILES } from "./connect-profile-files.js";
 import {
@@ -269,10 +269,10 @@ export async function readProfileCredential(profile: AgentProfile): Promise<Agen
   return agent;
 }
 
-export async function openProfileCredential(profile: AgentProfile, fetcher: typeof fetch = fetch): Promise<AgentCredentialSession> {
+export async function openProfileCredential(profile: AgentProfile, fetcher: typeof fetch = fetch, stateDirectory?: string): Promise<AgentCredentialSession> {
   const agent = await readProfileCredential(profile);
   const target = checkedTarget(profile.url, profile.anon_key);
-  const store = await agentCredentialStore({ target, lineageKey: credentialLineageKey(agent.token) });
+  const store = await agentCredentialStore({ target, lineageKey: credentialLineageKey(agent.token), stateDirectory });
   return AgentCredentialSession.open({ target, workspaceId: profile.workspace_id, presented: agent, store, fetcher });
 }
 
@@ -417,7 +417,21 @@ export function agentWorkspaceStatePath(profilePath:string,homeWorkspace:string,
     : join(dirname(profilePath),`workspace-${workspace.toLowerCase()}`,'profile.json');
 }
 
-export async function profileWorkspaceSession(home:AgentProfile,target:AgentProfile,hostSessionId?:string) {
+export async function profileWorkspaceSession(home: AgentProfile, target: AgentProfile, hostSessionId?: string, seatStateDirectory?: string) {
+  // Embedded seats keep proof and renewal state together, outside the CLI inventory.
+  // Never fall back to a different session or to an unproved request.
+  if (seatStateDirectory !== undefined) {
+    const path = join(seatStateDirectory, "session.json");
+    const context = await readSessionContext(path);
+    if (!hostSessionId || !sessionProofOf(context)) {
+      throw new AgentSetupError("profile_session_conflict", "A live seat session is required.");
+    }
+    assertLocalSessionBinding(context, {
+      target: profileTarget(home), tokenPrincipalId: home.principal_id, flagWorkspaceId: home.workspace_id,
+      tokenFile: home.credential_file, hostSessionId,
+    });
+    return { context, path };
+  }
   return await profileSessionContext(target,hostSessionId)
     ?? (target.workspace_id===home.workspace_id ? null : await profileSessionContext(home,hostSessionId));
 }

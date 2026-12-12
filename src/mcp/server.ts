@@ -4,9 +4,10 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { AgentSetupError, openProfileCredential, privatePath, profileSessionContext, profileWorkspaceSession, profileTarget, readAgentProfile, selectAgentWorkspace, agentWorkspaceStatePath } from "../cloud/agent-profile.js";
+import { AgentSetupError, openProfileCredential, privatePath, profileWorkspaceSession, profileTarget, readAgentProfile, selectAgentWorkspace, agentWorkspaceStatePath } from "../cloud/agent-profile.js";
 import { AGENT_CHECK_DIRECT_TIMEOUT_MS, checkAgentMessages, cachedAgentMessage, assertProfileIdentity } from "../cloud/agent-check.js";
 import { bindSessionProof } from "../cloud/session-proof.js";
 import { listSessionContexts, sessionProofOf } from "../cloud/session-context.js";
@@ -174,8 +175,15 @@ export async function sendWithDeferredCommit<T extends object>(
   } finally { if (id !== undefined) commits.delete(id); }
 }
 
-/** One account connection; each call resolves its own workspace and proof. */
 export async function serveMcp(options: McpServerOptions): Promise<void> {
+  await connectCswarmMcp(options, new StdioServerTransport());
+}
+
+/** One account connection; each call resolves its own workspace and proof. */
+export async function connectCswarmMcp(
+  options: McpServerOptions & { seatStateDirectory?: string },
+  transport: Transport,
+): Promise<Server> {
   const profilePath = privatePath(options.profilePath);
   const profile = await readAgentProfile(profilePath, options.hostSessionId);
   /* Sends whose outcome came back unknown once. A retry with the same request_id is the right first
@@ -188,7 +196,8 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
     if (unknownOnce.size > 256) unknownOnce.delete(unknownOnce.values().next().value!);
     return { outcome: "unknown", retry_with_same_request_id: true };
   };
-  const contexts = await listSessionContexts(profile.workspace_id, profile.principal_id);
+  const contexts = options.seatStateDirectory === undefined
+    ? await listSessionContexts(profile.workspace_id, profile.principal_id) : [];
   if (!options.hostSessionId && contexts.some(context => context.released_at === null && sessionProofOf(context) !== null)) {
     throw new AgentSetupError("host_session_required", "This managed agent needs --host-session-id from its current host session.");
   }
@@ -196,13 +205,12 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
     throw new AgentSetupError("host_session_invalid", "Use the current host's session ID.");
   }
   // Fail closed before advertising tools if the selected context belongs to another session.
-  await profileSessionContext(profile, options.hostSessionId);
-  const transport = new StdioServerTransport();
+  await profileWorkspaceSession(profile, profile, options.hostSessionId, options.seatStateDirectory);
   const commitAfterWrite = new Map<string | number, () => Promise<void>>();
   let responseCommit: Promise<void> = Promise.resolve();
   const rawSend = transport.send.bind(transport);
-  transport.send = message => {
-    const sent = sendWithDeferredCommit(message, rawSend, commitAfterWrite);
+  transport.send = (message, sendOptions) => {
+    const sent = sendWithDeferredCommit(message, value => rawSend(value, sendOptions), commitAfterWrite);
     if ("id" in message && (typeof message.id === "string" || typeof message.id === "number") && "result" in message) {
       responseCommit = sent.catch(() => undefined);
     }
@@ -215,9 +223,9 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
    * nothing. Nothing is cached, so enabling, a grant/lead change or disabling shows at the next list. */
   const adminAccess = async (): Promise<{ seatAdminGrantOn: boolean; workspaceLeadOn: boolean }> => {
     try {
-      const managed = await profileWorkspaceSession(profile, profile, options.hostSessionId);
+      const managed = await profileWorkspaceSession(profile, profile, options.hostSessionId, options.seatStateDirectory);
       const fetcher = bindSessionProof(fetch, managed ? sessionProofOf(managed.context) : null);
-      const token = await (await openProfileCredential(profile, fetcher)).bearer();
+      const token = await (await openProfileCredential(profile, fetcher, options.seatStateDirectory)).bearer();
       const target = profileTarget(profile);
       const [seatAdminGrantOn, workspaceLeadOn] = await Promise.all([
         readSeatAdminSelf(target, token, profile.workspace_id, fetcher)
@@ -234,7 +242,7 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
   };
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...STDIO_MCP_TOOLS, ...mergeAdminMcpTools(await adminAccess())] }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    // A check response records its shown asks only after stdout accepts the response.
+    // A check response records its shown asks only after the transport accepts the response.
     // Do not let the next tool call race that durable turn context.
     await responseCommit;
     let selected:ReturnType<typeof stdioWorkspaceArguments>;
@@ -245,12 +253,12 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
     const stateProfilePath=agentWorkspaceStatePath(profilePath,homeProfile.workspace_id,callProfile.workspace_id);
     return await (async (profile:typeof callProfile)=>{
   const authenticated = async () => {
-    const managed = await profileWorkspaceSession(homeProfile,profile, options.hostSessionId);
+    const managed = await profileWorkspaceSession(homeProfile, profile, options.hostSessionId, options.seatStateDirectory);
     const fetcher = withStdioTransportHeader(
       bindSessionProof(fetch, managed ? sessionProofOf(managed.context) : null),
       profileTarget(profile).url,
     );
-    const credential = await openProfileCredential(homeProfile, fetcher);
+    const credential = await openProfileCredential(homeProfile, fetcher, options.seatStateDirectory);
     const token = await credential.bearer();
     return { fetcher, token };
   };
@@ -263,7 +271,7 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
 
     if(request.params.name==='workspaces') {
       if(Object.keys(selected.arguments).length) throw new McpError(ErrorCode.InvalidParams,'Unknown argument.');
-      const managed=await profileWorkspaceSession(homeProfile,profile,options.hostSessionId);
+      const managed=await profileWorkspaceSession(homeProfile, profile, options.hostSessionId, options.seatStateDirectory);
       return {content:[{type:'text',text:JSON.stringify(capMcpResult(await agentWorkspaces(homeProfile,bindSessionProof(fetch,managed?sessionProofOf(managed.context):null))))}]};
     }
     if (
@@ -1025,7 +1033,7 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
           } else {
             let deferredCommit: ((lastVisibleId?: string) => Promise<void>) | undefined;
             const result = await checkAgentMessages({ profilePath, workspaceId:profile.workspace_id, hostSessionId: options.hostSessionId,
-              includeWithheld: true,
+              seatStateDirectory: options.seatStateDirectory, includeWithheld: true,
               timeoutMs: AGENT_CHECK_DIRECT_TIMEOUT_MS,
               present: async () => undefined,
               deferCursorCommit: commit => { deferredCommit = commit; },
@@ -1303,4 +1311,5 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
     })(callProfile);
   });
   await server.connect(transport);
+  return server;
 }

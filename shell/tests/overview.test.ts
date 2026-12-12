@@ -10,6 +10,7 @@ import { test } from "node:test";
 import type { AgentWorkFacts, HomeOverview } from "../../src/protocol/home-contract.ts";
 import { hostedSeatNameValid } from "../../src/protocol/hosted-authority.ts";
 import { AGENT_NAME_RULE, AGENT_NAME_TAKEN_MESSAGE, PRINCIPAL_NAME_TAKEN } from "../../src/protocol/workspace-commands.ts";
+import { seatToolsError, seatToolsForAgent } from "../apps/web/src/agents/seat-tools.ts";
 import { SERVER_NAME_RULE, SERVER_NAME_TAKEN, nameWithinServerRule } from "../apps/web/src/capture/rename-script.ts";
 import { CloudAuthExpiredError, CloudTransportAdapter, CloudTransportError } from "../packages/cloud-transport/src/index.ts";
 import type { AgentSeatRecord, WorkspaceMemberRecord } from "../packages/contracts/src/index.ts";
@@ -326,4 +327,31 @@ test("the capture run's scripted rename answers in the protocol's own words and 
   assert.equal(SERVER_NAME_RULE, AGENT_NAME_RULE);
   const samples = ["Builder", "a", "x".repeat(80), "x".repeat(81), "", " lead", "trail ", "tab\there", "bell\u0007", "del\u007f", "two words", "émile", "名前", 7, null, undefined, "\u0085next-line", "nbsp\u00a0end\u00a0"];
   for (const sample of samples) assert.equal(nameWithinServerRule(sample), hostedSeatNameValid(sample), `the same answer for ${JSON.stringify(sample)}`);
+});
+
+test("seat tools controls require the viewer's own local agent and a matching Desktop row", async () => {
+  const agent = seat(1, "Builder", maya);
+  const changes: unknown[] = [];
+  const tools = {
+    rows: [{ principalId: id(1), enabled: false }],
+    set: async (change: unknown) => { changes.push(change); return null; },
+  };
+  assert.equal(seatToolsForAgent(agent, maya), null);
+  assert.equal(seatToolsForAgent(agent, dev, tools), null);
+  assert.equal(seatToolsForAgent({ ...agent, transport: "hosted_mcp" }, maya, tools), null);
+  assert.equal(seatToolsForAgent(seat(2, "Ops", maya), maya, tools), null);
+  for (const enabled of [false, true]) {
+    tools.rows[0]!.enabled = enabled;
+    const row = seatToolsForAgent(agent, maya, tools);
+    assert.equal(row?.checked, enabled);
+    await row!.change(!enabled);
+  }
+  assert.deepEqual(changes, [{ principalId: id(1), enabled: true }, { principalId: id(1), enabled: false }]);
+});
+
+test("seat tools errors give the retry line only for pending revocation", () => {
+  assert.equal(seatToolsError("revoke_pending"), "Couldn't reach CommonSwarm to revoke the key. Tools are off on this Mac; it will retry.");
+  for (const code of ["not_found", "account_changed", "setup_failed", "unexpected private detail"]) {
+    assert.equal(seatToolsError(code), "Couldn't change CommonSwarm tools. Try again.");
+  }
 });

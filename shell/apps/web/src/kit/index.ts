@@ -5,6 +5,7 @@
  * are or wrapped with style.md tones and sizes. App code never imports `~/components/ui/*`
  * directly, so swapping or re-syncing a primitive touches this folder only.
  */
+export { WrenchIcon } from "lucide-react";
 export { KitProvider } from "./provider.tsx";
 export { Button, type ButtonProps, type ButtonSize, type ButtonTone } from "./button.tsx";
 export { Field, Input, type FieldProps, type InputProps } from "./input.tsx";
@@ -66,6 +67,7 @@ export {
 export { Radio, RadioGroup } from "~/components/ui/radio-group";
 export {
   Menu,
+  MenuCheckboxItem,
   MenuGroup,
   MenuGroupLabel,
   MenuItem,

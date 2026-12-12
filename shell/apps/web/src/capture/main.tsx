@@ -115,7 +115,10 @@ function inertRuntime(state: WorkspaceControllerState, ownership?: DraftOwnershi
     accounts: inert({
       getActiveAccount: () => state.activeAccount,
       getAccounts: () => state.accounts,
-      pinContext: () => null,
+      pinContext: () => captureTools && state.activeAccount ? {
+        loginId: state.activeAccount.loginId, workspaceId: state.activeWorkspaceId, viewGeneration: 1,
+        userId: state.activeAccount.userId, isCurrent: () => true,
+      } : null,
       // useCompanyContextScopeKey reads this snapshot synchronously and subscribes to it.
       getViewGeneration: () => 1,
       onChange: () => () => {},
@@ -1387,6 +1390,24 @@ document.documentElement.dataset.captureState = id;
 // `?shell=desktop`: as in the desktop shell, whose bridge is on the window. It opens https
 // addresses only, so the app shows an app link as text to copy.
 if (new URLSearchParams(window.location.search).get("shell") === "desktop") Object.assign(window, { commonswarmDesktop: {} });
+
+const captureTools = new URLSearchParams(window.location.search).get("tools");
+if (captureTools) {
+  let enabled = true;
+  const unused = () => { throw new Error("Unexpected host request"); };
+  Object.assign(window, { commonswarmDesktop: {
+    getLocalHostStatus: unused, onLocalHostStatusChanged: () => () => {}, detectLocalProviders: unused,
+    setupLocalHost: unused, pairLocalHost: unused, launchNativeAgent: unused,
+    listSeatTools: async () => ({ ok: true, data: { rows: [{ principalId: "a-builder", enabled }] } }),
+    setSeatTools: async (change: { principalId: string; enabled: boolean }) => {
+      if (change.principalId !== "a-builder") throw new Error("Unexpected agent");
+      enabled = change.enabled;
+      return captureTools === "pending" && !enabled
+        ? { ok: false, error: { code: "revoke_pending", message: "Unavailable" } }
+        : { ok: true, data: { enabled } };
+    },
+  } });
+}
 
 createRoot(root).render(
   <StrictMode>

@@ -173,6 +173,8 @@ const ALLOWED_DIAGNOSTIC_ACTIONS: ReadonlySet<string> = new Set([
   "session:error",
   "session:close",
   "embedded_host:error",
+  "seat_access:ensure",
+  "seat_access:cleanup",
   "unknown_channel",
   // Main-process IPC channel actions (exact known channels)
   "auth:getstate",
@@ -295,6 +297,7 @@ const TRUSTED_CODE_SUMMARIES: Readonly<Record<string, string>> = Object.freeze({
   session_error: "Local or relay session transport reported an error.",
   session_closed: "Session transport closed unexpectedly.",
   host_error: "Embedded local host runtime reported an error.",
+  seat_access_failed: "Desktop could not update agent seat access.",
   local_host_unavailable: "This Mac's host is not available for this action.",
   local_host_unconfirmed: "Could not confirm this Mac's host with CommonSwarm while offline.",
   local_host_busy: "This Mac's host is busy. Try again.",

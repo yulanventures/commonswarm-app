@@ -160,6 +160,10 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   stopHostingOnThisMac(input: { readonly context: DesktopAuthoritativeClaim }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
   resumeHostingOnThisMac(input: { readonly context: DesktopAuthoritativeClaim }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
+  listSeatTools(input: { context: DesktopAuthoritativeClaim }): Promise<DesktopIpcResult<{
+    rows: readonly { principalId: string; enabled: boolean }[];
+  }>>;
+  setSeatTools(input: { context: DesktopAuthoritativeClaim; principalId: string; enabled: boolean }): Promise<DesktopIpcResult<{ enabled: boolean }>>;
   enableLocalProvider(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>>;
   listLocalProviders(input: {
@@ -866,6 +870,8 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
       ipcRenderer.on(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, wrapped);
       return () => ipcRenderer.removeListener(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, wrapped);
     },
+    listSeatTools: input => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_LIST_SEAT_TOOLS, input) as ReturnType<CommonSwarmDesktopBridge["listSeatTools"]>,
+    setSeatTools: input => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS, input) as ReturnType<CommonSwarmDesktopBridge["setSeatTools"]>,
     enableLocalProvider: (input) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_ENABLE_PROVIDER, input) as ReturnType<CommonSwarmDesktopBridge["enableLocalProvider"]>,
     detectLocalProviders: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS) as Promise<

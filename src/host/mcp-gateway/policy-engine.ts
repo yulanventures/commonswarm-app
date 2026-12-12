@@ -30,7 +30,7 @@ import { redactMcpSecretsFromText } from "./vault.js";
 
 const MAX_TOOL_TITLE_CHARS = 160;
 const MAX_TOOL_DESCRIPTION_CHARS = 2_000;
-const MAX_TOOL_RESULT_CHARS = 128 * 1024;
+export const MAX_TOOL_RESULT_CHARS = 128 * 1024;
 const DEFAULT_APPROVAL_TTL_MS = 5 * 60_000;
 const MAX_APPROVAL_TTL_MS = 15 * 60_000;
 

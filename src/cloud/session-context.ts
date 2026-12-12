@@ -25,6 +25,7 @@ import {
   isSessionKey,
   isSessionUuid,
 } from "./session-proof.js";
+import { LOCAL_PROVIDER_NAMES } from "../host/engine-adapter/provider-usage-types.js";
 import { newCommandId } from "./command-client.js";
 
 const UUID_RE =
@@ -60,6 +61,12 @@ export class SessionContextError extends Error {
   }
 }
 
+// Desktop persists engine driver IDs. Keep the public CLI provider choices separate.
+type ContextProvider = SessionProvider | keyof typeof LOCAL_PROVIDER_NAMES;
+const contextProviders: readonly ContextProvider[] = [
+  ...SESSION_PROVIDERS, ...Object.keys(LOCAL_PROVIDER_NAMES) as (keyof typeof LOCAL_PROVIDER_NAMES)[],
+];
+
 export interface SessionContextDocument {
   version: typeof SESSION_CONTEXT_VERSION;
   url: string;
@@ -69,7 +76,7 @@ export interface SessionContextDocument {
   session_id: string;
   generation: number;
   session_key: string;
-  provider: SessionProvider;
+  provider: ContextProvider;
   mode: SessionMode;
   host_session_id: string;
   token_file: string;
@@ -315,7 +322,7 @@ export function parseSessionContext(raw: string): SessionContextDocument {
   }
   const row = value as Record<string, unknown>;
   const mode = asStringSet(row.mode, SESSION_MODES);
-  const provider = asStringSet(row.provider, SESSION_PROVIDERS);
+  const provider = asStringSet(row.provider, contextProviders);
   const enforcement = asStringSet(row.enforcement, SESSION_ENFORCEMENT_STATES) ??
     "unknown";
   const receive = asStringSet(row.receive_verification, SESSION_RECEIVE_STATES) ??
@@ -465,7 +472,7 @@ export function newSessionBinding(input: {
   target: CloudTarget;
   workspaceId: string;
   principalId: string;
-  provider: SessionProvider;
+  provider: ContextProvider;
   mode: SessionMode;
   hostSessionId: string;
   tokenFile: string;

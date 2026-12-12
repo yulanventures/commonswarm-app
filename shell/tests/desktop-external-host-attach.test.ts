@@ -455,7 +455,7 @@ test("Desktop attaches locally to verified external daemon, preserves live engin
   // 2. Desktop instance #1 starts on the same stateDir (zero env vars required) -> attaches cleanly.
   const desktop1 = new EmbeddedHostSupervisor({
     stateDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -508,7 +508,7 @@ test("Desktop attaches locally to verified external daemon, preserves live engin
   mkdirSync(unrelatedDefaultDir, { mode: 0o700 });
   const desktop2 = new EmbeddedHostSupervisor({
     stateDir: unrelatedDefaultDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://api.commonswarm.com",
     env: { CS_HOST_STATE_DIR: stateDir },
     existsFn: () => false,
@@ -549,7 +549,7 @@ test("Desktop attaches locally to verified external daemon, preserves live engin
 
   const desktop3 = new EmbeddedHostSupervisor({
     stateDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -647,7 +647,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
 
   const prodDesktopAuto = new EmbeddedHostSupervisor({
     stateDir: stagingStateDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -666,7 +666,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
   mkdirSync(unrelatedDir, { mode: 0o700 });
   const prodDesktopExplicit = new EmbeddedHostSupervisor({
     stateDir: unrelatedDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://api.commonswarm.com",
     env: { CS_HOST_STATE_DIR: stagingStateDir },
     existsFn: () => false,
@@ -756,7 +756,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
 
   const prodDesktopSpoofed = new EmbeddedHostSupervisor({
     stateDir: spoofStateDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -775,7 +775,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
   //    Valid attach on staging; then enrollment cloud_url drifts to another origin -> lease refresh fails closed!
   const stagingDesktop = new EmbeddedHostSupervisor({
     stateDir: stagingStateDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://staging.api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -811,7 +811,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
   // Re-attach check: invalidate lease and call acquireStockEngineLease -> fails closed with zero refreshed lease.
   const stagingDesktopRefresh = new EmbeddedHostSupervisor({
     stateDir: stagingStateDir,
-    appVersion: "0.3.32",
+    appVersion: "0.3.33",
     apiUrl: "https://staging.api.commonswarm.com",
     env: {},
     existsFn: () => false,

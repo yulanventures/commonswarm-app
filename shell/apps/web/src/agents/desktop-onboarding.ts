@@ -21,6 +21,11 @@ import type {
 import type { DesktopDebugLogSnapshot } from "../../../../packages/contracts/src/index.ts";
 import type { DesktopAuthoritativeClaim, DesktopLocalHostingStatus } from "../desktop-bridge.ts";
 
+export interface SeatToolsRow {
+  readonly principalId: string;
+  readonly enabled: boolean;
+}
+
 export interface DesktopLocalHostStatusSnapshot {
   readonly installationKey?: OwnerControlKeyMetadata | null;
   readonly hosting?: DesktopLocalHostingStatus;
@@ -206,6 +211,8 @@ export interface DesktopOnboardingBridgeLike extends Partial<ProjectProviderBrid
   onSetupLocalHostRequested?(
     listener: (event: { readonly source: string; readonly requestedAt: string }) => void,
   ): () => void;
+  listSeatTools?(input: { context: DesktopAuthoritativeClaim }): Promise<DesktopOnboardingIpcResult<{ rows: readonly SeatToolsRow[] }>>;
+  setSeatTools?(input: SeatToolsRow & { context: DesktopAuthoritativeClaim }): Promise<DesktopOnboardingIpcResult<{ enabled: boolean }>>;
   enableLocalProvider?(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopOnboardingIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<
     DesktopOnboardingIpcResult<{ readonly providers: readonly DetectedLocalProviderInfo[] }>

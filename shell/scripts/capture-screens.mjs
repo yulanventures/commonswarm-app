@@ -45,6 +45,24 @@ async function pickAgentAction(page, agent, item, viewport) {
   else await entry.click();
 }
 
+const agentTools = (step) => async (page, viewport) => {
+  const icon = page.getByRole("img", { name: "CommonSwarm tools on", exact: true });
+  await icon.waitFor();
+  assert.equal(await icon.count(), 1);
+  if (step === "on") return;
+  const actions = page.getByRole("button", { name: "Actions for Builder" });
+  if (viewport.isMobile) await actions.tap();
+  else await actions.click();
+  const item = page.getByRole("menuitemcheckbox", { name: "CommonSwarm tools", exact: true });
+  await item.waitFor();
+  assert.equal(await item.isChecked(), true);
+  if (step === "menu") return;
+  if (viewport.isMobile) await item.tap();
+  else await item.click();
+  await page.getByText("Couldn't reach CommonSwarm to revoke the key. Tools are off on this Mac; it will retry.", { exact: true }).waitFor();
+  assert.equal(await icon.count(), 0);
+};
+
 /** Open the removal question for an agent and wait for where the asking stands. */
 const askRemoval = (agent, scope) => async (page, viewport) => {
   await page.locator('[data-slot="agent-row"]').first().waitFor();
@@ -319,7 +337,9 @@ export const STATES = {
   agents: { prepare: async (page) => {
     await page.locator('[data-slot="agent-row"]').first().waitFor();
   } },
-  // Renaming happens in the row: the name becomes a field.
+  "agents-tools-on": { state: "agents", query: "tools=on", prepare: agentTools("on") },
+  "agents-tools-menu": { state: "agents", query: "tools=on", prepare: agentTools("menu") },
+  "agents-tools-pending": { state: "agents", query: "tools=pending", prepare: agentTools("pending") },
   // The row's menu: the two things someone who may manage an agent can do to it.
   "agents-menu": { state: "agents", prepare: async (page, viewport) => {
     const actions = page.getByRole("button", { name: "Actions for Builder" });

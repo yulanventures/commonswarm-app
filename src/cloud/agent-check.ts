@@ -227,6 +227,7 @@ export async function checkAgentMessages(options: {
   profilePath: string;
   workspaceId?: string;
   hostSessionId?: string;
+  seatStateDirectory?: string;
   full?: boolean;
   /** Direct readers may list metadata. A hook must never continue a turn for it. */
   includeWithheld?: boolean;
@@ -252,9 +253,9 @@ export async function checkAgentMessages(options: {
       let ackAfterCommit: (() => Promise<void>) | undefined;
       let presenceAbort: AbortController | undefined;
       const result = await withAgentDeadline(Math.max(1, deadlineMs - Date.now()), async (bounded, signal) => {
-        const managed = await profileWorkspaceSession(homeProfile,profile, options.hostSessionId);
+        const managed = await profileWorkspaceSession(homeProfile, profile, options.hostSessionId, options.seatStateDirectory);
         const fetcher = bindSessionProof(bounded, managed ? sessionProofOf(managed.context) : null);
-        const credential = await openProfileCredential(homeProfile, fetcher);
+        const credential = await openProfileCredential(homeProfile, fetcher, options.seatStateDirectory);
         const token = await credential.bearer();
         const target = profileTarget(profile);
         try {

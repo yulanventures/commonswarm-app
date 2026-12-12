@@ -1,3 +1,4 @@
+import { useSeatTools } from "./useSeatTools.ts";
 import { AgentsView, type AgentsViewProps } from "../agents/AgentsView.tsx";
 import { agentRosterDetail } from "../agents/agent-channels.ts";
 import { StageNotice } from "../shell/AuthScreen.tsx";
@@ -7,6 +8,7 @@ import { useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx"
 type DirectoryActions = Omit<
   AgentsViewProps,
   | "roster"
+  | "seatTools"
   | "members"
   | "viewerUserId"
   | "statusFailed"
@@ -21,6 +23,7 @@ type DirectoryActions = Omit<
 export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
   const { runtime, state } = useCompanyWorkspace();
   const scope = useCompanyContextScopeKey();
+  const seatTools = useSeatTools(scope);
   const directory = useOptionalOwnerHostDirectory()?.snapshot;
   const shellActions = useCompanyShellActions();
   const retry = () => void runtime.controller.retryFailedReads();
@@ -29,6 +32,8 @@ export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
     return <StageNotice title="Agents did not load" action={{ label: "Try again", onSelect: retry }} />;
   return (
     <AgentsView
+      key={scope}
+      seatTools={seatTools}
       roster={state.roster}
       detailFor={(agent) => agentRosterDetail(state, agent, scope && directory?.scopeKey === scope ? directory : undefined)}
       members={state.failedReads.includes("members") ? null : state.members}

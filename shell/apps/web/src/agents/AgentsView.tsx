@@ -19,15 +19,19 @@ import {
   Button,
   Input,
   Menu,
+  MenuCheckboxItem,
   MenuItem,
   MenuPopup,
   MenuTrigger,
+  WrenchIcon,
 } from "../kit/index.ts";
 import { StageNotice } from "../shell/AuthScreen.tsx";
 import type { agentRosterDetail } from "./agent-channels.ts";
+import { seatToolsError, seatToolsForAgent, type SeatToolsControls } from "./seat-tools.ts";
 import { useAgentRemoval } from "./AgentRemoval.tsx";
 
 export interface AgentsViewProps {
+  readonly seatTools?: SeatToolsControls;
   /** Who is here: every agent of the workspace. */
   readonly roster: readonly AgentSeatRecord[];
   readonly detailFor?: (agent: AgentSeatRecord) => ReturnType<typeof agentRosterDetail>;
@@ -72,8 +76,9 @@ const CLOCK_TICK_MS = 5000;
 /** The server's rule for an agent's name is 1 to 80 characters; the field allows no more. */
 const AGENT_NAME_MAX = 80;
 
-function AgentRow({ agent, detail, status, doing, mayManage, onRename, onReload, onAskRemove, onOpenDm, onOpenStatus }: {
+function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, onReload, onAskRemove, onOpenDm, onOpenStatus }: {
   readonly agent: AgentSeatRecord;
+  readonly tools: ReturnType<typeof seatToolsForAgent>;
   readonly detail: ReturnType<typeof agentRosterDetail> | undefined;
   /** Null when nothing is known about any agent's state: the page says that once, not per row. */
   readonly status: Pick<AgentStatus, "kind" | "indicator" | "attention" | "line"> | null;
@@ -89,6 +94,19 @@ function AgentRow({ agent, detail, status, doing, mayManage, onRename, onReload,
   /** Opens the agent's active live host thread (or DM) when clicking its status indicator. */
   readonly onOpenStatus?: (() => void) | null;
 }) {
+  const [changingTools, setChangingTools] = useState(false);
+  const [toolsFailure, setToolsFailure] = useState<string | null>(null);
+  const changeTools = async (enabled: boolean) => {
+    if (!tools || changingTools) return;
+    setChangingTools(true);
+    setToolsFailure(null);
+    try {
+      const code = await tools.change(enabled);
+      if (code) setToolsFailure(seatToolsError(code));
+    } finally {
+      setChangingTools(false);
+    }
+  };
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState(agent.name);
   const [busy, setBusy] = useState(false);
@@ -180,6 +198,9 @@ function AgentRow({ agent, detail, status, doing, mayManage, onRename, onReload,
           ) : (
             <span data-slot="agent-name">{agent.name}</span>
           )}
+          {tools?.checked && (
+            <WrenchIcon role="img" aria-label="CommonSwarm tools on" className="size-3.5 shrink-0 text-accent-ink" />
+          )}
           {mayManage ? (
             <Menu>
               <MenuTrigger render={<Button ref={opener} tone="quiet" size="xs" iconOnly aria-label={`Actions for ${identity}`} data-agent-actions="" />}>
@@ -194,6 +215,17 @@ function AgentRow({ agent, detail, status, doing, mayManage, onRename, onReload,
                 >
                   Rename
                 </MenuItem>
+                {tools && (
+                  <MenuCheckboxItem
+                    checked={tools.checked}
+                    disabled={changingTools}
+                    onCheckedChange={changeTools}
+                    indicatorPlacement="end"
+                    closeOnClick
+                  >
+                    CommonSwarm tools
+                  </MenuCheckboxItem>
+                )}
                 <MenuItem onClick={() => onAskRemove(opener.current)}>Remove</MenuItem>
               </MenuPopup>
             </Menu>
@@ -214,6 +246,7 @@ function AgentRow({ agent, detail, status, doing, mayManage, onRename, onReload,
           ) : (
             <span data-slot="agent-status">{status?.line}</span>
           )}
+          {toolsFailure && <p role="alert" data-slot="agent-tools-failed">{toolsFailure}</p>}
           {detail && (detail.hosts.length > 0 || detail.channels.length > 0) && (
             <span data-slot="agent-memberships">
               {detail.hosts.map((host) => (
@@ -339,6 +372,7 @@ export function AgentsView(props: AgentsViewProps) {
                       <AgentRow
                         key={agent.principalId}
                         agent={agent}
+                        tools={seatToolsForAgent(agent, viewerUserId, props.seatTools)}
                         detail={props.detailFor?.(agent)}
                         status={resolveRowStatus(agent)}
                         doing={agentDoingTitle(live)}

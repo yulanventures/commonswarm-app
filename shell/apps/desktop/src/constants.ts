@@ -59,6 +59,8 @@ export const DESKTOP_IPC_CHANNELS = Object.freeze({
   HOST_RENAME_LOCAL: "commonswarm:host:renameLocal",
   HOST_STOCK_PAIRING: "commonswarm:host:stockPairing",
   HOST_PAIR_LOCAL: "commonswarm:host:pairLocal",
+  HOST_LIST_SEAT_TOOLS: "commonswarm:host:listSeatTools",
+  HOST_SET_SEAT_TOOLS: "commonswarm:host:setSeatTools",
   HOST_LAUNCH_NATIVE_AGENT: "commonswarm:host:launchNativeAgent",
   MCP_LIST_CONNECTORS: "commonswarm:mcp:listConnectors",
   MCP_UPSERT_REMOTE: "commonswarm:mcp:upsertRemote",
