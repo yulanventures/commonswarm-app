@@ -2,6 +2,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { BrokerIpcClient } from "../../../../src/host/broker/ipc.js";
 import type { EmbeddedHostSupervisor } from "./embedded-host.js";
 
+// Older brokers use the same forbidden code for missing and unauthorized methods.
+export function isLegacyOwnerMethodRefusal(error: unknown, method: string): boolean {
+  const { code, message } = (error ?? {}) as { code?: string; message?: string };
+  return code === "unknown_method" || code === "ipc_method_unknown" ||
+    (code === "ipc_method_forbidden" && message === `Method "${method}" is forbidden on owner.sock.`);
+}
+
 type Status = { draining: boolean; idle: boolean };
 type QuitChoice = (waiting: boolean) => Promise<boolean>;
 const quitNow = Symbol("quit now");
@@ -101,10 +108,7 @@ export class DesktopHostDrain {
           if (result?.draining !== true) throw new Error("Host did not confirm drain.");
           fenced = true;
         } catch (error) {
-          // Older brokers answer all unknown methods with this exact refusal.
-          const { code, message } = error as { code?: string; message?: string };
-          if (!external || !(code === "unknown_method" || code === "ipc_method_unknown" ||
-              (code === "ipc_method_forbidden" && message === 'Method "begin_drain" is forbidden on owner.sock.'))) throw error;
+          if (!external || !isLegacyOwnerMethodRefusal(error, "begin_drain")) throw error;
           if (!this.loggedLegacy) {
             console.info("External host does not support drain. Detaching for update.");
             this.loggedLegacy = true;

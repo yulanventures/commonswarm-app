@@ -84,6 +84,18 @@ function readEnginePin(): { pinnedCommit: string; upstreamRepository: string; up
   };
 }
 
+const fakeOwnerServer = `
+  const srv = createServer(socket => socket.once("data", data => {
+    const { id, method, params } = JSON.parse(data.toString());
+    if (method !== "host_versions" || params.owner_auth_token !== bootstrap.ownerAuthToken) return socket.destroy();
+    const { app, artifactSha256, pinnedCommit } = bootstrap.build;
+    const result = {
+      app, cli: "0.1.0", node: process.versions.node, helper: "none", protocolMin: 2, protocolMax: 2,
+      engineArtifactHash: artifactSha256, enginePin: pinnedCommit, overlayDigest: "",
+    };
+    socket.end(JSON.stringify({ id, type: "response", ok: true, result }) + "\\n");
+  }));`;
+
 function writePinnedFakeEngineArtifact(
   dir: string,
   options: {
@@ -347,7 +359,7 @@ if (role === "broker") {
   const bridgeSock = join(bootstrap.stateDir, "bridge.sock");
   try { rmSync(ownerSock, { force: true }); } catch {}
   try { rmSync(bridgeSock, { force: true }); } catch {}
-  const srv = createServer();
+  ${fakeOwnerServer}
   srv.listen(ownerSock, () => {
     chmodSync(ownerSock, 0o600);
     process.stdout.write(JSON.stringify({ status: "running", role: "broker", pid: process.pid, ownerSocketPath: ownerSock, bridgeSocketPath: bridgeSock, brokerReady: true }) + "\\n");
@@ -439,6 +451,11 @@ if (role === "broker") {
   assert.equal(status.state, "running");
   assert.equal(status.engineBundled, true);
   assert.equal(status.bundledEngineSha256, artifactSha256);
+  assert.equal(status.runningVersions?.app, "0.3.0");
+  assert.equal(status.runningVersions?.cli, "0.1.0");
+  assert.equal(status.runningVersions?.engineArtifactHash, artifactSha256);
+  assert.equal(status.runningVersions?.overlayDigest, "");
+  assert.equal(status.versionSkew, "incompatible", "this test engine has no overlay receipt");
   assert.equal(status.deviceId, seeded.deviceId);
   assert.equal(status.engineReady, true);
   assert.equal(status.brokerReady, true);
@@ -476,6 +493,8 @@ if (role === "broker") {
   // Broker and Bridge separation: Bridge receives ZERO engineToken, ownerAuthToken, or stateDir!
   const brokerBoot = JSON.parse(readFileSync(brokerPayloadCapture, "utf8")) as Record<string, unknown>;
   const bridgeBoot = JSON.parse(readFileSync(bridgePayloadCapture, "utf8")) as Record<string, unknown>;
+  assert.deepEqual(brokerBoot.build, { app: "0.3.0", artifactSha256, pinnedCommit: readEnginePin().pinnedCommit });
+  assert.equal(bridgeBoot.build, undefined);
   assert.equal(typeof brokerBoot.engineToken, "string");
   assert.equal(supervisor.getStockEngineLease()?.engineEnvironmentId, environmentId);
   assert.deepEqual(readFileSync(scopeLog, "utf8").split(" "), [
@@ -555,6 +574,8 @@ if (role === "broker") {
   // Clean stop terminates children and removes lock + managed-pids.
   const stopped = await supervisor.stop();
   assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.runningVersions, null, "a stopped host reports no running versions");
+  assert.equal(stopped.versionSkew, null);
   assert.equal(supervisor.getOwnerAuthToken(), null);
   assert.equal(existsSync(activeLockPath), false);
   assert.equal(existsSync(join(stateDir, ".managed-pids.json")), false);
@@ -964,7 +985,7 @@ if (role === "broker") {
   const ownerSock = join(bootstrap.stateDir, "owner.sock");
   const bridgeSock = join(bootstrap.stateDir, "bridge.sock");
   try { rmSync(ownerSock, { force: true }); } catch {}
-  const srv = createServer();
+  ${fakeOwnerServer}
   const announce = () => {
     if (!existsSync(${JSON.stringify(brokerGate)})) { setTimeout(announce, 10); return; }
     srv.listen(ownerSock, () => {

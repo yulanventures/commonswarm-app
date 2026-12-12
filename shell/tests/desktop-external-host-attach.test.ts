@@ -8,15 +8,18 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { HostBroker } from "../../src/host/broker/broker.js";
 import { generateHostDeviceIdentity } from "../../src/host/broker/crypto.js";
-import { BrokerIpcServer } from "../../src/host/broker/ipc.js";
+import { CLI_BUILD_VERSION } from "../../src/cloud/client-build.js";
+import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
+import { BrokerIpcClient, BrokerIpcServer } from "../../src/host/broker/ipc.js";
 import { createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.js";
 import { invalidateStockEngineLease } from "../../src/host/broker/stock-engine-lease.js";
 import {
@@ -68,7 +71,11 @@ function writeFakeBundledEngine(dir: string, entryCode: string): void {
   const bundleDir = join(dir, "bundle");
   mkdirSync(bundleDir, { recursive: true, mode: 0o700 });
   writeFileSync(join(bundleDir, "bin.mjs"), entryCode, "utf8");
-  const files: Record<string, string> = { "bundle/bin.mjs": sha256Hex(entryCode) };
+  const receipt = JSON.stringify({ overlaySha256: "c".repeat(64) });
+  writeFileSync(join(bundleDir, "provider-mcp-build.json"), receipt);
+  const files: Record<string, string> = {
+    "bundle/bin.mjs": sha256Hex(entryCode), "bundle/provider-mcp-build.json": sha256Hex(receipt),
+  };
   writeFileSync(
     join(dir, "engine-artifact-manifest.json"),
     `${JSON.stringify(
@@ -275,6 +282,146 @@ test("resolveDesktopHostMode fails closed when LaunchAgent marker or live extern
   assert.equal(lockedByDaemon.errorCode, "external_daemon_unavailable");
 });
 
+async function versionFixture(t: TestContext) {
+  const root = makePrivateTmp("versions-");
+  const stateDir = join(root, "state");
+  const engineDir = join(root, "engine");
+  seedEnrolledHost(stateDir);
+  writeFakeBundledEngine(engineDir, buildFakeRpcEngineCode(randomUUID(), join(root, "pid")));
+  const apiUrl = "https://api.commonswarm.com";
+  const daemon = new HostBrokerSupervisor({
+    stateDir, engineDir, apiUrl, enableLocalOwnerAttach: true,
+    relayTicketVerifyJwks: { keys: [] }, peerUidVerifier: () => true,
+  });
+  await daemon.start();
+  const supervisor = new EmbeddedHostSupervisor({
+    stateDir, engineDir, appVersion: CLI_BUILD_VERSION, apiUrl, env: {},
+    existsFn: path => path === engineDir, readInstalledBrokerUidFn: () => null,
+  });
+  t.after(async () => {
+    await supervisor.stop();
+    await daemon.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const manifest = JSON.parse(readFileSync(join(engineDir, "engine-artifact-manifest.json"), "utf8"));
+  const expected = {
+    app: CLI_BUILD_VERSION, cli: CLI_BUILD_VERSION, node: process.versions.node, helper: "none",
+    protocolMin: 2, protocolMax: 2, enginePin: readEnginePin().pinnedCommit,
+    engineArtifactHash: manifest.artifactSha256, overlayDigest: "c".repeat(64),
+  };
+  const lock = JSON.parse(readFileSync(join(stateDir, SUPERVISOR_LOCK_FILENAME), "utf8"));
+  assert.equal(lock.engineSha256, expected.engineArtifactHash);
+
+  // Keep the actual socket, identity, lease and engine proofs for every attach.
+  const call = BrokerIpcClient.prototype.call;
+  const replies: { next?: () => unknown; reads: number } = { reads: 0 };
+  t.mock.method(BrokerIpcClient.prototype, "call", async function (this: BrokerIpcClient, method: string, params?: Record<string, unknown>) {
+    if (method === "host_versions") {
+      replies.reads++;
+      if (replies.next) return replies.next();
+    }
+    return call.call(this, method, params);
+  });
+  return { root, apiUrl, supervisor, expected, replies, engineDir };
+}
+
+test("Desktop classifies the verified host at attach and reads fresh versions on resume", async t => {
+  const { supervisor, root, apiUrl, expected, replies, engineDir } = await versionFixture(t);
+  const status = await supervisor.start();
+  assert.equal(status.state, "running", status.errorMessage ?? "");
+  assert.deepEqual(status.runningVersions, expected);
+  assert.ok(Object.isFrozen(status.runningVersions));
+  assert.equal(status.versionSkew, "match");
+  assert.equal(replies.reads, 1);
+
+  const desktop = new DesktopHost({
+    config: { apiUrl, anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: s => Buffer.from(s, "utf8"), decryptString: b => b.toString("utf8"),
+    },
+    dataDir: join(root, "desktop"), getMainFrame: () => null,
+    openExternal: () => {}, embeddedHost: supervisor,
+  });
+  try {
+    // Neither comparison input comes from a fresh disk read on wake.
+    rmSync(join(engineDir, "engine-artifact-manifest.json"));
+    replies.next = () => ({ ...expected, app: "0.3.1", ownerAuthToken: "private" });
+    desktop.handleSystemResume();
+    await supervisor.acquireStockEngineLease(); // queued behind the resume read
+    assert.equal(replies.reads, 2);
+    assert.deepEqual(desktop.getLocalHostStatus().runningVersions, { ...expected, app: "0.3.1" });
+    assert.equal(desktop.getLocalHostStatus().versionSkew, "compatible");
+
+    await supervisor.stop();
+    assert.equal(supervisor.getStatus().runningVersions, null);
+    replies.next = () => ({ ...expected, protocolMin: 3, protocolMax: 4 });
+    const disjoint = await supervisor.start();
+    assert.equal(disjoint.versionSkew, "incompatible");
+    assert.equal(disjoint.state, "running");
+    assert.ok(supervisor.getStockEngineLease());
+
+    replies.next = () => ({ ...expected, app: "/private/path" });
+    desktop.handleSystemResume();
+    await supervisor.acquireStockEngineLease();
+    assert.equal(desktop.getLocalHostStatus().runningVersions, null);
+    assert.equal(desktop.getLocalHostStatus().versionSkew, null);
+  } finally {
+    await desktop.destroy();
+  }
+});
+
+test("Desktop reads versions on resume only from the attach record it verified", async t => {
+  const { supervisor, root, replies, expected } = await versionFixture(t);
+  const status = await supervisor.start();
+  assert.equal(status.state, "running", status.errorMessage ?? "");
+  assert.equal(replies.reads, 1);
+  type Attach = { record: { pid: number; ownerAuthToken: string }; verifiedSocketPath: string };
+  const target = supervisor as unknown as { verifyExternalAttachRecord(dir: string): Attach | null };
+  const verify = target.verifyExternalAttachRecord.bind(supervisor);
+  // A different path that still reaches a live broker, so only the path check can refuse it.
+  const otherSocket = join(root, "other.sock");
+  const verified = verify((supervisor as unknown as { externalAttachStateDir: string }).externalAttachStateDir);
+  assert.ok(verified);
+  symlinkSync(verified.verifiedSocketPath, otherSocket);
+  const changes: Array<[string, (attach: Attach) => Attach | null]> = [
+    ["another daemon pid", a => ({ ...a, record: { ...a.record, pid: a.record.pid + 1 } })],
+    ["another owner token", a => ({ ...a, record: { ...a.record, ownerAuthToken: "0".repeat(64) } })],
+    ["another socket", a => ({ ...a, verifiedSocketPath: otherSocket })],
+    ["a record that no longer verifies", () => null],
+  ];
+  for (const [name, change] of changes) {
+    const swapped = t.mock.method(target, "verifyExternalAttachRecord", (dir: string) => {
+      const attach = verify(dir);
+      return attach && change(attach);
+    });
+    await supervisor.refreshHostVersions();
+    assert.equal(replies.reads, 1, `${name}: no owner request`);
+    assert.equal(supervisor.getStatus().runningVersions, null, name);
+    swapped.mock.restore();
+    await supervisor.refreshHostVersions();
+    assert.equal(replies.reads, 2, `${name}: the verified record reads again`);
+    assert.deepEqual(supervisor.getStatus().runningVersions, expected, name);
+    replies.reads = 1;
+  }
+});
+
+test("Desktop still attaches with unknown versions on legacy refusals and other errors", async t => {
+  const { supervisor, replies } = await versionFixture(t);
+  for (const code of ["unknown_method", "ipc_method_unknown", "ipc_method_forbidden", "ipc_closed"]) {
+    replies.next = () => {
+      throw Object.assign(new Error('Method "host_versions" is forbidden on owner.sock.'), { code });
+    };
+    const status = await supervisor.start();
+    assert.equal(status.state, "running", code);
+    assert.equal(status.runningVersions, null);
+    assert.equal(status.versionSkew, null);
+    assert.ok(supervisor.isLocalOwnerAttached());
+    await supervisor.stop();
+  }
+  assert.equal(replies.reads, 4);
+});
+
 test("Desktop attaches locally to verified external daemon, preserves live engine across Desktop quit/relaunch, refreshes expired lease, and fails closed on tampering or foreign accounts", async (t) => {
   const root = makePrivateTmp("cs-ext-attach-e2e-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -308,7 +455,7 @@ test("Desktop attaches locally to verified external daemon, preserves live engin
   // 2. Desktop instance #1 starts on the same stateDir (zero env vars required) -> attaches cleanly.
   const desktop1 = new EmbeddedHostSupervisor({
     stateDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -361,7 +508,7 @@ test("Desktop attaches locally to verified external daemon, preserves live engin
   mkdirSync(unrelatedDefaultDir, { mode: 0o700 });
   const desktop2 = new EmbeddedHostSupervisor({
     stateDir: unrelatedDefaultDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://api.commonswarm.com",
     env: { CS_HOST_STATE_DIR: stateDir },
     existsFn: () => false,
@@ -402,7 +549,7 @@ test("Desktop attaches locally to verified external daemon, preserves live engin
 
   const desktop3 = new EmbeddedHostSupervisor({
     stateDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -500,7 +647,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
 
   const prodDesktopAuto = new EmbeddedHostSupervisor({
     stateDir: stagingStateDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -519,7 +666,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
   mkdirSync(unrelatedDir, { mode: 0o700 });
   const prodDesktopExplicit = new EmbeddedHostSupervisor({
     stateDir: unrelatedDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://api.commonswarm.com",
     env: { CS_HOST_STATE_DIR: stagingStateDir },
     existsFn: () => false,
@@ -609,7 +756,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
 
   const prodDesktopSpoofed = new EmbeddedHostSupervisor({
     stateDir: spoofStateDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -628,7 +775,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
   //    Valid attach on staging; then enrollment cloud_url drifts to another origin -> lease refresh fails closed!
   const stagingDesktop = new EmbeddedHostSupervisor({
     stateDir: stagingStateDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://staging.api.commonswarm.com",
     env: {},
     existsFn: () => false,
@@ -664,7 +811,7 @@ test("Desktop binds external attach to Desktop API origin, enrollment cloud_url 
   // Re-attach check: invalidate lease and call acquireStockEngineLease -> fails closed with zero refreshed lease.
   const stagingDesktopRefresh = new EmbeddedHostSupervisor({
     stateDir: stagingStateDir,
-    appVersion: "0.3.31",
+    appVersion: "0.3.32",
     apiUrl: "https://staging.api.commonswarm.com",
     env: {},
     existsFn: () => false,

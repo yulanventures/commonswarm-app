@@ -1052,3 +1052,26 @@
   font-size: var(--cs-text-xs);
   overflow-wrap: anywhere;
 }
+
+/* Keep the setup controls close to their provider names. Preserve the kit's phone sheet. */
+@media (min-width: 640px) {
+  [data-slot="dialog-popup"][data-new-agent] {
+    max-width: calc(120 * var(--cs-spacing));
+  }
+}
+
+@media (max-width: 639px) {
+  [data-new-agent] {
+    --cs-spacing-pad-dialog-x: var(--cs-spacing-pad-panel);
+  }
+}
+
+[data-new-agent] [data-tone="primary"]:enabled {
+  background: var(--cs-color-accent);
+  color: var(--cs-color-on-accent);
+}
+
+[data-new-agent] [data-tone="primary"]:enabled:hover {
+  background: var(--cs-color-accent-hover);
+  opacity: 1;
+}

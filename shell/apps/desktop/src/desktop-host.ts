@@ -46,8 +46,8 @@ import type {
   McpConnectorView,
   McpToolGrantMode,
 } from "../../../packages/upstream-orchestration/src/index.ts";
-import { openLocalProject, readLocalEngineProjects, readLocalEngineShell, type EngineProject } from "../../../../src/host/engine-adapter/local-project.js";
-import { enableLocalProjectProvider, type LocalProviderSettingsSnapshot } from "../../../../src/host/engine-adapter/local-provider-settings.js";
+import { openLocalProject, readLocalEngineProjects, readLocalEngineShell } from "../../../../src/host/engine-adapter/local-project.js";
+import { enableLocalProjectProvider } from "../../../../src/host/engine-adapter/local-provider-settings.js";
 import type { EngineTransport } from "../../../../src/host/engine-adapter/client.js";
 import { stockEngineLeaseSignal } from "../../../../src/host/broker/stock-engine-lease.js";
 import { effectiveWorkspaceRoots, hostPolicyAllowedAcpAgents, readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
@@ -66,7 +66,9 @@ import {
   CHAT_ATTACHMENT_MAX_BYTES,
   DiagnosticLogBuffer,
   SIGN_IN_ATTEMPT_TTL_MS,
+  classifyNativeProviderReadiness,
   formatDiagnosticLogText,
+  matchesNativeProvider,
   resolveSafeStorageUrl,
   validatePublicShellConfig,
   type DesktopDebugLogSnapshot,
@@ -111,6 +113,7 @@ import {
 } from "./stock-bridge-pool.ts";
 import {
   DesktopIpcSecurityError,
+  NativeProviderNotReadyError,
   assertAuthoritativeState,
   assertPinnedContextCurrent,
   assertStrictPayloadObject,
@@ -218,6 +221,7 @@ import {
   defaultBrokerOwnerIpcPort,
   detectInstalledLocalProviders,
   launchNativeLocalAgent,
+  LOCAL_PROVIDER_CATALOG,
   pairLocalHostControlKey,
   isDeviceRevokedError,
   readDefaultComputerName,
@@ -463,7 +467,6 @@ const DEFAULT_RELAY_AUTH_TIMEOUT_MS = 15_000;
 const STOCK_BINDING_CLOUD_CACHE_TTL_MS = 2_000;
 const STOCK_SETTINGS_READ_CACHE_TTL_MS = 2_000;
 const LOCAL_HOST_STATUS_CACHE_TTL_MS = 3_000;
-const LOCAL_ENGINE_LAUNCH_META_TTL_MS = 15_000;
 const POOLED_OWNER_ENGINE_IDLE_MS = 15_000;
 const MAX_INLINE_DOWNLOAD_B64_CHARS = Math.ceil(CHAT_ATTACHMENT_MAX_BYTES / 3) * 4;
 
@@ -794,21 +797,6 @@ export class DesktopHost {
       closed: boolean;
     }
   >();
-  /** Boot-fenced read-only cache of opened local projects, enabled project providers, and default models. */
-  private localEngineLaunchMetaGeneration = 0;
-  private localEngineLaunchMetaCache: {
-    readonly generation: number;
-    readonly bootKey: string;
-    readonly fetchedAtMs: number;
-    readonly projectsByRoot: Map<string, EngineProject>;
-    readonly enabledProjectProviders: Set<string>;
-    readonly defaultModelsByProvider: Map<string, string>;
-  } | null = null;
-  private localEngineLaunchWarmInFlight: {
-    readonly generation: number;
-    readonly bootKey: string;
-    readonly promise: Promise<void>;
-  } | null = null;
   private lastObservedEmbeddedOwnerToken: string | null = null;
   private readonly relayAuthFetchFn: typeof fetch;
   private readonly relayAuthTimeoutMs: number;
@@ -1456,12 +1444,6 @@ export class DesktopHost {
     this.localHostStatusInFlight.clear();
   }
 
-  private invalidateLocalEngineLaunchMetaCache(): void {
-    this.localEngineLaunchMetaGeneration += 1;
-    this.localEngineLaunchMetaCache = null;
-    this.localEngineLaunchWarmInFlight = null;
-  }
-
   private async withPooledOwnerEngineTransport<T>(
     host: EmbeddedHostSupervisor,
     scopes: readonly ("orchestration:read" | "orchestration:operate" | "settings:write" | "providers:manage")[],
@@ -1579,135 +1561,9 @@ export class DesktopHost {
     return next;
   }
 
-  private warmLocalEngineLaunchMeta(host: EmbeddedHostSupervisor, pinned: PinnedAccountContext): void {
-    if (typeof host.openLocalOwnerEngineTransport !== "function") return;
-    if (!pinned.isCurrent(pinned.workspaceId)) return;
-    const ownerAuth = host.getOwnerAuthToken();
-    const status = host.getStatus();
-    if (
-      !ownerAuth ||
-      status.state !== "running" ||
-      !this.isLocalOwnerHostMode(host, status.mode) ||
-      (status.ownerUserId ?? "").toLowerCase() !== pinned.userId.toLowerCase()
-    ) {
-      return;
-    }
-    const lease = typeof host.getStockEngineLease === "function" ? host.getStockEngineLease() : null;
-    if (lease && stockEngineLeaseSignal(lease).aborted) return;
-    const bootKey = `${ownerAuth}\0${lease ? `${lease.generation}:${lease.port}:${lease.engineEnvironmentId ?? ""}` : "no-lease"}`;
-    const warmGeneration = this.localEngineLaunchMetaGeneration;
-    if (
-      this.localEngineLaunchMetaCache &&
-      this.localEngineLaunchMetaCache.generation === warmGeneration &&
-      this.localEngineLaunchMetaCache.bootKey === bootKey
-    ) {
-      const age = this.nowMs() - this.localEngineLaunchMetaCache.fetchedAtMs;
-      if (age >= 0 && age < LOCAL_ENGINE_LAUNCH_META_TTL_MS) {
-        return;
-      }
-    }
-    if (
-      this.localEngineLaunchWarmInFlight &&
-      this.localEngineLaunchWarmInFlight.generation === warmGeneration &&
-      this.localEngineLaunchWarmInFlight.bootKey === bootKey
-    ) {
-      return;
-    }
-
-    const fetchStartedAtMs = this.nowMs();
-    const work = this.withPooledOwnerEngineTransport(
-      host,
-      ["orchestration:read"],
-      async (transport) => {
-        if (
-          warmGeneration !== this.localEngineLaunchMetaGeneration ||
-          !pinned.isCurrent(pinned.workspaceId) ||
-          host.getOwnerAuthToken() !== ownerAuth
-        ) {
-          return;
-        }
-        const [shell, settings, config] = await Promise.all([
-          readLocalEngineShell(transport),
-          transport.call<LocalProviderSettingsSnapshot>("server.getSettings", {}).catch(() => null),
-          transport.call<Record<string, unknown>>("server.getConfig", {}).catch(() => null),
-        ]);
-        if (
-          warmGeneration !== this.localEngineLaunchMetaGeneration ||
-          !pinned.isCurrent(pinned.workspaceId) ||
-          host.getOwnerAuthToken() !== ownerAuth ||
-          (lease && stockEngineLeaseSignal(lease).aborted)
-        ) {
-          return;
-        }
-        const projectsByRoot = new Map<string, EngineProject>();
-        for (const project of shell.projects) {
-          if (project?.id && project.workspaceRoot) {
-            projectsByRoot.set(project.workspaceRoot, project);
-          }
-        }
-        const defaultModelsByProvider = new Map<string, string>();
-        const providers = Array.isArray(config?.providers) ? config.providers : [];
-        const knownProviderIds = new Set<string>(["codex", "claudeAgent"]);
-        for (const raw of providers) {
-          const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-          const id = typeof rec?.instanceId === "string" ? rec.instanceId : typeof rec?.driver === "string" ? rec.driver : "";
-          if (!id) continue;
-          knownProviderIds.add(id);
-          const models = Array.isArray(rec?.models) ? (rec.models as unknown[]) : [];
-          const preferred =
-            models.find((m) => m && typeof m === "object" && (m as Record<string, unknown>).isDefault === true) ?? models[0];
-          const slug =
-            preferred && typeof preferred === "object" && typeof (preferred as Record<string, unknown>).slug === "string"
-              ? (preferred as Record<string, string>).slug
-              : "";
-          if (slug) defaultModelsByProvider.set(id, slug);
-        }
-        const enabledProjectProviders = new Set<string>();
-        if (settings) {
-          for (const project of projectsByRoot.values()) {
-            const projSettings = settings.projectSettingsOverrides?.[project.id] ?? {};
-            for (const provider of knownProviderIds) {
-              const instance = settings.providerInstances?.[provider];
-              const override = projSettings.providerInstances?.[provider]?.enabled;
-              const enabledByDefault = provider === "codex" || provider === "claudeAgent";
-              const enabled =
-                instance?.enabled !== false &&
-                instance?.config?.enabled !== false &&
-                (instance?.enabled === true || instance?.config?.enabled === true || enabledByDefault);
-              if (override !== false && Boolean(override ?? enabled)) {
-                enabledProjectProviders.add(`${project.id}:${provider}`);
-              }
-            }
-          }
-        }
-        const age = this.nowMs() - fetchStartedAtMs;
-        if (age >= 0 && age < LOCAL_ENGINE_LAUNCH_META_TTL_MS) {
-          this.localEngineLaunchMetaCache = {
-            generation: warmGeneration,
-            bootKey,
-            fetchedAtMs: fetchStartedAtMs,
-            projectsByRoot,
-            enabledProjectProviders,
-            defaultModelsByProvider,
-          };
-        }
-      },
-    )
-      .catch(() => {})
-      .finally(() => {
-        if (
-          this.localEngineLaunchWarmInFlight?.generation === warmGeneration &&
-          this.localEngineLaunchWarmInFlight?.bootKey === bootKey
-        ) {
-          this.localEngineLaunchWarmInFlight = null;
-        }
-      });
-    this.localEngineLaunchWarmInFlight = { generation: warmGeneration, bootKey, promise: work };
-  }
-
   /**
    * Synchronously clears the workspace-pinned stock binding cloud authority cache,
-   * read-only settings authority cache, local host status cache, engine launch metadata cache,
+   * read-only settings authority cache, local host status cache,
    * provider list cache, and pooled owner engine sessions, aborting in-flight shared reads.
    */
   invalidateStockBindingAuthorityCache(): void {
@@ -1724,7 +1580,6 @@ export class DesktopHost {
     hostMembersInFlight?.stop.abort();
     this.invalidateStockSettingsReadCache();
     this.invalidateLocalHostStatusCache();
-    this.invalidateLocalEngineLaunchMetaCache();
     this.localProviderAuth.invalidateProviderListCache();
     this.closePooledOwnerEngineSessions();
   }
@@ -2178,7 +2033,6 @@ export class DesktopHost {
     pinned: PinnedAccountContext, scope: StockBinding, provider: string, enabled: boolean | null, signal: AbortSignal,
   ) {
     this.invalidateStockSettingsReadCache();
-    this.invalidateLocalEngineLaunchMetaCache();
     if (isHostScopedStockBinding(scope)) throw new Error("Stock settings are unavailable.");
     const host = this.embeddedHost;
     const keyId = scope.keyId;
@@ -2205,7 +2059,6 @@ export class DesktopHost {
         authorize(live.workspaceRoot);
       }));
     this.invalidateStockSettingsReadCache();
-    this.invalidateLocalEngineLaunchMetaCache();
     const live = await this.authorizeStockSettings(pinned, scope, true, signal);
     if (!live.projectSettingsAllowed || !live.workspaceRoot) throw new Error("Stock settings authority changed.");
     authorize(live.workspaceRoot);
@@ -2583,9 +2436,6 @@ export class DesktopHost {
       }
       effectiveRole = latestVerdict.role;
       effectiveCachedAtMs = latestCache.cachedAtMs;
-    }
-    if (binding.local_owner === true && effectiveRole !== "viewer" && Boolean(installationKey?.keyId) && this.embeddedHost) {
-      this.warmLocalEngineLaunchMeta(this.embeddedHost, pinned);
     }
     return recordStockBindingSnapshotTimestamp({
       ownerId: verified.ownerUserId, deviceId: verified.deviceId, deviceGeneration: verified.deviceGeneration,
@@ -3933,6 +3783,8 @@ export class DesktopHost {
       state: "idle",
       engineBundled: false,
       bundledEngineSha256: null,
+      runningVersions: null,
+      versionSkew: null,
       appVersion: "0.0.0",
       deviceId: null,
       deviceGeneration: null,
@@ -5291,7 +5143,6 @@ export class DesktopHost {
             await enableLocalProjectProvider(transport, projectId, provider, assertCurrent);
           });
           this.invalidateStockSettingsReadCache();
-          this.invalidateLocalEngineLaunchMetaCache();
           return { ok: true, data: { configured: true } };
         }
 
@@ -5341,7 +5192,6 @@ export class DesktopHost {
             enabled: req.enabled,
             ...(req.binaryPath !== undefined ? { binaryPath: req.binaryPath } : {}),
           });
-          this.invalidateLocalEngineLaunchMetaCache();
           invalidateDetectedLocalProvidersCache();
           return { ok: true, data: stripSecretsFromIpcResponse(data) };
         }
@@ -5484,7 +5334,6 @@ export class DesktopHost {
             authorizeDesktopProviderProject(effectiveStateDir, owner, projectId, project.workspaceRoot);
             await transport.call("projects.mutate", { type: "project.update", commandId: randomUUID(), projectId, archived: true });
           });
-          this.invalidateLocalEngineLaunchMetaCache();
           return { ok: true, data: null };
         }
 
@@ -5746,18 +5595,6 @@ export class DesktopHost {
             throw new DesktopIpcSecurityError("local_host_unavailable", "Local host runtime is not configured.");
           }
           const embeddedStatus = host.getStatus();
-          const defaultModelByProvider: Readonly<Record<string, string>> = {
-            codex: "gpt-6-astra",
-            claudeAgent: "claude-opus-5-5",
-            antigravity: "antigravity-default",
-            cursor: "auto",
-            muse: "default",
-            grok: "default",
-            fx: "default",
-            kiro: "default",
-            pi: "default",
-            opencode: "openai/gpt-5",
-          };
           const canLaunchEngineThread =
             this.isLocalOwnerHostMode(host, embeddedStatus.mode) &&
             embeddedStatus.state === "running" &&
@@ -5807,7 +5644,6 @@ export class DesktopHost {
                           port: initialLease.port,
                         }
                       : null;
-                    const bootKey = `${ownerAuth}\0${initialBoot ? `${initialBoot.generation}:${initialBoot.port}:${initialBoot.engineEnvironmentId ?? ""}` : "no-lease"}`;
                     const canonicalState = realpathSync(launchHostStateDir);
                     const embeddedWorkspace = join(canonicalState, "Workspace");
                     const isEmbeddedWorkspace = realpathSync(input.cwd) === embeddedWorkspace;
@@ -5865,190 +5701,111 @@ export class DesktopHost {
                       ["orchestration:read", "orchestration:operate", "settings:write"],
                       async (transport) => {
                         assertLaunchAllowed();
-                        const metaGeneration = this.localEngineLaunchMetaGeneration;
-                        const canUseBootMetaCache =
-                          !input.existingThreadId &&
-                          !input.expectedProjectId &&
-                          typeof host.openLocalOwnerEngineTransport === "function" &&
-                          this.localEngineLaunchMetaCache !== null &&
-                          this.localEngineLaunchMetaCache.generation === metaGeneration &&
-                          this.localEngineLaunchMetaCache.bootKey === bootKey &&
-                          this.nowMs() - this.localEngineLaunchMetaCache.fetchedAtMs >= 0 &&
-                          this.nowMs() - this.localEngineLaunchMetaCache.fetchedAtMs < LOCAL_ENGINE_LAUNCH_META_TTL_MS;
-                        const cachedMeta = canUseBootMetaCache ? this.localEngineLaunchMetaCache : null;
-                        const cachedProject = cachedMeta?.projectsByRoot.get(targetRoot) ?? null;
-                        const cachedProviderEnabled = Boolean(
-                          cachedProject &&
-                            cachedProject.workspaceRoot === targetRoot &&
-                            cachedMeta?.enabledProjectProviders.has(`${cachedProject.id}:${input.provider}`),
-                        );
-                        const cachedModel = input.model ?? cachedMeta?.defaultModelsByProvider.get(input.provider) ?? null;
-
-                        let project: EngineProject;
-                        let resolvedModel = input.model;
-                        if (cachedProject && cachedProviderEnabled && cachedModel) {
-                          project = cachedProject;
-                          resolvedModel = cachedModel;
-                          if (folder) {
-                            rememberDesktopProjectFolder(
-                              launchHostStateDir,
-                              {
-                                ownerUserId: pinned.userId,
-                                deviceId: input.deviceId,
-                                deviceGeneration: input.deviceGeneration,
-                              },
-                              project.id,
-                              folder,
-                            );
-                          }
-                        } else {
-                          const metaFetchStartedAtMs = this.nowMs();
-                          const [shell, prefetchedSettings, prefetchedConfig] = await Promise.all([
-                            readLocalEngineShell(transport),
-                            input.existingThreadId
-                              ? Promise.resolve<LocalProviderSettingsSnapshot | null>(null)
-                              : transport.call<LocalProviderSettingsSnapshot>("server.getSettings", {}).catch(() => null),
-                            !input.existingThreadId && !input.model
-                              ? transport.call<Record<string, unknown>>("server.getConfig", {}).catch(() => null)
-                              : Promise.resolve<Record<string, unknown> | null>(null),
-                          ]);
-                          assertLaunchAllowed();
-                          project = await openLocalProject(transport, targetRoot, assertLaunchAllowed, shell.projects);
-                          if (!project?.id || project.workspaceRoot !== targetRoot) {
-                            throw new DesktopIpcSecurityError("local_host_unavailable", "Engine could not open the project folder.");
-                          }
-                          assertLaunchAllowed();
-                          if (folder) {
-                            rememberDesktopProjectFolder(
-                              launchHostStateDir,
-                              {
-                                ownerUserId: pinned.userId,
-                                deviceId: input.deviceId,
-                                deviceGeneration: input.deviceGeneration,
-                              },
-                              project.id,
-                              folder,
-                            );
-                          }
-                          // Crash-safe retry reconciliation: if a previous attempt committed this
-                          // pre-persisted threadId before losing the reply or crashing, verify its
-                          // authoritative engine runtimeMode against the live host policy ceiling
-                          // and reuse it instead of dispatching a second thread creation.
-                          if (input.existingThreadId && input.existingThreadId !== input.engineThreadId) {
-                            throw new DesktopIpcSecurityError(
-                              "local_host_unavailable",
-                              "Journaled engine thread identity does not match the launch record.",
-                            );
-                          }
-                          if (input.expectedProjectId && project.id !== input.expectedProjectId) {
-                            throw new DesktopIpcSecurityError(
-                              "local_host_unavailable",
-                              "Existing engine project identity does not match the launch record.",
-                            );
-                          }
-                          const existingThread = shell.threads.find((thread) => thread.id === input.engineThreadId);
-                          if (existingThread) {
-                            if (existingThread.projectId !== project.id || existingThread.deletedAt) {
-                              throw new DesktopIpcSecurityError(
-                                "local_host_unavailable",
-                                "Existing engine thread identity does not match the selected project.",
-                              );
-                            }
-                            const livePolicy = assertLaunchAllowed();
-                            if (
-                              typeof existingThread.runtimeMode !== "string" ||
-                              !isRuntimeMode(existingThread.runtimeMode)
-                            ) {
-                              throw new DesktopIpcSecurityError(
-                                "runtime_mode_unavailable",
-                                "Existing engine thread runtime mode is missing or invalid; refusing to bind.",
-                              );
-                            }
-                            const existingMode = existingThread.runtimeMode;
-                            if (minRuntimeMode(existingMode, livePolicy.max_runtime_mode) !== existingMode) {
-                              throw new DesktopIpcSecurityError(
-                                "runtime_mode_exceeds_policy",
-                                `Existing engine thread runs in "${existingMode}" mode, which exceeds the current host policy ceiling ("${livePolicy.max_runtime_mode}").`,
-                              );
-                            }
-                            return {
-                              projectId: project.id,
-                              threadId: existingThread.id,
-                              workspaceRoot: targetRoot,
-                              runtimeMode: existingMode,
-                            };
-                          }
-                          if (input.existingThreadId) {
-                            throw new DesktopIpcSecurityError(
-                              "local_host_unavailable",
-                              "Previously committed engine thread is no longer available; refusing duplicate launch.",
-                            );
-                          }
-                          await enableLocalProjectProvider(
-                            transport,
-                            project.id,
-                            input.provider,
-                            (workspaceRoot) => {
-                              if (workspaceRoot !== targetRoot) {
-                                throw new DesktopIpcSecurityError("invalid_cwd", "Engine project folder changed.");
-                              }
-                              assertLaunchAllowed();
+                        const shell = await readLocalEngineShell(transport);
+                        assertLaunchAllowed();
+                        const project = await openLocalProject(transport, targetRoot, assertLaunchAllowed, shell.projects);
+                        if (!project?.id || project.workspaceRoot !== targetRoot) {
+                          throw new DesktopIpcSecurityError("local_host_unavailable", "Engine could not open the project folder.");
+                        }
+                        assertLaunchAllowed();
+                        if (folder) {
+                          rememberDesktopProjectFolder(
+                            launchHostStateDir,
+                            {
+                              ownerUserId: pinned.userId,
+                              deviceId: input.deviceId,
+                              deviceGeneration: input.deviceGeneration,
                             },
-                            { project, settings: prefetchedSettings },
+                            project.id,
+                            folder,
                           );
-                          assertLaunchAllowed();
-                          if (!resolvedModel) {
-                            const toRecord = (value: unknown): Record<string, unknown> | null =>
-                              value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-                            const cfg = prefetchedConfig;
-                            const providers = Array.isArray(cfg?.providers) ? cfg.providers : [];
-                            const matched = toRecord(
-                              providers.find((p) => {
-                                const rec = toRecord(p);
-                                return rec?.instanceId === input.provider || rec?.driver === input.provider;
-                              }),
+                        }
+                        // Crash-safe retry reconciliation: if a previous attempt committed this
+                        // pre-persisted threadId before losing the reply or crashing, verify its
+                        // authoritative engine runtimeMode against the live host policy ceiling
+                        // and reuse it instead of dispatching a second thread creation.
+                        if (input.existingThreadId && input.existingThreadId !== input.engineThreadId) {
+                          throw new DesktopIpcSecurityError(
+                            "local_host_unavailable",
+                            "Journaled engine thread identity does not match the launch record.",
+                          );
+                        }
+                        if (input.expectedProjectId && project.id !== input.expectedProjectId) {
+                          throw new DesktopIpcSecurityError(
+                            "local_host_unavailable",
+                            "Existing engine project identity does not match the launch record.",
+                          );
+                        }
+                        const existingThread = shell.threads.find((thread) => thread.id === input.engineThreadId);
+                        if (existingThread) {
+                          if (existingThread.projectId !== project.id || existingThread.deletedAt) {
+                            throw new DesktopIpcSecurityError(
+                              "local_host_unavailable",
+                              "Existing engine thread identity does not match the selected project.",
                             );
-                            const models = Array.isArray(matched?.models) ? (matched.models as unknown[]) : [];
-                            const preferred = toRecord(models.find((m) => toRecord(m)?.isDefault === true) ?? models[0]);
-                            const preferredSlug = typeof preferred?.slug === "string" ? preferred.slug : "";
-                            resolvedModel = preferredSlug || defaultModelByProvider[input.provider] || "default";
                           }
+                          const livePolicy = assertLaunchAllowed();
                           if (
-                            typeof host.openLocalOwnerEngineTransport === "function" &&
-                            metaGeneration === this.localEngineLaunchMetaGeneration &&
-                            this.nowMs() - metaFetchStartedAtMs >= 0 &&
-                            this.nowMs() - metaFetchStartedAtMs < LOCAL_ENGINE_LAUNCH_META_TTL_MS
+                            typeof existingThread.runtimeMode !== "string" ||
+                            !isRuntimeMode(existingThread.runtimeMode)
                           ) {
-                            const existingMeta =
-                              this.localEngineLaunchMetaCache?.generation === metaGeneration &&
-                              this.localEngineLaunchMetaCache.bootKey === bootKey
-                                ? this.localEngineLaunchMetaCache
-                                : null;
-                            const nextMeta = existingMeta
-                              ? existingMeta
-                              : {
-                                  generation: metaGeneration,
-                                  bootKey,
-                                  fetchedAtMs: metaFetchStartedAtMs,
-                                  projectsByRoot: new Map<string, EngineProject>(),
-                                  enabledProjectProviders: new Set<string>(),
-                                  defaultModelsByProvider: new Map<string, string>(),
-                                };
-                            nextMeta.projectsByRoot.set(targetRoot, project);
-                            nextMeta.enabledProjectProviders.add(`${project.id}:${input.provider}`);
-                            if (resolvedModel && !input.model) {
-                              nextMeta.defaultModelsByProvider.set(input.provider, resolvedModel);
-                            }
-                            this.localEngineLaunchMetaCache = {
-                              ...nextMeta,
-                              fetchedAtMs: Math.min(nextMeta.fetchedAtMs, metaFetchStartedAtMs),
-                            };
+                            throw new DesktopIpcSecurityError(
+                              "runtime_mode_unavailable",
+                              "Existing engine thread runtime mode is missing or invalid; refusing to bind.",
+                            );
                           }
+                          const existingMode = existingThread.runtimeMode;
+                          if (minRuntimeMode(existingMode, livePolicy.max_runtime_mode) !== existingMode) {
+                            throw new DesktopIpcSecurityError(
+                              "runtime_mode_exceeds_policy",
+                              `Existing engine thread runs in "${existingMode}" mode, which exceeds the current host policy ceiling ("${livePolicy.max_runtime_mode}").`,
+                            );
+                          }
+                          return {
+                            projectId: project.id,
+                            threadId: existingThread.id,
+                            workspaceRoot: targetRoot,
+                            runtimeMode: existingMode,
+                          };
+                        }
+                        if (input.existingThreadId) {
+                          throw new DesktopIpcSecurityError(
+                            "local_host_unavailable",
+                            "Previously committed engine thread is no longer available; refusing duplicate launch.",
+                          );
                         }
 
+                        const label = LOCAL_PROVIDER_CATALOG.find((entry) => entry.engineProvider === input.provider)!.label;
+                        const probeStartedAtMs = this.nowMs();
+                        let config: { providers?: unknown };
+                        try {
+                          await transport.call("server.refreshProviders", { instanceId: input.provider });
+                          config = await transport.call("server.getConfig", {});
+                        } catch {
+                          throw new NativeProviderNotReadyError(label, "stale_check");
+                        }
+                        assertLaunchAllowed();
+                        const row = Array.isArray(config?.providers)
+                          ? config.providers.find((candidate) => matchesNativeProvider(candidate, input.provider))
+                          : undefined;
+                        const readiness = classifyNativeProviderReadiness(row, input.provider, input.model, probeStartedAtMs);
+                        if (!readiness.ready) throw new NativeProviderNotReadyError(label, readiness.reason);
+
+                        await enableLocalProjectProvider(
+                          transport,
+                          project.id,
+                          input.provider,
+                          (workspaceRoot) => {
+                            if (workspaceRoot !== targetRoot) {
+                              throw new DesktopIpcSecurityError("invalid_cwd", "Engine project folder changed.");
+                            }
+                            assertLaunchAllowed();
+                          },
+                          { project },
+                        );
                         const modelSelection = {
                           instanceId: input.provider,
-                          model: resolvedModel!,
+                          model: readiness.model,
                           ...(input.effort ? { options: [{ id: "reasoningEffort", value: input.effort }] } : {}),
                         };
                         // Revalidate pinned account/workspace/boot/folder/provider and derive
@@ -7243,6 +7000,7 @@ export class DesktopHost {
    */
   handleSystemResume(): void {
     if (this.destroyed) return;
+    void this.embeddedHost?.refreshHostVersions().catch(() => {});
     const current = this.activeRealtime;
     if (current) {
       const stillCurrent = current.pinned.isCurrent(current.workspaceId);

@@ -23,6 +23,8 @@ import {
   sanitizeStockModelSelection, stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWrite,
   STOCK_SIDE_CHAT_LIMIT, STOCK_SIDE_CHAT_WRITE_TYPES, STOCK_THREAD_ID,
 } from "./stock-commands.js";
+import type { HostVersions } from "../version-contract.js";
+import { captureHostVersions, type HostBuild } from "../versions.js";
 import { inspectWork, ownerStartsWork, startsRun, type ReportGap } from "./drain.js";
 import { RemoteStockSession } from "./remote-stock-session.js";
 import {
@@ -596,6 +598,7 @@ interface SchedulesStreamState {
 }
 
 export interface HostBrokerOptions {
+  readonly build?: HostBuild;
   readonly reportEngineStateGap?: ReportGap;
   readonly embeddedWorkspace?: string;
   readonly stateDir: string;
@@ -1130,6 +1133,7 @@ function noteDispatchThread(id: unknown) {
 }
 
 export class HostBroker {
+  readonly versions: HostVersions;
   private draining = false;
   private drainOwner: object | null = null;
   private inFlightDispatches = 0;
@@ -2672,6 +2676,7 @@ export class HostBroker {
   }
 
   constructor(options: HostBrokerOptions) {
+    this.versions = captureHostVersions(options.build);
     this.embeddedWorkspace = options.embeddedWorkspace;
     this.stateDir = ensureBrokerStateDir(options.stateDir);
     if (!options.ownerUserId || options.ownerUserId.trim().length === 0) {

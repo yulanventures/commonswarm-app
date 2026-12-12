@@ -5392,7 +5392,8 @@ test("provider status copy sanitizes upstream settings branding to CommonSwarm s
     },
     {},
   );
-  assert.equal(summary?.message, "Antigravity is disabled in CommonSwarm settings.");
+  // The local summary carries no engine text at all, so no upstream branding can reach it.
+  assert.equal(summary?.message, null);
 
   const bridge = new StockEngineBridge({
     getWindow: () => null,

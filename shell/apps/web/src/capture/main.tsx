@@ -49,6 +49,7 @@ import {
 import { CloudTransportError } from "../../../../packages/cloud-transport/src/cloud-adapter.ts";
 import { addableAccountAgents, isLiveInWorkspace } from "../../../../../src/protocol/account-agents.ts";
 import { joinAttemptMatch } from "../../../../../src/protocol/agent-join-match.ts";
+import { captureNewAgent } from "./new-agent.tsx";
 import { captureInvitations } from "./invitations.ts";
 import { SERVER_NAME_RULE, SERVER_NAME_TAKEN, nameWithinServerRule } from "./rename-script.ts";
 import { KitSheet } from "./KitSheet.tsx";
@@ -111,7 +112,14 @@ function inertRuntime(state: WorkspaceControllerState, ownership?: DraftOwnershi
   });
   return {
     controller: inert({ getState: () => state, subscribe: () => () => {}, getInlineOfferTerms: () => null, setSection: () => {}, setActiveThreadRoot: () => {} }),
-    accounts: inert({ getActiveAccount: () => state.activeAccount, getAccounts: () => state.accounts, pinContext: () => null }),
+    accounts: inert({
+      getActiveAccount: () => state.activeAccount,
+      getAccounts: () => state.accounts,
+      pinContext: () => null,
+      // useCompanyContextScopeKey reads this snapshot synchronously and subscribes to it.
+      getViewGeneration: () => 1,
+      onChange: () => () => {},
+    }),
     drafts,
     localExecution: null,
     h0LinkJoinEnabled: true,
@@ -1371,7 +1379,9 @@ const STATES: Record<string, () => ReactNode> = {
 };
 
 const id = new URLSearchParams(window.location.search).get("state") ?? "workspace";
-const render = STATES[id];
+const render = id.startsWith("new-agent-")
+  ? () => captureNewAgent(id.slice("new-agent-".length), inertRuntime(SEED_STATE))
+  : STATES[id];
 const root = document.getElementById("root")!;
 document.documentElement.dataset.captureState = id;
 // `?shell=desktop`: as in the desktop shell, whose bridge is on the window. It opens https

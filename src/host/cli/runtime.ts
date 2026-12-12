@@ -20,6 +20,7 @@
  *   `ownerUid`), and spawns Broker and Bridge as two separate OS child processes with
  *   explicit service identities (`uid`/`gid`) and scrubbed environments.
  */
+import { speaksHostProtocol } from "../version-contract.js";
 import {
   brokerAdapterScopes,
   brokerEngineScopes,
@@ -1192,6 +1193,7 @@ export async function syncHostJwksFile(options: SyncHostJwksFileOptions): Promis
 /* ---------------- Role 1: HostBrokerSupervisor (--role broker) ---------------- */
 
 export interface HostBrokerSupervisorOptions {
+  readonly embeddedBuild?: HostBrokerOptions["build"];
   readonly verifiedCodexChannelWake?: boolean;
   readonly embeddedWorkspace?: string;
   readonly stateDir?: string;
@@ -1625,7 +1627,7 @@ export class HostBrokerSupervisor {
         const envBody = resp && resp.status === 200
           ? await readBoundedResponseText(resp, 32 * 1024).then((b) => stockRecord(JSON.parse(b))).catch(() => null)
           : null;
-        if (envBody?.orchestrationProtocolVersion === 2 && isStockEngineEnvironmentId(envBody.environmentId)) {
+        if (envBody && speaksHostProtocol(envBody.orchestrationProtocolVersion) && isStockEngineEnvironmentId(envBody.environmentId)) {
           envId = envBody.environmentId;
           this.standaloneEnvironmentId = envId;
         }
@@ -1779,7 +1781,7 @@ export class HostBrokerSupervisor {
     const engineEnvironmentId = environment?.environmentId;
     if (
       response.status !== 200 ||
-      environment?.orchestrationProtocolVersion !== 2 ||
+      !speaksHostProtocol(environment?.orchestrationProtocolVersion) ||
       !isStockEngineEnvironmentId(engineEnvironmentId) ||
       this.engineChild !== child ||
       child.exitCode !== null ||
@@ -1866,8 +1868,16 @@ export class HostBrokerSupervisor {
         });
 
       // 2. Launch (if --engine-dir or --engine-bin specified) or attach to pinned loopback Engine over WS Effect RPC.
+      // Verify before the exclusive create so the lock describes this boot without a rewrite.
+      const manifest = !this.options.engineTransport && this.options.engineDir
+        ? (this.options.verifyEngineDirFn ?? verifyBundledEngineDirectory)({
+            engineDir: this.options.engineDir,
+            allowMissingSourceMaps: true,
+          })
+        : null;
+      this.managedEngineManifest = manifest;
       if (this.options.enableLocalOwnerAttach) {
-        this.acquireExternalDaemonLock(null);
+        this.acquireExternalDaemonLock(manifest?.artifactSha256 ?? null);
         this.localOwnerAuthToken = this.options.ownerAuthToken ?? randomBytes(32).toString("hex");
       } else {
         this.localOwnerAuthToken = this.options.ownerAuthToken ?? null;
@@ -1877,13 +1887,7 @@ export class HostBrokerSupervisor {
         this.pinExistingEngineHomeIdentity();
         this.engineTransport = this.options.engineTransport;
         this.ownsEngineTransport = false;
-      } else if (this.options.engineDir) {
-        const verifyDir = this.options.verifyEngineDirFn ?? verifyBundledEngineDirectory;
-        const manifest = verifyDir({
-          engineDir: this.options.engineDir,
-          allowMissingSourceMaps: true,
-        });
-        this.managedEngineManifest = manifest;
+      } else if (manifest) {
         this.managedVerifiedCodexChannelWake =
           manifest.pinnedCommit === CODEX_CHANNEL_WAKE_ENGINE &&
           manifest.providerOverlaySha256 === CODEX_CHANNEL_WAKE_OVERLAY;
@@ -2239,6 +2243,7 @@ export class HostBrokerSupervisor {
       (this.managedStockEngineLease ? () => this.getManagedStockEngineLease() : undefined) ??
       this.standaloneSession?.getLease;
     const broker = new HostBroker({
+      build: this.managedEngineManifest ?? this.options.embeddedBuild,
       reportEngineStateGap: this.reportEngineStateGap,
       verifiedCodexChannelWake: this.options.verifiedCodexChannelWake === true || this.managedVerifiedCodexChannelWake,
       embeddedWorkspace: this.embeddedWorkspace,

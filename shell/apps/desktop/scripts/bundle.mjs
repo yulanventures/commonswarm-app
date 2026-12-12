@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { desktopOverlay } from "./upstream-overlay.mjs";
@@ -5,6 +6,11 @@ import { desktopOverlay } from "./upstream-overlay.mjs";
 const [desktopRoot, desktopVersion] = process.argv.slice(2);
 const distDir = join(desktopRoot, "dist");
 const repoRoot = resolve(desktopRoot, "../../..");
+
+const buildVersions = {
+  __COSWARM_VERSION__: JSON.stringify(desktopVersion),
+  __CS_BUNDLED_CLI_VERSION__: JSON.stringify(JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version),
+};
 
 const overlay = desktopOverlay(join(repoRoot, "shell"));
 await build({
@@ -17,7 +23,7 @@ await build({
   banner: {
     js: 'import { createRequire as createDesktopRequire } from "node:module"; const require = createDesktopRequire(import.meta.url);',
   },
-  define: { __COSWARM_VERSION__: JSON.stringify(desktopVersion) },
+  define: buildVersions,
   outfile: join(distDir, "electron-main.js"),
   entryPoints: ["src/upstream-shims/main.ts"],
   plugins: [overlay],
@@ -51,7 +57,7 @@ await build({
   },
   define: {
     __CS_BUNDLED_EMBEDDED_WORKER__: "true",
-    __COSWARM_VERSION__: JSON.stringify(desktopVersion),
+    ...buildVersions,
   },
   outfile: join(distDir, "embedded-host-worker.js"),
   entryPoints: ["src/host/cli/embedded-worker-entry.ts"],

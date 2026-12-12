@@ -34,7 +34,6 @@ const BUILTIN_PROVIDER_SET = new Set<string>(BUILTIN_LOCAL_PROVIDER_IDS);
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const MAX_BINARY_PATH_BYTES = 512;
 const MAX_AUTH_URL_BYTES = 4096;
-const MAX_MESSAGE_CHARS = 320;
 const MAX_MODELS = 128;
 
 export interface LocalProviderModelSummary {
@@ -43,14 +42,18 @@ export interface LocalProviderModelSummary {
   readonly isDefault: boolean;
 }
 
+export type LocalProviderStatus = "ready" | "warning" | "error" | "disabled" | "unknown";
+
 export interface LocalProviderSummary {
   readonly instanceId: BuiltinLocalProviderId;
   readonly driver: BuiltinLocalProviderId;
   readonly displayName: string;
   readonly enabled: boolean;
   readonly installed: boolean;
+  readonly availability?: "available" | "unavailable";
+  readonly checkedAt: string | null;
   readonly version: string | null;
-  readonly status: string;
+  readonly status: LocalProviderStatus;
   readonly message: string | null;
   readonly hasCustomBinaryPath: boolean;
   readonly auth: {
@@ -82,6 +85,7 @@ export type LocalProviderAuthInteraction =
       readonly id: string;
       readonly url: string | null;
       readonly requiresConsent: boolean;
+      readonly acceptsCallback: boolean;
     }
   | {
       readonly type: "deviceCode";
@@ -110,6 +114,7 @@ export interface LocalProviderAuthState {
   readonly authorizationUrl: string | null;
   readonly expiresAt: string | null;
   readonly message: string | null;
+  readonly methods?: readonly { readonly id: string; readonly type: "agent" | "credentials" }[];
   readonly interaction: LocalProviderAuthInteraction | null;
 }
 
@@ -159,12 +164,6 @@ function boundedString(value: unknown, maxLen: number): string | null {
   const trimmed = value.replace(CONTROL_CHARS_RE, " ").trim();
   if (!trimmed) return null;
   return trimmed.slice(0, maxLen);
-}
-
-const UPSTREAM_SETTINGS_BRAND_RE = new RegExp(["\\bin", "T3", "Code", "settings\\b"].join(" "), "g");
-
-function normalizeProviderSettingsMessage(value: string | null): string | null {
-  return value ? value.replace(UPSTREAM_SETTINGS_BRAND_RE, "in CommonSwarm settings") : null;
 }
 
 export function isBuiltinLocalProviderId(value: unknown): value is BuiltinLocalProviderId {
@@ -295,25 +294,47 @@ export function sanitizeLocalProviderSummary(
     typeof configSettings?.binaryPath === "string" && configSettings.binaryPath.trim().length > 0;
   const rawModels = Array.isArray(rec.models) ? rec.models : [];
   const models: LocalProviderModelSummary[] = [];
+  let hasDefault = false;
   for (const item of rawModels) {
-    if (models.length >= MAX_MODELS) break;
+    if (models.length === MAX_MODELS && hasDefault) break;
     const m = asRecord(item);
+    const isDefault = m?.isDefault === true;
+    if (models.length === MAX_MODELS && !isDefault) continue;
     const slug = boundedString(m?.slug, 160);
     const name = boundedString(m?.name, 160);
     if (!slug || !name) continue;
-    models.push({ slug, name, isDefault: m?.isDefault === true });
+    // Keep the launch default even when it falls beyond the summary limit.
+    if (models.length === MAX_MODELS) models.pop();
+    models.push({ slug, name, isDefault });
+    hasDefault ||= isDefault;
   }
   const displayName = boundedString(rec.displayName, 80) ?? rec.instanceId;
-  const status = boundedString(rec.status, 40) ?? "unknown";
+  const checkedAtMs = typeof rec.checkedAt === "string" && rec.checkedAt.length <= 64
+    ? Date.parse(rec.checkedAt)
+    : Number.NaN;
+  const status: LocalProviderStatus =
+    rec.status === "ready" || rec.status === "warning" || rec.status === "error" || rec.status === "disabled"
+      ? rec.status
+      : "unknown";
   return {
     instanceId: rec.instanceId,
     driver: rec.driver,
     displayName,
     enabled: rec.enabled === true,
     installed: rec.installed === true,
+    ...(rec.availability === "available" || rec.availability === "unavailable"
+      ? { availability: rec.availability }
+      : {}),
+    // Date.parse also accepts text around a date, such as an account name or a path, so only
+    // a timestamp rebuilt from the parsed value reaches the renderer.
+    checkedAt: Number.isFinite(checkedAtMs) ? new Date(checkedAtMs).toISOString() : null,
     version: boundedString(rec.version, 64),
     status,
-    message: normalizeProviderSettingsMessage(boundedString(rec.message, MAX_MESSAGE_CHARS)),
+    // Engine diagnostics can name the account or a binary path. The row label already shows
+    // enabled, installed and sign-in state, so only a failing or degraded check adds text.
+    message: rec.enabled === true && rec.installed === true
+      ? (rec.status === "error" ? "Not working on this Mac." : rec.status === "warning" ? "Needs attention." : null)
+      : null,
     hasCustomBinaryPath,
     auth: {
       status: normalizeAuthStatus(authRec?.status),
@@ -361,6 +382,7 @@ function sanitizeAuthInteraction(raw: unknown): LocalProviderAuthInteraction | n
       id,
       url: sanitizeProviderAuthUrl(rec.url),
       requiresConsent: rec.requiresConsent === true,
+      acceptsCallback: rec.acceptsCallback === true,
     };
   }
   if (rec.type === "deviceCode") {
@@ -379,6 +401,27 @@ function sanitizeAuthInteraction(raw: unknown): LocalProviderAuthInteraction | n
   return null;
 }
 
+// Provider text can name accounts or paths, so the renderer only sees fixed text per phase.
+const AUTH_PHASE_MESSAGES: Readonly<Record<LocalProviderAuthPhase, string | null>> = {
+  idle: null,
+  starting: "Starting sign-in.",
+  waiting: "Finish signing in.",
+  verifying: "Checking sign-in.",
+  succeeded: "Signed in.",
+  failed: "Sign-in failed. Try again.",
+  cancelled: null,
+};
+
+const INSTALL_PHASE_MESSAGES: Readonly<Record<LocalProviderInstallPhase, string | null>> = {
+  idle: null,
+  downloading: "Downloading.",
+  extracting: "Unpacking.",
+  verifying: "Checking the install.",
+  installed: "Installed.",
+  failed: "Installation failed. Try again.",
+  cancelled: "Installation cancelled.",
+};
+
 export function sanitizeLocalProviderAuthState(
   rawState: unknown,
   fallbackInstanceId?: BuiltinLocalProviderId,
@@ -393,13 +436,23 @@ export function sanitizeLocalProviderAuthState(
   const phase: LocalProviderAuthPhase = VALID_AUTH_PHASES.has(rawPhase as LocalProviderAuthPhase)
     ? (rawPhase as LocalProviderAuthPhase)
     : "idle";
+  const methods: { id: string; type: "agent" | "credentials" }[] = [];
+  if (Array.isArray(rec.methods)) {
+    for (const entry of rec.methods.slice(0, 32)) {
+      const method = asRecord(entry);
+      if (method?.type !== "agent" && method?.type !== "credentials") continue;
+      const id = boundedString(method.id, 128);
+      if (id) methods.push({ id, type: method.type });
+    }
+  }
   return {
     instanceId,
     phase,
     flowId: boundedString(rec.flowId, 128),
     authorizationUrl: sanitizeProviderAuthUrl(rec.authorizationUrl),
     expiresAt: boundedString(rec.expiresAt, 64),
-    message: boundedString(rec.message, MAX_MESSAGE_CHARS),
+    message: AUTH_PHASE_MESSAGES[phase],
+    ...(Array.isArray(rec.methods) ? { methods } : {}),
     interaction: sanitizeAuthInteraction(rec.interaction),
   };
 }
@@ -420,11 +473,12 @@ export function sanitizeLocalProviderInstallState(
 ): LocalProviderInstallState | null {
   const rec = asRecord(rawState);
   if (!rec) return null;
-  const instanceId = isBuiltinLocalProviderId(rec.instanceId)
-    ? rec.instanceId
-    : fallbackInstanceId;
-  if (!instanceId) return null;
-  const rawPhase = typeof rec.phase === "string" ? rec.phase : "idle";
+  // Built-in default instances use their driver as the ID (see configureLocalEngineProvider).
+  const instanceId = fallbackInstanceId ?? rec.instanceId ?? rec.driver;
+  if (!isBuiltinLocalProviderId(instanceId)) return null;
+  if (rec.instanceId !== undefined && rec.instanceId !== instanceId) return null;
+  if (rec.driver !== undefined && rec.driver !== instanceId) return null;
+  const rawPhase = rec.phase === "succeeded" ? "installed" : rec.phase;
   const phase: LocalProviderInstallPhase = VALID_INSTALL_PHASES.has(rawPhase as LocalProviderInstallPhase)
     ? (rawPhase as LocalProviderInstallPhase)
     : "idle";
@@ -445,7 +499,7 @@ export function sanitizeLocalProviderInstallState(
     downloadedBytes,
     totalBytes,
     canRemove: rec.canRemove === true,
-    message: boundedString(rec.message, MAX_MESSAGE_CHARS),
+    message: INSTALL_PHASE_MESSAGES[phase],
   };
 }
 

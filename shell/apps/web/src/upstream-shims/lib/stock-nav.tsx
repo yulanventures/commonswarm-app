@@ -7,11 +7,11 @@
  * hands them in from here, the one place allowed to reach the engine's modules.
  */
 import { LaptopIcon, MonitorIcon } from "lucide-react";
-import { useState, type ReactElement, type ReactNode } from "react";
-import { ProviderDriverKind, type ContextMenuItem } from "@stock/contracts";
+import { useState, type ReactElement } from "react";
+import type { ContextMenuItem } from "@stock/contracts";
 import ThreadSidebar from "~/components/Sidebar";
 import type { SidebarRouteReveal } from "~/components/sidebar/routeReveal";
-import { ProviderInstanceIcon } from "~/components/chat/ProviderInstanceIcon";
+import { StockProviderIcon } from "./StockProviderIcon.tsx";
 import { ThreadHoverCard, ThreadHoverCardTrigger } from "~/components/ThreadHoverCard";
 import { readLocalApi } from "~/localApi";
 import { AgentStatusMark } from "../../kit/index.ts";
@@ -38,23 +38,6 @@ export async function showStockMenu<T extends string>(
   const api = readLocalApi();
   if (!api || items.length === 0) return null;
   return api.contextMenu.show(items.map(toEngineItem), place.position, place.source);
-}
-
-function StockProviderIcon({ kind, label, className }: {
-  readonly kind: string;
-  readonly label: string;
-  readonly className?: string;
-}): ReactNode {
-  return (
-    <ProviderInstanceIcon
-      driverKind={ProviderDriverKind.make(kind)}
-      displayName={label}
-      showBadge={false}
-      badgeContent="none"
-      size="compact"
-      iconClassName={className ?? "size-3 shrink-0"}
-    />
-  );
 }
 
 function AgentCard({ card }: { readonly card: NavAgentCard }) {

@@ -243,14 +243,15 @@ export default defineConfig(({ command, mode }) => ({
     __COMMONSWARM_APP_VERSION__: JSON.stringify(resolveAppBuildVersion()),
   },
   plugins: [
-    upstreamOverlayPlugin(shellRoot, { stockEntry }),
+    // Captured screens and their preview workers use the same upstream modules as Desktop.
+    upstreamOverlayPlugin(shellRoot, { stockEntry: true }),
     ...(stockEntry ? [tanstackRouter(stockRouterOptions)] : []),
     sharedSiteLibPlugin(),
     commonSwarmWebHtmlPlugin(command, mode),
     tailwindcss(),
     react({ compiler: true }),
   ],
-  ...(stockEntry ? { worker: { plugins: () => [upstreamOverlayPlugin(shellRoot, { stockEntry, worker: true })] } } : {}),
+  worker: { plugins: () => [upstreamOverlayPlugin(shellRoot, { stockEntry: true, worker: true })] },
   envPrefix: ["PUBLIC_", "VITE_PUBLIC_"],
   resolve: {
     preserveSymlinks: false,

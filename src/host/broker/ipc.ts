@@ -98,6 +98,7 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "status",
+    "host_versions",
     "begin_drain",
     "drain_status",
     "end_drain",
@@ -138,6 +139,7 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 
 export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
+    "host_versions",
     "begin_drain",
     "drain_status",
     "end_drain",
@@ -986,6 +988,10 @@ export class BrokerIpcServer {
             result = { subscribed: true };
             break;
           }
+          case "host_versions":
+            if (!this.ownerAuthToken) throw new HostBrokerError("owner_auth_required", "Host versions require owner authorization.", 403);
+            result = this.broker.versions;
+            break;
           case "begin_drain":
             result = this.broker.beginDrain(socket);
             break;

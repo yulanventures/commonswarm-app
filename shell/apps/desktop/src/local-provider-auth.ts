@@ -138,6 +138,7 @@ const MAX_FRAME_RECOVERIES = 3;
 const FRAME_RECOVERY_WINDOW_MS = 60_000;
 const ACTIVE_AUTH_PHASES = new Set(["starting", "waiting", "verifying"]);
 const ACTIVE_INSTALL_PHASES = new Set(["downloading", "extracting", "verifying"]);
+const TERMINAL_INSTALL_PHASES = new Set(["installed", "failed", "cancelled"]);
 
 function frameRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -1126,6 +1127,7 @@ export class DesktopLocalProviderAuthManager {
             : undefined;
         const startedRaw = await session.transport.call<Record<string, unknown>>("provider.auth.start", {
           instanceId,
+          callbackMode: "server",
           ...(methodId ? { methodId } : {}),
         });
         assertCurrent(instanceId);
@@ -1140,6 +1142,10 @@ export class DesktopLocalProviderAuthManager {
             message: "Starting sign-in.",
             interaction: null,
           };
+        // The interaction can arrive before the RPC returns its initial starting snapshot.
+        if (started.phase === "starting" && authSlot.latest?.phase === "waiting" && authSlot.latest.flowId === started.flowId) {
+          return { auth: authSlot.latest };
+        }
         if (started.flowId) authSlot.flowId = started.flowId;
         authSlot.latest = started;
         return { auth: started };
@@ -1301,6 +1307,34 @@ export class DesktopLocalProviderAuthManager {
       };
       session.install = installSlot;
 
+      let starting = true;
+      let finished = false;
+      const observeInstall = (state: LocalProviderInstallState) => {
+        if (finished) return;
+        if (installSlot.operationId !== null && state.operationId !== installSlot.operationId) return;
+        // Subscribing replays the last snapshot, possibly a previous completion. Only
+        // live progress can establish the ID before start confirms a terminal snapshot.
+        if (!starting || ACTIVE_INSTALL_PHASES.has(state.phase)) {
+          installSlot.operationId ??= state.operationId;
+        }
+        installSlot.latest = state;
+        if (starting) return;
+        if (TERMINAL_INSTALL_PHASES.has(state.phase)) {
+          finished = true;
+          void this.serialize(async () => {
+            if (this.session !== session || session.install !== installSlot) return;
+            if (state.phase === "installed") {
+              this.invalidateProviderListCache();
+              await session.transport.call("server.refreshProviders", { instanceId }).catch(() => undefined);
+            }
+            session.install = null;
+            await installSlot.unsubscribe().catch(() => undefined);
+            await this.releaseSessionIfIdleUnlocked(session);
+          });
+        }
+        this.onInstallEvent?.(state);
+      };
+
       try {
         if (!session.transport.subscribe) {
           throw new LocalProviderAuthError("provider_install_unavailable", "Local engine does not support provider install subscriptions.");
@@ -1318,29 +1352,7 @@ export class DesktopLocalProviderAuthManager {
                 return;
               }
               const sanitized = sanitizeLocalProviderInstallState(raw, instanceId);
-              if (!sanitized) return;
-              if (sanitized.operationId) installSlot.operationId = sanitized.operationId;
-              installSlot.latest = sanitized;
-              this.onInstallEvent?.(sanitized);
-              if (
-                sanitized.phase === "installed" ||
-                sanitized.phase === "failed" ||
-                sanitized.phase === "cancelled"
-              ) {
-                const done = sanitized.phase === "installed";
-                void this.serialize(async () => {
-                  if (this.session !== session || session.install !== installSlot) return;
-                  if (done) {
-                    this.invalidateProviderListCache();
-                    await session.transport
-                      .call("server.refreshProviders", { instanceId })
-                      .catch(() => undefined);
-                  }
-                  session.install = null;
-                  await installSlot.unsubscribe().catch(() => undefined);
-                  await this.releaseSessionIfIdleUnlocked(session);
-                });
-              }
+              if (sanitized) observeInstall(sanitized);
             },
             onError: () => {
               if (this.session !== session || session.install !== installSlot) return;
@@ -1362,21 +1374,26 @@ export class DesktopLocalProviderAuthManager {
           instanceId,
         });
         assertCurrent(instanceId);
-        const started =
-          sanitizeLocalProviderInstallState(raw, instanceId) ??
-          installSlot.latest ?? {
-            instanceId,
-            phase: "downloading" as const,
-            operationId: null,
-            version: null,
-            installedVersion: null,
-            downloadedBytes: null,
-            totalBytes: null,
-            canRemove: false,
-            message: "Installing managed runtime.",
-          };
-        if (started.operationId) installSlot.operationId = started.operationId;
-        installSlot.latest = started;
+        starting = false;
+        const reply = sanitizeLocalProviderInstallState(raw, instanceId);
+        const early = installSlot.latest;
+        // Only live progress or the reply may name the operation; a replayed snapshot may not.
+        installSlot.operationId ??= reply?.operationId ?? null;
+        const useEarly = early && early.phase !== "idle" && early.operationId === installSlot.operationId &&
+          (!reply || !TERMINAL_INSTALL_PHASES.has(reply.phase));
+        const started = (useEarly ? early : reply) ?? {
+          instanceId,
+          phase: "downloading" as const,
+          operationId: null,
+          version: null,
+          installedVersion: null,
+          downloadedBytes: null,
+          totalBytes: null,
+          canRemove: false,
+          message: "Installing managed runtime.",
+        };
+        // Reusing a local runtime can succeed directly in the start reply.
+        if (useEarly || TERMINAL_INSTALL_PHASES.has(started.phase)) observeInstall(started);
         return { install: started };
       } catch (error) {
         if (session.install === installSlot) {

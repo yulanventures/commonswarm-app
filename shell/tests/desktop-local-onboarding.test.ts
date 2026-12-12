@@ -7,11 +7,15 @@ import { execFileSync } from "node:child_process";
 import { InstallationControlKeys } from "../apps/desktop/src/installation-control-key.ts";
 import { EncryptedDesktopCredentialStore } from "../apps/desktop/src/credential-vault.ts";
 import { ensureHostStateDir, writeHostIdentityFile, writeHostEnrollmentFile } from "../../src/host/cli/state.ts";
+import { sanitizeLocalProviderSummary } from "../../src/host/engine-adapter/local-provider-auth.ts";
 import { readLocalEngineProjects } from "../../src/host/engine-adapter/local-project.ts";
 import { localHostDiagnostic } from "../apps/web/src/agents/desktop-onboarding.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { createRequire } from "node:module";
+import { classifyNativeProviderReadiness } from "../packages/contracts/src/index.ts";
+import { ServerProvider } from "../packages/upstream-orchestration/src/generated/contracts/server.ts";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -19,7 +23,9 @@ import {
   DESKTOP_APP_ORIGIN,
   DESKTOP_IPC_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
+import { stripSecretsFromIpcResponse } from "../apps/desktop/src/ipc-guard.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
+import { grantColdStartClearance } from "../apps/desktop/src/hosting-choice.ts";
 import { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
 import {
   LocalHostOnboardingError,
@@ -1744,7 +1750,14 @@ test("paired desktop can close and reopen a project after a cold engine and brok
     owner_user_id: USER_ID, label: "This Mac", cloud_url: config.apiUrl, relay_url: null,
     engine_version: null, enrolled_at: now, updated_at: now });
   writePrivateBrokerJsonSync(paths.policyPath, { ...createDefaultHostPolicy(), allowed_workspace_roots: [projects, permittedParent] });
-  const supervisor = new EmbeddedHostSupervisor({ stateDir, appVersion: "0.3.6", apiUrl: `http://127.0.0.1:${address.port}`,
+  const apiUrl = `http://127.0.0.1:${address.port}`;
+  // The supervisor requires a live confirmation for this fixture's enrolled identity.
+  grantColdStartClearance(stateDir, {
+    apiUrl, ownerUserId: USER_ID, deviceId: identity.deviceId, deviceGeneration: identity.deviceGeneration,
+    identityPubEd25519: identity.identityPubEd25519, secretBoxPubX25519: identity.secretBoxPubX25519,
+    secretBoxPubSig: identity.secretBoxPubSig,
+  });
+  const supervisor = new EmbeddedHostSupervisor({ stateDir, appVersion: "0.3.6", apiUrl,
     engineDir: process.env.CS_TEST_ENGINE_DIR, expectedEngineCommit: "bf1adc825c4bb49a94a6bd0abcabc8e58073b8d5",
     workerEntryPath: join(import.meta.dirname, "../../dist/host/cli/embedded-worker.js"),
     runAsNode: false, nodeExecPath: process.execPath, userHome: root, env: { PATH: process.env.PATH } });
@@ -1755,7 +1768,7 @@ test("paired desktop can close and reopen a project after a cold engine and brok
     embeddedHost: supervisor, autoStartEmbeddedHost: false, openExternal: () => {}, pickProjectDirectory: async () => selected });
   t.after(async () => { await host.destroy(); rmSync(root, { recursive: true, force: true }); });
   const first = await supervisor.start();
-  assert.equal(first.state, "running", first.errorMessage ?? undefined);
+  assert.equal(first.state, "running", first.errorMessage ?? first.errorCode ?? "Host did not start.");
   const keys = new InstallationControlKeys(new EncryptedDesktopCredentialStore({ dataDir, platform: "darwin",
     safeStorage, fileName: "installation-control.vault.json" }), config.apiUrl);
   const key = keys.getOrCreate(USER_ID);
@@ -1875,6 +1888,101 @@ test("paired desktop can close and reopen a project after a cold engine and brok
   assert.equal(execFileSync("git", ["-C", worktree, "branch", "--show-current"], { encoding: "utf8" }).trim(), "review/cold-restart");
 });
 
+const upstreamRequire = createRequire(new URL("../packages/upstream-orchestration/package.json", import.meta.url));
+const { decodeUnknownSync } = await import(upstreamRequire.resolve("effect/Schema"));
+const decodeProvider = decodeUnknownSync(ServerProvider, { onExcessProperty: "error" });
+const firstModel = { slug: "first", name: "First", aliases: ["alias"], isCustom: false, capabilities: null };
+const defaultModel = { slug: "preferred", name: "Preferred", isDefault: true, isCustom: false, capabilities: null };
+
+function providerRow(overrides: Record<string, unknown> = {}): ServerProvider {
+  return decodeProvider({
+    instanceId: "codex", driver: "codex", enabled: true, installed: true, version: null,
+    status: "ready", auth: { status: "authenticated" }, checkedAt: new Date().toISOString(),
+    models: [firstModel, defaultModel], ...overrides,
+  });
+}
+
+test("native readiness survives provider summary sanitization and IPC", () => {
+  const check = (row: ServerProvider) => {
+    const classify = (value: unknown) =>
+      classifyNativeProviderReadiness(value, row.instanceId, undefined, Number.NEGATIVE_INFINITY);
+    const summary = sanitizeLocalProviderSummary(row, { config: {} });
+    assert.ok(summary);
+    assert.equal(Object.hasOwn(summary, "availability"), row.availability !== undefined);
+    assert.equal(summary.availability, row.availability);
+    const ipc = JSON.parse(JSON.stringify(stripSecretsFromIpcResponse({ providers: [summary] })));
+    const verdict = classify(row);
+    assert.deepEqual(classify(ipc.providers[0]), verdict);
+    return verdict;
+  };
+  const ready = { ready: true, model: "preferred" };
+  assert.deepEqual(check(providerRow({ availability: "available" })), ready);
+  assert.deepEqual(check(providerRow({ instanceId: "claudeAgent", driver: "claudeAgent" })), ready);
+  for (const [overrides, reason] of [
+    [{ enabled: false }, "disabled"], [{ installed: false }, "not_installed"],
+    [{ availability: "unavailable" }, "unavailable"],
+    [{ status: "warning" }, "unhealthy"], [{ status: "error" }, "unhealthy"],
+    [{ auth: { status: "unauthenticated" } }, "signed_out"],
+    [{ auth: { status: "unknown" } }, "sign_in_unknown"],
+    [{ models: [] }, "no_model"], [{ checkedAt: "invalid" }, "stale_check"],
+  ] as const) {
+    assert.deepEqual(check(providerRow(overrides)), { ready: false, reason });
+  }
+
+  // A provider can list its default after the 128 models shown in Settings.
+  const models = Array.from({ length: 128 }, (_, i) => ({ ...firstModel, slug: `model-${i}` }));
+  const large = providerRow({ models: [...models, defaultModel] });
+  assert.deepEqual(check(large), ready);
+  assert.equal(sanitizeLocalProviderSummary(large, {})?.models.length, 128);
+});
+
+test("provider summaries omit invalid availability and send only canonical check timestamps", () => {
+  const row = providerRow();
+  const checkedAt = "2026-01-01".padEnd(64);
+  const expected = new Date(Date.parse(checkedAt)).toISOString();
+  assert.equal(sanitizeLocalProviderSummary({ ...row, checkedAt }, {})?.checkedAt, expected);
+  // Date.parse accepts these, so the engine's own text must never be forwarded.
+  for (const value of [
+    "private@example.com 1 Jan 2026",
+    "/private/bin/x 2026",
+    "1 Jan 2026 (private@example.com)",
+    "1 Jan 2026\u0007",
+  ]) {
+    const sent = sanitizeLocalProviderSummary({ ...row, checkedAt: value }, {})?.checkedAt;
+    assert.equal(sent, new Date(Date.parse(value)).toISOString());
+    assert.doesNotMatch(String(sent), /private|example|bin|\u0007/);
+  }
+  for (const value of [undefined, null, 0, "invalid", checkedAt + " "]) {
+    const summary = sanitizeLocalProviderSummary({ ...row, availability: value, checkedAt: value }, {});
+    assert.ok(summary);
+    assert.equal(Object.hasOwn(summary, "availability"), false);
+    assert.equal(summary.checkedAt, null);
+  }
+});
+
+test("native readiness checks both IDs, health, authentication, freshness and listed models", () => {
+  const start = Date.parse("2026-01-01T00:00:00.000Z");
+  const check = (overrides: Record<string, unknown>, model?: string) =>
+    classifyNativeProviderReadiness(providerRow({ checkedAt: new Date(start).toISOString(), ...overrides }), "codex", model, start);
+  for (const [row, reason] of [
+    [{ instanceId: "other" }, "missing"], [{ driver: "claudeAgent" }, "missing"],
+    [{ enabled: false }, "disabled"], [{ installed: false }, "not_installed"],
+    [{ availability: "unavailable" }, "unavailable"], [{ status: "warning" }, "unhealthy"],
+    [{ status: "error" }, "unhealthy"], [{ status: "disabled" }, "unhealthy"],
+    [{ auth: { status: "unauthenticated" } }, "signed_out"], [{ auth: { status: "unknown" } }, "sign_in_unknown"],
+    [{ checkedAt: new Date(start - 1).toISOString() }, "stale_check"], [{ checkedAt: "invalid" }, "stale_check"],
+    [{ models: [] }, "no_model"],
+  ] as const) {
+    assert.deepEqual(check(row), { ready: false, reason });
+  }
+  assert.deepEqual(classifyNativeProviderReadiness(null, "codex", undefined, start), { ready: false, reason: "missing" });
+  assert.deepEqual(check({}, "absent"), { ready: false, reason: "model_unavailable" });
+  assert.deepEqual(check({ availability: "available" }), { ready: true, model: "preferred" });
+  assert.deepEqual(check({ models: [firstModel] }), { ready: true, model: "first" });
+  assert.deepEqual(check({}, "first"), { ready: true, model: "first" });
+  assert.deepEqual(check({}, "alias"), { ready: true, model: "first" });
+});
+
 test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy right before dispatch and reconciles lost-reply retries without duplicating engine threads", async (t) => {
   const root = makePrivateTempDir("cs-launch-reval-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1911,6 +2019,12 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
     cloudBinds: Array<Record<string, unknown>>;
     brokerBindings: Array<Record<string, unknown>>;
     onGetConfig?: () => Promise<void>;
+    providers?: () => readonly ServerProvider[];
+    onConfirm?: () => void;
+    onRefresh?: (params: unknown) => void;
+    events?: string[];
+    projectOff?: boolean;
+    pooled?: boolean;
     onCreateCloudSeat?: () => Promise<void>;
     onBrokerGetStatus?: (callIndex: number) => Promise<void>;
     failAfterEngineCommit?: () => boolean;
@@ -1927,7 +2041,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
           state: "running" as const,
           engineBundled: true,
           bundledEngineSha256: "a".repeat(64),
-          appVersion: "0.3.31",
+          appVersion: "0.3.32",
           deviceId: hostId.deviceId,
           deviceGeneration: 1,
           ownerUserId: USER_ID,
@@ -1955,16 +2069,21 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
       ): Promise<T> => {
         const fakeEngineTransport: EngineTransport = {
           call: async <R>(method: string, params?: Record<string, unknown>): Promise<R> => {
+            opts.events?.push(method);
+            if (method === "server.refreshProviders") {
+              opts.onRefresh?.(params);
+              return {} as R;
+            }
             if (method === "server.getSettings") {
               return {
-                projectSettingsOverrides: {},
+                projectSettingsOverrides: opts.projectOff ? { [projectId]: { providerInstances: { codex: { enabled: false } } } } : {},
                 providerInstances: { codex: { enabled: true } },
               } as R;
             }
             if (method === "server.getConfig") {
               await opts.onGetConfig?.();
               return {
-                providers: [{ instanceId: "codex", models: [{ slug: "gpt-6-astra", isDefault: true }] }],
+                providers: opts.providers?.() ?? [providerRow()],
               } as R;
             }
             if (method === "orchestration.launchThread") {
@@ -1986,6 +2105,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
             throw new Error(`Unexpected engine RPC: ${method}`);
           },
           subscribe: async (_method, _params, handlers) => {
+            opts.events?.push("shell");
             queueMicrotask(() => {
               handlers.onItem({
                 kind: "snapshot",
@@ -2005,6 +2125,13 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
       onStatusChanged: () => () => {},
       stop: async () => {},
     } as unknown as EmbeddedHostSupervisor;
+
+    if (opts.pooled) {
+      fakeEmbeddedHost.openLocalOwnerEngineTransport = async () => {
+        opts.events?.push("open");
+        return fakeEmbeddedHost.withOwnerEngineTransport([], async (transport) => ({ transport, close: async () => {} }));
+      };
+    }
 
     let brokerStatusCalls = 0;
     const fakeBrokerIpc: BrokerOwnerIpcPort = {
@@ -2035,6 +2162,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
     const createdPrincipalId = randomUUID();
     const fakeCloudTransport = {
       command: async (_pinned: unknown, input: { commandId: string; command: Record<string, unknown> }) => {
+        opts.events?.push(String(input.command.kind));
         if (input.command.kind === "create_agent_principal") {
           await opts.onCreateCloudSeat?.();
           if (opts.failCloudSeat?.()) {
@@ -2076,11 +2204,142 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
       embeddedHost: fakeEmbeddedHost,
       autoStartEmbeddedHost: false,
       onboardingBrokerIpc: fakeBrokerIpc,
-      confirmLocalHostAction: async () => true,
+      confirmLocalHostAction: async () => {
+        opts.events?.push("confirm");
+        opts.onConfirm?.();
+        return true;
+      },
       transport: fakeCloudTransport as never,
     });
     return host;
   };
+
+  const prepareLaunch = async (options: Pick<Parameters<typeof makeHarness>[0],
+    "providers" | "onConfirm" | "onRefresh" | "onGetConfig" | "projectOff" | "pooled">) => {
+    const events: string[] = [];
+    const writes = {
+      engineThreads: [] as Array<{ id: string; projectId: string; runtimeMode?: string }>,
+      launchCalls: [] as Array<Record<string, unknown>>,
+      cloudSeats: [] as Array<Record<string, unknown>>,
+      cloudBinds: [] as Array<Record<string, unknown>>,
+      brokerBindings: [] as Array<Record<string, unknown>>,
+    };
+    const host = makeHarness({ dataDir: join(root, randomUUID()), events, ...writes, ...options });
+    await host.accounts.commitSignedInSession({
+      accessToken: "tok-a", refreshToken: "ref-a", expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+      user: { id: USER_ID, email: "owner@example.com", label: "Owner" },
+    });
+    host.accounts.setActiveWorkspace(WORKSPACE_ID);
+    const { activeAccount, viewGeneration } = host.getAuthStateSnapshot();
+    const launch = (provider = "codex", model?: string) => host.handleIpc(
+      DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT, { senderFrame: mainFrame } as never,
+      {
+        context: { loginId: activeAccount!.loginId, viewGeneration, workspaceId: WORKSPACE_ID },
+        workspaceId: WORKSPACE_ID, name: "Builder", provider, cwd: projectDir, ...(model ? { model } : {}),
+      },
+    );
+    return { launch, events, writes };
+  };
+
+  const probeEvents = ["confirm", "shell", "server.refreshProviders", "server.getConfig"];
+  const signedOut = { auth: { status: "unauthenticated", email: "private@example.com" }, message: "/private/provider" };
+  for (const [reason, overrides, model] of [
+    ["signed_out", signedOut],
+    ["sign_in_unknown", { auth: { status: "unknown" } }],
+    ["missing", { instanceId: "other" }],
+    ["missing", { driver: "claudeAgent" }],
+    ["no_model", { models: [] }],
+    ["model_unavailable", {}, "not-listed"],
+    ["disabled", { enabled: false }],
+    ["not_installed", { installed: false }],
+    ["unhealthy", { status: "error" }],
+    ["unavailable", { availability: "unavailable", unavailableReason: "private@example.com" }],
+  ] as const) {
+    await t.test(`refuses ${reason} before settings, launch or binding (${model ?? Object.keys(overrides).join(",")})`, async () => {
+      const { launch, events, writes } = await prepareLaunch({ providers: () => [providerRow(overrides)] });
+      const result = await launch("codex", model);
+      assert.ok(!result.ok);
+      assert.equal(result.error.code, "provider_not_ready");
+      assert.equal(result.error.reason, reason);
+      assert.match(result.error.message, /Codex/);
+      assert.doesNotMatch(result.error.message, /private|example\.com/);
+      assert.deepEqual(events, probeEvents);
+      for (const calls of Object.values(writes)) assert.deepEqual(calls, []);
+    });
+  }
+
+  await t.test("refuses cached success preserved by the engine after a failed refresh", async () => {
+    // ProviderRegistry recovers the failure by returning its previous snapshot.
+    const cached = providerRow({ checkedAt: new Date(Date.now() - 1_000).toISOString() });
+    const { launch, events } = await prepareLaunch({ providers: () => [cached] });
+    const result = await launch();
+    assert.ok(!result.ok);
+    assert.equal(result.error.reason, "stale_check");
+    assert.deepEqual(events, probeEvents);
+  });
+
+  await t.test("sign-out during confirmation is observed before launch", async () => {
+    let confirmed = false;
+    const { launch, events } = await prepareLaunch({
+      onConfirm: () => { confirmed = true; },
+      providers: () => [providerRow(confirmed ? signedOut : {})],
+    });
+    assert.deepEqual(await launch(), { ok: false, error: {
+      code: "provider_not_ready", reason: "signed_out", message: "Sign in to Codex in Settings → Local providers.",
+    } });
+    assert.deepEqual(events, probeEvents);
+  });
+
+  for (const method of ["onRefresh", "onGetConfig"] as const) {
+    await t.test(`a failed ${method} never exposes the engine error`, async () => {
+      const { launch, events } = await prepareLaunch({
+        [method]: () => { throw new Error("/private/provider private@example.com"); },
+      });
+      assert.deepEqual(await launch(), { ok: false, error: {
+        code: "provider_not_ready", reason: "stale_check", message: "Try again to confirm Codex is ready.",
+      } });
+      assert.deepEqual(events, method === "onRefresh" ? probeEvents.slice(0, -1) : probeEvents);
+    });
+  }
+
+  await t.test("project provider explicitly off stays off", async () => {
+    const { launch, events } = await prepareLaunch({ projectOff: true });
+    const result = await launch();
+    assert.ok(!result.ok);
+    assert.match(result.error.message, /disabled for this project/);
+    assert.deepEqual(events, [...probeEvents, "server.getSettings"]);
+  });
+
+  writePolicy({ allowed_providers: ["codex", "claudeAgent"] });
+  for (const provider of ["codex", "claudeAgent"]) {
+    await t.test(`ready ${provider} uses its listed model and a warm second launch rechecks sign-in`, async () => {
+      const refreshes: unknown[] = [];
+      let ready = true;
+      const { launch, events, writes } = await prepareLaunch({
+        pooled: true,
+        onRefresh: (params) => refreshes.push(params),
+        providers: () => [
+          providerRow({ instanceId: "another", driver: provider }),
+          providerRow({ instanceId: provider, driver: provider, ...(ready ? {} : signedOut) }),
+        ],
+      });
+      const result = await launch(provider, provider === "codex" ? undefined : "alias");
+      assert.ok(result.ok, JSON.stringify(result));
+      assert.deepEqual(writes.launchCalls[0]?.modelSelection, { instanceId: provider, model: provider === "codex" ? "preferred" : "first" });
+      assert.deepEqual(refreshes, [{ instanceId: provider }]);
+      assert.equal(events.filter((event) => event === "open").length, 1);
+      events.length = 0;
+      ready = false;
+      const label = provider === "codex" ? "Codex" : "Claude Code";
+      assert.deepEqual(await launch(provider), { ok: false, error: {
+        code: "provider_not_ready", reason: "signed_out", message: `Sign in to ${label} in Settings → Local providers.`,
+      } });
+      assert.deepEqual(events, probeEvents);
+      assert.deepEqual(refreshes, [{ instanceId: provider }, { instanceId: provider }]);
+      for (const calls of Object.values(writes)) assert.equal(calls.length, 1);
+    });
+  }
+  writePolicy();
 
   // 1. Account switch while server.getConfig is awaiting -> ZERO engine launches.
   {
@@ -2323,8 +2582,11 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
     assert.equal(pendingRec.engine_thread_id, undefined);
 
     // Simulate full Desktop restart with a fresh DesktopHost instance against the same stateDir & engine.
+    const retryEvents: string[] = [];
     const hostAfterRestart = makeHarness({
       dataDir: join(root, "desktop-restart-2"),
+      events: retryEvents,
+      providers: () => [providerRow({ auth: { status: "unauthenticated" } })],
       engineThreads,
       launchCalls,
       cloudSeats,
@@ -2357,6 +2619,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
         cwd: projectDir,
       },
     );
+    assert.deepEqual(retryEvents.filter((event) => event.startsWith("server.")), [], "lost reply must not re-probe");
     assert.equal(retried.ok, true);
     assert.equal(launchCalls.length, 1, "retry after lost reply must reconcile the committed engine thread without launching a duplicate");
     assert.equal(engineThreads.length, 1, "exactly one engine thread must exist");

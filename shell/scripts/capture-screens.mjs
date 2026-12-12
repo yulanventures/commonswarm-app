@@ -122,7 +122,48 @@ async function answerUpdateProbe(page, served) {
 }
 const probeNow = (page) => page.evaluate(() => window.dispatchEvent(new Event("focus")));
 
+const newAgent = (step) => async (page) => {
+  const dialog = page.getByRole("dialog", { name: "New agent" });
+  const button = (name) => dialog.getByRole("button", { name, exact: true });
+  const create = button("Create agent");
+  await dialog.waitFor();
+  const lists = await page.evaluate(() => window.__captureNewAgent.lists);
+  assert.deepEqual(lists, [{ context: { loginId: "local", workspaceId: "workspace", viewGeneration: 1 }, refresh: true }]);
+  assert.ok(await create.isDisabled());
+  if (step === "checking") return dialog.getByText("Checking…").first().waitFor();
+  await dialog.getByLabel("Name", { exact: true }).fill("Reviewer");
+  if (step === "fallback") {
+    await dialog.getByRole("radiogroup", { name: "Agent CLI" }).waitFor();
+    if (await dialog.getByRole("alert").count()) throw new Error("Fallback showed a list error");
+  } else if (step === "installing") {
+    await button("Install").click();
+    await dialog.getByText("Downloading. 42%").waitFor();
+  } else if (step === "signing-in" || step === "api-key") {
+    await button("Sign in").click();
+    await button(step === "api-key" ? "Save" : "Open browser").waitFor();
+  } else if (step === "more-open") {
+    await button("More").click();
+    await button("Choose folder").click();
+    await dialog.getByText("Website").waitFor();
+  } else if (step === "not-ready-error") {
+    await create.click();
+    await dialog.getByRole("alert").waitFor();
+    await button("Sign in").nth(1).waitFor();
+    assert.equal(await dialog.getByRole("alert").textContent(), "Codex isn’t ready.");
+  }
+  if (["codex-ready", "more-open", "fallback"].includes(step)) {
+    const name = step === "fallback" ? "Claude Code" : "Codex";
+    if (!await dialog.getByRole("radio", { name, checked: true }).count() || !await create.isEnabled()) {
+      throw new Error("Expected a selected provider and an enabled Create agent");
+    }
+  } else if (await create.isEnabled()) throw new Error("Create agent enabled without readiness");
+};
+
 export const STATES = {
+  ...Object.fromEntries([
+    "checking", "none-ready", "codex-ready", "installing", "signing-in",
+    "api-key", "more-open", "not-ready-error", "fallback",
+  ].map((step) => [`new-agent-${step}`, { prepare: newAgent(step) }])),
   auth: {},
   "auth-error": {},
   workspace: {},
@@ -3335,6 +3376,35 @@ async function main() {
       await page.screenshot({ path: file, fullPage: Boolean(spec.fullPage) });
       for (const v of await page.evaluate(() => window.__cspViolations)) problems.push(`CSP violation: ${v}`);
       const leaks = args.audit ? await page.evaluate(auditPage, { ...allow, touch: viewport.hasTouch }) : [];
+      if (stateName === "new-agent-installing") {
+        await page.evaluate(() => window.__captureNewAgent.finishInstall());
+        await page.getByRole("radio", { name: "Codex", checked: true }).waitFor();
+      }
+      if (stateName === "new-agent-not-ready-error") {
+        const lists = await page.evaluate(() => window.__captureNewAgent.lists);
+        assert.deepEqual(lists[1], { ...lists[0], instanceId: "codex" });
+        await page.getByRole("button", { name: "Sign in", exact: true }).nth(1).click();
+        await page.getByRole("button", { name: "Open browser" }).click();
+        await page.getByRole("radio", { name: "Claude Code", checked: true }).waitFor();
+        await page.getByRole("button", { name: "Create agent" }).click();
+        const launches = await page.evaluate(() => window.__captureNewAgent.launches);
+        assert.deepEqual(launches.map((call) => call.provider), ["codex", "claudeAgent"]);
+        assert.ok(launches.every((call) => call.operationId && !("model" in call) && call.effort === "medium"));
+        assert.notEqual(launches[0].operationId, launches[1].operationId);
+      }
+      if (stateName === "new-agent-signing-in" || stateName === "new-agent-api-key") {
+        if (stateName === "new-agent-api-key") {
+          await page.getByLabel("API key").fill("capture-only");
+          await page.getByRole("button", { name: "Save", exact: true }).click();
+        } else {
+          await page.getByRole("button", { name: "Open browser" }).click();
+        }
+        await page.getByRole("radio", { name: "Claude Code", checked: true }).waitFor();
+        assert.equal(await page.evaluate(() => window.__captureNewAgent.lists[1]?.refresh), true);
+        if (!await page.getByRole("button", { name: "Create agent" }).isEnabled()) {
+          problems.push("New agent: sign-in did not enable creation");
+        }
+      }
       if (stateName === "workspace" && viewportName === "desktop") {
         const claims = [
           ...(await proveChat(page)),

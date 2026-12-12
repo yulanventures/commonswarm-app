@@ -22,6 +22,10 @@
  * - Sanitized `DesktopLocalHostStatus` never leaks tokens, keys, or secret material to
  *   the sandboxed renderer.
  */
+import { classifyVersionSkew } from "../../web/src/company/background-host-model.js";
+import { isLegacyOwnerMethodRefusal } from "./host-drain.js";
+import { speaksHostProtocol, type HostVersions } from "../../../../src/host/version-contract.js";
+import { captureHostVersions, parseHostVersions } from "../../../../src/host/versions.js";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -132,6 +136,8 @@ export interface DesktopLocalHostStatus {
   readonly state: DesktopLocalHostState;
   readonly engineBundled: boolean;
   readonly bundledEngineSha256: string | null;
+  readonly runningVersions: HostVersions | null;
+  readonly versionSkew: ReturnType<typeof classifyVersionSkew> | null;
   readonly appVersion: string;
   readonly deviceId: string | null;
   readonly deviceGeneration: number | null;
@@ -769,6 +775,8 @@ export class EmbeddedHostSupervisor {
   private externalOwnerRecord: LocalOwnerAttachRecord | null = null;
   private externalAttachStateDir: string | null = null;
   private verifiedEngineManifest: VerifiedEngineManifest | null = null;
+  private bundledVersions: HostVersions | null = null;
+  private runningVersions: HostVersions | null = null;
   private activeOwnerSocketPath: string | null = null;
   // Only the main process retains the per-boot authority to request short-lived
   // proof-bound sessions. The relay, broker, and renderer never receive it.
@@ -867,7 +875,11 @@ export class EmbeddedHostSupervisor {
    * Secret-free status snapshot safe to expose over guarded Desktop IPC.
    */
   getStatus(): DesktopLocalHostStatus {
+    const runningVersions = this.state === "running" ? this.runningVersions : null;
     return Object.freeze({
+      runningVersions,
+      versionSkew: runningVersions && this.bundledVersions
+        ? classifyVersionSkew(runningVersions, this.bundledVersions) : null,
       mode: this.mode,
       state: this.state,
       engineBundled: this.verifiedEngineManifest !== null,
@@ -896,9 +908,11 @@ export class EmbeddedHostSupervisor {
     if (this.mode === "external" || this.mode === "hardened") {
       return this.verifiedExternalSocketPath;
     }
-    if (this.state !== "running" || !this.activeOwnerSocketPath) {
-      return null;
-    }
+    return this.state === "running" ? this.resolveEmbeddedOwnerSocket() : null;
+  }
+
+  private resolveEmbeddedOwnerSocket(): string | null {
+    if (!this.activeOwnerSocketPath) return null;
     const resolveSocket = this.options.resolveSecureSocketFn ?? resolveSecureLocalBrokerSocketPath;
     return resolveSocket(this.activeOwnerSocketPath, { trustedBrokerUid: null });
   }
@@ -1223,6 +1237,21 @@ export class EmbeddedHostSupervisor {
     });
   }
 
+  // A broken or missing Desktop bundle cannot prevent attaching to a verified daemon.
+  private captureBundledVersions(): void {
+    if (!this.bundledVersions) {
+      let manifest = this.verifiedEngineManifest;
+      if (this.mode === "external") {
+        try {
+          manifest = this.resolveAndVerifyBundledEngine();
+        } catch {
+          manifest = null;
+        }
+      }
+      this.bundledVersions = captureHostVersions({ ...manifest, app: this.appVersion });
+    }
+  }
+
   private resolveAndVerifyBundledEngine(): VerifiedEngineManifest | null {
     const engineDir = this.options.engineDir?.trim() || null;
     if (!engineDir) return null;
@@ -1481,7 +1510,60 @@ export class EmbeddedHostSupervisor {
     this.restartTimer.unref?.();
   }
 
+  private async readHostVersions(client: BrokerIpcClient): Promise<HostVersions | null> {
+    // This is the last request on the socket. Bound even a silent older broker.
+    const timer = setTimeout(() => client.close(), 1_000);
+    try {
+      return parseHostVersions(await client.call("host_versions"));
+    } catch (error) {
+      if (!isLegacyOwnerMethodRefusal(error, "host_versions")) {
+        console.warn("Host version check failed.");
+      }
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async readRunningVersions(): Promise<HostVersions | null> {
+    const token = this.ownerAuthToken;
+    if (!token) return null;
+    let client: BrokerIpcClient | undefined;
+    try {
+      let path: string | null;
+      if (this.mode === "external") {
+        const current = this.externalAttachStateDir && this.verifyExternalAttachRecord(this.externalAttachStateDir);
+        if (!current || current.record.pid !== this.externalOwnerRecord?.pid ||
+            current.record.ownerAuthToken !== token || current.verifiedSocketPath !== this.verifiedExternalSocketPath) {
+          return null;
+        }
+        path = current.verifiedSocketPath;
+      } else {
+        path = this.resolveEmbeddedOwnerSocket();
+      }
+      if (!path) return null;
+      client = new BrokerIpcClient(path, { authField: "owner_auth_token", authToken: token });
+      await client.connect();
+      return await this.readHostVersions(client);
+    } catch {
+      return null;
+    } finally {
+      client?.close();
+    }
+  }
+
+  refreshHostVersions(): Promise<void> {
+    return this.serialize(async () => {
+      if (this.state !== "running" || !this.ownerAuthToken) return;
+      const versions = await this.readRunningVersions();
+      if (JSON.stringify(versions) === JSON.stringify(this.runningVersions)) return;
+      this.runningVersions = versions;
+      this.emitStatus();
+    });
+  }
+
   private clearExternalAttachState(): void {
+    this.runningVersions = null;
     this.externalOwnerAttached = false;
     this.externalOwnerRecord = null;
     this.externalAttachStateDir = null;
@@ -1512,6 +1594,7 @@ export class EmbeddedHostSupervisor {
   private async fetchAndVerifyExternalLease(
     attach: VerifiedLocalOwnerAttach,
   ): Promise<{
+    readonly versions: HostVersions | null;
     readonly lease: StockEngineLease & { readonly engineEnvironmentId: string };
     readonly ownerEngineBoot: { readonly port: number; readonly readinessSecret: string; readonly bootstrapSecret: string } | null;
     readonly wakeStateDir: string | null;
@@ -1533,11 +1616,9 @@ export class EmbeddedHostSupervisor {
     });
     const timeoutTimer = setTimeout(() => client.close(), Math.min(this.startupTimeoutMs, 5_000));
     timeoutTimer.unref?.();
-    let brokerStatus: BrokerOwnerStatusResult;
-    let payload: LocalOwnerEngineAttachPayload;
     try {
       await client.connect();
-      brokerStatus = await client.call<BrokerOwnerStatusResult>("status", {});
+      const brokerStatus = await client.call<BrokerOwnerStatusResult>("status", {});
       const daemonOrigin = canonicalAttachCloudOrigin(brokerStatus.cloud_origin);
       if (
         brokerStatus.device_id.trim().toLowerCase() !== attach.record.deviceId ||
@@ -1549,12 +1630,21 @@ export class EmbeddedHostSupervisor {
       ) {
         throw new Error("External broker identity or cloud origin does not match Desktop configuration.");
       }
-      payload = await client.call<LocalOwnerEngineAttachPayload>("get_local_owner_engine_lease", {});
+      const payload = await client.call<LocalOwnerEngineAttachPayload>("get_local_owner_engine_lease", {});
+      clearTimeout(timeoutTimer);
+      const verified = await this.verifyExternalLeasePayload(attach, payload, expectedOrigin);
+      return { ...verified, versions: await this.readHostVersions(client) };
     } finally {
       clearTimeout(timeoutTimer);
       client.close();
     }
+  }
 
+  private async verifyExternalLeasePayload(
+    attach: VerifiedLocalOwnerAttach,
+    payload: LocalOwnerEngineAttachPayload,
+    expectedOrigin: string,
+  ) {
     if (canonicalAttachCloudOrigin(payload?.cloudOrigin) !== expectedOrigin) {
       throw new Error("External host lease cloud origin does not match Desktop API origin.");
     }
@@ -1619,7 +1709,7 @@ export class EmbeddedHostSupervisor {
       .catch(() => null);
     if (
       response.status !== 200 ||
-      environment?.orchestrationProtocolVersion !== 2 ||
+      !environment || !speaksHostProtocol(environment.orchestrationProtocolVersion) ||
       environment.environmentId !== candidateLease.engineEnvironmentId
     ) {
       throw new Error("External host engine identity verification failed.");
@@ -1649,6 +1739,7 @@ export class EmbeddedHostSupervisor {
     }
     try {
       const verified = await this.fetchAndVerifyExternalLease(attach);
+      this.runningVersions = verified.versions;
       this.externalOwnerRecord = attach.record;
       this.ownerAuthToken = attach.record.ownerAuthToken;
       this.stockEngineLease = verified.lease;
@@ -1729,7 +1820,9 @@ export class EmbeddedHostSupervisor {
               throw new Error("External host owner attach descriptor failed verification.");
             }
             const verified = await this.fetchAndVerifyExternalLease(attach);
+            this.captureBundledVersions();
             assertStartCurrent();
+            this.runningVersions = verified.versions;
             this.externalOwnerAttached = true;
             this.externalOwnerRecord = attach.record;
             this.externalAttachStateDir = attach.stateDir;
@@ -1953,7 +2046,7 @@ export class EmbeddedHostSupervisor {
       const environment = await readBoundedResponseText(response, 32 * 1024)
         .then((body) => stockRecord(JSON.parse(body))).catch(() => null);
       const engineEnvironmentId = environment?.environmentId;
-      if (response.status !== 200 || environment?.orchestrationProtocolVersion !== 2 ||
+      if (response.status !== 200 || !speaksHostProtocol(environment?.orchestrationProtocolVersion) ||
           !isStockEngineEnvironmentId(engineEnvironmentId) ||
           engineChild.exitCode !== null || engineChild.signalCode !== null) {
         throw new Error("Embedded engine environment identity is unavailable.");
@@ -1999,6 +2092,12 @@ export class EmbeddedHostSupervisor {
       brokerChild.stdin?.end(
         `${JSON.stringify({
           role: "broker",
+          build: {
+            app: this.appVersion,
+            artifactSha256: this.verifiedEngineManifest.artifactSha256,
+            pinnedCommit: this.verifiedEngineManifest.pinnedCommit,
+            providerOverlaySha256: this.verifiedEngineManifest.providerOverlaySha256,
+          },
           verifiedCodexChannelWake: this.verifiedEngineManifest.pinnedCommit === CODEX_CHANNEL_WAKE_ENGINE &&
             this.verifiedEngineManifest.providerOverlaySha256 === CODEX_CHANNEL_WAKE_OVERLAY,
           stateDir: canonicalStateDir,
@@ -2091,6 +2190,11 @@ export class EmbeddedHostSupervisor {
         }
       });
 
+      this.captureBundledVersions();
+      this.runningVersions = await this.readRunningVersions();
+      if (!this.engineChild || !this.brokerChild || (relayUrl && !this.bridgeChild)) {
+        throw new Error("Embedded host exited during startup.");
+      }
       if (leaseSignal.aborted) throw new Error("Embedded engine identity changed during startup.");
       // Last look before this run is published as running.
       assertStartCurrent();

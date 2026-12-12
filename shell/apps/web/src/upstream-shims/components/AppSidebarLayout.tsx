@@ -2007,7 +2007,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
             open={activeDialogs.newNativeAgentOpen}
             bridge={desktopBridge}
             hostStatus={localHostStatus}
-            pinActiveContext={() => runtime.accounts.pinContext()}
+            runtime={runtime}
+            contextScopeKey={contextScopeKey}
             workspaceId={state.activeWorkspaceId}
             workspaceName={activeWorkspaceName}
             onLaunched={handleNativeAgentLaunched}

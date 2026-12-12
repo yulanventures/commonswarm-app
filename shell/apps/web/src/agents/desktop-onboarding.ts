@@ -2,6 +2,7 @@
  * Browser-safe Desktop local-host onboarding bridge contract and helpers.
  * Zero `node:*` imports; strictly guarded by Desktop preload IPC channels.
  */
+import type { HostVersions, classifyVersionSkew } from "../company/background-host-model.js";
 import type { ProjectProviderBridge } from "../../../../packages/contracts/src/project-providers.ts";
 import type { PinnedAccountContext } from "../../../../packages/contracts/src/index.ts";
 import {
@@ -27,6 +28,8 @@ export interface DesktopLocalHostStatusSnapshot {
   readonly state: "idle" | "starting" | "running" | "needs_setup" | "stopping" | "stopped" | "error";
   readonly engineBundled: boolean;
   readonly bundledEngineSha256: string | null;
+  readonly runningVersions?: HostVersions | null;
+  readonly versionSkew?: ReturnType<typeof classifyVersionSkew> | null;
   readonly appVersion: string;
   readonly deviceId: string | null;
   readonly deviceGeneration: number | null;
@@ -116,8 +119,10 @@ export interface LocalProviderSummaryInfo {
   readonly displayName: string;
   readonly enabled: boolean;
   readonly installed: boolean;
+  readonly availability?: "available" | "unavailable";
+  readonly checkedAt: string | null;
   readonly version: string | null;
-  readonly status: string;
+  readonly status: "ready" | "warning" | "error" | "disabled" | "unknown";
   readonly message: string | null;
   readonly hasCustomBinaryPath: boolean;
   readonly auth: {
@@ -143,6 +148,7 @@ export type LocalProviderAuthInteractionInfo =
       readonly id: string;
       readonly url: string | null;
       readonly requiresConsent: boolean;
+      readonly acceptsCallback: boolean;
     }
   | {
       readonly type: "deviceCode";
@@ -162,6 +168,7 @@ export interface LocalProviderAuthStateInfo {
   readonly authorizationUrl: string | null;
   readonly expiresAt: string | null;
   readonly message: string | null;
+  readonly methods?: readonly { readonly id: string; readonly type: "agent" | "credentials" }[];
   readonly interaction: LocalProviderAuthInteractionInfo | null;
 }
 

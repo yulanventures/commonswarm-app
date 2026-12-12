@@ -5,6 +5,7 @@
 import {
   CHAT_ATTACHMENT_MAX_BYTES,
   resolveSafeStorageUrl,
+  type NativeProviderReadinessReason,
   type PinnedAccountContext,
   type ShellAuthProvider,
   type ShellSignInPurpose,
@@ -27,6 +28,7 @@ export interface DesktopAuthoritativeClaim {
 }
 
 export interface SanitizedIpcError {
+  readonly reason?: NativeProviderReadinessReason;
   readonly code: string;
   readonly message: string;
   readonly status?: number;
@@ -44,6 +46,27 @@ export class DesktopIpcSecurityError extends Error {
     if (typeof status === "number" && Number.isSafeInteger(status) && status >= 100 && status <= 599) {
       this.status = status;
     }
+  }
+}
+
+export class NativeProviderNotReadyError extends Error {
+  readonly code = "provider_not_ready";
+
+  constructor(label: string, readonly reason: NativeProviderReadinessReason) {
+    const messages: Record<NativeProviderReadinessReason, string> = {
+      missing: `Set up ${label} in Settings → Local providers.`,
+      disabled: `Turn on ${label} in Settings → Local providers.`,
+      not_installed: `Install ${label} in Settings → Local providers.`,
+      unavailable: `Check ${label} in Settings → Local providers.`,
+      unhealthy: `Check ${label} in Settings → Local providers.`,
+      signed_out: `Sign in to ${label} in Settings → Local providers.`,
+      sign_in_unknown: `Verify your ${label} account in Settings → Local providers.`,
+      stale_check: `Try again to confirm ${label} is ready.`,
+      no_model: `Check the models for ${label} in Settings → Local providers.`,
+      model_unavailable: `Pick a model ${label} lists.`,
+    };
+    super(messages[reason]);
+    this.name = "NativeProviderNotReadyError";
   }
 }
 
@@ -955,6 +978,7 @@ export function sanitizeIpcError(error: unknown): SanitizedIpcError {
   return Object.freeze({
     code,
     message: redacted,
+    ...(error instanceof NativeProviderNotReadyError ? { reason: error.reason } : {}),
     ...(status !== undefined ? { status } : {}),
     ...(safeDetail ? { detail: safeDetail } : {}),
   });

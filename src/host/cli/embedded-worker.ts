@@ -17,6 +17,7 @@ import {
 import { HostBridgeRunner, HostBrokerSupervisor } from "./runtime.js";
 
 export interface EmbeddedBrokerBootstrapPayload {
+  readonly build?: import("../versions.js").HostBuild;
   readonly verifiedCodexChannelWake?: boolean;
   readonly role: "broker";
   readonly stateDir: string;
@@ -145,6 +146,7 @@ export async function runEmbeddedHostWorker(argv: readonly string[] = process.ar
     if (candidate !== undefined && !lease) throw new Error("Invalid embedded stock engine lease.");
     const supervisor = new HostBrokerSupervisor({
       stateDir: payload.stateDir,
+      embeddedBuild: payload.build,
       verifiedCodexChannelWake: payload.verifiedCodexChannelWake === true,
       embeddedWorkspace: join(payload.stateDir, "Workspace"),
       apiUrl: payload.apiUrl,

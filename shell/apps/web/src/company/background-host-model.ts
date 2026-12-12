@@ -1,19 +1,8 @@
 /** Redacted evidence for the background host switch and its restartable handover. */
-import type { StatusTone } from "../kit/index.ts";
+import type { HostVersions } from "../../../../../src/host/version-contract.js";
+export type { HostVersions } from "../../../../../src/host/version-contract.js";
 
 export const BACKGROUND_HOST_EVIDENCE_TTL_MS = 45_000;
-
-export interface HostVersions {
-  readonly app: string;
-  readonly helper: string;
-  readonly node: string;
-  readonly cli: string;
-  readonly protocolMin: number;
-  readonly protocolMax: number;
-  readonly engineArtifactHash: string;
-  readonly enginePin: string;
-  readonly overlayDigest: string;
-}
 
 export interface BackgroundHostSnapshot {
   readonly platform: {
@@ -97,7 +86,7 @@ const actions = {
 export interface BackgroundHostView {
   readonly state: keyof typeof statuses;
   readonly label: string;
-  readonly tone: StatusTone;
+  readonly tone: (typeof statuses)[keyof typeof statuses][1];
   readonly action: { readonly kind: keyof typeof actions; readonly label: string } | null;
   readonly switch: { readonly checked: boolean; readonly disabled: boolean };
   readonly acceptsNewWork: boolean;

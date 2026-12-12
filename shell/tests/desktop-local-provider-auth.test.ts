@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { runInNewContext } from "node:vm";
+import { transformSync } from "esbuild";
+import { ProviderAuthState, ProviderInstallState } from "../packages/upstream-orchestration/src/generated/contracts/providerSetup.ts";
 import {
   assertAllowedLocalProvider,
   configureLocalEngineProvider,
   listLocalEngineProviders,
   LocalProviderAuthError,
   sanitizeLocalProviderAuthState,
+  sanitizeLocalProviderInstallState,
   sanitizeLocalProviderSummary,
   sanitizeProviderAuthUrl,
   verifyTrustedLocalBinaryPath,
@@ -24,6 +29,7 @@ import {
 import { LoopbackWsEffectRpcTransport, type EngineTransport } from "../../src/host/engine-adapter/client.js";
 import { createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.js";
 import { resolveHostStatePaths } from "../../src/host/cli/state.js";
+import { formatOwnerDirectoryScopeKey } from "../apps/web/src/company/host-directory-view.ts";
 import type { PinnedAccountContext } from "../packages/runtime/src/index.ts";
 import { DesktopLocalProviderAuthManager, type LocalProviderAuthHostPort } from "../apps/desktop/src/local-provider-auth.ts";
 
@@ -119,7 +125,7 @@ test("sanitizers strip raw terminal streams, unknown providers, and secrets", ()
     flowId: "flow-1",
     authorizationUrl: null,
     expiresAt: null,
-    message: "Sign in",
+    message: "Finish signing in.",
     interaction: { type: "unsupported_terminal", id: "term-1" },
   });
 
@@ -668,6 +674,412 @@ test("DesktopLocalProviderAuthManager requires exact confirmed slot ID for rende
     { method: "provider.install.cancel", params: { instanceId: "antigravity", operationId: "confirmed-op-1" } },
   ]);
   assert.equal(transportClosed, 2, "transport closes once both auth and install slots clear");
+});
+
+test("provider summaries show fixed status text, never engine diagnostics", () => {
+  const planted = "Logged in as private@example.com using /private/bin/provider";
+  const row = (status: string, enabled = true, installed = true) => sanitizeLocalProviderSummary({
+    instanceId: "codex", driver: "codex", displayName: "Codex", enabled, installed, version: null,
+    status, message: planted, auth: { status: "authenticated", email: "private@example.com" },
+    setup: { canAuthenticate: true, canInstall: true }, models: [],
+  }, {});
+  assert.equal(row("error")?.message, "Not working on this Mac.");
+  assert.equal(row("warning")?.message, "Needs attention.");
+  assert.equal(row("ready")?.message, null);
+  assert.equal(row("disabled", false)?.message, null);
+  assert.equal(row("error", true, false)?.message, null);
+  assert.doesNotMatch(JSON.stringify(["error", "warning", "ready", "disabled"].map((status) => row(status))),
+    /private@example|private\/bin|Logged in as/);
+  assert.deepEqual(["ready", "warning", "error", "disabled", planted, "READY"].map((status) => row(status)?.status),
+    ["ready", "warning", "error", "disabled", "unknown", "unknown"]);
+});
+
+// Decode the wire fixtures against the engine pin, including its optional fields.
+const requireUpstream = createRequire(new URL("../packages/upstream-orchestration/package.json", import.meta.url));
+const { decodeUnknownSync } = await import(requireUpstream.resolve("effect/Schema"));
+const decodeInstall = decodeUnknownSync(ProviderInstallState, { onExcessProperty: "error" });
+const decodeAuth = decodeUnknownSync(ProviderAuthState, { onExcessProperty: "error" });
+
+type SetupProvider = "codex" | "claudeAgent";
+
+function installState(driver: SetupProvider, phase = "downloading", operationId: string | null = "current") {
+  return decodeInstall({
+    driver, operationId, phase, downloadedBytes: 100, totalBytes: 100, version: "1.0",
+    installedVersion: phase === "succeeded" ? "1.0" : null,
+    executablePath: "/private/bin/provider", source: "local", canRemove: false,
+    message: phase === "failed" ? "raw installer error" : null,
+  });
+}
+
+function authState(instanceId: SetupProvider, phase = "waiting", acceptsCallback?: boolean) {
+  const url = "https://auth.example.com/sign-in";
+  const codex = instanceId === "codex";
+  return decodeAuth({
+    instanceId, phase, flowId: "flow", expiresAt: "2026-12-12T12:00:00Z",
+    authorizationUrl: phase === "waiting" ? url : null,
+    message: phase === "failed" ? "raw sign-in error" : "Complete sign-in to continue.",
+    methods: [
+      { id: codex ? "chatgpt" : "claudeai", type: "agent", name: "Account", description: null, accountEmail: "private@example.com" },
+      { id: "terminal", type: "terminal", name: "CLI", description: null },
+      { id: "apiKey", type: "credentials", name: "API key", description: null },
+    ],
+    interaction: phase === "waiting" ? {
+      type: "browser", id: codex ? "browser" : "flow", url, requiresConsent: false,
+      ...(acceptsCallback !== undefined ? { acceptsCallback } : {}),
+    } : null,
+  });
+}
+
+function setupHarness(t: TestContext, instanceId: SetupProvider) {
+  const stateDir = makeTempStateDir();
+  const pinned = makePinned(randomUUID());
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const subscriptions = new Map<string, (item: unknown) => void>();
+  const authEvents: LocalProviderAuthState[] = [];
+  const installEvents: LocalProviderInstallState[] = [];
+  const replies = {
+    install: () => installState(instanceId),
+    auth: () => authState(instanceId, "starting"),
+  };
+  const transport: EngineTransport = {
+    async call<T>(method: string, params: Record<string, unknown>) {
+      calls.push({ method, params });
+      if (method === "provider.install.start") return replies.install() as T;
+      if (method === "provider.auth.start") return replies.auth() as T;
+      if (method === "server.getConfig") return { providers: [] } as T;
+      return {} as T;
+    },
+    async subscribe(method, _params, handlers) {
+      subscriptions.set(method, handlers.onItem);
+      return () => { subscriptions.delete(method); };
+    },
+  };
+  const host: LocalProviderAuthHostPort = {
+    stateDir,
+    getStatus: () => ({ mode: "embedded", state: "running", ownerUserId: pinned.userId }),
+    getOwnerAuthToken: () => "test-boot",
+    openLocalOwnerEngineTransport: async () => ({ transport, close: async () => {} }),
+  };
+  const manager = new DesktopLocalProviderAuthManager({
+    getHost: () => host,
+    onAuthEvent: (state) => authEvents.push(state),
+    onInstallEvent: (state) => installEvents.push(state),
+  });
+  t.after(async () => {
+    await manager.reset();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  return {
+    manager, pinned, replies, authEvents, installEvents, subscriptions,
+    paramsFor: (method: string) => calls.filter((call) => call.method === method).map((call) => call.params),
+    emitInstall: (state: unknown) => subscriptions.get("provider.install.subscribe")!(state),
+    emitAuth: (state: unknown) => subscriptions.get("provider.auth.subscribe")!(state),
+  };
+}
+
+for (const instanceId of ["codex", "claudeAgent"] as const) {
+  test(`${instanceId} install success refreshes once, invalidates the list and frees the slot`, async (t) => {
+    const h = setupHarness(t, instanceId);
+    // Keep the session open so teardown cannot mask a missing cache invalidation.
+    await h.manager.startAuth(h.pinned, { instanceId });
+    await h.manager.startInstall(h.pinned, { instanceId });
+    await h.manager.listProviders(h.pinned);
+    await h.manager.listProviders(h.pinned);
+    assert.equal(h.paramsFor("server.getConfig").length, 1);
+    const done = installState(instanceId, "succeeded");
+    h.emitInstall(done);
+    h.emitInstall(done);
+    await h.manager.listProviders(h.pinned);
+    assert.deepEqual(h.installEvents.map((e) => [e.instanceId, e.phase]), [[instanceId, "installed"]]);
+    assert.deepEqual(h.paramsFor("server.refreshProviders"), [{ instanceId }]);
+    assert.equal(h.paramsFor("server.getConfig").length, 2);
+    assert.equal(h.subscriptions.has("provider.install.subscribe"), false);
+    assert.deepEqual(await h.manager.cancelInstall(h.pinned, { instanceId, operationId: "current" }), { cancelled: false });
+    assert.equal(sanitizeLocalProviderInstallState(done)?.instanceId, instanceId);
+    assert.equal(sanitizeLocalProviderInstallState({ instanceId, phase: "installed" })?.phase, "installed");
+  });
+
+  test(`${instanceId} ignores another driver even with the same operation ID`, async (t) => {
+    const h = setupHarness(t, instanceId);
+    await h.manager.startInstall(h.pinned, { instanceId });
+    h.emitInstall(installState(instanceId === "codex" ? "claudeAgent" : "codex", "succeeded"));
+    assert.deepEqual(h.installEvents, []);
+    assert.deepEqual(await h.manager.cancelInstall(h.pinned, { instanceId, operationId: "current" }), { cancelled: true });
+    assert.deepEqual(h.paramsFor("server.refreshProviders"), []);
+  });
+
+  test(`${instanceId} ignores an earlier operation after start`, async (t) => {
+    const h = setupHarness(t, instanceId);
+    await h.manager.startInstall(h.pinned, { instanceId });
+    h.emitInstall(installState(instanceId, "succeeded", "earlier"));
+    assert.deepEqual(h.installEvents, []);
+    assert.deepEqual(await h.manager.cancelInstall(h.pinned, { instanceId, operationId: "current" }), { cancelled: true });
+    assert.deepEqual(h.paramsFor("server.refreshProviders"), []);
+  });
+
+  test(`${instanceId} early progress binds once and fast completion survives the start reply`, async (t) => {
+    const h = setupHarness(t, instanceId);
+    h.replies.install = () => {
+      h.emitInstall(installState(instanceId, "succeeded", "previous"));
+      h.emitInstall(installState(instanceId, "verifying"));
+      h.emitInstall(installState(instanceId, "succeeded"));
+      h.emitInstall(installState(instanceId, "failed", "other"));
+      return installState(instanceId);
+    };
+    const { install } = await h.manager.startInstall(h.pinned, { instanceId });
+    assert.equal(install.phase, "installed");
+    assert.deepEqual(h.installEvents.map((e) => e.operationId), ["current"]);
+    await h.manager.listProviders(h.pinned);
+    assert.deepEqual(h.paramsFor("server.refreshProviders"), [{ instanceId }]);
+  });
+
+  test(`${instanceId} requests server callback mode with or without a method`, async (t) => {
+    const h = setupHarness(t, instanceId);
+    const methodId = instanceId === "codex" ? "chatgpt" : "claudeai";
+    await h.manager.startAuth(h.pinned, { instanceId });
+    await h.manager.startAuth(h.pinned, { instanceId, methodId });
+    assert.deepEqual(h.paramsFor("provider.auth.start"), [
+      { instanceId, callbackMode: "server" },
+      { instanceId, callbackMode: "server", methodId },
+    ]);
+  });
+
+  test(`${instanceId} browser callback flag and only non-terminal method IDs and types reach the renderer`, async (t) => {
+    const h = setupHarness(t, instanceId);
+    await h.manager.startAuth(h.pinned, { instanceId });
+    for (const acceptsCallback of [true, false, undefined]) {
+      h.emitAuth(authState(instanceId, "waiting", acceptsCallback));
+      const event = h.authEvents.at(-1)!;
+      assert.equal(event.interaction?.type, "browser");
+      assert.equal(event.interaction.acceptsCallback, acceptsCallback ?? false);
+      assert.deepEqual(event.methods, [
+        { id: instanceId === "codex" ? "chatgpt" : "claudeai", type: "agent" },
+        { id: "apiKey", type: "credentials" },
+      ]);
+    }
+    h.emitAuth({ ...authState(instanceId), methods: Array(40).fill({ id: "x".repeat(200), type: "agent" }) });
+    assert.equal(h.authEvents.at(-1)?.methods?.length, 32);
+    assert.equal(h.authEvents.at(-1)?.methods?.[0]?.id.length, 128);
+  });
+
+  test(`${instanceId} keeps paths, source, credential values and raw errors out of renderer state`, async (t) => {
+    const h = setupHarness(t, instanceId);
+    const start = await h.manager.startInstall(h.pinned, { instanceId });
+    const auth = await h.manager.startAuth(h.pinned, { instanceId });
+    h.emitAuth({
+      ...authState(instanceId), authorizationUrl: null,
+      interaction: {
+        type: "credentials", id: "apiKey", values: { apiKey: "secret-value" },
+        fields: [{ name: "apiKey", label: "Key", secret: true, value: "secret-value" }],
+      },
+    });
+    // Provider progress text can name the account or a path in any phase.
+    const planted = "Signed in as private@example.com via /private/bin/provider";
+    for (const phase of ["starting", "waiting", "verifying", "succeeded"]) {
+      h.emitAuth({ ...authState(instanceId, phase), message: planted });
+    }
+    for (const phase of ["downloading", "extracting", "verifying"]) {
+      h.emitInstall({ ...installState(instanceId, phase), message: planted });
+    }
+    h.emitAuth(authState(instanceId, "failed"));
+    h.emitInstall(installState(instanceId, "failed"));
+    assert.equal(h.authEvents.at(-1)?.phase, "failed");
+    assert.equal(h.installEvents.at(-1)?.phase, "failed");
+    assert.deepEqual(h.authEvents.slice(-5).map((e) => e.message),
+      ["Starting sign-in.", "Finish signing in.", "Checking sign-in.", "Signed in.", "Sign-in failed. Try again."]);
+    assert.deepEqual(h.installEvents.slice(-4).map((e) => e.message),
+      ["Downloading.", "Unpacking.", "Checking the install.", "Installation failed. Try again."]);
+    assert.doesNotMatch(JSON.stringify([start, auth, h.installEvents, h.authEvents]),
+      /executablePath|private\/bin|"source"|secret-value|raw installer error|raw sign-in error|private@example|Signed in as/);
+  });
+}
+
+test("Codex can reuse a local executable in the start reply with no operation ID", async (t) => {
+  const h = setupHarness(t, "codex");
+  h.replies.install = () => installState("codex", "succeeded", null);
+  const { install } = await h.manager.startInstall(h.pinned, { instanceId: "codex" });
+  assert.equal(install.phase, "installed");
+  await h.manager.listProviders(h.pinned);
+  assert.deepEqual(h.paramsFor("server.refreshProviders"), [{ instanceId: "codex" }]);
+  assert.equal(h.subscriptions.size, 0);
+});
+
+test("a replayed earlier completion does not hide a start reply that reuses a local executable", async (t) => {
+  const h = setupHarness(t, "codex");
+  h.replies.install = () => {
+    h.emitInstall(installState("codex", "succeeded", "previous"));
+    return installState("codex", "succeeded", null);
+  };
+  const { install } = await h.manager.startInstall(h.pinned, { instanceId: "codex" });
+  assert.equal(install.phase, "installed");
+  assert.equal(install.operationId, null);
+  await h.manager.listProviders(h.pinned);
+  assert.deepEqual(h.paramsFor("server.refreshProviders"), [{ instanceId: "codex" }]);
+  assert.equal(h.subscriptions.size, 0);
+});
+
+test("a malformed start reply never adopts a replayed earlier operation", async (t) => {
+  const h = setupHarness(t, "claudeAgent");
+  h.replies.install = () => {
+    h.emitInstall(installState("claudeAgent", "succeeded", "previous"));
+    return null;
+  };
+  const { install } = await h.manager.startInstall(h.pinned, { instanceId: "claudeAgent" });
+  assert.equal(install.phase, "downloading");
+  await h.manager.listProviders(h.pinned);
+  assert.deepEqual(h.paramsFor("server.refreshProviders"), []);
+  assert.equal(h.subscriptions.has("provider.install.subscribe"), true);
+});
+
+function loadSetupHook(react: object) {
+  const source = readFileSync(new URL("../apps/web/src/company/useLocalProviderSetup.ts", import.meta.url), "utf8");
+  const { code } = transformSync(source, { loader: "ts", format: "cjs" });
+  const mod = { exports: {} as typeof import("../apps/web/src/company/useLocalProviderSetup.ts") };
+  runInNewContext(code, {
+    module: mod,
+    require(id: string) {
+      if (id === "react") return react;
+      if (id === "./host-directory-view.ts") return { formatOwnerDirectoryScopeKey };
+      throw new Error(`Unexpected hook import: ${id}`);
+    },
+  });
+  return mod.exports;
+}
+
+function scopeKey(pinned: PinnedAccountContext) {
+  return formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration);
+}
+
+// Drive the hook's state updater directly so a list response can land between scope changes.
+function setupRefreshHarness() {
+  const current = { value: true };
+  const pinned = makePinned("owner", "login", current);
+  const codex = sanitizeLocalProviderSummary({ instanceId: "codex", driver: "codex" }, {})!;
+  const claude = sanitizeLocalProviderSummary({ instanceId: "claudeAgent", driver: "claudeAgent" }, {})!;
+  const result = Promise.withResolvers<{ ok: true; data: { providers: typeof codex[] } }>();
+  const requested = Promise.withResolvers<{ instanceId?: string; refresh?: boolean }>();
+  let state = { scopeKey: scopeKey(pinned), providers: [codex, claude] };
+  const { useLocalProviderSetup } = loadSetupHook({
+    useCallback: (fn: unknown) => fn,
+    useEffect: () => {},
+    useState: (init: () => object) => {
+      state = { ...init(), ...state };
+      return [state, (update: (prev: typeof state) => typeof state) => { state = update(state); }];
+    },
+  });
+  const bridge = {
+    listLocalProviders(input: Parameters<typeof requested.resolve>[0]) {
+      requested.resolve(input);
+      return result.promise;
+    },
+  };
+  const runtime = { accounts: { pinContext: () => pinned } };
+  const setup = useLocalProviderSetup(
+    bridge as Parameters<typeof useLocalProviderSetup>[0],
+    runtime as Parameters<typeof useLocalProviderSetup>[1],
+    state.scopeKey,
+  );
+  return { setup, requested, result, codex, claude, current, providers: () => state.providers };
+}
+
+test("local provider setup refresh replaces only the requested instance from a full response", async () => {
+  const h = setupRefreshHarness();
+  const pending = h.setup.loadProviders(true, "codex");
+  const input = await h.requested.promise;
+  assert.equal(input.instanceId, "codex");
+  assert.equal(input.refresh, true);
+  const refreshed = { ...h.codex, enabled: true };
+  h.result.resolve({ ok: true, data: { providers: [{ ...h.claude, enabled: true }, refreshed] } });
+  await pending;
+  assert.equal(h.providers().length, 2);
+  assert.equal(h.providers()[0], refreshed);
+  assert.equal(h.providers()[1], h.claude);
+});
+
+test("local provider setup drops a refresh that completes after the pinned scope changes", async () => {
+  const h = setupRefreshHarness();
+  const pending = h.setup.loadProviders(true, "codex");
+  await h.requested.promise;
+  h.current.value = false;
+  h.result.resolve({ ok: true, data: { providers: [{ ...h.codex, enabled: true }] } });
+  await pending;
+  assert.equal(h.providers()[0], h.codex);
+  assert.equal(h.providers()[1], h.claude);
+});
+
+// Mount the settings view with an active owner and capture the actual Cancel handler.
+function renderSettings(h: ReturnType<typeof setupHarness>, auth: LocalProviderAuthState) {
+  const requireWeb = createRequire(new URL("../apps/web/package.json", import.meta.url));
+  const React = requireWeb("react");
+  const { renderToStaticMarkup } = requireWeb("react-dom/server");
+  const source = readFileSync(new URL("../apps/web/src/company/LocalProvidersSettings.tsx", import.meta.url), "utf8");
+  const { code } = transformSync(source, { loader: "tsx", format: "cjs" });
+  const mod = { exports: {} as { LocalProvidersSettings: () => unknown } };
+  const provider = sanitizeLocalProviderSummary({
+    instanceId: auth.instanceId, driver: auth.instanceId, enabled: true, installed: true,
+    setup: { canAuthenticate: true },
+  }, {});
+  const bridge = {
+    listLocalProviders: () => {},
+    cancelLocalProviderAuth: async (input: { instanceId: string; flowId: string }) =>
+      ({ ok: true, data: await h.manager.cancelAuth(h.pinned, input) }),
+  };
+  const runtime = { accounts: { pinContext: () => h.pinned } };
+  const hooks = {
+    ...React,
+    useState: (init: () => object) => React.useState(() => ({
+      ...init(), providers: [provider], authById: { [auth.instanceId]: auth },
+    })),
+  };
+  const setupHook = loadSetupHook(hooks);
+  const buttons = new Map<string, () => void>();
+  runInNewContext(code, {
+    module: mod,
+    React: {
+      ...React,
+      createElement(type: string, props: Record<string, unknown> | null, ...children: unknown[]) {
+        if (type === "button" && !props?.disabled && typeof children[0] === "string") {
+          buttons.set(children[0], props?.onClick as () => void);
+        }
+        return React.createElement(type, props, ...children);
+      },
+    },
+    require(id: string) {
+      if (id === "./useLocalProviderSetup.ts") return setupHook;
+      if (id === "./workspace.tsx") {
+        return { useCompanyWorkspace: () => ({ runtime }), useCompanyContextScopeKey: () => scopeKey(h.pinned) };
+      }
+      if (id === "../agents/desktop-onboarding.ts") return { detectDesktopOnboardingBridge: () => bridge };
+      throw new Error(`Unexpected settings import: ${id}`);
+    },
+  });
+  return { html: renderToStaticMarkup(React.createElement(mod.exports.LocalProvidersSettings)), buttons };
+}
+
+test("claudeAgent paste-only fallback explains the limitation and Cancel stops the flow", async (t) => {
+  const h = setupHarness(t, "claudeAgent");
+  h.replies.auth = () => {
+    h.emitAuth(authState("claudeAgent", "waiting", true));
+    return authState("claudeAgent", "starting");
+  };
+  const { auth } = await h.manager.startAuth(h.pinned, { instanceId: "claudeAgent" });
+  const { html, buttons } = renderSettings(h, auth);
+  assert.match(html, /This sign-in can’t be finished in the app yet\./);
+  assert.doesNotMatch(html, /Complete sign-in|Open browser|<form/);
+  assert.ok(buttons.has("Cancel sign-in"));
+  buttons.get("Cancel sign-in")!();
+  await h.manager.listProviders(h.pinned);
+  assert.deepEqual(h.paramsFor("provider.auth.cancel"), [{ instanceId: "claudeAgent", flowId: "flow" }]);
+  assert.equal(h.subscriptions.size, 0);
+});
+
+test("ordinary Claude and both CLI and managed Codex keep the browser action", (t) => {
+  for (const [instanceId, acceptsCallback] of [["claudeAgent", false], ["codex", false], ["codex", true]] as const) {
+    const auth = sanitizeLocalProviderAuthState(authState(instanceId, "waiting", acceptsCallback))!;
+    const { html } = renderSettings(setupHarness(t, instanceId), auth);
+    assert.match(html, /Open browser/);
+    assert.doesNotMatch(html, /can’t be finished/);
+  }
 });
 
 const PACKAGED_ENGINE_ENTRY = "/Applications/CommonSwarm.app/Contents/Resources/engine/bundle/bin.mjs";
