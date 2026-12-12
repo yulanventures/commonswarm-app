@@ -483,6 +483,7 @@ export async function configureLocalEngineProvider(
     readonly instanceId: string;
     readonly enabled?: boolean;
     readonly binaryPath?: string | null;
+    readonly usageAccess?: "allowed" | "denied";
   },
   allowedProviders: readonly string[],
   assertCurrent: () => void,
@@ -490,8 +491,8 @@ export async function configureLocalEngineProvider(
 ): Promise<LocalProviderSummary> {
   assertCurrent();
   const instanceId = assertAllowedLocalProvider(input.instanceId, allowedProviders);
-  if (input.enabled === undefined && input.binaryPath === undefined) {
-    throw new LocalProviderAuthError("invalid_provider_config", "Specify enabled or binaryPath.");
+  if (input.enabled === undefined && input.binaryPath === undefined && input.usageAccess === undefined) {
+    throw new LocalProviderAuthError("invalid_provider_config", "Specify enabled, binaryPath, or usageAccess.");
   }
   let verifiedBinaryPath: string | null | undefined = undefined;
   if (input.binaryPath !== undefined) {
@@ -532,6 +533,7 @@ export async function configureLocalEngineProvider(
             ...existingInstance,
             driver: instanceId,
             ...(resolvedEnabled !== undefined ? { enabled: resolvedEnabled } : {}),
+            ...(input.usageAccess !== undefined ? { usageAccess: input.usageAccess } : {}),
             config: nextConfig,
           },
         },

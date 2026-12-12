@@ -1,3 +1,5 @@
+import { AgentQuarantine } from "./agent-quarantine.js";
+import { bindWakeInput } from "./wake-input.js";
 import { createHash, randomUUID } from "node:crypto";
 import { fstatSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -68,6 +70,7 @@ function channelMessageBlock(body: string): string {
 }
 
 export function channelNotice(sender: string, signalId: string, receipt: string, hostSessionId: string, body: string, relation: SenderOwnerRelation, chainHop?: number, publicReply: boolean | "open" | "private" = false): string {
+  if (relation !== "same_owner") throw new Error("Signal quarantined");
   return `${channelNoticePrefix(sender, signalId, receipt, hostSessionId, chainHop, publicReply)}\n${ownerRelationLines(relation).join("\n")}\n\n${channelMessageBlock(body)}`;
 }
 
@@ -82,7 +85,7 @@ export class ChannelReceiptGate {
   constructor(readonly hostSessionId: string, public pending: ChannelPending | null = null) {}
   confirm(signalId: unknown, receipt: unknown, hostSessionId: unknown): ChannelPending {
     const pending = this.pending;
-    if (!pending || hostSessionId !== this.hostSessionId || signalId !== pending.row.signal.id || receipt !== pending.receipt) {
+    if (!pending || pending.row.senderOwnerRelation !== "same_owner" || hostSessionId !== this.hostSessionId || signalId !== pending.row.signal.id || receipt !== pending.receipt) {
       throw new AgentSetupError("channel_receipt_mismatch", "This receipt does not belong to the pending message in this session.");
     }
     pending.confirmed = true;
@@ -383,6 +386,15 @@ export async function serveAgentChannel(options: {
   let manager: AgentSessionManager | null = null;
   let context: SessionContextDocument | null = null;
   const target = profileTarget(profile);
+  const quarantine = new AgentQuarantine(target.profileId, profile.workspace_id, profile.principal_id);
+  const bindInput = async (row: DeliveryRow) => {
+    if (row.senderOwnerRelation !== "same_owner" || !await quarantine.admitClaim(row)) return false;
+    await bindWakeInput(host, {
+      profileId: target.profileId, workspaceId: profile.workspace_id, principalId: profile.principal_id,
+      signalId: row.signal.id, sender_owner_relation: row.senderOwnerRelation,
+    }, profilePath);
+    return true;
+  };
   const managed = await profileSessionContext(profile, host);
   context = managed?.context ?? null;
   // The server fences managed principals when no matching proof exists; never borrow
@@ -416,8 +428,9 @@ export async function serveAgentChannel(options: {
       throw new AgentSetupError("channel_journal_invalid", "The channel journal does not match this profile.");
     }
     if (journal.pending) {
-      journal.pending.row.signal = parseSignalRecord(journal.pending.row.signal);
+      journal.pending.row.signal = parseSignalRecord(journal.pending.row.signal, { quarantineInvalidRelation: true });
       if (!signalAddressesAgent(journal.pending.row.signal, profile.principal_id)) throw new AgentSetupError("channel_journal_invalid", "The stored delivery belongs to another agent.");
+      if (!await quarantine.admitClaim(journal.pending.row)) journal.pending = null;
     }
     // An unconfirmed notification belongs to the old stdio connection, and its cached content is never
     // re-emitted: the server re-checks the sender and re-leases it to this listener on the next claim.
@@ -712,6 +725,12 @@ export async function serveAgentChannel(options: {
         if (gate.pending !== null) {
           if (receiptWriteInFlight) { await delay(25, undefined, { signal: abort.signal }); continue; }
           const pending = gate.pending;
+          if (!await quarantine.admitClaim(pending.row)) {
+            gate.pending = null;
+            notified = false;
+            await persist();
+            continue;
+          }
           if (options.gateway && notified && !pending.confirmed && Date.parse(pending.row.leasedUntil) > Date.now()) {
             const raw = await readSecureJsonFileIfPresent(channelReceiptPath(profilePath, host), 4096);
             if (raw !== null) {
@@ -770,6 +789,7 @@ export async function serveAgentChannel(options: {
             if (options.gateway) {
               const liveBinding = await readReceiveBinding(profilePath, host);
               if (!bindingAllowsChannel(liveBinding, isGateway) || liveBinding!.channel_instance_id !== runtimeId) break;
+              if (!await bindInput(pending.row)) continue;
               // Publish the challenge before HTTP so an immediate CLI receipt can find it.
               notified = true;
               await persist();
@@ -783,6 +803,7 @@ export async function serveAgentChannel(options: {
                 if (!bindingAllowsChannel(liveBinding, isGateway) || liveBinding.channel_instance_id !== runtimeId) {
                   return "retired";
                 }
+                if (!await bindInput(pending.row)) return "retired";
                 // Native Wake rule: channel notifications emit ONLY the fixed wake prompt (never
                 // teammate message text, sender text, or subject) to close prompt-injection paths.
                 const batch = (journal.notification_batch ?? 0) + 1;
@@ -868,13 +889,13 @@ export async function serveAgentChannel(options: {
             const claimed = await delivery.claimAgentInbox({
               workspaceId: profile.workspace_id, credential: token, commandId: newCommandId(),
               listenerInstanceId: journal.listener_instance_id, expectedPrincipalId: profile.principal_id,
-              route: "channel",
+              route: "channel", quarantineInvalidRelation: true,
             });
             lastPoll = Date.now();
             wake.noteClaim();
             if (claimed.wake) wake.setTopic(claimed.wake.topic);
             const row = claimed.deliveries[0];
-            if (row) {
+            if (row && await quarantine.admitClaim(row)) {
               if (isSelfAddressed(row, profile.principal_id)) selfAddressedSignalIds.add(row.signal.id);
               gate.pending = { row, receipt: randomUUID(), ack_command_id: newCommandId(), confirmed: false };
               await persist();

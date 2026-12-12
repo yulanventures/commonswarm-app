@@ -1,3 +1,4 @@
+import { bindWakeInput, checkWakeInput } from "./wake-input.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
@@ -133,13 +134,13 @@ export async function readReceiveBinding(profile: string, hostSessionId?: string
   return binding;
 }
 
-export async function updateReceiveBinding(profile: string, host: string, update: (binding: ReceiveBinding) => ReceiveBinding): Promise<ReceiveBinding> {
+export async function updateReceiveBinding(profile: string, host: string, update: (binding: ReceiveBinding) => ReceiveBinding | Promise<ReceiveBinding>): Promise<ReceiveBinding> {
   await readAgentProfile(profile, host);
   const path = receiveBindingPath(profile, host);
   return withFileLock(dirname(path), `receive-${profileScopeKey(host)}`, async () => {
     const current = await readReceiveBinding(profile, host);
     if (current === null) throw new AgentSetupError("receive_not_configured", "Configure this session's receive mode first.");
-    const next = update(current);
+    const next = await update(current);
     await writeSecureJsonFile(path, JSON.stringify(next));
     return next;
   }, { timeoutMs: 2_000 });
@@ -532,8 +533,13 @@ export async function receiveHookEvent(profile: string, host: string, input: unk
   const turnEnd = isTurnEndHookEvent(binding.provider, event.hook_event_name);
   const stopHookActive = event.stop_hook_active === true || event.continuationActive === true;
   let stopDrain = false;
-  const updated = await updateReceiveBinding(profile, host, b => {
+  const updated = await updateReceiveBinding(profile, host, async b => {
     if (turnEnd) {
+      // Under the same receive lock as dispatch, so an old Stop cannot
+      // erase a new reservation between the binding write and the prompt.
+      if (await checkWakeInput(profile, host)) {
+        await bindWakeInput(host, null, profile);
+      }
       stopDrain = b.requested_mode === "turn" && !stopHookActive && (b.stop_drains_in_turn ?? 0) < MAX_STOP_DRAINS_PER_TURN;
       return { ...b, turn_verified_at: now, last_turn_ended_at: now, idle: true };
     }

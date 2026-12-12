@@ -40,7 +40,7 @@ export function createLocalApi(): LocalApi {
             return null;
           }
           if (isCommonSwarmThreadActionId(picked)) {
-            dispatchCommonSwarmThreadMenuAction(picked, binding.ref, openingScope);
+            dispatchCommonSwarmThreadMenuAction(picked, binding.ref, openingScope, items);
             return null;
           }
           return picked;

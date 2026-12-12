@@ -242,6 +242,13 @@ export class BrokerReplayStore {
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (binding_id, thread_id)
       );
+      CREATE TABLE IF NOT EXISTS stock_side_chats (
+        thread_id TEXT PRIMARY KEY,
+        binding_id TEXT NOT NULL,
+        source_thread_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS stock_side_chats_binding ON stock_side_chats (binding_id);
       CREATE TABLE IF NOT EXISTS fenced_bindings (
         binding_id TEXT PRIMARY KEY,
         reason TEXT NOT NULL,
@@ -1031,6 +1038,54 @@ export class BrokerReplayStore {
           WHERE thread_id = ?`,
       )
       .run(nowMs, threadId);
+  }
+
+  /**
+   * Records a side chat under the seat binding that created it. A thread already recorded keeps
+   * its first binding; rows outlive their binding so a later binding on the same engine thread
+   * never inherits them.
+   */
+  recordStockSideChat(bindingId: string, threadId: string, sourceThreadId: string, nowMs: number): void {
+    if (!bindingId || !threadId || !sourceThreadId) return;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO stock_side_chats (thread_id, binding_id, source_thread_id, created_at_ms)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(threadId, bindingId, sourceThreadId, nowMs);
+  }
+
+  stockSideChat(threadId: string): { readonly bindingId: string; readonly sourceThreadId: string } | null {
+    if (!threadId) return null;
+    const row = this.db
+      .prepare(`SELECT binding_id, source_thread_id FROM stock_side_chats WHERE thread_id = ?`)
+      .get(threadId) as { binding_id?: string; source_thread_id?: string } | undefined;
+    return typeof row?.binding_id === "string" && typeof row.source_thread_id === "string"
+      ? { bindingId: row.binding_id, sourceThreadId: row.source_thread_id }
+      : null;
+  }
+
+  /** Forgets a discarded side chat so it no longer counts toward its binding's cap. */
+  forgetStockSideChat(bindingId: string, threadId: string): void {
+    if (!bindingId || !threadId) return;
+    this.db.prepare(`DELETE FROM stock_side_chats WHERE thread_id = ? AND binding_id = ?`).run(threadId, bindingId);
+  }
+
+  /** The binding's side chats, of one bound thread when `sourceThreadId` is given. */
+  listStockSideChats(bindingId: string, sourceThreadId?: string): string[] {
+    if (!bindingId || sourceThreadId === "") return [];
+    const rows = (sourceThreadId === undefined
+      ? this.db
+          .prepare(`SELECT thread_id FROM stock_side_chats WHERE binding_id = ? ORDER BY created_at_ms, thread_id`)
+          .all(bindingId)
+      : this.db
+          .prepare(
+            `SELECT thread_id FROM stock_side_chats
+              WHERE binding_id = ? AND source_thread_id = ?
+              ORDER BY created_at_ms, thread_id`,
+          )
+          .all(bindingId, sourceThreadId)) as Array<{ thread_id?: string }>;
+    return rows.map((row) => (typeof row.thread_id === "string" ? row.thread_id : "")).filter((id) => id.length > 0);
   }
 
   clearUntrustedTurnsForBinding(bindingId: string): void {

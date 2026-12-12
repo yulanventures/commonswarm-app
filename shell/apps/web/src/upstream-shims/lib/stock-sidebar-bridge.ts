@@ -1,6 +1,8 @@
 import type { ContextMenuItem, ScopedThreadRef } from "@stock/contracts";
+import type { ChannelMenuId, ThreadChannelMenu } from "./agent-channel-menu.ts";
 
 export type CommonSwarmThreadActionMenuId =
+  | ChannelMenuId
   | "cs-copy-agent-link"
   | "cs-open-dm"
   | "cs-agent-settings"
@@ -14,7 +16,11 @@ const COMMONSWARM_THREAD_ACTION_IDS: ReadonlySet<string> = new Set<CommonSwarmTh
 ]);
 
 export function isCommonSwarmThreadActionId(id: string): id is CommonSwarmThreadActionMenuId {
-  return COMMONSWARM_THREAD_ACTION_IDS.has(id);
+  return COMMONSWARM_THREAD_ACTION_IDS.has(id) || isChannelMenuId(id);
+}
+
+function isChannelMenuId(id: string): id is ChannelMenuId {
+  return id === "cs-channels" || id === "cs-channel-join" || id === "cs-channel-more" || /^cs-channel-open:\d+$/.test(id);
 }
 
 /** Captures the active account/workspace/viewGeneration scope and handler identity at menu open time. */
@@ -25,6 +31,7 @@ export interface ThreadMenuScopeSnapshot {
 
 export interface ScopedThreadMenuBinding {
   readonly ref: ScopedThreadRef;
+  readonly channels?: ThreadChannelMenu;
   readonly scopeKey: string;
   readonly handlerToken: symbol;
 }
@@ -35,6 +42,8 @@ export type CommonSwarmThreadMenuHandler = (
   openingScopeKey: string,
 ) => void;
 
+export type ChannelMenuFactory = (ref: ScopedThreadRef) => ThreadChannelMenu | null;
+let channelMenuFor: ChannelMenuFactory | undefined;
 let activeThreadMenuHandler: CommonSwarmThreadMenuHandler | null = null;
 let activeContextScopeKey: string | null = null;
 let activeHandlerToken: symbol | null = null;
@@ -80,7 +89,8 @@ export function consumeLastReadThreadRef(): ScopedThreadMenuBinding | null {
   if (current.scopeKey !== activeContextScopeKey || current.handlerToken !== activeHandlerToken) {
     return null;
   }
-  return current;
+  const channels = channelMenuFor?.(current.ref);
+  return channels ? { ...current, channels } : current;
 }
 
 export function attachThreadMenuRef(
@@ -99,7 +109,9 @@ export function lookupThreadMenuRef(
 export function registerCommonSwarmThreadMenuHandler(
   handler: CommonSwarmThreadMenuHandler | null,
   scopeKey: string,
+  channels?: ChannelMenuFactory,
 ): () => void {
+  channelMenuFor = handler && scopeKey ? channels : undefined;
   lastReadThreadBinding = null;
   if (!handler || !scopeKey) {
     activeThreadMenuHandler = null;
@@ -116,6 +128,7 @@ export function registerCommonSwarmThreadMenuHandler(
   return () => {
     lastReadThreadBinding = null;
     if (activeHandlerToken === token) {
+      channelMenuFor = undefined;
       activeThreadMenuHandler = null;
       activeContextScopeKey = null;
       activeHandlerToken = null;
@@ -127,6 +140,7 @@ export function dispatchCommonSwarmThreadMenuAction(
   action: CommonSwarmThreadActionMenuId,
   threadRef: ScopedThreadRef | null,
   expectedScope: ThreadMenuScopeSnapshot | null,
+  items?: readonly ContextMenuItem<string>[],
 ): boolean {
   if (
     !expectedScope ||
@@ -138,6 +152,13 @@ export function dispatchCommonSwarmThreadMenuAction(
     activeHandlerToken !== expectedScope.handlerToken
   ) {
     return false;
+  }
+  if (isChannelMenuId(action)) {
+    const binding = items && lookupThreadMenuRef(items);
+    if (!binding?.channels || !isSameThreadMenuScope(binding, expectedScope) ||
+        binding.ref.threadId !== threadRef.threadId || binding.ref.environmentId !== threadRef.environmentId) return false;
+    binding.channels.run(action);
+    return true;
   }
   activeThreadMenuHandler(action, threadRef, expectedScope.scopeKey);
   return true;

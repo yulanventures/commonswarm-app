@@ -13,7 +13,8 @@ const inventorySuffix = ";\n";
 const mirrorContracts = "packages/upstream-orchestration/upstream/contracts";
 const kinds = ["http", "rpc", "event", "subscription"];
 // `local_owner_write` and `local_owner_stream` are served only by the Desktop owner session for the
-// local owner. Every other reader compares for an exact `scoped_*` value, so they stay denied there.
+// local owner: provider setup, issue tracker connections, source control sign-in, MCP sign-in and
+// the ACP registry. Every other reader compares for an exact `scoped_*` value, so they stay denied there.
 const dispositions = new Set([
   "denied", "unavailable", "scoped_read", "scoped_write", "scoped_stream", "host_only",
   "local_owner_write", "local_owner_stream",
@@ -22,9 +23,23 @@ const localOwnerOnly = new Map([
   ["local_owner_write", new Set([
     "provider.auth.cancel", "provider.auth.complete", "provider.auth.logout", "provider.auth.removeMethod",
     "provider.auth.respond", "provider.auth.start", "provider.install.cancel", "provider.install.remove",
-    "provider.install.start", "server.updateProvider",
+    "provider.install.start", "server.reclaimDatabaseSpace", "server.refreshUsageRates",
+    "server.retryResourceTelemetry", "server.runStorageCleanup", "server.signalProcess", "server.updateProvider",
+    "issueTrackers.bindProject", "issueTrackers.connect",
+    "sourceControl.signInCancel", "sourceControl.signInStart", "sourceControl.signInWait",
+    "mcpGateway.signIn.complete", "mcpGateway.signIn.start", "mcpGateway.signOut",
+    "provider.mcpSignIn.complete", "provider.mcpSignIn.start", "tools.agentMcpServers",
+    "server.acceptAcpRegistryUrlAuth", "server.disableAcpRegistryProvider", "server.logoutAcpRegistry",
+    "server.prepareAcpRegistryAgent", "server.setAcpRegistryProvider", "server.uninstallAcpRegistryManagedBinary",
+    "device.action", "device.close", "device.configure", "device.open", "device.shutdown",
+    "peerLinks.answerRequest", "peerLinks.link", "peerLinks.unlink",
+    "threadHandoff.adopt", "threadHandoff.cancel", "threadHandoff.start",
   ])],
-  ["local_owner_stream", new Set(["provider.auth.subscribe", "provider.install.subscribe"])],
+  ["local_owner_stream", new Set([
+    "provider.auth.subscribe", "provider.install.subscribe",
+    "server.getDatabaseStorage", "server.getStorageCleanupReport", "subscribeResourceTelemetry",
+    "subscribeDeviceState",
+  ])],
 ]);
 const neverAdmitted = [
   "server.updateServer", "server.updateServerWithProgress", "server.getNpmRelease", "server.commitDesktopUpdate",
@@ -47,9 +62,23 @@ function readServerSources(upstream) {
   ]);
 }
 
+// Every shell app pins the same TypeScript, but a filtered install has only some apps:
+// the site build installs only Web. Desktop stays first so full installs are unchanged.
+const TYPESCRIPT_HOSTS = ["../apps/desktop/package.json", "../apps/web/package.json", "../apps/mobile/package.json"];
+
+export function loadTypeScript(hosts = TYPESCRIPT_HOSTS) {
+  for (const host of hosts) {
+    try {
+      return createRequire(new URL(host, import.meta.url))("typescript");
+    } catch (error) {
+      if (error?.code !== "MODULE_NOT_FOUND") throw error;
+    }
+  }
+  throw new Error(`The stock protocol inventory needs typescript, but no shell app has it installed (${hosts.join(", ")}).`);
+}
+
 export function extractSurface(contracts, server = new Map()) {
-  const require = createRequire(new URL("../apps/desktop/package.json", import.meta.url));
-  const ts = require("typescript");
+  const ts = loadTypeScript();
   const surface = Object.fromEntries(kinds.map((kind) => [kind, new Set()]));
   const serverRoutes = new Set();
   const values = new Map();

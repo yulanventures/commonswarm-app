@@ -15,7 +15,7 @@ import {
   UploadIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   FILE_CONTENT_WARNING,
   type ActiveFeedTarget,
@@ -58,6 +58,7 @@ import {
   type WorkspaceFileRemoveResult,
   type WorkspaceFileUploadResult,
 } from "../../../../packages/runtime/src/index.ts";
+import { ChannelAgentIdentity, ChannelAgentPicker } from "../shell/ChannelAgents.tsx";
 import { ScopeBadge } from "../components/ScopeBadge.tsx";
 import type { BrainTopicOpenTarget, BrainTopicSaveInput } from "../components/BrainView.tsx";
 import type { LoadWorkspaceFileBlob } from "../files/FilesView.tsx";
@@ -77,6 +78,7 @@ const CHANNEL_PANE_WIDTH_KEY = "commonswarm:shell:v1:channel-context-width";
 export type ChannelContextTab = "waiting" | "files" | "brain" | "access";
 
 export interface ChannelWaitingPaneData {
+  readonly askContext?: (ask: DecisionAsk) => { names: string[]; inThread: boolean } | null;
   readonly waitingAsks: readonly DecisionAsk[];
   readonly waitingAskChoices: Readonly<Record<string, AskChoiceState>>;
   readonly waitingTodos: readonly WaitingTodoEntry[];
@@ -205,6 +207,7 @@ export function ChannelContextPane({
 
   // Access tab state
   const [accessLoading, setAccessLoading] = useState(false);
+  const [verifiedTab, setVerifiedTab] = useState<ChannelContextTab | null>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
   const [busyAccessKeys, setBusyAccessKeys] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -217,17 +220,23 @@ export function ChannelContextPane({
     setAccessError(null);
   }, [channel.channelId]);
 
-  // Load channel access lazily whenever the Access tab is opened for a non-general channel.
+  // A private source must be readable by the viewer, even if their agent belongs to it.
+  const verifyAccess = activeTab === "access" ? !channelMembersLoaded : channel.isPrivate;
   useEffect(() => {
-    if (activeTab !== "access" || channel.isGeneral) return;
+    if (channel.isGeneral || !verifyAccess) {
+      setAccessLoading(false);
+      return;
+    }
+    setVerifiedTab(null);
     let cancelled = false;
     setAccessLoading(true);
     setAccessError(null);
     void onLoadChannelAccess(channel.channelId)
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setAccessError(error instanceof Error ? error.message : "Could not load channel access.");
-        }
+      .then(() => {
+        if (!cancelled) setVerifiedTab(activeTab);
+      })
+      .catch(() => {
+        if (!cancelled) setAccessError("Channel access could not be verified.");
       })
       .finally(() => {
         if (!cancelled) setAccessLoading(false);
@@ -235,7 +244,11 @@ export function ChannelContextPane({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, channel.channelId, channel.isGeneral, onLoadChannelAccess]);
+  }, [activeTab, channel.channelId, channel.isGeneral, verifyAccess, onLoadChannelAccess]);
+
+  const viewerAdmitted = channelMembers.some((member) => member.kind === "user" && member.id === viewerUserId);
+  const canView = !channel.isPrivate || (viewerAdmitted &&
+    (activeTab === "access" ? channelMembersLoaded : verifiedTab === activeTab));
 
   // Refresh files/brain lazily whenever the Brain or Files tab opens (or channel switches while open)
   // so newly written agent Brain pages and uploaded channel files appear without a manual page reload.
@@ -348,8 +361,8 @@ export function ChannelContextPane({
   );
 
   const accessPerms = useMemo(
-    () => channelAccessPermissions({ channel, canManage }),
-    [channel, canManage],
+    () => channelAccessPermissions({ channel, canManage: channelMembersLoaded && canManage }),
+    [channel, channelMembersLoaded, canManage],
   );
 
   const { admittedAgents, availableAgents, admittedHumans, availableHumans } = useMemo(
@@ -564,13 +577,34 @@ export function ChannelContextPane({
         ? "files"
         : activeTab;
 
+  const tabs = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const opener = document.activeElement;
+    const panel = tabs.current?.closest("[data-detail-pane]");
+    return () => {
+      if (opener instanceof HTMLElement && panel?.contains(document.activeElement)) opener.focus();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    tabs.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
+  }, [effectiveTab]);
+  useEffect(() => {
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || preview) return;
+      if (event.target instanceof Element && event.target.closest('[role="dialog"], [role="menu"], [role="alertdialog"]')) return;
+      onClose();
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [onClose, preview]);
+
   return (
     <>
       <DetailPane
         slot="channel-context-pane"
         resizeSlot="channel-context-resize"
         storageKey={CHANNEL_PANE_WIDTH_KEY}
-        aria-label={`#${channel.name} details`}
+        aria-label={canView ? `#${channel.name} details` : "Channel details"}
         resizeLabel="Resize channel panel"
         defaultWidth={400}
         minWidth={320}
@@ -578,18 +612,29 @@ export function ChannelContextPane({
         mobileMode="overlay"
       >
         <div data-slot="channel-pane-header">
-          <div data-slot="channel-pane-tabs" role="tablist" aria-label="Channel views">
+          <div ref={tabs} data-slot="channel-pane-tabs" role="tablist" aria-label="Channel views"
+            onKeyDown={(event) => {
+              const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+              const index = buttons.findIndex((button) => button === event.target);
+              if (index < 0) return;
+              const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+                : event.key === "ArrowRight" ? (index + 1) % buttons.length
+                : event.key === "ArrowLeft" ? (index + buttons.length - 1) % buttons.length : null;
+              if (next === null) return;
+              event.preventDefault();
+              buttons[next]?.click();
+            }}>
             {waiting ? (
               <button
                 type="button"
                 role="tab"
-                aria-selected={effectiveTab === "waiting"}
+                tabIndex={effectiveTab === "waiting" ? 0 : -1} aria-selected={effectiveTab === "waiting"}
                 data-slot="channel-pane-tab"
                 data-channel-tab="waiting"
                 onClick={() => onSelectTab("waiting")}
               >
                 <span>Waiting</span>
-                {channelWaiting.count > 0 ? (
+                {canView && channelWaiting.count > 0 ? (
                   <span data-slot="channel-waiting-count">{channelWaiting.count}</span>
                 ) : null}
               </button>
@@ -597,7 +642,7 @@ export function ChannelContextPane({
             <button
               type="button"
               role="tab"
-              aria-selected={effectiveTab === "files"}
+              tabIndex={effectiveTab === "files" ? 0 : -1} aria-selected={effectiveTab === "files"}
               data-slot="channel-pane-tab"
               data-channel-tab="files"
               onClick={() => onSelectTab("files")}
@@ -607,7 +652,7 @@ export function ChannelContextPane({
             <button
               type="button"
               role="tab"
-              aria-selected={effectiveTab === "brain"}
+              tabIndex={effectiveTab === "brain" ? 0 : -1} aria-selected={effectiveTab === "brain"}
               data-slot="channel-pane-tab"
               data-channel-tab="brain"
               onClick={() => onSelectTab("brain")}
@@ -618,7 +663,7 @@ export function ChannelContextPane({
               <button
                 type="button"
                 role="tab"
-                aria-selected={effectiveTab === "access"}
+                tabIndex={effectiveTab === "access" ? 0 : -1} aria-selected={effectiveTab === "access"}
                 data-slot="channel-pane-tab"
                 data-channel-tab="access"
                 onClick={() => onSelectTab("access")}
@@ -635,7 +680,13 @@ export function ChannelContextPane({
           </div>
         </div>
 
-        {effectiveTab === "waiting" && waiting && waitingAssignment ? (
+        {!canView && (
+          <div data-slot="channel-pane-empty" role="status">
+            {accessError ?? (channelMembersLoaded && !viewerAdmitted ? "Channel access could not be verified."
+              : accessLoading || verifiedTab !== activeTab ? "Loading…" : "Channel unavailable")}
+          </div>
+        )}
+        {canView && effectiveTab === "waiting" && waiting && waitingAssignment ? (
           <div
             data-slot="channel-pane-body"
             data-channel-pane-waiting=""
@@ -661,7 +712,7 @@ export function ChannelContextPane({
                   <AskCard
                     key={ask.signal_id}
                     ask={ask}
-                    choiceState={waiting.waitingAskChoices[ask.signal_id] ?? null}
+                    choiceState={waiting.waitingAskChoices[ask.signal_id.toLowerCase()] ?? null}
                     agentStatus={
                       ask.from.kind === "agent" && waiting.agentStatusFor
                         ? waiting.agentStatusFor(ask.from.id)
@@ -675,7 +726,7 @@ export function ChannelContextPane({
                     channels={waiting.channels}
                     conversations={waiting.conversations}
                     markdownContext={brainMarkdownContext}
-                    hidePlace
+                    ownedAgentContext={waiting.askContext?.(ask)}
                     onOpenFeed={waiting.onOpenFeed}
                     onOpenBrainTopic={(topic) => {
                       const resolved = resolveBrainLinkTarget(topic, brainTopics, effectiveChannelId);
@@ -743,7 +794,7 @@ export function ChannelContextPane({
           </div>
         ) : null}
 
-        {effectiveTab === "files" ? (
+        {canView && effectiveTab === "files" ? (
           <div data-slot="channel-pane-body" role="tabpanel" aria-label="Channel files">
             <input
               ref={fileInputRef}
@@ -913,7 +964,7 @@ export function ChannelContextPane({
           </div>
         ) : null}
 
-        {effectiveTab === "brain" ? (
+        {canView && effectiveTab === "brain" ? (
           <div data-slot="channel-pane-body" role="tabpanel" aria-label="Channel Brain">
             {brainEditing ? (
               <form data-slot="channel-brain-editor" onSubmit={(event) => void handleSaveBrain(event)}>
@@ -1126,7 +1177,7 @@ export function ChannelContextPane({
           </div>
         ) : null}
 
-        {effectiveTab === "access" && !channel.isGeneral ? (
+        {canView && effectiveTab === "access" && !channel.isGeneral ? (
           <div data-slot="channel-pane-body" role="tabpanel" aria-label="Channel access">
             {accessError ? (
               <p role="alert" data-slot="brain-error">
@@ -1151,15 +1202,12 @@ export function ChannelContextPane({
                         const key = `remove:agent:${agent.id}`;
                         return (
                           <li key={agent.id} data-slot="channel-access-row" data-member-kind="agent" data-admitted="">
-                            <div data-slot="channel-access-person">
-                              <Avatar id={agent.id} name={agent.name} size="sm" shape="tile" cutout="ground" />
-                              <span data-slot="channel-access-name">{agent.name}</span>
-                            </div>
+                            <ChannelAgentIdentity id={agent.id} name={agent.name} admitted />
                             {accessPerms.canManageAgents ? (
                               <Button
                                 tone="quiet"
                                 size="xs"
-                                disabled={busyAccessKeys.has(key)}
+                                disabled={accessLoading || busyAccessKeys.size > 0}
                                 aria-label={`Remove ${agent.name} from #${channel.slug}`}
                                 data-channel-agent-remove={agent.id}
                                 onClick={() =>
@@ -1184,41 +1232,13 @@ export function ChannelContextPane({
                       <h4 data-slot="brain-section-heading">Not in #{channel.slug}</h4>
                       <span data-slot="channel-access-count">{availableAgents.length}</span>
                     </div>
-                    <ul data-slot="channel-access-rows" aria-label="Available agents">
-                      {availableAgents.map((agent) => {
-                        const key = `admit:agent:${agent.principalId}`;
-                        return (
-                          <li key={agent.principalId} data-slot="channel-access-row" data-member-kind="agent">
-                            <div data-slot="channel-access-person">
-                              <Avatar
-                                id={agent.principalId}
-                                name={agent.name}
-                                size="sm"
-                                shape="tile"
-                                cutout="ground"
-                              />
-                              <span data-slot="channel-access-name">{agent.name}</span>
-                            </div>
-                            <Button
-                              tone="secondary"
-                              size="xs"
-                              disabled={busyAccessKeys.has(key)}
-                              aria-label={`Admit ${agent.name} to #${channel.slug}`}
-                              data-channel-agent-admit={agent.principalId}
-                              onClick={() =>
-                                void runAccessMutation(key, () =>
-                                  onAdmitChannelMembers(channel.channelId, [
-                                    { kind: "agent", id: agent.principalId },
-                                  ]),
-                                )
-                              }
-                            >
-                              Admit
-                            </Button>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                    <ChannelAgentPicker
+                      agents={availableAgents}
+                      disabled={accessLoading || busyAccessKeys.size > 0}
+                      onPick={(id) => void runAccessMutation(`admit:agent:${id}`, () =>
+                        onAdmitChannelMembers(channel.channelId, [{ kind: "agent", id }]),
+                      )}
+                    />
                   </section>
                 ) : null}
 
@@ -1250,7 +1270,7 @@ export function ChannelContextPane({
                                   <Button
                                     tone="quiet"
                                     size="xs"
-                                    disabled={busyAccessKeys.has(key)}
+                                    disabled={accessLoading || busyAccessKeys.size > 0}
                                     aria-label={`Remove ${person.name} from #${channel.slug}`}
                                     data-channel-user-remove={person.id}
                                     onClick={() =>
@@ -1287,7 +1307,7 @@ export function ChannelContextPane({
                                 <Button
                                   tone="secondary"
                                   size="xs"
-                                  disabled={busyAccessKeys.has(key)}
+                                  disabled={accessLoading || busyAccessKeys.size > 0}
                                   aria-label={`Add ${person.displayName} to #${channel.slug}`}
                                   data-channel-user-admit={person.userId}
                                   onClick={() =>
@@ -1314,7 +1334,7 @@ export function ChannelContextPane({
         ) : null}
       </DetailPane>
 
-      {preview ? (
+      {canView && preview ? (
         <ImageLightbox
           images={[
             {

@@ -34,7 +34,11 @@ import {
   type ToolActivity,
 } from "../../../packages/session-client/src/index.ts";
 
-export type MobileDmFallbackReason = AgentThreadFallbackReason | "teammate_or_group_dm";
+export type MobileDmFallbackReason = AgentThreadFallbackReason | "teammate_or_group_dm" | "unidentified_peer";
+
+export type MobileComposerState = Omit<AgentThreadStoreState, "fallbackReason"> & {
+  readonly fallbackReason: MobileDmFallbackReason;
+};
 
 export interface MobileDmRouteResolution {
   readonly routeKind: AgentThreadMode;
@@ -136,10 +140,13 @@ export function resolveMobileDmRoute(input: {
 }): MobileDmRouteResolution {
   const { conversation, activeUserId, roster, binding, device, storeState } = input;
 
-  if (conversation.kind !== "dm" || !conversation.peerAgentId) {
+  if (conversation.kind !== "dm" || !conversation.peerAgentId?.trim()) {
     return Object.freeze({
       routeKind: "async_fallback",
-      fallbackReason: "teammate_or_group_dm",
+      fallbackReason:
+        conversation.kind === "dm" && !conversation.peerUserId?.trim()
+          ? "unidentified_peer"
+          : "teammate_or_group_dm",
       showOwnerControls: false,
       shouldConnectRelay: false,
       hostLabel: null,
@@ -747,11 +754,11 @@ export interface MobileComposerCapabilities {
   readonly primaryActionLabel: "Send" | "Queue";
 }
 
-export function getMobileComposerCapabilities(state: AgentThreadStoreState): MobileComposerCapabilities {
+export function getMobileComposerCapabilities(state: MobileComposerState): MobileComposerCapabilities {
   if (state.mode === "async_fallback") {
     return Object.freeze({
       mode: "async_fallback",
-      canSend: true,
+      canSend: state.fallbackReason !== "not_owner" && state.fallbackReason !== "unidentified_peer",
       canQueueOffline: false,
       canSteer: false,
       canInterrupt: false,
@@ -787,10 +794,14 @@ export function getMobileComposerCapabilities(state: AgentThreadStoreState): Mob
   });
 }
 
-export function formatRunStateLabel(mode: AgentThreadMode, runState: RunState): string {
+export function formatRunStateLabel(
+  mode: AgentThreadMode,
+  runState: RunState,
+  fallbackReason?: string | null,
+): string {
   if (mode === "offline_bound") return "Offline";
   if (mode === "connecting") return "Connecting";
-  if (mode === "async_fallback") return "Direct";
+  if (mode === "async_fallback") return fallbackReason === "not_owner" ? "Owner only" : "Direct";
   switch (runState) {
     case "working":
       return "Working";

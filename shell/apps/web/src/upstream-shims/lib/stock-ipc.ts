@@ -1,3 +1,4 @@
+import { previewRegistrations } from "./stock-stream";
 import type * as Socket from "effect/socket/Socket";
 import { remoteStockEnvironments, type RemoteStockEnvironment } from "./stock-remote";
 import { stockRecord } from "../../../../../packages/contracts/src/stock-scope.ts";
@@ -85,6 +86,7 @@ interface PreopenedSocketEntry {
 }
 
 interface Registration {
+  readonly previewKey?: string;
   readonly reference: string;
   readonly environmentId: string;
 }
@@ -97,6 +99,7 @@ export interface StockSeatRegistration {
 }
 
 export interface LocalStockEnvironment {
+  readonly previewKey?: string;
   readonly kind: "seat" | "host";
   readonly seatId: string;
   readonly threadId: string;
@@ -168,6 +171,20 @@ export function isStockSettingsRoutePath(pathname: string): boolean {
   return !COMPANY_SETTINGS_ROUTES.has(normalized);
 }
 
+export function isStockWorkflowsRoutePath(pathname: string): boolean {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return normalized === "/workflows" || normalized.startsWith("/workflows/");
+}
+
+export function isStockUsageRoutePath(pathname: string): boolean {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return normalized === "/usage";
+}
+
+function isStockHostFallbackRoutePath(pathname: string): boolean {
+  return isStockSettingsRoutePath(pathname) || isStockWorkflowsRoutePath(pathname) || isStockUsageRoutePath(pathname);
+}
+
 function ipc(): StockIpc | undefined {
   return (window as Window & { commonswarmStock?: StockIpc }).commonswarmStock;
 }
@@ -220,7 +237,7 @@ function isDesiredEligible(desired: DesiredEntry | undefined): desired is Desire
   if (desired.scopeKey !== activeScopeKey) return false;
   if (desired.kind === "host") {
     if (!activeScopeKey) return false;
-    if (desired.auto && !isStockSettingsRoutePath(currentStockRoutePath())) return false;
+    if (desired.auto && !isStockHostFallbackRoutePath(currentStockRoutePath())) return false;
   }
   return true;
 }
@@ -230,7 +247,7 @@ function isEntryLive(entry: LocalStockEnvironment | undefined): entry is LocalSt
   if (entry.scopeKey !== activeScopeKey) return false;
   if (entry.kind === "host") {
     if (!activeScopeKey) return false;
-    if (entry.auto && !isStockSettingsRoutePath(currentStockRoutePath())) return false;
+    if (entry.auto && !isStockHostFallbackRoutePath(currentStockRoutePath())) return false;
   }
   return true;
 }
@@ -491,7 +508,10 @@ function warmRegistrationResources(bridge: StockIpc, entry: LocalStockEnvironmen
 function removeIndexed(entry: LocalStockEnvironment): void {
   const key = entryKey(entry);
   if (byKey.get(key) === entry) byKey.delete(key);
-  if (byReference.get(entry.reference) === entry) byReference.delete(entry.reference);
+  if (byReference.get(entry.reference) === entry) {
+    byReference.delete(entry.reference);
+    if (entry.previewKey) previewRegistrations.delete(entry.previewKey);
+  }
   if (byEnvironmentId.get(entry.environmentId) === entry) byEnvironmentId.delete(entry.environmentId);
   if (byHttpOrigin.get(entry.httpOrigin) === entry) byHttpOrigin.delete(entry.httpOrigin);
   if (bySocketUrl.get(entry.socketUrl) === entry) bySocketUrl.delete(entry.socketUrl);
@@ -508,6 +528,7 @@ function putIndexed(entry: LocalStockEnvironment): void {
   }
   byKey.set(key, entry);
   byReference.set(entry.reference, entry);
+  if (entry.previewKey) previewRegistrations.set(entry.previewKey, entry.reference);
   byEnvironmentId.set(entry.environmentId, entry);
   byHttpOrigin.set(entry.httpOrigin, entry);
   bySocketUrl.set(entry.socketUrl, entry);
@@ -567,6 +588,7 @@ function clearAllRegistrations(clearDesired: boolean, sendRemoteClose = false): 
   }
   byKey.clear();
   byReference.clear();
+  previewRegistrations.clear();
   byEnvironmentId.clear();
   byHttpOrigin.clear();
   bySocketUrl.clear();
@@ -741,6 +763,7 @@ function registerDesired(desired: DesiredEntry, force = false): Promise<LocalSto
         }
       : {
           kind: "seat",
+          ...(response.data.previewKey ? { previewKey: response.data.previewKey } : {}),
           seatId: desired.seatId,
           threadId: desired.threadId,
           scopeKey: desired.scopeKey,
@@ -982,8 +1005,8 @@ export async function selectStockHost(scopeKey = activeScopeKey): Promise<boolea
 
 /**
  * Registers the narrowed host-scoped binding when the Desktop renderer visits a stock settings
- * route with no seat selected under a live scoped context, and releases it synchronously upon
- * leaving the route or changing scope.
+ * or workflows route with no seat selected under a live scoped context, and releases it
+ * synchronously upon leaving the route or changing scope.
  */
 export function syncStockHostFallback(): void {
   const bridge = ipc();
@@ -997,7 +1020,7 @@ export function syncStockHostFallback(): void {
     }
     return;
   }
-  if (activeScopeKey && isStockSettingsRoutePath(currentStockRoutePath())) {
+  if (activeScopeKey && isStockHostFallbackRoutePath(currentStockRoutePath())) {
     if (!existingHost) {
       const desired: DesiredEntry = {
         kind: "host",

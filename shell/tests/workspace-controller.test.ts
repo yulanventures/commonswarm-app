@@ -1,6 +1,6 @@
 import { HOUSEHOLD_LOCAL_SEAT, validateHouseholdToolArguments } from "../../src/protocol/household-tool-registry.ts";
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   BRAIN_SLUG_SEPARATORS,
   FILE_CONTENT_WARNING,
@@ -18,6 +18,8 @@ import {
   type WorkspaceSignalEvent,
 } from "../packages/contracts/src/index.ts";
 import {
+  ChatSendRefusedError,
+  MENTION_UNAVAILABLE,
   OVERVIEW_LIVE_MAX_AGE_MS,
   ShellAccountManager,
   ShellConnectionManager,
@@ -154,6 +156,167 @@ async function signInAccount(manager: ShellAccountManager, code: string) {
     replaceUrl: () => {},
   });
 }
+
+test("create workspace handles refusal, retries the same request and opens #general", async (t) => {
+  const accounts = new ShellAccountManager({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    goTrue: createTestGoTrue(),
+    storage: createMemoryKeyValueStorage(),
+    locks: createInProcessLockPort(),
+    registeredCallbackUrls: [CALLBACK_URL],
+  });
+  await signInAccount(accounts, "user-a-code");
+  const transport = new FakeWorkspaceTransport();
+  const controller = new WorkspaceController({ accounts, connection: new ShellConnectionManager({ transport }) });
+  t.after(() => {
+    controller.destroy();
+    accounts.destroy();
+  });
+  const general = "20000000-0000-4000-8000-000000000001";
+  transport.readResponder = async ({ resource }) => {
+    if (resource === "workspaces") return { workspaces: [] };
+    if (resource === "conversations") return { conversations: [
+      { conversation_id: "other", kind: "public_channel", slug: "other", joined: true },
+      { conversation_id: general, kind: "general", slug: "general", joined: true },
+    ] };
+    return {};
+  };
+  await controller.loadAccountOverview();
+  transport.commandResponder = async () => {
+    throw Object.assign(new Error("Forbidden"), { status: 403, code: "forbidden" });
+  };
+  await assert.rejects(controller.createWorkspace("Team"), /Workspace creation is not enabled/);
+  assert.equal(controller.getState().error, null, "a refusal leaves onboarding available");
+  assert.equal(controller.pendingWorkspaceName, null);
+
+  transport.commandResponder = async () => { throw new TypeError("Network error"); };
+  await assert.rejects(controller.createWorkspace(" Team "), /may have been created/);
+  assert.equal(controller.getState().activeWorkspaceId, null);
+  assert.equal(controller.pendingWorkspaceName, "Team");
+  await assert.rejects(controller.createWorkspace("Another"), /original workspace name/);
+  const attempt = transport.commandLog[1]!;
+  const workspaceId = String(attempt.command.workspace_id);
+  assert.notEqual(workspaceId, transport.commandLog[0]!.command.workspace_id);
+  assert.notEqual(attempt.commandId, transport.commandLog[0]!.commandId);
+  assert.equal(attempt.scope, "account");
+  assert.equal(attempt.workspaceId, "account");
+  assert.deepEqual(attempt.command, { kind: "create_workspace", name: "Team", workspace_id: workspaceId });
+  transport.commandResponder = async () => ({ status: "accepted", workspace_id: workspaceId });
+  assert.equal(await controller.createWorkspace("Team"), workspaceId);
+  assert.equal(transport.commandLog.length, 3);
+  assert.deepEqual(transport.commandLog[2], attempt);
+  assert.equal(controller.pendingWorkspaceName, null);
+  const state = controller.getState();
+  assert.equal(state.activeWorkspaceId, workspaceId);
+  assert.equal(state.workspaces[0]?.name, "Team");
+  assert.equal(state.listsLoaded, true);
+  assert.equal(state.section, "channels");
+  assert.deepEqual(state.activeFeed, { kind: "channel", channelId: general });
+});
+
+const senderId = "00000000-0000-4000-8000-000000000001";
+const otherOwnerId = "00000000-0000-4000-8000-000000000002";
+const builder = {
+  principal_id: "40000000-0000-4000-8000-000000000001", name: "Builder", owner_user_id: otherOwnerId, transport: "local",
+};
+const newBuilder = { ...builder, principal_id: "40000000-0000-4000-8000-000000000002", owner_user_id: senderId };
+
+async function openMentionChannel(t: TestContext, initial: typeof builder) {
+  const accounts = new ShellAccountManager({
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    goTrue: createTestGoTrue(),
+    storage: createMemoryKeyValueStorage(),
+    locks: createInProcessLockPort(),
+    registeredCallbackUrls: [CALLBACK_URL],
+  });
+  await signInAccount(accounts, "user-a-code");
+  const transport = new FakeWorkspaceTransport();
+  const controller = new WorkspaceController({ accounts, connection: new ShellConnectionManager({ transport }) });
+  t.after(() => {
+    controller.destroy();
+    accounts.destroy();
+  });
+  const workspaceId = "10000000-0000-4000-8000-000000000001";
+  const channelId = "20000000-0000-4000-8000-000000000001";
+  let agents = [initial];
+  let admitted = [initial];
+  transport.readResponder = async ({ resource }) => {
+    if (resource === "workspaces") return { workspaces: [{ workspace_id: workspaceId, name: "HQ" }] };
+    if (resource === "conversations") return { conversations: [
+      { conversation_id: channelId, channel_id: channelId, kind: "public_channel", slug: "build", joined: true },
+    ] };
+    if (resource === "channels") return { channels: [{ channel_id: channelId, visibility: "open" }] };
+    if (resource === "channel_members") return {
+      members: admitted.map((agent) => ({ channel_id: channelId, kind: "agent", id: agent.principal_id })),
+    };
+    if (resource === "members") return { members: [
+      { user_id: senderId, display_name: "Alice", role: "owner", revoked_at: null },
+      { user_id: otherOwnerId, display_name: "Bob", role: "member", revoked_at: null },
+    ] };
+    if (resource === "roster") return { agents };
+    return {};
+  };
+  await controller.loadAccountOverview();
+  await controller.selectWorkspace(workspaceId);
+  await controller.selectFeed({ kind: "channel", channelId });
+  await controller.loadChannelAccess(channelId);
+
+  return {
+    controller,
+    posts: () => transport.commandLog.filter(({ command }) => command.kind === "post_signal"),
+    // Only the next reads see these changes. The draft still resolves against the loaded channel.
+    refreshWith(roster: typeof agents, members = roster) {
+      agents = roster;
+      admitted = members;
+    },
+  };
+}
+
+async function assertMentionRefused(channel: Awaited<ReturnType<typeof openMentionChannel>>) {
+  await assert.rejects(channel.controller.postSignal({ body: "@Builder check this" }), (error) => {
+    assert.ok(error instanceof ChatSendRefusedError);
+    assert.equal(error.message, MENTION_UNAVAILABLE);
+    return true;
+  });
+  assert.deepEqual(channel.posts(), []);
+}
+
+test("a refresh that hands the named agent to the sender refuses the send", async (t) => {
+  const channel = await openMentionChannel(t, builder);
+  channel.refreshWith([{ ...builder, owner_user_id: senderId }]);
+  await assertMentionRefused(channel);
+});
+
+test("a refresh that adds the sender's new agent under the same name refuses the send", async (t) => {
+  const channel = await openMentionChannel(t, builder);
+  // Keep both namesakes on the roster, but only the new one in the channel.
+  channel.refreshWith([builder, newBuilder], [newBuilder]);
+  await assertMentionRefused(channel);
+});
+
+test("a refresh cannot swap one of the sender's agents for another with the same name", async (t) => {
+  const original = { ...builder, owner_user_id: senderId };
+  const channel = await openMentionChannel(t, original);
+  channel.refreshWith([original, newBuilder], [newBuilder]);
+  await assertMentionRefused(channel);
+});
+
+test("a refresh that transfers the agent away from the sender keeps the text and drops the recipient", async (t) => {
+  const channel = await openMentionChannel(t, { ...builder, owner_user_id: senderId });
+  channel.refreshWith([builder]);
+  const body = "@Builder check this";
+  assert.equal(await channel.controller.postSignal({ body }), true);
+  const posts = channel.posts();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0]!.command.body, body);
+  assert.deepEqual(posts[0]!.command.mentions, []);
+});
+
+test("a name shared with someone else's agent is unavailable without offering both as recipients", async (t) => {
+  const channel = await openMentionChannel(t, builder);
+  channel.refreshWith([builder, newBuilder]);
+  await assertMentionRefused(channel);
+});
 
 test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version + offer safety, Brain links, H0 link-join, untrusted files, and invitations", async () => {
   const storage = createMemoryKeyValueStorage();
@@ -509,9 +672,12 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
 
   // Mentions: who the body names, read against the people and agents loaded, in the order written.
   const viewerId = "00000000-0000-4000-8000-000000000001";
-  assert.equal(await controller.postSignal({ body: "@Builder and @alice, look. Not @nobody." }), true);
+  const viewerName = controller.getState().members.find((member) => member.userId === viewerId)!.displayName;
+  const taggedBody = `@Builder and @${viewerName.toLowerCase()}, look.`;
+  await assert.rejects(controller.postSignal({ body: `${taggedBody} @nobody` }), /no longer available/);
+  assert.equal(await controller.postSignal({ body: taggedBody }), true);
   assert.deepEqual(lastCommand(), {
-    ...base, body: "@Builder and @alice, look. Not @nobody.",
+    ...base, body: taggedBody,
     mentions: [{ kind: "agent", id: agentId }, { kind: "user", id: viewerId }],
     conversation_id: chGeneral,
   });
@@ -778,19 +944,17 @@ test("Milestone A1: WorkspaceController covers all 7 surfaces, F-09 base_version
     await controller.selectWorkspace(wsId);
     assert.deepEqual(controller.getState().failedReads, []);
 
-    // Someone joins while the app is open. Until the people are read again their name is plain
-    // words; after the slow tick's read they can be named.
+    // An explicit name that has not loaded must never silently address the lead.
     const newcomer = "00000000-0000-4000-8000-0000000000c7";
     transport.readResponder = async (req, pinned) =>
       req.resource === "members"
-        ? { members: [{ user_id: viewerId, display_name: "Alice", role: "owner", revoked_at: null }, { user_id: newcomer, display_name: "Noor", role: "member", revoked_at: null }] }
+        ? { members: [{ user_id: viewerId, display_name: viewerName, role: "owner", revoked_at: null }, { user_id: newcomer, display_name: "Newcomer", role: "member", revoked_at: null }] }
         : reader(req, pinned);
-    assert.equal(await controller.postSignal({ body: "@Noor welcome" }), true);
-    assert.deepEqual(transport.commandLog.at(-1)!.command.mentions, [], "not known yet, so not named");
+    assert.equal((await refusal("@Newcomer welcome"))?.name, "ChatSendRefusedError");
     const feedBefore = controller.getState().activeFeed;
     await controller.refreshPeople();
     assert.deepEqual(controller.getState().activeFeed, feedBefore, "the open place is left alone");
-    assert.equal(await controller.postSignal({ body: "@Noor welcome" }), true);
+    assert.equal(await controller.postSignal({ body: "@Newcomer welcome" }), true);
     assert.deepEqual(transport.commandLog.at(-1)!.command.mentions, [{ kind: "user", id: newcomer }]);
     // A read that fails leaves the people as they were, and says nothing.
     transport.readResponder = async (req, pinned) => {

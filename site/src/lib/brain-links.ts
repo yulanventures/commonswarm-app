@@ -104,7 +104,7 @@ export interface BrainLinkScanOptions {
    * The exact text of the inline code span this text sits inside, when it sits inside one.
    * A one-word topic links only when this equals the topic. Undefined outside a code span.
    */
-  codeSpan?: string;
+  codeSpan?: string | undefined;
 }
 
 /** True when a topic name is a slug rather than something a sentence could produce by accident. */

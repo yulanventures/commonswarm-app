@@ -2,11 +2,13 @@ import type { Element, ElementContent, Root, Text } from "hast";
 import { parseChannelMarkdown } from "./wordsHast.ts";
 import { sanitize, type Schema } from "hast-util-sanitize";
 import { brainLinkSegments } from "../../../../../packages/contracts/src/index.ts";
+import { mentionProse } from "../../../../../packages/runtime/src/mention-prose.ts";
 import { mentionSpans, type MentionEntity, type MentionTarget } from "../../../../../../src/protocol/mention-address.ts";
 
 export interface MarkdownContext {
   readonly brainTopics: readonly string[];
   readonly workspaceId?: string | null;
+  readonly channelId?: string | null;
   /** Everyone who can be named in this place, and which of them are the reader's. Absent in a direct message. */
   readonly people?: MessageMentions;
 }
@@ -138,7 +140,7 @@ function splitTopics(value: string, topics: readonly string[]): ElementContent[]
 
 /** Mentions first, since a name is one unit; what lies between them is read for Brain links. */
 function splitText(value: string, topics: readonly string[], mentions: MessageMentions | null): ElementContent[] {
-  const spans = mentions && value.includes("@") ? mentionSpans(value, mentions.targets) : [];
+  const spans = mentions && value.includes("@") ? mentionSpans(mentionProse(value), mentions.targets) : [];
   if (spans.length === 0) return splitTopics(value, topics);
   const out: ElementContent[] = [];
   let at = 0;

@@ -84,10 +84,11 @@ export class GrokListenerModel implements ListenerModel {
   }
 
   async prompt(
-    _signal: SignalRecord,
+    signal: SignalRecord,
     _mode: ListenerPromptMode,
     prompt: string,
   ): Promise<ListenerPromptResult> {
+    if (signal.sender_owner_relation !== "same_owner") throw new Error("Signal quarantined");
     if (this.closed) throw new Error("listener model is closed");
     // Respawn a dead worker FIRST; the budget gate runs AFTER, inside
     // resolveBudgetAndPrompt, so it resolves-or-defers against the credential

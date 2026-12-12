@@ -1,7 +1,8 @@
 import { AgentsView, type AgentsViewProps } from "../agents/AgentsView.tsx";
+import { agentRosterDetail } from "../agents/agent-channels.ts";
 import { StageNotice } from "../shell/AuthScreen.tsx";
-import { useCompanyShellActions } from "./entry.tsx";
-import { useCompanyWorkspace } from "./workspace.tsx";
+import { useCompanyShellActions, useOptionalOwnerHostDirectory } from "./host-directory-context.tsx";
+import { useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
 
 type DirectoryActions = Omit<
   AgentsViewProps,
@@ -19,6 +20,8 @@ type DirectoryActions = Omit<
 
 export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
   const { runtime, state } = useCompanyWorkspace();
+  const scope = useCompanyContextScopeKey();
+  const directory = useOptionalOwnerHostDirectory()?.snapshot;
   const shellActions = useCompanyShellActions();
   const retry = () => void runtime.controller.retryFailedReads();
   if (!state.listsLoaded) return null;
@@ -27,6 +30,7 @@ export function CompanyRoster({ overview, ...actions }: DirectoryActions) {
   return (
     <AgentsView
       roster={state.roster}
+      detailFor={(agent) => agentRosterDetail(state, agent, scope && directory?.scopeKey === scope ? directory : undefined)}
       members={state.failedReads.includes("members") ? null : state.members}
       overview={overview}
       viewerUserId={state.activeAccount?.userId ?? null}

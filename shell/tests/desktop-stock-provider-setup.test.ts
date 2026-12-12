@@ -14,17 +14,22 @@ import { createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/h
 import { resolveHostStatePaths } from "../../src/host/cli/state.ts";
 import stockProtocolInventory from "../../src/host/broker/stock-protocol-inventory.ts";
 import {
-  STOCK_PROVIDER_AUTH_UNAVAILABLE, STOCK_PROVIDER_SETUP_STREAMS, STOCK_PROVIDER_SETUP_WRITES,
+  STOCK_OWNER_RPC_WRITES, STOCK_PROVIDER_AUTH_UNAVAILABLE, STOCK_PROVIDER_SETUP_STREAMS, STOCK_PROVIDER_SETUP_WRITES,
   isUnsafeStockProviderText, sanitizeStockProviderAuthState, sanitizeStockProviderInstallState,
-  sanitizeStockUpdateState, sanitizeStockVersionAdvisory, stockManagedPolicySummary, stockProviderSetupInput,
+  sanitizeStockUpdateState, sanitizeStockVersionAdvisory, stockManagedPolicySummary, stockOwnerRpcAdmits,
+  stockProviderSetupInput,
 } from "../../src/host/broker/stock-provider-setup.ts";
+import { stockCommand } from "../../src/host/broker/stock-commands.ts";
+import { createStockOwnerRpcPort } from "../apps/desktop/src/stock-owner-rpc-port.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/index.ts";
 import type { StockBinding } from "../packages/contracts/src/stock-scope.ts";
 import { DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "../apps/desktop/src/constants.ts";
 import { DesktopLocalProviderAuthManager, type LocalProviderAuthHostPort } from "../apps/desktop/src/local-provider-auth.ts";
 import { createStockPreloadApi } from "../apps/desktop/src/preload.ts";
 import { StockEngineBridge, type StockEngineLease, type StockSocketEvent } from "../apps/desktop/src/stock-engine-bridge.ts";
-import type { StockProviderSetupPort } from "../../src/host/broker/stock-engine-bridge.ts";
+import {
+  DEVICE_HUB_SETTINGS_RECHECK_MS, type StockPeerLinkPort, type StockProviderSetupPort,
+} from "../../src/host/broker/stock-engine-bridge.ts";
 import { createStockProviderSetupPort } from "../apps/desktop/src/stock-provider-setup-port.ts";
 import { ManagedPolicySummary } from "../packages/upstream-orchestration/src/generated/contracts/managedPolicy.ts";
 import { OrchestrationV2ThreadStreamItem } from "../packages/upstream-orchestration/src/generated/contracts/orchestrationV2.ts";
@@ -150,8 +155,18 @@ async function until(condition: () => boolean, label: string): Promise<void> {
 async function leaseEngine(t: TestContext) {
   const requests: Array<{ id: string | number; tag: string; payload: unknown }> = [];
   const frames: Array<{ _tag: string }> = [];
+  const paths: string[] = [];
+  // Device hub MJPEG streams stay open so a test can write frames while the proxy is reading.
+  const hubStreams: Array<import("node:http").ServerResponse> = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://127.0.0.1");
+    paths.push(url.pathname);
+    if (url.pathname.startsWith("/api/device-hub/") && url.pathname.endsWith("/stream.mjpeg")) {
+      res.writeHead(200, { "content-type": "multipart/x-mixed-replace; boundary=frame" });
+      res.flushHeaders();
+      hubStreams.push(res);
+      return;
+    }
     if (url.pathname.endsWith("/desktop-readiness")) {
       res.end(deriveDesktopReadinessProof(proofSecret, url.searchParams.get("challenge")!));
       return;
@@ -160,7 +175,7 @@ async function leaseEngine(t: TestContext) {
     if (url.pathname === "/api/auth/session") {
       res.end(JSON.stringify({ authenticated: true, sessionId: leaseToken, permissions: [
         "orchestration:read", "orchestration:operate", "settings:write", "providers:manage", "environment:maintain",
-        "access:write", "filesystem:read",
+        "access:write", "filesystem:read", "preview:operate",
       ] }));
     } else if (url.pathname.endsWith("/environment")) {
       res.end(JSON.stringify({ environmentId: engineEnvironmentId, orchestrationProtocolVersion: 2,
@@ -191,7 +206,7 @@ async function leaseEngine(t: TestContext) {
     expiresAt: Date.now() + 600_000, engineEnvironmentId,
   };
   return {
-    lease, requests, frames,
+    lease, requests, frames, paths, hubStreams,
     send: async (requestId: string, values: unknown[]) => {
       await until(() => requests.some((request) => String(request.id) === requestId), `lease request ${requestId}`);
       upstream!.send(JSON.stringify({ _tag: "Chunk", requestId, values }));
@@ -308,6 +323,14 @@ interface DeskOptions {
   readonly settingsAuthority?: boolean;
   /** Replaces the Desktop owner port, to observe the bridge alone. */
   readonly port?: StockProviderSetupPort;
+  /** Wires the owner settings port (MCP sign-in, ACP registry) with this ACP agent allowlist. */
+  readonly ownerRpc?: { readonly acpAgents: readonly string[] };
+  readonly peerLinks?: StockPeerLinkPort;
+  /** The bridge's clock, so a test can step past cadence windows. */
+  readonly now?: () => number;
+  /** The broker's side chats for this seat. */
+  readonly listSideChats?: () => Promise<readonly string[]>;
+  readonly preview?: boolean;
 }
 
 function desk(t: TestContext, lease: StockEngineLease, options: DeskOptions = {}) {
@@ -341,7 +364,15 @@ function desk(t: TestContext, lease: StockEngineLease, options: DeskOptions = {}
   };
   const manager = new DesktopLocalProviderAuthManager({ getHost: () => hostPort });
   let authorizations = 0;
-  const authorizeSettings = async () => { authorizations++; return { allowedProviders: [...allowed] }; };
+  let settingsRevoked = false;
+  const authorizeSettings = async () => {
+    authorizations++;
+    if (settingsRevoked) throw new Error("Settings authority revoked.");
+    return {
+      allowedProviders: [...allowed],
+      ...(options.ownerRpc ? { allowedAcpAgents: [...options.ownerRpc.acpAgents] } : {}),
+    };
+  };
   const frame = { url: root + "/index.html" };
   const window = { mainFrame: frame, send() {} };
   const sender = { sender: window, senderFrame: frame };
@@ -349,10 +380,22 @@ function desk(t: TestContext, lease: StockEngineLease, options: DeskOptions = {}
   const listeners = new Set<(_event: unknown, data: unknown) => void>();
   const bridge = new StockEngineBridge({
     getWindow: () => window, getContext: context, getLease: () => lease, origins: new Set([root]),
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.preview ? { previewFence: async () => () => {} } : {}),
     ...(options.settingsAuthority === false ? {} : { authorizeSettings, writeProviderOverride: async () => undefined }),
     ...(options.providerSetup === false ? {} : {
       providerSetup: options.port ?? createStockProviderSetupPort({ manager, authorizeSettings }),
     }),
+    ...(options.ownerRpc ? {
+      ownerRpc: createStockOwnerRpcPort({
+        openTransport: owner.open,
+        authorizeSettings,
+        admits: (input, access) => stockOwnerRpcAdmits(input, access),
+        assertLive: () => undefined,
+      }),
+    } : {}),
+    ...(options.peerLinks ? { peerLinks: options.peerLinks } : {}),
+    ...(options.listSideChats ? { listSideChats: options.listSideChats } : {}),
     resolveBinding: async (_pinned, thread) => scope.threadId === thread ? scope : null,
     watchBinding: async () => undefined,
     send: (_window, event) => {
@@ -376,6 +419,7 @@ function desk(t: TestContext, lease: StockEngineLease, options: DeskOptions = {}
   return {
     bridge, manager, owner, events, frames,
     get authorizations() { return authorizations; },
+    revokeSettings: () => { settingsRevoked = true; },
     connect: async () => {
       const result = await ipc.register({ threadId: threadA, seatId: "seat-a" }) as { ok: boolean; data: { reference: string } };
       assert.equal(result.ok, true);
@@ -432,15 +476,36 @@ const SAMPLE: Record<(typeof ALL_CALLS)[number], unknown> = {
   "server.updateProvider": { provider: "codex", instanceId: "codex" },
 };
 
-test("the inventory admits exactly the twelve provider setup calls for the local owner", () => {
+/** Item 10A host maintenance: the only local-owner calls beside provider setup. */
+const MAINTENANCE_WRITES = [
+  "server.reclaimDatabaseSpace", "server.refreshUsageRates", "server.retryResourceTelemetry",
+  "server.runStorageCleanup", "server.signalProcess",
+] as const;
+const MAINTENANCE_STREAMS = ["server.getDatabaseStorage", "server.getStorageCleanupReport", "subscribeResourceTelemetry"] as const;
+/** Items 10B and 8: local device simulators, peer links and thread moves, all the local owner's own. */
+const DEVICE_PEER_WRITES = [
+  "device.action", "device.close", "device.configure", "device.open", "device.shutdown",
+  "peerLinks.answerRequest", "peerLinks.link", "peerLinks.unlink",
+  "threadHandoff.adopt", "threadHandoff.cancel", "threadHandoff.start",
+] as const;
+const DEVICE_PEER_STREAMS = ["subscribeDeviceState"] as const;
+
+test("the inventory admits exactly the twelve provider setup calls, the Item 10A maintenance calls and the Items 10B and 8 calls for the local owner", () => {
   const rpc = stockProtocolInventory.classifications.rpc as Record<string, string>;
   const subscription = stockProtocolInventory.classifications.subscription as Record<string, string>;
   assert.equal(ALL_CALLS.length, 12);
   assert.deepEqual(Object.keys(SAMPLE).sort(), [...ALL_CALLS].sort());
-  assert.deepEqual(Object.keys(rpc).filter((name) => rpc[name] === "local_owner_write").sort(), [...STOCK_PROVIDER_SETUP_WRITES].sort());
-  assert.deepEqual(Object.keys(rpc).filter((name) => rpc[name] === "local_owner_stream").sort(), [...STOCK_PROVIDER_SETUP_STREAMS].sort());
+  // Beside provider setup, the only owner writes are the owner settings port's calls (issue
+  // trackers, source control sign-in, MCP sign-in, the ACP registry), Item 10A host maintenance,
+  // and Items 10B and 8.
+  assert.deepEqual(
+    Object.keys(rpc).filter((name) => rpc[name] === "local_owner_write").sort(),
+    [...STOCK_PROVIDER_SETUP_WRITES, ...STOCK_OWNER_RPC_WRITES, ...MAINTENANCE_WRITES, ...DEVICE_PEER_WRITES].sort(),
+  );
+  assert.deepEqual(Object.keys(rpc).filter((name) => rpc[name] === "local_owner_stream").sort(),
+    [...STOCK_PROVIDER_SETUP_STREAMS, ...MAINTENANCE_STREAMS, ...DEVICE_PEER_STREAMS].sort());
   assert.deepEqual(Object.keys(subscription).filter((name) => subscription[name].startsWith("local_owner")).sort(),
-    [...STOCK_PROVIDER_SETUP_STREAMS].sort());
+    [...STOCK_PROVIDER_SETUP_STREAMS, ...MAINTENANCE_STREAMS, ...DEVICE_PEER_STREAMS].sort());
   for (const name of ["server.updateServer", "server.updateServerWithProgress", "server.getNpmRelease", "server.commitDesktopUpdate"]) {
     assert.equal(rpc[name], "unavailable", name);
   }
@@ -1137,24 +1202,28 @@ test("provider rows, policy and the update flag are projected for the local owne
 });
 
 test("providers:manage is projected only to a local owner whose policy allows a built-in provider", { timeout: 20_000 }, async (t) => {
-  const cases: Array<[string, DeskOptions, boolean]> = [
-    ["local owner", {}, true],
-    ["local admin", { scope: { role: "admin" } }, true],
-    ["no built-in provider allowed", { allowed: ["hermes"] }, false],
-    ["nothing allowed", { allowed: [] }, false],
-    ["viewer", { scope: { role: "viewer" } }, false],
-    ["not the local owner", { scope: { localOwner: false } }, false],
-    ["missing key", { scope: { keyId: undefined } }, false],
+  // The last column: environment:maintain follows provider setup admission, not the provider allowlist.
+  const cases: Array<[string, DeskOptions, boolean, boolean]> = [
+    ["local owner", {}, true, true],
+    ["local admin", { scope: { role: "admin" } }, true, true],
+    ["no built-in provider allowed", { allowed: ["hermes"] }, false, true],
+    ["nothing allowed", { allowed: [] }, false, true],
+    ["viewer", { scope: { role: "viewer" } }, false, false],
+    ["not the local owner", { scope: { localOwner: false } }, false, false],
+    ["missing key", { scope: { keyId: undefined } }, false, false],
   ];
-  for (const [label, options, expected] of cases) {
+  for (const [label, options, expected, maintain] of cases) {
     const host = await leaseEngine(t);
     const ui = desk(t, host.lease, options);
     await ui.connect();
     const session = await ui.session();
     assert.equal(session.permissions.includes("providers:manage"), expected, label);
     assert.deepEqual(session.permissions, session.scopes, label);
-    // The engine session holds these. The tunnel never hands them on.
-    for (const never of ["environment:maintain", "access:write"]) assert.ok(!session.permissions.includes(never), `${label} ${never}`);
+    assert.equal(session.permissions.includes("environment:maintain"), maintain, `${label} environment:maintain`);
+    // The engine session holds this. The tunnel never hands it on.
+    assert.ok(!session.permissions.includes("access:write"), `${label} access:write`);
+    // No preview owner port in this fixture, even though its lease has the scope.
+    assert.ok(!session.permissions.includes("preview:operate"), `${label} preview:operate`);
   }
   assert.equal(stockManagedPolicySummary(["hermes"]), null);
   assert.equal(stockManagedPolicySummary([]), null);
@@ -1229,7 +1298,13 @@ test("no dead controls: every command a rendered control can reach is admitted, 
 
   // Each row: a control the scope could reveal, the commands behind it, whether the projection
   // renders it, and the upstream gate (pinned in the mirrored source) that decides so.
-  const census: Array<{ control: string; commands: readonly string[]; rendered: boolean; pins: ReadonlyArray<readonly [string, string]> }> = [
+  // `gated`: commands the inventory admits although this fixture hides the control. Each one is
+  // refused here at run time (no owner port, not the host binding, or an empty ACP allowlist), as
+  // the owner port tests and the host scope tests prove with zero engine calls.
+  const census: Array<{
+    control: string; commands: readonly string[]; rendered: boolean; pins: ReadonlyArray<readonly [string, string]>;
+    gated?: readonly string[];
+  }> = [
     {
       control: "provider card and chat banner: install, sign in, sign out, update",
       commands: ALL_CALLS,
@@ -1255,6 +1330,9 @@ test("no dead controls: every command a rendered control can reach is admitted, 
       rendered: policy.limits.providers.allowedDrivers.includes("acpRegistry") ||
         config.providers.some((row) => row.driver === "acpRegistry"),
       pins: [],
+      // Reads need an ACP instance on the provider allowlist; writes need the owner port and an agent
+      // on the host policy's ACP allowlist. Importing or deleting another session stays unavailable.
+      gated: Object.keys(rpc).filter((name) => /AcpRegistry/.test(name) && !/^server\.(import|delete)AcpRegistrySession$/.test(name)),
     },
     {
       control: "ChatGPT accounts (managed Codex runtime)",
@@ -1264,12 +1342,12 @@ test("no dead controls: every command a rendered control can reach is admitted, 
       pins: [["apps/web/src/components/settings/CodexSetupSection.logic.ts", 'config.setupMode === "managed"']],
     },
     {
-      control: "usage reset credits and usage access",
-      commands: ["provider.consumeResetCredit", "server.getUsageSummary"],
-      rendered: config.providers.some((row) => Object.hasOwn(row, "usageLimits")),
+      // Usage itself is admitted to the local owner (Item 10A); only spending a reset credit stays hidden.
+      control: "usage reset credits",
+      commands: ["provider.consumeResetCredit"],
+      rendered: config.providers.some((row) => Object.hasOwn(row.usageLimits ?? {}, "resetCredits")),
       pins: [
         ["apps/web/src/components/usage/UsageLimitsPooled.tsx", "account.limits.resetCredits?.availableCount"],
-        ["apps/web/src/components/chat/ThreadDetailsUsage.tsx", "resolved?.limits.needsUsageAccess && providerInstanceId !== null"],
       ],
     },
     {
@@ -1294,8 +1372,10 @@ test("no dead controls: every command a rendered control can reach is admitted, 
     {
       control: "connector sign-in on a thread notice",
       commands: ["provider.mcpSignIn.start", "provider.mcpSignIn.complete"],
-      // Decided per notice: see the connector sign-in test above.
+      // Decided per notice: see the connector sign-in test above. With the owner port the notice
+      // names its provider session and the card works; this fixture has no owner port.
       rendered: false,
+      gated: ["provider.mcpSignIn.start", "provider.mcpSignIn.complete"],
       pins: [["apps/web/src/components/chat/TimelineWorkEntryRow.tsx", "notice.mcpSignIn?.requested === true && notice.providerThreadId !== null"]],
     },
     {
@@ -1304,12 +1384,106 @@ test("no dead controls: every command a rendered control can reach is admitted, 
       rendered: !policy.lockedSettings.includes("mcpServers") || Object.hasOwn(config.settings, "mcpServers"),
       pins: [["apps/web/src/components/settings/ToolsSettingsPanel.tsx",
         'const addLockedReason = policy?.lockedSettings.includes("mcpServers") ? managed : undefined;']],
+      // The environment's servers belong to the admitted host binding alone; a seat never sees them.
+      gated: ["mcpGateway.signIn.start", "mcpGateway.signIn.complete", "mcpGateway.signOut", "mcpGateway.servers"],
     },
     {
+      control: "MCP App frames in a thread",
+      commands: ["mcpApps.callTool", "mcpApps.toolInfo", "mcpApps.readResource", "mcpApps.updateModelContext"],
+      // Rendered per tool row; without the owner port the document never mints and the row says so.
+      rendered: false,
+      pins: [],
+      gated: ["mcpApps.callTool", "mcpApps.toolInfo", "mcpApps.readResource", "mcpApps.updateModelContext"],
+    },
+    {
+      control: "thread tool switches and agent MCP servers",
+      commands: ["tools.list", "tools.agentMcpServers"],
+      // The mirrored web app has no thread tool switch (`thread.tool-overrides.set` has no caller);
+      // agent servers belong to the host binding.
+      rendered: false,
+      pins: [],
+      gated: ["tools.list", "tools.agentMcpServers"],
+    },
+    {
+      // The preview owner port is absent for this fixture.
+      gated: ["preview.open", "preview.close", "preview.list", "preview.resize", "preview.adjust", "subscribePreviewEvents"],
+      control: "shared preview browser: panel, mini player and browser settings",
+      commands: [
+        "preview.open", "preview.close", "preview.list", "preview.resize", "preview.adjust", "preview.clearProfile",
+        "preview.reportProfiles", "preview.reportStatus", "preview.stopLocalServer", "subscribePreviewEvents",
+        "subscribeHtmlPreviewTheme", "subscribeDiscoveredLocalServers",
+      ],
+      rendered: session.permissions.includes("preview:operate"),
+      pins: [
+        ["apps/web/src/components/ChatView.tsx", "browserAvailable={canOperatePreview && browserAvailable}"],
+        ["apps/web/src/components/preview/PreviewPanel.tsx", "if (!canOperatePreview || !available) {"],
+      ],
+    },
+    {
+      // Dictation has no RPC: its routes are HTTP and all unavailable. The CommonSwarm consent shim
+      // reads as off, so neither a saved choice nor a first run offers the microphone, and the
+      // environment never names a voice capability.
+      control: "voice dictation: composer microphone and first-run setup",
+      commands: [],
+      rendered: false,
+      pins: [
+        ["apps/web/src/speech/useEnvironmentSpeechInput.ts", "...(hydrated && choice === null ? { offerFirstRunSetup: true } : {}),"],
+        ["apps/web/src/speech/useEnvironmentSpeechInput.ts",
+          'capabilities[ provider ? "cloudVoiceTranscription" : "voiceTranscription" ] === true;'],
+      ],
+    },
+    {
+      // environment:maintain now reaches the local owner for diagnostics maintenance, so the host
+      // update gate is the CommonSwarm shim, which never offers engine self-update.
       control: "host update",
       commands: ["server.updateServer", "server.updateServerWithProgress", "server.getNpmRelease", "server.commitDesktopUpdate"],
-      rendered: session.permissions.includes("environment:maintain"),
+      rendered: false,
+      pins: [["apps/web/src/components/settings/SettingsPanels.tsx", "canUpdateServer(sessionStates[index]!) &&"]],
+    },
+    {
+      // access:read and access:write reach the local owner for peer links (Item 8). Pairing and
+      // client access stay closed: the Environments and Sharing & access pages redirect to
+      // General, and no connected binding is a machine to mint a code on (see the shim checks below).
+      control: "client pairing, authorized clients and minting a link code",
+      commands: ["peerLinks.pairClient", "peerLinks.pairLink"],
+      rendered: false,
+      pins: [
+        ["apps/web/src/components/settings/ConnectionsSettings.tsx",
+          "const canWriteAccess = useEnvironmentScope(accessEnvironmentId, AuthAccessWriteScope);"],
+        ["apps/web/src/components/settings/AuthorizedClientsSettings.tsx",
+          "!readEnvironmentScope(environmentId, AuthAccessWriteScope) ||"],
+        ["apps/web/src/components/settings/LinkedEnvironmentsSettings.tsx",
+          "const mayMint = useEnvironmentScope(targetId, AuthAccessWriteScope);"],
+        ["apps/web/src/components/settings/LinkSeveralEnvironments.tsx",
+          "const writable = useEnvironmentsWithScope(machines, AuthAccessWriteScope);"],
+        ["apps/web/src/components/chat/HandoffRequestCard.tsx",
+          "const candidates = handoffLinkCandidates(useLinkableMachines(props.environmentId, true));"],
+        ["apps/web/src/components/chat/LinkRequestCard.tsx",
+          "targetId !== null && !needsAddress && Option.isSome(connected) && mayMint &&"],
+      ],
+    },
+    {
+      control: "reading a thread on a linked machine",
+      commands: ["peerLinks.subscribeThread", "peerLinks.threadHistoryPage", "peerLinks.threadItem"],
+      rendered: false,
       pins: [],
+    },
+    {
+      // The device state projection never sets the support flags, and the input refuses both.
+      control: "device tool update and device host retry",
+      commands: ["device.list:updateTool", "device.list:retryHostId"],
+      rendered: false,
+      pins: [
+        ["apps/web/src/components/settings/IntegrationsSettings.tsx", "{state.supportsToolUpdate && needsUpdate ? ("],
+        ["apps/web/src/components/device/DeviceHostUpdates.tsx", "{failed && state.supportsHostRetry ? ("],
+      ],
+    },
+    {
+      control: "Expo, Simlock and SSH device sources",
+      commands: ["device.easAccount", "device.simlockIdentity", "device.testHost"],
+      rendered: false,
+      pins: [["apps/web/src/components/settings/DeviceSourcesSettings.tsx",
+        "const simlockEnabled = members.some((member) => member.settings?.simlockDeviceHostsEnabled);"]],
     },
   ];
   for (const row of census) {
@@ -1319,9 +1493,28 @@ test("no dead controls: every command a rendered control can reach is admitted, 
     if (row.rendered) {
       for (const command of real) assert.ok(admitted(command), `${row.control} renders but ${command} is not admitted`);
     } else {
-      assert.ok(real.every((command) => !admitted(command)) || row.commands.some((command) => command.includes(":")),
+      assert.ok(real.every((command) => !admitted(command) || row.gated?.includes(command)) ||
+        row.commands.some((command) => command.includes(":")),
         `${row.control} is hidden although its commands are admitted`);
+      for (const command of row.gated ?? []) assert.ok(admitted(command), `${row.control}: ${command} is no longer admitted`);
     }
+  }
+  // The host update row stays hidden only while the CommonSwarm shim refuses engine self-update outright.
+  assert.match(
+    readFileSync(new URL("../apps/web/src/upstream-shims/components/ServerUpdateAction.tsx", import.meta.url), "utf8"),
+    /export function canUpdateServer\(\s*_result: [^)]*\): boolean \{\s*return false;\s*\}/,
+  );
+  // The pairing, client access and remote device rows stay hidden only while these shims hold.
+  const shim = (path: string) => readFileSync(new URL(`../apps/web/src/upstream-shims/${path}`, import.meta.url), "utf8");
+  assert.match(shim("state/peerLinks.ts"),
+    /export function useLinkableMachines\([^)]*\) \{\s*return NO_MACHINES;\s*\}/);
+  assert.match(shim("state/peerLinks.ts"), /const NO_MACHINES: [^=]+= \[\];/);
+  assert.match(shim("components/settings/DeviceSourcesSettings.tsx"), /return null;/);
+  assert.match(shim("components/settings/ConnectionsSettings.tsx"),
+    /export function ConnectionsSettings\([^)]*\) \{\s*return <Navigate to="\/settings\/general" replace \/>;\s*\}/);
+  const omitted = shim("lib/stock-omitted-settings.ts");
+  for (const id of ["connections-environment", "linked-environments", "remote-environments", "device-sources", "simlock-hosts"]) {
+    assert.ok(omitted.includes(`"${id}"`), `settings search still offers ${id}`);
   }
   assert.deepEqual(census.filter((row) => row.rendered).map((row) => row.control),
     ["provider card and chat banner: install, sign in, sign out, update"]);
@@ -1748,4 +1941,523 @@ test("sanitizeProviders strips versionAdvisory echoing a registered PIN across p
   assert.equal(refreshReply.value.providers.length, 1);
   assert.equal(refreshReply.value.providers[0].versionAdvisory, undefined, "PIN-bearing versionAdvisory stripped from refresh");
   assert.doesNotMatch(JSON.stringify(refreshReply), new RegExp(shortPin));
+});
+
+test("connector sign-in on a seat runs on the owner port for a provider session the bound thread's notice named, and nowhere else", { timeout: 20_000 }, async (t) => {
+  const thread = {
+    id: threadA, projectId: "project-a", title: "Thread", createdBy: "user", creationSource: "web",
+    providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "model-a" },
+    runtimeMode: "approval-required", interactionMode: "default", branch: null, activeProviderThreadId: null,
+    latestRunId: null, activeRunId: null, status: "idle", latestUserMessageAt: null, hasActionableProposedPlan: false,
+    itemCount: 0, visibleItemCount: 0, createdAt: date, updatedAt: date, archivedAt: null, settledOverride: null,
+    settledAt: null, lastVisitedAt: null, deletedAt: null,
+  };
+  const notice = {
+    id: "notice-1", threadId: threadA, runId: null, nodeId: null, type: "system_notice", ordinal: 1, status: "completed",
+    title: null, startedAt: null, completedAt: date, updatedAt: date, parentItemId: null, providerThreadId: "provider-thread",
+    providerTurnId: null, nativeItemRef: null, message: "Sign in to linear", level: "info",
+    mcpSignIn: { server: "linear", requested: true },
+  };
+  const input = { threadId: threadA, providerThreadId: "provider-thread", server: "linear" };
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease, { ownerRpc: { acpAgents: [] } });
+  await ui.connect();
+  ui.owner.reply("provider.mcpSignIn.start", () => ({ authorizationUrl: "https://auth.example.com/authorize?a=1", signedInAt: null }));
+
+  // Before any notice names the provider session, the sign-in is refused without an owner session.
+  await ui.send(1, "provider.mcpSignIn.start", input);
+  assert.equal((await ui.exit(1))._tag, "Failure");
+  assert.equal(ui.owner.opening, 0);
+
+  await ui.send(2, "orchestration.subscribeThread", { threadId: threadA });
+  await host.send("2", [
+    { kind: "snapshot", projection: { thread, updatedAt: date, messages: [], visibleTurnItems: [] } },
+    { kind: "event", sequence: 2, event: { id: "event-1", threadId: threadA, type: "turn-item.updated", payload: notice, occurredAt: date } },
+  ]);
+  await until(() => ui.chunks(2).length === 2, "thread stream");
+  assert.equal(ui.chunks(2)[1].event.payload.providerThreadId, "provider-thread", "the owner's card names the asking session");
+
+  await ui.send(3, "provider.mcpSignIn.start", input);
+  const started = await ui.exit(3);
+  assert.equal(started._tag, "Success");
+  assert.deepEqual(started.value, { authorizationUrl: "https://auth.example.com/authorize?a=1", signedInAt: null });
+  assert.equal(ui.owner.named("provider.mcpSignIn.start").length, 1);
+
+  // Another session, another thread, environment-wide writes and ACP writes without an allowlisted agent all stop here.
+  const refused: Array<[string, unknown]> = [
+    ["provider.mcpSignIn.start", { ...input, providerThreadId: "provider-other" }],
+    ["provider.mcpSignIn.start", { ...input, threadId: "thread:project:other" }],
+    ["provider.mcpSignIn.complete", { ...input, callbackUrl: "http://localhost:43210/callback?code=abcdefgh1" }],
+    ["mcpGateway.signIn.start", { server: "linear" }],
+    ["tools.agentMcpServers", {}],
+    ["server.prepareAcpRegistryAgent", { agentId: "agent-a" }],
+    ["server.setAcpRegistryProvider", {
+      instanceId: "codex", projectId: "project-a", providerId: "provider-1", apiType: "openai", baseUrl: "https://llm.example.com/v1",
+    }],
+    ["server.importAcpRegistrySession", { instanceId: "codex", sessionId: "session-1" }],
+  ];
+  for (const [index, [method, payload]] of refused.entries()) {
+    await ui.send(10 + index, method, payload);
+    assert.equal((await ui.exit(10 + index))._tag, "Failure", `${method} ${JSON.stringify(payload)}`);
+  }
+  assert.equal(ui.owner.calls.length, 1, "only the admitted sign-in reached the owner engine");
+
+  // A relayed binding never gets the owner port's notice or its sign-in.
+  const relayedHost = await leaseEngine(t);
+  const relayed = desk(t, relayedHost.lease, { ownerRpc: { acpAgents: ["agent-a"] }, scope: { localOwner: false } });
+  await relayed.connect();
+  await relayed.send(1, "provider.mcpSignIn.start", input);
+  assert.equal((await relayed.exit(1))._tag, "Failure");
+  assert.equal(relayed.owner.opening, 0);
+});
+
+test("thread tool switches are the local owner's alone and name only servers and skills", () => {
+  const base = { type: "thread.tool-overrides.set", commandId: "command-1", threadId: threadA };
+  const owner = (payload: unknown) => stockCommand(payload, threadA, "approval-required", () => false, { localOwner: true });
+  assert.deepEqual(owner({ ...base, toolOverrides: { mcpServers: { linear: false }, skills: { review: true } } }),
+    { ...base, toolOverrides: { mcpServers: { linear: false }, skills: { review: true } } });
+  for (const [label, payload] of [
+    ["unknown override key", { ...base, toolOverrides: { mcpServers: {}, plugins: { a: true } } }],
+    ["unknown command key", { ...base, toolOverrides: {}, scope: "environment" }],
+    ["non-boolean switch", { ...base, toolOverrides: { mcpServers: { linear: "off" } } }],
+    ["prototype key", JSON.parse(`{"type":"thread.tool-overrides.set","commandId":"command-1","threadId":"${threadA}","toolOverrides":{"mcpServers":{"__proto__":true}}}`)],
+    ["bad server name", { ...base, toolOverrides: { mcpServers: { "bad name": true } } }],
+    ["another thread", { ...base, threadId: "thread:project:other", toolOverrides: {} }],
+  ] as const) {
+    assert.equal(owner(payload), null, label);
+  }
+  assert.equal(stockCommand({ ...base, toolOverrides: {} }, threadA, "approval-required", () => false, { localOwner: false }), null);
+  assert.equal(stockCommand({ ...base, toolOverrides: {} }, threadA, "approval-required", () => false), null);
+});
+
+test("MCP Apps, thread tools and ACP reads reach the lease engine only for the local owner's session with the owner port", { timeout: 30_000 }, async (t) => {
+  const calls: Array<[string, unknown]> = [
+    ["mcpApps.callTool", { threadId: threadA, itemId: "item-1", name: "create_issue", arguments: {} }],
+    ["mcpApps.toolInfo", { threadId: threadA, itemId: "item-1", name: "create_issue" }],
+    ["mcpApps.readResource", { threadId: threadA, itemId: "item-1", uri: "ui://linear/app" }],
+    ["mcpApps.updateModelContext", { threadId: threadA, itemId: "item-1", conversationThreadId: threadA }],
+    ["tools.list", { threadId: threadA }],
+    ["server.searchAcpRegistry", { query: "agent" }],
+    ["assets.createUrl", { resource: {
+      _tag: "attachment", attachmentId: "app-1", renderIntent: "mcp-app", mcpAppDocumentId: "3f2a7c1e-5b4d-4e8f-9a6b-0c1d2e3f4a5b",
+    } }],
+  ];
+  const refused: Array<[string, DeskOptions]> = [
+    ["viewer", { ownerRpc: { acpAgents: ["agent-a"] }, scope: { role: "viewer" } }],
+    ["read-only", { ownerRpc: { acpAgents: ["agent-a"] }, scope: { canWrite: false } }],
+    ["not the local owner", { ownerRpc: { acpAgents: ["agent-a"] }, scope: { localOwner: false } }],
+    // A relayed session is built without the owner port, even when its binding names the local owner.
+    ["no owner port", {}],
+  ];
+  for (const [label, options] of refused) {
+    const host = await leaseEngine(t);
+    const ui = desk(t, host.lease, options);
+    await ui.connect();
+    for (const [index, [method, payload]] of calls.entries()) {
+      await ui.send(index + 1, method, payload);
+      assert.equal((await ui.exit(index + 1))._tag, "Failure", `${label} ${method}`);
+    }
+    assert.deepEqual(host.requests.filter((request) => request.tag !== "subscribeServerConfig"), [], label);
+    assert.equal(ui.owner.opening, 0, label);
+  }
+
+  // The local owner with an empty ACP allowlist still gets no registry read.
+  const emptyHost = await leaseEngine(t);
+  const empty = desk(t, emptyHost.lease, { ownerRpc: { acpAgents: [] } });
+  await empty.connect();
+  await empty.send(1, "server.searchAcpRegistry", { query: "agent" });
+  assert.equal((await empty.exit(1))._tag, "Failure");
+  assert.deepEqual(emptyHost.requests.filter((request) => request.tag === "server.searchAcpRegistry"), []);
+
+  // Positive control: the owner's session forwards a thread tool list and projects it.
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease, { ownerRpc: { acpAgents: ["agent-a"] } });
+  await ui.connect();
+  await ui.send(1, "tools.list", { threadId: threadA });
+  await host.succeed("1", { mcpServers: [], skills: [] });
+  const listed = await ui.exit(1);
+  assert.equal(listed._tag, "Success");
+  assert.deepEqual(listed.value, { mcpServers: [], skills: [] });
+});
+
+test("an MCP App document mints only for an app the bound thread's own MCP tool call produced, and keeps the engine's proof", { timeout: 20_000 }, async (t) => {
+  const thread = {
+    id: threadA, projectId: "project-a", title: "Thread", createdBy: "user", creationSource: "web",
+    providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "model-a" },
+    runtimeMode: "approval-required", interactionMode: "default", branch: null, activeProviderThreadId: null,
+    latestRunId: null, activeRunId: null, status: "idle", latestUserMessageAt: null, hasActionableProposedPlan: false,
+    itemCount: 0, visibleItemCount: 0, createdAt: date, updatedAt: date, archivedAt: null, settledOverride: null,
+    settledAt: null, lastVisitedAt: null, deletedAt: null,
+  };
+  const toolItem = (id: string, toolName: string, attachmentId: string, extra: Record<string, unknown> = {}) => ({
+    id, threadId: threadA, runId: null, nodeId: null, type: "dynamic_tool", ordinal: 1, status: "completed",
+    title: null, startedAt: null, completedAt: date, updatedAt: date, parentItemId: null, providerThreadId: null,
+    providerTurnId: null, nativeItemRef: null, toolName,
+    output: { t3McpApp: reference(attachmentId), result: { content: [], ...extra } },
+  });
+  const reference = (attachmentId: string) => ({ attachmentId, server: "linear", tool: "create_issue", resourceUri: "ui://linear/app" });
+  // An ordinary tool's output is the provider's own result: a reference inside it is never the engine's.
+  const forged = (id: string, output: unknown) => ({ ...toolItem(id, "linear.create_issue", "unused"), output });
+  const events = [
+    toolItem("tool-1", "linear.create_issue", "upload-app-1"),
+    toolItem("tool-2", "other.create_issue", "upload-app-2"),
+    toolItem("tool-3", "linear.create_issue", "upload-app-3", { isError: true }),
+    forged("tool-4", { structuredContent: { t3McpApp: reference("upload-app-4") }, content: [] }),
+    forged("tool-5", { content: [{ type: "text", text: JSON.stringify({ t3McpApp: reference("upload-app-5") }) }] }),
+    forged("tool-6", { result: { structuredContent: { t3McpApp: reference("upload-app-6") } } }),
+    forged("tool-7", { t3McpApp: reference("upload-app-7"), result: {}, extra: true }),
+  ].map((payload, index) => ({
+    kind: "event", sequence: 2 + index,
+    event: { id: `event-${index}`, threadId: threadA, type: "turn-item.updated", payload, occurredAt: date },
+  }));
+  const app = (attachmentId: string, renderIntent = "mcp-app") => ({ resource: {
+    _tag: "attachment", attachmentId, renderIntent, mcpAppDocumentId: "3f2a7c1e-5b4d-4e8f-9a6b-0c1d2e3f4a5b",
+  } });
+
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease, { ownerRpc: { acpAgents: [] } });
+  await ui.connect();
+  await ui.send(1, "orchestration.subscribeThread", { threadId: threadA });
+  await host.send("1", [{ kind: "snapshot", projection: { thread, updatedAt: date, messages: [], visibleTurnItems: [] } }, ...events]);
+  await until(() => ui.chunks(1).length >= 1, "thread stream");
+
+  await ui.send(2, "assets.createUrl", app("upload-app-1"));
+  await host.succeed("2", { relativeUrl: "/api/assets/engine-grant/app.html", expiresAt: Date.now() + 120_000, mcpAppDocumentProof: "proof_abcdefghijklmnop" });
+  const minted = await ui.exit(2);
+  assert.equal(minted._tag, "Success");
+  assert.equal(minted.value.mcpAppDocumentProof, "proof_abcdefghijklmnop");
+  assert.match(minted.value.relativeUrl, /^\/api\/assets\/scoped\/[0-9a-f-]+$/);
+
+  // A reference whose tool name does not match, an errored call, another intent, an unknown app, and
+  // references a provider placed in its own result (structured content, a JSON text block, a nested
+  // result, extra keys beside the engine's) are refused locally.
+  for (const [index, request] of [
+    app("upload-app-2"), app("upload-app-3"), app("upload-app-1", "html"), app("upload-app-9"),
+    app("upload-app-4"), app("upload-app-5"), app("upload-app-6"), app("upload-app-7"),
+  ].entries()) {
+    await ui.send(3 + index, "assets.createUrl", request);
+    assert.equal((await ui.exit(3 + index))._tag, "Failure", JSON.stringify(request));
+  }
+  assert.equal(host.requests.filter((request) => request.tag === "assets.createUrl").length, 1);
+});
+
+test("an MCP App or HTML render in a side chat's own stream never mints, while the same items on the bound thread do", { timeout: 20_000 }, async (t) => {
+  const sideChat = "thread:project:11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const segmentOf = (threadId: string) => threadId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "").slice(0, 80).replace(/[-_]+$/g, "");
+  const owned = (threadId: string, suffix: string) => `${segmentOf(threadId)}-${suffix}-1234-4234-8234-123456789abc`;
+  const row = (id: string, lineage?: Record<string, unknown>) => ({
+    id, projectId: "project-a", title: "Thread", createdBy: "user", creationSource: "web",
+    providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "model-a" },
+    runtimeMode: "approval-required", interactionMode: "default", branch: null, activeProviderThreadId: null,
+    latestRunId: null, activeRunId: null, status: "idle", latestUserMessageAt: null, hasActionableProposedPlan: false,
+    itemCount: 0, visibleItemCount: 0, createdAt: date, updatedAt: date, archivedAt: null, settledOverride: null,
+    settledAt: null, lastVisitedAt: null, deletedAt: null, ...(lineage ? { lineage } : {}),
+  });
+  const boundRow = row(threadA);
+  const sideRow = row(sideChat, { parentThreadId: threadA, rootThreadId: threadA, relationshipToParent: "fork", sideChat: true });
+  const tool = (threadId: string, id: string, toolName: string, output: unknown) => ({
+    id, threadId, runId: null, nodeId: null, type: "dynamic_tool", ordinal: 1, status: "completed",
+    title: null, startedAt: null, completedAt: date, updatedAt: date, parentItemId: null, providerThreadId: null,
+    providerTurnId: null, nativeItemRef: null, toolName, output,
+  });
+  const appItem = (threadId: string, attachmentId: string) => tool(threadId, `app-${attachmentId}`, "linear.create_issue", {
+    t3McpApp: { attachmentId, server: "linear", tool: "create_issue", resourceUri: "ui://linear/app" },
+    result: { content: [] },
+  });
+  const htmlItem = (threadId: string, attachmentId: string) => tool(threadId, `html-${attachmentId}`, "html_render", {
+    structuredContent: { htmlRender: { attachmentId, title: "Chart visual", height: 320 } },
+  });
+  const stream = (threadId: string, items: unknown[]) => [
+    { kind: "snapshot", projection: { thread: threadId === threadA ? boundRow : sideRow, updatedAt: date, messages: [], visibleTurnItems: [] } },
+    ...items.map((payload, index) => ({
+      kind: "event", sequence: 2 + index,
+      event: { id: `event-${threadId.slice(-4)}-${index}`, threadId, type: "turn-item.updated", payload, occurredAt: date },
+    })),
+  ];
+  const boundApp = owned(threadA, "aaaaaaaa");
+  const boundHtml = owned(threadA, "bbbbbbbb");
+  const sideApp = owned(sideChat, "cccccccc");
+  const sideHtml = owned(sideChat, "dddddddd");
+  const app = (attachmentId: string) => ({ resource: {
+    _tag: "attachment", attachmentId, renderIntent: "mcp-app", mcpAppDocumentId: "3f2a7c1e-5b4d-4e8f-9a6b-0c1d2e3f4a5b",
+  } });
+  const html = (attachmentId: string) => ({ resource: {
+    _tag: "attachment", attachmentId, fileName: "chart.html", mimeType: "text/html", disposition: "inline",
+  } });
+  const minted = { relativeUrl: "/api/assets/engine-grant/app.html", expiresAt: Date.now() + 120_000, mcpAppDocumentProof: "proof_abcdefghijklmnop" };
+
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease, { ownerRpc: { acpAgents: [] }, listSideChats: async () => [sideChat] });
+  await ui.connect();
+  await ui.send(1, "orchestration.getThreadFamily", { threadId: threadA });
+  await host.succeed("1", { snapshotSequence: 5, threads: [boundRow, sideRow] });
+  const family = await ui.exit(1);
+  assert.equal(family._tag, "Success");
+  assert.ok((family.value.threads as Array<{ id: string }>).some((entry) => entry.id === sideChat));
+
+  // The side chat's own stream carries an app and a render it produced, both owned by its segment.
+  await ui.send(2, "orchestration.subscribeThread", { threadId: sideChat });
+  await host.send("2", stream(sideChat, [appItem(sideChat, sideApp), htmlItem(sideChat, sideHtml)]));
+  await until(() => ui.chunks(2).length >= 1, "side chat stream");
+  // Both items reach the renderer, so only the bound-thread rule keeps them out of the app and render sets.
+  assert.deepEqual(ui.chunks(2).filter((value) => value.kind === "event").map((value) => value.event.payload.id),
+    [`app-${sideApp}`, `html-${sideHtml}`]);
+  assert.equal(host.requests.find((request) => String(request.id) === "2")?.tag, "orchestration.subscribeThread");
+  // The same items on the bound thread are the positive control.
+  await ui.send(3, "orchestration.subscribeThread", { threadId: threadA });
+  await host.send("3", stream(threadA, [appItem(threadA, boundApp), htmlItem(threadA, boundHtml)]));
+  await until(() => ui.chunks(3).length >= 1, "bound stream");
+
+  await ui.send(4, "assets.createUrl", app(boundApp));
+  await host.succeed("4", minted);
+  assert.equal((await ui.exit(4))._tag, "Success");
+  await ui.send(5, "assets.createUrl", html(boundHtml));
+  await host.succeed("5", minted);
+  assert.equal((await ui.exit(5))._tag, "Success");
+  await ui.send(6, "assets.createUrl", app(sideApp));
+  assert.equal((await ui.exit(6))._tag, "Failure");
+  await ui.send(7, "assets.createUrl", html(sideHtml));
+  assert.equal((await ui.exit(7))._tag, "Failure");
+  assert.deepEqual(host.requests.filter((request) => request.tag === "assets.createUrl").map((request) => String(request.id)),
+    ["4", "5"]);
+});
+
+/** Items 10B and 8 through the bridge: devices on the lease socket, peer links on the owner port. */
+const rawDeviceState = () => ({
+  hostStatus: "ready", hostStatuses: { local: { status: "ready" }, "ssh-box": { status: "failed", detail: "ssh-box down" } },
+  hosts: [
+    { id: "local", kind: "local", label: "This Mac", platforms: [{ platform: "ios", available: true }],
+      hubInstalled: true, agentDeviceInstalled: true },
+    { id: "ssh-box", kind: "ssh", label: "Build box", platforms: [], hubInstalled: true, agentDeviceInstalled: false },
+  ],
+  devices: [
+    { hostId: "local", id: "sim-1", platform: "ios", name: "Phone", version: "18.0", booted: true, physical: false },
+    { hostId: "ssh-box", id: "sim-2", platform: "android", name: "Remote", version: "15", booted: true, physical: false },
+  ],
+  sessions: [], onboardingCompleted: true, agentAccessEnabled: false, hubBasePath: "/engine/private/hub", revision: 1,
+  supportsToolUpdate: true, supportsHostRetry: true,
+});
+const peerRow = (label: string) => ({
+  environmentId: "env-b", label, urls: ["https://peer.example.com/"], access: "approval-required",
+  linkedAt: "2026-12-11T00:00:00.000Z", expiresAt: "2027-12-11T00:00:00.000Z", lastReachedAt: null, lastError: null,
+});
+const DEVICE_PEER_SAMPLE: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+  ["device.list", {}], ["device.detail", { deviceId: "sim-1" }],
+  ["device.open", { threadId: threadA, deviceId: "sim-1", platform: "ios" }], ["device.configure", { enabled: true }],
+  ["subscribeDeviceState", {}], ["peerLinks.names", {}], ["peerLinks.list", {}],
+  ["peerLinks.link", { url: "https://peer.example.com", pairingCode: "pairing-code-1", access: "approval-required" }],
+  ["peerLinks.answerRequest", { threadId: threadA, turnItemId: "item-1", answer: { type: "decline" } }],
+  ["threadHandoff.options", { threadId: threadA }], ["threadHandoff.start", { threadId: threadA, environmentId: "env-b" }],
+];
+
+test("device, link and move calls from viewer, relayed, read-only and keyless sessions reach no engine", { timeout: 30_000 }, async (t) => {
+  const refused: Array<[string, DeskOptions]> = [
+    ["viewer", { scope: { role: "viewer" } }],
+    ["not the local owner", { scope: { localOwner: false } }],
+    ["read-only", { scope: { canWrite: false } }],
+    ["missing key", { scope: { keyId: undefined } }],
+    ["no settings authority", { settingsAuthority: false }],
+  ];
+  for (const [label, options] of refused) {
+    let portCalls = 0;
+    const host = await leaseEngine(t);
+    const ui = desk(t, host.lease, { ...options, peerLinks: { call: async () => { portCalls++; return { links: [] }; } } });
+    await ui.connect();
+    const session = await ui.session();
+    assert.ok(!session.permissions.includes("access:read") && !session.permissions.includes("access:write"), label);
+    for (const [index, [method, payload]] of DEVICE_PEER_SAMPLE.entries()) {
+      await ui.send(index + 1, method, payload);
+      assert.equal((await ui.exit(index + 1))._tag, "Failure", `${label} ${method}`);
+    }
+    assert.deepEqual(host.requests, [], label);
+    assert.equal(portCalls, 0, label);
+    assert.equal(ui.owner.opening, 0, label);
+  }
+});
+
+test("the local owner's device list projects the local host only, and only a listed local device may be named", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease);
+  await ui.connect();
+  // Nothing listed yet: a named device or environment is refused before the engine.
+  await ui.send(1, "device.detail", { deviceId: "sim-1" });
+  assert.equal((await ui.exit(1))._tag, "Failure");
+  await ui.send(2, "threadHandoff.start", { threadId: threadA, environmentId: "env-b" });
+  assert.equal((await ui.exit(2))._tag, "Failure");
+  await ui.send(3, "device.list", { updateTool: "hub" });
+  assert.equal((await ui.exit(3))._tag, "Failure");
+  // A move or a move's options for any thread but the bound one is refused.
+  const otherThread = threadA.replace(/2222-4222-8222-222222222222$/, "3333-4333-8333-333333333333");
+  await ui.send(4, "threadHandoff.options", { threadId: otherThread });
+  assert.equal((await ui.exit(4))._tag, "Failure");
+  await ui.send(5, "threadHandoff.adopt", { threadId: otherThread });
+  assert.equal((await ui.exit(5))._tag, "Failure");
+  assert.deepEqual(host.requests, []);
+
+  await ui.send(6, "device.list", {});
+  await host.succeed("6", rawDeviceState());
+  const listed = await ui.exit(6);
+  assert.equal(listed._tag, "Success");
+  assert.match(listed.value.hubBasePath, /^\/api\/device-hub\/scoped\/[0-9a-f-]{36}$/);
+  assert.deepEqual(listed.value.devices.map((device: { id: string }) => device.id), ["sim-1"]);
+  assert.deepEqual(Object.keys(listed.value.hostStatuses), ["local"]);
+  for (const key of ["supportsToolUpdate", "supportsHostRetry"]) assert.equal(Object.hasOwn(listed.value, key), false, key);
+  assert.doesNotMatch(JSON.stringify(listed.value), /ssh-box|sim-2|Build box|engine\/private/);
+
+  await ui.send(7, "device.detail", { deviceId: "sim-2" });
+  assert.equal((await ui.exit(7))._tag, "Failure");
+  await ui.send(8, "device.detail", { hostId: "ssh-box", deviceId: "sim-1" });
+  assert.equal((await ui.exit(8))._tag, "Failure");
+  await ui.send(9, "device.detail", { deviceId: "sim-1" });
+  await until(() => host.requests.some((request) => String(request.id) === "9"), "device detail request");
+  assert.deepEqual(host.requests.map((request) => [request.tag, request.payload]), [
+    ["device.list", {}], ["device.detail", { hostId: "local", deviceId: "sim-1" }],
+  ]);
+});
+
+test("the device hub answers only its own key, with device support on, for a listed device", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease);
+  await ui.connect();
+  await ui.send(1, "device.list", {});
+  await host.succeed("1", rawDeviceState());
+  const base = root + (await ui.exit(1)).value.hubBasePath as string;
+  const stream = (prefix: string, device = "sim-1") =>
+    new Request(`${prefix}/vendor/serve-sim/helper/${device}/stream.mjpeg?hostId=local`);
+  const hubPaths = () => host.paths.filter((path) => path.startsWith("/api/device-hub"));
+
+  // Device support is still off: the right key is refused.
+  assert.equal((await ui.bridge.readResource(stream(base))).status, 404);
+  // Device support on, as the engine's settings report it.
+  await configEvent(ui, host, 2, [{
+    version: 1, type: "snapshot", config: rawConfig([rawProvider("codex")], { enableDeviceSupport: true }),
+  }]);
+  const otherKey = base.replace(/[0-9a-f-]{36}$/, "00000000-0000-4000-8000-000000000000");
+  assert.equal((await ui.bridge.readResource(stream(otherKey))).status, 404);
+  assert.equal((await ui.bridge.readResource(stream(base, "sim-2"))).status, 404);
+  assert.equal((await ui.bridge.readResource(new Request(`${base}/vendor/serve-sim/webrtc/offer`, { method: "POST" }))).status, 404);
+  assert.deepEqual(hubPaths(), [], "no refused hub request reaches the engine");
+
+  // Positive control: the listed local device streams through the proxy with a closed policy.
+  const answered = await ui.bridge.readResource(stream(base));
+  assert.equal(answered.status, 200);
+  assert.match(answered.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+  await answered.body?.cancel();
+  assert.deepEqual(hubPaths(), ["/api/device-hub/vendor/serve-sim/helper/sim-1/stream.mjpeg"]);
+});
+
+test("a flowing device hub stream re-reads settings authority on its cadence and stops when it is revoked", { timeout: 20_000 }, async (t) => {
+  let clock = 1_000_000;
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease, { now: () => clock });
+  await ui.connect();
+  await ui.send(1, "device.list", {});
+  await host.succeed("1", rawDeviceState());
+  const base = root + (await ui.exit(1)).value.hubBasePath as string;
+  await configEvent(ui, host, 2, [{
+    version: 1, type: "snapshot", config: rawConfig([rawProvider("codex")], { enableDeviceSupport: true }),
+  }]);
+  const answered = await ui.bridge.readResource(new Request(`${base}/vendor/serve-sim/helper/sim-1/stream.mjpeg?hostId=local`));
+  assert.equal(answered.status, 200);
+  await until(() => host.hubStreams.length === 1, "hub stream open");
+  const engine = host.hubStreams[0]!;
+  const reader = answered.body!.getReader();
+  const decoder = new TextDecoder();
+
+  // Inside the window, frames flow without another settings read.
+  const before = ui.authorizations;
+  engine.write("--frame one\r\n");
+  assert.match(decoder.decode((await reader.read()).value), /frame one/);
+  assert.equal(ui.authorizations, before, "no settings read inside the window");
+
+  // Past the window, the next frame waits on a settings read, which still holds.
+  clock += DEVICE_HUB_SETTINGS_RECHECK_MS;
+  engine.write("--frame two\r\n");
+  assert.match(decoder.decode((await reader.read()).value), /frame two/);
+  assert.equal(ui.authorizations, before + 1, "one settings read past the window");
+
+  // Revoked mid-stream: the next frame past the window ends the stream and never reaches the page.
+  ui.revokeSettings();
+  clock += DEVICE_HUB_SETTINGS_RECHECK_MS;
+  engine.write("--frame three\r\n");
+  await assert.rejects(reader.read(), /Device hub unavailable/);
+});
+
+test("the device hub refuses every request from a relayed session", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const ui = desk(t, host.lease, { scope: { localOwner: false } });
+  await ui.connect();
+  await ui.send(1, "device.list", {});
+  assert.equal((await ui.exit(1))._tag, "Failure");
+  const guessed = `${root}/api/device-hub/scoped/00000000-0000-4000-8000-000000000000/vendor/serve-sim/api?device=sim-1`;
+  assert.equal((await ui.bridge.readResource(new Request(guessed))).status, 404);
+  assert.deepEqual(host.paths.filter((path) => path.startsWith("/api/device-hub")), []);
+});
+
+test("peer links run on the owner port; an echoed pairing code fails closed and unlisted environments are refused", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const replies: unknown[] = [];
+  const seen: Array<{ method: string; payload: unknown }> = [];
+  const ui = desk(t, host.lease, {
+    peerLinks: { call: async (_context, _scope, input) => { seen.push(structuredClone(input)); return replies.shift(); } },
+  });
+  await ui.connect();
+  const session = await ui.session();
+  assert.ok(session.permissions.includes("access:read") && session.permissions.includes("access:write"));
+
+  const code = "pairing-code-echo-1";
+  replies.push(peerRow(`VPS ${code}`));
+  await ui.send(1, "peerLinks.link", { url: "https://peer.example.com", pairingCode: code, access: "approval-required" });
+  assert.equal((await ui.exit(1))._tag, "Failure");
+  assert.deepEqual(seen, [{
+    method: "peerLinks.link", payload: { url: "https://peer.example.com/", pairingCode: code, access: "approval-required" },
+  }]);
+  assert.doesNotMatch(JSON.stringify(ui.events), new RegExp(code));
+
+  // Unlinking names an environment: one the owner's links never listed is refused before the port.
+  await ui.send(2, "peerLinks.unlink", { environmentId: "env-b" });
+  assert.equal((await ui.exit(2))._tag, "Failure");
+  assert.equal(seen.length, 1);
+
+  replies.push(peerRow("VPS"));
+  await ui.send(3, "peerLinks.link", { url: "https://peer.example.com", pairingCode: "pairing-code-two", access: "approval-required" });
+  const linked = await ui.exit(3);
+  assert.equal(linked._tag, "Success");
+  assert.equal(linked.value.environmentId, "env-b");
+  replies.push({ removed: true });
+  await ui.send(4, "peerLinks.unlink", { environmentId: "env-b" });
+  assert.deepEqual((await ui.exit(4)).value, { removed: true });
+  await ui.send(5, "peerLinks.link", { url: `http://${[169, 254, 169, 254].join(".")}/`, pairingCode: "pairing-code-3", access: "auto" });
+  assert.equal((await ui.exit(5))._tag, "Failure");
+  assert.deepEqual(seen.map((call) => call.method), ["peerLinks.link", "peerLinks.link", "peerLinks.unlink"]);
+  assert.deepEqual(host.requests, [], "peer links never use the lease socket");
+});
+
+test("PV1 only a writable local owner seat gets server preview and the read-only browser setting", { timeout: 20_000 }, async (t) => {
+  const cases: [DeskOptions, boolean][] = [
+    [{ preview: true }, true],
+    [{ preview: true, scope: { localOwner: false } }, false],
+    [{ preview: true, scope: { role: "viewer", canWrite: false } }, false],
+    [{ preview: true, scope: { keyId: undefined } }, false],
+    [{ preview: true, scope: { canWrite: false } }, false],
+    [{}, false],
+  ];
+  for (const [options, expected] of cases) {
+    const host = await leaseEngine(t);
+    const ui = desk(t, host.lease, options);
+    await ui.connect();
+    assert.equal((await ui.session()).permissions.includes("preview:operate"), expected);
+    const raw = rawConfig([], { enableAgentBrowserAccess: true });
+    const [event] = await configEvent(ui, host, 1, [{
+      type: "snapshot", version: 1, config: {
+        ...raw, environment: { ...raw.environment, capabilities: { serverBrowser: true } },
+      },
+    }]);
+    assert.equal(event.config.environment.capabilities.serverBrowser === true, expected);
+    assert.equal(event.config.settings.enableAgentBrowserAccess, expected);
+    await ui.send(2, "server.updateSettings", { set: { enableAgentBrowserAccess: false } });
+    assert.equal((await ui.exit(2))._tag, "Failure");
+    assert.ok(!host.requests.some((request) => request.tag === "server.updateSettings"));
+  }
 });

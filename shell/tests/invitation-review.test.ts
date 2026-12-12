@@ -166,6 +166,28 @@ test("joining needs the access chosen and the tick; then it sends the consent ve
   assert.equal(store.getView().message, "You joined Pinecrest.");
 });
 
+test("link review keeps the same private reference through consent without changing the inbox", async () => {
+  const account = { userId: openFacts().user_id, loginId: "login-recipient" };
+  const srv = server(() => openFacts());
+  const inbox = createInvitationReviewStore(apiFor(account, session(account), srv), account.userId);
+  const token = "swm_inv_" + "x".repeat(43);
+  const link = inbox.forLink(token);
+  assert.ok(link);
+  await link.review();
+  assert.equal(link.getView().preview?.workspace_id, WORKSPACE);
+  assert.equal(JSON.stringify(link.getView()).includes(token), false);
+  await link.accept("editor", false);
+  assert.equal(srv.commands().length, 1);
+  await link.accept("editor", true);
+  assert.equal(link.getView().joined, true);
+  await inbox.review(INVITE);
+  assert.deepEqual(srv.commands().map(({ body }) => parseHumanInviteCommand(body.command)?.invitation), [
+    { source: "link", token },
+    { source: "link", token },
+    { source: "delegated", invitation_id: INVITE },
+  ]);
+});
+
 test("the server's consent refusals, by its own decision function", () => {
   const accept = (over: Record<string, unknown>) => parseHumanInviteCommand({
     kind: "household_invitation", action: "accept", invitation: { source: "delegated", invitation_id: INVITE },

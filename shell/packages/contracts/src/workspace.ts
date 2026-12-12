@@ -41,6 +41,8 @@ export interface ChannelRecord {
   readonly readThroughAt?: string | null;
   readonly readThroughId?: string | null;
   readonly archivedAt: string | null;
+  /** Agent admissions from the viewer's conversation summary. No thread or host data. */
+  readonly admittedAgentIds?: readonly string[];
   readonly leadMode?: "workspace" | "agent" | "none";
   readonly leadAgentPrincipalId?: string | null;
   /** Populated from `swarm_read.channels` for human manager checks (`canManageChannel`). */

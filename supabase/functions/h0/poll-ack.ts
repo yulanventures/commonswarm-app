@@ -455,6 +455,8 @@ async function ownLeaseRefs(
      AND author_member.revoked_at IS NULL
     WHERE d.workspace_id = ${seat.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${seat.principalId}::uuid
+      AND NOT d.owner_held
+      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND d.acked_at IS NULL
       AND d.lease_id IS NOT NULL
       AND d.leased_until > statement_timestamp()
@@ -506,6 +508,8 @@ async function listedLeaseRefs(
       ON d.lease_id = listed.lease_id
      AND d.workspace_id = ${seat.workspaceId}::uuid
      AND d.recipient_agent_principal_id = ${seat.principalId}::uuid
+     AND NOT d.owner_held
+     AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
      AND d.acked_at IS NULL
      AND d.leased_until > statement_timestamp()
      AND d.leased_by = ${listenerId}::uuid

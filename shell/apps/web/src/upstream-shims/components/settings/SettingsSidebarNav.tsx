@@ -7,13 +7,23 @@ import { revealSettingsSearchTarget, searchSettings } from "~/components/setting
 import { Input } from "~/components/ui/input";
 import { companySettings } from "../../../company-routes/-settings";
 import { useAvailableSettingsSearchItems } from "~/components/settings/useAvailableSettingsSearchItems";
+import { isStockOmittedSetting } from "../../lib/stock-omitted-settings";
+import { isClosedStockVoiceSetting } from "../../lib/stock-voice-settings";
 
 const stockSections = [
   { to: "/settings/appearance", title: "Appearance" },
   { to: "/settings/keybindings", title: "Keybindings" },
+  { to: "/settings/voice", title: "Voice" },
   { to: "/settings/providers", title: "Providers" },
   { to: "/settings/tools", title: "Tools" },
+  { to: "/settings/source-control", title: "Source control & issues" },
+  { to: "/settings/threads", title: "Threads" },
+  { to: "/settings/archived", title: "Archived" },
   { to: "/settings/scheduled-tasks", title: "Scheduled tasks" },
+  { to: "/settings/devices", title: "Devices" },
+  { to: "/settings/maintenance", title: "Maintenance" },
+  { to: "/settings/diagnostics", title: "Diagnostics" },
+  { to: "/settings/labs", title: "Labs" },
   { to: "/settings/about", title: "About" },
 ] as const;
 
@@ -22,7 +32,8 @@ const stockPaths = new Set<string>(stockSections.map(({ to }) => to));
 function CompanySettingsSidebar({ pathname }: { pathname: string }) {
   const [query, setQuery] = useState("");
   const text = query.trim().toLowerCase();
-  const stock = useAvailableSettingsSearchItems().filter(({ to }) => stockPaths.has(to));
+  const stock = useAvailableSettingsSearchItems().filter((item) =>
+    stockPaths.has(item.to) && !isStockOmittedSetting(item.id) && !isClosedStockVoiceSetting(item));
   const resolve = useMessages();
   const navigate = useNavigate();
   const sections = [...companySettings, ...stockSections];

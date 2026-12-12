@@ -296,7 +296,7 @@ export interface MobileAgentDmManagerOptions {
 
 interface InternalSessionRecord {
   readonly conversationId: string;
-  readonly conversation: ConversationRecord;
+  conversation: ConversationRecord;
   readonly pinned: PinnedAccountContext;
   readonly workspaceId: string;
   readonly binding: AgentThreadBindingDescriptor | null;
@@ -760,10 +760,18 @@ export class MobileAgentDmManager {
 
     const existing = this.sessions.get(conversation.conversationId);
     if (existing && existing.pinned.isCurrent(workspaceId)) {
+      // Rebuild the cached route when peer metadata disappears or returns.
+      if (
+        conversation.kind === "dm" &&
+        ((!conversation.peerAgentId?.trim() && !conversation.peerUserId?.trim()) ||
+          existing.route.fallbackReason === "unidentified_peer")
+      ) {
+        existing.conversation = conversation;
+      }
       const canUpgradeCachedFallback =
         existing.store === null &&
         conversation.kind === "dm" &&
-        Boolean(conversation.peerAgentId) &&
+        Boolean(conversation.peerAgentId?.trim()) &&
         existing.route.fallbackReason !== "not_owner" &&
         this.bindingResolver !== null;
 
@@ -790,7 +798,7 @@ export class MobileAgentDmManager {
     });
     const skipLookup =
       conversation.kind !== "dm" ||
-      !conversation.peerAgentId ||
+      !conversation.peerAgentId?.trim() ||
       preliminaryRoute.fallbackReason === "not_owner";
 
     let resolved: ResolvedMobileAgentBinding = { binding: null, device: null };

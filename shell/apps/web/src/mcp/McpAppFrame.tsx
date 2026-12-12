@@ -72,7 +72,7 @@ export function McpAppFrame({
   const documentHtml = useMemo(() => {
     try {
       setBuildError(null);
-      return buildSandboxedMcpAppDocument({ html, policy, frameProof });
+      return buildSandboxedMcpAppDocument({ html, ...(policy ? { policy } : {}), frameProof });
     } catch (err) {
       setBuildError(err instanceof Error ? err.message : "Blocked unsafe MCP App document.");
       return null;

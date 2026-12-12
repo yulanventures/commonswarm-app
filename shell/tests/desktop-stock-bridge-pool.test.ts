@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { installStockStream, previewRegistrations } from "../apps/web/src/upstream-shims/lib/stock-stream.ts";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { createRequire } from "node:module";
@@ -215,10 +216,13 @@ function createPoolHarness(
   t: TestContext,
   initialLease: StockEngineLease,
   options?: {
+    readonly preview?: boolean;
     readonly seatCount?: number;
     readonly maxSeats?: number;
     readonly foregroundMonitorIntervalMs?: number;
     readonly backgroundMonitorIntervalMs?: number;
+    readonly idleMonitorIntervalMs?: number;
+    readonly activeWindowMs?: number;
     readonly authorityCacheTtlMs?: number;
     readonly now?: () => number;
     readonly resolveDelayMs?: number;
@@ -310,6 +314,10 @@ function createPoolHarness(
       if (!binding || binding.workspaceId !== context.workspaceId) return null;
       return binding;
     },
+    ...(options?.preview ? {
+      previewFence: async () => () => {},
+      providerSetup: { call: async () => ({}), subscribe: async () => () => {} },
+    } : {}),
     authorizeSettings: async (_context, scope, write) => {
       authorizeSettingsCalls.push({ threadId: scope.threadId, write });
       return { workspaceRoot: tmpdir(), allowedProviders: ["codex"] };
@@ -331,6 +339,8 @@ function createPoolHarness(
     ...(options?.backgroundMonitorIntervalMs !== undefined
       ? { backgroundMonitorIntervalMs: options.backgroundMonitorIntervalMs }
       : {}),
+    ...(options?.idleMonitorIntervalMs !== undefined ? { idleMonitorIntervalMs: options.idleMonitorIntervalMs } : {}),
+    ...(options?.activeWindowMs !== undefined ? { activeWindowMs: options.activeWindowMs } : {}),
     ...(options?.authorityCacheTtlMs !== undefined ? { authorityCacheTtlMs: options.authorityCacheTtlMs } : {}),
     ...(options?.now ? { now: options.now } : {}),
   };
@@ -984,6 +994,137 @@ test("Foreground seat monitors at fast interval while background pooled seats mo
   const ticks2 = h.resolveCalls.filter((c) => c.threadId === threadIdFor(2)).length - callsAfterRegister2;
   assert.ok(ticks1 >= 2, `expected foreground seat to tick at least twice in 260ms, got ${ticks1}`);
   assert.equal(ticks2, 0, `expected background seat not to tick before 800ms, got ${ticks2}`);
+});
+
+test("An idle seat stops re-reading cloud authority on the fast interval, and its next request brings the fast interval back", { timeout: 10_000 }, async (t) => {
+  const engine = await startTestEngine(t, 1);
+  const h = createPoolHarness(t, engine.lease, {
+    seatCount: 1,
+    foregroundMonitorIntervalMs: 50,
+    idleMonitorIntervalMs: 5_000,
+    activeWindowMs: 250,
+    authorityCacheTtlMs: 0,
+  });
+  const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const reads = () => h.resolveCalls.filter((c) => c.threadId === threadIdFor(1)).length;
+
+  const registered = await h.pool.invoke("register", h.caller, { seatId: seatIdFor(1), threadId: threadIdFor(1) });
+  assert.equal(registered.ok, true);
+  const reference = (registered as { ok: true; data: { reference: string } }).data.reference;
+
+  // Active: just registered, so the monitor re-reads on the fast interval.
+  const atStart = reads();
+  await sleep(200);
+  assert.ok(reads() - atStart >= 2, `expected fast re-reads while active, got ${reads() - atStart}`);
+
+  // Idle: past the active window, no request and no engine reply, so no re-read for the idle interval.
+  await sleep(250);
+  const idleStart = reads();
+  await sleep(500);
+  assert.equal(reads() - idleStart, 0, "an idle seat must not re-read on the fast interval");
+
+  // The next request re-authorizes on its own, and the monitor is back on the fast interval at once.
+  const request = await h.pool.invoke("http", h.caller, {
+    id: "wake-1",
+    reference,
+    method: "GET",
+    segments: ["api", "auth", "session"],
+    query: [],
+  });
+  assert.equal(request.ok, true);
+  const afterRequest = reads();
+  await sleep(200);
+  assert.ok(reads() - afterRequest >= 2, `expected fast re-reads after a request, got ${reads() - afterRequest}`);
+});
+
+test("An RPC frame from the renderer and a reply from the engine each wake an idle seat; pings do not", { timeout: 10_000 }, async (t) => {
+  const engine = await startTestEngine(t, 1);
+  const h = createPoolHarness(t, engine.lease, {
+    seatCount: 1,
+    foregroundMonitorIntervalMs: 50,
+    idleMonitorIntervalMs: 5_000,
+    activeWindowMs: 150,
+    authorityCacheTtlMs: 0,
+  });
+  const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const reads = () => h.resolveCalls.filter((c) => c.threadId === threadIdFor(1)).length;
+  const registered = await h.pool.invoke("register", h.caller, { seatId: seatIdFor(1), threadId: threadIdFor(1) });
+  assert.equal(registered.ok, true);
+  const reference = (registered as { ok: true; data: { reference: string } }).data.reference;
+  assert.equal((await h.pool.invoke("open", h.caller, { reference, id: "sock-1", path: "ws" })).ok, true);
+  for (let n = 0; n < 50 && !h.events.some((event) => event.kind === "open"); n++) await sleep(10);
+  assert.ok(h.events.some((event) => event.kind === "open"));
+  assert.equal(engine.sockets.size, 1);
+  const engineSocket = [...engine.sockets][0]!;
+  // Each wake is one authorize of its own plus the fast monitor; asleep it is that one authorize at most.
+  const wakes = async (wake: () => Promise<void>) => {
+    await sleep(300);
+    const quiet = reads();
+    await sleep(200);
+    assert.equal(reads(), quiet, "idle before the wake");
+    await wake();
+    const start = reads();
+    await sleep(250);
+    return reads() - start;
+  };
+
+  const ping = await wakes(async () => {
+    assert.equal((await h.pool.invoke("send", h.caller, { reference, id: "sock-1", frame: '{"_tag":"Ping"}' })).ok, true);
+  });
+  assert.ok(ping <= 1, `a ping must not wake the monitor, got ${ping} re-reads`);
+
+  const request = await wakes(async () => {
+    await h.pool.invoke("send", h.caller, {
+      reference, id: "sock-1",
+      // The test engine answers only known threads, so no reply comes back to wake the seat instead.
+      frame: JSON.stringify({ _tag: "Request", id: "1", tag: "orchestration.getThreadProjection", payload: { threadId: threadIdFor(9) }, headers: [] }),
+    });
+  });
+  assert.ok(request >= 3, `a renderer RPC frame must wake the monitor, got ${request} re-reads`);
+
+  const reply = await wakes(async () => {
+    engineSocket.send(JSON.stringify({ _tag: "Chunk", requestId: "999", values: [] }));
+  });
+  assert.ok(reply >= 3, `an engine reply must wake the monitor, got ${reply} re-reads`);
+});
+
+test("A clock that steps back keeps a just-active seat on the fast interval", { timeout: 10_000 }, async (t) => {
+  const engine = await startTestEngine(t, 1);
+  let clock = Date.now();
+  const h = createPoolHarness(t, engine.lease, {
+    seatCount: 1,
+    foregroundMonitorIntervalMs: 50,
+    idleMonitorIntervalMs: 5_000,
+    activeWindowMs: 10_000,
+    authorityCacheTtlMs: 0,
+    now: () => clock,
+  });
+  assert.equal((await h.pool.invoke("register", h.caller, { seatId: seatIdFor(1), threadId: threadIdFor(1) })).ok, true);
+  clock -= 60_000;
+  const start = h.resolveCalls.length;
+  await new Promise((done) => setTimeout(done, 300));
+  assert.ok(h.resolveCalls.length - start >= 3, `expected fast re-reads after the clock stepped back, got ${h.resolveCalls.length - start}`);
+});
+
+test("A revocation pushed to an idle seat still clears it at once", { timeout: 10_000 }, async (t) => {
+  const engine = await startTestEngine(t, 1);
+  const h = createPoolHarness(t, engine.lease, {
+    seatCount: 1,
+    foregroundMonitorIntervalMs: 50,
+    idleMonitorIntervalMs: 5_000,
+    activeWindowMs: 100,
+    authorityCacheTtlMs: 0,
+  });
+  const registered = await h.pool.invoke("register", h.caller, { seatId: seatIdFor(1), threadId: threadIdFor(1) });
+  assert.equal(registered.ok, true);
+  const reference = (registered as { ok: true; data: { reference: string } }).data.reference;
+  await new Promise((done) => setTimeout(done, 300));
+  h.revokeSeat(1);
+  assert.ok(h.events.some((event) => event.kind === "reset" && event.id === reference), "the idle seat is reset on a pushed revocation");
+  const refused = await h.pool.invoke("http", h.caller, {
+    id: "after-revoke", reference, method: "GET", segments: ["api", "auth", "session"], query: [],
+  });
+  assert.equal(refused.ok, false);
 });
 
 test("Web stock-ipc multi-registration multiplexes HTTP, WebSockets, and targeted reset events across pooled local seats", { timeout: 15_000 }, async (t) => {
@@ -3127,4 +3268,73 @@ test("DesktopHost retains per-scope publishedSeq high-water across TTL expiry so
   assert.equal(confirmReplacementResult?.role, "viewer");
   assert.equal(confirmReplacementResult?.canWrite, false);
   assert.equal(confirmReplacementResult?.localOwner, false);
+});
+
+test("PV1 C9 the pool refuses another window, frame and seat before consulting the engine", async (t) => {
+  const engine = await startTestEngine(t, 2);
+  const h = createPoolHarness(t, engine.lease, { seatCount: 2, preview: true });
+  const first = await h.pool.register(h.caller, { seatId: seatIdFor(1), threadId: threadIdFor(1) });
+  const second = await h.pool.register(h.caller, { seatId: seatIdFor(2), threadId: threadIdFor(2) });
+  assert.ok(first.previewKey && second.previewKey && first.previewKey !== second.previewKey);
+  const cmd = { action: "open", kind: "preview", stream: randomUUID(), reference: first.reference, key: first.previewKey,
+    url: DESKTOP_APP_ORIGIN + "/api/device-hub/scoped/" + first.previewKey +
+      "/ws?threadId=" + encodeURIComponent(threadIdFor(1)) + "&tabId=tab&maxWidth=100&maxHeight=100" };
+  const checked = h.resolveCalls.length;
+  for (const caller of [{ ...h.caller, sender: { ...h.windowObj } }, { ...h.caller, senderFrame: { ...h.frame } }]) {
+    assert.equal((await h.pool.invoke("stockStream", caller, cmd)).ok, false);
+  }
+  assert.equal((await h.pool.invoke("stockStream", h.caller, { ...cmd, reference: second.reference })).ok, false);
+  assert.equal(h.resolveCalls.length, checked);
+});
+
+test("PV1 socket seam passes all other URLs unchanged and preserves native and preview instanceof", async (t) => {
+  const key = randomUUID();
+  previewRegistrations.set(key, randomUUID());
+  t.after(() => { previewRegistrations.delete(key); });
+  const calls: unknown[][] = [];
+  class Native {
+    static OPEN = 1;
+    constructor(...args: unknown[]) { calls.push(args); }
+  }
+  const target = { WebSocket: Native } as unknown as Window & typeof globalThis;
+  let command: Record<string, string> = {};
+  let deliver: (event: any) => void = () => {};
+  const port: Parameters<typeof installStockStream>[1] = {
+    stockStream: async (request) => { command = request as Record<string, string>; return { ok: true }; },
+    onStockStream: (listener) => { deliver = listener; return () => {}; },
+  };
+  installStockStream(target, port);
+  const Wrapped = target.WebSocket;
+  installStockStream(target, port);
+  assert.equal(Wrapped, target.WebSocket);
+  assert.equal(Object.getOwnPropertyDescriptor(target, "WebSocket")?.writable, false);
+  const url = "app://commonswarm/api/device-hub/scoped/" + key + "/ws?threadId=foo&tabId=bar&maxWidth=1&maxHeight=1";
+  for (const input of [url.replace("app:", "wss:"), url.replace("commonswarm", "commonswarm.example"),
+    url.replace(key, randomUUID()), url.replace("/ws?", "/wss?"), url.replace("/ws?", "/x/../ws?"),
+    url.replace("device-hub", "voice"), new URL("wss://example.org/")]) {
+    const instance = new Wrapped(input, ["original"]);
+    assert.ok(instance instanceof Native && instance instanceof Wrapped);
+    assert.deepEqual(calls.at(-1), [input, ["original"]]);
+  }
+  const socket = new Wrapped(url);
+  assert.ok(socket instanceof Wrapped);
+  assert.equal(command.url, url);
+  socket.binaryType = "arraybuffer";
+  const address = { id: command.reference, stream: command.stream };
+  deliver({ ...address, type: "open" });
+  assert.equal(socket.readyState, Wrapped.OPEN);
+  let received: unknown;
+  socket.onmessage = (event) => { received = event.data; };
+  deliver({ ...address, type: "message", binary: new Uint8Array([255, 216]) });
+  assert.ok(received instanceof ArrayBuffer);
+  assert.deepEqual([...new Uint8Array(received)], [255, 216]);
+});
+
+
+test("PV1 stock entry installs the preview socket before loading the app graph", () => {
+  const source = readFileSync(new URL("../apps/web/src/upstream-shims/stock-entry.tsx", import.meta.url), "utf8");
+  const shim = source.search(/^import\s+["']\.\/lib\/stock-stream["']/m);
+  assert.ok(shim >= 0);
+  assert.equal(shim, source.search(/^import\b/m));
+  assert.ok(source.indexOf('import("./stock-app-runtime.tsx")') > shim);
 });

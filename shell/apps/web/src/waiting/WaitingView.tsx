@@ -214,6 +214,7 @@ function decodePartyValue(value: string): { readonly kind: "user" | "agent"; rea
 
 export function AskCard({
   ask,
+  ownedAgentContext,
   choiceState,
   agentStatus,
   onOpenAgentStatus,
@@ -227,6 +228,7 @@ export function AskCard({
   onAnswerPlainAsk,
 }: {
   readonly ask: DecisionAsk;
+  readonly ownedAgentContext?: { names: string[]; inThread: boolean } | null;
   readonly choiceState: AskChoiceState | null;
   readonly agentStatus: AgentStatusIndicator | null;
   readonly onOpenAgentStatus?: (() => void) | null;
@@ -346,7 +348,15 @@ export function AskCard({
         ) : null}
       </header>
 
-      {split.prose ? (
+      {ownedAgentContext ? (
+        <div data-channel-ask-review="">
+          {ownedAgentContext.inThread && <span data-slot="waiting-meta">Thread reply</span>}
+          {ownedAgentContext.names.length > 0 && (
+            <div className="text-sm font-medium">For {ownedAgentContext.names.join(", ")}</div>
+          )}
+          <div className="whitespace-pre-wrap break-words" dir="auto" data-ask-content="">{ask.body}</div>
+        </div>
+      ) : split.prose ? (
         <Markdown
           text={split.prose}
           context={markdownContext}
@@ -355,7 +365,7 @@ export function AskCard({
         />
       ) : null}
 
-      {split.question ? <h4 data-slot="waiting-title">{split.question}</h4> : null}
+      {!ownedAgentContext && split.question ? <h4 data-slot="waiting-title">{split.question}</h4> : null}
 
       {choiceState ? (
         <div data-slot="choice-list">

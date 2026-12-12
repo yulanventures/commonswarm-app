@@ -578,6 +578,7 @@ export function createHouseholdTodoStore({
       (SELECT to_timestamp(max((revision->>'occurred_at_server')::double precision)/1000) FROM swarm.household_object_streams s CROSS JOIN LATERAL jsonb_each(s.projection->'objects') o CROSS JOIN LATERAL jsonb_array_elements(o.value->'history') revision WHERE s.workspace_id=${workspaceId}::uuid AND revision->'author'->>'principal_id'=${principalId})
       ) AS last_activity_at,
       (SELECT min(d.enqueued_at) FROM swarm.signal_deliveries d JOIN swarm.signals s ON s.workspace_id=d.workspace_id AND s.id=d.signal_id WHERE d.workspace_id=${workspaceId}::uuid AND d.recipient_agent_principal_id=${principalId}::uuid AND d.acked_at IS NULL AND s.until>${new Date(now)}
+        AND (${callerKind} = 'user' OR (NOT d.owner_held AND swarm.agent_input_allowed(s.workspace_id, ${callerId}::uuid, s.id)))
         AND (s.channel_id IS NULL OR swarm.actor_can_access_channel(s.workspace_id, s.channel_id, ${callerKind}, ${callerId}::uuid))) AS messages_waiting_since`;
     const [claim] = await tx`SELECT id,created_at,until FROM swarm.signals WHERE workspace_id=${workspaceId}::uuid AND from_principal=${principalId}::uuid AND from_kind='agent' AND kind='working-on' AND until>${new Date(now)}
       AND (channel_id IS NULL OR swarm.actor_can_access_channel(${workspaceId}::uuid, channel_id, ${callerKind}, ${callerId}::uuid))

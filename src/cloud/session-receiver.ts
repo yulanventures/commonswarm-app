@@ -4,6 +4,7 @@
  * into the registered host conversation, and ACKs only after injection with
  * current proof.
  */
+import { AgentQuarantine } from "./agent-quarantine.js";
 import type { CloudTarget } from "./config.js";
 import {
   DeliveryCommandClient,
@@ -123,6 +124,7 @@ function defaultClaimClient(
         commandId: newCommandId(),
         listenerInstanceId: options.context.session_id,
         expectedPrincipalId: options.context.principal_id,
+        quarantineInvalidRelation: true,
       });
       return result.deliveries;
     },
@@ -176,8 +178,9 @@ export async function runInteractiveReceiveOnce(
   let surfaced = 0;
   let acked = 0;
   let buffered = 0;
+  const quarantine = new AgentQuarantine(options.target.profileId, options.context.workspace_id, options.context.principal_id);
   for (const row of deliveries) {
-    if (seen.has(row.signal.id)) continue;
+    if (seen.has(row.signal.id) || !await quarantine.admitClaim(row)) continue;
     const ask: SurfacedAsk = {
       signalId: row.signal.id,
       kind: row.signal.kind,

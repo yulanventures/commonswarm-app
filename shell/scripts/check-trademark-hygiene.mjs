@@ -153,12 +153,13 @@ const SERVICE_ROLE_PATTERNS = [
 ];
 
 /**
- * Only these two `site/` modules are exported by `scripts/export-oss-stage.mjs` into the public
+ * Only these `site/` modules are exported by `scripts/export-oss-stage.mjs` into the public
  * `commonswarm-app` repository. Any other relative import into `site/` breaks the public OSS build
  * and is refused here.
  */
 const ALLOWED_OSS_SITE_IMPORTS = new Set([
   "site/src/lib/brain-links.ts",
+  "site/src/lib/member-invite.ts",
   "site/src/lib/todo-offer-terms.ts",
 ]);
 const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/;

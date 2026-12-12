@@ -102,6 +102,7 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "resolve_stock_binding",
     "watch_stock_binding",
     "dispatch_stock_command",
+    "list_stock_side_chats",
     "authorize_stock_settings",
     "dispatch_stock_schedule",
     "get_local_owner_engine_lease",
@@ -138,6 +139,7 @@ export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "resolve_stock_binding",
     "watch_stock_binding",
     "dispatch_stock_command",
+    "list_stock_side_chats",
     "authorize_stock_settings",
     "dispatch_stock_schedule",
     "get_local_owner_engine_lease",
@@ -719,6 +721,7 @@ export class BrokerIpcServer {
             break;
           case "create_wake_attestation_request":
             result = this.broker.createSignedWakeAttestationRequest({
+              ...(params.channel_wake === true ? { channel_wake: true } : {}),
               binding_id: String(params.binding_id ?? ""),
               binding_epoch: Number(params.binding_epoch),
               signal_id: String(params.signal_id ?? ""),
@@ -1010,6 +1013,13 @@ export class BrokerIpcServer {
             );
             socket.once("close", stop);
             result = { watching: true };
+            break;
+          }
+          case "list_stock_side_chats": {
+            if (!this.ownerAuthToken) {
+              throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
+            }
+            result = this.broker.listStockSideChats(params);
             break;
           }
           case "dispatch_stock_schedule":

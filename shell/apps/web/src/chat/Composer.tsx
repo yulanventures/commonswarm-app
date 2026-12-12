@@ -1,5 +1,5 @@
 import { ArrowUpIcon, AtSignIcon, BookOpenIcon, CheckIcon, FileIcon, FolderOpenIcon, ImageIcon, Loader2Icon, PaperclipIcon, XIcon } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import {
   ComposerPromptEditorTiptap,
   type ComposerPromptEditorHandle,
@@ -27,6 +27,12 @@ import {
 import { ScopeBadge } from "../components/ScopeBadge.tsx";
 import {
   AgentStatusMark,
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
   Avatar,
   Button,
   ComposerSurface,
@@ -41,7 +47,7 @@ import {
 } from "../kit/index.ts";
 import { copySanitizedDebugLog, recordRendererError } from "../lib/debug-log.ts";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox.tsx";
-import { applyMention, brainQueryAt, mentionMatches, mentionQueryAt, MENTION_MENU_LIMIT, type MentionCandidate } from "./mention-query.ts";
+import { applyMention, brainQueryAt, checkMentionPicks, draftMentionPicks, mentionMatches, mentionQueryAt, MENTION_MENU_LIMIT, type MentionCandidate } from "./mention-query.ts";
 import { formatSendFailureMessage } from "./send-error.ts";
 
 export { formatSendFailureMessage } from "./send-error.ts";
@@ -163,12 +169,25 @@ export function Composer({
   const sendingRef = useRef(false);
   const pendingCommandIdRef = useRef<string | null>(null);
   const listId = useId();
-  const readInitialDraft = () => (draftStore ? draftStore.getDraft(draftScope) : (fallbackDrafts.get(draftKey) ?? ""));
+  const [initial] = useState(() => draftStore?.readDraft(draftScope));
   const readInitialStaged = () => (draftStore ? draftStore.getStaged(draftScope) : (fallbackStagedDrafts.get(draftKey) ?? []));
-  const [draft, setDraft] = useState(readInitialDraft);
+  const [draft, setDraft] = useState(() => draftStore ? initial?.text ?? "" : fallbackDrafts.get(draftKey) ?? "");
+  const picks = useRef<readonly MentionCandidate[]>(initial?.mentions ?? []);
+  const [pendingAdd, setPendingAdd] = useState<{
+    readonly id: string;
+    readonly question: string;
+    readonly start: number;
+    readonly end: number;
+  } | null>(null);
+  const [adding, setAdding] = useState(false);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [staged, setStaged] = useState<readonly StagedChatAttachment[]>(readInitialStaged);
   const [selectedFileIds, setSelectedFileIds] = useState<readonly string[]>([]);
-  const [caret, setCaret] = useState(() => readInitialDraft().length);
+  const [caret, setCaret] = useState(() => draft.length);
   /** The at sign whose list was closed with Escape; it stays closed until another is typed. */
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -197,7 +216,7 @@ export function Composer({
   });
 
   const blank = isBlankWhitespace(draft);
-  const canSend = (!blank || staged.length > 0 || selectedExistingFiles.length > 0) && !sending;
+  const canSend = (!blank || staged.length > 0 || selectedExistingFiles.length > 0) && !sending && !pendingAdd;
 
   const mention = people ? mentionQueryAt(draft, caret) : null;
   const brain = brainTopics.length ? brainQueryAt(draft, caret) : null;
@@ -208,7 +227,7 @@ export function Composer({
     ? brainTopics.filter((topic) => topic.toLowerCase().startsWith(query.query.toLowerCase())).slice(0, MENTION_MENU_LIMIT)
         .map((name) => ({ id: name, name, kind: "brain" as const }))
     : mentionMatches(people ?? [], query.query);
-  const menuOpen = focused && matches.length > 0;
+  const menuOpen = focused && !pendingAdd && matches.length > 0;
   const active = Math.min(activeIndex, Math.max(0, matches.length - 1));
 
   const stagedImages = useMemo(() => staged.filter((item) => item.isImage), [staged]);
@@ -252,8 +271,9 @@ export function Composer({
 
   const write = (value: string) => {
     pendingCommandIdRef.current = null;
+    picks.current = draftMentionPicks(value, picks.current, people ?? []);
     setDraft(value);
-    if (draftStore) draftStore.setDraft(draftScope, value);
+    if (draftStore) draftStore.setDraft(draftScope, value, picks.current);
     else if (value) fallbackDrafts.set(draftKey, value);
     else fallbackDrafts.delete(draftKey);
   };
@@ -312,6 +332,35 @@ export function Composer({
     requestAnimationFrame(() => editorRef.current?.focusAt(position));
   };
 
+  const insertMention = (candidate: MentionCandidate, start: number, end: number) => {
+    const next = applyMention(draft, end, start, candidate.name);
+    if (!picks.current.some((row) => row.name === candidate.name)) picks.current = [...picks.current, candidate];
+    place(next.text, next.caret);
+  };
+
+  const confirmAdd = async () => {
+    if (!pendingAdd || adding) return;
+    const admission = people?.find((person) => person.kind === "agent" && person.id === pendingAdd.id)?.admission;
+    if (!admission || admission === "unavailable" || admission.question !== pendingAdd.question) {
+      setPendingAdd(null);
+      setFailed("Channel access changed. Pick the agent again.");
+      return;
+    }
+    setAdding(true);
+    try {
+      const member = await admission.confirm(() => mounted.current);
+      // A keyed composer unmounts on a channel, thread, workspace or account switch.
+      if (mounted.current) insertMention(member, pendingAdd.start, pendingAdd.end);
+    } catch (error) {
+      if (mounted.current) setFailed(formatSendFailureMessage(error));
+    } finally {
+      if (mounted.current) {
+        setAdding(false);
+        setPendingAdd(null);
+      }
+    }
+  };
+
   const pick = (candidate: (typeof matches)[number]) => {
     if (!query) return;
     if (candidate.kind === "brain") {
@@ -319,9 +368,11 @@ export function Composer({
       const insert = `[[${candidate.name}]] `;
       const rest = query.kind === "brain" && query.wiki && suffix.startsWith("]]") ? suffix.slice(2) : suffix;
       place(draft.slice(0, query.start) + insert + rest, query.start + insert.length);
+    } else if (candidate.admission) {
+      if (candidate.admission === "unavailable") return;
+      setPendingAdd({ id: candidate.id, question: candidate.admission.question, start: query.start, end: caret });
     } else {
-      const next = applyMention(draft, caret, query.start, candidate.name);
-      place(next.text, next.caret);
+      insertMention(candidate, query.start, caret);
     }
     setActiveIndex(0);
     if (failed) setFailed(null);
@@ -370,6 +421,7 @@ export function Composer({
     const commandId = pendingCommandIdRef.current ?? globalThis.crypto.randomUUID();
     pendingCommandIdRef.current = commandId;
     try {
+      checkMentionPicks(draft, picks.current, people ?? []);
       await onSend(draft.trim(), {
         commandId,
         onProgress: (text) => setProgress(text),
@@ -513,13 +565,15 @@ export function Composer({
         {menuOpen ? (
           <ul id={listId} role="listbox" aria-label={query?.kind === "brain" ? "Brain topics" : "People and agents"} data-slot="mention-menu">
             {matches.map((person, index) => {
-              const agentStatus = person.kind === "agent" ? (agentStatusFor?.(person.id) ?? null) : null;
+              const admission = person.kind === "agent" ? person.admission : undefined;
+              const agentStatus = person.kind === "agent" && person.owned && !admission ? (agentStatusFor?.(person.id) ?? null) : null;
               return (
                 <li
                   key={`${person.kind}-${person.id}`}
                   id={`${listId}-${index}`}
                   role="option"
                   aria-selected={index === active}
+                  aria-disabled={admission === "unavailable" || undefined}
                   data-active={index === active || undefined}
                   // Keep focus in the text area: pick on pointer down, before blur.
                   onPointerDown={(event) => {
@@ -538,8 +592,17 @@ export function Composer({
                       cutout="raised"
                     />
                   )}
-                  <span className="min-w-0 flex-1 truncate">{person.name}</span>
-                  {person.kind === "agent" ? (
+                  <span className="min-w-0 flex-1 wrap-anywhere">
+                    {person.name}
+                    {person.kind === "agent" && person.hostLabel ? (
+                      <span className="block text-xs text-ink-muted">{person.hostLabel}</span>
+                    ) : null}
+                  </span>
+                  {admission ? (
+                    <span className={cn("shrink-0 text-xs", admission === "unavailable" ? "text-ink-muted" : "text-accent-ink")}>
+                      {admission === "unavailable" ? "Unavailable" : "Add and mention"}
+                    </span>
+                  ) : person.kind === "agent" ? (
                     agentStatus?.inlineLabel ? (
                       <span data-slot="mention-status" data-tone={agentStatus.tone}>
                         <AgentStatusMark status={agentStatus} />
@@ -784,6 +847,29 @@ export function Composer({
           </ComposerSurface.Main>
         </ComposerSurface.Host>
       </form>
+
+      {pendingAdd ? (
+        <AlertDialog open onOpenChange={(open) => {
+          if (!open && !adding) {
+            setPendingAdd(null);
+            editorRef.current?.focusAt(pendingAdd.end);
+          }
+        }}>
+          <AlertDialogPopup>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{pendingAdd.question}</AlertDialogTitle>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogClose render={<Button type="button" tone="secondary" size="sm" disabled={adding} />}>
+                Cancel
+              </AlertDialogClose>
+              <Button type="button" tone="primary" size="sm" disabled={adding} onClick={() => void confirmAdd()}>
+                Add and mention
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogPopup>
+        </AlertDialog>
+      ) : null}
 
       {lightbox ? (
         <ImageLightbox

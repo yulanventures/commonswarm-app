@@ -303,6 +303,12 @@ test("Gate 19 hygiene: CommonSwarm MCP UI modules have zero inline styles, zero 
   assert.equal(appSrc.includes("mcpStartSignIn"), true);
   assert.equal(appSrc.includes("mcpRevokeSignIn"), true);
   assert.equal(appSrc.includes("mcpSetToolGrant"), true);
+  // No fast background poll: a steady 30 s read while visible, plus a read on focus and on becoming visible.
+  assert.equal(appSrc.includes("export const CONNECTORS_POLL_MS = 30_000;"), true);
+  assert.equal(appSrc.includes("window.setInterval(refreshIfVisible, CONNECTORS_POLL_MS)"), true);
+  assert.equal(appSrc.includes('window.addEventListener("focus", refreshIfVisible)'), true);
+  assert.equal(appSrc.includes('document.addEventListener("visibilitychange", refreshIfVisible)'), true);
+  assert.equal(/setInterval\([^)]*\b2_000\b/.test(appSrc), false);
 });
 
 test("an MCP failure names its server: built-in engine servers have no Connectors row, a workspace connector resolves to its own", () => {
@@ -2237,4 +2243,37 @@ test("DesktopHost.issueScopedProviderMcpSession endpoint completes real MCP SDK 
   const ws2EventCall = await sdkWs2.callTool({ name: sentryEventName, arguments: { env: "prod" } });
   assert.equal(ws2EventCall.isError, false);
   assert.match((ws2EventCall.content as Array<{ type: string; text: string }>)[0]?.text ?? "", /mcp\.sentry\.dev/);
+});
+
+test("Tools renders Connectors above the environment's MCP servers, and the servers only where the gateway settings reach", () => {
+  const shellRoot = join(import.meta.dirname, "..");
+  const panel = readFileSync(join(shellRoot, "apps/web/src/upstream-shims/components/settings/ToolsSettingsPanel.tsx"), "utf8");
+  const body = panel.slice(panel.indexOf("export function ToolsSettingsPanel"));
+  assert.match(body, /if \(!useDesktopCompanyLayout\(\)\) return <StockToolsSettingsPanel \/>;/);
+  assert.ok(body.indexOf("<CompanyTools />") > 0 && body.indexOf("<CompanyTools />") < body.indexOf("<StockTools />"),
+    "Connectors come first");
+  // Only the local owner's host binding projects `mcpGatewayEnabled`, so everyone else sees Connectors alone.
+  assert.match(panel, /function StockTools\(\) \{\s+return useHasMcpGatewayEnvironment\(\) \? <StockToolsSettingsPanel \/> : null;/);
+  const nav = readFileSync(join(shellRoot, "apps/web/src/upstream-shims/components/settings/SettingsSidebarNav.tsx"), "utf8");
+  assert.match(nav, /\{ to: "\/settings\/tools", title: "Tools" \}/);
+  assert.doesNotMatch(nav, /\/settings\/integrations/);
+});
+
+test("stock MCP Apps render in the first-party opaque frame from bytes the shell reads, and sign-in cards follow the owner's permission", () => {
+  const shellRoot = join(import.meta.dirname, "..");
+  const frame = readFileSync(join(shellRoot, "apps/web/src/upstream-shims/components/chat/McpAppFrame.tsx"), "utf8");
+  assert.match(frame, /from "\.\.\/\.\.\/\.\.\/mcp\/McpAppFrame"/);
+  assert.match(frame, /renderIntent: "mcp-app"/);
+  assert.match(frame, /mcpAppDocumentId: documentId/);
+  assert.match(frame, /fetch\(url, \{ signal: stop\.signal, credentials: "omit", cache: "no-store" \}\)/);
+  assert.match(frame, /requestConfirmDialog\(/);
+  for (const forbidden of ["allow-forms", "allow-same-origin", "allow=", "srcdoc", "<iframe", "dangerouslySetInnerHTML"]) {
+    assert.equal(frame.includes(forbidden), false, `the stock MCP App adapter must not use ${forbidden}`);
+  }
+  assert.equal(MCP_APP_OPAQUE_SANDBOX, "allow-scripts");
+
+  const card = readFileSync(join(shellRoot, "apps/web/src/upstream-shims/components/chat/McpSignInCard.tsx"), "utf8");
+  assert.match(card, /threadEnvironment\.mcpSignInStart\.permissionAtom\(props\.environmentId\)/);
+  assert.match(card, /if \(!company \|\| allowed\) return <StockMcpSignInCard \{\.\.\.props\} \/>;/);
+  assert.match(card, /<Link to="\/settings\/tools" search=\{\{ machine: props\.environmentId \}\} hash=\{props\.server\}>Open Connectors<\/Link>/);
 });

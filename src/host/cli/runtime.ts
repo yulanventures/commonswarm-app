@@ -21,7 +21,9 @@
  *   explicit service identities (`uid`/`gid`) and scrubbed environments.
  */
 import {
+  brokerAdapterScopes,
   brokerEngineScopes,
+  effectiveWorkspaceRoots,
   CODEX_CHANNEL_WAKE_ENGINE,
   CODEX_CHANNEL_WAKE_OVERLAY,
   type HostPolicy,
@@ -1644,6 +1646,16 @@ export class HostBrokerSupervisor {
     return null;
   }
 
+  private get embeddedWorkspace(): string | undefined {
+    const workspace = this.options.embeddedWorkspace ?? this.managedEngineWorkspace;
+    return workspace && workspace === join(realpathSync(this.paths.stateDir), "Workspace") ? workspace : undefined;
+  }
+
+  private engineScopes(): EngineScope[] {
+    // Disk-only changes (e.g. ACP onboarding) take effect with the broker snapshot.
+    return brokerEngineScopes(this.broker?.getPolicy() ?? readRequiredHostPolicyFile(this.paths), this.embeddedWorkspace);
+  }
+
   private async refreshManagedBundledEngineLease(): Promise<(StockEngineLease & { readonly engineEnvironmentId: string }) | null> {
     const existing = this.getManagedStockEngineLease();
     if (existing) return existing;
@@ -1655,7 +1667,7 @@ export class HostBrokerSupervisor {
     if (!boot || !child || child.exitCode !== null || child.signalCode !== null) {
       return null;
     }
-    const scopes = brokerEngineScopes(readRequiredHostPolicyFile(this.paths));
+    const scopes = this.engineScopes();
     const run = (async () => {
       const lease = await this.exchangeManagedBundledEngineLease(
         boot.port,
@@ -1672,6 +1684,7 @@ export class HostBrokerSupervisor {
         authenticatedLease: lease,
       });
       this.managedEngineTransport = nextTransport;
+      this.engineAdapter?.setWorktreeAccess(scopes.includes("source-control:write"));
       if (prevTransport) {
         void prevTransport.close().catch(() => undefined);
       }
@@ -1775,7 +1788,7 @@ export class HostBrokerSupervisor {
         );
       }
     }
-    const scopes = brokerEngineScopes(readRequiredHostPolicyFile(this.paths));
+    let scopes = this.engineScopes();
 
     try {
       if (this.hardened && this.options.verifyLoopbackIsolation) {
@@ -1856,7 +1869,7 @@ export class HostBrokerSupervisor {
         const policy = readRequiredHostPolicyFile(this.paths);
         const providerUpdatePolicy = resolveEffectiveProviderUpdateChecks(policy, this.resolveHostProfile());
         const defaultWorktreesDirectory = join(
-          policy.allowed_workspace_roots[0] ?? canonicalWorkspaceDir,
+          effectiveWorkspaceRoots(policy, canonicalWorkspaceDir)[0] ?? canonicalWorkspaceDir,
           ".commonswarm-worktrees",
         );
         const pinnedEngineHome = this.prepareAndPinEngineHomeIdentity({
@@ -1894,6 +1907,7 @@ export class HostBrokerSupervisor {
             this.persistStatus();
           }
         });
+        scopes = this.engineScopes();
         const lease = await this.exchangeManagedBundledEngineLease(port, readinessSecret, bootstrapSecret, scopes);
         if (!lease) {
           throw new HostBrokerError("engine_startup_failed", "Managed bundled engine lease exchange failed.", 503);
@@ -1942,7 +1956,7 @@ export class HostBrokerSupervisor {
         }
         if (bootstrap) {
           this.standaloneSession = new StandaloneEngineSession({
-            port: this.enginePort, scopes, now: this.nowMs,
+            port: this.enginePort, scopes: () => this.engineScopes(), now: this.nowMs,
             readBootstrap: () => {
               const secrets = parseEngineBootstrapSecrets(readPrivateEngineTokenFile(this.options.engineTokenFile!));
               if (!secrets) throw new Error("Engine bootstrap file is unavailable.");
@@ -1952,7 +1966,10 @@ export class HostBrokerSupervisor {
               }
               return secrets;
             },
-            onChange: lease => {
+            onChange: (lease, granted) => {
+              if (lease) scopes = granted;
+              else scopes = ["orchestration:read", "orchestration:operate"];
+              this.engineAdapter?.setWorktreeAccess(granted.includes("source-control:write"));
               this.engineReady = Boolean(lease);
               this.engineLastError = lease ? null : "Authenticated engine lease is unavailable.";
               this.broker?.refreshStockBindingAuthority();
@@ -1970,7 +1987,7 @@ export class HostBrokerSupervisor {
 
       this.engineAdapter = new EngineAdapter({
         transport: this.engineTransport,
-        grantedScopes: scopes,
+        grantedScopes: brokerAdapterScopes(scopes),
       });
 
       if (this.options.engineDir) {
@@ -2172,7 +2189,7 @@ export class HostBrokerSupervisor {
       this.standaloneSession?.getLease;
     const broker = new HostBroker({
       verifiedCodexChannelWake: this.options.verifiedCodexChannelWake === true || this.managedVerifiedCodexChannelWake,
-      embeddedWorkspace: this.options.embeddedWorkspace ?? this.managedEngineWorkspace ?? undefined,
+      embeddedWorkspace: this.embeddedWorkspace,
       stateDir: this.paths.stateDir,
       ownerUserId: this.ownerUserId,
       engineAdapter: this.engineAdapter,
@@ -2249,6 +2266,7 @@ export class HostBrokerSupervisor {
     }
 
     await this.startBrokerAndIpc();
+    await this.standaloneSession?.start();
     this.brokerRestartCount += 1;
     this.persistStatus();
 
@@ -2430,6 +2448,7 @@ export class HostBrokerSupervisor {
     this.standaloneSession = null;
     this.ownsEngineTransport = false;
     this.engineAdapter = null;
+    this.managedEngineWorkspace = null;
     if (this.engineChild) {
       const child = this.engineChild;
       this.engineChild = null;

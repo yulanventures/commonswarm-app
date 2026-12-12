@@ -22,7 +22,9 @@ import {
 import { DESKTOP_APP_ORIGIN } from "./constants.ts";
 import { normalizeLinuxPasswordStorePreference, resolveLinuxPasswordStoreSwitch } from "../upstream/src/linuxSecretStorage.ts";
 import { createDesktopMain, type ElectronAppRuntimeLike } from "./main.ts";
-import { STOCK_RESOURCE_PREFIX, STOCK_UPLOAD_PREFIX } from "../../../packages/contracts/src/stock-scope.ts";
+import {
+  STOCK_DEVICE_HUB_PREFIX, STOCK_RESOURCE_PREFIX, STOCK_UPLOAD_PREFIX,
+} from "../../../packages/contracts/src/stock-scope.ts";
 import type { StockBridgePool } from "./stock-bridge-pool.ts";
 import type { PreviewGuestViewLike, PreviewGuestWebPreferences } from "./upstream-shims/preview/Manager.ts";
 import { DesktopPrefsStore } from "./credential-vault.ts";
@@ -288,6 +290,93 @@ async function readBundledPublicConfig(
   return null;
 }
 
+const DESKTOP_SCOPED_RESOURCE_PREFIX = DESKTOP_APP_ORIGIN + STOCK_RESOURCE_PREFIX;
+const DESKTOP_SCOPED_UPLOAD_PREFIX = DESKTOP_APP_ORIGIN + STOCK_UPLOAD_PREFIX;
+// The local owner's device hub proxy: same-origin, so the page CSP needs no new source.
+const DESKTOP_PREVIEW_PREFIX = DESKTOP_APP_ORIGIN + "/api/preview-stream/scoped/";
+const DESKTOP_DEVICE_HUB_PREFIX = DESKTOP_APP_ORIGIN + STOCK_DEVICE_HUB_PREFIX;
+
+export interface DesktopBeforeRequestDetails {
+  readonly url: string;
+  readonly method: string;
+  readonly webContents?: unknown;
+  readonly frame?: unknown;
+  readonly resourceType?: string;
+}
+
+export interface DesktopScopedResourceAuthorizer {
+  allowsResourceRequest(
+    url: string,
+    sender: unknown,
+    frame: unknown,
+    options?: { readonly allowSubFrame?: boolean },
+  ): boolean;
+}
+
+/**
+ * Pure request gate used by `session.defaultSession.webRequest.onBeforeRequest`.
+ * Permits `subFrame` ONLY for scoped asset URLs (`app://commonswarm/api/assets/scoped/...`,
+ * verified against `stockBridge`) and browser-internal `about:`/`blob:` frames, never uploads
+ * or arbitrary origins.
+ */
+export function evaluateDesktopBeforeRequest(
+  details: DesktopBeforeRequestDetails,
+  context: {
+    readonly activeMainWebContents?: unknown;
+    readonly stockBridge?: DesktopScopedResourceAuthorizer;
+  },
+): "allow" | "allow-scoped" | "cancel" {
+  let parsed: URL;
+  try {
+    parsed = new URL(details.url);
+  } catch {
+    return "cancel";
+  }
+  if (isDeniedDesktopDestination(parsed)) {
+    return "cancel";
+  }
+  const isScopedAsset = details.url.startsWith(DESKTOP_SCOPED_RESOURCE_PREFIX);
+  const isScopedUpload = details.url.startsWith(DESKTOP_SCOPED_UPLOAD_PREFIX);
+  const isDeviceHub = details.url.startsWith(DESKTOP_DEVICE_HUB_PREFIX);
+  const isPreview = details.url.startsWith(DESKTOP_PREVIEW_PREFIX);
+  if (isScopedAsset || isScopedUpload || isDeviceHub || isPreview) {
+    const allowedMethod = isScopedUpload
+      ? details.method === "POST"
+      : isDeviceHub || isPreview
+        ? details.method === "GET" || details.method === "POST"
+        : details.method === "GET" || details.method === "HEAD";
+    const isScopedSubFrame = isScopedAsset && details.resourceType === "subFrame";
+    const allowedResourceType =
+      details.resourceType !== "mainFrame" &&
+      (details.resourceType !== "subFrame" || isScopedSubFrame);
+    const allowed =
+      allowedMethod &&
+      allowedResourceType &&
+      context.stockBridge?.allowsResourceRequest(
+        details.url,
+        details.webContents,
+        details.frame,
+        isScopedSubFrame ? { allowSubFrame: true } : undefined,
+      ) === true;
+    return allowed ? "allow-scoped" : "cancel";
+  }
+  if (details.webContents === context.activeMainWebContents) {
+    if (details.resourceType === "subFrame" && parsed.protocol !== "about:" && parsed.protocol !== "blob:") {
+      return "cancel";
+    }
+    if (
+      /^(?:https?|wss?):$/.test(parsed.protocol) &&
+      (/^(?:localhost\.?|127\.|\[)/i.test(parsed.hostname) ||
+        parsed.hostname === "0.0.0.0" ||
+        parsed.hostname === "stock.invalid" ||
+        parsed.hostname.endsWith(".stock.invalid"))
+    ) {
+      return "cancel";
+    }
+  }
+  return "allow";
+}
+
 export async function launchElectronDesktop(options: {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly webDistDir?: string;
@@ -387,22 +476,21 @@ export async function launchElectronDesktop(options: {
   let downloads: ShellDownloads | undefined;
   let stockBridge: StockBridgePool | undefined;
   const resourceAdmissions = new Map<string, { count: number; expires: number }>();
-  const resourcePrefix = DESKTOP_APP_ORIGIN + STOCK_RESOURCE_PREFIX;
-  const uploadPrefix = DESKTOP_APP_ORIGIN + STOCK_UPLOAD_PREFIX;
-  const isScopedResource = (url: string) => url.startsWith(resourcePrefix) || url.startsWith(uploadPrefix);
+  const resourcePrefix = DESKTOP_SCOPED_RESOURCE_PREFIX;
+  const uploadPrefix = DESKTOP_SCOPED_UPLOAD_PREFIX;
+  const isScopedResource = (url: string) =>
+    url.startsWith(resourcePrefix) || url.startsWith(uploadPrefix) || url.startsWith(DESKTOP_DEVICE_HUB_PREFIX) || url.startsWith(DESKTOP_PREVIEW_PREFIX);
   const resourceFilter = electronMod.session.defaultSession.webRequest;
   resourceFilter?.onBeforeRequest?.({ urls: ["<all_urls>"] }, (details, callback) => {
-    if (isDeniedDesktopDestination(new URL(details.url))) {
+    const decision = evaluateDesktopBeforeRequest(details, {
+      activeMainWebContents: activeMainWindow?.webContents,
+      stockBridge,
+    });
+    if (decision === "cancel") {
       callback({ cancel: true });
       return;
     }
-    if (isScopedResource(details.url)) {
-      const allowedMethod = details.url.startsWith(uploadPrefix) ? details.method === "POST"
-        : details.method === "GET" || details.method === "HEAD";
-      const allowed = allowedMethod &&
-        details.resourceType !== "mainFrame" && details.resourceType !== "subFrame" &&
-        stockBridge?.allowsResourceRequest(details.url, details.webContents, details.frame) === true;
-      if (!allowed) { callback({ cancel: true }); return; }
+    if (decision === "allow-scoped") {
       const now = Date.now();
       for (const [id, admission] of resourceAdmissions) {
         if (admission.expires <= now) resourceAdmissions.delete(id);
@@ -411,14 +499,6 @@ export async function launchElectronDesktop(options: {
       const count = resourceAdmissions.get(key)?.count ?? 0;
       if (resourceAdmissions.size >= 128 || count >= 8) { callback({ cancel: true }); return; }
       resourceAdmissions.set(key, { count: count + 1, expires: now + 2_000 });
-    } else if (details.webContents === activeMainWindow?.webContents) {
-      const url = new URL(details.url);
-      if (/^(?:https?|wss?):$/.test(url.protocol) &&
-          (/^(?:localhost\.?|127\.|\[)/i.test(url.hostname) || url.hostname === "0.0.0.0" ||
-            (url.hostname === "stock.invalid" || url.hostname.endsWith(".stock.invalid")))) {
-        callback({ cancel: true });
-        return;
-      }
     }
     callback({ cancel: false });
   });

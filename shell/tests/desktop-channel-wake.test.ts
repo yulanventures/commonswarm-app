@@ -13,13 +13,14 @@ import { buildSync } from "esbuild";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { cloudTarget } from "../../src/cloud/config.js";
+import { checkChannelWakeSignal } from "../../src/cloud/agent-check.js";
 import { agentCredentialArtifact } from "../../src/cloud/agent-credential-input.js";
 import { newSessionBinding, writeSessionContext } from "../../src/cloud/session-context.js";
 import { CONNECT_PROFILE_FILES } from "../../src/cloud/connect-profile-files.js";
 import { writeSecureJsonFile } from "../../src/cloud/storage.js";
 import { provisionBridgeWakeSeat, wakeSeatDir } from "../../src/host/bridge/seat-provisioning.js";
 import { HostBroker } from "../../src/host/broker/broker.js";
-import { generateRelayTicketSigningKey, signRelayTicketJwt } from "../../src/host/broker/crypto.js";
+import { generateRelayTicketSigningKey, signRelayTicketJwt, signWakeAttestationJwt } from "../../src/host/broker/crypto.js";
 import { BrokerIpcServer } from "../../src/host/broker/ipc.js";
 import { computeLocalBindingThreadSha256, createDefaultHostPolicy, type LocalBindingRecord } from "../../src/host/broker/policy.js";
 import { EngineAdapter } from "../../src/host/engine-adapter/client.js";
@@ -27,8 +28,45 @@ import { CloudTransportError } from "../packages/cloud-transport/src/index.ts";
 import type { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
 import { DesktopChannelWake } from "../apps/desktop/src/channel-wake.ts";
 import { ChannelWakeMcp } from "../apps/desktop/src/channel-wake-mcp.ts";
+import { formatLocalHostConfirmationDialog } from "../apps/desktop/src/local-host-onboarding.ts";
 import type { ShellAccountManager } from "../packages/runtime/src/account-manager.ts";
 import type { ShellConnectionManager } from "../packages/runtime/src/connection-manager.ts";
+
+test("Desktop offers only the owner's own channel mentions", () => {
+  const dialog = formatLocalHostConfirmationDialog({
+    kind: "enable_channel_wake", provider: "codex", workspaceId: randomUUID(), principalId: randomUUID(),
+  });
+  assert.match(dialog.message, /only your own channel mentions/i);
+});
+
+test("a channel tool cannot read another post or a non-owner trigger from an older wake thread", async () => {
+  const workspaceId = randomUUID(), principalId = randomUUID(), ownerId = randomUUID();
+  const signalId = randomUUID(), channelId = randomUUID();
+  const trigger = {
+    id: signalId, workspace_id: workspaceId, channel_id: channelId, from: ownerId, from_kind: "user",
+    sender_owner_relation: "same_owner", kind: "note", body: "Trigger", to: null, about: null, audience: "workspace",
+    mentions: [{ kind: "agent", id: principalId, position: 0, source: "lead" }],
+    created_at: new Date().toISOString(), until: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const read = (row: typeof trigger) => checkChannelWakeSignal({
+    workspaceId, principalId, ownerId, signalId, channelId, credential: "test",
+    target: cloudTarget("https://api.commonswarm.com", "anonymous"),
+    fetcher: async (_url, init) => {
+      const request = JSON.parse(String(init?.body));
+      if (request.resource === "members") return Response.json({ members: [], agents: [], identity: {
+        credential_valid: true, workspace_id: workspaceId, principal_id: principalId, owner_user_id: ownerId,
+      } });
+      assert.equal(request.inbox, true);
+      assert.equal(request.signal_id, signalId);
+      assert.equal(request.limit, 1);
+      return Response.json({ signals: [row] });
+    },
+  });
+  assert.equal((await read(trigger)).body, "Trigger");
+  for (const change of [{ id: randomUUID() }, { from: randomUUID() }, { from_kind: "agent" }, { sender_owner_relation: "unknown" }]) {
+    await assert.rejects(read({ ...trigger, ...change }), /no longer has access/);
+  }
+});
 
 test("a failed channel wake timer refresh leaves the next tick runnable", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
@@ -59,7 +97,7 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
   const owner = randomUUID(), socket = join(root, "owner.sock"), bridgeSocket = join(root, "bridge.sock");
   const boot = randomBytes(32).toString("hex"), bridgeAuth = randomBytes(32).toString("hex");
   const sharedPrincipal = randomUUID();
-  const seats = ["first", "background", "private", "unsupported", "broken"].map(label => {
+  const seats = ["first", "background", "private", "unsupported", "broken", "held"].map(label => {
     const binding: LocalBindingRecord = {
       binding_id: randomUUID(), binding_epoch: 1, principal_id: label === "first" || label === "background" ? sharedPrincipal : randomUUID(), workspace_id: randomUUID(),
       engine_env_id: "local", engine_project_id: "project", engine_thread_id: "private-" + label,
@@ -83,13 +121,32 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
       let raw = "";
       for await (const chunk of req) raw += chunk;
       const request = JSON.parse(raw);
+      if (req.url?.endsWith("/relay-auth/host/wake-attestation")) {
+        const seat = seats.find(s => s.binding.binding_id === request.binding_id);
+        assert.ok(seat?.claimed && seat.admitted);
+        assert.notEqual(seat.label, "held");
+        assert.equal(request.signal_id, seat.signal);
+        assert.equal(request.workspace_id, seat.binding.workspace_id);
+        assert.equal(request.principal_id, seat.binding.principal_id);
+        assert.ok(request.signature);
+        const issued = Math.floor(Date.now() / 1000);
+        send(200, { attestation: signWakeAttestationJwt({
+          iss: "commonswarm-edge", aud: "commonswarm-host-wake", jti: randomUUID(), owner_user_id: owner,
+          device_id: request.device_id, device_generation: request.device_generation,
+          binding_id: request.binding_id, binding_epoch: request.binding_epoch,
+          workspace_id: seat.binding.workspace_id, principal_id: seat.binding.principal_id,
+          signal_id: seat.signal, channel_id: seat.channel, sender_principal_id: owner,
+          sender_kind: "user", signal_kind: "note", sender_owner_relation: "same_owner", iat: issued, exp: issued + 60,
+        }, signing) });
+        return;
+      }
       if (req.url?.includes("relay-auth")) { send(503, {}); return; }
       const seat = seats.find(s => "Bearer " + s.token === req.headers.authorization);
       assert.ok(seat);
       assert.equal(request.workspace_id, seat.binding.workspace_id);
       const signal = { id: seat.signal, workspace_id: seat.binding.workspace_id, channel_id: seat.channel,
         thread_root_id: seat.threadRoot, to_agent: seat.binding.principal_id, from: owner, from_kind: "user",
-        mentions: [{ kind: "agent", id: seat.binding.principal_id, position: 0, source: "explicit" }],
+        mentions: [{ kind: "agent", id: seat.binding.principal_id, position: 0, source: seat.label === "background" ? "lead" : "author" }],
         kind: "note", to: null, about: null, body: seat.label, audience: "workspace", sender_owner_relation: "same_owner",
         created_at: new Date().toISOString(), until: new Date(Date.now() + 60_000).toISOString() };
       const cmd = request.command;
@@ -101,9 +158,15 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
       }
       assert.ok(req.headers["x-cswarm-session-id"]);
       if (request.resource === "signals") {
+        assert.notEqual(seat.label, "held", "a leased cross-owner post must not even start a signal read");
         assert.equal(request.signal_id, seat.signal);
+        assert.equal(request.limit, 1);
         if (seat.removeOnRead) seat.admitted = false;
-        ok({ signals: seat.admitted ? [signal] : [], has_more: false });
+        // Even an overbroad inbox response must expose only the trigger to
+        // cswarm_check. The later post has the same owner, channel and thread.
+        const backlog = { ...signal, id: randomUUID(), body: "Unrelated later message",
+          created_at: new Date(Date.now() + 1000).toISOString() };
+        ok({ signals: seat.admitted ? (request.inbox ? [backlog, signal] : [signal]) : [], has_more: false });
         return;
       }
       switch (cmd.kind) {
@@ -117,14 +180,19 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
         case "claim_agent_inbox": {
           seat.claims++;
           assert.equal(cmd.channel_mentions_only, true);
+          if (seat.label === "held") {
+            signal.from = randomUUID();
+            signal.sender_owner_relation = "cross_owner";
+          }
           const deliveries = seat.claimed ? [] : [{ signal, lease_id: randomUUID(),
-            leased_until: new Date(Date.now() + 60_000).toISOString(), sender_owner_relation: "same_owner" }];
+            leased_until: new Date(Date.now() + 60_000).toISOString(), sender_owner_relation: signal.sender_owner_relation }];
           seat.claimed = true;
           ok({ deliveries, pending_delivery_count: deliveries.length, terminal_delivery_failure_count: 0,
             capabilities: { delivery_claim: 1, delivery_ack: 1, sender_owner_relation: 1 } });
           break;
         }
         case "ack_agent_delivery":
+          assert.notEqual(seat.label, "held", "held work must remain unacked");
           if (cmd.outcome === "queued") seat.queued = true;
           if (cmd.outcome === "observed") {
             assert.equal(cmd.surfaced, true);
@@ -185,6 +253,10 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
               assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ["cswarm_check", "cswarm_reply"]);
               const message = await client.callTool({ name: "cswarm_check", arguments: {} });
               assert.deepEqual(message.content, [{ type: "text", text: seat.label }]);
+              await client.callTool({ name: "cswarm_check", arguments: { signal_id: randomUUID() } }).then(
+                result => assert.equal(result.isError, true),
+                error => assert.match(String(error), /Unknown channel wake tool or arguments/),
+              );
               const reply = await client.callTool({ name: "cswarm_reply", arguments: { body: "Answer " + seat.label } });
               assert.ok(!reply.isError, JSON.stringify(reply.content));
             } finally { await client.close(); }
@@ -269,12 +341,12 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
     };
     await startChild();
     wake.refresh();
-    await until(() => lostAck && seats[1]!.replies === 1, "committed dispatch with lost acknowledgement");
+    await until(() => lostAck && seats[1]!.replies === 1 && seats[5]!.claimed, "lost acknowledgement and pre-deploy lease");
     await stopChild();
     await startChild();
     await until(() => seats.slice(0, 2).every(s => s.observed && s.replies === 1), "both seat-authenticated replies and receipts");
-    assert.deepEqual(seats.map(s => s.turns), [1, 1, 0, 0, 0]);
-    assert.deepEqual(seats.map(s => s.mints), [1, 1, 0, 0, 1]);
+    assert.deepEqual(seats.map(s => s.turns), [1, 1, 0, 0, 0, 0]);
+    assert.deepEqual(seats.map(s => s.mints), [1, 1, 0, 0, 1, 1]);
     assert.ok(!readFileSync(join(wakeDir, "wake-seats.json"), "utf8").includes("swm_agt_"));
     await stopChild();
     wake.stop();
@@ -295,7 +367,7 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
     await startChild();
     wake.refresh();
     await until(() => seats[0]!.replies === 2 && seats[0]!.observed && !seats[1]!.admitted, "restart and removal at the access recheck");
-    assert.deepEqual(seats.map(s => s.turns), [2, 1, 0, 0, 0]);
+    assert.deepEqual(seats.map(s => s.turns), [2, 1, 0, 0, 0, 0]);
     wake.refresh();
     await until(() => !readFileSync(join(wakeDir, "wake-seats.json"), "utf8").includes(seats[1]!.binding.binding_id), "removed seat drained");
     assert.equal(confirmations.filter(id => id === seats[0]!.binding.workspace_id).length, 1);

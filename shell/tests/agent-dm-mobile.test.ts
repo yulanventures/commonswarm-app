@@ -485,6 +485,7 @@ test("Mobile DM routing separates live_owner / offline_bound / async_fallback an
     title: "Bob",
     participantNames: ["Bob"],
     peerAgentId: null,
+    peerUserId: "teammate",
     unreadCount: 0,
     lastActivityAt: null,
   };
@@ -632,6 +633,13 @@ test("Mobile DM routing separates live_owner / offline_bound / async_fallback an
   await host.selectWorkspace(WS_MAIN);
 
   const sHuman = await host.agentDms.openConversation(humanDm, { roster });
+  const unidentified = await host.agentDms.openConversation(
+    { ...humanDm, peerAgentId: " ", peerUserId: null },
+    { roster },
+  );
+  assert.equal(unidentified?.route.fallbackReason, "unidentified_peer");
+  const restored = await host.agentDms.openConversation(humanDm, { roster });
+  assert.equal(restored?.route.fallbackReason, "teammate_or_group_dm");
   const sGroup = await host.agentDms.openConversation(groupDm, { roster });
   const sForeign = await host.agentDms.openConversation(foreignAgentDm, { roster });
   const sUnbound = await host.agentDms.openConversation(unboundDm, { roster });

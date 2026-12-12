@@ -1,13 +1,11 @@
 import { thrownErrorMessage } from "@stock/client-runtime/errors";
 import { managedUpdatesDenial } from "@stock/client-runtime/contract-labels";
 import {
-  AuthEnvironmentMaintainScope,
   type AuthSessionState,
   type DesktopUpdateChannel,
   type EnvironmentId,
   type ServerInstallation,
   type ServerSelfUpdateCapability,
-  sessionGrantsScope,
 } from "@stock/contracts";
 import {
   serverUpdateFailureText,
@@ -116,14 +114,15 @@ export type ServerUpdateOutcome =
   | { readonly status: "failed"; readonly message: string };
 
 /**
- * Engine `environment:maintain` remains strictly denied on CommonSwarm; this helper preserves
- * the upstream signature while fleet host updates authorize via CommonSwarm owner control keys.
+ * Engine self-update is never offered on CommonSwarm, whatever the session's scopes: the local
+ * owner's `environment:maintain` admits diagnostics maintenance only, and fleet host updates
+ * authorize through CommonSwarm owner control keys (`canUpdateFleetHost`), never `server.updateServer`.
+ * This keeps the upstream signature.
  */
 export function canUpdateServer(
-  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
+  _result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
 ): boolean {
-  if (result._tag !== "Success" || !result.value.authenticated) return false;
-  return sessionGrantsScope(result.value, AuthEnvironmentMaintainScope);
+  return false;
 }
 
 /**

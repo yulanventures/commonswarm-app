@@ -106,6 +106,7 @@ export const DESKTOP_STOCK_CHANNELS = {
   open: "commonswarm:stock:open",
   send: "commonswarm:stock:send",
   closeFromRenderer: "commonswarm:stock:close",
+  stockStream: "commonswarm:stock:stream",
 } as const;
 
 export const DESKTOP_STOCK_EVENT = "commonswarm:event:stockSocket";

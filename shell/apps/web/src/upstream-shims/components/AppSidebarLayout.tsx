@@ -1,4 +1,4 @@
-import { BarChart3Icon, SettingsIcon } from "lucide-react";
+import { BarChart3Icon, CircleDotIcon, GitPullRequestIcon, SettingsIcon, WorkflowIcon } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { EnvironmentId, ThreadId } from "@stock/contracts";
@@ -21,6 +21,8 @@ import {
 import type { AppSidebarLayout as StockLayout } from "~upstream/components/AppSidebarLayout";
 import { readThreadShell as stockReadThreadShell } from "~upstream/state/entities";
 import { threadEnvironment } from "~upstream/state/threads";
+import { readIssueListPreferences } from "~upstream/components/issue/issueListPreferences";
+import { readPullRequestListPreferences } from "~upstream/components/pullRequest/pullRequestListPreferences";
 import { useOrchestrationCommand as stockUseOrchestrationCommand } from "~upstream/state/use-orchestration-command";
 import { dispatchCommandPalette } from "~/commandPaletteStore";
 import { resolveThreadStatusPill } from "~/components/Sidebar.logic";
@@ -43,6 +45,9 @@ import {
   type SidebarAgentRowDetail,
   type SidebarHostFilterOption,
 } from "../../../../../packages/runtime/src/index.ts";
+import { AgentChannelPicker } from "../../agents/AgentChannelPicker.tsx";
+import { readChannelPermissions, type ChannelPicker } from "../../agents/agent-channels.ts";
+import { threadChannelMenu } from "../lib/agent-channel-menu.ts";
 import { useAgentRemoval } from "../../agents/AgentRemoval.tsx";
 import {
   detectDesktopOnboardingBridge,
@@ -68,10 +73,15 @@ import {
   canNavigateToRemoteStockEntry,
   countHostsNeedingAttention,
   findConnectingRemoteStockCandidate,
+  formatOwnerDirectoryScopeKey,
   hostAwaitsIdentity,
   resolveDirectAgentRemoteNavigation,
 } from "../../company/host-directory-view.ts";
 import { Button } from "../../kit/index.ts";
+import { ChannelHeaderActions, ChannelToolsProvider, useChannelTools } from "../../company/ChannelTools.tsx";
+import { channelViewerRole, createChannelAccess } from "../../company/channel-access.ts";
+import { ChannelAgentProvider, type ChannelAgentResolver } from "../../shell/ChannelAgents.tsx";
+import { ChannelLeadControl } from "../../shell/ChannelLeadControl.tsx";
 import { AppShell } from "../../shell/AppShell.tsx";
 import type { ShellActions } from "../../shell/actions.ts";
 import {
@@ -86,6 +96,7 @@ import { navAgentLink } from "../../shell/nav-menus.ts";
 import {
   EMPTY_STOCK_SEAT_STAGE,
   reduceStockSeatStage,
+  isStockSourceControlRoute,
   routeKeepsStockRegistration,
   sameStockSeat,
   type StockSeatIntent,
@@ -93,6 +104,7 @@ import {
 } from "../../shell/stock-seat-stage.ts";
 import {
   isStockSettingsRoutePath,
+  isStockUsageRoutePath,
   readLocalStockEnvironments,
   readStockRegistration,
   releaseAllLocalStockSeats,
@@ -110,6 +122,7 @@ import {
   registerCommonSwarmThreadMenuHandler,
   registerCommonSwarmThreadRenameHandler,
   StaleRenameScopeError,
+  type ChannelMenuFactory,
   type CommonSwarmThreadActionMenuId,
   type CommonSwarmThreadRenameResult,
 } from "../lib/stock-sidebar-bridge";
@@ -342,16 +355,27 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     pooledLocalMatch,
   );
   const matchingThread = matchingLocalThread || Boolean(remoteMatch);
+  const desktopBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const isUsageRoute = pathname === "/usage";
-  const showPage = pathname.startsWith("/company/") || isSettingsRoute || isUsageRoute || matchingThread;
+  const isWorkflowsRoute = Boolean(desktopBridge) && (pathname === "/workflows" || pathname.startsWith("/workflows/"));
+  // Pull requests and issues read through the live local registration, so they show only with one.
+  const localCapabilities = environmentId
+    ? serverConfigs.get(EnvironmentId.make(environmentId))?.environment.capabilities
+    : undefined;
+  const localPullRequests = localCapabilities?.pullRequests === true;
+  const localIssues = localCapabilities?.issues === true;
+  const isPullRequestsRoute = pathname === "/pull-requests" || pathname.startsWith("/pull-requests/");
+  const isIssuesRoute = pathname === "/issues" || pathname.startsWith("/issues/");
+  const isLocalSourceControlRoute = isStockSourceControlRoute(pathname) && Boolean(liveRegistration);
+  const showPage = pathname.startsWith("/company/") || isSettingsRoute || isUsageRoute || isWorkflowsRoute ||
+    isLocalSourceControlRoute || matchingThread;
   const draftScope = useCompanyScopeKey(
     remoteMatch?.id ??
       (matchingLocalThread
         ? (stagedRegistration?.environmentId ?? pooledLocalMatch?.entry.environmentId)
         : undefined),
   );
-  const desktopBridge = useMemo(() => detectDesktopOnboardingBridge(), []);
   const [localHostState, setLocalHostState] = useState<{
     readonly scopeKey: string;
     readonly status: DesktopLocalHostStatusSnapshot | null;
@@ -594,24 +618,38 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   }, [applySeatIntent, contextScopeKey]);
   // Settings or Usage reached some other way (the palette, a link) also takes the thread off
   // the stage. Keyed by the route alone, so opening a seat from Settings is not undone.
-  // If a read-only channelWakeOnly seat was foregrounded, release it on stock settings routes so
-  // the writable host fallback scope can take over Settings -> Providers immediately.
+  // If a read-only channelWakeOnly seat was foregrounded, release it on stock settings routes and
+  // /usage so the writable host fallback scope can take over Settings and Usage immediately.
   useEffect(() => {
+    const hostFallbackRoute = isStockSettingsRoutePath(pathname) || isStockUsageRoutePath(pathname);
     if (
       routeKeepsStockRegistration(pathname) &&
       stageStateRef.current.scopeKey === contextScopeKey &&
       (stageStateRef.current.stage.staged || stageStateRef.current.stage.live)
     ) {
-      if (isStockSettingsRoutePath(pathname) && stageStateRef.current.stage.live?.channelWakeOnly === true) {
+      if (hostFallbackRoute && stageStateRef.current.stage.live?.channelWakeOnly === true) {
         applySeatIntent({ kind: "leave" });
       } else if (stageStateRef.current.stage.staged) {
         applySeatIntent({ kind: "park" });
       }
     }
-    if (isStockSettingsRoutePath(pathname)) {
+    if (hostFallbackRoute) {
       syncStockHostFallback();
     }
   }, [applySeatIntent, contextScopeKey, pathname]);
+  // Host-scoped /workflows requires no foreground seat so syncStockHostFallback admits the
+  // local-owner host scope cleanly (never relayed).
+  useEffect(() => {
+    if (!desktopBridge || !contextScopeKey || !isWorkflowsRoute) return;
+    if (
+      stageStateRef.current.scopeKey === contextScopeKey &&
+      (stageStateRef.current.stage.staged || stageStateRef.current.stage.live)
+    ) {
+      setPendingRemoteSelection(null);
+      applySeatIntent({ kind: "leave" });
+    }
+    syncStockHostFallback();
+  }, [applySeatIntent, contextScopeKey, desktopBridge, isWorkflowsRoute]);
   useLayoutEffect(() => {
     setStockDraftScope(draftScope);
     return () => setStockDraftScope(undefined);
@@ -868,6 +906,10 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     [activeWorkspaceName, beginCompositeAgentRemoval],
   );
 
+  const channelAccess = useMemo(
+    () => createChannelAccess(runtime.controller, runtime.accounts.pinContext()),
+    [runtime, contextScopeKey],
+  );
   const actions = useMemo<ShellActions>(() => ({
     selectWorkspace: (workspaceId: string) => {
       clearStockSeatSelection();
@@ -917,13 +959,20 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     openPalette: () => {
       dispatchCommandPalette({ _tag: "SetOpen", open: true });
     },
-    createChannel: async (name: string) => {
-      const created = await runtime.controller.createChannel?.({ name });
-      if (created) {
-        clearStockSeatSelection();
-        void runtime.controller.selectFeed({ kind: "channel", channelId: created.channelId });
-        void navigate({ to: "/company/channels" });
-      }
+    createChannel: async (name, agentIds = []) => {
+      const pinned = runtime.accounts.pinContext();
+      if (!pinned?.workspaceId || !pinned.isCurrent(state.activeWorkspaceId)) throw new Error("Workspace changed.");
+      const created = await runtime.controller.createChannel({ name });
+      if (!created) throw new Error("Could not confirm channel creation.");
+      // A failed admission must never retry an already committed channel creation.
+      const added = !agentIds.length || await channelAccess.admit(
+        created.channelId, agentIds.map((id) => ({ kind: "agent", id })),
+      ).then((result) => result.ok, () => false);
+      if (!pinned.isCurrent(pinned.workspaceId)) return;
+      if (!added) toastManager.add({ type: "error", title: "Channel created. Could not add agents." });
+      clearStockSeatSelection();
+      void runtime.controller.selectFeed({ kind: "channel", channelId: created.channelId });
+      void navigate({ to: "/company/channels" });
     },
     openWorkspaceSettings: (workspaceId: string) => {
       if (workspaceId !== state.activeWorkspaceId) {
@@ -972,6 +1021,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     },
   }), [
     askAgentRemoval,
+    channelAccess,
     clearStockSeatSelection,
     navigate,
     parkStockSeat,
@@ -1031,6 +1081,40 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
   // Hosts that need the person are a number on Settings, never rows of their own.
   const hostsNeedingAttention = countHostsNeedingAttention(hostDirectory, contextScopeKey);
   const extraNavItems = useMemo(() => [
+    ...(localPullRequests ? [{
+      key: "pull-requests",
+      label: "Pull requests",
+      active: isPullRequestsRoute,
+      icon: <GitPullRequestIcon className="size-4" />,
+      onSelect: () => {
+        parkStockSeat();
+        void navigate({ to: "/pull-requests", search: readPullRequestListPreferences() });
+      },
+    }] : []),
+    ...(localIssues ? [{
+      key: "issues",
+      label: "Issues",
+      active: isIssuesRoute,
+      icon: <CircleDotIcon className="size-4" />,
+      onSelect: () => {
+        parkStockSeat();
+        void navigate({ to: "/issues", search: readIssueListPreferences() });
+      },
+    }] : []),
+    ...(desktopBridge
+      ? [
+          {
+            key: "workflows",
+            label: "Workflows",
+            active: isWorkflowsRoute,
+            icon: <WorkflowIcon className="size-4" />,
+            onSelect: () => {
+              clearStockSeatSelection();
+              void navigate({ to: "/workflows" });
+            },
+          },
+        ]
+      : []),
     {
       key: "usage",
       label: "Usage",
@@ -1056,7 +1140,21 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         onSelect: openHostsSettings,
       },
     },
-  ], [hostsNeedingAttention, isSettingsRoute, isUsageRoute, navigate, openHostsSettings, parkStockSeat]);
+  ], [
+    clearStockSeatSelection,
+    desktopBridge,
+    hostsNeedingAttention,
+    isIssuesRoute,
+    isPullRequestsRoute,
+    isSettingsRoute,
+    isUsageRoute,
+    isWorkflowsRoute,
+    localIssues,
+    localPullRequests,
+    navigate,
+    openHostsSettings,
+    parkStockSeat,
+  ]);
 
   const rosterByPrincipalId = useMemo(
     () => new Map(state.roster.map((seat) => [seat.principalId.toLowerCase(), seat])),
@@ -1290,6 +1388,28 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     },
     [failedSeatId, liveOverview, liveThreadFor, resolveHostPresenceForPrincipal],
   );
+
+  const channelAgentFor = useCallback<ChannelAgentResolver>((id) => {
+    const key = id.toLowerCase();
+    const tone = agentStatusFor(id)?.tone ?? null;
+    const agent = rosterByPrincipalId.get(key);
+    if (!contextScopeKey || !agent || agent.ownerUserId !== state.activeAccount?.userId) {
+      return { tone, host: null, openThread: null };
+    }
+    const label = resolveHostPresenceForPrincipal(id)?.label;
+    const host = label && !/[\/\\\x00-\x1f]/.test(label) ? label : null;
+    const seat = localSeatByPrincipalId.get(key);
+    const decision = resolveDirectAgentRemoteNavigation({
+      scopeKey: contextScopeKey, hostDirectory, remote, principalId: id,
+    });
+    const open = seat && !seat.channelWakeOnly ? () => selectLocalSeat(seat)
+      : decision.kind === "stock" ? () => selectRemoteHost(decision.environmentId, decision.threadId) : null;
+    const openThread = open && !liveThreadFor(id)?.thread.archivedAt ? () => {
+      if (contextScopeKeyRef.current === contextScopeKey) open();
+    } : null;
+    return { tone, host, openThread };
+  }, [agentStatusFor, contextScopeKey, hostDirectory, liveThreadFor, localSeatByPrincipalId, remote,
+    resolveHostPresenceForPrincipal, rosterByPrincipalId, selectLocalSeat, selectRemoteHost, state.activeAccount?.userId]);
 
   const agentStatusActionFor = useCallback(
     (principalId: string): (() => void) | null => {
@@ -1621,6 +1741,42 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
 
   useEffect(() => registerCommonSwarmNewAgentHandler(openNewAgentDialog), [openNewAgentDialog]);
 
+  const [channelPicker, setChannelPicker] = useState<ChannelPicker | null>(null);
+  const resolveThreadRef = useRef(resolvePrincipalIdForThreadRef);
+  resolveThreadRef.current = resolvePrincipalIdForThreadRef;
+  const channelMenuFor = useRef<ChannelMenuFactory>(() => null);
+  channelMenuFor.current = (ref) => {
+    const principalId = resolvePrincipalIdForThreadRef(ref);
+    const pinned = runtime.accounts.pinContext();
+    if (!principalId || !pinned?.workspaceId ||
+        formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration) !== contextScopeKey) return null;
+    const { controller } = runtime;
+    const agent = controller.getState().roster.find((seat) => seat.principalId === principalId);
+    if (!agent || agent.transport !== "local") return null;
+    const owner = agent.ownerUserId === pinned.userId;
+    const placement = remote.find((entry) => entry.id === ref.environmentId && entry.threadId === ref.threadId);
+    if (!placement && seats.some((seat) =>
+      seat.seatId === principalId && seat.threadId === ref.threadId && seat.channelWakeOnly)) return null;
+    const host = hostDirectory.hosts.find((entry) =>
+      placement ? entry.deviceId === placement.hostId : entry.isLocalMac);
+    const hostLabel = owner ? host?.label ?? (placement ? null : "This Mac") : null;
+    const isCurrent = () => {
+      const live = controller.getState();
+      return contextScopeKeyRef.current === contextScopeKey && pinned.isCurrent(pinned.workspaceId) &&
+        live.activeAccount?.loginId === pinned.loginId && live.activeAccount.userId === pinned.userId &&
+        live.activeWorkspaceId === pinned.workspaceId && resolveThreadRef.current(ref) === principalId &&
+        live.roster.some((seat) => seat.principalId === principalId && seat.ownerUserId === agent.ownerUserId &&
+          seat.name === agent.name && seat.transport === "local");
+    };
+    if (!isCurrent()) return null;
+    return threadChannelMenu({
+      principalId, controller, isCurrent,
+      readPermissions: () => readChannelPermissions(runtime.connection, pinned, controller.getState()),
+      label: hostLabel ? `${agent.name} · ${hostLabel}` : agent.name,
+      open: (channelId) => actions.selectFeed({ kind: "channel", channelId }),
+    }, setChannelPicker, (title) => toastManager.add({ type: "error", title }));
+  };
+
   const threadMenuActionImplRef = useRef<
     (
       action: CommonSwarmThreadActionMenuId,
@@ -1729,6 +1885,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         threadMenuActionImplRef.current(action, threadRef);
       },
       registeredScope,
+      (ref) => channelMenuFor.current(ref),
     );
     const cleanupRename = registerCommonSwarmThreadRenameHandler(
       async (threadRef, nextName, openingScopeKey) => {
@@ -1756,14 +1913,25 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     () => (state.section === effectiveSection ? state : { ...state, section: effectiveSection }),
     [effectiveSection, state],
   );
-  const rawStage = isSettingsRoute || isUsageRoute || matchingThread;
+  const feed = state.activeFeed;
+  const activeChannel = pathname === "/company/channels" && contextScopeKey && feed?.kind === "channel"
+    ? state.channels.find((channel) => channel.channelId === feed.channelId)
+    : null;
+  const channelScope = activeChannel ? JSON.stringify([contextScopeKey, activeChannel.channelId]) : null;
+  const channelTools = useChannelTools(channelScope, channelAccess);
+  const rawStage = isSettingsRoute || isUsageRoute || isWorkflowsRoute || isLocalSourceControlRoute || matchingThread;
   const showSidebar = pathname !== "/welcome";
   const stageContent = showPage && (!remoteMatch || remoteMatch.presence === "connected") ? props.children : null;
 
   return (
     <OwnerHostDirectoryProvider value={ownerDirectoryValue}>
       <CompanyShellActionsProvider value={shellDialogActions}>
+      <ChannelAgentProvider value={channelAgentFor}>
+      <ChannelToolsProvider value={channelTools}>
       <AppShell
+        channelLead={activeChannel && <ChannelLeadControl key={channelScope} channel={activeChannel}
+          state={state} access={channelAccess} viewerRole={channelViewerRole(state)} />}
+        headerActions={activeChannel && <ChannelHeaderActions key={channelScope} channel={activeChannel} state={state} controller={runtime.controller} />}
         state={shellState}
         actions={actions}
         invitationCount={0}
@@ -1793,6 +1961,8 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       >
         {stageContent}
       </AppShell>
+      </ChannelToolsProvider>
+      </ChannelAgentProvider>
 
       {desktopBridge && activeDialogs.localHostSetupOpen ? (
         <Suspense fallback={null}>
@@ -1890,6 +2060,9 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
         </Suspense>
       ) : null}
 
+      {channelPicker?.session.isCurrent() && (
+        <AgentChannelPicker picker={channelPicker} onClose={() => setChannelPicker(null)} />
+      )}
       {agentRemoval.dialog}
 
       {activeDialogs.invitePersonOpen ? (

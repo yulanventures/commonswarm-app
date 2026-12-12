@@ -391,8 +391,8 @@ function normalizeTimestamp(raw: unknown, nowIso: () => string): string {
  */
 export function resolveTrustedDiagnosticSummary(input: {
   readonly category: DiagnosticCategory;
-  readonly code?: string;
-  readonly status?: number;
+  readonly code?: string | undefined;
+  readonly status?: number | undefined;
 }): string {
   if (input.code && input.code !== "unknown_error") {
     const exact = TRUSTED_CODE_SUMMARIES[input.code];

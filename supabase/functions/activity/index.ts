@@ -173,6 +173,8 @@ async function handle(request: Request): Promise<Response> {
         WHERE d.workspace_id = ${agent.principal_workspace_id}::uuid
           AND d.signal_id = ${status.signalId}::uuid
           AND d.recipient_agent_principal_id = ${agent.principal_id}::uuid
+          AND NOT d.owner_held
+          AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
           AND s.until > statement_timestamp()
       `;
       if (addressed.length === 0) return json(403, { error: "forbidden" });

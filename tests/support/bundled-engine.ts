@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { brokerEngineScopes, createDefaultHostPolicy } from "../../src/host/broker/policy.js";
+import { brokerAdapterScopes, brokerEngineScopes, createDefaultHostPolicy, type HostPolicy } from "../../src/host/broker/policy.js";
 import { EngineAdapter, LoopbackWsEffectRpcTransport } from "../../src/host/engine-adapter/client.js";
 import { allocateLoopbackPort, spawnBundledEngine, verifyBundledEngineDirectory,
   verifyReadinessAndExchangeOnSingleConnection, type ProviderMcpIssuancePipeConfig } from "../../src/host/engine-adapter/embedded-launcher.js";
@@ -12,13 +12,15 @@ import { enableLocalProjectProvider } from "../../src/host/engine-adapter/local-
 import { openLocalOwnerSession } from "../../src/host/engine-adapter/local-owner-session.js";
 
 interface EngineFixture {
+  port: number;
+  containsEngineSecret(value: string): boolean;
   adapter: EngineAdapter;
   transport: LoopbackWsEffectRpcTransport;
   settings: LoopbackWsEffectRpcTransport;
   projectId: string;
   workspaceRoot: string;
   enableProvider(provider: string, targetProjectId?: string): Promise<void>;
-  withWorktreeAccess(run: (adapter: EngineAdapter) => Promise<void>): Promise<void>;
+  connectBroker(policy: HostPolicy, managedWorkspace?: string): Promise<Pick<EngineFixture, "transport" | "adapter">>;
 }
 
 export async function withBundledEngine(
@@ -60,33 +62,34 @@ export async function withBundledEngine(
   });
   child.stderr?.resume();
   const exited = once(child, "exit");
+  const secrets = [bootstrapSecret, readinessSecret];
   const transports: LoopbackWsEffectRpcTransport[] = [];
   try {
-    const connect = async (requiredScopes: string[]) => {
+    // A new bootstrap bearer replaces the preceding bearer. Issue each witness in order.
+    const connectBroker = async (policy: HostPolicy, managedWorkspace?: string) => {
+      const requiredScopes = brokerEngineScopes(policy, managedWorkspace);
       const token = await verifyReadinessAndExchangeOnSingleConnection({
         port, bootstrapSecret, readinessSecret, requiredScopes,
         isChildAlive: () => child.exitCode === null && child.signalCode === null,
       });
+      secrets.push(token.accessToken);
       const transport = new LoopbackWsEffectRpcTransport({
-        endpointUrl: `ws://127.0.0.1:${port}`, sessionToken: token.accessToken,
+        endpointUrl: `ws://127.0.0.1:${port}`, sessionToken: token.accessToken, grantedScopes: requiredScopes,
       });
       transports.push(transport);
-      return transport;
+      return { transport, adapter: new EngineAdapter({ transport, grantedScopes: brokerAdapterScopes(requiredScopes) }) };
     };
-    const transport = await connect(brokerEngineScopes(createDefaultHostPolicy()));
+    // The engine bootstraps a project. This standalone broker has no managed workspace.
+    const { transport, adapter } = await connectBroker(createDefaultHostPolicy());
     const settings = await openLocalOwnerSession({ port, readinessSecret, bootstrapSecret, requiredScopes: ["orchestration:read", "settings:write"] });
     transports.push(settings);
-    const adapter = new EngineAdapter({ transport });
     const project = (await readLocalEngineProjects(transport)).find(value => value.workspaceRoot === workspaceRoot);
     if (!project) throw new Error("The pinned engine did not bootstrap the selected project.");
     const projectId = project.id;
-    await run({ adapter, transport, settings, projectId, workspaceRoot,
+    await run({ adapter, transport, settings, projectId, workspaceRoot, port,
+      containsEngineSecret: (value) => secrets.some((secret) => value.includes(secret)),
       enableProvider: (provider, target = projectId) => enableLocalProjectProvider(settings, target, provider, () => {}),
-      withWorktreeAccess: async (fn) => {
-        const grantedScopes = brokerEngineScopes({ ...createDefaultHostPolicy(), allowed_workspace_roots: [workspaceRoot] });
-        const git = await connect(grantedScopes);
-        await fn(new EngineAdapter({ transport: git, grantedScopes }));
-      } });
+      connectBroker });
   } finally {
     for (const transport of transports) await transport.close();
     child.kill("SIGTERM");

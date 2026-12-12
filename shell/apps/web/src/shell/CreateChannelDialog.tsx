@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { isBlankWhitespace } from "../../../../packages/contracts/src/index.ts";
+import { ChannelAgentPicker } from "./ChannelAgents.tsx";
+import { isBlankWhitespace, type AgentSeatRecord } from "../../../../packages/contracts/src/index.ts";
 import {
   Button,
   Dialog,
@@ -15,11 +16,12 @@ import {
 export interface CreateChannelDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly onCreate: (name: string) => Promise<void>;
+  readonly agents: readonly AgentSeatRecord[];
+  readonly onCreate: (name: string, agentIds?: readonly string[]) => Promise<void>;
 }
 
-/** One purpose, one field, one action. Cancel, Esc and the scrim close it, so there is no corner X. */
-export function CreateChannelDialog({ open, onOpenChange, onCreate }: CreateChannelDialogProps) {
+export function CreateChannelDialog({ agents, open, onOpenChange, onCreate }: CreateChannelDialogProps) {
+  const [selected, setSelected] = useState<readonly string[]>([]);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -30,7 +32,8 @@ export function CreateChannelDialog({ open, onOpenChange, onCreate }: CreateChan
     setBusy(true);
     setError(null);
     try {
-      await onCreate(name.trim());
+      await onCreate(name.trim(), selected);
+      setSelected([]);
       setName("");
       onOpenChange(false);
     } catch (err) {
@@ -44,11 +47,16 @@ export function CreateChannelDialog({ open, onOpenChange, onCreate }: CreateChan
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) setError(null);
+        if (busy) return;
+        if (!next) {
+          setError(null);
+          setSelected([]);
+          setName("");
+        }
         onOpenChange(next);
       }}
     >
-      <DialogPopup className="sm:max-w-[440px]" showCloseButton={false}>
+      <DialogPopup data-create-channel="" className="sm:max-w-[440px]" showCloseButton={false}>
         <form
           className="contents"
           onSubmit={(event) => {
@@ -65,13 +73,24 @@ export function CreateChannelDialog({ open, onOpenChange, onCreate }: CreateChan
               name="channel-name"
               autoComplete="off"
               placeholder="launch-plan"
+              disabled={busy}
               value={name}
               error={error}
               onChange={(event) => setName(event.currentTarget.value)}
             />
+            {open && agents.length > 0 && (
+              <details>
+                <summary className="min-h-touch cursor-pointer py-3 text-sm text-ink">
+                  Add agents{selected.length ? ` (${selected.length})` : ""}
+                </summary>
+                <ChannelAgentPicker agents={agents} selected={selected} disabled={busy}
+                  onPick={(id) => setSelected((ids) => ids.includes(id)
+                    ? ids.filter((item) => item !== id) : [...ids, id])} />
+              </details>
+            )}
           </DialogPanel>
           <DialogFooter variant="bare">
-            <DialogClose render={<Button tone="ghost" />}>Cancel</DialogClose>
+            <DialogClose render={<Button tone="ghost" disabled={busy} />}>Cancel</DialogClose>
             <Button tone="primary" type="submit" data-slot="dialog-action" disabled={blank || busy}>
               Create channel
             </Button>

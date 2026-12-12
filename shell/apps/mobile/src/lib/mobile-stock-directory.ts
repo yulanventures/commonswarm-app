@@ -29,6 +29,18 @@ import {
 } from "../../../../packages/session-client/src/index.ts";
 import type { MobileHost } from "../mobile-host.ts";
 import { createMobileStockHybridKeyAdapter } from "../secure-control-key-store.ts";
+import { mobileStockScopeKey } from "./mobile-surfaces-model.ts";
+
+export interface MobileHostDirectoryDeviceSummary {
+  readonly deviceId: string;
+  readonly label: string;
+  readonly deviceGeneration: number;
+  readonly lastSeenAt: string | null;
+  readonly pqProtocolFloor: 1 | 2;
+  readonly pairingState: StockRelayPairingKind;
+  readonly activeBindings: number;
+  readonly channelWakeOnlyBindings: number;
+}
 
 export interface MobileStockDirectoryStatus {
   readonly scopeKey: string | null;
@@ -36,6 +48,7 @@ export interface MobileStockDirectoryStatus {
   readonly hostCount: number;
   readonly pairedCount: number;
   readonly pairingStatesByDeviceId: Readonly<Record<string, StockRelayPairingKind>>;
+  readonly devices: readonly MobileHostDirectoryDeviceSummary[];
 }
 
 export const EMPTY_MOBILE_STOCK_DIRECTORY_STATUS: MobileStockDirectoryStatus = Object.freeze({
@@ -44,6 +57,7 @@ export const EMPTY_MOBILE_STOCK_DIRECTORY_STATUS: MobileStockDirectoryStatus = O
   hostCount: 0,
   pairedCount: 0,
   pairingStatesByDeviceId: Object.freeze({}),
+  devices: Object.freeze([]),
 });
 
 export interface StartMobileStockDirectoryOptions {
@@ -71,8 +85,7 @@ export interface MobileStockDirectoryController {
 }
 
 function contextScopeKey(pinned: PinnedAccountContext | null): string | null {
-  if (!pinned || !pinned.workspaceId) return null;
-  return `${pinned.loginId}:${pinned.userId}:${pinned.workspaceId}:${pinned.viewGeneration}`;
+  return mobileStockScopeKey(pinned);
 }
 
 export function startMobileStockDirectory(
@@ -243,6 +256,7 @@ export function startMobileStockDirectory(
             hostCount: 0,
             pairedCount: 0,
             pairingStatesByDeviceId: {},
+            devices: [],
           });
           return [];
         }
@@ -305,12 +319,49 @@ export function startMobileStockDirectory(
         for (const [deviceId, state] of synced.pairingStatesByDeviceId) {
           statesRecord[deviceId] = state;
         }
+        const activeBindingsByDevice = new Map<string, number>();
+        const wakeOnlyBindingsByDevice = new Map<string, number>();
+        for (const binding of result.directory.bindings) {
+          if (
+            binding.revokedAt ||
+            binding.primaryWorkspaceId !== myWorkspaceId ||
+            binding.ownerUserId.toLowerCase() !== pinned.userId.toLowerCase()
+          ) {
+            continue;
+          }
+          if (binding.channelWakeOnly === true) {
+            wakeOnlyBindingsByDevice.set(
+              binding.deviceId,
+              (wakeOnlyBindingsByDevice.get(binding.deviceId) ?? 0) + 1,
+            );
+          } else {
+            activeBindingsByDevice.set(
+              binding.deviceId,
+              (activeBindingsByDevice.get(binding.deviceId) ?? 0) + 1,
+            );
+          }
+        }
+        const deviceSummaries: MobileHostDirectoryDeviceSummary[] = [...devicesById.values()]
+          .sort((a, b) => a.label.localeCompare(b.label) || a.deviceId.localeCompare(b.deviceId))
+          .map((device) =>
+            Object.freeze({
+              deviceId: device.deviceId,
+              label: device.label,
+              deviceGeneration: device.deviceGeneration,
+              lastSeenAt: device.lastSeenAt,
+              pqProtocolFloor: device.pqProtocolFloor === 2 ? 2 : 1,
+              pairingState: statesRecord[device.deviceId] ?? "pending",
+              activeBindings: activeBindingsByDevice.get(device.deviceId) ?? 0,
+              channelWakeOnlyBindings: wakeOnlyBindingsByDevice.get(device.deviceId) ?? 0,
+            }),
+          );
         emitStatus({
           scopeKey: nextKey,
           keyStatus: synced.keyStatus?.kind ?? null,
           hostCount: devicesById.size,
           pairedCount: targets.length,
           pairingStatesByDeviceId: statesRecord,
+          devices: Object.freeze(deviceSummaries),
         });
 
         return targets;

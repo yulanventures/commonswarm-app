@@ -208,6 +208,7 @@ export function checkProvenance(result: AgentCheckResult): ReadProvenance {
 /** `provenance` null omits the block; capFreshCheck passes smaller forms near the cap. */
 export function mapCheck(result: AgentCheckResult, provenance: ReadProvenance | null = checkProvenance(result)): object {
   return { checked: true, cached: false, workspace_id: result.workspace_id, workspace_name: result.workspace_name,
+    ...(result.withheld?.length ? { withheld: result.withheld } : {}),
     messages: result.messages.map(row => ({ id: row.id, from: row.from, from_kind: row.from_kind,
       sender_owner_relation: row.sender_owner_relation, kind: row.kind, body: row.body,
       truncated: row.truncated, attachment_count: row.attachment_count, created_at: row.created_at,

@@ -106,6 +106,12 @@ export interface HostPolicy {
   readonly max_runtime_mode: RuntimeMode;
   readonly allowed_workspace_roots: readonly string[];
   readonly allowed_providers: readonly string[];
+  /**
+   * ACP registry agents the local owner may install, sign in to and configure from the stock
+   * Providers page. Omitted or empty refuses every ACP install, sign-in and provider write: these
+   * run downloaded code on this machine.
+   */
+  readonly allowed_acp_agents?: readonly string[];
   readonly allow_accept_always: boolean;
   readonly allow_remote_launch: boolean;
   readonly allow_remote_provider_manage: boolean;
@@ -669,21 +675,67 @@ export function createFreshEnrollmentHostPolicy(): HostPolicy {
   };
 }
 
+function canonicalWorkspaceDirectory(path: string): string {
+  if (typeof path !== "string" || !isAbsolute(path) || /[\x00-\x1f\x7f]/.test(path)) {
+    throw new BrokerPolicyError("workspace_path_denied", "Workspace path must be a clean absolute path.", 403);
+  }
+  let canonical: string;
+  try {
+    canonical = realpathSync(path);
+  } catch {
+    throw new BrokerPolicyError("workspace_path_not_found", "Target workspace path does not exist.", 403);
+  }
+  if (!lstatSync(canonical).isDirectory()) {
+    throw new BrokerPolicyError("workspace_path_not_directory", "Target workspace path must be a directory.", 403);
+  }
+  return canonical;
+}
+
 /**
- * Scopes requested for the broker's local engine session.
- * Never requests access:write, providers:manage, settings:write, environment:maintain,
- * filesystem:write, or relay:* scopes.
+ * Configured roots may be aliases. Only a host that prepared a managed
+ * workspace may supply it, and that directory must never be redirected.
+ * An explicit list, even if every entry is stale, disables the fallback.
  */
-export function brokerEngineScopes(policy: HostPolicy): EngineScope[] {
-  void policy;
-  return [
-    "orchestration:read",
-    "orchestration:operate",
-    "filesystem:read",
-    "source-control:write",
-    "terminal:read",
-    "terminal:operate",
-  ];
+export function effectiveWorkspaceRoots(
+  policy: Pick<HostPolicy, "allowed_workspace_roots">, managedWorkspace: string | undefined,
+): string[] {
+  const configured = policy.allowed_workspace_roots;
+  const roots = configured.length ? configured : managedWorkspace ? [managedWorkspace] : [];
+  const live: string[] = [];
+  for (const root of roots) {
+    try {
+      if (!configured.length && !lstatSync(root).isDirectory()) continue;
+      const canonical = canonicalWorkspaceDirectory(root);
+      if (configured.length || canonical === root) live.push(canonical);
+    } catch {
+      // A missing or inaccessible directory grants no scope.
+    }
+  }
+  return live;
+}
+
+/** The stock bridge narrows this bearer again for each authorized binding. */
+export function brokerEngineScopes(policy: HostPolicy, managedWorkspace: string | undefined): EngineScope[] {
+  const scopes: EngineScope[] = ["orchestration:read", "orchestration:operate"];
+  if (effectiveWorkspaceRoots(policy, managedWorkspace).length) {
+    scopes.push("source-control:write", "filesystem:read", "terminal:read", "terminal:operate");
+  }
+  return scopes;
+}
+
+/** The command adapter never inherits the stock bridge's file or terminal access. */
+export function brokerAdapterScopes(lease: readonly EngineScope[]): EngineScope[] {
+  return lease.filter(scope => scope === "orchestration:read" || scope === "orchestration:operate" ||
+    scope === "source-control:write");
+}
+
+/** The ACP registry's own agent id shape; ids outside it never reach the engine. */
+const ACP_AGENT_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+const MAX_ACP_AGENTS = 64;
+
+/** The ACP registry agents the host policy admits; empty when the policy names none. */
+export function hostPolicyAllowedAcpAgents(policy: HostPolicy): readonly string[] {
+  return policy.allowed_acp_agents ?? [];
 }
 
 export function validateHostPolicy(raw: unknown): HostPolicy {
@@ -702,6 +754,12 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
   }
   if (!Array.isArray(obj.allowed_providers) || !obj.allowed_providers.every((p) => typeof p === "string" && p.length > 0)) {
     throw new BrokerPolicyError("invalid_policy", "allowed_providers must be a non-empty string array.", 400);
+  }
+  if (obj.allowed_acp_agents !== undefined && (
+    !Array.isArray(obj.allowed_acp_agents) || obj.allowed_acp_agents.length > MAX_ACP_AGENTS ||
+    !obj.allowed_acp_agents.every((agent) => typeof agent === "string" && ACP_AGENT_ID.test(agent))
+  )) {
+    throw new BrokerPolicyError("invalid_policy", "allowed_acp_agents must be an array of ACP registry agent ids.", 400);
   }
   const maxDmImageBytes =
     typeof obj.max_dm_image_bytes === "number" && Number.isInteger(obj.max_dm_image_bytes) && obj.max_dm_image_bytes > 0
@@ -763,6 +821,7 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     max_runtime_mode: obj.max_runtime_mode,
     allowed_workspace_roots: [...obj.allowed_workspace_roots],
     allowed_providers: [...obj.allowed_providers],
+    ...(Array.isArray(obj.allowed_acp_agents) ? { allowed_acp_agents: [...new Set(obj.allowed_acp_agents as string[])].sort() } : {}),
     allow_accept_always: obj.allow_accept_always === true,
     allow_remote_launch: obj.allow_remote_launch === true,
     allow_remote_provider_manage: obj.allow_remote_provider_manage === true,
@@ -830,32 +889,11 @@ export function resolveAllowedWorkspacePath(params: {
   readonly seatPolicy?: SeatPolicy;
 }): string {
   const { candidatePath, devicePolicy, seatPolicy } = params;
-  if (typeof candidatePath !== "string" || !isAbsolute(candidatePath) || /[\x00-\x1f\x7f]/.test(candidatePath)) {
-    throw new BrokerPolicyError("workspace_path_denied", "Workspace path must be a clean absolute path.", 403);
-  }
   if (devicePolicy.allowed_workspace_roots.length === 0) {
     throw new BrokerPolicyError("no_allowed_workspace_roots", "Host policy defines no allowed_workspace_roots.", 403);
   }
-
-  let canonicalTarget: string;
-  try {
-    canonicalTarget = realpathSync(candidatePath);
-  } catch {
-    throw new BrokerPolicyError("workspace_path_not_found", "Target workspace path does not exist.", 403);
-  }
-  const targetStat = lstatSync(canonicalTarget);
-  if (!targetStat.isDirectory()) {
-    throw new BrokerPolicyError("workspace_path_not_directory", "Target workspace path must be a directory.", 403);
-  }
-
-  const canonicalDeviceRoots: string[] = [];
-  for (const root of devicePolicy.allowed_workspace_roots) {
-    try {
-      canonicalDeviceRoots.push(realpathSync(root));
-    } catch {
-      // Ignore non-existent configured root rather than widening access.
-    }
-  }
+  const canonicalTarget = canonicalWorkspaceDirectory(candidatePath);
+  const canonicalDeviceRoots = effectiveWorkspaceRoots(devicePolicy, undefined);
   if (canonicalDeviceRoots.length === 0) {
     throw new BrokerPolicyError("no_allowed_workspace_roots", "No valid canonical device workspace roots exist.", 403);
   }
@@ -870,14 +908,7 @@ export function resolveAllowedWorkspacePath(params: {
   }
 
   if (seatPolicy && seatPolicy.allowed_workspace_roots.length > 0) {
-    const canonicalSeatRoots: string[] = [];
-    for (const root of seatPolicy.allowed_workspace_roots) {
-      try {
-        canonicalSeatRoots.push(realpathSync(root));
-      } catch {
-        // Ignore non-existent seat root.
-      }
-    }
+    const canonicalSeatRoots = effectiveWorkspaceRoots(seatPolicy, undefined);
     const matchesSeatRoot = canonicalSeatRoots.some((root) => isConfinedInside(canonicalTarget, root));
     if (!matchesSeatRoot) {
       throw new BrokerPolicyError(

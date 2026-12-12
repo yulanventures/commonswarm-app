@@ -134,11 +134,13 @@ export async function markAgentSignalsSeen(
 
   const known = await tx<{
     id: string;
+    input_allowed: boolean;
     to_user_id: string | null;
     to_agent_principal_id: string | null;
   }[]>`
     SELECT
       id,
+      swarm.agent_input_allowed(workspace_id, ${args.principalId}::uuid, id) AS input_allowed,
       to_user_id,
       to_agent_principal_id
     FROM swarm.signals
@@ -155,7 +157,7 @@ export async function markAgentSignalsSeen(
     return { status: "forbidden", matched: 0 };
   }
 
-  const eligibleIds = known.map((signal) => signal.id);
+  const eligibleIds = known.filter((row) => row.input_allowed).map((signal) => signal.id);
   if (eligibleIds.length === 0) {
     return { status: "accepted", matched: 0 };
   }

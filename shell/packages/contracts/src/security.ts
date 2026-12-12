@@ -221,13 +221,15 @@ export function buildShellProductionCsp(config: PublicShellConfig): string {
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self'",
-    "font-src 'self'",
+    "font-src 'self' blob: data:",
     `img-src 'self' blob: data: ${api.origin}/storage/v1/object/sign/`,
+    "media-src 'self' blob:",
+    "worker-src 'self' blob:",
     `connect-src ${connectSources.join(" ")}`,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
-    "frame-src 'none'",
+    "frame-src 'self' blob:",
     "frame-ancestors 'none'",
   ].join("; ");
 }

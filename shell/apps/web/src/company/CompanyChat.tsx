@@ -1,9 +1,12 @@
 import { useCallback } from "react";
+import type { MentionAdmission } from "../../../../packages/runtime/src/index.ts";
 import { ChatView, type ChatViewProps } from "../chat/ChatView.tsx";
+import type { ChannelAccess } from "./channel-access.ts";
+import { useOptionalOwnerHostDirectory } from "./host-directory-context.tsx";
 import { useCompanyWorkspace, useFileActions } from "./workspace.tsx";
 
 export function CompanyChat(
-  props: Pick<
+  { access, ...props }: { access?: ChannelAccess } & Pick<
     ChatViewProps,
     | "channelPaneTab"
     | "onSelectChannelPaneTab"
@@ -14,6 +17,12 @@ export function CompanyChat(
   >,
 ) {
   const { runtime, state } = useCompanyWorkspace();
+  const directory = useOptionalOwnerHostDirectory()?.snapshot;
+  const agentHostLabelFor = useCallback((principalId: string) => {
+    if (!directory || directory.workspaceId !== state.activeWorkspaceId) return undefined;
+    const entry = directory.bindingsByPrincipalId.get(principalId.toLowerCase());
+    return entry && entry.binding.ownerUserId === state.activeAccount?.userId ? entry.host.label : undefined;
+  }, [directory, state.activeWorkspaceId, state.activeAccount?.userId]);
   const {
     loadAttachment,
     uploadWorkspaceFile,
@@ -31,8 +40,8 @@ export function CompanyChat(
     [runtime],
   );
   const admitChannelMembers = useCallback(
-    (channelId: string, members: readonly { readonly kind: "user" | "agent"; readonly id: string }[]) =>
-      runtime.controller.admitChannelMembers(channelId, members),
+    (channelId: string, members: readonly { readonly kind: "user" | "agent"; readonly id: string }[], mention?: MentionAdmission) =>
+      runtime.controller.admitChannelMembers(channelId, members, mention),
     [runtime],
   );
   const removeChannelMember = useCallback(
@@ -62,6 +71,7 @@ export function CompanyChat(
       channelMembersLoaded={state.channelMembersLoaded}
       members={state.members}
       agents={state.roster}
+      agentHostLabelFor={agentHostLabelFor}
       viewerUserId={state.activeAccount?.userId ?? null}
       loginId={state.activeAccount?.loginId ?? null}
       workspaceId={state.activeWorkspaceId}
@@ -89,9 +99,9 @@ export function CompanyChat(
       onCloseBrainPage={closeBrainPage}
       onSaveBrainTopic={saveBrainTopic}
       onRefreshBrainMemories={refreshBrainMemories}
-      onLoadChannelAccess={loadChannelAccess}
-      onAdmitChannelMembers={admitChannelMembers}
-      onRemoveChannelMember={removeChannelMember}
+      onLoadChannelAccess={access?.load ?? loadChannelAccess}
+      onAdmitChannelMembers={access?.admit ?? admitChannelMembers}
+      onRemoveChannelMember={access?.remove ?? removeChannelMember}
     />
   );
 }

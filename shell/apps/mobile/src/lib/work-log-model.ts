@@ -5,12 +5,11 @@
  * Zero `react-native`, zero `node:*`, zero `Buffer`.
  */
 import type {
-  AgentThreadStoreState,
   ModelSelection,
   RuntimeMode,
   ToolActivity,
 } from "../../../../packages/session-client/src/index.ts";
-import { getMobileComposerCapabilities } from "../agent-dm-model.ts";
+import { getMobileComposerCapabilities, type MobileComposerState } from "../agent-dm-model.ts";
 import {
   commandDisplayText,
   commandProgramName,
@@ -371,7 +370,7 @@ export function formatModelChipLabel(selection: ModelSelection | null): string |
 
 export function deriveComposerToolbarState(input: {
   readonly isOwnerLane: boolean;
-  readonly state: AgentThreadStoreState;
+  readonly state: MobileComposerState;
   readonly hostThreadAligned: boolean;
   readonly hasSwitchableModelChoices: boolean;
   readonly readOnly?: boolean;
@@ -387,7 +386,7 @@ export function deriveComposerToolbarState(input: {
       isOwnerLane: false,
       isLiveConnected: false,
       isWorking: false,
-      canSend: !readOnly,
+      canSend: !readOnly && (state.mode !== "async_fallback" || caps.canSend),
       canSteer: false,
       canInterrupt: false,
       canEditQueue: false,

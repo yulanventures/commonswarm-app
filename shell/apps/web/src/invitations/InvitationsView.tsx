@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { CONTENT_ROLES, CONTENT_ROLE_COPY } from "../../../../../src/protocol/household-access-copy.ts";
-import type { InvitationAccessRole, InvitationReviewStore } from "../../../../packages/runtime/src/index.ts";
+import { assertInviteDeployment, decodeMemberInvite } from "../../../../../site/src/lib/member-invite.ts";
+import type { InvitationAccessRole, InvitationReviewStore, LinkReview } from "../../../../packages/runtime/src/index.ts";
 import {
   Button,
   Card,
@@ -17,11 +18,12 @@ import { StageNotice } from "../shell/AuthScreen.tsx";
 export interface InvitationsViewProps {
   /** The review of invitations addressed to whoever is signed in. */
   readonly review: InvitationReviewStore;
+  readonly linkDeployment?: { url: string; anonKey: string };
   /** A workspace is open, so an invitation can be sent from it. */
   readonly canInvite: boolean;
-  readonly onInviteMember: (email: string) => Promise<void>;
+  readonly onInviteMember?: (email: string) => Promise<void>;
   /** The person joined a workspace: read the list of workspaces again. */
-  readonly onJoined: () => void;
+  readonly onJoined: (workspaceId: string | null) => void;
   readonly onOpenWorkspace: (workspaceId: string) => void;
 }
 
@@ -41,11 +43,14 @@ function expiryLabel(expiresAt: number): string {
  * The steps and their sentences are the shared controller's. This draws its view. What the
  * person is asked, and that nothing is chosen for them, is fixed (docs/slices/invitations.md).
  */
-export function InvitationsView({ review, canInvite, onInviteMember, onJoined, onOpenWorkspace }: InvitationsViewProps) {
-  const view = useSyncExternalStore(review.subscribe, review.getView);
+export function InvitationsView({ review, linkDeployment, canInvite, onInviteMember, onJoined, onOpenWorkspace }: InvitationsViewProps) {
   const formId = useId();
   /** The invitation open in the dialog, with the workspace its preview named. */
-  const [open, setOpen] = useState<{ readonly id: string; readonly workspace: string } | null>(null);
+  const [open, setOpen] = useState<{ id: string; workspace: string; link?: LinkReview } | null>(null);
+  const activeReview = open?.link ?? review;
+  const view = useSyncExternalStore(activeReview.subscribe, activeReview.getView);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const linkInput = useRef<HTMLInputElement>(null);
   const [role, setRole] = useState<InvitationAccessRole | null>(null);
   const [consent, setConsent] = useState(false);
   /** The row whose Decline was pressed once and waits for the second press. */
@@ -59,7 +64,7 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
 
   // The preview names the workspace by id; it is kept for the step after joining. Only the
   // preview of the invitation that is open counts: an earlier review's workspace is not this one's.
-  if (open && view.preview && view.preview.invitation_id === open.id) {
+  if (open && view.preview && (open.link || view.preview.invitation_id === open.id)) {
     reviewed.current = { workspaceId: view.preview.workspace_id, name: view.preview.workspace_name };
   }
 
@@ -74,7 +79,7 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
     const where = reviewed.current;
     setOpen(null);
     setJoined(where ?? { workspaceId: "", name: open.workspace });
-    onJoined();
+    onJoined(where?.workspaceId ?? null);
     void review.load();
   }, [view.joined, open, onJoined, review]);
 
@@ -86,22 +91,22 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
     }
   }, [open, view.preview, view.failed]);
 
-  const startReview = (id: string, workspace: string) => {
+  const startReview = (id: string, workspace: string, link?: LinkReview) => {
     reviewed.current = null;
     setJoined(null);
-    setOpen({ id, workspace });
+    setOpen({ id, workspace, link });
     setRole(null);
     setConsent(false);
     setDeclining(null);
     setLast("review");
-    void review.review(id);
+    void (link ? link.review() : review.review(id));
   };
 
   const closeReview = () => {
     // A join that is out cannot be walked away from: it would land with nobody told. The review
     // stays until the answer is in.
     if (view.busy) return;
-    const id = open?.id;
+    const id = open?.link ? null : open?.id;
     setOpen(null);
     // Focus goes back to the button that opened the review.
     if (id) {
@@ -123,7 +128,52 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
   const listFailed = view.failed && last === "list" && !open;
 
   return (
-    <div ref={rootRef} data-slot="invitations" className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+    <div ref={rootRef} data-slot="invitations" className={linkDeployment ? "flex flex-col gap-3" : "flex min-h-0 flex-1 flex-col overflow-y-auto"}>
+      {linkDeployment ? (
+        <form
+          className="flex flex-col gap-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            // Leave the capability out of form serialization and clear it before the preview.
+            const input = linkInput.current;
+            if (!input) return;
+            const value = input.value.trim();
+            input.value = "";
+            try {
+              const url = new URL(value);
+              if (url.protocol !== "https:" || url.pathname !== "/invite" || url.search || !url.hash.startsWith("#invite=")) {
+                throw new Error();
+              }
+              const payload = decodeMemberInvite(url.hash.slice("#invite=".length));
+              assertInviteDeployment(payload, linkDeployment);
+              const link = review.forLink(payload.invitation_token);
+              if (!link) throw new Error();
+              setLinkError(null);
+              startReview("", "workspace", link);
+            } catch {
+              setLinkError("Enter a valid invitation link for this deployment.");
+            }
+          }}
+        >
+          {/* Not `required`: the field is cleared on submit, and an empty value gets the same message. */}
+          <Field
+            ref={linkInput}
+            label="Invitation link"
+            nativeInput
+            className="invitation-link"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            data-1p-ignore
+            data-lpignore="true"
+            data-form-type="other"
+            error={linkError}
+          />
+          <Button type="submit" tone="primary" size="lg" block>Review invitation</Button>
+        </form>
+      ) : null}
       {listFailed ? (
         <StageNotice
           title="Invitations did not load"
@@ -136,7 +186,7 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
           }}
         />
       ) : (
-        <div className="flex w-full max-w-[calc(var(--spacing-message-max)+48px)] flex-col gap-3 px-3 pt-4 md:px-pad-header">
+        <div className={linkDeployment ? "flex flex-col gap-3" : "flex w-full max-w-[calc(var(--spacing-message-max)+48px)] flex-col gap-3 px-3 pt-4 md:px-pad-header"}>
           {joined ? (
             <Card data-invitation="joined" className={ROW}>
               <p className="min-w-0 flex-1 text-ink-body text-sm" role="status">
@@ -201,7 +251,7 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
             </p>
           ) : null}
 
-          {canInvite ? (
+          {canInvite && onInviteMember ? (
             <form
               data-slot="invite-form"
               className="flex items-end gap-2"
@@ -316,7 +366,7 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
               Not now
             </Button>
             {reviewGone ? (
-              <Button tone="primary" data-slot="dialog-action" onClick={() => open && startReview(open.id, open.workspace)}>
+              <Button tone="primary" data-slot="dialog-action" onClick={() => open && startReview(open.id, open.workspace, open.link)}>
                 Review again
               </Button>
             ) : (
@@ -327,7 +377,7 @@ export function InvitationsView({ review, canInvite, onInviteMember, onJoined, o
                 disabled={!preview || shownRole === null || !consent || view.busy}
                 onClick={() => {
                   setLast("join");
-                  void review.accept(shownRole ?? "", consent);
+                  void activeReview.accept(shownRole ?? "", consent);
                 }}
               >
                 {unknownResult ? "Check again" : `Join ${preview?.workspace_name ?? open?.workspace ?? ""}`}

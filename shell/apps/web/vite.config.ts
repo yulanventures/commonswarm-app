@@ -19,6 +19,7 @@ const captureBuild = process.env.SHELL_CAPTURE === "1";
 const stockEntry = !captureBuild;
 const sharedSiteLibModules = new Set([
   resolve(repoRoot, "site/src/lib/brain-links.ts"),
+  resolve(repoRoot, "site/src/lib/member-invite.ts"),
   resolve(repoRoot, "site/src/lib/todo-offer-terms.ts"),
 ]);
 
@@ -26,7 +27,7 @@ const DEFAULT_API_ORIGIN = "https://api.commonswarm.com";
 const DEFAULT_MCP_ORIGIN = "https://mcp.commonswarm.com";
 
 export const SHELL_PRODUCTION_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data: https://api.commonswarm.com/storage/v1/object/sign/; connect-src 'self' https://api.commonswarm.com wss://api.commonswarm.com https://mcp.commonswarm.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' blob: data:; img-src 'self' blob: data: https://api.commonswarm.com/storage/v1/object/sign/; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' https://api.commonswarm.com wss://api.commonswarm.com https://mcp.commonswarm.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self' blob:";
 
 function escapeHtmlAttr(value: string): string {
   return value
@@ -52,13 +53,15 @@ function buildMetaCsp(apiOrigin: string, mcpOrigin: string): string {
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self'",
-    "font-src 'self'",
+    "font-src 'self' blob: data:",
     `img-src 'self' blob: data: ${api.origin}/storage/v1/object/sign/`,
+    "media-src 'self' blob:",
+    "worker-src 'self' blob:",
     `connect-src 'self' ${api.origin} ${wsProto}//${api.host} ${mcp.origin}`,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
-    "frame-src 'none'",
+    "frame-src 'self' blob:",
   ].join("; ");
 }
 

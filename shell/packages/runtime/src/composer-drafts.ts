@@ -76,7 +76,15 @@ export interface ComposerDraftStoreOptions {
   readonly limits?: ComposerDraftLimits;
 }
 
+/** Only identity and the spelling in the draft. Never persist picker actions or host details. */
+export interface DraftMention {
+  readonly kind: "person" | "agent";
+  readonly id: string;
+  readonly name: string;
+}
+
 interface PersistedDraftEntry {
+  readonly mentions?: readonly DraftMention[];
   readonly w: string;
   readonly s: string;
   readonly t: string;
@@ -89,7 +97,7 @@ interface PersistedDraftBucket {
 }
 
 type PendingDraftOp =
-  | { readonly kind: "set"; readonly w: string; readonly s: string; readonly t: string; readonly u: number }
+  | ({ readonly kind: "set" } & PersistedDraftEntry)
   | { readonly kind: "clear"; readonly w: string; readonly s: string };
 
 const utf8Encoder = new TextEncoder();
@@ -258,7 +266,11 @@ export class ComposerDraftStore {
       const dedupeKey = surfaceMemoryKey(rec.w, rec.s);
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
+      const mentions = Array.isArray(rec.mentions) ? rec.mentions.flatMap((item: DraftMention) =>
+        item && (item.kind === "person" || item.kind === "agent") && typeof item.id === "string" &&
+          typeof item.name === "string" ? [{ kind: item.kind, id: item.id, name: item.name }] : []) : [];
       valid.push({
+        ...(mentions.length ? { mentions } : {}),
         w: rec.w,
         s: rec.s,
         t: clampDraftText(rec.t, this.maxDraftChars),
@@ -295,6 +307,7 @@ export class ComposerDraftStore {
             w: op.w,
             s: op.s,
             t: clamped,
+            ...(op.mentions ? { mentions: op.mentions } : {}),
             u: Math.max(op.u, maxExisting + 1),
           });
         }
@@ -452,18 +465,21 @@ export class ComposerDraftStore {
   }
 
   getDraft(scope: ComposerDraftScope | null | undefined): string {
-    if (!isValidComposerDraftScope(scope)) return "";
-    if (this.ownership && !this.ownership.hasDurableOwnership(scope.loginId)) {
-      this.purgeMemoryForLogin(scope.loginId);
-      return "";
-    }
-    this.touchedLoginIds.add(scope.loginId);
-    const entries = this.readEffectiveEntries(scope.loginId);
-    const found = entries.find((entry) => sameEntry(entry, scope.workspaceId, scope.surfaceKey));
-    return found ? found.t : "";
+    return this.readDraft(scope)?.text ?? "";
   }
 
-  setDraft(scope: ComposerDraftScope | null | undefined, text: string): void {
+  readDraft(scope: ComposerDraftScope | null | undefined) {
+    if (!isValidComposerDraftScope(scope)) return;
+    if (this.ownership && !this.ownership.hasDurableOwnership(scope.loginId)) {
+      this.purgeMemoryForLogin(scope.loginId);
+      return;
+    }
+    this.touchedLoginIds.add(scope.loginId);
+    const entry = this.readEffectiveEntries(scope.loginId).find((item) => sameEntry(item, scope.workspaceId, scope.surfaceKey));
+    return entry && { text: entry.t, mentions: entry.mentions };
+  }
+
+  setDraft(scope: ComposerDraftScope | null | undefined, text: string, mentions?: readonly DraftMention[]): void {
     if (!isValidComposerDraftScope(scope)) return;
     if (this.ownership && !this.ownership.hasDurableOwnership(scope.loginId)) {
       // Fail closed immediately when durable ownership has already been revoked.
@@ -485,6 +501,7 @@ export class ComposerDraftStore {
       w: scope.workspaceId,
       s: scope.surfaceKey,
       t: clamped,
+      ...(mentions?.length ? { mentions: mentions.map(({ kind, id, name }) => ({ kind, id, name })) } : {}),
       u: this.nextTimestamp(scope.loginId),
     };
     if (this.durableEnabled) {

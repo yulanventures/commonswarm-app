@@ -15,11 +15,12 @@ import { BrokerIpcServer } from "../../src/host/broker/ipc.ts";
 import { createDefaultHostPolicy, writePrivateBrokerJsonSync } from "../../src/host/broker/policy.ts";
 import { RemoteStockSession } from "../../src/host/broker/remote-stock-session.ts";
 import {
-  isAdmittedHostScopedStockBinding, isHostScopedStockBinding, sameStockBinding,
+  cleanStockValue, isAdmittedHostScopedStockBinding, isHostScopedStockBinding, sameStockBinding, scopedAcpResult,
+  scopedIssueResult, scopedLocalOwnerSettingsPatch, scopedRpcInput, scopedToolsResult, scopedWorkflowValue, stockDisposition,
   STOCK_HOST_EMPTY_SHELL, type StockBinding,
 } from "../../src/host/broker/stock-scope.ts";
 import {
-  stockHostProviderSettingsUpdate,
+  stockHostProviderSettingsUpdate, stockOwnerRpcAdmits,
 } from "../../src/host/broker/stock-provider-setup.ts";
 import { resolveHostStatePaths } from "../../src/host/cli/state.ts";
 import { EngineAdapter, type EngineTransport } from "../../src/host/engine-adapter/client.ts";
@@ -34,16 +35,21 @@ import { DesktopLocalProviderAuthManager, type LocalProviderAuthHostPort } from 
 import { createStockPreloadApi } from "../apps/desktop/src/preload.ts";
 import { StockEngineBridge, type StockEngineLease, type StockSocketEvent } from "../apps/desktop/src/stock-engine-bridge.ts";
 import { createStockProviderSetupPort } from "../apps/desktop/src/stock-provider-setup-port.ts";
+import type { StockOwnerRpcPort } from "../../src/host/broker/stock-engine-bridge.ts";
+import { createStockOwnerRpcPort } from "../apps/desktop/src/stock-owner-rpc-port.ts";
 import {
-  isStockSettingsRoutePath, observeStockEnvironment, readLocalStockEnvironments, readStockEnvironment,
-  readStockEnvironmentKind, readStockMarker, readStockSocketUrl, releaseStockSeat, selectStockHost, selectStockSeat,
-  setStockContextScopeKey, stockFetch, stockSocket, syncLocalStockSeats, syncStockHostFallback,
+  isStockSettingsRoutePath, isStockUsageRoutePath, isStockWorkflowsRoutePath, observeStockEnvironment, readLocalStockEnvironments,
+  readStockEnvironment, readStockEnvironmentKind, readStockMarker, readStockSocketUrl, releaseStockSeat,
+  selectStockHost, selectStockSeat, setStockContextScopeKey, stockFetch, stockSocket, syncLocalStockSeats,
+  syncStockHostFallback,
 } from "../apps/web/src/upstream-shims/lib/stock-ipc.ts";
 import {
   OrchestrationV2ShellHttpSnapshot, OrchestrationV2ShellStreamItem,
 } from "../packages/upstream-orchestration/src/generated/contracts/orchestrationV2.ts";
 import { ProviderAuthState, ProviderInstallState } from "../packages/upstream-orchestration/src/generated/contracts/providerSetup.ts";
 import { ServerConfigStreamEvent } from "../packages/upstream-orchestration/src/generated/contracts/server.ts";
+import { DatabaseStorageStatus } from "../packages/upstream-orchestration/src/generated/contracts/settings.ts";
+import { WorkflowCounts, WorkflowRunDetail, WorkflowRunsUpdate } from "../packages/upstream-orchestration/src/generated/contracts/workflow.ts";
 import { persistTestHostEnrollment } from "./support/desktop-provider-enrollment.ts";
 
 const require = createRequire(new URL("../apps/desktop/package.json", import.meta.url));
@@ -196,6 +202,8 @@ async function leaseEngine(t: TestContext) {
           "settings:write",
           "providers:manage",
           "environment:maintain",
+          "diagnostics:read",
+          "preview:operate",
         ],
       }));
     } else if (url.pathname.endsWith("/environment")) {
@@ -262,6 +270,7 @@ function ownerEngine(initialSettings: Record<string, unknown> = {}) {
   const calls: Array<{ kind: "call" | "subscribe"; method: string; payload: Record<string, unknown> }> = [];
   const storedSettings: Record<string, unknown> = structuredClone(initialSettings);
   const gates = new Map<string, Promise<void>>();
+  const extra = new Map<string, (params: Record<string, unknown>) => unknown>();
   const streams: Array<{
     method: string; instanceId: unknown; cancelled: boolean;
     handlers: Parameters<NonNullable<EngineTransport["subscribe"]>>[2];
@@ -343,6 +352,8 @@ function ownerEngine(initialSettings: Record<string, unknown> = {}) {
         if (method === "server.updateProvider") {
           return { providers: [rawProvider(String(params.instanceId))] } as T;
         }
+        const reply = extra.get(method);
+        if (reply) return reply(params) as T;
         throw new Error(`unexpected owner engine call ${method}`);
       },
       subscribe: async (method, params, handlers, beforeDispatch) => {
@@ -364,6 +375,7 @@ function ownerEngine(initialSettings: Record<string, unknown> = {}) {
     calls,
     storedSettings,
     open,
+    reply: (method: string, reply: (params: Record<string, unknown>) => unknown) => { extra.set(method, reply); },
     hold: (method: string) => {
       const gate = deferred();
       gates.set(method, gate.promise);
@@ -381,6 +393,9 @@ function createHostHarness(t: TestContext, lease: StockEngineLease, options: {
   readonly initialSettings?: Record<string, unknown>;
   readonly omitHostResolver?: boolean;
   readonly omitProviderSetup?: boolean;
+  readonly withOwnerRpc?: boolean;
+  /** Wires the owner settings port (MCP sign-in, ACP registry) with this ACP agent allowlist. */
+  readonly ownerRpc?: { readonly acpAgents: readonly string[] };
   readonly writeProviderOverride?: (provider: string, enabled: boolean | null) => void;
 } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), "cs-host-scope-"));
@@ -437,15 +452,30 @@ function createHostHarness(t: TestContext, lease: StockEngineLease, options: {
   ) => {
     signal.throwIfAborted();
     if (!ctx.isCurrent() || !hostRunning) throw new Error("unauthorized");
+    const acp = options.ownerRpc ? { allowedAcpAgents: [...options.ownerRpc.acpAgents] } : {};
     if (isHostScopedStockBinding(scope)) {
-      return { allowedProviders: [...allowed], projectSettingsAllowed: false };
+      return { allowedProviders: [...allowed], projectSettingsAllowed: false, ...acp };
     }
-    return { workspaceRoot: scope.workspaceRoot, allowedProviders: [...allowed], projectSettingsAllowed: true };
+    return { workspaceRoot: scope.workspaceRoot, allowedProviders: [...allowed], projectSettingsAllowed: true, ...acp };
   };
+  let ownerLive = true;
+  const realOwnerRpc = options.ownerRpc
+    ? createStockOwnerRpcPort({
+        openTransport: async (scopes) => owner.open(scopes),
+        authorizeSettings,
+        admits: (input, access) => stockOwnerRpcAdmits(input, access),
+        assertLive: () => { if (!ownerLive || !hostRunning) throw new Error("Stock settings authority changed."); },
+      })
+    : undefined;
 
   const providerSetup = options.omitProviderSetup
     ? undefined
     : createStockProviderSetupPort({ manager, authorizeSettings });
+  const ownerRpcCalls: string[] = [];
+  const stubOwnerRpc: StockOwnerRpcPort | undefined = options.withOwnerRpc
+    ? { call: async (_context, _scope, input) => { ownerRpcCalls.push(input.method); return undefined; } }
+    : undefined;
+  const ownerRpc = realOwnerRpc ?? stubOwnerRpc;
 
   const events: StockSocketEvent[] = [];
   const listeners = new Set<(event: StockSocketEvent) => void>();
@@ -474,11 +504,13 @@ function createHostHarness(t: TestContext, lease: StockEngineLease, options: {
               : null,
         }),
     getLease: () => lease,
+    previewFence: async () => () => {},
     authorizeSettings,
     ...(options.writeProviderOverride
       ? { writeProviderOverride: async (_ctx, _scope, provider, enabled) => options.writeProviderOverride!(provider, enabled) }
       : {}),
     ...(providerSetup ? { providerSetup } : {}),
+    ...(ownerRpc ? { ownerRpc } : {}),
     onDenied: (method, reason) => { denials.push({ method, reason }); },
     send: (target, event) => target.send(DESKTOP_STOCK_EVENT, event),
   });
@@ -503,11 +535,14 @@ function createHostHarness(t: TestContext, lease: StockEngineLease, options: {
     bridge,
     ipc,
     owner,
+    ownerRpcCalls,
     events,
     denials,
     replies,
     writePolicy,
     setHostScope: (next: StockBinding | null) => { hostScope = next; },
+    /** Flips the host's live local authority as the owner port's send fence reads it. */
+    setOwnerLive: (next: boolean) => { ownerLive = next; },
     signOut: () => {
       signedIn = false;
       current = false;
@@ -572,14 +607,17 @@ test("host-scoped registration reaches connected state with synthetic empty shel
   assert.equal(envBody.orchestrationProtocolVersion, 2);
   assert.deepEqual(envBody.capabilities, { modelCatalogRefresh: true });
 
-  // Session exposes orchestration:read + settings:write + providers:manage when built-in providers are allowed.
+  // Session exposes orchestration:read + diagnostics:read + settings:write + providers:manage + environment:maintain
+  // to the admitted local owner host scope when built-in providers are allowed.
   const sessionResp = await ui.http(reference, "/api/auth/session");
   assert.equal(sessionResp.ok, true);
   const sessionBody = JSON.parse(sessionResp.data!.body);
   assert.equal(sessionBody.authenticated, true);
-  assert.deepEqual(sessionBody.permissions, ["orchestration:read", "settings:write", "providers:manage"]);
+  assert.deepEqual(sessionBody.permissions, [
+    "orchestration:read", "diagnostics:read", "settings:write", "providers:manage", "environment:maintain",
+  ]);
   assert.deepEqual(sessionBody.scopes, sessionBody.permissions);
-  for (const forbidden of ["orchestration:operate", "filesystem:read", "terminal:read", "terminal:operate", "source-control:write", "environment:maintain"]) {
+  for (const forbidden of ["orchestration:operate", "filesystem:read", "terminal:read", "terminal:operate", "source-control:write"]) {
     assert.ok(!sessionBody.permissions.includes(forbidden), `unexpected scope ${forbidden}`);
   }
 
@@ -662,12 +700,13 @@ test("host-scoped registration withholds providers:manage and settings:write whe
   const sessionResp = await ui.http(reg.data!.reference, "/api/auth/session");
   assert.equal(sessionResp.ok, true);
   const session = JSON.parse(sessionResp.data!.body);
-  assert.deepEqual(session.permissions, ["orchestration:read"]);
+  // Maintenance does not depend on the provider allowlist, so it stays with the admitted local owner.
+  assert.deepEqual(session.permissions, ["orchestration:read", "diagnostics:read", "environment:maintain"]);
 });
 
 test("host-scoped registration refuses every thread, project, file, terminal, VCS, PR, schedule, attachment, secret, keybinding, and connector call with zero engine calls", { timeout: 20_000 }, async (t) => {
   const host = await leaseEngine(t);
-  const ui = createHostHarness(t, host.lease);
+  const ui = createHostHarness(t, host.lease, { withOwnerRpc: true });
   const reg = await ui.registerHost();
   assert.equal(reg.ok, true);
   const reference = reg.data!.reference;
@@ -680,8 +719,11 @@ test("host-scoped registration refuses every thread, project, file, terminal, VC
     /unavailable/,
   );
 
-  // Thread HTTP routes are denied with zero engine HTTP calls.
+  // C9 even with a live preview port the host has neither a preview key nor an HTTP grant.
   const httpCountBefore = host.httpPaths.length;
+  assert.ok(!Object.hasOwn(reg.data!, "previewKey"));
+  const fake = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  assert.equal((await ui.bridge.readResource(new Request(root + "/api/preview-stream/scoped/" + fake + "/download/" + fake))).status, 404);
   assert.equal((await ui.http(reference, `/api/orchestration/threads/${encodeURIComponent(threadA)}/bounded`)).ok, false);
   assert.equal((await ui.http(reference, `/api/orchestration/threads/${encodeURIComponent(threadA)}/history`, [["cursor", "c1"]])).ok, false);
   assert.equal(host.httpPaths.length, httpCountBefore);
@@ -689,11 +731,25 @@ test("host-scoped registration refuses every thread, project, file, terminal, VC
   await ui.open(reference);
 
   const deniedRpcs: Array<[string, Record<string, unknown>]> = [
+    ["preview.open", { threadId: threadA }],
+    ["preview.list", { threadId: threadA }],
+    ["subscribePreviewEvents", {}],
     ["orchestration.dispatchCommand", { type: "thread.stop", commandId: "cmd-1", threadId: threadA }],
     ["orchestration.getThreadProjection", { threadId: threadA }],
     ["orchestration.subscribeThread", { threadId: threadA }],
     ["orchestration.getThreadFamily", { threadId: threadA }],
     ["orchestration.searchThread", { threadId: threadA, query: "hello" }],
+    ["orchestration.searchThreads", { query: "hello" }],
+    ["orchestration.getOlderSettledThreads", { before: { settledAt: date }, limit: 10 }],
+    ["orchestration.getArchivedShellSnapshot", {}],
+    ["orchestration.getNativeChildWork", { threadId: threadA }],
+    ["orchestration.getWorkflowScript", { threadId: threadA, scriptPath: "workflows/a.ts" }],
+    ["orchestration.stopWorkflow", { threadId: threadA, subagentId: "node-1" }],
+    ["workflows.saveDefinition", { name: "deploy.ts", source: "export default 1" }],
+    ["workflows.deleteDefinition", { name: "deploy.ts" }],
+    ["scheduledTasks.rotateWebhookToken", { id: "sched-1" }],
+    ["scheduledTasks.listWebhookDeliveries", { id: "sched-1" }],
+    ["scheduledTasks.getWebhookDelivery", { id: "sched-1", deliveryId: "d-1" }],
     ["orchestration.forceStopThread", { threadId: threadA }],
     ["orchestration.getFullThreadDiff", { threadId: threadA, toTurnCount: 1 }],
     ["orchestration.getTurnDiff", { threadId: threadA, fromTurnCount: 0, toTurnCount: 1 }],
@@ -759,6 +815,27 @@ test("host-scoped registration refuses every thread, project, file, terminal, VC
     ["server.getProviderRuntimeModeLimits", { instanceId: "codex", cwd: "/tmp/workspace-a" }],
     ["server.refreshProviders", { instanceId: "codex", cwd: "/tmp/workspace-a" }],
     ["server.updateSettings", { patch: { projectSettingsOverrides: { "project-a": { providerInstances: { codex: { enabled: false } } } } } }],
+    // PR writes, issues and source control carry no project on a host binding.
+    ["pullRequests.comment", { projectId: "project-a", repository: "org/repo", number: 1, body: "hi" }],
+    ["pullRequests.submitReview", { projectId: "project-a", repository: "org/repo", number: 1, verdict: "approve", body: "", comments: [] }],
+    ["pullRequests.invalidate", {}],
+    ["pullRequests.reviewGuide", { projectId: "project-a", repository: "org/repo", number: 1 }],
+    ["pullRequests.routingIdentity", { host: "github.com" }],
+    ["git.resolvePullRequest", { cwd: "/tmp/workspace-a", reference: "1" }],
+    ["git.preparePullRequestThread", { cwd: "/tmp/workspace-a", reference: "1", mode: "local" }],
+    ["issueTrackers.list", {}],
+    ["issues.list", { state: "open" }],
+    ["issues.linkedThreads", { tracker: "github", host: "github.com", scope: "org/repo", key: "1" }],
+    ["issues.comment", { projectId: "project-a", tracker: "github", host: "github.com", scope: "org/repo", key: "1", body: "hi" }],
+    ["server.discoverSourceControl", {}],
+    ["sourceControl.starred", { provider: "github", host: "github.com", repository: "org/repo" }],
+    ["sourceControl.star", { provider: "github", host: "github.com", repository: "org/repo" }],
+    ["issueTrackers.connect", { tracker: "linear", token: "synthetic-tracker-token" }],
+    ["issueTrackers.bindProject", { projectId: "project-a", binding: null }],
+    ["sourceControl.signInStart", { provider: "github", host: "github.com" }],
+    ["sourceControl.signInWait", { provider: "github", host: "github.com" }],
+    ["sourceControl.signInCancel", { provider: "github", host: "github.com" }],
+    ["orchestration.dispatchCommand", { type: "thread.issue.unlink", commandId: "cmd-2", threadId: threadA, tracker: "github", host: "github.com", scope: "org/repo", key: "1" }],
   ];
 
   let id = 1;
@@ -771,6 +848,7 @@ test("host-scoped registration refuses every thread, project, file, terminal, VC
 
   assert.deepEqual(host.requests, [], "zero denied requests may reach the engine socket");
   assert.deepEqual(ui.owner.calls, [], "zero denied requests may reach the owner engine session");
+  assert.deepEqual(ui.ownerRpcCalls, [], "zero denied requests may reach the owner settings port");
 });
 
 test("host-scoped registration runs provider auth, install, update, and allowlisted host-level server.updateSettings without threads", { timeout: 20_000 }, async (t) => {
@@ -1269,7 +1347,7 @@ test("DesktopHost.resolveStockHostBinding and authorizeStockSettings verify owne
   assert.deepEqual(binding.allowedProviders, ["codex", "claudeAgent"]);
 
   const access = await host.authorizeStockSettings(pinnedOwner, binding, true, AbortSignal.timeout(5_000));
-  assert.deepEqual(access, { allowedProviders: ["codex", "claudeAgent"], projectSettingsAllowed: false });
+  assert.deepEqual(access, { allowedProviders: ["codex", "claudeAgent"], projectSettingsAllowed: false, allowedAcpAgents: [] });
 
   // Read-only calls within <=2s reuse the fenced members cache; writes ALWAYS bypass it.
   const readsAfterWrite = memberReadCount;
@@ -1278,7 +1356,7 @@ test("DesktopHost.resolveStockHostBinding and authorizeStockSettings verify owne
   assert.ok(cachedReadBinding);
   assert.equal(memberReadCount, readsAfterWrite, "read-only resolveStockHostBinding reuses <=2s members cache");
   const readOnlyAccess = await host.authorizeStockSettings(pinnedOwner, binding, false, AbortSignal.timeout(5_000));
-  assert.deepEqual(readOnlyAccess, { allowedProviders: ["codex", "claudeAgent"], projectSettingsAllowed: false });
+  assert.deepEqual(readOnlyAccess, { allowedProviders: ["codex", "claudeAgent"], projectSettingsAllowed: false, allowedAcpAgents: [] });
   assert.equal(memberReadCount, readsAfterWrite, "read-only authorizeStockSettings reuses <=2s members cache");
   await host.authorizeStockSettings(pinnedOwner, binding, true, AbortSignal.timeout(5_000));
   assert.equal(memberReadCount, readsAfterWrite + 1, "write authorizeStockSettings must bypass members cache");
@@ -1344,6 +1422,17 @@ test("renderer stock-ipc falls back to host-scoped registration on stock setting
   assert.equal(isStockSettingsRoutePath("/settings/hosts"), false);
   assert.equal(isStockSettingsRoutePath("/settings/accounts"), false);
   assert.equal(isStockSettingsRoutePath("/company/channels"), false);
+  assert.equal(isStockSettingsRoutePath("/workflows"), false);
+  assert.equal(isStockWorkflowsRoutePath("/workflows"), true);
+  assert.equal(isStockWorkflowsRoutePath("/workflows/run-1"), true);
+  assert.equal(isStockWorkflowsRoutePath("/workflows-other"), false);
+  assert.equal(isStockWorkflowsRoutePath("/company/channels"), false);
+  assert.equal(isStockSettingsRoutePath("/settings/maintenance"), true);
+  assert.equal(isStockSettingsRoutePath("/settings/diagnostics"), true);
+  assert.equal(isStockUsageRoutePath("/usage"), true);
+  assert.equal(isStockUsageRoutePath("/usage/"), true);
+  assert.equal(isStockUsageRoutePath("/usage-other"), false);
+  assert.equal(isStockUsageRoutePath("/settings/usage"), false);
 
   const host = await leaseEngine(t);
   const ui = createHostHarness(t, host.lease);
@@ -1476,6 +1565,16 @@ test("renderer stock-ipc falls back to host-scoped registration on stock setting
   assert.equal(readStockEnvironment(), undefined);
   assert.equal(readStockEnvironmentKind(), undefined);
 
+  // Navigate to #/workflows with no foreground seat: automatic host fallback registers host scope,
+  // and leaving #/workflows synchronously releases it.
+  rendererWindow.location.hash = "#/workflows";
+  for (const fn of routeListeners.get("hashchange") ?? []) fn();
+  await until(() => readStockEnvironment() !== undefined, "host fallback registered on /workflows");
+  assert.equal(readStockEnvironmentKind(), "host");
+  rendererWindow.history.pushState(null, "", "/company/channels");
+  assert.equal(readStockEnvironment(), undefined, "pushState out of /workflows must release host scope synchronously");
+  assert.equal(readStockEnvironmentKind(), undefined);
+
   // Delayed host registration response resolving AFTER an account switch exposes zero stale registration
   // and immediately releases the stale reference.
   rendererWindow.location.hash = "#/company/channels";
@@ -1519,4 +1618,972 @@ test("renderer stock-ipc falls back to host-scoped registration on stock setting
   assert.equal(readStockEnvironmentKind(), "host", "background syncLocalStockSeats must preserve active host fallback");
   assert.equal(readStockEnvironment(), activeHostEnvId);
   assert.ok(readLocalStockEnvironments().some((e) => e.kind === "host" && e.foreground));
+});
+
+const workflowRun = (runId: string, extra: Record<string, unknown> = {}) => ({
+  runId, workflow: "triage", version: 3, title: "Triage new issues", status: "waiting", detail: "Waiting for an answer",
+  result: null, pauses: 0, retired: false, resumesAt: null, parentRunId: null, parentStep: null,
+  subject: {
+    kind: "issue", key: "org/repo#7", title: "Crash on start", url: "https://example.com/org/repo/issues/7",
+    address: { projectId: "project-foreign", tracker: "github", scope: "org/repo", key: "7" },
+  },
+  startedAt: date, updatedAt: date, endedAt: null,
+  ...extra,
+});
+const workflowQuestion = {
+  runId: "run-1", name: "approve", request: { title: "Ship it?", choices: ["yes", "no"] }, askedAt: date,
+  thread: { threadId: "thread:project:99999999-9999-4999-8999-999999999999:88888888-8888-4888-8888-888888888888", environmentId: null },
+};
+const workflowSnapshot = {
+  workflows: [{ name: "triage", version: 3, triggers: ["every 1h"] }],
+  runs: [workflowRun("run-1")],
+  questions: [workflowQuestion],
+  hooks: [{ workflow: "triage", name: "issues", path: "/api/hooks/triage/hook-secret-path" }],
+};
+const workflowDetail = {
+  run: workflowRun("run-1"),
+  steps: [
+    {
+      name: "agent", kind: "agent", status: "completed", attempts: 1, detail: null,
+      threadId: "thread:project:99999999-9999-4999-8999-999999999999:88888888-8888-4888-8888-888888888888",
+      environmentId: "env-linked", result: { said: "ok" }, said: "ok", startedAt: date, endedAt: date,
+    },
+  ],
+  references: [
+    {
+      kind: "thread", key: "t-1", title: "Agent thread", url: null, address: { threadId: "thread-x" },
+      state: null, steps: ["agent"], origin: "step",
+    },
+  ],
+};
+
+test("admitted local owner host scope reads and answers workflows with workflowsEnabled; thread pointers are detached and secret frames dropped", { timeout: 20_000 }, async (t) => {
+  for (const method of [
+    "workflows.subscribe", "workflows.counts", "workflows.get", "workflows.about", "workflows.getDefinition",
+    "workflows.answer", "workflows.resume", "workflows.cancel",
+  ]) {
+    assert.notEqual(stockDisposition("rpc", method), "unavailable", method);
+    assert.notEqual(stockDisposition("rpc", method), "denied", method);
+    assert.equal(stockDisposition("rpc", method).startsWith("local_owner_"), false, `${method} must not use local_owner_*`);
+  }
+  assert.equal(stockDisposition("subscription", "workflows.subscribe"), "scoped_stream");
+  assert.equal(stockDisposition("subscription", "workflows.counts"), "scoped_stream");
+  for (const method of [
+    "workflows.saveDefinition", "workflows.deleteDefinition", "scheduledTasks.rotateWebhookToken",
+    "scheduledTasks.listWebhookDeliveries", "scheduledTasks.getWebhookDelivery",
+  ]) {
+    assert.equal(stockDisposition("rpc", method), "unavailable", method);
+  }
+  assert.equal(stockDisposition("event", "scheduledTask.ts:webhook"), "unavailable");
+
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease);
+  const reg = await ui.registerHost();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  await ui.open(reference);
+
+  // Settings: the host scope sees the engine's workflows switch and never the thread groups switch.
+  assert.equal((await ui.sendRpc(reference, 1, "server.getSettings", {})).ok, true);
+  await host.succeed("1", { enableProviderUpdateChecks: true, workflowsEnabled: true, threadGroupsEnabled: true });
+  const settings = await ui.waitExit(1);
+  assert.equal(settings.exit._tag, "Success");
+  assert.equal(settings.exit.value.workflowsEnabled, true);
+  assert.equal(settings.exit.value.threadGroupsEnabled, false);
+
+  assert.equal((await ui.sendRpc(reference, 2, "subscribeServerConfig", {})).ok, true);
+  await host.send("2", [{
+    version: 1, type: "snapshot",
+    config: rawConfig([rawProvider("codex")], { workflowsEnabled: true, threadGroupsEnabled: true }),
+  }]);
+  await until(() => ui.chunks(2).length === 1, "config snapshot");
+  const config = ui.chunks(2)[0] as { config: { settings: Record<string, unknown> } };
+  decodeUnknownSync(ServerConfigStreamEvent)(config);
+  assert.equal(config.config.settings.workflowsEnabled, true);
+  assert.equal(config.config.settings.threadGroupsEnabled, false);
+
+  // workflows.subscribe: rebuilt input, detached pointers, hooks dropped, secret frames dropped whole.
+  assert.equal((await ui.sendRpc(reference, 3, "workflows.subscribe", { changes: true, extra: "dropped" })).ok, true);
+  await host.send("3", [
+    workflowSnapshot,
+    { ...workflowSnapshot, runs: [workflowRun("run-2", { detail: `leak ${leaseToken}` })] },
+    {
+      _tag: "changed", runs: [workflowRun("run-3")], removed: ["run-0"], questions: [], closed: [{ runId: "run-0", name: "approve" }],
+    },
+  ]);
+  await until(() => ui.chunks(3).length === 2, "workflow frames");
+  const [snapshot, change] = ui.chunks(3) as [Record<string, any>, Record<string, any>];
+  decodeUnknownSync(WorkflowRunsUpdate)(snapshot);
+  decodeUnknownSync(WorkflowRunsUpdate)(change);
+  assert.equal("hooks" in snapshot, false, "hook addresses are never forwarded");
+  assert.equal(snapshot.questions[0].thread, null);
+  assert.equal(snapshot.runs[0].subject.address, null);
+  assert.deepEqual(change.removed, ["run-0"]);
+  assert.doesNotMatch(JSON.stringify(ui.chunks(3)), new RegExp(`${leaseToken}|hook-secret-path|project-foreign|99999999-9999`));
+
+  assert.equal((await ui.sendRpc(reference, 4, "workflows.counts", {})).ok, true);
+  await host.send("4", [{ needsYou: 1, active: 2, total: 9 }]);
+  await until(() => ui.chunks(4).length === 1, "workflow counts");
+  decodeUnknownSync(WorkflowCounts)(ui.chunks(4)[0]);
+
+  assert.equal((await ui.sendRpc(reference, 5, "workflows.get", { runId: "run-1", include: "everything" })).ok, true);
+  await host.succeed("5", workflowDetail);
+  const detail = await ui.waitExit(5);
+  assert.equal(detail.exit._tag, "Success");
+  decodeUnknownSync(WorkflowRunDetail)(detail.exit.value);
+  assert.equal(detail.exit.value.steps[0].threadId, null);
+  assert.equal(detail.exit.value.steps[0].environmentId, null);
+  assert.equal(detail.exit.value.references[0].address, null);
+
+  assert.equal((await ui.sendRpc(reference, 6, "workflows.get", { runId: "run-2" })).ok, true);
+  await host.succeed("6", { ...workflowDetail, run: workflowRun("run-2", { title: leaseToken }) });
+  assert.equal((await ui.waitExit(6)).exit._tag, "Failure", "a secret-bearing reply is refused whole");
+
+  assert.equal((await ui.sendRpc(reference, 7, "workflows.answer", {
+    runId: "run-1", name: "approve", choice: "yes", reason: "Looks good\nShip it", extra: true,
+  })).ok, true);
+  await host.succeed("7", null);
+  assert.equal((await ui.waitExit(7)).exit._tag, "Success");
+  assert.equal((await ui.sendRpc(reference, 8, "workflows.cancel", { runId: "run-1" })).ok, true);
+  await host.succeed("8", null);
+  assert.equal((await ui.waitExit(8)).exit._tag, "Success");
+
+  const before = host.requests.length;
+  for (const [index, [tag, payload]] of ([
+    ["workflows.saveDefinition", { name: "deploy.ts", source: "export default 1" }],
+    ["workflows.deleteDefinition", { name: "deploy.ts" }],
+    ["workflows.get", { runId: "../run" }],
+    ["workflows.answer", { runId: "run-1", name: "approve", choice: "bad\u0000choice" }],
+    ["workflows.answer", { runId: "run-1", name: "approve", choice: "yes", reason: "r".repeat(64_001) }],
+    ["workflows.resume", {}],
+    ["workflows.about", { subject: "" }],
+    ["scheduledTasks.rotateWebhookToken", { id: "sched-1" }],
+  ] as const).entries()) {
+    const reqId = 20 + index;
+    assert.equal((await ui.sendRpc(reference, reqId, tag, payload)).ok, true);
+    assert.equal((await ui.waitExit(reqId)).exit._tag, "Failure", tag);
+  }
+  assert.equal(host.requests.length, before, "refused workflow calls never reach the engine");
+  assert.deepEqual(
+    host.requests.filter((request) => request.tag.startsWith("workflows.")).map((request) => [request.tag, request.payload]),
+    [
+      ["workflows.subscribe", { changes: true }],
+      ["workflows.counts", {}],
+      ["workflows.get", { runId: "run-1" }],
+      ["workflows.get", { runId: "run-2" }],
+      ["workflows.answer", { runId: "run-1", name: "approve", choice: "yes", reason: "Looks good\nShip it" }],
+      ["workflows.cancel", { runId: "run-1" }],
+    ],
+  );
+});
+
+test("seat scopes and non-admitted host bindings get workflows unavailable and workflowsEnabled false", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease);
+  const reg = await ui.registerThread();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  await ui.open(reference);
+
+  assert.equal((await ui.sendRpc(reference, 1, "server.getSettings", {})).ok, true);
+  await host.succeed("1", { enableProviderUpdateChecks: true, workflowsEnabled: true, threadGroupsEnabled: true });
+  const settings = await ui.waitExit(1);
+  assert.equal(settings.exit._tag, "Success");
+  assert.equal(settings.exit.value.workflowsEnabled, false, "a seat never offers /workflows");
+  assert.equal(settings.exit.value.threadGroupsEnabled, true, "a seat sees the engine's thread groups switch");
+
+  const before = host.requests.length;
+  for (const [index, [tag, payload]] of ([
+    ["workflows.subscribe", {}],
+    ["workflows.counts", {}],
+    ["workflows.get", { runId: "run-1" }],
+    ["workflows.about", { subject: "https://example.com/org/repo/issues/7" }],
+    ["workflows.getDefinition", {}],
+    ["workflows.answer", { runId: "run-1", name: "approve", choice: "yes" }],
+    ["workflows.resume", { runId: "run-1" }],
+    ["workflows.cancel", { runId: "run-1" }],
+    ["workflows.saveDefinition", { name: "deploy.ts", source: "export default 1" }],
+    ["workflows.deleteDefinition", { name: "deploy.ts" }],
+  ] as const).entries()) {
+    const reqId = 10 + index;
+    assert.equal((await ui.sendRpc(reference, reqId, tag, payload)).ok, true);
+    assert.equal((await ui.waitExit(reqId)).exit._tag, "Failure", tag);
+  }
+  assert.equal(host.requests.length, before, "seat workflow calls never reach the engine");
+  assert(ui.denials.filter((denial) => denial.method.startsWith("workflows.")).every((denial) => denial.reason === "unavailable"));
+
+  // Input and output helpers refuse every scope but the admitted host.
+  const clean = (scope: StockBinding) => (value: unknown) => cleanStockValue(value, scope, () => false);
+  for (const scope of [
+    makeThreadBinding(),
+    makeHostBinding({ canWrite: false }),
+    makeHostBinding({ role: "admin" }),
+    makeHostBinding({ localOwner: false }),
+    makeHostBinding({ engineId: "remote-engine" }),
+    makeHostBinding({ keyId: undefined }),
+  ]) {
+    for (const [method, payload] of [
+      ["workflows.subscribe", {}], ["workflows.counts", {}], ["workflows.get", { runId: "run-1" }],
+      ["workflows.getDefinition", {}], ["workflows.answer", { runId: "run-1", name: "a", choice: "b" }],
+      ["workflows.resume", { runId: "run-1" }], ["workflows.cancel", { runId: "run-1" }],
+      ["workflows.about", { subject: "https://example.com" }],
+    ] as const) {
+      assert.equal(scopedRpcInput(method, payload, scope, () => false), null, `${method} for ${JSON.stringify(scope.kind)}`);
+    }
+    assert.equal(scopedWorkflowValue(workflowSnapshot, scope, clean(scope)), undefined);
+  }
+  const admitted = makeHostBinding();
+  assert.equal(isAdmittedHostScopedStockBinding(admitted), true);
+  assert.deepEqual(scopedRpcInput("workflows.resume", { runId: "run-1", extra: 1 }, admitted, () => false), { runId: "run-1" });
+  assert.equal(scopedRpcInput("workflows.saveDefinition", { name: "a.ts", source: "" }, admitted, () => false), null);
+  assert.equal(scopedRpcInput("workflows.deleteDefinition", { name: "a.ts" }, admitted, () => false), null);
+});
+
+test("git.preparePullRequestThread always carries the bound thread and refuses a foreign one or a host binding", () => {
+  const owner: StockBinding = {
+    ownerId: "owner-1", workspaceId: "workspace-1", seatId: "seat-1", projectId: "project-a", threadId: "thread-a",
+    engineId: "engine-1", deviceId: "device-1", deviceGeneration: 1, bindingId: "binding-1", epoch: 1,
+    workspaceRoot: "/tmp/workspace-a", canWrite: true, localOwner: true, keyId: "key-1", role: "owner",
+  };
+  const base = { cwd: "/tmp/workspace-a", reference: "1053", mode: "local" };
+  assert.deepEqual(scopedRpcInput("git.preparePullRequestThread", base, owner, () => false), { ...base, threadId: "thread-a" });
+  assert.deepEqual(
+    scopedRpcInput("git.preparePullRequestThread", { ...base, threadId: "thread-a" }, owner, () => false),
+    { ...base, threadId: "thread-a" },
+  );
+  assert.equal(scopedRpcInput("git.preparePullRequestThread", { ...base, threadId: "thread-b" }, owner, () => false), null);
+  assert.equal(scopedRpcInput("git.preparePullRequestThread", { ...base, mode: "worktree" }, owner, () => false), null);
+  assert.equal(scopedRpcInput("git.preparePullRequestThread", base, { ...owner, threadId: "" }, () => false), null);
+  assert.equal(scopedRpcInput("git.preparePullRequestThread", base, { ...owner, canWrite: false }, () => false), null);
+  assert.equal(scopedRpcInput("git.preparePullRequestThread", base, { ...owner, kind: "host" }, () => false), null);
+});
+
+test("issueTrackers.list discloses account detail and scopes only through the bound project's own binding", () => {
+  const owner: StockBinding = {
+    ownerId: "owner-1", workspaceId: "workspace-1", seatId: "seat-1", projectId: "project-a", threadId: "thread-a",
+    engineId: "engine-1", deviceId: "device-1", deviceGeneration: 1, bindingId: "binding-1", epoch: 1,
+    workspaceRoot: "/tmp/workspace-a", canWrite: true, localOwner: true, keyId: "key-1", role: "owner",
+  };
+  const clean = (value: unknown) => cleanStockValue(value, owner, () => false);
+  const connection = (tracker: string, extra: Record<string, unknown>) => ({
+    tracker, host: `${tracker}.app.example.org`, displayName: tracker, scopeNoun: "team",
+    credential: { label: "API key", helpUrl: null, fields: [] },
+    connected: true, account: `${tracker}-bot`, detail: null, workspace: `${tracker}-workspace`,
+    fields: { site: `${tracker}-site` }, hostWideNote: `${tracker}-note`, ...extra,
+  });
+  const trackers = [
+    connection("linear", { scopes: [{ key: "OURS", name: "Ours" }, { key: "THEIRS", name: "Theirs" }, { key: "FREE", name: "Free" }] }),
+    connection("jira", { scopes: [{ key: "FOREIGN", name: "Foreign" }] }),
+    connection("plane", { scopes: [{ key: "UNUSED", name: "Unused" }] }),
+  ];
+  const accounts = [
+    connection("linear", { accountId: "second", scopes: [{ key: "OTHER", name: "Other" }] }),
+    connection("linear", { accountId: "third", scopes: [{ key: "MINE", name: "Mine" }, { key: "SPARE", name: "Spare" }] }),
+    connection("linear", { accountId: "fourth", scopes: [{ key: "LOOSE", name: "Loose" }] }),
+  ];
+  const list = (raw: unknown) => {
+    const outcome = scopedIssueResult("issueTrackers.list", raw, owner, clean);
+    assert.equal(outcome.ok, true);
+    return (outcome as { value: Record<string, any> }).value;
+  };
+  const descriptorOnly = (entry: Record<string, unknown>, tracker: string) => {
+    assert.deepEqual(entry, {
+      tracker, displayName: tracker, host: `${tracker}.app.example.org`, scopeNoun: "team",
+      credential: { label: "API key", helpUrl: null, fields: [] },
+      connected: false, account: null, detail: null, scopes: [],
+    });
+  };
+
+  // 1. The bound project's own bindings name a first and an added account.
+  const value = list({
+    trackers, accounts,
+    bindings: {
+      "project-a": { tracker: "linear", scope: "OURS" },
+      "project-b": { tracker: "linear", scope: "THEIRS" },
+      "project-c": { tracker: "jira", scope: "FOREIGN" },
+    },
+    accountBindings: {
+      "project-a": { tracker: "linear", accountId: "third", scope: "MINE" },
+      "project-d": { tracker: "linear", accountId: "second", scope: "OTHER" },
+    },
+  });
+  const byTracker = Object.fromEntries(value.trackers.map((entry: Record<string, unknown>) => [entry.tracker, entry]));
+  // A shared account keeps only the scopes the bound project names: not another project's, not a reachable unbound one.
+  assert.deepEqual(byTracker.linear.scopes.map((item: { key: string }) => item.key), ["OURS"]);
+  assert.equal(byTracker.linear.account, "linear-bot");
+  descriptorOnly(byTracker.jira, "jira");
+  descriptorOnly(byTracker.plane, "plane");
+  assert.deepEqual(value.accounts.map((entry: Record<string, unknown>) => entry.accountId), ["third"]);
+  assert.deepEqual(value.accounts[0].scopes.map((item: { key: string }) => item.key), ["MINE"]);
+  assert.deepEqual(Object.keys(value.bindings), ["project-a"]);
+  assert.deepEqual(Object.keys(value.accountBindings), ["project-a"]);
+  assert.doesNotMatch(JSON.stringify(value), /THEIRS|FREE|FOREIGN|UNUSED|OTHER|SPARE|LOOSE|project-[bcd]|jira-|plane-|second|fourth/);
+
+  // 2. Empty and missing binding maps disclose no account detail at all.
+  for (const raw of [
+    { trackers, accounts, bindings: {}, accountBindings: {} },
+    { trackers, accounts, bindings: {} },
+    { trackers, accounts, bindings: { "project-b": { tracker: "linear", scope: "THEIRS" } } },
+  ]) {
+    const empty = list(raw);
+    for (const entry of empty.trackers) descriptorOnly(entry, entry.tracker as string);
+    assert.deepEqual(empty.accounts, []);
+    assert.doesNotMatch(JSON.stringify(empty), /-bot|-workspace|-site|-note|OURS|THEIRS|FREE|second|third|fourth/);
+  }
+});
+
+test("issueTrackers.list keys membership on the raw validated identity, so a redacted or malformed id never borrows a bound account", () => {
+  const owner: StockBinding = {
+    ownerId: "owner-1", workspaceId: "workspace-1", seatId: "seat-1", projectId: "project-a", threadId: "thread-a",
+    engineId: "engine-1", deviceId: "device-1", deviceGeneration: 1, bindingId: "binding-1", epoch: 1,
+    workspaceRoot: "/tmp/workspace-a", canWrite: true, localOwner: true, keyId: "key-1", role: "owner",
+  };
+  // The secret filter redacts this account id, so cleaning removes it from the row.
+  const clean = (value: unknown) => cleanStockValue(value, owner, (text) => text === "redacted-id");
+  const row = (extra: Record<string, unknown>) => ({
+    tracker: "linear", host: "linear.app.example.org", displayName: "Linear", scopeNoun: "team",
+    credential: { label: "API key", helpUrl: null, fields: [] }, connected: true, detail: null, ...extra,
+  });
+  const outcome = scopedIssueResult("issueTrackers.list", {
+    trackers: [
+      row({ account: "bound-bot", workspace: "bound-ws", scopes: [{ key: "OURS", name: "Ours" }] }),
+      // A first-account row that carries an id is malformed and drops out.
+      row({ accountId: "stray", account: "stray-bot", workspace: "stray-ws", scopes: [{ key: "OURS", name: "Ours" }] }),
+    ],
+    accounts: [
+      row({ accountId: "redacted-id", account: "intruder-bot", workspace: "intruder-ws", fields: { site: "intruder-site" },
+        scopes: [{ key: "OURS", name: "Ours" }, { key: "INTRUDER", name: "Intruder" }] }),
+      row({ account: "no-id-bot", workspace: "no-id-ws", scopes: [{ key: "OURS", name: "Ours" }] }),
+      row({ accountId: "Bad_Id", account: "bad-id-bot", workspace: "bad-id-ws", scopes: [{ key: "OURS", name: "Ours" }] }),
+    ],
+    bindings: { "project-a": { tracker: "linear", scope: "OURS" } },
+    accountBindings: {},
+  }, owner, clean);
+  assert.equal(outcome.ok, true);
+  const value = (outcome as { value: Record<string, any> }).value;
+  assert.equal(value.trackers.length, 1);
+  assert.equal(value.trackers[0].account, "bound-bot");
+  assert.deepEqual(value.trackers[0].scopes.map((item: { key: string }) => item.key), ["OURS"]);
+  assert.deepEqual(value.accounts, []);
+  assert.doesNotMatch(JSON.stringify(value), /intruder|INTRUDER|no-id|bad-id|stray/);
+});
+
+const ITEM_10A_METHODS = [
+  "server.getUsageSummary", "server.getHostResources", "server.getProcessDiagnostics",
+  "server.getProcessResourceHistory", "server.getResourceTelemetryHistory", "server.getTraceDiagnostics",
+  "server.refreshUsageRates", "server.retryResourceTelemetry", "server.signalProcess", "server.runStorageCleanup",
+  "server.reclaimDatabaseSpace", "subscribeResourceTelemetry", "server.getDatabaseStorage", "server.getStorageCleanupReport",
+] as const;
+const ITEM_10A_VALID_INPUT: Record<(typeof ITEM_10A_METHODS)[number], Record<string, unknown>> = {
+  "server.getUsageSummary": { sinceDay: "2026-12-01", untilDay: "2026-12-10", timeZone: "UTC" },
+  "server.getHostResources": {},
+  "server.getProcessDiagnostics": {},
+  "server.getProcessResourceHistory": { windowMs: 3_600_000, bucketMs: 60_000 },
+  "server.getResourceTelemetryHistory": { windowMs: 3_600_000, bucketMs: 60_000 },
+  "server.getTraceDiagnostics": {},
+  "server.refreshUsageRates": {},
+  "server.retryResourceTelemetry": {},
+  "server.signalProcess": { pid: 4200, startTimeMs: 2000, signal: "SIGINT" },
+  "server.runStorageCleanup": {},
+  "server.reclaimDatabaseSpace": {},
+  "subscribeResourceTelemetry": {},
+  "server.getDatabaseStorage": {},
+  "server.getStorageCleanupReport": {},
+};
+
+function diagnosticsProcess(pid: number, startTimeMs: number, depth: number, command: string) {
+  return {
+    pid, startTimeMs, ppid: depth === 0 ? 1 : 4100, pgid: { _tag: "None" }, status: "S", cpuPercent: 0.5,
+    rssBytes: 1024, elapsed: "01:00", command, depth, childPids: [],
+  };
+}
+
+function telemetryProcess(pid: number, startTimeMs: number, category: string) {
+  return {
+    identity: { pid, startTimeMs }, ppid: 4100, childPids: [], depth: category === "server" ? 0 : 1,
+    name: "proc", command: "proc --serve", status: "S", category, cpuPercent: 0, cpuTimeMs: 0,
+    residentBytes: 0, peakResidentBytes: 0, virtualBytes: 0, ioReadBytes: 0, ioWriteBytes: 0,
+    ioReadBytesPerSecond: 0, ioWriteBytesPerSecond: 0, ioSemantics: "storage", runTimeMs: 0, firstSeenAt: date,
+  };
+}
+
+test("admitted local owner host scope reads usage and diagnostics, runs maintenance, and signals only observed engine descendants", { timeout: 20_000 }, async (t) => {
+  for (const method of [
+    "server.getUsageSummary", "server.getHostResources", "server.getProcessDiagnostics",
+    "server.getProcessResourceHistory", "server.getResourceTelemetryHistory", "server.getTraceDiagnostics",
+  ]) {
+    assert.equal(stockDisposition("rpc", method), "scoped_read", method);
+  }
+  for (const method of [
+    "server.refreshUsageRates", "server.retryResourceTelemetry", "server.signalProcess",
+    "server.runStorageCleanup", "server.reclaimDatabaseSpace",
+  ]) {
+    assert.equal(stockDisposition("rpc", method), "local_owner_write", method);
+  }
+  for (const method of ["subscribeResourceTelemetry", "server.getDatabaseStorage", "server.getStorageCleanupReport"]) {
+    assert.equal(stockDisposition("rpc", method), "local_owner_stream", method);
+    assert.equal(stockDisposition("subscription", method), "local_owner_stream", method);
+  }
+
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease);
+  const reg = await ui.registerHost();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  const session = JSON.parse((await ui.http(reference, "/api/auth/session")).data!.body);
+  assert.ok(session.permissions.includes("diagnostics:read"));
+  assert.ok(session.permissions.includes("environment:maintain"));
+  await ui.open(reference);
+
+  // Usage: the input is rebuilt and the access requests keep only allowed built-in providers.
+  assert.equal((await ui.sendRpc(reference, 1, "server.getUsageSummary", {
+    sinceDay: "2026-12-01", untilDay: "2026-12-10", timeZone: "UTC", resolution: "day",
+    modelFilter: { include: [{ provider: "codex", model: "gpt-5" }] }, extra: "dropped",
+  })).ok, true);
+  await host.succeed("1", {
+    contractVersion: 1, readAt: date, timeZone: "UTC", sinceDay: "2026-12-01", untilDay: "2026-12-10",
+    buckets: [], sources: [], scanDurationMs: 4,
+    accessRequests: [
+      { instanceId: "codex", driver: "codex", provider: "codex", paths: [] },
+      { instanceId: "foreignProvider", driver: "foreign", provider: "foreign", paths: [] },
+    ],
+  });
+  const usage = await ui.waitExit(1);
+  assert.equal(usage.exit._tag, "Success");
+  assert.deepEqual(usage.exit.value.accessRequests.map((row: { instanceId: string }) => row.instanceId), ["codex"]);
+  assert.deepEqual(host.requests.find((request) => request.tag === "server.getUsageSummary")?.payload, {
+    sinceDay: "2026-12-01", untilDay: "2026-12-10", timeZone: "UTC", resolution: "day",
+    modelFilter: { include: [{ provider: "codex", model: "gpt-5" }] },
+  });
+
+  // Before any diagnostics read, no pid is signalable.
+  const beforeSeed = host.requests.length;
+  assert.equal((await ui.sendRpc(reference, 2, "server.signalProcess", { pid: 4200, startTimeMs: 2000, signal: "SIGINT" })).ok, true);
+  assert.equal((await ui.waitExit(2)).exit._tag, "Failure");
+  assert.equal(host.requests.length, beforeSeed);
+
+  // Process diagnostics seed the observed descendants and drop a secret-bearing command line.
+  assert.equal((await ui.sendRpc(reference, 3, "server.getProcessDiagnostics", {})).ok, true);
+  await host.succeed("3", {
+    serverPid: 4100, readAt: date, processCount: 4, totalRssBytes: 4096, totalCpuPercent: 2,
+    processes: [
+      diagnosticsProcess(4100, 1000, 0, "node server"),
+      diagnosticsProcess(4200, 2000, 1, "codex app-server"),
+      diagnosticsProcess(4300, 3000, 2, `curl -H ${leaseToken}`),
+      diagnosticsProcess(4400, 4000, 0, "unrelated root"),
+    ],
+    error: { _tag: "None" },
+  });
+  const diagnostics = await ui.waitExit(3);
+  assert.equal(diagnostics.exit._tag, "Success");
+  assert.equal(diagnostics.exit.value.processes.length, 4);
+  assert.equal(diagnostics.exit.value.processes[2].command, "[redacted]");
+  assert.doesNotMatch(JSON.stringify(diagnostics.exit.value), new RegExp(leaseToken));
+
+  // Resource telemetry adds signalable categories only.
+  assert.equal((await ui.sendRpc(reference, 4, "subscribeResourceTelemetry", { extra: true })).ok, true);
+  await host.send("4", [{
+    readAt: date, sampleIntervalMs: 1000,
+    processes: [
+      telemetryProcess(4100, 1000, "server"),
+      telemetryProcess(4500, 5000, "server-child"),
+      telemetryProcess(4600, 6000, "electron-main"),
+    ],
+    groups: {}, power: {}, speedLimitPercent: { _tag: "None" }, attribution: { readAt: date, entries: [] }, health: {},
+  }]);
+  await until(() => ui.chunks(4).length === 1, "telemetry snapshot");
+  assert.equal((ui.chunks(4)[0] as { processes: unknown[] }).processes.length, 3);
+  assert.deepEqual(host.requests.find((request) => request.tag === "subscribeResourceTelemetry")?.payload, {});
+
+  // Accepted: observed, non-root descendants with their exact start time and SIGINT or SIGKILL.
+  assert.equal((await ui.sendRpc(reference, 5, "server.signalProcess", { pid: 4200, startTimeMs: 2000, signal: "SIGINT" })).ok, true);
+  await host.succeed("5", { pid: 4200, signal: "SIGINT", signaled: true, message: { _tag: "None" } });
+  const signaled = await ui.waitExit(5);
+  assert.equal(signaled.exit._tag, "Success");
+  assert.equal(signaled.exit.value.signaled, true);
+  assert.equal((await ui.sendRpc(reference, 6, "server.signalProcess", { pid: 4500, startTimeMs: 5000, signal: "SIGKILL" })).ok, true);
+  await host.succeed("6", { pid: 4500, signal: "SIGKILL", signaled: true, message: { _tag: "None" } });
+  assert.equal((await ui.waitExit(6)).exit._tag, "Success");
+
+  // Refused before the engine: serverPid, unobserved, wrong start time, root-level row, unsignalable
+  // category, and malformed pid, start time, signal or keys.
+  const beforeRefusals = host.requests.length;
+  for (const [index, payload] of ([
+    { pid: 4100, startTimeMs: 1000, signal: "SIGINT" },
+    { pid: 9999, startTimeMs: 1, signal: "SIGINT" },
+    { pid: 4200, startTimeMs: 2001, signal: "SIGINT" },
+    { pid: 4400, startTimeMs: 4000, signal: "SIGINT" },
+    { pid: 4600, startTimeMs: 6000, signal: "SIGINT" },
+    { pid: 1, startTimeMs: 0, signal: "SIGINT" },
+    { pid: 2_147_483_648, startTimeMs: 0, signal: "SIGINT" },
+    { pid: 4200.5, startTimeMs: 2000, signal: "SIGINT" },
+    { pid: "4200", startTimeMs: 2000, signal: "SIGINT" },
+    { pid: 4200, startTimeMs: -1, signal: "SIGINT" },
+    { pid: 4200, startTimeMs: 2000, signal: "SIGTERM" },
+    { pid: 4200, startTimeMs: 2000, signal: "sigint" },
+    { pid: 4200, startTimeMs: 2000 },
+    { pid: 4200, startTimeMs: 2000, signal: "SIGINT", serverPid: 4100 },
+  ] as const).entries()) {
+    const reqId = 20 + index;
+    assert.equal((await ui.sendRpc(reference, reqId, "server.signalProcess", payload)).ok, true);
+    assert.equal((await ui.waitExit(reqId)).exit._tag, "Failure", JSON.stringify(payload));
+  }
+  assert.equal(host.requests.length, beforeRefusals, "refused signals never reach the engine");
+  assert.deepEqual(
+    host.requests.filter((request) => request.tag === "server.signalProcess").map((request) => request.payload),
+    [{ pid: 4200, startTimeMs: 2000, signal: "SIGINT" }, { pid: 4500, startTimeMs: 5000, signal: "SIGKILL" }],
+  );
+
+  // Maintenance: cleanup reports detach foreign thread ids; database status streams null first.
+  assert.equal((await ui.sendRpc(reference, 40, "server.runStorageCleanup", { force: true })).ok, true);
+  await host.succeed("40", {
+    trigger: "manual", startedAt: date, finishedAt: date, omittedCount: 0, bytesFreed: 2048,
+    counts: { removed: 1, kept: 0, failed: 0 },
+    entries: [{
+      kind: "worktree", outcome: "removed", reason: "merged", path: "/tmp/worktrees/feature", projectPath: null,
+      threadId: "thread:project:33333333-3333-4333-8333-333333333333:44444444-4444-4444-8444-444444444444",
+      threadTitle: "Feature", bytes: 2048, files: 3,
+    }],
+  });
+  const cleanup = await ui.waitExit(40);
+  assert.equal(cleanup.exit._tag, "Success");
+  assert.equal(cleanup.exit.value.entries[0].threadId, null);
+  assert.equal(cleanup.exit.value.counts.removed, 1);
+  assert.deepEqual(host.requests.find((request) => request.tag === "server.runStorageCleanup")?.payload, {});
+
+  assert.equal((await ui.sendRpc(reference, 41, "server.getDatabaseStorage", {})).ok, true);
+  const storage = {
+    databaseBytes: 1_048_576, reclaimableBytes: 524_288, incrementalVacuumEnabled: false,
+    compactCommand: "doctor --compact", canReclaim: true,
+  };
+  await host.send("41", [null, storage]);
+  await until(() => ui.chunks(41).length === 2, "database storage");
+  assert.deepEqual(ui.chunks(41), [null, storage]);
+  decodeUnknownSync(DatabaseStorageStatus)(ui.chunks(41)[1]);
+
+  assert.equal((await ui.sendRpc(reference, 42, "server.reclaimDatabaseSpace", {})).ok, true);
+  await host.succeed("42", null);
+  assert.equal((await ui.waitExit(42)).exit._tag, "Success");
+});
+
+test("Item 10A fails closed without provider setup admission and for every non-admitted scope", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease, { omitProviderSetup: true });
+  const reg = await ui.registerThread();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  const session = JSON.parse((await ui.http(reference, "/api/auth/session")).data!.body);
+  assert.ok(session.permissions.includes("diagnostics:read"), "a local owner seat still reads diagnostics");
+  assert.equal(session.permissions.includes("environment:maintain"), false);
+  await ui.open(reference);
+  const before = host.requests.length;
+  for (const [index, method] of ([
+    "server.refreshUsageRates", "server.retryResourceTelemetry", "server.signalProcess", "server.runStorageCleanup",
+    "server.reclaimDatabaseSpace", "subscribeResourceTelemetry", "server.getDatabaseStorage", "server.getStorageCleanupReport",
+  ] as const).entries()) {
+    const reqId = 1 + index;
+    assert.equal((await ui.sendRpc(reference, reqId, method, ITEM_10A_VALID_INPUT[method])).ok, true);
+    assert.equal((await ui.waitExit(reqId)).exit._tag, "Failure", method);
+  }
+  assert.equal(host.requests.length, before, "no maintenance call reaches the engine without provider setup");
+  const item10aDenials = ui.denials.filter((denial) => (ITEM_10A_METHODS as readonly string[]).includes(denial.method));
+  assert.equal(item10aDenials.length, 8);
+  assert(item10aDenials.every((denial) => denial.reason === "unavailable"));
+
+  // Input validation refuses every Item 10A method for scopes that are not the local owner, and every
+  // local owner write or stream for scopes that cannot write.
+  for (const scope of [
+    makeThreadBinding({ localOwner: false }),
+    makeThreadBinding({ role: "viewer" }),
+    makeHostBinding({ localOwner: false }),
+    makeHostBinding({ role: "admin" }),
+    makeHostBinding({ canWrite: false }),
+    makeHostBinding({ keyId: undefined }),
+  ]) {
+    for (const method of ITEM_10A_METHODS) {
+      assert.equal(scopedRpcInput(method, ITEM_10A_VALID_INPUT[method], scope, () => false), null,
+        `${method} for ${JSON.stringify({ kind: scope.kind, role: scope.role, localOwner: scope.localOwner })}`);
+    }
+  }
+  for (const scope of [makeThreadBinding({ canWrite: false }), makeThreadBinding({ keyId: undefined })]) {
+    for (const method of [
+      "server.refreshUsageRates", "server.retryResourceTelemetry", "server.signalProcess", "server.runStorageCleanup",
+      "server.reclaimDatabaseSpace", "subscribeResourceTelemetry", "server.getDatabaseStorage", "server.getStorageCleanupReport",
+    ] as const) {
+      assert.equal(scopedRpcInput(method, ITEM_10A_VALID_INPUT[method], scope, () => false), null, method);
+    }
+  }
+  const admitted = makeHostBinding();
+  for (const method of ITEM_10A_METHODS) {
+    assert.notEqual(scopedRpcInput(method, ITEM_10A_VALID_INPUT[method], admitted, () => false), null, method);
+  }
+  assert.deepEqual(
+    scopedRpcInput("server.signalProcess", { pid: 4200, startTimeMs: 2000, signal: "SIGKILL" }, admitted, () => false),
+    { pid: 4200, startTimeMs: 2000, signal: "SIGKILL" },
+  );
+  assert.equal(scopedRpcInput("server.getProcessResourceHistory", { windowMs: 1000, bucketMs: 0 }, admitted, () => false), null);
+});
+
+test("admitted local owner host scope gets usage limit sources, host pressure and the narrow maintenance settings allowlist without leaking keys", { timeout: 20_000 }, async (t) => {
+  const managementKey = "mgmt-key-canary-7f3a91";
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease);
+  const reg = await ui.registerHost();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  await ui.open(reference);
+
+  // The opt-in flags reach the engine only for the local owner; anything else is dropped.
+  assert.equal((await ui.sendRpc(reference, 1, "subscribeServerConfig", {
+    usageLimitSources: true, hostPressure: true, extra: "dropped",
+  })).ok, true);
+  const foreignThread = "thread:project:55555555-5555-4555-8555-555555555555:66666666-6666-4666-8666-666666666666";
+  await host.send("1", [
+    {
+      version: 1, type: "usageLimitSourcesUpdated", payload: {
+        sources: [{
+          id: "hub-1", kind: "cliproxy", label: "Hub", checkedAt: date,
+          accounts: [{
+            id: "acct-1", driver: "codex", email: "owner@example.com", workspaceId: "other-workspace",
+            usageLimits: {
+              checkedAt: date, credentialFingerprint: "fingerprint", resetCredits: { availableCount: 1 },
+              windows: [{ id: "w-session", kind: "session", label: "5 hours", usedPercent: 40, resetsAt: date }],
+            },
+          }],
+        }],
+      },
+    },
+    {
+      version: 1, type: "hostPressureUpdated", payload: {
+        memory: "severe", cpu: "none", io: "none", disk: "elevated", diskFreeBytes: 1_048_576,
+        heaviestAgents: [{ threadId: foreignThread, agent: "codex", memoryBytes: 2048, cpuCores: null }],
+        severeSince: { memory: 1000 },
+      },
+    },
+  ]);
+  await until(() => ui.chunks(1).length === 2, "usage and pressure events");
+  const [sourcesEvent, pressureEvent] = ui.chunks(1) as [Record<string, any>, Record<string, any>];
+  decodeUnknownSync(ServerConfigStreamEvent)(sourcesEvent);
+  decodeUnknownSync(ServerConfigStreamEvent)(pressureEvent);
+  const account = sourcesEvent.payload.sources[0].accounts[0];
+  assert.deepEqual(account.usageLimits, {
+    checkedAt: date, windows: [{ id: "w-session", kind: "session", label: "5 hours", usedPercent: 40, resetsAt: date }],
+  });
+  assert.equal("workspaceId" in account, false);
+  assert.equal(pressureEvent.payload.heaviestAgents[0].threadId, null, "a host scope never learns thread ids");
+  assert.deepEqual(host.requests.find((request) => request.tag === "subscribeServerConfig")?.payload, {
+    usageLimitSources: true, hostPressure: true,
+  });
+  for (const scope of [makeThreadBinding({ localOwner: false }), makeHostBinding({ localOwner: false })]) {
+    const input = scopedRpcInput("subscribeServerConfig", { usageLimitSources: true, hostPressure: true }, scope, () => false);
+    assert.ok(input === null || Object.keys(input).length === 0, "flags are local owner only");
+  }
+
+  // Storage cleanup and usage limit sources: forwarded rebuilt, the management key registered as a secret.
+  assert.equal((await ui.sendRpc(reference, 2, "server.updateSettings", {
+    patch: { storageCleanup: { logsAfterDays: 7, worktreeOnMerge: true } },
+  })).ok, true);
+  await host.succeed("2", { storageCleanup: { logsAfterDays: 7, worktreeOnMerge: true, worktreeKeepWhen: "uncommitted-changes" } });
+  const cleanupSettings = await ui.waitExit(2);
+  assert.equal(cleanupSettings.exit._tag, "Success");
+  assert.deepEqual(cleanupSettings.exit.value.storageCleanup, {
+    logsAfterDays: 7, worktreeOnMerge: true, worktreeKeepWhen: "uncommitted-changes",
+  });
+
+  assert.equal((await ui.sendRpc(reference, 3, "server.updateSettings", {
+    patch: { usageLimitSources: { "hub-1": { kind: "cliproxy", url: "https://hub.example.com/", managementKey, label: "Hub" } } },
+    sparseResult: true,
+  })).ok, true);
+  await host.succeed("3", {
+    usageLimitSources: { "hub-1": { kind: "cliproxy", url: "https://hub.example.com/", managementKey, label: "Hub", enabled: true } },
+  });
+  const sourceSettings = await ui.waitExit(3);
+  assert.equal(sourceSettings.exit._tag, "Success");
+  assert.equal(sourceSettings.exit.value.usageLimitSources["hub-1"].managementKey, "");
+  assert.deepEqual(host.requests.filter((request) => request.tag === "server.updateSettings").map((request) => request.payload), [
+    { patch: { storageCleanup: { logsAfterDays: 7, worktreeOnMerge: true } } },
+    { patch: { usageLimitSources: { "hub-1": { kind: "cliproxy", url: "https://hub.example.com/", label: "Hub", managementKey } } } },
+  ]);
+
+  // Refused before the engine: metadata hosts, credentials in URLs, unknown keys and mixed patches.
+  const before = host.requests.length;
+  for (const [index, payload] of ([
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://169.254.169.254/latest" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://[fe80::1]/" } } } },
+    // Any name under the non-public `internal` label, the cloud metadata host first, in any case and with a root dot.
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: `http://${["metadata", "google", "internal"].join(".")}/` } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: `http://${["METADATA", "GOOGLE", "INTERNAL"].join(".")}./` } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: `https://${["hub", "corp", "internal"].join(".")}/` } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://metadata.goog/" } } } },
+    // Literal metadata forms the URL parser normalizes: IPv4-mapped IPv6 (dotted and hex), a root dot, all of fe80::/10.
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://[::ffff:169.254.169.254]/latest/meta-data/" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://[::ffff:a9fe:a9fe]/" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://[::169.254.169.254]/" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://metadata.goog./computeMetadata/v1/" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://[febf::1]/" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "http://[fd00:ec2:0::254]/" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "https://user:pass@hub.example.com/" } } } },
+    { patch: { usageLimitSources: { hub: { kind: "ftp", url: "https://hub.example.com/" } } } },
+    { patch: { storageCleanup: { logsAfterDays: 0 } } },
+    { patch: { storageCleanup: { deleteEverything: true } } },
+    { patch: { storageCleanup: { logsAfterDays: 7 }, mcpServers: {} } },
+  ] as const).entries()) {
+    const reqId = 10 + index;
+    assert.equal((await ui.sendRpc(reference, reqId, "server.updateSettings", payload)).ok, true);
+    assert.equal((await ui.waitExit(reqId)).exit._tag, "Failure", JSON.stringify(payload));
+  }
+  assert.equal(host.requests.length, before);
+  assert.doesNotMatch(JSON.stringify(ui.events), new RegExp(managementKey), "the management key is never echoed");
+});
+
+test("usage-limit source URLs: ordinary hosts pass, literal metadata forms do not, and an empty management key is never forwarded", () => {
+  const source = (url: string, extra: Record<string, unknown> = {}) =>
+    scopedLocalOwnerSettingsPatch({ patch: { usageLimitSources: { hub: { kind: "cliproxy", url, ...extra } } } });
+  for (const url of [
+    "https://hub.example.com/", "http://10.0.0.5:8317/", "http://[::1]/", "http://[::ffff:8.8.8.8]/", "http://[fec0::1]/",
+    "http://internal.example.com/",
+  ]) {
+    assert.notEqual(source(url), null, url);
+  }
+  for (const url of [
+    "http://169.254.169.254/", "http://[::ffff:169.254.169.254]/", "http://[0:0:0:0:0:ffff:a9fe:0101]/",
+    "http://[fe80::1]/", "http://[febf::1]/", "http://METADATA.GOOG./",
+    `http://${["metadata", "google", "internal"].join(".")}./`,
+  ]) {
+    assert.equal(source(url), null, url);
+  }
+  // The projection shows an empty key, so a whole-source save must not blank the stored one.
+  assert.deepEqual(source("https://hub.example.com/", { managementKey: "  " }), {
+    patch: { usageLimitSources: { hub: { kind: "cliproxy", url: "https://hub.example.com/" } } }, secrets: [],
+  });
+  assert.deepEqual(source("https://hub.example.com/", { managementKey: "mk-live" })?.secrets, ["mk-live"]);
+});
+
+test("the host binding's settings disclose MCP servers as names, switches and https origins only, and seats see none", { timeout: 20_000 }, async (t) => {
+  const secret = "mcp-header-canary-secret-value";
+  const raw = {
+    enableProviderUpdateChecks: true,
+    mcpGatewayEnabled: true,
+    mcpServers: {
+      linear: {
+        enabled: true,
+        transport: { type: "http", url: `https://mcp.example.com/v1/sse?key=${secret}`, headers: [{ name: "Authorization", value: secret }] },
+        variables: { token: secret },
+      },
+      files: { transport: { type: "stdio", command: "/opt/tools/files-mcp --token " + secret, args: [secret], env: [{ name: "TOKEN", value: secret }] } },
+      plain: { transport: { type: "http", url: "http://mcp.example.com/sse" } },
+      "Bad Name": { transport: { type: "http", url: "https://mcp.example.com/" } },
+    },
+  };
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease, { ownerRpc: { acpAgents: [] } });
+  const reg = await ui.registerHost();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  await ui.open(reference);
+  assert.equal((await ui.sendRpc(reference, 1, "server.getSettings", {})).ok, true);
+  await host.succeed("1", structuredClone(raw));
+  const settings = await ui.waitExit(1);
+  assert.equal(settings.exit._tag, "Success");
+  assert.equal(settings.exit.value.mcpGatewayEnabled, true);
+  assert.deepEqual(settings.exit.value.mcpServers, {
+    linear: { enabled: true, transport: { type: "http", url: "https://mcp.example.com", headers: [] } },
+    files: { enabled: true, transport: { type: "stdio", command: "files-mcp", args: [], env: [] } },
+  });
+  assert.doesNotMatch(JSON.stringify(settings.exit.value), new RegExp(`${secret}|variables|/opt/tools|Authorization`));
+
+  // The same engine settings reach a seat without any MCP server inventory.
+  const seatHost = await leaseEngine(t);
+  const seatUi = createHostHarness(t, seatHost.lease, { ownerRpc: { acpAgents: [] } });
+  const seatReg = await seatUi.registerThread();
+  assert.equal(seatReg.ok, true);
+  await seatUi.open(seatReg.data!.reference);
+  assert.equal((await seatUi.sendRpc(seatReg.data!.reference, 1, "server.getSettings", {})).ok, true);
+  await seatHost.succeed("1", structuredClone(raw));
+  const seatSettings = await seatUi.waitExit(1);
+  assert.equal(seatSettings.exit._tag, "Success");
+  assert.ok(!Object.hasOwn(seatSettings.exit.value, "mcpServers"));
+  assert.ok(!Object.hasOwn(seatSettings.exit.value, "mcpGatewayEnabled"));
+  assert.doesNotMatch(JSON.stringify(seatSettings.exit.value), new RegExp(secret));
+});
+
+test("MCP gateway sign-in and ACP installs run on the owner session only for the admitted host binding, fenced at send", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease, { ownerRpc: { acpAgents: [] } });
+  const reg = await ui.registerHost();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  await ui.open(reference);
+  const ownerCalls = () => ui.owner.calls.filter((call) => /^(mcpGateway|server\.[a-z]+AcpRegistry)/.test(call.method));
+
+  // The pasted return address must be this sign-in's own loopback shape.
+  let id = 1;
+  for (const callbackUrl of [
+    "http://localhost:43210/callback?code=code-value-1234",
+    "http://127.0.0.2:43210/callback?code=code-value-1234",
+    "https://127.0.0.1:43210/callback?code=code-value-1234",
+    "http://127.0.0.1:43210/other?code=code-value-1234",
+    "http://127.0.0.1:8080/callback?code=code-value-1234",
+    "http://127.0.0.1:65000/callback?code=code-value-1234",
+    "http://user:pass@127.0.0.1:43210/callback?code=code-value-1234",
+    "http://127.0.0.1:43210/callback?code=code-value-1234#frag",
+    " http://127.0.0.1:43210/callback?code=code-value-1234",
+  ]) {
+    assert.equal((await ui.sendRpc(reference, id, "mcpGateway.signIn.complete", { server: "linear", callbackUrl })).ok, true);
+    assert.equal((await ui.waitExit(id)).exit._tag, "Failure", callbackUrl);
+    id++;
+  }
+  // An ACP install needs the agent on the host policy's allowlist; empty refuses every agent.
+  assert.equal((await ui.sendRpc(reference, id, "server.prepareAcpRegistryAgent", { agentId: "agent-a" })).ok, true);
+  assert.equal((await ui.waitExit(id++)).exit._tag, "Failure");
+  assert.deepEqual(ownerCalls(), [], "no refused write reaches the owner engine");
+
+  // Positive control: the sign-in starts on the owner's own session.
+  ui.owner.reply("mcpGateway.signIn.start", () => ({ authorizationUrl: "https://auth.example.com/authorize?client=a" }));
+  assert.equal((await ui.sendRpc(reference, id, "mcpGateway.signIn.start", { server: "linear" })).ok, true);
+  const started = await ui.waitExit(id++);
+  assert.equal(started.exit._tag, "Success");
+  assert.deepEqual(started.exit.value, { authorizationUrl: "https://auth.example.com/authorize?client=a" });
+  assert.equal(ownerCalls().length, 1);
+
+  // A pasted code is a secret before it leaves: an echo anywhere in the reply fails closed.
+  const code = "pasted-code-canary-123";
+  const callbackUrl = `http://127.0.0.1:43210/callback?code=${code}&state=state-canary-456`;
+  ui.owner.reply("mcpGateway.signIn.complete", () => ({ signedInAt: date, detail: `accepted ${code}` }));
+  assert.equal((await ui.sendRpc(reference, id, "mcpGateway.signIn.complete", { server: "linear", callbackUrl })).ok, true);
+  const echoed = await ui.waitExit(id++);
+  assert.equal(echoed.exit._tag, "Failure");
+  assert.doesNotMatch(JSON.stringify(ui.replies()), new RegExp(code));
+  ui.owner.reply("mcpGateway.signIn.complete", () => ({ signedInAt: date }));
+  assert.equal((await ui.sendRpc(reference, id, "mcpGateway.signIn.complete", { server: "linear", callbackUrl })).ok, true);
+  assert.deepEqual((await ui.waitExit(id++)).exit.value, { signedInAt: date });
+
+  // Live authority drifting between authorization and send reaches no engine call.
+  const before = ownerCalls().length;
+  ui.setOwnerLive(false);
+  assert.equal((await ui.sendRpc(reference, id, "mcpGateway.signIn.start", { server: "linear" })).ok, true);
+  assert.equal((await ui.waitExit(id++)).exit._tag, "Failure");
+  assert.equal(ownerCalls().length, before, "the send fence stops the call before the engine");
+});
+
+test("ACP installs follow the live agent allowlist, and seats or a bridge without the owner port reach no owner engine", { timeout: 20_000 }, async (t) => {
+  const host = await leaseEngine(t);
+  const ui = createHostHarness(t, host.lease, { ownerRpc: { acpAgents: ["agent-a"] } });
+  const reg = await ui.registerHost();
+  assert.equal(reg.ok, true);
+  const reference = reg.data!.reference;
+  await ui.open(reference);
+  ui.owner.reply("server.prepareAcpRegistryAgent", (params) => ({
+    agentId: params.agentId, version: "1.2.3", distribution: "npx", prepared: true, path: "/opt/agents/a",
+  }));
+  assert.equal((await ui.sendRpc(reference, 1, "server.prepareAcpRegistryAgent", { agentId: "agent-a" })).ok, true);
+  const prepared = await ui.waitExit(1);
+  assert.equal(prepared.exit._tag, "Success");
+  assert.deepEqual(prepared.exit.value, { agentId: "agent-a", version: "1.2.3", distribution: "npx", prepared: true });
+  assert.equal((await ui.sendRpc(reference, 2, "server.prepareAcpRegistryAgent", { agentId: "agent-b" })).ok, true);
+  assert.equal((await ui.waitExit(2)).exit._tag, "Failure");
+  assert.equal(ui.owner.calls.filter((call) => call.method === "server.prepareAcpRegistryAgent").length, 1);
+
+  // A seat may not reach environment-wide owner writes, even for the local owner.
+  const seatHost = await leaseEngine(t);
+  const seat = createHostHarness(t, seatHost.lease, { ownerRpc: { acpAgents: ["agent-a"] } });
+  const seatReg = await seat.registerThread();
+  assert.equal(seatReg.ok, true);
+  await seat.open(seatReg.data!.reference);
+  for (const [index, [tag, payload]] of ([
+    ["mcpGateway.signIn.start", { server: "linear" }],
+    ["mcpGateway.signOut", { server: "linear" }],
+    ["tools.agentMcpServers", {}],
+    ["server.prepareAcpRegistryAgent", { agentId: "agent-a" }],
+    ["server.uninstallAcpRegistryManagedBinary", { agentId: "agent-a" }],
+    ["mcpGateway.servers", {}],
+  ] as const).entries()) {
+    assert.equal((await seat.sendRpc(seatReg.data!.reference, 10 + index, tag, payload)).ok, true);
+    assert.equal((await seat.waitExit(10 + index)).exit._tag, "Failure", tag);
+  }
+  assert.deepEqual(seat.owner.calls, [], "a seat reaches no owner engine call");
+
+  // Without the owner port (a relayed session never has one) every owner write is refused.
+  const bareHost = await leaseEngine(t);
+  const bare = createHostHarness(t, bareHost.lease);
+  const bareReg = await bare.registerHost();
+  assert.equal(bareReg.ok, true);
+  await bare.open(bareReg.data!.reference);
+  assert.equal((await bare.sendRpc(bareReg.data!.reference, 1, "mcpGateway.signIn.start", { server: "linear" })).ok, true);
+  assert.equal((await bare.waitExit(1)).exit._tag, "Failure");
+  assert.deepEqual(bare.owner.calls, []);
+});
+
+test("MCP App documents, tool lists and ACP reads are scoped to the local owner's bound thread and project", () => {
+  const owner = makeThreadBinding({ localOwner: true, workspaceRoot: "/work/project-a", allowedProviders: ["codex", "acp-a"] });
+  const member = makeThreadBinding({ localOwner: false, workspaceRoot: "/work/project-a", allowedProviders: ["codex", "acp-a"] });
+  const clean = (value: unknown) => cleanStockValue(value, owner, () => false);
+  const documentId = "3f2a7c1e-5b4d-4e8f-9a6b-0c1d2e3f4a5b";
+  const app = { _tag: "attachment", attachmentId: "app-1", renderIntent: "mcp-app", mcpAppDocumentId: documentId };
+  const mint = (scope: StockBinding, resource: unknown, owned = true) =>
+    scopedRpcInput("assets.createUrl", { resource }, scope, () => true, undefined, undefined, undefined, () => owned);
+
+  assert.deepEqual(mint(owner, app), { resource: app });
+  assert.equal(mint(member, app), null, "a member never mints an app document");
+  assert.equal(mint(owner, app, false), null, "only an app the bound thread produced");
+  assert.equal(mint(owner, { ...app, renderIntent: "html" }), null);
+  assert.equal(mint(owner, { ...app, mcpAppDocumentId: "not-a-uuid" }), null);
+  assert.equal(mint(owner, { ...app, disposition: "inline" }), null);
+  assert.equal(mint(makeHostBinding(), app), null);
+
+  const call = { threadId: threadA, itemId: "item-1", name: "create_issue", arguments: { title: "a" } };
+  assert.deepEqual(scopedRpcInput("mcpApps.callTool", call, owner, () => false), call);
+  assert.equal(scopedRpcInput("mcpApps.callTool", call, member, () => false), null);
+  assert.equal(scopedRpcInput("mcpApps.callTool", call, { ...owner, canWrite: false }, () => false), null, "read-only");
+  assert.equal(scopedRpcInput("mcpApps.callTool", call, { ...owner, role: "viewer" }, () => false), null, "viewer");
+  assert.equal(scopedRpcInput("mcpApps.callTool", { ...call, threadId: "thread:project:other" }, owner, () => false), null);
+  assert.equal(scopedRpcInput("mcpApps.callTool", { ...call, extra: 1 }, owner, () => false), null);
+  assert.equal(scopedRpcInput("mcpApps.readResource", { threadId: threadA, itemId: "item-1", uri: "https://example.com/" }, owner, () => false), null);
+  assert.deepEqual(scopedRpcInput("tools.list", { threadId: threadA }, owner, () => false), { threadId: threadA });
+  assert.equal(scopedRpcInput("tools.list", { projectId: "project-a" }, owner, () => false), null);
+
+  // Skills keep only allowlisted providers; a server row keeps an origin, never its path or key.
+  const tools = scopedToolsResult({
+    mcpServers: [
+      { name: "linear", summary: "https://mcp.example.com/v1?key=sk-canary-1", definedBy: "settings", settingsEnabled: true, enabled: true },
+      { name: "files", summary: "/opt/bin/files-mcp --token sk-canary-2", definedBy: "project", settingsEnabled: true, enabled: false },
+    ],
+    skills: [
+      { name: "review", description: "Reviews", providers: ["codex", "hermes"], settingsEnabled: true, enabled: true },
+      { name: "hidden", description: "Other", providers: ["hermes"], settingsEnabled: true, enabled: true },
+    ],
+  }, owner, clean);
+  assert.equal(tools.ok, true);
+  assert.deepEqual(tools.ok && tools.value, {
+    mcpServers: [
+      { name: "linear", summary: "https://mcp.example.com", definedBy: "settings", settingsEnabled: true, enabled: true },
+      { name: "files", summary: "files-mcp", definedBy: "project", settingsEnabled: true, enabled: false },
+    ],
+    skills: [{ name: "review", description: "Reviews", providers: ["codex"], settingsEnabled: true, enabled: true }],
+  });
+
+  // ACP sessions show only the bound workspace, never another folder, and never offer import or delete.
+  const sessions = scopedAcpResult("server.listAcpRegistrySessions", {
+    sessions: [
+      { sessionId: "s-1", cwd: "/work/project-a", title: "Mine", updatedAt: date, importedThreadId: "thread:project:other" },
+      { sessionId: "s-2", cwd: "/work/project-b", title: "Theirs", updatedAt: date },
+    ],
+    nextCursor: null, canLoad: true, canResume: true, canDelete: true,
+  }, owner, clean, (path) => path);
+  assert.equal(sessions.ok, true);
+  const sessionValue = sessions.ok ? sessions.value as { sessions: Array<Record<string, unknown>>; canDelete: boolean } : null;
+  assert.deepEqual(sessionValue?.sessions.map((row) => [row.sessionId, row.importedThreadId]), [["s-1", null]]);
+  assert.equal(sessionValue?.canDelete, false);
+  assert.equal(scopedAcpResult("server.listAcpRegistrySessions", { sessions: [], canLoad: true, canResume: true, canDelete: true }, member, clean).ok, false);
+  const providers = scopedAcpResult("server.listAcpRegistryProviders", {
+    providers: [
+      { providerId: "p-1", supported: ["openai"], required: true, current: { apiType: "openai", baseUrl: "https://llm.example.com/v1?api_key=sk-canary-3" } },
+      { providerId: "p-2", supported: ["openai"], required: false, current: { apiType: "openai", baseUrl: "https://llm.example.com/v1" } },
+    ],
+  }, owner, clean);
+  assert.deepEqual(providers.ok && (providers.value as { providers: unknown[] }).providers, [
+    { providerId: "p-1", supported: ["openai"], required: true, current: null },
+    { providerId: "p-2", supported: ["openai"], required: false, current: { apiType: "openai", baseUrl: "https://llm.example.com/v1" } },
+  ]);
+  assert.doesNotMatch(JSON.stringify([tools, sessions, providers]), /sk-canary|project-b|\/opt\/bin/);
 });

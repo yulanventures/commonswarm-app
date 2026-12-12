@@ -87,6 +87,29 @@ test("stock-sidebar-bridge binds thread refs with opening scope and rejects stal
   assert.equal(triggerCommonSwarmNewAgent(), false);
 });
 
+test("a channel selection belongs to its exact menu, account and workspace", () => {
+  const ref = { environmentId: "host", threadId: "thread" } as Parameters<typeof recordLastReadThreadRef>[0];
+  const seen: string[] = [];
+  const install = (scope: string) => registerCommonSwarmThreadMenuHandler(() => assert.fail(), scope, () => ({
+    item: { id: "cs-channels", label: "Channels" },
+    run: (id) => seen.push(id),
+  }));
+  const first = install("login-1::ws-1::1");
+  recordLastReadThreadRef(ref);
+  const binding = consumeLastReadThreadRef()!;
+  const items = [binding.channels!.item];
+  attachThreadMenuRef(items, binding);
+  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-channel-more", ref, binding, [...items]), false);
+  assert.equal(dispatchCommonSwarmThreadMenuAction("cs-channel-more", ref, binding, items), true);
+  first();
+  for (const next of ["login-1::ws-2::2", "login-2::ws-1::3", "login-1::ws-1::1"]) {
+    const cleanup = install(next);
+    assert.equal(dispatchCommonSwarmThreadMenuAction("cs-channel-more", ref, binding, items), false);
+    cleanup();
+  }
+  assert.deepEqual(seen, ["cs-channel-more"]);
+});
+
 test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter, deduplication, menu dispatch, multi-seat pool, provider update pill", async (t) => {
   await generateStockRoutes();
   const outDir = await mkdtemp(join(tmpdir(), "w2-sidebar-parity-"));
@@ -157,7 +180,16 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
             );
             assert.notEqual(s3, s2, "legacy roster injection failed");
             injectedLegacy = true;
-            return s3;
+            return s3.replace("roster: [", `
+              members: [{ userId: ownerUserId, displayName: "Owner", email: null, role: "owner", revokedAt: null }],
+              channels: state.channels.map((channel) => channel.channelId === "ch-launch"
+                ? { ...channel, leadMode: "agent", leadAgentPrincipalId: builderId, admittedAgentIds: [builderId] }
+                : { ...channel, admittedAgentIds: [] }),
+              channelMembersLoaded: {},
+              channelMembersByChannel: {
+                "ch-launch": [{ channelId: "ch-launch", kind: "agent", id: builderId, isManager: false, createdAt: nowIso }],
+              },
+              roster: [`);
           }
         },
         load(id: string) {
@@ -635,7 +667,8 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     let nextRefSeq = 1;
 
     const w = window as unknown as Record<string, unknown>;
-    w.__w2StockLog = { registers, releasedRefs, httpCalls, wsCalls };
+    const dispatches: string[] = [];
+    w.__w2StockLog = { registers, releasedRefs, httpCalls, wsCalls, dispatches };
     w.commonswarmDesktop = {
       getLocalHostStatus() {
         return Promise.resolve({
@@ -680,6 +713,7 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
         return Promise.resolve({ ok: false, error: { code: "unsupported", message: "stub" } });
       },
       launchNativeAgent() {
+        dispatches.push("launchNativeAgent");
         return Promise.resolve({ ok: false, error: { code: "unsupported", message: "stub" } });
       },
     };
@@ -707,7 +741,8 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
         refToSpec.delete(input.reference);
         return Promise.resolve({ ok: true, data: undefined });
       },
-      http(input: { reference: string; segments: string[] }) {
+      http(input: { reference: string; segments: string[]; method?: string }) {
+        if (input.method && !/^(GET|HEAD)$/i.test(input.method)) dispatches.push(input.method);
         const spec = refToSpec.get(input.reference);
         const path = "/" + input.segments.join("/");
         httpCalls.push(`${input.reference}:${path}`);
@@ -786,6 +821,9 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
         wsCalls.push(input.frame.slice(0, 200));
         if (!spec) return Promise.resolve({ ok: false });
         const msg = JSON.parse(input.frame) as { _tag?: string; id?: string | number; tag?: string };
+        if (msg._tag === "Request" && msg.tag && /dispatch|command|send|launch|turn[.](start|steer)/i.test(msg.tag)) {
+          dispatches.push(msg.tag);
+        }
         if (msg._tag === "Request" && msg.id !== undefined) {
           const config = makeServerConfig(spec.envId, spec.label, spec.capabilities, spec.providers);
           const reply = (frame: unknown) => {
@@ -1092,6 +1130,120 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     await page.mouse.move(900, 500);
   });
 
+  await t.test("native thread channels show the lead, search eligible channels and confirm private access", async () => {
+    const builder = page.locator('[data-thread-item$=":thr-mac-mini-builder"]');
+    const channels = async () => {
+      await builder.click({ button: "right" });
+      await page.getByRole("menuitem", { name: /Channels · Builder · Mac mini/ }).hover();
+    };
+    const adds = () => page.evaluate(() => (window as unknown as { fixtureMenuCalls: unknown[][] })
+      .fixtureMenuCalls.filter(([action]) => action === "add-to-channel"));
+
+    await channels();
+    await page.getByRole("menuitem", { name: "#launch-plan · Lead" }).waitFor();
+    await page.getByRole("menuitem", { name: "Join channel", exact: true }).click();
+    const picker = page.getByRole("dialog");
+    await picker.getByText("#on-call").waitFor();
+    await picker.getByRole("searchbox").fill("#hiri");
+    assert.equal(await picker.getByText("#on-call").count(), 0);
+    await picker.getByRole("button", { name: /#hiring/ }).click();
+    await picker.getByText(/private channel #hiring/).waitFor();
+    assert.doesNotMatch(await picker.innerText(), /approv|review/i);
+    assert.deepEqual(await adds(), []);
+    await picker.getByRole("button", { name: "Add to channel" }).click();
+    await picker.waitFor({ state: "hidden" });
+    assert.deepEqual(await adds(), [["add-to-channel", "ch-hiring",
+      [{ kind: "agent", id: "c1111111-1111-4111-8111-111111111111" }]]]);
+
+    await channels();
+    await page.getByRole("menuitem", { name: "More", exact: true }).click();
+    await picker.getByRole("button", { name: "Remove from #launch-plan" }).click();
+    await picker.getByText(/inherit the workspace lead/).waitFor();
+    await picker.getByRole("button", { name: "Cancel" }).click();
+    await picker.waitFor({ state: "hidden" });
+
+    await channels();
+    await page.getByRole("menuitem", { name: "#launch-plan · Lead" }).click();
+    await page.waitForURL("**/company/channels");
+  });
+
+  await t.test("admit from @, assign lead, remove from the native menu and keep the private thread", async () => {
+    await nav.locator('[data-channel-id="ch-launch"]').click();
+    const editor = page.getByRole("textbox", { name: "Message #launch-plan" });
+    const header = page.locator('[data-slot="stage-header"]');
+    const count = header.locator('[data-slot="channel-member-count"]');
+    const ops = nav.locator('[data-thread-item$=":thr-mac-mini-ops"]');
+    const attempts = () => page.evaluate(() => (window as unknown as { postAttempts: string[] }).postAttempts);
+    assert.equal(await count.innerText(), "1");
+    await editor.fill("Keep this @Op");
+    await page.getByRole("option", { name: /Ops/ }).filter({ hasText: "Add and mention" }).click();
+    const confirmation = page.getByRole("alertdialog");
+    await confirmation.getByRole("button", { name: "Add and mention" }).click();
+    await confirmation.waitFor({ state: "hidden" });
+    assert.equal(await editor.innerText(), "Keep this @Ops ");
+    assert.equal(await count.innerText(), "2");
+    await header.locator("button[data-channel-lead]").click();
+    const choice = page.locator("[data-channel-lead-options]").getByRole("button", { name: /^Ops/ });
+    assert.ok(await choice.isEnabled());
+    await choice.click();
+    await header.getByText("Lead · Ops", { exact: true }).waitFor();
+
+    await ops.click({ button: "right" });
+    await page.getByRole("menuitem", { name: /Channels · Ops · Mac mini/ }).hover();
+    await page.getByRole("menuitem", { name: "#launch-plan · Lead" }).waitFor();
+    await page.getByRole("menuitem", { name: "More", exact: true }).click();
+    const picker = page.getByRole("dialog");
+    await picker.getByRole("button", { name: "Remove from #launch-plan" }).click();
+    await picker.getByRole("button", { name: "Remove", exact: true }).click();
+    await picker.waitFor({ state: "hidden" });
+    await header.getByText("Lead · Builder", { exact: true }).waitFor();
+    assert.equal(await count.innerText(), "1");
+    assert.deepEqual(await attempts(), []);
+    await page.locator("[data-composer-send]").click();
+    await page.getByText(/A mention is no longer available here/).waitFor();
+    assert.equal(await editor.innerText(), "Keep this @Ops ");
+    assert.deepEqual(await attempts(), [], "No post to a replacement or the inherited lead");
+    await ops.click();
+    await page.waitForURL("**/env-local-ops/thr-mac-mini-ops");
+    await page.waitForFunction(() => (window as unknown as {
+      __w2StockLog: { registers: Array<{ seatId: string; threadId: string; foreground: boolean }> };
+    }).__w2StockLog.registers.some((row) => row.foreground && row.threadId === "thr-mac-mini-ops" &&
+      row.seatId === "c2222222-2222-4222-8222-222222222222"));
+
+    await nav.locator('[data-channel-id="ch-launch"]').click();
+    assert.equal(await editor.innerText(), "Keep this @Ops ");
+    await page.locator("[data-composer-send]").click();
+    await page.getByText(/A mention is no longer available here/).waitFor();
+    assert.deepEqual(await attempts(), [], "Restoring the draft must preserve its original recipient");
+    await editor.fill("");
+  });
+
+  await t.test("another owner's agent stays plain text without a target, delivery claim or host dispatch", async () => {
+    await nav.locator('[data-channel-id="ch-launch"]').click();
+    const editor = page.getByRole("textbox", { name: "Message #launch-plan" });
+    await editor.waitFor();
+    await page.evaluate(() => (window as unknown as { prepareHeldRequest(): void }).prepareHeldRequest());
+    const dispatches = () => page.evaluate(() => {
+      const fixture = window as unknown as {
+        __w2StockLog: { dispatches: string[] }; directCommands: unknown[]; relaySocketAttempts: string[];
+      };
+      return [fixture.__w2StockLog.dispatches, fixture.directCommands, fixture.relaySocketAttempts];
+    });
+    const before = await dispatches();
+    await editor.fill("@Scribe please check");
+    await page.locator("[data-composer-send]").click();
+    const posted = page.locator('[data-signal-id="held-post"]');
+    await posted.getByText("@Scribe please check", { exact: true }).waitFor();
+    assert.equal(await posted.locator('[data-slot="mention"]').count(), 0);
+    assert.doesNotMatch(await posted.innerText(), /delivered|seen|working|sent/i);
+    assert.equal(await posted.locator('[data-slot="mention-receipt"], [data-status="working"]').count(), 0);
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { heldPosts: unknown[] }).heldPosts), [{
+      kind: "post_signal", signal_kind: "note", body: "@Scribe please check", conversation_id: "ch-launch",
+      mentions: [], to_agent_principal_id: null, to_user_id: null, in_reply_to: null, about: null,
+    }]);
+    assert.deepEqual(await dispatches(), before);
+  });
+
   await t.test("right-click menu drops forbidden items, appends CommonSwarm actions, and dispatches each handler", async () => {
     const builderRow = page.locator('[data-thread-item$=":thr-mac-mini-builder"]');
     await builderRow.click({ button: "right" });
@@ -1117,11 +1269,21 @@ test("W2 mounted upstream sidebar: shelves, status badges, threadPinning filter,
     await page.waitForURL("**/company/dms");
     await page.locator('[data-slot="chat"]').waitFor();
 
+    const reads = () => page.evaluate(() => (window as unknown as { fixtureMenuCalls: unknown[][] })
+      .fixtureMenuCalls.filter(([action]) => action === "read-channel-members").length);
+    const beforeRoster = await reads();
     // 2. Agent settings -> navigates to /company/roster.
     await builderRow.click({ button: "right" });
     await menu.waitFor();
     await menu.getByRole("menuitem", { name: "Agent settings" }).click();
     await page.waitForURL("**/company/roster");
+
+    const builder = page.locator('[data-slot="agent-row"]').filter({ has: page.getByRole("button", { name: /^Builder · Mac mini/ }) });
+    await builder.getByText("#launch-plan · Lead").waitFor();
+    await builder.getByText("#hiring").waitFor();
+    await builder.getByText("Mac mini · Online").waitFor();
+    assert.equal(await reads(), beforeRoster, "Opening the roster never loads one membership list per channel");
+    assert.doesNotMatch(await builder.innerText(), /thr-mac-mini|Verifying unified sidebar|ed25519|env-local/);
 
     // 3. Remove from workspace -> opens Remove Builder confirmation dialog.
     await builderRow.click({ button: "right" });

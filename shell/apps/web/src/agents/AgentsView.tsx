@@ -24,11 +24,13 @@ import {
   MenuTrigger,
 } from "../kit/index.ts";
 import { StageNotice } from "../shell/AuthScreen.tsx";
+import type { agentRosterDetail } from "./agent-channels.ts";
 import { useAgentRemoval } from "./AgentRemoval.tsx";
 
 export interface AgentsViewProps {
   /** Who is here: every agent of the workspace. */
   readonly roster: readonly AgentSeatRecord[];
+  readonly detailFor?: (agent: AgentSeatRecord) => ReturnType<typeof agentRosterDetail>;
   /** The people here, or null when that list did not load: the agents are then listed under no one. */
   readonly members: readonly WorkspaceMemberRecord[] | null;
   /** What each is doing, or null when that read has not answered. */
@@ -70,8 +72,9 @@ const CLOCK_TICK_MS = 5000;
 /** The server's rule for an agent's name is 1 to 80 characters; the field allows no more. */
 const AGENT_NAME_MAX = 80;
 
-function AgentRow({ agent, status, doing, mayManage, onRename, onReload, onAskRemove, onOpenDm, onOpenStatus }: {
+function AgentRow({ agent, detail, status, doing, mayManage, onRename, onReload, onAskRemove, onOpenDm, onOpenStatus }: {
   readonly agent: AgentSeatRecord;
+  readonly detail: ReturnType<typeof agentRosterDetail> | undefined;
   /** Null when nothing is known about any agent's state: the page says that once, not per row. */
   readonly status: Pick<AgentStatus, "kind" | "indicator" | "attention" | "line"> | null;
   readonly doing: string | null;
@@ -92,6 +95,7 @@ function AgentRow({ agent, status, doing, mayManage, onRename, onReload, onAskRe
   const [failed, setFailed] = useState<string | null>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const draft = name.trim();
+  const identity = [agent.name, ...(detail?.hosts.map((host) => host.label) ?? [])].join(" · ");
 
   const close = () => {
     setRenaming(false);
@@ -168,6 +172,7 @@ function AgentRow({ agent, status, doing, mayManage, onRename, onReload, onAskRe
               type="button"
               data-slot="agent-open-dm"
               data-open-agent-dm={agent.principalId}
+              aria-label={identity}
               onClick={onOpenDm}
             >
               {agent.name}
@@ -177,7 +182,7 @@ function AgentRow({ agent, status, doing, mayManage, onRename, onReload, onAskRe
           )}
           {mayManage ? (
             <Menu>
-              <MenuTrigger render={<Button ref={opener} tone="quiet" size="xs" iconOnly aria-label={`Actions for ${agent.name}`} data-agent-actions="" />}>
+              <MenuTrigger render={<Button ref={opener} tone="quiet" size="xs" iconOnly aria-label={`Actions for ${identity}`} data-agent-actions="" />}>
                 <EllipsisIcon />
               </MenuTrigger>
               <MenuPopup align="start">
@@ -208,6 +213,18 @@ function AgentRow({ agent, status, doing, mayManage, onRename, onReload, onAskRe
             </button>
           ) : (
             <span data-slot="agent-status">{status?.line}</span>
+          )}
+          {detail && (detail.hosts.length > 0 || detail.channels.length > 0) && (
+            <span data-slot="agent-memberships">
+              {detail.hosts.map((host) => (
+                <span key={host.label}>{host.label} · {host.availability}</span>
+              ))}
+              {detail.channels.map((channel) => (
+                <span key={channel.label} className={channel.lead ? "text-accent-ink" : "text-ink-muted"}>
+                  {channel.label}
+                </span>
+              ))}
+            </span>
           )}
         </>
       )}
@@ -322,6 +339,7 @@ export function AgentsView(props: AgentsViewProps) {
                       <AgentRow
                         key={agent.principalId}
                         agent={agent}
+                        detail={props.detailFor?.(agent)}
                         status={resolveRowStatus(agent)}
                         doing={agentDoingTitle(live)}
                         mayManage={mayManageAgent(agent, members ?? [], viewerUserId)}

@@ -75,6 +75,7 @@ export async function signalReactable(
   workspaceId: string,
   signalId: string,
   reactor: Reactor,
+  automatic = false,
 ): Promise<boolean> {
   const claims = reactor.kind === "user"
     ? { sub: reactor.userId, role: "authenticated" }
@@ -86,7 +87,10 @@ export async function signalReactable(
   await tx`SELECT set_config('request.jwt.claims', ${JSON.stringify(claims)}, true)`;
   try {
     const [row] = await tx<{ readable: boolean }[]>`
-      SELECT swarm.signal_reactable(${workspaceId}::uuid, ${signalId}::uuid) AS readable
+      SELECT swarm.signal_reactable(${workspaceId}::uuid, ${signalId}::uuid)
+        ${automatic && reactor.kind === "agent"
+          ? tx`AND swarm.agent_input_allowed(${workspaceId}::uuid, ${reactor.principalId}::uuid, ${signalId}::uuid)`
+          : tx``} AS readable
     `;
     return row?.readable === true;
   } finally {
@@ -194,6 +198,7 @@ export async function markHostedCheckSeen(
         SELECT ${workspaceId}::uuid, target.id, ${principalId}::uuid, ${SIGNAL_REACTION_SEEN}, 'ack'
         FROM unnest(${ids}::uuid[]) AS target(id)
         WHERE swarm.signal_reactable(${workspaceId}::uuid, target.id)
+          AND swarm.agent_input_allowed(${workspaceId}::uuid, ${principalId}::uuid, target.id)
           AND NOT EXISTS (
             SELECT 1 FROM swarm.signal_reactions AS r
             WHERE r.workspace_id = ${workspaceId}::uuid

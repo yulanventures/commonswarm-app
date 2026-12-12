@@ -50,6 +50,7 @@ import {
   isAllowedExternalUrl,
   isAllowedInAppNavigation,
 } from "../apps/desktop/src/window-security.ts";
+import { evaluateDesktopBeforeRequest } from "../apps/desktop/src/electron-entry.ts";
 import { handleExternalLinkClick } from "../apps/web/src/shell/external-link.ts";
 import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
 
@@ -1346,4 +1347,211 @@ test("Desktop rejected unconsumed manual callback preserves live loopback listen
     await host.destroy();
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test("Rich document viewers: Electron subFrame admission is restricted to scoped assets while keeping webviewTag false and CSP tight", () => {
+  // webviewTag stays permanently disabled on hardened BrowserWindow preferences.
+  const prefs = createHardenedWebPreferences("/tmp/preload-entry.cjs");
+  assert.equal(prefs.webviewTag, false);
+  assert.equal(prefs.sandbox, true);
+  assert.equal(prefs.contextIsolation, true);
+  assert.equal(prefs.nodeIntegration, false);
+
+  const mainWebContents = { id: "main-wc" };
+  const mainFrame = { id: "main-frame" };
+  const childFrame = { id: "child-frame", parent: mainFrame };
+  const scopedUrl = `${DESKTOP_APP_ORIGIN}/api/assets/scoped/00000000-0000-4000-8000-000000000001`;
+  const uploadUrl = `${DESKTOP_APP_ORIGIN}/api/attachments/upload/00000000-0000-4000-8000-000000000002`;
+
+  const calls: Array<{ url: string; allowSubFrame?: boolean }> = [];
+  const stockBridge = {
+    allowsResourceRequest(
+      url: string,
+      sender: unknown,
+      frame: unknown,
+      options?: { readonly allowSubFrame?: boolean },
+    ) {
+      calls.push({ url, allowSubFrame: options?.allowSubFrame });
+      if (sender !== mainWebContents) return false;
+      if (url === scopedUrl) {
+        return frame === mainFrame || (options?.allowSubFrame === true && frame === childFrame);
+      }
+      if (url === uploadUrl) {
+        return frame === mainFrame && options?.allowSubFrame !== true;
+      }
+      return false;
+    },
+  };
+
+  // 1. Scoped asset subFrame (GET/HEAD) from direct child frame is admitted.
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      { url: scopedUrl, method: "GET", webContents: mainWebContents, frame: childFrame, resourceType: "subFrame" },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "allow-scoped",
+  );
+  assert.equal(calls.at(-1)?.allowSubFrame, true);
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      { url: scopedUrl, method: "HEAD", webContents: mainWebContents, frame: childFrame, resourceType: "subFrame" },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "allow-scoped",
+  );
+
+  // 2. Scoped asset mainFrame, POST, wrong frame, or unapproved scoped URL are canceled.
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      { url: scopedUrl, method: "GET", webContents: mainWebContents, frame: mainFrame, resourceType: "mainFrame" },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "cancel",
+  );
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      { url: scopedUrl, method: "POST", webContents: mainWebContents, frame: childFrame, resourceType: "subFrame" },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "cancel",
+  );
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      {
+        url: `${DESKTOP_APP_ORIGIN}/api/assets/scoped/00000000-0000-4000-8000-000000000099`,
+        method: "GET",
+        webContents: mainWebContents,
+        frame: childFrame,
+        resourceType: "subFrame",
+      },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "cancel",
+  );
+
+  // 3. Upload endpoint is never allowed in a subFrame, only as non-frame POST from mainFrame.
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      { url: uploadUrl, method: "POST", webContents: mainWebContents, frame: mainFrame, resourceType: "subFrame" },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "cancel",
+  );
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      { url: uploadUrl, method: "POST", webContents: mainWebContents, frame: mainFrame, resourceType: "xhr" },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "allow-scoped",
+  );
+
+  // 4. Arbitrary subFrame origins and non-scoped app subFrames are canceled; about:/blob: subFrames allowed.
+  for (const blockedSubFrameUrl of [
+    "https://evil.example/embed.html",
+    "http://127.0.0.1:3000/embed.html",
+    `${DESKTOP_APP_ORIGIN}/index.html`,
+  ]) {
+    assert.equal(
+      evaluateDesktopBeforeRequest(
+        {
+          url: blockedSubFrameUrl,
+          method: "GET",
+          webContents: mainWebContents,
+          frame: childFrame,
+          resourceType: "subFrame",
+        },
+        { activeMainWebContents: mainWebContents, stockBridge },
+      ),
+      "cancel",
+      `subFrame must reject ${blockedSubFrameUrl}`,
+    );
+  }
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      { url: "about:srcdoc", method: "GET", webContents: mainWebContents, frame: childFrame, resourceType: "subFrame" },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "allow",
+  );
+  assert.equal(
+    evaluateDesktopBeforeRequest(
+      {
+        url: "blob:app://commonswarm/00000000-0000-4000-8000-000000000003",
+        method: "GET",
+        webContents: mainWebContents,
+        frame: childFrame,
+        resourceType: "subFrame",
+      },
+      { activeMainWebContents: mainWebContents, stockBridge },
+    ),
+    "allow",
+  );
+
+  // 5. installSessionCspHeaders enforces narrow parent CSP while preserving per-kind scoped asset CSP.
+  let headersListener:
+    | ((
+        details: { url: string; responseHeaders?: Record<string, string[]> },
+        callback: (response: { responseHeaders: Record<string, string[]> }) => void,
+      ) => void)
+    | undefined;
+  installSessionCspHeaders(
+    {
+      webRequest: {
+        onHeadersReceived: (fn) => {
+          headersListener = fn;
+        },
+      },
+    },
+    { apiUrl: API_URL, anonKey: ANON_KEY },
+    new Set([DESKTOP_APP_ORIGIN]),
+  );
+  assert.ok(headersListener);
+
+  let parentHeaders: Record<string, string[]> = {};
+  headersListener({ url: `${DESKTOP_APP_ORIGIN}/index.html`, responseHeaders: {} }, (res) => {
+    parentHeaders = res.responseHeaders;
+  });
+  const parentCsp = parentHeaders["Content-Security-Policy"]?.[0] ?? "";
+  assert.match(parentCsp, /\bframe-src 'self' blob:/);
+  assert.match(parentCsp, /\bworker-src 'self' blob:/);
+  assert.match(parentCsp, /\bfont-src 'self' blob: data:/);
+  assert.match(parentCsp, /\bmedia-src 'self' blob:/);
+  assert.match(parentCsp, /\bscript-src 'self'/);
+  assert.match(parentCsp, /\bobject-src 'none'/);
+  assert.match(parentCsp, /\bframe-ancestors 'none'/);
+  assert.equal(parentHeaders["X-Frame-Options"]?.[0], "DENY");
+
+  // Scoped asset response preserves its own sandboxed CSP and is NOT clobbered by X-Frame-Options: DENY.
+  const htmlRenderCsp =
+    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts";
+  let scopedHeaders: Record<string, string[]> = {};
+  headersListener(
+    {
+      url: scopedUrl,
+      responseHeaders: { "content-security-policy": [htmlRenderCsp] },
+    },
+    (res) => {
+      scopedHeaders = res.responseHeaders;
+    },
+  );
+  assert.equal(scopedHeaders["content-security-policy"]?.[0], htmlRenderCsp);
+  assert.equal(scopedHeaders["X-Frame-Options"], undefined);
+  assert.equal(scopedHeaders["X-Content-Type-Options"]?.[0], "nosniff");
+
+  // Scoped asset response missing CSP fails closed.
+  let missingCspHeaders: Record<string, string[]> = {};
+  headersListener({ url: scopedUrl, responseHeaders: {} }, (res) => {
+    missingCspHeaders = res.responseHeaders;
+  });
+  assert.equal(
+    missingCspHeaders["Content-Security-Policy"]?.[0],
+    "default-src 'none'; frame-ancestors 'none'; sandbox",
+  );
+
+  // Non-UUID paths under the scoped prefix must NOT bypass parent shell X-Frame-Options / CSP.
+  let spoofedHeaders: Record<string, string[]> = {};
+  headersListener({ url: `${DESKTOP_APP_ORIGIN}/api/assets/scoped/not-a-uuid`, responseHeaders: {} }, (res) => {
+    spoofedHeaders = res.responseHeaders;
+  });
+  assert.equal(spoofedHeaders["X-Frame-Options"]?.[0], "DENY");
 });

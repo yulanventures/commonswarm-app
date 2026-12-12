@@ -806,7 +806,7 @@ export class ShellAccountManager {
   async completeOAuthCallback(input: {
     rawCallbackUrl: string;
     replaceUrl?: (cleanUrl: string) => void;
-    signal?: AbortSignal;
+    signal?: AbortSignal | undefined;
   }): Promise<{ account: ShellAccountRecord; scrubbedUrl: string }> {
     this.assertNotDestroyed();
     const parsed = new URL(input.rawCallbackUrl);

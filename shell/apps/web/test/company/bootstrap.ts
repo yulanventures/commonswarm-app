@@ -1,11 +1,16 @@
 import { flushSync } from "react-dom";
 import { SEED_STATE, SEED_DM_SIGNALS } from "../../src/capture/seed.ts";
-import { ComposerDraftStore, type WorkspaceControllerState } from "../../../../packages/runtime/src/index.ts";
+import { captureInvitations } from "../../src/capture/invitations.ts";
+import {
+  channelMentions, ComposerDraftStore, postSignalCommand,
+  type MentionAdmission, type ChannelLead, type ChannelMemberTarget, type WorkspaceControllerState,
+} from "../../../../packages/runtime/src/index.ts";
 import type { ActiveFeedTarget, PinnedAccountContext, SignalAttachmentRecord } from "../../../../packages/contracts/src/index.ts";
 import type { HostDeviceDescriptor } from "../../../../packages/session-client/src/types.ts";
 
 let state: WorkspaceControllerState = {
   ...SEED_STATE,
+  channelMembersLoaded: {},
   members: SEED_STATE.members.map((member) => member.userId === "u-priya"
     ? { ...member, displayName: "Workspace member" }
     : member),
@@ -227,7 +232,9 @@ function setFixtureHostDirectory(mode: boolean | "unpaired-only" | "mixed" | "co
     patch({
       activeAccount: state.activeAccount ? { ...state.activeAccount, userId: ownerUserId } : null,
       activeWorkspaceId: workspaceId,
-      workspaces: state.workspaces.map((ws, idx) => (idx === 0 ? { ...ws, workspaceId } : ws)),
+      workspaces: state.workspaces.map((ws, idx) => idx === 0
+        ? { ...ws, workspaceId, workspaceLeadAgentPrincipalId: builderId }
+        : ws),
       roster: [
         { principalId: builderId, name: "Builder", ownerUserId, transport: "local", turnOnly: false, model: "claude" },
         { principalId: opsId, name: "Ops", ownerUserId, transport: "local", turnOnly: false, model: "codex" },
@@ -259,7 +266,7 @@ function setFixtureHostDirectory(mode: boolean | "unpaired-only" | "mixed" | "co
   for (const notify of accountListeners) notify();
 }
 
-export function setChannelMessage(body: string, scope: "current" | "foreign", privateChannel = false) {
+export function setChannelMessage(body: string, scope: "current" | "foreign", privateChannel: boolean | "general" = false) {
   const seed = SEED_STATE.signals[0]!;
   flushSync(() => patch({
     signals: [{
@@ -267,7 +274,7 @@ export function setChannelMessage(body: string, scope: "current" | "foreign", pr
       id: "channel-witness",
       body,
       workspaceId: scope === "current" ? state.activeWorkspaceId! : "other-workspace",
-      channelId: privateChannel ? "ch-hiring" : "ch-launch",
+      channelId: privateChannel === "general" ? null : privateChannel ? "ch-hiring" : "ch-launch",
       mentions: [
         { kind: "agent", id: "a-builder", source: "author" },
         { kind: "agent", id: "a-reviewer", source: "author" },
@@ -278,7 +285,13 @@ export function setChannelMessage(body: string, scope: "current" | "foreign", pr
 }
 
 /** Every row menu action that reached the controller, in order. */
+const channelReads: string[] = [];
 const menuCalls: Array<readonly [string, ...unknown[]]> = [];
+const postAttempts: string[] = [];
+const heldPosts: Record<string, unknown>[] = [];
+const directCommands: unknown[] = [];
+let heldAgentId: string | null = null;
+const mentionAdds: Array<{ channelId: string; id: string }> = [];
 const launches: string[] = [];
 const attachmentReads: Array<{ fileId: string; purpose?: string; forceFresh?: boolean }> = [];
 const imageBytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6u8AAAAASUVORK5CYII="), (character) => character.charCodeAt(0));
@@ -293,7 +306,80 @@ function showAttachments() {
     ],
   }] }));
 }
+function setChannelToolsFixture(mode: "review" | "reader" | "native" | "agentOnly" | "otherLead") {
+  if (mode === "otherLead") {
+    patch({ workspaces: state.workspaces.map((row) => ({ ...row, workspaceLeadAgentPrincipalId: "a-ops" })) });
+    return;
+  }
+  if (mode === "agentOnly") {
+    patch({
+      channelMembersByChannel: { "ch-hiring": [
+        { channelId: "ch-hiring", kind: "agent", id: "a-builder", isManager: false, createdAt: null },
+      ] },
+      waitingAsks: [{
+        ...state.waitingAsks[0]!, conversation_kind: "private_channel", conversation_id: "ch-hiring",
+        body: "hidden-request",
+      }],
+    });
+    return;
+  }
+  if (mode === "native") {
+    const deviceId = "11111111-1111-4111-8111-111111111111";
+    const unused = async () => ({ ok: false });
+    Object.assign(window, {
+      commonswarmDesktop: {
+        getLocalHostStatus: async () => ({ ok: true, data: { deviceId, deviceGeneration: 1, state: "running" } }),
+        onLocalHostStatusChanged: () => () => {},
+        detectLocalProviders: unused, setupLocalHost: unused, pairLocalHost: unused, launchNativeAgent: unused,
+      },
+      commonswarmStock: {
+        onEvent: () => () => {},
+        register: async (input: { seatId: string; threadId: string; foreground?: boolean }) => {
+          if (input.seatId && input.foreground !== false) menuCalls.push(["open-thread", input.seatId, input.threadId]);
+          return { ok: false };
+        },
+      },
+    });
+    setFixtureHostDirectory("unpaired-only");
+    const owner = state.activeAccount!.userId;
+    patch({
+      members: [{ userId: owner, displayName: "The owner", role: "member", revokedAt: null, email: null }],
+      channelMembersByChannel: {},
+      channelMembersLoaded: {},
+      roster: state.roster.map((agent) => ({
+        ...agent, model: "private-model", threadTitle: "private-title", branchLabel: "private-branch",
+        cwd: "/private/project", lastMessage: "private-message",
+      })),
+    });
+    return;
+  }
+  if (mode === "reader") {
+    patch({ members: state.members.map((member) => ({ ...member, role: "member" })) });
+    return;
+  }
+  const from = { kind: "user" as const, id: "requester", name: "Requester" };
+  const ask = { ...state.waitingAsks[0]!, signal_id: "owned-ask", from, body: "Check **this**\n  <exact> & reply" };
+  patch({
+    waitingAsks: [...state.waitingAsks, ask],
+    signals: [...state.signals, {
+      ...state.signals[0]!, kind: "ask", id: ask.signal_id, body: ask.body, channelId: "ch-launch",
+      author: { ...from, displayName: from.name }, mentions: [{ kind: "agent", id: "a-builder", source: "lead" }],
+    }],
+    roster: state.roster.map((agent) => agent.principalId === "a-ops"
+      ? { ...agent, ownerUserId: state.members[1]!.userId } : agent),
+  });
+}
+
+function updateMembers(channelId: string, members: WorkspaceControllerState["channelMembersByChannel"][string]) {
+  patch({
+    channelMembersByChannel: { ...state.channelMembersByChannel, [channelId]: members },
+    channelMembersLoaded: { ...state.channelMembersLoaded, [channelId]: true },
+  });
+  return { ok: true, members };
+}
+
 Object.assign(window, {
+  setChannelToolsFixture,
   setChannelMessage,
   setFixtureHostDirectory,
   switchFixtureAccountSameWorkspace,
@@ -304,6 +390,32 @@ Object.assign(window, {
   attachmentReads,
   fixtureLaunches: launches,
   fixtureMenuCalls: menuCalls,
+  channelReads,
+  postAttempts,
+  heldPosts,
+  directCommands,
+  prepareHeldRequest: () => {
+    const agent = state.roster.find((seat) => seat.name === "Scribe")!;
+    const owner = "other-owner";
+    heldAgentId = agent.principalId;
+    const id = "ch-launch";
+    flushSync(() => {
+      patch({
+        roster: state.roster.map((seat) => seat === agent ? { ...seat, ownerUserId: owner } : seat),
+        members: [...state.members, { userId: owner, displayName: "Another owner", role: "member", revokedAt: null, email: null }],
+      });
+      updateMembers(id, [...(state.channelMembersByChannel[id] ?? []),
+        { channelId: id, id: agent.principalId, kind: "agent", isManager: false, createdAt: null }]);
+    });
+  },
+  mentionAdds,
+  setMentionManager: (manager: boolean) => flushSync(() => patch({
+    members: state.members.map((row) => row.userId === state.activeAccount?.userId
+      ? { ...row, role: manager ? "owner" : "member" } : row),
+  })),
+  switchMentionFeed: (activeFeed: ActiveFeedTarget) => flushSync(() => patch({
+    activeFeed, activeThreadRootId: null, signals: activeFeed.kind === "channel" ? SEED_STATE.signals : SEED_DM_SIGNALS,
+  })),
   relayPairingChecks,
   relaySocketAttempts,
   installExternalBridge: () => {
@@ -314,9 +426,17 @@ Object.assign(window, {
 export const resolveWebOAuthCallbackUrl = () => location.href;
 
 export async function bootstrapWebShell() {
+  const empty = new URLSearchParams(location.search).has("empty");
+  if (empty) {
+    patch({
+      workspaces: [], activeWorkspaceId: null, listsLoaded: false, channels: [],
+      conversations: [], activeFeed: null, signals: [],
+    });
+  }
   return {
     status: "ready",
     runtime: {
+      invitations: empty ? captureInvitations("none") : undefined,
       config: { apiUrl: "https://company.test", anonKey: "fixture-anon", mcpOrigin: "https://mcp.company.test" },
       accounts: {
         switchAccount: async () => {},
@@ -344,6 +464,10 @@ export async function bootstrapWebShell() {
         },
       },
       connection: {
+        command: async (_pinned: PinnedAccountContext, request: unknown) => {
+          directCommands.push(request);
+          throw new Error("Unexpected direct command in the Company fixture.");
+        },
         read: async (_pinned: PinnedAccountContext, request: { readonly resource: string }) => {
           if (directoryReadGate) await directoryReadGate;
           if (request.resource === "my_owner_control_keys") {
@@ -395,6 +519,19 @@ export async function bootstrapWebShell() {
           return () => listeners.delete(notify);
         },
         setSection: (section: WorkspaceControllerState["section"]) => patch({ section }),
+        createWorkspace: async (name: string) => {
+          if (name === "Disabled") throw new Error("Workspace creation is not enabled here.");
+          const workspaceId = "created-workspace";
+          const general = SEED_STATE.channels.find((channel) => channel.isGeneral)!;
+          patch({
+            activeWorkspaceId: workspaceId,
+            workspaces: [{ workspaceId, name, role: "owner", orgId: null }],
+            listsLoaded: true,
+            channels: [general],
+            activeFeed: { kind: "channel", channelId: general.channelId },
+          });
+          return workspaceId;
+        },
         selectWorkspace: (activeWorkspaceId: string) =>
           patch({
             activeWorkspaceId,
@@ -410,6 +547,51 @@ export async function bootstrapWebShell() {
             activeFeed,
             signals: activeFeed.kind === "channel" ? SEED_STATE.signals : SEED_DM_SIGNALS,
           }),
+        setActiveThreadRoot: (activeThreadRootId: string | null) => patch({ activeThreadRootId }),
+        loadChannelAccess: async (id: string) => {
+          channelReads.push(id);
+          menuCalls.push(["read-channel-members", id]);
+          if (id === "created") patch({
+            channels: state.channels.map((row) => row.channelId === id
+              ? { ...row, createdByKind: "user", createdByPrincipal: state.activeAccount!.userId } : row),
+          });
+          return updateMembers(id, state.channelMembersByChannel[id] ?? []).members;
+        },
+        createChannel: async ({ name }: { name: string }) => {
+          const channel = { channelId: "created", conversationId: "created", name, slug: name,
+            isPrivate: false, isGeneral: false, unreadCount: 0, archivedAt: null };
+          menuCalls.push(["create-channel", name]);
+          patch({ channels: [...state.channels, channel] });
+          return channel;
+        },
+        admitChannelMembers: async (id: string, entries: readonly ChannelMemberTarget[], mention?: MentionAdmission) => {
+          menuCalls.push(["add-to-channel", id, entries], ["admit", id, entries]);
+          if (mention) for (const entry of entries) mentionAdds.push({ channelId: id, id: entry.id });
+          return updateMembers(id, [
+            ...(state.channelMembersByChannel[id] ?? []),
+            ...entries.map((entry) => ({ ...entry, channelId: id, isManager: false, createdAt: null })),
+          ]);
+        },
+        removeChannelMember: async (id: string, entry: ChannelMemberTarget) => {
+          menuCalls.push(["remove", id, entry]);
+          if (entry.kind === "agent") patch({
+            channels: state.channels.map((row) => row.channelId === id && row.leadAgentPrincipalId === entry.id
+              ? { ...row, leadMode: "workspace", leadAgentPrincipalId: null } : row),
+          });
+          return updateMembers(id, state.channelMembersByChannel[id]!.filter((row) =>
+            row.kind !== entry.kind || row.id !== entry.id));
+        },
+        setChannelLead: async (id: string, lead: ChannelLead) => {
+          menuCalls.push(["lead", id, lead]);
+          patch({ channels: state.channels.map((row) => row.channelId === id ? {
+            ...row, leadMode: lead.mode, leadAgentPrincipalId: lead.mode === "agent" ? lead.principalId : null,
+          } : row) });
+          return { ok: true };
+        },
+        answerPlainAsk: async (id: string, body: string) => {
+          menuCalls.push(["reply", id, body]);
+          return { ok: true };
+        },
         refreshFiles: async () => {
           document.body.dataset.filesRefreshed = "true";
         },
@@ -467,7 +649,31 @@ export async function bootstrapWebShell() {
           },
           outcome: async () => "unknown" as const,
         }),
-        postSignal: async () => { throw new Error("Fixture send refused."); },
+        postSignal: async ({ body }: { body: string }) => {
+          postAttempts.push(body);
+          const feed = state.activeFeed;
+          if (!heldAgentId || feed?.kind !== "channel") throw new Error("Fixture send refused.");
+          const channel = state.channels.find((row) => row.channelId === feed.channelId)!;
+          const viewerUserId = state.activeAccount!.userId;
+          const resolved = channelMentions({
+            channel, viewerUserId, members: state.members, agents: state.roster,
+            channelMembers: state.channelMembersByChannel[channel.channelId] ?? [],
+          }).resolve(body);
+          if (!resolved.ok ||
+              state.roster.find((row) => row.principalId === heldAgentId)?.ownerUserId === viewerUserId) {
+            throw new Error("Expected a post naming another owner’s agent.");
+          }
+          // Reflect only the authored mentions in the accepted public history row.
+          heldPosts.push(postSignalCommand({
+            body, place: { kind: "channel", conversationId: channel.channelId }, mentions: resolved.mentions,
+          }));
+          patch({ signals: [{
+            ...SEED_STATE.signals[0]!, id: "held-post", body, workspaceId: state.activeWorkspaceId!,
+            channelId: channel.channelId, author: { kind: "user", id: viewerUserId, displayName: "Teammate" },
+            mentions: resolved.mentions.map((row) => ({ ...row, source: "author" as const })),
+          }] });
+          return true;
+        },
         loadAttachmentMedia: async (input: SignalAttachmentRecord & { purpose?: string; forceFresh?: boolean }) => {
           attachmentReads.push({ fileId: input.fileId, purpose: input.purpose, forceFresh: input.forceFresh });
           if (input.fileId !== "fixture-png") throw new Error("Fixture preview unavailable.");

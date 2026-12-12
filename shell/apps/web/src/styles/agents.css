@@ -123,7 +123,7 @@
   list-style: none;
 }
 
-/* One line per agent: its mark, who, what it holds in Doing, its state. A hairline between rows, none after the last. */
+/* Keep the identity and status together above the host and channel list. */
 [data-slot="agent-row"] {
   display: flex;
   align-items: center;
@@ -131,6 +131,24 @@
   min-height: var(--cs-spacing-row-lg);
   border-bottom: 1px solid var(--cs-color-hairline);
   padding: 0 4px;
+}
+
+[data-slot="agent-row"]:has([data-slot="agent-memberships"]) {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  padding-block: 8px;
+  overflow-wrap: anywhere;
+}
+
+[data-slot="agent-memberships"] {
+  display: flex;
+  flex: 0 0 100%;
+  flex-wrap: wrap;
+  order: 6;
+  gap: 4px 10px;
+  padding-left: 46px;
+  color: var(--cs-color-ink-secondary);
+  font-size: var(--cs-text-xs);
 }
 
 [data-slot="agent-row"]:last-child {

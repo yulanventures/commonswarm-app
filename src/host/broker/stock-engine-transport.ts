@@ -53,6 +53,7 @@ async function authenticate(lease: StockEngineLease, signal: AbortSignal): Promi
 export async function requestStockEngine(
   lease: StockEngineLease, path: string, method: string, signal: AbortSignal,
   authorize: () => Promise<void>, range?: string, upload?: { bytes: Uint8Array; mimeType: string },
+  beforeDispatch?: () => void,
 ): Promise<Response> {
   signal.throwIfAborted();
   const authStop = new AbortController();
@@ -83,6 +84,7 @@ export async function requestStockEngine(
   }
   try {
     signal.throwIfAborted();
+    beforeDispatch?.();
     const response = await get(lease, agent, method, path, signal, {
       authorization: `Bearer ${lease.token}`, "x-t3-orchestration-protocol": "2", "cache-control": "no-store", ...(range ? { range } : {}),
       ...(upload ? { "content-type": upload.mimeType, "content-length": String(upload.bytes.byteLength) } : {}),
@@ -107,6 +109,7 @@ export async function requestStockEngine(
 
 export async function connectAuthenticatedEngine(
   lease: StockEngineLease, signal: AbortSignal, authorize: () => Promise<void>,
+  preview?: { path: string; maxPayload: number; beforeDispatch: () => void },
 ) {
   const { default: WebSocket } = await import("ws");
   signal.throwIfAborted();
@@ -139,8 +142,9 @@ export async function connectAuthenticatedEngine(
   try {
     signal.throwIfAborted();
     const host = `127.0.0.1:${lease.port}`;
-    const socket = new WebSocket(`ws://${host}/ws?orchestrationProtocol=2`, [], {
-      agent, followRedirects: false, maxPayload: STOCK_MAX_FRAME * 8, perMessageDeflate: false,
+    preview?.beforeDispatch();
+    const socket = new WebSocket(`ws://${host}` + (preview?.path ?? "/ws?orchestrationProtocol=2"), [], {
+      agent, followRedirects: false, maxPayload: preview?.maxPayload ?? STOCK_MAX_FRAME * 8, perMessageDeflate: false,
       handshakeTimeout: 5_000,
       headers: {
         authorization: `Bearer ${lease.token}`, origin: `http://${host}`, "x-t3-orchestration-protocol": "2",

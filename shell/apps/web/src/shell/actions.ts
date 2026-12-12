@@ -13,7 +13,7 @@ export interface ShellActions {
   readonly switchAccount: (loginId: string) => void;
   readonly signOut: () => void;
   readonly openPalette: () => void;
-  readonly createChannel: (name: string) => Promise<void>;
+  readonly createChannel: (name: string, agentIds?: readonly string[]) => Promise<void>;
   readonly openWorkspaceSettings?: (workspaceId: string) => void;
   readonly openUsage?: () => void;
   readonly renameWorkspace?: (workspaceId: string, name: string, expectedLoginId?: string) => Promise<void>;

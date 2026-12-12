@@ -755,6 +755,14 @@ class SeatWakeWorker {
     const wakeId = deterministicWakeId(this.seat.binding_id, delivery.signal.id);
     const engineCommandId = deterministicEngineCommandId(wakeId);
 
+    // A pre-deploy Desktop lease is not consent. Leave held work unacked,
+    // including sibling-agent messages labelled same_owner.
+    if (this.seat.channel_mentions_only &&
+        (delivery.senderOwnerRelation !== "same_owner" || delivery.signal.from_kind !== "user" || !delivery.signal.channel_id)) {
+      this.wakesRefusedPolicy += 1;
+      return;
+    }
+
     // 1. Pre-execution channel/signal access recheck before touching Host Broker / Engine.
     let accessResult: { readonly allowed: true } | { readonly allowed: false; readonly reason: string };
     try {
@@ -807,10 +815,10 @@ class SeatWakeWorker {
       return;
     }
 
-    // 2. For same-owner inbox seats, refuse non-same-owner senders deterministically and obtain
-    // a short-lived cloud-signed wake attestation before crossing bridge.sock for turn dispatch.
+    // 2. Obtain proof of the live lease. Channel proof never selects the
+    // privileged same-owner inbox dispatch path.
     let sameOwnerAttestation: string | undefined;
-    if (this.seat.same_owner_wake) {
+    if (this.seat.same_owner_wake || this.seat.channel_mentions_only) {
       if (delivery.senderOwnerRelation !== "same_owner") {
         this.wakesRefusedPolicy += 1;
         const terminalEntry: WakeJournalEntry = {
@@ -842,6 +850,7 @@ class SeatWakeWorker {
       let signedReq: SignedHostWakeAttestationRequest;
       try {
         signedReq = await this.broker.call<SignedHostWakeAttestationRequest>("create_wake_attestation_request", {
+          ...(this.seat.channel_mentions_only ? { channel_wake: true } : {}),
           binding_id: this.seat.binding_id,
           binding_epoch: this.seat.binding_epoch,
           signal_id: delivery.signal.id,
@@ -850,6 +859,7 @@ class SeatWakeWorker {
         const code = extractBrokerErrorCode(error);
         const classification = classifyBrokerRefusal(code);
         this.lastError = error instanceof Error ? error.message : String(error);
+        if (this.seat.channel_mentions_only) return;
         const authorityPending =
           code === "producer_ticket_expired" ||
           code === "producer_ticket_missing" ||
@@ -907,6 +917,7 @@ class SeatWakeWorker {
             (error as { code?: unknown }).code === "not_same_owner");
         if (isNotSameOwner) {
           this.wakesRefusedPolicy += 1;
+          if (this.seat.channel_mentions_only) return;
           const terminalEntry: WakeJournalEntry = {
             version: 1,
             wake_id: wakeId,
@@ -977,7 +988,8 @@ class SeatWakeWorker {
       sender_principal_id: delivery.signal.from,
       sender_owner_relation: delivery.senderOwnerRelation,
       wake_thread_mode: this.seat.wake_thread_mode,
-      ...(sameOwnerAttestation ? { same_owner_attestation: sameOwnerAttestation } : {}),
+      ...(this.seat.channel_mentions_only ? { channel_wake_attestation: sameOwnerAttestation }
+        : sameOwnerAttestation ? { same_owner_attestation: sameOwnerAttestation } : {}),
       ...(this.seat.workspace_root ? { cwd: this.seat.workspace_root } : {}),
       ...(this.seat.model ? { model: this.seat.model } : {}),
     };
@@ -996,6 +1008,13 @@ class SeatWakeWorker {
       const code = extractBrokerErrorCode(error);
       const classification = classifyBrokerRefusal(code);
       this.lastError = error instanceof Error ? error.message : String(error);
+      if (this.seat.channel_mentions_only && code === "channel_wake_owner_consent_required") {
+        // The broker persisted a deterministic refusal. Never turn it into
+        // a delivery acknowledgement or a new dispatch on recovery.
+        this.wakesRefusedPolicy += 1;
+        this.journal.removeEntry(reservedEntry.binding_id, reservedEntry.wake_id);
+        return;
+      }
       const authorityPending = (this.seat.channel_mentions_only || this.seat.same_owner_wake) &&
         (code === "producer_ticket_expired" || code === "producer_ticket_missing" || code === "binding_not_authorized");
       if (classification.deterministic && !authorityPending) {

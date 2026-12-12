@@ -15,6 +15,7 @@
  *   - Read-only arrival detection: never claims/acks deliveries or advances `check.json` before
  *     the Claude session itself runs `cswarm check`, keeping C1a `agent_unseen` truthful.
  */
+import { AgentQuarantine } from "./agent-quarantine.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
@@ -42,6 +43,7 @@ import { ThinCommandClient } from "./command-client.js";
 import {
   assertFixedNativeWakePrompt,
   NativeWakeBridge,
+  wakeSignalReader,
   resolveAuthorizedWakeBinding,
   wakeRouteForBinding,
   type NativeWakeAdapter,
@@ -1122,6 +1124,7 @@ export async function serveClaudeWakeBridge(options: ServeClaudeWakeBridgeOption
     ...(options.isPidAlive ? { isPidAlive: options.isPidAlive } : {}),
   });
   const bridge = new NativeWakeBridge({
+    readTrigger: wakeSignalReader(target, credential, authenticatedFetch),
     profilePath,
     hostSessionId: host,
     cwd: initial.cwd,
@@ -1156,10 +1159,13 @@ export async function serveClaudeWakeBridge(options: ServeClaudeWakeBridgeOption
         includeStale: false,
       },
       { fetcher: authenticatedFetch, signal: abort.signal, deadlineMs: now() + 10_000 },
+      { quarantineInvalidRelation: true },
     );
     const baselineReachable = baseline.signals.filter(
       (row) => row.workspace_id === profile.workspace_id && signalReachesAgent(row, profile.principal_id),
     );
+    const quarantine = new AgentQuarantine(target.profileId, profile.workspace_id, profile.principal_id);
+    for (const row of baselineReachable) await quarantine.admit(row);
     if (baselineReachable.length > 0) {
       const newest = baselineReachable.reduce((best, item) =>
         compareSignalCursor({ id: item.id, created_at: item.created_at }, { id: best.id, created_at: best.created_at }) > 0
@@ -1351,6 +1357,7 @@ export async function serveClaudeWakeBridge(options: ServeClaudeWakeBridgeOption
               includeStale: false,
             },
             { fetcher: authenticatedFetch, signal: abort.signal, deadlineMs: now() + 10_000 },
+            { quarantineInvalidRelation: true },
           );
           lastPoll = now();
           wake.noteClaim(lastPoll);
@@ -1359,17 +1366,11 @@ export async function serveClaudeWakeBridge(options: ServeClaudeWakeBridgeOption
           const reachable = page.signals.filter(
             (row) => row.workspace_id === profile.workspace_id && signalReachesAgent(row, profile.principal_id),
           );
-          if (reachable.length > 0) {
-            let fresh = 0;
-            for (const row of reachable) {
-              const next = { id: row.id, created_at: row.created_at };
-              if (cursor === null || compareSignalCursor(next, cursor) > 0) {
-                cursor = next;
-                fresh += 1;
-              }
-            }
-            if (fresh > 0) {
-              bridge.notifyArrival();
+          for (const row of reachable) {
+            const next = { id: row.id, created_at: row.created_at };
+            if (cursor === null || compareSignalCursor(next, cursor) > 0) {
+              await bridge.notifyArrival(row);
+              cursor = next;
             }
           }
         }

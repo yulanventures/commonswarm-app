@@ -1,3 +1,4 @@
+import { AgentQuarantine } from "../cloud/agent-quarantine.js";
 import { createHash } from "node:crypto";
 import {
   CommandHttpError,
@@ -434,7 +435,7 @@ export interface ListenerRuntimeOptions {
   onBroadcastsConsumed?: (signalIds: readonly string[]) => Promise<void>;
   routeMode?: ListenerRouteMode;
   deferOverChars?: number | null;
-  pendingMainQueue?: Pick<FilePendingMainQueue, "enqueue"> & Partial<Pick<FilePendingMainQueue, "count">>;
+  pendingMainQueue?: Pick<FilePendingMainQueue, "enqueue"> & Partial<Pick<FilePendingMainQueue, "count" | "readForDelivery">>;
   /** Optional native-wake arrival hook (e.g., CodexQueueAdapter via NativeWakeBridge). */
   onMainArrival?: (signal: SignalRecord) => Promise<void> | void;
   /**
@@ -1097,6 +1098,12 @@ export async function runListenerRuntime(
       return await closeBeforeStart(options.model, asError(error));
     }
   }
+  const quarantine = new AgentQuarantine(options.target.profileId, options.workspaceId, options.principalId);
+  try {
+    await options.pendingMainQueue!.readForDelivery?.(quarantine, options.workspaceId, options.principalId);
+  } catch (error) {
+    return await closeBeforeStart(options.model, asError(error));
+  }
   const durableConfigured = initialJournal !== null;
   const deliveryClient = durableConfigured
     ? options.deliveryClient ?? new DeliveryCommandClient(options.target, options.fetcher)
@@ -1150,7 +1157,7 @@ export async function runListenerRuntime(
       droppedCount: queued.droppedCount,
       ts: eventTime(now),
     });
-    if (options.onMainArrival) {
+    if (queued.added && options.onMainArrival) {
       try {
         await options.onMainArrival(signal);
       } catch { /* Native wake is best-effort and must never disrupt durable queueing. */ }
@@ -1199,6 +1206,7 @@ export async function runListenerRuntime(
         ...(input.signal ? { signal: input.signal } : {}),
       },
       {
+        quarantineInvalidRelation: true,
         tolerateMalformedRows: true,
         maxMalformedRows: 3,
         onMalformedRow: input.onMalformedRow,
@@ -1400,6 +1408,10 @@ export async function runListenerRuntime(
     }
     try {
       const terminal = await options.store.read(active.signalId);
+      if (terminal && !await quarantine.allows(active.signalId, terminal.senderOwnerRelation)) {
+        await options.deliveryJournal!.clearActive(eventTime(now));
+        return null;
+      }
       verifyPreparedAckEffect(terminal, active, now);
     } catch (error) {
       return { reason: "fatal", error: asError(error) };
@@ -1409,6 +1421,10 @@ export async function runListenerRuntime(
         if (options.credentialSession.renewalDue === true) await paceRequest();
         const credential = await options.credentialSession.bearer();
         await paceRequest();
+        if (await quarantine.held(active.signalId)) {
+          await options.deliveryJournal!.clearActive(eventTime(now));
+          return null;
+        }
         await deliveryClient!.ackAgentDelivery({
           workspaceId: options.workspaceId,
           credential,
@@ -1552,6 +1568,13 @@ export async function runListenerRuntime(
             });
           },
         });
+        // Also record untrusted reads on the claim path before lease recovery.
+        for (const row of page.signals) {
+          if (row.kind !== "ask" && row.kind !== "note") continue;
+          if (!row.reaction && (!page.capabilities.senderOwnerRelation || row.sender_owner_relation !== "same_owner")) {
+            await quarantine.allows(row.id, "unknown", row.from, row.created_at);
+          }
+        }
         requireCapabilities(page);
         if (page.rawCount >= pageLimit && page.nextCursor === null) {
           throw new SignalMalformedError(
@@ -1759,6 +1782,10 @@ export async function runListenerRuntime(
               terminal = null;
             }
           }
+          if (terminal && !await quarantine.allows(terminal.signalId, terminal.senderOwnerRelation)) {
+            await options.deliveryJournal!.clearActive(eventTime(now));
+            continue;
+          }
           if (
             terminal !== null &&
             sameRecoveredEffect(recovery, terminal) &&
@@ -1881,6 +1908,7 @@ export async function runListenerRuntime(
               listenerInstanceId: options.listenerInstanceId!,
               expectedPrincipalId: options.principalId,
               route: "listener",
+              quarantineInvalidRelation: true,
             });
             validateClaimResult(result);
           } catch (error) {
@@ -2074,6 +2102,13 @@ export async function runListenerRuntime(
           break;
         }
         const signal = authoritativeSignal(claimed);
+        if (!await quarantine.admit(signal)) {
+          // Drop only the local reservation. Do not ACK, release for retry,
+          // or charge an effect attempt. The server owns the lease expiry.
+          await journal.clearActive(eventTime(now));
+          await idleSleep(false);
+          continue;
+        }
         let terminal: ListenerEffectRecord | null = null;
         try {
           const existing = await readOrReplaceUnreadableEffect(
@@ -2202,6 +2237,7 @@ export async function runListenerRuntime(
         }
         if (signal.kind !== "ask" && signal.kind !== "note") continue;
         try {
+          if (!await quarantine.admit(signal)) continue;
           const existing = await readOrReplaceUnreadableEffect(
             options.store,
             signal,

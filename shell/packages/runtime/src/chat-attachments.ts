@@ -121,8 +121,8 @@ export interface StagedChatAttachment {
     readonly uploadId: string;
     readonly conversationId: string;
     readonly uploadPath: string;
-  };
-  uploaded?: true;
+  } | undefined;
+  uploaded?: true | undefined;
   sha256?: string;
 }
 

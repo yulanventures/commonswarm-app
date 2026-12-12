@@ -41,6 +41,7 @@
  *   5. Read-only unread recovery (`readAgentSignalPage` — never ACKs or observes deliveries
  *      on the agent's behalf), distinguishing `unread` vs `empty` vs `unavailable`.
  */
+import { AgentQuarantine } from "./agent-quarantine.js";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, realpath, unlink } from "node:fs/promises";
@@ -66,6 +67,7 @@ import { ThinCommandClient } from "./command-client.js";
 import {
   assertFixedNativeWakePrompt,
   NativeWakeBridge,
+  wakeSignalReader,
   resolveAuthorizedWakeBinding,
   type NativeWakeAdapter,
 } from "./native-wake.js";
@@ -1119,6 +1121,7 @@ export async function probeReadOnlyUnread(input: {
   workspaceId: string;
   principalId: string;
   cursor: SignalCursor | null;
+  onArrival?: (row: import("./command-client.js").SignalRecord) => Promise<void>;
   fetcher: typeof fetch;
   signal?: AbortSignal;
   deadlineMs: number;
@@ -1140,6 +1143,7 @@ export async function probeReadOnlyUnread(input: {
         ...(input.signal ? { signal: input.signal } : {}),
         deadlineMs: input.deadlineMs,
       },
+      { quarantineInvalidRelation: true },
     );
     const wakeTopic = page.wake?.topic ?? null;
     const reachable = page.signals.filter(
@@ -1152,6 +1156,10 @@ export async function probeReadOnlyUnread(input: {
     );
     if (unseen.length === 0) {
       return { status: "empty", wakeTopic };
+    }
+    const quarantine = new AgentQuarantine(input.target.profileId, input.workspaceId, input.principalId);
+    for (const row of unseen) {
+      if (await quarantine.admit(row)) await input.onArrival?.(row);
     }
     const newest = unseen.reduce((best, item) =>
       compareSignalCursor({ id: item.id, created_at: item.created_at }, { id: best.id, created_at: best.created_at }) > 0
@@ -1311,6 +1319,7 @@ export async function serveT3WakeBridge(options: ServeT3WakeBridgeOptions): Prom
   });
 
   const bridge = new NativeWakeBridge({
+    readTrigger: wakeSignalReader(target, credential, authenticatedFetch),
     profilePath,
     hostSessionId: host,
     cwd: initial.cwd,
@@ -1528,6 +1537,7 @@ export async function serveT3WakeBridge(options: ServeT3WakeBridgeOptions): Prom
             workspaceId: profile.workspace_id,
             principalId: profile.principal_id,
             cursor,
+            onArrival: row => bridge.notifyArrival(row),
             fetcher: authenticatedFetch,
             signal: abort.signal,
             deadlineMs: now() + 10_000,
@@ -1537,7 +1547,6 @@ export async function serveT3WakeBridge(options: ServeT3WakeBridgeOptions): Prom
           if (probe.status === "unread") {
             cursor = probe.newest;
             if (probe.wakeTopic) wake.setTopic(probe.wakeTopic);
-            bridge.notifyArrival();
           } else if (probe.status === "empty" && probe.wakeTopic) {
             wake.setTopic(probe.wakeTopic);
           }

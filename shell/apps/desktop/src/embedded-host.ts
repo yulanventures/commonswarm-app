@@ -13,7 +13,7 @@
  *   environments:
  *   1. Pinned bundled engine (loopback `127.0.0.1:<port>`, FD-3 bootstrap, cryptographic
  *      HMAC readiness proof with `redirect: "error"`, RFC 8693 least-privilege token
- *      exchange strictly for `orchestration:read orchestration:operate`).
+ *      exchange for broker scopes and local preview).
  *   2. Separate `broker` worker (`owner.sock` + `bridge.sock` `0600` inside `0700` state
  *      dir, per-boot protocol-level `ownerAuthToken` + `bridgeAuthToken` delivered via
  *      private stdin pipe).
@@ -43,6 +43,7 @@ import {
 import { ensurePrivateBridgeDir, writePrivateBridgeJsonSync } from "../../../../src/host/bridge/wake-journal.js";
 import {
   brokerEngineScopes,
+  effectiveWorkspaceRoots,
   CODEX_CHANNEL_WAKE_OVERLAY,
   CODEX_CHANNEL_WAKE_ENGINE,
   resolveEffectiveProviderUpdateChecks,
@@ -104,7 +105,15 @@ import {
   resolveTrustedLocalBrokerUid,
   type ResolveSecureLocalBrokerSocketOptions,
 } from "./session-transport.ts";
-import { hasColdStartClearance, hostingBlockFor } from "./hosting-choice.ts";
+import type { HostActiveConfirmation } from "./auto-enroll.ts";
+import {
+  dropColdStartClearance,
+  getColdStartClearance,
+  hasColdStartClearance,
+  hostingBlockFor,
+  recordHostRevocation,
+  type ConfirmedHostIdentity,
+} from "./hosting-choice.ts";
 
 export type DesktopLocalHostMode = "embedded" | "hardened" | "external";
 
@@ -138,7 +147,7 @@ export interface DesktopLocalHostStatus {
   readonly identitySasFingerprint?: string | null;
   readonly approvedControlKeyIds?: readonly string[];
   readonly maxRuntimeMode?: import("../../../../src/host/engine-adapter/types.js").RuntimeMode | null;
-  /** True only after the server explicitly answered `device_revoked` for this Mac's host identity. */
+  /** True when the server no longer recognizes this Mac's enrolled host identity. */
   readonly enrollmentRevoked?: boolean;
   /** Hosting state for the calling account. Present only on authenticated `host:getStatus` calls. */
   readonly hosting?: DesktopLocalHostingStatus;
@@ -791,6 +800,11 @@ export class EmbeddedHostSupervisor {
   private opChain: Promise<unknown> = Promise.resolve();
   /** Counts the runs this supervisor spawned. The current value names the run that is up now. */
   private runGeneration = 0;
+  private embeddedRun: {
+    readonly identity: ConfirmedHostIdentity;
+    checking?: Promise<HostActiveConfirmation>;
+  } | null = null;
+  private confirmRunningHost: ((identity: ConfirmedHostIdentity) => Promise<HostActiveConfirmation>) | null = null;
   private providerMcpIssuer: (() => Promise<ProviderMcpIssuancePipeConfig>) | null = null;
   private readonly statusListeners = new Set<(status: DesktopLocalHostStatus) => void>();
   private readonly activeOwnerTransports = new Set<EngineTransport>();
@@ -1020,7 +1034,10 @@ export class EmbeddedHostSupervisor {
    * provider sign-in or installation streams. Automatically closed when the host stops/detaches.
    */
   async openLocalOwnerEngineTransport(
-    scopes: readonly ("orchestration:read" | "orchestration:operate" | "settings:write" | "providers:manage")[],
+    scopes: readonly (
+      "orchestration:read" | "orchestration:operate" | "settings:write" | "providers:manage" | "access:read" |
+      "access:write"
+    )[],
   ): Promise<{ readonly transport: EngineTransport; readonly close: () => Promise<void> }> {
     const boot = this.ownerEngineBoot;
     if (!boot || !this.isLocalOwnerAttached()) {
@@ -1115,7 +1132,59 @@ export class EmbeddedHostSupervisor {
     });
   }
 
+  setRunningHostConfirmation(confirm: typeof this.confirmRunningHost): void {
+    this.confirmRunningHost = confirm;
+  }
+
+  /** The directory read must never hold up Stop. Only the run that asked may act on its answer. */
+  async recheckRunningIdentity(restart = false): Promise<DesktopLocalHostStatus> {
+    const run = this.embeddedRun;
+    if (!run) return this.getStatus();
+    const { identity } = run;
+    const stillInstalled = () => hasColdStartClearance(this.stateDir, this.options.apiUrl, identity);
+    const installed = stillInstalled();
+    let answer: HostActiveConfirmation = "unavailable";
+    if (installed && this.confirmRunningHost) {
+      run.checking ??= this.confirmRunningHost(identity)
+        .catch(() => "unavailable" as const)
+        .finally(() => { run.checking = undefined; });
+      answer = await run.checking;
+    }
+    return this.serialize(async () => {
+      if (this.embeddedRun !== run) return this.getStatus();
+      const block = hostingBlockFor(this.stateDir, identity.deviceId);
+      if (block.blocked) {
+        this.errorCode = block.code;
+      } else if (!installed || !stillInstalled()) {
+        // Even a negative reply for the old generation must not block a rotated key on the same device.
+        this.errorCode = "revocation_unconfirmed";
+      } else if (answer === "unconfirmed") {
+        // No durable record: the cloud may already list a rotation this disk has not written yet.
+        // Without this clearance nothing starts the old tuple again until the cloud confirms one.
+        dropColdStartClearance(this.stateDir, identity);
+        this.errorCode = "revocation_unconfirmed";
+      } else if (answer === "revoked") {
+        this.errorCode = "host_revoked";
+        try {
+          recordHostRevocation(this.stateDir, {
+            ownerUserId: identity.ownerUserId, deviceId: identity.deviceId, nowMs: this.nowMs(),
+          });
+        } catch {
+          // Stop even if the state directory can no longer be named.
+        }
+      } else {
+        if (!restart) return this.getStatus();
+        await this.stopUnlocked();
+        return this.startUnlocked();
+      }
+      this.errorMessage = null;
+      await this.stopUnlocked();
+      return this.getStatus();
+    });
+  }
+
   restart(): Promise<DesktopLocalHostStatus> {
+    if (this.embeddedRun) return this.recheckRunningIdentity(true);
     return this.serialize(async () => {
       await this.stopUnlocked();
       return await this.startUnlocked();
@@ -1587,7 +1656,8 @@ export class EmbeddedHostSupervisor {
     const assertStartCurrent = () => {
       if (isCurrent && !isCurrent()) throw new StartFencedError();
     };
-    if (this.state === "running") {
+    // A crashed run still owns its surviving workers until recovery checks it and tears it down.
+    if (this.state === "running" || this.embeddedRun) {
       return this.getStatus();
     }
     this.stopping = false;
@@ -1727,7 +1797,9 @@ export class EmbeddedHostSupervisor {
     // What is on disk cannot rule out a removal an earlier process heard and could not write.
     // No process starts this identity before the cloud confirmed, in this process, that it is
     // an active host. This holds for every start path, a resume after a recorded stop included.
-    if (!hasColdStartClearance(canonicalStateDir, this.options.apiUrl)) {
+    const clearance = getColdStartClearance(canonicalStateDir, this.options.apiUrl);
+    if (!clearance || !hostIdentityKeyTupleEquals(identity, clearance) ||
+        enrollment.owner_user_id.toLowerCase() !== clearance.ownerUserId) {
       this.state = "stopped";
       this.errorCode = "revocation_unconfirmed";
       this.errorMessage = null;
@@ -1754,16 +1826,7 @@ export class EmbeddedHostSupervisor {
      * confirmed. A rotation or a new enrollment that landed since has no clearance.
      */
     const assertIdentityConfirmed = () => {
-      let installed: ReturnType<typeof readHostIdentityFile> = null;
-      try {
-        installed = readHostIdentityFile(hostPaths);
-      } catch {
-        installed = null;
-      }
-      if (
-        !installed || !hostIdentityKeyTupleEquals(installed, identity) ||
-        !hasColdStartClearance(canonicalStateDir, this.options.apiUrl)
-      ) {
+      if (!hasColdStartClearance(canonicalStateDir, this.options.apiUrl, clearance)) {
         throw new StartUnconfirmedError();
       }
     };
@@ -1806,7 +1869,7 @@ export class EmbeddedHostSupervisor {
         nodeExecPath,
         engineEntryPath: this.verifiedEngineManifest.entryPath,
         engineHome: hostPaths.engineHomeDir,
-        defaultWorktreesDirectory: join(policy.allowed_workspace_roots[0] ?? workspaceDir, ".commonswarm-worktrees"),
+        defaultWorktreesDirectory: join(effectiveWorkspaceRoots(policy, workspaceDir)[0] ?? workspaceDir, ".commonswarm-worktrees"),
         workspaceDir,
         port,
         readinessSecret,
@@ -1823,7 +1886,9 @@ export class EmbeddedHostSupervisor {
       this.engineChild = engineChild;
       this.persistManagedPids();
 
-      const requiredScopes = brokerEngineScopes(policy);
+      // The embedded Desktop lease also backs local owner preview. The CLI and
+      // relayed stock sessions keep their existing scopes and RPC allowlists.
+      const requiredScopes = [...brokerEngineScopes(policy, workspaceDir), "preview:operate"];
       const exchanged = this.options.fetchFn
         ? (await verifyEngineReadinessChallenge({
             port,
@@ -2013,6 +2078,7 @@ export class EmbeddedHostSupervisor {
         updatedAt: new Date(this.nowMs()).toISOString(),
       } satisfies RuntimeVersionRecord);
 
+      this.embeddedRun = { identity: clearance };
       this.crashRestartCount = 0;
       this.state = "running";
       return Object.freeze({ ...this.emitStatus(), startedRunGeneration: runGeneration });
@@ -2041,6 +2107,7 @@ export class EmbeddedHostSupervisor {
   }
 
   private async stopChildrenUnlocked(): Promise<void> {
+    this.embeddedRun = null;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;

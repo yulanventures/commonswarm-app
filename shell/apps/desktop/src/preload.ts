@@ -1,3 +1,4 @@
+import { previewCommand } from "../../../../src/host/broker/stock-preview-wire.js";
 import { createStockDesktopApi } from "./upstream-shims/stock-preload.ts";
 import { desktopAuthConfiguration } from "./upstream-shims/app/DesktopClerk.ts";
 import { desktopBranding } from "./upstream-shims/app/DesktopAppIdentity.ts";
@@ -702,8 +703,41 @@ function normalizePreloadRealtimeUnsubscribeInput(input: unknown):
 }
 
 export function createStockPreloadApi(ipc: ElectronPreloadBindings["ipcRenderer"]) {
+  const keys = new Map<string, string>();
+  const listeners = new Set<(data: unknown) => void>();
+  ipc.on(DESKTOP_STOCK_EVENT, (_event, data) => {
+    const event = data as { id?: string; kind?: string; stream?: string; receipt?: string };
+    if (!event?.id) return;
+    if (event.kind === "reset") keys.delete(event.id);
+    if (event.kind !== "stream") return;
+    const key = keys.get(event.id);
+    if (!key) return;
+    const { receipt, ...message } = event;
+    for (const listener of listeners) listener(message);
+    if (receipt) void ipc.invoke(DESKTOP_STOCK_CHANNELS.stockStream, {
+      reference: event.id, key, stream: event.stream, kind: "preview", action: "received", receipt,
+    }).catch(() => {});
+  });
   return Object.freeze({
-    register: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.register, input),
+    register: async (input: unknown) => {
+      const reply = await ipc.invoke(DESKTOP_STOCK_CHANNELS.register, input) as {
+        ok: boolean; data?: { reference: string; previewKey?: string };
+      };
+      if (reply?.ok && reply.data?.previewKey) keys.set(reply.data.reference, reply.data.previewKey);
+      return reply;
+    },
+    stockStream: (input: unknown) => {
+      const reference = (input as { reference?: string })?.reference;
+      const cmd = previewCommand(input, reference ? keys.get(reference) : undefined);
+      if (!cmd || cmd.action === "received" || (cmd.action === "popup" && !globalThis.navigator?.userActivation?.isActive)) {
+        return Promise.resolve({ ok: false });
+      }
+      return ipc.invoke(DESKTOP_STOCK_CHANNELS.stockStream, cmd);
+    },
+    onStockStream: (listener: (data: unknown) => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     release: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.release, input),
     http: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.http, input),
     cancel: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.cancel, input),
@@ -711,7 +745,9 @@ export function createStockPreloadApi(ipc: ElectronPreloadBindings["ipcRenderer"
     send: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.send, input),
     close: (input: unknown) => ipc.invoke(DESKTOP_STOCK_CHANNELS.closeFromRenderer, input),
     onEvent: (listener: (data: unknown) => void) => {
-      const forward = (_event: unknown, data: unknown) => listener(data);
+      const forward = (_event: unknown, data: unknown) => {
+        if ((data as { kind?: string })?.kind !== "stream") listener(data);
+      };
       ipc.on(DESKTOP_STOCK_EVENT, forward);
       return () => ipc.removeListener(DESKTOP_STOCK_EVENT, forward);
     },

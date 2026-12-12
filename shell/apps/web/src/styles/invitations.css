@@ -2,6 +2,12 @@
  * Invitations: the list and the review. Every value is a token from style.md.
  */
 
+/* Mask the invitation token without prompting password managers to save it. */
+.invitation-link input {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
+
 [data-slot="invitation-actions"] {
   display: flex;
   flex-shrink: 0;

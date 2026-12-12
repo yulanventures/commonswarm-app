@@ -18,7 +18,10 @@ import {
   BUILTIN_LOCAL_PROVIDER_IDS, isBuiltinLocalProviderId, sanitizeProviderAuthUrl,
   type BuiltinLocalProviderId,
 } from "../engine-adapter/local-provider-auth.js";
-import { stockRecord, type StockRecord } from "./stock-scope.js";
+import {
+  isAdmittedHostScopedStockBinding, isHostScopedStockBinding, isLinkLocalOrMetadataHost, isLocalOwnerStockScope, stockMcpServerIcon,
+  stockMcpTransportSummary, stockRecord, type StockBinding, type StockRecord,
+} from "./stock-scope.js";
 
 export const STOCK_PROVIDER_SETUP_WRITES = [
   "provider.auth.start", "provider.auth.respond", "provider.auth.complete", "provider.auth.cancel",
@@ -182,8 +185,513 @@ export function stockProviderSetupInput(method: string, raw: unknown): StockProv
   }
 }
 
+
+/**
+ * Local-owner writes that are not provider setup: issue tracker connections, source control
+ * sign-in, MCP server sign-in (the Labs gateway and an agent's own sign-in notice), the servers
+ * agents configure themselves, and the ACP registry. They reach the engine only through the owner
+ * port, never the seat transport.
+ */
+export const STOCK_OWNER_RPC_WRITES = [
+  "issueTrackers.connect", "issueTrackers.bindProject",
+  "sourceControl.signInStart", "sourceControl.signInWait", "sourceControl.signInCancel",
+  "mcpGateway.signIn.start", "mcpGateway.signIn.complete", "mcpGateway.signOut",
+  "provider.mcpSignIn.start", "provider.mcpSignIn.complete", "tools.agentMcpServers",
+  "server.prepareAcpRegistryAgent", "server.uninstallAcpRegistryManagedBinary",
+  "server.acceptAcpRegistryUrlAuth", "server.logoutAcpRegistry",
+  "server.setAcpRegistryProvider", "server.disableAcpRegistryProvider",
+] as const;
+export type StockOwnerRpcMethod = (typeof STOCK_OWNER_RPC_WRITES)[number];
+
+/**
+ * Calls that act on the whole environment rather than one project: only the local owner's
+ * admitted host binding may make them. Every other owner call needs the owner's project binding.
+ */
+const OWNER_RPC_HOST_WRITES = new Set<string>([
+  "mcpGateway.signIn.start", "mcpGateway.signIn.complete", "mcpGateway.signOut", "tools.agentMcpServers",
+  "server.prepareAcpRegistryAgent", "server.uninstallAcpRegistryManagedBinary",
+]);
+
+/**
+ * Project settings calls: they need the owner's project binding but no bound thread. Every other
+ * project call also needs the bound thread.
+ */
+const OWNER_RPC_PROJECT_WRITES = new Set<string>([
+  "issueTrackers.connect", "issueTrackers.bindProject",
+  "sourceControl.signInStart", "sourceControl.signInWait", "sourceControl.signInCancel",
+]);
+
+/**
+ * A request that passed the owner allowlist. `payload` is the exact object forwarded. `secrets`
+ * are values the engine must never echo back; the bridge registers them before forwarding.
+ */
+export interface StockOwnerRpcInput {
+  readonly method: StockOwnerRpcMethod;
+  readonly payload: StockRecord;
+  readonly secrets: readonly string[];
+}
+
+/** The live host authority an owner call is admitted against, read before and after each await. */
+export interface StockOwnerRpcAccess {
+  readonly allowedProviders: readonly string[];
+  readonly allowedAcpAgents?: readonly string[];
+}
+
+const OWNER_RPC_WRITES = new Set<string>(STOCK_OWNER_RPC_WRITES);
+const OWNER_KIND = /^[a-z][a-z0-9-]{0,63}$/;
+const OWNER_ACCOUNT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const OWNER_HOST = /^[A-Za-z0-9.-]+(?::\d{1,5})?$/;
+const MAX_TRACKER_TOKEN = 4_096;
+// A shorter token would match too much ordinary output once registered as a secret.
+const MIN_TRACKER_TOKEN = 8;
+const MAX_TRACKER_FIELD = 512;
+const MAX_TRACKER_SCOPE = 1_024;
+const MAX_TRACKER_ADDITIONAL_SCOPES = 250;
+// The engine's gateway server name: lowercase, starting with a letter, at most 48 characters.
+const MCP_SERVER_NAME = /^[a-z][a-z0-9_-]{0,47}$/;
+// An agent's own server name, as its sign-in notice reports it.
+const MCP_AGENT_SERVER_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,255}$/;
+const ACP_AGENT_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+const OWNER_THREAD_ID = /^(?!.*\.\.)(?=[A-Za-z0-9_.:-]{1,128}$)[A-Za-z0-9_-][A-Za-z0-9_.-]*(?::[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/;
+const PROVIDER_THREAD_ID = /^[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,255}$/;
+const ELICITATION_ID = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,255}$/;
+const ACP_PROVIDER_ID = /^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,255}$/;
+const ACP_API_TYPE = /^[a-z][a-z0-9._-]{0,63}$/;
+const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
+const MAX_CALLBACK_URL = 16_384;
+const MAX_HEADER_VALUE = 8_192;
+const MAX_HEADERS = 16;
+// A shorter value would match too much ordinary output once registered as a secret.
+const MIN_SECRET = 8;
+const CALLBACK_PORT_MIN = 20_000;
+const CALLBACK_PORT_MAX = 60_000;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function isStockOwnerRpcWrite(method: unknown): method is StockOwnerRpcMethod {
+  return typeof method === "string" && OWNER_RPC_WRITES.has(method);
+}
+
+/** Whether a method acts on the whole environment and so needs the admitted host binding. */
+export function isStockOwnerRpcHostWrite(method: StockOwnerRpcMethod): boolean {
+  return OWNER_RPC_HOST_WRITES.has(method);
+}
+
+/**
+ * Whether a binding is the kind a method needs: the admitted host binding for environment-wide
+ * calls, the owner's project binding for project settings, and the project binding with a bound
+ * thread for everything else. The local owner's own writable, paired binding only.
+ */
+export function stockOwnerRpcBindingAdmits(method: StockOwnerRpcMethod, scope: StockBinding): boolean {
+  if (!isLocalOwnerStockScope(scope) || scope.canWrite !== true || scope.role === "viewer" || !scope.keyId) return false;
+  if (isStockOwnerRpcHostWrite(method)) return isAdmittedHostScopedStockBinding(scope);
+  if (isHostScopedStockBinding(scope) || !scope.projectId) return false;
+  return OWNER_RPC_PROJECT_WRITES.has(method) || Boolean(scope.threadId);
+}
+
+/** Trims like the contract's `TrimmedNonEmptyString`; refuses empty, over-long or control text. */
+function ownerText(value: unknown, max: number): string | null {
+  if (typeof value !== "string" || value.length > max * 4) return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= max && !CONTROL.test(trimmed) ? trimmed : null;
+}
+
+function ownerPattern(value: unknown, pattern: RegExp): string | null {
+  const text = ownerText(value, 64);
+  return text !== null && pattern.test(text) ? text : null;
+}
+
+function ownerHost(value: unknown): string | null {
+  const text = ownerText(value, 255);
+  return text !== null && OWNER_HOST.test(text) && !text.includes("..") ? text : null;
+}
+
+function trackerFields(raw: unknown): Record<string, string> | null {
+  const fields = plain(raw);
+  if (!fields) return null;
+  const entries = Object.entries(fields);
+  if (entries.length > MAX_FIELDS) return null;
+  const out: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    const text = ownerText(value, MAX_TRACKER_FIELD);
+    if (!setupId(key) || key in Object.prototype || text === null) return null;
+    out[key] = text;
+  }
+  return out;
+}
+
+function trackerBinding(raw: unknown): StockRecord | null {
+  const binding = plain(raw);
+  if (!binding || !exactKeys(binding, ["tracker", "scope"], ["accountId", "additionalScopes"])) return null;
+  const tracker = ownerPattern(binding.tracker, OWNER_KIND);
+  const accountId = binding.accountId === undefined ? undefined : ownerPattern(binding.accountId, OWNER_ACCOUNT_ID);
+  const scope = ownerText(binding.scope, MAX_TRACKER_SCOPE);
+  if (!tracker || accountId === null || !scope) return null;
+  let additionalScopes: string[] | undefined;
+  if (binding.additionalScopes !== undefined) {
+    if (!Array.isArray(binding.additionalScopes) || binding.additionalScopes.length > MAX_TRACKER_ADDITIONAL_SCOPES) return null;
+    additionalScopes = [];
+    for (const entry of binding.additionalScopes) {
+      const text = ownerText(entry, MAX_TRACKER_SCOPE);
+      if (text === null) return null;
+      additionalScopes.push(text);
+    }
+  }
+  return {
+    tracker, scope,
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(additionalScopes !== undefined ? { additionalScopes } : {}),
+  };
+}
+
+function safeHttpsUrl(value: unknown): string | null {
+  const text = ownerText(value, 2_048);
+  if (!text) return null;
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" && !url.username && !url.password && url.hostname ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Exact, untrimmed, control-free text within a pattern; anything else refuses the request. */
+function ownerExact(value: unknown, pattern: RegExp): string | null {
+  return typeof value === "string" && value === value.trim() && !CONTROL.test(value) && pattern.test(value) ? value : null;
+}
+
+/**
+ * The address the browser lands on after approving an MCP sign-in. The engine opens no listener:
+ * the user pastes it back. Only its own loopback shape passes, and the engine re-checks the
+ * exact attempt. Returns the URL and the secrets it carries, or null.
+ */
+export function stockMcpCallbackUrl(value: unknown): { readonly url: string; readonly secrets: readonly string[] } | null {
+  if (typeof value !== "string" || value.length > MAX_CALLBACK_URL || value !== value.trim() || CONTROL.test(value)) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  const port = Number(url.port);
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.username || url.password ||
+      url.pathname !== "/callback" || !/^\d{5}$/.test(url.port) ||
+      port < CALLBACK_PORT_MIN || port > CALLBACK_PORT_MAX || url.hash) return null;
+  const secrets = [value];
+  for (const [key, entry] of url.searchParams) {
+    if ((key === "code" || key === "state") && entry.length >= MIN_SECRET) secrets.push(entry);
+  }
+  return { url: value, secrets };
+}
+
+/** An https URL without userinfo, or null. */
+function ownerHttpsUrl(value: unknown, max = 2_048): string | null {
+  if (typeof value !== "string" || value.length > max || value !== value.trim() || CONTROL.test(value)) return null;
+  try {
+    const url = new URL(value);
+    // An ACP base URL receives the owner's API key headers, so a metadata literal is refused too.
+    return url.protocol === "https:" && url.hostname && !url.username && !url.password &&
+      !isLinkLocalOrMetadataHost(url.hostname) ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function acpHeaders(raw: unknown): { readonly headers: Record<string, string>; readonly secrets: readonly string[] } | null {
+  const record = plain(raw);
+  if (!record) return null;
+  const entries = Object.entries(record);
+  if (entries.length > MAX_HEADERS) return null;
+  const headers: Record<string, string> = {};
+  const secrets: string[] = [];
+  for (const [name, value] of entries) {
+    if (!HEADER_NAME.test(name) || name in Object.prototype || typeof value !== "string" ||
+        value.length > MAX_HEADER_VALUE || CONTROL.test(value)) return null;
+    headers[name] = value;
+    // A header value is a credential: an API key or a bearer token.
+    if (value.length >= MIN_SECRET) secrets.push(value);
+  }
+  return { headers, secrets };
+}
+
+/**
+ * Validates one owner write against its exact contract keys and the binding kind it needs. A
+ * project write may only name the bound project and the bound thread. Allowlist membership
+ * (providers, ACP agents) is checked separately against live authority: see
+ * `stockOwnerRpcAdmits`.
+ */
+export function stockOwnerRpcInput(method: string, raw: unknown, scope: StockBinding): StockOwnerRpcInput | null {
+  if (!isStockOwnerRpcWrite(method) || !stockOwnerRpcBindingAdmits(method, scope)) return null;
+  const input = plain(raw);
+  if (!input) return null;
+  switch (method) {
+    case "issueTrackers.connect": {
+      if (!exactKeys(input, ["tracker", "token"], ["accountId", "addAccount", "fields"])) return null;
+      const tracker = ownerPattern(input.tracker, OWNER_KIND);
+      const accountId = input.accountId === undefined ? undefined : ownerPattern(input.accountId, OWNER_ACCOUNT_ID);
+      if (!tracker || accountId === null) return null;
+      if (input.addAccount !== undefined && typeof input.addAccount !== "boolean") return null;
+      let token: string | null = null;
+      if (input.token !== null) {
+        token = ownerText(input.token, MAX_TRACKER_TOKEN);
+        if (token === null || token.length < MIN_TRACKER_TOKEN) return null;
+      }
+      const fields = input.fields === undefined ? undefined : trackerFields(input.fields);
+      if (fields === null) return null;
+      return {
+        method,
+        payload: {
+          tracker, token,
+          ...(accountId !== undefined ? { accountId } : {}),
+          ...(input.addAccount !== undefined ? { addAccount: input.addAccount } : {}),
+          ...(fields !== undefined ? { fields } : {}),
+        },
+        secrets: token === null ? [] : [token],
+      };
+    }
+    case "issueTrackers.bindProject": {
+      if (!exactKeys(input, ["projectId", "binding"], ["accountId"])) return null;
+      if (typeof input.projectId !== "string" || input.projectId.trim() !== scope.projectId) return null;
+      const binding = input.binding === null ? null : trackerBinding(input.binding);
+      if (input.binding !== null && binding === null) return null;
+      const accountId = input.accountId === undefined ? undefined : ownerPattern(input.accountId, OWNER_ACCOUNT_ID);
+      if (accountId === null) return null;
+      return {
+        method,
+        payload: { projectId: scope.projectId, binding, ...(accountId !== undefined ? { accountId } : {}) },
+        secrets: [],
+      };
+    }
+    case "sourceControl.signInStart":
+    case "sourceControl.signInWait":
+    case "sourceControl.signInCancel": {
+      if (!exactKeys(input, ["provider", "host"])) return null;
+      const provider = ownerPattern(input.provider, OWNER_KIND);
+      const host = ownerHost(input.host);
+      return provider && host ? { method, payload: { provider, host }, secrets: [] } : null;
+    }
+    case "mcpGateway.signIn.start":
+    case "mcpGateway.signOut": {
+      if (!exactKeys(input, ["server"])) return null;
+      const server = ownerExact(input.server, MCP_SERVER_NAME);
+      return server ? { method, payload: { server }, secrets: [] } : null;
+    }
+    case "mcpGateway.signIn.complete": {
+      if (!exactKeys(input, ["server", "callbackUrl"])) return null;
+      const server = ownerExact(input.server, MCP_SERVER_NAME);
+      const callback = stockMcpCallbackUrl(input.callbackUrl);
+      return server && callback ? { method, payload: { server, callbackUrl: callback.url }, secrets: callback.secrets } : null;
+    }
+    case "provider.mcpSignIn.start":
+    case "provider.mcpSignIn.complete": {
+      const complete = method === "provider.mcpSignIn.complete";
+      if (!exactKeys(input, complete ? ["threadId", "providerThreadId", "server", "callbackUrl"]
+        : ["threadId", "providerThreadId", "server"])) return null;
+      // Only the bound thread's own session may ask for a sign-in.
+      if (ownerExact(input.threadId, OWNER_THREAD_ID) !== scope.threadId) return null;
+      const providerThreadId = ownerExact(input.providerThreadId, PROVIDER_THREAD_ID);
+      const server = ownerExact(input.server, MCP_AGENT_SERVER_NAME);
+      if (!providerThreadId || !server) return null;
+      const payload = { threadId: scope.threadId, providerThreadId, server };
+      if (!complete) return { method, payload, secrets: [] };
+      const callback = stockMcpCallbackUrl(input.callbackUrl);
+      return callback ? { method, payload: { ...payload, callbackUrl: callback.url }, secrets: callback.secrets } : null;
+    }
+    case "tools.agentMcpServers":
+      return exactKeys(input, []) ? { method, payload: {}, secrets: [] } : null;
+    case "server.prepareAcpRegistryAgent":
+    case "server.uninstallAcpRegistryManagedBinary": {
+      if (!exactKeys(input, ["agentId"])) return null;
+      const agentId = ownerExact(input.agentId, ACP_AGENT_ID);
+      // The bridge passes no path: the engine keeps uninstalls inside its managed directory.
+      return agentId ? { method, payload: { agentId }, secrets: [] } : null;
+    }
+    case "server.acceptAcpRegistryUrlAuth": {
+      if (!exactKeys(input, ["instanceId", "elicitationId"])) return null;
+      const instanceId = setupId(input.instanceId);
+      const elicitationId = ownerExact(input.elicitationId, ELICITATION_ID);
+      return instanceId && elicitationId ? { method, payload: { instanceId, elicitationId }, secrets: [] } : null;
+    }
+    case "server.logoutAcpRegistry": {
+      if (!exactKeys(input, ["instanceId"])) return null;
+      const instanceId = setupId(input.instanceId);
+      return instanceId ? { method, payload: { instanceId }, secrets: [] } : null;
+    }
+    case "server.setAcpRegistryProvider": {
+      if (!exactKeys(input, ["instanceId", "projectId", "providerId", "apiType", "baseUrl"], ["headers"])) return null;
+      const instanceId = setupId(input.instanceId);
+      const providerId = ownerExact(input.providerId, ACP_PROVIDER_ID);
+      const apiType = ownerExact(input.apiType, ACP_API_TYPE);
+      const baseUrl = ownerHttpsUrl(input.baseUrl);
+      const headers = input.headers === undefined ? undefined : acpHeaders(input.headers);
+      if (!instanceId || input.projectId !== scope.projectId || !providerId || !apiType || !baseUrl || headers === null) return null;
+      return {
+        method,
+        payload: {
+          instanceId, projectId: scope.projectId, providerId, apiType, baseUrl,
+          ...(headers ? { headers: headers.headers } : {}),
+        },
+        secrets: headers?.secrets ?? [],
+      };
+    }
+    case "server.disableAcpRegistryProvider": {
+      if (!exactKeys(input, ["instanceId", "projectId", "providerId"])) return null;
+      const instanceId = setupId(input.instanceId);
+      const providerId = ownerExact(input.providerId, ACP_PROVIDER_ID);
+      if (!instanceId || input.projectId !== scope.projectId || !providerId) return null;
+      return { method, payload: { instanceId, projectId: scope.projectId, providerId }, secrets: [] };
+    }
+  }
+}
+
+/**
+ * Whether live host authority admits an owner write. ACP agent installs need the agent on the
+ * host policy's `allowed_acp_agents` (empty refuses all). ACP instance writes need the instance
+ * on the live provider allowlist and a non-empty ACP allowlist. MCP sign-ins need no allowlist.
+ */
+export function stockOwnerRpcAdmits(input: StockOwnerRpcInput, access: StockOwnerRpcAccess): boolean {
+  const agents = access.allowedAcpAgents ?? [];
+  switch (input.method) {
+    case "server.prepareAcpRegistryAgent":
+    case "server.uninstallAcpRegistryManagedBinary":
+      return typeof input.payload.agentId === "string" && agents.includes(input.payload.agentId);
+    case "server.acceptAcpRegistryUrlAuth":
+    case "server.logoutAcpRegistry":
+    case "server.setAcpRegistryProvider":
+    case "server.disableAcpRegistryProvider":
+      return agents.length > 0 && typeof input.payload.instanceId === "string" &&
+        access.allowedProviders.includes(input.payload.instanceId);
+    default:
+      return true;
+  }
+}
+
+function ownerIsoTime(value: unknown): string | null {
+  return typeof value === "string" && value.length <= 64 && ISO_TIME.test(value) && Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+/**
+ * Rebuilds one owner write's reply field by field. Returns `{ ok: false }` when the reply cannot
+ * be shown, and `{ ok: true, value: undefined }` for the void calls.
+ */
+export function stockOwnerRpcResult(
+  input: StockOwnerRpcInput,
+  raw: unknown,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  const result = plain(raw);
+  switch (input.method) {
+    case "issueTrackers.bindProject":
+    case "sourceControl.signInCancel":
+      return raw === undefined || raw === null ? { ok: true, value: undefined } : { ok: false };
+    case "sourceControl.signInStart": {
+      const prompt = plain(raw);
+      const userCode = prompt ? ownerText(prompt.userCode, 64) : null;
+      const verificationUri = prompt ? safeHttpsUrl(prompt.verificationUri) : null;
+      const expiresAt = prompt?.expiresAt;
+      if (!userCode || !verificationUri || typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return { ok: false };
+      return { ok: true, value: { userCode, verificationUri, expiresAt } };
+    }
+    case "sourceControl.signInWait": {
+      const result = plain(raw);
+      const account = result ? ownerText(result.account, 256) : null;
+      return account ? { ok: true, value: { account } } : { ok: false };
+    }
+    case "issueTrackers.connect":
+      // The connection carries a credential form the bridge rebuilds with the seat's cleaner.
+      return plain(raw) ? { ok: true, value: raw } : { ok: false };
+    case "mcpGateway.signOut":
+      return raw === undefined || raw === null ? { ok: true, value: undefined } : { ok: false };
+    case "mcpGateway.signIn.start": {
+      const authorizationUrl = result ? ownerHttpsUrl(result.authorizationUrl, 8_192) : null;
+      return authorizationUrl ? { ok: true, value: { authorizationUrl } } : { ok: false };
+    }
+    case "provider.mcpSignIn.start": {
+      if (!result) return { ok: false };
+      const authorizationUrl = result.authorizationUrl === null ? null : ownerHttpsUrl(result.authorizationUrl, 8_192);
+      const signedInAt = result.signedInAt === null ? null : ownerIsoTime(result.signedInAt);
+      if ((result.authorizationUrl !== null && authorizationUrl === null) ||
+          (result.signedInAt !== null && signedInAt === null)) return { ok: false };
+      return { ok: true, value: { authorizationUrl, signedInAt } };
+    }
+    case "mcpGateway.signIn.complete":
+    case "provider.mcpSignIn.complete": {
+      const signedInAt = result ? ownerIsoTime(result.signedInAt) : null;
+      return signedInAt ? { ok: true, value: { signedInAt } } : { ok: false };
+    }
+    case "tools.agentMcpServers":
+      return result && Array.isArray(result.servers) ? { ok: true, value: { servers: stockAgentMcpServers(result.servers) } } : { ok: false };
+    case "server.prepareAcpRegistryAgent": {
+      if (!result || result.agentId !== input.payload.agentId || result.prepared !== true ||
+          !["binary", "npx", "uvx"].includes(result.distribution as string)) return { ok: false };
+      const version = ownerExact(result.version, /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/);
+      return version
+        ? { ok: true, value: { agentId: input.payload.agentId, version, distribution: result.distribution, prepared: true } }
+        : { ok: false };
+    }
+    case "server.uninstallAcpRegistryManagedBinary":
+      return result && result.agentId === input.payload.agentId && typeof result.removed === "boolean"
+        ? { ok: true, value: { agentId: input.payload.agentId, removed: result.removed } } : { ok: false };
+    case "server.acceptAcpRegistryUrlAuth":
+      return result && typeof result.accepted === "boolean" ? { ok: true, value: { accepted: result.accepted } } : { ok: false };
+    case "server.logoutAcpRegistry":
+      return result?.loggedOut === true ? { ok: true, value: { loggedOut: true } } : { ok: false };
+    case "server.setAcpRegistryProvider":
+      return result?.configured === true ? { ok: true, value: { configured: true } } : { ok: false };
+    case "server.disableAcpRegistryProvider":
+      return result?.disabled === true ? { ok: true, value: { disabled: true } } : { ok: false };
+  }
+}
+
+const MAX_AGENT_MCP_SERVERS = 256;
+
+/** A transport as the stock client's types want it, with every secret-bearing list emptied. */
+function stockMcpTransport(raw: unknown): StockRecord | null {
+  const transport = plain(raw);
+  const summary = stockMcpTransportSummary(raw);
+  if (!transport || !summary) return null;
+  return transport.type === "http"
+    ? { type: "http", url: summary, headers: [] }
+    : { type: "stdio", command: summary, args: [], env: [] };
+}
+
+/**
+ * Servers the environment's agents load from their own configs. A source that names a project
+ * folder belongs to that project, which this binding does not own, so it is dropped, and a
+ * server left without a source is dropped with it. Config files show only their own name.
+ */
+function stockAgentMcpServers(raw: readonly unknown[]): StockRecord[] {
+  const out: StockRecord[] = [];
+  for (const entry of raw.slice(0, MAX_AGENT_MCP_SERVERS)) {
+    const server = plain(entry);
+    const name = server ? ownerExact(server.name, MCP_AGENT_SERVER_NAME) : null;
+    if (!server || !name || !Array.isArray(server.sources)) continue;
+    const sources = server.sources.flatMap((rawSource) => {
+      const source = plain(rawSource);
+      if (!source || source.project !== undefined) return [];
+      const agent = typeof source.agent === "string" ? safeText(source.agent, 64) : null;
+      const driver = setupId(source.driver);
+      const file = typeof source.file === "string" ? source.file.trim().split(/[\\/]/).pop() ?? "" : "";
+      if (!agent || !driver || !/^[A-Za-z0-9._-]{1,128}$/.test(file)) return [];
+      return [{ agent, driver, file, ...(source.disabled === true ? { disabled: true } : {}) }];
+    });
+    if (sources.length === 0) continue;
+    const transport = server.transport === undefined ? undefined : stockMcpTransport(server.transport);
+    if (transport === null) continue;
+    const icon = stockMcpServerIcon(server.icon);
+    out.push({
+      name,
+      ...(transport ? { transport } : {}),
+      ...(server.unsupported === "sse" ? { unsupported: "sse" } : {}),
+      valuesToEnter: [],
+      dropped: [],
+      sources,
+      ...(icon ? { icon } : {}),
+    });
+  }
+  return out;
+}
+
 const EMAIL = /[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+/i;
-const PATH = /(?:^|[\s"'`(=:,;[{<>])(?:~|\.{1,2})?\/[^\s/]+(?:\/|$|[\s"'`),;\]}>])|(?:^|[\s"'`(=:,;[{<>])~(?:[\s"'`),;\]}>]|$)|[A-Za-z]:\\|\\\\[^\s\\]/;
+const PATH =/(?:^|[\s"'`(=:,;[{<>])(?:~|\.{1,2})?\/[^\s/]+(?:\/|$|[\s"'`),;\]}>])|(?:^|[\s"'`(=:,;[{<>])~(?:[\s"'`),;\]}>]|$)|[A-Za-z]:\\|\\\\[^\s\\]/;
 // Addresses belong in the dedicated sign-in URL fields, never in free text.
 const URL_LIKE = /[a-z][a-z0-9+.-]*:\/\//i;
 const ENV_ASSIGNMENT = /(?:^|[\s"'`(])[A-Za-z_][A-Za-z0-9_]{1,}=\S/;
@@ -384,11 +892,12 @@ export interface StockHostProviderSettingsUpdate {
   readonly instanceId: BuiltinLocalProviderId;
   readonly enabled?: boolean;
   readonly binaryPath?: string | null;
+  readonly usageAccess?: "allowed" | "denied";
 }
 
 const HOST_SETTINGS_REQUIRED_KEYS = ["patch"] as const;
 const HOST_SETTINGS_OPTIONAL_KEYS = ["providerInstanceMutation", "sparseResult", "settingsDefaultsDigest"] as const;
-const HOST_INSTANCE_KEYS = new Set(["driver", "enabled", "config", "binaryPath"]);
+const HOST_INSTANCE_KEYS = new Set(["driver", "enabled", "config", "binaryPath", "usageAccess"]);
 const MAX_BINARY_PATH_INPUT = 512;
 
 function parseHostProviderBinaryPath(raw: unknown): { readonly ok: true; readonly value: string | null } | { readonly ok: false } {
@@ -415,6 +924,12 @@ function parseHostProviderInstanceUpdate(
     enabled = instance.enabled;
   }
 
+  let usageAccess: "allowed" | "denied" | undefined;
+  if (instance.usageAccess !== undefined) {
+    if (instance.usageAccess !== "allowed" && instance.usageAccess !== "denied") return null;
+    usageAccess = instance.usageAccess;
+  }
+
   let binaryPath: string | null | undefined;
   const hasTopBinaryPath = Object.hasOwn(instance, "binaryPath");
   if (hasTopBinaryPath) {
@@ -436,11 +951,12 @@ function parseHostProviderInstanceUpdate(
     }
   }
 
-  if (enabled === undefined && binaryPath === undefined) return null;
+  if (enabled === undefined && binaryPath === undefined && usageAccess === undefined) return null;
   return {
     instanceId,
     ...(enabled !== undefined ? { enabled } : {}),
     ...(binaryPath !== undefined ? { binaryPath } : {}),
+    ...(usageAccess !== undefined ? { usageAccess } : {}),
   };
 }
 

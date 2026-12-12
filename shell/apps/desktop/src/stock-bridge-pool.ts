@@ -20,6 +20,11 @@ export const STOCK_BRIDGE_POOL_MAX_SEATS = 16;
 export const STOCK_BRIDGE_FOREGROUND_MONITOR_MS = 500;
 export const STOCK_BRIDGE_BACKGROUND_MONITOR_MS = 5_000;
 export const STOCK_BRIDGE_AUTHORITY_CACHE_TTL_MS = 2_000;
+// Idle slots (no request and no engine reply for STOCK_MONITOR_ACTIVE_WINDOW_MS) re-read cloud
+// authority this rarely. Watched seats still drop at once on a pushed revocation, and every
+// request or reply batch re-authorizes before it passes.
+export const STOCK_BRIDGE_IDLE_MONITOR_MS = 30_000;
+export const STOCK_BRIDGE_IDLE_BACKGROUND_MONITOR_MS = 120_000;
 
 export type StockBridgeMethod =
   | "register"
@@ -28,13 +33,16 @@ export type StockBridgeMethod =
   | "cancel"
   | "open"
   | "send"
-  | "closeFromRenderer";
+  | "closeFromRenderer"
+  | "stockStream";
 
 export interface StockBridgePoolOptions
   extends Omit<ConstructorParameters<typeof StockEngineBridge>[0], "monitorIntervalMs"> {
   readonly maxSeats?: number;
   readonly foregroundMonitorIntervalMs?: number;
   readonly backgroundMonitorIntervalMs?: number;
+  readonly idleMonitorIntervalMs?: number;
+  readonly idleBackgroundMonitorIntervalMs?: number;
   readonly authorityCacheTtlMs?: number;
   readonly onInvalidateAuthorityCache?: () => void;
 }
@@ -174,6 +182,8 @@ export class StockBridgePool {
   private readonly maxSeats: number;
   private readonly foregroundMonitorIntervalMs: number;
   private readonly backgroundMonitorIntervalMs: number;
+  private readonly idleMonitorIntervalMs: number;
+  private readonly idleBackgroundMonitorIntervalMs: number;
   private readonly authorityCacheTtlMs: number;
   private readonly now: () => number;
 
@@ -201,6 +211,18 @@ export class StockBridgePool {
     this.backgroundMonitorIntervalMs = Math.min(
       STOCK_BRIDGE_BACKGROUND_MONITOR_MS,
       Math.max(50, Math.floor(options.backgroundMonitorIntervalMs ?? STOCK_BRIDGE_BACKGROUND_MONITOR_MS)),
+    );
+    // Idle never re-reads faster than the active interval, and never slower than two minutes.
+    this.idleMonitorIntervalMs = Math.min(
+      STOCK_BRIDGE_IDLE_BACKGROUND_MONITOR_MS,
+      Math.max(this.foregroundMonitorIntervalMs, Math.floor(options.idleMonitorIntervalMs ?? STOCK_BRIDGE_IDLE_MONITOR_MS)),
+    );
+    this.idleBackgroundMonitorIntervalMs = Math.min(
+      STOCK_BRIDGE_IDLE_BACKGROUND_MONITOR_MS,
+      Math.max(
+        this.backgroundMonitorIntervalMs,
+        Math.floor(options.idleBackgroundMonitorIntervalMs ?? STOCK_BRIDGE_IDLE_BACKGROUND_MONITOR_MS),
+      ),
     );
     this.authorityCacheTtlMs = Math.min(
       STOCK_BRIDGE_AUTHORITY_CACHE_TTL_MS,
@@ -540,6 +562,10 @@ export class StockBridgePool {
         slot.kind === "host" || this.foregroundKey === slot.key || slot.activatingForeground
           ? this.foregroundMonitorIntervalMs
           : this.backgroundMonitorIntervalMs,
+      idleMonitorIntervalMs: () =>
+        slot.kind === "host" || this.foregroundKey === slot.key || slot.activatingForeground
+          ? this.idleMonitorIntervalMs
+          : this.idleBackgroundMonitorIntervalMs,
       resolveBinding: (context, thread, signal, opts) =>
         this.resolveBindingForSlot(slot, context, thread, signal, opts),
       watchBinding: this.options.watchBinding
@@ -575,7 +601,7 @@ export class StockBridgePool {
     }
   }
 
-  async register(event: StockCaller, raw: unknown): Promise<{ reference: string; environmentId: string }> {
+  async register(event: StockCaller, raw: unknown): Promise<{ reference: string; environmentId: string; previewKey?: string }> {
     this.assertSender(event);
     const input = stockRecord(raw);
     if (!input) return reject();
@@ -796,6 +822,10 @@ export class StockBridgePool {
     slot.bridge.closeFromRenderer(event, raw);
   }
 
+  stockStream(event: StockCaller, raw: unknown) {
+    return this.resolveSlotByReference(event, raw).bridge.stockStream(event, raw);
+  }
+
   connectorAuthorization() {
     this.syncContextAndLease();
     const slotKey = this.foregroundKey;
@@ -858,10 +888,15 @@ export class StockBridgePool {
     };
   }
 
-  allowsResourceRequest(url: string, sender: unknown, frame: unknown): boolean {
+  allowsResourceRequest(
+    url: string,
+    sender: unknown,
+    frame: unknown,
+    options?: { readonly allowSubFrame?: boolean },
+  ): boolean {
     this.syncContextAndLease();
     for (const slot of this.slots.values()) {
-      if (slot.admitted && slot.bridge.allowsResourceRequest(url, sender, frame)) {
+      if (slot.admitted && slot.bridge.allowsResourceRequest(url, sender, frame, options)) {
         return true;
       }
     }

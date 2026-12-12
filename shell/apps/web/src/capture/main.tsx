@@ -28,10 +28,9 @@ import {
   createInProcessLockPort,
   hasViewerReacted,
   mayManageAgent,
-  mentionsForBody,
+  channelMentions,
   removalCommand,
   validateWorkspaceUploadFile,
-  workspaceMentionTargets,
   type AccountAgent,
   type ChannelLead,
   type AgentAddQuestion,
@@ -392,12 +391,17 @@ function LiveShell({ initial }: { readonly initial: WorkspaceControllerState }) 
     let loseRename = new URLSearchParams(window.location.search).get("rename") === "lost";
     let lostRename: (() => void) | null = null;
     const overrides: Record<string, unknown> = {
-      postSignal: async (input: { body: string; parentSignalId?: string | null }) => {
+      postSignal: async (input: { body: string; parentSignalId?: string | null; inReplyToId?: string | null }) => {
         // As the controller does: in a channel the body's tags are read first, and a send that
         // cannot name who it means stops here. What is stored is what the sender wrote.
-        const inChannel = stateRef.current.activeFeed?.kind === "channel";
-        const outcome = inChannel
-          ? mentionsForBody(input.body, workspaceMentionTargets(stateRef.current.members, stateRef.current.roster))
+        const { activeFeed, channels, members, roster, channelMembersByChannel, activeAccount } = stateRef.current;
+        const channel = activeFeed?.kind === "channel" && !input.inReplyToId
+          ? channels.find((row) => row.channelId === activeFeed.channelId) : null;
+        const outcome = channel
+          ? channelMentions({
+              channel, members, agents: roster, viewerUserId: activeAccount?.userId ?? null,
+              channelMembers: channelMembersByChannel[channel.channelId.toLowerCase()] ?? [],
+            }).resolve(input.body)
           : { ok: true as const, mentions: [] };
         if (!outcome.ok) throw new ChatSendRefusedError(outcome.reason);
         await later(null);

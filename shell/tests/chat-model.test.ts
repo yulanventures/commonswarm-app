@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import type { Element, ElementContent, Root } from "hast";
+import { channelMentionPicker, checkMentionPicks, draftMentionPicks, mentionMatches, mentionQueryAt } from "../apps/web/src/chat/mention-query.ts";
+import { channelMentions, type ChannelMentionInput } from "../packages/runtime/src/channel-mentions.ts";
+import { authoredMentionTargets } from "../packages/runtime/src/chat-wire.ts";
 import type { SignalRecord } from "../packages/contracts/src/index.ts";
 import { markdownToSafeHast, sanitizeChannelContent } from "../apps/web/src/upstream-shims/markdown/channel-content.ts";
 import {
@@ -502,3 +505,153 @@ test("external links: desktop bridge intercepts safe https clicks once with prev
   const connectSrc = readFileSync(resolve(webRoot, "agents/ConnectAgentView.tsx"), "utf8");
   assert.match(connectSrc, /<a href=\{step\.link\.href\} rel="noopener noreferrer" data-slot="connect-link" data-app-link="">/);
 });
+
+const mentionInput: ChannelMentionInput = {
+  channel: {
+    channelId: "launch", conversationId: "launch", name: "launch", slug: "launch", isGeneral: false,
+    isPrivate: false, archivedAt: null, unreadCount: 0,
+  },
+  members: [
+    { userId: "manager", displayName: "Manager", role: "admin", email: null, revokedAt: null },
+    { userId: "member", displayName: "Member", role: "member", email: null, revokedAt: null },
+    { userId: "former", displayName: "Former", role: "member", email: null, revokedAt: "yesterday" },
+  ],
+  agents: [
+    { principalId: "11111111-a", name: "Builder", ownerUserId: "manager", transport: "local", model: null },
+    { principalId: "22222222-b", name: "Builder", ownerUserId: "member", transport: "local", model: null },
+  ],
+  channelMembers: [
+    { channelId: "launch", id: "11111111-a", kind: "agent", isManager: false, createdAt: null },
+    { channelId: "other", id: "22222222-b", kind: "agent", isManager: false, createdAt: null },
+    { channelId: "launch", id: "manager", kind: "user", isManager: false, createdAt: null },
+  ],
+  viewerUserId: "manager",
+};
+
+test("bare @ offers only reachable identities, and admission checks the current viewer", () => {
+  const admit = async () => { throw new Error("No admission without confirmation"); };
+  const picker = channelMentionPicker(mentionInput, undefined, admit);
+  assert.deepEqual(mentionMatches(picker.candidates, "").map((row) => row.name), ["Builder", "Manager", "Member"]);
+  assert.deepEqual(channelMentions(mentionInput).resolve("@Builder"), {
+    ok: true, mentions: [{ kind: "agent", id: "11111111-a" }],
+  });
+  assert.equal(picker.candidates.some((row) => row.id === "22222222-b"), false);
+  assert.deepEqual(mentionMatches(picker.candidates, "Buil").map((row) => row.id), ["11111111-a"]);
+  const restricted = channelMentionPicker({ ...mentionInput, viewerUserId: "member" }, undefined, admit);
+  assert.equal(mentionMatches(restricted.candidates, "Buil").find((row) => row.id === "22222222-b")?.admission, "unavailable");
+  const privateInput = { ...mentionInput, channel: { ...mentionInput.channel, isPrivate: true } };
+  const hidden = channelMentionPicker(privateInput, undefined, admit);
+  assert.deepEqual(mentionMatches(hidden.candidates, "").map((row) => row.name), ["Builder", "Manager"]);
+  assert.equal(channelMentions(privateInput).resolve("@Member").ok, false);
+  const general = channelMentionPicker({ ...mentionInput, channel: { ...mentionInput.channel, isGeneral: true } }, undefined, admit);
+  assert.equal(general.candidates.some((row) => row.admission), false);
+  assert.deepEqual(mentionMatches(general.candidates, "").filter((row) => row.kind === "agent").map((row) => row.id), ["11111111-a"]);
+  assert.equal(general.people.targets.filter((row) => row.entity.kind === "agent").length, 2);
+});
+
+test("only owned agents are offered, and a stale pick with the same identity becomes plain text", () => {
+  const before = channelMentionPicker(mentionInput);
+  const pick = mentionMatches(before.candidates, "Buil")[0]!;
+  const input = { ...mentionInput, agents: [{ ...mentionInput.agents[0]!, ownerUserId: "member" }] };
+  const after = channelMentionPicker(input);
+  assert.deepEqual(mentionMatches(after.candidates, "Buil"), []);
+  const body = "@Builder do X";
+  checkMentionPicks(body, [pick], after.candidates);
+  assert.deepEqual(channelMentions(input).resolve(body), { ok: true, mentions: [] });
+  assert.deepEqual(channelMentions({ ...mentionInput, viewerUserId: null }).resolve(body), { ok: true, mentions: [] });
+});
+
+test("other owners' names stay literal without consuming slots or retargeting a shorter name", () => {
+  const others = Array.from({ length: 9 }, (_, i) => ({
+    ...mentionInput.agents[1]!, name: `Builder ${i}`, principalId: `other-${i}`,
+  }));
+  const agents = [mentionInput.agents[0]!, ...others];
+  for (const isGeneral of [true, false]) {
+    const scope = channelMentions({ ...mentionInput, agents, channel: { ...mentionInput.channel, isGeneral } });
+    assert.deepEqual(scope.resolve(others.map((agent) => `@${agent.name}`).join(" ") + " @Member @Builder"), {
+      ok: true, mentions: [{ kind: "user", id: "member" }, { kind: "agent", id: "11111111-a" }],
+    });
+  }
+});
+
+test("a typed tag keeps the original agent through edits and refuses a namesake after removal", () => {
+  const before = channelMentionPicker(mentionInput).candidates;
+  const after = channelMentionPicker({
+    ...mentionInput, channelMembers: [
+      { channelId: "launch", id: "22222222-b", kind: "agent", isManager: false, createdAt: null },
+    ],
+  }).candidates;
+  const picked = draftMentionPicks("@Builder", [], before);
+  assert.deepEqual(picked, [{ name: "Builder", kind: "agent", id: "11111111-a" }]);
+  const edited = draftMentionPicks("Ask @Builder again", picked, after);
+  assert.throws(() => checkMentionPicks("Ask @Builder again", edited, after), /no longer available/);
+  assert.deepEqual(draftMentionPicks("Ask again", edited, after), []);
+});
+
+test("duplicate handles, host choices, stored chips and wire identities agree after admission", async () => {
+  const host = (id: string) => id === "11111111-a" ? "Studio" : "Laptop";
+  const members = [...mentionInput.channelMembers, {
+    channelId: "launch", id: "22222222-b", kind: "agent" as const, isManager: false, createdAt: null,
+  }];
+  let calls = 0;
+  const owned = { ...mentionInput, agents: mentionInput.agents.map((agent) => ({ ...agent, ownerUserId: "manager" })) };
+  const before = channelMentionPicker(owned, host, async (channelId, rows) => {
+    calls++;
+    assert.equal(channelId, "launch");
+    assert.deepEqual(rows, [{ kind: "agent", id: "22222222-b" }]);
+    return { ok: true, members };
+  });
+  const admission = mentionMatches(before.candidates, "Laptop")[0]?.admission;
+  assert.ok(admission && admission !== "unavailable");
+  assert.equal(calls, 0);
+  const added = await admission.confirm(() => true);
+  assert.equal(calls, 1);
+  assert.equal(added.name, "Builder · 22222222");
+  const input = { ...owned, channelMembers: members };
+  const picker = channelMentionPicker(input, host);
+  const scope = channelMentions(input);
+  assert.equal(scope.resolve("@Builder").ok, false);
+  for (const [label, hostLabel, id] of [
+    ["Builder · 11111111", "Studio", "11111111-a"],
+    ["Builder · 22222222", "Laptop", "22222222-b"],
+  ] as const) {
+    const pick = mentionMatches(picker.candidates, hostLabel)[0]!;
+    assert.equal(pick.name, label);
+    assert.equal(pick.id, id);
+    const body = `@${pick.name} check`;
+    const wire = scope.resolve(body);
+    assert.ok(wire.ok);
+    assert.deepEqual(wire.mentions, [{ kind: "agent", id }]);
+    const stored = wire.mentions.map((row) => ({ ...row, source: "author" }));
+    const targets = authoredMentionTargets(stored, picker.people.targets);
+    assert.deepEqual(targets.map((row) => row.entity.id), [id]);
+    const tree = markdownToSafeHast(body, context, { ...picker.people, targets });
+    assert.deepEqual(find(tree, "cs-mention").map(text), [`@${label}`]);
+  }
+  assert.equal(channelMentions(owned).resolve(`@${added.name}`).ok, false);
+  const mixed = channelMentions({ ...mentionInput, channelMembers: members });
+  assert.deepEqual(mixed.resolve(`@${added.name} @Builder · 11111111`), {
+    ok: true, mentions: [{ kind: "agent", id: "11111111-a" }],
+  });
+  assert.throws(() => checkMentionPicks("@Builder", [before.candidates.find((row) => row.id === "11111111-a")!],
+    [{ id: "22222222-b", kind: "agent", name: "Builder" }]), /no longer available/);
+});
+
+for (const [kind, body] of [
+  ["inline code", "Read `run @Builder now` here"],
+  ["backtick fence", "```text\n@Builder\n```"],
+  ["tilde fence", "~~~\n@Builder\n~~~"],
+  ["email", "Write to support@Builder.test"],
+  ["federated handle", "@Builder@example.test"],
+  ["pasted logs", "[INFO] ping @Builder\n2026-12-11T05:49:00Z received @Builder"],
+] as const) {
+  test(`${kind} stays literal in the picker, display and channel command`, () => {
+    const scope = channelMentions(mentionInput);
+    assert.equal(mentionQueryAt(body, body.indexOf("@Builder") + 8), null);
+    assert.deepEqual(scope.resolve(body), { ok: true, mentions: [] });
+    const mixed = `${body}\n\n@Builder check`;
+    assert.deepEqual(scope.resolve(mixed), { ok: true, mentions: [{ kind: "agent", id: "11111111-a" }] });
+    const tree = markdownToSafeHast(mixed, context, channelMentionPicker(mentionInput).people);
+    assert.deepEqual(find(tree, "cs-mention").map(text), ["@Builder"]);
+  });
+}

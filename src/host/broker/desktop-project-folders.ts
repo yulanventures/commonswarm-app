@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { BrokerPolicyError, resolveAllowedWorkspacePath, type HostPolicy, readPrivateBrokerJsonSync, writePrivateBrokerJsonSync } from "./policy.js";
+import { BrokerPolicyError, effectiveWorkspaceRoots, resolveAllowedWorkspacePath, type HostPolicy, readPrivateBrokerJsonSync, writePrivateBrokerJsonSync } from "./policy.js";
 
 interface DesktopProjectScope {
   readonly ownerUserId: string;
@@ -75,7 +75,7 @@ export function assertEmbeddedWorktreeDestination(
   if (!policy.allowed_workspace_roots.length && directory !== localDefault) {
     throw new BrokerPolicyError("workspace_path_outside_roots", "The worktree folder is outside the local workspace.");
   }
-  const devicePolicy = policy.allowed_workspace_roots.length ? policy : { ...policy, allowed_workspace_roots: [embeddedWorkspace] };
+  const devicePolicy = { ...policy, allowed_workspace_roots: effectiveWorkspaceRoots(policy, embeddedWorkspace) };
   const root = resolve(projectRoot);
   const parentNames = new Set([basename(root)]);
   if (operation === "thread.launch") {

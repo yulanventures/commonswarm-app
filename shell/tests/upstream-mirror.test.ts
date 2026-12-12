@@ -15,6 +15,13 @@ import { verifyGeneratedOrchestration } from "../scripts/build-upstream-orchestr
 import { summarizeUpstreamComparison } from "../scripts/check-upstream-sync.mjs";
 // @ts-expect-error plain ESM scripts without type declarations
 import { gitBlobSha, localPathFor, syncMirror, updatePinMetadata, verifyMirror } from "../scripts/upstream-mirror.mjs";
+// @ts-expect-error plain ESM scripts without type declarations
+import {
+  REVIEWED_HTML_SINK_FILES,
+  htmlSinks,
+  isReviewedHtmlSinkLocalPath,
+  isReviewedHtmlSinkMirrorPath,
+} from "../scripts/web-source-security.mjs";
 import { upstreamOverlayPlugin } from "../apps/web/vite/upstream-overlay.ts";
 
 const SHELL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -499,4 +506,112 @@ test("upstream sync report names mirrored files to re-sync, wrapped files to rev
   assert.deepEqual(report.mirroredChanged, ["apps/web/src/components/ui/button.tsx"]);
   assert.deepEqual(report.wrappedChanged, ["apps/web/src/components/AppSidebarLayout.tsx"]);
   assert.deepEqual(report.shimmedChanged, ["apps/web/src/lib/syntaxHighlighting.ts"]);
+});
+
+test("reviewed HTML sink allowlist stays narrow, audited, and fail-closed for non-mirrored files", () => {
+  const manifest = JSON.parse(readFileSync(join(SHELL_ROOT, "UPSTREAM_MIRROR.json"), "utf8"));
+  const expectedAllowlist = [
+    "apps/web/src/components/chat/MermaidDiagram.tsx",
+    "apps/web/src/components/files/DocumentPages.tsx",
+    "apps/web/src/components/files/EpubViewer.tsx",
+    "apps/web/src/components/files/FontViewer.tsx",
+  ];
+  assert.deepEqual([...REVIEWED_HTML_SINK_FILES].sort(), expectedAllowlist);
+
+  // All 8 viewer stub shims are deleted and mirrored verbatim from upstream.
+  for (const upstreamPath of [
+    "apps/web/src/components/chat/MermaidDiagram.tsx",
+    "apps/web/src/components/files/PdfViewer.tsx",
+    "apps/web/src/components/files/pdfDocument.ts",
+    "apps/web/src/components/files/OfficeFilePreview.tsx",
+    "apps/web/src/components/files/EpubViewer.tsx",
+    "apps/web/src/components/files/FontViewer.tsx",
+    "apps/web/src/components/files/BinaryViewer.tsx",
+    "apps/web/src/components/files/binaryPreview.worker.ts",
+    "apps/web/src/components/files/BrowserDocumentFrame.tsx",
+    "apps/web/src/components/files/DocumentPages.tsx",
+  ]) {
+    assert.ok(Object.hasOwn(manifest.mirrored, upstreamPath), `${upstreamPath} must be mirrored`);
+    assert.equal(Object.hasOwn(manifest.shimmed, upstreamPath), false, `${upstreamPath} must not be shimmed`);
+    assert.equal(
+      existsSync(join(SHELL_ROOT, localPathFor(manifest, upstreamPath, "shims"))),
+      false,
+      `viewer stub shim must be deleted for ${upstreamPath}`,
+    );
+  }
+
+  // Every allowlisted HTML sink file must actually match HTML_SINK and use DOMPurify or a safe sandboxed iframe
+  // without combining allow-same-origin and allow-scripts.
+  for (const upstreamPath of REVIEWED_HTML_SINK_FILES) {
+    assert.equal(isReviewedHtmlSinkMirrorPath(upstreamPath), true);
+    const localRel = localPathFor(manifest, upstreamPath);
+    assert.equal(isReviewedHtmlSinkLocalPath(localRel), true);
+    const source = readFileSync(join(SHELL_ROOT, localRel), "utf8");
+    assert.ok(htmlSinks(source).length > 0, `${upstreamPath} is allowlisted but has no HTML sink`);
+    const usesDomPurify = /DOMPurify/.test(source);
+    const usesSandboxedIframe = /<iframe\b[\s\S]*?\bsandbox=/.test(source);
+    assert.ok(
+      usesDomPurify || usesSandboxedIframe,
+      `${upstreamPath} must sanitize via DOMPurify or render inside a sandboxed iframe`,
+    );
+    const sandboxAttrs = [...source.matchAll(/\bsandbox=(?:"([^"]*)"|'([^']*)'|\{([^}]*)\})/g)].map(
+      (match) => match[1] ?? match[2] ?? match[3] ?? "",
+    );
+    for (const value of sandboxAttrs) {
+      assert.equal(
+        /allow-same-origin/.test(value) && /allow-scripts/.test(value),
+        false,
+        `${upstreamPath} must never combine allow-same-origin with allow-scripts in sandbox (${value})`,
+      );
+    }
+  }
+
+  // BrowserDocumentFrame.tsx sandboxed frames must also never combine allow-same-origin with allow-scripts.
+  const browserFrameSource = readFileSync(
+    join(WEB, "upstream/src/components/files/BrowserDocumentFrame.tsx"),
+    "utf8",
+  );
+  for (const match of browserFrameSource.matchAll(/\bsandbox=(?:"([^"]*)"|'([^']*)'|\{([^}]*)\})/g)) {
+    const value = match[1] ?? match[2] ?? match[3] ?? "";
+    assert.equal(
+      /allow-same-origin/.test(value) && /allow-scripts/.test(value),
+      false,
+      `BrowserDocumentFrame.tsx must never combine allow-same-origin with allow-scripts (${value})`,
+    );
+  }
+
+  // First-party files and shims sharing the same filename must NEVER inherit the mirror allowlist.
+  assert.equal(isReviewedHtmlSinkLocalPath("apps/web/src/components/chat/MermaidDiagram.tsx"), false);
+  assert.equal(isReviewedHtmlSinkLocalPath("apps/web/src/upstream-shims/components/chat/MermaidDiagram.tsx"), false);
+  assert.equal(isReviewedHtmlSinkMirrorPath("apps/web/src/components/chat/Other.tsx"), false);
+
+  const stockPlugin = upstreamOverlayPlugin(SHELL_ROOT, { stockEntry: true });
+  const transform = stockPlugin.transform as (code: string, id: string) => { code: string; map: null } | null;
+  assert.throws(
+    () =>
+      transform(
+        "export const x = (el: HTMLElement) => { el.innerHTML = '<img onerror=1>'; };",
+        join(WEB, "src/components/chat/MermaidDiagram.tsx"),
+      ),
+    /Unreviewed HTML sink/,
+  );
+  assert.throws(
+    () =>
+      transform(
+        "export const x = (el: HTMLElement) => { el.innerHTML = '<img onerror=1>'; };",
+        join(WEB, "upstream/src/components/ui/button.tsx"),
+      ),
+    /Unreviewed HTML sink/,
+  );
+
+  // pdfDocument.ts asset glob depth is adjusted from apps/web/upstream/src/components/files/ to apps/web/node_modules/.
+  const pdfDocPath = join(WEB, "upstream/src/components/files/pdfDocument.ts");
+  const pdfDocTransformed = transform(readFileSync(pdfDocPath, "utf8"), pdfDocPath);
+  assert.ok(pdfDocTransformed, "pdfDocument.ts should transform asset glob depth");
+  assert.equal(pdfDocTransformed.code.includes('"../../../node_modules/pdfjs-dist/'), false);
+  assert.equal(pdfDocTransformed.code.includes("'../../../node_modules/pdfjs-dist/"), false);
+  assert.equal(
+    pdfDocTransformed.code.split("../../../../node_modules/pdfjs-dist/").length - 1,
+    4,
+  );
 });

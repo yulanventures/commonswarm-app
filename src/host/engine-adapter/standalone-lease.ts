@@ -42,9 +42,9 @@ export class StandaloneEngineSession implements EngineTransport {
 
   constructor(private readonly options: {
     readonly port: number;
-    readonly scopes: readonly EngineScope[];
+    readonly scopes: readonly EngineScope[] | (() => EngineScope[]);
     readonly readBootstrap: () => EngineBootstrapSecrets;
-    readonly onChange: (lease: StockEngineLease | null) => void;
+    readonly onChange: (lease: StockEngineLease | null, scopes: EngineScope[]) => void;
     readonly now: () => number;
   }) {}
 
@@ -59,11 +59,13 @@ export class StandaloneEngineSession implements EngineTransport {
   }
 
   private async poll(): Promise<void> {
-    const { port, scopes, now } = this.options;
+    const { port, now } = this.options;
     try {
+      const scopes = typeof this.options.scopes === "function" ? this.options.scopes() : [...this.options.scopes];
       const secrets = this.options.readBootstrap();
       const active = this.current;
       if (active && !stockEngineLeaseSignal(active.lease).aborted && now() < active.renewAt &&
+          active.transport.grantedScopes.size === scopes.length && scopes.every(scope => active.transport.grantedScopes.has(scope)) &&
           active.lease.readinessSecret === secrets.readinessSecret && active.bootstrapSecret === secrets.bootstrapSecret) {
         const response = await requestStockEngine(active.lease, "/api/auth/session", "GET",
           AbortSignal.any([this.stop.signal, AbortSignal.timeout(2_000)]), async () => {});
@@ -90,12 +92,12 @@ export class StandaloneEngineSession implements EngineTransport {
         renewAt: lease.expiresAt - Math.min(60_000, lifetime / 5),
       };
       void active?.transport.close();
-      this.options.onChange(lease);
+      this.options.onChange(lease, scopes);
     } catch {
       const prior = this.current;
       this.current = undefined;
       void prior?.transport.close();
-      if (!this.stop.signal.aborted) this.options.onChange(null);
+      if (!this.stop.signal.aborted) this.options.onChange(null, []);
     }
   }
 

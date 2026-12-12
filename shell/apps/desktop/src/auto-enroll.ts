@@ -76,6 +76,7 @@ import {
   recordHostRevocation,
   readEffectiveHostingChoice,
   resolveHostingBlock,
+  type ConfirmedHostIdentity,
   type HostingBlock,
   type HostingChoiceRead,
 } from "./hosting-choice.ts";
@@ -574,6 +575,8 @@ function errorStatus(err: unknown): number | null {
   return typeof status === "number" ? status : null;
 }
 
+type PublicHostIdentity = Omit<ConfirmedHostIdentity, "ownerUserId" | "cloudOrigin">;
+
 interface CloudDevice {
   readonly deviceGeneration: number;
   readonly label: string;
@@ -587,7 +590,7 @@ interface CloudDevice {
  */
 function matchCloudDevice(
   raw: unknown,
-  journal: Pick<AutoEnrollJournal, "identity" | "label">,
+  journal: { readonly identity: PublicHostIdentity; readonly label: string },
   userId: string,
 ): CloudDevice | null {
   if (!isPlainRecord(raw)) return null;
@@ -610,11 +613,28 @@ function matchCloudDevice(
 
 /**
  * `active`: the cloud lists exactly this identity as a host of this account, not removed.
- * `revoked`: the cloud lists this device as removed; the removal is recorded here.
+ * `revoked`: the cloud lists this device as removed.
  * `unconfirmed`: the cloud answered and does not vouch for this identity.
  * `unavailable`: the cloud did not answer.
  */
 export type HostActiveConfirmation = "active" | "revoked" | "unconfirmed" | "unavailable";
+
+/** Classify the answer without changing clearance or recording a removal for a possibly stale run. */
+export function hostDirectoryConfirmation(
+  rows: readonly unknown[],
+  identity: PublicHostIdentity,
+  userId: string,
+): Exclude<HostActiveConfirmation, "unavailable"> {
+  const deviceId = identity.deviceId.toLowerCase();
+  const own = rows.filter((row): row is Record<string, unknown> =>
+    isPlainRecord(row) && typeof row.device_id === "string" && row.device_id.toLowerCase() === deviceId);
+  const removed = own.some((row) =>
+    typeof row.owner_user_id === "string" && row.owner_user_id.toLowerCase() === userId &&
+    ((Object.hasOwn(row, "revoked_at") && row.revoked_at !== null) || row.revoked === true));
+  if (removed) return "revoked";
+  return own.some((row) => matchCloudDevice(row, { identity: { ...identity, deviceId }, label: "" }, userId) !== null)
+    ? "active" : "unconfirmed";
+}
 
 export interface ConfirmHostActiveOptions {
   readonly stateDir: string;
@@ -659,18 +679,11 @@ export async function confirmHostActiveWithCloud(options: ConfirmHostActiveOptio
   }
   if (!options.isCurrent()) return "unconfirmed";
   const deviceId = before.deviceId.toLowerCase();
-  const own = rows.filter((row): row is Record<string, unknown> =>
-    isPlainRecord(row) && typeof row.device_id === "string" && row.device_id.toLowerCase() === deviceId);
-  const removed = own.some((row) =>
-    typeof row.owner_user_id === "string" && row.owner_user_id.toLowerCase() === userId &&
-    ((Object.hasOwn(row, "revoked_at") && row.revoked_at !== null) || row.revoked === true));
-  if (removed) {
+  const answer = hostDirectoryConfirmation(rows, before, userId);
+  if (answer === "revoked") {
     recordHostRevocation(paths.stateDir, { ownerUserId: userId, deviceId, nowMs: (options.nowMs ?? Date.now)() });
-    return "revoked";
   }
-  if (!own.some((row) => matchCloudDevice(row, { identity: { ...before, deviceId }, label: "" }, userId) !== null)) {
-    return "unconfirmed";
-  }
+  if (answer !== "active") return answer;
   // The answer is for the identity read before the call. One that changed since is not covered.
   let after: HostDeviceIdentity | null;
   try {

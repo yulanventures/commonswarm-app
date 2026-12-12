@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { readHostEnrollmentFile, resolveHostStatePaths } from "../cli/state.js";
 import { readDesktopProjectFolder } from "./desktop-project-folders.js";
-import { getEffectiveSeatPolicy, readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy, type TrustedControlKeyRecord } from "./policy.js";
+import { effectiveWorkspaceRoots, getEffectiveSeatPolicy, hostPolicyAllowedAcpAgents, readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy, type TrustedControlKeyRecord } from "./policy.js";
 
 export interface DesktopProviderOwner {
   readonly ownerUserId: string;
@@ -55,19 +55,18 @@ export function assertDesktopProviderEnrollment(
 export function authorizeDesktopProviderProject(
   stateDir: string, owner: DesktopProviderOwner, projectId: string, engineRoot: string, seatPrincipalId?: string,
   isKeyAdmitted?: DesktopProviderKeyAdmission,
+  managedWorkspace: string | null = join(realpathSync(stateDir), "Workspace"),
 ) {
   const paths = assertDesktopProviderEnrollment(stateDir, owner, isKeyAdmitted);
   const policy = validateHostPolicy(readPrivateBrokerJsonSync(paths.policyPath));
-  let roots = policy.allowed_workspace_roots;
-  if (!roots.length) {
-    const embeddedWorkspace = join(realpathSync(stateDir), "Workspace");
-    if (realpathSync(embeddedWorkspace) !== embeddedWorkspace) throw new Error("The local workspace directory changed.");
+  let roots = effectiveWorkspaceRoots(policy, managedWorkspace ?? undefined);
+  if (!policy.allowed_workspace_roots.length && roots.length) {
     const selected = readDesktopProjectFolder(stateDir, owner, projectId);
-    roots = [selected ?? embeddedWorkspace];
+    if (selected) roots = [selected];
   }
   const workspaceRoot = resolveAllowedWorkspacePath({
     candidatePath: engineRoot, devicePolicy: { ...policy, allowed_workspace_roots: roots },
     ...(seatPrincipalId ? { seatPolicy: getEffectiveSeatPolicy(policy, seatPrincipalId) } : {}),
   });
-  return { workspaceRoot, allowedProviders: policy.allowed_providers };
+  return { workspaceRoot, allowedProviders: policy.allowed_providers, allowedAcpAgents: hostPolicyAllowedAcpAgents(policy) };
 }

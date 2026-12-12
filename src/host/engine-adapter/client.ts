@@ -1002,7 +1002,7 @@ export interface EngineAdapterOptions {
 
 export class EngineAdapter {
   private readonly transport: EngineTransport;
-  private readonly grantedScopes: ReadonlySet<EngineScope>;
+  private readonly grantedScopes: Set<EngineScope>;
   private allowRemoteProviderManage: boolean;
   private allowLocalOwnerMetaRpc: boolean;
 
@@ -1021,6 +1021,12 @@ export class EngineAdapter {
     this.grantedScopes = new Set(scopes);
     this.allowRemoteProviderManage = options.allowRemoteProviderManage === true;
     this.allowLocalOwnerMetaRpc = options.allowLocalOwnerMetaRpc === true;
+  }
+
+  /** Rotate only the worktree grant after a successful broker lease exchange. */
+  setWorktreeAccess(granted: boolean): void {
+    if (granted) this.grantedScopes.add("source-control:write");
+    else this.grantedScopes.delete("source-control:write");
   }
 
   setPolicyGates(gates: { readonly allowRemoteProviderManage?: boolean; readonly allowLocalOwnerMetaRpc?: boolean }): void {
@@ -1833,7 +1839,7 @@ export class EngineAdapter {
           readonly startFromOrigin?: boolean;
           readonly repositories?: ReadonlyArray<{ readonly path: string }>;
         };
-  }): Promise<Record<string, unknown>> {
+  }, beforeDispatch?: () => void): Promise<Record<string, unknown>> {
     const commandId = params.commandId ?? `launch-${randomUUID()}`;
     const workspaceStrategy = params.workspaceStrategy ?? {
       type: "existing_worktree" as const,
@@ -1861,7 +1867,7 @@ export class EngineAdapter {
             },
           }
         : {}),
-    });
+    }, beforeDispatch);
   }
 
   async createWorktree(params: {

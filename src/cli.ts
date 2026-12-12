@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { AgentQuarantine, withheldSignal, type WithheldSignal } from "./cloud/agent-quarantine.js";
 import {bindSessionProof} from './cloud/session-proof.js';
 import {
   addReplyAuthorMention, bodyMayMention, replyAuthorMentionRefused, replyAuthorNotNotified, resolveMentions, withoutReplyAuthor,
@@ -102,6 +103,7 @@ import {
   findProfileReceiveBinding,
   formatWakeRouteLine,
   NativeWakeBridge,
+  wakeSignalReader,
   resolveAuthorizedWakeBinding,
   wakeRouteForBinding,
   type NativeWakeRoute,
@@ -4011,6 +4013,20 @@ function signalCredentialOf(
     };
 }
 
+function inboxPresenter(
+  cloud: CloudTarget,
+  selected: Awaited<ReturnType<typeof commandWorkspaceAndCredential>>,
+) {
+  const principal = selected.agent?.principalId;
+  const quarantine = principal ? new AgentQuarantine(cloud.profileId, selected.selectedWorkspace, principal) : null;
+  return async (row: SignalRecord): Promise<SignalRecord | WithheldSignal> => {
+    if (selected.kind === "human") return row;
+    // Bare tokens lack a principal for local storage. The edge relation is still required.
+    const allowed = quarantine ? await quarantine.admit(row) : row.sender_owner_relation === "same_owner";
+    return allowed ? row : withheldSignal(row);
+  };
+}
+
 interface PreparedSignalAttachment {
   localPath: string;
   name: string;
@@ -4415,7 +4431,8 @@ async function runPostSignal(
         askReplyReadFailureMessage(credential.selectedWorkspace, error),
       );
     }
-    const reply = waitResult.signals[0] ?? null;
+    const reply = waitResult.signals[0]
+      ? await inboxPresenter(cloud, credential)(waitResult.signals[0]) : null;
     if (args.has("json")) {
       printJson({
         ...askWaitJsonPayload(signal, reply, waitResult.timedOut),
@@ -6438,6 +6455,15 @@ async function runSignalRead(
     assertInboxWorkspace(directory.identity?.workspace_id, selected.selectedWorkspace);
   }
 
+  const shown: (SignalRecord | WithheldSignal)[] = [];
+  if (inbox && credential.kind === "agent") {
+    const present = inboxPresenter(cloud, selected);
+    for (const row of rows) shown.push(await present(row));
+  } else {
+    shown.push(...rows);
+  }
+  const surfaced = shown.filter((row): row is SignalRecord => !("owner_view" in row));
+
   /* An agent that read its inbox has seen what was printed: observe those deliveries (check's
    * unclaimed ack) only after the output is written, best effort and briefly. The output goes
    * through writeOnboardingOutput, the awaited writer check uses: it settles when stdout has
@@ -6450,14 +6476,14 @@ async function runSignalRead(
       fetcher: selected.fetcher,
       credential: selected.bearer,
       workspaceId: selected.selectedWorkspace,
-      signalIds: surfacedDeliveryIds(rows, selected.agent.principalId),
+      signalIds: surfacedDeliveryIds(surfaced, selected.agent.principalId),
     });
   };
 
   if (args.has("json")) {
     // printJson's bytes, written and awaited.
     await writeOnboardingOutput(`${JSON.stringify(
-      { ...signalReadJsonPayload(selected.selectedWorkspace, inbox, rows, {
+      { ...signalReadJsonPayload(selected.selectedWorkspace, inbox, shown, {
         waited,
         timedOut,
       }), ...(moreSince !== undefined ? { notice: inboxMoreNotice(moreSince, queryBase.since!, args) }
@@ -6471,7 +6497,7 @@ async function runSignalRead(
         cloud,
         selected.bearer,
         selected.selectedWorkspace,
-        renderedBroadcastIds(rows),
+        renderedBroadcastIds(surfaced),
       );
     }
     await observePrinted();
@@ -6498,7 +6524,7 @@ async function runSignalRead(
      * workspace print the same thing. */
     printed += `${inbox ? "Inbox" : "Feed"}, filed in ${channelSlug}:\n`;
   }
-  printed += `${renderSignals(rows, {
+  printed += `${renderSignals(shown, {
     inbox,
     includeStale: args.has("include-stale"),
     authors,
@@ -6519,7 +6545,7 @@ async function runSignalRead(
       cloud,
       selected.bearer,
       selected.selectedWorkspace,
-      renderedBroadcastIds(rows),
+      renderedBroadcastIds(surfaced),
     );
   }
   await observePrinted();
@@ -6627,6 +6653,7 @@ async function runInboxNotifyCommand(args: Arguments): Promise<void> {
     ? process.env.CSWARM_TEST_PROC_ROOT
     : undefined;
   const watcherId = randomUUID();
+  const quarantine = new AgentQuarantine(cloud.profileId, selected.selectedWorkspace, principalId);
   const seatLockPath = arrivalWatchLockPath(cloud, selected.selectedWorkspace, principalId);
   const hostId = await arrivalHostId(seatLockPath);
   const hostLabel = selected.sessionContext?.host_label || hostname();
@@ -6891,9 +6918,11 @@ async function runInboxNotifyCommand(args: Arguments): Promise<void> {
               }),
           },
           { signal: controller.signal, fetcher: httpClient.fetch },
+          { quarantineInvalidRelation: true },
         );
       },
       emit: async (signal) => {
+        if (!await quarantine.admit(signal)) return;
         const notification = arrivalNotification(
           signal,
           selected.selectedWorkspace,
@@ -7089,6 +7118,7 @@ async function runInboxFollowCommand(args: Arguments): Promise<void> {
   try {
     const stop = await runInboxFollow({
       workspaceId: selected.selectedWorkspace,
+      presentSignal: inboxPresenter(cloud, selected),
       signal: controller.signal,
       refusalToleranceMs,
       ...(pageLimit === undefined ? {} : { pageLimit }),
@@ -7113,6 +7143,7 @@ async function runInboxFollowCommand(args: Arguments): Promise<void> {
             { signal: controller.signal, fetcher: httpClient.fetch },
             {
               allowLegacyCursorFallback: true,
+              quarantineInvalidRelation: true,
               tolerateMalformedRows: true,
               maxMalformedRows: 3,
               onMalformedRow: (index) => {
@@ -8910,6 +8941,7 @@ async function runConfiguredListener(options: {
     });
     if (auth.ok) {
       nativeWakeBridge = new NativeWakeBridge({
+        readTrigger: wakeSignalReader(options.cloud, credentialSession, boundFetch),
         profilePath: options.profilePath,
         hostSessionId: auth.binding.host_session_id,
         cwd: auth.binding.cwd,
@@ -9058,8 +9090,8 @@ async function runConfiguredListener(options: {
             ...(nativeWakeBridge === null
               ? {}
               : {
-                onMainArrival: () => {
-                  nativeWakeBridge.notifyArrival();
+                onMainArrival: async (row) => {
+                  await nativeWakeBridge.notifyArrival(row);
                   void nativeWakeBridge.tick(signal).catch(() => undefined);
                 },
               }),
@@ -9616,6 +9648,12 @@ async function runListenStatusOrStop(
       : await stopListener(paths)
     : await effectiveListenerStatus(paths);
   if (stopWait) status = await waitForListenerStop(paths, status, stopWaitMs, stopDeadline);
+  const quarantine = command === "status"
+    ? await new AgentQuarantine(cloud.profileId, workspaceId, principalId).list() : undefined;
+  const held = quarantine?.items.length
+    ? quarantine.items.map(item => `Held ${item.signal_id} from ${item.sender_id ?? "unknown"} for agent ${item.agent_id} at ${item.created_at}\n`).join("") +
+      `Review in ${quarantine.owner_view}\n`
+    : "";
   if (status === null) {
     if (args.has("json")) {
       printJson({
@@ -9623,7 +9661,7 @@ async function runListenStatusOrStop(
         workspace_id: workspaceId,
         principal_id: principalId,
         profile_id: cloud.profileId,
-        checked_directory: paths.instanceDirectory,
+        checked_directory: paths.instanceDirectory, quarantine,
         ...(command === "status" && statusAgentToken !== null ? {
           wake_lease: leaseStatus, ...(leaseReadFailed ? { wake_lease_error: "unavailable" } : {}),
         } : {}),
@@ -9631,7 +9669,7 @@ async function runListenStatusOrStop(
     } else {
       process.stdout.write(
         command === "status"
-          ? `${NO_LISTENER_STATUS_SENTENCE.replace("{stateDirectory}", paths.instanceDirectory)} Checked profile ${cloud.profileId}.\n${statusAgentToken !== null ? `${leaseLine}\n` : ""}`
+          ? `${NO_LISTENER_STATUS_SENTENCE.replace("{stateDirectory}", paths.instanceDirectory)} Checked profile ${cloud.profileId}.\n${held}${statusAgentToken !== null ? `${leaseLine}\n` : ""}`
           : `No listener found under ${paths.instanceDirectory} for profile ${cloud.profileId}.\n`,
       );
     }
@@ -9663,7 +9701,7 @@ async function runListenStatusOrStop(
     : null;
   if (args.has("json")) {
     printJson(
-      { ...listenerStatusJson(
+      { quarantine, ...listenerStatusJson(
         status,
         undefined,
         attendanceEvidence,
@@ -9675,7 +9713,7 @@ async function runListenStatusOrStop(
     );
   } else {
     process.stdout.write(
-      `${renderListenerStatus(status, attendanceEvidence, Date.now(), installed)}\n${command === "status" && statusAgentToken !== null ? `${leaseLine}\n` : ""}`,
+      `${renderListenerStatus(status, attendanceEvidence, Date.now(), installed)}\n${held}${command === "status" && statusAgentToken !== null ? `${leaseLine}\n` : ""}`,
     );
   }
 }

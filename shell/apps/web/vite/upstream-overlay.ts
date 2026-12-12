@@ -20,7 +20,12 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Plugin } from "vite";
-import { htmlSinks, isDeniedBrowserImport, isDeniedBrowserUrl } from "../../../scripts/web-source-security.mjs";
+import {
+  htmlSinks,
+  isDeniedBrowserImport,
+  isDeniedBrowserUrl,
+  isReviewedHtmlSinkLocalPath,
+} from "../../../scripts/web-source-security.mjs";
 import { isDeniedMirrorPath, localPathFor } from "../../../scripts/upstream-mirror.mjs";
 import {
   applyBrandRewrites,
@@ -139,6 +144,13 @@ function scopedStockSource(file: string, source: string): string {
     if (source.split(from).length !== 2) throw new Error(`Review stock settings lifecycle in ${file}`);
     source = source.replace(from, to);
   };
+  if (file === "components/files/pdfDocument.ts") {
+    const pattern = /\.\.\/\.\.\/\.\.\/node_modules\/pdfjs-dist\//g;
+    if ([...source.matchAll(pattern)].length !== 4) {
+      throw new Error("Review pdfjs-dist asset glob depth in components/files/pdfDocument.ts.");
+    }
+    source = source.replace(pattern, "../../../../node_modules/pdfjs-dist/");
+  }
   if (file === "lib/attachmentUploadQueue.ts") {
     replace("  const xhr = new XMLHttpRequest();", `  const scoped = uploadScopedStockAsset(input);
   if (scoped) return scoped;
@@ -351,8 +363,11 @@ export function upstreamOverlayPlugin(shellRoot: string, { stockEntry = false, w
       const cleanId = id.split("?")[0]!;
       const authored = stockEntry && inside(cleanId, dirname(shellRoot)) && !cleanId.includes(`${sep}node_modules${sep}`);
       if (authored && /\.[cm]?[jt]sx?$/.test(cleanId)) {
-        const sinks = htmlSinks(code);
-        if (sinks.length > 0) throw new Error(`Unreviewed HTML sink in ${relative(shellRoot, cleanId)}`);
+        const relPath = relative(shellRoot, cleanId).replaceAll("\\", "/");
+        if (!isReviewedHtmlSinkLocalPath(relPath)) {
+          const sinks = htmlSinks(code);
+          if (sinks.length > 0) throw new Error(`Unreviewed HTML sink in ${relPath}`);
+        }
       }
       const pinnedPackage = packageRoots.find((root) => inside(cleanId, resolve(shellRoot, root.local)));
       const wordmarkShim = cleanId === join(shimRoot, "components", ["T3", "Wordmark.tsx"].join(""));

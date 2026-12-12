@@ -178,6 +178,7 @@ export const BROKER_ALLOWED_ORCHESTRATION_V2_COMMANDS: ReadonlySet<string> = Obj
     "thread.pin.reorder",
     "thread.active.reorder",
     "thread.tag.set",
+    "thread.group.set",
     "thread.visit",
     "thread.mark-unread",
     "thread.metadata.update",

@@ -107,7 +107,7 @@ export class RemoteStockSession {
   }
 
   private emit(event: StockSocketEvent): void {
-    if (this.stop.signal.aborted) return;
+    if (this.stop.signal.aborted || event.kind === "stream") return;
     const frameBytes = event.frame ? Buffer.byteLength(event.frame) : 0;
     if (
       event.kind === "reset" ||

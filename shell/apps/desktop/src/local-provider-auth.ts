@@ -1000,6 +1000,7 @@ export class DesktopLocalProviderAuthManager {
       readonly instanceId: string;
       readonly enabled?: boolean;
       readonly binaryPath?: string | null;
+      readonly usageAccess?: "allowed" | "denied";
     },
     signal?: AbortSignal,
   ): Promise<{ readonly provider: LocalProviderSummary }> {

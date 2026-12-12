@@ -152,7 +152,7 @@ export interface GoTrueAuthPort {
   exchangePkceCode(input: {
     code: string;
     codeVerifier: string;
-    signal?: AbortSignal;
+    signal?: AbortSignal | undefined;
   }): Promise<ShellSessionTokens>;
   verifyUser(accessToken: string, signal?: AbortSignal): Promise<ShellUserIdentity>;
   refreshSession(refreshToken: string, signal?: AbortSignal): Promise<ShellSessionTokens>;

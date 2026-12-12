@@ -1445,7 +1445,6 @@
     "apps/web/src/browser/ElectronBrowserHost.tsx": "e818b4b400dc1fb9ae2f615092c70cc2c4609b26",
     "apps/web/src/browser/HostedBrowserWebview.tsx": "8594af6284bd80cac4f9a678e463949026274026",
     "apps/web/src/browser/ScreenRotationIcon.tsx": "7bbc4dd9a77f494b3bd057fa838a0b2996a41acf",
-    "apps/web/src/browser/ServerBrowserSurface.tsx": "a4a6351cc5d9da26832eed147680f906643c3625",
     "apps/web/src/browser/annotationTheme.ts": "cb3382449598094023265f3f1206be07b5e87fb1",
     "apps/web/src/browser/browserDefaults.ts": "5cc74bb1b7f0deee6e0a72cebcef4ab71823ae06",
     "apps/web/src/browser/browserDeviceToolbarState.ts": "708b3559c0b71c9e8af74983798d5868a1410c31",
@@ -1671,6 +1670,7 @@
     "apps/web/src/components/chat/McpServerIconsContext.tsx": "8f1b9798715cfd93616ff6154f9f34ab7a84db74",
     "apps/web/src/components/chat/McpSignInAction.tsx": "ec0caa2e49126bf474fee766ecbb72015fe900ab",
     "apps/web/src/components/chat/McpSignInDialog.tsx": "234931fa6664fd1fd31608868286de403f4c3d0f",
+    "apps/web/src/components/chat/MermaidDiagram.tsx": "2e4037961fe9e60400636165d5b6ed5a24dd02e6",
     "apps/web/src/components/chat/MessageCopyButton.tsx": "dfecca3b1e2a8971d28ee8217fbe919b59d95320",
     "apps/web/src/components/chat/MessagesTimeline.logic.ts": "d8521d010c5ce8ee61e961797e64867abd288b2c",
     "apps/web/src/components/chat/MessagesTimeline.tsx": "2f5662381f145430e01f50450e68dd3479b8cb5b",
@@ -1958,10 +1958,14 @@
     "apps/web/src/components/files/AttachmentFilePreview.tsx": "1a412175e0907fd8d35f33cf8209f74f7ede3663",
     "apps/web/src/components/files/AudioPreview.tsx": "99dc7e85319b5c533546be1aba2138631bd8c4e8",
     "apps/web/src/components/files/BinaryFilePreview.tsx": "25b98746e95219b9effde6bc4e4994f862ab9360",
+    "apps/web/src/components/files/BinaryViewer.tsx": "f91b1629129ed5419b448aa20a32920273f655cc",
+    "apps/web/src/components/files/BrowserDocumentFrame.tsx": "80ccec02f15b668bb531cbc4ecf367a241d1838f",
     "apps/web/src/components/files/ChunkedMarkdown.tsx": "9e0ad08187ce4583797425bb29f78787dc3453d1",
     "apps/web/src/components/files/DelimitedTablePreview.tsx": "32f487b2760f9535a4cd1b7b12878fd0bebd1f26",
+    "apps/web/src/components/files/DocumentPages.tsx": "30f53bdd9e7161a704e4ff6f1f4b2052093ffb70",
     "apps/web/src/components/files/EpubMediaDialog.tsx": "ad2ff3fed6ca7d0cdbfd248000a60277e407188c",
     "apps/web/src/components/files/EpubNarration.tsx": "580b4c117dcbd303294004ce4c73ee7a353cc58d",
+    "apps/web/src/components/files/EpubViewer.tsx": "83a4fb7d86ef39d84a00548629e761960529e57f",
     "apps/web/src/components/files/FileBreadcrumbs.tsx": "1a5ed66cb885181463213f2f91b548a29dd05542",
     "apps/web/src/components/files/FileBrowserPanel.tsx": "e4f5dff9759ffa8101a694ff8a1510d77e88fb80",
     "apps/web/src/components/files/FileExplorerPane.tsx": "813cd37524a27957112ebe68d5c908278fe39699",
@@ -1969,14 +1973,17 @@
     "apps/web/src/components/files/FilePasswordPrompt.tsx": "93f1d4f9ff7e0a69abb7efa7b8d58b59624a689d",
     "apps/web/src/components/files/FilePreviewPanel.tsx": "5e61c17d16e7bb88ba66b5e83d044419f6d39587",
     "apps/web/src/components/files/FontFilePreview.tsx": "28c8d5f674c10810660a6b41056716596daf9ed5",
+    "apps/web/src/components/files/FontViewer.tsx": "23e700e64cb9a2ca8ffae88f1e475b2ec4fcea7d",
     "apps/web/src/components/files/InlineAudioPreview.tsx": "1233404e5fe4a83bf2b0a26a338b3dfd7103906f",
     "apps/web/src/components/files/LargeFilePreview.tsx": "1d11a13a4abfaa146244d06102c4b119fdb84931",
     "apps/web/src/components/files/LargeTextViewer.tsx": "01d3c7350b6c8209f417c695505093732256bdd7",
     "apps/web/src/components/files/MermaidFilePreview.tsx": "b0a32d214d2e3331771cddaf269842f51466557d",
     "apps/web/src/components/files/MermaidViewer.tsx": "86e9c6e6f118da71f096d9572cf42ab38c644cfc",
     "apps/web/src/components/files/NotebookPreview.tsx": "40d09e8e4ad7af8102f1b9a0891154e36cfef50b",
+    "apps/web/src/components/files/OfficeFilePreview.tsx": "6c98f3b40eec18e131ec4725638a8c6b00f1b170",
     "apps/web/src/components/files/OfficeViewer.tsx": "2dd5f64e8a4bd42dd4dc7aab98492e1db2256715",
     "apps/web/src/components/files/OpenXmlOfficeViewer.tsx": "3b040e7a4e46b75417a0b7e0bb62ca379d0f0775",
+    "apps/web/src/components/files/PdfViewer.tsx": "f41f98f292252ba66972070e72f494bf41d5defa",
     "apps/web/src/components/files/PreviewImage.tsx": "377c86a09f925e36664b7e92ee9f137d1d761385",
     "apps/web/src/components/files/PreviewImageContent.tsx": "ca76ff99d59ae724530c7cf74f8ace700e297233",
     "apps/web/src/components/files/ProjectFilePicker.logic.ts": "02284682183a061b5dba783e192504eb78eb66fc",
@@ -1985,7 +1992,7 @@
     "apps/web/src/components/files/RenderedMarkdownFind.logic.ts": "556806bbabac7e217df65c6f4aabca4483371c1e",
     "apps/web/src/components/files/RenderedMarkdownFind.tsx": "e870f57565cabb99818efd76e62bcbd31d3af138",
     "apps/web/src/components/files/VirtualTablePreview.tsx": "cbc0a6600d8b484f61a7e6b9a4fe53a5a9140387",
-    "apps/web/src/components/files/archiveImageUrl.ts": "25b055e5210c3cacbacc9470cb0948afb44076c9",
+    "apps/web/src/components/files/binaryPreview.worker.ts": "05103cd9e8114f9f499ffc47e5b585791a3affd3",
     "apps/web/src/components/files/binaryPreviewProtocol.ts": "3268816c690fe0834511e2f2ec2e44428bf3dda6",
     "apps/web/src/components/files/decodeImagePreview.ts": "4ff0c7de76f67e7f1e28e5441dbfb28d75e3cae3",
     "apps/web/src/components/files/diskImage.ts": "7cbc462e442b099cad80d085e8c64f9a13072828",
@@ -2011,12 +2018,41 @@
     "apps/web/src/components/files/largeText.worker.ts": "b77ea8ef4dbcad8add9574501272c9e27a969361",
     "apps/web/src/components/files/largeTextProtocol.ts": "c774909901b284aa0d57b9520c867f048bb3cf56",
     "apps/web/src/components/files/loadFileAncestors.ts": "126bf35b3770980bc0c160b38b877b13e5122b25",
+    "apps/web/src/components/files/office/LICENSE.opencode": "6439474beed8e0271df9862eff97ffd70ec2464c",
+    "apps/web/src/components/files/office/OfficePages.tsx": "7cef77774951214669b5ba9d27515538eba01da5",
+    "apps/web/src/components/files/office/Presentation.tsx": "deb6056475fa89ffc7870c7191e30a5408003b12",
+    "apps/web/src/components/files/office/Spreadsheet.tsx": "63fc9eb69dd0ca1173ba3aefeca2aacea5630d46",
+    "apps/web/src/components/files/office/WordDocument.tsx": "35a7d6e649498e1879897f72fa5d3801cae8a975",
+    "apps/web/src/components/files/office/document.worker.ts": "f88707383d7d6b278aaa95f689414289b66d2f77",
+    "apps/web/src/components/files/office/fonts.ts": "eda0d0624e29fb72643b7cb41c6d14b97cd28adc",
+    "apps/web/src/components/files/office/image-bitmap.ts": "9bf387931cd096df525393c21994ce7069ab756a",
+    "apps/web/src/components/files/office/links.ts": "57b23ffb129d828776d4161b60a90cdec155cf5c",
+    "apps/web/src/components/files/office/presentation.worker.ts": "c7b413c6c29f6d3e0fdabc7fac37cf8ba99b38f3",
+    "apps/web/src/components/files/office/sheet-cells.ts": "02270ba80b2b19eaaad6c326d0c5c0637683d5ae",
+    "apps/web/src/components/files/office/sheet-fonts.ts": "f4b4f67f1f4be6166b49ba7244213d131a7ae243",
+    "apps/web/src/components/files/office/sheet-frame.ts": "563b52134a5314e0d62896e16c3b2d8739f3c273",
+    "apps/web/src/components/files/office/sheet-paint.ts": "92525f08260df5d25a783976ae1f7dd1b046c367",
+    "apps/web/src/components/files/office/sheet-protocol.ts": "84aaf9461b5a65aea7a35651a82a06b53bef3bbc",
+    "apps/web/src/components/files/office/sheet-sizing.ts": "927bb8c403cc607216c5aac0fc3b11c38e309d74",
+    "apps/web/src/components/files/office/sheet-viewport.ts": "13c5500246fa3f4f81fbc1f12b2a083d08b477d6",
+    "apps/web/src/components/files/office/slide-fonts.ts": "d2ab588fceb433608ce7b447ab1ddcaa752713b9",
+    "apps/web/src/components/files/office/slide-protocol.ts": "57fe0d0182446293231b330ee911437bcb9789ad",
+    "apps/web/src/components/files/office/slide-text.ts": "b20a40cb998089c9c0066c046e28c9e9d330b1cc",
+    "apps/web/src/components/files/office/spreadsheet.worker.ts": "1094880b51764922e5946b37d4ce2aa131617bf0",
+    "apps/web/src/components/files/office/vector-pictures.ts": "6009f6a1046ed9146a2bbd36ee3d09d481394f69",
+    "apps/web/src/components/files/office/word-document.ts": "7c91ef654311fc489da0e4eb57c948c1f0e5b799",
+    "apps/web/src/components/files/office/word-glyphs.ts": "5f55d537b075d2ad0eb44ab6b8cc291f2b484cda",
+    "apps/web/src/components/files/office/word-images.ts": "f7867d0cb9c4218351c2d433b6c82e5ddf211db2",
+    "apps/web/src/components/files/office/word-protocol.ts": "7759cab367963708145f7edbab9ff1697dfbaa83",
+    "apps/web/src/components/files/office/word-text.ts": "fb0727b04576aa2036f6ad8d2a544ae6322a3d94",
+    "apps/web/src/components/files/office/worker-rpc.ts": "875b301cdd128d345171a778767011052fa78997",
     "apps/web/src/components/files/officeArchive.ts": "588187f3b4b8abda3283ed44deba55f18fa4c57f",
     "apps/web/src/components/files/officeEncryptedStreams.ts": "e8fad7f02f4462cabcb5060a3b99559f3f85edb2",
     "apps/web/src/components/files/officeEncryption.ts": "75a671a2e3cedb063c6fb8fda0260943310f3ac6",
     "apps/web/src/components/files/officePreview.worker.ts": "ce8ebc600546e7f7ace45cbc3fde6f25d8ef133f",
     "apps/web/src/components/files/officePreviewProtocol.ts": "422f0035d6f86eb535bab7f43ce31aae5c31beba",
     "apps/web/src/components/files/openDocumentEncryption.ts": "4bee4a693d53ad8d6c970781e92cc34a38c533e1",
+    "apps/web/src/components/files/pdfDocument.ts": "32e8aefbe9028212647aff6ea56dff450aaf3a4e",
     "apps/web/src/components/files/pdfLayout.ts": "a8128cb065cae70d6d865ad7121475f138fe168d",
     "apps/web/src/components/files/pdfViewer.css": "2dde14c45914661ccefb728fe2b85a8d6577f6f6",
     "apps/web/src/components/files/previewFailure.ts": "f0d2eaad02c8ac6af2b43628bde469eaa489351a",
@@ -2224,11 +2260,9 @@
     "apps/web/src/components/settings/ConnectDeviceApprovalSettings.tsx": "9080c71a1c69ba4411c63cf57be3c9520822bce7",
     "apps/web/src/components/settings/ConnectionDiagnosisDetails.tsx": "a6268a95db4c3b352898005a187370a4b849e1be",
     "apps/web/src/components/settings/ConnectionsSettings.logic.ts": "4bc44cbacc05461ff2f30fd7908158080ce23796",
-    "apps/web/src/components/settings/ConnectionsSettings.tsx": "23ae1d22dec59b59131f05779729a45231405047",
     "apps/web/src/components/settings/CustomModelEditor.tsx": "6a10fdf72abce983688e7079cb30e59ac27e4090",
     "apps/web/src/components/settings/DatabaseStorageNotice.tsx": "2355cf795fbf681e32c6bc5c63762a206cbb7036",
     "apps/web/src/components/settings/DeviceHostEditor.tsx": "9aa895b513d4c2b787a37695dba0ee31779a527f",
-    "apps/web/src/components/settings/DeviceSourcesSettings.tsx": "f9bf7acde8bb3701126141d5e7ce31266a3691c9",
     "apps/web/src/components/settings/DiagnosticsSettings.logic.ts": "0f1a2f4c062ff67d34dacbf24342d524738a7f64",
     "apps/web/src/components/settings/DiagnosticsSettings.tsx": "094ca870a6a05a45d0bf6719270b5e8ba8eaca4f",
     "apps/web/src/components/settings/EasDeviceHostEditor.tsx": "9192633ac6cb21edf4d86b062ecb9b37c05f0bc4",
@@ -2341,7 +2375,6 @@
     "apps/web/src/components/settings/TypographySettings.tsx": "880a065d9acf8c8f52db564e3ba63894b58bd034",
     "apps/web/src/components/settings/UpdateTrackSwitchDialog.tsx": "7ed72cfa3f02cda245671fa36b815c3bbc416dcb",
     "apps/web/src/components/settings/UsageProviderSettings.tsx": "e466c77762a9829fa8b227c1f7d1951c519dfb3d",
-    "apps/web/src/components/settings/VoiceSettingsPanel.tsx": "3fb287eea49b4c6c713e0aa538d778e9087bdab5",
     "apps/web/src/components/settings/WorktreesSettings.tsx": "5b984a60bfbaf045a2615d48548e7379e7cca448",
     "apps/web/src/components/settings/browserImportWizard.logic.ts": "0ed934ee7253d81ab802fcd1369c4052ffbd7f62",
     "apps/web/src/components/settings/commitNumberFieldOnEnter.ts": "f4c95713d8cfd594b0abd2c8b24ca19b5e184efc",
@@ -2786,7 +2819,6 @@
     "apps/web/src/speech/pcmWorklet.ts": "42017190678ccf8760d789817fa047b8f3bd6cad",
     "apps/web/src/speech/playbackLevels.ts": "7727eda11cdbab0b4b96344098bf2ff0105c1049",
     "apps/web/src/speech/preferredSpeechLanguages.ts": "548e7955ff08adb29d5cab27f1dd2f63127349f4",
-    "apps/web/src/speech/readAloud.ts": "a8704a232c21672647d974e4f8a123fed903f3b3",
     "apps/web/src/speech/readAloudHighlight.ts": "ae4174402c3833c2c60d7d2583d9b4aa9506492b",
     "apps/web/src/speech/rehypeSpeechOffsets.ts": "a0629da6bc697d1672ed3a719feeb7624f76e561",
     "apps/web/src/speech/requestMicrophone.ts": "4b84a46d72a5f07525754ad12e72af99cfa777cb",
@@ -2795,7 +2827,6 @@
     "apps/web/src/speech/useDictationSubmissionShortcut.ts": "2cc73343426eb630c4741ceff408169678eea26a",
     "apps/web/src/speech/useEnvironmentSpeechInput.ts": "c81e0d10fd2c9e713b01be8a0e6342b50fd4cb96",
     "apps/web/src/speech/useTextFieldSpeech.tsx": "94267762b5bba9c6af4587a36d4a9891d8acbc1c",
-    "apps/web/src/speech/voiceConsent.ts": "2e7809b066de3c868f04950a0df39eac9adb93ea",
     "apps/web/src/speech/voiceInputSession.ts": "d2958564d4cf7efc833b26c879eaf1ef563860e7",
     "apps/web/src/state/agentSessions.ts": "58670d4d6c8f051c5c5eaa0f85fdf1b783ad79a7",
     "apps/web/src/state/assets.ts": "601a31c5fe2c832e917c84af917209f9fb8f40d8",
@@ -2810,7 +2841,6 @@
     "apps/web/src/state/desktopSshHosts.ts": "48e5ca1673462208cf5ae67d3740ccc7bbc46b8a",
     "apps/web/src/state/desktopUpdate.ts": "14295c7ed2d31cad18dac86498527a6c5d05b8a4",
     "apps/web/src/state/desktopWslState.ts": "3b23c947550798b3b03b1ebb1ec621d27adcfaf5",
-    "apps/web/src/state/device.ts": "8d9c4451fdb81d7fe62e3f5e71660dcf04ab72f3",
     "apps/web/src/state/environmentAtomList.ts": "ee7e1a0e6c7578619649b3f56310d24d35fb444d",
     "apps/web/src/state/environments.ts": "fe75ab2827c6f1ab439868ba58b20eac17eb349e",
     "apps/web/src/state/filesystem.ts": "0b356dceeffe90ad45407562e6bb1b66c76c99d7",
@@ -2823,12 +2853,10 @@
     "apps/web/src/state/olderSettledShelf.ts": "e313c805dd3cca739e163756cafcc5ae5cdcc5c2",
     "apps/web/src/state/orchestration.ts": "e8ff5d1277d2a1260f64cc02af43b3a9197c9e46",
     "apps/web/src/state/paginatedBranches.ts": "9054b9488a5f04265712e9e23b16f7864ab309df",
-    "apps/web/src/state/peerLinks.ts": "698cb9802dff8cb3752458004abc9e195423e177",
     "apps/web/src/state/peerPairingCode.ts": "5ae8c7210fba7e1380b3727e6ee99ba63bf7c298",
     "apps/web/src/state/portForwards.ts": "282b03f1040713b0aa07da39775bc1a45b1428f4",
     "apps/web/src/state/presentation.ts": "0552c6a5455c404a5435059c8454182bb7858ffd",
     "apps/web/src/state/preview.ts": "af15f38ab773933948a0ac7c0046ff3b5dfb5c58",
-    "apps/web/src/state/previewStream.ts": "52585ee05ccb5218e9f141b54ebac72289530e49",
     "apps/web/src/state/previewTunnel.ts": "fc8030adbff7b779259a2081057185cfba519c4b",
     "apps/web/src/state/primaryEnvironment.ts": "504f067e8e7bc455fc702233b23791515d1dbae1",
     "apps/web/src/state/projectClones.ts": "dedad1c4ba8f6ec83a7b1e1a21b5a2b908fe297c",
@@ -3535,6 +3563,10 @@
       "upstreamBlob": "f057a732c38f487d01158718027190f52e4b4a0c",
       "why": "Find the company settings routes from the desktop command palette."
     },
+    "apps/web/src/components/files/archiveImageUrl.ts": {
+      "upstreamBlob": "25b055e5210c3cacbacc9470cb0948afb44076c9",
+      "why": "Give local PDF previews an application/pdf blob before the native frame can navigate to the object URL."
+    },
     "apps/web/src/components/settings/SettingsScopeSentence.tsx": {
       "upstreamBlob": "a7705a65ce819b2475d2db6225637b8e8a6e9433",
       "why": "Make company settings independent of engine scope selection."
@@ -3547,9 +3579,13 @@
       "upstreamBlob": "71039092b5a12737823d504328eeaffb53fe665f",
       "why": "Manage workspace connectors through the CommonSwarm gateway on Desktop."
     },
+    "apps/web/src/components/settings/VoiceSettingsPanel.tsx": {
+      "upstreamBlob": "3fb287eea49b4c6c713e0aa538d778e9087bdab5",
+      "why": "Offer read aloud on the device's system voices alone; dictation, environment speech models and hosted voices have no CommonSwarm route."
+    },
     "apps/web/src/components/threadActionMenu.logic.ts": {
       "upstreamBlob": "fddb4e028bb8513aef256527ece1b998facb66e8",
-      "why": "Drop Regenerate title, Move to project, Project settings, and raw Delete, add Copy Agent link, and append Open DM, Agent settings, and Remove from workspace."
+      "why": "Drop Regenerate title, Move to project, Project settings, and raw Delete, add Copy Agent link, and append scoped agent channels, Open DM, Agent settings, and Remove from workspace."
     },
     "apps/web/src/components/ui/sidebar.tsx": {
       "upstreamBlob": "7d98736f1ca635a5dfd63e1a89b843e12842dd05",
@@ -3567,6 +3603,14 @@
       "upstreamBlob": "e2c2aa23044943a7c0ca35410f1b4946b908d798",
       "why": "Dispatch appended CommonSwarm thread menu actions cleanly without editing mirrored Sidebar.tsx."
     },
+    "apps/web/src/speech/readAloud.ts": {
+      "upstreamBlob": "a8704a232c21672647d974e4f8a123fed903f3b3",
+      "why": "Read aloud only on an on-device system voice, never a null voice the browser could resolve to a network voice; environment speech has no CommonSwarm route."
+    },
+    "apps/web/src/speech/voiceConsent.ts": {
+      "upstreamBlob": "2e7809b066de3c868f04950a0df39eac9adb93ea",
+      "why": "Keep microphone consent off so no audio leaves the device while dictation has no CommonSwarm route."
+    },
     "apps/web/src/state/entities.ts": {
       "upstreamBlob": "30b00e938a458d14c695741707019610454fc40d",
       "why": "Wrap useQuietThreadShells to filter out environments without threadPinning capability and record thread shell refs for menu dispatch."
@@ -3574,6 +3618,30 @@
     "apps/web/src/state/use-orchestration-command.ts": {
       "upstreamBlob": "5a8cdc932d8087af27e31da508f398a53d74c717",
       "why": "Intercept title renames on bound primary agent threads so cloud rename_agent runs first and fails closed before updating engine thread metadata."
+    },
+    "apps/web/src/state/previewStream.ts": {
+      "upstreamBlob": "52585ee05ccb5218e9f141b54ebac72289530e49",
+      "why": "Use the local seat registration for preview access. Main owns the engine credentials."
+    },
+    "apps/web/src/browser/ServerBrowserSurface.tsx": {
+      "upstreamBlob": "a4a6351cc5d9da26832eed147680f906643c3625",
+      "why": "Route address bar navigation and viewport settings through scoped RPCs and offer popups only through the external link gate."
+    },
+    "apps/web/src/state/device.ts": {
+      "upstreamBlob": "8d9c4451fdb81d7fe62e3f5e71660dcf04ab72f3",
+      "why": "Serve the device hub through the local owner's same-origin scoped proxy; no hub ticket or engine address reaches the page."
+    },
+    "apps/web/src/state/peerLinks.ts": {
+      "upstreamBlob": "698cb9802dff8cb3752458004abc9e195423e177",
+      "why": "Connected desktop environments share one engine, so none is offered as a machine to link or to link through."
+    },
+    "apps/web/src/components/settings/DeviceSourcesSettings.tsx": {
+      "upstreamBlob": "f9bf7acde8bb3701126141d5e7ce31266a3691c9",
+      "why": "Remote device sources stay closed; every stock device call is pinned to the local host."
+    },
+    "apps/web/src/components/settings/ConnectionsSettings.tsx": {
+      "upstreamBlob": "23ae1d22dec59b59131f05779729a45231405047",
+      "why": "CommonSwarm closes the Environments and Sharing & access pages: the local owner holds the access scopes only for link requests and thread moves, and client pairing has no CommonSwarm route, so the page redirects to General."
     }
   },
   "shimmed": {
@@ -3709,10 +3777,6 @@
       "upstreamBlob": "2e4a84127c12563a3434760f40432e1ae42e9228",
       "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
     },
-    "apps/web/src/components/chat/MermaidDiagram.tsx": {
-      "upstreamBlob": "2e4037961fe9e60400636165d5b6ed5a24dd02e6",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
     "apps/web/src/components/chat/SkillInlineText.tsx": {
       "upstreamBlob": "6291ab6eb2ea752300309631120f6bef93a65bc0",
       "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
@@ -3761,34 +3825,6 @@
       "upstreamBlob": "48ed223b40b9d66c4a629bd943049220e219a874",
       "why": "Wraps verbatim mirrored DiffWorkerPoolProvider and CodeView while applying DIFF_VIEW_UNSAFE_CSS via CSSOM adoptedStyleSheets so strict style-src self CSP never breaks."
     },
-    "apps/web/src/components/files/BinaryViewer.tsx": {
-      "upstreamBlob": "f91b1629129ed5419b448aa20a32920273f655cc",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
-    "apps/web/src/components/files/BrowserDocumentFrame.tsx": {
-      "upstreamBlob": "80ccec02f15b668bb531cbc4ecf367a241d1838f",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
-    "apps/web/src/components/files/DocumentPages.tsx": {
-      "upstreamBlob": "30f53bdd9e7161a704e4ff6f1f4b2052093ffb70",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
-    "apps/web/src/components/files/EpubViewer.tsx": {
-      "upstreamBlob": "83a4fb7d86ef39d84a00548629e761960529e57f",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
-    "apps/web/src/components/files/FontViewer.tsx": {
-      "upstreamBlob": "23e700e64cb9a2ca8ffae88f1e475b2ec4fcea7d",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
-    "apps/web/src/components/files/OfficeFilePreview.tsx": {
-      "upstreamBlob": "6c98f3b40eec18e131ec4725638a8c6b00f1b170",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
-    "apps/web/src/components/files/PdfViewer.tsx": {
-      "upstreamBlob": "f41f98f292252ba66972070e72f494bf41d5defa",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
-    },
     "apps/web/src/components/HostedEmptyState.tsx": {
       "upstreamBlob": "5d2ab1b73ba298d287d4bda124758c17f08c68e8",
       "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
@@ -3823,7 +3859,7 @@
     },
     "apps/web/src/components/settings/LabsSettingsPanel.tsx": {
       "upstreamBlob": "f4edf0fef9170146c0e4cd8b48c274ee50e4e267",
-      "why": "CommonSwarm supplies a pinned replacement for the strict stock browser security policy."
+      "why": "Lean Labs: the client sidebar and pop-out switches, and linked environments when the engine offers links; guest links, the MCP gateway and the stock workflows beta stay out."
     },
     "apps/web/src/components/settings/MobileAppSettingsRow.tsx": {
       "upstreamBlob": "e12908f0d77fe52346bc1a9d576aaa0229880bfb",
@@ -4073,6 +4109,10 @@
     }
   },
   "moduleShims": {
+    "@t3tools/client-runtime/preview/server-browser-stream": {
+      "local": "apps/web/src/upstream-shims/_modules/preview-stream.ts",
+      "why": "Translate the pinned download query into a stream-bound handle path."
+    },
     "gt-react": {
       "local": "apps/web/src/upstream-shims/_modules/gt-react.tsx",
       "why": "Upstream translation runtime fetches from a hosted service; CommonSwarm ships English strings in place."
@@ -4876,22 +4916,11 @@
     "apps/web/src/components/chat/HighlightedCodeLines.tsx",
     "apps/web/src/components/chat/MarkdownCodeBlock.tsx",
     "apps/web/src/components/chat/McpAppFrame.tsx",
-    "apps/web/src/components/chat/MermaidDiagram.tsx",
     "apps/web/src/components/chat/SkillInlineText.tsx",
     "apps/web/src/components/chat/markdownIslands.ts",
     "apps/web/src/components/clerk/",
     "apps/web/src/components/cloud/",
     "apps/web/src/components/device/deviceModels.ts",
-    "apps/web/src/components/files/BinaryViewer.tsx",
-    "apps/web/src/components/files/BrowserDocumentFrame.tsx",
-    "apps/web/src/components/files/DocumentPages.tsx",
-    "apps/web/src/components/files/EpubViewer.tsx",
-    "apps/web/src/components/files/FontViewer.tsx",
-    "apps/web/src/components/files/OfficeFilePreview.tsx",
-    "apps/web/src/components/files/PdfViewer.tsx",
-    "apps/web/src/components/files/binaryPreview.worker.ts",
-    "apps/web/src/components/files/office/",
-    "apps/web/src/components/files/pdfDocument.ts",
     "apps/web/src/components/guest/",
     "apps/web/src/components/mcp/UseInAnotherAppDialog.tsx",
     "apps/web/src/components/onboarding/WelcomePage.tsx",
@@ -5555,12 +5584,6 @@
     "apps/web/src/components/chat/ComposerCodeBlockNodeView.tsx": [
       "./MarkdownCodeBlock"
     ],
-    "apps/web/src/components/chat/HtmlRenderDialog.tsx": [
-      "../files/BrowserDocumentFrame"
-    ],
-    "apps/web/src/components/chat/HtmlRenderFrame.tsx": [
-      "../files/BrowserDocumentFrame"
-    ],
     "apps/web/src/components/chat/MarkdownExternalLink.tsx": [
       "@t3tools/client-runtime/source-control-clients"
     ],
@@ -5568,8 +5591,7 @@
       "../../pierre-icons"
     ],
     "apps/web/src/components/chat/MarkdownMermaidCodeBlock.tsx": [
-      "./MarkdownCodeBlock",
-      "./MermaidDiagram"
+      "./MarkdownCodeBlock"
     ],
     "apps/web/src/components/chat/MarkdownTable.tsx": [
       "../../markdown-clipboard"
@@ -5654,10 +5676,6 @@
     "apps/web/src/components/diffs/diffFileTree.logic.ts": [
       "~/pierre-icons"
     ],
-    "apps/web/src/components/files/AttachmentFilePreview.tsx": [
-      "./BrowserDocumentFrame",
-      "./OfficeFilePreview"
-    ],
     "apps/web/src/components/files/ChunkedMarkdown.tsx": [
       "~/markdown/wordsHast"
     ],
@@ -5667,37 +5685,8 @@
     "apps/web/src/components/files/FileMarkdownPreview.tsx": [
       "~/markdown/wordsHast"
     ],
-    "apps/web/src/components/files/FilePreviewPanel.tsx": [
-      "./BrowserDocumentFrame"
-    ],
-    "apps/web/src/components/files/FontFilePreview.tsx": [
-      "./FontViewer"
-    ],
-    "apps/web/src/components/files/MermaidViewer.tsx": [
-      "../chat/MermaidDiagram"
-    ],
     "apps/web/src/components/files/NotebookPreview.tsx": [
-      "~/markdown/wordsHast",
-      "./DocumentPages"
-    ],
-    "apps/web/src/components/files/OfficeViewer.tsx": [
-      "./EpubViewer",
-      "./DocumentPages"
-    ],
-    "apps/web/src/components/files/OpenXmlOfficeViewer.tsx": [
-      "./office/WordDocument",
-      "./office/Spreadsheet",
-      "./office/Presentation"
-    ],
-    "apps/web/src/components/files/epubPreview.ts": [
-      "./office/links"
-    ],
-    "apps/web/src/components/files/extendedDocumentPreview.ts": [
-      "./office/sheet-cells"
-    ],
-    "apps/web/src/components/files/officeArchive.ts": [
-      "./office/links",
-      "./office/sheet-sizing"
+      "~/markdown/wordsHast"
     ],
     "apps/web/src/components/issue/issuePresentation.tsx": [
       "@t3tools/client-runtime/source-control-clients"
@@ -5930,8 +5919,7 @@
       "../../lib/runtime"
     ],
     "apps/web/src/epubPreviewMain.tsx": [
-      "./i18n/runtime",
-      "./components/files/OfficeFilePreview"
+      "./i18n/runtime"
     ],
     "apps/web/src/hooks/usePullRequestLinking.ts": [
       "@t3tools/client-runtime/thread-pull-requests",
@@ -6381,9 +6369,6 @@
     "apps/web/src/components/chat/TimelineAssistantRows.tsx": [
       "./McpAppFrame"
     ],
-    "apps/web/src/components/files/BinaryFilePreview.tsx": [
-      "./BinaryViewer"
-    ],
     "apps/web/src/speech/playbackLevels.ts": [
       "@t3tools/shared/read-aloud"
     ],
@@ -6425,6 +6410,9 @@
     ],
     "apps/web/src/browserHistoryStore.ts": [
       "@t3tools/shared/hostClassification"
+    ],
+    "apps/web/src/components/chat/MermaidDiagram.tsx": [
+      "../../markdown-clipboard"
     ]
   },
   "shippingWebFiles": [

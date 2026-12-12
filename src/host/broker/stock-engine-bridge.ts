@@ -2,33 +2,53 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 import {
   sanitizeStockModelSelection, stockCommand, stockProjectProviderOverrides, stockProviderOverride,
-  stockScheduleTarget, stockScheduleWrite,
+  stockScheduleTarget, stockScheduleWrite, STOCK_SIDE_CHAT_LIMIT, STOCK_SIDE_CHAT_WRITE_TYPES,
+  type StockThreadContextAdmission,
 } from "./stock-commands.js";
 import { isRuntimeMode, minRuntimeMode } from "../engine-adapter/types.js";
+import { isBuiltinLocalProviderId, sanitizeProviderAuthUrl } from "../engine-adapter/local-provider-auth.js";
 import { detectImageMimeFromMagicBytes } from "../bridge/framing.js";
-import { connectStockEngine, requestStockEngine } from "./stock-engine-transport.js";
+import { previewRpcInput, PreviewTabs } from "./stock-preview-rpc.js";
+import { stockPreviewEngineEvent, isStockPreviewFrame } from "./stock-preview-events.js";
+import {
+  previewCommand, stockPreviewEngineStreamPath, STOCK_PREVIEW_MAX_STREAMS, STOCK_PREVIEW_REGISTRATION_QUEUE_BYTES,
+  STOCK_PREVIEW_SOCKET_MAX_PAYLOAD, STOCK_PREVIEW_STREAM_QUEUE_BYTES, type StockPreviewStreamTarget,
+} from "./stock-preview-wire.js";
+import { PreviewHandles, previewTicket, previewTransfer, STOCK_PREVIEW_ORIGIN, STOCK_PREVIEW_PREFIX } from "./stock-preview.js";
+import { connectAuthenticatedEngine, connectStockEngine, requestStockEngine } from "./stock-engine-transport.js";
 import {
   invalidateStockEngineLease, isStockEngineEnvironmentId, stockEngineLeaseSignal, type StockEngineLease,
 } from "./stock-engine-lease.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   cleanStockValue, isAdmittedHostScopedStockBinding, isHostScopedStockBinding, isLocalOwnerStockScope,
-  sameStockBinding, scopedCommandOutputFrame, scopedGitActionEvent,
-  scopedHistoryItems, scopedProjection, scopedPromptSuggestion, scopedPullRequestLinkedThreadRefreshEvent,
-  scopedPullRequestRefreshEvent, scopedPullRequestResult, scopedRpcInput, scopedShell, scopedStreamItem,
-  scopedTerminalAttachEvent, scopedTerminalMetadataEvent, scopedTerminalSnapshot,
-  scopedThreadFamily, scopedTurnItem, scopedVcsListRefs, scopedVcsStatusStreamEvent, scopedVcsStatusValue,
+  sameStockBinding, sanitizeStorageCleanupSettings, scopedCommandOutputFrame, scopedGitActionEvent,
+  scopedHistoryItems, scopedIssueResult, scopedIssueTrackerConnection, scopedLocalOwnerSettingsPatch, scopedProjection, scopedPromptSuggestion,
+  scopedPullRequestLinkedThreadRefreshEvent, scopedPullRequestRefreshEvent, scopedPullRequestResult,
+  scopedRpcInput, scopedShell, scopedSourceControlResult, scopedStreamItem, scopedTerminalAttachEvent, scopedTerminalMetadataEvent,
+  scopedTerminalSnapshot, scopedNativeChildWork, scopedThreadFamily, scopedThreadSearchResult, scopedThreadShellPage,
+  scopedTurnItem, scopedVcsListRefs, scopedWorkflowValue, scopedVcsStatusStreamEvent, scopedVcsStatusValue,
+  scopedAcpResult, scopedMcpAppResult, scopedMcpGatewayResult, scopedToolsResult, stockMcpServersSetting, stockMcpSignInProviderThread,
   scopedWorktreeSetupEvent, stockDisposition, stockHttpRequest, stockRecord, stockThreadPath, validRendererHeaders,
-  STOCK_HOST_EMPTY_SHELL, STOCK_ID, STOCK_MAX_FRAME, STOCK_RESOURCE_PREFIX, STOCK_THREAD_ID, STOCK_UPLOAD_PREFIX,
+  STOCK_HOST_EMPTY_SHELL, STOCK_ID, STOCK_MAX_FRAME, STOCK_RESOURCE_PREFIX, STOCK_SIDE_CHAT_READ_METHODS, STOCK_THREAD_ID,
+  STOCK_UPLOAD_PREFIX,
   type StockBinding, type StockRecord, type StockScopeContext,
 } from "./stock-scope.js";
+import {
+  scopedDeviceDetail, scopedDeviceServiceState, scopedDeviceSession, scopedPeerLink, scopedPeerLinkList,
+  scopedPeerLinkNames, scopedPeerLinkRemoveResult, scopedThreadHandoffOptions, scopedThreadHandoffResult,
+} from "./stock-device-peer.js";
+import {
+  STOCK_DEVICE_HUB_MAX_BODY, STOCK_DEVICE_HUB_ORIGIN, STOCK_DEVICE_HUB_PREFIX, stockDeviceHubRequest,
+  stockDeviceHubResponseHeaders,
+} from "./stock-device-hub.js";
 import {
   isStockProviderSetupStream, isStockProviderSetupWrite, sanitizeStockProviderAuthState,
   sanitizeStockProviderInstallState, sanitizeStockProviderSetup, sanitizeStockUpdateState,
   sanitizeStockVersionAdvisory, stockAllowedProviderDrivers, stockHostProviderSettingsUpdate,
-  stockManagedPolicySummary, stockProviderSetupInput,
+  stockManagedPolicySummary, stockProviderSetupInput, isStockOwnerRpcWrite, stockOwnerRpcAdmits, stockOwnerRpcBindingAdmits, stockOwnerRpcInput, stockOwnerRpcResult,
   STOCK_PROVIDERS_MANAGE_SCOPE,
-  type StockHostProviderSettingsUpdate, type StockProviderSetupInput, type StockProviderSetupStream,
+  type StockHostProviderSettingsUpdate, type StockOwnerRpcInput, type StockProviderSetupInput, type StockProviderSetupStream,
   type StockProviderSetupWrite,
 } from "./stock-provider-setup.js";
 export interface StockAccountContext {
@@ -61,6 +81,17 @@ const MAX_PROVIDER_SETUP_REQUESTS = 16;
 const PROVIDER_SETUP_DEADLINE = 30 * 60_000;
 const MAX_RESOURCES = 64;
 const MAX_SECRET_VALUES = 64;
+const MAX_PREVIEW_UPLOADS = 2;
+const MAX_MCP_SIGN_IN_PROVIDER_THREADS = 64;
+// Lease calls that act for the bound thread's own sessions: the Desktop local owner's alone.
+const OWNER_SESSION_RPC_METHODS = new Set<string>([
+  "mcpApps.callTool", "mcpApps.toolInfo", "mcpApps.readResource", "mcpApps.updateModelContext", "tools.list",
+  "server.searchAcpRegistry", "server.listAcpRegistryProviders", "server.listAcpRegistrySessions",
+]);
+const ACP_READ_METHODS = new Set<string>([
+  "server.searchAcpRegistry", "server.listAcpRegistryProviders", "server.listAcpRegistrySessions",
+]);
+const MCP_APP_DOCUMENT_PROOF = /^[A-Za-z0-9_-]{16,256}$/;
 const MAX_PR_CURSORS = 64;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const UPLOAD_TYPE = /^(?:image\/(?:png|jpeg|gif|webp)|text\/(?:plain|csv|markdown)|application\/(?:pdf|json|octet-stream|zip))$/;
@@ -69,24 +100,260 @@ const RESOURCE_TTL = 60_000;
 const CHECK_INTERVAL = 500;
 const MIN_CHECK_INTERVAL = 50;
 const MAX_CHECK_INTERVAL = 5_000;
+// An idle registration (no renderer request and no engine reply for this long) moves to the
+// caller's idle interval. Every request and every engine reply batch still re-authorizes on
+// its own, and the next one moves the monitor straight back to the active interval.
+export const STOCK_MONITOR_ACTIVE_WINDOW_MS = 15_000;
+const MAX_IDLE_CHECK_INTERVAL = 120_000;
 const SCHEDULE_READ_TTL = 2_000;
 const ATTACHMENT_ID = /^([a-z0-9_]+(?:-[a-z0-9_]+)*)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-[a-z0-9]{1,10})?$/;
 const RESOURCE_PATH = /^\/api\/assets\/[A-Za-z0-9_.-]{1,4096}\/[A-Za-z0-9_.%-]{1,768}$/;
-const INLINE_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|audio\/(?:mpeg|ogg|wav|mp4)|video\/(?:mp4|webm)|application\/pdf)$/;
+const INLINE_MEDIA =
+  /^(?:image\/(?:png|jpeg|gif|webp|avif)|audio\/(?:mpeg|ogg|wav|mp4)|video\/(?:mp4|webm)|application\/pdf)$/;
 const UPSTREAM_SETTINGS_BRAND_RE = new RegExp(["\\bin", "T3", "Code", "settings\\b"].join(" "), "g");
+const INLINE_PREVIEW_MIME =
+  /^(?:application\/epub\+zip|font\/(?:otf|ttf|woff|woff2)|application\/(?:font-woff|font-woff2|vnd\.ms-fontobject|x-font-ttf|x-font-opentype|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)|rtf|x-sqlite3|vnd\.sqlite3|zip|gzip|x-tar|x-gzip|x-ipynb\+json))$/;
+const SANDBOXED_HTML_RENDER = /^text\/html$/;
+const DEFAULT_RESOURCE_CSP = "default-src 'none'; frame-ancestors 'none'; sandbox";
+const INLINE_PREVIEW_CSP = "default-src 'none'; frame-ancestors 'self'; sandbox";
+const SANDBOXED_HTML_RENDER_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts";
+const SCOPED_RESOURCE_QUERY =
+  /^(?:t3-fullscreen=|workspace-revision=[A-Za-z0-9._:%-]{1,256})(?:&(?:t3-fullscreen=|workspace-revision=[A-Za-z0-9._:%-]{1,256}))*$/;
+const HTML_RENDER_TOOL_RE = new RegExp(
+  ["^(?:html_render|(?:mcp[-_]{1,2})?", "t3", "[-_ ]?", "code", "(?:__|[-_.:/ ]|-[A-Za-z0-9_-]+_)html_render)$"].join(""),
+  "i",
+);
+const HTML_RENDER_MAX_PARSED_BYTES = 16_384;
+const HTML_RENDER_MAX_ENVELOPE_DEPTH = 4;
+const HTML_RENDER_MAX_ENVELOPE_NODES = 128;
+const HTML_RENDER_MAX_CONTENT_BLOCKS = 32;
+const HTML_RENDER_TERMINAL_MARKER = "\nCommand output:\n";
+
+function isOwnedAttachmentId(id: unknown, threadSegment: string): id is string {
+  return (
+    typeof id === "string" &&
+    id.length > 0 &&
+    id.length <= 128 &&
+    (ATTACHMENT_ID.exec(id)?.[1] === threadSegment || (STOCK_ID.test(id) && id.startsWith("upload-")))
+  );
+}
+
+function readHtmlRenderToolEnvelope(
+  value: unknown,
+  budget: { remainingBytes: number; remainingNodes: number; exceeded: boolean },
+  depth = 0,
+): { readonly data?: StockRecord; readonly failed: boolean } {
+  if (depth > HTML_RENDER_MAX_ENVELOPE_DEPTH || budget.remainingNodes-- <= 0) {
+    budget.exceeded = true;
+    return { failed: false };
+  }
+  if (typeof value === "string") {
+    if (value.length > budget.remainingBytes) {
+      budget.exceeded = true;
+      return { failed: false };
+    }
+    const bytes = Buffer.byteLength(value, "utf8");
+    if (bytes > budget.remainingBytes) {
+      budget.exceeded = true;
+      return { failed: false };
+    }
+    budget.remainingBytes -= bytes;
+    try {
+      return readHtmlRenderToolEnvelope(JSON.parse(value), budget, depth + 1);
+    } catch {
+      return { failed: false };
+    }
+  }
+  if (Array.isArray(value)) {
+    if (value.length > HTML_RENDER_MAX_CONTENT_BLOCKS) {
+      budget.exceeded = true;
+      return { failed: false };
+    }
+    let data: StockRecord | undefined;
+    let failed = false;
+    for (const block of value) {
+      const rec = stockRecord(block);
+      const text = rec?.text;
+      const nestedText = stockRecord(text);
+      const res = readHtmlRenderToolEnvelope(nestedText ? (nestedText.text ?? text) : text, budget, depth + 1);
+      data ??= res.data;
+      failed ||= res.failed;
+      if (budget.exceeded) break;
+    }
+    return { ...(data ? { data } : {}), failed };
+  }
+  const obj = stockRecord(value);
+  if (!obj) return { failed: false };
+  const failed =
+    obj.isError === true ||
+    obj.is_error === true ||
+    obj._tag === "OrchestratorMcpFailure" ||
+    obj.error != null;
+  const terminal = typeof obj.output === "string" ? obj.output : "";
+  const marker = terminal.indexOf(HTML_RENDER_TERMINAL_MARKER);
+  const content =
+    obj.structuredContent ??
+    obj.content ??
+    (marker === -1 ? undefined : terminal.slice(marker + HTML_RENDER_TERMINAL_MARKER.length));
+  if (content !== undefined) {
+    const nested = readHtmlRenderToolEnvelope(content, budget, depth + 1);
+    return { ...nested, failed: failed || nested.failed };
+  }
+  return { data: obj, failed };
+}
+
+function extractHtmlRenderAttachmentId(item: StockRecord, threadSegment: string): string | null {
+  if (
+    item.type !== "dynamic_tool" ||
+    item.status !== "completed" ||
+    typeof item.toolName !== "string" ||
+    !HTML_RENDER_TOOL_RE.test(item.toolName.trim())
+  ) {
+    return null;
+  }
+  const budget = {
+    remainingBytes: HTML_RENDER_MAX_PARSED_BYTES,
+    remainingNodes: HTML_RENDER_MAX_ENVELOPE_NODES,
+    exceeded: false,
+  };
+  const envelope = readHtmlRenderToolEnvelope(item.output, budget);
+  if (envelope.failed || budget.exceeded || !envelope.data) return null;
+  const htmlRender = stockRecord(envelope.data.htmlRender);
+  if (
+    !htmlRender ||
+    typeof htmlRender.title !== "string" ||
+    typeof htmlRender.height !== "number" ||
+    !Number.isFinite(htmlRender.height) ||
+    !isOwnedAttachmentId(htmlRender.attachmentId, threadSegment)
+  ) {
+    return null;
+  }
+  return htmlRender.attachmentId;
+}
+/**
+ * The attachment of an MCP App a completed MCP tool call on the bound thread produced. The engine
+ * records an app call as `output = { t3McpApp, result }`; any other tool's output is the
+ * provider's own result, so the reference is read only from that top-level engine position and
+ * never from `result`, `structuredContent`, content blocks or text. The reference must name the
+ * tool that produced it (`server.tool`, or the `mcp__server__tool` form) and a `ui://` resource,
+ * and the attachment must belong to the thread.
+ */
+function extractMcpAppAttachmentId(item: StockRecord, threadSegment: string): string | null {
+  if (item.type !== "dynamic_tool" || item.status !== "completed" || typeof item.toolName !== "string") return null;
+  const toolName = item.toolName.trim();
+  if (!toolName.includes(".") && !toolName.startsWith("mcp__")) return null;
+  const output = stockRecord(item.output);
+  if (!output || Object.getPrototypeOf(output) !== Object.prototype) return null;
+  const keys = Object.keys(output);
+  if (keys.length !== 2 || !keys.includes("t3McpApp") || !keys.includes("result")) return null;
+  if (stockRecord(output.result)?.isError === true) return null;
+  const app = stockRecord(output.t3McpApp);
+  if (!app || typeof app.server !== "string" || typeof app.tool !== "string" ||
+      typeof app.resourceUri !== "string" || !app.resourceUri.startsWith("ui://") || app.resourceUri.length > 2_048 ||
+      !isOwnedAttachmentId(app.attachmentId, threadSegment)) return null;
+  const claudeName = (part: string) => part.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const serverPart = app.server.startsWith("claude.ai ")
+    ? claudeName(app.server).replace(/_+/g, "_").replace(/^_|_$/g, "") : claudeName(app.server);
+  if (toolName !== `${app.server}.${app.tool}` && toolName !== `mcp__${serverPart}__${claudeName(app.tool)}`) return null;
+  return app.attachmentId;
+}
+
 const HOST_SCOPED_ENGINE_RPC_METHODS = new Set<string>([
   "subscribeServerConfig",
   "server.probe",
   "server.getConfig",
   "server.getSettings",
+  "server.updateSettings",
   "server.refreshProviders",
+  "workflows.subscribe",
+  "workflows.counts",
+  "workflows.get",
+  "workflows.about",
+  "workflows.getDefinition",
+  "workflows.answer",
+  "workflows.resume",
+  "workflows.cancel",
+  "server.getUsageSummary",
+  "server.refreshUsageRates",
+  "server.getHostResources",
+  "server.getProcessDiagnostics",
+  "server.getProcessResourceHistory",
+  "server.getResourceTelemetryHistory",
+  "subscribeResourceTelemetry",
+  "server.retryResourceTelemetry",
+  "server.signalProcess",
+  "server.getTraceDiagnostics",
+  "server.getDatabaseStorage",
+  "server.getStorageCleanupReport",
+  "server.runStorageCleanup",
+  "server.reclaimDatabaseSpace",
+  "mcpGateway.servers",
+  "mcpGateway.serverIcons",
+  "device.list",
+  "device.detail",
+  "device.configure",
+  "device.shutdown",
+  "subscribeDeviceState",
+  "peerLinks.list",
+  "peerLinks.names",
+  "peerLinks.link",
+  "peerLinks.unlink",
 ]);
+/**
+ * Owner-only reads of devices, link names and move targets. They ride the lease socket, but only
+ * after the provider setup admission and a live settings authorization, like the owner writes.
+ */
+const LOCAL_OWNER_SCOPED_READS = new Set<string>([
+  "device.list", "device.detail", "peerLinks.names", "threadHandoff.options",
+]);
+/**
+ * Link management needs the engine's access scopes, which the lease never holds, so these run on
+ * the owner's own engine session through the peer link port.
+ */
+export const STOCK_PEER_LINK_PORT_METHODS = [
+  "peerLinks.list", "peerLinks.link", "peerLinks.unlink", "peerLinks.answerRequest",
+] as const;
+export type StockPeerLinkPortMethod = (typeof STOCK_PEER_LINK_PORT_METHODS)[number];
+const PEER_LINK_PORT_METHODS = new Set<string>(STOCK_PEER_LINK_PORT_METHODS);
+const MAX_OBSERVED_PEER_ENVIRONMENTS = 128;
+const MAX_OBSERVED_DEVICES = 512;
+/** How often a flowing device hub stream re-reads live settings authority. */
+export const DEVICE_HUB_SETTINGS_RECHECK_MS = 5_000;
+const WORKFLOW_STREAM_METHODS = new Set<string>(["workflows.subscribe", "workflows.counts"]);
+const CHILD_FAMILY_REQUEST_METHODS = new Set<string>([
+  "orchestration.stopWorkflow",
+  "orchestration.getNativeChildWork",
+  "orchestration.getWorkflowScript",
+]);
+const LOCAL_OWNER_DIAGNOSTICS_CAPABILITIES = [
+  "usageLimitSources",
+  "usagePriceOverrides",
+  "usageModelAliases",
+  "hostPressure",
+  "storageCleanup",
+  "storageCleanupRun",
+  "databaseStorage",
+  "projectWorktreeCleanup",
+  "settledWorktreeCleanup",
+  "worktreesDirectory",
+] as const;
+const SIGNALABLE_TELEMETRY_CATEGORIES = new Set(["server-child", "provider-root", "terminal-root"]);
+const HOST_PRESSURE_LEVELS = new Set(["none", "elevated", "severe"]);
+const USAGE_WINDOW_KINDS = new Set(["session", "weekly", "monthly", "other"]);
+const MAX_OBSERVED_DESCENDANTS = 2048;
 const FAMILY_ORDERED_RECEIVE_METHODS = new Set<string>([
   "orchestration.subscribeShell",
   "orchestration.getThreadFamily",
   "orchestration.getThreadProjection",
   "orchestration.getTurnItem",
   "orchestration.subscribeThread",
+  "orchestration.searchThreads",
+  "orchestration.getOlderSettledThreads",
+  "orchestration.getArchivedShellSnapshot",
+  "orchestration.getNativeChildWork",
+  "orchestration.getWorkflowScript",
+  "orchestration.stopWorkflow",
 ]);
 
 export type { StockEngineLease } from "./stock-engine-lease.js";
@@ -101,7 +368,18 @@ export interface StockSocket {
   send(frame: string): void;
   close(): void;
 }
-export type StockSocketEvent = { id: string; kind: "open" | "close" | "message" | "reset"; frame?: string; reconnect?: boolean };
+interface PreviewStream extends StockPreviewStreamTarget {
+  readonly stop: AbortController;
+  readonly pending: Map<string, number>;
+  queued: number;
+  socket?: Awaited<ReturnType<typeof connectAuthenticatedEngine>>;
+  timer?: ReturnType<typeof setInterval>;
+}
+
+export type StockSocketEvent = {
+  id: string; kind: "stream"; stream: string; type: "open" | "message" | "close"; reconnect?: undefined;
+  frame?: string; binary?: Uint8Array; receipt?: string; code?: number;
+} | { id: string; kind: "open" | "close" | "message" | "reset"; frame?: string; reconnect?: boolean };
 /** Closed set of reasons reported to `onDenied`. Each is written at the refusal site, never read from an error. */
 export const STOCK_DENIAL_REASONS = [
   "unauthorized", "unavailable", "invalid_input", "write_failed", "engine_error", "filtered_output",
@@ -139,12 +417,24 @@ export interface StockBridgeOptions {
     signal: AbortSignal,
     options?: { readonly bypassCache?: boolean },
   ) => Promise<StockBinding | null>;
+  readonly previewDynamicFloor?: () => number | null;
+  readonly openPreviewExternal?: (url: string) => Promise<void>;
+  readonly previewFence?: (context: StockAccountContext, scope: StockBinding, signal: AbortSignal) => Promise<() => void>;
   readonly getLease: () => StockEngineLease | null;
   readonly send: (target: StockWindow, event: StockSocketEvent) => void;
   readonly dispatchCommand?: (scope: StockBinding, command: StockRecord, signal: AbortSignal) => Promise<{ sequence: number }>;
+  /**
+   * The side chats the broker recorded for this seat binding. Only the Desktop local owner has it;
+   * without it no side chat is admitted.
+   */
+  readonly listSideChats?: (scope: StockBinding, signal: AbortSignal) => Promise<readonly string[]>;
   readonly authorizeSettings?: (
     context: StockAccountContext, scope: StockBinding, write: boolean, signal: AbortSignal,
-  ) => Promise<{ workspaceRoot?: string; allowedProviders: readonly string[]; projectSettingsAllowed?: boolean }>;
+  ) => Promise<{
+    workspaceRoot?: string; allowedProviders: readonly string[]; projectSettingsAllowed?: boolean;
+    /** The host policy's ACP registry agents; absent or empty refuses every ACP install and write. */
+    allowedAcpAgents?: readonly string[];
+  }>;
   /**
    * Read-only authority for `scheduledTasks.subscribe` on a session that has no `authorizeSettings`.
    * It admits no settings, config or provider read and no schedule write.
@@ -182,12 +472,38 @@ export interface StockBridgeOptions {
    * session. Never set for a relayed session: its absence alone refuses every one of these calls.
    */
   readonly providerSetup?: StockProviderSetupPort;
+  /**
+   * Local-owner issue tracker connections, source control sign-in, MCP sign-in, agent MCP configs
+   * and ACP registry writes, run by Desktop main on the
+   * owner's own engine session. Never set for a relayed session: its absence refuses every call.
+   */
+  readonly ownerRpc?: StockOwnerRpcPort;
+  /**
+   * Local-owner peer link listing, linking, unlinking and link request answers, run by Desktop main
+   * on the owner's own engine session with the access scopes. Never set for a relayed session.
+   */
+  readonly peerLinks?: StockPeerLinkPort;
   readonly acquireLease?: () => Promise<StockEngineLease | null>;
   readonly watchBinding?: (scope: StockBinding, signal: AbortSignal, revoked: () => void) => Promise<void>;
   /** Host-side diagnostics for a refused RPC: an inventoried method name and a closed reason code, never a payload. */
   readonly onDenied?: (method: string, reasonCode: StockDenialReason) => void;
   readonly monitorIntervalMs?: number | (() => number);
+  /** Monitor interval once the registration has been idle for `activeWindowMs`. Unset keeps the active interval. */
+  readonly idleMonitorIntervalMs?: number | (() => number);
+  readonly activeWindowMs?: number;
   readonly now?: () => number;
+}
+
+export interface StockOwnerRpcPort {
+  /**
+   * `isLive` reports whether the bridge registration, socket and owner admission still hold. The
+   * port checks it synchronously at the moment of send, so a downgrade while the session opens
+   * reaches no engine call.
+   */
+  call(
+    context: StockAccountContext, scope: StockBinding, input: StockOwnerRpcInput, signal: AbortSignal,
+    isLive?: () => boolean,
+  ): Promise<unknown>;
 }
 
 export interface StockProviderSetupPort {
@@ -205,8 +521,37 @@ export interface StockProviderSetupPort {
   ): Promise<void>;
 }
 
+export interface StockPeerLinkInput {
+  readonly method: StockPeerLinkPortMethod;
+  readonly payload: StockRecord;
+}
+
+export interface StockPeerLinkPort {
+  /**
+   * Same contract as the owner settings port: `isLive` is checked synchronously at the moment of
+   * send, and the port re-authorizes after its session opens and after the call.
+   */
+  call(
+    context: StockAccountContext, scope: StockBinding, input: StockPeerLinkInput, signal: AbortSignal,
+    isLive?: () => boolean,
+  ): Promise<unknown>;
+}
+
+export interface StockOwnerRpcPort {
+  /**
+   * `isLive` reports whether the bridge registration, socket and owner admission still hold. The
+   * port checks it synchronously at the moment of send, so a downgrade while the session opens
+   * reaches no engine call.
+   */
+  call(
+    context: StockAccountContext, scope: StockBinding, input: StockOwnerRpcInput, signal: AbortSignal,
+    isLive?: () => boolean,
+  ): Promise<unknown>;
+}
+
 interface Registration {
   readonly id: string;
+  lastActivityAt: number;
   readonly window: StockWindow;
   readonly frame: StockFrame;
   readonly origin: string;
@@ -217,17 +562,57 @@ interface Registration {
   readonly generation: number;
   readonly stop: AbortController;
   readonly attachments: Set<string>;
+  readonly htmlRenderAttachments: Set<string>;
+  /** MCP App documents the bound thread's own tool calls produced; only these may be minted. */
+  readonly mcpAppAttachments: Set<string>;
+  /** Provider sessions of the bound thread whose connector asked the local owner to sign in. */
+  readonly mcpSignInProviderThreads: Set<string>;
   readonly familyThreadIds: Set<string>;
+  /** Side chats of this seat binding as the broker last listed them; never added to here. */
+  readonly sideChatIds: Set<string>;
+  /** The side chat a fork in flight names, admitted only until the broker's list is read again. */
+  pendingSideChat: string | null;
   familyRevision: number;
   familyTail: Promise<void>;
-  readonly cursors: Map<string, string>;
+  /** History cursors, each bound to the thread whose read issued it. */
+  readonly cursors: Map<string, { readonly raw: string; readonly threadId: string }>;
   readonly prCursors: Map<string, { readonly rawKey: string; readonly rawValue: string }>;
   readonly secretValues: Set<string>;
+  observedServerPid: number | null;
+  readonly observedDescendantProcesses: Map<number, number>;
   admitted: boolean;
   providerOverrides?: Record<string, { enabled: boolean }> | undefined;
+  storageCleanup?: StockRecord | undefined;
+  usageLimitSources?: Record<string, StockRecord> | undefined;
+  providerUsageAccess?: Record<string, "allowed" | "denied"> | undefined;
   settingsFingerprint?: string;
   scheduleRead?: { readonly at: number; readonly allowedProviders: readonly string[] } | undefined;
   providerUpdateChecks: boolean;
+  threadGroupsEnabled: boolean;
+  workflowsEnabled: boolean;
+  /** The engine's Labs MCP gateway switch and its servers, recorded for the admitted host binding only. */
+  mcpGatewayEnabled: boolean;
+  mcpServers: StockRecord | null;
+  /** Device and linked environment switches, as the engine last reported them. */
+  deviceSupportEnabled: boolean;
+  agentDeviceAccessEnabled: boolean;
+  deviceOnboardingCompleted: boolean;
+  linkedEnvironmentsEnabled: boolean;
+  /** Local device ids and the bound thread's open device ids the engine last listed. */
+  observedDevices: Set<string>;
+  observedDeviceSessions: Set<string>;
+  /** Peer environments the owner's links, names or move options last listed. */
+  readonly observedPeerEnvironments: Set<string>;
+  /** The random key in this registration's device hub proxy URLs. */
+  readonly deviceHubKey: string;
+  readonly previewHandles: PreviewHandles;
+  readonly previewTickets: Map<string, { uses: number; permanent: boolean }>;
+  previewUploads: number;
+  sideChatTimer?: ReturnType<typeof setTimeout> | undefined;
+  readonly previewTabs: PreviewTabs;
+  agentBrowserAccessEnabled: boolean;
+  readonly previewStreams: Map<string, PreviewStream>;
+  sideChatReads: number;
   keybindings: readonly StockKeybinding[];
   readonly pending: Map<string, AbortController>;
   readonly sockets: Map<string, ActiveSocket>;
@@ -266,6 +651,8 @@ interface RpcRequest {
   readonly method: string;
   readonly payload?: StockRecord;
   readonly familyRevision: number;
+  /** The admitted side chat this read names; absent, the read is the bound thread's. */
+  readonly viewThreadId?: string;
   pendingAcks: number;
   sequence: number;
 }
@@ -308,6 +695,8 @@ interface Resource {
   readonly registration: Registration;
   readonly path: string;
   readonly expiresAt: number;
+  readonly disposition?: "inline" | "attachment";
+  readonly allowHtmlRender: boolean;
 }
 
 function reject(): never {
@@ -352,6 +741,8 @@ export class StockEngineBridge {
   private registration: Registration | null = null;
   private readonly resources = new Map<string, Resource>();
   private readonly uploads = new Map<string, Upload>();
+  // Renderer request ids are nonnegative. Engine-only close replies cannot match one.
+  private previewCloseId = 0n;
   private admission = 0;
   private generation = 0;
   private admitting: { readonly stop: AbortController; readonly context: StockAccountContext } | undefined;
@@ -363,7 +754,7 @@ export class StockEngineBridge {
     this.now = options.now ?? Date.now;
   }
 
-  async invoke(method: "register" | "release" | "http" | "cancel" | "open" | "send" | "closeFromRenderer",
+  async invoke(method: "register" | "release" | "http" | "cancel" | "open" | "send" | "closeFromRenderer" | "stockStream",
     event: StockCaller, payload: unknown) {
     try {
       return { ok: true as const, data: await this[method](event, payload) };
@@ -436,7 +827,8 @@ export class StockEngineBridge {
       }
       if (previous?.admitted && this.current(previous) && previous.frame === frame &&
           sameStockBinding(previous.scope, scope)) {
-        if (this.resolveMonitorIntervalMs() < this.scheduledMonitorMs) {
+        this.markActive(previous);
+        if (this.resolveMonitorIntervalMs(previous) < this.scheduledMonitorMs) {
           this.monitor(previous);
         }
         return this.publicRegistration(previous);
@@ -447,6 +839,7 @@ export class StockEngineBridge {
       const hostScoped = isHostScopedStockBinding(scope);
       const registration: Registration = {
         id: randomUUID(), window, frame, origin: frameOrigin, context, lease, scope, generation,
+        lastActivityAt: this.now(),
         environmentId: this.options.environmentId?.(scope) ?? "scoped-" + createHash("sha256").update(JSON.stringify(
           hostScoped
             ? [
@@ -459,11 +852,23 @@ export class StockEngineBridge {
                 Boolean(scope.localOwner),
               ],
         )).digest("hex").slice(0, 36),
-        stop: new AbortController(), attachments: new Set(),
+        stop: new AbortController(), attachments: new Set(), htmlRenderAttachments: new Set(), mcpAppAttachments: new Set(),
+        mcpSignInProviderThreads: new Set(),
         familyThreadIds: hostScoped ? new Set() : new Set([scope.threadId]),
+        sideChatIds: new Set(), pendingSideChat: null,
         familyRevision: 0, familyTail: Promise.resolve(), cursors: new Map(),
         prCursors: new Map(),
-        secretValues: new Set([lease.token, lease.readinessSecret]), admitted: false, providerUpdateChecks: false,
+        secretValues: new Set([lease.token, lease.readinessSecret]),
+        observedServerPid: null,
+        observedDescendantProcesses: new Map(),
+        admitted: false, providerUpdateChecks: false,
+        threadGroupsEnabled: false, workflowsEnabled: false, mcpGatewayEnabled: false, mcpServers: null,
+        deviceSupportEnabled: false, agentDeviceAccessEnabled: false, deviceOnboardingCompleted: false,
+        linkedEnvironmentsEnabled: false,
+        observedDevices: new Set(), observedDeviceSessions: new Set(), observedPeerEnvironments: new Set(),
+        previewTabs: new PreviewTabs(lease.port, this.options.previewDynamicFloor), agentBrowserAccessEnabled: false,
+        previewTickets: new Map(), previewUploads: 0,
+        deviceHubKey: randomUUID(), previewHandles: new PreviewHandles(), previewStreams: new Map(), sideChatReads: 0,
         keybindings: [], pending: new Map(), sockets: new Map(),
       };
       this.registration = registration;
@@ -485,6 +890,10 @@ export class StockEngineBridge {
           return reject();
         }
       }
+      if (!hostScoped) {
+        await this.refreshSideChats(registration, AbortSignal.any([signal, registration.stop.signal]));
+        if (this.registration !== registration) return reject();
+      }
       registration.admitted = true;
       this.monitor(registration);
       return this.publicRegistration(registration);
@@ -499,7 +908,8 @@ export class StockEngineBridge {
   }
 
   private publicRegistration(r: Registration) {
-    return { reference: r.id, environmentId: r.environmentId };
+    return { reference: r.id, environmentId: r.environmentId,
+      ...(this.previewAdmitted(r) ? { previewKey: r.deviceHubKey } : {}) };
   }
 
   private current(r: Registration): boolean {
@@ -613,14 +1023,29 @@ export class StockEngineBridge {
     };
   }
 
-  private resolveMonitorIntervalMs(): number {
+  private resolveMonitorIntervalMs(r?: Registration): number {
     const raw = typeof this.options.monitorIntervalMs === "function"
       ? this.options.monitorIntervalMs()
       : this.options.monitorIntervalMs;
-    if (typeof raw === "number" && Number.isFinite(raw)) {
-      return Math.min(MAX_CHECK_INTERVAL, Math.max(MIN_CHECK_INTERVAL, Math.floor(raw)));
-    }
-    return CHECK_INTERVAL;
+    const active = typeof raw === "number" && Number.isFinite(raw)
+      ? Math.min(MAX_CHECK_INTERVAL, Math.max(MIN_CHECK_INTERVAL, Math.floor(raw)))
+      : CHECK_INTERVAL;
+    const idleRaw = typeof this.options.idleMonitorIntervalMs === "function"
+      ? this.options.idleMonitorIntervalMs()
+      : this.options.idleMonitorIntervalMs;
+    if (!r || typeof idleRaw !== "number" || !Number.isFinite(idleRaw)) return active;
+    const window = this.options.activeWindowMs ?? STOCK_MONITOR_ACTIVE_WINDOW_MS;
+    const idleFor = this.now() - r.lastActivityAt;
+    // A clock that stepped back reads as active, never idle.
+    if (idleFor < window) return active;
+    return Math.max(active, Math.min(MAX_IDLE_CHECK_INTERVAL, Math.floor(idleRaw)));
+  }
+
+  // A renderer request or an engine reply. Pings and pongs are not activity.
+  private markActive(r: Registration) {
+    if (this.registration !== r) return;
+    r.lastActivityAt = this.now();
+    if (r.admitted && this.scheduledMonitorMs > this.resolveMonitorIntervalMs(r)) this.monitor(r);
   }
 
   private monitor(r: Registration) {
@@ -636,7 +1061,7 @@ export class StockEngineBridge {
         if (this.registration === r) this.clear();
       }
     };
-    const interval = this.resolveMonitorIntervalMs();
+    const interval = this.resolveMonitorIntervalMs(r);
     this.scheduledMonitorMs = interval;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void tick(), interval);
@@ -655,15 +1080,27 @@ export class StockEngineBridge {
     this.uploads.clear();
     if (!r) return;
     r.stop.abort();
+    clearTimeout(r.sideChatTimer);
+    for (const stream of r.previewStreams.keys()) this.closePreview(r, stream, 4404);
     r.attachments.clear();
+    r.htmlRenderAttachments.clear();
+    r.mcpAppAttachments.clear();
+    r.mcpSignInProviderThreads.clear();
+    r.mcpServers = null;
     r.familyRevision++;
     r.familyThreadIds.clear();
     r.cursors.clear();
     r.prCursors.clear();
     r.keybindings = [];
     r.providerOverrides = undefined;
+    r.storageCleanup = undefined;
+    r.usageLimitSources = undefined;
+    r.providerUsageAccess = undefined;
+    r.observedServerPid = null;
+    r.observedDescendantProcesses.clear();
     r.scheduleRead = undefined;
     for (const id of r.sockets.keys()) this.close(r, id);
+    r.previewTickets.clear();
     r.secretValues.clear();
     this.emit(r, { id: r.id, kind: "reset", reconnect });
   }
@@ -695,11 +1132,19 @@ export class StockEngineBridge {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, r.stop.signal, external ?? AbortSignal.timeout(DEADLINE)]);
     r.pending.set(id, controller);
-    return { signal, end: () => r.pending.delete(id) };
+    return { signal, end: () => { r.pending.delete(id); } };
   }
 
-  private clean(r: Registration, value: unknown): unknown {
-    return cleanStockValue(value, r.scope, (text) => [...r.secretValues].some((secret) => text.includes(secret)));
+  /** Thread references must name the read's own thread: an admitted side chat's read names the side chat. */
+  private clean(r: Registration, value: unknown, viewThreadId?: string): unknown {
+    return cleanStockValue(value, viewThreadId ? { ...r.scope, threadId: viewThreadId } : r.scope,
+      (text) => [...r.secretValues].some((secret) => text.includes(secret)));
+  }
+
+  /** The scope context of one read: a side chat read keys its items on the side chat. */
+  private viewContext(r: Registration, request: RpcRequest): StockScopeContext {
+    const ctx = this.scopeContext(r);
+    return request.viewThreadId ? { ...ctx, viewThreadId: request.viewThreadId } : ctx;
   }
 
   private scopeContext(r: Registration): StockScopeContext {
@@ -708,7 +1153,12 @@ export class StockEngineBridge {
       environmentId: r.environmentId,
       ...(typeof engineEnvironmentId === "string" && engineEnvironmentId ? { engineEnvironmentId } : {}),
       admittedFamilyIds: r.familyThreadIds,
-      ...(this.providerSetupAdmitted(r) ? { withholdConnectorSignIn: true } : {}),
+      sideChatIds: this.sideChatSet(r),
+      // The local owner signs a connector in on the provider session that asked; a provider
+      // setup holder without the owner port is never offered the card.
+      ...(this.ownerConnectorSignIn(r)
+        ? { ownerConnectorSignIn: true }
+        : this.providerSetupAdmitted(r) ? { withholdConnectorSignIn: true } : {}),
       canonicalizePath: (path) => {
         try {
           return realpathSync(path);
@@ -748,11 +1198,74 @@ export class StockEngineBridge {
     return { key: entry.rawKey, value: entry.rawValue };
   }
 
+  private hasPendingFamilyInvalidation(r: Registration): boolean {
+    for (const active of r.sockets.values()) {
+      if (active.pendingFamilyInvalidations > 0) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Reads this seat binding's side chats from the broker. Any failure leaves none, and a side chat
+   * the family held that the broker no longer lists drops the family to its root.
+   */
+  private async refreshSideChats(r: Registration, signal: AbortSignal): Promise<void> {
+    const list = this.options.listSideChats;
+    const read = ++r.sideChatReads;
+    const atStart = new Set(r.sideChatIds);
+    let ids: string[] = [];
+    if (list && isLocalOwnerStockScope(r.scope) && !isHostScopedStockBinding(r.scope)) {
+      const raw = await list(r.scope, signal).catch(() => null);
+      if (Array.isArray(raw)) {
+        ids = raw.filter((value): value is string =>
+          typeof value === "string" && STOCK_THREAD_ID.test(value) && value !== r.scope.threadId)
+          .slice(0, STOCK_SIDE_CHAT_LIMIT);
+      }
+    }
+    if (this.registration !== r) return;
+    // An older read cannot restore an admission lost to a newer read. A concurrent
+    // refresh must still notice a deletion before its caller returns.
+    if (read !== r.sideChatReads) {
+      ids = [...r.sideChatIds].filter((id) => !atStart.has(id) || ids.includes(id));
+    }
+    const lost = [...r.sideChatIds].some((value) => !ids.includes(value) && r.familyThreadIds.has(value));
+    r.sideChatIds.clear();
+    for (const value of ids) r.sideChatIds.add(value);
+    // Only a listed family member could have open side streams. Invalidation sweeps them.
+    if (lost) this.invalidateFamilyToRoot(r);
+  }
+
+  private sideChatSet(r: Registration): ReadonlySet<string> {
+    return r.pendingSideChat && !r.sideChatIds.has(r.pendingSideChat)
+      ? new Set([...r.sideChatIds, r.pendingSideChat])
+      : r.sideChatIds;
+  }
+
+  /**
+   * A composer `thread` chip may name an admitted side chat of this seat, stamped with the engine's
+   * own environment id in place of the renderer's.
+   */
+  private threadContextAdmission(r: Registration): StockThreadContextAdmission {
+    const engineEnvironmentId = r.scope.engineId === "local" ? r.lease.engineEnvironmentId : r.scope.engineId;
+    return {
+      admitted: (threadId) => this.sideChatTarget(r, threadId) === threadId,
+      // An unknown engine id stamps an id no thread record can carry, so the record is refused.
+      environmentId: typeof engineEnvironmentId === "string" && engineEnvironmentId ? engineEnvironmentId : "",
+    };
+  }
+
+  /** An admitted side chat of this seat named by a write, or null. */
+  private sideChatTarget(r: Registration, raw: unknown): string | null {
+    return typeof raw === "string" && raw !== r.scope.threadId && isLocalOwnerStockScope(r.scope) &&
+      !isHostScopedStockBinding(r.scope) && r.sideChatIds.has(raw) && r.familyThreadIds.has(raw) ? raw : null;
+  }
+
   private invalidateFamilyToRoot(r: Registration): void {
     if (isHostScopedStockBinding(r.scope)) return;
     r.familyRevision++;
     r.familyThreadIds.clear();
     r.familyThreadIds.add(r.scope.threadId);
+    this.sweepPreviews(r);
   }
 
   private syncFamilyThreadIds(r: Registration, ids: Iterable<string>, replace = false): void {
@@ -768,6 +1281,7 @@ export class StockEngineBridge {
         r.familyThreadIds.add(id);
       }
     }
+    if (replace) this.sweepPreviews(r);
   }
 
   private syncFamilyFromShell(r: Registration, shell: StockRecord | null, replace = false): void {
@@ -813,10 +1327,38 @@ export class StockEngineBridge {
     if (r.secretValues.size + toAdd.length > MAX_SECRET_VALUES) {
       return false;
     }
+    // A value also submitted as a permanent secret outlives any temporary ticket.
+    for (const value of candidates) {
+      const ticket = r.previewTickets.get(value);
+      if (ticket) ticket.permanent = true;
+    }
     for (const value of toAdd) {
       r.secretValues.add(value);
     }
     return true;
+  }
+
+  private registerPreviewTicket(r: Registration, ticket: string): () => void {
+    let entry = r.previewTickets.get(ticket);
+    if (!entry) {
+      const permanent = r.secretValues.has(ticket);
+      if (!this.rememberSecretValues(r, [ticket])) return reject();
+      entry = { uses: 0, permanent };
+      r.previewTickets.set(ticket, entry);
+    }
+    entry.uses++;
+    return () => {
+      if (--entry.uses === 0) {
+        r.previewTickets.delete(ticket);
+        if (!entry.permanent) r.secretValues.delete(ticket);
+      }
+    };
+  }
+
+  // Check the final serialized reply too, including fields assembled after projection.
+  private containsPreviewTicket(r: Registration, text: string): boolean {
+    for (const ticket of r.previewTickets.keys()) if (text.includes(ticket)) return true;
+    return false;
   }
 
   private rememberSubmittedSecrets(r: Registration, payload: StockRecord): boolean {
@@ -854,7 +1396,7 @@ export class StockEngineBridge {
   private rememberCookies(r: Registration, headers: Headers) {
     for (const cookie of headers.getSetCookie()) {
       const value = cookie.split(";", 1)[0]?.split("=").slice(1).join("=");
-      if (value && value.length >= 8 && r.secretValues.size < 32) r.secretValues.add(value);
+      if (value && value.length >= 8 && r.secretValues.size < 32) this.rememberSecretValues(r, [value]);
     }
   }
 
@@ -867,8 +1409,10 @@ export class StockEngineBridge {
 
   async http(event: StockCaller, raw: unknown) {
     const { r, input } = this.ref(event, raw);
-    const request = stockHttpRequest(input, r.scope);
+    this.markActive(r);
+    const request = stockHttpRequest(input, r.scope, (threadId) => this.sideChatTarget(r, threadId) === threadId);
     if (!request) return reject();
+    const viewThreadId = request.threadId !== r.scope.threadId ? request.threadId : undefined;
     const capturedFamilyRevision = r.familyRevision;
     const task = this.begin(r, safeId(input.id));
     try {
@@ -882,16 +1426,17 @@ export class StockEngineBridge {
       if (request.route.endsWith("/history")) {
         if (hostScoped) return reject();
         const cursor = r.cursors.get(request.query.get("cursor") ?? "");
-        if (!cursor) return reject();
-        query.set("cursor", cursor);
+        if (!cursor || cursor.threadId !== request.threadId) return reject();
+        query.set("cursor", cursor.raw);
       }
+      // The source control and issues settings page needs `settings:write` for its owner calls.
       const sessionWantsSettingsWrite =
         !hostScoped &&
         r.scope.canWrite &&
         r.scope.role !== "viewer" &&
         Boolean(r.scope.keyId) &&
         Boolean(this.options.authorizeSettings) &&
-        Boolean(this.options.writeProviderOverride);
+        (Boolean(this.options.writeProviderOverride) || this.ownerRpcAdmitted(r, "issueTrackers.connect"));
       const sessionWantsProviderSetup =
         hostScoped
           ? this.providerSetupAdmitted(r)
@@ -914,7 +1459,10 @@ export class StockEngineBridge {
       }
       this.rememberCookies(r, response.headers);
       const body = await parseJson(response);
-      const clean = (value: unknown) => this.clean(r, value);
+      const clean = (value: unknown) => this.clean(r, value, viewThreadId);
+      const threadCtx: StockScopeContext = viewThreadId
+        ? { ...this.scopeContext(r), viewThreadId }
+        : this.scopeContext(r);
       let data: unknown;
       if (request.route === "GET /api/auth/session") {
         const scopes = Array.isArray(body.permissions) ? body.permissions : body.scopes;
@@ -923,14 +1471,25 @@ export class StockEngineBridge {
           return reject();
         }
         const allowed = ["orchestration:read"];
+        const localOwner = isLocalOwnerStockScope(r.scope);
+        if (localOwner && scopes.includes("diagnostics:read")) {
+          allowed.push("diagnostics:read");
+        }
         if (hostScoped) {
           if (this.providerSetupAdmitted(r)) {
             settingsAccessConsumed = true;
             const access = settingsAccessPromise ? await settingsAccessPromise : null;
-            // The upstream policy schema cannot say "no driver", so an empty allowlist withholds the scopes.
-            if (access && this.providerSetupAdmitted(r) && stockAllowedProviderDrivers(access.allowedProviders).length > 0) {
-              allowed.push("settings:write");
-              allowed.push(STOCK_PROVIDERS_MANAGE_SCOPE);
+            if (access && this.providerSetupAdmitted(r)) {
+              // The upstream policy schema cannot say "no driver", so an empty allowlist withholds the provider scopes.
+              if (stockAllowedProviderDrivers(access.allowedProviders).length > 0) {
+                allowed.push("settings:write");
+                allowed.push(STOCK_PROVIDERS_MANAGE_SCOPE);
+              }
+              if (scopes.includes("environment:maintain")) {
+                allowed.push("environment:maintain");
+              }
+              // The access scopes are the owner's peer link port, never the lease: no port, no scope.
+              if (this.peerLinksAdmitted(r)) allowed.push("access:read", "access:write");
             }
           }
         } else {
@@ -942,6 +1501,7 @@ export class StockEngineBridge {
           }
           if (r.scope.canWrite && r.scope.role !== "viewer" && scopes.includes("orchestration:operate")) {
             allowed.push("orchestration:operate");
+            if (this.previewAdmitted(r) && scopes.includes("preview:operate")) allowed.push("preview:operate");
             if (r.scope.workspaceRoot && scopes.includes("source-control:write")) {
               allowed.push("source-control:write");
             }
@@ -955,13 +1515,15 @@ export class StockEngineBridge {
                 if (sessionWantsSettingsWrite) {
                   allowed.push("settings:write");
                 }
-                // The upstream policy schema cannot say "no driver", so an empty allowlist withholds the scope.
-                if (
-                  sessionWantsProviderSetup &&
-                  this.providerSetupAdmitted(r) &&
-                  stockAllowedProviderDrivers(access.allowedProviders).length > 0
-                ) {
-                  allowed.push(STOCK_PROVIDERS_MANAGE_SCOPE);
+                if (sessionWantsProviderSetup && this.providerSetupAdmitted(r)) {
+                  // The upstream policy schema cannot say "no driver", so an empty allowlist withholds the scope.
+                  if (stockAllowedProviderDrivers(access.allowedProviders).length > 0) {
+                    allowed.push(STOCK_PROVIDERS_MANAGE_SCOPE);
+                  }
+                  if (scopes.includes("environment:maintain")) {
+                    allowed.push("environment:maintain");
+                  }
+                  if (this.peerLinksAdmitted(r)) allowed.push("access:read", "access:write");
                 }
               }
             }
@@ -1002,24 +1564,30 @@ export class StockEngineBridge {
         data = shell;
       } else if (request.route.endsWith("/history")) {
         data = {
-          snapshotSequence: 0, items: scopedHistoryItems(body.items, r.scope, clean, this.scopeContext(r)),
-          nextCursor: this.cursor(r, body.nextCursor), hasMoreHistory: body.hasMoreHistory === true,
+          snapshotSequence: 0, items: scopedHistoryItems(body.items, r.scope, clean, threadCtx),
+          nextCursor: this.cursor(r, body.nextCursor, request.threadId), hasMoreHistory: body.hasMoreHistory === true,
         };
       } else {
-        const projection = scopedProjection(body.projection, r.scope, clean, this.scopeContext(r));
+        const projection = scopedProjection(body.projection, r.scope, clean, threadCtx);
         if (!projection) return reject();
-        data = { snapshotSequence: 0, projection, historyCursor: this.cursor(r, body.historyCursor),
+        data = { snapshotSequence: 0, projection, historyCursor: this.cursor(r, body.historyCursor, request.threadId),
           hasMoreHistory: body.hasMoreHistory === true, latestLocalTurnOrdinal: null };
       }
       await this.authorize(r, task.signal);
       task.signal.throwIfAborted();
       if (!data) return reject();
+      if (viewThreadId && this.sideChatTarget(r, viewThreadId) !== viewThreadId) return reject();
       if (request.route === "GET /api/orchestration/shell") {
         if (r.familyRevision !== capturedFamilyRevision) return reject();
         this.syncFamilyFromShell(r, stockRecord(data), true);
+      } else if (request.route.endsWith("/history")) {
+        this.recordHistoryItemAttachments(r, stockRecord(data)?.items, viewThreadId);
+      } else if (request.route !== "GET /api/auth/session" && request.route !== "GET /.well-known/t3/environment") {
+        this.recordProjectionAttachments(r, stockRecord(data)?.projection, viewThreadId);
       }
-      this.recordAttachments(r, data);
-      return { status: 200, headers: [["content-type", "application/json"]], body: JSON.stringify(data) };
+      const serialized = JSON.stringify(data);
+      if (this.containsPreviewTicket(r, serialized)) return reject();
+      return { status: 200, headers: [["content-type", "application/json"]], body: serialized };
     } finally {
       task.end();
     }
@@ -1030,48 +1598,116 @@ export class StockEngineBridge {
     r.pending.get(safeId(input.id))?.abort();
   }
 
-  private cursor(r: Registration, raw: unknown): string | null {
+  private cursor(r: Registration, raw: unknown, threadId = r.scope.threadId): string | null {
     if (typeof raw !== "string" || raw.length > 1024) return null;
     if (r.cursors.size >= 64) r.cursors.delete(r.cursors.keys().next().value!);
     const id = randomUUID();
-    r.cursors.set(id, raw);
+    r.cursors.set(id, { raw, threadId });
     return id;
   }
 
-  private recordAttachments(r: Registration, data: unknown) {
-    if (isHostScopedStockBinding(r.scope)) return;
-    // Extract only typed attachment rows from already-filtered owned messages.
-    const threadSegment = attachmentThreadSegment(r.scope.threadId);
-    const walk = (node: unknown, depth: number) => {
-      if (depth > 20 || r.attachments.size >= 256) return;
-      if (Array.isArray(node)) {
-        for (const child of node) walk(child, depth + 1);
-        return;
+  /**
+   * Attachment ids are recorded for the bound thread, or for the admitted side chat a read named
+   * (`threadId`); callers pass a side chat only after re-checking its admission.
+   */
+  private recordMessageAttachments(r: Registration, raw: unknown, threadId = r.scope.threadId) {
+    if (isHostScopedStockBinding(r.scope) || r.attachments.size >= 256) return;
+    const msg = stockRecord(raw);
+    if (!msg || msg.threadId !== threadId || !Array.isArray(msg.attachments)) return;
+    const threadSegment = attachmentThreadSegment(threadId);
+    for (const entry of msg.attachments) {
+      if (r.attachments.size >= 256) break;
+      const attachment = stockRecord(entry);
+      if ((attachment?.type === "image" || attachment?.type === "file") &&
+          isOwnedAttachmentId(attachment.id, threadSegment)) {
+        r.attachments.add(attachment.id);
       }
-      const object = stockRecord(node);
-      if (!object) return;
-      if (object.threadId === r.scope.threadId && Array.isArray(object.attachments)) {
-        for (const entry of object.attachments) {
-          const attachment = stockRecord(entry);
-          if (r.attachments.size >= 256) break;
-          if ((attachment?.type === "image" || attachment?.type === "file") &&
-              typeof attachment.id === "string" && attachment.id.length <= 128 &&
-              (ATTACHMENT_ID.exec(attachment.id)?.[1] === threadSegment ||
-                (STOCK_ID.test(attachment.id) && attachment.id.startsWith("upload-")))) r.attachments.add(attachment.id);
+    }
+  }
+
+  private recordTurnItemAttachments(r: Registration, raw: unknown, threadId = r.scope.threadId) {
+    if (isHostScopedStockBinding(r.scope)) return;
+    if (r.attachments.size >= 256 && r.htmlRenderAttachments.size >= 256 && r.mcpAppAttachments.size >= 256 &&
+        r.mcpSignInProviderThreads.size >= MAX_MCP_SIGN_IN_PROVIDER_THREADS) return;
+    const item = stockRecord(raw);
+    if (!item || item.threadId !== threadId) return;
+    // Connector sign-in and MCP Apps stay the bound thread's own.
+    const bound = threadId === r.scope.threadId;
+    const providerThreadId = bound && this.ownerConnectorSignIn(r) ? stockMcpSignInProviderThread(item) : null;
+    if (providerThreadId && r.mcpSignInProviderThreads.size < MAX_MCP_SIGN_IN_PROVIDER_THREADS) {
+      r.mcpSignInProviderThreads.add(providerThreadId);
+    }
+    const threadSegment = attachmentThreadSegment(threadId);
+    if (item.type === "user_message" || item.type === "assistant_message") {
+      this.recordMessageAttachments(r, item, threadId);
+      return;
+    }
+    // Validate the authoritative outer dynamic_tool item BEFORE parsing its output;
+    // never inspect nested lookalike objects inside unrelated tool inputs or outputs.
+    // HTML renders, like MCP Apps, are recorded only from the bound thread.
+    const htmlRenderId = bound ? extractHtmlRenderAttachmentId(item, threadSegment) : null;
+    if (htmlRenderId) {
+      if (r.attachments.size < 256) r.attachments.add(htmlRenderId);
+      if (r.htmlRenderAttachments.size < 256) r.htmlRenderAttachments.add(htmlRenderId);
+    }
+    // An MCP App runs only for the local owner, who alone may call its tools.
+    const mcpAppId = bound && this.ownerSessionAdmitted(r) ? extractMcpAppAttachmentId(item, threadSegment) : null;
+    if (mcpAppId && r.mcpAppAttachments.size < 256) r.mcpAppAttachments.add(mcpAppId);
+  }
+
+  private recordHistoryItemAttachments(r: Registration, rawItems: unknown, threadId = r.scope.threadId) {
+    if (isHostScopedStockBinding(r.scope) || !Array.isArray(rawItems)) return;
+    for (const entry of rawItems) {
+      this.recordTurnItemAttachments(r, stockRecord(entry)?.item, threadId);
+    }
+  }
+
+  private recordProjectionAttachments(r: Registration, rawProjection: unknown, threadId = r.scope.threadId) {
+    if (isHostScopedStockBinding(r.scope)) return;
+    const proj = stockRecord(rawProjection);
+    if (!proj) return;
+    if (Array.isArray(proj.messages)) {
+      for (const msg of proj.messages) this.recordMessageAttachments(r, msg, threadId);
+    }
+    if (Array.isArray(proj.turnItems)) {
+      for (const item of proj.turnItems) this.recordTurnItemAttachments(r, item, threadId);
+    }
+    if (Array.isArray(proj.visibleTurnItems)) {
+      this.recordHistoryItemAttachments(r, proj.visibleTurnItems, threadId);
+    }
+  }
+
+  private recordThreadStreamAttachments(r: Registration, values: readonly unknown[], threadId = r.scope.threadId) {
+    if (isHostScopedStockBinding(r.scope)) return;
+    for (const raw of values) {
+      const entry = stockRecord(raw);
+      if (!entry) continue;
+      if (entry.kind === "snapshot") {
+        this.recordProjectionAttachments(r, entry.projection, threadId);
+      } else if (entry.kind === "event") {
+        const ev = stockRecord(entry.event);
+        if (ev?.type === "message.updated") {
+          this.recordMessageAttachments(r, ev.payload, threadId);
+        } else if (ev?.type === "turn-item.updated") {
+          this.recordTurnItemAttachments(r, ev.payload, threadId);
         }
       }
-      for (const child of Object.values(object)) walk(child, depth + 1);
-    };
-    walk(data, 0);
+    }
   }
 
   private emit(r: Registration, event: StockSocketEvent) {
-    if (this.current(r) || ((event.kind === "close" || event.kind === "reset") && this.options.getWindow() === r.window &&
+    if (event.kind === "message" && event.frame && this.containsPreviewTicket(r, event.frame)) {
+      this.close(r, event.id);
+      return;
+    }
+    const closing = event.kind === "close" || event.kind === "reset" || (event.kind === "stream" && event.type === "close");
+    if (this.current(r) || (closing && this.options.getWindow() === r.window &&
         r.window.mainFrame === r.frame && origin(r.frame.url) === r.origin)) this.options.send(r.window, event);
   }
 
   async open(event: StockCaller, raw: unknown) {
     const { r, input } = this.ref(event, raw);
+    this.markActive(r);
     const id = safeId(input.id);
     if (r.sockets.size >= 4 || r.sockets.has(id) || input.path !== "ws" ||
         !validRendererHeaders(input.headers) || stockDisposition("http", "GET /ws") !== "scoped_stream") return reject();
@@ -1150,11 +1786,17 @@ export class StockEngineBridge {
           // getThreadProjection, getTurnItem, subscribeThread, pullRequests.*) on one registration-wide
           // FIFO lane (`r.familyTail`) so an earlier removal on ANY socket can never be overtaken by a
           // concurrent socket or lane observing stale `r.familyThreadIds`.
+          // A side chat read is ordered with family changes too, so a removal is never overtaken.
           const isFamilyLane =
             activeReq !== undefined &&
-            (FAMILY_ORDERED_RECEIVE_METHODS.has(activeReq.method) || activeReq.method.startsWith("pullRequests."));
+            (FAMILY_ORDERED_RECEIVE_METHODS.has(activeReq.method) || activeReq.method.startsWith("pullRequests.") ||
+              activeReq.viewThreadId !== undefined);
           socket.queued++;
-          if (hasFamilyInvalidation) socket.pendingFamilyInvalidations++;
+          if (hasFamilyInvalidation) {
+            socket.pendingFamilyInvalidations++;
+            // Fence side previews at receipt, before the family lane can await authority.
+            this.sweepPreviews(r);
+          }
           if (isFamilyLane) {
             const prev = r.familyTail;
             const next = prev
@@ -1206,6 +1848,7 @@ export class StockEngineBridge {
     if (!socket?.open || typeof input.frame !== "string" || Buffer.byteLength(input.frame) > STOCK_MAX_FRAME) return reject();
     const frame = stockRecord(JSON.parse(input.frame));
     if (!frame) return reject();
+    if (frame._tag !== "Ping") this.markActive(r);
     const task = this.begin(r, randomUUID());
     const writeRpc =
       frame._tag === "Request" &&
@@ -1244,20 +1887,58 @@ export class StockEngineBridge {
           const input = stockRecord(frame.payload);
           const ceiling = r.scope.runtimeCeiling;
           const allowedProviders = r.scope.allowedProviders ?? (r.scope.provider ? [r.scope.provider] : undefined);
-          const command = write && ceiling && r.scope.canWrite && r.scope.role !== "viewer" &&
+          // A write names a side chat of this seat only for the local owner and only for the fixed
+          // side chat commands; every other write stays pinned to the bound thread.
+          const sideChat = this.sideChatTarget(r, input?.threadId);
+          const built = write && ceiling && r.scope.canWrite && r.scope.role !== "viewer" &&
             typeof input?.type === "string" && stockDisposition("event", `orchestrationV2.ts:${input.type}`) === "scoped_write"
-            ? stockCommand(input, r.scope.threadId, ceiling, (attachment) => r.attachments.has(attachment), {
+            ? stockCommand(input, sideChat ?? r.scope.threadId, ceiling, (attachment) => r.attachments.has(attachment), {
                 ...(allowedProviders ? { allowedProviders } : {}),
                 allowAcceptAlways: r.scope.allowAcceptAlways === true,
-                localOwner: isLocalOwnerStockScope(r.scope),
+                // Tool switches are the Desktop local owner's alone; a relayed session has no owner port.
+                localOwner: isLocalOwnerStockScope(r.scope) && !isHostScopedStockBinding(r.scope) &&
+                  (input.type !== "thread.tool-overrides.set" || this.ownerSessionAdmitted(r)),
+                sideChat: sideChat !== null,
+                // A side chat chip rides only a write to the bound thread, never one into a side chat.
+                ...(sideChat === null && isLocalOwnerStockScope(r.scope) && !isHostScopedStockBinding(r.scope)
+                  ? { threadContext: this.threadContextAdmission(r) } : {}),
               })
             : null;
+          const command = built && sideChat && !STOCK_SIDE_CHAT_WRITE_TYPES.has(String(built.type)) ? null : built;
+          const forkTarget = command?.type === "thread.fork" && typeof command.targetThreadId === "string"
+            ? command.targetThreadId : null;
           try {
             if (!write || !command) {
               return this.failedRpc(r, id, requestId, frame.tag,
                 write && r.scope.canWrite && r.scope.role !== "viewer" ? "invalid_input" : "unavailable");
             }
-            const result = await write(r.scope, command, task.signal);
+            // An issue link names its project; only the bound one may be written from this seat.
+            if (command.type === "thread.issue.link" && command.projectId !== r.scope.projectId) {
+              return this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+            }
+            // A merge back names a side chat of this seat as its source.
+            if (command.type === "thread.merge_back" && !this.sideChatTarget(r, command.sourceThreadId)) {
+              return this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+            }
+            if (forkTarget) {
+              if (r.pendingSideChat) return this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+              // The engine may announce the new row before the broker answers; it is admitted
+              // until the broker's list is read again, and only if the broker records it.
+              r.pendingSideChat = forkTarget;
+            }
+            let result: { sequence: number };
+            try {
+              result = await write(r.scope, command, task.signal);
+            } finally {
+              if (sideChat && command.type === "thread.delete") {
+                await this.refreshSideChats(r, task.signal);
+              }
+              if (forkTarget && r.pendingSideChat === forkTarget) {
+                await this.refreshSideChats(r, task.signal).catch(() => undefined);
+                r.pendingSideChat = null;
+                if (!r.sideChatIds.has(forkTarget) && r.familyThreadIds.has(forkTarget)) this.invalidateFamilyToRoot(r);
+              }
+            }
             await this.authorize(r, task.signal, true);
             if (r.sockets.get(id) === socket) {
               this.finishRpc(r, id, requestId, { sequence: result.sequence === 0 ? 0 : 1 });
@@ -1316,6 +1997,12 @@ export class StockEngineBridge {
               ) {
                 return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
               }
+              if (hostEdit.usageAccess !== undefined) {
+                r.providerUsageAccess = {
+                  ...(r.providerUsageAccess ?? {}),
+                  [hostEdit.instanceId]: hostEdit.usageAccess,
+                };
+              }
               const result = this.settings(
                 r,
                 isHostScopedStockBinding(r.scope) || live.projectSettingsAllowed === false ? [] : live.allowedProviders,
@@ -1324,6 +2011,29 @@ export class StockEngineBridge {
                 return this.failedRpc(r, id, requestId, frame.tag, "filtered_output");
               }
               this.finishRpc(r, id, requestId, result);
+              return;
+            }
+            const localSettingsEdit = scopedLocalOwnerSettingsPatch(frame.payload);
+            if (localSettingsEdit) {
+              if (!this.providerSetupAdmitted(r)) {
+                return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+              }
+              if (!this.rememberSecretValues(r, localSettingsEdit.secrets)) {
+                return this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+              }
+              await this.authorizeSettings(r, true, task.signal);
+              if (r.sockets.get(id) !== socket) return;
+              if (!this.providerSetupAdmitted(r)) {
+                return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
+              }
+              const forwardedPayload: StockRecord = { patch: localSettingsEdit.patch };
+              socket.requests.set(requestKey, {
+                wireId: requestId, method: frame.tag, payload: forwardedPayload,
+                familyRevision: capturedFamilyRevision, pendingAcks: 0, sequence: 0,
+              });
+              socket.network.send(JSON.stringify({
+                _tag: "Request", id: requestId, tag: frame.tag, payload: forwardedPayload, headers: [],
+              }));
               return;
             }
             if (isHostScopedStockBinding(r.scope)) {
@@ -1348,10 +2058,107 @@ export class StockEngineBridge {
           }
           return;
         }
+        if (frame.tag.startsWith("preview.") || frame.tag === "subscribePreviewEvents") {
+          const tag = frame.tag;
+          const thread = tag === "subscribePreviewEvents" ? r.scope.threadId : stockRecord(frame.payload)?.threadId;
+          if (!this.previewThread(r, thread)) return this.failedRpc(r, id, requestId, tag, "unavailable");
+          const hasTab = (tab: string) => r.previewTabs.has(thread, tab);
+          const payload: StockRecord | null = previewRpcInput(tag, frame.payload, r.previewTabs);
+          if (!payload) return this.failedRpc(r, id, requestId, tag, "invalid_input");
+          const live = () => r.sockets.get(id) === socket && this.previewThread(r, thread) &&
+            (typeof payload.tabId !== "string" || hasTab(payload.tabId));
+          try {
+            const fence = await this.previewAuthority(r, task.signal, live);
+            fence();
+            socket.requests.set(requestKey, {
+              wireId: requestId, method: tag, payload, familyRevision: capturedFamilyRevision, pendingAcks: 0, sequence: 0,
+              ...(thread === r.scope.threadId ? {} : { viewThreadId: thread }),
+            });
+            socket.network.send(JSON.stringify({ _tag: "Request", id: requestId, tag, payload, headers: [] }));
+          } catch {
+            socket.requests.delete(requestKey);
+            if (r.sockets.get(id) === socket) this.failedRpc(r, id, requestId, tag, "unauthorized");
+          }
+          return;
+        }
+        if (PEER_LINK_PORT_METHODS.has(frame.tag)) {
+          void this.peerLinkRequest(r, id, socket, requestKey, requestId, frame.tag, frame.payload);
+          return;
+        }
+        if (LOCAL_OWNER_SCOPED_READS.has(frame.tag) && stockDisposition("rpc", frame.tag) === "scoped_read") {
+          if (!this.providerSetupAdmitted(r)) return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+          const readPayload = scopedRpcInput(frame.tag, frame.payload, r.scope, (attachment) => r.attachments.has(attachment));
+          if (!readPayload || !this.localOwnerMembership(r, frame.tag, readPayload)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+          }
+          if (isHostScopedStockBinding(r.scope) && !HOST_SCOPED_ENGINE_RPC_METHODS.has(frame.tag)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+          }
+          const readAccess = await this.authorizeSettings(r, false, task.signal).catch(() => null);
+          if (r.sockets.get(id) !== socket) return;
+          if (!readAccess || !this.providerSetupAdmitted(r) || !this.localOwnerMembership(r, frame.tag, readPayload)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
+          }
+          socket.requests.set(requestKey, {
+            wireId: requestId, method: frame.tag, payload: readPayload,
+            familyRevision: capturedFamilyRevision, pendingAcks: 0, sequence: 0,
+          });
+          socket.network.send(JSON.stringify({ _tag: "Request", id: requestId, tag: frame.tag, payload: readPayload, headers: [] }));
+          return;
+        }
         const setupDisposition = stockDisposition("rpc", frame.tag);
+        if (setupDisposition === "local_owner_write" && isStockOwnerRpcWrite(frame.tag)) {
+          void this.ownerSettingsRequest(r, id, socket, requestKey, requestId, frame.tag, frame.payload);
+          return;
+        }
         if (setupDisposition === "local_owner_write" || setupDisposition === "local_owner_stream") {
-          // Installs and updates outlive this turn's deadline, so the request runs on its own signal.
-          void this.providerSetupRequest(r, id, socket, requestKey, requestId, frame.tag, frame.payload, setupDisposition);
+          if (isStockProviderSetupWrite(frame.tag) || isStockProviderSetupStream(frame.tag)) {
+            // Installs and updates outlive this turn's deadline, so the request runs on its own signal.
+            void this.providerSetupRequest(r, id, socket, requestKey, requestId, frame.tag, frame.payload, setupDisposition);
+            return;
+          }
+          if (!this.providerSetupAdmitted(r)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+          }
+          const localPayload = scopedRpcInput(
+            frame.tag,
+            frame.payload,
+            r.scope,
+            (attachment) => r.attachments.has(attachment),
+          );
+          if (!localPayload || !this.localOwnerMembership(r, frame.tag, localPayload)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+          }
+          if (isHostScopedStockBinding(r.scope) && !HOST_SCOPED_ENGINE_RPC_METHODS.has(frame.tag)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+          }
+          try {
+            await this.authorizeSettings(r, setupDisposition === "local_owner_write", task.signal);
+          } catch {
+            if (r.sockets.get(id) === socket) this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
+            return;
+          }
+          if (r.sockets.get(id) !== socket) return;
+          if (!this.providerSetupAdmitted(r) || !this.localOwnerMembership(r, frame.tag, localPayload)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
+          }
+          if (frame.tag === "server.signalProcess") {
+            const pid = localPayload.pid as number;
+            const startTimeMs = localPayload.startTimeMs as number;
+            if (
+              (r.observedServerPid !== null && pid === r.observedServerPid) ||
+              r.observedDescendantProcesses.get(pid) !== startTimeMs
+            ) {
+              return this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+            }
+          }
+          socket.requests.set(requestKey, {
+            wireId: requestId, method: frame.tag, payload: localPayload,
+            familyRevision: capturedFamilyRevision, pendingAcks: 0, sequence: 0,
+          });
+          socket.network.send(JSON.stringify({
+            _tag: "Request", id: requestId, tag: frame.tag, payload: localPayload, headers: [],
+          }));
           return;
         }
         if (frame.tag.startsWith("scheduledTasks.") && stockDisposition("rpc", frame.tag) === "scoped_write") {
@@ -1444,12 +2251,116 @@ export class StockEngineBridge {
             return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
           }
         }
+        if (frame.tag.startsWith("workflows.")) {
+          if (!isAdmittedHostScopedStockBinding(r.scope) || !HOST_SCOPED_ENGINE_RPC_METHODS.has(frame.tag)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+          }
+          // Host-wide reads and writes need the live owner settings authority, not only the binding.
+          const workflowAccess = await this.authorizeSettings(
+            r, stockDisposition("rpc", frame.tag) === "scoped_write", task.signal,
+          ).catch(() => null);
+          if (r.sockets.get(id) !== socket) return;
+          if (!workflowAccess) return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
+        }
+        if (OWNER_SESSION_RPC_METHODS.has(frame.tag)) {
+          // A relayed session has no owner port, so it fails here before any engine call. ACP reads
+          // also need an agent on the host policy's ACP allowlist.
+          if (!this.ownerSessionAdmitted(r) || isHostScopedStockBinding(r.scope)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+          }
+          const ownerAccess = await this.authorizeSettings(
+            r, stockDisposition("rpc", frame.tag) === "scoped_write", task.signal,
+          ).catch(() => null);
+          if (r.sockets.get(id) !== socket) return;
+          if (!ownerAccess || !this.ownerSessionAdmitted(r) ||
+              (ACP_READ_METHODS.has(frame.tag) && !(ownerAccess.allowedAcpAgents?.length))) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
+          }
+        }
+        if (frame.tag.startsWith("mcpGateway.")) {
+          // The environment's own servers: the admitted local owner host binding, under live authority.
+          if (!isAdmittedHostScopedStockBinding(r.scope) || !this.mcpSettingsAdmitted(r) ||
+              !HOST_SCOPED_ENGINE_RPC_METHODS.has(frame.tag)) {
+            return this.failedRpc(r, id, requestId, frame.tag, "unavailable");
+          }
+          const gatewayAccess = await this.authorizeSettings(r, false, task.signal).catch(() => null);
+          if (r.sockets.get(id) !== socket) return;
+          if (!gatewayAccess) return this.failedRpc(r, id, requestId, frame.tag, "unauthorized");
+        }
+        if (
+          CHILD_FAMILY_REQUEST_METHODS.has(frame.tag) &&
+          stockRecord(frame.payload)?.threadId !== r.scope.threadId
+        ) {
+          const tag = frame.tag;
+          const rawPayload = frame.payload;
+          if (this.hasPendingFamilyInvalidation(r)) {
+            this.failedRpc(r, id, requestId, tag, "invalid_input");
+            return;
+          }
+          const prev = r.familyTail;
+          let runError: unknown;
+          const next = prev.then(async () => {
+            try {
+              if (task.signal.aborted || r.sockets.get(id) !== socket) return;
+              if (this.hasPendingFamilyInvalidation(r)) {
+                this.failedRpc(r, id, requestId, tag, "invalid_input");
+                return;
+              }
+              await this.authorize(r, task.signal, writeRpc);
+              if (task.signal.aborted || r.sockets.get(id) !== socket) return;
+              if (this.hasPendingFamilyInvalidation(r)) {
+                this.failedRpc(r, id, requestId, tag, "invalid_input");
+                return;
+              }
+              const childPayload = scopedRpcInput(
+                tag,
+                rawPayload,
+                r.scope,
+                (attachment) => r.attachments.has(attachment),
+                (path) => {
+                  try {
+                    return realpathSync(path);
+                  } catch {
+                    return null;
+                  }
+                },
+                (key, value) => this.resolvePrCursor(r, key, value),
+                (threadId) => r.familyThreadIds.has(threadId),
+                (attachment) => r.mcpAppAttachments.has(attachment),
+              );
+              if (!childPayload) {
+                this.failedRpc(
+                  r,
+                  id,
+                  requestId,
+                  tag,
+                  isHostScopedStockBinding(r.scope) ? "unavailable" : "invalid_input",
+                );
+                return;
+              }
+              socket.requests.set(requestKey, {
+                wireId: requestId, method: tag, payload: childPayload, familyRevision: r.familyRevision, pendingAcks: 0, sequence: 0,
+              });
+              socket.network.send(JSON.stringify({ _tag: "Request", id: requestId, tag, payload: childPayload, headers: [] }));
+            } catch (error) {
+              runError = error;
+            }
+          });
+          r.familyTail = next.catch(() => {});
+          await next;
+          if (runError !== undefined) throw runError;
+          return;
+        }
+        // A side chat read keys on the side chat as a read of the bound thread keys on the bound thread.
+        const viewThreadId = STOCK_SIDE_CHAT_READ_METHODS.has(frame.tag)
+          ? this.sideChatTarget(r, stockRecord(frame.payload)?.threadId) ?? undefined
+          : undefined;
         const payload = frame.tag === "attachments.createUploadUrl" || frame.tag === "attachments.delete"
           ? this.attachmentInput(r, frame.tag, frame.payload)
           : scopedRpcInput(
             frame.tag,
             frame.payload,
-            r.scope,
+            viewThreadId ? { ...r.scope, threadId: viewThreadId } : r.scope,
             (attachment) => r.attachments.has(attachment),
             (path) => {
               try {
@@ -1459,6 +2370,8 @@ export class StockEngineBridge {
               }
             },
             (key, value) => this.resolvePrCursor(r, key, value),
+            (threadId) => r.familyThreadIds.has(threadId),
+            (attachment) => r.mcpAppAttachments.has(attachment),
           );
         if (!payload) {
           this.failedRpc(r, id, requestId, frame.tag, isHostScopedStockBinding(r.scope) ? "unavailable" : "invalid_input");
@@ -1499,9 +2412,15 @@ export class StockEngineBridge {
           if (r.sockets.get(id) === socket) this.finishRpc(r, id, requestId, value);
           return;
         }
+        if (viewThreadId && (payload.threadId !== viewThreadId || this.hasPendingFamilyInvalidation(r))) {
+          this.failedRpc(r, id, requestId, frame.tag, "invalid_input");
+          return;
+        }
         socket.requests.set(requestKey, {
           wireId: requestId, method: frame.tag, payload, familyRevision: capturedFamilyRevision, pendingAcks: 0, sequence: 0,
+          ...(viewThreadId ? { viewThreadId } : {}),
         });
+        if (viewThreadId && stockDisposition("subscription", frame.tag) === "scoped_stream") this.watchSideChats(r);
         socket.network.send(JSON.stringify({ _tag: "Request", id: requestId, tag: frame.tag, payload, headers: [] }));
       } else if (frame._tag === "Ack" || frame._tag === "Interrupt") {
         const parsedId = parseRpcWireId(frame.requestId);
@@ -1614,10 +2533,504 @@ export class StockEngineBridge {
     );
   }
 
+  /** The admitted local owner host binding with the owner port configured: the environment's MCP settings. */
+  private mcpSettingsAdmitted(r: Registration): boolean {
+    return isAdmittedHostScopedStockBinding(r.scope) && this.ownerSessionAdmitted(r);
+  }
+
   private recordProviderUpdateChecks(r: Registration, settings: StockRecord | null): void {
     if (typeof settings?.enableProviderUpdateChecks === "boolean") {
       r.providerUpdateChecks = settings.enableProviderUpdateChecks;
     }
+    // Labs switches. A partial settings patch leaves out what did not change.
+    if (typeof settings?.threadGroupsEnabled === "boolean") r.threadGroupsEnabled = settings.threadGroupsEnabled;
+    if (typeof settings?.workflowsEnabled === "boolean") r.workflowsEnabled = settings.workflowsEnabled;
+    // The environment's MCP servers are host-wide: only the admitted host binding records them,
+    // and only as projected rows, never the raw configs with their headers and environment.
+    if (isAdmittedHostScopedStockBinding(r.scope) && settings) {
+      if (typeof settings.mcpGatewayEnabled === "boolean") r.mcpGatewayEnabled = settings.mcpGatewayEnabled;
+      if (Object.hasOwn(settings, "mcpServers")) r.mcpServers = stockMcpServersSetting(settings.mcpServers, (value) => this.clean(r, value));
+    }
+    if (typeof settings?.enableAgentBrowserAccess === "boolean") r.agentBrowserAccessEnabled = settings.enableAgentBrowserAccess;
+    if (typeof settings?.enableDeviceSupport === "boolean") r.deviceSupportEnabled = settings.enableDeviceSupport;
+    if (typeof settings?.enableAgentDeviceAccess === "boolean") r.agentDeviceAccessEnabled = settings.enableAgentDeviceAccess;
+    if (typeof settings?.deviceOnboardingCompleted === "boolean") {
+      r.deviceOnboardingCompleted = settings.deviceOnboardingCompleted;
+    }
+    if (typeof settings?.linkedEnvironmentsEnabled === "boolean") {
+      r.linkedEnvironmentsEnabled = settings.linkedEnvironmentsEnabled;
+    }
+  }
+
+  /**
+   * Whether this registration may manage peer links: the owner's peer link port is configured and
+   * provider setup is admitted. A relayed, viewer or read-only session fails every clause.
+   *
+   * Linking and unlinking change the whole environment, yet unlike the owner port's environment
+   * writes they are admitted on the owner's own seat bindings too: the link request and move cards
+   * that make these calls render inside a thread, so a host-binding-only rule would leave them
+   * dead. No authority boundary is crossed, since the seat and the host binding are the same owner
+   * on the same Desktop, and the port re-reads that owner's live settings authority at send time.
+   */
+  private peerLinksAdmitted(r: Registration): boolean {
+    return Boolean(this.options.peerLinks && this.providerSetupAdmitted(r));
+  }
+
+  private recordLocalOwnerSettings(
+    r: Registration,
+    settings: StockRecord | null,
+    allowedProviders?: readonly string[],
+    resetKeys?: readonly string[],
+  ): void {
+    if (resetKeys) {
+      for (const key of resetKeys) {
+        if (key === "enableProviderUpdateChecks") r.providerUpdateChecks = false;
+        if (key === "storageCleanup") r.storageCleanup = undefined;
+        if (key === "usageLimitSources") r.usageLimitSources = undefined;
+        if (key === "providerInstances") r.providerUsageAccess = undefined;
+        // Each of these defaults to off, so a reset closes the device hub and the link capability.
+        if (key === "enableAgentBrowserAccess") r.agentBrowserAccessEnabled = false;
+        if (key === "enableDeviceSupport") r.deviceSupportEnabled = false;
+        if (key === "enableAgentDeviceAccess") r.agentDeviceAccessEnabled = false;
+        if (key === "deviceOnboardingCompleted") r.deviceOnboardingCompleted = false;
+        if (key === "linkedEnvironmentsEnabled") r.linkedEnvironmentsEnabled = false;
+      }
+    }
+    this.recordProviderUpdateChecks(r, settings);
+    if (!isLocalOwnerStockScope(r.scope) || !settings) return;
+    if (settings.storageCleanup !== undefined) {
+      const cleanedCleanup = sanitizeStorageCleanupSettings(settings.storageCleanup);
+      if (cleanedCleanup) {
+        r.storageCleanup = { ...(r.storageCleanup ?? {}), ...cleanedCleanup };
+      }
+    }
+    const rawSources = stockRecord(settings.usageLimitSources);
+    if (rawSources) {
+      const nextSources: Record<string, StockRecord> = {};
+      for (const [id, rawEntry] of Object.entries(rawSources)) {
+        if (id === "__proto__" || id === "constructor" || id === "prototype" || !id.trim() || id.length > 128) continue;
+        const entry = stockRecord(rawEntry);
+        if (!entry || (entry.kind !== "cliproxy" && entry.kind !== "http")) continue;
+        const cleanedUrl = typeof entry.url === "string" ? this.clean(r, entry.url.trim()) : undefined;
+        if (typeof cleanedUrl !== "string" || !cleanedUrl) continue;
+        const cleanedLabel = typeof entry.label === "string" && entry.label.trim()
+          ? this.clean(r, entry.label.trim())
+          : undefined;
+        nextSources[id] = {
+          kind: entry.kind,
+          ...(typeof cleanedLabel === "string" && cleanedLabel ? { label: cleanedLabel } : {}),
+          url: cleanedUrl,
+          managementKey: "",
+          enabled: typeof entry.enabled === "boolean" ? entry.enabled : true,
+        };
+      }
+      r.usageLimitSources = nextSources;
+    }
+    const rawInstances = stockRecord(settings.providerInstances);
+    if (rawInstances) {
+      const allowed = allowedProviders ?? r.scope.allowedProviders;
+      const nextUsageAccess: Record<string, "allowed" | "denied"> = { ...(r.providerUsageAccess ?? {}) };
+      for (const [instanceId, rawCfg] of Object.entries(rawInstances)) {
+        if (!isBuiltinLocalProviderId(instanceId)) continue;
+        if (allowed && !allowed.includes(instanceId)) continue;
+        const cfg = stockRecord(rawCfg);
+        if (cfg?.usageAccess === "allowed" || cfg?.usageAccess === "denied") {
+          nextUsageAccess[instanceId] = cfg.usageAccess;
+        }
+      }
+      if (Object.keys(nextUsageAccess).length > 0) {
+        r.providerUsageAccess = nextUsageAccess;
+      }
+    }
+  }
+
+  private sanitizeUsageWindow(r: Registration, raw: unknown): StockRecord | null {
+    const win = stockRecord(raw);
+    if (!win || typeof win.id !== "string" || !win.id.trim()) return null;
+    if (typeof win.kind !== "string" || !USAGE_WINDOW_KINDS.has(win.kind)) return null;
+    if (typeof win.label !== "string" || !win.label.trim()) return null;
+    if (typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent) ||
+        win.usedPercent < 0 || win.usedPercent > 100) return null;
+    const id = this.clean(r, win.id.trim());
+    const label = this.clean(r, win.label.trim());
+    if (typeof id !== "string" || !id || typeof label !== "string" || !label) return null;
+    const out: StockRecord = { id, kind: win.kind, label, usedPercent: win.usedPercent };
+    if (Array.isArray(win.modelIds)) {
+      const modelIds = win.modelIds
+        .map((m) => (typeof m === "string" && m.trim() ? this.clean(r, m.trim()) : undefined))
+        .filter((m): m is string => typeof m === "string" && m.length > 0);
+      out.modelIds = modelIds;
+    }
+    if (Array.isArray(win.providerIds)) {
+      const providerIds = win.providerIds
+        .map((p) => (typeof p === "string" && p.trim() ? this.clean(r, p.trim()) : undefined))
+        .filter((p): p is string => typeof p === "string" && p.length > 0);
+      out.providerIds = providerIds;
+    }
+    if (typeof win.resetsAt === "string" && win.resetsAt.trim()) {
+      const resetsAt = this.clean(r, win.resetsAt.trim());
+      if (typeof resetsAt === "string" && resetsAt) out.resetsAt = resetsAt;
+    }
+    if (typeof win.windowDurationMins === "number" && Number.isSafeInteger(win.windowDurationMins) &&
+        win.windowDurationMins >= 0) {
+      out.windowDurationMins = win.windowDurationMins;
+    }
+    return out;
+  }
+
+  private sanitizeUsageLimits(r: Registration, raw: unknown): StockRecord | null {
+    const limits = stockRecord(raw);
+    if (!limits || typeof limits.checkedAt !== "string" || !limits.checkedAt.trim() || !Array.isArray(limits.windows)) {
+      return null;
+    }
+    const checkedAt = this.clean(r, limits.checkedAt.trim());
+    if (typeof checkedAt !== "string" || !checkedAt) return null;
+    const windows = limits.windows
+      .map((entry) => this.sanitizeUsageWindow(r, entry))
+      .filter((entry): entry is StockRecord => entry !== null);
+    const out: StockRecord = { checkedAt, windows };
+    if (typeof limits.zeroSpendCap === "boolean") out.zeroSpendCap = limits.zeroSpendCap;
+    if (limits.needsUsageAccess === true) out.needsUsageAccess = true;
+    const ext = stockRecord(limits.externalUsage);
+    if (ext && typeof ext.label === "string" && ext.label.trim() && typeof ext.url === "string") {
+      const safeLabel = this.clean(r, ext.label.trim());
+      const safeUrl = sanitizeProviderAuthUrl(ext.url);
+      const cleanedUrl = safeUrl ? this.clean(r, safeUrl) : undefined;
+      if (typeof safeLabel === "string" && safeLabel && typeof cleanedUrl === "string" && cleanedUrl) {
+        out.externalUsage = { label: safeLabel, url: cleanedUrl };
+      }
+    }
+    const unavailable = stockRecord(limits.unavailable);
+    if (unavailable && (unavailable.reason === "unsupported" || unavailable.reason === "probeFailed")) {
+      const msg = typeof unavailable.message === "string" && unavailable.message.trim()
+        ? this.clean(r, unavailable.message.trim())
+        : undefined;
+      out.unavailable = {
+        reason: unavailable.reason,
+        ...(typeof msg === "string" && msg ? { message: msg } : {}),
+      };
+    }
+    // Deliberately omit resetCredits (provider.consumeResetCredit stays unavailable) and credentialFingerprint.
+    return this.containsRegisteredSecret(r, out) ? null : out;
+  }
+
+  private sanitizeUsageLimitSourceSnapshots(r: Registration, rawSources: unknown): StockRecord[] {
+    if (!isLocalOwnerStockScope(r.scope) || !Array.isArray(rawSources)) return [];
+    const projected: StockRecord[] = [];
+    for (const rawSource of rawSources) {
+      const src = stockRecord(rawSource);
+      if (!src || (src.kind !== "cliproxy" && src.kind !== "http")) continue;
+      const id = typeof src.id === "string" && src.id.trim() ? this.clean(r, src.id.trim()) : undefined;
+      const label = typeof src.label === "string" && src.label.trim() ? this.clean(r, src.label.trim()) : undefined;
+      const checkedAt = typeof src.checkedAt === "string" && src.checkedAt.trim() ? this.clean(r, src.checkedAt.trim()) : undefined;
+      if (typeof id !== "string" || !id || typeof label !== "string" || !label || typeof checkedAt !== "string" || !checkedAt) {
+        continue;
+      }
+      const accounts: StockRecord[] = [];
+      if (Array.isArray(src.accounts)) {
+        for (const rawAcct of src.accounts) {
+          const acct = stockRecord(rawAcct);
+          if (!acct) continue;
+          const acctId = typeof acct.id === "string" && acct.id.trim() ? this.clean(r, acct.id.trim()) : undefined;
+          const driver = typeof acct.driver === "string" && acct.driver.trim() ? this.clean(r, acct.driver.trim()) : undefined;
+          const usageLimits = this.sanitizeUsageLimits(r, acct.usageLimits);
+          if (typeof acctId !== "string" || !acctId || typeof driver !== "string" || !driver || !usageLimits) continue;
+          const row: StockRecord = { id: acctId, driver, usageLimits };
+          if (typeof acct.email === "string" && acct.email.trim()) {
+            const email = this.clean(r, acct.email.trim());
+            if (typeof email === "string" && email) row.email = email;
+          }
+          if (typeof acct.plan === "string" && acct.plan.trim()) {
+            const plan = this.clean(r, acct.plan.trim());
+            if (typeof plan === "string" && plan) row.plan = plan;
+          }
+          if (Array.isArray(acct.models)) {
+            row.models = acct.models
+              .map((m) => (typeof m === "string" && m.trim() ? this.clean(r, m.trim()) : undefined))
+              .filter((m): m is string => typeof m === "string" && m.length > 0);
+          }
+          accounts.push(row);
+        }
+      }
+      const out: StockRecord = { id, kind: src.kind, label, checkedAt, accounts };
+      if (typeof src.origin === "string" && src.origin.trim()) {
+        const originVal = this.clean(r, src.origin.trim());
+        if (typeof originVal === "string" && originVal) out.origin = originVal;
+      }
+      if (typeof src.endpoint === "string" && src.endpoint.trim()) {
+        const endpointVal = this.clean(r, src.endpoint.trim());
+        if (typeof endpointVal === "string" && endpointVal) out.endpoint = endpointVal;
+      }
+      if (typeof src.error === "string" && src.error.trim()) {
+        const errVal = this.clean(r, src.error.trim());
+        if (typeof errVal === "string" && errVal) out.error = errVal;
+      }
+      if (Array.isArray(src.unreadProviders)) {
+        out.unreadProviders = src.unreadProviders
+          .map((p) => (typeof p === "string" && p.trim() ? this.clean(r, p.trim()) : undefined))
+          .filter((p): p is string => typeof p === "string" && p.length > 0);
+      }
+      if (Array.isArray(src.quotaAccounts)) {
+        const quotaAccounts: StockRecord[] = [];
+        for (const rawQuota of src.quotaAccounts) {
+          const qa = stockRecord(rawQuota);
+          if (!qa || !Array.isArray(qa.windows)) continue;
+          const qaId = typeof qa.id === "string" && qa.id.trim() ? this.clean(r, qa.id.trim()) : undefined;
+          const qaLabel = typeof qa.label === "string" && qa.label.trim() ? this.clean(r, qa.label.trim()) : undefined;
+          if (typeof qaId !== "string" || !qaId || typeof qaLabel !== "string" || !qaLabel) continue;
+          const qaWindows = qa.windows
+            .map((w) => this.sanitizeUsageWindow(r, w))
+            .filter((w): w is StockRecord => w !== null)
+            .map((w) => ({
+              id: w.id,
+              kind: w.kind,
+              label: w.label,
+              usedPercent: w.usedPercent,
+              ...(w.resetsAt !== undefined ? { resetsAt: w.resetsAt } : {}),
+            }));
+          const qaRow: StockRecord = { id: qaId, label: qaLabel, windows: qaWindows };
+          if (typeof qa.providerInstanceId === "string" && qa.providerInstanceId.trim()) {
+            const pid = this.clean(r, qa.providerInstanceId.trim());
+            if (typeof pid === "string" && pid) qaRow.providerInstanceId = pid;
+          }
+          quotaAccounts.push(qaRow);
+        }
+        out.quotaAccounts = quotaAccounts;
+      }
+      if (!this.containsRegisteredSecret(r, out)) projected.push(out);
+    }
+    return projected;
+  }
+
+  private sanitizeHostPressure(r: Registration, raw: unknown): StockRecord | null {
+    if (!isLocalOwnerStockScope(r.scope)) return null;
+    const pressure = stockRecord(raw);
+    if (!pressure) return null;
+    if (
+      typeof pressure.memory !== "string" || !HOST_PRESSURE_LEVELS.has(pressure.memory) ||
+      typeof pressure.cpu !== "string" || !HOST_PRESSURE_LEVELS.has(pressure.cpu) ||
+      typeof pressure.io !== "string" || !HOST_PRESSURE_LEVELS.has(pressure.io) ||
+      typeof pressure.disk !== "string" || !HOST_PRESSURE_LEVELS.has(pressure.disk)
+    ) {
+      return null;
+    }
+    const diskFreeBytes =
+      pressure.diskFreeBytes === null
+        ? null
+        : typeof pressure.diskFreeBytes === "number" && Number.isSafeInteger(pressure.diskFreeBytes) && pressure.diskFreeBytes >= 0
+          ? pressure.diskFreeBytes
+          : undefined;
+    if (diskFreeBytes === undefined || !Array.isArray(pressure.heaviestAgents)) return null;
+    const heaviestAgents: StockRecord[] = [];
+    for (const rawAgent of pressure.heaviestAgents) {
+      const agent = stockRecord(rawAgent);
+      if (!agent || typeof agent.agent !== "string" || !agent.agent.trim()) continue;
+      if (typeof agent.memoryBytes !== "number" || !Number.isSafeInteger(agent.memoryBytes) || agent.memoryBytes < 0) continue;
+      if (agent.cpuCores !== null && (typeof agent.cpuCores !== "number" || !Number.isFinite(agent.cpuCores))) continue;
+      const agentName = this.clean(r, agent.agent.trim());
+      if (typeof agentName !== "string" || !agentName) continue;
+      const threadId =
+        !isHostScopedStockBinding(r.scope) &&
+        typeof agent.threadId === "string" &&
+        agent.threadId === r.scope.threadId
+          ? agent.threadId
+          : null;
+      heaviestAgents.push({
+        threadId,
+        agent: agentName,
+        memoryBytes: agent.memoryBytes,
+        cpuCores: agent.cpuCores,
+      });
+    }
+    const out: StockRecord = {
+      memory: pressure.memory,
+      cpu: pressure.cpu,
+      io: pressure.io,
+      disk: pressure.disk,
+      diskFreeBytes,
+      heaviestAgents,
+    };
+    const rawSevereSince = stockRecord(pressure.severeSince);
+    if (rawSevereSince) {
+      const severeSince: StockRecord = {};
+      for (const key of ["memory", "disk", "cpu", "io"] as const) {
+        const val = rawSevereSince[key];
+        if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) {
+          severeSince[key] = val;
+        }
+      }
+      out.severeSince = severeSince;
+    }
+    return this.containsRegisteredSecret(r, out) ? null : out;
+  }
+
+  private recordObservedDescendant(r: Registration, pid: unknown, startTimeMs: unknown): void {
+    if (
+      typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 2 || pid > 2_147_483_647 ||
+      typeof startTimeMs !== "number" || !Number.isSafeInteger(startTimeMs) || startTimeMs < 0
+    ) {
+      return;
+    }
+    if (r.observedServerPid !== null && pid === r.observedServerPid) return;
+    if (r.observedDescendantProcesses.size >= MAX_OBSERVED_DESCENDANTS && !r.observedDescendantProcesses.has(pid)) {
+      r.observedDescendantProcesses.delete(r.observedDescendantProcesses.keys().next().value!);
+    }
+    r.observedDescendantProcesses.set(pid, startTimeMs);
+  }
+
+  private recordProcessDiagnosticsDescendants(r: Registration, raw: StockRecord): void {
+    const serverPid = raw.serverPid;
+    if (typeof serverPid === "number" && Number.isSafeInteger(serverPid) && serverPid >= 1) {
+      r.observedServerPid = serverPid;
+      r.observedDescendantProcesses.delete(serverPid);
+    }
+    if (!Array.isArray(raw.processes)) return;
+    for (const entry of raw.processes) {
+      const proc = stockRecord(entry);
+      if (!proc) continue;
+      if (proc.pid === r.observedServerPid || proc.pid === serverPid) continue;
+      if (typeof proc.depth !== "number" || !Number.isSafeInteger(proc.depth) || proc.depth < 1) continue;
+      this.recordObservedDescendant(r, proc.pid, proc.startTimeMs);
+    }
+  }
+
+  private recordResourceTelemetryDescendants(r: Registration, raw: StockRecord): void {
+    if (!Array.isArray(raw.processes)) return;
+    for (const entry of raw.processes) {
+      const proc = stockRecord(entry);
+      const identity = stockRecord(proc?.identity);
+      const pid = identity?.pid;
+      const startTimeMs = identity?.startTimeMs;
+      if (!proc || !identity) continue;
+      if (proc.category === "server") {
+        if (typeof pid === "number" && Number.isSafeInteger(pid) && pid >= 1) {
+          r.observedServerPid = pid;
+          r.observedDescendantProcesses.delete(pid);
+        }
+        continue;
+      }
+      if (typeof proc.category === "string" && SIGNALABLE_TELEMETRY_CATEGORIES.has(proc.category)) {
+        this.recordObservedDescendant(r, pid, startTimeMs);
+      }
+    }
+  }
+
+  private sanitizeProcessCommandEntries(r: Registration, rawList: unknown): StockRecord[] {
+    if (!Array.isArray(rawList)) return [];
+    const out: StockRecord[] = [];
+    for (const entry of rawList) {
+      const orig = stockRecord(entry);
+      if (!orig) continue;
+      const cleaned = stockRecord(this.clean(r, orig));
+      if (!cleaned) continue;
+      if (typeof orig.command === "string" && typeof cleaned.command !== "string") {
+        cleaned.command = "[redacted]";
+      }
+      if (typeof orig.name === "string" && typeof cleaned.name !== "string") {
+        cleaned.name = "";
+      }
+      if (!this.containsRegisteredSecret(r, cleaned)) out.push(cleaned);
+    }
+    return out;
+  }
+
+  private sanitizeProcessDiagnostics(r: Registration, raw: unknown): StockRecord | null {
+    const obj = stockRecord(raw);
+    if (!obj || typeof obj.serverPid !== "number" || !Array.isArray(obj.processes)) return null;
+    this.recordProcessDiagnosticsDescendants(r, obj);
+    const cleaned = stockRecord(this.clean(r, { ...obj, processes: [] }));
+    if (!cleaned) return null;
+    cleaned.processes = this.sanitizeProcessCommandEntries(r, obj.processes);
+    return this.containsRegisteredSecret(r, cleaned) ? null : cleaned;
+  }
+
+  private sanitizeResourceTelemetrySnapshot(r: Registration, raw: unknown): StockRecord | null {
+    const obj = stockRecord(raw);
+    if (!obj || !Array.isArray(obj.processes)) return null;
+    this.recordResourceTelemetryDescendants(r, obj);
+    const cleaned = stockRecord(this.clean(r, { ...obj, processes: [] }));
+    if (!cleaned) return null;
+    cleaned.processes = this.sanitizeProcessCommandEntries(r, obj.processes);
+    return this.containsRegisteredSecret(r, cleaned) ? null : cleaned;
+  }
+
+  private sanitizeProcessOrTelemetryHistory(r: Registration, raw: unknown): StockRecord | null {
+    const obj = stockRecord(raw);
+    if (!obj || !Array.isArray(obj.topProcesses)) return null;
+    const cleaned = stockRecord(this.clean(r, { ...obj, topProcesses: [] }));
+    if (!cleaned) return null;
+    cleaned.topProcesses = this.sanitizeProcessCommandEntries(r, obj.topProcesses);
+    return this.containsRegisteredSecret(r, cleaned) ? null : cleaned;
+  }
+
+  private sanitizeUsageSummary(r: Registration, raw: unknown): StockRecord | null {
+    const obj = stockRecord(raw);
+    if (!obj) return null;
+    const cleaned = stockRecord(this.clean(r, obj));
+    if (!cleaned) return null;
+    if (Array.isArray(cleaned.accessRequests)) {
+      const allowed = r.scope.allowedProviders;
+      cleaned.accessRequests = cleaned.accessRequests.filter((entry) => {
+        const req = stockRecord(entry);
+        const id = typeof req?.instanceId === "string" ? req.instanceId : "";
+        return isBuiltinLocalProviderId(id) && (!allowed || allowed.includes(id));
+      });
+    }
+    return this.containsRegisteredSecret(r, cleaned) ? null : cleaned;
+  }
+
+  private sanitizeStorageCleanupReport(r: Registration, raw: unknown): StockRecord | null {
+    const obj = stockRecord(raw);
+    if (
+      !obj ||
+      (obj.trigger !== "automatic" && obj.trigger !== "manual") ||
+      typeof obj.startedAt !== "string" ||
+      typeof obj.finishedAt !== "string" ||
+      !Array.isArray(obj.entries) ||
+      !stockRecord(obj.counts)
+    ) {
+      return null;
+    }
+    const normalizedEntries = obj.entries.flatMap((rawEntry) => {
+      const entry = stockRecord(rawEntry);
+      if (!entry) return [];
+      const threadId =
+        !isHostScopedStockBinding(r.scope) &&
+        typeof entry.threadId === "string" &&
+        entry.threadId === r.scope.threadId
+          ? entry.threadId
+          : null;
+      return [{ ...entry, threadId }];
+    });
+    const cleaned = stockRecord(this.clean(r, { ...obj, entries: normalizedEntries }));
+    if (!cleaned || !Array.isArray(cleaned.entries)) return null;
+    return this.containsRegisteredSecret(r, cleaned) ? null : cleaned;
+  }
+
+  private sanitizeDatabaseStorageStatus(r: Registration, raw: unknown): StockRecord | null {
+    const obj = stockRecord(raw);
+    if (
+      !obj ||
+      typeof obj.databaseBytes !== "number" || !Number.isFinite(obj.databaseBytes) ||
+      typeof obj.reclaimableBytes !== "number" || !Number.isFinite(obj.reclaimableBytes) ||
+      typeof obj.incrementalVacuumEnabled !== "boolean" ||
+      typeof obj.compactCommand !== "string"
+    ) {
+      return null;
+    }
+    const cleanedCommand = this.clean(r, obj.compactCommand);
+    const out: StockRecord = {
+      databaseBytes: obj.databaseBytes,
+      reclaimableBytes: obj.reclaimableBytes,
+      incrementalVacuumEnabled: obj.incrementalVacuumEnabled,
+      compactCommand: typeof cleanedCommand === "string" ? cleanedCommand : "",
+    };
+    if (typeof obj.canReclaim === "boolean") out.canReclaim = obj.canReclaim;
+    if (typeof obj.reclaimFailure === "string") {
+      const failure = this.clean(r, obj.reclaimFailure);
+      if (typeof failure === "string") out.reclaimFailure = failure;
+    }
+    return this.containsRegisteredSecret(r, out) ? null : out;
   }
 
   private async providerSetupRequest(
@@ -1734,19 +3147,280 @@ export class StockEngineBridge {
     }
   }
 
+  /**
+   * Devices and peers a call names must be ones the engine itself last listed to this
+   * registration: a device of the local host, or a peer environment from the owner's links, names
+   * or move options. A never-listed id is refused before any engine call.
+   */
+  private localOwnerMembership(r: Registration, method: string, payload: StockRecord): boolean {
+    switch (method) {
+      case "device.detail":
+      case "device.open":
+      case "device.shutdown":
+      case "device.action":
+        return typeof payload.deviceId === "string" && r.observedDevices.has(payload.deviceId);
+      case "device.close":
+        return payload.deviceId === undefined ||
+          (typeof payload.deviceId === "string" &&
+            (r.observedDeviceSessions.has(payload.deviceId) || r.observedDevices.has(payload.deviceId)));
+      case "threadHandoff.start":
+      case "peerLinks.unlink":
+        return typeof payload.environmentId === "string" && r.observedPeerEnvironments.has(payload.environmentId);
+      case "peerLinks.answerRequest": {
+        const answer = stockRecord(payload.answer);
+        return answer?.type !== "use-existing" ||
+          (typeof answer.environmentId === "string" && r.observedPeerEnvironments.has(answer.environmentId));
+      }
+      default:
+        return true;
+    }
+  }
+
+  private observePeerEnvironments(r: Registration, value: unknown, key: "links" | "options"): void {
+    const rows = stockRecord(value)?.[key];
+    if (!Array.isArray(rows)) return;
+    for (const row of rows) {
+      const environmentId = stockRecord(row)?.environmentId;
+      if (typeof environmentId !== "string") continue;
+      if (r.observedPeerEnvironments.size >= MAX_OBSERVED_PEER_ENVIRONMENTS && !r.observedPeerEnvironments.has(environmentId)) {
+        return;
+      }
+      r.observedPeerEnvironments.add(environmentId);
+    }
+  }
+
+  /**
+   * Projects a device service state and records the devices and sessions it names. The hub path is
+   * this registration's own proxy path, so the renderer never learns the engine's hub address.
+   */
+  private deviceState(r: Registration, raw: unknown): StockRecord | null {
+    const state = scopedDeviceServiceState(raw, r.scope, (value) => this.clean(r, value));
+    if (!state) return null;
+    r.observedDevices = new Set([...state.observed.devices].slice(0, MAX_OBSERVED_DEVICES));
+    r.observedDeviceSessions = new Set([...state.observed.sessions].slice(0, MAX_OBSERVED_DEVICES));
+    return { ...state.value, hubBasePath: STOCK_DEVICE_HUB_PREFIX + r.deviceHubKey };
+  }
+
+  /**
+   * Peer link listing, linking, unlinking and link request answers, run by Desktop main on the
+   * owner's own engine session with the access scopes. Settings authority is read before and after
+   * the call, the socket must be the one that asked, and a pairing code is registered as a secret
+   * before it leaves, so an echo anywhere in the reply fails closed.
+   */
+  private async peerLinkRequest(
+    r: Registration, id: string, socket: ActiveSocket, requestKey: string, requestId: RpcWireId,
+    method: string, rawPayload: unknown,
+  ): Promise<void> {
+    const port = this.options.peerLinks;
+    if (!port || !this.peerLinksAdmitted(r) || !PEER_LINK_PORT_METHODS.has(method)) {
+      return this.failedRpc(r, id, requestId, method, "unavailable");
+    }
+    const payload = scopedRpcInput(method, rawPayload, r.scope, (attachment) => r.attachments.has(attachment));
+    if (!payload || !this.localOwnerMembership(r, method, payload) ||
+        socket.setup.size >= MAX_PROVIDER_SETUP_REQUESTS || socket.setup.has(requestKey) || socket.requests.has(requestKey)) {
+      return this.failedRpc(r, id, requestId, method, "invalid_input");
+    }
+    if (isHostScopedStockBinding(r.scope) && !HOST_SCOPED_ENGINE_RPC_METHODS.has(method)) {
+      return this.failedRpc(r, id, requestId, method, "unavailable");
+    }
+    const answer = stockRecord(payload.answer);
+    const secrets = [payload.pairingCode, answer?.pairingCode].filter((value): value is string => typeof value === "string");
+    if (!this.rememberSecretValues(r, secrets)) return this.failedRpc(r, id, requestId, method, "invalid_input");
+    const entry: ProviderSetupRequest = { stop: new AbortController(), pendingAcks: 0 };
+    socket.setup.set(requestKey, entry);
+    const signal = AbortSignal.any([r.stop.signal, entry.stop.signal, AbortSignal.timeout(PROVIDER_SETUP_DEADLINE)]);
+    const live = () => !signal.aborted && this.current(r) && r.sockets.get(id) === socket && socket.setup.get(requestKey) === entry;
+    const write = stockDisposition("rpc", method) === "local_owner_write";
+    const authorized = async () => {
+      if (!live() || !this.peerLinksAdmitted(r)) return reject();
+      await this.authorizeSettings(r, write, AbortSignal.any([signal, AbortSignal.timeout(DEADLINE)]));
+      if (!live() || !this.peerLinksAdmitted(r)) return reject();
+    };
+    const fail = (reason: StockDenialReason) => {
+      if (socket.setup.get(requestKey) !== entry) return;
+      socket.setup.delete(requestKey);
+      entry.stop.abort();
+      if (r.sockets.get(id) === socket) this.failedRpc(r, id, requestId, method, reason);
+    };
+    try {
+      await authorized();
+    } catch {
+      return fail("unauthorized");
+    }
+    let raw: unknown;
+    try {
+      raw = await port.call(
+        r.context, r.scope, { method: method as StockPeerLinkPortMethod, payload }, signal,
+        () => live() && this.peerLinksAdmitted(r),
+      );
+    } catch {
+      return fail("write_failed");
+    }
+    try {
+      await authorized();
+    } catch {
+      return fail("unauthorized");
+    }
+    if (this.containsRegisteredSecret(r, raw)) return fail("filtered_output");
+    const clean = (value: unknown) => this.clean(r, value);
+    let value: unknown;
+    switch (method) {
+      case "peerLinks.list":
+        value = scopedPeerLinkList(raw, clean);
+        if (value) this.observePeerEnvironments(r, value, "links");
+        break;
+      case "peerLinks.link":
+        value = scopedPeerLink(raw, clean);
+        if (value) this.observePeerEnvironments(r, { links: [value] }, "links");
+        break;
+      case "peerLinks.unlink":
+        value = scopedPeerLinkRemoveResult(raw);
+        if (stockRecord(value)?.removed === true) r.observedPeerEnvironments.delete(payload.environmentId as string);
+        break;
+      default:
+        value = undefined;
+    }
+    if (value === null || (value !== undefined && this.containsRegisteredSecret(r, value))) return fail("filtered_output");
+    if (!live()) return;
+    socket.setup.delete(requestKey);
+    this.finishRpc(r, id, requestId, value);
+  }
+
+  /**
+   * Whether this registration is the Desktop local owner's own session: the owner port exists only
+   * there, so a relayed session, a viewer or a read-only binding fails every clause.
+   */
+  private ownerSessionAdmitted(r: Registration): boolean {
+    return Boolean(this.options.ownerRpc) && this.providerSetupAdmitted(r);
+  }
+
+  /** Whether a connector sign-in notice on the bound thread is offered to this registration. */
+  private ownerConnectorSignIn(r: Registration): boolean {
+    return this.ownerRpcAdmitted(r, "provider.mcpSignIn.start");
+  }
+
+  /**
+   * Whether this registration may make an owner write that is not provider setup: the owner port
+   * is configured, provider setup is admitted, and the binding is the kind the method needs (the
+   * admitted host binding for environment-wide calls, the owner's project binding for project
+   * settings, and the project binding with a bound thread otherwise).
+   */
+  private ownerRpcAdmitted(r: Registration, method: string): boolean {
+    return Boolean(this.options.ownerRpc) && this.providerSetupAdmitted(r) &&
+      isStockOwnerRpcWrite(method) && stockOwnerRpcBindingAdmits(method, r.scope);
+  }
+
+  /**
+   * Issue tracker connections, source control sign-in, MCP sign-in, agent MCP configs and ACP
+   * registry writes, run by Desktop main on the owner's own engine session. Settings authority and
+   * the method's allowlist are re-read before and after the call, the socket must be the one that
+   * asked, and a submitted token, code, address or header is registered as a secret before it
+   * leaves, so an echo anywhere in the reply fails closed. Diagnostics name the method and a
+   * reason code only, never the payload.
+   */
+  private async ownerSettingsRequest(
+    r: Registration, id: string, socket: ActiveSocket, requestKey: string, requestId: RpcWireId,
+    method: string, rawPayload: unknown,
+  ): Promise<void> {
+    const port = this.options.ownerRpc;
+    if (!port || !this.ownerRpcAdmitted(r, method)) return this.failedRpc(r, id, requestId, method, "unavailable");
+    const input = stockOwnerRpcInput(method, rawPayload, r.scope);
+    if (!input || stockDisposition("rpc", input.method) !== "local_owner_write" ||
+        socket.setup.size >= MAX_PROVIDER_SETUP_REQUESTS || socket.setup.has(requestKey) || socket.requests.has(requestKey)) {
+      return this.failedRpc(r, id, requestId, method, "invalid_input");
+    }
+    // A connector sign-in names a provider session whose notice this binding already received.
+    if ((input.method === "provider.mcpSignIn.start" || input.method === "provider.mcpSignIn.complete") &&
+        !r.mcpSignInProviderThreads.has(String(input.payload.providerThreadId))) {
+      return this.failedRpc(r, id, requestId, method, "invalid_input");
+    }
+    if (!this.rememberSecretValues(r, input.secrets)) return this.failedRpc(r, id, requestId, method, "invalid_input");
+    const entry: ProviderSetupRequest = { stop: new AbortController(), pendingAcks: 0 };
+    socket.setup.set(requestKey, entry);
+    // A device sign-in waits on the user and an ACP install downloads an agent, so the call runs
+    // on its own signal and deadline.
+    const signal = AbortSignal.any([r.stop.signal, entry.stop.signal, AbortSignal.timeout(PROVIDER_SETUP_DEADLINE)]);
+    const live = () => !signal.aborted && this.current(r) && r.sockets.get(id) === socket && socket.setup.get(requestKey) === entry;
+    const authorized = async () => {
+      if (!live() || !this.ownerRpcAdmitted(r, method)) return reject();
+      const access = await this.authorizeSettings(r, true, AbortSignal.any([signal, AbortSignal.timeout(DEADLINE)]));
+      if (!live() || !this.ownerRpcAdmitted(r, method) || !stockOwnerRpcAdmits(input, access)) return reject();
+    };
+    const fail = (reason: StockDenialReason) => {
+      if (socket.setup.get(requestKey) !== entry) return;
+      socket.setup.delete(requestKey);
+      entry.stop.abort();
+      if (r.sockets.get(id) === socket) this.failedRpc(r, id, requestId, method, reason);
+    };
+    try {
+      await authorized();
+    } catch {
+      return fail("unauthorized");
+    }
+    let raw: unknown;
+    try {
+      raw = await port.call(r.context, r.scope, input, signal, () => live() && this.ownerRpcAdmitted(r, method));
+    } catch {
+      return fail("write_failed");
+    }
+    try {
+      await authorized();
+    } catch {
+      return fail("unauthorized");
+    }
+    if (this.containsRegisteredSecret(r, raw)) return fail("filtered_output");
+    const result = stockOwnerRpcResult(input, raw);
+    if (!result.ok || (result.value !== undefined && this.containsRegisteredSecret(r, result.value))) {
+      return fail("filtered_output");
+    }
+    let value: unknown = result.value;
+    if (input.method === "issueTrackers.connect") {
+      value = scopedIssueTrackerConnection(result.value, r.scope, (item) => this.clean(r, item)) ?? undefined;
+      if (value === undefined || this.containsRegisteredSecret(r, value)) return fail("filtered_output");
+    } else if (value !== undefined && !input.method.startsWith("issueTrackers.") && !input.method.startsWith("sourceControl.") &&
+        input.method !== "mcpGateway.signIn.start" && input.method !== "provider.mcpSignIn.start") {
+      // A sign-in page carries its own loopback return address, which the cleaner would strip; it is
+      // rebuilt as https above. Every other MCP and ACP reply also passes the seat's cleaner
+      // unchanged or fails.
+      const cleaned = this.clean(r, value);
+      if (JSON.stringify(cleaned) !== JSON.stringify(value)) return fail("filtered_output");
+      value = cleaned;
+    }
+    if (!live()) return;
+    socket.setup.delete(requestKey);
+    this.finishRpc(r, id, requestId, value);
+  }
+
   private keybindingsResult(current: readonly StockKeybinding[]): StockRecord {
     return this.options.keybindings?.result(current) ?? { keybindings: [], keybindingsOverridesOnly: true, issues: [] };
   }
 
   private capabilities(r: Registration, raw: unknown): StockRecord {
     const capabilities = stockRecord(raw);
+    const localOwner = isLocalOwnerStockScope(r.scope);
+    const localDiagnosticsCaps = localOwner
+      ? Object.fromEntries(
+          LOCAL_OWNER_DIAGNOSTICS_CAPABILITIES
+            .filter((cap) => capabilities?.[cap] === true)
+            .map((cap) => [cap, true] as const),
+        )
+      : {};
+    // Linking is the owner's own. Client pairing, hosted approval and linked thread reads stay closed.
+    const peerLinkCaps = this.peerLinksAdmitted(r) && capabilities?.peerLinks === true
+      ? Object.fromEntries(
+          ["peerLinks", "linkFence", "threadImport", "peerLinkPairingCodes"]
+            .filter((cap) => capabilities?.[cap] === true)
+            .map((cap) => [cap, true] as const),
+        )
+      : {};
     if (isHostScopedStockBinding(r.scope)) {
       return {
         ...(capabilities?.modelCatalogRefresh === true ? { modelCatalogRefresh: true } : {}),
+        ...localDiagnosticsCaps,
+        ...peerLinkCaps,
       };
     }
     const maxUploadBytes = stockRecord(capabilities?.fileAttachments)?.maxUploadBytes;
-    const localOwner = isLocalOwnerStockScope(r.scope);
     const canWrite = r.scope.canWrite === true && r.scope.role !== "viewer";
     return {
       ...(capabilities?.threadStop === true ? { threadStop: true } : {}),
@@ -1762,10 +3436,18 @@ export class StockEngineBridge {
       ...(localOwner && r.scope.canWrite && capabilities?.threadPullRequestWatch === true
         ? { threadPullRequestWatch: true } : {}),
       ...(localOwner && capabilities?.linkedThreadRefreshes === true ? { linkedThreadRefreshes: true } : {}),
+      ...(localOwner && capabilities?.issues === true ? { issues: true } : {}),
+      ...(localOwner && canWrite && capabilities?.threadPullRequestLinking === true
+        ? { threadPullRequestLinking: true } : {}),
+      ...(localOwner && canWrite && capabilities?.pullRequestStackActions === true
+        ? { pullRequestStackActions: true } : {}),
+      ...(this.previewAdmitted(r) && capabilities?.serverBrowser === true ? { serverBrowser: true } : {}),
       ...(localOwner && capabilities?.shellThreadFamilies === true ? { shellThreadFamilies: true } : {}),
       ...(localOwner && r.scope.canWrite && capabilities?.oneTimeSchedules === true ? { oneTimeSchedules: true } : {}),
       ...(localOwner && r.scope.canWrite && capabilities?.scheduledTaskThreadModes === true
         ? { scheduledTaskThreadModes: true } : {}),
+      ...localDiagnosticsCaps,
+      ...peerLinkCaps,
     };
   }
 
@@ -1773,12 +3455,37 @@ export class StockEngineBridge {
     const providers = isHostScopedStockBinding(r.scope)
       ? {}
       : Object.fromEntries(Object.entries(r.providerOverrides ?? {}).filter(([id]) => providerIds.includes(id)));
+    const localOwner = isLocalOwnerStockScope(r.scope);
+    const allowedForUsage = providerIds.length > 0 ? providerIds : (r.scope.allowedProviders ?? []);
+    const providerInstances = localOwner && r.providerUsageAccess
+      ? Object.fromEntries(
+          Object.entries(r.providerUsageAccess)
+            .filter(([id]) => isBuiltinLocalProviderId(id) && (allowedForUsage.length === 0 || allowedForUsage.includes(id)))
+            .map(([id, usageAccess]) => [id, { driver: id, usageAccess }]),
+        )
+      : {};
     return {
       defaultRuntimeMode: r.scope.runtimeCeiling ?? "approval-required",
-      enableAgentBrowserAccess: false, enablePreviewTunnel: false,
+      enableAgentBrowserAccess: this.previewAdmitted(r) && r.agentBrowserAccessEnabled, enablePreviewTunnel: false,
       // Only the local owner sees the engine's real flag. Everyone else is told checks are off.
       enableProviderUpdateChecks: this.providerSetupAdmitted(r) && r.providerUpdateChecks,
+      // Thread groups are a seat's own thread metadata. Workflows are host-wide: only the admitted
+      // local owner host scope sees the engine's switch, so a seat never offers /workflows.
+      threadGroupsEnabled: !isHostScopedStockBinding(r.scope) && r.threadGroupsEnabled,
+      workflowsEnabled: isAdmittedHostScopedStockBinding(r.scope) && r.workflowsEnabled,
+      // The Labs MCP gateway and the environment's servers exist only for the admitted local owner
+      // host binding; every other binding gets neither key, so the stock Tools page stays empty.
+      ...(this.mcpSettingsAdmitted(r) ? { mcpGatewayEnabled: r.mcpGatewayEnabled, mcpServers: r.mcpServers ?? {} } : {}),
+      // Devices and linked environments are the local owner's own; everyone else sees them off.
+      enableDeviceSupport: this.providerSetupAdmitted(r) && r.deviceSupportEnabled,
+      enableAgentDeviceAccess: this.providerSetupAdmitted(r) && r.agentDeviceAccessEnabled,
+      deviceOnboardingCompleted: this.providerSetupAdmitted(r) && r.deviceOnboardingCompleted,
+      linkedEnvironmentsEnabled: this.peerLinksAdmitted(r) && r.linkedEnvironmentsEnabled,
+      simlockDeviceHostsEnabled: false,
       projectSettingsOverrides: Object.keys(providers).length ? { [r.scope.projectId]: { providerInstances: providers } } : {},
+      ...(localOwner && r.storageCleanup ? { storageCleanup: r.storageCleanup } : {}),
+      ...(localOwner && r.usageLimitSources ? { usageLimitSources: r.usageLimitSources } : {}),
+      ...(localOwner && Object.keys(providerInstances).length > 0 ? { providerInstances } : {}),
     };
   }
 
@@ -1908,12 +3615,16 @@ export class StockEngineBridge {
       if (!cleaned) return [];
       const safeAdvisory = versionAdvisory && !this.containsRegisteredSecret(r, versionAdvisory) ? versionAdvisory : null;
       const safeUpdate = updateState && !this.containsRegisteredSecret(r, updateState) ? updateState : null;
+      const usageLimits = isLocalOwnerStockScope(r.scope) && provider.usageLimits !== undefined
+        ? this.sanitizeUsageLimits(r, provider.usageLimits)
+        : null;
       // Added after the redactor: it removes strings it distrusts, and these shapes need their null keys.
       const row: StockRecord = {
         ...cleaned,
         ...(setup ? { setup } : {}),
         ...(safeAdvisory ? { versionAdvisory: safeAdvisory } : {}),
         ...(safeUpdate ? { updateState: safeUpdate } : {}),
+        ...(usageLimits ? { usageLimits } : {}),
       };
       if (this.containsRegisteredSecret(r, row)) return [];
       return [row];
@@ -1937,15 +3648,22 @@ export class StockEngineBridge {
     const platform = stockRecord(environment?.platform);
     if (!environment || !platform) return null;
     const hostScoped = isHostScopedStockBinding(r.scope);
+    const localOwner = isLocalOwnerStockScope(r.scope);
     const allowProjectOverrides = !hostScoped && projectSettingsAllowed;
     const settingsProviders = allowProjectOverrides && allowed ? allowed : [];
-    this.recordProviderUpdateChecks(r, stockRecord(config.settings));
+    this.recordLocalOwnerSettings(r, stockRecord(config.settings) ?? stockRecord(config.sparseSettings), allowed);
     const managedPolicy = allowed && this.providerSetupAdmitted(r) ? stockManagedPolicySummary(allowed) : null;
     const providers = this.sanitizeProviders(r, config.providers, allowed);
     const profiles = stockRecord(config.modelCapabilityProfiles)
       ? stockRecord(this.clean(r, config.modelCapabilityProfiles))
       : null;
     const fleetUpdate = this.fleetHostUpdateMetadata(r);
+    const usageLimitSources = localOwner && Array.isArray(config.usageLimitSources)
+      ? this.sanitizeUsageLimitSourceSnapshots(r, config.usageLimitSources)
+      : undefined;
+    const hostPressure = localOwner && config.hostPressure !== undefined
+      ? this.sanitizeHostPressure(r, config.hostPressure)
+      : null;
     return {
       environment: {
         environmentId: r.environmentId, label: this.options.label ?? "Local",
@@ -1966,7 +3684,9 @@ export class StockEngineBridge {
       observability: { logsDirectoryPath: "/", localTracingEnabled: false, otlpTracesEnabled: false, otlpMetricsEnabled: false },
       settings: this.settings(r, settingsProviders),
       ...(managedPolicy ? { managedPolicy } : {}),
-      ...(!hostScoped && isLocalOwnerStockScope(r.scope) && config.shellThreadFamilies === true ? { shellThreadFamilies: true } : {}),
+      ...(!hostScoped && localOwner && config.shellThreadFamilies === true ? { shellThreadFamilies: true } : {}),
+      ...(usageLimitSources !== undefined ? { usageLimitSources } : {}),
+      ...(hostPressure ? { hostPressure } : {}),
     };
   }
 
@@ -1980,15 +3700,38 @@ export class StockEngineBridge {
     const config = stockRecord(isSnap ? event.config : event.payload);
     if (!config) return null;
     const hostScoped = isHostScopedStockBinding(r.scope);
+    const localOwner = isLocalOwnerStockScope(r.scope);
     const allowProjectOverrides = !hostScoped && projectSettingsAllowed;
     if (allowProjectOverrides && allowed && (isSnap || type === "settingsUpdated")) {
       r.providerOverrides = stockProjectProviderOverrides(stockRecord(config.settings)?.projectSettingsOverrides, r.scope.projectId, allowed);
     }
     if (type === "settingsUpdated" || type === "settingsPatched") {
-      this.recordProviderUpdateChecks(r, type === "settingsUpdated" ? stockRecord(config.settings) : config);
-      return (allowProjectOverrides || (hostScoped && this.providerSetupAdmitted(r))) && allowed
-        ? { version: 1, type: "settingsUpdated", payload: { settings: this.settings(r, allowProjectOverrides ? allowed : []) } }
-        : null;
+      if (type === "settingsUpdated") {
+        this.recordLocalOwnerSettings(r, stockRecord(config.settings), allowed);
+      } else {
+        const resetKeys = Array.isArray(config.reset)
+          ? config.reset.filter((k): k is string => typeof k === "string")
+          : undefined;
+        this.recordLocalOwnerSettings(r, stockRecord(config.set) ?? config, allowed, resetKeys);
+      }
+      if (!(allowProjectOverrides || (hostScoped && this.providerSetupAdmitted(r))) || !allowed) {
+        return null;
+      }
+      const nextSettings = this.settings(r, allowProjectOverrides ? allowed : []);
+      if (this.containsRegisteredSecret(r, nextSettings)) return null;
+      return { version: 1, type: "settingsUpdated", payload: { settings: nextSettings } };
+    }
+    if (type === "usageLimitSourcesUpdated") {
+      if (!localOwner || !Array.isArray(config.sources)) return null;
+      return {
+        version: 1,
+        type,
+        payload: { sources: this.sanitizeUsageLimitSourceSnapshots(r, config.sources) },
+      };
+    }
+    if (type === "hostPressureUpdated") {
+      const pressure = this.sanitizeHostPressure(r, config);
+      return pressure ? { version: 1, type, payload: pressure } : null;
     }
     if (type === "discoveryUpdated") {
       return { version: 1, type, payload: { availableEditors: [] } };
@@ -2003,10 +3746,54 @@ export class StockEngineBridge {
         const cleaned = stockRecord(this.clean(r, {
           instanceId,
           ...(typeof stamp.checkedAt === "string" ? { checkedAt: stamp.checkedAt } : {}),
+          ...(localOwner && typeof stamp.usageLimitsCheckedAt === "string"
+            ? { usageLimitsCheckedAt: stamp.usageLimitsCheckedAt }
+            : {}),
         }));
         return cleaned ? [cleaned] : [];
       }) : [];
-      return providers.length ? { version: 1, type, payload: { providers } } : null;
+      const usageLimitSources = localOwner && Array.isArray(config.usageLimitSources)
+        ? config.usageLimitSources.flatMap((entry) => {
+            const stamp = stockRecord(entry);
+            if (!stamp || typeof stamp.id !== "string" || !stamp.id.trim()) return [];
+            const accounts = Array.isArray(stamp.accounts)
+              ? stamp.accounts.flatMap((rawAcct) => {
+                  const acct = stockRecord(rawAcct);
+                  if (
+                    !acct ||
+                    typeof acct.index !== "number" || !Number.isSafeInteger(acct.index) || acct.index < 0 ||
+                    typeof acct.id !== "string" || !acct.id.trim() ||
+                    typeof acct.checkedAt !== "string" || !acct.checkedAt.trim()
+                  ) {
+                    return [];
+                  }
+                  const cleanedAcct = stockRecord(this.clean(r, {
+                    index: acct.index,
+                    id: acct.id.trim(),
+                    checkedAt: acct.checkedAt.trim(),
+                  }));
+                  return cleanedAcct ? [cleanedAcct] : [];
+                })
+              : undefined;
+            const cleaned = stockRecord(this.clean(r, {
+              id: stamp.id.trim(),
+              ...(typeof stamp.checkedAt === "string" && stamp.checkedAt.trim()
+                ? { checkedAt: stamp.checkedAt.trim() }
+                : {}),
+              ...(accounts && accounts.length > 0 ? { accounts } : {}),
+            }));
+            return cleaned ? [cleaned] : [];
+          })
+        : [];
+      if (!providers.length && !usageLimitSources.length) return null;
+      return {
+        version: 1,
+        type,
+        payload: {
+          ...(providers.length ? { providers } : {}),
+          ...(usageLimitSources.length ? { usageLimitSources } : {}),
+        },
+      };
     }
     if (type === "providerStatuses") {
       const providers = this.sanitizeProviders(r, config.providers, allowed);
@@ -2074,6 +3861,9 @@ export class StockEngineBridge {
     decoded: unknown,
     hasFamilyInvalidation = false,
   ) {
+    if ((Array.isArray(decoded) ? decoded : [decoded]).some((item) => stockRecord(item)?._tag !== "Pong")) {
+      this.markActive(r);
+    }
     await this.authorize(r, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)]));
     if (r.sockets.get(id) !== socket) {
       if (hasFamilyInvalidation) this.invalidateFamilyToRoot(r);
@@ -2104,18 +3894,29 @@ export class StockEngineBridge {
           }
         }
       }
-      const clean = (value: unknown) => this.clean(r, value);
+      const clean = (value: unknown) => this.clean(r, value, request.viewThreadId);
+      const subDisposition = stockDisposition("subscription", request.method);
+      const isLocalOwnerStream =
+        subDisposition === "local_owner_stream" && !isStockProviderSetupStream(request.method);
       if (frame._tag === "Chunk" && Array.isArray(frame.values) && request.pendingAcks < MAX_PENDING_ACKS &&
-          stockDisposition("subscription", request.method) === "scoped_stream") {
+          (subDisposition === "scoped_stream" || isLocalOwnerStream)) {
         const schedule = request.method === "scheduledTasks.subscribe";
         const settings = request.method === "subscribeServerConfig" && r.scope.keyId && this.options.authorizeSettings;
-        const access = settings ? await this.authorizeSettings(r, false, AbortSignal.any([
+        const workflow = WORKFLOW_STREAM_METHODS.has(request.method);
+        const access = settings || isLocalOwnerStream || (workflow && hostScoped)
+          ? await this.authorizeSettings(r, false, AbortSignal.any([
           r.stop.signal, AbortSignal.timeout(DEADLINE),
         ])).catch(() => null) : undefined;
         const scheduleAccess = schedule ? await this.authorizeSchedules(r, AbortSignal.any([
           r.stop.signal, AbortSignal.timeout(DEADLINE),
         ])).catch(() => null) : undefined;
         if (r.sockets.get(id) !== socket || socket.requests.get(requestKey) !== request) continue;
+        if (isLocalOwnerStream && (!access || !this.providerSetupAdmitted(r))) {
+          socket.requests.delete(requestKey);
+          socket.network.send(JSON.stringify({ _tag: "Interrupt", requestId }));
+          this.failedRpc(r, id, requestId, request.method, "unauthorized");
+          continue;
+        }
         if (schedule && !scheduleAccess) {
           r.providerOverrides = undefined;
           socket.requests.delete(requestKey);
@@ -2133,16 +3934,56 @@ export class StockEngineBridge {
           this.failedRpc(r, id, requestId, request.method, "unauthorized");
           continue;
         }
+        if (request.viewThreadId && !this.sideChatTarget(r, request.viewThreadId)) {
+          // The side chat left this seat's record or family: its read ends here.
+          socket.requests.delete(requestKey);
+          socket.network.send(JSON.stringify({ _tag: "Interrupt", requestId }));
+          this.failedRpc(r, id, requestId, request.method, "unauthorized");
+          continue;
+        }
         const values: unknown[] = [];
-        const ctx = this.scopeContext(r);
+        const ctx = this.viewContext(r, request);
         for (const row of frame.values) {
           let item: unknown;
           if (request.method === "subscribeServerConfig") {
             item = this.serverConfig(
               r, row, access?.allowedProviders, access?.projectSettingsAllowed !== false,
             );
+          } else if (request.method === "subscribePreviewEvents") {
+            const event = stockRecord(row);
+            if (!event || !this.previewThread(r, event.threadId)) continue;
+            const threadId = event.threadId;
+            item = r.previewTabs.event(event, threadId, (tabId, refused) => {
+              this.closeTabStreams(r, threadId, tabId);
+              if (refused) socket.network.send(JSON.stringify({
+                _tag: "Request", id: String(--this.previewCloseId), tag: "preview.close",
+                payload: { threadId, tabId }, headers: [],
+              }));
+            }, this.containsRegisteredSecret(r, event));
+          } else if (request.method === "subscribeResourceTelemetry") {
+            item = this.sanitizeResourceTelemetrySnapshot(r, row);
+          } else if (request.method === "subscribeDeviceState") {
+            item = this.containsRegisteredSecret(r, row) ? null : this.deviceState(r, row);
+          } else if (request.method === "server.getDatabaseStorage") {
+            if (row === null) {
+              request.sequence++;
+              values.push(null);
+              continue;
+            }
+            item = this.sanitizeDatabaseStorageStatus(r, row);
+          } else if (request.method === "server.getStorageCleanupReport") {
+            if (row === null) {
+              request.sequence++;
+              values.push(null);
+              continue;
+            }
+            item = this.sanitizeStorageCleanupReport(r, row);
           } else if (request.method === "scheduledTasks.subscribe") {
             item = scheduleAccess ? this.schedules(r, row, scheduleAccess.allowedProviders) : null;
+          } else if (workflow) {
+            // A frame that carries a registered secret is dropped whole, never redacted in place.
+            item = access && !this.containsRegisteredSecret(r, row)
+              ? stockRecord(scopedWorkflowValue(row, r.scope, clean)) : null;
           } else if (request.method === "orchestration.subscribeCommandOutput") {
             item = scopedCommandOutputFrame(row, clean);
           } else if (request.method === "orchestration.subscribePromptSuggestion") {
@@ -2176,7 +4017,7 @@ export class StockEngineBridge {
           } else {
             item = scopedStreamItem(
               request.method, row, r.scope, clean, request.sequence + 1,
-              (rawCursor) => this.cursor(r, rawCursor),
+              (rawCursor) => this.cursor(r, rawCursor, request.viewThreadId),
               ctx,
             );
             if (request.method === "orchestration.subscribeShell" && isLocalOwnerStockScope(r.scope)) {
@@ -2214,7 +4055,9 @@ export class StockEngineBridge {
         }
         if (values.length) {
           request.pendingAcks++;
-          this.recordAttachments(r, values);
+          if (request.method === "orchestration.subscribeThread") {
+            this.recordThreadStreamAttachments(r, values, request.viewThreadId);
+          }
           this.emit(r, { id, kind: "message", frame: JSON.stringify({ _tag: "Chunk", requestId, values }) });
         } else {
           socket.network.send(JSON.stringify({ _tag: "Ack", requestId }));
@@ -2226,9 +4069,39 @@ export class StockEngineBridge {
           this.failedRpc(r, id, requestId, request.method, "engine_error");
           continue;
         }
+        if (request.viewThreadId && !this.sideChatTarget(r, request.viewThreadId)) {
+          this.failedRpc(r, id, requestId, request.method, "unauthorized");
+          continue;
+        }
         let value: unknown;
         switch (request.method) {
+          case "preview.list":
+          case "preview.open":
+          case "preview.resize":
+          case "preview.adjust":
+          case "preview.close": {
+            const thread = request.payload?.threadId;
+            const tabId = request.payload?.tabId;
+            if (!this.previewThread(r, thread) || this.containsRegisteredSecret(r, exit.value)) {
+              value = null;
+            } else if (request.method === "preview.close") {
+              if (typeof tabId === "string") {
+                r.previewTabs.forget(thread, tabId);
+                this.closeTabStreams(r, thread, tabId);
+              }
+            } else if (request.method === "preview.list") {
+              value = r.previewTabs.list(thread, exit.value);
+            } else {
+              value = r.previewTabs.snapshot(thread, exit.value, typeof tabId === "string" ? tabId : undefined);
+            }
+            break;
+          }
+          case "subscribePreviewEvents":
           case "subscribeServerConfig":
+          case "subscribeResourceTelemetry":
+          case "subscribeDeviceState":
+          case "server.getDatabaseStorage":
+          case "server.getStorageCleanupReport":
           case "scheduledTasks.subscribe":
           case "orchestration.subscribeShell":
           case "orchestration.subscribeThread":
@@ -2251,9 +4124,12 @@ export class StockEngineBridge {
           case "terminal.resize":
           case "terminal.clear":
           case "terminal.close":
+          case "orchestration.stopWorkflow":
+          case "workflows.subscribe":
+          case "workflows.counts":
             break;
           case "orchestration.getThreadProjection":
-            value = scopedProjection(exit.value, r.scope, clean, this.scopeContext(r));
+            value = scopedProjection(exit.value, r.scope, clean, this.viewContext(r, request));
             break;
           case "orchestration.getThreadFamily": {
             if (request.familyRevision !== r.familyRevision) {
@@ -2297,7 +4173,7 @@ export class StockEngineBridge {
           case "orchestration.getTurnItem": {
             const out = stockRecord(exit.value);
             if (!out) { value = null; break; }
-            value = { item: out.item === null ? null : scopedTurnItem(out.item, r.scope, clean, this.scopeContext(r)) };
+            value = { item: out.item === null ? null : scopedTurnItem(out.item, r.scope, clean, this.viewContext(r, request)) };
             break;
           }
           case "orchestration.forceStopThread": {
@@ -2332,8 +4208,92 @@ export class StockEngineBridge {
               : undefined;
             if (r.sockets.get(id) !== socket) continue;
             if (hostScoped && !access) { value = null; break; }
-            this.recordProviderUpdateChecks(r, stockRecord(exit.value));
-            value = this.settings(r, hostScoped || access?.projectSettingsAllowed === false ? [] : (access?.allowedProviders ?? []));
+            this.recordLocalOwnerSettings(r, stockRecord(exit.value), access?.allowedProviders);
+            const projected = this.settings(r, hostScoped || access?.projectSettingsAllowed === false ? [] : (access?.allowedProviders ?? []));
+            value = this.containsRegisteredSecret(r, projected) ? null : projected;
+            break;
+          }
+          case "server.updateSettings": {
+            if (!this.providerSetupAdmitted(r)) {
+              this.failedRpc(r, id, requestId, request.method, "unauthorized");
+              continue;
+            }
+            const access = await this.authorizeSettings(r, true, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)])).catch(() => null);
+            if (r.sockets.get(id) !== socket) continue;
+            if (!access || !this.providerSetupAdmitted(r)) {
+              this.failedRpc(r, id, requestId, request.method, "unauthorized");
+              continue;
+            }
+            const rawOut = stockRecord(exit.value);
+            const settingsOut = rawOut?._tag === "SparseServerSettings" ? stockRecord(rawOut.settings) : rawOut;
+            this.recordLocalOwnerSettings(r, settingsOut, access.allowedProviders);
+            const projected = this.settings(r, hostScoped || access.projectSettingsAllowed === false ? [] : access.allowedProviders);
+            value = this.containsRegisteredSecret(r, projected) ? null : projected;
+            break;
+          }
+          case "server.getUsageSummary": {
+            if (!isLocalOwnerStockScope(r.scope)) { value = null; break; }
+            value = this.sanitizeUsageSummary(r, exit.value);
+            break;
+          }
+          case "server.getHostResources":
+          case "server.getTraceDiagnostics": {
+            if (!isLocalOwnerStockScope(r.scope)) { value = null; break; }
+            const cleaned = stockRecord(clean(exit.value));
+            value = cleaned && !this.containsRegisteredSecret(r, cleaned) ? cleaned : null;
+            break;
+          }
+          case "server.getProcessDiagnostics": {
+            if (!isLocalOwnerStockScope(r.scope)) { value = null; break; }
+            value = this.sanitizeProcessDiagnostics(r, exit.value);
+            break;
+          }
+          case "server.getProcessResourceHistory":
+          case "server.getResourceTelemetryHistory": {
+            if (!isLocalOwnerStockScope(r.scope)) { value = null; break; }
+            value = this.sanitizeProcessOrTelemetryHistory(r, exit.value);
+            break;
+          }
+          case "server.refreshUsageRates":
+          case "server.retryResourceTelemetry":
+          case "server.signalProcess":
+          case "server.runStorageCleanup":
+          case "server.reclaimDatabaseSpace": {
+            if (!this.providerSetupAdmitted(r)) {
+              this.failedRpc(r, id, requestId, request.method, "unauthorized");
+              continue;
+            }
+            const access = await this.authorizeSettings(r, true, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)])).catch(() => null);
+            if (r.sockets.get(id) !== socket) continue;
+            if (!access || !this.providerSetupAdmitted(r)) {
+              this.failedRpc(r, id, requestId, request.method, "unauthorized");
+              continue;
+            }
+            if (request.method === "server.reclaimDatabaseSpace") {
+              break;
+            }
+            if (request.method === "server.runStorageCleanup") {
+              value = this.sanitizeStorageCleanupReport(r, exit.value);
+            } else if (request.method === "server.retryResourceTelemetry") {
+              const out = stockRecord(exit.value);
+              const snapshot = out ? this.sanitizeResourceTelemetrySnapshot(r, out.snapshot) : null;
+              value = out && typeof out.accepted === "boolean" && snapshot
+                ? { accepted: out.accepted, snapshot }
+                : null;
+            } else if (request.method === "server.signalProcess") {
+              const out = stockRecord(exit.value);
+              const cleaned = out ? stockRecord(clean(out)) : null;
+              value = cleaned &&
+                typeof cleaned.pid === "number" &&
+                (cleaned.signal === "SIGINT" || cleaned.signal === "SIGKILL") &&
+                typeof cleaned.signaled === "boolean" &&
+                !this.containsRegisteredSecret(r, cleaned)
+                ? cleaned
+                : null;
+            } else {
+              const cleaned = stockRecord(clean(exit.value));
+              value = cleaned && !this.containsRegisteredSecret(r, cleaned) ? cleaned : null;
+            }
             break;
           }
           case "server.refreshProviders": {
@@ -2392,7 +4352,24 @@ export class StockEngineBridge {
           case "pullRequests.threadComments":
           case "pullRequests.linkedThreads":
           case "pullRequests.diffFileContents":
-          case "pullRequests.filesViewed": {
+          case "pullRequests.filesViewed":
+          case "pullRequests.invalidate":
+          case "pullRequests.labelCandidates":
+          case "pullRequests.reportState":
+          case "pullRequests.reviewGuide":
+          case "pullRequests.reviewerCandidates":
+          case "pullRequests.routingIdentity":
+          case "pullRequests.comment":
+          case "pullRequests.replyToThread":
+          case "pullRequests.requestReviewers":
+          case "pullRequests.runAction":
+          case "pullRequests.setFilesViewed":
+          case "pullRequests.setLabels":
+          case "pullRequests.setReaction":
+          case "pullRequests.setThreadResolution":
+          case "pullRequests.submitReview":
+          case "pullRequests.update":
+          case "pullRequests.updateComment": {
             const prOutcome = scopedPullRequestResult(
               request.method,
               exit.value,
@@ -2408,8 +4385,203 @@ export class StockEngineBridge {
             this.finishRpc(r, id, requestId, prOutcome.value);
             continue;
           }
+          case "mcpApps.callTool":
+          case "mcpApps.toolInfo":
+          case "mcpApps.readResource":
+          case "mcpApps.updateModelContext":
+          case "tools.list":
+          case "mcpGateway.servers":
+          case "mcpGateway.serverIcons":
+          case "server.searchAcpRegistry":
+          case "server.listAcpRegistryProviders":
+          case "server.listAcpRegistrySessions": {
+            const method = request.method;
+            const outcome = method.startsWith("mcpApps.")
+              ? scopedMcpAppResult(method, exit.value, clean)
+              : method === "tools.list"
+                ? scopedToolsResult(exit.value, r.scope, clean)
+                : method.startsWith("mcpGateway.")
+                  ? (this.mcpSettingsAdmitted(r) ? scopedMcpGatewayResult(method, exit.value, clean) : { ok: false as const })
+                  : scopedAcpResult(method, exit.value, r.scope, clean, (path) => {
+                    try {
+                      return realpathSync(path);
+                    } catch {
+                      return null;
+                    }
+                  }, (threadId) => r.familyThreadIds.has(threadId));
+            if (!outcome.ok || this.containsRegisteredSecret(r, outcome.value)) {
+              this.failedRpc(r, id, requestId, method, "filtered_output");
+              continue;
+            }
+            this.finishRpc(r, id, requestId, outcome.value);
+            continue;
+          }
+          case "orchestration.searchThreads": {
+            const searchResult = scopedThreadSearchResult(exit.value, r.scope, clean, r.familyThreadIds);
+            value = searchResult && !this.containsRegisteredSecret(r, searchResult) ? searchResult : null;
+            break;
+          }
+          case "orchestration.getOlderSettledThreads":
+          case "orchestration.getArchivedShellSnapshot":
+            value = scopedThreadShellPage(
+              request.method === "orchestration.getArchivedShellSnapshot" ? "archived" : "olderSettled",
+              exit.value, r.scope, clean, this.scopeContext(r),
+            );
+            break;
+          case "orchestration.getNativeChildWork": {
+            const reqThreadId = request.payload?.threadId;
+            const admitted = typeof reqThreadId === "string" && (
+              reqThreadId === r.scope.threadId ||
+              (isLocalOwnerStockScope(r.scope) && r.familyThreadIds.has(reqThreadId))
+            );
+            const out = admitted ? stockRecord(exit.value) : null;
+            value = out && !this.containsRegisteredSecret(r, out)
+              ? scopedNativeChildWork(out, r.scope, clean)
+              : null;
+            break;
+          }
+          case "orchestration.getWorkflowScript": {
+            const reqThreadId = request.payload?.threadId;
+            const reqScriptPath = request.payload?.scriptPath;
+            const admitted = typeof reqThreadId === "string" && typeof reqScriptPath === "string" && (
+              reqThreadId === r.scope.threadId ||
+              (isLocalOwnerStockScope(r.scope) && r.familyThreadIds.has(reqThreadId))
+            );
+            const out = admitted ? stockRecord(exit.value) : null;
+            const script = out && !this.containsRegisteredSecret(r, out) ? stockRecord(clean(out)) : null;
+            value = script && script.scriptPath === reqScriptPath && typeof script.contents === "string" &&
+              typeof script.truncated === "boolean"
+              ? { scriptPath: reqScriptPath, contents: script.contents, truncated: script.truncated }
+              : null;
+            break;
+          }
+          case "workflows.get":
+          case "workflows.about":
+          case "workflows.getDefinition":
+          case "workflows.answer":
+          case "workflows.resume":
+          case "workflows.cancel": {
+            const access = await this.authorizeSettings(
+              r,
+              stockDisposition("rpc", request.method) === "scoped_write",
+              AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)]),
+            ).catch(() => null);
+            if (r.sockets.get(id) !== socket) continue;
+            if (!access) { value = null; break; }
+            if (request.method === "workflows.answer" || request.method === "workflows.resume" ||
+                request.method === "workflows.cancel") break;
+            value = this.containsRegisteredSecret(r, exit.value)
+              ? null : stockRecord(scopedWorkflowValue(exit.value, r.scope, clean));
+            break;
+          }
+          case "device.list":
+          case "device.configure":
+          case "device.detail":
+          case "device.open":
+          case "device.close":
+          case "device.shutdown":
+          case "device.action":
+          case "peerLinks.names":
+          case "threadHandoff.options":
+          case "threadHandoff.start":
+          case "threadHandoff.cancel":
+          case "threadHandoff.adopt": {
+            // The reply is the owner's own only while the owner still holds live settings authority.
+            if (!this.providerSetupAdmitted(r)) {
+              this.failedRpc(r, id, requestId, request.method, "unauthorized");
+              continue;
+            }
+            const ownerAccess = await this.authorizeSettings(
+              r,
+              stockDisposition("rpc", request.method) === "local_owner_write",
+              AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)]),
+            ).catch(() => null);
+            if (r.sockets.get(id) !== socket) continue;
+            if (!ownerAccess || !this.providerSetupAdmitted(r)) {
+              this.failedRpc(r, id, requestId, request.method, "unauthorized");
+              continue;
+            }
+            if (this.containsRegisteredSecret(r, exit.value)) {
+              value = null;
+              break;
+            }
+            switch (request.method) {
+              case "device.list":
+              case "device.configure": {
+                value = this.deviceState(r, exit.value);
+                break;
+              }
+              case "device.detail":
+              case "device.action":
+                value = typeof request.payload?.deviceId === "string"
+                  ? scopedDeviceDetail(exit.value, request.payload.deviceId, clean) : null;
+                break;
+              case "device.open": {
+                const session = scopedDeviceSession(exit.value, r.scope, clean);
+                if (session && r.observedDeviceSessions.size < MAX_OBSERVED_DEVICES) {
+                  r.observedDeviceSessions.add(session.deviceId as string);
+                }
+                value = session;
+                break;
+              }
+              case "peerLinks.names":
+                value = scopedPeerLinkNames(exit.value, clean);
+                if (value) this.observePeerEnvironments(r, value, "links");
+                break;
+              case "threadHandoff.options":
+                value = scopedThreadHandoffOptions(exit.value, clean);
+                if (value) this.observePeerEnvironments(r, value, "options");
+                break;
+              case "threadHandoff.start":
+                value = scopedThreadHandoffResult(exit.value, clean);
+                break;
+              case "threadHandoff.cancel":
+              case "threadHandoff.adopt":
+                value = {};
+                break;
+              default:
+                // device.close and device.shutdown succeed with no value.
+                break;
+            }
+            break;
+          }
+          case "issueTrackers.list":
+          case "issues.candidates":
+          case "issues.comments":
+          case "issues.detail":
+          case "issues.linkedThreads":
+          case "issues.list":
+          case "issues.templates":
+          case "issues.comment":
+          case "issues.create":
+          case "issues.react":
+          case "issues.setState":
+          case "issues.update":
+          case "server.discoverSourceControl":
+          case "sourceControl.appAccess":
+          case "sourceControl.lookupRepository":
+          case "sourceControl.starred":
+          case "sourceControl.star":
+          case "git.resolvePullRequest":
+          case "git.preparePullRequestThread": {
+            const outcome = request.method.startsWith("issue")
+              ? scopedIssueResult(request.method, exit.value, r.scope, clean, r.familyThreadIds)
+              : scopedSourceControlResult(request.method, exit.value, r.scope, clean, (path) => {
+                try {
+                  return realpathSync(path);
+                } catch {
+                  return null;
+                }
+              });
+            if (!outcome.ok || this.containsRegisteredSecret(r, outcome.value)) {
+              this.failedRpc(r, id, requestId, request.method, "filtered_output");
+              continue;
+            }
+            this.finishRpc(r, id, requestId, outcome.value);
+            continue;
+          }
           case "assets.createUrl":
-            value = this.mintResource(r, exit.value);
+            value = this.mintResource(r, request.payload, exit.value);
             break;
           case "attachments.createUploadUrl":
             value = this.mintUpload(r, request.payload, exit.value);
@@ -2419,7 +4591,10 @@ export class StockEngineBridge {
             for (const [key, upload] of this.uploads) {
               if (upload.attachmentId === attachment) this.uploads.delete(key);
             }
-            if (typeof attachment === "string") r.attachments.delete(attachment);
+            if (typeof attachment === "string") {
+              r.attachments.delete(attachment);
+              r.htmlRenderAttachments.delete(attachment);
+            }
             break;
           }
           default:
@@ -2429,7 +4604,11 @@ export class StockEngineBridge {
           this.failedRpc(r, id, requestId, request.method, "filtered_output");
           continue;
         }
-        this.recordAttachments(r, value);
+        if (request.method === "orchestration.getThreadProjection") {
+          this.recordProjectionAttachments(r, value, request.viewThreadId);
+        } else if (request.method === "orchestration.getTurnItem") {
+          this.recordTurnItemAttachments(r, stockRecord(value)?.item, request.viewThreadId);
+        }
         this.finishRpc(r, id, requestId, value);
       } else {
         return reject();
@@ -2554,7 +4733,7 @@ export class StockEngineBridge {
     }
   }
 
-  private mintResource(r: Registration, raw: unknown) {
+  private mintResource(r: Registration, requestPayload: StockRecord | undefined, raw: unknown) {
     if (isHostScopedStockBinding(r.scope)) return null;
     const asset = stockRecord(raw);
     const path = asset?.relativeUrl;
@@ -2563,30 +4742,474 @@ export class StockEngineBridge {
         path.split("/").some((part) => /^(?:\.|%2e){1,2}$/i.test(part)) ||
         /%(?![0-9a-f]{2})|%2f|%5c|%25/i.test(path) ||
         typeof engineExpiry !== "number" || engineExpiry <= this.now()) return null;
+    const requested = stockRecord(requestPayload?.resource);
+    const disposition =
+      requested?.disposition === "inline" || requested?.disposition === "attachment"
+        ? requested.disposition
+        : undefined;
+    const requestedAttachmentId =
+      requested?._tag === "attachment" && typeof requested.attachmentId === "string"
+        ? requested.attachmentId
+        : null;
+    const allowHtmlRender =
+      requestedAttachmentId !== null &&
+      r.htmlRenderAttachments.has(requestedAttachmentId) &&
+      requested?.mimeType === "text/html" &&
+      disposition === "inline";
     if (this.resources.size >= MAX_RESOURCES) this.resources.delete(this.resources.keys().next().value!);
     const id = randomUUID();
     const expiresAt = Math.min(engineExpiry, this.now() + RESOURCE_TTL);
-    this.resources.set(id, { registration: r, path, expiresAt });
-    return { relativeUrl: STOCK_RESOURCE_PREFIX + id, expiresAt };
+    this.resources.set(id, {
+      registration: r,
+      path,
+      expiresAt,
+      ...(disposition ? { disposition } : {}),
+      allowHtmlRender,
+    });
+    // An MCP App document keeps the engine's per-document proof, which the document's own
+    // handshake checks. The document is served as bytes the parent reads, never as a page.
+    const proof = requested?.renderIntent === "mcp-app" && typeof asset?.mcpAppDocumentProof === "string" &&
+      MCP_APP_DOCUMENT_PROOF.test(asset.mcpAppDocumentProof) ? asset.mcpAppDocumentProof : undefined;
+    return { relativeUrl: STOCK_RESOURCE_PREFIX + id, expiresAt, ...(proof ? { mcpAppDocumentProof: proof } : {}) };
   }
 
   private resource(url: string): Resource | undefined {
     const prefix = "app://commonswarm" + STOCK_RESOURCE_PREFIX;
     if (!url.startsWith(prefix)) return undefined;
-    const key = url.slice(prefix.length);
+    const rest = url.slice(prefix.length);
+    const queryIndex = rest.indexOf("?");
+    const key = queryIndex === -1 ? rest : rest.slice(0, queryIndex);
+    const query = queryIndex === -1 ? "" : rest.slice(queryIndex + 1);
     if (!/^[a-f0-9-]{36}$/.test(key)) return undefined;
+    if (query && !SCOPED_RESOURCE_QUERY.test(query)) return undefined;
     const resource = this.resources.get(key);
     if (!resource || resource.expiresAt <= this.now() || !this.current(resource.registration)) return undefined;
     return resource;
   }
 
-  allowsResourceRequest(url: string, sender: unknown, frame: unknown): boolean {
-    const r = (this.resource(url) ?? this.uploadGrant(url))?.registration;
+  /**
+   * The registration a device hub proxy URL belongs to, while it may still use the hub: the
+   * current local owner with provider setup admitted and device support on.
+   */
+  private deviceHubRegistration(url: string): Registration | undefined {
+    const prefix = STOCK_DEVICE_HUB_ORIGIN + STOCK_DEVICE_HUB_PREFIX;
+    const r = this.registration;
+    if (!url.startsWith(prefix) || !r || !this.current(r)) return undefined;
+    const key = url.slice(prefix.length).split(/[/?]/, 1)[0];
+    return key === r.deviceHubKey && this.providerSetupAdmitted(r) && r.deviceSupportEnabled ? r : undefined;
+  }
+
+  private previewAdmitted(r: Registration): boolean {
+    return Boolean(this.options.previewFence &&
+      !isHostScopedStockBinding(r.scope) && this.providerSetupAdmitted(r));
+  }
+
+  private previewThread(r: Registration, thread: unknown): thread is string {
+    return this.previewAdmitted(r) && (thread === r.scope.threadId ||
+      (!this.hasPendingFamilyInvalidation(r) && this.sideChatTarget(r, thread) !== null));
+  }
+
+  private async previewAuthority(r: Registration, signal: AbortSignal, live: () => boolean) {
+    const fence = this.options.previewFence;
+    if (!fence || !live()) return reject();
+    await this.authorize(r, signal, true);
+    const check = await fence(r.context, r.scope, signal);
+    const dispatch = () => {
+      if (signal.aborted || !this.current(r) || !live()) return reject();
+      check();
+    };
+    dispatch();
+    return dispatch;
+  }
+
+  private closeTabStreams(r: Registration, thread: string, tabId: string) {
+    for (const [id, stream] of r.previewStreams) {
+      if (stream.threadId === thread && stream.tabId === tabId) this.closePreview(r, id, 4404);
+    }
+  }
+
+  private *sideChatStreams(r: Registration) {
+    for (const [id, socket] of r.sockets) {
+      for (const [key, request] of socket.requests) {
+        if (request.viewThreadId && stockDisposition("subscription", request.method) === "scoped_stream") {
+          yield { id, socket, key, request };
+        }
+      }
+    }
+  }
+
+  // A quiet thread subscription may be the only open stream for this registration.
+  private watchSideChats(r: Registration) {
+    if (r.sideChatTimer || !this.current(r)) return;
+    r.sideChatTimer = setTimeout(async () => {
+      if (!this.current(r) || this.sideChatStreams(r).next().done) {
+        r.sideChatTimer = undefined;
+        return;
+      }
+      try {
+        await this.refreshSideChats(r, AbortSignal.any([r.stop.signal, AbortSignal.timeout(DEADLINE)]));
+      } catch {
+        if (this.current(r)) this.invalidateFamilyToRoot(r);
+      } finally {
+        r.sideChatTimer = undefined;
+        this.watchSideChats(r);
+      }
+    }, DEVICE_HUB_SETTINGS_RECHECK_MS);
+    r.sideChatTimer.unref();
+  }
+
+  private sweepPreviews(r: Registration) {
+    for (const [id, stream] of r.previewStreams) {
+      if (!this.previewThread(r, stream.threadId)) this.closePreview(r, id, 4404);
+    }
+    const invalidating = this.hasPendingFamilyInvalidation(r);
+    for (const { id, socket, key, request } of this.sideChatStreams(r)) {
+      if (!invalidating && this.sideChatTarget(r, request.viewThreadId)) continue;
+      socket.requests.delete(key);
+      try {
+        socket.network.send(JSON.stringify({ _tag: "Interrupt", requestId: request.wireId }));
+      } catch {
+        this.close(r, id);
+        continue;
+      }
+      this.failedRpc(r, id, request.wireId, request.method, "unauthorized");
+    }
+  }
+
+  private closePreview(r: Registration, id: string, code: number) {
+    const stream = r.previewStreams.get(id);
+    if (!stream) return;
+    r.previewStreams.delete(id);
+    r.previewHandles.close(stream);
+    stream.stop.abort();
+    clearInterval(stream.timer);
+    stream.socket?.terminate();
+    this.emit(r, { kind: "stream", id: r.id, stream: id, type: "close",
+      code: [1000, 1008, 4401, 4404, 4500].includes(code) ? code : 1011 });
+  }
+
+  // Count IPC deliveries until preload confirms receipt, and WS writes until their callbacks run.
+  private reservePreview(r: Registration, id: string, stream: PreviewStream, bytes: number) {
+    let total = bytes;
+    for (const entry of r.previewStreams.values()) total += entry.queued;
+    if (stream.queued + bytes > STOCK_PREVIEW_STREAM_QUEUE_BYTES || total > STOCK_PREVIEW_REGISTRATION_QUEUE_BYTES ||
+        stream.pending.size >= 256) {
+      this.closePreview(r, id, 1008);
+      return false;
+    }
+    stream.queued += bytes;
+    return true;
+  }
+
+  async stockStream(event: StockCaller, raw: unknown): Promise<void> {
+    const { r, input } = this.ref(event, raw);
+    const cmd = previewCommand(input, r.deviceHubKey);
+    if (!cmd || !this.previewAdmitted(r) ||
+        stockDisposition("http", "GET /api/preview-stream/*") !== "scoped_stream") return reject();
+    const id = cmd.stream;
+    const existing = r.previewStreams.get(id);
+    if (cmd.action !== "open") {
+      if (!existing || !this.previewThread(r, existing.threadId)) return reject();
+      if (cmd.action === "close") return this.closePreview(r, id, 1000);
+      if (cmd.action === "received") {
+        const bytes = existing.pending.get(cmd.receipt);
+        if (!bytes) return reject();
+        existing.pending.delete(cmd.receipt);
+        existing.queued -= bytes;
+        return;
+      }
+      if (cmd.action === "popup") {
+        const open = this.options.openPreviewExternal;
+        const signal = AbortSignal.any([existing.stop.signal, r.stop.signal, AbortSignal.timeout(DEADLINE)]);
+        const fence = await this.previewAuthority(r, signal, () => r.previewStreams.get(id) === existing);
+        const tabId = r.previewHandles.takePopup(existing, cmd.handle);
+        const url = tabId && r.previewTabs.popup(existing.threadId, existing.tabId, tabId);
+        if (!url || !open) return reject();
+        fence();
+        return open(url);
+      }
+      if (cmd.action !== "send" || existing.socket?.readyState !== 1) return reject();
+      const bytes = Buffer.byteLength(cmd.frame);
+      if (!this.reservePreview(r, id, existing, bytes)) return reject();
+      existing.socket.send(cmd.frame, (error) => {
+        existing.queued -= bytes;
+        if (error && r.previewStreams.get(id) === existing) this.closePreview(r, id, 1011);
+      });
+      return;
+    }
+    if (existing || r.previewStreams.size >= STOCK_PREVIEW_MAX_STREAMS || !this.previewThread(r, cmd.target.threadId) ||
+        !r.previewTabs.has(cmd.target.threadId, cmd.target.tabId)) {
+      return reject();
+    }
+    const stream: PreviewStream = { ...cmd.target, stop: new AbortController(), pending: new Map(), queued: 0 };
+    r.previewStreams.set(id, stream);
+    const live = () => this.current(r) && r.previewStreams.get(id) === stream && this.previewThread(r, stream.threadId);
+    const close = (code: number) => {
+      if (r.previewStreams.get(id) === stream) this.closePreview(r, id, code);
+    };
+    const authorize = (signal: AbortSignal) => this.previewAuthority(r, signal, live);
+    const timeout = () => AbortSignal.any([r.stop.signal, stream.stop.signal, AbortSignal.timeout(DEADLINE)]);
+    try {
+      const setup = timeout();
+      const ticket = await previewTicket(r.lease, setup, authorize, (value) => {
+        const retire = this.registerPreviewTicket(r, value);
+        stream.stop.signal.addEventListener("abort", retire, { once: true });
+      });
+      if (!live()) return reject();
+      const beforeDispatch = await authorize(setup);
+      const socket = await connectAuthenticatedEngine(r.lease, setup, async () => {}, {
+        path: stockPreviewEngineStreamPath(stream, ticket), maxPayload: STOCK_PREVIEW_SOCKET_MAX_PAYLOAD, beforeDispatch,
+      });
+      if (!live()) { socket.terminate(); return reject(); }
+      stream.socket = socket;
+      socket.once("error", () => close(1011));
+      socket.once("close", (code) => close(code));
+      socket.once("open", () => {
+        if (!live()) return close(4404);
+        this.emit(r, { kind: "stream", id: r.id, stream: id, type: "open" });
+      });
+      socket.on("message", (data, binary) => {
+        if (!live()) return close(4404);
+        const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data);
+        if ([...r.secretValues].some((secret) => bytes.includes(secret))) return;
+        let payload: { frame: string } | { binary: Uint8Array };
+        if (binary) {
+          if (!isStockPreviewFrame(bytes)) {
+            // The timing probe is empty. Acknowledge locally so it cannot stall the engine.
+            if (!bytes.length && socket.readyState === 1) socket.send('{"type":"ack"}');
+            return;
+          }
+          payload = { binary: new Uint8Array(bytes) };
+        } else {
+          const frame = stockPreviewEngineEvent(bytes.toString("utf8"), r.previewHandles, stream);
+          if (!frame || this.containsRegisteredSecret(r, frame) || !this.clean(r, frame)) return;
+          payload = { frame };
+        }
+        const size = "binary" in payload ? payload.binary.byteLength : Buffer.byteLength(payload.frame);
+        if (!this.reservePreview(r, id, stream, size)) return;
+        const receipt = randomUUID();
+        stream.pending.set(receipt, size);
+        this.emit(r, { kind: "stream", id: r.id, stream: id, type: "message", receipt, ...payload });
+      });
+      let checking = false;
+      stream.timer = setInterval(() => {
+        if (checking) return close(1008);
+        checking = true;
+        const signal = timeout();
+        void (async () => {
+          if (stream.threadId !== r.scope.threadId) await this.refreshSideChats(r, signal);
+          await authorize(signal);
+        })().catch(() => close(1008)).finally(() => { checking = false; });
+      }, DEVICE_HUB_SETTINGS_RECHECK_MS);
+      stream.timer.unref?.();
+    } catch {
+      close(1008);
+      return reject();
+    }
+  }
+
+  private previewGrant(url: string, method: string) {
+    const r = this.registration;
+    if (!r?.admitted || !this.current(r)) return null;
+    const route = method === "GET" ? "GET /api/preview-stream/*" : "POST /api/preview-stream/upload";
+    if (stockDisposition("http", route) !== (method === "GET" ? "scoped_stream" : "scoped_write")) return null;
+    const grant = r.previewHandles.resolve(r.deviceHubKey, url, method);
+    return grant && this.previewThread(r, grant.source.threadId) ? { r, grant } : null;
+  }
+
+  allowsResourceRequest(
+    url: string,
+    sender: unknown,
+    frame: unknown,
+    options?: { readonly allowSubFrame?: boolean },
+  ): boolean {
+    if (url.startsWith(STOCK_PREVIEW_ORIGIN + STOCK_PREVIEW_PREFIX)) {
+      const owner = (this.previewGrant(url, "GET") ?? this.previewGrant(url, "POST"))?.r;
+      return Boolean(!options?.allowSubFrame && owner && owner.window === sender && owner.frame === frame);
+    }
+    const hub = options?.allowSubFrame === true ? undefined : this.deviceHubRegistration(url);
+    if (hub) return hub.window === sender && hub.frame === frame;
+    const resourceGrant = this.resource(url);
+    if (options?.allowSubFrame === true) {
+      const r = resourceGrant?.registration;
+      if (!r || r.window !== sender || resourceGrant.disposition === "attachment") return false;
+      return (
+        frame !== r.frame &&
+        typeof frame === "object" &&
+        frame !== null &&
+        (frame as { readonly parent?: unknown }).parent === r.frame
+      );
+    }
+    const uploadGrant = resourceGrant ? undefined : this.uploadGrant(url);
+    const r = (resourceGrant ?? uploadGrant)?.registration;
     return Boolean(r && r.window === sender && r.frame === frame);
+  }
+
+  /**
+   * Proxies one device hub request for the local owner. Settings authority is read before the
+   * engine call and again on every chunk, the device must be one the engine listed, and a body
+   * holding a registered secret ends the stream.
+   */
+  private async readDeviceHub(request: Request, r: Registration): Promise<Response> {
+    const missing = () => new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    const hub = stockDeviceHubRequest(request.url, request.method);
+    const admitted = () =>
+      this.current(r) && this.providerSetupAdmitted(r) && r.deviceSupportEnabled &&
+      Boolean(hub && hub.key === r.deviceHubKey && hub.deviceIds.every((device) => r.observedDevices.has(device)));
+    if (!hub || !admitted()) return missing();
+    let task: ReturnType<StockEngineBridge["begin"]> | undefined;
+    try {
+      let upload: { bytes: Uint8Array; mimeType: string } | undefined;
+      if (hub.method === "POST") {
+        const type = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        if (type !== "application/json" || bytes.byteLength > STOCK_DEVICE_HUB_MAX_BODY) return missing();
+        upload = { bytes, mimeType: "application/json" };
+      }
+      task = this.begin(r, randomUUID(), request.signal);
+      const activeTask = task;
+      const authorized = async () => {
+        await this.authorize(r, activeTask.signal);
+        await this.authorizeSettings(r, hub.method === "POST", activeTask.signal);
+        if (!admitted()) return reject();
+      };
+      await authorized();
+      const response = await requestStockEngine(r.lease, hub.enginePath, hub.method, task.signal, authorized, undefined, upload);
+      await authorized();
+      // Settings authority is read again on this cadence while a long-lived stream flows, so a
+      // Desktop policy change stops it within one interval instead of at the next request.
+      const settingsCheckedAt = this.now();
+      const headers = stockDeviceHubResponseHeaders(response.headers);
+      if (response.status < 200 || response.status >= 300 || !headers || !response.body) {
+        await response.body?.cancel();
+        task.end();
+        return new Response(null, {
+          status: response.status === 401 || response.status === 403 ? 403 : 404,
+          headers: { "cache-control": "no-store" },
+        });
+      }
+      return this.ownerBody(r, activeTask, response, headers, admitted,
+        () => this.authorizeSettings(r, hub.method === "POST", activeTask.signal), settingsCheckedAt, "Device hub unavailable.");
+    } catch {
+      task?.end();
+      return missing();
+    }
+  }
+
+  private ownerBody(
+    r: Registration, activeTask: ReturnType<StockEngineBridge["begin"]>, response: Response, headers: Headers,
+    admitted: () => boolean, recheck: () => Promise<unknown>, settingsCheckedAt: number, errorMessage: string,
+  ) {
+    const reader = response.body!.getReader();
+    let abort: () => void;
+    const finish = () => {
+      activeTask.signal.removeEventListener("abort", abort);
+      void reader.cancel().catch(() => {});
+      activeTask.end();
+    };
+    let tail = Buffer.alloc(0);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        abort = () => {
+          controller.error(new Error(errorMessage));
+          finish();
+        };
+        activeTask.signal.addEventListener("abort", abort, { once: true });
+      },
+      pull: async (controller) => {
+        try {
+          for (;;) {
+            const next = await reader.read();
+            await this.authorize(r, activeTask.signal);
+            activeTask.signal.throwIfAborted();
+            if (!admitted()) return reject();
+            if (this.now() - settingsCheckedAt >= DEVICE_HUB_SETTINGS_RECHECK_MS) {
+              await recheck();
+              settingsCheckedAt = this.now();
+              activeTask.signal.throwIfAborted();
+              if (!admitted()) return reject();
+            }
+            if (next.done) {
+              if (tail.length) controller.enqueue(new Uint8Array(tail));
+              finish();
+              controller.close();
+              return;
+            }
+            const bytes = Buffer.concat([tail, next.value]);
+            let held = 0;
+            for (const secret of r.secretValues) {
+              const needle = Buffer.from(secret);
+              if (bytes.includes(needle)) return reject();
+              for (let length = Math.min(bytes.length, needle.length - 1); length > held; length--) {
+                if (bytes.subarray(-length).equals(needle.subarray(0, length))) {
+                  held = length;
+                  break;
+                }
+              }
+            }
+            tail = Buffer.from(bytes.subarray(bytes.length - held));
+            if (bytes.length > held) {
+              controller.enqueue(new Uint8Array(bytes.subarray(0, bytes.length - held)));
+              return;
+            }
+          }
+        } catch {
+          finish();
+          controller.error(new Error(errorMessage));
+        }
+      },
+      cancel: finish,
+    }, { highWaterMark: 0 });
+    return new Response(body, { status: response.status, headers });
+  }
+
+  private async readPreview(request: Request): Promise<Response> {
+    const missing = () => new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    const resolved = this.previewGrant(request.url, request.method);
+    if (!resolved) return missing();
+    const { r, grant } = resolved;
+    const live = () => this.previewGrant(request.url, request.method)?.grant === grant;
+    const authorize = (signal: AbortSignal) => this.previewAuthority(r, signal, live);
+    const upload = grant.kind === "chooser";
+    if (upload && r.previewUploads >= MAX_PREVIEW_UPLOADS) return missing();
+    if (upload) r.previewUploads++;
+    let task: ReturnType<StockEngineBridge["begin"]> | undefined;
+    let retire: (() => void) | undefined;
+    const end = () => {
+      retire?.();
+      retire = undefined;
+      task?.end();
+    };
+    try {
+      task = this.begin(r, randomUUID(), AbortSignal.any([request.signal, grant.source.stop.signal]));
+      const { signal } = task;
+      const response = await previewTransfer(request, grant, r.lease, signal, authorize, (ticket) => {
+        retire = this.registerPreviewTicket(r, ticket);
+      });
+      if (signal.aborted || !live()) {
+        await response.body?.cancel();
+        return reject();
+      }
+      if (upload) {
+        r.previewHandles.withdraw(grant.source, "chooser", grant.engineId);
+        end();
+        return response;
+      }
+      return this.ownerBody(r, { signal, end }, response, response.headers, live, () => authorize(signal),
+        this.now(), "Resource unavailable.");
+    } catch {
+      end();
+      return missing();
+    } finally {
+      if (upload) r.previewUploads--;
+    }
   }
 
   async readResource(request: Request): Promise<Response> {
     const missing = () => new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    if (request.url.startsWith(STOCK_PREVIEW_ORIGIN + STOCK_PREVIEW_PREFIX)) return this.readPreview(request);
+    const hub = this.deviceHubRegistration(request.url);
+    if (hub) return this.readDeviceHub(request, hub);
     const grant = this.resource(request.url);
     if (!grant || (request.method !== "GET" && request.method !== "HEAD")) return missing();
     const r = grant.registration;
@@ -2610,15 +5233,22 @@ export class StockEngineBridge {
       }
       const length = Number(response.headers.get("content-length"));
       if (!Number.isFinite(length) || length > MAX_UPLOAD_BYTES) return reject();
+      const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+      const forcedDownload = grant.disposition === "attachment";
+      const isHtmlRender = !forcedDownload && grant.allowHtmlRender && SANDBOXED_HTML_RENDER.test(type);
+      const isInlinePreview = !forcedDownload && !isHtmlRender && (INLINE_MEDIA.test(type) || INLINE_PREVIEW_MIME.test(type));
       const headers = new Headers({
         "cache-control": "no-store",
-        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "content-security-policy": isHtmlRender
+          ? SANDBOXED_HTML_RENDER_CSP
+          : isInlinePreview
+            ? INLINE_PREVIEW_CSP
+            : DEFAULT_RESOURCE_CSP,
         "x-content-type-options": "nosniff",
         "accept-ranges": "bytes",
       });
-      const type = response.headers.get("content-type")?.split(";", 1)[0]?.toLowerCase() ?? "";
-      headers.set("content-type", INLINE_MEDIA.test(type) ? type : "application/octet-stream");
-      headers.set("content-disposition", INLINE_MEDIA.test(type) ? "inline" : 'attachment; filename="attachment"');
+      headers.set("content-type", isHtmlRender ? "text/html; charset=utf-8" : isInlinePreview ? type : "application/octet-stream");
+      headers.set("content-disposition", isHtmlRender || isInlinePreview ? "inline" : 'attachment; filename="attachment"');
       for (const name of ["content-length", "content-range"]) {
         const value = response.headers.get(name);
         if (value && /^(?:\d+|bytes (?:\d+-\d+|\*)\/\d+)$/.test(value)) headers.set(name, value);

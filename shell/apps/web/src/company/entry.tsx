@@ -11,7 +11,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
+import { computeWaitingCount, workspaceViewContextKey } from "../../../../packages/runtime/src/index.ts";
 import type { WebShellRuntime } from "../bootstrap.ts";
 import { KitProvider, TooltipProvider } from "../kit/index.ts";
 import { useWorkspaceSession } from "./session.ts";
@@ -22,6 +22,7 @@ import { StageFeedSkeleton, WorkspaceSkeletonFrame } from "../shell/WorkspaceSke
 import { CompanyWorkspace, useCompanyContextScopeKey, useCompanyWorkspace } from "./workspace.tsx";
 import { prepareCompanyLocationBoot, startCompanyBootstrap } from "./bootstrap-singleton.ts";
 import { CompanyChat } from "./CompanyChat.tsx";
+import { WorkspaceOnboarding } from "./WorkspaceOnboarding.tsx";
 import type { ActiveFeedTarget } from "../../../../packages/contracts/src/index.ts";
 import { detectDesktopOnboardingBridge } from "../agents/desktop-onboarding.ts";
 import { fetchOwnerHostDirectoryResult, parseAgentThreadBindingRow } from "../../../../packages/session-client/src/host-directory.ts";
@@ -45,7 +46,8 @@ import {
   type OwnerHostTrustSource,
 } from "./host-directory-view.ts";
 import type { CompanySettingsSectionId } from "./host-directory-context.tsx";
-import type { ChannelContextTab } from "../chat/ChannelContextPane.tsx";
+import { channelViewerRole } from "./channel-access.ts";
+import { channelAskContext, useChannelPane } from "./ChannelTools.tsx";
 
 const loadCompanyBrain = () => import("./CompanyBrain.tsx");
 const loadCompanyFiles = () => import("./CompanyFiles.tsx");
@@ -259,19 +261,21 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
                 : runtime.controller.loadAccountOverview()),
           },
         }
-      : !state.loading && state.workspaces.length === 0
-        ? { title: "No workspaces" }
-        : undefined;
+      : undefined;
     return (
       <KitProvider>
         <TooltipProvider>
-          <WorkspaceSkeletonFrame
-            workspaces={state.workspaces}
-            activeWorkspaceId={state.activeWorkspaceId ?? workspaceId ?? null}
-            account={state.activeAccount}
-            onSelectWorkspace={(nextWorkspaceId) => void runtime.controller.selectWorkspace(nextWorkspaceId)}
-            notice={notice}
-          />
+          {!notice && !state.loading && !workspaceId ? (
+            <WorkspaceOnboarding key={loginId} runtime={runtime} />
+          ) : (
+            <WorkspaceSkeletonFrame
+              workspaces={state.workspaces}
+              activeWorkspaceId={state.activeWorkspaceId ?? workspaceId ?? null}
+              account={state.activeAccount}
+              onSelectWorkspace={(nextWorkspaceId) => void runtime.controller.selectWorkspace(nextWorkspaceId)}
+              notice={notice}
+            />
+          )}
         </TooltipProvider>
       </KitProvider>
     );
@@ -635,7 +639,10 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
     state,
     runtime: { controller },
   } = useCompanyWorkspace();
-  const [tab, setTab] = useState<ChannelContextTab | null>(null);
+  const pane = useChannelPane();
+  useEffect(() => {
+    if (!direct && pane.tab === "waiting") void controller.refreshWaiting({ ifIdle: true, maxAgeMs: 15_000 });
+  }, [controller, direct, pane.tab]);
   const choices = direct
     ? state.conversations.map((dm) => ({ id: dm.conversationId, label: dm.title }))
     : state.channels
@@ -653,7 +660,6 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
       const target: ActiveFeedTarget = direct
         ? { kind: "conversation", conversationId: id }
         : { kind: "channel", channelId: id };
-      setTab(null);
       void controller.selectFeed(target);
     },
     [controller, direct],
@@ -670,10 +676,64 @@ function CompanyFeed({ direct, navigate }: { direct: boolean; navigate: (surface
           : "";
     if (!liveSelected && first) select(first);
   }, [controller, direct, first, activeFeedIsNull, select]);
+  async function reply(send: () => ReturnType<typeof controller.answerPlainAsk>) {
+    const source = state.channels.find((row) => row.channelId === selected);
+    const refused = { ok: false as const, message: "Channel access could not be verified." };
+    if (!source) return refused;
+    try {
+      if (!source.isGeneral) await pane.access.validate(selected, "read");
+    } catch {
+      return refused;
+    }
+    const current = controller.getState().activeFeed;
+    return current?.kind === "channel" && current.channelId === selected ? send() : refused;
+  }
   return selected ? (
     <CompanyChat
-      channelPaneTab={tab}
-      onSelectChannelPaneTab={setTab}
+      access={pane.access}
+      channelPaneTab={direct ? null : pane.tab}
+      onSelectChannelPaneTab={pane.selectTab}
+      channelWaiting={!direct && pane.tab ? {
+        askContext: (ask) => channelAskContext(state, ask),
+        waitingAsks: state.waitingAsks,
+        waitingAskChoices: state.waitingAskChoices,
+        waitingTodos: state.waitingTodos,
+        todos: state.todos,
+        waitingLoaded: state.waitingAsksLoaded || state.waitingTodosLoaded,
+        waitingFailed: state.waitingAsksFailed || state.waitingTodosFailed,
+        workspaceWaitingCount: computeWaitingCount({
+          waitingAsksLoaded: state.waitingAsksLoaded,
+          waitingAsksTotal: state.waitingAsksTotal,
+          waitingAsksCount: state.waitingAsks.length,
+          waitingTodosLoaded: state.waitingTodosLoaded,
+          waitingTodosTotal: state.waitingTodosTotal,
+          waitingTodosCount: state.waitingTodos.length,
+          overview: state.overview,
+          todos: state.todos,
+          viewerUserId: state.activeAccount?.userId ?? null,
+        }),
+        channels: state.channels,
+        conversations: state.conversations,
+        viewerRole: channelViewerRole(state) ?? null,
+        onOpenFeed: (target) => {
+          pane.selectTab(null);
+          void controller.selectFeed(target);
+          navigate(target.kind === "channel" ? "channels" : "dms");
+        },
+        onOpenWaitingQueue: () => navigate("todos"),
+        onOpenTodoDetail: async (todoId) => {
+          navigate("todos");
+          await controller.readTodoDetail(todoId);
+        },
+        onRetryWaiting: () => controller.refreshWaiting(),
+        onAnswerChoice: (id, multi, answer) => reply(() => controller.answerChoice(id, multi, answer)),
+        onAnswerPlainAsk: (id, text) => reply(() => controller.answerPlainAsk(id, text)),
+        onReadForAssignment: (id) => controller.readTodoDetail(id, false),
+        onAssignTodo: (todo, input) => controller.assignTodo(todo, input),
+        onDecideApprovalEntry: (entry, decision, note) => controller.decideApprovalEntry(entry, decision, note),
+        onAnswerOfferEntry: (entry, answer, fromDetail) => controller.answerOfferEntry(entry, answer, { fromDetail }),
+        onMarkWaitingTodoDone: (entry) => controller.markWaitingTodoDone(entry),
+      } : null}
       onOpenBrainTopic={(target) => {
         if (direct) navigate("brain");
         return controller.openBrainTopic(target);

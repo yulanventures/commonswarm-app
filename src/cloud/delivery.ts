@@ -161,7 +161,7 @@ export interface DeliveryRow {
 export type DeliveryClaimCapabilities = {
   deliveryClaim: true;
   deliveryAck: true;
-  senderOwnerRelation: true;
+  senderOwnerRelation: boolean;
 };
 
 export interface DeliveryClaimResult {
@@ -192,6 +192,7 @@ export interface DeliveryClaimRequest {
   expectedPrincipalId: string;
   route?: "channel" | "listener";
   channelMentionsOnly?: boolean;
+  quarantineInvalidRelation?: boolean;
 }
 
 export interface DeliveryAckRequest {
@@ -431,7 +432,7 @@ function checkedNonNegativeCount(value: unknown, field: string): number {
   return value;
 }
 
-function checkedClaimCapabilities(value: unknown): DeliveryClaimCapabilities {
+function checkedClaimCapabilities(value: unknown, quarantineInvalidRelation: boolean): DeliveryClaimCapabilities {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new DeliveryMalformedResponseError(
       "delivery claim response is missing delivery capabilities",
@@ -439,13 +440,14 @@ function checkedClaimCapabilities(value: unknown): DeliveryClaimCapabilities {
   }
   const row = value as Record<string, unknown>;
   for (const marker of ["delivery_claim", "delivery_ack", "sender_owner_relation"] as const) {
+    if (marker === "sender_owner_relation" && quarantineInvalidRelation) continue;
     if (row[marker] !== 1) {
       throw new DeliveryMalformedResponseError(
         `delivery claim response is missing the ${marker} capability`,
       );
     }
   }
-  return { deliveryClaim: true, deliveryAck: true, senderOwnerRelation: true };
+  return { deliveryClaim: true, deliveryAck: true, senderOwnerRelation: row.sender_owner_relation === 1 };
 }
 
 function checkedOptionalUuidArray(value: unknown, field: string): void {
@@ -495,7 +497,7 @@ function checkedRecipientSlot(
 
 function parseDeliveryRow(
   value: unknown,
-  expected: { workspaceId: string; principalId: string },
+  expected: { workspaceId: string; principalId: string; quarantineInvalidRelation: boolean },
   index: number,
   now: () => number,
 ): DeliveryRow {
@@ -507,7 +509,7 @@ function parseDeliveryRow(
   const row = value as Record<string, unknown>;
   let signal: SignalRecord;
   try {
-    signal = parseSignalRecord(row.signal);
+    signal = parseSignalRecord(row.signal, { quarantineInvalidRelation: expected.quarantineInvalidRelation });
   } catch {
     throw new DeliveryMalformedResponseError(
       `delivery claim response returned a malformed signal at ${index}`,
@@ -537,7 +539,14 @@ function parseDeliveryRow(
       "delivery claim response returned a non-direct signal kind",
     );
   }
-  const senderOwnerRelation = checkedRelation(row.sender_owner_relation);
+  const innerRelation = (row.signal as Record<string, unknown>).sender_owner_relation;
+  // A malformed inner field was previously a protocol error. Never promote
+  // such a response into an authorized claim when retaining it for review.
+  const senderOwnerRelation = expected.quarantineInvalidRelation && (
+      !SENDER_OWNER_RELATIONS.has(row.sender_owner_relation as SenderOwnerRelation) ||
+      (innerRelation !== undefined && !SENDER_OWNER_RELATIONS.has(innerRelation as SenderOwnerRelation)))
+    ? "unknown"
+    : checkedRelation(row.sender_owner_relation);
   const leaseId = checkedUuid(row.lease_id, "lease_id");
   const leasedUntil = checkedRfc3339Timestamp(row.leased_until, "leased_until");
   checkedLiveLease(leasedUntil, now);
@@ -557,7 +566,7 @@ function parseDeliveryRow(
 
 function parseClaimSuccess(
   body: unknown,
-  expected: { workspaceId: string; principalId: string },
+  expected: { workspaceId: string; principalId: string; quarantineInvalidRelation: boolean },
   now: () => number,
 ): {
   capabilities: DeliveryClaimCapabilities;
@@ -575,7 +584,7 @@ function parseClaimSuccess(
       "delivery claim response did not report accepted ok",
     );
   }
-  const capabilities = checkedClaimCapabilities(row.capabilities);
+  const capabilities = checkedClaimCapabilities(row.capabilities, expected.quarantineInvalidRelation);
   checkedOptionalUuidArray(row.event_ids, "event_ids");
   checkedOptionalArray(row.events, "events");
   if (!Array.isArray(row.deliveries)) {
@@ -589,6 +598,10 @@ function parseClaimSuccess(
   const signalIds = new Set<string>();
   const leaseIds = new Set<string>();
   for (const delivery of deliveries) {
+    if (!capabilities.senderOwnerRelation) {
+      delivery.senderOwnerRelation = "unknown";
+      delivery.signal.sender_owner_relation = "unknown";
+    }
     if (signalIds.has(delivery.signal.id)) {
       throw new DeliveryMalformedResponseError(
         "delivery claim response repeats a signal id",
@@ -909,6 +922,7 @@ export class DeliveryCommandClient {
       {
         workspaceId: request.workspaceId.toLowerCase(),
         principalId: request.expectedPrincipalId.toLowerCase(),
+        quarantineInvalidRelation: request.quarantineInvalidRelation === true,
       },
       this.now,
     );

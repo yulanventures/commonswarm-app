@@ -1,3 +1,4 @@
+import "./lib/stock-stream";
 import { installStockThemeSync } from "../dark.ts";
 import "../styles/boot.css";
 import { installMacOSInset } from "../shell/macos-inset.ts";

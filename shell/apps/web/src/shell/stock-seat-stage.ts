@@ -74,5 +74,12 @@ export function reduceStockSeatStage<Seat extends StockSeatRef>(
 
 /** Routes that keep the local registration alive while its thread is off the stage. */
 export function routeKeepsStockRegistration(pathname: string): boolean {
-  return pathname === "/usage" || pathname === "/settings" || pathname.startsWith("/settings/");
+  return pathname === "/usage" || pathname === "/settings" || pathname.startsWith("/settings/") ||
+    isStockSourceControlRoute(pathname);
+}
+
+/** The local owner's pull request and issue pages, served by the live local registration. */
+export function isStockSourceControlRoute(pathname: string): boolean {
+  return pathname === "/pull-requests" || pathname.startsWith("/pull-requests/") ||
+    pathname === "/issues" || pathname.startsWith("/issues/");
 }

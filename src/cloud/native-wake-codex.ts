@@ -8,6 +8,7 @@
  *   - Read-only arrival detection: never claims/acks deliveries before the Codex session itself
  *     runs `cswarm check`, so C1a `agent_unseen` remains truthful if a wake is missed.
  */
+import { AgentQuarantine } from "./agent-quarantine.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -33,6 +34,7 @@ import { ThinCommandClient } from "./command-client.js";
 import {
   assertFixedNativeWakePrompt,
   NativeWakeBridge,
+  wakeSignalReader,
   resolveAuthorizedWakeBinding,
   type NativeWakeAdapter,
 } from "./native-wake.js";
@@ -266,6 +268,7 @@ export async function serveCodexWakeBridge(options: ServeCodexWakeBridgeOptions)
     ...(options.codexExecutable ? { codexExecutable: options.codexExecutable } : {}),
   });
   const bridge = new NativeWakeBridge({
+    readTrigger: wakeSignalReader(target, credential, authenticatedFetch),
     profilePath,
     hostSessionId: host,
     cwd: initial.cwd,
@@ -300,10 +303,13 @@ export async function serveCodexWakeBridge(options: ServeCodexWakeBridgeOptions)
         includeStale: false,
       },
       { fetcher: authenticatedFetch, signal: abort.signal, deadlineMs: now() + 10_000 },
+      { quarantineInvalidRelation: true },
     );
     const baselineReachable = baseline.signals.filter(
       (row) => row.workspace_id === profile.workspace_id && signalReachesAgent(row, profile.principal_id),
     );
+    const quarantine = new AgentQuarantine(target.profileId, profile.workspace_id, profile.principal_id);
+    for (const row of baselineReachable) await quarantine.admit(row);
     if (baselineReachable.length > 0) {
       const newest = baselineReachable.reduce((best, item) =>
         compareSignalCursor({ id: item.id, created_at: item.created_at }, { id: best.id, created_at: best.created_at }) > 0
@@ -471,6 +477,7 @@ export async function serveCodexWakeBridge(options: ServeCodexWakeBridgeOptions)
               includeStale: false,
             },
             { fetcher: authenticatedFetch, signal: abort.signal, deadlineMs: now() + 10_000 },
+            { quarantineInvalidRelation: true },
           );
           lastPoll = now();
           wake.noteClaim(lastPoll);
@@ -479,17 +486,11 @@ export async function serveCodexWakeBridge(options: ServeCodexWakeBridgeOptions)
           const reachable = page.signals.filter(
             (row) => row.workspace_id === profile.workspace_id && signalReachesAgent(row, profile.principal_id),
           );
-          if (reachable.length > 0) {
-            let fresh = 0;
-            for (const row of reachable) {
-              const next = { id: row.id, created_at: row.created_at };
-              if (cursor === null || compareSignalCursor(next, cursor) > 0) {
-                cursor = next;
-                fresh += 1;
-              }
-            }
-            if (fresh > 0) {
-              bridge.notifyArrival();
+          for (const row of reachable) {
+            const next = { id: row.id, created_at: row.created_at };
+            if (cursor === null || compareSignalCursor(next, cursor) > 0) {
+              await bridge.notifyArrival(row);
+              cursor = next;
             }
           }
         }

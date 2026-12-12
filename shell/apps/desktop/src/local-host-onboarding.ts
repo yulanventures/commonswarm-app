@@ -283,6 +283,7 @@ const IDEMPOTENT_OWNER_IPC_METHODS = new Set<string>([
   "status",
   "resolve_stock_binding",
   "authorize_stock_settings",
+  "list_stock_side_chats",
   "list_bindings",
   "resolve_live_thread_binding",
 ]);
@@ -796,10 +797,10 @@ export function formatLocalHostConfirmationDialog(
     }
     case "enable_channel_wake":
       return {
-        title: "Allow channel mentions on this Mac?",
-        message: `Allow ${request.provider} to read and answer mentions for this agent?`,
+        title: "Allow your channel mentions on this Mac?",
+        message: `Allow only your own channel mentions to wake this agent with ${request.provider}?`,
         detail: `Workspace: ${request.workspaceId}\nAgent: ${request.principalId}\nChannel turns run with approval required.`,
-        confirmButtonLabel: "Allow channel mentions",
+        confirmButtonLabel: "Allow my mentions",
       };
     case "launch_native_agent":
       return Object.freeze({

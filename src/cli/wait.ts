@@ -9,6 +9,7 @@
  * jittered backoff, and tears down cleanly on `SIGINT` / `SIGTERM`.
  */
 import { channelSelectorProblem, isGeneralChannel } from "../cloud/channels.js";
+import { AgentQuarantine, OWNER_VIEW, withheldSignal } from "../cloud/agent-quarantine.js";
 import type { SignalRecord } from "../cloud/command-client.js";
 import { readEndpoint, type CloudTarget } from "../cloud/config.js";
 import {
@@ -21,7 +22,7 @@ import {
   surfacedDeliveryIds,
 } from "../cloud/delivery-observation.js";
 import { parseServerErrorEnvelope } from "../cloud/error-envelope.js";
-import { parseRetryAfterMs } from "../cloud/signals.js";
+import { parseRetryAfterMs, readAgentSignalPage } from "../cloud/signals.js";
 
 export const WAIT_DEFAULT_TIMEOUT_MS = 5 * 60_000;
 export const WAIT_MAX_TIMEOUT_MS = 30 * 60_000;
@@ -1055,11 +1056,15 @@ export async function executeWait(deps: WaitLoopDeps): Promise<WaitMatchResult |
         cursor = item.cur;
         if (messageMatchesWaitFilter(item.msg, { threadRootId: opts.threadRootId, mentions: opts.mentions, actor })) {
           const encoded = encodeConversationCursor(cursor);
+          const event = deps.credentialKind === "agent"
+            ? await agentWaitEvent(deps, actor, item.msg, item.cur, controller.signal, deadline)
+            : item.msg;
+          checkAbort();
           return {
             ok: true,
             matched: true,
             conversation_id: conversationId,
-            event: item.msg,
+            event,
             cursor: encoded,
             next: [buildWaitNextCommand(targetDescriptor, conversationId, encoded)],
           };
@@ -1100,6 +1105,38 @@ export async function executeWait(deps: WaitLoopDeps): Promise<WaitMatchResult |
       deps.signal.removeEventListener("abort", onExternalAbort);
     }
   }
+}
+
+/** Wait monitors new arrivals. Keep deliberate history reads independent of this gate. */
+async function agentWaitEvent(
+  deps: WaitLoopDeps, actor: WaitActorIdentity | null, event: Record<string, unknown>,
+  cursor: ConversationCursorWire, signal: AbortSignal, deadlineMs: number,
+): Promise<Record<string, unknown>> {
+  if (typeof event.from !== "string" || !WAIT_UUID_RE.test(event.from) ||
+      (event.from_kind !== "agent" && event.from_kind !== "user")) {
+    return { id: cursor.id, created_at: new Date(cursor.created_at).toISOString(), owner_view: OWNER_VIEW };
+  }
+  const row = normalizeSignalForObservation(event);
+  const hidden = withheldSignal(row);
+  const quarantine = actor?.kind === "agent"
+    ? new AgentQuarantine(deps.target.profileId, deps.workspaceId, actor.id) : null;
+  // Older conversation pages have no recipient relation. Only the exact inbox
+  // row can supply one. Never use a different result or replay the history body.
+  if (event.sender_owner_relation === undefined) {
+    try {
+      const page = await readAgentSignalPage(deps.target, { kind: "agent", token: await deps.getBearer() }, {
+        workspaceId: deps.workspaceId, inbox: true, signalId: cursor.id, includeStale: true, limit: 1,
+      }, { fetcher: deps.fetcher, signal, now: deps.now, deadlineMs }, { quarantineInvalidRelation: true });
+      const match = page.signals.find(item => item.id === cursor.id && item.workspace_id === deps.workspaceId.toLowerCase()
+        && item.from === row.from && item.from_kind === row.from_kind);
+      if (!match || (quarantine && !await quarantine.admit(match)) || match.sender_owner_relation !== "same_owner") return hidden;
+      return { ...match };
+    } catch {
+      return hidden;
+    }
+  }
+  if (quarantine && !await quarantine.admit(row)) return hidden;
+  return row.sender_owner_relation === "same_owner" ? event : hidden;
 }
 
 export interface WaitWritableStream {
@@ -1230,7 +1267,7 @@ export async function runWaitCli(params: RunWaitCliArgs): Promise<number> {
       const id = sanitizeWaitText(String(m.id ?? ""));
       const fromKind = sanitizeWaitText(String(m.from_kind ?? ""));
       const from = sanitizeWaitText(String(m.from ?? ""));
-      const body = sanitizeWaitText(String(m.body ?? ""));
+      const body = m.owner_view === OWNER_VIEW ? `Review in ${OWNER_VIEW}` : sanitizeWaitText(String(m.body ?? ""));
       const lines = [`${createdAt} · ${id} · ${fromKind}:${from} · ${body}\n`];
       if (result.next.length > 0) {
         lines.push(`Next: ${result.next[0]}\n`);
@@ -1246,7 +1283,7 @@ export async function runWaitCli(params: RunWaitCliArgs): Promise<number> {
 
     // Observe the returned agent delivery strictly AFTER output is written so turn-mode
     // hooks and `cswarm check` do not repeat it. Best effort: never alters output or exit code.
-    if (result.ok && context.credentialKind === "agent" && !controller.signal.aborted) {
+    if (result.ok && context.credentialKind === "agent" && !("owner_view" in result.event) && !controller.signal.aborted) {
       const principalId = context.actor?.kind === "agent" ? context.actor.id.toLowerCase() : null;
       const signalIds = surfacedDeliveryIds(
         [normalizeSignalForObservation(result.event)],

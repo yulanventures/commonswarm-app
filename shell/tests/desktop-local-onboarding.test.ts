@@ -11,7 +11,7 @@ import { readLocalEngineProjects } from "../../src/host/engine-adapter/local-pro
 import { localHostDiagnostic } from "../apps/web/src/agents/desktop-onboarding.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -1917,6 +1917,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
     failCloudSeat?: () => boolean;
     failLocalBind?: () => boolean;
     getLeaseGeneration?: () => number;
+    extraProjects?: Array<{ id: string; workspaceRoot: string }>;
   }) => {
     const fakeEmbeddedHost = {
       stateDir,
@@ -1926,7 +1927,7 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
           state: "running" as const,
           engineBundled: true,
           bundledEngineSha256: "a".repeat(64),
-          appVersion: "0.3.29",
+          appVersion: "0.3.30",
           deviceId: hostId.deviceId,
           deviceGeneration: 1,
           ownerUserId: USER_ID,
@@ -1989,7 +1990,8 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
               handlers.onItem({
                 kind: "snapshot",
                 snapshot: {
-                  projects: [{ id: projectId, workspaceRoot: projectDir, archivedAt: null }],
+                  projects: [{ id: projectId, workspaceRoot: projectDir, archivedAt: null },
+                    ...(opts.extraProjects ?? []).map((project) => ({ ...project, archivedAt: null }))],
                   threads: opts.engineThreads.map((thread) => ({ ...thread })),
                 },
               });
@@ -2903,5 +2905,50 @@ test("DesktopHost HOST_LAUNCH_NATIVE_AGENT revalidates live context/boot/policy 
       firstThreadId,
       "in-memory binding must not be replaced by above-ceiling binding",
     );
+  }
+
+  // 9. No configured roots and no picked folder: the managed Workspace is the only root, and
+  // only while it is a real directory. Replacing it with a symlink mid-launch -> ZERO launches.
+  {
+    writePrivateBrokerJsonSync(paths.policyPath, {
+      ...createDefaultHostPolicy(), max_runtime_mode: "full-access", allowed_providers: ["codex"],
+    });
+    const workspace = join(realpathSync(stateDir), "Workspace");
+    mkdirSync(workspace, { recursive: true });
+    const launchManaged = async (label: string, onGetConfig?: () => Promise<void>) => {
+      const launchCalls: Array<Record<string, unknown>> = [];
+      const host = makeHarness({
+        dataDir: join(root, label), engineThreads: [], launchCalls, cloudSeats: [], cloudBinds: [], brokerBindings: [],
+        extraProjects: [{ id: randomUUID(), workspaceRoot: workspace }],
+        ...(onGetConfig ? { onGetConfig } : {}),
+      });
+      await host.accounts.commitSignedInSession({
+        accessToken: "tok-a", refreshToken: "ref-a", expiresAt: Math.floor(Date.now() / 1000) + 3_600,
+        user: { id: USER_ID, email: "owner@example.com", label: "Owner A" },
+      });
+      host.accounts.setActiveWorkspace(WORKSPACE_ID);
+      const snap = host.getAuthStateSnapshot();
+      const res = await host.handleIpc(
+        DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT,
+        { senderFrame: mainFrame } as never,
+        {
+          context: { loginId: snap.activeAccount!.loginId, workspaceId: WORKSPACE_ID, viewGeneration: snap.viewGeneration },
+          workspaceId: WORKSPACE_ID, name: label, provider: "codex",
+        },
+      );
+      return { res, launchCalls };
+    };
+    const real = await launchManaged("desktop-managed-real");
+    assert.equal(real.res.ok, true, JSON.stringify(real.res));
+    assert.equal(real.launchCalls.length, 1);
+    const swapped = await launchManaged("desktop-managed-swapped", async () => {
+      rmSync(workspace, { recursive: true, force: true });
+      symlinkSync(projectDir, workspace);
+    });
+    assert.equal(swapped.res.ok, false, JSON.stringify(swapped.res));
+    assert.equal((swapped.res as { error?: { code?: string } }).error?.code, "no_allowed_workspace_roots", JSON.stringify(swapped.res));
+    assert.equal(swapped.launchCalls.length, 0, "a symlinked managed Workspace must never be launched into");
+    rmSync(workspace, { force: true });
+    writePolicy();
   }
 });

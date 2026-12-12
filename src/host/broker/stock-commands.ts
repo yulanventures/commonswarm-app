@@ -7,6 +7,20 @@ function record(raw: unknown): Record<string, unknown> | undefined {
 const id = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/.test(value);
 
+export const STOCK_THREAD_ID = /^(?!.*\.\.)(?=[A-Za-z0-9_.:-]{1,128}$)[A-Za-z0-9_-][A-Za-z0-9_.-]*(?::[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/;
+
+/** The only commands the local owner may send into a side chat of the bound thread. */
+export const STOCK_SIDE_CHAT_WRITE_TYPES: ReadonlySet<string> = new Set([
+  "message.dispatch", "run.interrupt", "thread.stop", "runtime-request.respond", "thread.user-input.dismiss", "thread.archive",
+  "thread.runtime-mode.set", "thread.delete", "thread.model-selection.set", "thread.interaction-mode.set", "thread.visit",
+]);
+/** Side chats one seat binding may create, archived ones included. */
+export const STOCK_SIDE_CHAT_LIMIT = 8;
+const SIDE_CHAT_FORK_KEYS = [
+  "type", "commandId", "createdBy", "creationSource", "sourceThreadId", "targetThreadId", "sourcePoint", "sideChat", "title",
+] as const;
+const MERGE_BACK_KEYS = ["type", "commandId", "createdBy", "creationSource", "sourceThreadId", "targetThreadId", "sourcePoint"] as const;
+
 const validAttachmentName = (value: unknown): value is string =>
   typeof value === "string" &&
   value.length > 0 &&
@@ -28,6 +42,40 @@ const safeString = (value: unknown, maxLength: number): value is string =>
 const APPROVAL_DECISIONS = new Set(["accept", "acceptForSession", "acceptAlways", "decline", "cancel"]);
 const PR_LINK_SOURCES = new Set(["manual", "created", "agent", "stack", "stack-dismissed"]);
 const PR_WATCH_UNTIL = new Set(["checks", "merged"]);
+const ISSUE_LINK_SOURCES = new Set(["manual", "agent"]);
+const PR_KEY_FIELDS = ["type", "commandId", "threadId", "host", "repository", "number"] as const;
+const ISSUE_KEY_FIELDS = ["type", "commandId", "threadId", "tracker", "host", "scope", "key"] as const;
+
+function onlyKeys(input: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(input).every((key) => allowed.includes(key));
+}
+
+function boundedText(raw: unknown, max: number): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= max && !/[\x00-\x1f\x7f]/.test(trimmed) ? trimmed : null;
+}
+
+function safePrNumber(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1 && raw <= 2_147_483_647 ? raw : null;
+}
+
+/** `ThreadPullRequestKey`: host, repository and number, as the watch command spells them. */
+function threadPullRequestKey(input: Record<string, unknown>): { host: string; repository: string; number: number } | null {
+  const host = safePrHost(input.host);
+  const repository = safePrRepo(input.repository);
+  const number = safePrNumber(input.number);
+  return host && repository && number !== null ? { host, repository, number } : null;
+}
+
+/** `ThreadIssueKey`: tracker, host, tracker scope and issue key. */
+function threadIssueKey(input: Record<string, unknown>): { tracker: string; host: string; scope: string; key: string } | null {
+  const tracker = typeof input.tracker === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(input.tracker) ? input.tracker : null;
+  const host = safePrHost(input.host);
+  const scope = boundedText(input.scope, 256);
+  const key = boundedText(input.key, 256);
+  return tracker && host && scope && key ? { tracker, host, scope, key } : null;
+}
 const STRICT_ISO_TIMESTAMP =
   /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
@@ -39,6 +87,53 @@ function safeIsoTimestamp(raw: unknown): string | null {
 function safePinOrderKey(raw: unknown): string | null {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 128) return null;
   return /^[A-Za-z0-9_-]+$/.test(raw) ? raw : null;
+}
+
+/** Mirrors upstream `ThreadTag`: trimmed, 1 to 64 characters, no control characters. */
+export function safeThreadTag(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const tag = raw.trim();
+  return tag.length > 0 && tag.length <= 64 && !/\p{Cc}/u.test(tag) ? tag : null;
+}
+
+/** Mirrors upstream `ThreadGroup`; undefined when malformed. */
+/** A server or skill name a thread may switch: the engine skips names it does not define. */
+export const TOOL_OVERRIDE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,127}$/;
+export const MAX_TOOL_OVERRIDES = 64;
+
+/**
+ * A thread's tool switches as a client may set them: `mcpServers` and `skills` maps only, each
+ * with at most 64 names and boolean values. Returns null for anything else.
+ */
+export function safeToolOverrides(raw: unknown): Record<string, Record<string, boolean>> | null {
+  const input = record(raw);
+  if (!input || Object.keys(input).some((key) => key !== "mcpServers" && key !== "skills")) return null;
+  const out: Record<string, Record<string, boolean>> = {};
+  for (const key of ["mcpServers", "skills"] as const) {
+    if (input[key] === undefined) continue;
+    const map = record(input[key]);
+    if (!map) return null;
+    const entries = Object.entries(map);
+    if (entries.length > MAX_TOOL_OVERRIDES) return null;
+    const safe: Record<string, boolean> = {};
+    for (const [name, enabled] of entries) {
+      if (!TOOL_OVERRIDE_NAME.test(name) || name in Object.prototype || typeof enabled !== "boolean") return null;
+      safe[name] = enabled;
+    }
+    out[key] = safe;
+  }
+  return out;
+}
+
+export function safeThreadGroup(raw: unknown): { id: string; name: string } | undefined {
+  const group = record(raw);
+  if (!group || typeof group.id !== "string" || typeof group.name !== "string") return undefined;
+  const groupId = group.id.trim();
+  const name = group.name.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(groupId) || name.length === 0 || name.length > 80 || /\p{Cc}/u.test(name)) {
+    return undefined;
+  }
+  return { id: groupId, name };
 }
 
 function safePrHost(raw: unknown): string | null {
@@ -168,10 +263,49 @@ function sanitizeAttachmentList(
   return safeAttachments;
 }
 
+/** Upstream's `fnv1a64` from `shared/composerContextReferences.ts`, for its composer context ids. */
+function composerContextHash(value: string): string {
+  let forward = 0x811c9dc5;
+  let reverse = 0x9dc5811c;
+  for (let index = 0; index < value.length; index += 1) {
+    forward ^= value.charCodeAt(index);
+    forward = Math.imul(forward, 0x01000193) >>> 0;
+    reverse ^= value.charCodeAt(value.length - 1 - index);
+    reverse = Math.imul(reverse, 0x01000193) >>> 0;
+  }
+  return `${forward.toString(16).padStart(8, "0")}${reverse.toString(16).padStart(8, "0")}`;
+}
+
+/** The context id upstream's `toKindScopedComposerContextId("thread", threadId)` builds. */
+export function stockThreadContextId(threadId: string): string {
+  const producerId = `thread_${threadId}`;
+  if (/^[a-z0-9_-]{1,128}$/i.test(producerId)) return producerId;
+  const slug = producerId.replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+  return `${slug || "ctx"}-${composerContextHash(producerId)}`;
+}
+
+/** A thread chip's label or title: trimmed, at most 200 characters, with none of the reference markup. */
+function threadContextText(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  return text.length > 0 && text.length <= 200 && !/[\x00-\x1f\x7f-\x9f[\]\\]/.test(text) ? text : null;
+}
+
+/**
+ * Which threads a `thread` context record may name, and the engine environment it is stamped with.
+ * Without it, a `thread` record refuses the whole send.
+ */
+export interface StockThreadContextAdmission {
+  readonly admitted: (threadId: string) => boolean;
+  /** The engine's own environment id; absent, the record's id is kept when well formed. */
+  readonly environmentId?: string;
+}
+
 function sanitizeComposerContext(
   raw: unknown,
   threadId: string,
   hasAttachment: (attachment: string) => boolean,
+  threadContext?: StockThreadContextAdmission,
 ): { version: 1; records: Array<Record<string, unknown>> } | null {
   const ctx = record(raw);
   if (!ctx || ctx.version !== 1 || ctx.guest !== undefined || !Array.isArray(ctx.records) || ctx.records.length > 200) {
@@ -199,6 +333,19 @@ function sanitizeComposerContext(
           ...base, kind: entry.kind, attachmentId: entry.attachmentId, name: entry.name,
           mimeType: entry.mimeType, sizeBytes: entry.sizeBytes,
         };
+        break;
+      }
+      case "thread": {
+        // A side chat chip ("Add to chat"): only an admitted side chat of this seat, rebuilt to its id
+        // and display fields; anything else it carries is dropped and the engine resolves the content.
+        const named = entry.threadId;
+        if (!threadContext || typeof named !== "string" || !STOCK_THREAD_ID.test(named) ||
+            !threadContext.admitted(named) || entry.contextId !== stockThreadContextId(named)) return null;
+        const label = threadContextText(entry.label);
+        const title = threadContextText(entry.title);
+        const environmentId = threadContext.environmentId ?? entry.environmentId;
+        if (!label || !title || !id(environmentId)) return null;
+        clean = { version: 1, kind: "thread", contextId: entry.contextId, label, environmentId, threadId: named, title };
         break;
       }
       case "mention": {
@@ -298,6 +445,50 @@ function sanitizeAnswers(raw: unknown): Record<string, unknown> | null {
   return out;
 }
 
+function creationFieldsOk(input: Record<string, unknown>): boolean {
+  return (input.createdBy === undefined || input.createdBy === "user") &&
+    (input.creationSource === undefined || (typeof input.creationSource === "string" && input.creationSource.length <= 64));
+}
+
+/**
+ * A side chat of the bound thread, rebuilt field by field. The source is the bound thread only,
+ * the copy point is its latest stable state, and every placement, provider and runtime field is
+ * refused so the engine copies them from the bound thread.
+ */
+function stockSideChatFork(input: Record<string, unknown>, boundThreadId: string): Record<string, unknown> | null {
+  if (!onlyKeys(input, SIDE_CHAT_FORK_KEYS) || !creationFieldsOk(input) || !id(input.commandId)) return null;
+  if (input.sourceThreadId !== boundThreadId || input.sideChat !== true) return null;
+  const target = input.targetThreadId;
+  if (typeof target !== "string" || !STOCK_THREAD_ID.test(target) || target === boundThreadId) return null;
+  const point = record(input.sourcePoint);
+  if (!point || Object.keys(point).length !== 1 || point.type !== "latest_stable") return null;
+  let title: string | undefined;
+  if (input.title !== undefined) {
+    if (typeof input.title !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(input.title)) return null;
+    title = input.title.trim();
+    if (title.length === 0 || title.length > 200) return null;
+  }
+  return {
+    type: "thread.fork", commandId: input.commandId, createdBy: "user", creationSource: "web",
+    sourceThreadId: boundThreadId, targetThreadId: target, sourcePoint: { type: "latest_stable" }, sideChat: true,
+    ...(title === undefined ? {} : { title }),
+  };
+}
+
+/** A side chat's finished run merged back into the bound thread, and nowhere else. */
+function stockMergeBack(input: Record<string, unknown>, boundThreadId: string): Record<string, unknown> | null {
+  if (!onlyKeys(input, MERGE_BACK_KEYS) || !creationFieldsOk(input) || !id(input.commandId)) return null;
+  const source = input.sourceThreadId;
+  if (input.targetThreadId !== boundThreadId || typeof source !== "string" || !STOCK_THREAD_ID.test(source) ||
+      source === boundThreadId) return null;
+  const point = record(input.sourcePoint);
+  if (!point || Object.keys(point).length !== 2 || point.type !== "run" || !id(point.runId)) return null;
+  return {
+    type: "thread.merge_back", commandId: input.commandId, createdBy: "user", creationSource: "web",
+    sourceThreadId: source, targetThreadId: boundThreadId, sourcePoint: { type: "run", runId: point.runId },
+  };
+}
+
 export function stockCommand(
   raw: unknown,
   threadId: string,
@@ -307,9 +498,18 @@ export function stockCommand(
     readonly allowedProviders?: readonly string[];
     readonly allowAcceptAlways?: boolean;
     readonly localOwner?: boolean;
+    /** `threadId` is an admitted side chat of the local owner, not the bound thread. */
+    readonly sideChat?: boolean;
+    /** Side chats a composer `thread` record may name; only ever set for the local owner. */
+    readonly threadContext?: StockThreadContextAdmission;
   },
 ): Record<string, unknown> | null {
   const input = record(raw);
+  // Side chats name two threads and no `threadId`; `threadId` is then the bound thread.
+  if (input?.type === "thread.fork" || input?.type === "thread.merge_back") {
+    if (options?.localOwner !== true) return null;
+    return input.type === "thread.fork" ? stockSideChatFork(input, threadId) : stockMergeBack(input, threadId);
+  }
   if (input?.threadId !== threadId || !id(input.commandId)) return null;
   const command = { type: input.type, commandId: input.commandId, threadId };
   switch (input.type) {
@@ -330,7 +530,7 @@ export function stockCommand(
         : undefined;
       if (input.modelSelection !== undefined && !modelSelection) return null;
       const context = input.context !== undefined
-        ? sanitizeComposerContext(input.context, threadId, hasAttachment)
+        ? sanitizeComposerContext(input.context, threadId, hasAttachment, options?.threadContext)
         : undefined;
       if (input.context !== undefined && !context) return null;
       if (input.type === "queued-run.edit") {
@@ -464,6 +664,45 @@ export function stockCommand(
       }
       return out;
     }
+    case "thread.pull-request.link": {
+      if (options?.localOwner !== true || !onlyKeys(input, [...PR_KEY_FIELDS, "url", "source", "repositoryWebUrl"])) return null;
+      const key = threadPullRequestKey(input);
+      if (!key) return null;
+      const url = safeHttpsPrUrl(input.url, key.host);
+      const source = typeof input.source === "string" && PR_LINK_SOURCES.has(input.source) ? input.source : null;
+      const repoUrl = input.repositoryWebUrl === undefined ? undefined : safeHttpsPrUrl(input.repositoryWebUrl, key.host);
+      if (!url || !source || (input.repositoryWebUrl !== undefined && !repoUrl)) return null;
+      return { ...command, ...key, url, source, ...(repoUrl ? { repositoryWebUrl: repoUrl } : {}) };
+    }
+    case "thread.pull-request.unlink": {
+      if (options?.localOwner !== true || !onlyKeys(input, PR_KEY_FIELDS)) return null;
+      const key = threadPullRequestKey(input);
+      return key ? { ...command, ...key } : null;
+    }
+    case "thread.issue.link": {
+      if (options?.localOwner !== true ||
+          !onlyKeys(input, [...ISSUE_KEY_FIELDS, "projectId", "url", "displayKey", "title", "source"])) return null;
+      const key = threadIssueKey(input);
+      const projectId = boundedText(input.projectId, 256);
+      const url = safeHttpsPrUrl(input.url);
+      const displayKey = boundedText(input.displayKey, 512);
+      const title = boundedText(input.title, 512);
+      const source = typeof input.source === "string" && ISSUE_LINK_SOURCES.has(input.source) ? input.source : null;
+      if (!key || !projectId || projectId !== input.projectId || !url || !displayKey || !title || !source) return null;
+      return { ...command, ...key, projectId, url, displayKey, title, source };
+    }
+    case "thread.issue.unlink": {
+      if (options?.localOwner !== true || !onlyKeys(input, ISSUE_KEY_FIELDS)) return null;
+      const key = threadIssueKey(input);
+      return key ? { ...command, ...key } : null;
+    }
+    case "thread.tool-overrides.set": {
+      // A thread switches servers and skills the environment defines; it never defines one.
+      if (options?.localOwner !== true) return null;
+      if (Object.keys(input).some((key) => !["type", "commandId", "threadId", "toolOverrides"].includes(key))) return null;
+      const toolOverrides = safeToolOverrides(input.toolOverrides);
+      return toolOverrides ? { ...command, toolOverrides } : null;
+    }
     case "thread.stop":
     case "queue.resume":
       return command;
@@ -476,6 +715,12 @@ export function stockCommand(
     case "queued-message.promote-to-steer":
       return id(input.queuedRunId) && id(input.targetRunId)
         ? { ...command, queuedRunId: input.queuedRunId, targetRunId: input.targetRunId } : null;
+    case "thread.delete":
+      // A side chat only: discarded while unused, or deleted outright by its Delete button.
+      if (options?.localOwner !== true || options.sideChat !== true) return null;
+      if (onlyKeys(input, ["type", "commandId", "threadId"])) return command;
+      return input.onlyIfUnused === true && onlyKeys(input, ["type", "commandId", "threadId", "onlyIfUnused"])
+        ? { ...command, onlyIfUnused: true } : null;
     case "thread.runtime-mode.set":
       return isRuntimeMode(input.runtimeMode)
         ? { ...command, runtimeMode: minRuntimeMode(input.runtimeMode, ceiling) } : null;
@@ -491,6 +736,22 @@ export function stockCommand(
         ? { ...command, visitedAt: input.visitedAt, opened: input.opened === true } : null;
     case "thread.pin": {
       if (input.orderKey === undefined) return command;
+      const orderKey = safePinOrderKey(input.orderKey);
+      return orderKey ? { ...command, orderKey } : null;
+    }
+    case "thread.tag.set": {
+      const tag = safeThreadTag(input.tag);
+      return tag !== null && typeof input.tagged === "boolean" ? { ...command, tag, tagged: input.tagged } : null;
+    }
+    case "thread.group.set": {
+      const group = input.group === null ? null : safeThreadGroup(input.group);
+      if (group === undefined) return null;
+      if (input.expectedGroup === undefined) return { ...command, group };
+      const expectedGroup = input.expectedGroup === null ? null : safeThreadGroup(input.expectedGroup);
+      return expectedGroup === undefined ? null : { ...command, group, expectedGroup };
+    }
+    case "thread.pin.reorder":
+    case "thread.active.reorder": {
       const orderKey = safePinOrderKey(input.orderKey);
       return orderKey ? { ...command, orderKey } : null;
     }
@@ -527,7 +788,9 @@ export function stockCommand(
 export function stockCommandCanRun(command: Record<string, unknown>): boolean {
   return command.type === "message.dispatch" || command.type === "queue.resume" ||
     command.type === "queued-run.start" || command.type === "queued-message.promote-to-steer" ||
-    (command.type === "thread.pull-request.watch" && command.watching === true);
+    (command.type === "thread.pull-request.watch" && command.watching === true) ||
+    // A merge back starts a run on the bound thread.
+    command.type === "thread.merge_back";
 }
 
 export function stockProviderOverride(

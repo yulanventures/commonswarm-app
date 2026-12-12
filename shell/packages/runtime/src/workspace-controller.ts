@@ -125,6 +125,9 @@ import {
   CHANNEL_FILES_BRAIN_ARCHIVED_MESSAGE,
   attachmentScopeMatchesPlacement,
 } from "../../../../src/protocol/channel-scope.ts";
+import { channelMentions, MENTION_UNAVAILABLE, ownedAgentIdsForViewer, type MentionAdmission } from "./channel-mentions.ts";
+import { mentionProse } from "./mention-prose.ts";
+import { bodyMayMention } from "../../../../src/protocol/mention-address.ts";
 import { normalizeReactionEmoji } from "../../../../src/protocol/signal-reactions.ts";
 import {
   channelSlugFrom,
@@ -136,7 +139,7 @@ import {
   channelStarCommand,
   markReadCommand,
   markReadNowCommand,
-  mentionsForBody,
+  type MentionOutcome,
   mergeSignals,
   newerCursorOf,
   olderCursorOf,
@@ -145,7 +148,6 @@ import {
   signalFromRow,
   splitConversations,
   withReplyCounts,
-  workspaceMentionTargets,
   type HistoryCursor,
   type PostPlace,
 } from "./chat-wire.ts";
@@ -1090,6 +1092,21 @@ export function resolveNextWorkspaceAfterArchive(
   return remaining[0]?.workspaceId ?? null;
 }
 
+function creationRefusal(error: unknown): string | null {
+  const { status, code, detail } = asRecord(error);
+  if (status === 403) {
+    if (code === "email_not_verified") return "Verify your email before creating a workspace.";
+    if (code === "email_domain_not_accepted") return "This email domain cannot create workspaces.";
+    if (code === "workspace_limit_reached") return "You reached the workspace limit.";
+    return asNullableString(detail) ?? "Workspace creation is not enabled here.";
+  }
+  if (status === 503 && code === "signup_paused") return "Workspace creation is paused. Try again later.";
+  if (status === 426) return "Update CommonSwarm to create a workspace.";
+  if (status === 429) return "Too many attempts. Try again later.";
+  if (status === 400 || status === 409) return asNullableString(detail) ?? "The server refused to create this workspace.";
+  return null;
+}
+
 function workspacesFrom(res: Record<string, unknown>): WorkspaceSummary[] {
   return asArray(res.workspaces ?? res.items)
     .map((w): WorkspaceSummary | null => {
@@ -1190,6 +1207,7 @@ export class WorkspaceController {
   private lastSeenWorkspaceId: string | null;
   private activeAbort: AbortController | null = null;
   private accountOverviewAbort: AbortController | null = null;
+  private pendingCreation: { commandId: string; workspaceId: string; name: string; sending: boolean } | null = null;
   private state: WorkspaceControllerState;
 
   constructor(options: WorkspaceControllerOptions) {
@@ -1302,6 +1320,20 @@ export class WorkspaceController {
   }
 
   private patch(partial: Partial<WorkspaceControllerState>): void {
+    const previous = this.state.activeFeed;
+    const next = partial.activeFeed;
+    if (previous?.kind === "channel" && next !== undefined &&
+        (next?.kind !== "channel" || next.channelId !== previous.channelId)) {
+      // Drop the full roster and fence late responses on both cached and cold navigation.
+      // The conversation summary is sufficient for the sidebar.
+      const id = previous.channelId.toLowerCase();
+      this.channelAccessReads.delete(id);
+      const channelMembersByChannel = { ...this.state.channelMembersByChannel };
+      const channelMembersLoaded = { ...this.state.channelMembersLoaded };
+      delete channelMembersByChannel[id];
+      delete channelMembersLoaded[id];
+      partial = { channelMembersByChannel, channelMembersLoaded, ...partial };
+    }
     this.state = { ...this.state, ...partial };
     this.emit();
   }
@@ -1919,6 +1951,7 @@ export class WorkspaceController {
     }
 
     if (loginChanged || workspaceChanged) {
+      this.pendingCreation = null;
       if (this.activeAbort) {
         this.activeAbort.abort();
         this.activeAbort = null;
@@ -2079,6 +2112,56 @@ export class WorkspaceController {
     } catch (error) {
       this.handleBackgroundError(error, pinned, this.state.activeWorkspaceId);
     }
+  }
+
+  get pendingWorkspaceName(): string | null {
+    return this.pendingCreation?.name ?? null;
+  }
+
+  /** Keep both caller-supplied IDs until creation is confirmed or definitely refused. */
+  async createWorkspace(input: string): Promise<string> {
+    const name = input.trim();
+    if (!name || name.length > 80) throw new Error("Enter a workspace name of up to 80 characters.");
+    const pinned = this.requirePinned();
+    const attempt = this.pendingCreation ??= {
+      name, workspaceId: this.generateId(), commandId: this.generateId(), sending: false,
+    };
+    if (attempt.sending) throw new Error("Workspace creation is already in progress.");
+    if (attempt.name !== name) throw new Error("Retry the original workspace name to check its creation.");
+    attempt.sending = true;
+    const { workspaceId, commandId } = attempt;
+    let result: Record<string, unknown>;
+    try {
+      result = await this.connection.command(pinned, {
+        scope: "account",
+        workspaceId: "account",
+        commandId,
+        command: { kind: "create_workspace", workspace_id: workspaceId, name },
+      });
+      if (result.workspace_id !== workspaceId) throw new Error("Missing workspace confirmation.");
+    } catch (error) {
+      attempt.sending = false;
+      if (!pinned.isCurrent() || this.pendingCreation !== attempt) throw new StaleContextError("Account changed.");
+      this.handleBackgroundError(error, pinned);
+      const refusal = creationRefusal(error);
+      if (refusal) {
+        this.pendingCreation = null;
+        throw new Error(refusal);
+      }
+      throw new Error("The workspace may have been created. Retry to check the same request.");
+    }
+    if (!pinned.isCurrent() || this.pendingCreation !== attempt) throw new StaleContextError("Account changed.");
+    this.pendingCreation = null;
+    // Publish the receipt before opening. If loading the feed fails, retry only the reads.
+    this.patch({
+      loading: true,
+      workspaces: [
+        ...this.state.workspaces.filter((workspace) => workspace.workspaceId !== workspaceId),
+        { workspaceId, name, role: "owner", orgId: asNullableString(result.org_id) },
+      ],
+    });
+    await this.openWorkspace(workspaceId);
+    return workspaceId;
   }
 
   /** Go to a workspace's channels: used after joining one from the Invitations page. */
@@ -2732,7 +2815,7 @@ export class WorkspaceController {
     pinned: PinnedAccountContext,
     workspaceId: string,
     signal?: AbortSignal,
-    options?: { readonly bypassSingleFlight?: boolean; readonly expectedSeq?: number },
+    options?: { readonly bypassSingleFlight?: boolean; readonly expectedSeq?: number | undefined },
   ): Promise<Partial<WorkspaceControllerState>> {
     const readOpts = options?.bypassSingleFlight ? { bypassSingleFlight: true } : undefined;
     if (list === "members") {
@@ -2869,9 +2952,9 @@ export class WorkspaceController {
   private async refreshLists(
     lists: readonly WorkspaceListName[],
     options?: { readonly bypassSingleFlight?: boolean },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const workspaceId = this.state.activeWorkspaceId;
-    if (!workspaceId || this.state.authRecoveryRequired) return;
+    if (!workspaceId || this.state.authRecoveryRequired) return false;
     const pinned = this.requirePinned(workspaceId);
     const membersSeq = lists.includes("members") ? ++this.membersRefreshSeq : null;
     const rosterSeq = lists.includes("roster") ? ++this.rosterRefreshSeq : null;
@@ -2899,7 +2982,7 @@ export class WorkspaceController {
         }
       }),
     );
-    if (!pinned.isCurrent(workspaceId)) return;
+    if (!pinned.isCurrent(workspaceId)) return false;
     const loaded = results.filter(
       (r): r is { list: WorkspaceListName; patch: Partial<WorkspaceControllerState> } =>
         r !== null &&
@@ -2908,11 +2991,12 @@ export class WorkspaceController {
         (r.list !== "overview" || overviewSeq === this.overviewRefreshSeq) &&
         (r.list !== "files" || filesSeq === this.filesRefreshSeq),
     );
-    if (loaded.length === 0) return;
+    if (loaded.length === 0) return false;
     this.patchIfChanged({
       ...Object.assign({}, ...loaded.map((r) => r.patch)),
       failedReads: this.state.failedReads.filter((list) => !loaded.some((r) => r.list === list)),
     });
+    return loaded.length === lists.length;
   }
 
   /**
@@ -3066,7 +3150,11 @@ export class WorkspaceController {
   private filesRefreshSeq = 0;
   private brainOpenSeq = 0;
   private memoriesRefreshSeq = 0;
-  private channelAccessReads = new Map<string, symbol>();
+  private channelAccessReads = new Map<string, {
+    token: symbol;
+    pinned: PinnedAccountContext;
+    result: Promise<readonly ChannelMemberRecord[]>;
+  }>();
   private leadAttempts = new Map<string, { selection: string; commandId: string; pending: boolean }>();
   private retryRefreshToken: symbol | null = null;
   private waitingRefreshToken: symbol | null = null;
@@ -3674,14 +3762,31 @@ export class WorkspaceController {
     if (inReplyToId && (staged.length > 0 || existing.length > 0)) {
       throw new ChatSendRefusedError("Attachments aren't available on private replies.");
     }
-    // Who the body names, read against the people and agents loaded. Only a public channel post
-    // carries a mention list (private `in_reply_to` replies forbid mentions on the server).
-    let mentions: Awaited<ReturnType<typeof mentionsForBody>> = { ok: true, mentions: [] };
-    if (place.kind === "channel" && !inReplyToId) {
-      const namesLoaded = !this.state.failedReads.includes("members") && !this.state.failedReads.includes("roster");
-      mentions = mentionsForBody(body, namesLoaded ? workspaceMentionTargets(this.state.members, this.state.roster) : null);
-      if (!mentions.ok) throw new ChatSendRefusedError(mentions.reason);
-    }
+    // Snapshot who the draft addresses before any uploads. Private replies and DMs
+    // carry no mention list. Untagged channel posts leave lead selection to the server.
+    const channel = place.kind === "channel" && !inReplyToId && bodyMayMention(mentionProse(body))
+      ? this.state.channels.find((row) => row.channelId === place.conversationId)
+      : null;
+    if (channel === undefined) throw new ChatSendRefusedError(MENTION_UNAVAILABLE);
+    const resolveTags = (channelMembers: readonly ChannelMemberRecord[]): MentionOutcome => {
+      if (!channel) return { ok: true, mentions: [] };
+      if (this.state.failedReads.includes("members") || this.state.failedReads.includes("roster")) {
+        return { ok: false, reason: "People and agents did not load, so a mention cannot be sent yet." };
+      }
+      const currentChannel = this.state.channels.find((row) => row.channelId === channel.channelId);
+      if (!currentChannel || currentChannel.isPrivate !== channel.isPrivate) {
+        return { ok: false, reason: "Channel access changed. Review your mentions." };
+      }
+      return channelMentions({
+        channel: currentChannel, channelMembers, members: this.state.members, agents: this.state.roster, viewerUserId: pinned.userId,
+      }).resolve(body);
+    };
+    const key = channel?.channelId.toLowerCase() ?? "";
+    const initial = channel && !channel.isGeneral && !this.state.channelMembersLoaded[key]
+      ? null
+      : resolveTags(this.state.channelMembersByChannel[key] ?? []);
+    if (initial && !initial.ok) throw new ChatSendRefusedError(initial.reason);
+    let mentions = initial?.mentions ?? [];
 
     const existingRefs: Array<{ readonly fileId: string; readonly versionN: number }> = [];
     const stagedRefs: StagedChatAttachmentRef[] = [];
@@ -3809,6 +3914,33 @@ export class WorkspaceController {
       input.onProgress?.("Posting message…");
     }
 
+    // An untagged #general post has no target to recheck; the server routes it.
+    if (channel && (!channel.isGeneral || mentions.length > 0)) {
+      // Require new reads after staging, even if a background refresh was already in flight.
+      if (!pinned.isCurrent(workspaceId)) return false;
+      const [loaded, rows] = await Promise.all([
+        this.refreshLists(["members", "roster"], { bypassSingleFlight: true }),
+        channel.isGeneral ? [] : this.loadChannelAccess(channel.channelId, true),
+      ]);
+      if (!pinned.isCurrent(workspaceId) || this.activePlace()?.conversationId !== place.conversationId) return false;
+      if (!loaded || (!channel.isGeneral && this.state.channelMembersByChannel[key] !== rows)) {
+        throw new ChatSendRefusedError("Could not verify channel members. Try again.");
+      }
+      const current = resolveTags(rows);
+      if (!current.ok) throw new ChatSendRefusedError(current.reason);
+      if (initial) {
+        // An agent that changed owners becomes plain text. Never redirect a
+        // draft to a new identity or add a recipient during the refresh.
+        const owned = ownedAgentIdsForViewer(this.state.roster, pinned.userId);
+        const expected = mentions.filter((row) => row.kind !== "agent" || owned.has(row.id));
+        if (current.mentions.length !== expected.length || current.mentions.some((row, i) =>
+          row.kind !== expected[i]?.kind || row.id !== expected[i]?.id)) {
+          throw new ChatSendRefusedError(MENTION_UNAVAILABLE);
+        }
+      }
+      mentions = current.mentions;
+    }
+
     const postCommandId =
       typeof input.commandId === "string" && input.commandId.trim().length > 0
         ? input.commandId.trim()
@@ -3827,7 +3959,7 @@ export class WorkspaceController {
               ...(input.kind ? { signalKind: input.kind } : {}),
               threadRootId: input.parentSignalId ?? null,
               ...(input.broadcastToChannel ? { broadcastToChannel: true } : {}),
-              ...(place.kind === "channel" ? { mentions: mentions.mentions } : {}),
+              ...(place.kind === "channel" ? { mentions } : {}),
               ...(existingRefs.length > 0 ? { attachments: existingRefs } : {}),
               ...(stagedRefs.length > 0 ? { stagedAttachments: stagedRefs } : {}),
             }),
@@ -3881,6 +4013,10 @@ export class WorkspaceController {
             item.uploadId = this.generateId();
             item.stageCommandId = this.generateId();
           }
+        }
+        if (channel && mentions.length && (terminalError as { status?: number } | null)?.status === 403) {
+          const labels = mentions.map((row) => this.nameOf(row.kind, row.id));
+          throw new ChatSendRefusedError(`Not sent to ${labels.join(", ")}. Check channel access.`);
         }
         throw terminalError;
       }
@@ -4604,46 +4740,86 @@ export class WorkspaceController {
 
   // --- Channel Access / Explicit Agent Permissions ---
 
+  private publishChannelMembers(
+    id: string, members: readonly ChannelMemberRecord[], channels = this.state.channels,
+  ) {
+    const admittedAgentIds = members.filter((member) => member.kind === "agent").map((member) => member.id);
+    this.patch({
+      channels: channels.map((channel) => channel.channelId === id ? { ...channel, admittedAgentIds } : channel),
+      channelMembersByChannel: { ...this.state.channelMembersByChannel, [id]: members },
+      channelMembersLoaded: { ...this.state.channelMembersLoaded, [id]: true },
+    });
+  }
+
   /**
    * Loads live explicit channel memberships (`swarm_read.channel_members`) and channel creator
    * metadata (`swarm_read.channels`) for `channelId` so open and private channel access controls
    * reflect authoritative server state and exact `canManageChannel` gating.
    */
-  async loadChannelAccess(channelId: string): Promise<readonly ChannelMemberRecord[]> {
+  async loadChannelAccess(channelId: string, fresh = false): Promise<readonly ChannelMemberRecord[]> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId) return [];
     const normalizedId = channelId.trim().toLowerCase();
     if (!normalizedId) return [];
     const pinned = this.requirePinned(workspaceId);
+    // The active channel's tools and both composers share one result, including
+    // empty rosters. A mutation waits for any earlier read, then verifies afresh.
+    const pending = this.channelAccessReads.get(normalizedId);
+    if (pending?.pinned.isCurrent(workspaceId)) {
+      if (!fresh) return pending.result;
+      await pending.result.catch(() => undefined);
+      if (!pinned.isCurrent(workspaceId)) return [];
+      const newer = this.channelAccessReads.get(normalizedId);
+      if (newer && newer !== pending) return newer.result;
+    }
     const token = Symbol("channelAccessRead");
-    this.channelAccessReads.set(normalizedId, token);
+    const result = this.readChannelAccess(pinned, workspaceId, normalizedId, token, fresh);
+    this.channelAccessReads.set(normalizedId, { token, pinned, result });
+    try {
+      return await result;
+    } finally {
+      if (this.channelAccessReads.get(normalizedId)?.token === token) this.channelAccessReads.delete(normalizedId);
+    }
+  }
+
+  private async readChannelAccess(
+    pinned: PinnedAccountContext, workspaceId: string, normalizedId: string, token: symbol, fresh: boolean,
+  ): Promise<readonly ChannelMemberRecord[]> {
     try {
       const [membersRes, channelsRes] = await Promise.all([
         this.connection.read<Record<string, unknown>>(pinned, {
           resource: "channel_members",
           workspaceId,
           payload: { channelId: normalizedId },
-        }),
+        }, undefined, { bypassSingleFlight: true }),
         this.connection
-          .read<Record<string, unknown>>(pinned, { resource: "channels", workspaceId })
+          .read<Record<string, unknown>>(pinned, { resource: "channels", workspaceId }, undefined,
+            fresh ? { bypassSingleFlight: true } : undefined)
           .catch(() => null),
       ]);
-      if (!pinned.isCurrent(workspaceId) || this.channelAccessReads.get(normalizedId) !== token) return [];
+      if (!pinned.isCurrent(workspaceId)) return [];
+      if (this.channelAccessReads.get(normalizedId)?.token !== token) {
+        if (fresh) throw new ChatSendRefusedError("Channel access changed. Try again.");
+        return [];
+      }
       const parsedMembers = asArray(membersRes.members ?? membersRes.items)
         .map(normalizeChannelMemberRow)
         .filter((row): row is ChannelMemberRecord => row !== null && row.channelId === normalizedId);
 
+      if (fresh && !channelsRes) throw new ChatSendRefusedError("Could not verify channel access. Try again.");
       let nextChannels = this.state.channels;
       if (channelsRes) {
         const rows = new Map(asArray(channelsRes.channels ?? channelsRes.items).map((raw) => {
           const row = asRecord(raw);
           return [asNullableString(row.channel_id)?.toLowerCase(), row] as const;
         }));
+        if (fresh && !rows.has(normalizedId)) throw new ChatSendRefusedError("This channel is no longer available.");
         nextChannels = nextChannels.map((channel) => {
           const row = rows.get(channel.channelId.toLowerCase());
           return row ? {
             ...channel,
             ...(channel.channelId.toLowerCase() === normalizedId ? parseChannelLead(row) : null),
+            ...(row.visibility === "private" || row.visibility === "open" ? { isPrivate: row.visibility === "private" } : {}),
             createdByKind: row.created_by_kind === "user" || row.created_by_kind === "agent" ? row.created_by_kind : null,
             createdByPrincipal: asNullableString(row.created_by_principal),
             archivedAt: asNullableString(row.archived_at),
@@ -4651,17 +4827,7 @@ export class WorkspaceController {
         });
       }
 
-      this.patch({
-        channels: nextChannels,
-        channelMembersByChannel: {
-          ...this.state.channelMembersByChannel,
-          [normalizedId]: parsedMembers,
-        },
-        channelMembersLoaded: {
-          ...this.state.channelMembersLoaded,
-          [normalizedId]: true,
-        },
-      });
+      this.publishChannelMembers(normalizedId, parsedMembers, nextChannels);
       return parsedMembers;
     } catch (error) {
       if (error instanceof StaleContextError || !pinned.isCurrent(workspaceId)) return [];
@@ -4681,6 +4847,11 @@ export class WorkspaceController {
       return { ok: false, message: "This channel’s lead cannot be changed." };
     }
     const pinned = this.requirePinned(workspaceId);
+    const principalId = lead.mode === "agent" ? lead.principalId : lead.mode === "workspace"
+      ? this.state.workspaces.find((row) => row.workspaceId === workspaceId)?.workspaceLeadAgentPrincipalId : null;
+    if (principalId && !ownedAgentIdsForViewer(this.state.roster, pinned.userId).has(principalId.toLowerCase())) {
+      return { ok: false, message: "Choose a current channel agent." };
+    }
     const selection = lead.mode === "agent" ? lead.principalId : lead.mode;
     const prior = this.leadAttempts.get(channelId);
     if (prior?.pending) return { ok: false, message: "A lead change is in progress." };
@@ -4720,6 +4891,7 @@ export class WorkspaceController {
   async admitChannelMembers(
     channelId: string,
     members: readonly ChannelMemberTarget[],
+    mention?: MentionAdmission,
   ): Promise<ChannelAccessActionResult> {
     const workspaceId = this.state.activeWorkspaceId;
     if (!workspaceId) return { ok: false, message: "No active workspace." };
@@ -4732,6 +4904,29 @@ export class WorkspaceController {
     let command: Record<string, unknown>;
     try {
       command = channelMemberAddCommand({ channelId: normalizedId, members });
+      if (mention) {
+        const [loaded, rows] = await Promise.all([
+          this.refreshLists(["members", "roster"], { bypassSingleFlight: true }),
+          this.loadChannelAccess(normalizedId, true),
+        ]);
+        const current = this.state.channels.find((row) => row.channelId.toLowerCase() === normalizedId);
+        const feed = this.state.activeFeed;
+        const target = members[0];
+        if (!loaded || !pinned.isCurrent(workspaceId) || !mention.isCurrent() ||
+          feed?.kind !== "channel" || feed.channelId.toLowerCase() !== normalizedId ||
+          !current || current.isPrivate !== mention.isPrivate || target?.kind !== "agent" || members.length !== 1 ||
+          this.state.channelMembersByChannel[normalizedId] !== rows ||
+          (current.isPrivate && !rows.some((row) => row.kind === "user" && row.id === pinned.userId))) {
+          return { ok: false, message: "Channel access changed. Pick the agent again." };
+        }
+        const scope = channelMentions({
+          channel: current, channelMembers: rows, members: this.state.members, agents: this.state.roster, viewerUserId: pinned.userId,
+        });
+        const choice = scope.outside.find((row) => row.entity.id === target.id);
+        if (!scope.canAdd || !scope.canRequest(target.id) || !choice || (choice.label ?? choice.name) !== mention.name) {
+          return { ok: false, message: "Channel access changed. Pick the agent again." };
+        }
+      }
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : "Invalid channel member request." };
     }
@@ -4742,27 +4937,17 @@ export class WorkspaceController {
         command,
       });
       if (!pinned.isCurrent(workspaceId)) return { ok: false, message: "Context changed." };
+      this.channelAccessReads.delete(normalizedId);
       const returned = Array.isArray(res.members)
         ? res.members
             .map(normalizeChannelMemberRow)
             .filter((row): row is ChannelMemberRecord => row !== null && row.channelId === normalizedId)
         : null;
       if (returned) {
-        this.patch({
-          channelMembersByChannel: {
-            ...this.state.channelMembersByChannel,
-            [normalizedId]: returned,
-          },
-          channelMembersLoaded: {
-            ...this.state.channelMembersLoaded,
-            [normalizedId]: true,
-          },
-        });
+        this.publishChannelMembers(normalizedId, returned);
         return { ok: true, members: returned };
       }
-      const refreshed = await this.loadChannelAccess(normalizedId).catch(
-        () => this.state.channelMembersByChannel[normalizedId] ?? [],
-      );
+      const refreshed = await this.loadChannelAccess(normalizedId, true);
       return { ok: true, members: refreshed };
     } catch (error) {
       if (error instanceof StaleContextError || !pinned.isCurrent(workspaceId)) {
@@ -4803,6 +4988,7 @@ export class WorkspaceController {
         command,
       });
       if (!pinned.isCurrent(workspaceId)) return { ok: false, message: "Context changed." };
+      this.channelAccessReads.delete(normalizedId);
       const returned = Array.isArray(res.members)
         ? res.members
             .map(normalizeChannelMemberRow)
@@ -4810,16 +4996,13 @@ export class WorkspaceController {
         : (this.state.channelMembersByChannel[normalizedId] ?? []).filter(
             (entry) => !(entry.kind === member.kind && entry.id.toLowerCase() === member.id.toLowerCase()),
           );
-      this.patch({
-        channelMembersByChannel: {
-          ...this.state.channelMembersByChannel,
-          [normalizedId]: returned,
-        },
-        channelMembersLoaded: {
-          ...this.state.channelMembersLoaded,
-          [normalizedId]: true,
-        },
-      });
+      // The member removal trigger resets a named lead to workspace inheritance.
+      const channels = this.state.channels.map((row) =>
+        row.channelId === normalizedId && row.leadMode === "agent" && member.kind === "agent" &&
+        row.leadAgentPrincipalId === member.id && !returned.some((item) => item.kind === "agent" && item.id === member.id)
+          ? { ...row, leadMode: "workspace" as const, leadAgentPrincipalId: null }
+          : row);
+      this.publishChannelMembers(normalizedId, returned, channels);
       return { ok: true, members: returned };
     } catch (error) {
       if (error instanceof StaleContextError || !pinned.isCurrent(workspaceId)) {
@@ -6391,9 +6574,9 @@ export class WorkspaceController {
       if (!this.state.brainMemoriesLoaded) {
         jobs.push(() => this.refreshBrainMemories({ maxAgeMs: 30_000 }));
       }
-      const firstBrain = this.state.brainTopics.find((t) => Boolean(t.fileId));
-      if (firstBrain?.fileId) {
-        jobs.push(() => this.prefetchBrainTopic({ fileId: firstBrain.fileId }));
+      const firstBrainFileId = this.state.brainTopics.find((t) => Boolean(t.fileId))?.fileId;
+      if (firstBrainFileId) {
+        jobs.push(() => this.prefetchBrainTopic({ fileId: firstBrainFileId }));
       }
       const firstTodo = this.state.waitingTodos[0]?.todo_id ?? this.state.todos[0]?.todoId;
       if (firstTodo) {

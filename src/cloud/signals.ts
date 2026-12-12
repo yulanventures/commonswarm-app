@@ -1,4 +1,5 @@
 import { fetchRestReadRetrying } from "./rest-read-retry.js";
+import type { WithheldSignal } from "./agent-quarantine.js";
 import {
   readEndpoint,
   type CloudTarget,
@@ -628,7 +629,7 @@ export function publicReplyThreadRoot(
 
 export function parseSignalRecord(
   value: unknown,
-  options: { attachmentsEnabled?: boolean } = {},
+  options: { attachmentsEnabled?: boolean; quarantineInvalidRelation?: boolean } = {},
 ): SignalRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new SignalMalformedError("signal read returned a malformed row");
@@ -654,11 +655,12 @@ export function parseSignalRecord(
         row.sender_owner_relation as SenderOwnerRelation,
       )
     ) {
-      throw new SignalMalformedError(
-        "signal read returned a malformed sender_owner_relation",
-      );
+      if (!options.quarantineInvalidRelation) {
+        throw new SignalMalformedError("signal read returned a malformed sender_owner_relation");
+      }
+    } else {
+      senderOwnerRelation = row.sender_owner_relation as SenderOwnerRelation;
     }
-    senderOwnerRelation = row.sender_owner_relation as SenderOwnerRelation;
   }
   const chainHop = row.chain_hop === undefined || row.chain_hop === null ? 0 : row.chain_hop;
   if (typeof chainHop !== "number" || !Number.isSafeInteger(chainHop) || chainHop < 0 || chainHop > CHAIN_MAX_HOPS) {
@@ -751,6 +753,7 @@ function cursorFromUnknown(value: unknown): SignalCursor | null {
 function parseSignalRows(
   rows: unknown[],
   options: {
+    quarantineInvalidRelation?: boolean;
     tolerateMalformedRows: boolean;
     maxMalformedRows: number;
     onMalformedRow?: (index: number, error: Error) => void;
@@ -760,7 +763,7 @@ function parseSignalRows(
   let malformedRows = 0;
   for (const [index, row] of rows.entries()) {
     try {
-      signals.push(parseSignalRecord(row));
+      signals.push(parseSignalRecord(row, { quarantineInvalidRelation: options.quarantineInvalidRelation === true }));
     } catch (error) {
       if (!options.tolerateMalformedRows) throw error;
       malformedRows += 1;
@@ -1343,6 +1346,7 @@ async function agentSignalPage(
   options: ReturnType<typeof normalizeReadOptions>,
   allowLegacyCursorFallback = false,
   parseOptions: {
+    quarantineInvalidRelation?: boolean;
     tolerateMalformedRows: boolean;
     maxMalformedRows: number;
     onMalformedRow?: (index: number, error: Error) => void;
@@ -1473,6 +1477,9 @@ async function agentSignalPage(
   const openSystemAlerts = Array.isArray(rawOpenAlerts)
     ? parseSignalRows(rawOpenAlerts, parseOptions).signals
     : undefined;
+  if (parseOptions.quarantineInvalidRelation && !capabilities.senderOwnerRelation) {
+    for (const signal of [...parsedRows.signals, ...(openSystemAlerts ?? [])]) signal.sender_owner_relation = "unknown";
+  }
   const openSystemAlertsHasMore =
     (body as Record<string, unknown>).open_system_alerts_has_more === true;
   return {
@@ -2242,6 +2249,7 @@ export async function readAgentSignalPage(
   fetcherOrOptions: typeof fetch | SignalReadOptions = fetch,
   pageOptions?: {
     allowLegacyCursorFallback?: boolean;
+    quarantineInvalidRelation?: boolean;
     tolerateMalformedRows?: boolean;
     maxMalformedRows?: number;
     onMalformedRow?: (index: number, error: Error) => void;
@@ -2259,6 +2267,7 @@ export async function readAgentSignalPage(
     readOptions,
     pageOptions?.allowLegacyCursorFallback === true,
     {
+      quarantineInvalidRelation: pageOptions?.quarantineInvalidRelation === true,
       tolerateMalformedRows: pageOptions?.tolerateMalformedRows === true,
       maxMalformedRows,
       ...(pageOptions?.onMalformedRow
@@ -2285,6 +2294,7 @@ export async function readSignals(
       options,
       true,
       {
+        quarantineInvalidRelation: normalized.inbox,
         tolerateMalformedRows: false,
         maxMalformedRows: 0,
       },
@@ -2309,7 +2319,7 @@ export async function readDirectedInboxSince(
     try { page = await readAgentSignalPage(target, credential, {
       ...query, inbox: true, ascending: true, limit: pageSize,
       ...(after ? { after } : {}),
-    }, { ...options, deadlineMs }); }
+    }, { ...options, deadlineMs }, { quarantineInvalidRelation: true }); }
     catch (error) {
       if (error instanceof SignalReadTimeoutError && after && rows.length > 0) {
         if (typeof fetcherOrOptions !== "function") fetcherOrOptions.onTruncated?.(after);
@@ -2386,7 +2396,7 @@ export async function settleSignalStatus(
 export function signalReadJsonPayload(
   workspaceId: string,
   inbox: boolean,
-  signals: readonly SignalRecord[],
+  signals: readonly (SignalRecord | WithheldSignal)[],
   options: { waited?: boolean; timedOut?: boolean } = {},
 ): Record<string, unknown> {
   const waited = options.waited === true;
@@ -2412,7 +2422,7 @@ export function signalReadJsonPayload(
 
 export function askWaitJsonPayload(
   ask: SignalRecord,
-  reply: SignalRecord | null,
+  reply: SignalRecord | WithheldSignal | null,
   timedOut: boolean,
 ): Record<string, unknown> {
   return {
@@ -2516,7 +2526,7 @@ export function reactionSummary(reactions: SignalRecord["reactions"]): string {
 }
 
 export function renderSignals(
-  signals: readonly SignalRecord[],
+  signals: readonly (SignalRecord | WithheldSignal)[],
   options: {
     inbox: boolean;
     includeStale: boolean;
@@ -2549,6 +2559,11 @@ export function renderSignals(
   const now = options.now ?? Date.now();
   const lines = [heading(options.inbox ? "Inbox" : "Recent broadcast signals")];
   for (const signal of signals) {
+    if ("owner_view" in signal) {
+      lines.push(`- ${signal.id} from ${signal.from_kind} ${signal.from} at ${signal.created_at}`,
+        `  Review in ${signal.owner_view}`);
+      continue;
+    }
     const authorKind = signal.from_kind === "agent" ? "agent" : "member";
     const authorName = signal.from_kind === "agent"
       ? options.authors?.agents.get(signal.from)
@@ -2663,7 +2678,7 @@ export type FollowFrame =
   }
   | {
     type: "signal";
-    signal: SignalRecord;
+    signal: SignalRecord | WithheldSignal;
     ts: string;
   }
   | {
@@ -3136,6 +3151,7 @@ export async function runInboxFollow(options: {
     page: FollowArmRequest,
   ) => Promise<SignalRecord[] | FollowArmPage>;
   emit: (frame: FollowFrame) => void;
+  presentSignal?: (signal: SignalRecord) => Promise<SignalRecord | WithheldSignal>;
   afterEmitBatch?: (signals: readonly SignalRecord[]) => Promise<void> | void;
   /**
    * Optional side-effect sleep hook for tests (e.g. advance a fake clock).
@@ -3267,25 +3283,28 @@ export async function runInboxFollow(options: {
       const ordered = sortSignals(rows, true);
 
       const emittedSignals: SignalRecord[] = [];
+      let emitted = false;
       let cancelledDuringEmit = false;
       for (const signal of ordered) {
         if (cancelled()) {
           cancelledDuringEmit = true;
           break;
         }
-        if (!seen.add(signal.id)) continue;
+        if (seen.has(signal.id)) continue;
+        const shown = options.presentSignal ? await options.presentSignal(signal) : signal;
+        seen.add(signal.id);
         options.emit({
           type: "signal",
-          signal,
+          signal: shown,
           ts: followTs(now()),
         });
-        emittedSignals.push(signal);
+        emitted = true;
+        if (!("owner_view" in shown)) emittedSignals.push(shown);
       }
       if (emittedSignals.length > 0) {
         await options.afterEmitBatch?.(emittedSignals);
       }
       if (cancelledDuringEmit) return { reason: "cancelled" };
-      const emitted = emittedSignals.length > 0;
 
       const fullPage = canPage && rawCount >= pageLimit;
       if (fullPage && nextCursor === null) {

@@ -1,3 +1,4 @@
+import type { AgentQuarantine } from "../cloud/agent-quarantine.js";
 import { isAbsolute, join } from "node:path";
 import {
   readSecureJsonFile,
@@ -20,6 +21,7 @@ const ENTRY_KEYS = new Set([
   "principalId",
   "fromId",
   "fromKind",
+  "senderOwnerRelation",
   "kind",
   "senderName",
   "body",
@@ -27,6 +29,7 @@ const ENTRY_KEYS = new Set([
   "createdAt",
   "queuedAt",
   "observationPending",
+  "reactedTo",
   "replyThreadRootId",
   "channelVisibility",
 ]);
@@ -182,6 +185,7 @@ export interface PendingMainEntry {
   principalId: string;
   fromId: string;
   fromKind: "user" | "agent";
+  senderOwnerRelation?: "same_owner";
   kind?: "ask" | "note";
   senderName: string | null;
   body: string;
@@ -246,6 +250,7 @@ function parseEntry(value: unknown, rejectUnknownKeys: boolean): PendingMainEntr
     principalId: row.principalId.toLowerCase(),
     fromId: row.fromId.toLowerCase(),
     fromKind: row.fromKind,
+    ...(row.senderOwnerRelation === "same_owner" ? { senderOwnerRelation: row.senderOwnerRelation } : {}),
     ...(row.kind === "ask" || row.kind === "note" ? { kind: row.kind } : {}),
     senderName: row.senderName,
     body: row.body,
@@ -255,6 +260,7 @@ function parseEntry(value: unknown, rejectUnknownKeys: boolean): PendingMainEntr
     createdAt: row.createdAt,
     queuedAt: row.queuedAt,
     ...(row.observationPending === true ? { observationPending: true as const } : {}),
+    ...(typeof row.reactedTo === "string" && UUID_RE.test(row.reactedTo) ? { reactedTo: row.reactedTo } : {}),
     ...(typeof row.replyThreadRootId === "string" ? { replyThreadRootId: row.replyThreadRootId.toLowerCase() } : {}),
     ...(row.channelVisibility === "open" || row.channelVisibility === "private"
       ? { channelVisibility: row.channelVisibility }
@@ -314,6 +320,20 @@ export class FilePendingMainQueue {
 
   async read(): Promise<PendingMainEntry[]> {
     return [...(await this.readUnlocked()).entries];
+  }
+
+  /** Evacuate unverified pre-upgrade entries before ACK recovery or hook injection. */
+  async readForDelivery(quarantine: AgentQuarantine, workspaceId: string, principalId: string): Promise<PendingMainEntry[]> {
+    const pending: PendingMainEntry[] = [];
+    const held = new Set<string>();
+    for (const item of await this.read()) {
+      if (item.workspaceId !== workspaceId || item.principalId !== principalId) continue;
+      if (item.reactedTo && item.senderOwnerRelation !== "same_owner") held.add(item.signalId);
+      else if (await quarantine.allows(item.signalId, item.senderOwnerRelation, item.fromId, item.createdAt)) pending.push(item);
+      else held.add(item.signalId);
+    }
+    if (held.size) await this.remove(held);
+    return pending;
   }
 
   async count(): Promise<number> {
@@ -398,6 +418,7 @@ export function pendingMainEntry(
     principalId,
     fromId: signal.from,
     fromKind: signal.from_kind,
+    senderOwnerRelation: signal.sender_owner_relation,
     kind: signal.kind,
     senderName: provenance.senderName,
     body: signal.body,
@@ -407,6 +428,7 @@ export function pendingMainEntry(
     createdAt: signal.created_at,
     queuedAt: new Date(now).toISOString(),
     ...(options.observationPending ? { observationPending: true } : {}),
+    ...(signal.reaction ? { reactedTo: signal.reaction.signal_id } : {}),
     ...(publicReplyThreadRoot(signal) === null ? {} : { replyThreadRootId: publicReplyThreadRoot(signal)! }),
     ...(signal.channel_visibility === "open" || signal.channel_visibility === "private"
       ? { channelVisibility: signal.channel_visibility }

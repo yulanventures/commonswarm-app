@@ -40,6 +40,7 @@ import {
   canonicalCloudOrigin,
   classifyLocalInstall,
   confirmHostActiveWithCloud,
+  hostDirectoryConfirmation,
   hostIdentityKeypairsAreValid,
   runAutoEnroll,
   takeNewlyAdmittedAccountDevices,
@@ -2503,6 +2504,18 @@ test("after a restart, Resume does not bring back a host whose removal could not
   assert.equal(existsSync(out), true, `the relaunched app ran nothing:\n${output}`);
 });
 
+test("checking a running identity against directory rows never grants clearance or records a stale removal", (t) => {
+  const dir = join(tempRoot(t, "cs-auto-enroll-running-"), "host");
+  const identity = writeEnrolledInstall(dir, ALICE);
+  const active = cloudRowFromDisk(dir, null);
+  const removed = cloudRowFromDisk(dir, "2026-12-09T00:00:00.000Z");
+  assert.equal(hostDirectoryConfirmation([active], identity, ALICE), "active");
+  assert.equal(hasColdStartClearance(dir, API_URL), false);
+  assert.equal(hostDirectoryConfirmation([], identity, ALICE), "unconfirmed");
+  assert.equal(hostDirectoryConfirmation([active, removed], identity, ALICE), "revoked");
+  assert.equal(readHostingChoice(dir).kind, "none", "the supervisor must first verify the same run still owns the answer");
+});
+
 test("only the cloud's exact, active row for this identity clears a host found on disk to start", async (t) => {
   const active = "2026-12-09T00:00:00.000Z";
   const stranger = generateHostDeviceIdentity({ deviceGeneration: 1 });
@@ -2599,6 +2612,9 @@ test("only the cloud's exact, active row for this identity clears a host found o
     }],
     ["another attestation alone", () => writeHostIdentityFile(livePaths, {
       ...confirmedIdentity, secretBoxPubSig: sameDevice(1).secretBoxPubSig,
+    })],
+    ["an enrollment generation change alone", () => writeHostEnrollmentFile(livePaths, {
+      ...confirmedEnrollment, device_generation: 2,
     })],
     ["another owner", () => writeHostEnrollmentFile(livePaths, { ...confirmedEnrollment, owner_user_id: BOB })],
   ];

@@ -8,6 +8,9 @@ import { shellQuote } from "./agent-check.js";
 import { ownerRelationLines } from "./owner-relation.js";
 
 export function grokBotWakePrompt(profile: string, host: string, pending: ChannelPending): string {
+  if (pending.row.senderOwnerRelation !== "same_owner") {
+    throw new AgentSetupError("signal_quarantined", "Signal quarantined");
+  }
   const command = ["cswarm", "receive", "confirm", "--profile", profile, "--host-session-id", host,
     "--signal-id", pending.row.signal.id, "--receipt", pending.receipt].map(shellQuote).join(" ");
   return `CommonSwarm delivered signal_id ${pending.row.signal.id}. Receipt challenge: ${pending.receipt}.

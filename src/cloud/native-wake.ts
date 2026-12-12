@@ -17,11 +17,16 @@
  *       * 1 retry after 15 minutes, then `wake_failed` (C1a `agent_unseen` surfaces to lead/sender).
  */
 import { dirname, join } from "node:path";
+import { AgentQuarantine } from "./agent-quarantine.js";
+import { bindWakeInput, type WakeInput } from "./wake-input.js";
+import type { SignalRecord } from "./command-client.js";
+import { readAgentSignalPage, signalReachesAgent } from "./signals.js";
 import {
   AgentSetupError,
   ONBOARDING_UUID,
   privatePath,
   profileScopeKey,
+  profileTarget,
   readAgentProfile,
   type AgentProfile,
 } from "./agent-profile.js";
@@ -110,6 +115,7 @@ export interface NativeWakeState {
   route: NativeWakeRoute;
   batch: number;
   pending_batch: number | null;
+  trigger?: WakeInput | null;
   pending_sent_at: string | null;
   retry_sent_at: string | null;
   last_wake_at: string | null;
@@ -411,15 +417,20 @@ export async function acknowledgeNativeWakeOnCheck(options: {
   const route = wakeRouteForBinding(binding);
   const existing = await readNativeWakeState(profile, targetHost).catch(() => null);
   if (existing !== null) {
-    await updateNativeWakeState(profile, targetHost, existing.route, (state) => ({
-      ...state,
-      pending_batch: null,
-      pending_sent_at: null,
-      retry_sent_at: null,
-      wake_failed_at: null,
-      last_ack_at: nowIso,
-      last_error: null,
-    })).catch(() => undefined);
+    await updateNativeWakeState(profile, targetHost, existing.route, (state) => {
+      if (state.pending_batch !== null &&
+          (!state.trigger || !options.surfacedSignalIds?.includes(state.trigger.signalId))) return state;
+      return {
+        ...state,
+        trigger: null,
+        pending_batch: null,
+        pending_sent_at: null,
+        retry_sent_at: null,
+        wake_failed_at: null,
+        last_ack_at: nowIso,
+        last_error: null,
+      };
+    }).catch(() => undefined);
   } else if (route !== "none") {
     await updateNativeWakeState(profile, targetHost, route, (state) => ({
       ...state,
@@ -469,7 +480,22 @@ export type NativeWakeDecision =
   | { action: "error"; code: string; detail: string }
   | { action: "idle" };
 
+/** Recheck the one trigger under the current credential after debounce or restart. */
+export function wakeSignalReader(
+  target: ReturnType<typeof profileTarget>,
+  credential: { bearer(): Promise<string> },
+  fetcher: typeof fetch,
+): NativeWakeBridgeOptions["readTrigger"] {
+  return async (input, signal) => {
+    const page = await readAgentSignalPage(target, { kind: "agent", token: await credential.bearer() }, {
+      workspaceId: input.workspaceId, inbox: true, signalId: input.signalId, limit: 1,
+    }, { fetcher, signal }, { quarantineInvalidRelation: true });
+    return page.signals.find(row => row.id === input.signalId);
+  };
+}
+
 export interface NativeWakeBridgeOptions {
+  readTrigger: (input: WakeInput, signal?: AbortSignal) => Promise<SignalRecord | undefined>;
   profilePath: string;
   hostSessionId: string;
   cwd: string;
@@ -518,7 +544,8 @@ export class NativeWakeBridge {
   private readonly retryAfterMs: number;
   private readonly now: () => number;
   private readonly beforeDispatch: ((batch: number) => Promise<void> | void) | undefined;
-  private arrivalQueuedAtMs: number | null = null;
+  private readonly readTrigger: NativeWakeBridgeOptions["readTrigger"];
+  private readonly arrivals = new Map<string, { trigger: WakeInput; at: number }>();
   private inFlight = false;
   private dispatching = false;
 
@@ -527,6 +554,7 @@ export class NativeWakeBridge {
     this.hostSessionId = checkedHostSessionId(options.hostSessionId);
     this.cwd = options.cwd;
     this.adapter = options.adapter;
+    this.readTrigger = options.readTrigger;
     this.expectedProvider = options.expectedProvider ?? defaultProviderForRoute(options.adapter.route);
     this.expectedWakeTransport = options.expectedWakeTransport ?? defaultWakeTransportForRoute(options.adapter.route);
     this.expectedSeat = options.expectedSeat;
@@ -542,12 +570,32 @@ export class NativeWakeBridge {
     return this.dispatching;
   }
 
-  /** Record a fresh arrival; coalesced by the 5 s debounce window. */
-  notifyArrival(): void {
-    const t = this.now();
-    if (this.arrivalQueuedAtMs === null) {
-      this.arrivalQueuedAtMs = t;
-    }
+  async notifyArrival(row: SignalRecord): Promise<void> {
+    const profile = await readAgentProfile(this.profilePath, this.hostSessionId);
+    if (row.workspace_id !== profile.workspace_id || !signalReachesAgent(row, profile.principal_id)) return;
+    const profileId = profileTarget(profile).profileId;
+    const quarantine = new AgentQuarantine(profileId, profile.workspace_id, profile.principal_id);
+    if (!await quarantine.admit(row) || row.sender_owner_relation !== "same_owner" || this.arrivals.has(row.id)) return;
+    this.arrivals.set(row.id, {
+      at: this.now(),
+      trigger: { profileId, workspaceId: profile.workspace_id, principalId: profile.principal_id,
+        signalId: row.id, sender_owner_relation: row.sender_owner_relation },
+    });
+  }
+
+  private async eligible(profile: AgentProfile, trigger?: WakeInput | null): Promise<boolean> {
+    const profileId = profileTarget(profile).profileId;
+    if (!trigger || trigger.profileId !== profileId || trigger.workspaceId !== profile.workspace_id ||
+        trigger.principalId !== profile.principal_id || !ONBOARDING_UUID.test(trigger.signalId)) return false;
+    const quarantine = new AgentQuarantine(profileId, profile.workspace_id, profile.principal_id);
+    return quarantine.allows(trigger.signalId, trigger.sender_owner_relation);
+  }
+
+  private async stillAuthorized(input: WakeInput, signal?: AbortSignal): Promise<boolean> {
+    const row = await this.readTrigger(input, signal);
+    if (!row || row.id !== input.signalId || row.workspace_id !== input.workspaceId ||
+        !signalReachesAgent(row, input.principalId)) return false;
+    return new AgentQuarantine(input.profileId, input.workspaceId, input.principalId).admit(row);
   }
 
   /**
@@ -572,7 +620,7 @@ export class NativeWakeBridge {
             ...(this.expectedSeat ? { expectedSeat: this.expectedSeat } : {}),
           });
           if (!auth.ok) {
-            this.arrivalQueuedAtMs = null;
+            this.arrivals.clear();
             return {
               kind: "decision",
               decision: { action: "binding_inactive", code: auth.code, detail: auth.detail },
@@ -588,7 +636,14 @@ export class NativeWakeBridge {
 
           // 1. Existing unacked pending wake: enforce 1 pending wake + 1 retry after 15 min -> wake_failed.
           if (state.pending_batch !== null && state.pending_sent_at !== null) {
-            this.arrivalQueuedAtMs = null;
+            // Pre-upgrade reservations lack proof and must never spend a retry.
+            if (!await this.eligible(auth.profile, state.trigger) || state.route !== this.adapter.route) {
+              await writeSecureJsonFile(statePath, JSON.stringify({
+                ...state, trigger: null, pending_batch: null, pending_sent_at: null, retry_sent_at: null,
+              }));
+              return { kind: "decision", decision: { action: "idle" } };
+            }
+            this.arrivals.delete(state.trigger!.signalId);
             if (state.wake_failed_at !== null) {
               return { kind: "decision", decision: { action: "wake_failed", batch: state.pending_batch } };
             }
@@ -605,6 +660,12 @@ export class NativeWakeBridge {
                 if (!ready.ready) {
                   return { kind: "decision", decision: { action: "session_busy", reason: ready.reason } };
                 }
+              }
+              if (!await this.stillAuthorized(state.trigger!, signal)) {
+                await writeSecureJsonFile(statePath, JSON.stringify({
+                  ...state, trigger: null, pending_batch: null, pending_sent_at: null, retry_sent_at: null,
+                }));
+                return { kind: "decision", decision: { action: "idle" } };
               }
               // Reserve the single retry slot BEFORE releasing the lock / running the subprocess.
               const nextBatch = state.batch + 1;
@@ -635,12 +696,14 @@ export class NativeWakeBridge {
           }
 
           // 2. No pending wake: only wake when something actually arrived.
-          if (this.arrivalQueuedAtMs === null) {
+          const arrival = this.arrivals.values().next().value;
+          if (!arrival || !await this.eligible(auth.profile, arrival.trigger)) {
+            if (arrival) this.arrivals.delete(arrival.trigger.signalId);
             return { kind: "decision", decision: { action: "idle" } };
           }
 
           // 3. 5 s debounce coalescing bursts into one wake.
-          const debounceDue = this.arrivalQueuedAtMs + this.debounceMs;
+          const debounceDue = arrival.at + this.debounceMs;
           if (nowMs < debounceDue) {
             return { kind: "decision", decision: { action: "debouncing", dueAtMs: debounceDue } };
           }
@@ -665,11 +728,15 @@ export class NativeWakeBridge {
             }
           }
 
+          if (!await this.stillAuthorized(arrival.trigger, signal)) {
+            this.arrivals.delete(arrival.trigger.signalId);
+            return { kind: "decision", decision: { action: "idle" } };
+          }
           // Reserve the initial wake slot and charge the rate floor BEFORE subprocess execution.
           const nextBatch = state.batch + 1;
-          this.arrivalQueuedAtMs = null;
           const reserved: NativeWakeState = {
             ...state,
+            trigger: arrival.trigger,
             route: this.adapter.route,
             batch: nextBatch,
             pending_batch: nextBatch,
@@ -680,6 +747,7 @@ export class NativeWakeBridge {
             last_error: null,
           };
           await writeSecureJsonFile(statePath, JSON.stringify(reserved));
+          this.arrivals.delete(arrival.trigger.signalId);
           return { kind: "dispatch", batch: nextBatch, isRetry: false, cwd: auth.binding.cwd };
         },
         { timeoutMs: 2_000 },
@@ -725,6 +793,12 @@ export class NativeWakeBridge {
               return { kind: "binding_inactive", code: liveAuth.code, detail: liveAuth.detail };
             }
             try {
+              const pending = await readNativeWakeState(this.profilePath, this.hostSessionId);
+              if (!pending?.trigger || pending.pending_batch !== reservation.batch ||
+                  !await this.eligible(liveAuth.profile, pending.trigger)) {
+                return { kind: "error", code: "wake_input_unavailable", detail: "Wake input unavailable." };
+              }
+              await bindWakeInput(this.hostSessionId, pending.trigger, this.profilePath);
               const outcome = await this.adapter.sendWake({
                 hostSessionId: this.hostSessionId,
                 prompt,

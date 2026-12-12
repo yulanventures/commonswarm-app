@@ -17,12 +17,13 @@ import {
   brainLinkTopicNamesForContext,
   eligibleAttachmentFilesForChannel,
   feedAttachmentEligibility,
+  ownedAgentIdsForViewer,
   resolveBrainLinkTarget,
   signalReplyMode,
-  workspaceMentionTargets,
   type AgentStatusIndicator,
   type ChannelAccessActionResult,
   type ChannelMemberTarget,
+  type MentionAdmission,
   type ComposerDraftScope,
   type ComposerDraftStore,
   type StagedChatAttachment,
@@ -38,8 +39,8 @@ import {
   type ChannelWaitingPaneData,
 } from "./ChannelContextPane.tsx";
 import { Composer, type ComposerExistingAttachment, type ComposerSendOptions } from "./Composer.tsx";
-import type { MarkdownContext, MessageMentions } from "./Markdown.tsx";
-import type { MentionCandidate } from "./mention-query.ts";
+import type { MarkdownContext } from "./Markdown.tsx";
+import { channelMentionPicker } from "./mention-query.ts";
 import type { LoadAttachmentBlob } from "./MessageAttachments.tsx";
 import type { ToggleReactionHandler } from "./MessageReactions.tsx";
 import { ThreadPanel } from "./ThreadPanel.tsx";
@@ -92,6 +93,7 @@ export interface ChatViewProps {
   readonly onRemoveFile?: (fileId: string) => Promise<WorkspaceFileRemoveResult>;
   /** Toggles one emoji reaction on a message in channels, threads, or DMs. */
   readonly onToggleReaction?: ToggleReactionHandler;
+  readonly agentHostLabelFor?: (principalId: string) => string | undefined;
   /** Resolves live agent status indicators for timelines, threads, and mention candidates. */
   readonly agentStatusFor?: (principalId: string) => AgentStatusIndicator | null;
   /** Returns a click handler opening an agent's active live thread (or DM), or null if unavailable. */
@@ -105,6 +107,7 @@ export interface ChatViewProps {
   readonly onAdmitChannelMembers?: (
     channelId: string,
     members: readonly ChannelMemberTarget[],
+    mention?: MentionAdmission,
   ) => Promise<ChannelAccessActionResult>;
   readonly onRemoveChannelMember?: (
     channelId: string,
@@ -178,34 +181,24 @@ export function ChatView(props: ChatViewProps) {
   );
   const activeChannelKey = activeChannel?.channelId.toLowerCase() ?? "";
   const effectiveChannelId = activeChannel && !activeChannel.isGeneral ? activeChannel.channelId : null;
-  const privateChannelId = activeChannel?.isPrivate ? activeChannelKey : null;
-  const channelMembers = privateChannelId ? props.channelMembersByChannel?.[privateChannelId] : undefined;
-  const channelMembersLoaded = privateChannelId ? props.channelMembersLoaded?.[privateChannelId] : true;
+  const channelMembers = props.channelMembersByChannel?.[activeChannelKey];
+  const channelMembersLoaded = activeChannel?.isGeneral || props.channelMembersLoaded?.[activeChannelKey];
   const loadChannelAccess = props.onLoadChannelAccess;
   useEffect(() => {
-    if (privateChannelId && !channelMembersLoaded && loadChannelAccess) {
-      void loadChannelAccess(privateChannelId).catch(() => {});
+    if (activeChannelKey && !channelMembersLoaded && loadChannelAccess) {
+      void loadChannelAccess(activeChannelKey).catch(() => {});
     }
-  }, [loginId, workspaceId, privateChannelId, channelMembersLoaded, loadChannelAccess]);
+  }, [loginId, workspaceId, activeChannelKey, channelMembersLoaded, loadChannelAccess]);
 
-  const people = useMemo<MessageMentions | null>(() => {
+  const picker = useMemo(() => {
     if (!activeChannel) return null;
-    const allowed = new Set(channelMembers?.map((member) => `${member.kind}:${member.id.toLowerCase()}`));
-    // Filter before deriving labels so an invisible namesake cannot affect a visible target.
-    const visibleMembers = members.filter((member) =>
-      member.revokedAt === null && (!privateChannelId || allowed.has(`user:${member.userId.toLowerCase()}`)),
-    );
-    const visibleAgents = privateChannelId ? agents.filter((agent) => allowed.has(`agent:${agent.principalId.toLowerCase()}`)) : agents;
-    const mine = new Set(visibleAgents.filter((agent) => agent.ownerUserId === viewerUserId).map((agent) => agent.principalId));
-    return {
-      targets: workspaceMentionTargets(visibleMembers, visibleAgents),
-      isViewer: (entity) => (entity.kind === "person" ? entity.id === viewerUserId : mine.has(entity.id)),
-    };
-  }, [activeChannel, privateChannelId, channelMembers, members, agents, viewerUserId]);
-  const candidates = useMemo<readonly MentionCandidate[] | null>(
-    () => people?.targets.map((target) => ({ id: target.entity.id, kind: target.entity.kind, name: target.label ?? target.name })) ?? null,
-    [people],
-  );
+    return channelMentionPicker({
+      channel: activeChannel, channelMembers: channelMembers ?? [], members, agents, viewerUserId,
+    }, props.agentHostLabelFor, channelMembersLoaded ? props.onAdmitChannelMembers : undefined);
+  }, [activeChannel, channelMembers, channelMembersLoaded, members, agents, viewerUserId,
+    props.agentHostLabelFor, props.onAdmitChannelMembers]);
+  const people = picker?.people;
+  const candidates = picker?.candidates;
 
   // Inside channel C, Brain links resolve `[channel C > workspace base]`. Outside C (DMs or #general),
   // Brain links resolve Workspace base topics only, excluding another or private channel's topics.
@@ -213,9 +206,11 @@ export function ChatView(props: ChatViewProps) {
     () => ({
       brainTopics: brainLinkTopicNamesForContext(brainTopics, effectiveChannelId),
       workspaceId: workspaceId ?? null,
+      // A #general post has no channel id, so #general scopes rows to a null channel.
+      ...(activeChannel ? { channelId: effectiveChannelId } : {}),
       ...(people ? { people } : {}),
     }),
-    [brainTopics, effectiveChannelId, people, workspaceId],
+    [activeChannel, brainTopics, effectiveChannelId, people, workspaceId],
   );
 
   const handleOpenBrainLink = useCallback(
@@ -264,15 +259,7 @@ export function ChatView(props: ChatViewProps) {
     [actorNameLookup],
   );
 
-  const ownedAgentIds = useMemo(
-    () =>
-      new Set(
-        agents
-          .filter((agent) => viewerUserId !== null && agent.ownerUserId.toLowerCase() === viewerUserId.toLowerCase())
-          .map((agent) => agent.principalId.toLowerCase()),
-      ),
-    [agents, viewerUserId],
-  );
+  const ownedAgentIds = useMemo(() => ownedAgentIdsForViewer(agents, viewerUserId), [agents, viewerUserId]);
 
   const requestedThreadRoot = props.activeThreadRootId
     ? (signals.find((s) => s.id === props.activeThreadRootId) ?? null)
@@ -419,7 +406,7 @@ export function ChatView(props: ChatViewProps) {
       </div>
       {threadRoot && threadMode ? (
         <ThreadPanel
-          key={`${draftScope}:${threadRoot.id}`}
+          key={`${draftScope}:${place.key}:${threadRoot.id}`}
           root={threadRoot}
           replies={threadReplies}
           mode={threadMode}

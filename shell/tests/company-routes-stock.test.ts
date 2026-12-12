@@ -10,6 +10,7 @@ import { chromium } from "playwright-core";
 import { generateStockRoutes } from "../apps/web/vite/stock-routes.mjs";
 
 import { scrubAuthCallbackUrl } from "../packages/runtime/src/oauth-callback-url.ts";
+import { encodeMemberInvite } from "../../site/src/lib/member-invite.ts";
 
 test("desktop hash history keeps company navigation while OAuth callbacks are scrubbed", () => {
   const route = "app://commonswarm/#/company/files?sort=name";
@@ -127,15 +128,258 @@ test("generated stock router renders company pages and discards view state on wo
     }
   });
 
+  await t.test("empty workspace offers creation and invitations, then opens #general", async () => {
+    await page.goto("https://company.test/company/files?empty=1");
+    const create = page.getByRole("button", { name: "Create workspace", exact: true });
+    const name = page.getByLabel("Workspace name", { exact: true });
+    await create.waitFor();
+    assert.equal(await create.isDisabled(), true);
+    await name.fill("Disabled");
+    await create.click();
+    await page.getByRole("alert").filter({ hasText: "Workspace creation is not enabled here." }).waitFor();
+    await page.getByRole("button", { name: /Join with an invitation/ }).click();
+    const link = page.getByLabel("Invitation link", { exact: true });
+    for (const [attribute, value] of Object.entries({
+      type: "text",
+      autocomplete: "off",
+      spellcheck: "false",
+      autocapitalize: "off",
+      autocorrect: "off",
+      "data-1p-ignore": "true",
+      "data-lpignore": "true",
+      "data-form-type": "other",
+    })) {
+      assert.equal(await link.getAttribute(attribute), value, attribute);
+    }
+    assert.equal(await page.locator('input[type="password"]').count(), 0);
+    assert.equal(await link.evaluate((input) => input.matches(".invitation-link input")), true);
+    assert.equal(await link.evaluate((input) => getComputedStyle(input).getPropertyValue("-webkit-text-security")), "disc");
+    await link.fill("https://outside.test/invite#invite=invalid");
+    await page.getByRole("button", { name: "Review invitation" }).click();
+    await page.getByRole("alert").filter({ hasText: "valid invitation link" }).waitFor();
+    assert.equal(await link.inputValue(), "");
+    // Only an https /invite link minted for this deployment reaches the server.
+    const token = (n: number) => "swm_inv_" + String(n).repeat(43);
+    const invite = (n: number, url = "https://company.test", anon_key = "fixture-anon") => encodeMemberInvite({
+      v: 1, url, anon_key, workspace_id: "30000000-0000-4000-8000-000000000001",
+      invitation_token: token(n), workspace_name: "Pinecrest", inviter_display_name: "Dev Raman",
+    });
+    const refused = [
+      `https://commonswarm.test/invite#invite=${invite(1, "https://other.test")}`,
+      `https://commonswarm.test/invite#invite=${invite(2, "https://company.test", "other-anon")}`,
+      `http://commonswarm.test/invite#invite=${invite(3)}`,
+      `https://commonswarm.test/join#invite=${invite(4)}`,
+      `https://commonswarm.test/invite?via=mail#invite=${invite(5)}`,
+    ];
+    for (const value of refused) {
+      await link.fill(value);
+      await page.getByRole("button", { name: "Review invitation" }).click();
+      await page.getByRole("alert").filter({ hasText: "valid invitation link" }).waitFor();
+      assert.equal(await link.inputValue(), "");
+    }
+    const validLink = `https://commonswarm.test/invite#invite=${invite(6)}`;
+    await page.context().grantPermissions(["clipboard-write"], { origin: "https://company.test" });
+    await page.evaluate((value) => navigator.clipboard.writeText(value), validLink);
+    await link.press("ControlOrMeta+v");
+    assert.equal(await link.inputValue(), validLink);
+    await page.getByRole("button", { name: "Review invitation" }).click();
+    type Sent = { __captureInvitationRequests?: Array<{ command: unknown }> };
+    await page.waitForFunction(() => ((window as Sent).__captureInvitationRequests?.length ?? 0) > 0);
+    const sent = await page.evaluate(() => (window as Sent).__captureInvitationRequests?.map(({ command }) => command));
+    assert.deepEqual(sent, [{ kind: "household_invitation", action: "preview", invitation: { source: "link", token: token(6) } }]);
+    await page.getByRole("button", { name: "Not now" }).click();
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await name.fill("Test workspace");
+    await create.click();
+    await page.waitForURL("**/company/channels");
+    await page.getByRole("textbox", { name: "Message #general" }).waitFor();
+    await page.locator("[data-workspace-title]").filter({ hasText: "Test workspace" }).first().waitFor();
+  });
+
   for (const path of ["/company", "/company/obsolete", "/company/obsolete/detail"]) {
     await page.goto("https://company.test" + path);
     await page.waitForURL("**/company/channels");
     await page.locator('[data-slot="chat"]').waitFor();
   }
+  const channelHeader = page.locator('[data-slot="stage-header"]');
+  const channelPane = page.locator('[data-slot="channel-context-pane"]');
+  const openTab = async (tab: string) => {
+    const action = channelHeader.locator(`[data-channel-open="${tab}"]`);
+    await action.click();
+    await channelPane.locator(`[data-channel-tab="${tab}"][aria-selected="true"]`).waitFor();
+    assert.equal(await action.getAttribute("aria-pressed"), "true");
+    return channelPane.getByRole("tabpanel");
+  };
+  const channelFixture = (mode: "review" | "reader" | "native" | "agentOnly" | "otherLead") => page.evaluate((value) =>
+    (window as unknown as { setChannelToolsFixture: (mode: string) => void }).setChannelToolsFixture(value), mode);
+  const channelCalls = () => page.evaluate(() =>
+    (window as unknown as { fixtureMenuCalls: unknown[][] }).fixtureMenuCalls);
+  const channelReads = () => page.evaluate(() => (window as unknown as { channelReads: string[] }).channelReads);
+  const resetChannels = async () => {
+    await page.goto("https://company.test/company/channels");
+    await page.locator('[data-slot="chat"]').waitFor();
+  };
+
+  await t.test("Company channel header opens every panel, reviews exact Ask text and restores keyboard focus", async () => {
+    await channelFixture("review");
+    assert.deepEqual(await channelReads(), ["ch-launch"]);
+    assert.equal(await channelHeader.locator("[data-stage-title]").innerText(), "launch-plan");
+    await channelHeader.getByRole("button", { name: /Channel lead, Lead · Builder/ }).waitFor();
+    const waiting = await openTab("waiting");
+    await waiting.locator('[data-waiting-todo-id="t1"]').waitFor();
+    await waiting.locator("[data-choice-option]").first().waitFor();
+    const review = waiting.locator('[data-ask-id="owned-ask"]');
+    assert.equal(await review.locator('[data-slot="waiting-sender"]').innerText(), "Requester");
+    assert.equal(await review.locator('[data-slot="waiting-place-pill"]').innerText(), "#launch-plan");
+    await review.getByText("For Builder", { exact: true }).waitFor();
+    assert.equal(await review.locator("[data-ask-content]").textContent(), "Check **this**\n  <exact> & reply");
+    await review.getByLabel("Reply to Requester").fill("Please clarify");
+    await review.getByRole("button", { name: "Reply", exact: true }).click();
+    assert.deepEqual((await channelCalls()).at(-1), ["reply", "owned-ask", "Please clarify"]);
+    await shot("channel-waiting");
+    assert.equal(await (await openTab("files")).getAttribute("aria-label"), "Channel files");
+    assert.equal(await (await openTab("brain")).getAttribute("aria-label"), "Channel Brain");
+    assert.equal(await (await openTab("access")).getAttribute("aria-label"), "Channel access");
+    // Opening Agents reuses the membership published by the reply recheck.
+    assert.deepEqual(await channelReads(), ["ch-launch", "ch-launch"]);
+    await page.keyboard.press("ArrowLeft");
+    await channelPane.locator('[data-channel-tab="brain"]:focus').waitFor();
+    await page.keyboard.press("Escape");
+    await channelPane.waitFor({ state: "hidden" });
+    await channelHeader.locator('[data-channel-open="waiting"]:focus').waitFor();
+    const viewport = page.viewportSize()!;
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await openTab("files");
+      const sheet = await channelPane.boundingBox();
+      assert.ok(sheet && sheet.width >= 388 && sheet.x >= 0);
+      for (const group of [channelHeader, channelPane]) {
+        assert.ok(await group.locator('button:visible').evaluateAll((buttons) =>
+          buttons.every((button) => button.getBoundingClientRect().width >= 44 && button.getBoundingClientRect().height >= 44)));
+      }
+      await shot("channel-sheet");
+      await channelPane.getByRole("button", { name: "Close panel" }).click();
+    } finally {
+      await page.setViewportSize(viewport);
+      await resetChannels();
+    }
+  });
+
+  await t.test("channel management, owner-only lead choices, inheritance and read-only general follow live permissions", async () => {
+    await channelFixture("review");
+    const nav = page.locator('[data-slot="nav-column"]');
+    const lead = channelHeader.getByRole("button", { name: /^Channel lead/ });
+    const options = page.locator("[data-channel-lead-options]");
+    await lead.click();
+    await options.getByRole("button", { name: "Builder", exact: true }).waitFor();
+    assert.equal(await options.getByRole("button", { name: /^Ops/ }).count(), 0);
+    await page.keyboard.press("Escape");
+    await openTab("access");
+    await channelPane.getByRole("button", { name: "Add Ops" }).click();
+    await channelPane.locator('[data-admitted]', { hasText: "Ops" }).waitFor();
+    await lead.click();
+    await options.getByRole("button", { name: "Builder", exact: true }).waitFor();
+    assert.doesNotMatch(await options.innerText(), /Ops|approv|review/i);
+    await options.getByRole("button", { name: "No lead" }).click();
+    await channelHeader.getByText("No lead", { exact: true }).waitFor();
+    await lead.click();
+    await options.getByRole("button", { name: /Workspace lead/ }).click();
+    await channelHeader.getByText("Lead · Builder", { exact: true }).waitFor();
+    assert.deepEqual((await channelCalls()).filter(([action]) => action === "lead"), [
+      ["lead", "ch-launch", { mode: "none" }],
+      ["lead", "ch-launch", { mode: "workspace" }],
+    ]);
+    await channelFixture("otherLead");
+    await channelHeader.getByText("Lead · Ops", { exact: true }).waitFor();
+    await lead.click();
+    await options.getByRole("button", { name: "Builder", exact: true }).waitFor();
+    assert.doesNotMatch(await options.innerText(), /Ops|Workspace lead|approv|review/i);
+    await page.keyboard.press("Escape");
+    await channelPane.getByRole("button", { name: "Remove Ops from #launch-plan" }).click();
+    assert.deepEqual((await channelCalls()).at(-1), ["remove", "ch-launch", { kind: "agent", id: "a-ops" }]);
+    const more = channelHeader.getByRole("button", { name: "More channel actions" });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Archive channel" }).waitFor();
+    await page.getByRole("menuitem", { name: "Rename channel" }).click();
+    const rename = page.locator('[data-slot="nav-rename-dialog"]');
+    await rename.getByRole("textbox").fill("release");
+    await rename.getByRole("button", { name: "Rename" }).click();
+    await channelHeader.getByText("release", { exact: true }).waitFor();
+    await nav.locator('[data-channel-id="ch-hiring"]').click();
+    await channelPane.waitFor({ state: "hidden" });
+    await channelHeader.getByRole("button", { name: "Channel Members" }).click();
+    await channelPane.locator('[data-member-kind="user"][data-admitted]').first().waitFor();
+    await more.click();
+    await page.getByRole("menuitem", { name: "Leave channel" }).click();
+    await page.locator('[data-slot="nav-confirm-dialog"]').getByRole("button", { name: "Cancel" }).click();
+    await channelFixture("agentOnly");
+    await channelHeader.locator('[data-channel-open="waiting"]').click();
+    await channelPane.getByText("Channel access could not be verified.").waitFor();
+    assert.doesNotMatch(await channelPane.evaluate((node) => node.outerHTML), /hidden-request|hiring|data-ask-id/);
+    await nav.locator('[data-channel-id="ch-general"]').click();
+    await channelHeader.getByText("general", { exact: true }).waitFor();
+    await channelHeader.getByText("Lead · Ops", { exact: true }).waitFor();
+    assert.equal(await lead.count(), 0);
+    assert.equal(await channelHeader.locator('[data-channel-open="access"]').count(), 0);
+    await more.click();
+    // The stock menu opens on the next animation frame after a pointer press.
+    const menu = page.locator("[data-channel-menu]");
+    await menu.getByRole("menuitem", { name: "Star", exact: true }).waitFor();
+    assert.deepEqual(await menu.getByRole("menuitem").allInnerTexts(), ["Star"]);
+    await resetChannels();
+  });
+
+  await t.test("native channel agents use member admission, expose only safe row fields and open only an allowed thread", async () => {
+    await channelFixture("reader");
+    await openTab("access");
+    await channelPane.locator("[data-admitted]").first().waitFor();
+    assert.equal(await channelPane.locator("[data-channel-agent-admit], [data-channel-agent-remove], input").count(), 0);
+    assert.equal(await channelHeader.locator("button[data-channel-lead]").count(), 0);
+    await channelFixture("native");
+    await channelPane.waitFor({ state: "hidden" });
+    const nav = page.locator('[data-slot="nav-column"]');
+    await nav.getByRole("button", { name: "New channel" }).click();
+    const create = page.getByRole("dialog", { name: "New channel" });
+    await create.getByLabel("Name", { exact: true }).fill("triage");
+    await create.locator("summary").click();
+    await create.getByLabel("Search agents").fill("bUiL");
+    assert.deepEqual(await create.locator('[data-slot="channel-access-name"]').allTextContents(), ["Builder"]);
+    await create.getByRole("button", { name: "Add Builder" }).click();
+    await create.getByRole("button", { name: "Create channel" }).click();
+    await channelHeader.getByText("triage", { exact: true }).waitFor();
+    const builder = "c1111111-1111-4111-8111-111111111111";
+    const scout = "c3333333-3333-4333-8333-333333333333";
+    assert.deepEqual((await channelCalls()).filter(([action]) => action === "admit"), [
+      ["admit", "created", [{ kind: "agent", id: builder }]],
+    ]);
+    const access = await openTab("access");
+    const beforeSearch = await channelReads();
+    await access.getByLabel("Search agents").fill("scou");
+    assert.deepEqual(await access.locator('[aria-label="Available agents"] [data-slot="channel-access-name"]').allTextContents(), ["Scout"]);
+    assert.deepEqual(await channelReads(), beforeSearch);
+    await access.getByRole("button", { name: "Add Scout" }).click();
+    assert.deepEqual(await channelReads(), [...beforeSearch, "created"]);
+    await access.locator("[data-admitted]", { hasText: "Scout" }).waitFor();
+    assert.deepEqual((await channelCalls()).at(-1), ["admit", "created", [{ kind: "agent", id: scout }]]);
+    const jump = access.getByRole("button", { name: "Open Builder thread" });
+    await jump.waitFor();
+    await jump.getByText("Mac mini", { exact: true }).waitFor();
+    assert.equal(await access.getByRole("button", { name: "Open Scout thread" }).count(), 0);
+    const markup = await access.locator('[data-slot="channel-access-row"]').evaluateAll((rows) =>
+      rows.map((row) => row.outerHTML).join("\n"));
+    assert.doesNotMatch(markup, /private-|\/private\/|thr-mac|11111111-1111-4111|22222222-2222-4222|ed25519|x25519|deviceId|threadId/i);
+    await shot("channel-agents");
+    await jump.click();
+    await page.waitForFunction(() => (window as unknown as { fixtureMenuCalls: unknown[][] }).fixtureMenuCalls
+      .some(([action]) => action === "open-thread"));
+    assert.deepEqual((await channelCalls()).at(-1), ["open-thread", builder, "thr-mac-mini-builder"]);
+    await resetChannels();
+  });
+
   await t.test("shared message rendering bounds untrusted markup, URLs and scoped actions", async () => {
-    const setMessage = async (body: string, scope: "current" | "foreign" = "current", privateChannel = false) =>
+    const setMessage = async (body: string, scope: "current" | "foreign" = "current", privateChannel: boolean | "general" = false) =>
       page.evaluate(({ body, scope, privateChannel }) => {
-        (window as unknown as { setChannelMessage: (text: string, scope: string, privateChannel: boolean) => void })
+        (window as unknown as { setChannelMessage: (text: string, scope: string, privateChannel: boolean | "general") => void })
           .setChannelMessage(body, scope, privateChannel);
       }, { body, scope, privateChannel });
     await page.evaluate(() => (window as unknown as { installExternalBridge: () => void }).installExternalBridge());
@@ -172,7 +416,8 @@ test("generated stock router renders company pages and discards view state on wo
     ]);
     assert.equal(await message.getByRole("button", { name: "Run in terminal" }).count(), 0);
     assert.equal(await message.locator('[style*="display:none"]').count(), 0);
-    assert.equal(await message.locator('[data-slot="mention"]').count(), 2);
+    assert.deepEqual(await message.locator('[data-slot="mention"]').allTextContents(), ["@Builder"]);
+    assert.deepEqual(await page.locator('[data-slot="mention-receipt"]').allTextContents(), ["@Builder · Sent"]);
     assert.equal(await message.getByRole("button", { name: "launch-plan", exact: true }).count(), 1);
     await message.getByRole("link", { name: "outside", exact: true }).click();
     assert.deepEqual(await launches(), ["https://outside.test/safe"]);
@@ -180,9 +425,19 @@ test("generated stock router renders company pages and discards view state on wo
 
     await setMessage(markdown, "foreign");
     assert.equal(await message.locator('[data-slot="mention"], [data-slot="brain-link"]').count(), 0);
+    // A private row in the same workspace cannot use the active open channel's roster.
+    await setMessage(markdown, "current", true);
+    assert.equal(await message.locator('[data-slot="mention"], [data-slot="brain-link"]').count(), 0);
+    assert.equal(await page.locator('[data-slot="mention-receipt"]').count(), 0);
     await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^hiring\b/ }).click();
     await setMessage(markdown, "current", true);
     assert.deepEqual(await message.locator('[data-slot="mention"]').allTextContents(), ["@Reviewer"]);
+    assert.equal(await page.locator('[data-slot="mention-receipt"]').count(), 0);
+    assert.doesNotMatch(await page.locator('[data-slot="timeline-rows"]').innerText(), /Waiting for|Delivered|Working|Seen|Owner approval/i);
+    // A #general post carries no channel id and keeps its mentions in #general.
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^general\b/ }).click();
+    await setMessage(markdown, "current", "general");
+    assert.ok((await message.locator('[data-slot="mention"]').allTextContents()).includes("@Builder"));
     await page.locator('[data-slot="nav-column"]').getByRole("button", { name: /^launch-plan\b/ }).click();
 
     const deep = "> ".repeat(100) + "[safe](https://outside.test/deep)";
@@ -232,6 +487,76 @@ test("generated stock router renders company pages and discards view state on wo
     assert.equal(await editor.innerText(), "clipboard plain text");
   });
 
+  await t.test("channel and reply pickers confirm membership, retain drafts and drop pending adds on switch", async () => {
+    const switchChannel = (id: string) => page.evaluate((channelId) => {
+      (window as unknown as { switchMentionFeed(feed: unknown): void }).switchMentionFeed({ kind: "channel", channelId });
+    }, id);
+    const adds = () => page.evaluate(() => (window as unknown as { mentionAdds: unknown[] }).mentionAdds);
+    const manager = (enabled: boolean) => page.evaluate((value) => {
+      (window as unknown as { setMentionManager(value: boolean): void }).setMentionManager(value);
+    }, enabled);
+    const dialog = page.getByRole("alertdialog");
+    const options = page.getByRole("listbox", { name: "People and agents" });
+    await switchChannel("ch-launch");
+    const editor = page.getByRole("textbox", { name: "Message #launch-plan" });
+    await editor.fill("@");
+    await options.getByRole("option", { name: /Builder/ }).waitFor();
+    assert.equal(await options.getByText(/Ops|Reviewer|Add and mention/).count(), 0);
+    await manager(false);
+    await editor.fill("Keep this @Op");
+    await options.getByText("Unavailable").waitFor();
+    await editor.press("Enter");
+    assert.equal(await dialog.count(), 0);
+    assert.equal(await editor.innerText(), "Keep this @Op");
+    await manager(true);
+    await options.getByText("Add and mention").waitFor();
+    await editor.press("Enter");
+    await dialog.waitFor();
+    assert.match(await dialog.innerText(), /Add @Ops as a member of #launch-plan\?/);
+    assert.equal(await dialog.getByRole("button").count(), 2);
+    assert.deepEqual(await adds(), []);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await editor.innerText(), "Keep this @Op");
+    assert.deepEqual(await adds(), []);
+
+    await editor.fill("");
+    await page.locator('[data-slot="thread-line"]').first().click();
+    const reply = page.getByRole("textbox", { name: "Reply in thread" });
+    await reply.fill("@");
+    await options.getByRole("option", { name: /Builder/ }).waitFor();
+    assert.equal(await options.getByText(/Ops|Reviewer|Add and mention/).count(), 0);
+    await reply.fill("Check with @Op");
+    await options.getByText("Add and mention").waitFor();
+    await reply.press("Enter");
+    await dialog.waitFor();
+    assert.deepEqual(await adds(), []);
+    await dialog.getByRole("button", { name: "Add and mention" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(await adds(), [{ channelId: "ch-launch", id: "a-ops" }]);
+    assert.equal(await reply.innerText(), "Check with @Ops ");
+
+    await switchChannel("ch-hiring");
+    const privateEditor = page.getByRole("textbox", { name: "Message #hiring" });
+    await privateEditor.fill("Private draft @");
+    await options.waitFor();
+    await privateEditor.fill("Private draft @Rev");
+    await options.waitFor({ state: "hidden" });
+    assert.equal(await privateEditor.innerText(), "Private draft @Rev");
+    await privateEditor.fill("Private draft @Buil");
+    await options.getByText("Add and mention").waitFor();
+    await privateEditor.press("Enter");
+    await dialog.waitFor();
+    assert.match(await dialog.innerText(), /private channel #hiring, including its message history/);
+    await switchChannel("ch-launch");
+    await dialog.waitFor({ state: "hidden" });
+    await switchChannel("ch-hiring");
+    assert.equal(await privateEditor.innerText(), "Private draft @Buil");
+    assert.equal(await dialog.count(), 0);
+    assert.deepEqual(await adds(), [{ channelId: "ch-launch", id: "a-ops" }]);
+    await privateEditor.fill("");
+    await switchChannel("ch-launch");
+  });
+
   await t.test("channel gallery previews admitted raster bytes and downloads through the attachment loader", async () => {
     await page.evaluate(() => (window as unknown as { showAttachments: () => void }).showAttachments());
     await page.getByRole("button", { name: "Preview pixel.png", exact: true }).click();
@@ -269,6 +594,18 @@ test("generated stock router renders company pages and discards view state on wo
     await find("Operations group").click();
     await page.waitForURL("**/company/dms");
     await page.locator("[data-stage-title]", { hasText: "Operations group" }).waitFor();
+
+    for (const title of ["Operations group", "Builder"]) {
+      if (title === "Builder") {
+        await page.evaluate(() => (window as unknown as { switchMentionFeed(feed: unknown): void })
+          .switchMentionFeed({ kind: "conversation", conversationId: "dm-builder" }));
+      }
+      const dm = page.getByRole("textbox", { name: `Message ${title}` });
+      await dm.fill("@Buil");
+      assert.equal(await page.getByRole("button", { name: "Mention someone" }).count(), 0);
+      assert.equal(await page.getByRole("listbox", { name: "People and agents" }).count(), 0);
+      await dm.fill("");
+    }
 
     await open();
     await find("Harbor Labs").click();
@@ -1011,7 +1348,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.29",
+              appVersion: "0.3.30",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1272,7 +1609,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.29",
+            appVersion: "0.3.30",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,

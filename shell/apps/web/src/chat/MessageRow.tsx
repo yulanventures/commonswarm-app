@@ -150,7 +150,10 @@ export const MessageRow = memo(function MessageRow({
 
   // Only the mentions the sender wrote are drawn. The ones the server added (the channel's lead,
   // the agents already in a thread) have no word in the body.
-  const visibleContext = context.workspaceId && context.workspaceId !== signal.workspaceId
+  // A row left over during navigation must not borrow the new channel's roster or Brain links.
+  const otherChannel = context.channelId !== undefined &&
+    (context.channelId?.toLowerCase() ?? null) !== (signal.channelId?.toLowerCase() ?? null);
+  const visibleContext = (context.workspaceId && context.workspaceId !== signal.workspaceId) || otherChannel
     ? EMPTY_MARKDOWN_CONTEXT
     : context;
   const mentions = useMemo<MessageMentions | null>(() => {
@@ -249,6 +252,16 @@ export const MessageRow = memo(function MessageRow({
         )}
 
         <Markdown text={signal.body} context={visibleContext} mentions={mentions} onOpenTopic={onOpenTopic} className="w-full max-w-message-max" />
+
+        {/* An authored tag confirms a post only. Cross-owner requests have no
+            per-recipient hold or decision record in signal history yet. */}
+        {signal.author.kind === "user" && signal.author.id === viewerUserId && mentions
+          ? mentions.targets.map((target) => target.entity.kind === "agent" && !mentions.isViewer(target.entity)
+            ? null
+            : <span key={`${target.entity.kind}:${target.entity.id}`} data-slot="mention-receipt" className="mr-3 text-xs text-ink-muted">
+                @{target.label ?? target.name} · Sent
+              </span>)
+          : null}
 
         {signal.attachments && signal.attachments.length > 0 ? (
           <MessageAttachments attachments={signal.attachments} {...(onLoadAttachment ? { onLoadAttachment } : {})} />

@@ -112,7 +112,7 @@ export class DirectGoTrueAuth implements GoTrueAuthPort {
   async exchangePkceCode(input: {
     code: string;
     codeVerifier: string;
-    signal?: AbortSignal;
+    signal?: AbortSignal | undefined;
   }): Promise<ShellSessionTokens> {
     const endpoint = new URL("/auth/v1/token?grant_type=pkce", this.config.apiUrl);
     return runWithTimeout(this.requestTimeoutMs, input.signal, async (reqSignal) => {

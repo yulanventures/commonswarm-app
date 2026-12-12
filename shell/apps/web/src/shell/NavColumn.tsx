@@ -266,7 +266,7 @@ export function NavColumn(props: NavColumnProps) {
     selectFeedOwnsNavigation = false,
   } = props;
   const { isMobile, setOpenMobile } = useSidebar();
-  const [creatingChannel, setCreatingChannel] = useState(false);
+  const [creatingIn, setCreatingIn] = useState<string | null>(null);
   const effectiveScopeKey = scopeKey ?? workspaceId ?? "";
   const scopeRef = useRef(effectiveScopeKey);
   scopeRef.current = effectiveScopeKey;
@@ -880,7 +880,7 @@ export function NavColumn(props: NavColumnProps) {
       <NavSection
         title="Channels"
         action={
-          <Button tone="quiet" size="xs" iconOnly aria-label="New channel" onClick={() => setCreatingChannel(true)}>
+          <Button tone="quiet" size="xs" iconOnly data-create-channel-trigger="" aria-label="New channel" onClick={() => setCreatingIn(effectiveScopeKey)}>
             <PlusIcon />
           </Button>
         }
@@ -1200,7 +1200,12 @@ export function NavColumn(props: NavColumnProps) {
         </>
       )}
 
-      <CreateChannelDialog open={creatingChannel} onOpenChange={setCreatingChannel} onCreate={actions.createChannel} />
+      <CreateChannelDialog key={effectiveScopeKey} agents={roster} open={creatingIn === effectiveScopeKey}
+        onOpenChange={(open) => setCreatingIn(open ? effectiveScopeKey : null)}
+        onCreate={async (name, ids) => {
+          await actions.createChannel(name, ids);
+          if (isMobile && scopeRef.current === effectiveScopeKey) setOpenMobile(false);
+        }} />
       <NavRenameDialog request={activeRenaming} onClose={() => setRenaming(null)} />
       <NavConfirmDialog request={activeConfirming} onClose={() => setConfirming(null)} />
     </div>

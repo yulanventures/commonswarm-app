@@ -21,9 +21,12 @@
  */
 import {
   sanitizeStockModelSelection, stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWrite,
+  STOCK_SIDE_CHAT_LIMIT, STOCK_SIDE_CHAT_WRITE_TYPES, STOCK_THREAD_ID,
 } from "./stock-commands.js";
 import { RemoteStockSession } from "./remote-stock-session.js";
-import { STOCK_ID, STOCK_TUNNEL_METHODS, sameStockBinding, type StockBinding, type StockTunnelMethod } from "./stock-scope.js";
+import {
+  STOCK_ID, STOCK_TUNNEL_METHODS, isStockSideChatLineage, sameStockBinding, type StockBinding, type StockTunnelMethod,
+} from "./stock-scope.js";
 import type { StockEngineLease } from "./stock-engine-bridge.js";
 import {
   assertDesktopProviderEnrollment,
@@ -243,6 +246,7 @@ import {
   readPrivateBrokerJsonSync,
   resolveAllowedWorkspacePath,
   resolveLocalBindingWakeThreadMode,
+  effectiveWorkspaceRoots,
   validateHostPolicy,
   validateLocalBindingRecord,
   validateTrustedDelegatedLeadKeyInput,
@@ -374,6 +378,8 @@ export interface WakeTurnRequest {
   readonly model?: string;
   /** Short-lived cloud-signed ES256 JWT attesting live same-owner delivery for persistent inbox wakes. */
   readonly same_owner_attestation?: string;
+  /** The same delivery proof, used only as a restriction on isolated Desktop channel turns. */
+  readonly channel_wake_attestation?: string;
 }
 
 export interface WakeTurnResult {
@@ -3421,6 +3427,7 @@ export class HostBroker {
         local.workspace_root,
         local.principal_id,
         this.desktopProviderKeyAdmission,
+        this.embeddedWorkspace ?? null,
       );
     } catch {
       throw new HostBrokerError("stock_binding_unavailable", "Stock binding authority is unavailable.", 403);
@@ -4398,6 +4405,17 @@ export class HostBroker {
     }));
   }
 
+  /** The side chats the broker recorded for the Desktop local owner's seat binding. */
+  listStockSideChats(params: Record<string, unknown>): { readonly thread_ids: readonly string[] } {
+    const admitted = this.stockBindingAccess(params, AbortSignal.timeout(9_000), false, "local-owner");
+    if (admitted.binding.local_owner !== true || admitted.binding.can_write !== true) return { thread_ids: [] };
+    const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
+    return {
+      thread_ids: this.replayStore.listStockSideChats(admitted.binding.binding_id, threadId)
+        .slice(0, STOCK_SIDE_CHAT_LIMIT),
+    };
+  }
+
   dispatchStockCommand(
     params: Record<string, unknown>,
     signal: AbortSignal,
@@ -4405,19 +4423,51 @@ export class HostBroker {
     access: "remote" | "local-owner" = "remote",
   ) {
     return this.runSerializedBindingOp(async () => {
-      const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
+      // `thread_id` is always the bound thread, whose binding authorizes the write. A write into a
+      // side chat names it apart as `target_thread_id`, and only the Desktop local owner may.
+      const boundThreadId = typeof params.thread_id === "string" ? params.thread_id : "";
+      const rawTarget = params.target_thread_id;
+      if (rawTarget !== undefined && (access !== "local-owner" || typeof rawTarget !== "string" ||
+          rawTarget === boundThreadId || !STOCK_THREAD_ID.test(rawTarget))) {
+        throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      }
+      const sideChatId = typeof rawTarget === "string" ? rawTarget : null;
+      // The thread the command acts on: the side chat, or else the bound thread.
+      const threadId = sideChatId ?? boundThreadId;
       const authorize = () => {
         verifyScope?.();
         return this.stockBindingAccess(params, signal, true, access);
       };
       const admitted = authorize();
       const localOwner = access === "local-owner" && admitted.binding.local_owner === true;
+      // A side chat chip may ride only the local owner's write to the bound thread; the record is
+      // checked here and the engine row below.
+      const engineEnvId = admitted.binding.engine_env_id;
       const command = stockCommand(params.command, threadId, admitted.binding.runtime_ceiling, () => true, {
         allowedProviders: admitted.allowedProviders,
         allowAcceptAlways: admitted.binding.allow_accept_always,
         localOwner,
+        sideChat: sideChatId !== null,
+        ...(localOwner && sideChatId === null ? {
+          threadContext: {
+            admitted: (candidate: string) => {
+              const record = this.replayStore.stockSideChat(candidate);
+              return Boolean(record && record.bindingId === admitted.binding.binding_id &&
+                record.sourceThreadId === boundThreadId);
+            },
+            ...(engineEnvId !== "local" ? { environmentId: engineEnvId } : {}),
+          },
+        } : {}),
       });
       if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      const isFork = command.type === "thread.fork";
+      const isMergeBack = command.type === "thread.merge_back";
+      if ((sideChatId !== null && (!localOwner || !STOCK_SIDE_CHAT_WRITE_TYPES.has(String(command.type)))) ||
+          ((isFork || isMergeBack) && (!localOwner || sideChatId !== null))) {
+        throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      }
+      const bindingId = admitted.binding.binding_id;
+      const projectId = String(admitted.binding.engine_project_id);
       const confirm = () => {
         const current = authorize();
         if (JSON.stringify(current) !== JSON.stringify(admitted)) {
@@ -4430,12 +4480,28 @@ export class HostBroker {
         .filter((id): id is string => typeof id === "string");
       const canRun = stockCommandCanRun(command);
       let fencedShellRev = this.shellAuthorityRevision(threadId);
+      // A side chat write fences the bound thread's placement too.
+      let fencedBoundRev = this.shellAuthorityRevision(boundThreadId);
       const confirmWithPlacement = () => {
         const current = confirm();
-        if (this.shellAuthorityRevision(threadId) !== fencedShellRev) {
+        if (this.shellAuthorityRevision(threadId) !== fencedShellRev ||
+            this.shellAuthorityRevision(boundThreadId) !== fencedBoundRev) {
           throw new HostBrokerError("stock_binding_unavailable", "Bound thread placement or lifecycle state changed.", 403);
         }
         return current;
+      };
+      // A side chat of this seat, re-derived on every write from the broker's record and the
+      // engine's own row; the bridge's family is never trusted.
+      const sideChatUnavailable = () =>
+        new HostBrokerError("stock_command_unavailable", "Side chat is unavailable.", 403);
+      const isSeatSideChat = (candidateId: string, candidate: Record<string, unknown> | null | undefined) => {
+        const record = this.replayStore.stockSideChat(candidateId);
+        return Boolean(
+          record && record.bindingId === bindingId && record.sourceThreadId === boundThreadId && candidate &&
+          candidate.id === candidateId && candidate.deletedAt == null &&
+          (candidate.worktreePath == null || candidate.worktreePath === admitted.workspaceRoot) &&
+          isStockSideChatLineage(candidate, boundThreadId, projectId),
+        );
       };
       const projection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
         "orchestration.getThreadProjection", { threadId }, confirm,
@@ -4446,6 +4512,7 @@ export class HostBroker {
       const runtimeRequests = Array.isArray(projection.runtimeRequests) ? projection.runtimeRequests : [];
       const checkpoints = Array.isArray(projection.checkpoints) ? projection.checkpoints : [];
       const checkpointScopes = Array.isArray(projection.checkpointScopes) ? projection.checkpointScopes : [];
+      if (sideChatId !== null && !isSeatSideChat(sideChatId, thread)) throw sideChatUnavailable();
       if (thread?.id !== threadId || thread.projectId !== admitted.binding.engine_project_id ||
           thread.deletedAt != null ||
           (thread.worktreePath != null && thread.worktreePath !== admitted.workspaceRoot) ||
@@ -4455,6 +4522,15 @@ export class HostBroker {
               return run?.id === id && run.threadId === threadId;
             }),
           )) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      // A side chat is deleted only by the local owner; its run state is checked right before dispatch.
+      if (command.type === "thread.delete" && (sideChatId === null || !localOwner)) throw sideChatUnavailable();
+      // Side chats a composer chip names ("Add to chat").
+      const contextThreadIds = (Array.isArray(asRecord(command.context)?.records)
+        ? asRecord(command.context)!.records as unknown[] : [])
+        .map((raw) => asRecord(raw))
+        .filter((entry) => entry?.kind === "thread")
+        .map((entry) => String(entry!.threadId));
+      if (contextThreadIds.length > 0 && (sideChatId !== null || !localOwner)) throw sideChatUnavailable();
       if (command.type === "thread.archive" && threadHasActiveRunningTurn(thread, runs, threadId)) {
         throw new HostBrokerError("stock_command_unavailable", "Stop the active run before archiving.", 403);
       }
@@ -4534,6 +4610,52 @@ export class HostBroker {
           throw new HostBrokerError("stock_command_unavailable", "Pull request watch is unavailable.", 403);
         }
       }
+      if (command.type === "thread.pull-request.link" || command.type === "thread.issue.link") {
+        if (!localOwner ||
+            (command.type === "thread.issue.link" && command.projectId !== admitted.binding.engine_project_id)) {
+          throw new HostBrokerError("stock_command_unavailable", "Link is unavailable.", 403);
+        }
+      }
+      if (command.type === "thread.pull-request.unlink") {
+        // Only a link this thread already holds can be removed.
+        const hostLower = String(command.host).toLowerCase();
+        const repoLower = String(command.repository).toLowerCase();
+        const existingLinks = Array.isArray(thread.pullRequests) ? thread.pullRequests : [];
+        const linked = existingLinks.some((raw) => {
+          const pr = asRecord(raw);
+          return Boolean(
+            pr &&
+            typeof pr.host === "string" && pr.host.toLowerCase() === hostLower &&
+            typeof pr.repository === "string" && pr.repository.toLowerCase() === repoLower &&
+            pr.number === command.number,
+          );
+        });
+        if (!localOwner || !linked) {
+          throw new HostBrokerError("stock_command_unavailable", "Pull request link is unavailable.", 403);
+        }
+      }
+      if (command.type === "thread.issue.unlink") {
+        // `threadIssueKeyOf`: host and scope compare case-insensitively, the key exactly, and the
+        // link must be read through the bound project.
+        const existingIssues = Array.isArray(thread.issues) ? thread.issues : [];
+        const linked = existingIssues.some((raw) => {
+          const issue = asRecord(raw);
+          return Boolean(
+            issue &&
+            issue.projectId === admitted.binding.engine_project_id &&
+            issue.tracker === command.tracker &&
+            typeof issue.host === "string" && issue.host.trim().toLowerCase() === String(command.host).toLowerCase() &&
+            typeof issue.scope === "string" && issue.scope.trim().toLowerCase() === String(command.scope).toLowerCase() &&
+            typeof issue.key === "string" && issue.key.trim() === command.key,
+          );
+        });
+        if (!localOwner || !linked) {
+          throw new HostBrokerError("stock_command_unavailable", "Issue link is unavailable.", 403);
+        }
+      }
+      if (command.type === "thread.tool-overrides.set" && !localOwner) {
+        throw new HostBrokerError("stock_command_unavailable", "Tool switches are unavailable.", 403);
+      }
       const requestedModel = asRecord(command.modelSelection);
       if (requestedModel && !admitted.allowedProviders.includes(String(requestedModel.instanceId))) {
         throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
@@ -4542,14 +4664,72 @@ export class HostBroker {
         throw new HostBrokerError("provider_not_allowed", "The provider is unavailable on this host.", 403);
       }
       const seatState = this.runtimeStates.get(admitted.binding.binding_id);
+      // Per-thread state is keyed on the thread written, so a side chat's turn is its own.
       const deviceState = this.deviceThreadStates.get(threadId);
+      const untrustedOn = (id: string) =>
+        Boolean(this.deviceThreadStates.get(id)?.activeUntrustedTurn) ||
+        this.replayStore.isUntrustedTurnActive(bindingId, id) ||
+        this.replayStore.isUntrustedTurnActiveByThread(id);
+      // A side chat shares the seat's context, so an untrusted turn on the bound thread or on any of
+      // its side chats counts for the whole seat.
       const untrustedActive =
         Boolean(seatState?.activeUntrustedTurn) ||
-        Boolean(deviceState?.activeUntrustedTurn) ||
-        this.replayStore.isUntrustedTurnActive(admitted.binding.binding_id, threadId) ||
-        this.replayStore.isUntrustedTurnActiveByThread(threadId);
-      if (untrustedActive && (command.type === "subagent.stop" || command.type === "thread.pull-request.watch")) {
+        untrustedOn(boundThreadId) ||
+        this.replayStore.listStockSideChats(bindingId).some(untrustedOn);
+      // Stopping a side chat stays possible during an untrusted turn; starting or approving work does not.
+      const sideChatStop = command.type === "run.interrupt" || command.type === "thread.stop" ||
+        command.type === "thread.user-input.dismiss" ||
+        (command.type === "runtime-request.respond" && command.answers === undefined &&
+          (command.decision === "decline" || command.decision === "cancel"));
+      // Switching a thread's tools changes what its next session may reach, so an untrusted turn never does.
+      if (untrustedActive && (command.type === "subagent.stop" || command.type === "thread.pull-request.watch" ||
+          command.type === "thread.tool-overrides.set" || isFork || isMergeBack || contextThreadIds.length > 0 ||
+          (sideChatId !== null && !sideChatStop))) {
         throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable during an untrusted turn.", 403);
+      }
+      let forkKnown = false;
+      if (isFork) {
+        // The side chat copies the bound thread; it must be live, and the target either new to the
+        // engine or already this seat's side chat (a resend after a lost reply).
+        if (thread.archivedAt != null) throw sideChatUnavailable();
+        const target = String(command.targetThreadId);
+        const record = this.replayStore.stockSideChat(target);
+        if (record && (record.bindingId !== bindingId || record.sourceThreadId !== boundThreadId)) {
+          throw sideChatUnavailable();
+        }
+        if (!record && this.replayStore.listStockSideChats(bindingId).length >= STOCK_SIDE_CHAT_LIMIT) {
+          throw new HostBrokerError("stock_command_unavailable", "This agent has reached its side chat limit.", 403);
+        }
+        const existing = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId: target }, confirm,
+        ).then((value) => asRecord(asRecord(value)?.thread), () => null);
+        confirmWithPlacement();
+        if (record ? !isSeatSideChat(target, existing) : existing?.id === target) throw sideChatUnavailable();
+        forkKnown = Boolean(record);
+      }
+      // A chip names a side chat of this seat, re-derived from the record and the engine row, as a merge back's source is.
+      for (const contextThreadId of new Set(contextThreadIds)) {
+        const named = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId: contextThreadId }, confirm,
+        ).then((value) => asRecord(asRecord(value)?.thread), () => null);
+        confirmWithPlacement();
+        if (!isSeatSideChat(contextThreadId, named)) throw sideChatUnavailable();
+      }
+      if (isMergeBack) {
+        // Only a run the engine lists for this seat's side chat merges, and only back into the bound
+        // thread; whether that run's state may merge is the engine's call, as upstream's button leaves it.
+        const source = String(command.sourceThreadId);
+        const runId = asRecord(command.sourcePoint)?.runId;
+        const sourceProjection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId: source }, confirm,
+        );
+        confirmWithPlacement();
+        const sourceRuns = Array.isArray(sourceProjection?.runs) ? sourceProjection.runs : [];
+        if (!isSeatSideChat(source, asRecord(sourceProjection?.thread)) || typeof runId !== "string" ||
+            !sourceRuns.some((raw) => {
+              const run = asRecord(raw);
+              return run?.id === runId && run.threadId === source;
+            })) throw sideChatUnavailable();
       }
       if (command.type === "runtime-request.respond") {
         const decision = typeof command.decision === "string" ? command.decision : "";
@@ -4578,14 +4758,17 @@ export class HostBroker {
       }): Promise<void> => {
         confirm();
         const nextRev = this.shellAuthorityRevision(threadId);
+        const nextBoundRev = this.shellAuthorityRevision(boundThreadId);
         const nextProjection = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
           "orchestration.getThreadProjection", { threadId }, confirm,
         );
         confirm();
-        if (this.shellAuthorityRevision(threadId) !== nextRev) {
+        if (this.shellAuthorityRevision(threadId) !== nextRev ||
+            this.shellAuthorityRevision(boundThreadId) !== nextBoundRev) {
           throw new HostBrokerError("stock_binding_unavailable", "Bound thread placement or lifecycle state changed.", 403);
         }
         const nextThread = asRecord(nextProjection?.thread);
+        if (sideChatId !== null && !isSeatSideChat(sideChatId, nextThread)) throw sideChatUnavailable();
         const modeSatisfied =
           !postcondition?.maxRuntimeMode ||
           (isRuntimeMode(nextThread?.runtimeMode) &&
@@ -4603,6 +4786,7 @@ export class HostBroker {
           throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
         }
         fencedShellRev = nextRev;
+        fencedBoundRev = nextBoundRev;
       };
       let needsRuntimeClamp = canRun && (!isRuntimeMode(thread.runtimeMode) ||
           minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling) !== thread.runtimeMode);
@@ -4633,8 +4817,45 @@ export class HostBroker {
       } else if (canRun && isRuntimeMode(thread.runtimeMode)) {
         recordHighWaterMode(minRuntimeMode(thread.runtimeMode, admitted.binding.runtime_ceiling));
       }
+      if (command.type === "thread.delete") {
+        // Read after every fence above, just before the delete: still this seat's side chat, with no
+        // run going, and, for a discard, none ever started.
+        const latest = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId }, confirm,
+        );
+        confirmWithPlacement();
+        const latestThread = asRecord(latest?.thread);
+        const latestRuns = Array.isArray(latest?.runs) ? latest.runs : [];
+        if (!latestThread || !isSeatSideChat(threadId, latestThread) ||
+            threadHasActiveRunningTurn(latestThread, latestRuns, threadId) ||
+            (command.onlyIfUnused === true && latestRuns.length !== 0)) {
+          throw new HostBrokerError("stock_command_unavailable", "Stop the side chat before deleting it.", 403);
+        }
+      }
       const result = await this.engineAdapter.dispatchCommand(command, confirmWithPlacement);
+      // Recorded under the binding that made it, only once the engine shows the new thread as a side
+      // chat of the bound thread in this workspace; anything else leaves no record.
+      if (isFork && !forkKnown) {
+        const target = String(command.targetThreadId);
+        const created = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId: target }, confirm,
+        ).then((value) => asRecord(asRecord(value)?.thread), () => null);
+        confirm();
+        if (!created || created.id !== target || created.deletedAt != null ||
+            (created.worktreePath != null && created.worktreePath !== admitted.workspaceRoot) ||
+            !isStockSideChatLineage(created, boundThreadId, projectId)) throw sideChatUnavailable();
+        this.replayStore.recordStockSideChat(bindingId, target, boundThreadId, this.nowMs());
+      }
       confirm();
+      // A discarded side chat leaves the cap once the engine shows it gone; the engine deletes it
+      // only while unused, so a side chat it kept stays recorded.
+      if (command.type === "thread.delete" && sideChatId !== null) {
+        const after = await this.engineAdapter.invokeRpc<Record<string, unknown>>(
+          "orchestration.getThreadProjection", { threadId: sideChatId }, confirm,
+        ).catch(() => null);
+        const gone = asRecord(after?.thread);
+        if (gone?.deletedAt != null) this.replayStore.forgetStockSideChat(bindingId, sideChatId);
+      }
       if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
         if (seatState) seatState.sessionStateUnknown = true;
         if (deviceState) deviceState.sessionStateUnknown = true;
@@ -5199,14 +5420,15 @@ export class HostBroker {
   }
 
   /**
-   * Sign a `POST /relay-auth/host/wake-attestation` request for an explicitly opted-in persistent
-   * inbox binding. The Broker alone populates device/binding/workspace/principal identity from its
+   * Sign a `POST /relay-auth/host/wake-attestation` request for a permitted inbox or Desktop
+   * channel wake. The Broker alone populates device/binding/workspace/principal identity from its
    * own dual-authorized binding state; Bridge only supplies the delivery `signal_id` UUID.
    */
   createSignedWakeAttestationRequest(params: {
     readonly binding_id: string;
     readonly binding_epoch: number;
     readonly signal_id: string;
+    readonly channel_wake?: boolean;
     readonly ttl_sec?: number;
   }): SignedHostWakeAttestationRequest {
     const bindingId = typeof params.binding_id === "string" ? params.binding_id.trim() : "";
@@ -5225,7 +5447,9 @@ export class HostBroker {
       );
     }
     const { local } = this.assertDualAuthorizedBinding(bindingId, params.binding_epoch);
-    if (local.channel_wake_only === true || resolveLocalBindingWakeThreadMode(local) !== "inbox") {
+    if (params.channel_wake === true) {
+      this.verifyChannelWakeSeat({ ...local });
+    } else if (local.channel_wake_only === true || resolveLocalBindingWakeThreadMode(local) !== "inbox") {
       throw new HostBrokerError(
         "wake_mode_mismatch",
         `Binding "${local.binding_id}" is not eligible for persistent inbox same-owner wakes.`,
@@ -5247,7 +5471,7 @@ export class HostBroker {
       );
     }
     const seatPolicy = getEffectiveSeatPolicy(this.policy, local.principal_id);
-    if (!this.isSameOwnerWakeAllowed(local, seatPolicy)) {
+    if (params.channel_wake !== true && !this.isSameOwnerWakeAllowed(local, seatPolicy)) {
       throw new HostBrokerError(
         "inbound_owner_only",
         `Seat "${local.principal_id}" does not opt in to same_owner_wake in host policy.`,
@@ -5623,8 +5847,9 @@ export class HostBroker {
       throw new HostBrokerError("binding_changed", "Channel wake placement or local approval changed.", 403);
     }
     this.assertChannelWakeProvider(local);
-    this.assertFreshProducerTicket();
-    if (local.engine_thread_id) this.assertDualAuthorizedBinding(local.binding_id, local.binding_epoch);
+    // Relay-auth can only attest a live delivery on an inbox binding. Refuse
+    // before claiming if the placement cannot obtain that proof.
+    this.assertDualAuthorizedBinding(local.binding_id, local.binding_epoch);
   }
 
   readonly verifiedChannelWakeProviders: ReadonlySet<string>;
@@ -6656,6 +6881,11 @@ export class HostBroker {
     }
     for (const wakeThreadId of this.replayStore.listWakeThreadIdsForBinding(existing.binding_id)) {
       associatedThreads.add(wakeThreadId);
+    }
+    // Side chats share the seat's authority, so their runs stop with the bound thread's. Their
+    // records stay, so a later binding on the same engine thread never inherits them.
+    for (const sideChatId of this.replayStore.listStockSideChats(existing.binding_id)) {
+      associatedThreads.add(sideChatId);
     }
 
     const providerStops: BindingProviderStopReceipt[] = [];
@@ -9967,8 +10197,11 @@ export class HostBroker {
     if (thread.worktreePath != null) {
       if (typeof thread.worktreePath !== "string" || !this.embeddedWorkspace) return;
       const managed = join(this.embeddedWorkspace, ".commonswarm-worktrees");
-      const roots = this.policy.allowed_workspace_roots.length ? this.policy.allowed_workspace_roots :
-        [workspaceRoot, ...(thread.worktreePath.startsWith(managed + sep) && realpathSync(managed) === managed ? [managed] : [])];
+      const roots = effectiveWorkspaceRoots(this.policy, this.embeddedWorkspace);
+      if (!this.policy.allowed_workspace_roots.length && roots.length) {
+        roots[0] = workspaceRoot;
+        if (thread.worktreePath.startsWith(managed + sep) && realpathSync(managed) === managed) roots.push(managed);
+      }
       resolveAllowedWorkspacePath({ candidatePath: thread.worktreePath, devicePolicy: { ...this.policy, allowed_workspace_roots: roots } });
     }
     this.replayStore.recordPrivateThread(threadId, host, { project_id: thread.projectId, canonical_root: workspaceRoot });
@@ -10466,19 +10699,16 @@ export class HostBroker {
     assertLiveOwnerAuthority?: () => void,
   ): Promise<Record<string, unknown>> {
     const resolveLaunchPath = (path: string, projectId = envelope.command_kind === "binding.bind" ? payload.engine_project_id : payload.project_id) => {
-      if (localWorkspace && !this.policy.allowed_workspace_roots.length &&
-          realpathSync(localWorkspace) === localWorkspace) {
+      const roots = effectiveWorkspaceRoots(this.policy, localWorkspace);
+      if (!this.policy.allowed_workspace_roots.length && roots.length) {
         const root = typeof projectId === "string" && readDesktopProjectFolder(this.stateDir, {
           ownerUserId: this.ownerUserId,
           deviceId: this.identity.deviceId,
           deviceGeneration: this.identity.deviceGeneration,
         }, projectId);
-        return resolveAllowedWorkspacePath({
-          candidatePath: path,
-          devicePolicy: { ...this.policy, allowed_workspace_roots: root ? [root] : [localWorkspace] },
-        });
+        if (root) roots[0] = root;
       }
-      return this.resolveWorkspacePathOrThrow(path);
+      return this.resolveWorkspacePathOrThrow(path, roots);
     };
     switch (envelope.command_kind) {
       case "orchestration.dispatchCommand":
@@ -10594,7 +10824,7 @@ export class HostBroker {
           }
           params.threadId = boundThreadId;
         }
-        if (method === "vcs.listRefs" && params.cwd !== undefined) {
+        if (method === "vcs.listRefs") {
           if (typeof params.cwd !== "string" || params.cwd.trim().length === 0) {
             throw new HostBrokerError("invalid_workspace_path", "vcs.listRefs cwd must be a valid path string.", 400);
           }
@@ -11847,7 +12077,7 @@ export class HostBroker {
         // Only the checkout reported for this reserved launch can use that directory.
         const resolveCheckout = (path: string) => {
           if (localWorkspace && !this.policy.allowed_workspace_roots.length &&
-              preAuth.workspaceStrategyType === "worktree") {
+              preAuth.workspaceStrategyType === "worktree" && effectiveWorkspaceRoots(this.policy, localWorkspace).length) {
             const managed = join(localWorkspace, ".commonswarm-worktrees");
             if (path.startsWith(managed + "/") && realpathSync(managed) === managed) {
               return resolveAllowedWorkspacePath({ candidatePath: path, devicePolicy: {
@@ -12707,11 +12937,11 @@ export class HostBroker {
     }
   }
 
-  private resolveWorkspacePathOrThrow(candidatePath: string): string {
+  private resolveWorkspacePathOrThrow(candidatePath: string, roots = this.policy.allowed_workspace_roots): string {
     try {
       return resolveAllowedWorkspacePath({
         candidatePath,
-        devicePolicy: this.policy,
+        devicePolicy: { ...this.policy, allowed_workspace_roots: roots },
       });
     } catch (err) {
       if (err instanceof BrokerPolicyError) {
@@ -13447,10 +13677,41 @@ export class HostBroker {
     }
 
     const channelWake = local.channel_wake_only === true;
+    if (!channelWake && req.channel_wake_attestation !== undefined) {
+      throw new HostBrokerError("wake_mode_mismatch", "Channel proof requires a channel placement.", 403);
+    }
     if (channelWake && (!UUID_STRICT_RE.test(req.channel_id ?? "") || !UUID_STRICT_RE.test(req.signal_id ?? "") ||
-        wakeId !== `wake_${bindingId}_${req.signal_id}`)) {
+        wakeId !== `wake_${bindingId}_${req.signal_id?.toLowerCase()}`)) {
       throw new HostBrokerError("invalid_wake_request", "Channel wake requires the original channel signal.", 400);
     }
+    const consentRequired = "channel_wake_owner_consent_required";
+    const refusal = () => new HostBrokerError(consentRequired, "Channel wake requires a verified post from the owner.", 403);
+    if (channelWake && this.replayStore.getWakeDispatch(bindingId, wakeId)?.result.code === consentRequired) {
+      throw refusal();
+    }
+    const verifyChannelOwner = () => {
+      // The Bridge is a courier. Its relation can veto a wake, never authorize one.
+      if (req.sender_owner_relation !== "same_owner" || !req.channel_wake_attestation ||
+          this.localBindings.get(bindingId) !== local) throw refusal();
+      this.verifyChannelWakeSeat({ ...local });
+      let proof: WakeAttestationClaims;
+      try {
+        const keys = this.reloadRelayVerifyJwks?.();
+        if (keys) this.relayTicketVerifyJwks = validateRelayVerifyJwks(keys, { allowEmpty: true });
+        proof = verifyWakeAttestationJwt(req.channel_wake_attestation, this.relayTicketVerifyJwks,
+          Math.floor(this.nowMs() / 1000));
+      } catch {
+        throw refusal();
+      }
+      if (proof.owner_user_id !== this.ownerUserId.toLowerCase() || proof.sender_kind !== "user" ||
+          proof.sender_principal_id !== proof.owner_user_id || proof.sender_principal_id !== senderPrincipalId.toLowerCase() ||
+          proof.device_id !== this.identity.deviceId.toLowerCase() || proof.device_generation !== this.identity.deviceGeneration ||
+          proof.binding_id !== bindingId.toLowerCase() || proof.binding_epoch !== local.binding_epoch ||
+          proof.workspace_id !== local.workspace_id.toLowerCase() || proof.principal_id !== local.principal_id.toLowerCase() ||
+          proof.signal_id !== req.signal_id?.toLowerCase() || proof.channel_id !== req.channel_id?.toLowerCase()) {
+        throw refusal();
+      }
+    };
     const wrappedText = wrapUntrustedWakePrompt(req.text, senderPrincipalId);
     const effectiveMode = minRuntimeMode(
       seatPolicy.max_runtime_mode,
@@ -13483,7 +13744,8 @@ export class HostBroker {
           ? local.workspace_root.trim()
           : null) ?? shellProjectRoot;
       let wakePolicy = this.policy;
-      if (channelWake && this.embeddedWorkspace && this.policy.allowed_workspace_roots.length === 0) {
+      if (channelWake && this.embeddedWorkspace && this.policy.allowed_workspace_roots.length === 0 &&
+          effectiveWorkspaceRoots(this.policy, this.embeddedWorkspace).length) {
         const projectRoot = readDesktopProjectFolder(this.stateDir, {
           ownerUserId: this.ownerUserId, deviceId: this.identity.deviceId, deviceGeneration: this.identity.deviceGeneration,
         }, local.engine_project_id);
@@ -13735,6 +13997,7 @@ export class HostBroker {
     try {
       let launchResult: Record<string, unknown>;
       try {
+        if (channelWake) verifyChannelOwner();
         launchResult = await this.engineAdapter.launchThread({
           commandId: engineCommandId,
           projectId: local.engine_project_id,
@@ -13745,7 +14008,7 @@ export class HostBroker {
           provider,
           ...(validatedModel ? { model: validatedModel } : {}),
           ...(channelWake ? {} : { prompt: wrappedText }),
-        });
+        }, channelWake ? verifyChannelOwner : undefined);
       } catch (err) {
         const isDeterministic =
           (err instanceof HostBrokerError || err instanceof EngineAdapterError) &&
@@ -13806,22 +14069,24 @@ export class HostBroker {
       this.replayStore.setUntrustedTurnActive(local.binding_id, chosenThreadId, true, this.nowMs());
 
       if (channelWake) {
-        this.replayStore.recordChannelWakeThread({
-          thread_id: chosenThreadId, binding_id: bindingId, binding_epoch: local.binding_epoch,
-          device_generation: this.identity.deviceGeneration, principal_id: local.principal_id,
-          workspace_id: local.workspace_id, signal_id: req.signal_id!, channel_id: req.channel_id!,
-        });
         try {
+          verifyChannelOwner();
+          this.replayStore.recordChannelWakeThread({
+            thread_id: chosenThreadId, binding_id: bindingId, binding_epoch: local.binding_epoch,
+            device_generation: this.identity.deviceGeneration, principal_id: local.principal_id,
+            workspace_id: local.workspace_id, signal_id: req.signal_id!, channel_id: req.channel_id!,
+          });
           this.resolveChannelWakeThread(chosenThreadId);
           await this.engineAdapter.dispatchTurn({
             engineThreadId: chosenThreadId, commandId: engineCommandId + ":turn", kind: "turn.start",
             text: "Read the channel mention with cswarm_check. Reply to it with cswarm_reply.",
             runtimeMode: effectiveMode, allowAcceptAlways: false, provenance: "teammate",
             approvalRecipientUserId: this.ownerUserId, senderPrincipalId,
-          });
+          }, verifyChannelOwner);
         } catch (error) {
-          this.replayStore.failWakeDispatch({ bindingId, wakeId, status: "ambiguous",
-            errorResult: { ok: false, code: "channel_wake_dispatch_unconfirmed" }, nowMs: this.nowMs() });
+          const refused = error instanceof HostBrokerError && error.code === consentRequired;
+          this.replayStore.failWakeDispatch({ bindingId, wakeId, status: refused ? "failed" : "ambiguous",
+            errorResult: { ok: false, code: refused ? consentRequired : "channel_wake_dispatch_unconfirmed" }, nowMs: this.nowMs() });
           throw error;
         }
       }

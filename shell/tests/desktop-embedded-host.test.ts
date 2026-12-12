@@ -19,14 +19,17 @@ import { syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
 import { createServer as createNetServer } from "node:net";
 import { join, resolve } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   DESKTOP_APP_ORIGIN,
   DESKTOP_IPC_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
-import { runAutoEnroll, type RunAutoEnrollOptions } from "../apps/desktop/src/auto-enroll.ts";
+import { confirmHostActiveWithCloud, runAutoEnroll, type RunAutoEnrollOptions } from "../apps/desktop/src/auto-enroll.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
-import { HOSTING_CHOICE_FILE, grantColdStartClearance, recordHostRevocation } from "../apps/desktop/src/hosting-choice.ts";
+import {
+  HOSTING_CHOICE_FILE, dropColdStartClearance, getColdStartClearance, grantColdStartClearance, readHostingChoice,
+  recordHostRevocation,
+} from "../apps/desktop/src/hosting-choice.ts";
 import {
   EmbeddedHostSupervisor,
   defaultReadBootId,
@@ -279,7 +282,8 @@ test("EmbeddedHostSupervisor enforces per-state-dir lock, upgrade replacement, o
   writeFileSync(environmentPath, JSON.stringify({ environmentId, orchestrationProtocolVersion: 2 }));
 
   // Fake engine child serving readiness, token exchange and environment discovery on loopback.
-  const fakeEngineCode = `import { readFileSync } from "node:fs";
+  const scopeLog = join(root, "scopes");
+  const fakeEngineCode = `import { readFileSync, writeFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 const env = JSON.parse(readFileSync(3, "utf8"));
@@ -303,6 +307,7 @@ const server = createServer((req, res) => {
         return;
       }
       const requestedScope = params.get("scope") ?? "orchestration:read orchestration:operate";
+      writeFileSync(${JSON.stringify(scopeLog)}, requestedScope);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         access_token: "eng_live_" + randomBytes(16).toString("hex"),
@@ -473,6 +478,10 @@ if (role === "broker") {
   const bridgeBoot = JSON.parse(readFileSync(bridgePayloadCapture, "utf8")) as Record<string, unknown>;
   assert.equal(typeof brokerBoot.engineToken, "string");
   assert.equal(supervisor.getStockEngineLease()?.engineEnvironmentId, environmentId);
+  assert.deepEqual(readFileSync(scopeLog, "utf8").split(" "), [
+    "orchestration:read", "orchestration:operate", "source-control:write", "filesystem:read",
+    "terminal:read", "terminal:operate", "preview:operate",
+  ]);
   assert.equal((brokerBoot.stockEngine as { engineEnvironmentId: string }).engineEnvironmentId, environmentId);
   assert.equal(typeof brokerBoot.ownerAuthToken, "string");
   assert.equal(typeof brokerBoot.bridgeAuthToken, "string");
@@ -972,12 +981,12 @@ if (role === "broker") {
     "utf8",
   );
   /** Every process the supervisor spawned, in order, by role. */
-  const spawned: { role: "engine" | "broker" | "bridge"; pid: number }[] = [];
+  const spawned: { role: "engine" | "broker" | "bridge"; pid: number; child: ReturnType<typeof spawn> }[] = [];
   const spawnFn = ((command: string, args: readonly string[], options: object) => {
     const child = spawn(command, args as string[], options as never);
     const roleAt = args.indexOf("--role");
     const role = roleAt >= 0 ? (args[roleAt + 1] as "broker" | "bridge") : "engine";
-    spawned.push({ role, pid: child.pid ?? -1 });
+    spawned.push({ role, pid: child.pid ?? -1, child });
     return child;
   }) as typeof spawn;
   const states: string[] = [];
@@ -1482,4 +1491,280 @@ test("a clearance is for the exact identity the cloud confirmed: after a key rot
   assert.deepEqual(roles(), ["engine", "broker", "bridge", "engine", "broker", "bridge"]);
   assert.equal(rig.supervisor.getStatus().state, "running");
   assert.equal(rig.supervisor.getStatus().deviceGeneration, 2);
+});
+
+/** Exercise the real Desktop timer with a pinned owner and an in-memory directory. */
+async function runningHost(t: TestContext, autoStart = false) {
+  const rig = makeFencedStartRig(t, FENCE_OWNER);
+  rig.openBrokerGate();
+  assert.equal((await rig.supervisor.start()).state, "running");
+  const paths = resolveHostStatePaths(rig.stateDir);
+  const row = () => {
+    const identity = readHostIdentityFile(paths)!;
+    return {
+      device_id: identity.deviceId, owner_user_id: FENCE_OWNER, device_kind: "host",
+      device_generation: identity.deviceGeneration, identity_pubkey_ed25519: identity.identityPubEd25519,
+      secret_box_pubkey_x25519: identity.secretBoxPubX25519, secret_box_pubkey_sig: identity.secretBoxPubSig,
+      revoked_at: null as string | null,
+    };
+  };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const desktop = new DesktopHost({
+    config: { apiUrl: "https://api.commonswarm.com", anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(s),
+      decryptString: (b) => b.toString(),
+    },
+    dataDir: join(rig.root, "desktop-data"),
+    getMainFrame: () => null,
+    openExternal: () => undefined,
+    embeddedHost: rig.supervisor,
+    autoStartEmbeddedHost: autoStart,
+    // What the broker of the identity installed now would answer on its owner socket.
+    onboardingBrokerIpc: {
+      getStatus: async () => {
+        const installed = readHostIdentityFile(resolveHostStatePaths(rig.stateDir))!;
+        return {
+          device_id: installed.deviceId, device_generation: installed.deviceGeneration, owner_user_id: FENCE_OWNER,
+          identity_pubkey_ed25519: installed.identityPubEd25519, policy: createDefaultHostPolicy(),
+        };
+      },
+    } as never,
+  });
+  t.after(() => desktop.destroy());
+  rig.supervisor.setProviderMcpIssuer(null);
+  const owner = { userId: FENCE_OWNER, isCurrent: () => true };
+  t.mock.method(desktop.accounts, "pinContext", () => owner);
+  const cloud = { devices: [row()], offline: false };
+  const read = t.mock.method(desktop.connection, "read", async () => {
+    if (cloud.offline) throw new Error("offline");
+    return { devices: cloud.devices };
+  });
+  const check = t.mock.method(rig.supervisor, "recheckRunningIdentity");
+  const tick = async () => {
+    const before = check.mock.callCount();
+    t.mock.timers.tick(14_999);
+    assert.equal(check.mock.callCount(), before);
+    t.mock.timers.tick(1);
+    assert.equal(check.mock.callCount(), before + 1);
+    return await check.mock.calls[before]!.result!;
+  };
+  const confirm = () => confirmHostActiveWithCloud({
+    stateDir: rig.stateDir, apiUrl: "https://api.commonswarm.com", userId: FENCE_OWNER,
+    isCurrent: () => true, read: async () => ({ devices: [row()] }),
+  });
+  return { ...rig, paths, owner, cloud, read, tick, confirm, desktop };
+}
+
+test("running rotation stops all workers on the next pass and waits for the new clearance", async (t) => {
+  const rig = await runningHost(t);
+  const rotation = rotateKeysInAnotherProcess(rig.stateDir);
+  assert.equal(rotation.status, 0, rotation.stderr);
+  const stopped = await rig.tick();
+  assert.deepEqual([stopped.state, stopped.errorCode], ["stopped", "revocation_unconfirmed"]);
+  assert.equal(rig.read.mock.callCount(), 0);
+  assert.equal(readHostingChoice(rig.stateDir).kind, "none");
+  for (const child of rig.spawned) assert.equal(rig.alive(child.pid), false);
+  assert.equal((await rig.supervisor.start()).state, "stopped");
+  assert.equal(rig.spawned.length, 3);
+  assert.equal(await rig.confirm(), "active");
+  const next = await rig.supervisor.start();
+  assert.deepEqual([next.state, next.deviceGeneration], ["running", 2]);
+  assert.equal(rig.spawned.length, 6);
+});
+
+for (const sequence of [
+  ["revoked"], ["unconfirmed"], ["unavailable"], ["active"], ["unavailable", "revoked"],
+] as const) {
+  test(`running cloud check: ${sequence.join(" then ")}`, async (t) => {
+    const rig = await runningHost(t);
+    for (const [index, answer] of sequence.entries()) {
+      rig.cloud.offline = answer === "unavailable";
+      if (answer === "revoked") rig.cloud.devices[0]!.revoked_at = "2026-12-09T00:00:00.000Z";
+      if (answer === "unconfirmed") rig.cloud.devices = [];
+      const status = await rig.tick();
+      assert.equal(rig.read.mock.callCount(), index + 1);
+      assert.deepEqual(rig.read.mock.calls[index]!.arguments[1], { resource: "my_host_devices" });
+      assert.equal(rig.spawned.length, 3);
+      const choice = readHostingChoice(rig.stateDir);
+      if (answer === "active" || answer === "unavailable") {
+        assert.equal(status.state, "running", answer);
+        assert.equal(choice.kind, "none");
+        assert.equal(rig.states.includes("stopped"), false);
+        for (const child of rig.spawned) assert.equal(rig.alive(child.pid), true);
+      } else if (answer === "unconfirmed") {
+        // Stopped and not startable in this process, but nothing durable: no removal was heard.
+        assert.deepEqual([status.state, status.errorCode], ["stopped", "revocation_unconfirmed"]);
+        for (const child of rig.spawned) assert.equal(rig.alive(child.pid), false);
+        assert.equal(choice.kind, "none");
+        assert.equal((await rig.supervisor.start()).state, "stopped");
+        assert.equal(rig.spawned.length, 3);
+      } else {
+        assert.deepEqual([status.state, status.errorCode], ["stopped", "host_revoked"], answer);
+        for (const child of rig.spawned) assert.equal(rig.alive(child.pid), false);
+        assert.equal(choice.kind, "choice");
+        assert.equal(choice.record.choice, "revoked");
+        assert.equal(choice.record.device_id, rig.seeded.deviceId);
+        assert.equal(choice.record.owner_user_id, FENCE_OWNER);
+        const relaunched = relaunchOver(rig.root, "active");
+        assert.deepEqual(relaunched.again, ["stopped", "host_revoked"]);
+        assert.deepEqual(relaunched.spawned, []);
+      }
+    }
+  });
+}
+
+test("a stale or foreign account cannot revoke the host, and disk checks continue", async (t) => {
+  const rig = await runningHost(t);
+  rig.cloud.devices = [];
+  const checking = rig.tick();
+  rig.owner.isCurrent = () => false;
+  assert.equal((await checking).state, "running");
+  rig.owner.userId = randomUUID();
+  rig.owner.isCurrent = () => true;
+  assert.equal((await rig.tick()).state, "running");
+  assert.equal(rig.read.mock.callCount(), 1);
+  writeHostEnrollmentFile(rig.paths, { ...readHostEnrollmentFile(rig.paths)!, device_generation: 2 });
+  assert.equal((await rig.tick()).state, "stopped");
+  assert.equal(readHostingChoice(rig.stateDir).kind, "none");
+});
+
+test("a stale cloud answer cannot revoke a replacement run or hold up Stop", async (t) => {
+  const rig = await runningHost(t);
+  const reply = Promise.withResolvers<{ devices: never[] }>();
+  rig.read.mock.mockImplementationOnce(() => reply.promise);
+  const check = rig.tick();
+  const overlapping = rig.supervisor.recheckRunningIdentity();
+  assert.equal(rig.read.mock.callCount(), 1);
+  await rig.supervisor.stop();
+  assert.equal((await rig.supervisor.start()).state, "running");
+  reply.resolve({ devices: [] });
+  await Promise.all([check, overlapping]);
+  assert.equal(rig.supervisor.getStatus().state, "running");
+  assert.equal(readHostingChoice(rig.stateDir).kind, "none");
+});
+
+test("a rotation during the directory read stops the old run without blocking its replacement", async (t) => {
+  const rig = await runningHost(t);
+  rig.read.mock.mockImplementationOnce(async () => {
+    const rotated = generateHostDeviceIdentity({ deviceId: rig.seeded.deviceId, deviceGeneration: 2 });
+    writeHostIdentityFile(rig.paths, rotated);
+    writeHostEnrollmentFile(rig.paths, { ...readHostEnrollmentFile(rig.paths)!, device_generation: 2 });
+    return { devices: [] };
+  });
+  const result = await rig.tick();
+  assert.deepEqual([result.state, result.errorCode], ["stopped", "revocation_unconfirmed"]);
+  assert.equal(readHostingChoice(rig.stateDir).kind, "none");
+});
+
+test("a rotation the cloud lists before this disk does stops the old run without blocking the new generation", async (t) => {
+  const rig = await runningHost(t);
+  // The CLI registers the rotated generation in the cloud before it rewrites the local identity.
+  const rotated = generateHostDeviceIdentity({ deviceId: rig.seeded.deviceId, deviceGeneration: 2 });
+  const old = rig.cloud.devices[0]!;
+  rig.cloud.devices = [{
+    ...old, device_generation: 2, identity_pubkey_ed25519: rotated.identityPubEd25519,
+    secret_box_pubkey_x25519: rotated.secretBoxPubX25519, secret_box_pubkey_sig: rotated.secretBoxPubSig,
+  }];
+  const stopped = await rig.tick();
+  assert.deepEqual([stopped.state, stopped.errorCode], ["stopped", "revocation_unconfirmed"]);
+  for (const child of rig.spawned) assert.equal(rig.alive(child.pid), false);
+  assert.equal(readHostingChoice(rig.stateDir).kind, "none");
+  assert.equal((await rig.supervisor.start()).state, "stopped");
+  assert.equal(rig.spawned.length, 3);
+  // The CLI then writes the rotated identity. The cloud confirms it and it starts.
+  writeHostIdentityFile(rig.paths, rotated);
+  writeHostEnrollmentFile(rig.paths, { ...readHostEnrollmentFile(rig.paths)!, device_generation: 2 });
+  assert.equal(await rig.confirm(), "active");
+  const next = await rig.supervisor.start();
+  assert.deepEqual([next.state, next.deviceGeneration], ["running", 2]);
+  assert.equal(rig.spawned.length, 6);
+});
+
+test("after a rotation the cloud listed first, the host serves the new generation with no one acting", async (t) => {
+  const rig = await runningHost(t, true);
+  await rig.desktop.whenHostAutomationIdle();
+  const rotated = generateHostDeviceIdentity({ deviceId: rig.seeded.deviceId, deviceGeneration: 2 });
+  const listed = {
+    ...rig.cloud.devices[0]!, device_generation: 2, identity_pubkey_ed25519: rotated.identityPubEd25519,
+    secret_box_pubkey_x25519: rotated.secretBoxPubX25519, secret_box_pubkey_sig: rotated.secretBoxPubSig,
+  };
+  rig.cloud.devices = [listed];
+  const stopped = await rig.tick();
+  assert.deepEqual([stopped.state, stopped.errorCode], ["stopped", "revocation_unconfirmed"]);
+  // The automation that runs on the stop still finds the old tuple on disk and starts nothing.
+  await rig.desktop.whenHostAutomationIdle();
+  assert.equal(rig.supervisor.getStatus().state, "stopped");
+  assert.equal(rig.spawned.length, 3);
+  const readsBefore = rig.read.mock.callCount();
+  // A pass with nothing new on disk asks nothing.
+  await rig.tick();
+  await rig.desktop.whenHostAutomationIdle();
+  assert.equal(rig.read.mock.callCount(), readsBefore);
+  // The CLI finishes the rotation on disk. The next pass asks once and the new generation serves.
+  writeHostIdentityFile(rig.paths, rotated);
+  writeHostEnrollmentFile(rig.paths, { ...readHostEnrollmentFile(rig.paths)!, device_generation: 2 });
+  await rig.tick();
+  await rig.desktop.whenHostAutomationIdle();
+  await rig.until("the new generation serving", () => rig.supervisor.getStatus().state === "running");
+  assert.equal(rig.supervisor.getStatus().deviceGeneration, 2);
+  assert.equal(rig.spawned.length, 6);
+  assert.equal(readHostingChoice(rig.stateDir).kind, "none");
+});
+
+test("a stale run's unconfirmed answer forgets only its own clearance, never a newer generation's", (t) => {
+  const root = makePrivateTempDir("cs-desk-clearance-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "host-state");
+  const apiUrl = "https://api.commonswarm.com";
+  const seeded = seedEnrolledHostState(stateDir);
+  const stale = getColdStartClearance(stateDir, apiUrl);
+  assert.equal(stale?.deviceGeneration, 1);
+  // The cloud confirms the rotated generation before the CLI rewrites this disk.
+  const rotated = generateHostDeviceIdentity({ deviceId: seeded.deviceId, deviceGeneration: 2 });
+  grantColdStartClearance(stateDir, {
+    apiUrl, ownerUserId: stale!.ownerUserId, deviceId: rotated.deviceId, deviceGeneration: 2,
+    identityPubEd25519: rotated.identityPubEd25519, secretBoxPubX25519: rotated.secretBoxPubX25519,
+    secretBoxPubSig: rotated.secretBoxPubSig,
+  });
+  // The old run's check then hears "unconfirmed" for its own tuple.
+  dropColdStartClearance(stateDir, stale!);
+  const paths = resolveHostStatePaths(stateDir);
+  writeHostIdentityFile(paths, rotated);
+  writeHostEnrollmentFile(paths, { ...readHostEnrollmentFile(paths)!, device_generation: 2 });
+  const kept = getColdStartClearance(stateDir, apiUrl);
+  assert.equal(kept?.deviceGeneration, 2, "the newer clearance survives the stale drop");
+  dropColdStartClearance(stateDir, kept!);
+  assert.equal(getColdStartClearance(stateDir, apiUrl), null, "the exact tuple drops its own clearance");
+});
+
+async function crashBroker(rig: Awaited<ReturnType<typeof runningHost>>) {
+  const broker = rig.spawned.find((p) => p.role === "broker")!.child;
+  broker.kill("SIGTERM");
+  await once(broker, "exit");
+  assert.equal(rig.supervisor.getStatus().errorCode, "broker_restarting");
+  await rig.until("crash recovery", () => rig.spawned.length > 3 ||
+    !["starting", "stopping"].includes(rig.supervisor.getStatus().state));
+  return rig.supervisor.getStatus();
+}
+
+test("crash recovery checks the owner directory before respawning", async (t) => {
+  const rig = await runningHost(t);
+  rig.cloud.devices[0]!.revoked_at = "2026-12-09T00:00:00.000Z";
+  const status = await crashBroker(rig);
+  assert.deepEqual([status.state, status.errorCode], ["stopped", "host_revoked"]);
+  assert.equal(rig.read.mock.callCount(), 1);
+  assert.equal(rig.spawned.length, 3);
+});
+
+test("crash after rotation cannot respawn the old run even if the new tuple already has clearance", async (t) => {
+  const rig = await runningHost(t);
+  const rotation = rotateKeysInAnotherProcess(rig.stateDir);
+  assert.equal(rotation.status, 0, rotation.stderr);
+  assert.equal(await rig.confirm(), "active");
+  const status = await crashBroker(rig);
+  assert.deepEqual([status.state, status.errorCode], ["stopped", "revocation_unconfirmed"]);
+  assert.equal(rig.spawned.length, 3);
+  assert.equal(readHostingChoice(rig.stateDir).kind, "none");
 });

@@ -280,6 +280,43 @@ function asIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : String(value);
 }
 
+/** Old ledgers can include held work outside the leased page. Recount on replay. */
+export async function pendingAgentInput(
+  tx: Sql,
+  args: { workspaceId: string; recipientPrincipalId: string; managed?: boolean },
+) {
+  const managed = args.managed === true;
+  // Exact live-unacked count (unacked + immutable signal still live), and
+  // the enqueue time of the OLDEST row in that same set. One statement, one
+  // snapshot: a separate query could count one set and time another.
+  const countRows = await tx<
+    { pending: string | number; oldest: Date | string | null }[]
+  >`
+    SELECT count(*)::int AS pending, min(d.enqueued_at) AS oldest
+    FROM swarm.signal_deliveries AS d
+    JOIN swarm.signals AS s
+      ON s.id = d.signal_id
+     AND s.workspace_id = d.workspace_id
+    WHERE d.workspace_id = ${args.workspaceId}::uuid
+      AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT d.owner_held
+      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
+      AND s.until > statement_timestamp()
+      AND (
+        d.acked_at IS NULL
+        OR (
+          ${managed}
+          AND d.ack_outcome = 'queued'
+          AND d.surfaced_at IS NULL
+        )
+      )
+  `;
+  const pending = Number(countRows[0]?.pending ?? 0);
+  const oldestPending = countRows[0]?.oldest ?? null;
+
+  return { pending, oldestPending: oldestPending === null ? null : asIso(oldestPending) };
+}
+
 /**
  * Six-step claim mutation in exact order. Returns body-free ledger refs plus
  * the live-unacked count observed in this transaction.
@@ -316,6 +353,7 @@ export async function claimAgentInbox(
     SELECT p.principal_id, p.revoked_at
     FROM swarm.agent_principals AS p
     WHERE p.principal_id = ${args.recipientPrincipalId}::uuid
+      AND p.owner_user_id = ${args.receiverOwnerUserId}::uuid
       AND EXISTS (
         SELECT 1 FROM swarm.agent_workspace_memberships AS seat
         WHERE seat.principal_id = p.principal_id
@@ -329,6 +367,61 @@ export async function claimAgentInbox(
     return null;
   }
 
+  // Desktop can only wake on a mention authored by the human owner of
+  // this recipient. A sibling agent also has relation same_owner. Neither
+  // agent authorship nor an old placement approval is owner consent.
+  const mention = tx`s.channel_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM swarm.signal_mentions AS m
+    WHERE m.workspace_id = d.workspace_id AND m.signal_id = s.id
+      AND m.mentioned_agent_principal_id = d.recipient_agent_principal_id
+  )`;
+  const ownerAuthor = tx`s.from_kind = 'user'
+    AND s.from_principal = ${args.receiverOwnerUserId}::uuid
+    AND EXISTS (
+      SELECT 1 FROM swarm.memberships AS member
+      WHERE member.workspace_id = s.workspace_id
+        AND member.user_id = s.from_principal AND member.revoked_at IS NULL
+    )`;
+  // Desktop only reads a mention the whole channel sees (hydration and the
+  // trigger-only check both require it). Never lease what it would skip.
+  const wholeChannelPost = tx`s.to_user_id IS NULL AND s.to_agent_principal_id IS NULL
+    AND s.in_reply_to IS NULL AND NOT EXISTS (
+      SELECT 1 FROM swarm.signal_recipients AS anyone
+      WHERE anyone.signal_id = s.id AND anyone.workspace_id = s.workspace_id
+    )`;
+  const wakeScope = args.channelMentionsOnly
+    ? tx`AND ${mention} AND ${wholeChannelPost} AND ${ownerAuthor}`
+    : tx``;
+
+  // Release only this listener's held mentions. No ack, retry charge or
+  // change to another receiver's live lease. Seat renewal never extends these.
+  if (args.channelMentionsOnly) {
+    await tx`
+      UPDATE swarm.signal_deliveries AS d
+      SET lease_id = NULL, leased_by = NULL, leased_until = NULL,
+          session_id = NULL, session_generation = NULL, updated_at = statement_timestamp()
+      FROM swarm.signals AS s
+      WHERE s.id = d.signal_id AND s.workspace_id = d.workspace_id
+        AND d.workspace_id = ${args.workspaceId}::uuid
+        AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+        AND d.acked_at IS NULL AND d.leased_by = ${args.listenerInstanceId}::uuid
+        AND d.session_id IS NOT DISTINCT FROM ${sessionId}::uuid
+        AND d.session_generation IS NOT DISTINCT FROM ${sessionGeneration}::bigint
+        AND ${mention} AND NOT (${ownerAuthor})
+    `;
+  }
+
+  // Freeze newly unverified origins before lease, TTL and poison cleanup.
+  // The database also freezes new deliveries before the realtime wake.
+  await tx`
+    UPDATE swarm.signal_deliveries AS d SET owner_held = true
+    WHERE d.workspace_id = ${args.workspaceId}::uuid
+      AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT d.owner_held
+      AND (d.acked_at IS NULL OR (d.ack_outcome = 'queued' AND d.surfaced_at IS NULL))
+      AND NOT swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
+  `;
+
   // 2. Reset this recipient's stale leases without acknowledging them.
   await tx`
     UPDATE swarm.signal_deliveries
@@ -341,6 +434,7 @@ export async function claimAgentInbox(
       updated_at = statement_timestamp()
     WHERE workspace_id = ${args.workspaceId}::uuid
       AND recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT owner_held
       AND acked_at IS NULL
       AND lease_id IS NOT NULL
       AND leased_until <= statement_timestamp()
@@ -365,8 +459,11 @@ export async function claimAgentInbox(
       AND s.workspace_id = d.workspace_id
       AND d.workspace_id = ${args.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT d.owner_held
+      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND d.lease_id IS NULL
       AND s.until <= statement_timestamp()
+      ${wakeScope}
       AND (
         d.acked_at IS NULL
         OR (
@@ -398,6 +495,8 @@ export async function claimAgentInbox(
       AND s.workspace_id = d.workspace_id
       AND d.workspace_id = ${args.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT d.owner_held
+      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND s.until > statement_timestamp()
       AND (
         d.acked_at IS NULL
@@ -408,6 +507,7 @@ export async function claimAgentInbox(
         )
       )
       AND NOT ${senderLive(tx, args.recipientPrincipalId)}
+      ${wakeScope}
     RETURNING d.signal_id
   `;
   const senderNotLiveCount = senderNotLiveRows.length;
@@ -433,8 +533,11 @@ export async function claimAgentInbox(
       AND s.workspace_id = d.workspace_id
       AND d.workspace_id = ${args.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT d.owner_held
+      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND d.lease_id IS NULL
       AND d.attempt_count >= ${DELIVERY_MAX_ATTEMPTS}
+      ${wakeScope}
       AND s.until > statement_timestamp()
       AND d.acked_at IS NULL
     RETURNING d.signal_id
@@ -447,6 +550,7 @@ export async function claimAgentInbox(
     FROM swarm.signal_deliveries
     WHERE workspace_id = ${args.workspaceId}::uuid
       AND recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT owner_held
       AND acked_at IS NULL
       AND lease_id IS NOT NULL
       AND leased_until > statement_timestamp()
@@ -470,10 +574,10 @@ export async function claimAgentInbox(
        AND s.workspace_id = d.workspace_id
       WHERE d.workspace_id = ${args.workspaceId}::uuid
         AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
-        ${args.channelMentionsOnly ? tx`AND s.channel_id IS NOT NULL AND EXISTS (
-          SELECT 1 FROM swarm.signal_mentions m
-          WHERE m.workspace_id = d.workspace_id AND m.signal_id = s.id
-            AND m.mentioned_agent_principal_id = d.recipient_agent_principal_id)` : tx``}
+        AND NOT d.owner_held
+        AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
+        AND ${senderLive(tx, args.recipientPrincipalId)}
+        ${wakeScope}
         AND d.acked_at IS NULL
         AND (
           d.lease_id IS NULL
@@ -563,31 +667,7 @@ export async function claimAgentInbox(
     ORDER BY s.created_at ASC, s.id ASC
   `;
 
-  // 7. Exact live-unacked count (unacked + immutable signal still live), and
-  // the enqueue time of the OLDEST row in that same set. One statement, one
-  // snapshot: a separate query could count one set and time another.
-  const countRows = await tx<
-    { pending: string | number; oldest: Date | string | null }[]
-  >`
-    SELECT count(*)::int AS pending, min(d.enqueued_at) AS oldest
-    FROM swarm.signal_deliveries AS d
-    JOIN swarm.signals AS s
-      ON s.id = d.signal_id
-     AND s.workspace_id = d.workspace_id
-    WHERE d.workspace_id = ${args.workspaceId}::uuid
-      AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
-      AND s.until > statement_timestamp()
-      AND (
-        d.acked_at IS NULL
-        OR (
-          ${managed}
-          AND d.ack_outcome = 'queued'
-          AND d.surfaced_at IS NULL
-        )
-      )
-  `;
-  const pending = Number(countRows[0]?.pending ?? 0);
-  const oldestPending = countRows[0]?.oldest ?? null;
+  const { pending, oldestPending } = await pendingAgentInput(tx, args);
 
   return {
     ok: true,
@@ -604,7 +684,7 @@ export async function claimAgentInbox(
     /* min() over an empty set is NULL, which is exactly the "nothing pending"
      * state, so no separate branch on the count is needed or wanted: branching
      * would let the two disagree. */
-    oldest_pending_at: oldestPending === null ? null : asIso(oldestPending),
+    oldest_pending_at: oldestPending,
   };
 }
 
@@ -635,6 +715,7 @@ export async function hydrateDeliveryRefs(
     workspaceId: string;
     recipientPrincipalId: string;
     recipientOwnerUserId?: string | null;
+    channelMentionsOnly?: boolean;
     refs: DeliveryLedgerRef[];
   },
 ): Promise<HydratedDelivery[] | null> {
@@ -668,10 +749,12 @@ export async function hydrateDeliveryRefs(
     recipient_position: number;
     recipient_count: number;
     whole_workspace: boolean;
+    input_allowed: boolean;
     sender_live: boolean;
     sender_canceled: boolean;
   }[]>`
     SELECT
+      swarm.agent_input_allowed(s.workspace_id, ${args.recipientPrincipalId}::uuid, s.id) AS input_allowed,
       ${senderLive(tx, args.recipientPrincipalId)} AS sender_live,
       /* A delivery already ended as sender_not_live stays ended, even after the sender is re-added: a replay of an
        * old claim reads its stored refs here and must not resume it. */
@@ -811,13 +894,28 @@ export async function hydrateDeliveryRefs(
   `;
   const byId = new Map(rows.map((row) => [row.id, row]));
   const hydrated: HydratedDelivery[] = [];
+  const held: string[] = [];
   const senderNotLive: string[] = [];
   for (const ref of args.refs) {
     const signal = byId.get(ref.signal_id);
     if (!signal) return null;
+    // A replay of a pre-deploy Desktop claim must not reveal a held body
+    // or terminalize it, even if the original lease is still live.
+    if (args.channelMentionsOnly && (
+      !signal.channel_id || !signal.whole_workspace || signal.from_kind !== "user" ||
+      signal.from_principal !== args.recipientOwnerUserId ||
+      signal.sender_owner_relation !== "same_owner" || ref.sender_owner_relation !== "same_owner"
+    )) continue;
     // A fresh claim, a replayed claim and an H0 poll all hydrate here: a sender removed since the lease was
     // taken never reaches the agent, and the rest of the batch still does.
     if (signal.sender_canceled) continue;
+    // Recheck even pre-cutover leases. Neither a cached relation nor fresh
+    // evidence alone may promote an unknown or cross-owner ledger entry.
+    if (!signal.input_allowed || signal.sender_owner_relation !== "same_owner" ||
+        ref.sender_owner_relation !== "same_owner") {
+      held.push(signal.id);
+      continue;
+    }
     if (!signal.sender_live) { senderNotLive.push(signal.id); continue; }
     hydrated.push({
       signal: {
@@ -849,6 +947,15 @@ export async function hydrateDeliveryRefs(
       recipient_position: signal.recipient_position,
       recipient_count: signal.recipient_count,
     });
+  }
+  if (held.length > 0) {
+    await tx`
+      UPDATE swarm.signal_deliveries SET owner_held = true
+      WHERE workspace_id = ${args.workspaceId}::uuid
+        AND recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+        AND signal_id = ANY (${held}::uuid[]) AND NOT owner_held
+        AND (acked_at IS NULL OR (ack_outcome = 'queued' AND surfaced_at IS NULL))
+    `;
   }
   if (senderNotLive.length > 0) {
     await tx`
@@ -921,6 +1028,7 @@ async function unclaimedObservationDirected(
       WHERE s.workspace_id = ${args.workspaceId}::uuid
         AND s.id = ${args.signalId}::uuid
         AND s.kind IN ('ask', 'note')
+        AND swarm.agent_input_allowed(s.workspace_id, ${args.recipientPrincipalId}::uuid, s.id)
         AND (
           s.channel_id IS NULL
           OR swarm.actor_can_access_channel(s.workspace_id, s.channel_id, 'agent', ${args.recipientPrincipalId}::uuid)
@@ -1066,6 +1174,8 @@ export async function ackAgentDelivery(
     WHERE workspace_id = ${args.workspaceId}::uuid
       AND signal_id = ${args.signalId}::uuid
       AND recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+      AND NOT owner_held
+      AND swarm.agent_input_allowed(workspace_id, recipient_agent_principal_id, signal_id)
     FOR UPDATE
     LIMIT 1
   `;

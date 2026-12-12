@@ -31,7 +31,7 @@ import {
   writePrivateBrokerJsonSync,
 } from "../../../../src/host/broker/policy.js";
 import { canonicalHostStateDirKey } from "../../../../src/host/cli/enrollment-lock.js";
-import { readHostEnrollmentFile, readHostIdentityFile, resolveHostStatePaths } from "../../../../src/host/cli/state.js";
+import { hostIdentityKeyTupleEquals, readHostEnrollmentFile, readHostIdentityFile, resolveHostStatePaths } from "../../../../src/host/cli/state.js";
 
 export const HOSTING_CHOICE_FILE = "hosting_choice.json";
 
@@ -189,7 +189,8 @@ function readInstalledForClearance(stateDir: string, apiUrl: unknown): Confirmed
     const identity = readHostIdentityFile(paths);
     const enrollment = readHostEnrollmentFile(paths);
     if (!identity || !enrollment) return null;
-    if (enrollment.device_id.toLowerCase() !== identity.deviceId.toLowerCase()) return null;
+    if (enrollment.device_id.toLowerCase() !== identity.deviceId.toLowerCase() ||
+        enrollment.device_generation !== identity.deviceGeneration) return null;
     return normalizeConfirmed({
       ownerUserId: enrollment.owner_user_id,
       apiUrl,
@@ -208,11 +209,7 @@ function sameConfirmedIdentity(a: ConfirmedHostIdentity, b: ConfirmedHostIdentit
   return (
     a.ownerUserId === b.ownerUserId &&
     a.cloudOrigin === b.cloudOrigin &&
-    a.deviceId === b.deviceId &&
-    a.deviceGeneration === b.deviceGeneration &&
-    a.identityPubEd25519 === b.identityPubEd25519 &&
-    a.secretBoxPubX25519 === b.secretBoxPubX25519 &&
-    a.secretBoxPubSig === b.secretBoxPubSig
+    hostIdentityKeyTupleEquals(a, b)
   );
 }
 
@@ -239,23 +236,37 @@ export function grantColdStartClearance(
   // Never for an identity this process or the disk knows as removed.
   const block = resolveHostingBlock(readEffectiveHostingChoice(stateDir), record.deviceId);
   if (block.blocked && block.code !== "stopped_by_owner") return;
-  coldStartClearances.set(key, record);
+  coldStartClearances.set(key, Object.freeze(record));
+}
+
+/** The public tuple cleared in this process, only while it is still installed. */
+export function getColdStartClearance(stateDir: string, apiUrl: unknown): ConfirmedHostIdentity | null {
+  if (coldStartClearances.size === 0) return null;
+  try {
+    const confirmed = coldStartClearances.get(canonicalHostStateDirKey(stateDir));
+    if (!confirmed) return null;
+    const installed = readInstalledForClearance(stateDir, apiUrl);
+    return installed && sameConfirmedIdentity(confirmed, installed) ? confirmed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A running host must still match its own clearance even if a replacement has been cleared. */
+export function hasColdStartClearance(stateDir: string, apiUrl: unknown, expected?: ConfirmedHostIdentity): boolean {
+  const confirmed = getColdStartClearance(stateDir, apiUrl);
+  return confirmed !== null && (!expected || sameConfirmedIdentity(confirmed, expected));
 }
 
 /**
- * Whether the identity installed in `stateDir` at this moment is, in every confirmed field, the
- * one the cloud at `apiUrl` confirmed in this process. Reads the disk on every call.
+ * Forget the clearance for exactly this tuple, in this process only. The cloud no longer vouches
+ * for it, but that is not a removal: a key rotation registers its new generation in the cloud
+ * before it rewrites the disk, so a durable record here would block the rotated identity too.
  */
-export function hasColdStartClearance(stateDir: string, apiUrl: unknown): boolean {
-  if (coldStartClearances.size === 0) return false;
-  try {
-    const confirmed = coldStartClearances.get(canonicalHostStateDirKey(stateDir));
-    if (!confirmed) return false;
-    const installed = readInstalledForClearance(stateDir, apiUrl);
-    return installed !== null && sameConfirmedIdentity(confirmed, installed);
-  } catch {
-    return false;
-  }
+export function dropColdStartClearance(stateDir: string, expected: ConfirmedHostIdentity): void {
+  const key = canonicalHostStateDirKey(stateDir);
+  const confirmed = coldStartClearances.get(key);
+  if (confirmed && sameConfirmedIdentity(confirmed, expected)) coldStartClearances.delete(key);
 }
 
 /* ------------------------------------------------------------------ */

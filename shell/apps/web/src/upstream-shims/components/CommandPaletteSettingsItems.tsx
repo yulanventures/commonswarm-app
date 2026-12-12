@@ -5,12 +5,19 @@ import {
 } from "lucide-react";
 import { useCompanyPaletteGroups } from "#company";
 import { companySettings } from "../../company-routes/-settings";
+import { isStockOmittedSetting } from "../lib/stock-omitted-settings";
 import { useCommandPaletteSettingsItems as useStockSettingsItems } from "~upstream/components/CommandPaletteSettingsItems";
+import { useAvailableSettingsSearchItems } from "~/components/settings/useAvailableSettingsSearchItems";
+import { isClosedStockVoiceSetting } from "../lib/stock-voice-settings";
 import {
   ITEM_ICON_CLASS,
   withCompanyGroups,
   type CommandPaletteActionItem,
 } from "./CommandPalette.logic";
+
+function isOmittedStockSetting(item: CommandPaletteActionItem): boolean {
+  return item.value.startsWith("setting:") && isStockOmittedSetting(item.value.slice("setting:".length));
+}
 
 const icons = {
   BookOpen: BookOpenIcon, Bot: BotIcon, CheckSquare: CheckSquareIcon, File: FileIcon,
@@ -19,7 +26,11 @@ const icons = {
 };
 
 export function useCommandPaletteSettingsItems(searching: boolean): ReadonlyArray<CommandPaletteActionItem> {
-  const stockRows = useStockSettingsItems(searching);
+  // Voice rows other than read aloud point at controls the CommonSwarm Voice page does not have.
+  const closedVoice = new Set(useAvailableSettingsSearchItems().filter(isClosedStockVoiceSetting).map(({ id }) => id));
+  const stockRows = useStockSettingsItems(searching)
+    .filter((item) => !isOmittedStockSetting(item))
+    .filter((item) => !(item.value.startsWith("setting:") && closedVoice.has(item.value.slice("setting:".length))));
   const navigate = useNavigate();
   const groups = useCompanyPaletteGroups(async (to) => { await navigate({ to }); });
   const app = typeof window !== "undefined" && window.location.protocol === "app:" && window.location.host === "commonswarm";

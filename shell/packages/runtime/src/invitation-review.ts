@@ -129,15 +129,24 @@ export function accountInvitationApi(options: AccountInvitationApiOptions): Invi
   });
 }
 
-export interface InvitationReviewStore {
+export interface InvitationReview {
   getView(): InvitationView;
   subscribe(listener: () => void): () => void;
+  /** Join, with the access chosen and the tick given. Does nothing without both. */
+  accept(role: string, consent: boolean): Promise<void>;
+}
+
+export interface LinkReview extends InvitationReview {
+  review(): Promise<void>;
+}
+
+export interface InvitationReviewStore extends InvitationReview {
   /** Read the invitations waiting for this person. */
   load(): Promise<void>;
   /** Open one for review: who is there, what will be seen. Clears any choice made before. */
   review(invitationId: string): Promise<void>;
-  /** Join, with the access chosen and the tick given. Does nothing without both. */
-  accept(role: string, consent: boolean): Promise<void>;
+  /** A private review for one pasted link. Discard it when the review closes. */
+  forLink(token: string): LinkReview | null;
   decline(invitationId: string): Promise<void>;
 }
 
@@ -170,6 +179,22 @@ export function createInvitationReviewStore(api: InvitationApi, accountUserId: s
     },
     load: () => controller.load(),
     review: (invitationId) => controller.review(invitationId),
+    forLink(token) {
+      // The shared inbox controller addresses invitations by id. Bind its two review
+      // calls to the same link reference, keeping the capability out of the view.
+      const invitation = { source: "link", token } as const;
+      const link = createInvitationReviewStore({
+        ...api,
+        preview: () => api.preview(invitation),
+        prepareAcceptance: (_, preview, role) => api.prepareAcceptance(invitation, preview, role),
+      }, accountUserId);
+      return {
+        subscribe: link.subscribe,
+        getView: link.getView,
+        review: () => link.review("link"),
+        accept: link.accept,
+      };
+    },
     accept: (role, consent) => controller.accept(role, consent),
     decline: (invitationId) => controller.decline(invitationId),
   };
@@ -220,6 +245,7 @@ export function createInvitationReviewHost(options: {
     },
     load: async () => store?.load(),
     review: async (invitationId) => store?.review(invitationId),
+    forLink: (token) => store?.forLink(token) ?? null,
     accept: async (role, consent) => store?.accept(role, consent),
     decline: async (invitationId) => store?.decline(invitationId),
     destroy() {

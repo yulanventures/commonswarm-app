@@ -175,6 +175,7 @@ import {
   DELIVERY_CLIENT_ERROR_CODES,
   DELIVERY_MAX_OUTSTANDING_LEASES,
   hydrateDeliveryRefs,
+  pendingAgentInput,
   parseClaimLedger,
   DELIVERY_OBSERVE_BATCH_MAX,
   observeUnclaimedDeliveryForActedSignal,
@@ -7758,6 +7759,7 @@ async function hasUnackedDeliveries(
       FROM swarm.signal_deliveries
       WHERE workspace_id = ${workspaceId}::uuid
         AND recipient_agent_principal_id = ${principalId}::uuid
+        AND NOT owner_held
         AND acked_at IS NULL
     ) AS present
   `;
@@ -14039,7 +14041,9 @@ async function postSignal(
     `;
   }
   /* After the recipient rows, which a mentioned signal never has. Each agent row
-   * wakes its agent through the trigger on swarm.signal_mentions. */
+   * creates its delivery through swarm.signal_mentions. Keep lead and thread
+   * mentions intact: signal_deliveries_guard_input holds each recipient
+   * independently, before the wake, without changing the human post. */
   for (const [position, mention] of (placement.mentions ?? []).entries()) {
     await tx`
       INSERT INTO swarm.signal_mentions (
@@ -19146,6 +19150,7 @@ async function handleTransaction(
             workspaceId: route.workspaceId,
             recipientPrincipalId: auth.agent.principal_id,
             recipientOwnerUserId: auth.agent.owner_user_id,
+            channelMentionsOnly: command.kind === CLAIM_AGENT_INBOX_KIND && command.channel_mentions_only === true,
             refs: ledger.delivery_refs,
           });
           if (deliveries === null) {
@@ -19154,6 +19159,11 @@ async function handleTransaction(
               body: { error: "delivery_unavailable" },
             };
           }
+          const { pending, oldestPending } = await pendingAgentInput(tx, {
+            workspaceId: route.workspaceId,
+            recipientPrincipalId: auth.agent.principal_id,
+            managed: auth.agent.managed_at != null,
+          });
           return {
             status: 200,
             body: {
@@ -19161,7 +19171,7 @@ async function handleTransaction(
               status: "accepted",
               capabilities: DELIVERY_CAPABILITIES,
               deliveries,
-              pending_delivery_count: ledger.pending_delivery_count,
+              pending_delivery_count: Math.max(deliveries.length, pending),
               terminal_delivery_failure_count: ledger.terminal_delivery_failure_count,
               /* Spread, never defaulted -- see the same comment on the fresh
                * claim below. This is the replay path, so it is the ONE place
@@ -19169,7 +19179,7 @@ async function handleTransaction(
                * existed. */
               ...(ledger.oldest_pending_at === undefined
                 ? {}
-                : { oldest_pending_at: ledger.oldest_pending_at }),
+                : { oldest_pending_at: oldestPending }),
               event_ids: [],
               events: [],
               min_client_version: minClientVersion,
@@ -19404,7 +19414,8 @@ async function handleTransaction(
         tx, route.workspaceId, auth, [command.signal_id],
       );
       // An unknown id and a message the reactor cannot read get the same answer.
-      if (!await signalReactable(tx, route.workspaceId, command.signal_id, reactor)) {
+      const automatic = command.kind === "add_reaction" && command.source === "ack";
+      if (!await signalReactable(tx, route.workspaceId, command.signal_id, reactor, automatic)) {
         await insertAudit(tx, {
           auth, commandKind: kind, workspaceId: route.workspaceId, streamId: route.streamId,
           outcome: "authz", reason: "signal_not_found", detail: ignoredIdentity, hash,
@@ -21738,6 +21749,7 @@ async function handleTransaction(
         workspaceId: route.workspaceId,
         recipientPrincipalId: agent.principal_id,
         recipientOwnerUserId: agent.owner_user_id,
+        channelMentionsOnly: command.channel_mentions_only === true,
         refs: ledger.delivery_refs,
       });
       if (deliveries === null) {
@@ -23526,6 +23538,7 @@ async function handleHostedChannelReadSeen(
       FROM swarm.hosted_mcp_check_visible_signals(
         ${seat.workspace_id}::uuid, ${seat.principal_id}::uuid, ${input.signal_ids}::uuid[]
       ) AS s
+      WHERE swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
       ORDER BY array_position(${input.signal_ids}::uuid[], s.id)
     `;
     await markHostedSeatSeen(tx, seat.workspace_id, seat.principal_id, mentioning, HOSTED_CHANNEL_READ_SEEN_KIND);
@@ -23677,9 +23690,8 @@ async function handleHostedCheck(
       FOR UPDATE
     `;
     if (activeRows[0] !== undefined && ackBatchId === null) {
-      /* If every signal in an open batch was inside a private channel this seat
-       * has since been removed from, advance past that now-empty batch instead of
-       * wedging check() behind an unreturnable replay. */
+      // Close an empty transport batch after access loss or a hold. This
+      // does not acknowledge, surface or release the underlying deliveries.
       const stillVisible = await tx<{ id: string }[]>`
         SELECT s.id
         FROM swarm.hosted_mcp_check_visible_signals(
@@ -23687,6 +23699,7 @@ async function handleHostedCheck(
           ${seat.principal_id}::uuid,
           ${activeRows[0].signal_ids}::uuid[]
         ) AS s
+        WHERE swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
       `;
       if (stillVisible.length === 0) {
         const stale = activeRows[0];
@@ -23776,6 +23789,7 @@ async function handleHostedCheck(
           ${seat.workspace_id}::uuid, ${seat.principal_id}::uuid, NULL
         ) AS s
         WHERE s.until > statement_timestamp()
+          AND swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
           AND (
             ${effectiveCursor?.created_at ?? null}::timestamptz IS NULL
             OR (date_trunc('milliseconds', s.created_at), s.id) >
@@ -23883,25 +23897,25 @@ async function handleHostedCheck(
         ${seat.workspace_id}::uuid, ${seat.principal_id}::uuid,
         ${batch.signal_ids}::uuid[]
       ) AS s
+      WHERE swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
       ORDER BY array_position(${batch.signal_ids}::uuid[], s.id)
     `;
     if (signals.length !== batch.signal_ids.length) {
       const visibleSet = new Set(signals.map((row) => String(row.id)));
       const missingIds = (batch.signal_ids as readonly string[]).filter((id: string) => !visibleSet.has(id));
-      const revokedPrivate = await tx<{ id: string }[]>`
+      const noLongerVisible = await tx<{ id: string }[]>`
         SELECT s.id
         FROM swarm.signals AS s
         WHERE s.workspace_id = ${seat.workspace_id}::uuid
           AND s.id = ANY(${missingIds}::uuid[])
-          AND s.channel_id IS NOT NULL
-          AND NOT swarm.actor_can_access_channel(
-            s.workspace_id,
-            s.channel_id,
-            'agent',
-            ${seat.principal_id}::uuid
+          AND (
+            NOT swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
+            OR (s.channel_id IS NOT NULL AND NOT swarm.actor_can_access_channel(
+              s.workspace_id, s.channel_id, 'agent', ${seat.principal_id}::uuid
+            ))
           )
       `;
-      if (revokedPrivate.length !== missingIds.length) {
+      if (noLongerVisible.length !== missingIds.length) {
         throw new Error("hosted check replay visibility changed for recorded ids");
       }
     }

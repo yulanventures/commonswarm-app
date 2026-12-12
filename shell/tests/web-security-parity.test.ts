@@ -10,7 +10,7 @@ import { detectEmbeddedFrame, resolveWebOAuthCallbackUrl } from "../apps/web/src
 import { checkShellTrademarkHygiene } from "../scripts/check-trademark-hygiene.mjs";
 
 // @ts-expect-error plain ESM script without type declarations
-import { htmlSinks } from "../scripts/web-source-security.mjs";
+import { htmlSinks, isReviewedHtmlSinkLocalPath } from "../scripts/web-source-security.mjs";
 
 const SHELL_ROOT = resolve(import.meta.dirname, "..");
 
@@ -41,16 +41,29 @@ test("Milestone A1 web security parity: strict CSP, zero unsafe HTML/inline styl
   assert.match(indexHtml, /default-src 'self'/);
   assert.match(indexHtml, /script-src 'self'/);
   assert.match(indexHtml, /style-src 'self'/);
+  assert.match(indexHtml, /font-src 'self' blob: data:/);
   assert.match(indexHtml, /img-src 'self' blob: data: https:\/\/api\.commonswarm\.com\/storage\/v1\/object\/sign\/;/);
+  assert.match(indexHtml, /media-src 'self' blob:/);
+  assert.match(indexHtml, /worker-src 'self' blob:/);
   assert.match(indexHtml, /object-src 'none'/);
   assert.match(indexHtml, /base-uri 'none'/);
   assert.match(indexHtml, /form-action 'none'/);
-  assert.match(indexHtml, /frame-src 'none'/);
+  assert.match(indexHtml, /frame-src 'self' blob:/);
   assert.doesNotMatch(indexHtml, /unsafe-inline|unsafe-eval/i);
+  // The device hub proxy is same-origin: no connect, image or media source is added for it.
+  assert.match(
+    indexHtml,
+    /connect-src 'self' https:\/\/api\.commonswarm\.com wss:\/\/api\.commonswarm\.com https:\/\/mcp\.commonswarm\.com;/,
+  );
+  assert.doesNotMatch(indexHtml, /device-hub|localhost|127\.0\.0\.1/i);
 
   // 3. Staging Caddyfile & Vite dev/preview config enforce frame-ancestors 'none' + X-Frame-Options: DENY via HTTP headers
   const caddyfile = readFileSync(join(SHELL_ROOT, "apps/web/Caddyfile.staging"), "utf8");
   assert.match(caddyfile, /Content-Security-Policy\s+"[^"]*frame-ancestors 'none'/);
+  assert.match(caddyfile, /Content-Security-Policy\s+"[^"]*frame-src 'self' blob:/);
+  assert.match(caddyfile, /Content-Security-Policy\s+"[^"]*worker-src 'self' blob:/);
+  assert.match(caddyfile, /Content-Security-Policy\s+"[^"]*font-src 'self' blob: data:/);
+  assert.match(caddyfile, /Content-Security-Policy\s+"[^"]*media-src 'self' blob:/);
   assert.match(caddyfile, /X-Frame-Options\s+"DENY"/);
   assert.match(caddyfile, /X-Content-Type-Options\s+"nosniff"/);
   assert.match(caddyfile, /Referrer-Policy\s+"no-referrer"/);
@@ -71,9 +84,13 @@ test("Milestone A1 web security parity: strict CSP, zero unsafe HTML/inline styl
   const mirroredFiles = walkSourceFiles(join(SHELL_ROOT, "apps/web/upstream/src"));
   assert.ok(mirroredFiles.length > 10, "expected mirrored upstream files to scan");
   for (const file of [...browserFiles, ...mirroredFiles]) {
-    const rel = relative(SHELL_ROOT, file);
+    const rel = relative(SHELL_ROOT, file).replaceAll("\\", "/");
     const text = readFileSync(file, "utf8");
-    assert.deepEqual(htmlSinks(text), [], `${rel} has an unreviewed HTML sink`);
+    if (!isReviewedHtmlSinkLocalPath(rel)) {
+      assert.deepEqual(htmlSinks(text), [], `${rel} has an unreviewed HTML sink`);
+    } else {
+      assert.ok(rel.startsWith("apps/web/upstream/src/"), `${rel} must be a mirrored upstream viewer`);
+    }
     if (!rel.includes("/upstream/")) {
       assert.doesNotMatch(text, /from\s+["']node:/, `${rel} must not import node:* modules in browser code`);
     }
@@ -133,7 +150,10 @@ test("Milestone A1 anti-framing HTTP witness: served web shell delivers frame-an
     assert.equal(res.status, expectedStatus, `${path} status`);
     const csp = res.headers.get("content-security-policy") ?? "";
     assert.match(csp, /\bframe-ancestors 'none'/, `${path} must deliver frame-ancestors 'none' in HTTP CSP header`);
-    assert.match(csp, /\bframe-src 'none'/, `${path} must deliver frame-src 'none'`);
+    assert.match(csp, /\bframe-src 'self' blob:/, `${path} must scope frame-src to 'self' blob:`);
+    assert.match(csp, /\bworker-src 'self' blob:/, `${path} must scope worker-src to 'self' blob:`);
+    assert.match(csp, /\bfont-src 'self' blob: data:/, `${path} must scope font-src to 'self' blob: data:`);
+    assert.match(csp, /\bmedia-src 'self' blob:/, `${path} must scope media-src to 'self' blob:`);
     assert.match(csp, /\bdefault-src 'self'/, `${path} must deliver default-src 'self'`);
     assert.match(csp, /\bscript-src 'self'/, `${path} must deliver script-src 'self'`);
     assert.match(csp, /\bstyle-src 'self'/, `${path} must deliver style-src 'self'`);

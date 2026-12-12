@@ -28,7 +28,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { browserImports, htmlSinks, isDeniedBrowserImport, isDeniedBrowserUrl } from "./web-source-security.mjs";
+import { browserImports, htmlSinks, isDeniedBrowserImport, isDeniedBrowserUrl, isReviewedHtmlSinkMirrorPath } from "./web-source-security.mjs";
 import { desktopSourceViolations, isDeniedDesktopMirrorFile } from "./desktop-source-security.mjs";
 import { isDeniedMobileMirrorFile, mobileSourceViolations } from "./mobile-source-security.mjs";
 
@@ -169,7 +169,9 @@ export function mirrorSourceProblems(manifest, upstreamPath, source) {
   if (upstreamPath.startsWith(DESKTOP_MIRROR_ROOT.upstream)) {
     return desktopSourceViolations(source).map((problem) => `${upstreamPath}: ${problem}`);
   }
-  const problems = [...new Set(htmlSinks(source))].map((sink) => `${upstreamPath}: unreviewed HTML sink ${sink}`);
+  const problems = isReviewedHtmlSinkMirrorPath(upstreamPath)
+    ? []
+    : [...new Set(htmlSinks(source))].map((sink) => `${upstreamPath}: unreviewed HTML sink ${sink}`);
   if (isDeniedBrowserUrl(source)) problems.push(`${upstreamPath}: denied upstream service URL`);
   for (const rawSpecifier of new Set(browserImports(source))) {
     const specifier = rawSpecifier.split("?")[0];

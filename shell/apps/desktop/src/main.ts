@@ -46,7 +46,9 @@ import { DOWNLOAD_WARNING, ShellDownloads } from "./upstream-shims/downloads.ts"
 import { assertShellIpcSender, assertTrustedIpcSender, DesktopIpcSecurityError, sanitizeIpcError, type IpcEventLike, type IpcFrameLike } from "./ipc-guard.ts";
 import {
   deriveHttpAppPathPrefix,
+  isAllowedExternalUrl,
   installSessionCspHeaders,
+  handleQuarantinedDownload,
   type DownloadItemLike,
   type SessionHeadersReceiverLike,
   type WindowSecurityWebContentsLike,
@@ -394,11 +396,19 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     resolveHostBinding: (context, signal, options) => host.resolveStockHostBinding(context, signal, options),
     getLease: () => embeddedHost?.getStockEngineLease?.() ?? null,
     dispatchCommand: (scope, command, signal) => host.dispatchStockCommand(scope, command, signal),
+    listSideChats: (scope, signal) => host.listStockSideChats(scope, signal),
     authorizeSettings: (context, scope, write, signal) => host.authorizeStockSettings(context, scope, write, signal),
     writeSchedule: (context, scope, method, input, signal) => host.writeStockSchedule(context, scope, method, input, signal),
     writeProviderOverride: (context, scope, provider, enabled, signal) =>
       host.writeStockProviderOverride(context, scope, provider, enabled, signal),
+    openPreviewExternal: async (url) => {
+      if (!isAllowedExternalUrl(url)) throw new Error("Preview link refused.");
+      await electron.shell.openExternal(url);
+    },
+    previewFence: (context, scope, signal) => host.stockPreviewFence(context, scope, signal),
     providerSetup: host.stockProviderSetup,
+    ownerRpc: host.stockOwnerRpc,
+    peerLinks: host.stockPeerLinks,
     acquireLease: () => embeddedHost?.acquireStockEngineLease?.() ?? Promise.resolve(null),
     watchBinding: (scope, signal, revoked) => host.watchStockBinding(scope, signal, revoked),
     onInvalidateAuthorityCache: () => host.invalidateStockBindingAuthorityCache(),
@@ -446,6 +456,12 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   electron.session.on("will-download", (event, item, source) => {
     try {
       assertShellIpcSender({ sender: source, senderFrame: stockWindow?.mainFrame }, stockWindow, host.trustedOrigins);
+      const chain = item.getURLChain();
+      if (stockWindow && chain.length === 1 && chain[0]?.startsWith("app://commonswarm/api/preview-stream/scoped/") &&
+          stockBridge.allowsResourceRequest(chain[0], source, stockWindow.mainFrame) && chain[0].includes("/download/")) {
+        handleQuarantinedDownload(item, downloadsDir, item.getFilename());
+        return;
+      }
       if (downloadWindow && downloads.accept(downloadWindow, item, downloadsDir)) return;
     } catch {
       // The window closed, navigated, or was never the download source.

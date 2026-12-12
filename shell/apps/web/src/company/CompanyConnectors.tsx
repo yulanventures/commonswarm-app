@@ -4,6 +4,8 @@ import { detectDesktopOnboardingBridge, type DesktopOnboardingIpcResult } from "
 import { ConnectorsSection } from "../settings/ConnectorsSection.tsx";
 import { useCompanyWorkspace } from "./workspace.tsx";
 
+export const CONNECTORS_POLL_MS = 30_000;
+
 export function CompanyConnectors({ connector }: { connector: string | undefined }) {
   const { runtime, state } = useCompanyWorkspace();
   const bridge = detectDesktopOnboardingBridge();
@@ -41,9 +43,19 @@ export function CompanyConnectors({ connector }: { connector: string | undefined
       }
     };
     const refresh = () => void read().catch(() => { if (active) setHostConnectors(undefined); });
+    // Sign-in finishes in the system browser, so coming back to the window re-reads at once.
+    // The steady poll only runs while the page is visible.
+    const refreshIfVisible = () => { if (document.visibilityState === "visible") refresh(); };
     refresh();
-    const timer = window.setInterval(refresh, 2_000);
-    return () => { active = false; window.clearInterval(timer); };
+    const timer = window.setInterval(refreshIfVisible, CONNECTORS_POLL_MS);
+    window.addEventListener("focus", refreshIfVisible);
+    document.addEventListener("visibilitychange", refreshIfVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshIfVisible);
+      document.removeEventListener("visibilitychange", refreshIfVisible);
+    };
   }, [bridge, runtime]);
 
   if (!hostConnectors) return <p className="p-6" role="status">Connector settings are unavailable.</p>;

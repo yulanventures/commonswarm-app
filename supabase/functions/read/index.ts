@@ -1062,6 +1062,41 @@ async function handle(
       body: JSON.stringify({ command_id: `read_${crypto.randomUUID()}`, client_version: "0.1.80",
         workspace_id: contentBody.workspace_id, stream: { kind: "workspace" }, command }) }));
   }
+  if (contentBody?.resource === "held_agent_input") {
+    if (AGENT_TOKEN_RE.test(token)) return json(403, { error: "credential_kind_forbidden" });
+    const { workspace_id: workspaceId, agent_id: agentId, after_id: afterId = null } = contentBody;
+    if (!exactKeys(contentBody, ["resource", "workspace_id", "agent_id",
+          ...(Object.hasOwn(contentBody, "after_id") ? ["after_id"] : [])]) ||
+        typeof workspaceId !== "string" || !UUID_RE.test(workspaceId) ||
+        typeof agentId !== "string" || !UUID_RE.test(agentId) ||
+        (afterId !== null && (typeof afterId !== "string" || !UUID_RE.test(afterId)))) {
+      return json(400, { error: "invalid_request" });
+    }
+    const { data, error } = await authClient.auth.getUser(token);
+    if (error || !data.user || !UUID_RE.test(data.user.id)) return json(401, { error: "unauthenticated" });
+    if (!data.user.email_confirmed_at) return json(403, { error: "human_sign_in_required" });
+    const claims = JSON.stringify({ sub: data.user.id.toLowerCase(), role: "authenticated" });
+    return await withReadTransaction(async (tx) => {
+      await setReadTransaction(tx);
+      await tx`SELECT set_config('request.jwt.claims', ${claims}, true)`;
+      const records = await tx<{ item: Record<string, unknown> }[]>`
+        SELECT item FROM swarm_read.held_agent_input(
+          ${workspaceId}::uuid, ${agentId}::uuid, ${afterId}::uuid
+        ) AS item ORDER BY item->>'id'
+      `;
+      const page = records.slice(0, 50).map(({ item }) => item);
+      // Hidden entries never enter the envelope lookup, even with v2 enabled.
+      const visible = await hydrateAuthorizedTableRowsV2({
+        runtime: cloudEncryptionV2ReadRuntime, tx, workspaceId, table: "swarm.signals",
+        rows: page.filter((item) => item.restricted === false), idKey: "id", encryptedColumns: ["body", "about"],
+      });
+      const byId = new Map(visible.map((item) => [item.id, item]));
+      return json(200, {
+        held: page.map((item) => byId.get(item.id) ?? item),
+        next_after_id: records.length > 50 ? page[49]!.id : null,
+      });
+    });
+  }
   const body = parseBody(parsed);
   if (body === null) {
     /* parseBody returns a bare null, so its refusals carry no sentence. That is
@@ -1562,6 +1597,7 @@ async function handle(
                resolved_at, resolved_by_kind, resolved_by_id, resolution_note
         FROM swarm_read.system_alerts
         WHERE workspace_id = ${agent.principal_workspace_id}::uuid
+          AND swarm.agent_alert_allowed(workspace_id, ${agent.principal_id}::uuid, alert_id)
           AND (${body.include_resolved} = true OR resolved_at IS NULL)
         ORDER BY opened_at ASC, alert_id ASC
         LIMIT 100
@@ -2010,6 +2046,8 @@ async function handle(
                 FROM swarm_read.signal_reactions AS reaction
                 WHERE reaction.signal_id = s.id
                   AND reaction.workspace_id = s.workspace_id
+                  AND (NOT ${body.inbox} OR swarm.agent_reaction_allowed(
+                    reaction.workspace_id, ${agent.principal_id}::uuid, reaction.kind, reaction.id))
                 GROUP BY reaction.emoji
               ) AS g
             ), '[]'::jsonb) AS reactions,`
@@ -2040,6 +2078,9 @@ async function handle(
         ON author_member.workspace_id = s.workspace_id
        AND author_member.user_id = COALESCE(author.owner_user_id, CASE WHEN s.from_kind = 'user' THEN s."from" END)
       WHERE s.workspace_id = ${body.workspace_id}::uuid
+        -- Deliberate history retains its ACL. Filter automatic input before
+        -- cursor and limit, including legacy clients without include_mentions.
+        AND (NOT ${body.inbox} OR swarm.agent_input_allowed(s.workspace_id, ${agent.principal_id}::uuid, s.id))
         AND (
           (s."to" IS NULL AND s.to_agent IS NULL)
           OR ${addressedToThisAgent}
@@ -2127,6 +2168,8 @@ async function handle(
       WHERE r.workspace_id = ${body.workspace_id}::uuid
         AND r.kind = 'user'
         AND r.source = 'manual'
+        AND swarm.agent_reaction_allowed(r.workspace_id, ${agent.principal_id}::uuid, r.kind, r.id)
+        AND swarm.agent_input_allowed(s.workspace_id, ${agent.principal_id}::uuid, s.id)
         AND s.from_kind = 'agent'
         AND s."from" = ${agent.principal_id}::uuid
         AND s."to" IS NULL
@@ -2214,9 +2257,10 @@ async function handle(
           'kind', a.kind,
           'affected_principal_id', a.affected_principal_id
         ) AS system_alert,
-        'unknown' AS sender_owner_relation
+        'same_owner' AS sender_owner_relation
       FROM swarm_read.system_alerts AS a
       WHERE a.workspace_id = ${body.workspace_id}::uuid
+        AND swarm.agent_alert_allowed(a.workspace_id, ${agent.principal_id}::uuid, a.alert_id)
         AND a.resolved_at IS NULL
         AND (
           a.routed_lead_principal_id = ${agent.principal_id}::uuid
@@ -2300,9 +2344,10 @@ async function handle(
           'kind', a.kind,
           'affected_principal_id', a.affected_principal_id
         ) AS system_alert,
-        'unknown' AS sender_owner_relation
+        'same_owner' AS sender_owner_relation
       FROM swarm_read.system_alerts AS a
       WHERE a.workspace_id = ${body.workspace_id}::uuid
+        AND swarm.agent_alert_allowed(a.workspace_id, ${agent.principal_id}::uuid, a.alert_id)
         AND a.resolved_at IS NULL
         AND (
           a.routed_lead_principal_id = ${agent.principal_id}::uuid
@@ -2717,6 +2762,7 @@ export async function handleHostedRead(
         s.broadcast_to_channel, s.recipients
       FROM swarm_read.signals AS s
       WHERE s.workspace_id = ${seat.workspace_id}::uuid
+        AND swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
         AND (
           s.to_agent = ${seat.principal_id}::uuid
           OR s.recipients @> jsonb_build_array(

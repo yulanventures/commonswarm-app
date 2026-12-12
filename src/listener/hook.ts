@@ -1,3 +1,5 @@
+import { readWakeInput } from "../cloud/wake-input.js";
+import { AgentQuarantine } from "../cloud/agent-quarantine.js";
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -832,13 +834,18 @@ async function inboxItems(
       includeStale: false,
     },
     readOptions,
-    { tolerateMalformedRows: true, maxMalformedRows: 3 },
+    { quarantineInvalidRelation: true, tolerateMalformedRows: true, maxMalformedRows: 3 },
   );
-  const directed = page.signals.filter((signal) =>
+  const candidatesForAgent = page.signals.filter((signal) =>
     (signal.kind === "ask" || signal.kind === "note") &&
     signal.workspace_id === stored.workspaceId &&
     signalReachesAgent(signal, stored.principalId)
   );
+  const quarantine = new AgentQuarantine(target.profileId, stored.workspaceId, stored.principalId);
+  const directed: SignalRecord[] = [];
+  for (const row of candidatesForAgent) {
+    if (await quarantine.admit(row)) directed.push(row);
+  }
   if (directed.length === 0) return { items: [], seen: [] };
   // Which of these get 👀 once surfaced. Decided here, where the full rows still are; unbounded,
   // because only the ones this hook prints are marked (reportSeenReactions bounds those).
@@ -1027,6 +1034,9 @@ export async function checkListenerHooks(
     if (!Number.isSafeInteger(cooldownSeconds) || cooldownSeconds < 0 || cooldownSeconds > 86_400) {
       return "";
     }
+    // The profile check owns a wake turn. Do not inject a second queue,
+    // inbox page, or digest from a project hook in the same host session.
+    if (await readWakeInput(options.hostSessionId)) return "";
     const discovery = await discoverContexts(
       stateDirectory,
       options.principalIds,
@@ -1048,7 +1058,10 @@ export async function checkListenerHooks(
       : false;
     const checks = await Promise.all(contexts.map(async (context): Promise<ContextCheck> => {
       const queue = new FilePendingMainQueue(context.instanceDirectory);
-      const pending = await queue.read();
+      const seat = context.credential ?? context.status;
+      const quarantine = seat && new AgentQuarantine(seat.profileId, seat.workspaceId, seat.principalId);
+      const pending = seat && quarantine
+        ? await queue.readForDelivery(quarantine, seat.workspaceId, seat.principalId) : [];
       const stats = await queue.stats();
       let network: SurfaceItem[] = [];
       let seenCandidates: readonly string[] = [];
@@ -1066,6 +1079,12 @@ export async function checkListenerHooks(
           credentialHealthy = true;
         } catch (error) {
           if (followHttpDetails(error)?.status === 401) credentialFailure = "401";
+        }
+      }
+      // The live inbox may have invalidated evidence on an older queued copy.
+      if (quarantine) {
+        for (let index = pending.length - 1; index >= 0; index--) {
+          if (await quarantine.held(pending[index]!.signalId)) pending.splice(index, 1);
         }
       }
       return {

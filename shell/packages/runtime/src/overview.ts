@@ -148,7 +148,7 @@ export function agentStatus(live: AgentLive | undefined, now: number, clock: Age
   if (!live) return classifySeatStatus({ statusUnavailable: true, ...clock }, now);
   const { facts } = live;
   return classifySeatStatus(
-    {
+    present({
       transport: facts.transport,
       turnOnly: facts.turn_only,
       connection: facts.connection,
@@ -162,9 +162,15 @@ export function agentStatus(live: AgentLive | undefined, now: number, clock: Age
       waitingSince: facts.messages_waiting_since,
       unseenCount: facts.messages_waiting_count ?? null,
       ...clock,
-    },
+    }),
     now,
   );
+}
+
+/** Leaves out the facts a read did not carry instead of passing them as undefined. */
+function present<T extends object>(value: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
+  return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as
+    { [K in keyof T]?: Exclude<T[K], undefined> };
 }
 
 /**

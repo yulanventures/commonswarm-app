@@ -4,7 +4,7 @@
  * routed here and remain strictly denied by `mobile-source-security.mjs`.
  */
 import React from "react";
-import { TextInput, View } from "react-native";
+import { View } from "react-native";
 
 const noop = () => {};
 const asyncNoop = async () => undefined;
@@ -82,8 +82,15 @@ export const Accelerometer = {
 };
 
 // expo-paste-input
-export function TextInputWrapper(props: React.ComponentProps<typeof TextInput>) {
-  return <TextInput {...props} />;
+export function TextInputWrapper({
+  style,
+  children,
+}: {
+  readonly style?: unknown;
+  readonly children?: React.ReactNode;
+  readonly onPaste?: (event: unknown) => void;
+}) {
+  return <View style={style as never}>{children}</View>;
 }
 
 // react-native-webview / react-native-image-viewing / react-native-pdf-jsi / react-native-nitro-modules

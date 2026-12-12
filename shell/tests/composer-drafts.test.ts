@@ -152,7 +152,8 @@ test("composer drafts: isolates per account, workspace, and surface under common
   const aWs2 = { loginId: accA.loginId, workspaceId: "ws-2", surfaceKey: "channel:ch-1" };
   const bCh = { loginId: accB.loginId, workspaceId: "ws-1", surfaceKey: "channel:ch-1" };
 
-  store.setDraft(aCh, "channel draft for A in ws-1");
+  const agent = { kind: "agent" as const, id: "original", name: "Builder", hostLabel: "Private host" };
+  store.setDraft(aCh, "channel draft for @Builder in ws-1", [agent]);
   store.setDraft(aThread, "thread reply draft for A");
   store.setDraft(aDm, "DM draft for A");
   store.setDraft(aWs2, "channel draft for A in ws-2");
@@ -171,7 +172,10 @@ test("composer drafts: isolates per account, workspace, and surface under common
 
   // New store instance over same storage restores every surface cleanly without cross-bleed.
   const reloaded = new ComposerDraftStore({ originHash: accounts.originHash, storage, accounts });
-  assert.equal(reloaded.getDraft(aCh), "channel draft for A in ws-1");
+  assert.equal(reloaded.getDraft(aCh), "channel draft for @Builder in ws-1");
+  assert.deepEqual(reloaded.readDraft(aCh)?.mentions, [{ kind: "agent", id: "original", name: "Builder" }]);
+  assert.equal(reloaded.readDraft(aThread)?.mentions, undefined);
+  assert.doesNotMatch(JSON.stringify([...storage.data.values()]), /Private host/);
   assert.equal(reloaded.getDraft(aThread), "thread reply draft for A");
   assert.equal(reloaded.getDraft(aDm), "DM draft for A");
   assert.equal(reloaded.getDraft(aWs2), "channel draft for A in ws-2");
@@ -183,7 +187,7 @@ test("composer drafts: isolates per account, workspace, and surface under common
   assert.equal(reloaded.getDraft(bCh), "");
   assert.equal(storage.data.has(shellDraftsStorageKey(accounts.originHash, accB.loginId)), false);
   // Account A is untouched.
-  assert.equal(reloaded.getDraft(aCh), "channel draft for A in ws-1");
+  assert.equal(reloaded.getDraft(aCh), "channel draft for @Builder in ws-1");
 });
 
 test("composer drafts: fails closed to memory-only when unbound, ignores blank/invalid scopes, and prevents prototype pollution", async () => {

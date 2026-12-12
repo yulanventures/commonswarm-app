@@ -4,6 +4,8 @@ import { isDeniedDesktopDestination } from "../../../scripts/desktop-destination
  * security guards (blueprint §3.2 & §7).
  */
 import { join } from "node:path";
+import { DESKTOP_APP_ORIGIN } from "./constants.ts";
+import { STOCK_RESOURCE_PREFIX } from "../../../packages/contracts/src/stock-scope.ts";
 import {
   FILE_CONTENT_WARNING,
   buildShellHttpSecurityHeaders,
@@ -180,6 +182,20 @@ export interface SessionHeadersReceiverLike {
   };
 }
 
+function isScopedAssetResponseUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  if (`${parsed.protocol}//${parsed.host}` !== DESKTOP_APP_ORIGIN) return false;
+  if (!parsed.pathname.startsWith(STOCK_RESOURCE_PREFIX)) return false;
+  const id = parsed.pathname.slice(STOCK_RESOURCE_PREFIX.length);
+  return /^[a-f0-9-]{36}$/.test(id);
+}
+
 /**
  * Inject HTTP security headers (including `frame-ancestors 'none'` and `X-Frame-Options: DENY`)
  * onto every app-origin response served into the Electron BrowserWindow.
@@ -193,6 +209,19 @@ export function installSessionCspHeaders(
   const securityHeaders = buildShellHttpSecurityHeaders(config);
   session.webRequest.onHeadersReceived((details, callback) => {
     const existing = { ...(details.responseHeaders ?? {}) };
+    if (isScopedAssetResponseUrl(details.url) || details.url.startsWith(DESKTOP_APP_ORIGIN + "/api/preview-stream/scoped/")) {
+      // Scoped assets carry their own per-kind CSP (sandbox / frame-ancestors 'self') from
+      // StockEngineBridge.readResource(); preserve it instead of overwriting with parent shell
+      // frame-ancestors 'none' / X-Frame-Options: DENY, failing closed if absent.
+      const hasCsp = Object.keys(existing).some((key) => key.toLowerCase() === "content-security-policy");
+      if (!hasCsp) {
+        existing["Content-Security-Policy"] = ["default-src 'none'; frame-ancestors 'none'; sandbox"];
+      }
+      existing["X-Content-Type-Options"] = ["nosniff"];
+      existing["Referrer-Policy"] = ["no-referrer"];
+      callback({ responseHeaders: existing });
+      return;
+    }
     if (isAllowedInAppNavigation(details.url, trustedOrigins, options)) {
       for (const [k, v] of Object.entries(securityHeaders)) {
         existing[k] = [v];

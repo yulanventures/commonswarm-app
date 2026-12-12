@@ -1,3 +1,4 @@
+import { AgentQuarantine } from "./cloud/agent-quarantine.js";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { realpath } from "node:fs/promises";
 import { recordDispatch } from "./dispatch-trace.js";
@@ -15,7 +16,7 @@ import {
   hostHookCheckDeadlineAt,
   processDeadlineDelayMs,
 } from "./cloud/agent-check-budget.js";
-import { AgentSetupError, privatePath, profileScopeKey, readAgentProfile, selectAgentWorkspace, readProfileCredential } from "./cloud/agent-profile.js";
+import { AgentSetupError, privatePath, profileScopeKey, profileTarget, readAgentProfile, selectAgentWorkspace, readProfileCredential } from "./cloud/agent-profile.js";
 import { cloudTarget } from "./cloud/config.js";
 import { agentCredentialStore, credentialLineageKey } from "./cloud/agent-credential.js";
 import { verifiedLiveSessionContexts } from "./cloud/live-session-context.js";
@@ -252,6 +253,7 @@ export async function runCheckMessages(args: OnboardingArguments): Promise<void>
     workspaceId: args.optional("workspace-id"),
     hostSessionId: args.optional("host-session-id"),
     full: args.has("full"),
+    includeWithheld: true,
     afterCursor,
     // No host hook times a direct check (--hook goes through runTurnHook and its process deadline).
     timeoutMs: AGENT_CHECK_DIRECT_TIMEOUT_MS,
@@ -300,7 +302,11 @@ export async function runReceiveStatus(args: OnboardingArguments): Promise<void>
   args.assertShape(RECEIVE_COMMON_FLAGS, 2);
   const path = args.required("profile");
   const profile = await readAgentProfile(path, args.optional("host-session-id"));
-  await output(receiveStatus(await readReceiveBinding(path, args.optional("host-session-id")), Date.now(), profile.host_session_id, path));
+  const quarantine = new AgentQuarantine(profileTarget(profile).profileId, profile.workspace_id, profile.principal_id);
+  await output({
+    ...receiveStatus(await readReceiveBinding(path, args.optional("host-session-id")), Date.now(), profile.host_session_id, path),
+    quarantine: await quarantine.list(),
+  });
 }
 
 export async function runReceiveTest(args: OnboardingArguments): Promise<void> {

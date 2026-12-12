@@ -662,13 +662,8 @@ test("stock protocol inventory classifies the admitted triage and archive comman
   }
 
   const heldUnavailable = [
-    "thread.delete",
     "thread.deleted",
     "thread.workspace.move",
-    "thread.pin.reorder",
-    "thread.pin-reordered",
-    "thread.active.reorder",
-    "thread.active-reordered",
     "thread.title.regeneration.complete",
     "thread.auto-settle",
   ];
@@ -710,15 +705,16 @@ test("stockCommand sanitizes all 8 triage commands, rejects malformed/foreign/he
     ["unsettle invalid restoreUnsettledAt", { type: "thread.unsettle", commandId: "c1", threadId: threadA, reason: "user", restoreUnsettledAt: "not-iso" }],
     ["unsnooze missing reason", { type: "thread.unsnooze", commandId: "c1", threadId: threadA }],
     ["unsnooze wrong reason", { type: "thread.unsnooze", commandId: "c1", threadId: threadA, reason: "timer" }],
-    ["held thread.delete", { type: "thread.delete", commandId: "c1", threadId: threadA }],
+    ["thread.delete on the bound thread", { type: "thread.delete", commandId: "c1", threadId: threadA }],
+    ["thread.delete onlyIfUnused on the bound thread", { type: "thread.delete", commandId: "c1", threadId: threadA, onlyIfUnused: true }],
     ["thread.archive extra field", { type: "thread.archive", commandId: "c1", threadId: threadA, extra: "nope" }],
     ["thread.archive undefined extra field", { type: "thread.archive", commandId: "c1", threadId: threadA, extra: undefined }],
     ["thread.archive bad commandId", { type: "thread.archive", commandId: "../bad", threadId: threadA }],
     ["thread.unarchive extra field", { type: "thread.unarchive", commandId: "c1", threadId: threadA, extra: true }],
     ["thread.unarchive bad commandId", { type: "thread.unarchive", commandId: "", threadId: threadA }],
     ["held thread.workspace.move", { type: "thread.workspace.move", commandId: "c1", threadId: threadA, projectId: projectA, worktreePath: null, expectedProjectId: projectA, expectedWorktreePath: null }],
-    ["held thread.pin.reorder", { type: "thread.pin.reorder", commandId: "c1", threadId: threadA, orderKey: "m" }],
-    ["held thread.active.reorder", { type: "thread.active.reorder", commandId: "c1", threadId: threadA, orderKey: "m" }],
+    ["thread.pin.reorder missing orderKey", { type: "thread.pin.reorder", commandId: "c1", threadId: threadA }],
+    ["thread.active.reorder bad chars orderKey", { type: "thread.active.reorder", commandId: "c1", threadId: threadA, orderKey: "../m" }],
     ["held thread.auto-settle", { type: "thread.auto-settle", commandId: "c1", threadId: threadA, snapshotAt: date }],
     ["held thread.title.regeneration.complete", { type: "thread.title.regeneration.complete", commandId: "c1", threadId: threadA, requestId: "req-1" }],
     ["held regenerateTitle alone", { type: "thread.metadata.update", commandId: "c1", threadId: threadA, regenerateTitle: true }],
@@ -753,7 +749,8 @@ test("StockEngineBridge admits all 8 triage commands for writable owner and refu
     ["invalid snoozedUntil", { type: "thread.snooze", commandId: "bad-1", threadId: threadA, snoozedUntil: "garbage" }],
     ["oversized snoozedUntil", { type: "thread.snooze", commandId: "bad-2", threadId: threadA, snoozedUntil: "2026-12-10T10:00:00.000000000000000000000000Z" }],
     ["invalid auto-settle.set", { type: "thread.auto-settle.set", commandId: "bad-3", threadId: threadA, enabled: "false" }],
-    ["held thread.delete", { type: "thread.delete", commandId: "bad-4", threadId: threadA }],
+    ["thread.delete on the bound thread", { type: "thread.delete", commandId: "bad-4", threadId: threadA }],
+    ["thread.delete onlyIfUnused on the bound thread", { type: "thread.delete", commandId: "bad-4b", threadId: threadA, onlyIfUnused: true }],
     ["thread.archive extra field", { type: "thread.archive", commandId: "bad-5", threadId: threadA, extra: "smuggled" }],
     ["thread.unarchive extra field", { type: "thread.unarchive", commandId: "bad-5b", threadId: threadA, extra: 1 }],
     ["held thread.workspace.move", { type: "thread.workspace.move", commandId: "bad-6", threadId: threadA, projectId: projectA, worktreePath: null, expectedProjectId: projectA, expectedWorktreePath: null }],
@@ -952,7 +949,7 @@ test("scopedThread, thread.patched, HTTP shell/bounded snapshots, and live triag
   }
 
   // Held events must stay blocked
-  for (const heldEvent of ["thread.deleted", "thread.pin-reordered", "thread.active-reordered"]) {
+  for (const heldEvent of ["thread.deleted", "thread.tool-overrides-updated", "thread.guest-share-updated"]) {
     assert.equal(
       scopedStreamItem(
         "orchestration.subscribeThread",
@@ -1240,5 +1237,223 @@ test("viewer snapshots and live patches drop malformed nested goal and triage fi
   assert.deepEqual(patchItem.patch.goal, { objective: "Keep strict scalar goal", status: "active" });
   for (const key of ["pinnedAt", "pinOrderKey", "snoozedUntil", "snoozedAt", "unsettledAt", "autoSettleDisabledAt"]) {
     assert.equal(key in patchItem.patch, false, `expected malformed ${key} omitted in end-to-end viewer live patch`);
+  }
+});
+
+const ORGANIZATION_COMMANDS = [
+  {
+    name: "thread.tag.set",
+    input: { type: "thread.tag.set", commandId: "cmd-tag-1", threadId: threadA, tag: "  urgent  ", tagged: true, extra: "x" },
+    expected: { type: "thread.tag.set", commandId: "cmd-tag-1", threadId: threadA, tag: "urgent", tagged: true },
+  },
+  {
+    name: "thread.group.set (join, expected ungrouped)",
+    input: {
+      type: "thread.group.set", commandId: "cmd-group-1", threadId: threadA,
+      group: { id: "grp_launch-1", name: " Launch ", color: "smuggled" }, expectedGroup: null, extra: true,
+    },
+    expected: {
+      type: "thread.group.set", commandId: "cmd-group-1", threadId: threadA,
+      group: { id: "grp_launch-1", name: "Launch" }, expectedGroup: null,
+    },
+  },
+  {
+    name: "thread.group.set (leave)",
+    input: { type: "thread.group.set", commandId: "cmd-group-2", threadId: threadA, group: null },
+    expected: { type: "thread.group.set", commandId: "cmd-group-2", threadId: threadA, group: null },
+  },
+  {
+    name: "thread.pin.reorder",
+    input: { type: "thread.pin.reorder", commandId: "cmd-pin-reorder-1", threadId: threadA, orderKey: "a0V", extra: 1 },
+    expected: { type: "thread.pin.reorder", commandId: "cmd-pin-reorder-1", threadId: threadA, orderKey: "a0V" },
+  },
+  {
+    name: "thread.active.reorder",
+    input: { type: "thread.active.reorder", commandId: "cmd-active-reorder-1", threadId: threadA, orderKey: "Zz_-1" },
+    expected: { type: "thread.active.reorder", commandId: "cmd-active-reorder-1", threadId: threadA, orderKey: "Zz_-1" },
+  },
+] as const;
+
+test("stock protocol inventory admits thread tags, groups, reorder, side chats, merge back and side chat discard while create, delegation and title regeneration stay unavailable", () => {
+  for (const command of [
+    "thread.tag.set", "thread.group.set", "thread.pin.reorder", "thread.active.reorder", "thread.fork", "thread.merge_back",
+    "thread.delete",
+  ]) {
+    assert.equal(stockDisposition("event", `orchestrationV2.ts:${command}`), "scoped_write", command);
+  }
+  for (const event of ["thread.tags-updated", "thread.pin-reordered", "thread.active-reordered"]) {
+    assert.equal(stockDisposition("event", `orchestrationV2.ts:${event}`), "scoped_stream", event);
+  }
+  for (const held of [
+    "thread.title.regeneration.complete", "thread.create",
+    "delegated_task.request", "delegated_task.remote.request", "delegated_task.remote.start", "delegated_task.remote.stop",
+    "delegated_task.remote.complete", "delegated_task.wake-policy", "delegated_task.completion-delivery.acknowledge",
+    "delegated_task.completion-delivery.dispose",
+  ]) {
+    assert.equal(stockDisposition("event", `orchestrationV2.ts:${held}`), "unavailable", held);
+  }
+  for (const held of ["background_task", "command", "monitor", "subagent"]) {
+    assert.equal(stockDisposition("event", `orchestratorMcp.ts:${held}`), "unavailable", held);
+  }
+  assert.equal(stockDisposition("rpc", "orchestration.launchThread"), "unavailable");
+  assert.equal(stockDisposition("rpc", "orchestration.searchThreadStream"), "unavailable");
+  assert.equal(stockDisposition("subscription", "orchestration.searchThreadStream"), "unavailable");
+});
+
+test("stockCommand sanitizes tag, group and reorder commands and rejects foreign, oversized, malformed and control-character input", () => {
+  for (const entry of ORGANIZATION_COMMANDS) {
+    const sanitized = stockCommand(entry.input, threadA, "approval-required", () => false);
+    assert.deepEqual(sanitized, entry.expected, entry.name);
+    assert.equal(stockCommandCanRun(sanitized!), false, entry.name);
+    assert.equal(stockCommand({ ...entry.input, threadId: foreignThread }, threadA, "approval-required", () => false), null,
+      `foreign thread must be rejected for ${entry.name}`);
+  }
+  const base = { commandId: "c1", threadId: threadA };
+  const rejected: Array<[string, Record<string, unknown>]> = [
+    ["tag empty", { ...base, type: "thread.tag.set", tag: "", tagged: true }],
+    ["tag whitespace", { ...base, type: "thread.tag.set", tag: "   ", tagged: true }],
+    ["tag oversized", { ...base, type: "thread.tag.set", tag: "t".repeat(65), tagged: true }],
+    ["tag newline", { ...base, type: "thread.tag.set", tag: "a\nb", tagged: true }],
+    ["tag C1 control", { ...base, type: "thread.tag.set", tag: "a\u0085b", tagged: true }],
+    ["tag DEL", { ...base, type: "thread.tag.set", tag: "a\u007fb", tagged: false }],
+    ["tag non-string", { ...base, type: "thread.tag.set", tag: 7, tagged: true }],
+    ["tagged missing", { ...base, type: "thread.tag.set", tag: "ok" }],
+    ["tagged string", { ...base, type: "thread.tag.set", tag: "ok", tagged: "true" }],
+    ["group missing", { ...base, type: "thread.group.set" }],
+    ["group id with space", { ...base, type: "thread.group.set", group: { id: "bad id", name: "Name" } }],
+    ["group id traversal", { ...base, type: "thread.group.set", group: { id: "../grp", name: "Name" } }],
+    ["group id oversized", { ...base, type: "thread.group.set", group: { id: "g".repeat(65), name: "Name" } }],
+    ["group name empty", { ...base, type: "thread.group.set", group: { id: "grp", name: "  " } }],
+    ["group name oversized", { ...base, type: "thread.group.set", group: { id: "grp", name: "n".repeat(81) } }],
+    ["group name control", { ...base, type: "thread.group.set", group: { id: "grp", name: "bell\u0007" } }],
+    ["group not object", { ...base, type: "thread.group.set", group: "grp" }],
+    ["expectedGroup malformed", { ...base, type: "thread.group.set", group: null, expectedGroup: { id: "bad id", name: "x" } }],
+    ["pin.reorder empty", { ...base, type: "thread.pin.reorder", orderKey: "" }],
+    ["pin.reorder space", { ...base, type: "thread.pin.reorder", orderKey: "a b" }],
+    ["pin.reorder oversized", { ...base, type: "thread.pin.reorder", orderKey: "a".repeat(129) }],
+    ["active.reorder null", { ...base, type: "thread.active.reorder", orderKey: null }],
+    ["active.reorder missing", { ...base, type: "thread.active.reorder" }],
+    ["held regenerate title", { ...base, type: "thread.title.regeneration.complete", requestId: "r1" }],
+    ["held thread.fork", { ...base, type: "thread.fork", sourceThreadId: threadA }],
+    ["held thread.create", { ...base, type: "thread.create", projectId: projectA }],
+  ];
+  for (const [label, payload] of rejected) {
+    assert.equal(stockCommand(payload, threadA, "approval-required", () => false), null, label);
+  }
+});
+
+test("StockEngineBridge dispatches tag, group and reorder commands for a writable owner and refuses viewer, read-only and foreign threads", async (t) => {
+  const engine = await startMockEngine(t);
+  const owner = createBridgeHarness(t, engine.lease, { role: "owner", canWrite: true });
+  const { reference } = await owner.registerAndOpen();
+  for (const entry of ORGANIZATION_COMMANDS) {
+    const before = owner.dispatched.length;
+    const reply = await owner.waitReply(await owner.sendRpc(reference, "orchestration.dispatchCommand", entry.input));
+    assert.equal(reply.exit?._tag, "Success", entry.name);
+    assert.equal(owner.dispatched.length, before + 1);
+    assert.deepEqual(owner.dispatched.at(-1)?.command, entry.expected);
+  }
+  const ownerCount = owner.dispatched.length;
+  for (const entry of ORGANIZATION_COMMANDS) {
+    const reply = await owner.waitReply(await owner.sendRpc(reference, "orchestration.dispatchCommand", {
+      ...entry.input, threadId: foreignThread,
+    }));
+    assert.equal(reply.exit?._tag, "Failure", `foreign ${entry.name}`);
+  }
+  assert.equal(owner.dispatched.length, ownerCount);
+
+  for (const overrides of [
+    { role: "viewer" as const, canWrite: false },
+    { role: "viewer" as const, canWrite: true },
+    { role: "owner" as const, canWrite: false },
+  ]) {
+    const refused = createBridgeHarness(t, engine.lease, overrides);
+    const { reference: refusedRef } = await refused.registerAndOpen();
+    for (const entry of ORGANIZATION_COMMANDS) {
+      const reply = await refused.waitReply(await refused.sendRpc(refusedRef, "orchestration.dispatchCommand", entry.input));
+      assert.equal(reply.exit?._tag, "Failure", `${overrides.role}/${overrides.canWrite} ${entry.name}`);
+    }
+    assert.equal(refused.dispatched.length, 0);
+  }
+});
+
+test("scopedThread, thread.patched and organization events project tags, group and activeOrderKey and drop malformed values", () => {
+  const clean = (value: unknown) => cleanStockValue(value, baseScope, (text) => text.includes(token));
+  const organized = {
+    ...triageThreadRow,
+    tags: [" urgent ", "urgent", "review", "", "x".repeat(65), "bad\nline", 7, `leak-${token}`],
+    group: { id: "grp_launch", name: "Launch", color: "dropped" },
+    activeOrderKey: "a1",
+    activeOrderAt: pinnedAt,
+  };
+  const thread = scopedThread(organized, baseScope, clean);
+  assert(thread);
+  assert.deepEqual(thread.tags, ["urgent", "review"]);
+  assert.deepEqual(thread.group, { id: "grp_launch", name: "Launch" });
+  assert.equal(thread.activeOrderKey, "a1");
+  assert.equal(thread.activeOrderAt, pinnedAt);
+  assert.equal(thread.forkedFrom, null);
+  const decodedThread = decodeUnknownSync(OrchestrationV2ShellStreamItem)({
+    kind: "thread.updated", sequence: 1, location: "active", thread,
+  });
+  assert.deepEqual([...decodedThread.thread.tags], ["urgent", "review"]);
+  assert.equal(decodedThread.thread.group.id, "grp_launch");
+  assert.equal(decodedThread.thread.activeOrderKey, "a1");
+
+  const tooMany = scopedThread({ ...triageThreadRow, tags: Array.from({ length: 80 }, (_, i) => `t${i}`) }, baseScope, clean);
+  assert.equal((tooMany?.tags as unknown[]).length, 50);
+
+  const nulls = scopedThread({ ...triageThreadRow, tags: [], group: null, activeOrderKey: null }, baseScope, clean);
+  assert(nulls);
+  assert.deepEqual(nulls.tags, []);
+  assert.equal(nulls.group, null);
+  assert.equal(nulls.activeOrderKey, null);
+
+  const malformed = scopedThread({
+    ...triageThreadRow, tags: "urgent", group: { id: "bad id", name: "Launch" }, activeOrderKey: "../a1",
+  }, baseScope, clean);
+  assert(malformed);
+  for (const key of ["tags", "group", "activeOrderKey"]) {
+    assert.equal(key in malformed, false, `malformed ${key} must be omitted`);
+  }
+  const secretGroup = scopedThread({ ...triageThreadRow, group: { id: "grp", name: `leak ${token}` } }, baseScope, clean);
+  assert.equal(secretGroup && "group" in secretGroup, false);
+  assert.equal(scopedThread({ ...organized, id: foreignThread }, baseScope, clean), null);
+
+  const patch = scopedStreamItem(
+    "orchestration.subscribeShell",
+    {
+      kind: "thread.patched", sequence: 9, location: "active", threadId: threadA,
+      patch: { tags: ["ship", "bad\u0000"], group: null, activeOrderKey: "b2", activeOrderAt: "not-a-date" },
+    },
+    baseScope, clean, 1,
+  );
+  assert(patch);
+  decodeUnknownSync(OrchestrationV2ShellStreamItem)(patch);
+  assert.deepEqual((patch.patch as Record<string, unknown>).tags, ["ship"]);
+  assert.equal((patch.patch as Record<string, unknown>).group, null);
+  assert.equal((patch.patch as Record<string, unknown>).activeOrderKey, "b2");
+  assert.equal("activeOrderAt" in (patch.patch as Record<string, unknown>), false);
+
+  for (const eventType of ["thread.tags-updated", "thread.pin-reordered", "thread.active-reordered"]) {
+    const admitted = scopedStreamItem(
+      "orchestration.subscribeThread",
+      { kind: "event", sequence: 70, event: { id: `evt-${eventType}`, threadId: threadA, occurredAt: date, type: eventType, payload: organized } },
+      baseScope, clean, 1,
+    );
+    assert(admitted, eventType);
+    decodeUnknownSync(OrchestrationV2ThreadStreamItem)(admitted);
+    const payload = (admitted.event as Record<string, unknown>).payload as Record<string, unknown>;
+    assert.deepEqual(payload.tags, ["urgent", "review"]);
+    assert.equal(payload.activeOrderKey, "a1");
+    assert.equal(
+      scopedStreamItem(
+        "orchestration.subscribeThread",
+        { kind: "event", sequence: 71, event: { id: "evt-foreign", threadId: foreignThread, occurredAt: date, type: eventType, payload: { ...organized, id: foreignThread } } },
+        baseScope, clean, 2,
+      ),
+      null,
+      `foreign ${eventType} must be dropped`,
+    );
   }
 });

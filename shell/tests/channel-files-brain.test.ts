@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { channelMentionPicker, mentionMatches } from "../apps/web/src/chat/mention-query.ts";
+import { createChannelAccess } from "../apps/web/src/company/channel-access.ts";
 import { markdownToSafeHast } from "../apps/web/src/upstream-shims/markdown/channel-content.ts";
 import { CloudTransportAdapter, CloudTransportError } from "../packages/cloud-transport/src/index.ts";
 import {
@@ -88,6 +90,9 @@ interface ControllerHarnessOptions {
   readonly userId?: string;
   readonly role?: "owner" | "admin" | "member";
   readonly initialFiles?: Record<string, unknown>[];
+  readonly builderOwner?: () => string;
+  readonly history?: Record<string, unknown>[];
+  readonly beforeChannelRead?: (id: string) => Promise<void>;
   readonly initialChannelMembers?: Record<string, Record<string, unknown>[]>;
   readonly fileBodies?: Record<string, string>;
   readonly memorySearchHandler?: (req: TransportReadRequest) => Promise<Record<string, unknown>>;
@@ -118,6 +123,9 @@ async function createControllerHarness(options: ControllerHarnessOptions = {}) {
     async disconnect() {},
     async read<T>(_pinned: PinnedAccountContext, req: TransportReadRequest): Promise<T> {
       reads.push(req);
+      if (req.resource === "workspaces") {
+        return { workspaces: [{ workspace_id: WORKSPACE_ID, lead_agent_principal_id: AGENT_BUILDER }] } as T;
+      }
       if (req.resource === "conversations") {
         return {
           conversations: [
@@ -152,6 +160,7 @@ async function createControllerHarness(options: ControllerHarnessOptions = {}) {
       }
       if (req.resource === "channel_members") {
         const ch = typeof req.payload?.channelId === "string" ? req.payload.channelId.toLowerCase() : "";
+        await options.beforeChannelRead?.(ch);
         return { members: membersByChannel.get(ch) ?? [] } as T;
       }
       if (req.resource === "members") {
@@ -165,7 +174,7 @@ async function createControllerHarness(options: ControllerHarnessOptions = {}) {
       if (req.resource === "roster") {
         return {
           agents: [
-            { principal_id: AGENT_BUILDER, name: "Builder", owner_user_id: USER_OWNER, transport: "local", turn_only: false, model: "claude" },
+            { principal_id: AGENT_BUILDER, name: "Builder", owner_user_id: options.builderOwner?.() ?? USER_OWNER, transport: "local", turn_only: false, model: "claude" },
             { principal_id: AGENT_REVIEWER, name: "Reviewer", owner_user_id: USER_MEMBER, transport: "hosted_mcp", model: "claude" },
           ],
         } as T;
@@ -174,7 +183,7 @@ async function createControllerHarness(options: ControllerHarnessOptions = {}) {
         return { files: fileRows } as T;
       }
       if (req.resource === "todos") return { items: [] } as T;
-      if (req.resource === "conversation_history") return { messages: [], has_more: false } as T;
+      if (req.resource === "conversation_history") return { messages: options.history ?? [], has_more: false } as T;
       if (req.resource === "memory_search") {
         if (options.memorySearchHandler) return (await options.memorySearchHandler(req)) as T;
         return { memories: [] } as T;
@@ -1536,6 +1545,34 @@ test("PR 4 web & runtime modules maintain strict security and OSS hygiene (no in
   }
 });
 
+test("Company shares one active-channel read and validates every write against fresh membership", async () => {
+  const user = { channel_id: PRIVATE_CHANNEL_ID, kind: "user", id: USER_MEMBER, is_manager: true };
+  const h = await createControllerHarness({
+    role: "member", userId: USER_MEMBER, initialChannelMembers: { [PRIVATE_CHANNEL_ID]: [user] },
+  });
+  const access = createChannelAccess(h.controller, h.accounts.pinContext());
+  const reads = () => h.reads.filter((req) => req.resource === "channels" || req.resource === "channel_members");
+  h.reads.length = 0;
+  await Promise.all([access.load(PRIVATE_CHANNEL_ID), access.load(PRIVATE_CHANNEL_ID)]);
+  assert.deepEqual(reads().map((req) => req.resource).sort(), ["channel_members", "channels"]);
+  assert.deepEqual(reads().find((req) => req.resource === "channel_members")?.payload, { channelId: PRIVATE_CHANNEL_ID });
+
+  const agent = { kind: "agent" as const, id: AGENT_BUILDER };
+  assert.ok((await access.admit(PRIVATE_CHANNEL_ID, [agent])).ok);
+  assert.equal(reads().length, 4);
+  assert.deepEqual(h.commands.at(-1)?.command, {
+    kind: "channel_member_add", channel_id: PRIVATE_CHANNEL_ID, members: [agent],
+  });
+  const before = h.commands.length;
+  h.membersByChannel.set(PRIVATE_CHANNEL_ID, [{ ...user, is_manager: false }, { ...agent, channel_id: PRIVATE_CHANNEL_ID }]);
+  await assert.rejects(access.remove(PRIVATE_CHANNEL_ID, agent), /access changed/);
+  await assert.rejects(access.setLead(PRIVATE_CHANNEL_ID, { mode: "agent", principalId: agent.id }), /access changed/);
+  assert.equal(reads().length, 8);
+  h.membersByChannel.set(PRIVATE_CHANNEL_ID, [{ kind: "agent", id: AGENT_REVIEWER, channel_id: PRIVATE_CHANNEL_ID }]);
+  await assert.rejects(access.validate(PRIVATE_CHANNEL_ID, "read"), /could not be verified/);
+  assert.equal(h.commands.length, before);
+});
+
 test("channel lead choices require a live local seat, live owner and explicit admission in either visibility", async () => {
   const h = await createControllerHarness({
     initialChannelMembers: { [PRIVATE_CHANNEL_ID]: [
@@ -1712,4 +1749,233 @@ test("resolveChannelAccessLists hides removed agent UUIDs and revoked humans whi
   assert.ok(pane.includes("In #{channel.slug}"));
   assert.ok(pane.includes("Not in #{channel.slug}"));
   assert.ok(pane.includes("resolveChannelAccessLists"));
+});
+
+test("channel posts and replies recheck admission and never fall back to a lead for failed tags", async () => {
+  for (const channelId of [OPEN_CHANNEL_ID, PRIVATE_CHANNEL_ID]) {
+    const h = await createControllerHarness({ initialChannelMembers: {
+      [channelId]: [{ channel_id: channelId, kind: "agent", id: AGENT_BUILDER }],
+    } });
+    await h.controller.selectFeed({ kind: "channel", channelId });
+    await h.controller.loadChannelAccess(channelId);
+    await h.controller.postSignal({ body: "@Builder check" });
+    assert.deepEqual(h.commands.at(-1)?.command.mentions, [{ kind: "agent", id: AGENT_BUILDER }]);
+    await h.controller.postSignal({ body: "@Builder check", parentSignalId: "root" });
+    assert.deepEqual(h.commands.at(-1)?.command.mentions, [{ kind: "agent", id: AGENT_BUILDER }]);
+    assert.equal(h.commands.at(-1)?.command.thread_root_id, "root");
+
+    const count = h.commands.length;
+    await assert.rejects(h.controller.postSignal({ body: "@Builder @Unknown" }), ChatSendRefusedError);
+    h.membersByChannel.set(channelId, []);
+    await assert.rejects(h.controller.postSignal({ body: "@Builder check", parentSignalId: "root" }), /no longer available/);
+    assert.deepEqual(h.controller.getState().channelMembersByChannel[channelId], []);
+    await assert.rejects(h.controller.postSignal({ body: "@Builder check" }), ChatSendRefusedError);
+    assert.equal(h.commands.length, count);
+    await h.controller.postSignal({ body: "ordinary post" });
+    assert.deepEqual(h.commands.at(-1)?.command.mentions, []);
+    assert.equal(h.commands.at(-1)?.command.to_agent_principal_id, null);
+  }
+});
+
+test("channel posts keep the human message and target only the sender's own agents", async () => {
+  for (const channelId of [GENERAL_ID, OPEN_CHANNEL_ID, PRIVATE_CHANNEL_ID]) {
+    const h = await createControllerHarness({
+      initialChannelMembers: { [channelId]: [
+        { channel_id: channelId, kind: "agent", id: AGENT_BUILDER },
+        { channel_id: channelId, kind: "agent", id: AGENT_REVIEWER },
+        { channel_id: channelId, kind: "user", id: USER_OWNER },
+        { channel_id: channelId, kind: "user", id: USER_MEMBER },
+      ] },
+    });
+    await h.controller.selectFeed({ kind: "channel", channelId });
+    const count = h.commands.length;
+    const body = "@Reviewer do X";
+    assert.equal(await h.controller.postSignal({ body }), true);
+    assert.deepEqual(h.commands.slice(count).map((request) => request.command), [{
+      kind: "post_signal", signal_kind: "note", body, about: null, conversation_id: channelId, mentions: [],
+      to_agent_principal_id: null, to_user_id: null, in_reply_to: null,
+    }]);
+    await h.controller.postSignal({ body: "@Reviewer @Sam Member @Builder do X", parentSignalId: "root" });
+    assert.deepEqual(h.commands.at(-1)?.command.mentions, [
+      { kind: "user", id: USER_MEMBER }, { kind: "agent", id: AGENT_BUILDER },
+    ]);
+  }
+});
+
+test("a stale agent pick loses its target on the fresh send read without losing the post", async () => {
+  for (const channelId of [GENERAL_ID, OPEN_CHANNEL_ID]) {
+    let owner = USER_OWNER;
+    const h = await createControllerHarness({
+      builderOwner: () => owner,
+      initialChannelMembers: { [channelId]: [{ channel_id: channelId, kind: "agent", id: AGENT_BUILDER }] },
+    });
+    await h.controller.selectFeed({ kind: "channel", channelId });
+    const channelMembers = channelId === GENERAL_ID ? [] : await h.controller.loadChannelAccess(channelId);
+    const state = h.controller.getState();
+    const picker = channelMentionPicker({
+      channel: state.channels.find((row) => row.channelId === channelId)!, channelMembers,
+      members: state.members, agents: state.roster, viewerUserId: USER_OWNER,
+    });
+    const pick = mentionMatches(picker.candidates, "Buil")[0]!;
+    assert.equal(pick.id, AGENT_BUILDER);
+    owner = USER_MEMBER;
+    const body = `@${pick.name} do X`;
+    assert.equal(await h.controller.postSignal({ body }), true);
+    assert.equal(h.commands.at(-1)?.command.body, body);
+    assert.deepEqual(h.commands.at(-1)?.command.mentions, []);
+    assert.equal(h.commands.at(-1)?.command.to_agent_principal_id, null);
+  }
+});
+
+test("neither a stored lead nor an agent-authored thread adds a client recipient", async () => {
+  const channelId = PRIVATE_CHANNEL_ID;
+  const h = await createControllerHarness({
+    history: [{ id: "root", from: AGENT_REVIEWER, from_kind: "agent", body: "Update",
+      created_at: "2026-12-01T10:00:00Z", mentions: [{ kind: "agent", id: AGENT_REVIEWER, source: "lead" }] }],
+    initialChannelMembers: { [channelId]: [
+      { channel_id: channelId, kind: "agent", id: AGENT_REVIEWER },
+      { channel_id: channelId, kind: "user", id: USER_OWNER },
+    ] },
+  });
+  await h.controller.selectFeed({ kind: "channel", channelId });
+  await h.controller.loadChannelAccess(channelId);
+  const state = h.controller.getState();
+  assert.equal(state.channels.find((row) => row.channelId === channelId)?.leadAgentPrincipalId, AGENT_REVIEWER);
+  assert.equal(state.signals[0]?.author.id, AGENT_REVIEWER);
+  const count = h.commands.length;
+  await h.controller.postSignal({ body: "ordinary post" });
+  await h.controller.postSignal({ body: "ordinary reply", parentSignalId: "root", broadcastToChannel: true });
+  const base = { kind: "post_signal", signal_kind: "note", mentions: [], to_user_id: null,
+    to_agent_principal_id: null, in_reply_to: null, about: null };
+  assert.deepEqual(h.commands.slice(count).map(({ command }) => command), [
+    { ...base, body: "ordinary post", conversation_id: channelId },
+    { ...base, body: "ordinary reply", thread_root_id: "root", broadcast_to_channel: true },
+  ]);
+});
+
+test("a stale @ admission and a lead selection cannot target another owner's local agent", async () => {
+  let owner = USER_OWNER;
+  const h = await createControllerHarness({ builderOwner: () => owner });
+  await h.controller.selectFeed({ kind: "channel", channelId: OPEN_CHANNEL_ID });
+  owner = USER_MEMBER;
+  const count = h.commands.length;
+  const result = await h.controller.admitChannelMembers(OPEN_CHANNEL_ID, [{ kind: "agent", id: AGENT_BUILDER }],
+    { name: "Builder", isPrivate: false, isCurrent: () => true });
+  assert.equal(result.ok, false);
+  assert.equal((await h.controller.setChannelLead(OPEN_CHANNEL_ID, { mode: "agent", principalId: AGENT_BUILDER })).ok, false);
+  await h.controller.refreshWorkspaces();
+  assert.equal(h.controller.getState().workspaces[0]?.workspaceLeadAgentPrincipalId, AGENT_BUILDER);
+  assert.equal((await h.controller.setChannelLead(OPEN_CHANNEL_ID, { mode: "workspace" })).ok, false);
+  assert.equal(h.commands.length, count);
+});
+
+test("general keeps workspace mentions and leaves untagged routing to the server", async () => {
+  const h = await createControllerHarness();
+  await h.controller.selectFeed({ kind: "channel", channelId: GENERAL_ID });
+  await h.controller.postSignal({ body: "@Builder check" });
+  assert.deepEqual(h.commands.at(-1)?.command.mentions, [{ kind: "agent", id: AGENT_BUILDER }]);
+  await h.controller.postSignal({ body: "check" });
+  assert.deepEqual(h.commands.at(-1)?.command.mentions, []);
+  assert.equal(h.reads.some((read) => read.resource === "channel_members"), false);
+});
+
+test("a server-refused tag stays refused and removing the lead leaves ordinary posts unaddressed", async () => {
+  const h = await createControllerHarness({
+    initialChannelMembers: { [PRIVATE_CHANNEL_ID]: [
+      { channel_id: PRIVATE_CHANNEL_ID, kind: "agent", id: AGENT_BUILDER },
+    ] },
+    commandHandler: async ({ command }) => {
+      if (command.kind === "set_channel_lead") {
+        return { status: "accepted", channel: { channel_id: PRIVATE_CHANNEL_ID, lead_mode: "none" } };
+      }
+      if (command.kind === "post_signal" && command.body === "@Builder check") {
+        throw new CloudTransportError(403, "forbidden", "Access changed");
+      }
+      return { status: "accepted" };
+    },
+  });
+  await h.controller.selectFeed({ kind: "channel", channelId: PRIVATE_CHANNEL_ID });
+  await h.controller.loadChannelAccess(PRIVATE_CHANNEL_ID);
+  await assert.rejects(h.controller.postSignal({ body: "@Builder check" }), /Not sent to Builder/);
+  const posts = () => h.commands.filter((row) => row.command.kind === "post_signal");
+  assert.equal(posts().length, 1);
+  assert.deepEqual(posts()[0]?.command.mentions, [{ kind: "agent", id: AGENT_BUILDER }]);
+  assert.deepEqual(await h.controller.setChannelLead(PRIVATE_CHANNEL_ID, { mode: "none" }), { ok: true });
+  assert.equal(await h.controller.postSignal({ body: "ordinary post" }), true);
+  assert.equal(posts().length, 2);
+  assert.deepEqual(posts()[1]?.command.mentions, []);
+  assert.equal(posts()[1]?.command.to_agent_principal_id, null);
+});
+
+test("losing the other owner as a private reader still permits plain posts and thread replies", async () => {
+  const channelId = PRIVATE_CHANNEL_ID;
+  const h = await createControllerHarness({ userId: USER_MEMBER, initialChannelMembers: {
+    [channelId]: [
+      { channel_id: channelId, kind: "agent", id: AGENT_BUILDER },
+      { channel_id: channelId, kind: "user", id: USER_MEMBER },
+      { channel_id: channelId, kind: "user", id: USER_OWNER },
+    ],
+  } });
+  await h.controller.selectFeed({ kind: "channel", channelId });
+  await h.controller.loadChannelAccess(channelId);
+  const count = h.commands.length;
+  h.membersByChannel.set(channelId, h.membersByChannel.get(channelId)!.filter((row) => row.id !== USER_OWNER));
+  for (const parentSignalId of [null, "thread"]) {
+    assert.equal(await h.controller.postSignal({ body: "@Builder private draft", parentSignalId }), true);
+    assert.deepEqual(h.commands.at(-1)?.command.mentions, []);
+    assert.equal(h.commands.at(-1)?.command.body, "@Builder private draft");
+  }
+  assert.equal(h.commands.length, count + 2);
+});
+
+test("the composer and channel tools share the active roster, with fresh validation on confirmation", async () => {
+  const channelId = OPEN_CHANNEL_ID;
+  const h = await createControllerHarness({ initialChannelMembers: {
+    [channelId]: [{ channel_id: channelId, kind: "agent", id: AGENT_REVIEWER }],
+  } });
+  await h.controller.selectFeed({ kind: "channel", channelId });
+  const start = h.reads.length;
+  const access = createChannelAccess(h.controller, h.accounts.pinContext());
+  const [first, second] = await Promise.all([access.load(channelId), h.controller.loadChannelAccess(channelId)]);
+  assert.equal(first[0]?.id, AGENT_REVIEWER);
+  assert.deepEqual(first, second);
+  const accessReads = () => h.reads.slice(start).filter((row) => row.resource === "channel_members");
+  assert.deepEqual(accessReads().map((row) => row.payload?.channelId), [channelId]);
+  assert.equal(h.reads.slice(start).filter((row) => row.resource === "channels").length, 1);
+  const target = [{ kind: "agent" as const, id: AGENT_BUILDER }];
+  const confirmation = { name: "Builder", isPrivate: false, isCurrent: () => true };
+  const dropped = await access.admit(channelId, target, { ...confirmation, isCurrent: () => false });
+  assert.equal(dropped.ok, false);
+  assert.equal(h.commands.some((row) => row.command.kind === "channel_member_add"), false);
+  const before = accessReads().length;
+  assert.equal((await access.admit(channelId, target, confirmation)).ok, true);
+  assert.equal(accessReads().length, before + 1);
+  assert.equal(h.commands.filter((row) => row.command.kind === "channel_member_add").length, 1);
+});
+
+test("switching channels fences a late roster and returning reads current access", async () => {
+  const channelId = OPEN_CHANNEL_ID;
+  const gate = Promise.withResolvers<void>();
+  const h = await createControllerHarness({
+    beforeChannelRead: () => gate.promise,
+    initialChannelMembers: { [channelId]: [{ channel_id: channelId, kind: "agent", id: AGENT_BUILDER }] },
+  });
+  const access = createChannelAccess(h.controller, h.accounts.pinContext());
+  await h.controller.selectFeed({ kind: "channel", channelId });
+  const late = access.load(channelId);
+  await h.controller.selectFeed({ kind: "channel", channelId: GENERAL_ID });
+  gate.resolve();
+  await assert.rejects(late, /could not be verified/);
+  assert.equal(h.controller.getState().channelMembersLoaded[channelId], undefined);
+  await h.controller.selectFeed({ kind: "channel", channelId });
+  assert.equal((await access.load(channelId))[0]?.id, AGENT_BUILDER);
+  await h.controller.selectFeed({ kind: "channel", channelId: GENERAL_ID });
+  assert.equal(h.controller.getState().channelMembersByChannel[channelId], undefined);
+  assert.deepEqual(h.controller.getState().channels.find((row) => row.channelId === channelId)?.admittedAgentIds,
+    [AGENT_BUILDER]);
+  h.membersByChannel.set(channelId, []);
+  await h.controller.selectFeed({ kind: "channel", channelId });
+  assert.deepEqual(await access.load(channelId), []);
+  assert.deepEqual(h.reads.filter((read) => read.resource === "channel_members").map((read) => read.payload?.channelId),
+    [channelId, channelId, channelId]);
 });

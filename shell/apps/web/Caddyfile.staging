@@ -6,7 +6,7 @@ app.commonswarm.example {
   root * /var/www/commonswarm
 
   header {
-    Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data: https://api.commonswarm.com/storage/v1/object/sign/; connect-src 'self' https://api.commonswarm.com wss://api.commonswarm.com https://mcp.commonswarm.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'"
+    Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' blob: data:; img-src 'self' blob: data: https://api.commonswarm.com/storage/v1/object/sign/; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' https://api.commonswarm.com wss://api.commonswarm.com https://mcp.commonswarm.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self' blob:; frame-ancestors 'none'"
     X-Frame-Options "DENY"
     X-Content-Type-Options "nosniff"
     Referrer-Policy "no-referrer"

@@ -1025,6 +1025,7 @@ export async function serveMcp(options: McpServerOptions): Promise<void> {
           } else {
             let deferredCommit: ((lastVisibleId?: string) => Promise<void>) | undefined;
             const result = await checkAgentMessages({ profilePath, workspaceId:profile.workspace_id, hostSessionId: options.hostSessionId,
+              includeWithheld: true,
               timeoutMs: AGENT_CHECK_DIRECT_TIMEOUT_MS,
               present: async () => undefined,
               deferCursorCommit: commit => { deferredCommit = commit; },

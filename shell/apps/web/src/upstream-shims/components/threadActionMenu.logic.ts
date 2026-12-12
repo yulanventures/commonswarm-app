@@ -23,6 +23,8 @@ const DROPPED_THREAD_MENU_IDS: ReadonlySet<string> = new Set([
   "move-workspace",
   "project-settings",
   "delete",
+  // Guest links stay closed.
+  "share-guest",
 ]);
 
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
@@ -59,6 +61,7 @@ export function buildThreadActionMenuItems(
     });
   const items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...baseItems,
+    ...(threadBinding?.channels ? [threadBinding.channels.item] : []),
     {
       id: "cs-open-dm",
       label: "Open DM",

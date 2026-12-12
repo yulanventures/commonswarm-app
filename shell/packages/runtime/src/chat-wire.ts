@@ -20,6 +20,7 @@ import {
   type SignalMention,
   type SignalRecord,
 } from "../../contracts/src/index.ts";
+import { parseChannelLead } from "./channel-access.ts";
 import { parseSignalReactions } from "./chat-reactions.ts";
 import { mentionTargets as rosterMentionTargets } from "../../../../src/protocol/mention-targets.ts";
 import {
@@ -346,6 +347,12 @@ export function splitConversations(
         slug,
         isGeneral: kind === "general",
         isPrivate: kind === "private_channel",
+        ...parseChannelLead(row),
+        ...(Array.isArray(row.members) && kind !== "general" ? {
+          admittedAgentIds: row.members.map(record)
+            .filter((member) => member.kind === "agent" && member.left_at == null)
+            .map((member) => text(member.id).toLowerCase()).filter(Boolean),
+        } : {}),
         unreadCount: count(row.unread_count),
         ...(row.starred === true ? { starred: true } : {}),
         readThroughAt: textOrNull(row.read_through_at),

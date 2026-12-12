@@ -26,7 +26,7 @@ export function useThreadActionMenu(
           return;
         }
         if (isCommonSwarmThreadActionId(action)) {
-          dispatchCommonSwarmThreadMenuAction(action, input.threadRef, openingScope);
+          dispatchCommonSwarmThreadMenuAction(action, input.threadRef, openingScope, menu.items);
           return;
         }
         await menu.run(action);

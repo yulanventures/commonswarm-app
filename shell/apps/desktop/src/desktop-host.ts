@@ -49,7 +49,7 @@ import { openLocalProject, readLocalEngineProjects, readLocalEngineShell, type E
 import { enableLocalProjectProvider, type LocalProviderSettingsSnapshot } from "../../../../src/host/engine-adapter/local-provider-settings.js";
 import type { EngineTransport } from "../../../../src/host/engine-adapter/client.js";
 import { stockEngineLeaseSignal } from "../../../../src/host/broker/stock-engine-lease.js";
-import { readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
+import { effectiveWorkspaceRoots, hostPolicyAllowedAcpAgents, readPrivateBrokerJsonSync, resolveAllowedWorkspacePath, validateHostPolicy } from "../../../../src/host/broker/policy.js";
 import {
   readHostEnrollmentFile,
   readHostIdentityFile,
@@ -188,6 +188,7 @@ import {
   discardAutoEnrollJournal,
   InstallationBusyError,
   confirmHostActiveWithCloud,
+  hostDirectoryConfirmation,
   runAutoEnroll,
   takeNewlyAdmittedAccountDevices,
   withInstallationLock,
@@ -228,7 +229,12 @@ import {
   DesktopLocalProviderAuthManager,
 } from "./local-provider-auth.ts";
 import { createStockProviderSetupPort } from "./stock-provider-setup-port.js";
-import type { StockProviderSetupPort } from "../../../../src/host/broker/stock-engine-bridge.js";
+import { createStockOwnerRpcPort } from "./stock-owner-rpc-port.js";
+import { createStockPeerLinkPort } from "./stock-peer-link-port.js";
+import type {
+  StockOwnerRpcPort, StockPeerLinkPort, StockProviderSetupPort,
+} from "../../../../src/host/broker/stock-engine-bridge.js";
+import { stockOwnerRpcAdmits } from "../../../../src/host/broker/stock-provider-setup.js";
 import type {
   LocalProviderAuthState,
   LocalProviderInstallState,
@@ -586,6 +592,20 @@ interface DesktopStorageGrant {
   readonly expiresAtMs: number;
 }
 
+/** The installed host identity's public tuple as one comparable key, or null when unreadable. */
+function installedHostTupleKey(stateDir: string): string | null {
+  try {
+    const identity = readHostIdentityFile(resolveHostStatePaths(stateDir));
+    if (!identity) return null;
+    return JSON.stringify([
+      identity.deviceId.toLowerCase(), identity.deviceGeneration, identity.identityPubEd25519,
+      identity.secretBoxPubX25519, identity.secretBoxPubSig,
+    ]);
+  } catch {
+    return null;
+  }
+}
+
 export class DesktopHost {
   readonly config: PublicShellConfig;
   readonly trustedOrigins: ReadonlySet<string>;
@@ -609,6 +629,10 @@ export class DesktopHost {
   private readonly localProviderAuth: DesktopLocalProviderAuthManager;
   /** Provider setup for the stock bridge: the local owner gate around `localProviderAuth`. */
   readonly stockProviderSetup: StockProviderSetupPort;
+  /** Owner settings writes for the stock bridge (trackers, source control, MCP, ACP), on owner sessions. */
+  readonly stockOwnerRpc: StockOwnerRpcPort;
+  /** Peer link management for the stock bridge, on the owner's own engine session. */
+  readonly stockPeerLinks: StockPeerLinkPort;
   readonly credentials: KeyValueStoragePort & { wipeAll(): void };
   readonly prefs: DesktopPrefsStore;
   readonly mcpGateway: HostMcpGatewayService;
@@ -804,6 +828,8 @@ export class DesktopHost {
   /** One pending retry of host automation after the cloud could not be asked about this host. */
   private hostAutomationRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private hostAutomationRetryCount = 0;
+  /** The installed identity last asked about after the cloud did not vouch for the running one. */
+  private unconfirmedHostTuple: string | null = null;
   private readonly mcpSessionId: string;
   private providerSession?: {
     id: string; abort: AbortController; deviceId: string; deviceGeneration: number;
@@ -844,6 +870,35 @@ export class DesktopHost {
     this.stockProviderSetup = createStockProviderSetupPort({
       manager: this.localProviderAuth,
       authorizeSettings: (pinned, scope, write, signal) => this.authorizeStockSettings(pinned, scope, write, signal),
+    });
+    this.stockOwnerRpc = createStockOwnerRpcPort({
+      openTransport: (scopes) => {
+        const host = this.embeddedHost;
+        if (!host || typeof host.openLocalOwnerEngineTransport !== "function") {
+          return Promise.reject(new Error("Local engine is unavailable."));
+        }
+        return host.openLocalOwnerEngineTransport(scopes);
+      },
+      authorizeSettings: async (pinned, scope, write, signal) => ({
+        token: this.embeddedHost?.getOwnerAuthToken() ?? null,
+        access: await this.authorizeStockSettings(pinned, scope, write, signal),
+      }),
+      admits: (input, admitted) => stockOwnerRpcAdmits(input, admitted.access),
+      assertLive: (pinned, scope, admitted) => this.assertStockOwnerSettingsLive(pinned, scope, admitted.access, admitted.token),
+    });
+    this.stockPeerLinks = createStockPeerLinkPort({
+      openTransport: (scopes) => {
+        const host = this.embeddedHost;
+        if (!host || typeof host.openLocalOwnerEngineTransport !== "function") {
+          return Promise.reject(new Error("Local engine is unavailable."));
+        }
+        return host.openLocalOwnerEngineTransport(scopes);
+      },
+      authorizeSettings: async (pinned, scope, write, signal) => ({
+        token: this.embeddedHost?.getOwnerAuthToken() ?? null,
+        access: await this.authorizeStockSettings(pinned, scope, write, signal),
+      }),
+      assertLive: (pinned, scope, admitted) => this.assertStockPeerLinksLive(pinned, scope, admitted.access, admitted.token),
     });
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch?.trim() || process.arch;
@@ -1142,18 +1197,32 @@ export class DesktopHost {
         }
         void this.fenceMcpGatewayOnContextChange().catch(() => {});
         this.reportNewAccountDevices();
-        // A start was refused because the installed identity is not one the cloud confirmed in
-        // this process, for example after a key rotation. Ask the cloud now instead of leaving
+        // A start was refused or the running identity changed, for example after a key rotation.
+        // Ask the cloud about the installed identity now instead of leaving
         // the host down until the next launch. Automation that gets no confirmation starts
         // nothing, so this cannot repeat itself.
         if (status?.state === "stopped" && status.errorCode === "revocation_unconfirmed") {
+          this.unconfirmedHostTuple = installedHostTupleKey(this.embeddedHost!.stateDir);
           this.scheduleHostAutomation();
         }
       });
     }
-    if (this.embeddedHost && this.notifyNewAccountDevice) {
+    if (this.embeddedHost) {
+      const host = this.embeddedHost;
+      // The host can outlive its owner's sign-in. Another account's directory says nothing about it.
+      host.setRunningHostConfirmation?.(async (identity) => {
+        const pinned = this.accounts.pinContext();
+        if (!pinned || pinned.userId.toLowerCase() !== identity.ownerUserId) return "unavailable";
+        const directory = await this.connection.read(pinned, { resource: "my_host_devices" }, AbortSignal.timeout(10_000));
+        if (this.destroyed || !pinned.isCurrent() || !Array.isArray(directory.devices)) return "unavailable";
+        return hostDirectoryConfirmation(directory.devices, identity, identity.ownerUserId);
+      });
       this.newAccountDeviceTimer = setInterval(
-        () => this.reportNewAccountDevices(),
+        () => {
+          void host.recheckRunningIdentity?.().catch(() => undefined);
+          this.retryUnconfirmedHostOnIdentityChange(host);
+          this.reportNewAccountDevices();
+        },
         Math.max(1_000, options.newAccountDevicePollMs ?? 15_000),
       );
       this.newAccountDeviceTimer.unref?.();
@@ -1191,6 +1260,23 @@ export class DesktopHost {
     const host = this.embeddedHost;
     if (!host) return null;
     return typeof host.resolveCurrentMode === "function" ? host.resolveCurrentMode() : host.getStatus().mode;
+  }
+
+  /**
+   * A key rotation lists its new generation in the cloud before it rewrites this disk, so the
+   * check after an unconfirmed stop can see only the old tuple. Ask once more, through the normal
+   * clearance path, each time the installed identity changes. Never twice for the same tuple.
+   */
+  private retryUnconfirmedHostOnIdentityChange(host: EmbeddedHostSupervisor): void {
+    const status = host.getStatus();
+    if (status.state !== "stopped" || status.errorCode !== "revocation_unconfirmed") {
+      this.unconfirmedHostTuple = null;
+      return;
+    }
+    const tuple = installedHostTupleKey(host.stateDir);
+    if (!tuple || tuple === this.unconfirmedHostTuple) return;
+    this.unconfirmedHostTuple = tuple;
+    this.scheduleHostAutomation();
   }
 
   /**
@@ -1691,15 +1777,36 @@ export class DesktopHost {
     if (!socket || !token || !scope.canWrite || scope.role === "viewer" || !scope.keyId) {
       throw new Error("Stock binding is unavailable.");
     }
+    // A write into a side chat names it apart; `thread_id` stays the bound thread, whose binding
+    // the broker checks first.
+    const target = typeof command.threadId === "string" && command.threadId !== scope.threadId ? command.threadId : null;
     return callAuthenticatedOwnerSocket<{ sequence: number }>(socket, token, "dispatch_stock_command", {
       thread_id: scope.threadId, workspace_id: scope.workspaceId,
       binding_id: scope.bindingId, binding_epoch: scope.epoch, key_id: scope.keyId, command,
+      ...(target ? { target_thread_id: target } : {}),
     }, 9_000, signal);
+  }
+
+  async listStockSideChats(scope: StockBinding, signal: AbortSignal): Promise<readonly string[]> {
+    if (isHostScopedStockBinding(scope) || !scope.localOwner) return [];
+    const socket = this.embeddedHost?.getVerifiedOwnerSocketPath();
+    const token = this.embeddedHost?.getOwnerAuthToken();
+    if (!socket || !token || !scope.canWrite || scope.role === "viewer" || !scope.keyId) return [];
+    const result = await callAuthenticatedOwnerSocket<{ thread_ids?: unknown }>(socket, token, "list_stock_side_chats", {
+      thread_id: scope.threadId, workspace_id: scope.workspaceId,
+      binding_id: scope.bindingId, binding_epoch: scope.epoch, key_id: scope.keyId,
+    }, 9_000, signal);
+    return Array.isArray(result?.thread_ids)
+      ? result.thread_ids.filter((value): value is string => typeof value === "string")
+      : [];
   }
 
   async authorizeStockSettings(
     pinned: PinnedAccountContext, scope: StockBinding, write: boolean, signal: AbortSignal,
-  ): Promise<{ readonly workspaceRoot?: string; readonly allowedProviders: readonly string[]; readonly projectSettingsAllowed?: boolean }> {
+  ): Promise<{
+    readonly workspaceRoot?: string; readonly allowedProviders: readonly string[]; readonly projectSettingsAllowed?: boolean;
+    readonly allowedAcpAgents: readonly string[];
+  }> {
     const host = this.embeddedHost;
     const socket = host?.getVerifiedOwnerSocketPath();
     const token = host?.getOwnerAuthToken();
@@ -1723,7 +1830,10 @@ export class DesktopHost {
       if (JSON.stringify(policy.allowed_providers) !== JSON.stringify(live.allowedProviders)) {
         throw new Error("Stock settings authority changed.");
       }
-      return { allowedProviders: [...policy.allowed_providers], projectSettingsAllowed: false };
+      return {
+        allowedProviders: [...policy.allowed_providers], projectSettingsAllowed: false,
+        allowedAcpAgents: [...hostPolicyAllowedAcpAgents(policy)],
+      };
     }
     const assertCurrent = () => {
       signal.throwIfAborted();
@@ -1739,7 +1849,8 @@ export class DesktopHost {
           JSON.stringify(local.allowedProviders) !== JSON.stringify(access.allowedProviders)) {
         throw new Error("Stock settings authority changed.");
       }
-      return access;
+      // The ACP allowlist is read from this device's own policy on every path, cached or not.
+      return { ...access, allowedAcpAgents: [...local.allowedAcpAgents] };
     };
 
     // Write checks ALWAYS bypass cache and NEVER share an in-flight read-only check.
@@ -1975,6 +2086,88 @@ export class DesktopHost {
     this.invalidateStockSettingsReadCache();
     await this.authorizeStockSettings(pinned, scope, true, signal);
     return result;
+  }
+
+  async stockPreviewFence(pinned: PinnedAccountContext, scope: StockBinding, signal: AbortSignal) {
+    const token = this.embeddedHost?.getOwnerAuthToken() ?? null;
+    const access = await this.authorizeStockSettings(pinned, scope, true, signal);
+    return () => {
+      signal.throwIfAborted();
+      this.assertStockOwnerSettingsLive(pinned, scope, access, token);
+    };
+  }
+
+  /**
+   * The owner settings port's send fence: synchronous, so it runs at the moment the request
+   * leaves. The pinned account, the owner token and the device's live local policy must still
+   * match the access the last authorization admitted: the project's workspace root and provider
+   * allowlist for a project binding, the host policy's provider allowlist for the host binding,
+   * and the ACP agent allowlist for both.
+   */
+  private assertStockOwnerSettingsLive(
+    pinned: PinnedAccountContext, scope: StockBinding,
+    access: {
+      readonly workspaceRoot?: string; readonly allowedProviders: readonly string[];
+      readonly allowedAcpAgents: readonly string[];
+    },
+    token: string | null,
+  ): void {
+    const changed = () => new Error("Stock settings authority changed.");
+    const host = this.embeddedHost;
+    if (!host || !token || !scope.keyId || !pinned.isCurrent(scope.workspaceId) ||
+        host.getOwnerAuthToken() !== token || !host.getVerifiedOwnerSocketPath()) {
+      throw changed();
+    }
+    const identity = {
+      ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId: scope.keyId,
+    };
+    const stateDir = this.effectiveLocalHostStateDir(host);
+    let live: { readonly workspaceRoot?: string; readonly allowedProviders: readonly string[]; readonly allowedAcpAgents: readonly string[] };
+    if (isHostScopedStockBinding(scope)) {
+      if (!isAdmittedHostScopedStockBinding(scope) || access.workspaceRoot !== undefined) throw changed();
+      const paths = assertDesktopProviderEnrollment(stateDir, identity);
+      const policy = validateHostPolicy(readPrivateBrokerJsonSync(paths.policyPath));
+      live = { allowedProviders: policy.allowed_providers, allowedAcpAgents: hostPolicyAllowedAcpAgents(policy) };
+    } else {
+      if (!access.workspaceRoot) throw changed();
+      live = authorizeDesktopProviderProject(stateDir, identity, scope.projectId, access.workspaceRoot, scope.seatId);
+      if (live.workspaceRoot !== access.workspaceRoot) throw changed();
+    }
+    if (JSON.stringify(live.allowedProviders) !== JSON.stringify(access.allowedProviders) ||
+        JSON.stringify(live.allowedAcpAgents) !== JSON.stringify(access.allowedAcpAgents)) {
+      throw changed();
+    }
+  }
+
+  /**
+   * The peer link port's send fence. A seat binding uses the owner settings fence; the admitted
+   * host scope re-reads the device enrollment and its provider policy synchronously, so a revoked
+   * device or a changed policy stops the request before it leaves.
+   */
+  private assertStockPeerLinksLive(
+    pinned: PinnedAccountContext, scope: StockBinding,
+    access: {
+      readonly workspaceRoot?: string; readonly allowedProviders: readonly string[];
+      readonly allowedAcpAgents: readonly string[];
+    },
+    token: string | null,
+  ): void {
+    if (!isHostScopedStockBinding(scope)) {
+      this.assertStockOwnerSettingsLive(pinned, scope, access, token);
+      return;
+    }
+    const host = this.embeddedHost;
+    if (!host || !token || !scope.keyId || !isAdmittedHostScopedStockBinding(scope) ||
+        !pinned.isCurrent(scope.workspaceId) || host.getOwnerAuthToken() !== token) {
+      throw new Error("Stock settings authority changed.");
+    }
+    const paths = assertDesktopProviderEnrollment(this.effectiveLocalHostStateDir(host), {
+      ownerUserId: scope.ownerId, deviceId: scope.deviceId, deviceGeneration: scope.deviceGeneration, keyId: scope.keyId,
+    });
+    const policy = validateHostPolicy(readPrivateBrokerJsonSync(paths.policyPath));
+    if (JSON.stringify(policy.allowed_providers) !== JSON.stringify(access.allowedProviders)) {
+      throw new Error("Stock settings authority changed.");
+    }
   }
 
   async writeStockProviderOverride(
@@ -5077,11 +5270,11 @@ export class DesktopHost {
               const grant = readDesktopProjectFolder(enableProviderStateDir, {
                 ownerUserId: pinned.userId, deviceId: status.deviceId!, deviceGeneration: status.deviceGeneration!,
               }, projectId);
+              const roots = effectiveWorkspaceRoots(policy, join(realpathSync(enableProviderStateDir), "Workspace"));
               resolveAllowedWorkspacePath({
                 candidatePath: workspaceRoot,
-                devicePolicy: policy.allowed_workspace_roots.length ? policy : {
-                  ...policy, allowed_workspace_roots: [grant ?? join(enableProviderStateDir, "Workspace")],
-                },
+                devicePolicy: { ...policy, allowed_workspace_roots:
+                  !policy.allowed_workspace_roots.length && roots.length && grant ? [grant] : roots },
               });
             }
             if (!policy.allowed_providers.includes(provider)) {
@@ -5649,12 +5842,12 @@ export class DesktopHost {
                         if (current.root !== folder.root || current.dev !== folder.dev || current.ino !== folder.ino) {
                           throw new DesktopIpcSecurityError("invalid_cwd", "The selected folder changed.");
                         }
-                      } else if (realpathSync(embeddedWorkspace) !== embeddedWorkspace) {
-                        throw new DesktopIpcSecurityError("invalid_cwd", "The local workspace directory changed.");
                       }
                       const policy = validateHostPolicy(readPrivateBrokerJsonSync(policyPath));
-                      if (policy.allowed_workspace_roots.length > 0) {
-                        resolveAllowedWorkspacePath({ candidatePath: targetRoot, devicePolicy: policy });
+                      if (!folder || policy.allowed_workspace_roots.length > 0) {
+                        resolveAllowedWorkspacePath({ candidatePath: targetRoot, devicePolicy: {
+                          ...policy, allowed_workspace_roots: effectiveWorkspaceRoots(policy, embeddedWorkspace),
+                        } });
                       }
                       if (!policy.allowed_providers.includes(input.provider)) {
                         throw new DesktopIpcSecurityError("provider_not_allowed", "This provider is disabled by host policy.");
@@ -7093,6 +7286,7 @@ export class DesktopHost {
     this.unsubAccounts();
     this.unsubEmbeddedHostStatus?.();
     if (this.newAccountDeviceTimer) clearInterval(this.newAccountDeviceTimer);
+    this.embeddedHost?.setRunningHostConfirmation?.(null);
     if (this.hostAutomationRetryTimer) clearTimeout(this.hostAutomationRetryTimer);
     this.hostAutomationRetryTimer = null;
     this.hostEnrollAuthority = null;

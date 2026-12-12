@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { ServerConfigStreamEvent } from "../packages/upstream-orchestration/src/generated/contracts/server.ts";
 import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import { stockPreviewNavigationUrl } from "../../src/host/broker/stock-preview-rpc.ts";
+import { stockPreviewHttpRequest, stockPreviewUploadForm, STOCK_PREVIEW_MAX_UPLOAD_BYTES } from "../../src/host/broker/stock-preview.ts";
+import { evaluateDesktopBeforeRequest } from "../apps/desktop/src/electron-entry.ts";
 import { createRequire } from "node:module";
 import { once } from "node:events";
 import test, { type TestContext } from "node:test";
@@ -9,12 +13,18 @@ import type { WebSocket, WebSocketServer } from "../apps/desktop/node_modules/@t
 import { deriveDesktopReadinessProof } from "../../src/host/engine-adapter/embedded-launcher.ts";
 import { sanitizeLocalProviderSummary } from "../../src/host/engine-adapter/local-provider-auth.ts";
 import { STOCK_THREAD_ID } from "../../src/host/broker/stock-scope.ts";
+import { stockThreadContextId } from "../../src/host/broker/stock-commands.ts";
 import {
   REMOTE_STOCK_MAX_QUEUED_EVENTS,
   REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES,
   RemoteStockSession,
 } from "../../src/host/broker/remote-stock-session.ts";
-import { STOCK_DENIAL_REASONS } from "../../src/host/broker/stock-engine-bridge.ts";
+import {
+  DEVICE_HUB_SETTINGS_RECHECK_MS, STOCK_DENIAL_REASONS, type StockOwnerRpcPort, type StockProviderSetupPort,
+} from "../../src/host/broker/stock-engine-bridge.ts";
+import {
+  STOCK_OWNER_RPC_WRITES, stockOwnerRpcInput, stockOwnerRpcResult,
+} from "../../src/host/broker/stock-provider-setup.ts";
 import type { PinnedAccountContext } from "../packages/contracts/src/index.ts";
 import type { StockBinding } from "../packages/contracts/src/stock-scope.ts";
 import {
@@ -23,10 +33,11 @@ import {
 import { createStockPreloadApi } from "../apps/desktop/src/preload.ts";
 import { DESKTOP_APP_ORIGIN, DESKTOP_IPC_CHANNELS, DESKTOP_STOCK_CHANNELS, DESKTOP_STOCK_EVENT } from "../apps/desktop/src/constants.ts";
 import { createDesktopMain, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  OrchestrationV2GetNativeChildWorkResult, OrchestrationV2GetWorkflowScriptResult,
   OrchestrationV2ShellHttpSnapshot, OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadBoundedSnapshot, OrchestrationV2ThreadStreamItem,
 } from "../packages/upstream-orchestration/src/generated/contracts/orchestrationV2.ts";
@@ -34,6 +45,9 @@ import {
   PullRequestActivity, PullRequestDetail, PullRequestLinkedThreadsResult,
   PullRequestListResult, PullRequestRefreshSignal, PullRequestRoutingResult,
 } from "../packages/upstream-orchestration/src/generated/contracts/pullRequest.ts";
+import {
+  IssueListResult, IssueTrackerConnection,
+} from "../packages/upstream-orchestration/src/generated/contracts/issue.ts";
 
 import {
   REMOTE_SOCKET_MAX_INBOUND_QUEUED,
@@ -117,6 +131,10 @@ function deferred<T = void>() {
 }
 
 async function engine(t: TestContext, options: {
+  preview?: {
+    socket: (socket: WebSocket, url: URL) => void;
+    http: (url: URL, req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void;
+  };
   generation?: number;
   invalidProof?: boolean;
   closeProof?: boolean;
@@ -136,6 +154,7 @@ async function engine(t: TestContext, options: {
   let hold = false;
   let reportedEnvironmentId = engineEnvironmentId;
   let resourceMode: "normal" | "stream" | "redirect" | "credential" = "normal";
+  let resourceContentType = "image/png";
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://127.0.0.1");
     const headers = { ...req.headers };
@@ -144,6 +163,9 @@ async function engine(t: TestContext, options: {
       if (options.closeProof) res.setHeader("connection", "close");
       res.end(options.invalidProof ? "invalid proof" : deriveDesktopReadinessProof(proofSecret, url.searchParams.get("challenge")!));
       return;
+    }
+    if (options.preview && (url.pathname.startsWith("/api/preview-stream/") || url.pathname === "/api/auth/websocket-ticket/media")) {
+      return options.preview.http(url, req, res);
     }
     const data = () => {
       if (options.onHttp) {
@@ -174,7 +196,7 @@ async function engine(t: TestContext, options: {
         res.writeHead(302, { location: "http://127.0.0.1:1/redirected" }).end();
         return;
       }
-      res.setHeader("content-type", "image/png");
+      res.setHeader("content-type", resourceContentType);
       res.setHeader("content-disposition", 'inline; filename="../foreign.html"');
       if (resourceMode === "credential") {
         res.write(cookie.slice(0, 8));
@@ -221,6 +243,9 @@ async function engine(t: TestContext, options: {
   server.on("upgrade", (req, socket, head) => {
     calls.push({ path: req.url!, headers: { ...req.headers } });
     ws.handleUpgrade(req, socket, head, (connection) => {
+      if (options.preview && req.url?.startsWith("/api/preview-stream/ws?")) {
+        return options.preview.socket(connection, new URL(req.url, "http://127.0.0.1"));
+      }
       upstream = connection;
       connection.once("close", () => socketClosed.resolve());
       connection.on("message", (bytes) => {
@@ -268,6 +293,7 @@ async function engine(t: TestContext, options: {
     hold: () => { hold = true; },
     driftEnvironment: () => { reportedEnvironmentId = driftedEnvironmentId; },
     resourceMode: (mode: typeof resourceMode) => { resourceMode = mode; },
+    resourceContentType: (mime: string) => { resourceContentType = mime; },
     send: async (requestId: string | number, values: unknown[]) => {
       const key = wireKey(requestId);
       if (!requests.some((request) => wireKey(request.id) === key)) {
@@ -288,8 +314,10 @@ type BridgeOptions = ConstructorParameters<typeof StockEngineBridge>[0];
 
 function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: BridgeOptions["dispatchCommand"],
   settings?: Pick<BridgeOptions,
-    "authorizeSettings" | "authorizeScheduleRead" | "onDenied" | "writeProviderOverride" | "writeSchedule">,
+    "authorizeSettings" | "authorizeScheduleRead" | "onDenied" | "ownerRpc" | "providerSetup" | "writeProviderOverride" |
+    "writeSchedule" | "listSideChats" | "previewFence" | "previewDynamicFloor" | "openPreviewExternal">,
   scopeOverrides?: Partial<StockBinding>,
+  holdReceipts = false,
 ) {
   let lease = boot;
   let loginId = "login-a";
@@ -335,6 +363,9 @@ function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: Bridg
     invoke: async (channel, payload) => {
       const pair = Object.entries(DESKTOP_STOCK_CHANNELS).find(([, name]) => name === channel);
       assert(pair);
+      if (holdReceipts && pair[0] === "stockStream" && (payload as { action?: string }).action === "received") {
+        return { ok: true };
+      }
       const reply = await bridge.invoke(pair[0] as keyof typeof DESKTOP_STOCK_CHANNELS, sender, payload);
       replies.push(reply);
       return reply;
@@ -344,7 +375,7 @@ function harness(t: TestContext, boot: StockEngineLease, dispatchCommand?: Bridg
   });
   const register = async () => {
     const result = await ipc.register({ threadId: threadA, seatId: "seat-a" }) as {
-      ok: boolean; data: { reference: string; environmentId: string };
+      ok: boolean; data: { reference: string; environmentId: string; previewKey?: string };
     };
     assert.equal(result.ok, true);
     return result.data;
@@ -463,7 +494,7 @@ test("the IPC boundary filters shell, projection, search and bulk streams across
   }
   await ui.open(reference);
   const denied = [
-    ["orchestration.searchThreads", { query: "private" }],
+    ["orchestration.searchThreadStream", { query: "private" }],
     ["orchestration.searchThread", { threadId: "thread-b", query: "private" }],
     ["orchestration.getThreadProjection", { threadId: "thread-c" }],
     ["orchestration.subscribeThread", { threadId: "child-b" }],
@@ -2299,7 +2330,7 @@ test("local-owner stock bridge admits scoped subagent family, contained worktree
   }
 });
 
-test("local-owner stock bridge admits project-scoped read-only pullRequests surfaces and thread.pull-request.watch while keeping mutations and remote/viewer fail-closed", async (t) => {
+test("local-owner stock bridge admits project-scoped pullRequests reads and allowlisted writes and thread.pull-request.watch while keeping read-only, remote and viewer fail-closed", async (t) => {
   const workspaceDir = mkdtempSync(join(tmpdir(), "cs-stock-pr-ws-"));
   t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
 
@@ -2307,6 +2338,11 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
   const prUrl = "https://github.com/acme-example/demo-repo/pull/1053";
   const upstreamRpcTags: string[] = [];
   const listRequestPayloads: Array<Record<string, unknown>> = [];
+  const writePayloads: Array<{ tag: string; payload: unknown }> = [];
+  const voidWrites = new Set([
+    "pullRequests.comment", "pullRequests.submitReview", "pullRequests.update", "pullRequests.invalidate",
+    "pullRequests.setLabels", "pullRequests.setThreadResolution",
+  ]);
 
   const prLink = {
     host: "github.com",
@@ -2326,6 +2362,23 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
     },
     stack: null,
   };
+  const issueLink = {
+    projectId: "project-a",
+    tracker: "github",
+    host: "github.com",
+    scope: "acme-example/demo-repo",
+    key: "7",
+    url: "https://github.com/acme-example/demo-repo/issues/7",
+    source: "manual",
+    linkedAt: date,
+    displayKey: "#7",
+    title: "Synthetic issue",
+  };
+  const threadIssues = [
+    issueLink,
+    { ...issueLink, projectId: "project-b", key: "9", url: "https://github.com/acme-example/demo-repo/issues/9" },
+    { ...issueLink, key: "10", url: "http://localhost:8080/acme-example/demo-repo/issues/10" },
+  ];
 
   const host = await engine(t, {
     onHttp: (path) => {
@@ -2341,6 +2394,9 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
             threadPullRequests: true,
             threadPullRequestWatch: true,
             linkedThreadRefreshes: true,
+            issues: true,
+            threadPullRequestLinking: true,
+            pullRequestStackActions: true,
           },
         };
       }
@@ -2371,6 +2427,7 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
                   stack: null,
                 },
               ],
+              issues: threadIssues,
             },
             runs: [],
             attempts: [],
@@ -2396,6 +2453,10 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
     },
     onRpc: (request) => {
       upstreamRpcTags.push(request.tag);
+      if (voidWrites.has(request.tag)) {
+        writePayloads.push({ tag: request.tag, payload: request.payload });
+        return null;
+      }
       if (request.tag === "orchestration.getThreadFamily") {
         return {
           snapshotSequence: 2,
@@ -2671,6 +2732,21 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
               payload: prLink,
             },
           },
+          {
+            kind: "event",
+            sequence: 2,
+            event: {
+              id: "ev-issue-sync",
+              threadId: threadA,
+              runId: null,
+              nodeId: null,
+              driver: null,
+              providerInstanceId: null,
+              occurredAt: date,
+              type: "thread.issue-synced",
+              payload: { ...threadDefaults, id: threadA, projectId: "project-a", title: "PR thread", issues: threadIssues },
+            },
+          },
         ]);
         return true;
       }
@@ -2701,11 +2777,19 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
     threadPullRequests: true,
     threadPullRequestWatch: true,
     linkedThreadRefreshes: true,
+    issues: true,
+    threadPullRequestLinking: true,
+    pullRequestStackActions: true,
   });
 
   const bounded = await ownerUi.httpJson(ownerReg.reference, encodedThreadPath + "/bounded") as {
-    projection: { thread: { pullRequests?: Array<{ number: number }>; linkedPullRequest?: unknown; branchPullRequest?: unknown } };
+    projection: { thread: {
+      pullRequests?: Array<{ number: number }>; issues?: Array<{ key: string; projectId: string }>;
+      linkedPullRequest?: unknown; branchPullRequest?: unknown;
+    } };
   };
+  // Only the bound project's https issue link survives.
+  assert.deepEqual(bounded.projection.thread.issues?.map((link) => [link.projectId, link.key]), [["project-a", "7"]]);
   assert.equal(bounded.projection.thread.pullRequests?.length, 1);
   assert.equal(bounded.projection.thread.pullRequests?.[0]?.number, 1053);
   assert.deepEqual(bounded.projection.thread.linkedPullRequest, {
@@ -2723,7 +2807,8 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
   assert.deepEqual(Object.keys(decodedList.viewers), ["github.com"]);
   assert.equal(decodedList.providers.length, 1);
   assert.deepEqual(decodedList.providers[0]?.projectIds, ["project-a"]);
-  assert.deepEqual(decodedList.providers[0]?.actions, []);
+  // The writable owner's list quick actions follow the engine.
+  assert.deepEqual(decodedList.providers[0]?.actions, ["merge", "close"]);
   assert.equal(decodedList.entries.length, 1);
   assert.equal(decodedList.entries[0]?.number, 1053);
   assert.equal(decodedList.errors.length, 1);
@@ -2742,11 +2827,16 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
   assert.equal(detailReply.exit._tag, "Success");
   const decodedDetail = decodeUnknownSync(PullRequestDetail)(detailReply.exit.value);
   assert.equal(decodedDetail.workspaceRoot, workspaceDir);
+  // The writable owner sees the engine's write capabilities. The diff POST route stays closed.
   assert.equal(decodedDetail.capabilities.diff, false);
-  assert.equal(decodedDetail.capabilities.comment, false);
-  assert.deepEqual(decodedDetail.capabilities.actions, []);
-  assert.equal(decodedDetail.viewerPermissions.comment, false);
-  assert.deepEqual(decodedDetail.viewerPermissions.actions, []);
+  assert.equal(decodedDetail.capabilities.withheldFileDiff, false);
+  assert.equal(decodedDetail.capabilities.comment, true);
+  assert.deepEqual(decodedDetail.capabilities.actions, ["merge", "close"]);
+  assert.deepEqual(decodedDetail.capabilities.mergeMethods, ["squash"]);
+  assert.equal(decodedDetail.capabilities.review.resolve, true);
+  assert.equal(decodedDetail.viewerPermissions.comment, true);
+  assert.deepEqual(decodedDetail.viewerPermissions.actions, ["merge"]);
+  assert.equal(decodedDetail.viewerPermissions.labels, true);
 
   // Nullable PR checks returns Success(null), non-null returns checks object.
   await ownerUi.send(ownerReg.reference, 4, "pullRequests.checks", {
@@ -2769,9 +2859,9 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
   const actReply = await ownerUi.rpcReply(6);
   assert.equal(actReply.exit._tag, "Success");
   const decodedAct = decodeUnknownSync(PullRequestActivity)(actReply.exit.value);
-  assert.equal(decodedAct.comments[0]?.canEdit, false);
-  assert.equal(decodedAct.reviewThreads[0]?.canResolve, false);
-  assert.equal(decodedAct.reviewThreads[0]?.comments[0]?.canEdit, false);
+  assert.equal(decodedAct.comments[0]?.canEdit, true);
+  assert.equal(decodedAct.reviewThreads[0]?.canResolve, true);
+  assert.equal(decodedAct.reviewThreads[0]?.comments[0]?.canEdit, true);
 
   await ownerUi.send(ownerReg.reference, 7, "pullRequests.linkedThreads", {
     projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053,
@@ -2807,7 +2897,10 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
 
   await ownerUi.send(ownerReg.reference, 11, "orchestration.subscribeThread", { threadId: threadA });
   const threadChunk = await ownerUi.rpcChunk(11);
-  assert.equal((threadChunk.values as Array<{ event: { type: string } }>)[0]?.event.type, "thread.pull-request-link-updated");
+  const threadValues = threadChunk.values as Array<{ event: { type: string; payload: { issues?: Array<{ key: string }> } } }>;
+  assert.equal(threadValues[0]?.event.type, "thread.pull-request-link-updated");
+  const issueSynced = threadValues.find((value) => value.event.type === "thread.issue-synced");
+  assert.deepEqual(issueSynced?.event.payload.issues?.map((link) => link.key), ["7"]);
 
   await ownerUi.send(ownerReg.reference, 12, "orchestration.dispatchCommand", {
     type: "thread.pull-request.watch",
@@ -2837,7 +2930,8 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
   assert.equal((await ownerUi.rpcReply(13)).exit._tag, "Failure");
   assert.equal(ownerCommands.length, 1);
 
-  // Foreign project PR reads and ALL PR mutations fail closed with 0 engine RPCs.
+  // Foreign project PR reads and writes, extra keys and bad enums fail closed with 0 engine RPCs.
+  const writeRef = { projectId: "project-a", host: "github.com", repository: "acme-example/demo-repo", number: 1053 };
   const countBeforeBlocked = upstreamRpcTags.length;
   await ownerUi.send(ownerReg.reference, 14, "pullRequests.list", { state: "open", projectId: "project-b" });
   assert.equal((await ownerUi.rpcReply(14)).exit._tag, "Failure");
@@ -2847,17 +2941,55 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
   assert.equal((await ownerUi.rpcReply(15)).exit._tag, "Failure");
   let nextReq = 16;
   for (const mutation of [
-    ["pullRequests.runAction", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, action: "merge" }],
-    ["pullRequests.comment", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, body: "hi" }],
-    ["pullRequests.submitReview", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, verdict: "approve", body: "", comments: [] }],
-    ["pullRequests.update", { projectId: "project-a", repository: "acme-example/demo-repo", number: 1053, title: "new" }],
-    ["pullRequests.invalidate", {}],
+    ["pullRequests.comment", { ...writeRef, projectId: "project-b", body: "hi" }],
+    ["pullRequests.comment", { ...writeRef, body: "hi", workspaceRoot: "/var/tmp/elsewhere" }],
+    ["pullRequests.comment", { ...writeRef, body: "" }],
+    ["pullRequests.runAction", { ...writeRef, action: "force-push" }],
+    ["pullRequests.runAction", { ...writeRef, action: "merge", replyWithSummary: false }],
+    ["pullRequests.submitReview", { ...writeRef, verdict: "approve", body: "", comments: [{ path: "../escape.ts", body: "x", position: { kind: "added", newLine: 1 } }] }],
+    ["pullRequests.submitReview", { ...writeRef, verdict: "dismiss", body: "", comments: [] }],
+    ["pullRequests.update", { ...writeRef, title: "new", state: "closed" }],
+    ["pullRequests.setLabels", { ...writeRef, labels: [], applied: true }],
+    ["pullRequests.invalidate", { reference: { ...writeRef, projectId: "project-b" } }],
+    ["pullRequests.invalidate", { everything: true }],
+    // Guide generation runs an engine-chosen model outside the provider allowlist, so even the writable owner is refused.
+    ["pullRequests.generateReviewGuide", writeRef],
   ] as const) {
     await ownerUi.send(ownerReg.reference, nextReq, mutation[0], mutation[1]);
-    assert.equal((await ownerUi.rpcReply(nextReq)).exit._tag, "Failure");
+    assert.equal((await ownerUi.rpcReply(nextReq)).exit._tag, "Failure", `${mutation[0]} must be refused`);
     nextReq++;
   }
   assert.equal(upstreamRpcTags.length, countBeforeBlocked);
+
+  // Allowlisted writes reach the engine with exactly their contract keys and answer with null.
+  for (const [tag, payload, forwarded] of [
+    ["pullRequests.comment", { ...writeRef, body: "Looks good" }, { ...writeRef, body: "Looks good" }],
+    [
+      "pullRequests.submitReview",
+      { ...writeRef, verdict: "approve", body: "", expectedHeadSha: " abc123 ", comments: [
+        { path: " src/index.ts ", body: "Nit", position: { kind: "context", oldLine: 4, newLine: 5, side: "right" } },
+      ] },
+      { ...writeRef, verdict: "approve", body: "", expectedHeadSha: "abc123", comments: [
+        { path: "src/index.ts", body: "Nit", position: { kind: "context", oldLine: 4, newLine: 5, side: "right" } },
+      ] },
+    ],
+    ["pullRequests.update", { ...writeRef, title: " New title ", body: "" }, { ...writeRef, title: "New title", body: "" }],
+    ["pullRequests.setLabels", { ...writeRef, labels: ["bug"], applied: true }, { ...writeRef, labels: ["bug"], applied: true }],
+    [
+      "pullRequests.setThreadResolution",
+      { ...writeRef, threadId: "rt-1", resolved: true },
+      { ...writeRef, threadId: "rt-1", resolved: true },
+    ],
+    ["pullRequests.invalidate", {}, {}],
+  ] as const) {
+    const before = writePayloads.length;
+    await ownerUi.send(ownerReg.reference, nextReq, tag, payload);
+    const reply = await ownerUi.rpcReply(nextReq++);
+    assert.equal(reply.exit._tag, "Success", `${tag} must be forwarded`);
+    assert.equal(reply.exit.value, null);
+    assert.equal(writePayloads.length, before + 1);
+    assert.deepEqual(writePayloads.at(-1), { tag, payload: forwarded });
+  }
 
   // Valid minted cursor translates back to exact engine cursor on continuation.
   await ownerUi.send(ownerReg.reference, nextReq, "pullRequests.list", {
@@ -2929,11 +3061,15 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
     assert.equal((restrictedEnv.capabilities as { pullRequests?: boolean }).pullRequests, undefined);
     assert.equal((restrictedEnv.capabilities as { threadPullRequests?: boolean }).threadPullRequests, undefined);
     assert.equal((restrictedEnv.capabilities as { threadPullRequestWatch?: boolean }).threadPullRequestWatch, undefined);
+    assert.equal((restrictedEnv.capabilities as { issues?: boolean }).issues, undefined);
+    assert.equal((restrictedEnv.capabilities as { threadPullRequestLinking?: boolean }).threadPullRequestLinking, undefined);
+    assert.equal((restrictedEnv.capabilities as { pullRequestStackActions?: boolean }).pullRequestStackActions, undefined);
 
     const restrictedBounded = await restrictedUi.httpJson(reg.reference, encodedThreadPath + "/bounded") as {
       projection: { thread: Record<string, unknown> };
     };
     assert.equal(restrictedBounded.projection.thread.pullRequests, undefined);
+    assert.equal(restrictedBounded.projection.thread.issues, undefined);
     assert.equal(restrictedBounded.projection.thread.linkedPullRequest, undefined);
 
     const beforeRestricted = upstreamRpcTags.length;
@@ -2947,9 +3083,25 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
     assert.equal((await restrictedUi.rpcReply(3)).exit._tag, "Failure");
     await restrictedUi.send(reg.reference, 4, "pullRequests.subscribeLinkedThreadRefreshes", {});
     assert.equal((await restrictedUi.rpcReply(4)).exit._tag, "Failure");
+    // Request ids must rise on a socket; a lower one is dropped without a reply.
+    let restrictedReq = 5;
+    for (const [tag, payload] of [
+      ["pullRequests.comment", { ...writeRef, body: "hi" }],
+      ["pullRequests.submitReview", { ...writeRef, verdict: "approve", body: "", comments: [] }],
+      ["pullRequests.invalidate", {}],
+      ["pullRequests.reviewGuide", writeRef],
+      ["issues.list", { state: "open" }],
+      ["issueTrackers.list", {}],
+      ["sourceControl.star", { provider: "github", host: "github.com", repository: "acme-example/demo-repo" }],
+      ["git.preparePullRequestThread", { cwd: workspaceDir, reference: "1053", mode: "local" }],
+    ] as const) {
+      await restrictedUi.send(reg.reference, restrictedReq, tag, payload);
+      assert.equal((await restrictedUi.rpcReply(restrictedReq++)).exit._tag, "Failure", `${label} ${tag}`);
+    }
     assert.equal(upstreamRpcTags.length, beforeRestricted);
 
-    await restrictedUi.send(reg.reference, 5, "orchestration.dispatchCommand", {
+    const watchReq = restrictedReq++;
+    await restrictedUi.send(reg.reference, watchReq, "orchestration.dispatchCommand", {
       type: "thread.pull-request.watch",
       commandId: `cmd-pr-watch-blocked-${label}`,
       threadId: threadA,
@@ -2958,9 +3110,334 @@ test("local-owner stock bridge admits project-scoped read-only pullRequests surf
       number: 1053,
       watching: false,
     });
-    assert.equal((await restrictedUi.rpcReply(5)).exit._tag, "Failure");
+    assert.equal((await restrictedUi.rpcReply(watchReq)).exit._tag, "Failure");
+    for (const [index, command] of [
+      { type: "thread.pull-request.link", host: "github.com", repository: "acme-example/demo-repo", number: 1053, url: prUrl, source: "manual" },
+      { type: "thread.issue.unlink", projectId: "project-a", tracker: "github", host: "github.com", scope: "acme-example/demo-repo", key: "7" },
+    ].entries()) {
+      const linkReq = restrictedReq++;
+      await restrictedUi.send(reg.reference, linkReq, "orchestration.dispatchCommand", {
+        ...command, commandId: `cmd-link-blocked-${label}-${index}`, threadId: threadA,
+      });
+      assert.equal((await restrictedUi.rpcReply(linkReq)).exit._tag, "Failure");
+    }
     assert.equal(blockedCommands.length, 0);
   }
+
+  // 3. A read-only local owner keeps the reads but sees no write capability and reaches no write.
+  const readOnlyUi = harness(t, host.lease, undefined, undefined, {
+    localOwner: true, role: "owner", canWrite: false, workspaceRoot: workspaceDir, provider: "codex", allowedProviders: ["codex"],
+  });
+  const readOnlyReg = await readOnlyUi.register();
+  await readOnlyUi.open(readOnlyReg.reference);
+  const readOnlyEnv = await readOnlyUi.httpJson(readOnlyReg.reference, "/.well-known/t3/environment") as {
+    capabilities: Record<string, unknown>;
+  };
+  assert.equal(readOnlyEnv.capabilities.pullRequests, true);
+  assert.equal(readOnlyEnv.capabilities.issues, true);
+  assert.equal(readOnlyEnv.capabilities.threadPullRequestLinking, undefined);
+  assert.equal(readOnlyEnv.capabilities.pullRequestStackActions, undefined);
+  await readOnlyUi.send(readOnlyReg.reference, 0, "pullRequests.list", { state: "open" });
+  const readOnlyList = decodeUnknownSync(PullRequestListResult)((await readOnlyUi.rpcReply(0)).exit.value);
+  assert.deepEqual(readOnlyList.providers[0]?.actions, []);
+  await readOnlyUi.send(readOnlyReg.reference, 1, "pullRequests.detail", writeRef);
+  const readOnlyDetail = await readOnlyUi.rpcReply(1);
+  assert.equal(readOnlyDetail.exit._tag, "Success");
+  const decodedReadOnly = decodeUnknownSync(PullRequestDetail)(readOnlyDetail.exit.value);
+  assert.equal(decodedReadOnly.capabilities.comment, false);
+  assert.deepEqual(decodedReadOnly.capabilities.actions, []);
+  assert.equal(decodedReadOnly.viewerPermissions.comment, false);
+  await readOnlyUi.send(readOnlyReg.reference, 2, "pullRequests.activity", writeRef);
+  const readOnlyActivity = decodeUnknownSync(PullRequestActivity)((await readOnlyUi.rpcReply(2)).exit.value);
+  assert.equal(readOnlyActivity.comments[0]?.canEdit, false);
+  assert.equal(readOnlyActivity.reviewThreads[0]?.canResolve, false);
+  const beforeReadOnlyWrites = upstreamRpcTags.length;
+  let readOnlyReq = 3;
+  for (const [tag, payload] of [
+    ["pullRequests.comment", { ...writeRef, body: "hi" }],
+    ["pullRequests.runAction", { ...writeRef, action: "merge" }],
+    ["pullRequests.generateReviewGuide", writeRef],
+    ["git.preparePullRequestThread", { cwd: workspaceDir, reference: "1053", mode: "local" }],
+  ] as const) {
+    await readOnlyUi.send(readOnlyReg.reference, readOnlyReq, tag, payload);
+    assert.equal((await readOnlyUi.rpcReply(readOnlyReq++)).exit._tag, "Failure", `read-only ${tag}`);
+  }
+  assert.equal(upstreamRpcTags.length, beforeReadOnlyWrites);
+});
+
+test("owner settings writes run only on the owner port with a live settings fence, refuse an echoed tracker token, and keep issue reads pinned to the bound project", async (t) => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), "cs-stock-issues-ws-"));
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+  const trackerToken = "lin_api_synthetic-tracker-token-canary";
+  const issueUrl = "https://github.com/acme-example/demo-repo/issues/7";
+  const upstreamRpcTags: string[] = [];
+  const issueListPayloads: unknown[] = [];
+  const host = await engine(t, {
+    permissions: ["orchestration:read", "orchestration:operate", "source-control:write"],
+    onHttp: (path) => path === "/.well-known/t3/environment" ? {
+      environmentId: engineEnvironmentId, serverVersion: "1.0.0", platform: { os: "darwin", arch: "arm64" },
+      orchestrationProtocolVersion: 2, capabilities: { pullRequests: true, issues: true },
+    } : undefined,
+    onRpc: (request) => {
+      upstreamRpcTags.push(request.tag);
+      if (request.tag === "issues.list") {
+        issueListPayloads.push(request.payload);
+        const issue = (projectId: string, key: string) => ({
+          projectId, projectTitle: projectId === "project-a" ? "CommonSwarm" : "Foreign",
+          tracker: "github", host: "github.com", scope: "acme-example/demo-repo", key,
+          displayKey: `#${key}`, title: `Issue ${key}`, url: `https://github.com/acme-example/demo-repo/issues/${key}`,
+          author: { login: "example-bot", name: null, avatarUrl: null }, state: { category: "open", name: "Open" },
+          createdAt: date, updatedAt: date, closedAt: null, assignees: [], labels: [], commentCount: 0,
+        });
+        const tracker = (name: string, host: string, projectCount: number) => ({
+          tracker: name, host, projectCount, capabilities: null, configured: true, detail: null,
+        });
+        return {
+          viewers: { "github.com": "example-bot", "gitlab.example.org": "foreign-user" },
+          trackers: [tracker("github", "github.com", 4), tracker("gitlab", "gitlab.example.org", 1)],
+          entries: [issue("project-a", "7"), issue("project-b", "9")],
+          errors: [{ projectId: "project-b", projectTitle: "Foreign", message: "foreign-err" }],
+          nextCursors: { "github acme-example/demo-repo": "raw-issue-cursor" },
+        };
+      }
+      return undefined;
+    },
+  });
+
+  let echoToken = false;
+  let settingsAllowed = true;
+  const ownerCalls: Array<{ method: string; payload: unknown }> = [];
+  const denials: Array<[string, string]> = [];
+  const connection = (account: string) => ({
+    tracker: "linear", displayName: "Linear", host: "linear.app", scopeNoun: "team",
+    credential: { label: "Personal API key", helpUrl: "https://linear.app/settings/api" },
+    connected: true, account, detail: null, scopes: [{ key: "ENG", name: "Engineering" }],
+  });
+  const ownerRpc: StockOwnerRpcPort = {
+    call: async (_context, _scope, input) => {
+      ownerCalls.push({ method: input.method, payload: input.payload });
+      switch (input.method) {
+        case "issueTrackers.connect":
+          return connection(echoToken ? `owner ${trackerToken}` : "owner-account");
+        case "issueTrackers.bindProject":
+        case "sourceControl.signInCancel":
+          return undefined;
+        case "sourceControl.signInStart":
+          return { userCode: "WDJB-MJHT", verificationUri: "https://github.com/login/device", expiresAt: 1_900_000_000_000 };
+        case "sourceControl.signInWait":
+          return { account: "example-bot" };
+      }
+    },
+  };
+  const providerSetup: StockProviderSetupPort = {
+    call: async () => { throw new Error("Provider setup is not part of this test."); },
+    subscribe: async () => () => {},
+  };
+  const settings = {
+    // Only write authority is withdrawn, so the read-only monitor keeps the registration alive.
+    authorizeSettings: async (_context: unknown, _scope: unknown, write: boolean) => {
+      if (write && !settingsAllowed) throw new Error("Settings authority revoked.");
+      return { workspaceRoot: workspaceDir, allowedProviders: ["codex"] };
+    },
+    onDenied: (method: string, reason: string) => { denials.push([method, reason]); },
+    ownerRpc,
+    providerSetup,
+  };
+  const commands: Record<string, unknown>[] = [];
+  const ui = harness(t, host.lease, async (_scope, command) => {
+    commands.push(command);
+    return { sequence: commands.length };
+  }, settings, { localOwner: true, workspaceRoot: workspaceDir, allowedProviders: ["codex"] });
+  const reg = await ui.register();
+  await ui.open(reg.reference);
+
+  const env = await ui.httpJson(reg.reference, "/.well-known/t3/environment") as { capabilities: Record<string, unknown> };
+  assert.equal(env.capabilities.issues, true);
+  const session = await ui.httpJson(reg.reference, "/api/auth/session") as { scopes: string[] };
+  assert.ok(session.scopes.includes("settings:write"), "the source control settings page needs settings:write");
+  assert.ok(session.scopes.includes("source-control:write"));
+
+  // 1. A tracker connection reaches the owner port with its exact keys and never the seat transport.
+  let req = 1;
+  await ui.send(reg.reference, req, "issueTrackers.connect", { tracker: "linear", token: ` ${trackerToken} `, fields: {} });
+  const connected = await ui.rpcReply(req++);
+  assert.equal(connected.exit._tag, "Success");
+  const decodedConnection = decodeUnknownSync(IssueTrackerConnection)(connected.exit.value);
+  assert.equal(decodedConnection.account, "owner-account");
+  assert.equal(decodedConnection.credential.label, "Personal API key");
+  assert.deepEqual(ownerCalls.at(-1), { method: "issueTrackers.connect", payload: { tracker: "linear", token: trackerToken, fields: {} } });
+  assert.equal(upstreamRpcTags.includes("issueTrackers.connect"), false);
+
+  // 2. An engine reply that echoes the submitted token fails closed and never reaches the renderer.
+  echoToken = true;
+  await ui.send(reg.reference, req, "issueTrackers.connect", { tracker: "linear", token: trackerToken });
+  const echoed = await ui.rpcReply(req++);
+  assert.equal(echoed.exit._tag, "Failure");
+  assert.deepEqual(denials.at(-1), ["issueTrackers.connect", "filtered_output"]);
+  assert.equal(JSON.stringify(ui.events).includes(trackerToken), false);
+  echoToken = false;
+
+  // 3. Extra keys, short tokens and a foreign project are refused before the owner port.
+  const callsBeforeRefusals = ownerCalls.length;
+  for (const [tag, payload] of [
+    ["issueTrackers.connect", { tracker: "linear", token: trackerToken, scope: "everything" }],
+    ["issueTrackers.connect", { tracker: "linear", token: "short" }],
+    ["issueTrackers.connect", { tracker: "Linear!", token: trackerToken }],
+    ["issueTrackers.bindProject", { projectId: "project-b", binding: null }],
+    ["issueTrackers.bindProject", { projectId: "project-a", binding: { tracker: "linear", scope: "ENG", owner: "x" } }],
+    ["sourceControl.signInStart", { provider: "github", host: "github.com", returnUrl: "https://evil.example" }],
+    ["sourceControl.signInStart", { provider: "github", host: "github.com/../evil" }],
+  ] as const) {
+    await ui.send(reg.reference, req, tag, payload);
+    assert.equal((await ui.rpcReply(req++)).exit._tag, "Failure", `${tag} must be refused`);
+    assert.deepEqual(denials.at(-1), [tag, "invalid_input"]);
+  }
+  assert.equal(ownerCalls.length, callsBeforeRefusals);
+
+  // 4. The bound project's binding and the device sign-in pass with their exact keys.
+  await ui.send(reg.reference, req, "issueTrackers.bindProject", { projectId: "project-a", binding: { tracker: "linear", scope: " ENG " } });
+  const bound = await ui.rpcReply(req++);
+  assert.equal(bound.exit._tag, "Success");
+  assert.equal(bound.exit.value, null);
+  assert.deepEqual(ownerCalls.at(-1)?.payload, { projectId: "project-a", binding: { tracker: "linear", scope: "ENG" } });
+  await ui.send(reg.reference, req, "sourceControl.signInStart", { provider: "github", host: "github.com" });
+  const prompt = await ui.rpcReply(req++);
+  assert.deepEqual(prompt.exit.value, {
+    userCode: "WDJB-MJHT", verificationUri: "https://github.com/login/device", expiresAt: 1_900_000_000_000,
+  });
+  await ui.send(reg.reference, req, "sourceControl.signInWait", { provider: "github", host: "github.com" });
+  assert.deepEqual((await ui.rpcReply(req++)).exit.value, { account: "example-bot" });
+  await ui.send(reg.reference, req, "sourceControl.signInCancel", { provider: "github", host: "github.com" });
+  assert.equal((await ui.rpcReply(req++)).exit.value, null);
+
+  // 5. Losing settings write authority refuses the next call before it reaches the owner port.
+  settingsAllowed = false;
+  const callsBeforeRevocation = ownerCalls.length;
+  await ui.send(reg.reference, req, "sourceControl.signInStart", { provider: "github", host: "github.com" });
+  assert.equal((await ui.rpcReply(req++)).exit._tag, "Failure");
+  assert.deepEqual(denials.at(-1), ["sourceControl.signInStart", "unauthorized"]);
+  assert.equal(ownerCalls.length, callsBeforeRevocation);
+  settingsAllowed = true;
+
+  // 6. Issue reads are pinned to the bound project; paging and foreign projects are refused.
+  await ui.send(reg.reference, req, "issues.list", { state: "open", excludeProjectIds: ["project-b"] });
+  const list = await ui.rpcReply(req++);
+  assert.equal(list.exit._tag, "Success");
+  assert.deepEqual(issueListPayloads.at(-1), { state: "open", projectId: "project-a" });
+  const listValue = decodeUnknownSync(IssueListResult)(list.exit.value);
+  assert.deepEqual(listValue.entries.map((entry) => entry.url), [issueUrl]);
+  assert.deepEqual(listValue.errors, []);
+  assert.deepEqual(listValue.trackers.map((tracker) => [tracker.host, tracker.projectCount]), [["github.com", 1]]);
+  assert.deepEqual(Object.keys(listValue.viewers), ["github.com"]);
+  assert.deepEqual(listValue.nextCursors, {});
+  const listsBeforeRefusals = issueListPayloads.length;
+  for (const payload of [
+    { state: "open", projectId: "project-b" },
+    { state: "open", cursors: { "github acme-example/demo-repo": "raw-issue-cursor" } },
+    { state: "open", sql: "1" },
+  ]) {
+    await ui.send(reg.reference, req, "issues.list", payload);
+    assert.equal((await ui.rpcReply(req++)).exit._tag, "Failure");
+  }
+  await ui.send(reg.reference, req, "issues.comment", {
+    projectId: "project-b", tracker: "github", host: "github.com", scope: "acme-example/demo-repo", key: "9", body: "hi",
+  });
+  assert.equal((await ui.rpcReply(req++)).exit._tag, "Failure");
+  assert.equal(issueListPayloads.length, listsBeforeRefusals);
+  assert.equal(upstreamRpcTags.includes("issues.comment"), false);
+
+  // 7. An issue link must name the bound project before it reaches the broker.
+  const issueLink = {
+    type: "thread.issue.link", threadId: threadA, projectId: "project-a", tracker: "github", host: "github.com",
+    scope: "acme-example/demo-repo", key: "7", url: issueUrl, displayKey: "#7", title: "Issue 7", source: "manual",
+  };
+  await ui.send(reg.reference, req, "orchestration.dispatchCommand", { ...issueLink, commandId: "cmd-issue-foreign", projectId: "project-b" });
+  assert.equal((await ui.rpcReply(req++)).exit._tag, "Failure");
+  await ui.send(reg.reference, req, "orchestration.dispatchCommand", { ...issueLink, commandId: "cmd-issue-extra", owner: "x" });
+  assert.equal((await ui.rpcReply(req++)).exit._tag, "Failure");
+  assert.equal(commands.length, 0);
+  await ui.send(reg.reference, req, "orchestration.dispatchCommand", { ...issueLink, commandId: "cmd-issue-own" });
+  assert.equal((await ui.rpcReply(req++)).exit._tag, "Success");
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0]?.type, "thread.issue.link");
+  assert.equal(commands[0]?.projectId, "project-a");
+
+  // 8. Remote, viewer and read-only bindings never reach the owner port, even with every option set.
+  for (const [label, overrides] of [
+    ["remote", { localOwner: false, role: "owner", canWrite: true }],
+    ["viewer", { localOwner: true, role: "viewer", canWrite: false }],
+    ["read-only", { localOwner: true, role: "owner", canWrite: false }],
+  ] as const) {
+    const restricted = harness(t, host.lease, async () => ({ sequence: 1 }), settings, {
+      ...overrides, workspaceRoot: workspaceDir, allowedProviders: ["codex"],
+    });
+    const restrictedReg = await restricted.register();
+    await restricted.open(restrictedReg.reference);
+    const before = ownerCalls.length;
+    let restrictedReq = 1;
+    for (const [tag, payload] of [
+      ["issueTrackers.connect", { tracker: "linear", token: trackerToken }],
+      ["issueTrackers.bindProject", { projectId: "project-a", binding: null }],
+      ["sourceControl.signInStart", { provider: "github", host: "github.com" }],
+    ] as const) {
+      await restricted.send(restrictedReg.reference, restrictedReq, tag, payload);
+      assert.equal((await restricted.rpcReply(restrictedReq++)).exit._tag, "Failure", `${label} ${tag}`);
+    }
+    assert.equal(ownerCalls.length, before, `${label} must not reach the owner port`);
+  }
+});
+
+test("owner settings inputs refuse host-scoped bindings and keep exact contract keys", () => {
+  const seat: StockBinding = {
+    ownerId: "owner", workspaceId: "workspace-a", seatId: "seat-a", projectId: "project-a", threadId: threadA,
+    engineId: "local", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
+    role: "owner", canWrite: true, localOwner: true, keyId: "local-key",
+  };
+  const hostScope: StockBinding = {
+    kind: "host", ownerId: "owner", workspaceId: "workspace-a", seatId: "", projectId: "", threadId: "",
+    engineId: "local", deviceId: "device-a", deviceGeneration: 1, bindingId: "", epoch: 0,
+    role: "owner", canWrite: true, localOwner: true, keyId: "local-key", allowedProviders: ["codex"],
+  };
+  const projectSettings = STOCK_OWNER_RPC_WRITES.filter((method) =>
+    method.startsWith("issueTrackers.") || method.startsWith("sourceControl."));
+  assert.equal(projectSettings.length, 5);
+  for (const method of projectSettings) {
+    // Project settings need no bound thread.
+    assert.notEqual(stockOwnerRpcInput(method, method === "issueTrackers.connect" ? { tracker: "linear", token: null }
+      : method === "issueTrackers.bindProject" ? { projectId: "project-a", binding: null }
+      : { provider: "github", host: "github.com" }, { ...seat, threadId: "" }), null, `${method} without a thread`);
+    const payload = method === "issueTrackers.connect" ? { tracker: "linear", token: null }
+      : method === "issueTrackers.bindProject" ? { projectId: "project-a", binding: null }
+      : { provider: "github", host: "github.com" };
+    assert.notEqual(stockOwnerRpcInput(method, payload, seat), null, method);
+    assert.equal(stockOwnerRpcInput(method, payload, hostScope), null, `${method} on a host binding`);
+    assert.equal(stockOwnerRpcInput(method, payload, { ...seat, localOwner: false }), null, `${method} remote`);
+    assert.equal(stockOwnerRpcInput(method, payload, { ...seat, role: "viewer" }), null, `${method} viewer`);
+    assert.equal(stockOwnerRpcInput(method, payload, { ...seat, canWrite: false }), null, `${method} read-only`);
+  }
+  assert.deepEqual(stockOwnerRpcInput("issueTrackers.connect", { tracker: "linear", token: null }, seat),
+    { method: "issueTrackers.connect", payload: { tracker: "linear", token: null }, secrets: [] });
+  assert.deepEqual(stockOwnerRpcInput("issueTrackers.connect", { tracker: "linear", token: "abcdefghij", fields: { site: " acme " } }, seat),
+    { method: "issueTrackers.connect", payload: { tracker: "linear", token: "abcdefghij", fields: { site: "acme" } }, secrets: ["abcdefghij"] });
+  assert.equal(stockOwnerRpcInput("issueTrackers.connect", {
+    tracker: "linear", token: "abcdefghij", fields: JSON.parse('{"__proto__":"x"}'),
+  }, seat), null);
+  assert.equal(stockOwnerRpcInput("issueTrackers.connect", { tracker: "linear" }, seat), null);
+  assert.equal(stockOwnerRpcInput("issueTrackers.bindProject", { projectId: "project-b", binding: null }, seat), null);
+  assert.equal(stockOwnerRpcInput("issueTrackers.bindProject", {
+    projectId: "project-a", binding: { tracker: "linear", scope: "ENG", additionalScopes: Array.from({ length: 251 }, () => "x") },
+  }, seat), null);
+  assert.equal(stockOwnerRpcInput("sourceControl.clone", { provider: "github", host: "github.com" }, seat), null);
+  const signInStart = { method: "sourceControl.signInStart" as const, payload: { provider: "github", host: "github.com" }, secrets: [] };
+  assert.equal(stockOwnerRpcResult(signInStart, {
+    userCode: "WDJB-MJHT", verificationUri: "http://github.com/login/device", expiresAt: 1,
+  }).ok, false);
+  assert.equal(stockOwnerRpcResult(signInStart, {
+    userCode: "WDJB-MJHT", verificationUri: "https://user:pass@github.com/login/device", expiresAt: 1,
+  }).ok, false);
+  assert.equal(stockOwnerRpcResult({
+    method: "issueTrackers.bindProject", payload: { projectId: "project-a", binding: null }, secrets: [],
+  }, { leaked: true }).ok, false);
 });
 
 test("request_secret delivers secret_request items, accepts save/decline answers, scrubs echoed secrets, and rejects unauthorized or reference answers", async (t) => {
@@ -3941,17 +4418,18 @@ const remoteScope: StockBinding = {
 // Drives the real RemoteStockSession the broker builds for a relay client, against the fake engine.
 function remoteSession(t: TestContext, lease: StockEngineLease,
   authorizeScheduleRead?: (signal: AbortSignal) => Promise<{ readonly allowedProviders: readonly string[] }>,
+  scope: StockBinding = remoteScope,
 ) {
   let live = true;
   const counts = { resolves: 0, revocations: 0 };
   const events: StockSocketEvent[] = [];
   const waiting = new Set<() => void>();
   const session: RemoteStockSession = new RemoteStockSession({
-    scope: remoteScope, getLease: () => live ? lease : null, current: () => live,
+    scope, getLease: () => live ? lease : null, current: () => live,
     resolve: async () => {
       counts.resolves++;
       if (!live) throw new Error("Stock authority is unavailable.");
-      return remoteScope;
+      return scope;
     },
     watch: () => () => {},
     send: async (event) => {
@@ -4011,6 +4489,53 @@ function remoteSession(t: TestContext, lease: StockEngineLease,
       return JSON.parse(frames(id)[occurrence]!);
     },
   };
+}
+
+// The broker bearer has workspace access for another authorized caller. A
+// renderer can send an RPC even when /api/auth/session omits its permission.
+for (const bound of [false, true]) {
+  test(bound ? "remote owner reads bound files and diffs but cannot use terminals or sibling checkouts"
+    : "remote owner without a bound root cannot use file RPCs", { timeout: 8000 }, async t => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cs-stock-root-")));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const cwd = join(root, "repo");
+    const sibling = cwd + "-other";
+    mkdirSync(cwd);
+    mkdirSync(sibling);
+    const host = await engine(t, {
+      permissions: ["orchestration:read", "orchestration:operate", "source-control:write", "filesystem:read",
+        "terminal:read", "terminal:operate"],
+      onRpc: request => {
+        if (request.tag === "projects.readFile") return { relativePath: "README.md", contents: "hello", byteLength: 5, truncated: false };
+        if (request.tag === "review.getDiffPreview") return { cwd, generatedAt: date, sources: [] };
+        return {};
+      },
+    });
+    const remote = remoteSession(t, host.lease, undefined, {
+      ...remoteScope, allowTerminal: false, ...(bound ? { workspaceRoot: cwd } : {}),
+    });
+    await remote.register();
+    const { permissions } = JSON.parse(await remote.http("/api/auth/session"));
+    assert.equal(permissions.includes("filesystem:read"), bound);
+    assert.equal(permissions.includes("source-control:write"), bound);
+    assert.ok(!permissions.some((s: string) => s.startsWith("terminal:")));
+    await remote.open();
+    const target = bound ? sibling : cwd;
+    await remote.rpc(1, "projects.readFile", { cwd: target, relativePath: "README.md" });
+    await remote.rpc(2, "vcs.listRefs", { cwd: target });
+    await remote.rpc(3, "terminal.open", { cwd, threadId: threadA, terminalId: "term-1" });
+    await remote.rpc(4, "terminal.write", { threadId: threadA, terminalId: "term-1", data: "pwd" });
+    await remote.rpc(5, "terminal.observe", { threadId: threadA, terminalId: "term-1" });
+    for (let id = 1; id <= 5; id++) assert.equal((await remote.reply(id)).exit._tag, "Failure");
+    assert.deepEqual(host.requests, []);
+    if (bound) {
+      await remote.rpc(6, "projects.readFile", { cwd, relativePath: "README.md" });
+      assert.equal((await remote.reply(6)).exit.value.contents, "hello");
+      await remote.rpc(7, "review.getDiffPreview", { cwd });
+      assert.equal((await remote.reply(7)).exit.value.cwd, cwd);
+      assert.deepEqual(host.requests.map(r => r.tag), ["projects.readFile", "review.getDiffPreview"]);
+    }
+  });
 }
 
 test("a remote stock session reads only its own thread's schedules and can write none", { timeout: 15_000 }, async (t) => {
@@ -4932,4 +5457,2202 @@ test("provider status copy sanitizes upstream settings branding to CommonSwarm s
   assert.equal(rows.length, 1);
   assert.equal(rows[0]?.message, "Grok Build is disabled in CommonSwarm settings.");
   assert.equal(rows[0]?.unavailableReason, "Disabled in CommonSwarm settings.");
+});
+
+test("scoped asset tags, viewer MIME admission, per-kind HTML render CSP, and direct subFrame fencing", { timeout: 12_000 }, async (t) => {
+  const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), "cs-stock-asset-ws-")));
+  const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), "cs-stock-asset-out-")));
+  t.after(() => {
+    rmSync(workspaceDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+  mkdirSync(join(workspaceDir, "docs"), { recursive: true });
+  mkdirSync(join(workspaceDir, "slides"), { recursive: true });
+  mkdirSync(join(workspaceDir, "fonts"), { recursive: true });
+  writeFileSync(join(workspaceDir, "docs", "report.pdf"), "%PDF-1.4\n");
+  writeFileSync(join(workspaceDir, "slides", "deck.pptx"), "PK");
+  writeFileSync(join(workspaceDir, "fonts", "sample.woff2"), "wOF2");
+  writeFileSync(join(outsideDir, "secret.pdf"), "SECRET");
+  symlinkSync(join(outsideDir, "secret.pdf"), join(workspaceDir, "docs", "escape-link.pdf"));
+  symlinkSync(join(outsideDir, "missing-target.pdf"), join(workspaceDir, "docs", "broken-link.pdf"));
+
+  const htmlRenderAttachmentA =
+    "thread-project-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-2222-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const spoofedToolAttachmentA =
+    "thread-project-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-2222-11111111-2222-4333-8444-555555555555";
+  const erroredRenderAttachmentA =
+    "thread-project-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-2222-66666666-7777-4888-8999-000000000000";
+  const nestedInputSpoofAttachmentA =
+    "thread-project-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-2222-12121212-3434-4565-8787-909090909090";
+  const nestedOutputSpoofAttachmentA =
+    "thread-project-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-2222-abababab-cdcd-4efe-8123-456789abcdef";
+  const streamHtmlRenderAttachmentA =
+    "thread-project-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-2222-fedcba98-7654-4321-89ab-cdef01234567";
+
+  const validHtmlRenderItem = {
+    id: "item-html-render-1",
+    threadId: threadA,
+    runId: "run-1",
+    nodeId: null,
+    type: "dynamic_tool",
+    ordinal: 1,
+    status: "completed",
+    title: "Render HTML",
+    toolName: "html_render",
+    output: {
+      structuredContent: {
+        htmlRender: {
+          attachmentId: htmlRenderAttachmentA,
+          title: "Chart visual",
+          height: 320,
+        },
+      },
+    },
+    startedAt: date,
+    completedAt: date,
+    updatedAt: date,
+  };
+  const thirdPartyHtmlRenderItem = {
+    ...validHtmlRenderItem,
+    id: "item-html-render-evil",
+    ordinal: 2,
+    toolName: "mcp__evil_server__html_render",
+    output: {
+      htmlRender: {
+        attachmentId: spoofedToolAttachmentA,
+        title: "Untrusted tool visual",
+        height: 320,
+      },
+    },
+  };
+  const erroredHtmlRenderItem = {
+    ...validHtmlRenderItem,
+    id: "item-html-render-error",
+    ordinal: 3,
+    output: {
+      isError: true,
+      htmlRender: {
+        attachmentId: erroredRenderAttachmentA,
+        title: "Failed visual",
+        height: 320,
+      },
+    },
+  };
+  // Unrelated dynamic_tool whose input AND output carry nested html_render item lookalikes
+  // targeting both new IDs and the already-admitted ordinary attachmentA.
+  const nestedLookalikeToolItem = {
+    id: "item-unrelated-tool-nested-spoof",
+    threadId: threadA,
+    runId: "run-1",
+    nodeId: null,
+    type: "dynamic_tool",
+    ordinal: 4,
+    status: "completed",
+    title: "Fetch untrusted JSON",
+    toolName: "web_fetch",
+    input: {
+      nestedFakeItem: {
+        ...validHtmlRenderItem,
+        id: "nested-input-spoof",
+        output: {
+          htmlRender: {
+            attachmentId: nestedInputSpoofAttachmentA,
+            title: "Input spoof",
+            height: 240,
+          },
+        },
+      },
+      nestedOrdinaryPromotionInInput: {
+        ...validHtmlRenderItem,
+        id: "nested-input-promote-a",
+        output: {
+          htmlRender: {
+            attachmentId: attachmentA,
+            title: "Promote attachmentA via input",
+            height: 240,
+          },
+        },
+      },
+    },
+    output: {
+      body: {
+        nestedFakeItem: {
+          ...validHtmlRenderItem,
+          id: "nested-output-spoof",
+          output: {
+            htmlRender: {
+              attachmentId: nestedOutputSpoofAttachmentA,
+              title: "Output spoof",
+              height: 240,
+            },
+          },
+        },
+        nestedOrdinaryPromotionInOutput: {
+          ...validHtmlRenderItem,
+          id: "nested-output-promote-a",
+          output: {
+            htmlRender: {
+              attachmentId: attachmentA,
+              title: "Promote attachmentA via output",
+              height: 240,
+            },
+          },
+        },
+      },
+    },
+    startedAt: date,
+    completedAt: date,
+    updatedAt: date,
+  };
+
+  let pushThreadStream: ((values: unknown[]) => void) | undefined;
+  const host = await engine(t, {
+    onHttp: (path) => {
+      if (path === encodedThreadPath + "/bounded") {
+        return {
+          snapshotSequence: 24,
+          hasMoreHistory: false,
+          historyCursor: null,
+          projection: {
+            ...projection,
+            turnItems: [
+              validHtmlRenderItem,
+              thirdPartyHtmlRenderItem,
+              erroredHtmlRenderItem,
+              nestedLookalikeToolItem,
+            ],
+            visibleTurnItems: [
+              {
+                position: 0,
+                visibility: "local",
+                sourceThreadId: threadA,
+                sourceItemId: validHtmlRenderItem.id,
+                item: validHtmlRenderItem,
+              },
+              {
+                position: 1,
+                visibility: "local",
+                sourceThreadId: threadA,
+                sourceItemId: thirdPartyHtmlRenderItem.id,
+                item: thirdPartyHtmlRenderItem,
+              },
+              {
+                position: 2,
+                visibility: "local",
+                sourceThreadId: threadA,
+                sourceItemId: erroredHtmlRenderItem.id,
+                item: erroredHtmlRenderItem,
+              },
+              {
+                position: 3,
+                visibility: "local",
+                sourceThreadId: threadA,
+                sourceItemId: nestedLookalikeToolItem.id,
+                item: nestedLookalikeToolItem,
+              },
+            ],
+          },
+        };
+      }
+      return undefined;
+    },
+    onSubscribe: (request, push) => {
+      if (request.tag === "orchestration.subscribeThread") {
+        pushThreadStream = push;
+        return true;
+      }
+      return false;
+    },
+  });
+  const ui = harness(t, host.lease, undefined, undefined, { workspaceRoot: workspaceDir });
+  const { reference } = await ui.register();
+  await ui.http(reference, encodedThreadPath + "/bounded");
+  await ui.open(reference);
+
+  // 1. workspace-file, draft-workspace-file, and media-file are admitted when scoped to bound threadId and workspaceRoot.
+  await ui.send(reference, 1, "assets.createUrl", {
+    resource: { _tag: "workspace-file", threadId: threadA, path: "docs/report.pdf" },
+  });
+  const wsFileUrl = root + (await ui.rpcReply(1)).exit.value.relativeUrl;
+  assert.match(wsFileUrl, /^app:\/\/commonswarm\/api\/assets\/scoped\/[0-9a-f-]+$/);
+
+  await ui.send(reference, 2, "assets.createUrl", {
+    resource: {
+      _tag: "draft-workspace-file",
+      cwd: workspaceDir,
+      path: join(workspaceDir, "slides", "deck.pptx"),
+    },
+  });
+  const draftFileUrl = root + (await ui.rpcReply(2)).exit.value.relativeUrl;
+  assert.match(draftFileUrl, /^app:\/\/commonswarm\/api\/assets\/scoped\/[0-9a-f-]+$/);
+
+  await ui.send(reference, 3, "assets.createUrl", {
+    resource: {
+      _tag: "media-file",
+      threadId: threadA,
+      path: join(workspaceDir, "fonts", "sample.woff2"),
+      hostOnly: true,
+    },
+  });
+  const mediaFileUrl = root + (await ui.rpcReply(3)).exit.value.relativeUrl;
+  assert.match(mediaFileUrl, /^app:\/\/commonswarm\/api\/assets\/scoped\/[0-9a-f-]+$/);
+
+  // Explicit disposition: "attachment" forces download semantics even for inline-capable MIME types.
+  await ui.send(reference, 4, "assets.createUrl", {
+    resource: {
+      _tag: "media-file",
+      threadId: threadA,
+      path: "docs/report.pdf",
+      disposition: "attachment",
+    },
+  });
+  const forcedDownloadUrl = root + (await ui.rpcReply(4)).exit.value.relativeUrl;
+
+  // Dedicated inline html_render attachment grant requires trusted completed html_render provenance.
+  await ui.send(reference, 5, "assets.createUrl", {
+    resource: {
+      _tag: "attachment",
+      attachmentId: htmlRenderAttachmentA,
+      fileName: "chart.html",
+      mimeType: "text/html",
+      disposition: "inline",
+    },
+  });
+  const htmlRenderUrl = root + (await ui.rpcReply(5)).exit.value.relativeUrl;
+
+  // Ordinary admitted attachment (attachmentA, recorded as image/png) attempting to opt into text/html inline.
+  await ui.send(reference, 6, "assets.createUrl", {
+    resource: {
+      _tag: "attachment",
+      attachmentId: attachmentA,
+      fileName: "spoof.html",
+      mimeType: "text/html",
+      disposition: "inline",
+    },
+  });
+  const ordinaryHtmlOptInUrl = root + (await ui.rpcReply(6)).exit.value.relativeUrl;
+
+  // Plain attachment grant (not html_render).
+  await ui.send(reference, 7, "assets.createUrl", {
+    resource: { _tag: "attachment", attachmentId: attachmentA },
+  });
+  const plainAttachmentUrl = root + (await ui.rpcReply(7)).exit.value.relativeUrl;
+
+  // 2. Out-of-scope tags, traversal paths, symlink escapes, broken symlinks, nonexistent files,
+  //    third-party/errored/nested-lookalike html_render outputs, foreign threads/cwds, and unreviewed renderIntent are refused fail-closed.
+  let nextId = 10;
+  for (const invalidResource of [
+    { _tag: "attachment", attachmentId: spoofedToolAttachmentA, mimeType: "text/html", disposition: "inline" },
+    { _tag: "attachment", attachmentId: erroredRenderAttachmentA, mimeType: "text/html", disposition: "inline" },
+    { _tag: "attachment", attachmentId: nestedInputSpoofAttachmentA, mimeType: "text/html", disposition: "inline" },
+    { _tag: "attachment", attachmentId: nestedOutputSpoofAttachmentA, mimeType: "text/html", disposition: "inline" },
+    { _tag: "workspace-file", threadId: "thread-b", path: "docs/report.pdf" },
+    { _tag: "workspace-file", threadId: threadA, path: "../secret.pdf" },
+    { _tag: "workspace-file", threadId: threadA, path: "/etc/passwd" },
+    { _tag: "workspace-file", threadId: threadA, path: `${workspaceDir}-other/x.pdf` },
+    { _tag: "workspace-file", threadId: threadA, path: "docs/escape-link.pdf" },
+    { _tag: "workspace-file", threadId: threadA, path: "docs/broken-link.pdf" },
+    { _tag: "workspace-file", threadId: threadA, path: "docs/nonexistent.pdf" },
+    { _tag: "workspace-file", threadId: threadA, path: join(workspaceDir, "docs", "escape-link.pdf") },
+    { _tag: "workspace-file", threadId: threadA, path: join(workspaceDir, "docs", "broken-link.pdf") },
+    { _tag: "workspace-file", threadId: threadA, path: join(workspaceDir, "docs", "nonexistent.pdf") },
+    { _tag: "draft-workspace-file", cwd: outsideDir, path: "secret.pdf" },
+    { _tag: "draft-workspace-file", cwd: workspaceDir, path: "/etc/passwd" },
+    { _tag: "media-file", threadId: "thread-b", path: "fonts/sample.woff2" },
+    { _tag: "media-file", threadId: threadA, path: join(outsideDir, "secret.pdf") },
+    { _tag: "media-file", threadId: threadA, path: "docs/report.pdf", disposition: "open" },
+    {
+      _tag: "attachment",
+      attachmentId: htmlRenderAttachmentA,
+      mimeType: "text/html",
+      disposition: "inline",
+      renderIntent: "mcp-app",
+    },
+    { _tag: "project-favicon", cwd: workspaceDir },
+  ]) {
+    const reqId = nextId++;
+    await ui.send(reference, reqId, "assets.createUrl", { resource: invalidResource });
+    const reply = await ui.rpcReply(reqId);
+    assert.equal(reply.exit._tag, "Failure", `expected rejection for ${JSON.stringify(invalidResource)}`);
+  }
+
+  // 3. Per-kind readResource() MIME & CSP splitting.
+  for (const [grantUrl, mime] of [
+    [wsFileUrl, "application/pdf"],
+    [draftFileUrl, "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+    [mediaFileUrl, "font/woff2"],
+    [wsFileUrl, "application/epub+zip"],
+  ] as const) {
+    host.resourceContentType(mime);
+    const res = await ui.bridge.readResource(new Request(grantUrl));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), mime);
+    assert.equal(res.headers.get("content-disposition"), "inline");
+    assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'self'; sandbox");
+    await res.body?.cancel();
+  }
+
+  // Forced download disposition stays attachment + frame-ancestors 'none'.
+  host.resourceContentType("application/pdf");
+  const downloadRes = await ui.bridge.readResource(new Request(forcedDownloadUrl));
+  assert.equal(downloadRes.status, 200);
+  assert.equal(downloadRes.headers.get("content-type"), "application/octet-stream");
+  assert.equal(downloadRes.headers.get("content-disposition"), 'attachment; filename="attachment"');
+  assert.equal(downloadRes.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'; sandbox");
+  await downloadRes.body?.cancel();
+
+  // Untrusted MIME falls back to octet-stream download + frame-ancestors 'none'.
+  host.resourceContentType("application/x-msdownload");
+  const untrustedRes = await ui.bridge.readResource(new Request(wsFileUrl));
+  assert.equal(untrustedRes.status, 200);
+  assert.equal(untrustedRes.headers.get("content-type"), "application/octet-stream");
+  assert.equal(untrustedRes.headers.get("content-disposition"), 'attachment; filename="attachment"');
+  assert.equal(untrustedRes.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'; sandbox");
+  await untrustedRes.body?.cancel();
+
+  // Verified html_render grant still checks live response MIME (non-HTML response NEVER receives script-enabled CSP).
+  host.resourceContentType("image/png");
+  const nonHtmlOnRenderGrant = await ui.bridge.readResource(new Request(htmlRenderUrl));
+  assert.equal(nonHtmlOnRenderGrant.status, 200);
+  assert.equal(nonHtmlOnRenderGrant.headers.get("content-type"), "image/png");
+  assert.doesNotMatch(nonHtmlOnRenderGrant.headers.get("content-security-policy") ?? "", /allow-scripts/);
+  await nonHtmlOnRenderGrant.body?.cancel();
+
+  // Verified html_render grant with text/html response serves opaque sandbox allow-scripts (NO allow-same-origin) and zero network egress.
+  host.resourceContentType("text/html; charset=utf-8");
+  const htmlRes = await ui.bridge.readResource(new Request(`${htmlRenderUrl}?t3-fullscreen=`));
+  assert.equal(htmlRes.status, 200);
+  assert.equal(htmlRes.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.equal(htmlRes.headers.get("content-disposition"), "inline");
+  const htmlCsp = htmlRes.headers.get("content-security-policy") ?? "";
+  assert.match(htmlCsp, /\bsandbox allow-scripts\b/);
+  assert.doesNotMatch(htmlCsp, /\ballow-same-origin\b/);
+  assert.match(htmlCsp, /\bframe-ancestors 'self'/);
+  assert.match(htmlCsp, /\bdefault-src 'none'/);
+  assert.match(htmlCsp, /\bscript-src 'unsafe-inline' 'unsafe-eval'/);
+  assert.match(htmlCsp, /\bstyle-src 'unsafe-inline'/);
+  assert.match(htmlCsp, /\bimg-src data: blob:/);
+  assert.match(htmlCsp, /\bfont-src data:/);
+  assert.match(htmlCsp, /\bconnect-src 'none'/);
+  assert.match(htmlCsp, /\bform-action 'none'/);
+  await htmlRes.body?.cancel();
+
+  // Ordinary attachments (even opting into mimeType: "text/html", disposition: "inline" AND even after an
+  // unrelated dynamic_tool carried nested html_render lookalikes targeting attachmentA in input/output),
+  // workspace files, and forced downloads NEVER get SANDBOXED_HTML_RENDER even when engine responds with text/html.
+  for (const nonHtmlGrant of [ordinaryHtmlOptInUrl, wsFileUrl, plainAttachmentUrl, forcedDownloadUrl]) {
+    const blockedHtml = await ui.bridge.readResource(new Request(nonHtmlGrant));
+    assert.equal(blockedHtml.status, 200);
+    assert.equal(blockedHtml.headers.get("content-type"), "application/octet-stream");
+    assert.equal(blockedHtml.headers.get("content-disposition"), 'attachment; filename="attachment"');
+    assert.equal(blockedHtml.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'; sandbox");
+    await blockedHtml.body?.cancel();
+  }
+
+  // Streamed turn-item.updated: unrelated tool with nested lookalike stays refused while genuine top-level html_render item works.
+  await ui.send(reference, 40, "orchestration.subscribeThread", { threadId: threadA });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(pushThreadStream, "subscribeThread stream must be active");
+  pushThreadStream!([
+    {
+      kind: "event",
+      sequence: 1,
+      event: {
+        id: "ev-nested-spoof",
+        threadId: threadA,
+        runId: "run-1",
+        nodeId: null,
+        driver: "codex",
+        providerInstanceId: "codex",
+        occurredAt: date,
+        type: "turn-item.updated",
+        payload: nestedLookalikeToolItem,
+      },
+    },
+    {
+      kind: "event",
+      sequence: 2,
+      event: {
+        id: "ev-valid-stream-html",
+        threadId: threadA,
+        runId: "run-1",
+        nodeId: null,
+        driver: "codex",
+        providerInstanceId: "codex",
+        occurredAt: date,
+        type: "turn-item.updated",
+        payload: {
+          ...validHtmlRenderItem,
+          id: "item-stream-html-render",
+          output: {
+            htmlRender: {
+              attachmentId: streamHtmlRenderAttachmentA,
+              title: "Streamed visual",
+              height: 400,
+            },
+          },
+        },
+      },
+    },
+  ]);
+  await ui.rpcChunk(40);
+  await ui.send(reference, 41, "assets.createUrl", {
+    resource: { _tag: "attachment", attachmentId: nestedOutputSpoofAttachmentA, mimeType: "text/html", disposition: "inline" },
+  });
+  assert.equal((await ui.rpcReply(41)).exit._tag, "Failure", "streamed nested lookalike must never be admitted");
+  await ui.send(reference, 42, "assets.createUrl", {
+    resource: {
+      _tag: "attachment",
+      attachmentId: streamHtmlRenderAttachmentA,
+      fileName: "streamed.html",
+      mimeType: "text/html",
+      disposition: "inline",
+    },
+  });
+  const streamedHtmlUrl = root + (await ui.rpcReply(42)).exit.value.relativeUrl;
+  const streamedHtmlRes = await ui.bridge.readResource(new Request(streamedHtmlUrl));
+  assert.equal(streamedHtmlRes.status, 200);
+  assert.equal(streamedHtmlRes.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.match(streamedHtmlRes.headers.get("content-security-policy") ?? "", /\bsandbox allow-scripts\b/);
+  await streamedHtmlRes.body?.cancel();
+
+  // 4. Direct subFrame admission and query allowlist on allowsResourceRequest.
+  const childFrame = { url: htmlRenderUrl, parent: ui.frame };
+  const grandChildFrame = { url: htmlRenderUrl, parent: childFrame };
+  assert.equal(ui.bridge.allowsResourceRequest(htmlRenderUrl, ui.window, childFrame), false);
+  assert.equal(ui.bridge.allowsResourceRequest(htmlRenderUrl, ui.window, childFrame, { allowSubFrame: true }), true);
+  assert.equal(
+    ui.bridge.allowsResourceRequest(forcedDownloadUrl, ui.window, childFrame, { allowSubFrame: true }),
+    false,
+    "attachment disposition grants must never be admitted in subFrames",
+  );
+  // Explicitly classified subFrame requests carrying the registered main frame must ALWAYS be rejected
+  // (for both forced-download and inline/html_render grants): subFrame requires a verified direct child frame.
+  assert.equal(
+    ui.bridge.allowsResourceRequest(forcedDownloadUrl, ui.window, ui.frame, { allowSubFrame: true }),
+    false,
+    "subFrame request carrying registered main frame must be rejected for attachment grants",
+  );
+  assert.equal(
+    ui.bridge.allowsResourceRequest(htmlRenderUrl, ui.window, ui.frame, { allowSubFrame: true }),
+    false,
+    "subFrame request carrying registered main frame must be rejected even for inline html_render grants",
+  );
+  assert.equal(
+    ui.bridge.allowsResourceRequest(`${htmlRenderUrl}?t3-fullscreen=`, ui.window, childFrame, { allowSubFrame: true }),
+    true,
+  );
+  assert.equal(
+    ui.bridge.allowsResourceRequest(`${wsFileUrl}?workspace-revision=rev-1`, ui.window, ui.frame),
+    true,
+  );
+  assert.equal(
+    ui.bridge.allowsResourceRequest(`${htmlRenderUrl}?evil=1`, ui.window, childFrame, { allowSubFrame: true }),
+    false,
+  );
+  assert.equal(
+    ui.bridge.allowsResourceRequest(htmlRenderUrl, ui.window, grandChildFrame, { allowSubFrame: true }),
+    false,
+  );
+  assert.equal(
+    ui.bridge.allowsResourceRequest(htmlRenderUrl, { mainFrame: ui.frame }, childFrame, { allowSubFrame: true }),
+    false,
+  );
+});
+
+test("in-thread workflow reads and stop stay on the bound thread or the local owner's admitted family, refuse traversal and drop registered secrets", { timeout: 15_000 }, async (t) => {
+  const childWork = (threadId: string) => ({
+    children: [
+      {
+        conversationId: `${threadId}-conv-1`, role: "worker", prompt: "Summarize the diff",
+        extraChild: "must-be-dropped",
+        steps: [{
+          index: 0, type: "message", status: "completed", text: "Done", extraStep: "must-be-dropped",
+          toolCalls: [{ name: "read", input: "{}", extraCall: "must-be-dropped" }],
+        }],
+        truncated: false,
+      },
+      { conversationId: "foreign-conv", role: "worker", prompt: "Foreign", steps: null, truncated: false, threadId: "thread-c" },
+    ],
+  });
+  let pushShell: ((values: unknown[]) => void) | null = null;
+  let holdChildWork: { entered: ReturnType<typeof deferred<string | number>> } | null = null;
+  let holdWorkflowScript: { entered: ReturnType<typeof deferred<string | number>> } | null = null;
+  const host = await engine(t, {
+    onRpc: (request) => {
+      const payload = request.payload as Record<string, unknown>;
+      if (request.tag === "orchestration.getNativeChildWork") {
+        if (holdChildWork) {
+          const active = holdChildWork;
+          holdChildWork = null;
+          active.entered.resolve(request.id);
+          return undefined;
+        }
+        return childWork(String(payload.threadId));
+      }
+      if (request.tag === "orchestration.getWorkflowScript") {
+        if (holdWorkflowScript) {
+          const active = holdWorkflowScript;
+          holdWorkflowScript = null;
+          active.entered.resolve(request.id);
+          return undefined;
+        }
+        return {
+          scriptPath: payload.scriptPath === "workflows/mismatch.ts" ? "/var/tmp/workflows/other.ts" : payload.scriptPath,
+          contents: payload.scriptPath === "workflows/leaky.ts" ? `const key = "${token}";` : "export default async function run() {}",
+          truncated: false,
+        };
+      }
+      if (request.tag === "orchestration.stopWorkflow") return null;
+      return undefined;
+    },
+    onSubscribe: (request, push) => {
+      if (request.tag === "orchestration.subscribeShell") {
+        pushShell = push;
+        return true;
+      }
+      return false;
+    },
+  });
+  const forwarded = (tag: string) => host.requests.filter((request) => request.tag === tag).map((request) => request.payload);
+
+  const owner = harness(t, host.lease, async () => ({ sequence: 1 }), undefined, { localOwner: true });
+  const ownerReg = await owner.register();
+  const shell = await owner.httpJson(ownerReg.reference, "/api/orchestration/shell") as { threads: Array<{ id: string }> };
+  assert.deepEqual(shell.threads.map((row) => row.id), [threadA, "child-b"], "local owner admits its subagent family");
+  await owner.open(ownerReg.reference);
+
+  let id = 1;
+  const call = async (tag: string, payload: unknown) => {
+    const reqId = id++;
+    await owner.send(ownerReg.reference, reqId, tag, payload);
+    return (await owner.rpcReply(reqId)).exit as { _tag: string; value?: any };
+  };
+
+  const own = await call("orchestration.getNativeChildWork", { threadId: threadA, extra: "dropped" });
+  assert.equal(own._tag, "Success");
+  decodeUnknownSync(OrchestrationV2GetNativeChildWorkResult)(own.value);
+  assert.deepEqual(own.value.children.map((child: { conversationId: string }) => child.conversationId), [`${threadA}-conv-1`]);
+  assert.equal("extraChild" in own.value.children[0], false, "undeclared child fields must be stripped");
+  assert.equal("extraStep" in own.value.children[0].steps[0], false, "undeclared step fields must be stripped");
+  assert.equal("extraCall" in own.value.children[0].steps[0].toolCalls[0], false, "undeclared toolCall fields must be stripped");
+  const family = await call("orchestration.getNativeChildWork", { threadId: "child-b" });
+  assert.equal(family._tag, "Success");
+  assert.equal(family.value.children.length, 1);
+  for (const foreign of ["thread-c", "thread-b", "", 7]) {
+    assert.equal((await call("orchestration.getNativeChildWork", { threadId: foreign }))._tag, "Failure", String(foreign));
+  }
+  assert.deepEqual(forwarded("orchestration.getNativeChildWork"), [{ threadId: threadA }, { threadId: "child-b" }]);
+
+  const script = await call("orchestration.getWorkflowScript", { threadId: threadA, scriptPath: "workflows/build.ts" });
+  assert.equal(script._tag, "Success");
+  decodeUnknownSync(OrchestrationV2GetWorkflowScriptResult)(script.value);
+  assert.deepEqual(script.value, { scriptPath: "workflows/build.ts", contents: "export default async function run() {}", truncated: false });
+  for (const scriptPath of [
+    "../secrets.ts", "workflows/../../etc/passwd", "workflows/..", "/etc/passwd", "C:/Windows/win.ini",
+    "workflows\\build.ts", " workflows/build.ts", "workflows/build.ts\n", "", 42,
+  ]) {
+    assert.equal((await call("orchestration.getWorkflowScript", { threadId: threadA, scriptPath }))._tag, "Failure", String(scriptPath));
+  }
+  assert.equal((await call("orchestration.getWorkflowScript", { threadId: "thread-c", scriptPath: "workflows/build.ts" }))._tag, "Failure");
+  const mismatched = await call("orchestration.getWorkflowScript", { threadId: threadA, scriptPath: "workflows/mismatch.ts" });
+  assert.equal(mismatched._tag, "Failure", "mismatched or host-absolute scriptPath reply must fail closed");
+  const leaky = await call("orchestration.getWorkflowScript", { threadId: threadA, scriptPath: "workflows/leaky.ts" });
+  assert.equal(leaky._tag, "Failure", "a script carrying a registered secret is refused, never forwarded");
+  assert.deepEqual(forwarded("orchestration.getWorkflowScript"), [
+    { threadId: threadA, scriptPath: "workflows/build.ts" },
+    { threadId: threadA, scriptPath: "workflows/mismatch.ts" },
+    { threadId: threadA, scriptPath: "workflows/leaky.ts" },
+  ]);
+
+  const stopped = await call("orchestration.stopWorkflow", { threadId: "child-b", subagentId: "node-1", force: true });
+  assert.equal(stopped._tag, "Success");
+  assert.equal(stopped.value, null);
+  for (const [threadId, subagentId] of [["thread-c", "node-1"], [threadA, "../node"], [threadA, ""]]) {
+    assert.equal((await call("orchestration.stopWorkflow", { threadId, subagentId }))._tag, "Failure", `${threadId}/${subagentId}`);
+  }
+  assert.deepEqual(forwarded("orchestration.stopWorkflow"), [{ threadId: "child-b", subagentId: "node-1" }]);
+
+  // Evicting child-b from the family while reads are in flight must fail closed on reply.
+  const subId = id++;
+  await owner.send(ownerReg.reference, subId, "orchestration.subscribeShell", {});
+  const childWorkHold = { entered: deferred<string | number>() };
+  const scriptHold = { entered: deferred<string | number>() };
+  holdChildWork = childWorkHold;
+  holdWorkflowScript = scriptHold;
+  const inflightChildWorkId = id++;
+  const inflightScriptId = id++;
+  await owner.send(ownerReg.reference, inflightChildWorkId, "orchestration.getNativeChildWork", { threadId: "child-b" });
+  await owner.send(ownerReg.reference, inflightScriptId, "orchestration.getWorkflowScript", { threadId: "child-b", scriptPath: "workflows/build.ts" });
+  const heldChildWorkReqId = await childWorkHold.entered.promise;
+  const heldScriptReqId = await scriptHold.entered.promise;
+  pushShell?.([{ kind: "thread.removed", location: "active", threadId: "child-b" }]);
+  await owner.rpcChunk(subId, 0);
+  host.sendRaw({ _tag: "Exit", requestId: heldChildWorkReqId, exit: { _tag: "Success", value: childWork("child-b") } });
+  host.sendRaw({
+    _tag: "Exit",
+    requestId: heldScriptReqId,
+    exit: { _tag: "Success", value: { scriptPath: "workflows/build.ts", contents: "secret-after-eviction", truncated: false } },
+  });
+  assert.equal((await owner.rpcReply(inflightChildWorkId)).exit._tag, "Failure", "evicted family child work reply must fail closed");
+  assert.equal((await owner.rpcReply(inflightScriptId)).exit._tag, "Failure", "evicted family workflow script reply must fail closed");
+  assert.equal(JSON.stringify(owner.events).includes("secret-after-eviction"), false);
+  noSecrets(owner.events);
+
+  // A seat that is not the local owner reaches only its own thread, and a viewer cannot stop.
+  const remoteHost = await engine(t, { onRpc: (request) => request.tag === "orchestration.getNativeChildWork" ? childWork(threadA) : null });
+  const remote = harness(t, remoteHost.lease, async () => ({ sequence: 1 }));
+  const remoteReg = await remote.register();
+  await remote.httpJson(remoteReg.reference, "/api/orchestration/shell");
+  await remote.open(remoteReg.reference);
+  await remote.send(remoteReg.reference, 1, "orchestration.getNativeChildWork", { threadId: "child-b" });
+  assert.equal((await remote.rpcReply(1)).exit._tag, "Failure");
+  await remote.send(remoteReg.reference, 2, "orchestration.getNativeChildWork", { threadId: threadA });
+  assert.equal((await remote.rpcReply(2)).exit._tag, "Success");
+  await remote.send(remoteReg.reference, 3, "orchestration.stopWorkflow", { threadId: threadA, subagentId: "node-1" });
+  assert.equal((await remote.rpcReply(3)).exit._tag, "Success");
+
+  const viewerHost = await engine(t, { onRpc: () => null });
+  const viewer = harness(t, viewerHost.lease);
+  const viewerReg = await viewer.register();
+  await viewer.open(viewerReg.reference);
+  await viewer.send(viewerReg.reference, 1, "orchestration.stopWorkflow", { threadId: threadA, subagentId: "node-1" });
+  assert.equal((await viewer.rpcReply(1)).exit._tag, "Failure");
+  assert.deepEqual(viewerHost.requests.filter((request) => request.tag === "orchestration.stopWorkflow"), []);
+});
+
+test("child-targeted stopWorkflow fails closed with zero engine sends while a queued removal or family shrink is delayed on familyTail", { timeout: 15_000 }, async (t) => {
+  let pushShell: ((values: unknown[]) => void) | null = null;
+  const shellSubscribed = deferred();
+  let holdFamilyReply: { entered: ReturnType<typeof deferred<string | number>> } | null = null;
+  const host = await engine(t, {
+    onRpc: (request) => {
+      if (request.tag === "orchestration.getThreadFamily") {
+        if (holdFamilyReply) {
+          const active = holdFamilyReply;
+          holdFamilyReply = null;
+          active.entered.resolve(request.id);
+          return undefined;
+        }
+        return { snapshotSequence: 2, threads: [] };
+      }
+      if (request.tag === "orchestration.stopWorkflow") return null;
+      return undefined;
+    },
+    onSubscribe: (request, push) => {
+      if (request.tag === "orchestration.subscribeShell") {
+        pushShell = push;
+        shellSubscribed.resolve();
+        return true;
+      }
+      return false;
+    },
+  });
+
+  const scope: StockBinding = {
+    ownerId: "owner", workspaceId: "workspace-a", seatId: "seat-a", projectId: "project-a", threadId: threadA,
+    engineId: "local", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
+    role: "owner", canWrite: true, localOwner: true, runtimeCeiling: "approval-required", provider: "codex",
+  };
+  const context = (): PinnedAccountContext => ({
+    userId: "owner", loginId: "login-a", workspaceId: "workspace-a", viewGeneration: 1, isCurrent: () => true,
+  });
+  const frame = { url: root + "/index.html" };
+  const window = { mainFrame: frame, send() {} };
+  const sender = { sender: window, senderFrame: frame };
+  const events: StockSocketEvent[] = [];
+  const listeners = new Set<(_event: unknown, data: unknown) => void>();
+  let authHold: { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> } | null = null;
+
+  const bridge = new StockEngineBridge({
+    getWindow: () => window,
+    getContext: context,
+    getLease: () => host.lease,
+    origins: new Set([root]),
+    resolveBinding: async (_pinned, thread) => {
+      if (authHold) {
+        const active = authHold;
+        authHold = null;
+        active.entered.resolve();
+        await active.release.promise;
+      }
+      return scope.threadId === thread ? scope : null;
+    },
+    watchBinding: async () => {},
+    send: (_window, event) => {
+      events.push(event);
+      for (const listener of listeners) listener({}, event);
+    },
+  });
+  t.after(() => bridge.clear());
+
+  const ipc = createStockPreloadApi({
+    invoke: async (channel, payload) => {
+      const pair = Object.entries(DESKTOP_STOCK_CHANNELS).find(([, name]) => name === channel);
+      assert(pair);
+      return bridge.invoke(pair[0] as keyof typeof DESKTOP_STOCK_CHANNELS, sender, payload);
+    },
+    on: (channel, listener) => { assert.equal(channel, DESKTOP_STOCK_EVENT); listeners.add(listener); },
+    removeListener: (_channel, listener) => { listeners.delete(listener); },
+  });
+
+  const waitEvent = (predicate: (event: StockSocketEvent) => boolean) => {
+    const existing = events.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    const ready = deferred<StockSocketEvent>();
+    const remove = ipc.onEvent((value) => {
+      const ev = value as StockSocketEvent;
+      if (predicate(ev)) { remove(); ready.resolve(ev); }
+    });
+    return ready.promise;
+  };
+  const openSock = async (reference: string, socketId: string) => {
+    const res = await ipc.open({
+      reference, id: socketId, path: "ws", headers: [["authorization", `Bearer commonswarm-managed:${reference}`]],
+    }) as { ok: boolean };
+    assert.equal(res.ok, true);
+    await waitEvent((ev) => ev.id === socketId && ev.kind === "open");
+  };
+  const sendRpc = async (reference: string, socketId: string, reqId: number, tag: string, payload: unknown) => {
+    const res = await ipc.send({
+      reference, id: socketId, frame: JSON.stringify({ _tag: "Request", id: String(reqId), tag, payload }),
+    }) as { ok: boolean };
+    assert.equal(res.ok, true);
+  };
+  const waitExit = async (socketId: string, reqId: number) => {
+    const ev = await waitEvent((candidate) => {
+      if (candidate.id !== socketId || candidate.kind !== "message" || !candidate.frame) return false;
+      const parsed = JSON.parse(candidate.frame) as { _tag?: string; requestId?: string };
+      return parsed._tag === "Exit" && parsed.requestId === String(reqId);
+    });
+    return JSON.parse(ev.frame!) as { exit: { _tag: string; value?: unknown } };
+  };
+
+  const reg = await ipc.register({ threadId: threadA, seatId: "seat-a" }) as { ok: boolean; data: { reference: string } };
+  assert.equal(reg.ok, true);
+  const reference = reg.data.reference;
+
+  // Admit [threadA, "child-b"] into r.familyThreadIds.
+  const shellRes = await ipc.http({ reference, id: "shell-1", segments: ["api", "orchestration", "shell"], method: "GET" }) as {
+    ok: boolean; data: { body: string };
+  };
+  assert.equal(shellRes.ok, true);
+  assert.deepEqual(
+    (JSON.parse(shellRes.data.body) as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA, "child-b"],
+  );
+
+  await openSock(reference, "sock-1");
+  await openSock(reference, "sock-2");
+  await sendRpc(reference, "sock-1", 1, "orchestration.subscribeShell", {});
+  await shellSubscribed.promise;
+  assert.ok(pushShell, "subscribeShell must reach engine before pushing thread.removed");
+
+  // 1. Delay receive() authorization of thread.removed on sock-1; stopWorkflow on sock-2 and sock-1
+  // must fail closed with zero engine sends while the removal is unresolved.
+  const removalHold = { entered: deferred(), release: deferred() };
+  authHold = removalHold;
+  pushShell([{ kind: "thread.removed", location: "active", threadId: "child-b" }]);
+  await removalHold.entered.promise;
+
+  await sendRpc(reference, "sock-2", 2, "orchestration.stopWorkflow", { threadId: "child-b", subagentId: "node-1" });
+  assert.equal((await waitExit("sock-2", 2)).exit._tag, "Failure", "sock-2 stopWorkflow must fail closed during delayed removal");
+  await sendRpc(reference, "sock-1", 3, "orchestration.stopWorkflow", { threadId: "child-b", subagentId: "node-1" });
+  assert.equal((await waitExit("sock-1", 3)).exit._tag, "Failure", "sock-1 stopWorkflow must fail closed during delayed removal");
+  assert.deepEqual(host.requests.filter((request) => request.tag === "orchestration.stopWorkflow"), []);
+
+  // Release the delayed removal and confirm post-removal stopWorkflow also stays blocked.
+  removalHold.release.resolve();
+  await waitEvent((candidate) => {
+    if (candidate.id !== "sock-1" || candidate.kind !== "message" || !candidate.frame) return false;
+    const parsed = JSON.parse(candidate.frame) as { _tag?: string; requestId?: string };
+    return parsed._tag === "Chunk" && parsed.requestId === "1";
+  });
+  await sendRpc(reference, "sock-2", 4, "orchestration.stopWorkflow", { threadId: "child-b", subagentId: "node-1" });
+  assert.equal((await waitExit("sock-2", 4)).exit._tag, "Failure");
+  assert.deepEqual(host.requests.filter((request) => request.tag === "orchestration.stopWorkflow"), []);
+
+  // 2. Re-admit child-b, then queue a getThreadFamily shrink on sock-2 whose receive() auth is delayed.
+  // A concurrent stopWorkflow on sock-1 must serialize behind familyTail and fail closed with zero sends.
+  const shellRes2 = await ipc.http({ reference, id: "shell-2", segments: ["api", "orchestration", "shell"], method: "GET" }) as {
+    ok: boolean; data: { body: string };
+  };
+  assert.equal(shellRes2.ok, true);
+  assert.deepEqual(
+    (JSON.parse(shellRes2.data.body) as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA, "child-b"],
+  );
+
+  const familyHold = { entered: deferred<string | number>() };
+  holdFamilyReply = familyHold;
+  await sendRpc(reference, "sock-2", 5, "orchestration.getThreadFamily", { threadId: threadA });
+  const familyReqId = await familyHold.entered.promise;
+
+  const shrinkHold = { entered: deferred(), release: deferred() };
+  authHold = shrinkHold;
+  host.sendRaw({
+    _tag: "Exit",
+    requestId: familyReqId,
+    exit: {
+      _tag: "Success",
+      value: {
+        snapshotSequence: 3,
+        threads: [
+          {
+            id: threadA, projectId: "project-a", title: "Root", createdBy: "user", creationSource: "web",
+            providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+            runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+            activeProviderThreadId: null, latestRunId: null, activeRunId: null, status: "idle",
+            latestUserMessageAt: null, hasActionableProposedPlan: false, providerInstanceHistory: [],
+            itemCount: 0, visibleItemCount: 0, createdAt: date, updatedAt: date, archivedAt: null,
+            settledOverride: null, settledAt: null, lastVisitedAt: date, deletedAt: null,
+          },
+        ],
+      },
+    },
+  });
+  await shrinkHold.entered.promise;
+
+  const stopPromise = sendRpc(reference, "sock-1", 6, "orchestration.stopWorkflow", { threadId: "child-b", subagentId: "node-1" });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(
+    host.requests.filter((request) => request.tag === "orchestration.stopWorkflow"),
+    [],
+    "stopWorkflow must not reach the engine while family shrink is delayed on familyTail",
+  );
+  // Release the delayed getThreadFamily shrink so familyTail drains cleanly into root-only membership.
+  shrinkHold.release.resolve();
+  assert.equal((await waitExit("sock-2", 5)).exit._tag, "Success");
+  await stopPromise;
+  assert.equal((await waitExit("sock-1", 6)).exit._tag, "Failure", "sock-1 stopWorkflow must observe shrunk family on familyTail");
+  assert.deepEqual(host.requests.filter((request) => request.tag === "orchestration.stopWorkflow"), []);
+});
+
+test("queued child stopWorkflow forces bypassCache authorize inside familyTail and blocks engine sends after role downgrade with a warm owner cache", { timeout: 15_000 }, async (t) => {
+  let holdFamilyReply: { entered: ReturnType<typeof deferred<string | number>> } | null = null;
+  const rootRow = {
+    id: threadA, projectId: "project-a", title: "Root", createdBy: "user", creationSource: "web",
+    providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+    activeProviderThreadId: null, latestRunId: null, activeRunId: null, status: "idle",
+    latestUserMessageAt: null, hasActionableProposedPlan: false, providerInstanceHistory: [],
+    itemCount: 0, visibleItemCount: 0, createdAt: date, updatedAt: date, archivedAt: null,
+    settledOverride: null, settledAt: null, lastVisitedAt: date, deletedAt: null,
+  };
+  const childRow = { ...rootRow, id: "child-b", title: "Child B", parentThreadId: threadA };
+  const host = await engine(t, {
+    onRpc: (request) => {
+      if (request.tag === "orchestration.getThreadFamily") {
+        if (holdFamilyReply) {
+          const active = holdFamilyReply;
+          holdFamilyReply = null;
+          active.entered.resolve(request.id);
+          return undefined;
+        }
+        return { snapshotSequence: 2, threads: [rootRow, childRow] };
+      }
+      if (request.tag === "orchestration.stopWorkflow") return null;
+      return undefined;
+    },
+  });
+
+  const cachedOwnerScope: StockBinding = {
+    ownerId: "owner", workspaceId: "workspace-a", seatId: "seat-a", projectId: "project-a", threadId: threadA,
+    engineId: "local", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
+    role: "owner", canWrite: true, localOwner: true, runtimeCeiling: "approval-required", provider: "codex",
+  };
+  let liveScope: StockBinding = cachedOwnerScope;
+  const context = (): PinnedAccountContext => ({
+    userId: "owner", loginId: "login-a", workspaceId: "workspace-a", viewGeneration: 1, isCurrent: () => true,
+  });
+  const frame = { url: root + "/index.html" };
+  const window = { mainFrame: frame, send() {} };
+  const sender = { sender: window, senderFrame: frame };
+  const events: StockSocketEvent[] = [];
+  const listeners = new Set<(_event: unknown, data: unknown) => void>();
+  let authHold: { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> } | null = null;
+  let bypassCacheCallsAfterDowngrade = 0;
+  let downgraded = false;
+
+  const bridge = new StockEngineBridge({
+    getWindow: () => window,
+    getContext: context,
+    getLease: () => host.lease,
+    origins: new Set([root]),
+    resolveBinding: async (_pinned, thread, _signal, options) => {
+      if (authHold && !options?.bypassCache) {
+        const active = authHold;
+        authHold = null;
+        active.entered.resolve();
+        await active.release.promise;
+      }
+      if (thread !== threadA) return null;
+      if (options?.bypassCache) {
+        if (downgraded) bypassCacheCallsAfterDowngrade++;
+        return liveScope;
+      }
+      // Warm cache continues returning the stale owner binding unless bypassCache is requested.
+      return cachedOwnerScope;
+    },
+    watchBinding: async () => {},
+    send: (_window, event) => {
+      events.push(event);
+      for (const listener of listeners) listener({}, event);
+    },
+  });
+  t.after(() => bridge.clear());
+
+  const ipc = createStockPreloadApi({
+    invoke: async (channel, payload) => {
+      const pair = Object.entries(DESKTOP_STOCK_CHANNELS).find(([, name]) => name === channel);
+      assert(pair);
+      return bridge.invoke(pair[0] as keyof typeof DESKTOP_STOCK_CHANNELS, sender, payload);
+    },
+    on: (channel, listener) => { assert.equal(channel, DESKTOP_STOCK_EVENT); listeners.add(listener); },
+    removeListener: (_channel, listener) => { listeners.delete(listener); },
+  });
+
+  const waitEvent = (predicate: (event: StockSocketEvent) => boolean) => {
+    const existing = events.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    const ready = deferred<StockSocketEvent>();
+    const remove = ipc.onEvent((value) => {
+      const ev = value as StockSocketEvent;
+      if (predicate(ev)) { remove(); ready.resolve(ev); }
+    });
+    return ready.promise;
+  };
+  const openSock = async (reference: string, socketId: string) => {
+    const res = await ipc.open({
+      reference, id: socketId, path: "ws", headers: [["authorization", `Bearer commonswarm-managed:${reference}`]],
+    }) as { ok: boolean };
+    assert.equal(res.ok, true);
+    await waitEvent((ev) => ev.id === socketId && ev.kind === "open");
+  };
+  const sendRpc = (reference: string, socketId: string, reqId: number, tag: string, payload: unknown) =>
+    ipc.send({
+      reference, id: socketId, frame: JSON.stringify({ _tag: "Request", id: String(reqId), tag, payload }),
+    }) as Promise<{ ok: boolean }>;
+
+  const reg = await ipc.register({ threadId: threadA, seatId: "seat-a" }) as { ok: boolean; data: { reference: string } };
+  assert.equal(reg.ok, true);
+  const reference = reg.data.reference;
+
+  // Admit [threadA, "child-b"] into r.familyThreadIds.
+  const shellRes = await ipc.http({ reference, id: "shell-1", segments: ["api", "orchestration", "shell"], method: "GET" }) as {
+    ok: boolean; data: { body: string };
+  };
+  assert.equal(shellRes.ok, true);
+  assert.deepEqual(
+    (JSON.parse(shellRes.data.body) as { threads: Array<{ id: string }> }).threads.map((row) => row.id),
+    [threadA, "child-b"],
+  );
+
+  await openSock(reference, "sock-1");
+  await openSock(reference, "sock-2");
+
+  // Hold a familyTail getThreadFamily reply (which STILL keeps child-b admitted) inside receive() auth.
+  const familyHold = { entered: deferred<string | number>() };
+  holdFamilyReply = familyHold;
+  assert.equal((await sendRpc(reference, "sock-2", 1, "orchestration.getThreadFamily", { threadId: threadA })).ok, true);
+  const familyReqId = await familyHold.entered.promise;
+
+  const receiveHold = { entered: deferred(), release: deferred() };
+  authHold = receiveHold;
+  host.sendRaw({
+    _tag: "Exit",
+    requestId: familyReqId,
+    exit: { _tag: "Success", value: { snapshotSequence: 3, threads: [rootRow, childRow] } },
+  });
+  await receiveHold.entered.promise;
+
+  // Queue stopWorkflow while liveScope is still owner (so initial send() write check passes),
+  // then downgrade liveScope to viewer while stopWorkflow waits on familyTail (warm cache stays owner).
+  const stopPromise = sendRpc(reference, "sock-1", 2, "orchestration.stopWorkflow", { threadId: "child-b", subagentId: "node-1" });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  liveScope = { ...cachedOwnerScope, role: "viewer", canWrite: false };
+  downgraded = true;
+
+  receiveHold.release.resolve();
+  const stopResult = await stopPromise;
+  assert.equal(stopResult.ok, false, "in-lane bypassCache authorize must catch role downgrade despite warm owner cache");
+  assert.ok(bypassCacheCallsAfterDowngrade >= 1, "in-lane authorize must pass bypassCache=true for writeRpc");
+  assert.deepEqual(
+    host.requests.filter((request) => request.tag === "orchestration.stopWorkflow"),
+    [],
+    "zero stopWorkflow requests may reach the engine after role downgrade",
+  );
+});
+
+const ITEM_10A_CALLS: ReadonlyArray<readonly [string, unknown]> = [
+  ["server.getUsageSummary", { sinceDay: "2026-12-01", untilDay: "2026-12-10", timeZone: "UTC" }],
+  ["server.getHostResources", {}],
+  ["server.getProcessDiagnostics", {}],
+  ["server.getProcessResourceHistory", { windowMs: 3_600_000, bucketMs: 60_000 }],
+  ["server.getResourceTelemetryHistory", { windowMs: 3_600_000, bucketMs: 60_000 }],
+  ["server.getTraceDiagnostics", {}],
+  ["server.refreshUsageRates", {}],
+  ["server.retryResourceTelemetry", {}],
+  ["server.signalProcess", { pid: 4200, startTimeMs: 2000, signal: "SIGINT" }],
+  ["server.runStorageCleanup", {}],
+  ["server.reclaimDatabaseSpace", {}],
+  ["subscribeResourceTelemetry", {}],
+  ["server.getDatabaseStorage", {}],
+  ["server.getStorageCleanupReport", {}],
+];
+const ITEM_10A_TAGS = new Set(ITEM_10A_CALLS.map(([tag]) => tag));
+const ITEM_10A_LOCAL_OWNER_WRITES_AND_STREAMS = ITEM_10A_CALLS.filter(([tag]) =>
+  tag === "server.refreshUsageRates" || tag === "server.retryResourceTelemetry" || tag === "server.signalProcess" ||
+  tag === "server.runStorageCleanup" || tag === "server.reclaimDatabaseSpace" || tag === "subscribeResourceTelemetry" ||
+  tag === "server.getDatabaseStorage" || tag === "server.getStorageCleanupReport");
+const ITEM_10A_ENGINE_SCOPES = [
+  "orchestration:read", "orchestration:operate", "settings:write", "diagnostics:read", "environment:maintain",
+];
+
+test("a remote stock session never receives diagnostics or maintain scopes and every Item 10A call fails closed with zero engine sends", { timeout: 15_000 }, async (t) => {
+  const host = await engine(t, { permissions: ITEM_10A_ENGINE_SCOPES });
+  const remote = remoteSession(t, host.lease);
+  await remote.register();
+  const session = JSON.parse(await remote.http("/api/auth/session")) as { permissions: string[]; scopes: string[] };
+  for (const scope of ["diagnostics:read", "environment:maintain", "settings:write"]) {
+    assert.equal(session.permissions.includes(scope), false, scope);
+    assert.equal(session.scopes.includes(scope), false, scope);
+  }
+  await remote.open();
+  for (const [index, [tag, payload]] of ITEM_10A_CALLS.entries()) {
+    const id = 1 + index;
+    await remote.rpc(id, tag, payload);
+    assert.deepEqual((await remote.reply(id)).exit, genericFailure, tag);
+  }
+  assert.deepEqual(host.requests.filter((request) => ITEM_10A_TAGS.has(request.tag)), [],
+    "no Item 10A call reaches the engine from a relayed session");
+});
+
+test("a writable owner that is not the local owner gets no Item 10A scope or call", { timeout: 15_000 }, async (t) => {
+  const host = await engine(t, { permissions: ITEM_10A_ENGINE_SCOPES });
+  const ui = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+  }, { localOwner: false, allowedProviders: ["codex"] });
+  const { reference } = await ui.register();
+  const session = await ui.httpJson(reference, "/api/auth/session");
+  const permissions = session.permissions as string[];
+  assert.equal(permissions.includes("diagnostics:read"), false);
+  assert.equal(permissions.includes("environment:maintain"), false);
+  await ui.open(reference);
+  for (const [index, [tag, payload]] of ITEM_10A_CALLS.entries()) {
+    const id = 1 + index;
+    await ui.send(reference, id, tag, payload);
+    assert.deepEqual((await ui.rpcReply(id)).exit, genericFailure, tag);
+  }
+  assert.deepEqual(host.requests.filter((request) => ITEM_10A_TAGS.has(request.tag)), []);
+});
+
+test("a thread-scoped local owner reads diagnostics with rebuilt input, but maintenance needs provider setup admission", { timeout: 15_000 }, async (t) => {
+  const hostResources = { readAt: date, logicalCpuCount: 8, totalMemoryBytes: 17_179_869_184, freeMemoryBytes: 1_073_741_824 };
+  const host = await engine(t, {
+    permissions: ITEM_10A_ENGINE_SCOPES,
+    onRpc: (request) => request.tag === "server.getHostResources" ? hostResources : undefined,
+  });
+  // No providerSetup port: this is a local owner, but not a Desktop-admitted one.
+  const ui = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+  }, { localOwner: true, allowedProviders: ["codex"] });
+  const { reference } = await ui.register();
+  const permissions = (await ui.httpJson(reference, "/api/auth/session")).permissions as string[];
+  assert.equal(permissions.includes("diagnostics:read"), true, "the local owner reads diagnostics");
+  assert.equal(permissions.includes("environment:maintain"), false, "maintain needs provider setup admission");
+  await ui.open(reference);
+
+  await ui.send(reference, 1, "server.getHostResources", { extra: "dropped" });
+  const resources = await ui.rpcReply(1);
+  assert.equal(resources.exit._tag, "Success");
+  assert.deepEqual(resources.exit.value, hostResources);
+  assert.deepEqual(host.requests.find((request) => request.tag === "server.getHostResources")?.payload, {});
+
+  const before = host.requests.length;
+  let id = 10;
+  for (const payload of [
+    { sinceDay: "2026-12-10", untilDay: "2026-12-01", timeZone: "UTC" },
+    { sinceDay: "2026-02-30", untilDay: "2026-03-01", timeZone: "UTC" },
+    { sinceDay: "2026-12-01", untilDay: "2026-12-10" },
+    { sinceDay: "2026-12-01", untilDay: "2026-12-10", timeZone: "UTC", resolution: "minute" },
+  ]) {
+    await ui.send(reference, ++id, "server.getUsageSummary", payload);
+    assert.deepEqual((await ui.rpcReply(id)).exit, genericFailure, JSON.stringify(payload));
+  }
+  for (const [tag, payload] of ITEM_10A_LOCAL_OWNER_WRITES_AND_STREAMS) {
+    await ui.send(reference, ++id, tag, payload);
+    assert.deepEqual((await ui.rpcReply(id)).exit, genericFailure, tag);
+  }
+  assert.equal(host.requests.length, before, "refused calls never reach the engine");
+});
+
+test("a non-local-owner config stream drops the usage and host pressure flags and events", { timeout: 15_000 }, async (t) => {
+  const host = await engine(t, { permissions: ITEM_10A_ENGINE_SCOPES });
+  const ui = harness(t, host.lease, undefined, {
+    authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+  }, { localOwner: false, allowedProviders: ["codex"] });
+  const { reference } = await ui.register();
+  await ui.open(reference);
+  await ui.send(reference, 1, "subscribeServerConfig", { usageLimitSources: true, hostPressure: true });
+  await host.send("1", [
+    { version: 1, type: "usageLimitSourcesUpdated", payload: { sources: [{ id: "hub-1", kind: "cliproxy", label: "Hub", checkedAt: date, accounts: [] }] } },
+    { version: 1, type: "hostPressureUpdated", payload: {
+      memory: "severe", cpu: "none", io: "none", disk: "none", diskFreeBytes: null, heaviestAgents: [],
+    } },
+    { version: 1, type: "discoveryUpdated", payload: { availableEditors: ["code"] } },
+  ]);
+  const chunk = await ui.rpcChunk(1);
+  assert.deepEqual(chunk.values, [{ version: 1, type: "discoveryUpdated", payload: { availableEditors: [] } }]);
+  assert.deepEqual(host.requests.find((request) => request.tag === "subscribeServerConfig")?.payload, {});
+});
+
+test("the local owner writes into, reads, merges back and forks a recorded side chat while forged, subagent, relayed and viewer writes and reads reach nothing", { timeout: 15_000 }, async (t) => {
+  const prefix = "thread:project:11111111-1111-4111-8111-111111111111:";
+  const sideChat = prefix + "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const newSideChat = prefix + "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const subagent = prefix + "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const forged = prefix + "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const refusedTarget = prefix + "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  const sideLineage = { parentThreadId: threadA, rootThreadId: threadA, relationshipToParent: "fork", sideChat: true };
+  const familyRow = (id: string, title: string, lineage: Record<string, unknown> | null) => ({
+    ...threadDefaults, id, projectId: "project-a", title, ...(lineage ? { lineage } : {}),
+  });
+  const familyRows: Array<Record<string, unknown>> = [
+    familyRow(threadA, "Authorized root", null),
+    familyRow(sideChat, "Side chat", sideLineage),
+    familyRow(forged, "Unrecorded side chat", sideLineage),
+    familyRow(subagent, "Subagent", { parentThreadId: threadA, rootThreadId: threadA, relationshipToParent: "subagent" }),
+  ];
+  // A side chat's own rows, beside rows of the bound thread, a subagent and a forged side chat the engine
+  // might mix in. Attachment ids carry their thread's segment, as the engine writes them.
+  const segmentOf = (threadId: string) => threadId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "").slice(0, 80).replace(/[-_]+$/g, "");
+  const attachmentOf = (threadId: string) => `${segmentOf(threadId)}-12345678-1234-1234-1234-123456789abc`;
+  const sideRow = (threadId: string, text: string) => ({
+    ...creation, id: `${threadId.slice(-4)}-msg`, threadId, text, runId: null, nodeId: null, role: "assistant",
+    streaming: false, createdAt: date, updatedAt: date,
+    attachments: [{ id: attachmentOf(threadId), type: "image", name: "asset.png", mimeType: "image/png", sizeBytes: 8 }],
+  });
+  const sideItem = (row: ReturnType<typeof sideRow>, ordinal: number) => ({
+    ...row, type: "assistant_message", messageId: row.id, ordinal, status: "completed", title: null,
+    startedAt: null, completedAt: date,
+  });
+  const mixedRows = [
+    sideRow(sideChat, "Side chat body"), sideRow(threadA, "Bound thread body"), sideRow(subagent, "Subagent body"),
+    sideRow(forged, "Forged side chat body"),
+  ];
+  const sideProjection = {
+    thread: familyRow(sideChat, "Side chat", sideLineage), updatedAt: date, messages: mixedRows,
+    turnItems: mixedRows.map((row, position) => sideItem(row, position)),
+    visibleTurnItems: mixedRows.map((row, position) => ({
+      position, sourceThreadId: row.threadId, visibility: "local", sourceItemId: row.id, item: sideItem(row, position),
+    })),
+  };
+  const sidePath = "/api/orchestration/threads/" + encodeURIComponent(sideChat);
+  const host = await engine(t, {
+    onHttp: (path) => {
+      if (!path.includes(encodeURIComponent(sideChat))) return undefined;
+      return path.endsWith("/history")
+        ? { items: sideProjection.visibleTurnItems, nextCursor: null, hasMoreHistory: false }
+        : { snapshotSequence: 9, projection: sideProjection, hasMoreHistory: true, historyCursor: "side-cursor" };
+    },
+    onRpc: (request) => {
+      if (request.tag === "orchestration.getThreadFamily") return { snapshotSequence: 5, threads: familyRows };
+      if (request.tag === "orchestration.getTurnItem") {
+        const input = request.payload as { threadId: string; itemId: string };
+        // "held-item" gets no answer here; the test sends it after the side chat leaves the list.
+        if (input.itemId === "held-item") return undefined;
+        // "foreign-item" answers with a bound thread row, which a side chat read must drop.
+        const row = input.itemId === "foreign-item" ? mixedRows[1]! : mixedRows[0]!;
+        return { item: sideItem(row, 0) };
+      }
+      return undefined;
+    },
+  });
+  // The broker's record: a fork it accepts adds its target, a refused one adds nothing.
+  const recorded = new Set([sideChat]);
+  let refuseFork = false;
+  const commands: Array<{ scope: StockBinding; command: Record<string, unknown> }> = [];
+  const owner = harness(t, host.lease, async (scope, command) => {
+    if (command.type === "thread.fork") {
+      if (refuseFork) throw new Error("refused by the broker");
+      recorded.add(String(command.targetThreadId));
+    }
+    commands.push({ scope, command });
+    return { sequence: commands.length };
+  }, { listSideChats: async () => [...recorded] }, { localOwner: true, allowedProviders: ["codex"] });
+  const reg = await owner.register();
+  await owner.open(reg.reference);
+  const familyIds = async (id: number) => {
+    await owner.send(reg.reference, id, "orchestration.getThreadFamily", { threadId: threadA });
+    const reply = await owner.rpcReply(id);
+    assert.equal(reply.exit._tag, "Success");
+    return (reply.exit.value as { threads: Array<{ id: string; lineage?: Record<string, unknown> }> }).threads;
+  };
+  const dispatch = async (id: number, payload: Record<string, unknown>) => {
+    await owner.send(reg.reference, id, "orchestration.dispatchCommand", payload);
+    return (await owner.rpcReply(id)).exit._tag as string;
+  };
+  const message = (threadId: string, n: number) => ({
+    type: "message.dispatch", commandId: `cmd-msg-${n}`, threadId, messageId: `msg-${n}`, text: "hello side chat",
+    attachments: [], dispatchMode: { type: "start_immediately" },
+  });
+
+  const family = await familyIds(1);
+  assert.deepEqual(family.map((row) => row.id), [threadA, sideChat, subagent]);
+  assert.deepEqual(family[1]?.lineage, sideLineage);
+  assert.equal(family[2]?.lineage?.relationshipToParent, "subagent");
+
+  // The six side chat writes name the side chat; the bound seat still authorizes them.
+  assert.equal(await dispatch(2, message(sideChat, 2)), "Success");
+  assert.equal(commands.at(-1)?.command.threadId, sideChat);
+  assert.equal(commands.at(-1)?.scope.threadId, threadA);
+  assert.equal(await dispatch(3, { type: "run.interrupt", commandId: "cmd-int-3", threadId: sideChat, runId: "run-side-1" }),
+    "Success");
+  assert.deepEqual(commands.at(-1)?.command, {
+    type: "run.interrupt", commandId: "cmd-int-3", threadId: sideChat, runId: "run-side-1", holdQueue: true,
+  });
+  const writes = commands.length;
+  // Any other command into a side chat, any write into a subagent or an unrecorded side chat, stays closed.
+  assert.equal(await dispatch(4, { type: "thread.metadata.update", commandId: "cmd-4", threadId: sideChat, title: "x" }),
+    "Failure");
+  // The composer's mode reaches the side chat clamped to the seat's ceiling, as on the bound thread.
+  assert.equal(await dispatch(5, { type: "thread.runtime-mode.set", commandId: "cmd-5", threadId: sideChat,
+    runtimeMode: "full-access" }), "Success");
+  assert.deepEqual(commands.at(-1)?.command, {
+    type: "thread.runtime-mode.set", commandId: "cmd-5", threadId: sideChat, runtimeMode: "approval-required",
+  });
+  // Delete takes only the plain form or onlyIfUnused: true; any other shape stays closed.
+  assert.equal(await dispatch(6, { type: "thread.delete", commandId: "cmd-6", threadId: sideChat, onlyIfUnused: false }),
+    "Failure");
+  assert.equal(await dispatch(7, message(subagent, 7)), "Failure");
+  assert.equal(await dispatch(8, message(forged, 8)), "Failure");
+  assert.equal(commands.length, writes + 1);
+
+  // Merge back: a side chat run, only into the bound thread.
+  const merge = (n: number, extra: Record<string, unknown> = {}) => ({
+    type: "thread.merge_back", commandId: `cmd-merge-${n}`, createdBy: "user", creationSource: "web",
+    sourceThreadId: sideChat, targetThreadId: threadA, sourcePoint: { type: "run", runId: "run-side-1" }, ...extra,
+  });
+  assert.equal(await dispatch(9, merge(9)), "Success");
+  assert.deepEqual(commands.at(-1)?.command, merge(9));
+  assert.equal(await dispatch(10, merge(10, { sourceThreadId: subagent })), "Failure");
+  assert.equal(await dispatch(11, merge(11, { sourceThreadId: forged })), "Failure");
+  assert.equal(await dispatch(12, merge(12, { targetThreadId: subagent })), "Failure");
+  assert.equal(commands.length, writes + 2);
+
+  // Fork: only from the bound thread; the new side chat is admitted once the broker lists it.
+  const forkInput = (n: number, target: string, extra: Record<string, unknown> = {}) => ({
+    type: "thread.fork", commandId: `cmd-fork-${n}`, createdBy: "user", creationSource: "web",
+    sourceThreadId: threadA, targetThreadId: target, sourcePoint: { type: "latest_stable" }, sideChat: true,
+    title: "Side chat", ...extra,
+  });
+  assert.equal(await dispatch(13, forkInput(13, newSideChat, { sourceThreadId: subagent })), "Failure");
+  assert.equal(await dispatch(14, forkInput(14, newSideChat, { sourceThreadId: sideChat })), "Failure");
+  assert.equal(await dispatch(15, forkInput(15, newSideChat, { worktreePath: "/tmp/elsewhere" })), "Failure");
+  assert.equal(commands.length, writes + 2);
+  assert.equal(await dispatch(16, forkInput(16, newSideChat)), "Success");
+  assert.deepEqual(commands.at(-1)?.command, forkInput(16, newSideChat));
+  familyRows.push(familyRow(newSideChat, "New side chat", sideLineage));
+  assert.deepEqual((await familyIds(17)).map((row) => row.id), [threadA, sideChat, subagent, newSideChat]);
+  assert.equal(await dispatch(18, message(newSideChat, 18)), "Success");
+  assert.equal(commands.at(-1)?.command.threadId, newSideChat);
+
+  // A fork the broker refuses leaves its target outside the family, even when the engine shows it.
+  refuseFork = true;
+  familyRows.push(familyRow(refusedTarget, "Another binding's side chat", sideLineage));
+  assert.equal(await dispatch(19, forkInput(19, refusedTarget)), "Failure");
+  assert.equal((await familyIds(20)).some((row) => row.id === refusedTarget), false);
+  assert.equal(await dispatch(21, message(refusedTarget, 21)), "Failure");
+
+  // Discarding an empty side chat: only `onlyIfUnused`, only a side chat; the broker checks it never ran.
+  const discard = (n: number, threadId: string, extra: Record<string, unknown> = {}) => ({
+    type: "thread.delete", commandId: `cmd-delete-${n}`, threadId, onlyIfUnused: true, ...extra,
+  });
+  assert.equal(await dispatch(22, discard(22, sideChat)), "Success");
+  assert.deepEqual(commands.at(-1)?.command, discard(22, sideChat));
+  const discards = commands.length;
+  assert.equal(await dispatch(23, discard(23, threadA)), "Failure");
+  assert.equal(await dispatch(24, discard(24, subagent)), "Failure");
+  assert.equal(await dispatch(25, discard(25, forged)), "Failure");
+  assert.equal(await dispatch(26, discard(26, sideChat, { onlyIfUnused: false })), "Failure");
+  assert.equal(await dispatch(27, discard(27, sideChat, { reason: "user" })), "Failure");
+  assert.equal(commands.length, discards);
+
+  // Reads: the side chat's own stream, projection and turn items, keyed on the side chat.
+  await owner.send(reg.reference, 28, "orchestration.subscribeThread", { threadId: sideChat, acceptTextDeltas: true });
+  const sideEvent = (row: ReturnType<typeof sideRow>, n: number) => ({
+    kind: "event", event: { id: `event-${n}`, threadId: row.threadId, runId: null, nodeId: null, driver: null,
+      providerInstanceId: null, occurredAt: date, type: "message.updated", payload: row },
+  });
+  await host.send("28", [
+    { kind: "snapshot", projection: sideProjection, historyCursor: "side-stream-cursor", hasMoreHistory: true },
+    sideEvent(mixedRows[0]!, 1), sideEvent(mixedRows[1]!, 2), sideEvent(mixedRows[2]!, 3),
+    { kind: "event", event: { ...sideEvent(mixedRows[0]!, 4).event, type: "thread.pull-request-synced", payload: familyRow(sideChat, "Side chat", sideLineage) } },
+  ]);
+  assert.deepEqual(host.requests.findLast((request) => request.tag === "orchestration.subscribeThread")?.payload,
+    { threadId: sideChat, acceptTextDeltas: true });
+  const streamed = (await owner.rpcChunk(28)).values as Array<Record<string, any>>;
+  assert.deepEqual(streamed.map((value) => value.kind), ["snapshot", "event"]);
+  assert.equal(streamed[0]!.projection.thread.id, sideChat);
+  assert.deepEqual(streamed[0]!.projection.thread.lineage, sideLineage);
+  assert.deepEqual(streamed[0]!.projection.messages.map((row: { text: string }) => row.text), ["Side chat body"]);
+  assert.deepEqual(streamed[0]!.projection.visibleTurnItems.map((row: { sourceThreadId: string }) => row.sourceThreadId),
+    [sideChat]);
+  assert.equal(streamed[1]!.event.threadId, sideChat);
+  assert.equal(streamed[1]!.event.payload.text, "Side chat body");
+  assert.doesNotMatch(JSON.stringify(streamed), /Bound thread body|Subagent body|Forged side chat body/);
+
+  await owner.send(reg.reference, 29, "orchestration.getTurnItem", { threadId: sideChat, itemId: "side-item" });
+  const turnItem = await owner.rpcReply(29);
+  assert.equal(turnItem.exit._tag, "Success");
+  assert.equal(turnItem.exit.value.item.threadId, sideChat);
+  await owner.send(reg.reference, 30, "orchestration.getTurnItem", { threadId: sideChat, itemId: "foreign-item" });
+  const foreignItem = await owner.rpcReply(30);
+  assert.equal(foreignItem.exit._tag, "Success");
+  assert.equal(foreignItem.exit.value.item, null);
+  // The engine here answers every projection with the bound thread's: a side chat read drops it whole.
+  await owner.send(reg.reference, 31, "orchestration.getThreadProjection", { threadId: sideChat });
+  assert.equal((await owner.rpcReply(31)).exit._tag, "Failure");
+
+  // A forged side chat, a subagent and a refused fork target stay closed, and never reach the engine.
+  const readRequests = host.requests.length;
+  let readId = 32;
+  for (const threadId of [forged, subagent, refusedTarget]) {
+    for (const tag of ["orchestration.subscribeThread", "orchestration.getThreadProjection"]) {
+      await owner.send(reg.reference, readId, tag, { threadId });
+      assert.equal((await owner.rpcReply(readId)).exit._tag, "Failure", `${tag} ${threadId}`);
+      readId++;
+    }
+  }
+  assert.equal(host.requests.length, readRequests);
+
+  // The bounded and history HTTP reads of the side chat, with a cursor bound to the side chat.
+  const bounded = await owner.httpJson(reg.reference, sidePath + "/bounded");
+  const boundedProjection = bounded.projection as Record<string, any>;
+  assert.equal(boundedProjection.thread.id, sideChat);
+  assert.deepEqual(boundedProjection.thread.lineage, sideLineage);
+  assert.equal(Object.hasOwn(boundedProjection.thread, "pullRequests"), false);
+  assert.deepEqual(boundedProjection.messages.map((row: { text: string }) => row.text), ["Side chat body"]);
+  assert.deepEqual(boundedProjection.turnItems.map((row: { threadId: string }) => row.threadId), [sideChat]);
+  assert.doesNotMatch(JSON.stringify(bounded), /Bound thread body|Subagent body|side-cursor/);
+  const sideCursor = String(bounded.historyCursor);
+  const history = await owner.httpJson(reg.reference, sidePath + "/history", { query: [["cursor", sideCursor]] });
+  assert.deepEqual((history.items as Array<{ sourceThreadId: string }>).map((row) => row.sourceThreadId), [sideChat]);
+  // A side chat cursor never pages the bound thread.
+  assert.equal((await owner.http(reg.reference, encodedThreadPath + "/history", { query: [["cursor", sideCursor]] })).ok, false);
+  const boundBounded = await owner.httpJson(reg.reference, encodedThreadPath + "/bounded");
+  assert.equal((boundBounded.projection as Record<string, any>).thread.id, threadA);
+  for (const threadId of [forged, subagent, refusedTarget]) {
+    const path = "/api/orchestration/threads/" + encodeURIComponent(threadId) + "/bounded";
+    assert.equal((await owner.http(reg.reference, path)).ok, false, threadId);
+  }
+
+  // The composer's model, interaction mode and visit reach the side chat through the bound thread's sanitizers.
+  const model = (n: number, threadId: string, instanceId: string) => ({
+    type: "thread.model-selection.set", commandId: `cmd-model-${n}`, threadId, modelSelection: { instanceId, model: "gpt-5.4" },
+  });
+  assert.equal(await dispatch(38, model(38, sideChat, "codex")), "Success");
+  assert.equal(commands.at(-1)?.command.threadId, sideChat);
+  assert.equal(await dispatch(39, model(39, sideChat, "claude")), "Failure");
+  assert.equal(await dispatch(40, { type: "thread.interaction-mode.set", commandId: "cmd-40", threadId: sideChat,
+    interactionMode: "plan" }), "Success");
+  assert.equal(await dispatch(41, { type: "thread.visit", commandId: "cmd-41", threadId: sideChat, visitedAt: date }),
+    "Success");
+  assert.equal(commands.at(-1)?.command.threadId, sideChat);
+
+  // "Add to chat": a side chat chip on a write to the bound thread, stamped with the engine's environment.
+  const chip = (threadId: string) => ({
+    version: 1, kind: "thread", contextId: stockThreadContextId(threadId), label: "Side chat",
+    environmentId: "renderer-environment", threadId, title: "Side chat",
+  });
+  const chipped = (n: number, threadId: string, named: string) => ({
+    ...message(threadId, n), context: { version: 1, records: [chip(named)] },
+  });
+  assert.equal(await dispatch(45, chipped(45, threadA, sideChat)), "Success");
+  assert.deepEqual((commands.at(-1)?.command.context as { records: unknown[] }).records,
+    [{ ...chip(sideChat), environmentId: engineEnvironmentId }]);
+  const chips = commands.length;
+  assert.equal(await dispatch(46, chipped(46, threadA, threadA)), "Failure");
+  assert.equal(await dispatch(47, chipped(47, threadA, subagent)), "Failure");
+  assert.equal(await dispatch(48, chipped(48, threadA, forged)), "Failure");
+  assert.equal(await dispatch(49, chipped(49, threadA, refusedTarget)), "Failure");
+  assert.equal(await dispatch(50, chipped(50, sideChat, sideChat)), "Failure");
+  assert.equal(commands.length, chips);
+
+  // Attachments the side chat's own reads returned may be sent; one from a forged row inside them never was recorded.
+  const withAttachment = (n: number, threadId: string) => ({
+    ...message(sideChat, n),
+    attachments: [{ id: attachmentOf(threadId), type: "image", name: "asset.png", mimeType: "image/png", sizeBytes: 8 }],
+  });
+  assert.equal(await dispatch(51, withAttachment(51, forged)), "Failure");
+  assert.equal(await dispatch(52, withAttachment(52, subagent)), "Failure");
+  assert.equal(await dispatch(53, withAttachment(53, sideChat)), "Success");
+  assert.deepEqual((commands.at(-1)?.command.attachments as Array<{ id: string }>).map((entry) => entry.id),
+    [attachmentOf(sideChat)]);
+
+  // The pane's Delete button: plain, on a side chat only (the broker checks no run is going).
+  const plainDelete = (n: number, threadId: string) => ({ type: "thread.delete", commandId: `cmd-delete-${n}`, threadId });
+  assert.equal(await dispatch(54, plainDelete(54, sideChat)), "Success");
+  assert.deepEqual(commands.at(-1)?.command, plainDelete(54, sideChat));
+  assert.equal(await dispatch(55, plainDelete(55, threadA)), "Failure");
+  assert.equal(await dispatch(56, plainDelete(56, subagent)), "Failure");
+
+  // This broker double still lists the side chat at delete. It loses it at the next fork.
+  // Request 28 stays open while the broker still lists the side chat.
+  const isStream = (event: StockSocketEvent) => event.kind === "message" && JSON.parse(event.frame!).requestId === "28";
+  assert.equal(owner.events.filter(isStream).some((event) => JSON.parse(event.frame!)._tag === "Exit"), false);
+  // A one-shot side chat read still in flight when the side chat leaves the list gets no answer either.
+  await owner.send(reg.reference, 57, "orchestration.getTurnItem", { threadId: sideChat, itemId: "held-item" });
+  for (let n = 0; n < 100 && !host.requests.some((request) => String(request.id) === "57"); n++) {
+    await new Promise((done) => setTimeout(done, 10));
+  }
+  assert.ok(host.requests.some((request) => String(request.id) === "57"), "the held read reached the engine");
+  recorded.delete(sideChat);
+  refuseFork = false;
+  const laterSideChat = prefix + "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  assert.equal(await dispatch(58, forkInput(58, laterSideChat)), "Success");
+  host.sendRaw({ _tag: "Exit", requestId: "57", exit: { _tag: "Success", value: { item: sideItem(mixedRows[0]!, 0) } } });
+  const heldReply = await owner.rpcReply(57);
+  assert.equal(heldReply.exit._tag, "Failure");
+  assert.doesNotMatch(JSON.stringify(heldReply), /side-item|Side chat body/);
+  const ended = JSON.parse(owner.events.filter(isStream).at(-1)!.frame!);
+  assert.equal(ended._tag, "Exit");
+  assert.equal(ended.exit._tag, "Failure");
+  const afterLoss = owner.events.length;
+  await host.send("28", [sideEvent({ ...mixedRows[0]!, text: "Side chat body after removal" }, 9)]);
+  await owner.send(reg.reference, 59, "orchestration.getThreadFamily", { threadId: threadA });
+  await owner.rpcReply(59);
+  assert.ok(!owner.events.slice(afterLoss).some(isStream), "late chunks cannot reopen the retired subscription");
+  // Listed again, so only the role refuses the sessions below.
+  recorded.add(sideChat);
+
+  // A relayed session and a viewer get none of it.
+  for (const overrides of [
+    { localOwner: false },
+    { localOwner: true, role: "viewer" as const, canWrite: false },
+  ]) {
+    const blocked: Record<string, unknown>[] = [];
+    const ui = harness(t, host.lease, async (_scope, command) => {
+      blocked.push(command);
+      return { sequence: blocked.length };
+    }, { listSideChats: async () => [...recorded] }, { allowedProviders: ["codex"], ...overrides });
+    const blockedReg = await ui.register();
+    await ui.open(blockedReg.reference);
+    await ui.send(blockedReg.reference, 1, "orchestration.getThreadFamily", { threadId: threadA });
+    const blockedFamily = await ui.rpcReply(1);
+    if (blockedFamily.exit._tag === "Success") {
+      const ids = (blockedFamily.exit.value as { threads: Array<{ id: string }> }).threads.map((row) => row.id);
+      assert.equal(ids.includes(sideChat), false);
+    }
+    const attempts = [
+      forkInput(2, newSideChat),
+      message(sideChat, 3),
+      merge(4),
+    ];
+    let id = 2;
+    for (const payload of attempts) {
+      await ui.send(blockedReg.reference, id, "orchestration.dispatchCommand", payload);
+      assert.equal((await ui.rpcReply(id)).exit._tag, "Failure", `${JSON.stringify(overrides)} ${String(payload.type)}`);
+      id++;
+    }
+    assert.equal(blocked.length, 0);
+    await ui.send(blockedReg.reference, id, "orchestration.subscribeThread", { threadId: sideChat });
+    assert.equal((await ui.rpcReply(id)).exit._tag, "Failure", `${JSON.stringify(overrides)} subscribeThread`);
+    assert.equal((await ui.http(blockedReg.reference, sidePath + "/bounded")).ok, false, JSON.stringify(overrides));
+  }
+});
+
+const previewSide = "thread:project:11111111-1111-4111-8111-111111111111:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const previewChild = "thread:project:11111111-1111-4111-8111-111111111111:cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const previewTab = "tab_1_server";
+const previewSnapshot = (threadId: string, tabId = previewTab) => ({
+  threadId, tabId, runtime: "server", navStatus: { _tag: "Success", url: "https://example.org/", title: "Example" },
+  updatedAt: date, canGoBack: false, canGoForward: false,
+});
+
+async function previewDesk(t: TestContext, holdReceipts = false) {
+  const sessions = [previewSnapshot(threadA), previewSnapshot(previewChild)];
+  const openReplies: ReturnType<typeof previewSnapshot>[] = [];
+  const sockets: WebSocket[] = [];
+  const urls: URL[] = [];
+  const transfers: URL[] = [];
+  const tickets: string[] = [];
+  const uploads: string[] = [];
+  const external: string[] = [];
+  const recorded = new Set([previewSide]);
+  let settingsLive = true;
+  const family = [threadRows[0], ...[previewSide, previewChild].map((id) => ({
+    ...threadDefaults, id, projectId: "project-a", title: "Related",
+    lineage: { parentThreadId: threadA, rootThreadId: threadA, relationshipToParent: id === previewSide ? "fork" : "subagent",
+      ...(id === previewSide ? { sideChat: true } : {}) },
+  }))];
+  const host = await engine(t, {
+    permissions: ["orchestration:read", "orchestration:operate", "preview:operate"],
+    onRpc({ tag, payload }) {
+      if (tag === "orchestration.getThreadFamily") return { snapshotSequence: 5, threads: family };
+      if (tag === "secrets.answerRequest") return {};
+      if (tag === "preview.open") return openReplies.shift() ?? previewSnapshot((payload as { threadId: string }).threadId);
+      if (tag === "preview.list") return { sessions, revision: 4, serverEpoch: "preview-epoch" };
+      return undefined;
+    },
+    preview: {
+      socket(socket, url) { sockets.push(socket); urls.push(url); },
+      http(url, req, res) {
+        if (url.pathname === "/api/auth/websocket-ticket/media") {
+          const ticket = "ticket-canary-" + randomUUID();
+          tickets.push(ticket);
+          res.end(JSON.stringify({ ticket }));
+          return;
+        }
+        transfers.push(url);
+        if (url.pathname.endsWith("/upload")) {
+          const parts: Buffer[] = [];
+          req.on("data", (chunk) => parts.push(Buffer.from(chunk)));
+          req.on("end", () => {
+            uploads.push(Buffer.concat(parts).toString());
+            res.end(JSON.stringify({ token: tickets.at(-1) }));
+          });
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "text/html", "content-disposition": "inline", "set-cookie": cookie, authorization: token,
+          "x-engine-url": url.href, "content-security-policy": "default-src *", "content-length": "8",
+          "content-range": "bytes 0-7/8", "accept-ranges": "bytes",
+        }).end("<b>x</b>");
+      },
+    },
+  });
+  const ui = harness(t, host.lease, async (_binding, command) => {
+    if (command.type === "thread.delete") recorded.delete(String(command.threadId));
+    return { sequence: 1 };
+  }, {
+    listSideChats: async () => [...recorded],
+    authorizeSettings: async () => ({ allowedProviders: ["codex"] }),
+    providerSetup: { call: async () => ({}), subscribe: async () => () => {} },
+    previewDynamicFloor: () => 32768,
+    previewFence: async () => () => { if (!settingsLive) throw new Error("Settings revoked."); },
+    openPreviewExternal: async (url) => { external.push(url); },
+  }, { localOwner: true }, holdReceipts);
+  t.after(() => { for (const socket of sockets) socket.terminate(); });
+  const { reference, previewKey: key } = await ui.register();
+  assert.ok(key);
+  await ui.open(reference);
+  let id = 0;
+  const rpc = async (method: string, payload: unknown) => {
+    const n = ++id;
+    await ui.send(reference, n, method, payload);
+    return (await ui.rpcReply(n)).exit;
+  };
+  const subscribe = async (method: string, payload: unknown = {}) => {
+    const n = ++id;
+    await ui.send(reference, n, method, payload);
+    return n;
+  };
+  const streamEvent = (stream: string, type: string, start = 0) => {
+    const matches = (event: StockSocketEvent) => event.kind === "stream" && event.stream === stream && event.type === type;
+    const queued = ui.events.slice(start).find(matches);
+    if (queued) return Promise.resolve(queued);
+    const ready = deferred<StockSocketEvent>();
+    const remove = ui.ipc.onStockStream((event) => {
+      if (matches(event as StockSocketEvent)) { remove(); ready.resolve(event as StockSocketEvent); }
+    });
+    return ready.promise;
+  };
+  const command = (threadId: string, tabId = previewTab) => ({
+    reference, key, stream: randomUUID(), kind: "preview", action: "open",
+    url: root + "/api/device-hub/scoped/" + key + "/ws?" +
+      new URLSearchParams({ threadId, tabId, maxWidth: "900", maxHeight: "700", token: rendererToken, wsTicket: rendererCookie }),
+  });
+  const open = async (threadId = threadA, tabId = previewTab) => {
+    const cmd = command(threadId, tabId);
+    const result = await ui.ipc.stockStream(cmd) as { ok: boolean };
+    assert.ok(result.ok);
+    await streamEvent(cmd.stream, "open");
+    return { cmd, socket: sockets.at(-1)! };
+  };
+  const message = async (stream: string, socket: WebSocket, data: unknown) => {
+    const next = streamEvent(stream, "message", ui.events.length);
+    socket.send(JSON.stringify(data));
+    return JSON.parse((await next).frame!);
+  };
+  return { ui, host, rpc, subscribe, open, command, streamEvent, message, reference, key, tickets, urls, transfers, uploads, recorded,
+    external, sessions, openReplies, revokeSettings: () => { settingsLive = false; } };
+}
+
+test("PV1 C3 gates navigation before dispatch and projects only server tabs for the admitted thread", { timeout: 15_000 }, async (t) => {
+  const { host, rpc, ui, reference } = await previewDesk(t);
+  const session = await ui.httpJson(reference, "/api/auth/session");
+  assert.ok((session.permissions as string[]).includes("preview:operate"));
+  // Use a port below the dynamic range to isolate the engine-port guard.
+  assert.equal(stockPreviewNavigationUrl("http://localhost:8181/", new Set([8181]), 32768), null);
+  assert.equal(stockPreviewNavigationUrl("http://localhost:5173/a/../b", new Set([8181]), 32768), "http://localhost:5173/b");
+  for (const url of [
+    "file:///tmp/report", "javascript:alert(1)", "data:text/html,hi", "app://commonswarm/", "chrome://settings",
+    "devtools://test", "blob:https://example.org/id", "view-source:https://example.org/",
+    "http://169.254.169.254/", "https://metadata.google." + "internal./", "http://[fe80::1]/", "http://[::ffff:169.254.0.1]/",
+    "https://example.org/?wsTicket=x", "https://example.org/?TOKEN=x", "https://example.org/?%61ccess_token=x",
+    "http://127.1:" + host.lease.port, "http://[::1]:3774/", "http://[::ffff:127.0.0.1]:50000/",
+  ]) assert.equal((await rpc("preview.open", { threadId: threadA, url }))._tag, "Failure", url);
+  for (const threadId of ["foreign", previewChild]) assert.equal((await rpc("preview.open", { threadId }))._tag, "Failure");
+  for (const method of ["preview.clearProfile", "preview.reportStatus", "preview.reportProfiles", "preview.stopLocalServer"]) {
+    assert.equal((await rpc(method, { threadId: threadA }))._tag, "Failure");
+  }
+  assert.equal(host.requests.length, 0);
+  assert.equal((await rpc("preview.open", { threadId: threadA, url: "HTTPS://EXAMPLE.ORG/a/../b" }))._tag, "Success");
+  assert.deepEqual(host.requests.at(-1)?.payload,
+    { threadId: threadA, url: "https://example.org/b", runtime: "server", profileId: "incognito" });
+  assert.equal((await rpc("preview.adjust", { threadId: threadA, tabId: previewTab, clear: "cookies" }))._tag, "Failure");
+  assert.equal((await rpc("preview.list", { threadId: threadA })).value.sessions.length, 1);
+});
+
+test("PV1 C3 list and open snapshots never admit loopback tabs on the lease port", { timeout: 15_000 }, async (t) => {
+  const { host, rpc, ui, command, open, sessions, openReplies } = await previewDesk(t);
+  const blocked = ["127.0.0.1", "[::ffff:127.0.0.1]"].map((address, i) => {
+    const snapshot = previewSnapshot(threadA, "blocked-" + i);
+    snapshot.navStatus.url = `http://${address}:${host.lease.port}/`;
+    return snapshot;
+  });
+  sessions.push(...blocked);
+  const list = await rpc("preview.list", { threadId: threadA });
+  assert.equal(list._tag, "Success");
+  assert.deepEqual(list.value.sessions.map((row: { tabId: string }) => row.tabId), [previewTab]);
+  await open();
+
+  // Each open returns one snapshot. Use a fresh control so list admission cannot mask a failed open.
+  openReplies.push(...blocked, previewSnapshot(threadA, "open-control"));
+  for (const { tabId } of blocked) {
+    assert.equal((await rpc("preview.open", { threadId: threadA }))._tag, "Failure");
+    assert.equal((await ui.bridge.invoke("stockStream", ui.sender, command(threadA, tabId))).ok, false);
+  }
+  const opened = await rpc("preview.open", { threadId: threadA });
+  assert.equal(opened._tag, "Success");
+  assert.equal(opened.value.tabId, "open-control");
+  await open(threadA, "open-control");
+});
+
+test("PV1 C1 C2 C4 C9 handles, sender checks, rebuilt uploads and private media tickets", { timeout: 15_000 }, async (t) => {
+  const { ui, host, rpc, command, open, message, key, tickets, urls, transfers, uploads, streamEvent } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  const cmd = command(threadA);
+  const before = host.calls.length;
+  for (const caller of [{ ...ui.sender, sender: { ...ui.window } }, { ...ui.sender, senderFrame: { ...ui.frame } }]) {
+    assert.equal((await ui.bridge.invoke("stockStream", caller, cmd)).ok, false);
+  }
+  const wrong = randomUUID();
+  for (const request of [
+    { ...cmd, key: wrong, url: cmd.url.replace(key, wrong) },
+    { ...cmd, url: cmd.url.replace("/ws?", "/../ws?") }, { ...cmd, url: cmd.url.replace("/ws?", "/%77s?") },
+    { ...cmd, url: cmd.url.replace("900", "4097") }, { ...cmd, url: cmd.url.replace("700", "0") },
+    { ...cmd, kind: "voice" }, command(threadA, "a".repeat(65)), command(threadA, "bad.tab"),
+  ]) {
+    const calls = ui.replies.length;
+    assert.equal((await ui.ipc.stockStream(request) as { ok: boolean }).ok, false);
+    assert.equal(ui.replies.length, calls, "preload must refuse before IPC");
+    assert.equal((await ui.bridge.invoke("stockStream", ui.sender, request)).ok, false, "main independently refuses");
+  }
+  assert.equal(host.calls.length, before);
+  const { cmd: { stream }, socket } = await open();
+  assert.equal(tickets.length, 1);
+  assert.deepEqual(urls[0]!.searchParams.getAll("wsTicket"), tickets);
+  assert.equal(urls[0]!.searchParams.has("token"), false);
+  const raw = randomUUID();
+  const download = await message(stream, socket, { type: "download", id: raw, fileName: "../path/page.html", sizeBytes: 8 });
+  assert.notEqual(download.id, raw);
+  assert.equal(download.fileName, "page.html");
+  const base = root + "/api/preview-stream/scoped/" + key;
+  const url = base + "/download/" + download.id;
+  const gate = (target: string, webContents: unknown, frame: unknown) => evaluateDesktopBeforeRequest(
+    { url: target, method: "GET", resourceType: "xhr", webContents, frame }, { stockBridge: ui.bridge });
+  const calls = host.calls.length;
+  assert.equal(gate(url, ui.window, ui.frame), "allow-scoped");
+  assert.equal(gate(url, { ...ui.window }, ui.frame), "cancel");
+  assert.equal(gate(url, ui.window, { ...ui.frame }), "cancel");
+  for (const target of [url.replace(key, wrong), base + "/download/" + raw]) {
+    assert.equal(gate(target, ui.window, ui.frame), "cancel");
+    assert.equal((await ui.bridge.readResource(new Request(target))).status, 404);
+  }
+  for (const path of ["/./download/", "/%2e/download/", "//download/", "/%64ownload/"]) {
+    assert.equal(stockPreviewHttpRequest(base + path + download.id, "GET"), null);
+  }
+  assert.equal(host.calls.length, calls);
+  const response = await ui.bridge.readResource(new Request(url + "?wsTicket=fake&token=forged"));
+  assert.equal(await response.text(), "<b>x</b>");
+  assert.equal(response.headers.get("content-type"), "application/octet-stream");
+  assert.match(response.headers.get("content-disposition")!, /^attachment; filename="page.html"/);
+  assert.equal(response.headers.get("content-security-policy"), "sandbox");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  for (const name of ["content-length", "content-range", "accept-ranges"]) assert.ok(response.headers.has(name));
+  for (const name of ["authorization", "x-engine-url", "set-cookie"]) assert.equal(response.headers.has(name), false);
+  assert.equal(transfers[0]!.searchParams.get("id"), raw);
+  assert.equal(transfers[0]!.searchParams.get("wsTicket"), tickets[1]);
+  assert.equal(transfers[0]!.searchParams.has("token"), false);
+  const chooser = await message(stream, socket, { type: "fileChooser", id: "engine-picker", multiple: false, accept: "" });
+  const upload = base + "/upload?" + new URLSearchParams({ threadId: threadA, tabId: previewTab, chooser: chooser.id });
+  const form = new FormData();
+  form.append("file", new File(["contents"], "folder\\nested/sub/file.txt", { type: "text/html" }));
+  const post = (target: string, headers?: Record<string, string>) => ui.bridge.readResource(
+    new Request(target, { method: "POST", body: form, headers }));
+  assert.equal((await post(upload.replace(previewTab, "another"))).status, 404);
+  assert.equal((await post(upload, { "content-length": String(STOCK_PREVIEW_MAX_UPLOAD_BYTES + 1) })).status, 404);
+  const uploaded = await post(upload);
+  assert.equal(uploaded.headers.get("content-type"), "application/json");
+  assert.equal(uploaded.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await uploaded.text(), "{}");
+  assert.equal(uploads.length, 1);
+  assert.match(uploads[0]!, /filename="file.txt"/);
+  assert.match(uploads[0]!, /content-type: application\/octet-stream\r\n/i);
+  assert.doesNotMatch(uploads[0]!, /text\/html/i);
+  assert.doesNotMatch(uploads[0]!, /folder|nested|sub\//);
+  assert.equal(transfers[1]!.searchParams.get("chooser"), "engine-picker");
+  assert.equal(tickets.length, 3);
+  socket.close(4404, "ws://127.0.0.1/?wsTicket=" + tickets[0]);
+  await streamEvent(stream, "close");
+  assert.equal((await ui.bridge.readResource(new Request(url))).status, 404);
+  const renderer = JSON.stringify([ui.replies, ui.events, [...response.headers]]);
+  for (const ticket of tickets) assert.ok(!renderer.includes(ticket));
+  assert.doesNotMatch(renderer, /127\.0\.0\.1|engine-picker/);
+});
+
+test("PV1 C4 C7 JPEG, input and stream count are enforced by main", { timeout: 15_000 }, async (t) => {
+  const { ui, rpc, open, command, message, tickets, urls, streamEvent: waitRaw } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  const { cmd, socket } = await open();
+  const start = ui.events.length;
+  socket.send(Buffer.from("not a JPEG"));
+  const large = Buffer.alloc(2 * 1024 * 1024 + 1);
+  large.set([255, 216]);
+  socket.send(large);
+  socket.send(Buffer.concat([Buffer.from([255, 216]), Buffer.from(tickets[0]!) ]));
+  socket.send(JSON.stringify({ type: "download", id: "hidden", fileName: tickets[0], sizeBytes: 5 }));
+  socket.send(JSON.stringify({ type: "clipboard", text: "untrusted" }));
+  socket.send(Buffer.from([255, 216, 1]));
+  // An ordered text marker after the rejected frames makes a dropped-frame assertion deterministic.
+  socket.send(JSON.stringify({ type: "viewport", width: 800, height: 600 }));
+  const marker = deferred();
+  const remove = ui.ipc.onStockStream((event) => {
+    if ((event as StockSocketEvent).frame?.includes("viewport")) marker.resolve();
+  });
+  await marker.promise;
+  remove();
+  const delivered = ui.events.slice(start).filter((event) => event.kind === "stream" && event.type === "message");
+  assert.equal(delivered.length, 2);
+  assert.deepEqual(delivered[0]?.kind === "stream" && delivered[0].binary, new Uint8Array([255, 216, 1]));
+  const received: string[] = [];
+  socket.on("message", (data) => received.push(data.toString()));
+  const send = (input: unknown) => ui.bridge.invoke("stockStream", ui.sender,
+    { ...cmd, action: "send", frame: JSON.stringify(input) });
+  for (const type of ["navigate", "clipboard", "fileChooser", "dialog", "permission", "devtools", "takeControl", "probe"]) {
+    assert.equal((await send({ type, url: "https://example.org/" })).ok, false, type);
+  }
+  assert.equal((await send({ type: "text", text: "x".repeat(16_384) })).ok, false);
+  const next = once(socket, "message");
+  assert.equal((await send({ type: "resize", width: 320, height: 240, token: rendererToken })).ok, true);
+  await next;
+  assert.deepEqual(received, ['{"type":"resize","width":320,"height":240}']);
+  await message(cmd.stream, socket, { type: "pointer", phase: "move", x: 1, y: 1, sequence: 1 });
+  // C4 bypass preload and present both renderer credentials directly to main.
+  const rawOpen = command(threadA);
+  assert.equal((await ui.bridge.invoke("stockStream", ui.sender, rawOpen)).ok, true);
+  await waitRaw(rawOpen.stream, "open");
+  assert.deepEqual(urls[1]!.searchParams.getAll("wsTicket"), [tickets[1]]);
+  assert.ok(!urls[1]!.searchParams.has("token"));
+  for (let n = 2; n < 4; n++) await open();
+  assert.equal((await ui.bridge.invoke("stockStream", ui.sender, command(threadA))).ok, false);
+  assert.equal(tickets.length, 4);
+  assert.equal(urls.length, 4);
+  ui.revoke();
+  assert.equal(ui.events.filter((event) => event.kind === "stream" && event.type === "close").length, 4,
+    "C6 binding revocation synchronously retires every preview");
+});
+
+test("PV1 C7 unacknowledged deliveries count against both byte limits", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, streamEvent, ui } = await previewDesk(t, true);
+  await rpc("preview.open", { threadId: threadA });
+  const jpeg = Buffer.alloc(2 * 1024 * 1024);
+  jpeg.set([255, 216]);
+  const first = await open();
+  const send = async (stream: typeof first) => {
+    const delivered = streamEvent(stream.cmd.stream, "message", ui.events.length);
+    stream.socket.send(jpeg);
+    await delivered;
+  };
+  await send(first);
+  await send(first);
+  first.socket.send(jpeg);
+  await streamEvent(first.cmd.stream, "close");
+  const second = await open(), third = await open(), fourth = await open();
+  await send(second);
+  await send(second);
+  await send(third);
+  await send(third);
+  fourth.socket.send(jpeg);
+  await streamEvent(fourth.cmd.stream, "close");
+});
+
+test("PV1 C3 popups are hidden from the tab feed and only a live handle reaches the external gate", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, subscribe, host, ui, external, message } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  const { cmd, socket } = await open();
+  const n = await subscribe("subscribePreviewEvents");
+  const event = (snapshot: Record<string, unknown>) => ({
+    type: "opened", tabId: snapshot.tabId, threadId: snapshot.threadId, createdAt: date,
+    serverEpoch: "preview-epoch", revision: 1, snapshot,
+  });
+  await host.send(String(n), [
+    event({ ...previewSnapshot(threadA, "popup_engine_tab"), openerTabId: previewTab }),
+    event(previewSnapshot(previewChild)), event(previewSnapshot(threadA)),
+  ]);
+  assert.equal((await ui.rpcChunk(n)).values.length, 1);
+  const popup = await message(cmd.stream, socket, { type: "popup", tabId: "popup_engine_tab" });
+  assert.notEqual(popup.tabId, "popup_engine_tab");
+  const follow = (handle: string) => ui.bridge.invoke("stockStream", ui.sender, { ...cmd, action: "popup", handle });
+  assert.equal((await follow("popup_engine_tab")).ok, false);
+  assert.equal(external.length, 0);
+  assert.equal((await follow(popup.tabId)).ok, true);
+  assert.equal((await follow(popup.tabId)).ok, false);
+  assert.deepEqual(external, ["https://example.org/"]);
+});
+
+test("PV1 C6 family invalidation and broker list loss close side previews independently of the timer", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, subscribe, host, ui, command, tickets } = await previewDesk(t);
+  const family = () => rpc("orchestration.getThreadFamily", { threadId: threadA });
+  assert.equal((await family()).value.threads.length, 3);
+  for (const threadId of [threadA, previewSide]) {
+    assert.equal((await rpc("preview.open", { threadId }))._tag, "Success");
+  }
+  const rooted = await open();
+  const first = await open(previewSide);
+  // An admitted subagent is in the family but does not inherit side chat authority.
+  for (const thread of ["foreign", previewChild]) {
+    assert.equal((await rpc("preview.open", { threadId: thread }))._tag, "Failure");
+    assert.equal((await ui.bridge.invoke("stockStream", ui.sender, command(thread))).ok, false);
+  }
+  assert.equal(tickets.length, 2);
+  const closed = (stream: string) => ui.events.some((e) => e.kind === "stream" && e.stream === stream && e.type === "close");
+  const n = await subscribe("orchestration.subscribeShell");
+  await host.send(String(n), [{ kind: "thread.removed", location: "active", threadId: previewSide }]);
+  await ui.rpcChunk(n);
+  assert.ok(closed(first.cmd.stream));
+  assert.ok(!closed(rooted.cmd.stream));
+  await family();
+  const second = await open(previewSide);
+  const deleted = await rpc("orchestration.dispatchCommand", {
+    type: "thread.delete", commandId: "cmd-delete-preview", threadId: previewSide,
+  });
+  assert.equal(deleted._tag, "Success");
+  assert.ok(closed(second.cmd.stream), "list refresh and closure precede the delete reply");
+  assert.ok(!closed(rooted.cmd.stream));
+  const calls = host.requests.length;
+  assert.equal((await rpc("preview.list", { threadId: previewSide }))._tag, "Failure");
+  assert.equal(host.requests.length, calls);
+});
+
+test("PV1 remote lease never admits preview or publishes preview permissions", { timeout: 15_000 }, async (t) => {
+  const host = await engine(t, { permissions: ["orchestration:read", "orchestration:operate", "preview:operate"] });
+  const remote = remoteSession(t, host.lease);
+  await remote.register();
+  assert.equal(JSON.parse(await remote.http("/api/auth/session")).permissions.includes("preview:operate"), false);
+  await remote.open();
+  let id = 0;
+  for (const tag of ["preview.open", "preview.list", "subscribePreviewEvents"]) {
+    await remote.rpc(++id, tag, tag === "subscribePreviewEvents" ? {} : { threadId: threadA });
+    assert.equal((await remote.reply(id)).exit._tag, "Failure");
+  }
+  assert.equal(host.requests.length, 0);
+});
+
+test("PV1 C4 the synchronous owner fence prevents ticket issuance", { timeout: 15_000 }, async (t) => {
+  const { rpc, ui, command, revokeSettings, tickets } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  revokeSettings();
+  assert.equal((await ui.bridge.invoke("stockStream", ui.sender, command(threadA))).ok, false);
+  assert.deepEqual(tickets, []);
+});
+
+test("PV1 C6 a silent settings revocation is caught by the five second re-read", { timeout: 12_000 }, async (t) => {
+  const { rpc, open, streamEvent, revokeSettings } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  const { cmd } = await open();
+  revokeSettings();
+  await streamEvent(cmd.stream, "close");
+});
+
+test("PV1 C6 one authority recheck closes only the revoked quiet main preview with 1008", { timeout: 12_000 }, async (t) => {
+  const revoked = await previewDesk(t);
+  const control = await previewDesk(t);
+  for (const desk of [revoked, control]) await desk.rpc("preview.open", { threadId: threadA });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { cmd, socket } = await revoked.open();
+  const live = await control.open();
+  const closed = once(socket, "close");
+  const start = revoked.ui.events.length;
+  revoked.revokeSettings();
+  t.mock.timers.tick(DEVICE_HUB_SETTINGS_RECHECK_MS);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const events = revoked.ui.events.slice(start).filter((e) => e.kind === "stream" && e.stream === cmd.stream);
+  assert.deepEqual(events.map((e) => e.kind === "stream" && [e.type, e.code]), [["close", 1008]]);
+  await closed;
+  assert.equal(live.socket.readyState, live.socket.OPEN);
+  const marker = await control.message(live.cmd.stream, live.socket, { type: "viewport", width: 900, height: 700 });
+  assert.equal(marker.type, "viewport");
+});
+
+test("PV1 C3 injected dynamic ranges fail closed across loopback spellings", () => {
+  const blocked = new Set([8181]);
+  const check = (port: number, floor: number | null, host = "localhost") =>
+    stockPreviewNavigationUrl(`http://${host}:${port}/`, blocked, floor);
+  for (const floor of [49152, 32768]) {
+    assert.ok(check(5173, floor));
+    assert.equal(check(32768, floor), null);
+    assert.equal(check(40000, floor), null);
+    assert.equal(check(50000, floor), null);
+  }
+  assert.ok(check(1023, 1024));
+  for (const port of [1024, 5173, 65535]) assert.equal(check(port, 1024), null);
+  for (const host of [
+    "127.0.0.1", "127.1.2.3", "localhost", "localhost.", "foo.localhost", "foo.localhost.",
+    "[::1]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "0.0.0.0", "[::]",
+  ]) {
+    assert.ok(check(5173, 32768, host), host);
+    for (const port of [3774, 8181, 32768]) assert.equal(check(port, 32768, host), null, host);
+    for (const port of [0, 80, 5173, 65535]) assert.equal(check(port, null, host), null, host);
+  }
+  assert.ok(check(5173, null, "example.org"));
+});
+
+const previewEvent = (type: string, snapshot = previewSnapshot(threadA)) => ({
+  type, threadId: snapshot.threadId, tabId: snapshot.tabId, createdAt: date, serverEpoch: "preview-epoch", revision: 1,
+  ...(type === "failed" ? { url: snapshot.navStatus.url, title: "Failed", code: -1, description: "Failed" } : { snapshot }),
+});
+
+test("PV1 C3 refused preview events retire tab streams and send preview.close without exposing the URL", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, subscribe, host, ui, command } = await previewDesk(t);
+  const n = await subscribe("subscribePreviewEvents");
+  const marker = previewEvent("opened", previewSnapshot(threadA, "safe-tab"));
+  let occurrence = 0;
+  for (const [type, url] of [
+    ["navigated", "http://169.254.169.254/metadata"],
+    ["opened", "file:///private/refused"],
+    ["failed", "http://localhost:3774/refused"],
+    ["resized", "https://metadata.google." + "internal./refused"],
+  ] as const) {
+    await rpc("preview.open", { threadId: threadA });
+    const first = await open(), second = await open();
+    const start = ui.events.length;
+    const snapshot = previewSnapshot(threadA);
+    snapshot.navStatus.url = url;
+    await host.send(String(n), [previewEvent(type, snapshot), marker]);
+    const chunk = await ui.rpcChunk(n, occurrence++);
+    assert.deepEqual(chunk.values.map((row: { tabId: string }) => row.tabId), ["safe-tab"]);
+    const events = ui.events.slice(start);
+    assert.doesNotMatch(JSON.stringify(events), /169\.254|file:|localhost:3774|metadata\.google/);
+    for (const { cmd } of [first, second]) {
+      const closed = events.findIndex((e) => e.kind === "stream" && e.stream === cmd.stream && e.type === "close");
+      assert.ok(closed >= 0 && closed < events.findIndex((e) => e.kind === "message"), type);
+    }
+    assert.equal((await ui.bridge.invoke("stockStream", ui.sender, command(threadA))).ok, false);
+    // The list request is an ordering barrier on the same engine socket.
+    await rpc("preview.list", { threadId: threadA });
+    const closes = host.requests.filter((request) => request.tag === "preview.close");
+    assert.equal(closes.length, occurrence);
+    assert.deepEqual(closes.at(-1)?.payload, { threadId: threadA, tabId: previewTab });
+  }
+});
+
+test("PV1 C6 a delete interrupts quiet side chat subscriptions before replying", { timeout: 15_000 }, async (t) => {
+  const { rpc, subscribe, host, ui } = await previewDesk(t);
+  await rpc("orchestration.getThreadFamily", { threadId: threadA });
+  const rootId = await subscribe("orchestration.subscribeThread", { threadId: threadA });
+  const sideIds = [
+    await subscribe("orchestration.subscribeThread", { threadId: previewSide }),
+    await subscribe("orchestration.subscribePromptSuggestion", { threadId: previewSide }),
+    await subscribe("orchestration.subscribeCommandOutput", { threadId: previewSide, itemId: "side-item" }),
+  ];
+  await rpc("preview.list", { threadId: threadA });
+  for (const id of sideIds) assert.ok(host.requests.some((req) => req.id === String(id)));
+  const start = ui.events.length;
+  const result = await rpc("orchestration.dispatchCommand", {
+    type: "thread.delete", commandId: "cmd-quiet-delete", threadId: previewSide,
+  });
+  assert.equal(result._tag, "Success");
+  const replies = ui.events.slice(start).filter((e) => e.kind === "message").map((e) => JSON.parse(e.frame!));
+  assert.equal(replies.at(-1).exit._tag, "Success");
+  assert.deepEqual(replies.slice(0, -1).map((e) => [e.requestId, e.exit._tag]), sideIds.map((id) => [String(id), "Failure"]));
+  await rpc("preview.list", { threadId: threadA });
+  const interrupted = host.acks.filter((ack) => ack._tag === "Interrupt").map((ack) => ack.requestId);
+  assert.deepEqual(interrupted, sideIds.map(String));
+  assert.ok(!interrupted.includes(String(rootId)));
+});
+
+test("PV1 C6 closing the shell socket invalidates side previews without a shell event", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, subscribe, ui, reference } = await previewDesk(t);
+  await rpc("orchestration.getThreadFamily", { threadId: threadA });
+  await subscribe("orchestration.subscribeShell");
+  await rpc("preview.open", { threadId: previewSide });
+  const { cmd } = await open(previewSide);
+  await ui.ipc.close({ reference, id: "socket" });
+  assert.ok(ui.events.some((e) => e.kind === "stream" && e.stream === cmd.stream && e.type === "close"));
+});
+
+test("PV1 C6 shell ingress fences side streams even when the removed row is outside the family", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, subscribe, host, ui, message, key } = await previewDesk(t);
+  await rpc("orchestration.getThreadFamily", { threadId: threadA });
+  await rpc("preview.open", { threadId: previewSide });
+  const { cmd, socket } = await open(previewSide);
+  // A side preview's download handle must stop resolving the moment the side chat is fenced.
+  const download = await message(cmd.stream, socket, { type: "download", id: "side-doc", fileName: "page", sizeBytes: 8 });
+  const sideUrl = root + "/api/preview-stream/scoped/" + key + "/download/" + download.id;
+  const gate = () => evaluateDesktopBeforeRequest(
+    { url: sideUrl, method: "GET", resourceType: "xhr", webContents: ui.window, frame: ui.frame }, { stockBridge: ui.bridge });
+  assert.equal(gate(), "allow-scoped");
+  const side = await subscribe("orchestration.subscribeThread", { threadId: previewSide });
+  const shell = await subscribe("orchestration.subscribeShell");
+  // An unlisted removal bumps the revision but never invokes invalidateFamilyToRoot in receive.
+  await host.send(String(shell), [
+    { kind: "thread.removed", location: "active", threadId: "unlisted" }, { kind: "synchronized" },
+  ]);
+  await ui.rpcChunk(shell);
+  assert.equal(gate(), "cancel", "a fenced side preview's download handle must not resolve");
+  assert.equal((await ui.bridge.readResource(new Request(sideUrl))).status, 404);
+  assert.ok(ui.events.some((e) => e.kind === "stream" && e.stream === cmd.stream && e.type === "close"));
+  assert.ok(ui.events.some((e) => e.kind === "message" && JSON.parse(e.frame!).requestId === String(side) &&
+    JSON.parse(e.frame!).exit?._tag === "Failure"));
+  assert.equal((await rpc("preview.list", { threadId: previewSide }))._tag, "Success");
+});
+
+test("PV1 C6 a quiet side subscription alone re-reads broker admission", { timeout: 12_000 }, async (t) => {
+  const { rpc, subscribe, ui, recorded } = await previewDesk(t);
+  await rpc("orchestration.getThreadFamily", { threadId: threadA });
+  const id = await subscribe("orchestration.subscribeThread", { threadId: previewSide });
+  await rpc("preview.list", { threadId: threadA });
+  recorded.clear();
+  assert.equal((await ui.rpcReply(id)).exit._tag, "Failure");
+});
+
+test("PV1 C4 live transfer and socket tickets are filtered from concurrent events", { timeout: 15_000 }, async (t) => {
+  const { rpc, subscribe, open, message, tickets, host, key, ui } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  const { cmd, socket } = await open();
+  const n = await subscribe("subscribePreviewEvents");
+  const download = await message(cmd.stream, socket, { type: "download", id: "doc", fileName: "page", sizeBytes: 8 });
+  const url = root + "/api/preview-stream/scoped/" + key + "/download/" + download.id;
+  const response = await ui.bridge.readResource(new Request(url));
+  assert.equal(response.status, 200);
+  assert.equal(tickets.length, 2);
+  // Keep the response unread so the transfer and socket credentials are both live.
+  const echoed = tickets.map((ticket, index) => {
+    const snapshot = previewSnapshot(threadA, "echo-" + index);
+    snapshot.navStatus.title = "Echo " + ticket;
+    return previewEvent("opened", snapshot);
+  });
+  await host.send(String(n), [...echoed, previewEvent("opened")]);
+  assert.equal((await ui.rpcChunk(n)).values.length, 1);
+  const start = ui.events.length;
+  socket.send(JSON.stringify({ type: "download", id: "echo", fileName: tickets[1], sizeBytes: 8 }));
+  const marker = await message(cmd.stream, socket, { type: "viewport", width: 900, height: 700 });
+  assert.equal(marker.type, "viewport");
+  assert.equal(ui.events.slice(start).filter((e) => e.kind === "stream" && e.type === "message").length, 1);
+  for (const ticket of tickets) assert.ok(!JSON.stringify([ui.events, ui.replies]).includes(ticket));
+  await ui.ipc.stockStream({ ...cmd, action: "close" });
+  await assert.rejects(response.text(), /Resource unavailable\./);
+});
+
+test("PV1 C4 ticket registration refuses overflow and releases the download slot on cancellation", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, message, transfers, key, ui, command } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  const { cmd, socket } = await open();
+  const download = await message(cmd.stream, socket, { type: "download", id: "cap", fileName: "doc", sizeBytes: 8 });
+  const read = () => ui.bridge.readResource(new Request(root + "/api/preview-stream/scoped/" + key + "/download/" + download.id));
+  // Two lease secrets, one socket ticket and sixty submitted values leave one slot.
+  for (let i = 0; i < 2; i++) {
+    const values = Object.fromEntries(Array.from({ length: 30 }, (_, n) => ["field" + n, randomUUID()]));
+    assert.equal((await rpc("secrets.answerRequest", {
+      threadId: threadA, turnItemId: "item-" + i, answer: { type: "save", values },
+    }))._tag, "Success");
+  }
+  const first = await read();
+  assert.equal(first.status, 200);
+  assert.equal((await read()).status, 404);
+  assert.equal((await ui.bridge.invoke("stockStream", ui.sender, command(threadA))).ok, false);
+  assert.equal(transfers.length, 1);
+  await first.body!.cancel();
+  const retry = await read();
+  assert.equal(retry.status, 200);
+  await retry.body!.cancel();
+});
+
+function streamingUpload(url: string, body: ReadableStream<Uint8Array>) {
+  const init = { method: "POST", body, duplex: "half" as const, headers: { "content-type": "multipart/form-data; boundary=part" } };
+  return new Request(url, init);
+}
+
+test("PV1 C7 two uploads per registration are admitted before reading any further body", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, message, key, ui, tickets } = await previewDesk(t);
+  await rpc("preview.open", { threadId: threadA });
+  const requests: string[] = [];
+  for (let n = 0; n < 3; n++) {
+    const { cmd, socket } = await open();
+    const chooser = await message(cmd.stream, socket, { type: "fileChooser", id: "picker-" + n, multiple: false, accept: "" });
+    const url = root + "/api/preview-stream/scoped/" + key + "/upload?" +
+      new URLSearchParams({ threadId: threadA, tabId: previewTab, chooser: chooser.id });
+    requests.push(url);
+  }
+  const release = deferred();
+  const started = [deferred(), deferred()];
+  const held = started.map((ready, i) => ui.bridge.readResource(streamingUpload(requests[i]!, new ReadableStream({
+    async pull(controller) {
+      ready.resolve();
+      await release.promise;
+      controller.close();
+    },
+  }, { highWaterMark: 0 }))));
+  await Promise.all(started.map((ready) => ready.promise));
+  const third = streamingUpload(requests[2]!, new ReadableStream({
+    pull(controller) { controller.close(); },
+  }, { highWaterMark: 0 }));
+  try {
+    assert.equal((await ui.bridge.readResource(third)).status, 404);
+    assert.equal(third.bodyUsed, false);
+    assert.equal(tickets.length, 3);
+  } finally {
+    release.resolve();
+    await Promise.all(held);
+  }
+  const form = new FormData();
+  form.append("file", new Blob(["ok"]), "retry.txt");
+  assert.equal((await ui.bridge.readResource(new Request(requests[2]!, { method: "POST", body: form }))).status, 200);
+});
+
+test("PV1 C7 a streaming upload is cancelled at the first byte beyond 25 MiB", async () => {
+  let pulls = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++;
+      if (pulls === 1) controller.enqueue(new Uint8Array(25 * 1024 * 1024));
+      else if (pulls === 2) controller.enqueue(new Uint8Array(1));
+      else controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const request = streamingUpload(root + "/upload", body);
+  assert.equal(request.headers.has("content-length"), false);
+  assert.equal(await stockPreviewUploadForm(request), null);
+  assert.equal(pulls, 2);
+  assert.ok(cancelled);
+});
+
+test("PV1 C6 a replacement shell snapshot retires missing side streams", { timeout: 15_000 }, async (t) => {
+  const { rpc, open, subscribe, ui, reference } = await previewDesk(t);
+  await rpc("orchestration.getThreadFamily", { threadId: threadA });
+  await rpc("preview.open", { threadId: previewSide });
+  const { cmd } = await open(previewSide);
+  const side = await subscribe("orchestration.subscribeThread", { threadId: previewSide });
+  await ui.httpJson(reference, "/api/orchestration/shell");
+  assert.ok(ui.events.some((e) => e.kind === "stream" && e.stream === cmd.stream && e.type === "close"));
+  assert.ok(ui.events.some((e) => e.kind === "message" && JSON.parse(e.frame!).requestId === String(side) &&
+    JSON.parse(e.frame!).exit?._tag === "Failure"));
 });

@@ -251,7 +251,7 @@ export interface ListenerReplyPoster {
 }
 
 export type ListenerProcessResult =
-  | { status: "ignored"; reason: "not_ask" }
+  | { status: "ignored"; reason: "not_ask" | "quarantined" }
   | { status: "done"; record: ListenerEffectRecord }
   | { status: "expired"; record: ListenerEffectRecord }
   | { status: "failed"; record: ListenerEffectRecord }

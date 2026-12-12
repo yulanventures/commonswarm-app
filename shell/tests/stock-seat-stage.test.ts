@@ -11,6 +11,7 @@ import { test } from "node:test";
 import {
   EMPTY_STOCK_SEAT_STAGE,
   reduceStockSeatStage,
+  isStockSourceControlRoute,
   routeKeepsStockRegistration,
   sameStockSeat,
   type StockSeatRef,
@@ -105,13 +106,46 @@ test("sameStockSeat needs both the seat and its thread", () => {
   assert.equal(sameStockSeat(null, null), false);
 });
 
-test("only Settings and Usage routes keep the registration", () => {
-  for (const path of ["/usage", "/settings", "/settings/workspace", "/settings/hosts", "/settings/providers"]) {
+test("only Settings, Usage, pull request and issue routes keep the registration", () => {
+  for (const path of [
+    "/usage", "/settings", "/settings/workspace", "/settings/hosts", "/settings/providers", "/settings/source-control",
+    "/pull-requests", "/issues",
+  ]) {
     assert.equal(routeKeepsStockRegistration(path), true, path);
   }
-  for (const path of ["/", "/company/roster", "/company/brain", "/usagex", "/settingsx", "/env-1/thread-1", ""]) {
+  for (const path of [
+    "/", "/company/roster", "/company/brain", "/usagex", "/settingsx", "/env-1/thread-1", "",
+    "/pull-requestsx", "/issuesx", "/company/pull-requests", "/env-1/issues",
+  ]) {
     assert.equal(routeKeepsStockRegistration(path), false, path);
   }
+  assert.equal(isStockSourceControlRoute("/pull-requests"), true);
+  assert.equal(isStockSourceControlRoute("/issues"), true);
+  assert.equal(isStockSourceControlRoute("/settings/source-control"), false);
+  assert.equal(isStockSourceControlRoute("/usage"), false);
+});
+
+test("the sidebar shows pull requests and issues only for a live local registration that reports them", async () => {
+  const source = await readFile(
+    resolve(import.meta.dirname, "../apps/web/src/upstream-shims/components/AppSidebarLayout.tsx"),
+    "utf8",
+  );
+  assert.match(source, /const isLocalSourceControlRoute = isStockSourceControlRoute\(pathname\) && Boolean\(liveRegistration\);/);
+  assert.match(source, /const showPage = [^;]*isLocalSourceControlRoute/);
+  assert.match(source, /const rawStage = [^;]*isLocalSourceControlRoute/);
+  assert.match(source, /const localPullRequests = localCapabilities\?\.pullRequests === true;/);
+  assert.match(source, /const localIssues = localCapabilities\?\.issues === true;/);
+  assert.match(source, /\.\.\.\(localPullRequests \? \[\{\s+key: "pull-requests",/);
+  assert.match(source, /\.\.\.\(localIssues \? \[\{\s+key: "issues",/);
+  // Each new row parks the thread before it navigates, like Settings and Usage.
+  assert.match(source, /parkStockSeat\(\);\s+void navigate\(\{ to: "\/pull-requests", search: readPullRequestListPreferences\(\) \}\);/);
+  assert.match(source, /parkStockSeat\(\);\s+void navigate\(\{ to: "\/issues", search: readIssueListPreferences\(\) \}\);/);
+
+  const nav = await readFile(
+    resolve(import.meta.dirname, "../apps/web/src/upstream-shims/components/settings/SettingsSidebarNav.tsx"),
+    "utf8",
+  );
+  assert.match(nav, /"\/settings\/tools", title: "Tools" \},\s+\{ to: "\/settings\/source-control", title: "Source control & issues" \},/);
 });
 
 test("the sidebar parks on Settings and Usage and never releases a seat outside the stage", async () => {
