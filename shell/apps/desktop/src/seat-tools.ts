@@ -85,12 +85,23 @@ export class DesktopSeatTools implements SeatToolsProvider {
     if (!advertised.startsWith(SEAT_TOOL_PREFIX) || !SEAT_TOOLS.includes(name)) throw new Error("tool_denied");
     const client = await this.client(session);
     if (!client || signal.aborted) throw new Error("tool_denied");
+    let result;
     try {
-      return await client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal });
+      result = await client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal });
     } catch {
       this.record("seat_call_failed");
       throw new Error("seat_call_failed");
     }
+    // Turning tools off during a call withholds its result, not only later calls.
+    if (!await this.stillServing(session, client)) throw new Error("tool_denied");
+    return result;
+  }
+
+  private async stillServing(session: ScopedProviderSession, client: Client) {
+    const seat = this.access();
+    const entry = this.clients.get(session.token);
+    if (!seat || !entry || session.revoked || await entry.pending !== client) return false;
+    return await seat.isLive(entry.bindingId, entry.bindingEpoch);
   }
 
   release(session: ScopedProviderSession) {

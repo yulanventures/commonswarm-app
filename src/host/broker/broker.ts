@@ -5533,12 +5533,23 @@ export class HostBroker {
     return signHostControlKeysRequest(this.identity, missing, Math.floor(this.nowMs() / 1000), ttlSec);
   }
 
-  private isSameOwnerWakeAllowed(local: LocalBindingRecord, seatPolicy: SeatPolicy): boolean {
+  private isInboxWakeEligible(local: LocalBindingRecord): boolean {
     if (local.channel_wake_only === true) return false;
     if (resolveLocalBindingWakeThreadMode(local) !== "inbox") return false;
     if (isProviderMandatoryOwnerOnly(local.provider)) return false;
-    if (!this.policy.allowed_providers.includes(local.provider)) return false;
-    return this.policy.allow_same_owner_wake === true || seatPolicy.same_owner_wake === true;
+    return this.policy.allowed_providers.includes(local.provider);
+  }
+
+  private isOwnerWakeEligible(local: LocalBindingRecord, seatPolicy: SeatPolicy): boolean {
+    return this.isInboxWakeEligible(local) &&
+      local.inbound_policy === "owner_only" && seatPolicy.inbound_policy === "owner_only";
+  }
+
+  private sameOwnerWakeScope(local: LocalBindingRecord, seatPolicy: SeatPolicy): "any" | "owner" | null {
+    if (this.policy.allow_same_owner_wake === true || seatPolicy.same_owner_wake === true) {
+      return this.isInboxWakeEligible(local) ? "any" : null;
+    }
+    return seatPolicy.owner_wake === true && this.isOwnerWakeEligible(local, seatPolicy) ? "owner" : null;
   }
 
   /**
@@ -5593,10 +5604,10 @@ export class HostBroker {
       );
     }
     const seatPolicy = getEffectiveSeatPolicy(this.policy, local.principal_id);
-    if (params.channel_wake !== true && !this.isSameOwnerWakeAllowed(local, seatPolicy)) {
+    if (params.channel_wake !== true && this.sameOwnerWakeScope(local, seatPolicy) === null) {
       throw new HostBrokerError(
         "inbound_owner_only",
-        `Seat "${local.principal_id}" does not opt in to same_owner_wake in host policy.`,
+        `Seat "${local.principal_id}" does not permit attested same-owner inbox wakes.`,
         403,
       );
     }
@@ -5996,6 +6007,32 @@ export class HostBroker {
     }
     if (params.ready === true) this.channelWakeReady.set(key, this.nowMs() + 45_000);
     else this.channelWakeReady.delete(key);
+  }
+
+  async setOwnerWake(params: Record<string, unknown>): Promise<{ readonly enabled: boolean }> {
+    return this.runSerializedBindingOp(async () => {
+      const local = typeof params.binding_id === "string" ? this.localBindings.get(params.binding_id) : undefined;
+      if (!local || local.binding_epoch !== params.binding_epoch || local.principal_id !== params.principal_id ||
+          this.stagedUnfinalizedBindings.has(local.binding_id) ||
+          this.runtimeStates.get(local.binding_id)?.fenced !== false || this.replayStore.isBindingFenced(local.binding_id)) {
+        throw new HostBrokerError("binding_changed", "The owner wake binding changed.", 409);
+      }
+      const { enabled } = params;
+      if (typeof enabled !== "boolean") {
+        throw new HostBrokerError("invalid_policy", "enabled must be a boolean.", 400);
+      }
+      const effective = getEffectiveSeatPolicy(this.policy, local.principal_id);
+      if (enabled && !this.isOwnerWakeEligible(local, effective)) {
+        throw new HostBrokerError("owner_wake_unavailable", "This binding cannot receive owner wakes.", 403);
+      }
+      if (enabled !== (effective.owner_wake === true)) {
+        const { owner_wake: _previous, ...seat } = effective;
+        this.updateLocalPolicy({ ...this.policy, seat_policies: {
+          ...this.policy.seat_policies, [local.principal_id]: enabled ? { ...seat, owner_wake: true } : seat,
+        } });
+      }
+      return { enabled };
+    });
   }
 
   /** Commit the narrow owner-approved update without overwriting concurrent policy edits. */
@@ -13568,10 +13605,11 @@ export class HostBroker {
           403,
         );
       }
-      if (!this.isSameOwnerWakeAllowed(local, seatPolicy)) {
+      const scope = this.sameOwnerWakeScope(local, seatPolicy);
+      if (scope === null) {
         throw new HostBrokerError(
           "inbound_owner_only",
-          `Seat "${local.principal_id}" does not opt in to same_owner_wake in host policy.`,
+          `Seat "${local.principal_id}" does not permit attested same-owner inbox wakes.`,
           403,
         );
       }
@@ -13626,6 +13664,12 @@ export class HostBroker {
           "Verified wake attestation claims do not match the live binding or wake delivery tuple.",
           403,
         );
+      }
+
+      // The verifier normalizes both UUIDs. The same-owner relation alone also admits sibling agents.
+      const isOwnerSender = claims.sender_kind === "user" && claims.sender_principal_id === claims.owner_user_id;
+      if (scope === "owner" && !isOwnerSender) {
+        throw new HostBrokerError("inbound_owner_only", "Only the owner may wake this seat.", 403);
       }
 
       // Derive deterministic engine command ID strictly from the verified attestation tuple;
@@ -13709,11 +13753,14 @@ export class HostBroker {
 
       // Broker-owned fixed prompt: zero bytes from untrusted Bridge `req.text` ever reach Engine.
       const wakeScope = claims.channel_id ? `channel ${claims.signal_kind}` : claims.signal_kind;
-      const brokerPrompt = `CommonSwarm wake (same-owner ${wakeScope}): run cswarm check and handle the new message.`;
+      const brokerPrompt = scope === "owner"
+        ? `CommonSwarm wake (owner ${wakeScope}): call the cswarm_check tool and handle the new message.`
+        : `CommonSwarm wake (same-owner ${wakeScope}): run cswarm check and handle the new message.`;
 
       const verifySameOwnerWake = () => {
         const live = this.assertDualAuthorizedBinding(local.binding_id, local.binding_epoch);
         const liveSeatPolicy = getEffectiveSeatPolicy(this.policy, live.local.principal_id);
+        const liveScope = this.sameOwnerWakeScope(live.local, liveSeatPolicy);
         const liveMirror = this.deviceThreadStates.get(boundThreadId) ?? null;
         const liveUntrusted =
           live.state.activeUntrustedTurn ||
@@ -13722,12 +13769,11 @@ export class HostBroker {
         if (
           live.state.fenced ||
           liveUntrusted ||
-          live.local.channel_wake_only === true ||
           live.local.engine_thread_id !== boundThreadId ||
           live.local.engine_project_id !== local.engine_project_id ||
           live.local.workspace_root !== local.workspace_root ||
-          !this.policy.allowed_providers.includes(live.local.provider) ||
-          !this.isSameOwnerWakeAllowed(live.local, liveSeatPolicy)
+          liveScope === null ||
+          (liveScope === "owner" && !isOwnerSender)
         ) {
           throw new HostBrokerError("binding_not_authorized", "Same-owner wake binding authority changed.", 403);
         }

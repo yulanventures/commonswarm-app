@@ -99,6 +99,8 @@ export interface SeatPolicy {
    * without widening untrusted-teammate access. Defaults fail-closed (false).
    */
   readonly same_owner_wake?: boolean;
+  /** Opt in to attested inbox wakes from the owner user alone on owner-only seats. */
+  readonly owner_wake?: boolean;
 }
 
 export interface HostPolicy {
@@ -788,11 +790,15 @@ export function validateHostPolicy(raw: unknown): HostPolicy {
     if (seat.same_owner_wake !== undefined && typeof seat.same_owner_wake !== "boolean") {
       throw new BrokerPolicyError("invalid_policy", `Invalid same_owner_wake for ${principalId}.`, 400);
     }
+    if (seat.owner_wake !== undefined && typeof seat.owner_wake !== "boolean") {
+      throw new BrokerPolicyError("invalid_policy", `Invalid owner_wake for ${principalId}.`, 400);
+    }
     seatPolicies[principalId] = {
       inbound_policy: inbound,
       max_runtime_mode: maxMode,
       allowed_workspace_roots: [...roots],
       ...(seat.same_owner_wake === true ? { same_owner_wake: true } : {}),
+      ...(seat.owner_wake === true ? { owner_wake: true } : {}),
     };
   }
 

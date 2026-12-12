@@ -819,8 +819,13 @@ class SeatWakeWorker {
     // privileged same-owner inbox dispatch path.
     let sameOwnerAttestation: string | undefined;
     if (this.seat.same_owner_wake || this.seat.channel_mentions_only) {
-      if (delivery.senderOwnerRelation !== "same_owner") {
-        this.wakesRefusedPolicy += 1;
+      // Leave sibling messages for the agent's next check, without attempting a turn.
+      const queueForCheck = this.seat.owner_wake && delivery.senderOwnerRelation === "same_owner" &&
+        delivery.signal.from_kind !== "user";
+      if (delivery.senderOwnerRelation !== "same_owner" || queueForCheck) {
+        if (!queueForCheck) this.wakesRefusedPolicy += 1;
+        const outcome = queueForCheck ? "queued" : "failed_terminal";
+        const errorCode = queueForCheck ? null : "provider_refused";
         const terminalEntry: WakeJournalEntry = {
           version: 1,
           wake_id: wakeId,
@@ -838,12 +843,12 @@ class SeatWakeWorker {
           chosen_thread_id: null,
           engine_command_id: engineCommandId,
           phase: "terminal",
-          ack_outcome: "failed_terminal",
-          ack_error_code: "provider_refused",
+          ack_outcome: outcome,
+          ack_error_code: errorCode,
           updated_at: nowIso,
         };
         this.journal.upsertEntry(terminalEntry);
-        await this.ackDeliveryAndClear(terminalEntry, token, "failed_terminal", "provider_refused");
+        await this.ackDeliveryAndClear(terminalEntry, token, outcome, errorCode);
         return;
       }
 
@@ -1440,6 +1445,7 @@ export class HostWakeRouter {
         (desired.model ?? undefined) === (worker.seat.model ?? undefined) &&
         Boolean(desired.channel_mentions_only) === Boolean(worker.seat.channel_mentions_only) &&
         Boolean(desired.same_owner_wake) === Boolean(worker.seat.same_owner_wake) &&
+        Boolean(desired.owner_wake) === Boolean(worker.seat.owner_wake) &&
         Boolean(desired.take_over) === Boolean(worker.seat.take_over) &&
         worker.getStatus().state === "running";
       if (unchanged) {

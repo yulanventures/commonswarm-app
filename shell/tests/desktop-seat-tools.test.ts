@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -564,4 +564,16 @@ test("seat tools IPC hides unexpected failures and releases even on thrown error
   }
   assert.deepEqual(release.mock.calls.map(c => c.arguments), [[f.a.binding_id], [f.a.binding_id]]);
   assert.deepEqual(f.commands, []);
+});
+
+test("turning tools off during a call withholds its result", async t => {
+  const f = await fixture(t);
+  await f.enable();
+  const session = await f.issue();
+  await call(session);
+  f.api.onRead = () => writeFileSync(join(f.dir(), ".desktop-seat-off.json"), "true", { mode: 0o600 });
+  const result = await rpc(session, "cswarm_whoami");
+  assert.equal(result.status, 403);
+  assert.equal(result.body.error.data.code, "tool_denied");
+  assert.ok(!JSON.stringify(result).includes(f.a.principal_id));
 });

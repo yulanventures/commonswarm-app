@@ -45,6 +45,7 @@ export interface BridgeWakeSeatConfig {
   readonly session_context_file?: string;
   readonly channel_mentions_only?: boolean;
   readonly same_owner_wake?: boolean;
+  readonly owner_wake?: boolean;
   readonly take_over?: boolean;
   readonly prompt_mode?: BridgeWakePromptMode;
   readonly workspace_root?: string;
@@ -338,6 +339,7 @@ export function readBridgeWakeSeatsConfig(filePath: string, mode: "strict" | "em
     const takeOver = typeof row.take_over === "boolean" ? row.take_over : undefined;
     const channelMentionsOnly = row.channel_mentions_only === true;
     const sameOwnerWake = row.same_owner_wake === true;
+    const ownerWake = row.owner_wake === true;
     const promptMode: BridgeWakePromptMode =
       row.prompt_mode === "untrusted_envelope" ? "untrusted_envelope" : "fixed_check";
 
@@ -352,6 +354,8 @@ export function readBridgeWakeSeatsConfig(filePath: string, mode: "strict" | "em
       (sessionContextFile !== undefined && !isAbsolute(sessionContextFile)) ||
       (row.channel_mentions_only !== undefined && typeof row.channel_mentions_only !== "boolean") ||
       (row.same_owner_wake !== undefined && typeof row.same_owner_wake !== "boolean") ||
+      (row.owner_wake !== undefined && typeof row.owner_wake !== "boolean") ||
+      (ownerWake && (!sameOwnerWake || row.wake_thread_mode !== "inbox")) ||
       (sameOwnerWake && (channelMentionsOnly || wakeMode !== "inbox"))
     ) {
       if (isolateSeats) continue;
@@ -378,6 +382,7 @@ export function readBridgeWakeSeatsConfig(filePath: string, mode: "strict" | "em
       ...(sessionContextFile !== undefined ? { session_context_file: sessionContextFile } : {}),
       ...(channelMentionsOnly ? { channel_mentions_only: true } : {}),
       ...(sameOwnerWake ? { same_owner_wake: true } : {}),
+      ...(ownerWake ? { owner_wake: true } : {}),
       ...(takeOver !== undefined ? { take_over: takeOver } : {}),
       prompt_mode: promptMode,
       ...(typeof row.workspace_root === "string" && row.workspace_root.trim().length > 0

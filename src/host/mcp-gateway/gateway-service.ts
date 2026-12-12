@@ -1525,6 +1525,8 @@ export class HostMcpGatewayService {
       try {
         if (requestedName.startsWith(SEAT_TOOL_PREFIX) && this.seatTools) {
           const denied = new McpGatewayError("tool_denied", "Seat tool is unavailable.", 403);
+          const unauthorized = () =>
+            new McpGatewayError("invalid_provider_token", "Scoped provider MCP binding is no longer authorized.", 401);
           if (directOnlyRequested || !liveForCall.bindingId || explicitConnectorId) throw denied;
           let result: CallToolResult;
           try {
@@ -1532,11 +1534,11 @@ export class HostMcpGatewayService {
               (rawArgs ?? {}) as Record<string, unknown>, abortController.signal);
           } catch {
             // Do not expose SDK, profile or filesystem errors across the provider boundary.
+            // A call that failed because the binding lost authority reports that, as below.
+            if (!await this.validateProviderTokenLive(providerToken)) throw unauthorized();
             throw denied;
           }
-          if (!await this.validateProviderTokenLive(providerToken)) {
-            throw new McpGatewayError("invalid_provider_token", "Scoped provider MCP binding is no longer authorized.", 401);
-          }
+          if (!await this.validateProviderTokenLive(providerToken)) throw unauthorized();
           // Seat results come from our own cswarm handlers, which already mark workspace content
           // untrusted_content, so they skip the connector sanitizer and keep only the size cap.
           if (JSON.stringify(result).length > MAX_TOOL_RESULT_CHARS) {
