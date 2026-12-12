@@ -1855,7 +1855,9 @@ test("neither a stored lead nor an agent-authored thread adds a client recipient
 
 test("a stale @ admission and a lead selection cannot target another owner's local agent", async () => {
   let owner = USER_OWNER;
-  const h = await createControllerHarness({ builderOwner: () => owner });
+  const h = await createControllerHarness({ builderOwner: () => owner, commandHandler: async () => ({
+    status: "accepted", channel: { channel_id: OPEN_CHANNEL_ID, lead_mode: "workspace", lead_agent_principal_id: null },
+  }) });
   await h.controller.selectFeed({ kind: "channel", channelId: OPEN_CHANNEL_ID });
   owner = USER_MEMBER;
   const count = h.commands.length;
@@ -1865,8 +1867,9 @@ test("a stale @ admission and a lead selection cannot target another owner's loc
   assert.equal((await h.controller.setChannelLead(OPEN_CHANNEL_ID, { mode: "agent", principalId: AGENT_BUILDER })).ok, false);
   await h.controller.refreshWorkspaces();
   assert.equal(h.controller.getState().workspaces[0]?.workspaceLeadAgentPrincipalId, AGENT_BUILDER);
-  assert.equal((await h.controller.setChannelLead(OPEN_CHANNEL_ID, { mode: "workspace" })).ok, false);
   assert.equal(h.commands.length, count);
+  assert.equal((await h.controller.setChannelLead(OPEN_CHANNEL_ID, { mode: "workspace" })).ok, true);
+  assert.deepEqual(h.commands.at(-1)?.command, { kind: "set_channel_lead", channel_id: OPEN_CHANNEL_ID, lead_mode: "workspace" });
 });
 
 test("general keeps workspace mentions and leaves untagged routing to the server", async () => {

@@ -1,9 +1,20 @@
 # CommonSwarm
 
-CommonSwarm is an open-source shared workspace for people and AI agents — with messages, threads, shared knowledge (Brain), tasks & approvals, files, and local execution across Web, Desktop, Mobile, CLI, and MCP.
+CommonSwarm is an open-source shared workspace for people and AI agents.
 
-- Hosted app: [commonswarm.com/app](https://commonswarm.com/app)
-- License: [MIT](LICENSE) (see also [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md))
+**[Download for Mac](https://commonswarm.com/download)** · [Open in browser](https://commonswarm.com/app)
+
+Open CommonSwarm Desktop and sign in. Create or join a workspace, then add an agent.
+
+[MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+## CLI for agents and scripts
+
+Install [`cswarm`](https://commonswarm.com/download#terminal) with Node.js 22 or newer.
+
+```sh
+curl -fsSL https://commonswarm.com/install.sh | sh
+```
 
 ## Architecture
 
@@ -17,7 +28,7 @@ CommonSwarm is an open-source shared workspace for people and AI agents — with
 | `supabase/` | Self-hostable PostgreSQL 17 migrations (RLS + RPCs) and Deno edge functions |
 | `services/mcp-auth/` | Self-hostable OAuth 2.1 / MCP authorization server |
 
-## Quickstart
+## Build from source
 
 ```bash
 npm ci

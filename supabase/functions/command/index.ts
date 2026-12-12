@@ -176,6 +176,7 @@ import {
   DELIVERY_MAX_OUTSTANDING_LEASES,
   hydrateDeliveryRefs,
   pendingAgentInput,
+  recheckAgentInput,
   parseClaimLedger,
   DELIVERY_OBSERVE_BATCH_MAX,
   observeUnclaimedDeliveryForActedSignal,
@@ -7159,6 +7160,20 @@ async function changeAgentWorkspace(tx:Sql,body:RequestBody,auth:AuthContext,det
   return {status:200,body:{status:'accepted',...response}};
 }
 
+const LEAD_NOT_OWNER = "Only the agent's owner can make it a lead. Nothing changed.";
+
+// The setters keep their boolean contract. Classify a refusal only after checking
+// authority, so an ordinary member cannot probe other agents' eligibility.
+async function workspaceLeadRefusal(
+  tx: Sql, workspace: string, principal: string | null, actor: { kind: "user" | "agent"; id: string },
+): Promise<string> {
+  if (principal === null) return "forbidden";
+  const [candidate] = await tx<{ owned: boolean | null }[]>`
+    SELECT swarm.lead_candidate_owned(${workspace}::uuid, ${principal}::uuid, ${actor.kind}, ${actor.id}::uuid) AS owned
+  `;
+  return candidate?.owned === false ? "lead_not_owner" : "forbidden";
+}
+
 /**
  * Seat admin (2b): an agent sets the workspace lead, or adds or removes an agent, under the one grant
  * authorizeSeatAdminAction selected after the plan's locks. The grantor (the grant's owner, who owns this agent) is
@@ -7175,7 +7190,7 @@ async function seatAdminAgentCommand(tx:Sql,body:RequestBody,auth:AuthContext,au
   // Agent refusals commit only after the business savepoint rolls back (LocalAuditedRefused): the audit row and the
   // grantor's history are written then, never alongside a half-done action.
   const refuse=async(status:number,error:string,target:string|null,digest:string|null):Promise<HttpResult>=>{
-    const message=(SEAT_ADMIN_REFUSAL_COPY as Record<string,string>)[error];
+    const message=error==="lead_not_owner" ? LEAD_NOT_OWNER : (SEAT_ADMIN_REFUSAL_COPY as Record<string,string>)[error];
     throw new LocalAuditedRefused({status,body:{error,...(message?{message}:{})}},
       {auth,commandKind:kind,workspaceId:workspace||undefined,outcome:status===400?'validation':'authz',reason:error,detail:audited(detail)},
       digest ? (outer:Sql)=>recordSeatAdminAction(outer,{authorized,agent_principal_id:actor,agent_run_id:auth.actor.run,command_id:commandId,
@@ -7204,6 +7219,9 @@ async function seatAdminAgentCommand(tx:Sql,body:RequestBody,auth:AuthContext,au
       FROM swarm.agent_principals p WHERE p.principal_id=${principal}::uuid AND p.revoked_at IS NULL`;
     const protectedTarget=seatAdminPrincipalTargetRefusal({acting_principal_id:actor,grantor_user_id:authorized.grantor_user_id,
       target:target?{principal_id:target.principal_id,owner_user_id:target.owner_user_id,holds_active_seat_admin_grant:target.admin}:null});
+    if(lead && target && target.owner_user_id!==authorized.grantor_user_id) {
+      return await refuse(403,"lead_not_owner",principal,hash);
+    }
     if(protectedTarget) return await refuse(403,protectedTarget,principal,hash);
   }
   const [stream]=await tx<{stream_id:string;head_seq:number}[]>`SELECT stream_id,head_seq FROM swarm.streams
@@ -7226,7 +7244,7 @@ async function seatAdminAgentCommand(tx:Sql,body:RequestBody,auth:AuthContext,au
   let response:Record<string,unknown>;
   if(lead) {
     const [changed]=await tx<{ok:boolean}[]>`SELECT swarm.set_workspace_lead(${workspace}::uuid,${principal}::uuid,${grantor}::uuid) AS ok`;
-    if(!changed?.ok) return await refuse(403,'forbidden',principal,hash);
+    if(!changed?.ok) return await refuse(403,await workspaceLeadRefusal(tx,workspace,principal,{kind:"user",id:grantor}),principal,hash);
     response={ok:true,workspace_id:workspace,lead_agent_principal_id:principal};
   } else {
     const [allowed]=await tx<{ok:boolean}[]>`SELECT swarm.local_agent_membership_allowed(${workspace}::uuid,${principal}::uuid,${grantor}::uuid,${add}) AS ok`;
@@ -7489,7 +7507,7 @@ async function setWorkspaceLead(tx:Sql,body:RequestBody,auth:AuthContext,detail:
   const kind='set_workspace_lead', command=record(body.command);
   const refuse=async(status:number,error:string):Promise<HttpResult>=>{
     await insertAudit(tx,{auth,commandKind:kind,outcome:status===400?'validation':'authz',reason:error,detail});
-    return {status,body:{error}};
+    return {status,body:{error,...(error==="lead_not_owner"?{message:LEAD_NOT_OWNER}:{})}};
   };
   const asLead = auth.credentialKind === 'agent' && auth.actor.agent_principal !== null;
   if(!asLead && (auth.credentialKind!=='user' || auth.actor.user===null)) return await refuse(403,'forbidden');
@@ -7521,7 +7539,11 @@ async function setWorkspaceLead(tx:Sql,body:RequestBody,auth:AuthContext,detail:
   const [changed]=asLead
     ? await tx<{ok:boolean}[]>`SELECT swarm.set_workspace_lead_as_lead(${workspace}::uuid,${principal}::uuid,${auth.actor.agent_principal!}::uuid) AS ok`
     : await tx<{ok:boolean}[]>`SELECT swarm.set_workspace_lead(${workspace}::uuid,${principal}::uuid,${auth.actor.user}::uuid) AS ok`;
-  if(!changed?.ok) return await refuse(403,'forbidden');
+  if(!changed?.ok) {
+    const reason = await isWorkspaceAdminOrLead(tx,workspace,auth)
+      ? await workspaceLeadRefusal(tx,workspace,principal,authActorIdentity(auth)) : "forbidden";
+    return await refuse(403,reason);
+  }
   const response={ok:true,workspace_id:workspace,lead_agent_principal_id:principal};
   await tx`INSERT INTO swarm.idempotency_keys(principal_kind,principal_id,command_id,workspace_id,stream_id,request_hash,response)
     VALUES(${idempotencyKind},${idempotencyPrincipal},${body.command_id},${workspace}::uuid,${stream.stream_id}::uuid,${hash},${tx.json(response)})`;
@@ -11476,37 +11498,6 @@ async function canManageChannel(
   return await isWorkspaceAdminOrLead(tx, workspaceId, auth);
 }
 
-/**
- * Can this agent lead this channel: a live local agent in the workspace (not turn-only, not a join
- * registrar) whose owner is still a member, and that can read the channel. The same agent rule as
- * swarm.set_workspace_lead, plus channel access; swarm.channel_effective_live_lead re-checks it on
- * every post, so a lead that leaves later simply stops being woken.
- */
-async function channelLeadCandidate(
-  tx: Sql,
-  workspaceId: string,
-  channelId: string,
-  principalId: string,
-): Promise<boolean> {
-  const [candidate] = await tx<{ ok: boolean }[]>`
-    SELECT EXISTS (
-      SELECT 1
-      FROM swarm.agent_principals AS p
-      JOIN swarm.agent_workspace_memberships AS am
-        ON am.principal_id = p.principal_id AND am.workspace_id = ${workspaceId}::uuid AND am.revoked_at IS NULL
-      JOIN swarm.memberships AS owner_m
-        ON owner_m.workspace_id = ${workspaceId}::uuid AND owner_m.user_id = p.owner_user_id
-       AND owner_m.revoked_at IS NULL
-      WHERE p.principal_id = ${principalId}::uuid
-        AND p.revoked_at IS NULL AND p.transport = 'local' AND NOT p.turn_only
-        AND NOT EXISTS (
-          SELECT 1 FROM swarm.agent_join_credentials AS j WHERE j.registrar_principal_id = p.principal_id)
-        AND swarm.actor_can_access_channel(${workspaceId}::uuid, ${channelId}::uuid, 'agent', p.principal_id)
-    ) AS ok
-  `;
-  return candidate?.ok === true;
-}
-
 async function countRemainingLiveHumanManagers(
   tx: Sql,
   workspaceId: string,
@@ -12372,18 +12363,26 @@ async function applyAccessibleChannelCommand(
   }
 
   if (command.kind === "set_channel_lead") {
-    if (
-      command.lead_mode === "agent" &&
-      !(await channelLeadCandidate(tx, route.workspaceId, row.channel_id, command.principal_id!))
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        error: "channel_lead_not_eligible",
-        message:
-          "A channel lead must be a live local agent in this workspace that is not turn-only and can read this channel. Nothing changed.",
-        reason: "channel_lead_not_eligible",
-      };
+    if (command.lead_mode === "agent") {
+      const [candidate] = await tx<{ owned: boolean | null }[]>`
+        SELECT swarm.lead_candidate_owned(${route.workspaceId}::uuid, ${command.principal_id}::uuid,
+          ${actor.kind}, ${actor.id}::uuid) AS owned
+        WHERE swarm.actor_can_access_channel(${route.workspaceId}::uuid, ${row.channel_id}::uuid,
+          'agent', ${command.principal_id}::uuid)
+      `;
+      if (candidate?.owned === false) {
+        return { ok: false, status: 403, error: "lead_not_owner", message: LEAD_NOT_OWNER, reason: "lead_not_owner" };
+      }
+      if (candidate?.owned !== true) {
+        return {
+          ok: false,
+          status: 403,
+          error: "channel_lead_not_eligible",
+          message:
+            "A channel lead must be a live local agent in this workspace that is not turn-only and can read this channel. Nothing changed.",
+          reason: "channel_lead_not_eligible",
+        };
+      }
     }
     const [updated] = await tx<(ChannelRow & { lead_mode: ChannelLeadMode; lead_agent_principal_id: string | null })[]>`
       UPDATE swarm.channels
@@ -23533,14 +23532,16 @@ async function handleHostedChannelReadSeen(
         true
       )
     `;
-    const mentioning = await tx<Record<string, unknown>[]>`
+    const visible = await tx<Record<string, unknown>[]>`
       SELECT s.id, s."from", s.from_kind, s.kind
       FROM swarm.hosted_mcp_check_visible_signals(
         ${seat.workspace_id}::uuid, ${seat.principal_id}::uuid, ${input.signal_ids}::uuid[]
       ) AS s
-      WHERE swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
       ORDER BY array_position(${input.signal_ids}::uuid[], s.id)
+      LIMIT ${HOSTED_CHECK_BATCH_LIMIT}
     `;
+    const allowed = await recheckAgentInput(tx, seat.workspace_id, seat.principal_id, visible.map(row => String(row.id)));
+    const mentioning = visible.filter(row => allowed.has(String(row.id)));
     await markHostedSeatSeen(tx, seat.workspace_id, seat.principal_id, mentioning, HOSTED_CHANNEL_READ_SEEN_KIND);
     const channelWide = await tx<{ id: string }[]>`
       SELECT s.id
@@ -23699,9 +23700,10 @@ async function handleHostedCheck(
           ${seat.principal_id}::uuid,
           ${activeRows[0].signal_ids}::uuid[]
         ) AS s
-        WHERE swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
+        LIMIT ${HOSTED_CHECK_BATCH_LIMIT}
       `;
-      if (stillVisible.length === 0) {
+      const allowed = await recheckAgentInput(tx, seat.workspace_id, seat.principal_id, stillVisible.map(row => row.id));
+      if (allowed.size === 0) {
         const stale = activeRows[0];
         await tx`
           UPDATE swarm.hosted_mcp_check_batches
@@ -23789,7 +23791,10 @@ async function handleHostedCheck(
           ${seat.workspace_id}::uuid, ${seat.principal_id}::uuid, NULL
         ) AS s
         WHERE s.until > statement_timestamp()
-          AND swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM swarm.signal_deliveries held WHERE held.signal_id = s.id
+              AND held.recipient_agent_principal_id = ${seat.principal_id}::uuid AND held.owner_held
+          )
           AND (
             ${effectiveCursor?.created_at ?? null}::timestamptz IS NULL
             OR (date_trunc('milliseconds', s.created_at), s.id) >
@@ -23800,9 +23805,10 @@ async function handleHostedCheck(
         ORDER BY date_trunc('milliseconds', s.created_at), s.id
         LIMIT ${HOSTED_CHECK_BATCH_LIMIT}
       `;
+      const allowed = await recheckAgentInput(tx, seat.workspace_id, seat.principal_id, candidates.map(row => row.signal_id));
       decision = decideHostedCheck(command, {
         ...baseFacts,
-        candidates: candidates.map((candidate) => ({
+        candidates: candidates.filter(row => allowed.has(row.signal_id)).map((candidate) => ({
           created_at: hostedCheckMillisecondTimestamp(candidate.created_at),
           signal_id: candidate.signal_id,
         })),
@@ -23885,7 +23891,7 @@ async function handleHostedCheck(
         acknowledged_batch_id: acknowledgeBatchId,
       } };
     }
-    const signals = await tx<Record<string, unknown>[]>`
+    const visible = await tx<Record<string, unknown>[]>`
       SELECT
         s.id, s.workspace_id, s."from", s.from_kind, s."to",
         s.about, s.kind, s.body, s.until,
@@ -23897,23 +23903,22 @@ async function handleHostedCheck(
         ${seat.workspace_id}::uuid, ${seat.principal_id}::uuid,
         ${batch.signal_ids}::uuid[]
       ) AS s
-      WHERE swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
       ORDER BY array_position(${batch.signal_ids}::uuid[], s.id)
+      LIMIT ${HOSTED_CHECK_BATCH_LIMIT}
     `;
-    if (signals.length !== batch.signal_ids.length) {
-      const visibleSet = new Set(signals.map((row) => String(row.id)));
+    const allowed = await recheckAgentInput(tx, seat.workspace_id, seat.principal_id, visible.map(row => String(row.id)));
+    const signals = visible.filter(row => allowed.has(String(row.id)));
+    if (visible.length !== batch.signal_ids.length) {
+      const visibleSet = new Set(visible.map((row) => String(row.id)));
       const missingIds = (batch.signal_ids as readonly string[]).filter((id: string) => !visibleSet.has(id));
       const noLongerVisible = await tx<{ id: string }[]>`
         SELECT s.id
         FROM swarm.signals AS s
         WHERE s.workspace_id = ${seat.workspace_id}::uuid
           AND s.id = ANY(${missingIds}::uuid[])
-          AND (
-            NOT swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
-            OR (s.channel_id IS NOT NULL AND NOT swarm.actor_can_access_channel(
+          AND (s.channel_id IS NOT NULL AND NOT swarm.actor_can_access_channel(
               s.workspace_id, s.channel_id, 'agent', ${seat.principal_id}::uuid
-            ))
-          )
+          ))
       `;
       if (noLongerVisible.length !== missingIds.length) {
         throw new Error("hosted check replay visibility changed for recorded ids");

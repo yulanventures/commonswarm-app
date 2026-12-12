@@ -795,6 +795,7 @@ export class EmbeddedHostSupervisor {
   private managedPidsPath: string | null = null;
   private runtimeVersionPath: string | null = null;
   private stopping = false;
+  private shutdownReserved = false;
   private crashRestartCount = 0;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private opChain: Promise<unknown> = Promise.resolve();
@@ -966,6 +967,30 @@ export class EmbeddedHostSupervisor {
       ) {
         this.killPid(rec.pid, "SIGHUP");
       }
+    }
+  }
+
+  // Queue behind any pending start, then prevent a new run from replacing
+  // the one we observe. Do not hold the operation queue during the wait.
+  reserveShutdown() {
+    return this.serialize(async () => {
+      this.shutdownReserved = true;
+      return () => { this.shutdownReserved = false; };
+    });
+  }
+
+  async openDrainConnection(): Promise<BrokerIpcClient | undefined> {
+    if (this.state !== "running" && !this.brokerChild && !this.engineChild) return;
+    const path = this.getVerifiedOwnerSocketPath();
+    const token = this.getOwnerAuthToken();
+    if (!path || !token) throw new Error("Cannot verify the running host.");
+    const client = new BrokerIpcClient(path, { authField: "owner_auth_token", authToken: token });
+    try {
+      await client.connect();
+      return client;
+    } catch (error) {
+      client.close();
+      throw error;
     }
   }
 
@@ -1650,7 +1675,7 @@ export class EmbeddedHostSupervisor {
     // The queued start begins here. A context that went away while this start waited behind
     // another operation changes nothing: no state, no status event, no process. A host that is
     // already up belongs to whoever started it and is not touched either.
-    if (isCurrent && !isCurrent()) {
+    if (this.shutdownReserved || (isCurrent && !isCurrent())) {
       return Object.freeze({ ...this.getStatus(), startFenced: true as const });
     }
     const assertStartCurrent = () => {

@@ -93,6 +93,8 @@ export const DELIVERY_LEASE_MS = 15 * 60 * 1000;
 export const DELIVERY_MAX_ATTEMPTS = 10;
 export const DELIVERY_CLAIM_DEFAULT_LIMIT = 10;
 export const DELIVERY_CLAIM_MAX_LIMIT = 100;
+// Keep accepting installed clients' limits, but only authorize one bounded page.
+export const INPUT_PAGE_LIMIT = 50;
 export const DELIVERY_CLAIM_RATE_LIMIT_PER_MINUTE = 120;
 export const DELIVERY_ACK_RATE_LIMIT_PER_MINUTE = 240;
 export const DELIVERY_MAX_OUTSTANDING_LEASES = 100;
@@ -280,6 +282,30 @@ function asIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : String(value);
 }
 
+/** H0 and hosted check run in write transactions. Call only after selecting
+ * the ordered page. A denied ref must stay held if its author later returns. */
+export async function recheckAgentInput(
+  tx: Sql, workspace: string, principal: string, ids: readonly string[],
+): Promise<Set<string>> {
+  if (ids.length > INPUT_PAGE_LIMIT) throw new Error("oversized input page");
+  if (!ids.length) return new Set();
+  const checked = await tx<{ id: string }[]>`
+    WITH page AS MATERIALIZED (
+      SELECT id FROM unnest(${ids}::uuid[]) page(id) LIMIT ${INPUT_PAGE_LIMIT}
+    ), checked AS MATERIALIZED (
+      SELECT id, swarm.agent_input_allowed(${workspace}::uuid, ${principal}::uuid, id) AS allowed FROM page
+    ), held AS (
+      UPDATE swarm.signal_deliveries d SET owner_held = true
+      FROM checked c
+      WHERE d.workspace_id = ${workspace}::uuid AND d.recipient_agent_principal_id = ${principal}::uuid
+        AND d.signal_id = c.id AND NOT c.allowed AND NOT d.owner_held
+        AND (d.acked_at IS NULL OR (d.ack_outcome = 'queued' AND d.surfaced_at IS NULL))
+    )
+    SELECT id FROM checked WHERE allowed
+  `;
+  return new Set(checked.map(row => row.id));
+}
+
 /** Old ledgers can include held work outside the leased page. Recount on replay. */
 export async function pendingAgentInput(
   tx: Sql,
@@ -300,7 +326,6 @@ export async function pendingAgentInput(
     WHERE d.workspace_id = ${args.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
       AND NOT d.owner_held
-      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND s.until > statement_timestamp()
       AND (
         d.acked_at IS NULL
@@ -411,17 +436,6 @@ export async function claimAgentInbox(
     `;
   }
 
-  // Freeze newly unverified origins before lease, TTL and poison cleanup.
-  // The database also freezes new deliveries before the realtime wake.
-  await tx`
-    UPDATE swarm.signal_deliveries AS d SET owner_held = true
-    WHERE d.workspace_id = ${args.workspaceId}::uuid
-      AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
-      AND NOT d.owner_held
-      AND (d.acked_at IS NULL OR (d.ack_outcome = 'queued' AND d.surfaced_at IS NULL))
-      AND NOT swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
-  `;
-
   // 2. Reset this recipient's stale leases without acknowledging them.
   await tx`
     UPDATE swarm.signal_deliveries
@@ -460,7 +474,6 @@ export async function claimAgentInbox(
       AND d.workspace_id = ${args.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
       AND NOT d.owner_held
-      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND d.lease_id IS NULL
       AND s.until <= statement_timestamp()
       ${wakeScope}
@@ -474,43 +487,46 @@ export async function claimAgentInbox(
       )
   `;
 
-  // 3b. Terminalize unsurfaced rows whose sender is no longer admitted, leased or not: a removal committed before
-  // this claim wins. The signal stays; the row is not observed, not expired, and never retried or resumed.
-  const senderNotLiveRows = await tx<{ signal_id: string }[]>`
-    UPDATE swarm.signal_deliveries AS d
-    SET
-      acked_at = statement_timestamp(),
-      ack_outcome = 'failed_terminal',
-      last_error_code = 'sender_not_live',
-      last_lease_id = COALESCE(d.lease_id, d.last_lease_id),
-      last_leased_by = CASE WHEN d.lease_id IS NULL THEN d.last_leased_by ELSE d.leased_by END,
-      lease_id = NULL,
-      leased_by = NULL,
-      leased_until = NULL,
-      session_id = NULL,
-      session_generation = NULL,
-      updated_at = statement_timestamp()
-    FROM swarm.signals AS s
-    WHERE s.id = d.signal_id
-      AND s.workspace_id = d.workspace_id
-      AND d.workspace_id = ${args.workspaceId}::uuid
-      AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
-      AND NOT d.owner_held
-      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
-      AND s.until > statement_timestamp()
-      AND (
-        d.acked_at IS NULL
-        OR (
-          ${managed}
-          AND d.ack_outcome = 'queued'
-          AND d.surfaced_at IS NULL
-        )
-      )
-      AND NOT ${senderLive(tx, args.recipientPrincipalId)}
-      ${wakeScope}
-    RETURNING d.signal_id
+  // 3b. A removed sender can still have a live lease or a managed
+  // queue receipt. Neither will necessarily appear in the claim page.
+  // Lock pending rows before deciding between a hold and cancellation.
+  const cancelSender = tx`
+    acked_at = statement_timestamp(), ack_outcome = 'failed_terminal',
+    last_error_code = 'sender_not_live', last_lease_id = COALESCE(d.lease_id, d.last_lease_id),
+    last_leased_by = CASE WHEN d.lease_id IS NULL THEN d.last_leased_by ELSE d.leased_by END,
+    lease_id = NULL, leased_by = NULL, leased_until = NULL, session_id = NULL,
+    session_generation = NULL, updated_at = statement_timestamp()
   `;
-  const senderNotLiveCount = senderNotLiveRows.length;
+  const swept = await tx`
+    WITH not_live AS MATERIALIZED (
+      SELECT d.workspace_id, d.signal_id, d.recipient_agent_principal_id
+      FROM swarm.signal_deliveries d
+      JOIN swarm.signals s ON s.id = d.signal_id AND s.workspace_id = d.workspace_id
+      WHERE d.workspace_id = ${args.workspaceId}::uuid
+        AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+        AND NOT d.owner_held AND s.until > statement_timestamp()
+        AND (d.acked_at IS NULL OR (${managed} AND d.ack_outcome = 'queued' AND d.surfaced_at IS NULL))
+        AND NOT ${senderLive(tx, args.recipientPrincipalId)}
+        ${wakeScope}
+      -- One bounded page per claim. The claim page checks sender liveness itself,
+      -- so later rows stay undelivered until a following claim sweeps them.
+      ORDER BY d.enqueued_at, d.signal_id
+      LIMIT ${INPUT_PAGE_LIMIT}
+      FOR NO KEY UPDATE OF d
+    ), checked AS MATERIALIZED (
+      SELECT n.*, swarm.agent_input_allowed(n.workspace_id, n.recipient_agent_principal_id, n.signal_id) AS allowed
+      FROM not_live n
+    ), held AS (
+      UPDATE swarm.signal_deliveries d SET owner_held = true
+      FROM checked c
+      WHERE d.signal_id = c.signal_id AND d.recipient_agent_principal_id = c.recipient_agent_principal_id
+        AND NOT c.allowed
+    )
+    UPDATE swarm.signal_deliveries d SET ${cancelSender}
+    FROM checked c
+    WHERE d.signal_id = c.signal_id AND d.recipient_agent_principal_id = c.recipient_agent_principal_id
+      AND c.allowed
+  `;
 
   // 4. Terminalize remaining unleased, signal-live rows at the ten-attempt ceiling.
   // Count rows newly failed in this transaction.
@@ -534,7 +550,6 @@ export async function claimAgentInbox(
       AND d.workspace_id = ${args.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
       AND NOT d.owner_held
-      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND d.lease_id IS NULL
       AND d.attempt_count >= ${DELIVERY_MAX_ATTEMPTS}
       ${wakeScope}
@@ -557,17 +572,20 @@ export async function claimAgentInbox(
   `;
   const activeLiveLeases = Number(activeLeaseRows[0]?.active ?? 0);
   const slots = Math.max(0, DELIVERY_MAX_OUTSTANDING_LEASES - activeLiveLeases);
-  const effectiveLimit = Math.min(args.limit, slots);
+  const effectiveLimit = Math.min(args.limit, slots, INPUT_PAGE_LIMIT);
 
   // 6. Select candidate rows with LIMIT effectiveLimit and FOR UPDATE SKIP LOCKED.
-  const claimed = effectiveLimit <= 0 ? [] : await tx<{
+  type Lease = {
     signal_id: string;
     lease_id: string;
     leased_until: Date;
     sender_owner_relation: SenderOwnerRelation;
-  }[]>`
-    WITH candidates AS (
-      SELECT d.signal_id, d.recipient_agent_principal_id
+  };
+  type Cancellation = { signal_id: string; lease_id: null; leased_until: null; sender_owner_relation: null };
+  const results: (Lease | Cancellation)[] = effectiveLimit <= 0 ? [] : await tx<(Lease | Cancellation)[]>`
+    WITH candidates AS MATERIALIZED (
+      SELECT d.signal_id, d.recipient_agent_principal_id, d.workspace_id,
+             ${senderLive(tx, args.recipientPrincipalId)} AS sender_live
       FROM swarm.signal_deliveries AS d
       JOIN swarm.signals AS s
         ON s.id = d.signal_id
@@ -575,8 +593,6 @@ export async function claimAgentInbox(
       WHERE d.workspace_id = ${args.workspaceId}::uuid
         AND d.recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
         AND NOT d.owner_held
-        AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
-        AND ${senderLive(tx, args.recipientPrincipalId)}
         ${wakeScope}
         AND d.acked_at IS NULL
         AND (
@@ -596,6 +612,25 @@ export async function claimAgentInbox(
       ORDER BY d.enqueued_at ASC, d.signal_id ASC
       LIMIT ${effectiveLimit}
       FOR UPDATE OF d SKIP LOCKED
+    ),
+    checked AS MATERIALIZED (
+      SELECT c.*, swarm.agent_input_allowed(c.workspace_id, c.recipient_agent_principal_id, c.signal_id) AS allowed
+      FROM candidates c
+    ),
+    held AS (
+      UPDATE swarm.signal_deliveries d SET owner_held = true
+      FROM checked c
+      WHERE d.signal_id = c.signal_id AND d.recipient_agent_principal_id = c.recipient_agent_principal_id
+        AND NOT c.allowed
+    ),
+    canceled AS (
+      -- A failed input check always wins over sender/channel cleanup.
+      UPDATE swarm.signal_deliveries d
+      SET ${cancelSender}
+      FROM checked c
+      WHERE d.signal_id = c.signal_id AND d.recipient_agent_principal_id = c.recipient_agent_principal_id
+        AND c.allowed AND NOT c.sender_live
+      RETURNING d.signal_id
     ),
     updated AS (
       UPDATE swarm.signal_deliveries AS d
@@ -619,8 +654,8 @@ export async function claimAgentInbox(
         session_generation = ${sessionGeneration},
         delivered_at = COALESCE(d.delivered_at, statement_timestamp()),
         updated_at = statement_timestamp()
-      FROM candidates AS c
-      WHERE d.signal_id = c.signal_id
+      FROM checked AS c
+      WHERE c.allowed AND c.sender_live AND d.signal_id = c.signal_id
         AND d.recipient_agent_principal_id = c.recipient_agent_principal_id
       RETURNING
         d.signal_id,
@@ -628,7 +663,7 @@ export async function claimAgentInbox(
         d.leased_until,
         d.workspace_id
     )
-    SELECT
+    (SELECT
       u.signal_id,
       u.lease_id,
       u.leased_until,
@@ -664,8 +699,13 @@ export async function claimAgentInbox(
       ON author_member.workspace_id = s.workspace_id
      AND author_member.user_id = COALESCE(author.owner_user_id, CASE WHEN s.from_kind = 'user' THEN s.from_principal END)
      AND author_member.revoked_at IS NULL
-    ORDER BY s.created_at ASC, s.id ASC
+    ORDER BY s.created_at ASC, s.id ASC)
+    UNION ALL
+    SELECT signal_id, NULL, NULL, NULL FROM canceled
   `;
+  const claimed = results.filter((row): row is Lease => row.lease_id !== null);
+  // The page takes a fresh snapshot and can see a removal after step 3b.
+  const senderNotLiveCount = swept.count + (results.length - claimed.length);
 
   const { pending, oldestPending } = await pendingAgentInput(tx, args);
 
@@ -720,7 +760,10 @@ export async function hydrateDeliveryRefs(
   },
 ): Promise<HydratedDelivery[] | null> {
   if (args.refs.length === 0) return [];
-  const signalIds = args.refs.map((ref) => ref.signal_id);
+  // Older idempotency ledgers can contain up to 100 refs. Never release
+  // more than one page on replay. Unreturned leases expire normally.
+  const refs = args.refs.slice(0, INPUT_PAGE_LIMIT);
+  const signalIds = refs.map((ref) => ref.signal_id);
   const rows = await tx<{
     id: string;
     workspace_id: string;
@@ -896,7 +939,7 @@ export async function hydrateDeliveryRefs(
   const hydrated: HydratedDelivery[] = [];
   const held: string[] = [];
   const senderNotLive: string[] = [];
-  for (const ref of args.refs) {
+  for (const ref of refs) {
     const signal = byId.get(ref.signal_id);
     if (!signal) return null;
     // A replay of a pre-deploy Desktop claim must not reveal a held body
@@ -1028,7 +1071,6 @@ async function unclaimedObservationDirected(
       WHERE s.workspace_id = ${args.workspaceId}::uuid
         AND s.id = ${args.signalId}::uuid
         AND s.kind IN ('ask', 'note')
-        AND swarm.agent_input_allowed(s.workspace_id, ${args.recipientPrincipalId}::uuid, s.id)
         AND (
           s.channel_id IS NULL
           OR swarm.actor_can_access_channel(s.workspace_id, s.channel_id, 'agent', ${args.recipientPrincipalId}::uuid)
@@ -1114,6 +1156,7 @@ export async function observeUnclaimedDeliveryForActedSignal(
         WHERE workspace_id = ${args.workspaceId}::uuid
           AND signal_id = ${args.signalId}::uuid
           AND recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
+          AND NOT owner_held
         FOR UPDATE SKIP LOCKED
       `;
       if (
@@ -1175,7 +1218,6 @@ export async function ackAgentDelivery(
       AND signal_id = ${args.signalId}::uuid
       AND recipient_agent_principal_id = ${args.recipientPrincipalId}::uuid
       AND NOT owner_held
-      AND swarm.agent_input_allowed(workspace_id, recipient_agent_principal_id, signal_id)
     FOR UPDATE
     LIMIT 1
   `;

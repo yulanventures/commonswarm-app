@@ -1,4 +1,5 @@
 import type { DesktopAppBranding, DesktopBridge, DesktopPreviewBridge } from "../../../../packages/upstream-orchestration/src/generated/contracts/ipc.ts";
+import { CANCEL_UPDATE_WAIT } from "../constants.js";
 import * as channels from "../../upstream/src/ipc/channels.ts";
 import type { ElectronPreloadBindings } from "../preload.ts";
 
@@ -76,7 +77,7 @@ export function createStockDesktopApi(ipc: ElectronPreloadBindings["ipcRenderer"
     onOpenLink: unsubscribe,
     onFindResult: unsubscribe,
   });
-  return Object.freeze<DesktopBridge>({
+  return Object.freeze<DesktopBridge & { cancelUpdateWait(): Promise<boolean> }>({
     isCustomFrontend: () => metadata.customFrontendEnabled,
     connectConfig: metadata.config,
     getAppBranding: () => metadata.branding,
@@ -163,6 +164,7 @@ export function createStockDesktopApi(ipc: ElectronPreloadBindings["ipcRenderer"
     setUpdateChannel: invoke(channels.UPDATE_SET_CHANNEL_CHANNEL),
     checkForUpdate: invoke(channels.UPDATE_CHECK_CHANNEL),
     downloadUpdate: invoke(channels.UPDATE_DOWNLOAD_CHANNEL),
+    cancelUpdateWait: invoke(CANCEL_UPDATE_WAIT),
     installUpdate: invoke(channels.UPDATE_INSTALL_CHANNEL),
     onUpdateState: on(channels.UPDATE_STATE_CHANNEL),
     cliCommand: Object.freeze({

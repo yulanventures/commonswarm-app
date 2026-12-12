@@ -8,9 +8,8 @@
  * - Connects to Postgres solely under `SET LOCAL ROLE swarm_read` with narrow
  *   SECURITY DEFINER RPCs; zero direct table write privileges and zero service-role key.
  * - Verifies human sessions live against GoTrue (`GET ${SUPABASE_URL}/auth/v1/user`).
- * - Boots cleanly even when signing keys are not yet provisioned; fails closed
- *   (503, Cache-Control: no-store) on every request when signing keys are missing
- *   or malformed.
+ * - Ticket minting fails closed without signing keys. Device-signed wake status
+ *   does not mint tickets and only writes replay bookkeeping.
  */
 import { createClient } from "npm:@supabase/supabase-js@2.110.8";
 import postgres from "npm:postgres@3.4.9";
@@ -193,6 +192,32 @@ const store: RelayAuthStore = {
         ) AS ctx
       `;
       return rows[0]?.ctx ?? null;
+    });
+  },
+
+  // Commit the nonce independently, even if the subsequent decision denies or fails.
+  async consumeWakeNonce(deviceId, deviceGeneration, digest, iat, exp) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const [row] = await tx<{ outcome: string }[]>`
+        SELECT swarm_wake.consume(
+          ${deviceId}::uuid, ${deviceGeneration}::bigint, ${digest}::bytea, ${iat}::bigint, ${exp}::bigint
+        ) AS outcome
+      `;
+      return row?.outcome;
+    });
+  },
+
+  async wakeAllowed(scope, grantId, generation, op, channelId, signalId, leaseId, publicKey) {
+    return await db.begin("isolation level read committed", async (tx) => {
+      await setRelayReadTransaction(tx);
+      const [row] = await tx<{ allowed: boolean }[]>`
+        SELECT swarm_wake.allowed(
+          ${tx.json(scope)}::jsonb, ${grantId}::uuid, ${generation}::bigint, ${op}::text,
+          ${channelId}::uuid, ${signalId}::uuid, ${leaseId}::uuid, ${publicKey}::text, NULL::uuid
+        ) AS allowed
+      `;
+      return row?.allowed;
     });
   },
 

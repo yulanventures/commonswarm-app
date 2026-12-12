@@ -134,30 +134,7 @@ export const FILE_CONTENT_WARNING =
 // the name is only the download filename / Content-Disposition (not in storage object paths).
 const FILE_NAME_RE = /^(?![.\s])[^/\\\u0000-\u001f]{1,255}$/;
 
-// §5 allowlist: declared content type AND filename extension check together.
-// Both regexes are generated from ALLOWED_TYPE_GROUPS below, so there is ONE source.
-
-/**
- * The allowlist, grouped, so the refusal a user reads is BUILT from the same source the
- * check tests against. AGENTS.md: "An enumeration inside a message must be generated, not
- * typed." Measured twice on this lane: the typed sentence this replaces omitted `.html`,
- * `.htm` and `.yml` from the extensions, and a first attempt at the content-type half said
- * "an application type for those documents and archives", which is false — `application/json`
- * and the two YAML types are accepted and are neither.
- *
- * `contentTypes` COMPILES ALLOWED_CONTENT_TYPE_RE below, so there is one source and the message
- * cannot name a set the check does not enforce. (This comment said the opposite while the regex
- * was hand-written beside it; a review arm caught the contradiction.) Generating a security
- * control means proving it did not move: a differential in
- * tests/p1-cli/file-create-rate-limit.test.ts pins the compiled regex against the exact literal
- * it replaced, over every accepted type and a set of near misses chosen to catch an unescaped
- * metacharacter.
- */
-/* Printed verbatim in the refusal AND compiled into ALLOWED_CONTENT_TYPE_RE, so the message
- * cannot name a class the check does not enforce. Written as the character class rather than
- * `text/*`: the glob reads as "any text subtype" and the class excludes `_`, which is the
- * precision a review arm caught the shorthand losing. Case is normalised before the check, so
- * the class says nothing about it. */
+// §5 accepts pairs within a group. Callers lowercase the declared type before checking it.
 const TEXT_SUBTYPE_PATTERN = "text/[a-z0-9.+-]+";
 
 const ALLOWED_TYPE_GROUPS = [
@@ -193,62 +170,58 @@ const ALLOWED_TYPE_GROUPS = [
   },
 ] as const;
 
-/* The content-type allowlist, compiled from the same list the refusal prints. Every entry is a
- * LITERAL except TEXT_SUBTYPE_PATTERN, which is the one genuine wildcard; literals are fully
- * escaped so no entry can widen the pattern by accident. A differential control in
- * tests/p1-cli/file-create-rate-limit.test.ts pins this against the hand-written regex it
- * replaced, across every accepted type and a set of near misses. */
-export const ALLOWED_CONTENT_TYPE_RE = new RegExp(
-  `^(?:${
-    ALLOWED_TYPE_GROUPS.flatMap((group) => group.contentTypes)
-      .map((entry) =>
-        entry === TEXT_SUBTYPE_PATTERN
-          ? entry.replace("/", "\\/")
-          : entry.replace(/[.+*?^${}()|[\]\\/]/g, "\\$&")
-      )
-      .join("|")
-  })$`,
-);
+// Only the text subtype is a pattern. Escape literal MIME types, including SVG and Open XML.
+function contentTypePattern(types: readonly string[]): RegExp {
+  return new RegExp(
+    `^(?:${
+      types
+        .map((entry) =>
+          entry === TEXT_SUBTYPE_PATTERN
+            ? entry.replace("/", "\\/")
+            : entry.replace(/[.+*?^${}()|[\]\\/]/g, "\\$&")
+        )
+        .join("|")
+    })$`,
+  );
+}
 
-export const ALLOWED_EXTENSION_RE = new RegExp(
-  `\\.(?:${
-    ALLOWED_TYPE_GROUPS.flatMap((group) => group.extensions)
-      .map((extension) => extension.replace(/\./g, "\\."))
-      .join("|")
-  })$`,
-  "i",
-);
+function extensionPattern(extensions: readonly string[]): RegExp {
+  return new RegExp(
+    `\\.(?:${
+      extensions
+        .map((extension) => extension.replace(/\./g, "\\."))
+        .join("|")
+    })$`,
+    "i",
+  );
+}
 
-/**
- * The refusal a user reads when the name or the declared type is off the allowlist. Both
- * halves are generated from ALLOWED_TYPE_GROUPS, so neither can name a set the check does
- * not enforce. The text entry is printed as the CLASS ITSELF — `text/[a-z0-9.+-]+` — not as
- * `text/*`: the glob reads as "any text subtype" and the class is narrower, so the shorthand
- * overclaimed. Every other accepted type is finite and is named in full.
- *
- * The class is anchored and carries no `_`, so `text/plain` passes while
- * `text/plain; charset=utf-8` and `text/x_custom` are refused. CASE is not part of it:
- * `validateFileCommand` lowercases `content_type` before any check, so `TEXT/PLAIN` is accepted
- * and the message says case does not matter.
- *
- * CASE IS NOT PART OF IT. `validateFileCommand` lowercases `content_type` before any check,
- * so `TEXT/PLAIN` is accepted on the real request path — measured on production. The regex
- * alone refuses it, which is why a control that calls `fileContentAllowed` directly proves
- * nothing about what a user may send. The message therefore warns about the PARAMETER, which
- * survives lowercasing and is the spelling a third-party client is most likely to send, and
- * says nothing about case. Tolerating parameters would change what the service accepts, so
- * it is filed as its own item rather than done here.
- */
+// The aggregate patterns describe the two sets individually. Admission requires one group
+// to match both fields, including compound extensions such as .tar.gz.
+export const ALLOWED_CONTENT_TYPE_RE = contentTypePattern(
+  ALLOWED_TYPE_GROUPS.flatMap((group) => group.contentTypes),
+);
+export const ALLOWED_EXTENSION_RE = extensionPattern(
+  ALLOWED_TYPE_GROUPS.flatMap((group) => group.extensions),
+);
+const FILE_TYPE_MATCHERS = ALLOWED_TYPE_GROUPS.map((group) => ({
+  extension: extensionPattern(group.extensions),
+  contentType: contentTypePattern(group.contentTypes),
+}));
+// text/html renders as a page, so only an HTML name may declare it.
+const HTML_EXTENSION_RE = extensionPattern(["html", "htm"]);
+
+// Generated from ALLOWED_TYPE_GROUPS so a caller can correct the pair without guessing.
 export const FILE_TYPE_REFUSED_MESSAGE =
-  `this name or content type is not on the allowlist. Extension and content type are checked separately, so each must be on this list and they need not come from the same group. Send the content type bare: a parameter such as "; charset=utf-8" is refused. Case does not matter. ${
+  `Use an extension and a content type from the same group, without parameters; text/html needs .html or .htm. ${
     ALLOWED_TYPE_GROUPS
       .map((group) =>
-        `${group.label}: ${
-          group.extensions.map((extension) => `.${extension}`).join(" ")
-        } / ${group.contentTypes.join(", ")}`
+        `${group.label}: ${group.extensions.map((extension) => `.${extension}`).join(" ")} with ${
+          group.contentTypes.join(", ")
+        }`
       )
       .join("; ")
-  }`;
+  }.`;
 
 export interface FileVersionCreateCommand {
   kind: typeof FILE_VERSION_CREATE_KIND;
@@ -524,13 +497,12 @@ export function validateFileCommand(
   return { ok: false, status: 400, reason: "unknown file command kind" };
 }
 
-/**
- * Checks the declared type and the filename extension together (§5). Exported
- * so the refusal copy and the tests share one authority.
- */
+/** Shared by file creation, attachment staging and promotion, and household files. */
 export function fileContentAllowed(name: string, contentType: string): boolean {
-  return ALLOWED_CONTENT_TYPE_RE.test(contentType) &&
-    ALLOWED_EXTENSION_RE.test(name);
+  if (contentType === "text/html" && !HTML_EXTENSION_RE.test(name)) return false;
+  return FILE_TYPE_MATCHERS.some((group) =>
+    group.extension.test(name) && group.contentType.test(contentType)
+  );
 }
 
 export interface FileActor {
@@ -880,7 +852,7 @@ export async function fileVersionCreate(
       415,
       "file_type_refused",
       FILE_TYPE_REFUSED_MESSAGE,
-      "content type or extension off allowlist",
+      "unsupported extension and content type pair",
     );
   }
 
@@ -3189,7 +3161,7 @@ export async function attachmentStageCreate(
       415,
       "file_type_refused",
       FILE_TYPE_REFUSED_MESSAGE,
-      "content type or extension off allowlist",
+      "unsupported extension and content type pair",
     );
   }
   if (isBrainFileArtifactName(cmd.name)) {

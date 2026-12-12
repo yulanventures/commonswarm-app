@@ -62,6 +62,7 @@ import type {
 
 // Keep installer metadata in main. The stock bridge exposes only the stock state.
 export interface DesktopUpdateState extends StockUpdateState {
+  readonly installPhase?: "finishing_turn" | null;
   readonly nativeUpdaterSupported: boolean;
   readonly canAutoInstall: boolean;
   readonly releaseTag: string | null;
@@ -1045,6 +1046,7 @@ export interface DesktopAutoUpdaterControllerOptions {
   readonly fetchFn?: typeof fetch;
   readonly checkUpdatesFn?: () => Promise<DesktopUpdateCheckResult>;
   readonly checkCodeSigningFn?: () => Promise<DesktopCodeSigningStatus>;
+  readonly drain?: import("./host-drain.js").DesktopHostDrain;
   readonly prepareForInstall?: () => Promise<void>;
   readonly onStateChanged?: (state: DesktopUpdateState) => void;
   readonly now?: () => Date;
@@ -1079,6 +1081,7 @@ export class DesktopAutoUpdaterController {
   private readonly fetchFn: typeof fetch;
   private readonly checkUpdatesFn?: () => Promise<DesktopUpdateCheckResult>;
   private readonly checkCodeSigningFn?: () => Promise<DesktopCodeSigningStatus>;
+  private readonly drain?: DesktopAutoUpdaterControllerOptions["drain"];
   private readonly prepareForInstall?: () => Promise<void>;
   private readonly onStateChanged?: (state: DesktopUpdateState) => void;
   private readonly now: () => Date;
@@ -1115,6 +1118,7 @@ export class DesktopAutoUpdaterController {
     this.fetchFn = options.fetchFn ?? fetch;
     this.checkUpdatesFn = options.checkUpdatesFn;
     this.checkCodeSigningFn = options.checkCodeSigningFn;
+    this.drain = options.drain;
     this.prepareForInstall = options.prepareForInstall;
     this.onStateChanged = options.onStateChanged;
     this.now = options.now ?? (() => new Date());
@@ -1724,14 +1728,23 @@ export class DesktopAutoUpdaterController {
     };
 
     try {
-      writeInstallRecord(this.dataDir, {
-        fromVersion: this.currentVersion,
-        targetVersion,
-      });
-      markerWritten = true;
-
-      if (this.prepareForInstall) {
-        await this.prepareForInstall();
+      const prepare = async () => {
+        writeInstallRecord(this.dataDir, { fromVersion: this.currentVersion, targetVersion });
+        markerWritten = true;
+        await this.prepareForInstall?.();
+      };
+      if (this.drain) {
+        const ready = await this.drain.update(prepare, busy => {
+          if (busy || this.state.installPhase) {
+            this.setState({ ...this.state, installPhase: busy ? "finishing_turn" : null });
+          }
+        });
+        if (!ready) {
+          this.activeAction = null;
+          return Object.freeze({ accepted: false, completed: false, state: this.state });
+        }
+      } else {
+        await prepare();
       }
 
       detachLateError();

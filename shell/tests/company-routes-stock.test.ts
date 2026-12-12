@@ -293,7 +293,8 @@ test("generated stock router renders company pages and discards view state on wo
     await channelHeader.getByText("Lead · Ops", { exact: true }).waitFor();
     await lead.click();
     await options.getByRole("button", { name: "Builder", exact: true }).waitFor();
-    assert.doesNotMatch(await options.innerText(), /Ops|Workspace lead|approv|review/i);
+    await options.getByRole("button", { name: "Workspace lead", exact: true }).waitFor();
+    assert.doesNotMatch(await options.innerText(), /Ops|approv|review/i);
     await page.keyboard.press("Escape");
     await channelPane.getByRole("button", { name: "Remove Ops from #launch-plan" }).click();
     assert.deepEqual((await channelCalls()).at(-1), ["remove", "ch-launch", { kind: "agent", id: "a-ops" }]);
@@ -1348,7 +1349,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.30",
+              appVersion: "0.3.31",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1609,7 +1610,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.30",
+            appVersion: "0.3.31",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,

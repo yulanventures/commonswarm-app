@@ -115,6 +115,7 @@ import {
   ENGINE_HARDENED_HEADLESS_ENV,
   ENGINE_LOCK_PROVIDER_UPDATE_CHECKS_ENV,
 } from "../parity-env.js";
+import { createEngineStateGapReporter, createEngineStderrSink, createHostLogWriter, type HostLogWriter } from "./host-logs.js";
 import { isBrokerUnavailableError } from "./owner-ipc.js";
 import {
   OWNER_ATTACH_FILENAME,
@@ -1275,6 +1276,15 @@ export class HostBrokerSupervisor {
   private readonly lockInstanceId = randomUUID();
 
   private engineChild: ChildProcess | null = null;
+  private managedLogs: {
+    host: HostLogWriter;
+    engine: HostLogWriter;
+    stderrSink: ReturnType<typeof createEngineStderrSink>;
+    closed?: Promise<void>;
+  } | null = null;
+  private readonly reportEngineStateGap = createEngineStateGapReporter({
+    record: record => this.managedLogs?.host.record(record),
+  });
   private engineTransport: EngineTransport | null = null;
   private ownsEngineTransport = false;
   private engineAdapter: EngineAdapter | null = null;
@@ -1704,6 +1714,34 @@ export class HostBrokerSupervisor {
     readinessSecret: string,
     bootstrapSecret: string,
     scopes: readonly EngineScope[],
+  ) {
+    const host = this.managedLogs?.host;
+    let success = false;
+    try {
+      const lease = await this.requestManagedBundledEngineLease(port, readinessSecret, bootstrapSecret, scopes);
+      success = lease !== null;
+      return lease;
+    } finally {
+      if (!success) host?.record({ component: "host", event: "engine.lease_failed" });
+    }
+  }
+
+  private async closeManagedLogs(): Promise<void> {
+    if (!this.managedLogs) return;
+    const { host, engine, stderrSink, closed } = this.managedLogs;
+    this.managedLogs = null;
+    // Exit can precede the last stderr data, including after a forced kill.
+    // Bound the wait in case a descendant still holds the pipe.
+    if (closed) await Promise.race([closed, delay(500, undefined, { ref: false })]);
+    stderrSink.stop();
+    await Promise.all([host.close(), engine.close()]);
+  }
+
+  private async requestManagedBundledEngineLease(
+    port: number,
+    readinessSecret: string,
+    bootstrapSecret: string,
+    scopes: readonly EngineScope[],
   ): Promise<(StockEngineLease & { readonly engineEnvironmentId: string }) | null> {
     const child = this.engineChild;
     if (!child || child.exitCode !== null || child.signalCode !== null) return null;
@@ -1878,7 +1916,14 @@ export class HostBrokerSupervisor {
           locked: providerUpdatePolicy.locked,
         });
         const spawnBundled = this.options.spawnBundledEngineFn ?? spawnBundledEngine;
+        await this.closeManagedLogs();
+        const dir = join(this.paths.stateDir, "logs");
+        const host = createHostLogWriter({ dir, stream: "host", nowMs: this.nowMs });
+        const engine = createHostLogWriter({ dir, stream: "engine", nowMs: this.nowMs });
+        const stderrSink = createEngineStderrSink(engine, { nowMs: this.nowMs });
+        this.managedLogs = { host, engine, stderrSink };
         const { child } = spawnBundled({
+          stderrSink,
           nodeExecPath: process.execPath,
           engineEntryPath: manifest.entryPath,
           engineHome: pinnedEngineHome.engine_home,
@@ -1895,7 +1940,13 @@ export class HostBrokerSupervisor {
           runAsNode: false,
         });
         this.engineChild = child;
+        this.managedLogs.closed = new Promise(resolve => child.once("close", () => resolve()));
+        host.record({ component: "host", event: "engine.start" });
         child.once("exit", (code, signal) => {
+          host.record({
+            component: "host", event: "engine.exit",
+            ...(typeof code === "number" ? { counts: { exitCode: code } } : { code: signal?.toLowerCase() }),
+          });
           if (this.engineChild === child) {
             this.engineReady = false;
             this.engineLastError = `Managed bundled engine exited (${signal ?? code ?? "unknown"})`;
@@ -2188,6 +2239,7 @@ export class HostBrokerSupervisor {
       (this.managedStockEngineLease ? () => this.getManagedStockEngineLease() : undefined) ??
       this.standaloneSession?.getLease;
     const broker = new HostBroker({
+      reportEngineStateGap: this.reportEngineStateGap,
       verifiedCodexChannelWake: this.options.verifiedCodexChannelWake === true || this.managedVerifiedCodexChannelWake,
       embeddedWorkspace: this.embeddedWorkspace,
       stateDir: this.paths.stateDir,
@@ -2452,18 +2504,9 @@ export class HostBrokerSupervisor {
     if (this.engineChild) {
       const child = this.engineChild;
       this.engineChild = null;
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM");
-        await Promise.race([
-          new Promise<void>((resolveExit) => child.once("close", () => resolveExit())),
-          delay(2_000).then(() => {
-            if (child.exitCode === null && child.signalCode === null) {
-              child.kill("SIGKILL");
-            }
-          }),
-        ]);
-      }
+      await terminateChildProcess(child);
     }
+    await this.closeManagedLogs();
     this.releaseExternalDaemonLock();
     this.engineReady = false;
     this.state = "stopped";

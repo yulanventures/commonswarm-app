@@ -983,6 +983,7 @@ export interface SpawnBundledEngineOptions {
   readonly userHome?: string;
   readonly runAsNode?: boolean;
   readonly spawnFn?: typeof spawn;
+  readonly stderrSink?: (chunk: Buffer) => void;
 }
 
 export interface BundledEngineSpawnSpec {
@@ -996,7 +997,7 @@ export interface BundledEngineSpawnSpec {
 const PROVIDER_MCP_ISSUANCE_ENDPOINT_RE = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/internal\/provider-mcp\/issue$/;
 const PROVIDER_MCP_ISSUANCE_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 
-export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOptions, "spawnFn">): BundledEngineSpawnSpec {
+export function buildBundledEngineSpawnSpec(options: Omit<SpawnBundledEngineOptions, "spawnFn" | "stderrSink">): BundledEngineSpawnSpec {
   if (!isAbsolute(options.engineEntryPath) || /[\x00-\x1f\x7f]/.test(options.engineEntryPath)) {
     throw new EmbeddedEngineError("invalid_engine_entry", "Engine entry path must be a clean absolute path.");
   }
@@ -1157,6 +1158,14 @@ export function spawnBundledEngine(options: SpawnBundledEngineOptions): {
     env: { ...spec.env },
     cwd: options.workspaceDir,
     stdio,
+  });
+  const sink = options.stderrSink;
+  child.stderr?.on("data", (chunk: Buffer) => {
+    try {
+      sink?.(chunk);
+    } catch {
+      // Keep the pipe flowing even when the consumer fails.
+    }
   });
   const fd3 = child.stdio[3] as Writable | null | undefined;
   if (!fd3 || typeof fd3.end !== "function") {

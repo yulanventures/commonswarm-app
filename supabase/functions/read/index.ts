@@ -1595,9 +1595,8 @@ async function handle(
                waiting_count, oldest_waiting_at, routed_lead_principal_id,
                routed_at, opened_at, escalate_after, escalated_at,
                resolved_at, resolved_by_kind, resolved_by_id, resolution_note
-        FROM swarm_read.system_alerts
+        FROM swarm_read.agent_input_alerts(${agent.principal_workspace_id}::uuid)
         WHERE workspace_id = ${agent.principal_workspace_id}::uuid
-          AND swarm.agent_alert_allowed(workspace_id, ${agent.principal_id}::uuid, alert_id)
           AND (${body.include_resolved} = true OR resolved_at IS NULL)
         ORDER BY opened_at ASC, alert_id ASC
         LIMIT 100
@@ -2004,7 +2003,11 @@ async function handle(
     // the server-stamped author. Filter author.revoked_at so a revoked agent
     // author cannot resolve into an ownership relation and falls to unknown.
     // An agent row the membership-gated view cannot resolve is also unknown.
-    const rows = await tx<Record<string, unknown>[]>`
+    const pageLimit = body.inbox ? Math.min(body.limit, 50) : body.limit;
+    // A cursor reader treats a short response as end of inbox. Keep a
+    // bounded reserve to fill gaps left by newly revoked authors.
+    const windowLimit = body.inbox && body.cursor_mode ? 50 : pageLimit;
+    const candidates = await tx<Record<string, unknown>[]>`
       SELECT
         s.id, s.workspace_id, s."from", s.from_kind, s."to",
         s.about, s.kind, s.body, s.until, s.created_at,
@@ -2080,7 +2083,9 @@ async function handle(
       WHERE s.workspace_id = ${body.workspace_id}::uuid
         -- Deliberate history retains its ACL. Filter automatic input before
         -- cursor and limit, including legacy clients without include_mentions.
-        AND (NOT ${body.inbox} OR swarm.agent_input_allowed(s.workspace_id, ${agent.principal_id}::uuid, s.id))
+        AND (NOT ${body.inbox} OR NOT EXISTS (
+          SELECT 1 FROM swarm_read.held_input_keys h WHERE h.workspace_id = s.workspace_id AND h.signal_id = s.id
+        ))
         AND (
           (s."to" IS NULL AND s.to_agent IS NULL)
           OR ${addressedToThisAgent}
@@ -2129,7 +2134,7 @@ async function handle(
         CASE WHEN ${orderDesc} THEN date_trunc('milliseconds', s.created_at) END DESC,
         CASE WHEN ${orderAsc} THEN s.id END ASC,
         CASE WHEN ${orderDesc} THEN s.id END DESC
-      LIMIT ${body.limit}
+      LIMIT ${windowLimit}
     `;
     /* A PERSON'S REACTION ON THIS AGENT'S OWN MESSAGE reaches the agent's inbox, as a note
      * addressed to it: id is the reaction's, in_reply_to the message's, to_agent and recipients the
@@ -2168,8 +2173,11 @@ async function handle(
       WHERE r.workspace_id = ${body.workspace_id}::uuid
         AND r.kind = 'user'
         AND r.source = 'manual'
-        AND swarm.agent_reaction_allowed(r.workspace_id, ${agent.principal_id}::uuid, r.kind, r.id)
-        AND swarm.agent_input_allowed(s.workspace_id, ${agent.principal_id}::uuid, s.id)
+        -- The page check below verifies the seat and its own quoted post.
+        AND r.id = ${agent.owner_user_id}::uuid
+        AND NOT EXISTS (
+          SELECT 1 FROM swarm_read.held_input_keys h WHERE h.workspace_id = s.workspace_id AND h.signal_id = s.id
+        )
         AND s.from_kind = 'agent'
         AND s."from" = ${agent.principal_id}::uuid
         AND s."to" IS NULL
@@ -2198,7 +2206,7 @@ async function handle(
         CASE WHEN ${orderDesc} THEN date_trunc('milliseconds', r.created_at) END DESC,
         CASE WHEN ${orderAsc} THEN r.reaction_id END ASC,
         CASE WHEN ${orderDesc} THEN r.reaction_id END DESC
-      LIMIT ${body.limit}
+      LIMIT ${windowLimit}
     `;
     /* Open system alerts routed to this lead seat reach its inbox as notes addressed to it,
      * through swarm_read.system_alerts under this agent's claims (so stale leads or lost channel
@@ -2258,9 +2266,8 @@ async function handle(
           'affected_principal_id', a.affected_principal_id
         ) AS system_alert,
         'same_owner' AS sender_owner_relation
-      FROM swarm_read.system_alerts AS a
+      FROM swarm_read.agent_input_alerts(${body.workspace_id}::uuid) AS a
       WHERE a.workspace_id = ${body.workspace_id}::uuid
-        AND swarm.agent_alert_allowed(a.workspace_id, ${agent.principal_id}::uuid, a.alert_id)
         AND a.resolved_at IS NULL
         AND (
           a.routed_lead_principal_id = ${agent.principal_id}::uuid
@@ -2291,7 +2298,7 @@ async function handle(
         CASE WHEN ${orderDesc} THEN date_trunc('milliseconds', COALESCE(a.routed_at, a.opened_at)) END DESC,
         CASE WHEN ${orderAsc} THEN a.alert_id END ASC,
         CASE WHEN ${orderDesc} THEN a.alert_id END DESC
-      LIMIT ${body.limit}
+      LIMIT ${windowLimit}
     `;
     const alertAfterCreatedAt = body.alert_after_created_at ?? null;
     const alertAfterId = body.alert_after_id ?? null;
@@ -2345,9 +2352,8 @@ async function handle(
           'affected_principal_id', a.affected_principal_id
         ) AS system_alert,
         'same_owner' AS sender_owner_relation
-      FROM swarm_read.system_alerts AS a
+      FROM swarm_read.agent_input_alerts(${body.workspace_id}::uuid) AS a
       WHERE a.workspace_id = ${body.workspace_id}::uuid
-        AND swarm.agent_alert_allowed(a.workspace_id, ${agent.principal_id}::uuid, a.alert_id)
         AND a.resolved_at IS NULL
         AND (
           a.routed_lead_principal_id = ${agent.principal_id}::uuid
@@ -2382,6 +2388,27 @@ async function handle(
     const openSystemAlertRows = hasMoreOpenSystemAlerts
       ? rawOpenSystemAlertRows.slice(0, body.limit)
       : rawOpenSystemAlertRows;
+    // Check at most the remaining response slots at a time, with a total
+    // budget of one window. Reaction notes quote their parent signal.
+    const notes = reactionRows.length ? mergeSignalPages(candidates, reactionRows, orderAsc, windowLimit) : candidates;
+    const page = systemAlertRows.length ? mergeSignalPages(notes, systemAlertRows, orderAsc, windowLimit) : notes;
+    const reactions = new Set(reactionRows);
+    const alerts = new Set(systemAlertRows);
+    const source = (row: Record<string, unknown>) => String(reactions.has(row) ? row.in_reply_to : row.id);
+    const selected = new Set<Record<string, unknown>>();
+    let withheld = 0;
+    for (let offset = 0; body.inbox && offset < page.length && selected.size < pageLimit;) {
+      const batch = page.slice(offset, offset + pageLimit - selected.size);
+      offset += batch.length;
+      const ids = batch.filter(row => !alerts.has(row)).map(source);
+      const checks = !ids.length ? [] : await tx<{ id: string; allowed: boolean; pending: boolean }[]>`
+        SELECT * FROM swarm_read.check_input_page(${body.workspace_id}::uuid, ${ids}::uuid[])
+      `;
+      const allowed = new Set(checks.filter(row => row.allowed).map(row => row.id));
+      for (const row of batch) if (alerts.has(row) || allowed.has(source(row))) selected.add(row);
+      withheld += checks.filter(row => !row.allowed && row.pending).length;
+    }
+    const rows = body.inbox ? candidates.filter(row => selected.has(row)) : candidates;
     const hydratedRows = cloudEncryptionV2ReadRuntime.enabled
       ? await hydrateAuthorizedTableRowsV2({
           runtime: cloudEncryptionV2ReadRuntime,
@@ -2393,10 +2420,11 @@ async function handle(
           encryptedColumns: ["body", "about"],
         })
       : rows;
-    const withReactions = reactionRows.length === 0 ? hydratedRows : mergeSignalPages(hydratedRows, reactionRows, orderAsc, body.limit);
-    const mergedSignals = systemAlertRows.length === 0
-      ? withReactions
-      : mergeSignalPages(withReactions, systemAlertRows, orderAsc, body.limit);
+    // Preserve cursor order across hydrated signals and synthetic notes.
+    const mergedSignals = body.inbox && (reactions.size || alerts.size)
+      ? mergeSignalPages(hydratedRows, Array.from(selected).filter(row => reactions.has(row) || alerts.has(row)),
+        orderAsc, pageLimit)
+      : hydratedRows;
     return json(200, {
       signals: mergedSignals,
       ...(openSystemAlertRows.length > 0 ? { open_system_alerts: openSystemAlertRows } : {}),
@@ -2404,7 +2432,7 @@ async function handle(
       capabilities: body.inbox
         ? HOME_INBOX_SIGNAL_CAPABILITIES
         : SIGNAL_CAPABILITIES,
-      pending_delivery_count: agent.pending_delivery_count,
+      pending_delivery_count: Math.max(0, agent.pending_delivery_count - withheld),
       /* Own-workspace inbox only. The foreign-workspace empty branch above
        * returns before grant-use and must not carry the topic. */
       ...(body.inbox ? optionalWake(agent.wake_id) : {}),
@@ -2754,43 +2782,50 @@ export async function handleHostedRead(
       : null;
     const afterId = typeof input.after_id === "string" ? input.after_id : null;
     const rows = await tx<Record<string, unknown>[]>`
-      SELECT
-        s.id, s.workspace_id, s."from", s.from_kind, s."to",
-        s.about, s.kind, s.body, s.until, s.created_at,
-        s.to_agent, s.in_reply_to, s.reply_status, s.chain_hop,
-        s.attachments, s.channel_id, s.thread_root_id,
-        s.broadcast_to_channel, s.recipients
-      FROM swarm_read.signals AS s
-      WHERE s.workspace_id = ${seat.workspace_id}::uuid
-        AND swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
-        AND (
-          s.to_agent = ${seat.principal_id}::uuid
-          OR s.recipients @> jsonb_build_array(
-            jsonb_build_object('kind', 'agent', 'id', ${seat.principal_id}::uuid)
+      WITH page AS MATERIALIZED (
+        SELECT
+          s.id, s.workspace_id, s."from", s.from_kind, s."to",
+          s.about, s.kind, s.body, s.until, s.created_at,
+          s.to_agent, s.in_reply_to, s.reply_status, s.chain_hop,
+          s.attachments, s.channel_id, s.thread_root_id,
+          s.broadcast_to_channel, s.recipients
+        FROM swarm_read.signals AS s
+        WHERE s.workspace_id = ${seat.workspace_id}::uuid
+          AND NOT EXISTS (
+            SELECT 1 FROM swarm_read.held_input_keys h WHERE h.workspace_id = s.workspace_id AND h.signal_id = s.id
           )
-          /* Or it mentions this seat's agent. The mention view is membership-gated like the
-           * signals view, and a mention sits only on a message the whole workspace reads. */
-          OR EXISTS (
-            SELECT 1 FROM swarm_read.signal_mentions AS mention
-            WHERE mention.signal_id = s.id
-              AND mention.workspace_id = s.workspace_id
-              AND mention.kind = 'agent'
-              AND mention.id = ${seat.principal_id}::uuid
+          AND (
+            s.to_agent = ${seat.principal_id}::uuid
+            OR s.recipients @> jsonb_build_array(
+              jsonb_build_object('kind', 'agent', 'id', ${seat.principal_id}::uuid)
+            )
+            /* Or it mentions this seat's agent. The mention view is membership-gated like the
+             * signals view, and a mention sits only on a message the whole workspace reads. */
+            OR EXISTS (
+              SELECT 1 FROM swarm_read.signal_mentions AS mention
+              WHERE mention.signal_id = s.id
+                AND mention.workspace_id = s.workspace_id
+                AND mention.kind = 'agent'
+                AND mention.id = ${seat.principal_id}::uuid
+            )
           )
-        )
-        AND s.until > statement_timestamp()
-        AND (
-          ${afterCreatedAt}::timestamptz IS NULL
-          OR date_trunc('milliseconds', s.created_at) >
-             date_trunc('milliseconds', ${afterCreatedAt}::timestamptz)
-          OR (
-            date_trunc('milliseconds', s.created_at) =
-              date_trunc('milliseconds', ${afterCreatedAt}::timestamptz)
-            AND s.id > ${afterId}::uuid
+          AND s.until > statement_timestamp()
+          AND (
+            ${afterCreatedAt}::timestamptz IS NULL
+            OR date_trunc('milliseconds', s.created_at) >
+               date_trunc('milliseconds', ${afterCreatedAt}::timestamptz)
+            OR (
+              date_trunc('milliseconds', s.created_at) =
+                date_trunc('milliseconds', ${afterCreatedAt}::timestamptz)
+              AND s.id > ${afterId}::uuid
+            )
           )
-        )
+        ORDER BY date_trunc('milliseconds', s.created_at), s.id
+        LIMIT ${Math.min(limit, 50)}
+      )
+      SELECT * FROM page s
+      WHERE swarm.agent_input_allowed(s.workspace_id, ${seat.principal_id}::uuid, s.id)
       ORDER BY date_trunc('milliseconds', s.created_at), s.id
-      LIMIT ${limit}
     `;
     return { status: 200, body: { signals: rows, capabilities: SIGNAL_CAPABILITIES } };
   });

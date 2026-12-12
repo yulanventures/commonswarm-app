@@ -23,6 +23,7 @@ import {
   sanitizeStockModelSelection, stockCommand, stockCommandCanRun, stockScheduleTarget, stockScheduleWrite,
   STOCK_SIDE_CHAT_LIMIT, STOCK_SIDE_CHAT_WRITE_TYPES, STOCK_THREAD_ID,
 } from "./stock-commands.js";
+import { inspectWork, ownerStartsWork, startsRun, type ReportGap } from "./drain.js";
 import { RemoteStockSession } from "./remote-stock-session.js";
 import {
   STOCK_ID, STOCK_TUNNEL_METHODS, isStockSideChatLineage, sameStockBinding, type StockBinding, type StockTunnelMethod,
@@ -54,6 +55,7 @@ import {
   type VerifiedAccountControlKey,
 } from "./control-key-authority.js";
 import { assertEmbeddedWorktreeDestination, readDesktopProjectFolder } from "./desktop-project-folders.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
@@ -594,6 +596,7 @@ interface SchedulesStreamState {
 }
 
 export interface HostBrokerOptions {
+  readonly reportEngineStateGap?: ReportGap;
   readonly embeddedWorkspace?: string;
   readonly stateDir: string;
   readonly ownerUserId: string;
@@ -1117,7 +1120,115 @@ interface V2OutboundQueueState {
   closed: boolean;
 }
 
+// Resolve targets inside the authorized command path. Concurrent commands can
+// share a transport error, so neither the error nor a broker-wide "last id" is safe.
+const dispatchTarget = new AsyncLocalStorage<{ threadId?: string }>();
+
+function noteDispatchThread(id: unknown) {
+  const target = dispatchTarget.getStore();
+  if (target && typeof id === "string" && id) target.threadId = id;
+}
+
 export class HostBroker {
+  private draining = false;
+  private drainOwner: object | null = null;
+  private inFlightDispatches = 0;
+  private dispatchRevision = 0;
+  private readonly uncertainDispatches = new Map<string, number>();
+  private untargetedDispatches = 0;
+  private readonly reportEngineStateGap?: ReportGap;
+
+  beginDrain(owner: object) {
+    this.assertDrainOwner(owner);
+    this.drainOwner = owner;
+    this.draining = true;
+    return { draining: true, in_flight_dispatches: this.inFlightDispatches };
+  }
+
+  private assertDrainOwner(owner: object) {
+    if (this.drainOwner && this.drainOwner !== owner) {
+      throw new HostBrokerError("drain_owned", "Another owner connection is draining the host.", 409);
+    }
+  }
+
+  disconnectDrainOwner(owner: object) {
+    // Release only the connection claim. An authenticated owner may recover
+    // an orphaned drain explicitly, but disconnect never resumes admission.
+    if (this.drainOwner === owner) this.drainOwner = null;
+  }
+
+  endDrain(owner: object) {
+    this.assertDrainOwner(owner);
+    this.drainOwner = null;
+    this.draining = false;
+    return { draining: false };
+  }
+
+  async drainStatus() {
+    const revision = this.dispatchRevision;
+    const admitted = this.inFlightDispatches;
+    const locallyActive = new Set<string>();
+    for (const [id, state] of this.runtimeStates) {
+      const thread = this.localBindings.get(id)?.engine_thread_id;
+      if (thread && state.activeRunId) locallyActive.add(thread);
+    }
+    for (const [thread, state] of this.deviceThreadStates) {
+      if (state.activeRunId) locallyActive.add(thread);
+    }
+    const counts = await inspectWork(this.engineAdapter, locallyActive, () => {
+      const secrets = new Set<string>();
+      for (const state of [...this.runtimeStates.values(), ...this.deviceThreadStates.values()]) {
+        for (const id of state.openSecretRequests.keys()) secrets.add(id);
+        for (const id of state.inFlightSecretRequests) secrets.add(id);
+      }
+      return secrets;
+    }, this.reportEngineStateGap, threadId => {
+      // Only a scan begun after the latest lost receipt can settle this thread.
+      const failedAt = this.uncertainDispatches.get(threadId);
+      if (failedAt !== undefined && failedAt <= revision) this.uncertainDispatches.delete(threadId);
+    });
+    // A dispatch may have finished after its thread was sampled. Require a
+    // fresh observation before trusting zero, including for an approval reply.
+    if (revision !== this.dispatchRevision || this.closed) {
+      counts.unknown++;
+      this.reportEngineStateGap?.(this.closed ? "broker_closed" : "dispatch_changed");
+    }
+    const uncertain = this.untargetedDispatches + this.uncertainDispatches.size;
+    if (uncertain) {
+      counts.unknown += uncertain;
+      this.reportEngineStateGap?.("ambiguous_dispatch");
+    }
+    const inFlight = Math.max(admitted, this.inFlightDispatches);
+    return {
+      draining: this.draining,
+      idle: inFlight === 0 && Object.values(counts).every(value => value === 0),
+      in_flight_dispatches: inFlight,
+      ...counts,
+    };
+  }
+
+  private async dispatch<T>(startsWork: boolean, work: () => Promise<T>): Promise<T> {
+    // No await between admission and registration, even for serialized writes.
+    if (startsWork && this.draining) {
+      throw new HostBrokerError("host_draining", "Host is finishing current work.", 409);
+    }
+    this.inFlightDispatches++;
+    const target: { threadId?: string } = {};
+    try {
+      return await (startsWork ? dispatchTarget.run(target, work) : work());
+    } catch (error) {
+      if (startsWork && error instanceof EngineAdapterError && error.outcome === "ambiguous") {
+        // finally advances the revision synchronously, before another scan can start.
+        if (target.threadId) this.uncertainDispatches.set(target.threadId, this.dispatchRevision + 1);
+        else this.untargetedDispatches++;
+      }
+      throw error;
+    } finally {
+      this.inFlightDispatches--;
+      this.dispatchRevision++;
+    }
+  }
+
   private readonly stateDir: string;
   private readonly embeddedWorkspace?: string;
   readonly ownerUserId: string;
@@ -2568,6 +2679,7 @@ export class HostBroker {
     }
     this.ownerUserId = options.ownerUserId;
     this.engineAdapter = options.engineAdapter;
+    this.reportEngineStateGap = options.reportEngineStateGap;
     this.getStockEngineLease = options.getStockEngineLease;
     this.relayTicketVerifyJwks = options.relayTicketVerifyJwks;
     this.reloadRelayVerifyJwks = options.reloadRelayVerifyJwks ?? null;
@@ -4028,13 +4140,17 @@ export class HostBroker {
     access: "remote" | "local-owner" = "remote",
     verifyScope?: () => void,
   ) {
-    return this.runSerializedBindingOp(() => this.runSerializedScheduleOp(async () => {
-      const method = String(params.method);
+    const method = String(params.method);
+    const startsWork = method === "scheduledTasks.runNow" ||
+      ((method === "scheduledTasks.upsert" || method === "scheduledTasks.setEnabled") &&
+        asRecord(params.input)?.enabled === true);
+    return this.dispatch(startsWork, () => this.runSerializedBindingOp(() => this.runSerializedScheduleOp(async () => {
       const deny = () => new HostBrokerError("stock_schedule_unavailable", "Stock schedule operation is unavailable.", 403);
       verifyScope?.();
       const admitted = this.stockBindingAccess(params, signal, true, access);
       const { binding, allowedProviders } = admitted;
       const localOwner = access === "local-owner" && binding.local_owner === true;
+      noteDispatchThread(binding.engine_thread_id);
       const input = stockScheduleWrite(method, params.input, { localOwner });
       if (!input) throw deny();
       if (
@@ -4402,7 +4518,7 @@ export class HostBroker {
       }
       this.schedulesState.lastRawTasksById?.set(returnedId!, task!);
       return this.sanitizeScheduledTasksPayload({ task });
-    }));
+    })));
   }
 
   /** The side chats the broker recorded for the Desktop local owner's seat binding. */
@@ -4422,7 +4538,7 @@ export class HostBroker {
     verifyScope?: () => void,
     access: "remote" | "local-owner" = "remote",
   ) {
-    return this.runSerializedBindingOp(async () => {
+    return this.dispatch(startsRun(asRecord(params.command) ?? {}), () => this.runSerializedBindingOp(async () => {
       // `thread_id` is always the bound thread, whose binding authorizes the write. A write into a
       // side chat names it apart as `target_thread_id`, and only the Desktop local owner may.
       const boundThreadId = typeof params.thread_id === "string" ? params.thread_id : "";
@@ -4460,6 +4576,7 @@ export class HostBroker {
         } : {}),
       });
       if (!command) throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
+      noteDispatchThread(command.type === "thread.fork" ? command.targetThreadId : threadId);
       const isFork = command.type === "thread.fork";
       const isMergeBack = command.type === "thread.merge_back";
       if ((sideChatId !== null && (!localOwner || !STOCK_SIDE_CHAT_WRITE_TYPES.has(String(command.type)))) ||
@@ -4864,7 +4981,7 @@ export class HostBroker {
         throw new HostBrokerError("stock_command_unavailable", "Stock operation is unavailable.", 403);
       }
       return { sequence: result.sequence };
-    });
+    }));
   }
 
   private async unarchiveBoundThreadIfNeeded(params: {
@@ -9361,9 +9478,10 @@ export class HostBroker {
       (envelope.command_kind === "secretRequest.respond" &&
         classifySecretBoxEnvelopeVersion(payload.sealed_box) === "v2")
     ) {
-      return this.runSerializedBindingOp(runReservedExecution);
+      return this.dispatch(false, () => this.runSerializedBindingOp(runReservedExecution));
     }
-    return runReservedExecution();
+    if (envelope.command_kind === "orchestration.read") return runReservedExecution();
+    return this.dispatch(ownerStartsWork(envelope.command_kind, payload), runReservedExecution);
   }
 
   /**
@@ -9396,6 +9514,24 @@ export class HostBroker {
     }
 
     const { command } = parsed;
+    // Classify the same carrier bytes before the first authority lookup.
+    // Full signature and safe-payload checks still precede every engine call.
+    let payload: Record<string, unknown> = {};
+    if (["orchestration.dispatchCommand", "schedule.upsert", "schedule.toggle"].includes(command.command_kind)) {
+      try { payload = asRecord(JSON.parse(new TextDecoder().decode(command.payload_bytes))) ?? {}; }
+      catch { throw new HostBrokerError("invalid_command_payload", "Invalid command payload.", 400); }
+    }
+    const execute = () => this.executeOwnerV2(rawEnvelope, command, trustSource, options);
+    return command.command_kind === "orchestration.read" ? execute() :
+      this.dispatch(ownerStartsWork(command.command_kind, payload), execute);
+  }
+
+  private async executeOwnerV2(
+    rawEnvelope: unknown,
+    command: ReturnType<typeof parseOwnerCommandV2CarrierObject>["command"],
+    trustSource: OwnerRequestTrustSource,
+    options?: { readonly desktopAuthorized?: boolean; readonly expectedWorkspaceId?: string },
+  ): Promise<Record<string, unknown>> {
     if (!isOwnerCommandKind(command.command_kind)) {
       throw new HostBrokerError(
         "forbidden_command_kind",
@@ -10307,6 +10443,7 @@ export class HostBroker {
       if (typeof sanitized.worktreePath === "string" && sanitized.worktreePath.length > 0) {
         sanitized.worktreePath = this.resolveWorkspacePathOrThrow(sanitized.worktreePath);
       }
+      noteDispatchThread(sanitized.threadId);
       const engineResult = await this.engineAdapter.dispatchCommand(sanitized);
       return {
         ok: true,
@@ -10360,6 +10497,7 @@ export class HostBroker {
           );
         }
       }
+      noteDispatchThread(sanitized.targetThreadId);
       const engineResult = await this.engineAdapter.dispatchCommand(sanitized);
       return {
         ok: true,
@@ -10373,6 +10511,7 @@ export class HostBroker {
     const rawThreadId = typeof sanitized.threadId === "string" ? sanitized.threadId : undefined;
     const target = this.resolveTargetThreadContext(payload, bindingContext, rawThreadId);
     sanitized.threadId = target.engineThreadId;
+    noteDispatchThread(target.engineThreadId);
 
     if (cmdType === "thread.metadata.update") {
       if (sanitized.worktreePath !== undefined && sanitized.worktreePath !== null) {
@@ -10872,6 +11011,7 @@ export class HostBroker {
       case "turn.interrupt":
       case "turn.queue.cancel": {
         const target = this.resolveTargetThreadContext(payload, bindingContext);
+        noteDispatchThread(target.engineThreadId);
 
         if (
           envelope.command_kind === "turn.queue.cancel" &&
@@ -11782,6 +11922,7 @@ export class HostBroker {
         };
         // Initial messages may start before launchThread returns. Only the broker chooses this ID.
         const initialThreadId = typeof payload.prompt === "string" ? randomUUID() : undefined;
+        noteDispatchThread(initialThreadId);
         if (initialThreadId) this.pendingInitialTurns.set(initialThreadId, privateLaunch);
         let engineResult;
         try {
@@ -12753,6 +12894,7 @@ export class HostBroker {
           if (typeof payload.worktreePath === "string" && payload.worktreePath.length > 0) {
             sanitized.worktreePath = this.resolveWorkspacePathOrThrow(payload.worktreePath);
           }
+          noteDispatchThread(sanitized.threadMode === "new_thread" ? undefined : sanitized.threadId);
           const engineResult = await this.engineAdapter.upsertSchedule(sanitized);
           const returnedTask = asRecord(engineResult?.task);
           if (returnedTask && typeof returnedTask.id === "string") {
@@ -12818,6 +12960,7 @@ export class HostBroker {
           // Atomically enforce policy on enable by writing the exact verified task config with
           // `requireExisting: true, enabled: true` via `scheduledTasks.upsert`.
           const verifiedUpsert = this.verifyAndBuildStoredScheduleUpsertOrThrow(rawTask, true);
+          noteDispatchThread(verifiedUpsert.threadMode === "new_thread" ? undefined : verifiedUpsert.threadId);
           const engineResult = await this.engineAdapter.upsertSchedule(verifiedUpsert);
           const returnedTask = asRecord(engineResult?.task);
           if (returnedTask && typeof returnedTask.id === "string" && this.schedulesState.lastRawTasksById) {
@@ -13068,7 +13211,11 @@ export class HostBroker {
 
   /* ---------------- Untrusted / Teammate Turn Dispatch & P4 Session-Downgrade Barrier ---------------- */
 
-  async handleTeammateTurn(req: TeammateTurnRequest): Promise<{
+  async handleTeammateTurn(req: TeammateTurnRequest) {
+    return this.dispatch(true, () => this.dispatchTeammateTurn(req));
+  }
+
+  private async dispatchTeammateTurn(req: TeammateTurnRequest): Promise<{
     readonly ok: true;
     readonly command_id: string;
     readonly effective_runtime_mode: "approval-required";
@@ -13217,6 +13364,7 @@ export class HostBroker {
         throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
       }
     };
+    noteDispatchThread(boundThreadId);
     const teammateFence = await this.unarchiveBoundThreadIfNeeded({
       threadId: boundThreadId,
       expectedProjectId: ctx.local.engine_project_id,
@@ -13322,7 +13470,11 @@ export class HostBroker {
    * - Persists durable `(binding_id, wake_id)` reservation in SQLite `wake_dispatches` BEFORE calling
    *   Engine so retries / lost UDS ACKs never cause duplicate turns or duplicate `new_thread` launches.
    */
-  async handleWakeTurn(req: WakeTurnRequest): Promise<WakeTurnResult> {
+  async handleWakeTurn(req: WakeTurnRequest) {
+    return this.dispatch(true, () => this.dispatchWakeTurn(req));
+  }
+
+  private async dispatchWakeTurn(req: WakeTurnRequest): Promise<WakeTurnResult> {
     if (!req || typeof req !== "object") {
       throw new HostBrokerError("invalid_wake_request", "Wake request payload must be an object.", 400);
     }
@@ -13584,6 +13736,7 @@ export class HostBroker {
 
       let engineResult: Record<string, unknown>;
       try {
+        noteDispatchThread(boundThreadId);
         const sameOwnerFence = await this.unarchiveBoundThreadIfNeeded({
           threadId: boundThreadId,
           expectedProjectId: local.engine_project_id,
@@ -13915,6 +14068,7 @@ export class HostBroker {
       };
       let engineResult: Record<string, unknown>;
       try {
+        noteDispatchThread(boundThreadId);
         const untrustedFence = await this.unarchiveBoundThreadIfNeeded({
           threadId: boundThreadId,
           expectedProjectId: local.engine_project_id,
@@ -14076,6 +14230,7 @@ export class HostBroker {
             device_generation: this.identity.deviceGeneration, principal_id: local.principal_id,
             workspace_id: local.workspace_id, signal_id: req.signal_id!, channel_id: req.channel_id!,
           });
+          noteDispatchThread(chosenThreadId);
           this.resolveChannelWakeThread(chosenThreadId);
           await this.engineAdapter.dispatchTurn({
             engineThreadId: chosenThreadId, commandId: engineCommandId + ":turn", kind: "turn.start",
@@ -15364,6 +15519,15 @@ export class HostBroker {
     rawEnvelope: unknown,
     remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number },
   ): Promise<Record<string, unknown>> {
+    const kind = asRecord(rawEnvelope)?.command_kind;
+    return this.dispatch(kind === "thread_launch" || kind === "thread_send", () =>
+      this.executeDelegated(rawEnvelope, remote));
+  }
+
+  private async executeDelegated(
+    rawEnvelope: unknown,
+    remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number },
+  ): Promise<Record<string, unknown>> {
     if (!rawEnvelope || typeof rawEnvelope !== "object" || Array.isArray(rawEnvelope)) {
       throw new HostBrokerError("invalid_delegated_envelope", "Signed delegated command envelope is required.", 400);
     }
@@ -15675,6 +15839,19 @@ export class HostBroker {
    * AND a pinned PQ authority signing root is configured and verified on live grant status.
    */
   async handleDelegatedLeadCommandV2(
+    rawEnvelope: unknown,
+    remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number },
+  ): Promise<Record<string, unknown>> {
+    let kind = asRecord(rawEnvelope)?.command_kind;
+    if (typeof rawEnvelope === "string") {
+      try { kind = asRecord(JSON.parse(rawEnvelope))?.command_kind; }
+      catch { /* The verifier below reports malformed carriers. */ }
+    }
+    return this.dispatch(kind === "thread_launch" || kind === "thread_send", () =>
+      this.executeDelegatedV2(rawEnvelope, remote));
+  }
+
+  private async executeDelegatedV2(
     rawEnvelope: unknown,
     remote?: { readonly relay: DelegatedRelaySession; readonly deadlineMs: number },
   ): Promise<Record<string, unknown>> {
@@ -16341,6 +16518,7 @@ export class HostBroker {
             throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
           }
         };
+        noteDispatchThread(target.engine_thread_id);
         const delegatedFence = await this.unarchiveBoundThreadIfNeeded({
           threadId: target.engine_thread_id,
           expectedProjectId: target.engine_project_id,

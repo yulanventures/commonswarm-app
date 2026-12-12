@@ -37,6 +37,7 @@ import {
   DELIVERY_CLIENT_ERROR_CODES,
   authorInWorkspace,
   hydrateDeliveryRefs,
+  recheckAgentInput,
   type AckResult,
   type DeliveryAckOutcome,
   type DeliveryLedgerRef,
@@ -456,15 +457,15 @@ async function ownLeaseRefs(
     WHERE d.workspace_id = ${seat.workspaceId}::uuid
       AND d.recipient_agent_principal_id = ${seat.principalId}::uuid
       AND NOT d.owner_held
-      AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
       AND d.acked_at IS NULL
       AND d.lease_id IS NOT NULL
       AND d.leased_until > statement_timestamp()
       AND d.leased_by = ${listenerId}::uuid
     ORDER BY d.enqueued_at ASC, d.signal_id ASC
-    LIMIT ${limit}
+    LIMIT ${Math.min(limit, H0_POLL_BATCH_LIMIT)}
   `;
-  return refsFrom(rows) ?? [];
+  const allowed = await recheckAgentInput(tx, seat.workspaceId, seat.principalId, rows.map(row => row.signal_id));
+  return refsFrom(rows.filter(row => allowed.has(row.signal_id))) ?? [];
 }
 
 async function listedLeaseRefs(
@@ -509,7 +510,6 @@ async function listedLeaseRefs(
      AND d.workspace_id = ${seat.workspaceId}::uuid
      AND d.recipient_agent_principal_id = ${seat.principalId}::uuid
      AND NOT d.owner_held
-     AND swarm.agent_input_allowed(d.workspace_id, d.recipient_agent_principal_id, d.signal_id)
      AND d.acked_at IS NULL
      AND d.leased_until > statement_timestamp()
      AND d.leased_by = ${listenerId}::uuid
@@ -528,9 +528,10 @@ async function listedLeaseRefs(
        CASE WHEN s.from_kind = 'user' THEN s.from_principal END
      )
      AND author_member.revoked_at IS NULL
-    ORDER BY listed.ordinal
+    ORDER BY listed.ordinal LIMIT ${H0_POLL_BATCH_LIMIT}
   `;
-  return refsFrom(rows);
+  const allowed = await recheckAgentInput(tx, seat.workspaceId, seat.principalId, rows.map(row => row.signal_id));
+  return refsFrom(rows.filter(row => allowed.has(row.signal_id)));
 }
 
 async function closeExpired(tx: Tx, seat: Seat): Promise<void> {

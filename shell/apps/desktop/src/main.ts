@@ -494,6 +494,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     origins: host.trustedOrigins,
     dispatch: (channel, event, payload) => host.handleIpc(channel, event, payload, stockBridge.connectorAuthorization()),
     updater: host,
+    cancelUpdate: () => host.drain.cancelUpdate(),
     cliCommand,
     revealWindow: () => revealWindow(),
     pickFolder,
@@ -552,17 +553,31 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       event.preventDefault();
     }
     if (shutdownStarted) return;
-    shutdownStarted = true;
-    electron.powerMonitor?.removeListener?.("resume", onPowerResume);
-    host.teardownRealtimeSubscriptions();
-    host.invalidateStockBindingAuthorityCache();
-    stockBridge.clearAll();
-    stopWatchingStockHost?.();
-    void host.destroy().finally(() => {
-      shutdownCompleted = true;
-      if (event && typeof event.preventDefault === "function") {
-        electron.app.quit();
+    void host.drain.quit(async waiting => {
+      const choice = await electron.dialog.showMessageBox?.({
+        type: "question",
+        message: "An agent is still working.",
+        buttons: waiting ? ["Keep waiting", "Quit now"] : ["Keep open", "Quit when finished"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      return choice?.response === 1;
+    }, async () => {
+      shutdownStarted = true;
+      electron.powerMonitor?.removeListener?.("resume", onPowerResume);
+      host.teardownRealtimeSubscriptions();
+      host.invalidateStockBindingAuthorityCache();
+      stockBridge.clearAll();
+      stopWatchingStockHost?.();
+      try {
+        await host.destroy();
+      } finally {
+        shutdownCompleted = true;
+        if (event?.preventDefault) electron.app.quit();
       }
+    }).catch(() => {
+      if (!shutdownStarted) console.warn("Could not confirm host idle. Keeping Desktop open.");
     });
   });
 

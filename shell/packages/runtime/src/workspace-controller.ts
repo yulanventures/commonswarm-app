@@ -4847,9 +4847,7 @@ export class WorkspaceController {
       return { ok: false, message: "This channel’s lead cannot be changed." };
     }
     const pinned = this.requirePinned(workspaceId);
-    const principalId = lead.mode === "agent" ? lead.principalId : lead.mode === "workspace"
-      ? this.state.workspaces.find((row) => row.workspaceId === workspaceId)?.workspaceLeadAgentPrincipalId : null;
-    if (principalId && !ownedAgentIdsForViewer(this.state.roster, pinned.userId).has(principalId.toLowerCase())) {
+    if (lead.mode === "agent" && !ownedAgentIdsForViewer(this.state.roster, pinned.userId).has(lead.principalId.toLowerCase())) {
       return { ok: false, message: "Choose a current channel agent." };
     }
     const selection = lead.mode === "agent" ? lead.principalId : lead.mode;
@@ -4879,6 +4877,7 @@ export class WorkspaceController {
         return { ok: false, message: "Session expired." };
       }
       if (err.status && err.status < 500) this.leadAttempts.delete(channelId);
+      if (err.code === "lead_not_owner") return { ok: false, message: "Only the agent's owner can make it a lead. Nothing changed." };
       if (err.code === "channel_lead_not_eligible") return { ok: false, message: "Choose a live local agent admitted to this channel." };
       if (err.code === "channel_forbidden") return { ok: false, message: "Only a channel manager can change the lead." };
       return { ok: false, message: "Could not save the channel lead. Try again." };

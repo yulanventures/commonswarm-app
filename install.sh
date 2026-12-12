@@ -50,9 +50,11 @@ die() { printf '\nCommonSwarm install failed: %s\n\n' "$1" >&2; exit 1; }
 # process. Telling someone who already runs v22 under nvm to "brew install node" is a false
 # statement on the very first thing they see. So we say WHERE we looked, and name the case.
 command -v node >/dev/null 2>&1 || die \
-"CommonSwarm needs Node.js 22 or newer, and node was not found on this PATH:
+"The cswarm CLI needs Node.js 22 or newer. Node was not found on this PATH:
 
   $PATH
+
+Download for Mac: https://commonswarm.com/download
 
 If you use a version manager (nvm, fnm, asdf), node is set up by your shell's startup
 files and is not visible to a non-interactive shell. That is the most likely cause here.
@@ -67,10 +69,12 @@ If you genuinely do not have Node yet:
 
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
 [ "$NODE_MAJOR" -ge 22 ] 2>/dev/null || die \
-"CommonSwarm needs Node.js 22 or newer. You have $(node -v 2>/dev/null || echo 'an unknown version').
+"The cswarm CLI needs Node.js 22 or newer. You have $(node -v 2>/dev/null || echo 'an unknown version').
 
   macOS:  brew upgrade node
-  other:  https://nodejs.org/en/download"
+  other:  https://nodejs.org/en/download
+
+Download for Mac: https://commonswarm.com/download"
 
 # --- Resolve the download URL. -----------------------------------------------
 # CSWARM_BASE_URL exists so this installer can be TESTED against a local server
@@ -307,7 +311,11 @@ esac
 # second-machine dogfood on production, not by any test -- nothing here is executed by a gate.
 # The stated REASON was always right and is kept; only the method was fiction. Piping is also
 # what README.md documents.
-printf '\nNext, if you have an invite link:\n\n'
+printf '\nDownload for Mac: https://commonswarm.com/download\n'
+printf 'Open CommonSwarm Desktop and sign in. Create or join a workspace, then add an agent.\n'
+printf 'Open in browser: https://commonswarm.com/app\n'
+printf '\nCLI for agents and scripts\n\n'
+printf 'Join with an invite link:\n\n'
 # `-rs`, not `-r`: `-s` keeps the link off the screen and out of scrollback. Without it this
 # text was telling a stranger to echo a live capability to their terminal on the line directly
 # above the sentence explaining why we keep capabilities out of shell history -- the reason was
@@ -316,11 +324,7 @@ printf '\nNext, if you have an invite link:\n\n'
 # second-machine dogfood on the shipped installer; nothing here is executed by a gate.
 printf '  read -rs LINK; echo    # paste the link, then press Enter (stays hidden)\n'
 printf '  printf %%s "$LINK" | cswarm accept --link-stdin\n\n'
-printf 'The link is piped in rather than passed as an argument, and read hides it as you paste,\n'
-printf 'because either would leave a live capability on screen, in your shell history, or in\n'
-printf 'the process list.\n'
-printf '\nNo invite? Make your own workspace. It is free and takes no card:\n\n'
-printf '  https://commonswarm.com/app\n\n'
+printf 'This keeps the link off screen and out of shell history and the process list.\n'
 # `<workspace name>`: this must match the placeholder `cswarm --help` prints for this
 # command, because a line shown to someone who has not run --help yet must match what they
 # will read when they do. The two move together or not at all.
@@ -331,5 +335,5 @@ printf '  https://commonswarm.com/app\n\n'
 # (swarm.workspaces), the flag (--workspace-id) and the design doc already say. Someone else's
 # "project" is left alone: Supabase's project base URL and OpenCode's project cwd are their
 # nouns, not ours.
-printf 'Or stay in the terminal:\n\n  cswarm login\n  cswarm new "<workspace name>"\n\n'
-printf 'And this works right now, with no account and no network:\n\n  cswarm --help\n\n'
+printf '\nOr create a workspace:\n\n  cswarm login\n  cswarm new "<workspace name>"\n\n'
+printf 'Offline help:\n\n  cswarm --help\n\n'

@@ -16,8 +16,9 @@ import {
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
+  CANCEL_UPDATE_WAIT,
   DESKTOP_APP_ORIGIN,
   DESKTOP_IPC_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
@@ -26,6 +27,8 @@ import {
   type DesktopMenuItemTemplate,
 } from "../apps/desktop/src/upstream-shims/window/DesktopApplicationMenu.ts";
 import * as channel from "../apps/desktop/upstream/src/ipc/channels.ts";
+import { DesktopHostDrain } from "../apps/desktop/src/host-drain.ts";
+import type { EmbeddedHostSupervisor } from "../apps/desktop/src/embedded-host.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
 import {
   DESKTOP_DOWNLOAD_PAGE_URL,
@@ -1062,7 +1065,10 @@ test("DesktopAutoUpdaterController: fails closed on missing/mismatched SHA-256, 
   }
 });
 
-test("Stock bridge downloads and installs verified updates and unblocks before-quit", async (t) => {
+test("Stock bridge downloads and installs verified updates and unblocks before-quit", t => installVerifiedUpdate(t, false));
+test("Cmd+Q → Quit now while finishing a turn installs the verified update", t => installVerifiedUpdate(t, true));
+
+async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
   const userDataDir = mkdtempSync(join(tmpdir(), "cs-main-updater-ipc-"));
   t.after(() => rmSync(userDataDir, { recursive: true, force: true }));
 
@@ -1134,8 +1140,10 @@ test("Stock bridge downloads and installs verified updates and unblocks before-q
     }),
   };
 
+  const fixture = drainFixture();
   const { host } = await startDesktopApplication({
     electron: electronRuntime,
+    embeddedHost: fixture.host,
     config: { apiUrl: API_URL, anonKey: ANON_KEY },
     preloadPath: "/tmp/preload-entry.cjs",
     disableAutoUpdate: false,
@@ -1176,11 +1184,48 @@ test("Stock bridge downloads and installs verified updates and unblocks before-q
   assert.equal(downloaded.state.status, "downloaded");
   assert.ok(sentEvents.some((event) => event.channel === channel.UPDATE_STATE_CHANNEL));
 
-  const installed = await invoke(channel.UPDATE_INSTALL_CHANNEL, "0.3.13");
+  const prompts: unknown[] = [];
+  const question = { type: "question", message: "An agent is still working.", defaultId: 0, cancelId: 0, noLink: true };
+  electronRuntime.dialog.showMessageBox = async options => {
+    prompts.push(options);
+    return { response: prompts.length === 1 ? 0 : 1 };
+  };
+  let prevented = false;
+  beforeQuitListener?.({ preventDefault() { prevented = true; } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(prevented, true);
+  assert.deepEqual(prompts, [{ ...question, buttons: ["Keep open", "Quit when finished"] }]);
+  assert.deepEqual(fixture.calls.splice(0), ["drain_status", "close"]);
+
+  const cancelled = invoke(channel.UPDATE_INSTALL_CHANNEL, "0.3.13");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await invoke(channel.UPDATE_GET_STATE_CHANNEL)).installPhase, "finishing_turn");
+  assert.equal(squirrel.quitAndInstallCount, 0);
+  assert.deepEqual(fixture.calls, ["begin_drain", "drain_status"]);
+  assert.equal(await invoke(CANCEL_UPDATE_WAIT), true);
+  assert.equal((await cancelled).accepted, false);
+  assert.equal(host.getUpdateState().status, "downloaded");
+  assert.equal(host.getUpdateState().installPhase, null);
+  assert.deepEqual(fixture.calls.splice(0), ["begin_drain", "drain_status", "end_drain", "close"]);
+  assert.equal(existsSync(join(userDataDir, "commonswarm-shell-v1", DESKTOP_UPDATE_INSTALL_RECORD_FILE)), false);
+
+  const installing = invoke(channel.UPDATE_INSTALL_CHANNEL, "0.3.13");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(squirrel.quitAndInstallCount, 0);
+  if (quitNow) {
+    beforeQuitListener?.({ preventDefault() {} });
+    assert.deepEqual(prompts[1], { ...question, buttons: ["Keep waiting", "Quit now"] });
+  } else {
+    fixture.finish();
+  }
+  const installed = await installing;
+  assert.deepEqual(fixture.calls, quitNow
+    ? ["begin_drain", "drain_status", "stop", "close"]
+    : ["begin_drain", "drain_status", "drain_status", "stop", "close"]);
   assert.equal(installed.completed, true);
   assert.equal(squirrel.quitAndInstallCount, 1);
   assert.equal(beforeQuitPrevented, false, "before-quit must not call preventDefault after prepareForUpdateInstall");
-});
+}
 
 test("DesktopAutoUpdaterController: unlinked private fd defeats benign same-size path replacement before Squirrel handoff", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "cs-auto-updater-samesize-"));
@@ -1628,4 +1673,96 @@ test("DesktopAutoUpdaterController: ad-hoc signing and Squirrel signature errors
 
 
   }
+});
+
+function drainFixture(mode: "embedded" | "external" = "embedded", holdScan = false) {
+  const calls: string[] = [];
+  let idle = false;
+  let draining = false;
+  let refuse: string | undefined;
+  const host = {
+    start: async () => ({ mode, state: "running" }),
+    reserveShutdown: async () => () => {},
+    getStatus: () => ({ mode, state: "running" }),
+    isLocalOwnerAttached: () => true,
+    openDrainConnection: async () => ({
+      async call(method: string) {
+        calls.push(method);
+        if (method === "begin_drain") {
+          if (refuse) {
+            throw Object.assign(new Error('Method "begin_drain" is forbidden on owner.sock.'), { code: refuse });
+          }
+          draining = true;
+        }
+        if (method === "end_drain") draining = false;
+        if (holdScan && draining && method === "drain_status") await new Promise(() => {});
+        return { idle, draining };
+      },
+      close() { calls.push("close"); },
+    }),
+    stop: async () => { calls.push("stop"); },
+    getVerifiedOwnerSocketPath: () => null,
+    getOwnerAuthToken: () => null,
+  } as unknown as EmbeddedHostSupervisor;
+  return { host, calls, finish: () => { idle = true; }, refuse: (code: string) => { refuse = code; } };
+}
+
+test("Embedded quit offers Keep open first, then Keep waiting leaves the fence until idle", async () => {
+  const f = drainFixture();
+  const drain = new DesktopHostDrain(f.host);
+  const commit = async () => { f.calls.push("quit"); };
+  const keep = async (waiting: boolean) => { f.calls.push(waiting ? "wait" : "keep"); return false; };
+  await drain.quit(keep, commit);
+  assert.deepEqual(f.calls.splice(0), ["drain_status", "keep", "close"]);
+  const first = drain.quit(async waiting => { f.calls.push(waiting ? "now" : "finish"); return true; }, commit);
+  await new Promise(resolve => setImmediate(resolve));
+  await drain.quit(keep, commit);
+  assert.deepEqual(f.calls, ["drain_status", "finish", "begin_drain", "drain_status", "wait"]);
+  f.finish();
+  await first;
+  assert.deepEqual(f.calls.splice(0).slice(-3), ["drain_status", "quit", "close"]);
+  await drain.quit(keep, commit);
+  assert.deepEqual(f.calls, ["drain_status", "begin_drain", "drain_status", "quit", "close"]);
+});
+
+test("Second Cmd+Q → Quit now commits the original quit immediately during a slow scan", async () => {
+  const f = drainFixture("embedded", true);
+  const drain = new DesktopHostDrain(f.host);
+  const confirm = async (waiting: boolean) => { f.calls.push(waiting ? "now" : "finish"); return true; };
+  const first = drain.quit(confirm, async () => { f.calls.push("quit"); });
+  await new Promise(resolve => setImmediate(resolve));
+  await drain.quit(confirm, async () => { f.calls.push("wrong commit"); });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, ["drain_status", "finish", "begin_drain", "drain_status", "now", "quit", "close"]);
+  await first;
+});
+
+test("External quit detaches directly and update restores admission, with fallback only on older hosts", async t => {
+  const f = drainFixture("external");
+  const drain = new DesktopHostDrain(f.host);
+  const commit = async () => { f.calls.push("detach"); };
+  await drain.quit(async () => assert.fail("external host quit dialog"), commit);
+  assert.deepEqual(f.calls.splice(0), ["detach"]);
+  const installing = drain.update(commit, () => {});
+  await new Promise(resolve => setImmediate(resolve));
+  await drain.quit(async waiting => waiting, async () => assert.fail("must keep the update commit"));
+  assert.equal(await installing, true);
+  assert.deepEqual(f.calls.splice(0), ["begin_drain", "drain_status", "detach", "end_drain", "close"]);
+  f.finish();
+  await drain.update(commit, () => {});
+  assert.deepEqual(f.calls.splice(0), ["begin_drain", "drain_status", "detach", "end_drain", "close"]);
+  const log = t.mock.method(console, "info", () => {});
+  for (const code of ["ipc_method_forbidden", "unknown_method"]) {
+    f.refuse(code);
+    await drain.update(commit, () => {});
+    assert.deepEqual(f.calls.splice(0), ["begin_drain", "detach", "close"]);
+  }
+  assert.equal(log.mock.callCount(), 1);
+  assert.deepEqual(log.mock.calls[0].arguments, ["External host does not support drain. Detaching for update."]);
+  f.refuse("owner_auth_required");
+  await assert.rejects(drain.update(commit, () => {}), { code: "owner_auth_required" });
+  const embedded = drainFixture();
+  embedded.refuse("unknown_method");
+  await assert.rejects(new DesktopHostDrain(embedded.host).update(commit, () => {}), { code: "unknown_method" });
+  assert.ok(!f.calls.includes("detach"));
 });

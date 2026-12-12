@@ -1,7 +1,7 @@
 import type { DesktopUpdateState as StockUpdateState } from "../../../../packages/upstream-orchestration/src/generated/contracts/ipc.ts";
 import * as channel from "../../upstream/src/ipc/channels.ts";
 import { DesktopCliCommandManager, type DesktopCliCommandPort } from "../cli-command.ts";
-import { DESKTOP_IPC_CHANNELS, type DesktopIpcChannel } from "../constants.ts";
+import { CANCEL_UPDATE_WAIT, DESKTOP_IPC_CHANNELS, type DesktopIpcChannel } from "../constants.ts";
 import { parseContextMenuRequest, type DesktopContextMenuRequest } from "../context-menu.ts";
 import type { DesktopHost, DesktopIpcResult } from "../desktop-host.ts";
 import type { DesktopUpdateActionResult, DesktopUpdateState } from "../desktop-updates.ts";
@@ -29,6 +29,7 @@ export function registerStockDesktopBridge(options: {
   getShell: () => { readonly mainFrame: IpcFrameLike } | null;
   origins: ReadonlySet<string>;
   dispatch: (channel: DesktopIpcChannel, event: IpcEventLike, payload?: unknown) => Promise<DesktopIpcResult>;
+  cancelUpdate: () => boolean;
   updater: Pick<DesktopHost, "getUpdateState" | "checkForUpdates" | "downloadUpdate" | "installUpdate">;
   cliCommand?: DesktopCliCommandPort;
   revealWindow: () => void;
@@ -98,6 +99,7 @@ export function registerStockDesktopBridge(options: {
     ...result,
     state: stockUpdateState(state),
   });
+  register(CANCEL_UPDATE_WAIT, async () => options.cancelUpdate(), 0);
   register(channel.UPDATE_DOWNLOAD_CHANNEL, async () => actionResult(await updater.downloadUpdate()), 0);
   register(channel.UPDATE_INSTALL_CHANNEL, async (_event, version) => {
     if (version !== undefined && (typeof version !== "string" || !parseSemver(version))) {

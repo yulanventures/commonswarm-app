@@ -70,8 +70,8 @@ export function ChannelLeadControl({ channel, state, access, viewerRole }: {
       {chip}<ChevronDownIcon className="size-3 shrink-0" />
     </PopoverTrigger>
     <PopoverPopup data-channel-lead-options="" width="sm" padding="compact" align="start" aria-label="Channel lead" touchBackdrop>
-      {(!workspace?.workspaceLeadAgentPrincipalId || owned.has(workspace.workspaceLeadAgentPrincipalId.toLowerCase())) &&
-        option(workspaceLead ? `Workspace lead (${workspaceLead.name})` : "Workspace lead", { mode: "workspace" }, mode === "workspace")}
+      {option(workspaceLead && owned.has(workspaceLead.principalId.toLowerCase())
+        ? `Workspace lead (${workspaceLead.name})` : "Workspace lead", { mode: "workspace" }, mode === "workspace")}
       {stored && !options.some((seat) => seat.principalId === stored) &&
         option("Unavailable agent", { mode: "agent", principalId: stored }, true, true)}
       {options.filter((seat) => owned.has(seat.principalId.toLowerCase())).map((seat) => {

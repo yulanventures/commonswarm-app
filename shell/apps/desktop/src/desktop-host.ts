@@ -17,6 +17,7 @@ import type { HostBroker } from "../../../../src/host/broker/broker.js";
  * - Sign-out and sign-out-all wipe credential slots, stop active loopback listeners,
  *   disconnect transport, and clear the Electron HTTP/storage cache partition.
  */
+import { DesktopHostDrain } from "./host-drain.js";
 import { DesktopChannelWake } from "./channel-wake.js";
 import { ChannelWakeMcp } from "./channel-wake-mcp.js";
 import { cloudTarget } from "../../../../src/cloud/config.js";
@@ -669,6 +670,7 @@ export class DesktopHost {
   private readonly arch: string;
   private readonly engineDir: string | null;
   readonly updater: DesktopAutoUpdaterController;
+  readonly drain: DesktopHostDrain;
   readonly debugLog: DiagnosticLogBuffer;
   private activeLoopback: {
     readonly handle: EphemeralLoopbackHandle;
@@ -913,7 +915,9 @@ export class DesktopHost {
       capacity: 100,
       ...(options.now ? { nowIso: () => new Date(options.now!()).toISOString() } : {}),
     });
+    this.drain = new DesktopHostDrain(this.embeddedHost);
     this.updater = new DesktopAutoUpdaterController({
+      drain: this.drain,
       currentVersion: this.appVersion,
       platform: this.platform,
       arch: this.arch,

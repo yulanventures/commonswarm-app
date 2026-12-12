@@ -140,10 +140,14 @@ export async function markAgentSignalsSeen(
   }[]>`
     SELECT
       id,
-      swarm.agent_input_allowed(workspace_id, ${args.principalId}::uuid, id) AS input_allowed,
+      NOT EXISTS (
+        SELECT 1 FROM swarm.signal_deliveries held
+        WHERE held.recipient_agent_principal_id = ${args.principalId}::uuid
+          AND held.signal_id = s.id AND held.owner_held
+      ) AS input_allowed,
       to_user_id,
       to_agent_principal_id
-    FROM swarm.signals
+    FROM swarm.signals s
     WHERE workspace_id = ${args.workspaceId}::uuid
       AND id = ANY (${args.signalIds}::uuid[])
       AND (

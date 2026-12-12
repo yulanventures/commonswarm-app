@@ -240,6 +240,9 @@ test("packaged bridge wakes admitted seats across workspaces and restarts with t
           const job = broker.resolveChannelWakeThread(thread)!;
           const seat = seats.find(s => s.binding.binding_id === job.binding_id)!;
           seat.turns++;
+          // The second run was admitted before the fence. Its provider must
+          // still acquire MCP, read its trigger and publish exactly one reply.
+          if (seat.turns === 2) broker.beginDrain(seat);
           const issued = await mcp.issue(thread);
           assert.ok(issued);
           staleEndpoint = issued;

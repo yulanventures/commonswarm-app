@@ -51,6 +51,8 @@ export const HOST_ACCOUNT_IDENTITY_PREIMAGE_PREFIX =
   "commonswarm-relay-host-account-identity-v1";
 export const HOST_WAKE_ATTESTATION_PREIMAGE_PREFIX =
   "commonswarm-host-wake-attestation-req-v1";
+export const HOST_WAKE_STATUS_PREIMAGE_PREFIX =
+  "commonswarm-host-wake-status-req-v1";
 /** Largest encoded ticket the relay accepts. A larger producer ticket is refused, never trimmed. */
 export const RELAY_TICKET_MAX_BYTES = 16_384;
 /** Most account trusted key pins one producer ticket may carry. */
@@ -425,6 +427,14 @@ export interface RelayAuthStore {
     deviceId: string,
     deviceGeneration: number,
   ): Promise<HostProducerContext | null>;
+  consumeWakeNonce?(
+    deviceId: string, deviceGeneration: number, digest: Uint8Array, iat: number, exp: number,
+  ): Promise<unknown>;
+  wakeAllowed?(
+    scope: Record<string, string | number | string[]>, grantId: string, generation: number,
+    op: HostWakeStatusRequest["op"], channelId: string | null, signalId: string | null,
+    leaseId: string | null, publicKey: string,
+  ): Promise<unknown>;
   recordHostHeartbeat?(
     deviceId: string,
     deviceGeneration: number,
@@ -1208,6 +1218,107 @@ export async function signWakeAttestationToken(
     throw new Error("unexpected ES256 signature length");
   }
   return `${signingInput}.${encodeBase64Url(sigBytes)}`;
+}
+
+const WAKE_SCOPE_KEYS = [
+  "origin", "owner_user_id", "device_id", "device_generation", "workspace_id", "principal_id",
+  "binding_id", "binding_epoch", "engine_env_id", "engine_project_id", "engine_thread_id",
+  "provider", "channel_ids",
+] as const;
+const WAKE_SIGNED_KEYS = [
+  ...WAKE_SCOPE_KEYS, "grant_id", "generation", "op", "channel_id", "signal_id", "lease_id",
+  "nonce", "iat", "exp",
+] as const;
+const WAKE_OPS = ["seat", "dispatch", "issue", "check", "reply", "observe"] as const;
+
+export interface HostWakeStatusRequest {
+  origin: string;
+  owner_user_id: string;
+  device_id: string;
+  device_generation: number;
+  workspace_id: string;
+  principal_id: string;
+  binding_id: string;
+  binding_epoch: number;
+  engine_env_id: string;
+  engine_project_id: string;
+  engine_thread_id: string;
+  provider: "codex";
+  channel_ids: string[];
+  grant_id: string;
+  generation: number;
+  op: (typeof WAKE_OPS)[number];
+  channel_id: string | null;
+  signal_id: string | null;
+  lease_id: string | null;
+  nonce: string;
+  iat: number;
+  exp: number;
+  signature: string;
+}
+
+export function buildHostWakeStatusPreimage(body: Omit<HostWakeStatusRequest, "signature">): string {
+  const values = WAKE_SIGNED_KEYS.map((key) => {
+    switch (key) {
+      case "engine_env_id":
+      case "engine_project_id":
+      case "engine_thread_id":
+        return encodeBase64Url(utf8Bytes(body[key]));
+      case "channel_ids":
+        return body.channel_ids.join(",");
+      default:
+        return body[key] ?? "-";
+    }
+  });
+  return [HOST_WAKE_STATUS_PREIMAGE_PREFIX, ...values].join("\n");
+}
+
+function parseFlatWakeJson(json: string): unknown {
+  const body: unknown = JSON.parse(json);
+  if (!isPlainRecord(body)) return null;
+  // In valid JSON every colon outside a string denotes one member. This schema
+  // has no nested objects, so any excess over the decoded keys is a duplicate
+  // (including escaped aliases) or a forbidden nested member.
+  const members = json.replace(/"(?:[^"\\]|\\.)*"/gu, "").match(/:/g);
+  return members?.length === Object.keys(body).length ? body : null;
+}
+
+function canonicalWakeOrigin(value: unknown): value is string {
+  if (typeof value !== "string" || !value.startsWith("https://")) return false;
+  try {
+    return new URL(value).origin === value;
+  } catch {
+    return false;
+  }
+}
+
+function isWakeUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value) && value === value.toLowerCase();
+}
+
+function isWakeEngineId(value: unknown): boolean {
+  return typeof value === "string" && /^[^\p{Cc}\p{Cs}]{1,128}$/u.test(value);
+}
+
+function isWakeStatusRequest(value: unknown): value is HostWakeStatusRequest {
+  if (!isPlainRecord(value) || !hasExactKeys(value, [...WAKE_SIGNED_KEYS, "signature"])) return false;
+  const channels = value.channel_ids;
+  return canonicalWakeOrigin(value.origin) &&
+    isWakeUuid(value.owner_user_id) && isWakeUuid(value.device_id) &&
+    isPositiveSafeInt(value.device_generation) && isWakeUuid(value.workspace_id) &&
+    isWakeUuid(value.principal_id) && isWakeUuid(value.binding_id) && isPositiveSafeInt(value.binding_epoch) &&
+    isWakeEngineId(value.engine_env_id) && isWakeEngineId(value.engine_project_id) &&
+    isWakeEngineId(value.engine_thread_id) && value.provider === "codex" &&
+    Array.isArray(channels) && channels.length >= 1 && channels.length <= 128 &&
+    channels.every((id, i) => isWakeUuid(id) && (i === 0 || channels[i - 1] < id)) &&
+    isWakeUuid(value.grant_id) && isPositiveSafeInt(value.generation) &&
+    WAKE_OPS.some((op) => op === value.op) &&
+    [value.channel_id, value.signal_id, value.lease_id].every((id) =>
+      value.op === "seat" ? id === null : isWakeUuid(id)
+    ) &&
+    typeof value.nonce === "string" && decodeBase64Url(value.nonce)?.length === 32 &&
+    isPositiveSafeInt(value.iat) && isPositiveSafeInt(value.exp) &&
+    typeof value.signature === "string" && decodeBase64Url(value.signature)?.length === 64;
 }
 
 export function buildHostWakeAttestationPreimage(params: {
@@ -2178,6 +2289,70 @@ export function createRelayAuthHandler(
     }
   }
 
+  // The edge owns per-IP bounds. Only authenticated devices reach the shared
+  // database rate limit, and this route never uses the isolate's nonce cache.
+  async function wakeStatus(request: Request): Promise<Response> {
+    if (request.method !== "POST") return jsonNoStore(405, { error: "method_not_allowed" });
+    if (deps.getEnv("SWARM_WAKE_STATUS_ENABLED") !== "1") {
+      return jsonNoStore(403, { error: "wake_status_disabled" });
+    }
+    if (request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+      return jsonNoStore(415, { error: "unsupported_media_type" });
+    }
+    const parsed = await readBoundedJson(request, RELAY_AUTH_MAX_BODY_BYTES, parseFlatWakeJson);
+    if (!parsed.ok) return jsonNoStore(413, { error: "payload_too_large" });
+    const body = parsed.value;
+    if (!isWakeStatusRequest(body)) return jsonNoStore(400, { error: "invalid_request" });
+
+    const origin = deps.getEnv("SUPABASE_URL");
+    if (!canonicalWakeOrigin(origin)) return jsonNoStore(503, { error: "temporarily_unavailable" });
+    if (body.origin !== origin) return jsonNoStore(401, { error: "unauthenticated" });
+    const current = (): boolean => {
+      const now = Math.floor(nowMs() / 1000);
+      return now < body.exp && hostSignedRequestIsCurrent(body.iat, body.exp, now);
+    };
+    if (!current()) return jsonNoStore(401, { error: "request_expired" });
+
+    const { store } = deps;
+    // The producer RPC excludes non-host, revoked and tombstoned devices.
+    const ctx = await store.getHostProducerContext(body.device_id, body.device_generation);
+    if (!ctx || ctx.device_id !== body.device_id || ctx.device_generation !== body.device_generation ||
+        ctx.owner_user_id !== body.owner_user_id) {
+      return jsonNoStore(401, { error: "unauthenticated" });
+    }
+    const publicKey = ctx.identity_pubkey_ed25519;
+    if (typeof publicKey !== "string" || decodeBase64Url(publicKey)?.length !== 32) {
+      return jsonNoStore(503, { error: "temporarily_unavailable" });
+    }
+    const verified = await verifyHostAuthSignature({
+      publicKeyBase64Url: publicKey,
+      preimage: buildHostWakeStatusPreimage(body),
+      signatureBase64Url: body.signature,
+    });
+    if (!verified) return jsonNoStore(401, { error: "unauthenticated" });
+
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", decodeBase64Url(body.nonce)!));
+    const outcome = await store.consumeWakeNonce?.(
+      body.device_id, body.device_generation, digest, body.iat, body.exp,
+    );
+    switch (outcome) {
+      case "ok": break;
+      case "request_expired":
+      case "nonce_replayed": return jsonNoStore(401, { error: outcome });
+      case "rate_limited": return jsonNoStore(429, { error: "rate_limited" });
+      default: return jsonNoStore(503, { error: "temporarily_unavailable" });
+    }
+
+    const scope = Object.fromEntries(WAKE_SCOPE_KEYS.map((key) => [key, body[key]]));
+    const allowed = await store.wakeAllowed?.(
+      scope, body.grant_id, body.generation, body.op, body.channel_id, body.signal_id, body.lease_id, publicKey,
+    );
+    if (typeof allowed !== "boolean") return jsonNoStore(503, { error: "temporarily_unavailable" });
+    // A grant lock may have made us wait past the exclusive deadline.
+    if (!current()) return jsonNoStore(401, { error: "request_expired" });
+    return allowed ? jsonNoStore(200, { ok: true }) : jsonNoStore(403, { error: "wake_denied" });
+  }
+
   async function handleInner(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const subpath = normalizeRelayAuthPath(url.pathname);
@@ -2189,6 +2364,18 @@ export function createRelayAuthHandler(
     // Never accept query strings on any relay-auth route (blocks token-in-URL leaks).
     if (url.search.length > 0) {
       return jsonNoStore(400, { error: "query_string_not_allowed" });
+    }
+
+    if (subpath === "/host/wake-status") {
+      const start = performance.now();
+      const response = await wakeStatus(request).catch(() =>
+        jsonNoStore(503, { error: "temporarily_unavailable" })
+      );
+      console.info(JSON.stringify({
+        request_id: randomUuid(), route: subpath, status: response.status,
+        latency_ms: Math.round(performance.now() - start),
+      }));
+      return response;
     }
 
     // 1. Public JWKS endpoint (/.well-known/jwks.json and /jwks).

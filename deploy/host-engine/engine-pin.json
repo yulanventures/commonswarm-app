@@ -6,7 +6,7 @@
   "upstreamLicense": "MIT",
   "unmodifiedUpstream": true,
   "providerMcpOverlayCommit": "bf1adc825c4bb49a94a6bd0abcabc8e58073b8d5",
-  "providerMcpOverlaySha256": "026d6a409bdffbe66bc598a52bd725e3e3cb2b8997e6b7887076451d5f74b51e",
+  "providerMcpOverlaySha256": "e2e806e16b894efaaab7cbc15dad1242c7b42d82895b769aecb6d8ca436c1314",
   "modelManifestUrl": "https://raw.githubusercontent.com/yulanventures/commonswarm-app/main/deploy/host-engine/model-manifest.json",
   "buildCommand": ["pnpm", "--filter", "t3", "run", "build:bundle"],
   "bundleRelativeDir": "apps/server/dist",

@@ -6,7 +6,11 @@ export const READ_BODY_MAX_BYTES = 128 * 1024;
 
 export type BoundedJson = { ok: true; value: unknown } | { ok: false; reason: "too_large" };
 
-export async function readBoundedJson(request: Request, maxBytes = READ_BODY_MAX_BYTES): Promise<BoundedJson> {
+export async function readBoundedJson(
+  request: Request,
+  maxBytes = READ_BODY_MAX_BYTES,
+  parse: (json: string) => unknown = JSON.parse,
+): Promise<BoundedJson> {
   const declared = Number(request.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) return { ok: false, reason: "too_large" };
   const reader = request.body?.getReader();
@@ -27,7 +31,7 @@ export async function readBoundedJson(request: Request, maxBytes = READ_BODY_MAX
   let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
   try {
-    return { ok: true, value: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) };
+    return { ok: true, value: parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) };
   } catch {
     return { ok: true, value: null };
   }

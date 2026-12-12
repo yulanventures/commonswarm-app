@@ -98,6 +98,9 @@ export const BRIDGE_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
     "status",
+    "begin_drain",
+    "drain_status",
+    "end_drain",
     "resolve_live_thread_binding",
     "resolve_stock_binding",
     "watch_stock_binding",
@@ -135,6 +138,9 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
 
 export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
   new Set([
+    "begin_drain",
+    "drain_status",
+    "end_drain",
     "resolve_live_thread_binding",
     "resolve_stock_binding",
     "watch_stock_binding",
@@ -472,6 +478,7 @@ export class BrokerIpcServer {
   private cleanupOwnerSessionSocket(socket: Socket): void {
     this.providerSockets.get(socket)?.();
     this.providerSockets.delete(socket);
+    this.broker.disconnectDrainOwner(socket);
     const v2Sessions = this.ownerV2SessionSockets.get(socket);
     if (v2Sessions) {
       this.ownerV2SessionSockets.delete(socket);
@@ -979,6 +986,15 @@ export class BrokerIpcServer {
             result = { subscribed: true };
             break;
           }
+          case "begin_drain":
+            result = this.broker.beginDrain(socket);
+            break;
+          case "drain_status":
+            result = await this.broker.drainStatus();
+            break;
+          case "end_drain":
+            result = this.broker.endDrain(socket);
+            break;
           case "status": {
             const engineHealth = params.probe_engine === true ? await this.broker.probeEngineHealth() : undefined;
             result = {

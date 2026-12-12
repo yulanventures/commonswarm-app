@@ -89,7 +89,11 @@ export async function signalReactable(
     const [row] = await tx<{ readable: boolean }[]>`
       SELECT swarm.signal_reactable(${workspaceId}::uuid, ${signalId}::uuid)
         ${automatic && reactor.kind === "agent"
-          ? tx`AND swarm.agent_input_allowed(${workspaceId}::uuid, ${reactor.principalId}::uuid, ${signalId}::uuid)`
+          ? tx`AND NOT EXISTS (
+              SELECT 1 FROM swarm.signal_deliveries held
+              WHERE held.recipient_agent_principal_id = ${reactor.principalId}::uuid
+                AND held.signal_id = ${signalId}::uuid AND held.owner_held
+            )`
           : tx``} AS readable
     `;
     return row?.readable === true;
@@ -198,7 +202,11 @@ export async function markHostedCheckSeen(
         SELECT ${workspaceId}::uuid, target.id, ${principalId}::uuid, ${SIGNAL_REACTION_SEEN}, 'ack'
         FROM unnest(${ids}::uuid[]) AS target(id)
         WHERE swarm.signal_reactable(${workspaceId}::uuid, target.id)
-          AND swarm.agent_input_allowed(${workspaceId}::uuid, ${principalId}::uuid, target.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM swarm.signal_deliveries held
+            WHERE held.recipient_agent_principal_id = ${principalId}::uuid
+              AND held.signal_id = target.id AND held.owner_held
+          )
           AND NOT EXISTS (
             SELECT 1 FROM swarm.signal_reactions AS r
             WHERE r.workspace_id = ${workspaceId}::uuid

@@ -3,6 +3,7 @@
  * Zero arbitrary exec IPC; zero upstream identifiers or domains.
  */
 
+export const CANCEL_UPDATE_WAIT = "commonswarm:update:cancelWait";
 export const DESKTOP_APP_ID = "com.commonswarm.desktop";
 export const DESKTOP_CUSTOM_SCHEME = "commonswarm";
 export const DESKTOP_CUSTOM_CALLBACK_URL = `${DESKTOP_CUSTOM_SCHEME}://auth/callback`;
