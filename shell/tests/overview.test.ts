@@ -333,7 +333,7 @@ test("seat tools controls require the viewer's own local agent and a matching De
   const agent = seat(1, "Builder", maya);
   const changes: unknown[] = [];
   const tools = {
-    rows: [{ principalId: id(1), enabled: false }],
+    rows: [{ principalId: id(1), enabled: false, wake: null }],
     set: async (change: unknown) => { changes.push(change); return null; },
   };
   assert.equal(seatToolsForAgent(agent, maya), null);
@@ -353,5 +353,26 @@ test("seat tools errors give the retry line only for pending revocation", () => 
   assert.equal(seatToolsError("revoke_pending"), "Couldn't reach CommonSwarm to revoke the key. Tools are off on this Mac; it will retry.");
   for (const code of ["not_found", "account_changed", "setup_failed", "unexpected private detail"]) {
     assert.equal(seatToolsError(code), "Couldn't change CommonSwarm tools. Try again.");
+  }
+});
+
+test("wake menu requires support and eligibility, mirrors the bell and sends only the agent and switch", async () => {
+  const agent = seat(1, "Builder", maya);
+  const changes: unknown[] = [];
+  const tools = {
+    set: async () => assert.fail(),
+    setOwnerWake: async (change: unknown) => { changes.push(change); return null; },
+  };
+  const row = { principalId: id(1), enabled: true, wake: true };
+  assert.equal(seatToolsForAgent(agent, maya, { rows: [row], set: tools.set })?.wake, null);
+  assert.equal(seatToolsForAgent(agent, maya, { ...tools, rows: [{ ...row, wake: null }] })?.wake, null);
+  for (const checked of [false, true]) {
+    const control = seatToolsForAgent(agent, maya, { ...tools, rows: [{ ...row, enabled: checked, wake: checked }] });
+    assert.equal(control?.wake?.checked, checked);
+    await control!.wake!.change(!checked);
+  }
+  assert.deepEqual(changes, [{ principalId: id(1), enabled: true }, { principalId: id(1), enabled: false }]);
+  for (const code of ["setup_failed", "revoke_pending", "unexpected private detail"]) {
+    assert.equal(seatToolsError(code, true), "Couldn't change wakes. Try again.");
   }
 });

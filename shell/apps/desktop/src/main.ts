@@ -74,6 +74,7 @@ export interface ElectronAppRuntimeLike {
     quit(): void;
     on(event: "open-url", listener: (event: { preventDefault(): void }, url: string) => void): void;
     on(event: "second-instance", listener: (_event: unknown, argv: string[]) => void): void;
+    on(event: "activate" | "window-all-closed", listener: () => void): void;
     on(event: "before-quit", listener: (event?: { preventDefault?(): void }) => void): void;
   };
   autoUpdater?: ElectronAutoUpdaterPort | null;
@@ -134,11 +135,13 @@ export interface ElectronAppRuntimeLike {
     };
     loadURL(url: string): Promise<void>;
     show?(): void;
+    hide?(): void;
     focus(): void;
     isDestroyed?(): boolean;
     isFullScreen?(): boolean;
     setWindowButtonPosition?(position: { readonly x: number; readonly y: number }): void;
     on?(event: "enter-full-screen" | "leave-full-screen", listener: () => void): void;
+    on?(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   };
 }
 
@@ -538,8 +541,16 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   });
 
   electron.app.on("second-instance", (_event, argv) => {
+    if (resolvedPlatform === "darwin") revealWindow();
     const deepLink = argv.find((arg) => arg.startsWith(`${DESKTOP_CUSTOM_SCHEME}://`));
     if (deepLink) handleDeepLink(deepLink);
+  });
+
+  if (resolvedPlatform === "darwin") {
+    electron.app.on("activate", () => revealWindow());
+  }
+  electron.app.on("window-all-closed", () => {
+    if (resolvedPlatform !== "darwin") electron.app.quit();
   });
 
   const onPowerResume = () => {
@@ -604,6 +615,15 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         win.show?.();
         win.focus();
       };
+      if (resolvedPlatform === "darwin") {
+        win.on?.("close", (event) => {
+          // Electron closes windows only once a quit is no longer prevented: a committed quit or
+          // prepareForUpdateInstall, both of which set shutdownStarted. A close during a drain hides.
+          if (shutdownStarted) return;
+          event.preventDefault();
+          win.hide?.();
+        });
+      }
       downloadWindow = win.webContents;
       const onWindowEvent = win.webContents.on as ((event: string, listener: (...args: unknown[]) => void) => void) | undefined;
       onWindowEvent?.call(win.webContents, "did-start-navigation", (_event, details, inPlace, isMainFrame) => {

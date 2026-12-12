@@ -79,7 +79,7 @@ export class DesktopSeatAccess {
           current?.ownerUserId !== identity.ownerUserId || current.deviceId !== identity.deviceId ||
           current.deviceGeneration !== identity.deviceGeneration) throw new SeatAccessRefused("host_changed");
     };
-    const liveBindings = async () => {
+    const ownerStatus = async () => {
       assertHost();
       const status = await (broker ? broker.getStatus(socket)
         : callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(socket, boot, "status", {}));
@@ -88,13 +88,17 @@ export class DesktopSeatAccess {
           status.device_generation !== identity.deviceGeneration || !Array.isArray(status.active_binding_ids)) {
         throw new SeatAccessRefused("host_changed");
       }
+      return status;
+    };
+    const liveBindings = async () => {
+      const status = await ownerStatus();
       // The broker quarantines uncommitted rows outside bindings. Active IDs also exclude fenced rows.
       const active = new Set(status.active_binding_ids);
       return status.bindings.filter(b => active.has(b.binding_id) && b.inbound_policy === "owner_only" &&
         !b.channel_wake_only && isNativeSeatProvider(b.provider) &&
         getEffectiveSeatPolicy(status.policy, b.principal_id).inbound_policy === "owner_only");
     };
-    return { identity, assertHost, liveBindings };
+    return { identity, assertHost, liveBindings, ownerStatus, socket, boot };
   }
 
   // Revokes with the owner's own session. Null when no owner is signed in to do it.
@@ -186,16 +190,16 @@ export class DesktopSeatAccess {
     if (pending > 0) throw new Error("Seat keys are waiting to be revoked.");
   }
 
-  private ownerContext() {
+  ownerContext() {
     const account = this.options.accounts.pinContext();
     if (!account) throw new SeatAccessRefused("signed_out");
-    const { identity, assertHost, liveBindings } = this.hostContext();
+    const { identity, assertHost, liveBindings, ownerStatus, socket, boot } = this.hostContext();
     const assertCurrent = () => {
       if (account.userId !== identity.ownerUserId || !account.isCurrent()) throw new SeatAccessRefused("account_changed");
       assertHost();
     };
     assertCurrent();
-    return { account, identity, liveBindings, assertCurrent };
+    return { account, identity, liveBindings, assertCurrent, ownerStatus, socket, boot };
   }
 
   async list() {

@@ -56,7 +56,7 @@ import {
   type ElectronAutoUpdaterPort,
   type DesktopUpdateState,
 } from "../apps/desktop/src/desktop-updates.ts";
-import { startDesktopApplication, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
+import { createDesktopMain, startDesktopApplication, type ElectronAppRuntimeLike } from "../apps/desktop/src/main.ts";
 import type { IpcFrameLike } from "../apps/desktop/src/ipc-guard.ts";
 import type { ElectronSafeStoragePort } from "../apps/desktop/src/credential-vault.ts";
 function fakeJwt(payload: Record<string, unknown>): string {
@@ -1065,40 +1065,19 @@ test("DesktopAutoUpdaterController: fails closed on missing/mismatched SHA-256, 
   }
 });
 
-test("Stock bridge downloads and installs verified updates and unblocks before-quit", t => installVerifiedUpdate(t, false));
-test("Cmd+Q → Quit now while finishing a turn installs the verified update", t => installVerifiedUpdate(t, true));
-
-async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
-  const userDataDir = mkdtempSync(join(tmpdir(), "cs-main-updater-ipc-"));
+function desktopRuntime(t: TestContext, platform: NodeJS.Platform) {
+  const userDataDir = mkdtempSync(join(tmpdir(), "cs-main-"));
   t.after(() => rmSync(userDataDir, { recursive: true, force: true }));
-
-  const zipBytes = Buffer.from("PK\x03\x04main-ipc-zip", "utf8");
-  const zipSha = createHash("sha256").update(zipBytes).digest("hex");
-  const zipAssetName = "CommonSwarm-0.3.13-arm64-mac.zip";
-  const zipDownloadUrl = `https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.13/${zipAssetName}`;
-
+  const appEvents = new EventEmitter();
+  const windowEvents = new EventEmitter();
+  const webEvents = new EventEmitter();
+  const actions: string[] = [];
   const handlers = new Map<string, (event: { senderFrame: IpcFrameLike }, payload?: unknown) => Promise<unknown>>();
-  let beforeQuitListener: ((event?: { preventDefault?(): void }) => void) | null = null;
-  let beforeQuitPrevented = false;
   const sentEvents: Array<{ channel: string; data: unknown }> = [];
   const mainFrame: IpcFrameLike = { url: `${DESKTOP_APP_ORIGIN}/index.html` };
-
-  const squirrel = createFakeSquirrelAutoUpdater({
-    onCheck: (_feedUrl, emitter) => {
-      queueMicrotask(() => emitter.emit("update-downloaded"));
-    },
-    onQuitAndInstall: () => {
-      beforeQuitListener?.({
-        preventDefault: () => {
-          beforeQuitPrevented = true;
-        },
-      });
-    },
-  });
-
   const shellContents = {
     mainFrame,
-    on: () => {},
+    on: webEvents.on.bind(webEvents),
     setWindowOpenHandler: () => {},
     send: (channel: string, data: unknown) => sentEvents.push({ channel, data }),
   };
@@ -1111,13 +1090,10 @@ async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
       setAsDefaultProtocolClient: () => true,
       requestSingleInstanceLock: () => true,
       getPath: () => userDataDir,
-      quit: () => {},
-      on: (event: string, listener: any) => {
-        if (event === "before-quit") beforeQuitListener = listener;
-      },
+      quit: () => { actions.push("quit"); },
+      on: appEvents.on.bind(appEvents),
     },
-    autoUpdater: squirrel,
-    platform: "darwin",
+    platform,
     arch: "arm64",
     ipcMain: {
       handle: (channel, listener) => {
@@ -1133,12 +1109,168 @@ async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
       clearCache: async () => {},
       on: () => {},
     },
-    createBrowserWindow: () => ({
-      webContents: shellContents,
-      loadURL: async () => {},
-      focus: () => {},
-    }),
+    createBrowserWindow: () => {
+      actions.push("create");
+      return {
+        webContents: shellContents,
+        loadURL: async () => {},
+        on: windowEvents.on.bind(windowEvents),
+        hide: () => { actions.push("hide"); },
+        show: () => { actions.push("show"); },
+        focus: () => { actions.push("focus"); },
+      };
+    },
   };
+
+  const invoke = async (name: string, ...args: unknown[]) => {
+    const fn = handlers.get(name);
+    assert.ok(fn, `missing handler for ${name}`);
+    return await fn({ sender: shellContents, senderFrame: mainFrame }, ...args) as any;
+  };
+
+  function prevented(emitter: EventEmitter, event: string) {
+    let cancelled = false;
+    emitter.emit(event, { preventDefault() { cancelled = true; } });
+    return cancelled;
+  }
+  return {
+    electronRuntime, appEvents, actions, userDataDir, invoke, sentEvents,
+    beforeQuit: () => prevented(appEvents, "before-quit"),
+    close: () => prevented(windowEvents, "close"),
+  };
+}
+
+async function startWindow(t: TestContext, platform: NodeJS.Platform = "darwin") {
+  const runtime = desktopRuntime(t, platform);
+  const fixture = drainFixture();
+  const main = createDesktopMain({
+    electron: runtime.electronRuntime,
+    embeddedHost: fixture.host,
+    config: { apiUrl: API_URL, anonKey: ANON_KEY },
+    preloadPath: "/tmp/preload-entry.cjs",
+    disableAutoUpdate: true,
+  });
+  const initialize = t.mock.method(main.host, "initialize");
+  const destroy = t.mock.method(main.host, "destroy");
+  await main.start();
+  t.after(async () => {
+    fixture.finish();
+    if (!destroy.mock.callCount()) await main.host.destroy();
+  });
+  return { ...runtime, main, fixture, initialize, destroy };
+}
+
+test("Mac Close hides without teardown and Dock activation reuses the window and host", async t => {
+  const { main, close, appEvents, actions, initialize, destroy } = await startWindow(t);
+  const teardown = t.mock.method(main.host, "teardownRealtimeSubscriptions");
+  const clear = t.mock.method(main.stockBridge, "clearAll");
+  assert.equal(close(), true);
+  assert.deepEqual(actions, ["create", "hide"]);
+  appEvents.emit("window-all-closed");
+  appEvents.emit("activate");
+  assert.deepEqual(actions, ["create", "hide", "show", "focus"]);
+  assert.equal(initialize.mock.callCount(), 1);
+  assert.equal(destroy.mock.callCount(), 0);
+  assert.equal(teardown.mock.callCount(), 0);
+  assert.equal(clear.mock.callCount(), 0);
+});
+
+test("Mac second launch reveals the same window with or without a deep link", async t => {
+  const { main, close, appEvents, actions, initialize } = await startWindow(t);
+  const callback = t.mock.method(main.host, "handleNativeOAuthCallback", async () => { throw new Error("fixture"); });
+  const link = "commonswarm://auth/callback?code=fixture";
+  close();
+  appEvents.emit("second-instance", {}, ["CommonSwarm"]);
+  close();
+  appEvents.emit("second-instance", {}, ["CommonSwarm", link]);
+  assert.deepEqual(actions, ["create", "hide", "show", "focus", "hide", "show", "focus"]);
+  assert.equal(initialize.mock.callCount(), 1);
+  assert.deepEqual(callback.mock.calls.map(call => call.arguments), [[link]]);
+});
+
+test("Mac Keep open preserves visibility and restores hide on close", async t => {
+  const { electronRuntime, close, beforeQuit, actions, destroy, fixture } = await startWindow(t);
+  electronRuntime.dialog.showMessageBox = async () => ({ response: 0 });
+  assert.equal(beforeQuit(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fixture.calls, ["drain_status", "close"]);
+  assert.equal(destroy.mock.callCount(), 0);
+  assert.deepEqual(actions, ["create"]);
+  assert.equal(close(), true);
+  assert.deepEqual(actions, ["create", "hide"]);
+});
+
+test("Mac Cmd+Q drains a hidden window and quits without revealing it", async t => {
+  const { close, beforeQuit, actions, destroy, fixture } = await startWindow(t);
+  assert.equal(close(), true);
+  fixture.finish();
+  assert.equal(beforeQuit(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fixture.calls, ["drain_status", "begin_drain", "drain_status", "stop", "close"]);
+  assert.equal(destroy.mock.callCount(), 1);
+  assert.deepEqual(actions, ["create", "hide", "quit"]);
+  assert.equal(beforeQuit(), false);
+  assert.equal(close(), false);
+});
+
+test("Mac close during a Cmd+Q drain hides the window, and only the final quit closes it", async t => {
+  const { electronRuntime, close, beforeQuit, actions, destroy, fixture } = await startWindow(t);
+  const choices = [1, 0, 1];
+  electronRuntime.dialog.showMessageBox = async () => ({ response: choices.shift()! });
+  assert.equal(beforeQuit(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fixture.calls, ["drain_status", "begin_drain", "drain_status"]);
+  // Electron sends no close while before-quit is prevented, so a close here is the owner's and must not destroy the window.
+  assert.equal(close(), true);
+  assert.equal(beforeQuit(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(actions, ["create", "hide"]);
+  assert.equal(destroy.mock.callCount(), 0);
+  assert.equal(close(), true);
+  assert.equal(beforeQuit(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(destroy.mock.callCount(), 1);
+  assert.deepEqual(fixture.calls.slice(-2), ["stop", "close"]);
+  assert.deepEqual(actions, ["create", "hide", "hide", "quit"]);
+  assert.equal(beforeQuit(), false);
+  assert.equal(close(), false);
+});
+
+for (const platform of ["linux", "win32"] as const) {
+  test(`${platform} allows close and quits when all windows close`, async t => {
+    const { appEvents, actions, close } = await startWindow(t, platform);
+    appEvents.emit("activate");
+    appEvents.emit("second-instance", {}, ["CommonSwarm"]);
+    assert.equal(close(), false);
+    appEvents.emit("window-all-closed");
+    assert.deepEqual(actions, ["create", "quit"]);
+  });
+}
+
+test("Stock bridge downloads and installs verified updates and unblocks before-quit", t => installVerifiedUpdate(t, false));
+test("Cmd+Q → Quit now while finishing a turn installs the verified update", t => installVerifiedUpdate(t, true));
+
+async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
+  const { electronRuntime, userDataDir, beforeQuit, close, invoke, sentEvents } =
+    desktopRuntime(t, "darwin");
+  const zipBytes = Buffer.from("PK\x03\x04main-ipc-zip", "utf8");
+  const zipSha = createHash("sha256").update(zipBytes).digest("hex");
+  const zipAssetName = "CommonSwarm-0.3.13-arm64-mac.zip";
+  const zipDownloadUrl = `https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.13/${zipAssetName}`;
+
+  let closePrevented: boolean | undefined;
+  let beforeQuitPrevented: boolean | undefined;
+  const squirrel = createFakeSquirrelAutoUpdater({
+    onCheck: (_feedUrl, emitter) => {
+      queueMicrotask(() => emitter.emit("update-downloaded"));
+    },
+    onQuitAndInstall: () => {
+      // Squirrel closes the window before Electron sends before-quit.
+      closePrevented = close();
+      beforeQuitPrevented = beforeQuit();
+    },
+  });
+  electronRuntime.autoUpdater = squirrel;
 
   const fixture = drainFixture();
   const { host } = await startDesktopApplication({
@@ -1163,12 +1295,6 @@ async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
   });
   t.after(() => host.destroy());
 
-  const invoke = async (name: string, ...args: unknown[]) => {
-    const fn = handlers.get(name);
-    assert.ok(fn, `missing handler for ${name}`);
-    return await fn({ sender: shellContents, senderFrame: mainFrame }, ...args) as any;
-  };
-
   await assert.rejects(invoke(channel.UPDATE_GET_STATE_CHANNEL, { extra: 1 }), { code: "invalid_payload" });
   await assert.rejects(invoke(channel.UPDATE_DOWNLOAD_CHANNEL, { extra: 1 }), { code: "invalid_payload" });
   await assert.rejects(invoke(channel.UPDATE_INSTALL_CHANNEL, "not-a-semver"), { code: "invalid_update_version" });
@@ -1190,10 +1316,8 @@ async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
     prompts.push(options);
     return { response: prompts.length === 1 ? 0 : 1 };
   };
-  let prevented = false;
-  beforeQuitListener?.({ preventDefault() { prevented = true; } });
+  assert.equal(beforeQuit(), true);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(prevented, true);
   assert.deepEqual(prompts, [{ ...question, buttons: ["Keep open", "Quit when finished"] }]);
   assert.deepEqual(fixture.calls.splice(0), ["drain_status", "close"]);
 
@@ -1213,7 +1337,7 @@ async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(squirrel.quitAndInstallCount, 0);
   if (quitNow) {
-    beforeQuitListener?.({ preventDefault() {} });
+    assert.equal(beforeQuit(), true);
     assert.deepEqual(prompts[1], { ...question, buttons: ["Keep waiting", "Quit now"] });
   } else {
     fixture.finish();
@@ -1224,6 +1348,7 @@ async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
     : ["begin_drain", "drain_status", "drain_status", "stop", "close"]);
   assert.equal(installed.completed, true);
   assert.equal(squirrel.quitAndInstallCount, 1);
+  assert.equal(closePrevented, false, "quitAndInstall must be able to close the window");
   assert.equal(beforeQuitPrevented, false, "before-quit must not call preventDefault after prepareForUpdateInstall");
 }
 

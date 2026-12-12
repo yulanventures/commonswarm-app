@@ -25,13 +25,15 @@ export const OBSERVATION_MIN_REMAINING_MS = 50;
 export interface DeliveryObservationOutcome {
   observed: string[];
   refused: string[];
+  /** Subset of refused ids with a per-delivery conflict, never a session refusal. */
+  conflicts: string[];
   failed: string[];
   /** True when the edge refused the batch shape and the single-id fallback ran. */
   fellBack: boolean;
 }
 
 /** The single-id answers check has always treated as final for an id. */
-function singleRefusalIsFinal(error: unknown): boolean {
+export function singleRefusalIsFinal(error: unknown): boolean {
   return error instanceof DeliveryHttpError &&
     (error.status === 403 || error.status === 404 || error.status === 409 ||
       (error.status === 400 && error.code === "invalid_request"));
@@ -57,7 +59,7 @@ export async function observeUnclaimedDeliveries(options: {
 }): Promise<DeliveryObservationOutcome> {
   const now = options.now ?? Date.now;
   const ids = [...new Set(options.signalIds.map((id) => id.toLowerCase()))];
-  const outcome: DeliveryObservationOutcome = { observed: [], refused: [], failed: [], fellBack: false };
+  const outcome: DeliveryObservationOutcome = { observed: [], refused: [], conflicts: [], failed: [], fellBack: false };
   const client = () => {
     const remaining = Math.floor(options.deadlineAtMs - now());
     return new DeliveryCommandClient(options.target, options.fetcher, {
@@ -83,6 +85,9 @@ export async function observeUnclaimedDeliveries(options: {
           outcome.observed.push(id);
         } catch (error) {
           (singleRefusalIsFinal(error) ? outcome.refused : outcome.failed).push(id);
+          if (error instanceof DeliveryHttpError && error.status === 409 && error.code === "delivery_ack_conflict") {
+            outcome.conflicts.push(id);
+          }
         }
       }
     };
@@ -106,6 +111,7 @@ export async function observeUnclaimedDeliveries(options: {
       });
       outcome.observed.push(...answered.observed);
       outcome.refused.push(...answered.refused);
+      outcome.conflicts.push(...answered.conflicts);
     } catch (error) {
       if (error instanceof DeliveryHttpError && error.status === 400) {
         // An edge older than the batch shape: nothing was observed, so every id goes again singly.

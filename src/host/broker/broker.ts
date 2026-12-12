@@ -6011,24 +6011,33 @@ export class HostBroker {
 
   async setOwnerWake(params: Record<string, unknown>): Promise<{ readonly enabled: boolean }> {
     return this.runSerializedBindingOp(async () => {
+      const { enabled } = params;
+      if (typeof enabled !== "boolean") {
+        throw new HostBrokerError("invalid_policy", "enabled must be a boolean.", 400);
+      }
+      if (!enabled) {
+        // The grant belongs to the seat, and turning it off only narrows it, so no binding state may refuse it.
+        const principalId = typeof params.principal_id === "string" ? params.principal_id : "";
+        const current = this.policy.seat_policies[principalId];
+        if (current?.owner_wake === true) {
+          const { owner_wake: _previous, ...seat } = current;
+          this.updateLocalPolicy({ ...this.policy, seat_policies: { ...this.policy.seat_policies, [principalId]: seat } });
+        }
+        return { enabled };
+      }
       const local = typeof params.binding_id === "string" ? this.localBindings.get(params.binding_id) : undefined;
       if (!local || local.binding_epoch !== params.binding_epoch || local.principal_id !== params.principal_id ||
           this.stagedUnfinalizedBindings.has(local.binding_id) ||
           this.runtimeStates.get(local.binding_id)?.fenced !== false || this.replayStore.isBindingFenced(local.binding_id)) {
         throw new HostBrokerError("binding_changed", "The owner wake binding changed.", 409);
       }
-      const { enabled } = params;
-      if (typeof enabled !== "boolean") {
-        throw new HostBrokerError("invalid_policy", "enabled must be a boolean.", 400);
-      }
       const effective = getEffectiveSeatPolicy(this.policy, local.principal_id);
-      if (enabled && !this.isOwnerWakeEligible(local, effective)) {
+      if (!this.isOwnerWakeEligible(local, effective)) {
         throw new HostBrokerError("owner_wake_unavailable", "This binding cannot receive owner wakes.", 403);
       }
-      if (enabled !== (effective.owner_wake === true)) {
-        const { owner_wake: _previous, ...seat } = effective;
+      if (effective.owner_wake !== true) {
         this.updateLocalPolicy({ ...this.policy, seat_policies: {
-          ...this.policy.seat_policies, [local.principal_id]: enabled ? { ...seat, owner_wake: true } : seat,
+          ...this.policy.seat_policies, [local.principal_id]: { ...effective, owner_wake: true },
         } });
       }
       return { enabled };

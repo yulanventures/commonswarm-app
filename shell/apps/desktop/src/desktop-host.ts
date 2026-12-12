@@ -20,6 +20,8 @@ import type { HostBroker } from "../../../../src/host/broker/broker.js";
 import { DesktopHostDrain } from "./host-drain.js";
 import { DesktopSeatTools } from "./seat-tools.js";
 import { DesktopSeatAccess, SeatAccessRefused } from "./seat-access.js";
+import { DesktopOwnerWake } from "./owner-wake.js";
+import { WakeSeatsFile } from "./wake-seats.js";
 import { DesktopChannelWake } from "./channel-wake.js";
 import { ChannelWakeMcp } from "./channel-wake-mcp.js";
 import { cloudTarget } from "../../../../src/cloud/config.js";
@@ -130,6 +132,7 @@ import {
   parseLocalOwnerActionPayload,
   parseHostLaunchNativeAgentPayload,
   parseHostSetSeatToolsPayload,
+  parseHostSetOwnerWakePayload,
   parseHostPairLocalPayload,
   parseHostRenameLocalPayload,
   parseHostSetupLocalPayload,
@@ -831,6 +834,7 @@ export class DesktopHost {
   private readonly onProjectProviders: DesktopHostOptions["onProjectProviders"];
   private readonly seatTools: DesktopSeatTools;
   private readonly seatAccess?: DesktopSeatAccess;
+  private readonly ownerWake?: DesktopOwnerWake;
   private readonly channelWake?: DesktopChannelWake;
   private readonly channelWakeMcp?: ChannelWakeMcp;
   private readonly unsubAccounts: () => void;
@@ -1158,8 +1162,10 @@ export class DesktopHost {
       });
     }
     if (this.embeddedHost?.getWakeStateDir) {
+      const writer = new WakeSeatsFile(this.embeddedHost);
+      if (this.seatAccess) this.ownerWake = new DesktopOwnerWake(this.embeddedHost, this.seatAccess, writer);
       this.channelWake = new DesktopChannelWake(this.embeddedHost, this.accounts, this.connection,
-        cloudTarget(this.config.apiUrl, this.config.anonKey), this.confirmLocalHostAction);
+        cloudTarget(this.config.apiUrl, this.config.anonKey), this.confirmLocalHostAction, undefined, writer);
       this.channelWakeMcp = new ChannelWakeMcp(this.channelWake, this.embeddedHost,
         owner => this.accounts.getAccounts().find(row => row.userId === owner)?.loginId);
     }
@@ -1171,6 +1177,7 @@ export class DesktopHost {
       }
       this.invalidateStockBindingAuthorityCache();
       this.channelWake?.refreshInBackground();
+      this.ownerWake?.refreshInBackground();
       this.closeProviderSession();
       void this.localProviderAuth.reset();
       this.detachDepartedAccount();
@@ -1202,6 +1209,7 @@ export class DesktopHost {
           });
         }
         this.channelWake?.refreshInBackground();
+        this.ownerWake?.refreshInBackground();
         if (status?.state === "error") {
           this.debugLog.record({
             level: "error",
@@ -5611,9 +5619,11 @@ export class DesktopHost {
         }
 
         case DESKTOP_IPC_CHANNELS.HOST_LIST_SEAT_TOOLS:
-        case DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS: {
-          const change = channel === DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS
-            ? parseHostSetSeatToolsPayload(rawPayload) : null;
+        case DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS:
+        case DESKTOP_IPC_CHANNELS.HOST_SET_OWNER_WAKE: {
+          const wakeChange = channel === DESKTOP_IPC_CHANNELS.HOST_SET_OWNER_WAKE;
+          const change = wakeChange ? parseHostSetOwnerWakePayload(rawPayload)
+            : channel === DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS ? parseHostSetSeatToolsPayload(rawPayload) : null;
           const context = change?.context ?? parseLocalOwnerActionPayload(rawPayload, "host:listSeatTools").context;
           try {
             const pinned = assertAuthoritativeState(this.accounts, context);
@@ -5621,16 +5631,37 @@ export class DesktopHost {
             if (!access || !this.resolveVerifiedHostIdentity(pinned.userId)) throw new SeatAccessRefused("host_changed");
             const rows = await access.list();
             assertPinnedContextCurrent(pinned);
+            const wakes = !change || (wakeChange && change.enabled) ? await this.ownerWake?.list(rows) : undefined;
+            assertPinnedContextCurrent(pinned);
+            const wakeFor = (row: typeof rows[number]) => wakes?.find(w => w.bindingId === row.bindingId &&
+              w.bindingEpoch === row.bindingEpoch && w.principalId === row.principalId)?.wake ?? null;
             if (!change) {
-              return { ok: true, data: { rows: rows.map(({ principalId, enabled }) => ({ principalId, enabled })) } };
+              return { ok: true, data: { rows: rows.map(row => ({
+                principalId: row.principalId, enabled: row.enabled, wake: wakeFor(row),
+              })) } };
             }
             const row = rows.find(r => r.principalId === change.principalId);
             if (!row) throw new SeatAccessRefused("not_found");
             const { bindingId, bindingEpoch, principalId } = row;
+            const placement = { bindingId, bindingEpoch, principalId };
             try {
-              const result = change.enabled
-                ? await access.ensure({ bindingId, bindingEpoch, principalId })
-                : await access.disable({ bindingId, bindingEpoch, principalId });
+              if (wakeChange) {
+                if (!this.ownerWake || (change.enabled && wakeFor(row) === null)) throw new SeatAccessRefused("binding_unavailable");
+                if (change.enabled && !row.enabled) {
+                  const tools = await access.ensure(placement);
+                  assertPinnedContextCurrent(pinned);
+                  if ("code" in tools) throw new SeatAccessRefused(tools.code);
+                }
+                const wake = await this.ownerWake.set({ ...placement, enabled: change.enabled });
+                assertPinnedContextCurrent(pinned);
+                if ("code" in wake) throw new SeatAccessRefused(wake.code);
+                return { ok: true, data: { enabled: change.enabled } };
+              }
+              if (!change.enabled) {
+                await this.ownerWake?.set({ ...placement, enabled: false }).catch(() => {});
+                assertPinnedContextCurrent(pinned);
+              }
+              const result = change.enabled ? await access.ensure(placement) : await access.disable(placement);
               assertPinnedContextCurrent(pinned);
               if ("code" in result) throw new SeatAccessRefused(result.code);
               return { ok: true, data: { enabled: change.enabled } };
@@ -7112,6 +7143,7 @@ export class DesktopHost {
     } else {
       await this.updater.destroy();
     }
+    this.ownerWake?.stop();
     this.channelWake?.stop();
     await this.channelWakeMcp?.close();
     this.unsubAccounts();

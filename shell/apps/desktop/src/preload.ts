@@ -161,9 +161,10 @@ export interface CommonSwarmDesktopBridge extends ProjectProviderBridge, Provide
   resumeHostingOnThisMac(input: { readonly context: DesktopAuthoritativeClaim }): Promise<DesktopIpcResult<DesktopLocalHostingStatus>>;
   onLocalHostStatusChanged(listener: (status: DesktopLocalHostStatus) => void): () => void;
   listSeatTools(input: { context: DesktopAuthoritativeClaim }): Promise<DesktopIpcResult<{
-    rows: readonly { principalId: string; enabled: boolean }[];
+    rows: readonly { principalId: string; enabled: boolean; wake: boolean | null }[];
   }>>;
   setSeatTools(input: { context: DesktopAuthoritativeClaim; principalId: string; enabled: boolean }): Promise<DesktopIpcResult<{ enabled: boolean }>>;
+  setOwnerWake(input: { context: DesktopAuthoritativeClaim; principalId: string; enabled: boolean }): Promise<DesktopIpcResult<{ enabled: boolean }>>;
   enableLocalProvider(input: { context: DesktopAuthoritativeClaim; deviceId: string; projectId: string; provider: string }): Promise<DesktopIpcResult<{ configured: boolean }>>;
   detectLocalProviders(): Promise<DesktopIpcResult<{ readonly providers: readonly DetectedLocalProvider[] }>>;
   listLocalProviders(input: {
@@ -872,6 +873,7 @@ export function createDesktopPreloadApi(ipcRenderer: ElectronPreloadBindings["ip
     },
     listSeatTools: input => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_LIST_SEAT_TOOLS, input) as ReturnType<CommonSwarmDesktopBridge["listSeatTools"]>,
     setSeatTools: input => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS, input) as ReturnType<CommonSwarmDesktopBridge["setSeatTools"]>,
+    setOwnerWake: input => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_SET_OWNER_WAKE, input) as ReturnType<CommonSwarmDesktopBridge["setOwnerWake"]>,
     enableLocalProvider: (input) => ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_ENABLE_PROVIDER, input) as ReturnType<CommonSwarmDesktopBridge["enableLocalProvider"]>,
     detectLocalProviders: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.HOST_DETECT_PROVIDERS) as Promise<

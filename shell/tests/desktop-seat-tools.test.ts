@@ -9,8 +9,9 @@ import { cloudTarget } from "../../src/cloud/config.js";
 import { AGENT_SESSION_KEY_HEADER } from "../../src/cloud/session-contract.js";
 import { readSessionContext, writeSessionContext } from "../../src/cloud/session-context.js";
 import { provisionSeatAccess, SeatNotEnabled, wakeSeatDir } from "../../src/host/bridge/seat-provisioning.js";
+import { BrokerIpcClient } from "../../src/host/broker/ipc.js";
 import { generateHostDeviceIdentity } from "../../src/host/broker/crypto.js";
-import { createDefaultHostPolicy, type LocalBindingRecord } from "../../src/host/broker/policy.js";
+import { createDefaultHostPolicy, getEffectiveSeatPolicy, type LocalBindingRecord } from "../../src/host/broker/policy.js";
 import { ensureHostStateDir, writeHostEnrollmentFile, writeHostIdentityFile } from "../../src/host/cli/state.js";
 import { buildStableAdvertisedToolName } from "../../src/host/mcp-gateway/index.js";
 import { PROVIDER_MCP_DIRECT_TOOLS_HEADER } from "../../src/host/provider-mcp/transport.js";
@@ -100,7 +101,7 @@ async function fixture(t: TestContext) {
     safeStorage: { isEncryptionAvailable: () => true, encryptString: s => Buffer.from(s), decryptString: b => b.toString() },
     embeddedHost: { stateDir, getStatus: () => ({ ...scope, mode: "embedded", state: "running" }),
       getVerifiedOwnerSocketPath: () => paths.ownerSocketPath, getOwnerAuthToken: () => "boot",
-      getWakeStateDir: () => join(data, "wake"), stop: async () => {} } as never,
+      getWakeStateDir: () => join(data, "wake"), reloadWakeSeats: () => {}, stop: async () => {} } as never,
     onboardingBrokerIpc: {
       getStatus: async () => status, approveControlKey: async () => assert.fail(), addOrUpdateBinding: async () => assert.fail(),
       resolveLiveThreadBinding: async (_path, _token, thread) => {
@@ -443,7 +444,7 @@ test("seat tools IPC projects only public row state and refreshes all live clien
   const f = await fixture(t);
   const listRows = () => f.preload.listSeatTools({ context: f.context() });
   const expectedRows = (enabled: boolean) => ({ ok: true, data: { rows: [
-    { principalId: f.a.principal_id, enabled }, { principalId: f.b.principal_id, enabled: false },
+    { principalId: f.a.principal_id, enabled, wake: false }, { principalId: f.b.principal_id, enabled: false, wake: false },
   ] } });
   const sessions = [await f.issue(), await f.issue()];
   for (const session of sessions) assert.deepEqual(await list(session), []);
@@ -486,24 +487,26 @@ test("seat tools IPC refuses forged placements, unknown agents, stale accounts a
     const result = await response;
     assert.equal(!result.ok && result.error.code, code);
   };
-  const { HOST_LIST_SEAT_TOOLS: read, HOST_SET_SEAT_TOOLS: write } = DESKTOP_IPC_CHANNELS;
-  const send = (channel: typeof read | typeof write, fields = {}, frame = f.frame) =>
+  const { HOST_LIST_SEAT_TOOLS: read, HOST_SET_SEAT_TOOLS: write, HOST_SET_OWNER_WAKE: wake } = DESKTOP_IPC_CHANNELS;
+  const send = (channel: typeof read | typeof write | typeof wake, fields = {}, frame = f.frame) =>
     f.desktop.handleIpc(channel, { senderFrame: frame } as never, {
-      context, ...(channel === write ? { principalId: f.a.principal_id, enabled: true } : {}), ...fields,
+      context, ...(channel !== read ? { principalId: f.a.principal_id, enabled: true } : {}), ...fields,
     });
-  for (const channel of [read, write]) {
+  for (const channel of [read, write, wake]) {
     await expectRefused(send(channel, { bindingId: f.b.binding_id }), "unknown_field");
     await expectRefused(send(channel, { context: { ...context, extra: true } }), "unknown_field");
     await expectRefused(send(channel, { context: { ...context, loginId: randomUUID() } }), "account_changed");
     await expectRefused(send(channel, { context: { ...context, viewGeneration: context.viewGeneration + 1 } }), "account_changed");
     await expectRefused(send(channel, {}, { ...f.frame }), "untrusted_frame");
   }
-  await expectRefused(send(write, { enabled: 1 }), "invalid_payload");
-  await expectRefused(send(write, { principalId: randomUUID() }), "not_found");
+  for (const channel of [write, wake]) {
+    await expectRefused(send(channel, { enabled: 1 }), "invalid_payload");
+    await expectRefused(send(channel, { principalId: randomUUID() }), "not_found");
+  }
   f.status.active_binding_ids = [f.b.binding_id];
   await expectRefused(send(write), "not_found");
   await f.login(randomUUID());
-  for (const channel of [read, write]) await expectRefused(send(channel, { context: f.context() }), "host_changed");
+  for (const channel of [read, write, wake]) await expectRefused(send(channel, { context: f.context() }), "host_changed");
   await f.desktop.accounts.signOutAll();
   await expectRefused(send(write), "signed_out");
   assert.deepEqual(f.commands, []);
@@ -576,4 +579,103 @@ test("turning tools off during a call withholds its result", async t => {
   assert.equal(result.status, 403);
   assert.equal(result.body.error.data.code, "tool_denied");
   assert.ok(!JSON.stringify(result).includes(f.a.principal_id));
+});
+
+test("wake IPC enables tools before granting, and tools Off withdraws before disabling even on IPC failure", async t => {
+  const f = await fixture(t);
+  const events: string[] = [];
+  const access = f.desktop["seatAccess"]!;
+  const ensure = access.ensure.bind(access), disable = access.disable.bind(access);
+  t.mock.method(access, "ensure", async (input: Parameters<typeof ensure>[0]) => {
+    events.push(input.issue === false ? "refresh" : "issue");
+    return ensure(input);
+  });
+  t.mock.method(access, "disable", async (input: Parameters<typeof disable>[0]) => {
+    events.push("disable");
+    return disable(input);
+  });
+  const principalId = f.a.principal_id;
+  let fail = false;
+  t.mock.method(BrokerIpcClient.prototype, "connect", async () => {});
+  t.mock.method(BrokerIpcClient.prototype, "call", async (method: string, params: { enabled: boolean }) => {
+    if (method !== "set_owner_wake") throw new Error("Unexpected IPC method");
+    events.push(method + " " + params.enabled);
+    if (fail) throw new Error("swm_agt_private");
+    f.status.policy = { ...f.status.policy, seat_policies: {
+      [principalId]: { ...getEffectiveSeatPolicy(f.status.policy, principalId), owner_wake: params.enabled },
+    } };
+    return { enabled: params.enabled };
+  });
+  const set = (enabled: boolean) => f.preload.setOwnerWake({ context: f.context(), principalId, enabled });
+  const row = async () => {
+    const result = await f.preload.listSeatTools({ context: f.context() });
+    assert.ok(result.ok);
+    return result.data.rows[0];
+  };
+  assert.deepEqual(await set(true), { ok: true, data: { enabled: true } });
+  assert.deepEqual(events, ["issue", "set_owner_wake true", "refresh"]);
+  assert.deepEqual(await row(), { principalId, enabled: true, wake: true });
+  assert.deepEqual(await set(false), { ok: true, data: { enabled: false } });
+  assert.deepEqual(await row(), { principalId, enabled: true, wake: false });
+  assert.deepEqual(await set(true), { ok: true, data: { enabled: true } });
+  assert.equal(events.filter(event => event === "issue").length, 1);
+  fail = true;
+  events.length = 0;
+  assert.deepEqual(await f.toggle(false), { ok: true, data: { enabled: false } });
+  assert.equal(events[0], "set_owner_wake false");
+  assert.ok(events.includes("disable"));
+  assert.deepEqual(await row(), { principalId, enabled: false, wake: false });
+  assert.deepEqual(f.commands, ["mint_agent_token", "revoke_agent_token"]);
+  const refused = await set(false);
+  assert.equal(!refused.ok && refused.error.code, "setup_failed");
+  assert.doesNotMatch(JSON.stringify(refused), /swm_agt_private/);
+});
+
+test("an unavailable wake cannot issue a key, even via direct IPC", async t => {
+  const f = await fixture(t);
+  f.status.bindings[0] = { ...f.a, engine_thread_id: null };
+  const context = f.context(), principalId = f.a.principal_id;
+  const result = await f.preload.listSeatTools({ context });
+  assert.ok(result.ok);
+  assert.deepEqual(result.data.rows[0], { principalId, enabled: false, wake: null });
+  const refused = await f.preload.setOwnerWake({ context, principalId, enabled: true });
+  assert.equal(!refused.ok && refused.error.code, "binding_unavailable");
+  assert.deepEqual(f.commands, []);
+});
+
+test("wake Off uses the broker's exact upper-case policy key", async t => {
+  const f = await fixture(t);
+  const principalId = "ABCDEFAB-CAFE-4BAD-81DE-ABCDEFABCDEF";
+  f.status.bindings[0] = { ...f.a, principal_id: principalId };
+  f.status.policy = { ...f.status.policy, seat_policies: {
+    [principalId]: { ...getEffectiveSeatPolicy(f.status.policy, principalId), owner_wake: true },
+  } };
+  const calls: unknown[] = [];
+  t.mock.method(BrokerIpcClient.prototype, "connect", async () => {});
+  t.mock.method(BrokerIpcClient.prototype, "call", async (method: string, params: { principal_id: string }) => {
+    if (method !== "set_owner_wake") throw new Error("Unexpected IPC method");
+    calls.push(params);
+    const { [params.principal_id]: removed, ...seat_policies } = f.status.policy.seat_policies;
+    f.status.policy = { ...f.status.policy, seat_policies };
+    return { enabled: false };
+  });
+  const context = f.context();
+  assert.deepEqual(await f.preload.setOwnerWake({ context, principalId, enabled: false }), { ok: true, data: { enabled: false } });
+  assert.deepEqual(calls, [{ binding_id: f.a.binding_id, binding_epoch: f.a.binding_epoch, principal_id: principalId, enabled: false }]);
+  assert.equal(getEffectiveSeatPolicy(f.status.policy, principalId).owner_wake, undefined);
+});
+
+test("wake IPC rechecks the owner view after setup before granting", async t => {
+  const f = await fixture(t);
+  const access = f.desktop["seatAccess"]!;
+  const ensure = access.ensure.bind(access);
+  const set = t.mock.method(f.desktop["ownerWake"]!, "set");
+  t.mock.method(access, "ensure", async (input: Parameters<typeof ensure>[0]) => {
+    const tools = await ensure(input);
+    f.desktop.accounts.setActiveWorkspace(randomUUID());
+    return tools;
+  });
+  const result = await f.preload.setOwnerWake({ context: f.context(), principalId: f.a.principal_id, enabled: true });
+  assert.equal(!result.ok && result.error.code, "account_changed");
+  assert.equal(set.mock.callCount(), 0);
 });

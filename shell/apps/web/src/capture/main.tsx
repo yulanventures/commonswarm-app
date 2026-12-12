@@ -1394,14 +1394,23 @@ if (new URLSearchParams(window.location.search).get("shell") === "desktop") Obje
 const captureTools = new URLSearchParams(window.location.search).get("tools");
 if (captureTools) {
   let enabled = true;
+  let wake = captureTools === "pending";
   const unused = () => { throw new Error("Unexpected host request"); };
   Object.assign(window, { commonswarmDesktop: {
     getLocalHostStatus: unused, onLocalHostStatusChanged: () => () => {}, detectLocalProviders: unused,
     setupLocalHost: unused, pairLocalHost: unused, launchNativeAgent: unused,
-    listSeatTools: async () => ({ ok: true, data: { rows: [{ principalId: "a-builder", enabled }] } }),
+    listSeatTools: async () => ({ ok: true, data: { rows: [{ principalId: "a-builder", enabled, wake }] } }),
+    setOwnerWake: async (change: { principalId: string; enabled: boolean }) => {
+      if (change.principalId !== "a-builder") throw new Error("Unexpected agent");
+      if (captureTools === "pending") return { ok: false, error: { code: "setup_failed", message: "Unavailable" } };
+      wake = change.enabled;
+      if (wake) enabled = true;
+      return { ok: true, data: { enabled: wake } };
+    },
     setSeatTools: async (change: { principalId: string; enabled: boolean }) => {
       if (change.principalId !== "a-builder") throw new Error("Unexpected agent");
       enabled = change.enabled;
+      if (!enabled) wake = false;
       return captureTools === "pending" && !enabled
         ? { ok: false, error: { code: "revoke_pending", message: "Unavailable" } }
         : { ok: true, data: { enabled } };

@@ -83,6 +83,7 @@ const EXPECTED_BRIDGE_METHODS = [
   "sendSessionFrame",
   "setActiveWorkspace",
   "setLocalPairingMode",
+  "setOwnerWake",
   "setPrefs",
   "setProjectProvider",
   "setSeatTools",

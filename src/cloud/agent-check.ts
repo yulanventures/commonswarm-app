@@ -22,7 +22,7 @@ import { sessionProofOf } from "./session-context.js";
 import { quoteAgentArgument } from "./agent-onboarding-contract.js";
 import { AGENT_CHECK_TIMEOUT_MS } from "./agent-check-budget.js";
 import { DeliveryCommandClient } from "./delivery.js";
-import { observeUnclaimedDeliveries } from "./delivery-observation.js";
+import { observeUnclaimedDeliveries, singleRefusalIsFinal } from "./delivery-observation.js";
 import { mergeHandledAsks, startHandledAskTurn } from "./ask-chain-context.js";
 import { reportSeenReactions, seenAckTargets } from "./agent-signal-receipts.js";
 import { buildCheckNext, encodeOpaqueCursor } from "../cli/ax.js";
@@ -441,14 +441,31 @@ export async function checkAgentMessages(options: {
              * (cswarm check, MCP) has 15 s, and a slow server must not leave a message it just showed
              * unobserved because one request was cut off at the hook's 4 s while time remained. A hook
              * check's deadline is the hook's own, so nothing changes there. */
+            const deadlineAtMs = deadlineMs - 2 * AGENT_CHECK_ACK_MIN_REMAINING_MS;
             const outcome = await observeUnclaimedDeliveries({
               target, fetcher, credential: token, workspaceId: profile.workspace_id,
-              signalIds: [...due.keys()],
-              deadlineAtMs: deadlineMs - 2 * AGENT_CHECK_ACK_MIN_REMAINING_MS,
+              signalIds: [...due.keys()], deadlineAtMs,
             });
-            for (const id of [...outcome.observed, ...outcome.refused]) removed.add(id);
+            const failed = new Set(outcome.failed);
+            // A Desktop listener may already have queued these deliveries. profileWorkspaceSession
+            // requires a live proof for a seat, and the same bound fetcher carries it here.
+            if (options.seatStateDirectory !== undefined) {
+              await Promise.all(outcome.conflicts.map(async signalId => {
+                try {
+                  const client = new DeliveryCommandClient(target, fetcher, { deadlineMs: deadlineAtMs - Date.now() });
+                  await client.observeQueuedAgentDelivery({
+                    workspaceId: profile.workspace_id, credential: token, commandId: randomUUID(), signalId, surfaced: true,
+                  });
+                } catch (error) {
+                  if (!singleRefusalIsFinal(error)) failed.add(signalId);
+                }
+              }));
+            }
+            for (const id of [...outcome.observed, ...outcome.refused]) {
+              if (!failed.has(id)) removed.add(id);
+            }
             if (deadlineMs - Date.now() >= AGENT_CHECK_ACK_MIN_REMAINING_MS) {
-              for (const id of outcome.failed) {
+              for (const id of failed) {
                 const entry = due.get(id)!;
                 retryUpdates.set(id, { attempts: entry.attempts, first_at: entry.prior.first_at, next_at: Date.now() + entry.backoff });
               }

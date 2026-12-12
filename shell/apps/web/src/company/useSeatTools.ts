@@ -41,19 +41,21 @@ export function useSeatTools(scope: string): SeatToolsControls | undefined {
 
   const setSeatTools = bridge?.setSeatTools;
   if (!setSeatTools || snapshot?.scope !== scope) return;
+  const setter = (update: typeof setSeatTools): SeatToolsControls["set"] => async change => {
+    const current = await pin().catch(() => undefined);
+    if (!current) return "account_changed";
+    try {
+      const result = await update({ ...change, context: current.context });
+      return result.ok ? null : result.error.code;
+    } catch {
+      return "setup_failed";
+    } finally {
+      if (current.pinned.isCurrent()) await refresh();
+    }
+  };
   return {
     rows: snapshot.rows,
-    async set(change) {
-      const current = await pin().catch(() => undefined);
-      if (!current) return "account_changed";
-      try {
-        const result = await setSeatTools({ ...change, context: current.context });
-        return result.ok ? null : result.error.code;
-      } catch {
-        return "setup_failed";
-      } finally {
-        if (current.pinned.isCurrent()) await refresh();
-      }
-    },
+    set: setter(setSeatTools),
+    setOwnerWake: bridge.setOwnerWake && setter(bridge.setOwnerWake),
   };
 }

@@ -11,7 +11,8 @@ import { AgentSessionError } from "../../../../src/cloud/session-errors.js";
 import { followErrorEnvelope, followHttpDetails } from "../../../../src/cloud/signals.js";
 import { readSecureJsonFileIfPresent } from "../../../../src/cloud/storage.js";
 import { provisionBridgeWakeSeat } from "../../../../src/host/bridge/seat-provisioning.js";
-import { writePrivateBridgeJsonSync, type BridgeWakeSeatConfig } from "../../../../src/host/bridge/wake-journal.js";
+import { WakeSeatsFile } from "./wake-seats.js";
+import type { BridgeWakeSeatConfig } from "../../../../src/host/bridge/wake-journal.js";
 import type { StoredChannelWakeJob } from "../../../../src/host/broker/replay-store.js";
 import type { LocalBindingRecord } from "../../../../src/host/broker/policy.js";
 import type { BrokerOwnerStatusResult } from "../../../../src/host/cli/owner-ipc.js";
@@ -147,7 +148,8 @@ export class DesktopChannelWake {
 
   constructor(private readonly host: EmbeddedHostSupervisor, private readonly accounts: ShellAccountManager,
     private readonly connection: ShellConnectionManager, readonly target: CloudTarget,
-    private readonly confirm: ConfirmLocalHostActionFn, options?: DesktopChannelWakeOptions) {
+    private readonly confirm: ConfirmLocalHostActionFn, options?: DesktopChannelWakeOptions,
+    private readonly writer = new WakeSeatsFile(host)) {
     this.nowMs = options?.nowMs ?? (() => Date.now());
     this.readyInspectIntervalMs = options?.readyInspectIntervalMs ?? DEFAULT_READY_INSPECT_INTERVAL_MS;
     this.provisionRefreshIntervalMs = options?.provisionRefreshIntervalMs ?? DEFAULT_PROVISION_REFRESH_INTERVAL_MS;
@@ -241,9 +243,7 @@ export class DesktopChannelWake {
   }
 
   private publish(dir: string): void {
-    if (this.host.getWakeStateDir() !== dir) return;
-    writePrivateBridgeJsonSync(join(dir, "wake-seats.json"), { version: 1, seats: [...this.seats.values()] });
-    this.host.reloadWakeSeats();
+    this.writer.publish("channel", dir, this.seats.values());
   }
 
   private async readBridgeStatus(dir: string): Promise<BridgeStatusReport | null> {

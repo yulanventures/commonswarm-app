@@ -46,21 +46,38 @@ async function pickAgentAction(page, agent, item, viewport) {
 }
 
 const agentTools = (step) => async (page, viewport) => {
+  const click = locator => viewport.isMobile ? locator.tap() : locator.click();
   const icon = page.getByRole("img", { name: "CommonSwarm tools on", exact: true });
+  const bell = page.getByRole("img", { name: "Wakes on your messages", exact: true });
   await icon.waitFor();
   assert.equal(await icon.count(), 1);
+  assert.equal(await bell.count(), step === "pending" ? 1 : 0);
   if (step === "on") return;
   const actions = page.getByRole("button", { name: "Actions for Builder" });
-  if (viewport.isMobile) await actions.tap();
-  else await actions.click();
   const item = page.getByRole("menuitemcheckbox", { name: "CommonSwarm tools", exact: true });
+  const wake = page.getByRole("menuitemcheckbox", { name: "Wake on my messages", exact: true });
+  await click(actions);
   await item.waitFor();
   assert.equal(await item.isChecked(), true);
+  assert.equal(await wake.isChecked(), step === "pending");
   if (step === "menu") return;
-  if (viewport.isMobile) await item.tap();
-  else await item.click();
+  await click(wake);
+  await wake.waitFor({ state: "hidden" });
+  if (step === "pending") {
+    await page.getByText("Couldn't change wakes. Try again.", { exact: true }).waitFor();
+  }
+  await bell.waitFor();
+  assert.equal(await icon.count(), 1);
+  if (step === "wake-on") return;
+  await click(actions);
+  await item.waitFor();
+  assert.equal(await item.isChecked(), true);
+  assert.equal(await wake.isChecked(), true);
+  if (step === "wake-menu") return;
+  await click(item);
   await page.getByText("Couldn't reach CommonSwarm to revoke the key. Tools are off on this Mac; it will retry.", { exact: true }).waitFor();
   assert.equal(await icon.count(), 0);
+  assert.equal(await bell.count(), 0);
 };
 
 /** Open the removal question for an agent and wait for where the asking stands. */
@@ -337,6 +354,8 @@ export const STATES = {
   agents: { prepare: async (page) => {
     await page.locator('[data-slot="agent-row"]').first().waitFor();
   } },
+  "agents-wake-on": { state: "agents", query: "tools=on", prepare: agentTools("wake-on") },
+  "agents-wake-menu": { state: "agents", query: "tools=on", prepare: agentTools("wake-menu") },
   "agents-tools-on": { state: "agents", query: "tools=on", prepare: agentTools("on") },
   "agents-tools-menu": { state: "agents", query: "tools=on", prepare: agentTools("menu") },
   "agents-tools-pending": { state: "agents", query: "tools=pending", prepare: agentTools("pending") },

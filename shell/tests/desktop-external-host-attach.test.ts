@@ -37,7 +37,7 @@ import {
   writeHostEnrollmentFile,
   writeHostIdentityFile,
 } from "../../src/host/cli/state.js";
-import { DESKTOP_READINESS_PROOF_PATH } from "../../src/host/engine-adapter/embedded-launcher.js";
+import { DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS, DESKTOP_READINESS_PROOF_PATH } from "../../src/host/engine-adapter/embedded-launcher.js";
 import { LocalProviderAuthError } from "../../src/host/engine-adapter/local-provider-auth.js";
 import {
   EmbeddedHostSupervisor,
@@ -129,6 +129,14 @@ import { createServer } from "node:http";
 import { WebSocketServer } from ${JSON.stringify(WS_MODULE_PATH)};
 writeFileSync(${JSON.stringify(enginePidFile)}, String(process.pid), "utf8");
 const env = JSON.parse(readFileSync(3, "utf8"));
+// Like the real engine (upstream isValidDesktopBootstrapToken): a rotating token from the
+// bootstrap secret is valid for the previous, current and next window on the engine's own clock.
+const bootstrapTokenAccepted = (token) => {
+  if (typeof env.desktopBootstrapSecret !== "string") return token === env.desktopBootstrapToken;
+  const current = Math.floor(Date.now() / ${DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS});
+  return [current - 1, current, current + 1].some((window) =>
+    createHmac("sha256", env.desktopBootstrapSecret).update("t3-desktop-bootstrap:" + window).digest("hex") === token);
+};
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   if (req.method === "GET" && url.pathname === ${JSON.stringify(DESKTOP_READINESS_PROOF_PATH)}) {
@@ -143,7 +151,7 @@ const server = createServer((req, res) => {
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
-      if (params.get("subject_token") !== env.desktopBootstrapToken) {
+      if (!bootstrapTokenAccepted(params.get("subject_token"))) {
         res.writeHead(401);
         res.end();
         return;

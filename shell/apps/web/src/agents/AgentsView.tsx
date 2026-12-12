@@ -16,6 +16,7 @@ import {
 } from "../../../../packages/runtime/src/index.ts";
 import {
   Avatar,
+  BellIcon,
   Button,
   Input,
   Menu,
@@ -96,13 +97,14 @@ function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, on
 }) {
   const [changingTools, setChangingTools] = useState(false);
   const [toolsFailure, setToolsFailure] = useState<string | null>(null);
-  const changeTools = async (enabled: boolean) => {
-    if (!tools || changingTools) return;
+  const changeTools = async (enabled: boolean, wake = false) => {
+    const control = wake ? tools?.wake : tools;
+    if (!control || changingTools) return;
     setChangingTools(true);
     setToolsFailure(null);
     try {
-      const code = await tools.change(enabled);
-      if (code) setToolsFailure(seatToolsError(code));
+      const code = await control.change(enabled);
+      if (code) setToolsFailure(seatToolsError(code, wake));
     } finally {
       setChangingTools(false);
     }
@@ -201,6 +203,9 @@ function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, on
           {tools?.checked && (
             <WrenchIcon role="img" aria-label="CommonSwarm tools on" className="size-3.5 shrink-0 text-accent-ink" />
           )}
+          {tools?.wake?.checked && (
+            <BellIcon role="img" aria-label="Wakes on your messages" className="size-3.5 shrink-0 text-accent-ink" />
+          )}
           {mayManage ? (
             <Menu>
               <MenuTrigger render={<Button ref={opener} tone="quiet" size="xs" iconOnly aria-label={`Actions for ${identity}`} data-agent-actions="" />}>
@@ -219,11 +224,22 @@ function AgentRow({ agent, tools, detail, status, doing, mayManage, onRename, on
                   <MenuCheckboxItem
                     checked={tools.checked}
                     disabled={changingTools}
-                    onCheckedChange={changeTools}
+                    onCheckedChange={enabled => changeTools(enabled)}
                     indicatorPlacement="end"
                     closeOnClick
                   >
                     CommonSwarm tools
+                  </MenuCheckboxItem>
+                )}
+                {tools?.wake && (
+                  <MenuCheckboxItem
+                    checked={tools.wake.checked}
+                    disabled={changingTools}
+                    onCheckedChange={enabled => changeTools(enabled, true)}
+                    indicatorPlacement="end"
+                    closeOnClick
+                  >
+                    Wake on my messages
                   </MenuCheckboxItem>
                 )}
                 <MenuItem onClick={() => onAskRemove(opener.current)}>Remove</MenuItem>

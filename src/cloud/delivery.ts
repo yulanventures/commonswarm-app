@@ -251,8 +251,10 @@ export interface UnclaimedObservationBatchResult {
   httpStatus: number;
   /** Observed now or already observed. */
   observed: string[];
-  /** Refused by the edge (unavailable, leased, acked otherwise, session): final, never retried. */
+  /** Refused by the edge (unavailable, leased, acked otherwise, session). */
   refused: string[];
+  /** Subset of refused ids with a delivery_ack_conflict. */
+  conflicts: string[];
 }
 
 export interface DeliveryClientOptions {
@@ -1076,6 +1078,10 @@ export class DeliveryCommandClient {
         "delivery observation response did not answer each id once",
       );
     }
-    return { httpStatus: response.status, observed: observed as string[], refused: refused as string[] };
+    const conflicts = refused.filter((_, index) => refusedRows![index].error === "delivery_ack_conflict");
+    return {
+      httpStatus: response.status, observed: observed as string[],
+      refused: refused as string[], conflicts: conflicts as string[],
+    };
   }
 }

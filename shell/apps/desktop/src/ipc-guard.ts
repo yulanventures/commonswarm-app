@@ -642,7 +642,15 @@ export function parseLocalOwnerActionPayload(raw: unknown, label: string): Parse
 }
 
 export function parseHostSetSeatToolsPayload(raw: unknown) {
-  const obj = assertStrictPayloadObject(raw, new Set(["context", "principalId", "enabled"]), "host:setSeatTools");
+  return parseSeatToggle(raw, "host:setSeatTools");
+}
+
+export function parseHostSetOwnerWakePayload(raw: unknown) {
+  return parseSeatToggle(raw, "host:setOwnerWake");
+}
+
+function parseSeatToggle(raw: unknown, label: string) {
+  const obj = assertStrictPayloadObject(raw, new Set(["context", "principalId", "enabled"]), label);
   if (typeof obj.principalId !== "string" || !UUID_OR_ID_RE.test(obj.principalId) || typeof obj.enabled !== "boolean") {
     throw new DesktopIpcSecurityError("invalid_payload", "An agent identifier and boolean enabled are required.");
   }
