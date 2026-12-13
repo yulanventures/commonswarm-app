@@ -32,6 +32,7 @@
  *      stores + `offlineQueue`; authoritative removal & auth loss dispose cleanly
  *    - Monotonic `refreshSeq` fencing in `App.tsx` blocks older out-of-order responses
  */
+import { testAuthorizeBuilder, testOAuthRedirect } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
@@ -207,15 +208,7 @@ function makeTestGoTrue(prefix: string): GoTrueAuthPort {
   const jwt = (sub: string) =>
     `${Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub, session_id: `${prefix}-${++seq}` })).toString("base64url")}.sig`;
   return {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const u = new URL("/auth/v1/authorize", API_URL);
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode() {
       return {
         accessToken: jwt(OWNER_ID),
@@ -1299,7 +1292,7 @@ test("P0-4 & P1-4: shared fetchOwnerHostDirectoryResult distinguishes ok/unauthe
 
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=owner-code&state=${encodeURIComponent(state)}` };
     },
   };

@@ -11,6 +11,18 @@ import { DesktopOwnerWake } from "../apps/desktop/src/owner-wake.ts";
 import type { DesktopSeatAccess, SeatAccessResult } from "../apps/desktop/src/seat-access.ts";
 import { WakeSeatsFile } from "../apps/desktop/src/wake-seats.ts";
 
+// A missing guard must fail its test, not stall the suite until the global timeout.
+async function within<T>(promise: Promise<T>, label: string, ms = 5_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms} ms`)), ms);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "ow-"));
   const file = join(dir, "wake-seats.json");
@@ -246,12 +258,12 @@ for (const first of ["On", "Off", "scan withdrawal"] as const) {
       applied.push(enabled);
     };
     const pending = first === "scan withdrawal" ? f.wake.refresh() : f.wake.set({ ...f.p, enabled: !last });
-    await started.promise;
+    await within(started.promise, "the held write");
     const next = f.wake.set({ ...f.p, enabled: last });
     // The broker applies any overlapping second write immediately, ahead of the held first one.
     await new Promise<void>(resolve => setImmediate(resolve));
     finish.resolve();
-    await Promise.all([pending, next]);
+    await within(Promise.all([pending, next]), "both switches");
     assert.deepEqual(applied, [!last, last]);
     if (!last) assert.deepEqual(f.events, ["set_owner_wake true", "set_owner_wake false"]);
     assert.equal(f.granted(), last);
@@ -294,7 +306,7 @@ test("a superseding On that fails validation cannot inherit an in-flight grant",
     if (enabled) { started.resolve(); await finish.promise; }
   };
   const first = f.wake.set({ ...f.p, enabled: true });
-  await started.promise;
+  await within(started.promise, "the held write");
   const next = f.wake.set({ ...f.p, bindingEpoch: 2, enabled: true });
   finish.resolve();
   assert.deepEqual(await Promise.all([first, next]), [{ code: "setup_failed" }, { code: "setup_failed" }]);
@@ -310,7 +322,7 @@ test("Off requested as renewal resolves prevents writing consent", async t => {
   t.mock.method(f.access, "ensure", () => { started.resolve(); return finish.promise; });
   const consent = t.mock.method(f.access, "ownerWakeConsent");
   const on = f.wake.set({ ...f.p, enabled: true });
-  await started.promise;
+  await within(started.promise, "the held write");
   finish.resolve(await f.state.ensure());
   const off = f.wake.set({ ...f.p, enabled: false });
   assert.deepEqual(await Promise.all([on, off]), [{ code: "setup_failed" }, { enabled: false }]);
@@ -326,7 +338,7 @@ test("Off during a consent write prevents publication and clears the marker", as
     return consent(...args);
   });
   const on = f.wake.set({ ...f.p, enabled: true });
-  await started.promise;
+  await within(started.promise, "the held write");
   const off = f.wake.set({ ...f.p, enabled: false });
   finish.resolve();
   assert.deepEqual(await Promise.all([on, off]), [{ code: "setup_failed" }, { enabled: false }]);
@@ -351,7 +363,7 @@ test("an in-flight renewal cannot republish after Off", async t => {
   const ensure = f.state.ensure;
   f.state.ensure = async () => { started.resolve(); await finish.promise; return ensure(); };
   const pending = f.wake.refresh();
-  await started.promise;
+  await within(started.promise, "the held write");
   const off = f.wake.set({ ...f.p, enabled: false });
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(f.granted(), false);
@@ -435,7 +447,7 @@ test("Off supersedes an in-flight On without publishing a seat", async t => {
   const ensure = f.state.ensure;
   f.state.ensure = async () => { started.resolve(); await finish.promise; return ensure(); };
   const pending = f.wake.set({ ...f.p, enabled: true });
-  await started.promise;
+  await within(started.promise, "the held write");
   await f.wake.set({ ...f.p, enabled: false });
   finish.resolve();
   assert.deepEqual(await pending, { code: "setup_failed" });

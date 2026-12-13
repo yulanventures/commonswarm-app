@@ -1,3 +1,5 @@
+import { testAuthorizeBuilder, testOAuthRedirect } from "./gotrue-fixture.ts";
+import { DirectGoTrueAuth } from "../packages/cloud-transport/src/index.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -28,6 +30,7 @@ import {
 } from "../packages/session-client/src/index.ts";
 import {
   ShellAuthError,
+  derivePkceS256Challenge,
   createInProcessLockPort,
   createMemoryKeyValueStorage,
 } from "../packages/runtime/src/index.ts";
@@ -132,15 +135,7 @@ function createFakeSecureStore(options: {
 function createTestGoTrue(): GoTrueAuthPort {
   let seq = 0;
   return {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const u = new URL("/auth/v1/authorize", API_URL);
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode({ code }) {
       seq += 1;
       const isCharlie = code.startsWith("charlie");
@@ -301,7 +296,220 @@ test("Milestone A3 SecureStore hardening: AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY en
   );
 });
 
-test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed HTTPS Universal Links preferred, negative OAuth & deep-link attacks rejected", async (t) => {
+test("mobile authorize validation binds the GoTrue redirect and S256 challenge to the attempt", () => {
+  const auth = new DirectGoTrueAuth({ config: { apiUrl: API_URL, anonKey: ANON_KEY } });
+  const expected = { callbackUrl: MOBILE_CUSTOM_CALLBACK_URL, state: "client-state" };
+  const raw = auth.buildPkceAuthorizeUrl({
+    provider: "google",
+    redirectTo: expected.callbackUrl,
+    state: expected.state,
+    codeChallenge: derivePkceS256Challenge("v".repeat(43)),
+  });
+  assert.equal(validateMobileAuthorizeUrl(raw, auth.config), raw);
+  const upper = new URL(raw);
+  upper.searchParams.set("code_challenge_method", "S256");
+  assert.equal(validateMobileAuthorizeUrl(upper.href, auth.config, { expected }), upper.href);
+
+  for (const [key, value] of [
+    ["code_challenge_method", "plain"],
+    ["code_challenge_method", null],
+    ["code_challenge", null],
+    ["code_challenge", "a".repeat(42)],
+    ["code_challenge", "a".repeat(129)],
+    ["code_challenge", "a".repeat(43) + "="],
+    ["redirect_to", null],
+    ["redirect_to", "malformed"],
+    ["redirect_to", expected.callbackUrl],
+    ["redirect_to", expected.callbackUrl + "?state="],
+  ] as const) {
+    const url = new URL(raw);
+    if (value === null) url.searchParams.delete(key);
+    else url.searchParams.set(key, value);
+    url.searchParams.set("state", expected.state);
+    assert.throws(
+      () => validateMobileAuthorizeUrl(url.href, auth.config),
+      { name: "MobileAuthSecurityError", code: key === "redirect_to" ? "invalid_redirect_to" : "missing_pkce_params" },
+    );
+  }
+
+  for (const target of [
+    "commonswarm://other/callback?state=client-state",
+    "commonswarm://auth/other?state=client-state",
+    "other://auth/callback?state=client-state",
+    "commonswarm://auth/callback?state=wrong",
+    "commonswarm://auth/callback?state=client-state&code=injected",
+    "commonswarm://auth/callback?state=client-state&state=wrong",
+    "commonswarm://auth/callback?state=client-state#fragment",
+  ]) {
+    const url = new URL(raw);
+    url.searchParams.set("redirect_to", target);
+    assert.throws(
+      () => validateMobileAuthorizeUrl(url.href, auth.config, { expected }),
+      { name: "MobileAuthSecurityError", code: "invalid_redirect_to" },
+      target,
+    );
+  }
+});
+
+for (const tamperState of [false, true]) {
+  test(`mobile Google OAuth with real GoTrue URLs ${tamperState ? "rejects altered state before exchange" : "commits the verified account"}`, async (t) => {
+    const config = { apiUrl: API_URL, anonKey: ANON_KEY };
+    const user = { id: "00000000-0000-4000-8000-000000000001", email: "owner@example.test" };
+    const accessToken = fakeJwt({ sub: user.id, session_id: "mobile-google" });
+    const requests: string[] = [];
+    let challenge: string | null = null;
+    const goTrue = new DirectGoTrueAuth({
+      config,
+      async fetcher(input, init) {
+        const url = new URL(input instanceof Request ? input.url : input);
+        assert.equal(url.origin, API_URL);
+        requests.push(`${init?.method} ${url.pathname}${url.search}`);
+        if (url.pathname === "/auth/v1/token") {
+          const body = JSON.parse(String(init?.body));
+          assert.equal(body.auth_code, "test-code");
+          assert.equal(typeof body.code_verifier, "string");
+          assert.equal(derivePkceS256Challenge(body.code_verifier), challenge);
+          return Response.json({ access_token: accessToken, refresh_token: "test-refresh", expires_in: 3600, user });
+        }
+        assert.equal(url.pathname, "/auth/v1/user");
+        assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${accessToken}`);
+        return Response.json(user);
+      },
+    });
+    const host = new MobileHost({
+      config,
+      goTrue,
+      secureStore: createFakeSecureStore(),
+      transport: new SpyMobileTransport(),
+      webBrowser: {
+        async openAuthSessionAsync(authorizeUrl, redirectUrl) {
+          assert.equal(redirectUrl, "commonswarm://auth/callback");
+          const params = new URL(authorizeUrl).searchParams;
+          assert.equal(params.get("code_challenge_method"), "s256");
+          assert.equal(params.has("state"), false);
+          challenge = params.get("code_challenge");
+          const callback = new URL(params.get("redirect_to")!);
+          if (tamperState) callback.searchParams.set("state", "tampered");
+          callback.searchParams.append("code", "test-code");
+          return { type: "success", url: callback.href };
+        },
+      },
+    });
+    t.after(() => host.destroy());
+    await host.initialize();
+    const signIn = host.signInWithOAuth({ provider: "google", purpose: "signed-out" });
+    if (tamperState) {
+      await assert.rejects(signIn, (err) => err instanceof ShellAuthError && err.code === "state_mismatch");
+      assert.deepEqual(requests, []);
+      assert.equal(host.getAuthStateSnapshot().activeAccount, null);
+      return;
+    }
+    const result = await signIn;
+    assert.equal(result.status, "signed_in");
+    assert.equal(result.callbackMode, "custom-scheme");
+    assert.equal(result.account.userId, user.id);
+    assert.equal(host.getAuthStateSnapshot().activeAccount?.userId, user.id);
+    assert.deepEqual(requests, ["POST /auth/v1/token?grant_type=pkce", "GET /auth/v1/user"]);
+  });
+}
+
+test("security review custom-scheme OAuth guardrails: code-only callback, single-use expiring state, S256, commonswarm scheme, no logging", async (t) => {
+  const config = { apiUrl: API_URL, anonKey: ANON_KEY };
+  const user = { id: "00000000-0000-4000-8000-000000000002", email: "owner@example.test" };
+  const accessToken = fakeJwt({ sub: user.id, session_id: "mobile-guardrails" });
+  type Variant = "ok" | "wrong_state" | "empty_state" | "fragment_token" | "expired";
+  const run = async (variant: Variant) => {
+    const requests: string[] = [];
+    let nowMs = 1_800_000_000_000;
+    let callbackUrl = "";
+    const opened: Array<{ redirectUrl: string; options: unknown }> = [];
+    const goTrue = new DirectGoTrueAuth({
+      config,
+      async fetcher(input, init) {
+        const url = new URL(input instanceof Request ? input.url : input);
+        requests.push(`${init?.method} ${url.pathname}`);
+        if (url.pathname === "/auth/v1/token") {
+          return Response.json({ access_token: accessToken, refresh_token: "guard-refresh", expires_in: 3600, user });
+        }
+        return Response.json(user);
+      },
+    });
+    const host = new MobileHost({
+      config,
+      goTrue,
+      now: () => nowMs,
+      secureStore: createFakeSecureStore(),
+      transport: new SpyMobileTransport(),
+      // Guardrail 4: the production Expo port passes the custom-scheme redirect through unchanged.
+      webBrowser: createExpoWebBrowserPort({
+        async openAuthSessionAsync(authorizeUrl, redirectUrl, options) {
+          opened.push({ redirectUrl, options });
+          const params = new URL(authorizeUrl).searchParams;
+          assert.equal(params.get("code_challenge_method"), "s256");
+          const callback = new URL(params.get("redirect_to")!);
+          if (variant === "wrong_state") callback.searchParams.set("state", "x".repeat(43));
+          if (variant === "empty_state") callback.searchParams.set("state", "");
+          callback.searchParams.append("code", "guard-code");
+          if (variant === "fragment_token") callback.hash = "access_token=stolen";
+          if (variant === "expired") nowMs += 11 * 60_000;
+          callbackUrl = callback.href;
+          return { type: "success", url: callbackUrl };
+        },
+      }),
+    });
+    t.after(() => host.destroy());
+    await host.initialize();
+    const signIn = host.signInWithOAuth({ provider: "google", purpose: "signed-out" });
+    return { host, signIn, requests, opened, callbackUrl: () => callbackUrl };
+  };
+
+  // Guardrails 2 and 4: success over commonswarm://, then the same callback cannot be replayed.
+  const ok = await run("ok");
+  const result = await ok.signIn;
+  assert.equal(result.callbackMode, "custom-scheme");
+  assert.equal(ok.opened.length, 1);
+  assert.equal(ok.opened[0]!.redirectUrl, "commonswarm://auth/callback");
+  assert.equal(new URL(ok.opened[0]!.redirectUrl).protocol, "commonswarm:");
+  assert.equal(JSON.stringify(ok.opened[0]!.options).includes("preferUniversalLinks"), false);
+  assert.deepEqual(ok.requests, ["POST /auth/v1/token", "GET /auth/v1/user"]);
+  await assert.rejects(
+    ok.host.handleIncomingUrl(ok.callbackUrl()),
+    (err: unknown) => err instanceof ShellAuthError && err.code === "no_outstanding_attempt",
+  );
+  assert.equal(ok.requests.length, 2);
+
+  // Guardrails 1 and 2: wrong, empty or expired state and fragment tokens fail before any token request.
+  const expectations: Array<[Variant, RegExp]> = [
+    ["wrong_state", /state_mismatch/],
+    ["empty_state", /state_mismatch/],
+    ["fragment_token", /fragment/],
+    ["expired", /attempt_expired/],
+  ];
+  for (const [variant, code] of expectations) {
+    const attempt = await run(variant);
+    await assert.rejects(attempt.signIn, (err: unknown) => {
+      const errCode = (err as { code?: unknown })?.code;
+      return typeof errCode === "string" && code.test(errCode);
+    }, variant);
+    assert.deepEqual(attempt.requests, [], variant);
+    assert.equal(attempt.host.getAuthStateSnapshot().activeAccount, null, variant);
+  }
+
+  // Guardrail 5: nothing on the sign-in path logs.
+  for (const file of [
+    "apps/mobile/src/mobile-auth.ts",
+    "apps/mobile/src/mobile-host.ts",
+    "apps/mobile/src/deep-links.ts",
+    "apps/mobile/src/expo-adapter-factories.ts",
+    "packages/runtime/src/account-manager.ts",
+    "packages/cloud-transport/src/gotrue-auth.ts",
+  ]) {
+    const source = readFileSync(join(SHELL_ROOT, file), "utf8");
+    assert.doesNotMatch(source, /\bconsole\.|\blogger\.|Sentry|reportError\(/, file);
+  }
+});
+
+test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed HTTPS Universal Links enabled, negative OAuth & deep-link attacks rejected", async (t) => {
   const secureStore = createFakeSecureStore();
   let lastAuthorizeUrl = "";
   let nextBrowserResult: MobileAuthSessionResult | null = null;
@@ -310,13 +518,13 @@ test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed H
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
       lastAuthorizeUrl = authorizeUrl;
-      assert.equal(new URL(authorizeUrl).searchParams.get("redirect_to"), redirectUrl);
+      assert.equal(testOAuthRedirect(authorizeUrl).href.split("?")[0], redirectUrl);
       if (nextBrowserResult) {
         const res = nextBrowserResult;
         nextBrowserResult = null;
         return res;
       }
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=alice-ok&state=${encodeURIComponent(state)}` };
     },
   };
@@ -325,6 +533,7 @@ test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed H
   const host = new MobileHost({
     config: { apiUrl: API_URL, anonKey: ANON_KEY },
     secureStore,
+    supportsClaimedHttpsLinks: true,
     webBrowser,
     goTrue: createTestGoTrue(),
     transport: new SpyMobileTransport(),
@@ -344,11 +553,11 @@ test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed H
   if (signedIn.status === "signed_in") {
     assert.equal(signedIn.account.email, "alice@example.test");
   }
-  assert.equal(new URL(lastAuthorizeUrl).searchParams.get("redirect_to"), MOBILE_CLAIMED_HTTPS_CALLBACK_URL);
+  assert.equal(testOAuthRedirect(lastAuthorizeUrl).href.split("?")[0], MOBILE_CLAIMED_HTTPS_CALLBACK_URL);
   assert.ok(memoryCachesCleared >= 1);
 
   // Replaying the exact callback URL MUST fail closed (attempt consumed).
-  const usedState = new URL(lastAuthorizeUrl).searchParams.get("state")!;
+  const usedState = testOAuthRedirect(lastAuthorizeUrl).searchParams.get("state")!;
   await assert.rejects(
     () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=alice-ok&state=${usedState}`),
     (err: unknown) => err instanceof ShellAuthError && err.code === "no_outstanding_attempt",
@@ -360,7 +569,7 @@ test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed H
     nextBrowserResult = abortOutcome;
     const aborted = await host.signInWithOAuth({ provider: "google", purpose: "add-account" });
     assert.equal(aborted.status, "cancelled");
-    const abortedState = new URL(lastAuthorizeUrl).searchParams.get("state")!;
+    const abortedState = testOAuthRedirect(lastAuthorizeUrl).searchParams.get("state")!;
     await assert.rejects(
       () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=bob-${abortOutcome.type}&state=${abortedState}`),
       (err: unknown) => err instanceof ShellAuthError && err.code === "no_outstanding_attempt",
@@ -390,7 +599,7 @@ test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed H
     (err: unknown) => err instanceof ShellAuthError && err.code === "attempt_expired",
   );
 
-  // 4. Fallback to custom scheme ONLY when supportsClaimedHttpsLinks === false.
+  // 4. Explicitly disabling claimed links selects the custom scheme.
   const customHost = new MobileHost({
     config: { apiUrl: API_URL, anonKey: ANON_KEY },
     secureStore: createFakeSecureStore(),
@@ -403,7 +612,7 @@ test("Milestone A3 security review Criterion #3 & deep-link allowlist: claimed H
   const customRes = await customHost.signInWithOAuth({ provider: "github", purpose: "signed-out" });
   assert.equal(customRes.status, "signed_in");
   assert.equal(customRes.callbackMode, "custom-scheme");
-  assert.equal(new URL(lastAuthorizeUrl).searchParams.get("redirect_to"), MOBILE_CUSTOM_CALLBACK_URL);
+  assert.equal(testOAuthRedirect(lastAuthorizeUrl).href.split("?")[0], MOBILE_CUSTOM_CALLBACK_URL);
 
   // Different custom scheme with identical pathname MUST NOT collide with commonswarm://auth/callback!
   const { attempt: customSchemeAttempt } = customHost.accounts.beginOAuthSignIn({
@@ -542,7 +751,7 @@ test("Milestone A3 untrusted file classification & opaque-wake push notification
   const transport = new SpyMobileTransport();
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=alice-push&state=${encodeURIComponent(state)}` };
     },
   };
@@ -630,7 +839,7 @@ test("Milestone A3 interleaving regression & Phase A parity (closing Swift F-06/
   let nextCode = "alice-1";
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=${nextCode}&state=${encodeURIComponent(state)}` };
     },
   };
@@ -917,7 +1126,7 @@ test("Milestone A3 production Expo wiring: registered index.ts entry, expo-secur
   const expoWebBrowserPort = createExpoWebBrowserPort({
     async openAuthSessionAsync(url, redirectUrl) {
       lastOpenedAuthorize = url;
-      const state = new URL(url).searchParams.get("state")!;
+      const state = testOAuthRedirect(url).searchParams.get("state")!;
       if (nextBrowserType === "dismiss") {
         return { type: "dismiss" };
       }
@@ -956,6 +1165,7 @@ test("Milestone A3 production Expo wiring: registered index.ts entry, expo-secur
   const host = new MobileHost({
     config: cfg,
     secureStore: expoSecurePort,
+    supportsClaimedHttpsLinks: true,
     webBrowser: expoWebBrowserPort,
     goTrue: createTestGoTrue(),
     transport: new SpyMobileTransport(),
@@ -989,7 +1199,7 @@ test("Milestone A3 production Expo wiring: registered index.ts entry, expo-secur
   nextBrowserType = "dismiss";
   const dismissed = await host.signInWithOAuth({ provider: "google", purpose: "add-account" });
   assert.equal(dismissed.status, "cancelled");
-  const dismissedState = new URL(lastOpenedAuthorize).searchParams.get("state")!;
+  const dismissedState = testOAuthRedirect(lastOpenedAuthorize).searchParams.get("state")!;
   await assert.rejects(
     () => host.handleIncomingUrl(`${MOBILE_CLAIMED_HTTPS_CALLBACK_URL}?code=bob-dismiss&state=${dismissedState}`),
     (err: unknown) => err instanceof ShellAuthError && err.code === "no_outstanding_attempt",
@@ -1081,7 +1291,7 @@ test("Milestone A3 native delete failure regression: rejected deleteItemAsync wh
 
   const webBrowser = createExpoWebBrowserPort({
     async openAuthSessionAsync(url, redirectUrl) {
-      const state = new URL(url).searchParams.get("state")!;
+      const state = testOAuthRedirect(url).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=alice-del&state=${encodeURIComponent(state)}` };
     },
   });
@@ -1541,20 +1751,12 @@ test("security review MobileHost.unpinHostDevice and revokeClientControlKey reje
     secureStore,
     webBrowser: {
       async openAuthSessionAsync(url, redirectUrl) {
-        const state = new URL(url).searchParams.get("state") ?? "";
+        const state = testOAuthRedirect(url).searchParams.get("state") ?? "";
         return { type: "success", url: `${redirectUrl}?code=c&state=${encodeURIComponent(state)}` };
       },
     },
     goTrue: {
-      buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-        const u = new URL("/auth/v1/authorize", API_URL);
-        u.searchParams.set("provider", provider);
-        u.searchParams.set("redirect_to", redirectTo);
-        u.searchParams.set("code_challenge", codeChallenge);
-        u.searchParams.set("code_challenge_method", "S256");
-        u.searchParams.set("state", state);
-        return u.toString();
-      },
+      buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
       async exchangePkceCode() {
         signInCount += 1;
         const isFirst = signInCount === 1;

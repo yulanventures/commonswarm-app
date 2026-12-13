@@ -2,6 +2,7 @@
  * Mobile Slice 2 (Full Mobile App Parity) unit, overlay-resolution, Markdown URL safety,
  * Channels/Waiting/Brain/Files/Hosts view-model, and static security invariant tests.
  */
+import { testAuthorizeBuilder } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -508,7 +509,7 @@ test("security review R1 (1): trust reset confirmation is bound to its opening l
   const accounts = new ShellAccountManager({
     config: { apiUrl: "https://api.commonswarm.com", anonKey },
     goTrue: {
-      buildPkceAuthorizeUrl: () => "https://api.commonswarm.com/auth/v1/authorize",
+      buildPkceAuthorizeUrl: testAuthorizeBuilder("https://api.commonswarm.com"),
       exchangePkceCode: async () => {
         throw new Error("unused");
       },

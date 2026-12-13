@@ -12,8 +12,8 @@ import test, { type TestContext } from "node:test";
 import type { WebSocket, WebSocketServer } from "../apps/desktop/node_modules/@types/ws/index.d.ts";
 import { deriveDesktopReadinessProof } from "../../src/host/engine-adapter/embedded-launcher.ts";
 import { sanitizeLocalProviderSummary } from "../../src/host/engine-adapter/local-provider-auth.ts";
-import { STOCK_THREAD_ID } from "../../src/host/broker/stock-scope.ts";
-import { stockThreadContextId } from "../../src/host/broker/stock-commands.ts";
+import { scopedRpcInput, scopedThreadHandoffState, STOCK_THREAD_ID } from "../../src/host/broker/stock-scope.ts";
+import { stockCommand, stockProjectProviderOverrides, stockThreadContextId } from "../../src/host/broker/stock-commands.ts";
 import {
   REMOTE_STOCK_MAX_QUEUED_EVENTS,
   REMOTE_STOCK_MAX_QUEUED_EVENT_BYTES,
@@ -717,6 +717,75 @@ test("structured stock endpoints reject proxy headers, paths, unknown methods, a
     assert.equal((await ui.http(reference, "/api/orchestration/shell", input)).ok, false);
   }
   assert.equal(host.calls.length, 0);
+});
+
+const codexRequestId = "runtime-request:provider:codex:provider-turn:provider-turn%3Aprovider%3Acodex%3Anative-turn%3A01a26fd5-426d-7ea2-a4d2-931f23886a49:native-request:mcp-elicitation%3At3-code:fcab8d9f-fb91-4049-b23c-c0f7478a4743";
+const engineIdScope: StockBinding = {
+  ownerId: "owner", workspaceId: "workspace-a", seatId: "seat-a", projectId: "project-a", threadId: threadA,
+  engineId: "local", deviceId: "device-a", deviceGeneration: 1, bindingId: "binding-a", epoch: 1,
+  role: "owner", localOwner: true, canWrite: true, keyId: "local-key", runtimeCeiling: "approval-required", provider: "codex",
+};
+
+test("stock commands preserve encoded engine identities through bridge dispatch", async (t) => {
+  const host = await engine(t);
+  const dispatched: Record<string, unknown>[] = [];
+  const ui = harness(t, host.lease, async (_scope, command) => {
+    dispatched.push(command);
+    return { sequence: dispatched.length };
+  });
+  const { reference } = await ui.register();
+  await ui.open(reference);
+  const runId = "run:thread%3Aproject%3A".padEnd(115, "a");
+  const scopeId = "scope:thread%3Aproject%3A".padEnd(128, "b");
+  const checkpointId = ("checkpoint:" + encodeURIComponent(scopeId)).padEnd(166, "c");
+  const inputs = [
+    { type: "runtime-request.respond", requestId: codexRequestId, decision: "accept" },
+    { type: "runtime-request.respond", requestId: codexRequestId, decision: "decline" },
+    { type: "thread.user-input.dismiss", requestId: codexRequestId },
+    { type: "checkpoint.rollback", scopeId, checkpointId },
+    { type: "run.interrupt", runId },
+  ];
+  for (const [index, input] of inputs.entries()) {
+    const command = { ...input, commandId: "cmd-" + index, threadId: threadA };
+    const expected = input.type === "run.interrupt" ? { ...command, holdQueue: true } : command;
+    assert.deepEqual(stockCommand(command, threadA, "approval-required", () => false), expected);
+    await ui.send(reference, index + 1, "orchestration.dispatchCommand", command);
+    assert.equal((await ui.rpcReply(index + 1)).exit._tag, "Success");
+    assert.deepEqual(dispatched[index], expected);
+  }
+});
+
+test("stock scope preserves composite turn items, MCP app targets and handoffs", () => {
+  const turnItemId = ("turn-item:" + encodeURIComponent(codexRequestId)).padEnd(258, "x");
+  assert.equal(turnItemId.length, 258);
+  const start = { threadId: threadA, environmentId: "env-b", projectId: "project-b", turnItemId };
+  assert.deepEqual(scopedRpcInput("threadHandoff.start", start, engineIdScope, () => false), start);
+  const app = { threadId: threadA, itemId: turnItemId, name: "lookup" };
+  assert.deepEqual(scopedRpcInput("mcpApps.toolInfo", app, engineIdScope, () => false), app);
+  const state = { state: "pending", handoffId: "handoff:thread%3Aproject", environmentId: "env-b", label: "Device" };
+  assert.deepEqual(scopedThreadHandoffState(state, value => value), state);
+});
+
+test("engine IDs reject malformed or unsafe input and leave short identifiers strict", () => {
+  const base = { commandId: "cmd", threadId: threadA };
+  const dismiss = { ...base, type: "thread.user-input.dismiss", requestId: "request" };
+  const sanitize = (command: unknown) => stockCommand(command, threadA, "approval-required", () => true);
+  assert.ok(sanitize({ ...dismiss, requestId: "a".repeat(512) }));
+  for (const requestId of ["", null, 1, "%3Astart", "a%ZZ", "a%", "a%3", "a%2e", "a%2E", "a%2f", "a%5c",
+    "a%00", "a..b", "a/b", "a\\b", "a\x00", "a\n", "a b", "a".repeat(513)]) {
+    assert.equal(sanitize({ ...dismiss, requestId }), null, JSON.stringify(requestId));
+  }
+  for (const id of ["a%3Ab", "a".repeat(129)]) {
+    assert.equal(sanitize({ ...dismiss, commandId: id }), null);
+    const overrides = { "project-a": { providerInstances: { [id]: { enabled: true } } } };
+    assert.deepEqual(stockProjectProviderOverrides(overrides, "project-a", [id]), {});
+    const start = { threadId: threadA, environmentId: "env-b", projectId: id };
+    assert.equal(scopedRpcInput("threadHandoff.start", start, engineIdScope, () => false), null);
+    assert.equal(sanitize({
+      ...base, type: "message.dispatch", messageId: "message", text: "hello", dispatchMode: { type: "start_immediately" },
+      attachments: [{ id, type: "image", name: "asset.png", mimeType: "image/png", sizeBytes: 8 }],
+    }), null);
+  }
 });
 
 test("scoped writes reach the broker with a clamped mode and lose their reply on revocation", async (t) => {

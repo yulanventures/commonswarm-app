@@ -616,6 +616,15 @@ function installedHostTupleKey(stateDir: string): string | null {
   }
 }
 
+const seatAccessDiagnostics = new Map<string, string>([
+  ["signed_out", "seat_access_signed_out"],
+  ["account_changed", "seat_access_account_changed"],
+  ["host_changed", "seat_access_host_changed"],
+  ["binding_unavailable", "seat_access_binding_unavailable"],
+  ["revoke_pending", "seat_access_revoke_pending"],
+  ["setup_failed", "seat_access_setup_failed"],
+]);
+
 export class DesktopHost {
   readonly config: PublicShellConfig;
   readonly trustedOrigins: ReadonlySet<string>;
@@ -634,6 +643,17 @@ export class DesktopHost {
     readonly handle: SubscriptionHandle;
   } | null = null;
   private destroyed = false;
+  private readonly seatAccessRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly seatAccessSwitchEpoch = new Map<string, number>();
+
+  private cancelSeatAccessLaunchRetry(principalId: string): void {
+    this.seatAccessSwitchEpoch.set(principalId, (this.seatAccessSwitchEpoch.get(principalId) ?? 0) + 1);
+    const pending = this.seatAccessRetries.get(principalId);
+    if (pending) {
+      clearTimeout(pending);
+      this.seatAccessRetries.delete(principalId);
+    }
+  }
   readonly sessionTransport: DesktopSessionTransportManager;
   readonly embeddedHost: EmbeddedHostSupervisor | null;
   private readonly localProviderAuth: DesktopLocalProviderAuthManager;
@@ -5637,6 +5657,8 @@ export class DesktopHost {
           const context = change?.context ?? parseLocalOwnerActionPayload(rawPayload, "host:listSeatTools").context;
           try {
             const pinned = assertAuthoritativeState(this.accounts, context);
+            // Cancel and supersede any background launch retry for this principal before any await.
+            if (change) this.cancelSeatAccessLaunchRetry(change.principalId);
             const access = this.seatAccess;
             if (!access || !this.resolveVerifiedHostIdentity(pinned.userId)) throw new SeatAccessRefused("host_changed");
             const rows = await access.list();
@@ -5958,16 +5980,42 @@ export class DesktopHost {
             assertCurrent: () => assertPinnedContextCurrent(pinned, req.workspaceId),
             ...(this.onboardingBrokerIpc ? { brokerIpc: this.onboardingBrokerIpc } : {}),
           });
-          const { bindingId, bindingEpoch } = result;
-          setImmediate(() => {
-            if (this.destroyed) return;
-            const failed = () => this.debugLog.record({
-              level: "warn", category: "host", action: "seat_access:ensure", code: "seat_access_failed",
-            });
-            void this.seatAccess?.ensure({ bindingId, bindingEpoch }).then(access => {
-              if ("code" in access) failed();
-            }, failed).finally(() => this.seatTools.releaseBinding(bindingId));
+          const { bindingId, bindingEpoch, principalId } = result;
+          const launchEpoch = this.seatAccessSwitchEpoch.get(principalId) ?? 0;
+          const superseded = () => (this.seatAccessSwitchEpoch.get(principalId) ?? 0) !== launchEpoch;
+          const warn = (reason = "") => this.debugLog.record({
+            level: "warn", category: "host", action: "seat_access:ensure",
+            code: seatAccessDiagnostics.get(reason) ?? "seat_access_failed",
           });
+          const attempt = async (canRetry: boolean) => {
+            if (this.destroyed || !this.seatAccess || superseded()) return;
+            if (!pinned.isCurrent(req.workspaceId)) return warn("account_changed");
+            try {
+              const access = await this.seatAccess.ensure({
+                bindingId, bindingEpoch, principalId, reenable: false,
+                shouldProceed: () => !this.destroyed && !superseded() && pinned.isCurrent(req.workspaceId),
+              });
+              if (this.destroyed || superseded() || !("code" in access)) return;
+              if (canRetry && (access.code === "setup_failed" || access.code === "binding_unavailable")) {
+                if (!pinned.isCurrent(req.workspaceId)) return warn("account_changed");
+                const existing = this.seatAccessRetries.get(principalId);
+                if (existing) clearTimeout(existing);
+                const timer = setTimeout(() => {
+                  if (this.seatAccessRetries.get(principalId) === timer) this.seatAccessRetries.delete(principalId);
+                  void attempt(false);
+                }, 400);
+                timer.unref?.();
+                this.seatAccessRetries.set(principalId, timer);
+              } else {
+                warn(access.code);
+              }
+            } catch {
+              if (!this.destroyed && !superseded()) warn();
+            } finally {
+              this.seatTools.releaseBinding(bindingId);
+            }
+          };
+          setImmediate(() => void attempt(true));
           return { ok: true, data: stripSecretsFromIpcResponse(result) };
         }
 
@@ -7153,6 +7201,9 @@ export class DesktopHost {
 
   async destroy(options?: { readonly forUpdateInstall?: boolean }): Promise<void> {
     this.destroyed = true;
+    for (const timer of this.seatAccessRetries.values()) clearTimeout(timer);
+    this.seatAccessRetries.clear();
+    this.seatAccessSwitchEpoch.clear();
     this.teardownActiveRealtime();
     this.invalidateStockBindingAuthorityCache();
     closePooledOwnerSocket();

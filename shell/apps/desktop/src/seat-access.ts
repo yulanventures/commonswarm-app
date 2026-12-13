@@ -293,12 +293,18 @@ export class DesktopSeatAccess {
       !await markedOff(dir) && await readSecureJsonFileIfPresent(join(dir, marker), 256) !== null;
   }
 
-  async ensure({ bindingId, bindingEpoch, principalId, issue = true }: {
-    bindingId: string; bindingEpoch: number; principalId?: string; issue?: boolean;
+  async ensure({ bindingId, bindingEpoch, principalId, issue = true, reenable = true, shouldProceed }: {
+    bindingId: string; bindingEpoch: number; principalId?: string; issue?: boolean; reenable?: boolean;
+    shouldProceed?: () => boolean;
   }): Promise<SeatAccessResult> {
     try {
       const { root, accounts, connection, target } = this.options;
       const { account, identity, assertCurrent, liveBindings } = this.ownerContext();
+      const assertProceed = () => {
+        assertCurrent();
+        if (shouldProceed && !shouldProceed()) throw new SeatNotEnabled();
+      };
+      assertProceed();
       const revoke = this.revoker(account, identity.ownerUserId);
       const dir = wakeSeatDir(root, bindingId, bindingEpoch);
       const name = basename(dir);
@@ -308,7 +314,7 @@ export class DesktopSeatAccess {
         await ensureSecureStateDirectory(root);
         if (await markedOff(dir)) throw new SeatNotEnabled();
       }
-      assertCurrent();
+      assertProceed();
       return await withFileLock(root, name, async () => {
         const find = async () => (await liveBindings()).find(b =>
           b.binding_id === bindingId && b.binding_epoch === bindingEpoch);
@@ -316,7 +322,7 @@ export class DesktopSeatAccess {
         if (!binding || (principalId !== undefined && binding.principal_id !== principalId)) {
           throw new SeatAccessRefused("binding_unavailable");
         }
-        assertCurrent();
+        assertProceed();
         const stillBound = async () => {
           const current = await find();
           assertCurrent();
@@ -325,10 +331,11 @@ export class DesktopSeatAccess {
         };
         const markerPath = join(dir, marker);
         if (await markedOff(dir)) {
-          if (!issue) throw new SeatNotEnabled();
+          if (!issue || !reenable) throw new SeatNotEnabled();
           if (!await this.retire(name, revoke, binding.workspace_id)) throw new SeatAccessRefused("revoke_pending");
           // The network round trip may have outlived this placement.
           if (!await stillBound()) throw new SeatAccessRefused("binding_unavailable");
+          assertProceed();
         }
         if (issue) {
           const created = await mkdir(dir, { mode: 0o700, recursive: true });
@@ -345,23 +352,35 @@ export class DesktopSeatAccess {
           ...account, workspaceId: binding.workspace_id,
           isCurrent: expected => (expected === undefined || expected === binding.workspace_id) && account.isCurrent(),
         };
-        const access = await provisionSeatAccess({
-          target, binding, dir, ownerId: identity.ownerUserId, deviceId: identity.deviceId, assertCurrent,
-          ownerToken: () => accounts.getValidAccessToken(pinned),
-          ...(!issue ? { issue: false as const } : {
-            mint: (commandId: string, command: Record<string, unknown>) =>
-              connection.command(pinned, { commandId, command, workspaceId: binding.workspace_id }),
-          }),
-          fetcher: async (url, init) => {
-            assertCurrent();
-            const response = await fetch(url, { ...init, redirect: "error" });
-            assertCurrent();
-            return response;
-          },
-        });
+        let access: SeatAccess;
+        try {
+          access = await provisionSeatAccess({
+            target, binding, dir, ownerId: identity.ownerUserId, deviceId: identity.deviceId, assertCurrent: assertProceed,
+            ownerToken: () => accounts.getValidAccessToken(pinned),
+            ...(!issue ? { issue: false as const } : {
+              mint: (commandId: string, command: Record<string, unknown>) =>
+                connection.command(pinned, { commandId, command, workspaceId: binding.workspace_id }),
+            }),
+            fetcher: async (url, init) => {
+              assertProceed();
+              const response = await fetch(url, { ...init, redirect: "error" });
+              assertProceed();
+              return response;
+            },
+          });
+        } catch (error) {
+          if (error instanceof SeatNotEnabled && issue && shouldProceed && !shouldProceed() && !await markedOff(dir)) {
+            await this.retire(name, revoke);
+          }
+          throw error;
+        }
         if (!await stillBound()) {
           await this.retire(name, revoke);
           throw new SeatAccessRefused("binding_unavailable");
+        }
+        if (shouldProceed && !shouldProceed()) {
+          if (issue && !await markedOff(dir)) await this.retire(name, revoke);
+          throw new SeatNotEnabled();
         }
         return access;
       });

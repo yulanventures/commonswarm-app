@@ -131,6 +131,13 @@ test("generated stock router renders company pages and discards view state on wo
   const builderPath = "/stock-d1111111-1111-4111-8111-111111111111-1-1/thr-mac-mini-builder";
   type ColdWindow = Window & {
     releasePin(): void;
+    holdRefresh(outcome?: "keep" | "revoke" | "error" | "throw"): void;
+    switchFixtureAccountSameWorkspace(options?: { readonly holdDirectory?: boolean }): void;
+    observeFixtureDirectory(): Promise<void>;
+    fixtureHostCount(): number;
+    hasBuilderRelay(): boolean;
+    refreshStarted: boolean;
+    navigateTo(path: string): void;
     releaseFixtureDirectoryReads(): void;
     failRelay(): void;
     connectBuilder(): void;
@@ -151,12 +158,131 @@ test("generated stock router renders company pages and discards view state on wo
   });
   const replacements = () => page.evaluate(() => (window as ColdWindow).replacements);
   const activeBuilder = page.locator('[data-entity-kind="agent"][aria-current="page"]').filter({ hasText: "Builder" });
+  const releaseDirectory = () => page.evaluate(() => (window as ColdWindow).releaseFixtureDirectoryReads());
+  const connectBuilder = async () => {
+    await page.waitForFunction(() => typeof (window as ColdWindow).connectBuilder === "function");
+    await page.evaluate(() => (window as ColdWindow).connectBuilder());
+    await activeBuilder.waitFor();
+  };
+  const openBuilder = async () => {
+    await page.goto("https://company.test" + builderPath + "?cold=held");
+    await page.locator('[data-slot="nav-column"]').waitFor();
+    await releaseDirectory();
+    await connectBuilder();
+    return page.locator('[data-slot="sidebar-inset"]').elementHandle();
+  };
+  const refreshByAddingAgent = async (outcome: "keep" | "revoke" | "error" | "throw" = "keep") => {
+    await page.locator('[data-slot="nav-column"]').getByRole("button", { name: "Add agent", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Add existing agent" }).click();
+    await page.evaluate((result) => (window as ColdWindow).holdRefresh(result), outcome);
+    await page.getByRole("button", { name: "Add Helper" }).click();
+    await page.waitForFunction(() => (window as ColdWindow).refreshStarted);
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "Add existing agent" }).waitFor({ state: "hidden" });
+  };
+
+  await t.test("directory refresh keeps the connected thread mounted", async () => {
+    const thread = await openBuilder();
+    await refreshByAddingAgent();
+    assert.equal(await thread.evaluate((node) => node.isConnected), true);
+    assert.equal(await activeBuilder.isVisible(), true);
+    assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), true);
+    await releaseDirectory();
+    await activeBuilder.locator('[data-agent-host-label="Studio"]').waitFor();
+    assert.equal(await thread.evaluate((node) => node.isConnected), true);
+    assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), true);
+    assert.equal(await replacements(), 0);
+  });
+
+  for (const outcome of ["revoke", "error", "throw"] as const) {
+    await t.test(`directory refresh closes the open thread only after settlement (${outcome})`, async () => {
+      const thread = await openBuilder();
+      await refreshByAddingAgent(outcome);
+      assert.equal(await thread.evaluate((node) => node.isConnected), true);
+      assert.equal(await activeBuilder.isVisible(), true);
+      assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), true);
+      await releaseDirectory();
+      await page.waitForURL("**/company/channels");
+      assert.equal(await thread.evaluate((node) => node.isConnected), false);
+      assert.equal(await activeBuilder.count(), 0);
+      assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), false);
+      assert.equal(await replacements(), 1);
+    });
+  }
+
+  await t.test("directory refresh defers a cold link to a newly bound thread", async () => {
+    await page.goto("https://company.test/company/channels?cold=unbound");
+    await page.locator('[data-slot="chat"]').waitFor();
+    await releaseDirectory();
+    const scout = page.locator('[data-agent-host-label="MacBook Pro"]');
+    await scout.waitFor();
+    await refreshByAddingAgent();
+    await page.evaluate((path) => {
+      const w = window as ColdWindow;
+      w.replacements = 0;
+      w.navigateTo(path);
+    }, builderPath);
+    await page.waitForFunction(() =>
+      (window as ColdWindow).replacements > 0 || !document.querySelector('[data-slot="chat"]'));
+    assert.equal(await replacements(), 0);
+    assert.equal(await activeBuilder.count(), 0);
+    assert.equal(await scout.isVisible(), true);
+    await releaseDirectory();
+    await connectBuilder();
+    assert.equal(new URL(page.url()).pathname, builderPath);
+    assert.equal(await replacements(), 0);
+  });
+
+  await t.test("directory refresh keeps the Settings Hosts list visible", async () => {
+    await page.goto("https://company.test/settings/hosts?cold=unbound");
+    await page.getByRole("heading", { name: "Hosts & devices" }).waitFor();
+    await releaseDirectory();
+    const hosts = page.locator('[data-slot="owner-host-row"]');
+    await hosts.filter({ hasText: "Mac mini" }).waitFor();
+    await page.evaluate(() => (window as ColdWindow).holdRefresh());
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await page.waitForFunction(() => (window as ColdWindow).refreshStarted);
+    assert.equal(await hosts.filter({ hasText: "Mac mini" }).isVisible(), true);
+    assert.equal(await hosts.count(), 2);
+    await releaseDirectory();
+    await hosts.filter({ hasText: "Studio" }).waitFor();
+    assert.equal(await hosts.count(), 2);
+  });
+
+  await t.test("same-workspace account switch hides the prior account's host directory while held", async () => {
+    await page.goto("https://company.test/settings/hosts?cold=unbound");
+    await page.getByRole("heading", { name: "Hosts & devices" }).waitFor();
+    await releaseDirectory();
+    const hosts = page.locator('[data-slot="owner-host-row"]');
+    await hosts.filter({ hasText: "Mac mini" }).waitFor();
+    assert.equal(await hosts.count(), 2);
+    await page.evaluate(() => (window as ColdWindow).observeFixtureDirectory());
+    await page.waitForFunction(() => (window as ColdWindow).fixtureHostCount() === 2);
+
+    await page.evaluate(() => {
+      const w = window as ColdWindow;
+      w.refreshStarted = false;
+      w.switchFixtureAccountSameWorkspace({ holdDirectory: true });
+    });
+    await page.waitForFunction(() => (window as ColdWindow).refreshStarted);
+    assert.equal(await hosts.count(), 0);
+    assert.equal(await hosts.filter({ hasText: "Mac mini" }).count(), 0);
+    assert.equal(await page.evaluate(() => (window as ColdWindow).hasBuilderRelay()), false);
+    assert.equal(await page.evaluate(() => (window as ColdWindow).fixtureHostCount()), 0);
+
+    await releaseDirectory();
+    await hosts.filter({ hasText: "Linux Box" }).waitFor();
+    assert.equal(await hosts.count(), 1);
+    await page.waitForFunction(() => (window as ColdWindow).fixtureHostCount() === 1);
+    assert.equal(await hosts.filter({ hasText: "Mac mini" }).count(), 0);
+  });
+
   await t.test("cold remote thread waits for scope, directory publication and relay registration", async () => {
     await page.goto("https://company.test" + builderPath + "?cold=remote");
     await page.locator('[data-slot="nav-column"]').waitFor();
     assert.equal(await replacements(), 0);
     await page.evaluate(() => (window as ColdWindow).releasePin());
-    await page.evaluate(() => (window as ColdWindow).releaseFixtureDirectoryReads());
+    await releaseDirectory();
     await page.waitForFunction(() => typeof (window as ColdWindow).connectBuilder === "function");
     assert.equal(await replacements(), 0);
     assert.equal(await activeBuilder.count(), 0);
@@ -1437,7 +1563,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.34",
+              appVersion: "0.3.35",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1698,7 +1824,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.34",
+            appVersion: "0.3.35",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,

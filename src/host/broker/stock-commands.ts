@@ -7,6 +7,16 @@ function record(raw: unknown): Record<string, unknown> | undefined {
 const id = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/.test(value);
 
+/**
+ * Match opaque wire IDs only by exact equality against engine projections.
+ * Never URL-decode them or interpolate them into filesystem or URL paths.
+ */
+export function isOpaqueEngineId(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 512 &&
+    /^[A-Za-z0-9_-](?:[A-Za-z0-9_.:-]|%[0-9A-Fa-f]{2})*$/.test(value) &&
+    !/(\.\.|%(?:2e|2f|5c|00))/i.test(value);
+}
+
 export const STOCK_THREAD_ID = /^(?!.*\.\.)(?=[A-Za-z0-9_.:-]{1,128}$)[A-Za-z0-9_-][A-Za-z0-9_.-]*(?::[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/;
 
 /** The only commands the local owner may send into a side chat of the bound thread. */
@@ -389,7 +399,7 @@ function sanitizeComposerContext(
       }
       case "response": {
         const citation = record(entry.citation);
-        if (!id(entry.itemId) || !citation) return null;
+        if (!isOpaqueEngineId(entry.itemId) || !citation) return null;
         if (citation.threadId !== undefined && citation.threadId !== threadId) return null;
         const safeCitation: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(citation)) {
@@ -482,7 +492,7 @@ function stockMergeBack(input: Record<string, unknown>, boundThreadId: string): 
   if (input.targetThreadId !== boundThreadId || typeof source !== "string" || !STOCK_THREAD_ID.test(source) ||
       source === boundThreadId) return null;
   const point = record(input.sourcePoint);
-  if (!point || Object.keys(point).length !== 2 || point.type !== "run" || !id(point.runId)) return null;
+  if (!point || Object.keys(point).length !== 2 || point.type !== "run" || !isOpaqueEngineId(point.runId)) return null;
   return {
     type: "thread.merge_back", commandId: input.commandId, createdBy: "user", creationSource: "web",
     sourceThreadId: source, targetThreadId: boundThreadId, sourcePoint: { type: "run", runId: point.runId },
@@ -534,7 +544,7 @@ export function stockCommand(
         : undefined;
       if (input.context !== undefined && !context) return null;
       if (input.type === "queued-run.edit") {
-        return id(input.runId) ? {
+        return isOpaqueEngineId(input.runId) ? {
           ...command, runId: input.runId, text: input.text,
           ...(attachments === undefined ? {} : { attachments: safeAttachments }),
           ...(modelSelection ? { modelSelection } : {}),
@@ -542,10 +552,10 @@ export function stockCommand(
         } : null;
       }
       const mode = record(input.dispatchMode);
-      if (!id(input.messageId) || !mode) return null;
+      if (!isOpaqueEngineId(input.messageId) || !mode) return null;
       const dispatchMode = mode.type === "start_immediately" || mode.type === "queue_after_active"
         ? { type: mode.type }
-        : mode.type === "steer_active" && id(mode.targetRunId)
+        : mode.type === "steer_active" && isOpaqueEngineId(mode.targetRunId)
           ? { type: mode.type, targetRunId: mode.targetRunId } : null;
       const intent = mode.type === "steer_active" ? "steer" : input.deliveryIntent;
       const titleSeed = typeof input.titleSeed === "string" && input.titleSeed.trim().length > 0 &&
@@ -556,7 +566,7 @@ export function stockCommand(
         ...(context ? { context } : {}),
         ...(titleSeed ? { titleSeed } : {}),
         ...(input.freshContext === true ? { freshContext: true } : {}),
-        ...(id(input.manualContinuationOfRunId) ? { manualContinuationOfRunId: input.manualContinuationOfRunId } : {}),
+        ...(isOpaqueEngineId(input.manualContinuationOfRunId) ? { manualContinuationOfRunId: input.manualContinuationOfRunId } : {}),
         ...(intent === "auto" || intent === "steer" || intent === "restart" ? { deliveryIntent: intent } : {}),
         ...(input.explicitQueue === true && mode.type === "queue_after_active" ? { explicitQueue: true } : {}),
         createdBy: "user", creationSource: "web",
@@ -568,7 +578,7 @@ export function stockCommand(
       return modelSelection ? { ...command, modelSelection } : null;
     }
     case "runtime-request.respond": {
-      if (!id(input.requestId)) return null;
+      if (!isOpaqueEngineId(input.requestId)) return null;
       let decision: string | undefined;
       if (input.decision !== undefined) {
         if (typeof input.decision !== "string" || !APPROVAL_DECISIONS.has(input.decision)) return null;
@@ -611,9 +621,9 @@ export function stockCommand(
       };
     }
     case "thread.user-input.dismiss":
-      return id(input.requestId) ? { ...command, requestId: input.requestId } : null;
+      return isOpaqueEngineId(input.requestId) ? { ...command, requestId: input.requestId } : null;
     case "checkpoint.rollback":
-      return id(input.scopeId) && id(input.checkpointId)
+      return isOpaqueEngineId(input.scopeId) && isOpaqueEngineId(input.checkpointId)
         ? {
             ...command,
             scopeId: input.scopeId,
@@ -622,9 +632,9 @@ export function stockCommand(
           }
         : null;
     case "run.interrupt":
-      return id(input.runId) ? { ...command, runId: input.runId, holdQueue: true } : null;
+      return isOpaqueEngineId(input.runId) ? { ...command, runId: input.runId, holdQueue: true } : null;
     case "subagent.stop":
-      return options?.localOwner === true && id(input.runId) && id(input.subagentId)
+      return options?.localOwner === true && isOpaqueEngineId(input.runId) && isOpaqueEngineId(input.subagentId)
         ? { ...command, runId: input.runId, subagentId: input.subagentId }
         : null;
     case "thread.pull-request.watch": {
@@ -708,12 +718,12 @@ export function stockCommand(
       return command;
     case "queued-run.start":
     case "queued-run.cancel":
-      return id(input.runId) ? { ...command, runId: input.runId } : null;
+      return isOpaqueEngineId(input.runId) ? { ...command, runId: input.runId } : null;
     case "queued-run.reorder":
-      return id(input.runId) && (input.beforeRunId === null || id(input.beforeRunId))
+      return isOpaqueEngineId(input.runId) && (input.beforeRunId === null || isOpaqueEngineId(input.beforeRunId))
         ? { ...command, runId: input.runId, beforeRunId: input.beforeRunId } : null;
     case "queued-message.promote-to-steer":
-      return id(input.queuedRunId) && id(input.targetRunId)
+      return isOpaqueEngineId(input.queuedRunId) && isOpaqueEngineId(input.targetRunId)
         ? { ...command, queuedRunId: input.queuedRunId, targetRunId: input.targetRunId } : null;
     case "thread.delete":
       // A side chat only: discarded while unused, or deleted outright by its Delete button.

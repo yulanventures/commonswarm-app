@@ -2,6 +2,7 @@
  * Mobile Slice 1B security, CryptoKit PQ parity, fail-closed transport, and live
  * `account_auto` PQ E2EE v2 remote-stock hydration test suite.
  */
+import { testAuthorizeBuilder, testOAuthRedirect } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import {
   createCipheriv,
@@ -609,15 +610,7 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
   let enrolledKeyId: string | null = null;
 
   const goTrue: GoTrueAuthPort = {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const u = new URL("/auth/v1/authorize", API_URL);
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode() {
       return {
         accessToken: fakeJwt({ sub: OWNER_ID }),
@@ -988,7 +981,7 @@ test("Slice 1B end-to-end mobile OAuth -> account_auto enrollment -> PQ E2EE v2 
     secureStore: secureStorePort,
     webBrowser: {
       async openAuthSessionAsync(url, redirectUrl) {
-        const state = new URL(url).searchParams.get("state")!;
+        const state = testOAuthRedirect(url).searchParams.get("state")!;
         return { type: "success", url: `${redirectUrl}?code=mobile-ok&state=${encodeURIComponent(state)}` };
       },
     },
@@ -1256,15 +1249,7 @@ test("Slice 1B pre-security review regression 2: suspendForSignOut blocks late p
   };
 
   const goTrue: GoTrueAuthPort = {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const u = new URL("/auth/v1/authorize", API_URL);
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode() {
       return {
         accessToken: fakeJwt({ sub: activeSignInUser.id }),
@@ -1437,7 +1422,7 @@ test("Slice 1B pre-security review regression 2: suspendForSignOut blocks late p
     secureStore: secureStorePort,
     webBrowser: {
       async openAuthSessionAsync(url, redirectUrl) {
-        const state = new URL(url).searchParams.get("state")!;
+        const state = testOAuthRedirect(url).searchParams.get("state")!;
         return { type: "success", url: `${redirectUrl}?code=ok&state=${encodeURIComponent(state)}` };
       },
     },
@@ -1758,15 +1743,7 @@ test("Slice 1B security review R1 regression 3: D5 continuity preserves per-owne
   let currentOAuthUser = { id: OWNER_ID, email: "owner-a@commonswarm.test", displayName: "Owner A" };
 
   const goTrue: GoTrueAuthPort = {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const u = new URL("/auth/v1/authorize", API_URL);
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode() {
       return {
         accessToken: fakeJwt({ sub: currentOAuthUser.id }),
@@ -1812,7 +1789,7 @@ test("Slice 1B security review R1 regression 3: D5 continuity preserves per-owne
     secureStore: secureStorePort,
     webBrowser: {
       async openAuthSessionAsync(url, redirectUrl) {
-        const state = new URL(url).searchParams.get("state")!;
+        const state = testOAuthRedirect(url).searchParams.get("state")!;
         return { type: "success", url: `${redirectUrl}?code=ok&state=${encodeURIComponent(state)}` };
       },
     },

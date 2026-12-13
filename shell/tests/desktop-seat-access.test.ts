@@ -12,6 +12,7 @@ import { createDefaultHostPolicy, type LocalBindingRecord } from "../../src/host
 import { ensureHostStateDir, writeHostEnrollmentFile, writeHostIdentityFile } from "../../src/host/cli/state.js";
 import { DESKTOP_APP_ORIGIN, DESKTOP_IPC_CHANNELS } from "../apps/desktop/src/constants.ts";
 import { DesktopHost } from "../apps/desktop/src/desktop-host.ts";
+import { DesktopSeatTools } from "../apps/desktop/src/seat-tools.ts";
 import { DesktopSeatAccess } from "../apps/desktop/src/seat-access.ts";
 
 const target = cloudTarget("https://api.commonswarm.example", "anonymous");
@@ -386,8 +387,22 @@ test("a directory that never stored a key is removed without contacting the serv
   assert.ok(!existsSync(dir()));
 });
 
-for (const fail of [false, true]) {
-  test(`launch returns unchanged before background setup ${fail ? "fails" : "succeeds"}`, { timeout: 5000 }, async t => {
+for (const [name, refusal, attempts, warning, action] of [
+  ["returns unchanged before background setup succeeds", null, 1, null],
+  ["returns unchanged before background setup fails", null, 2, "seat_access_setup_failed", "failMint"],
+  ["recovers from setup failure", "setup_failed", 2, null],
+  ["recovers from unavailable binding", "binding_unavailable", 2, null],
+  ["stops on host change", "host_changed", 1, "seat_access_host_changed"],
+  ["stops on account change", "account_changed", 1, "seat_access_account_changed"],
+  ["stops on sign out", "signed_out", 1, "seat_access_signed_out"],
+  ["stops on pending revoke", "revoke_pending", 1, "seat_access_revoke_pending"],
+  ["stops on disabled access", "not_enabled", 1, "seat_access_failed"],
+  ["stops on missing seat", "not_found", 1, "seat_access_failed"],
+  ["skips retry after workspace switch", "setup_failed", 1, "seat_access_account_changed", "switch"],
+  ["skips retry after explicit disable", "setup_failed", 1, null, "disable"],
+  ["skips retry after destroy", "setup_failed", 1, null, "destroy"],
+] as const) {
+  test(`launch ${name}`, { timeout: 5000 }, async t => {
     const f = fixture(t);
     const stateDir = join(f.data, "host");
     const paths = ensureHostStateDir(stateDir);
@@ -395,7 +410,7 @@ for (const fail of [false, true]) {
     f.identity.deviceId = f.status.device_id = device.deviceId;
     f.status.bindings = [];
     f.status.active_binding_ids = [];
-    f.state.fail = fail;
+    f.state.fail = action === "failMint";
     const now = new Date().toISOString();
     writeHostIdentityFile(paths, device);
     writeHostEnrollmentFile(paths, { version: 1, owner_user_id: owner, device_id: device.deviceId, device_generation: 1,
@@ -405,6 +420,8 @@ for (const fail of [false, true]) {
     const operationId = randomUUID();
     const principalId = randomUUID();
     const setup = t.mock.method(DesktopSeatAccess.prototype, "ensure");
+    if (refusal) setup.mock.mockImplementationOnce(async () => ({ code: refusal }));
+    const release = t.mock.method(DesktopSeatTools.prototype, "releaseBinding");
     const desktop = new DesktopHost({
       config: { apiUrl: target.url, anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
       dataDir: f.data, platform: "darwin", getMainFrame: () => frame as never,
@@ -451,21 +468,193 @@ for (const fail of [false, true]) {
       } };
       assert.deepEqual(response, expected);
       assert.equal(setup.mock.callCount(), 0);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(setup.mock.callCount(), 1);
       await setup.mock.calls[0]!.result;
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(f.state.mints, 1);
+      assert.equal(release.mock.callCount(), 1);
+      const warnings = () => desktop.getDebugLogSnapshot().entries
+        .filter(entry => entry.action === "seat_access:ensure").map(entry => entry.code);
+      if (attempts === 2) assert.deepEqual(warnings(), []);
+      if (action === "switch") desktop.accounts.setActiveWorkspace(randomUUID());
+      if (action === "disable") {
+        const disabled = await desktop.handleIpc(DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS, { senderFrame: frame } as never, {
+          context: { loginId: activeAccount!.loginId, viewGeneration, workspaceId: workspace },
+          principalId, enabled: false,
+        });
+        assert.deepEqual(disabled, { ok: true, data: { enabled: false } });
+      }
+      if (action === "destroy") await desktop.destroy();
+      t.mock.timers.tick(400);
+      assert.equal(setup.mock.callCount(), attempts);
+      await setup.mock.calls[attempts - 1]!.result;
+      t.mock.timers.tick(1000);
+      assert.equal(setup.mock.callCount(), attempts);
+      const expectedReleases = action === "disable" ? attempts + 1 : attempts;
+      assert.deepEqual(release.mock.calls.map(call => call.arguments[0]), Array(expectedReleases).fill(seat.binding_id));
+      assert.equal(f.state.mints, attempts - (refusal ? 1 : 0));
       assert.deepEqual(response, expected);
-      assert.equal(existsSync(join(f.dir(seat), "profile.json")), !fail);
-      const log = desktop.getDebugLogSnapshot();
-      assert.doesNotMatch(JSON.stringify(log), /sensitive mint failure|seat-access|swm_agt_/);
-      if (fail) assert.ok(log.entries.some(entry => entry.action === "seat_access:ensure" && entry.code === "seat_access_failed"));
+      assert.equal(existsSync(join(f.dir(seat), "profile.json")), !warning && action !== "destroy" && action !== "disable");
+      assert.deepEqual(warnings(), warning ? [warning] : []);
+      assert.doesNotMatch(JSON.stringify(desktop.getDebugLogSnapshot()), /sensitive mint failure|seat-access|swm_agt_/);
     } finally {
-      await desktop.destroy();
+      if (action !== "destroy") await desktop.destroy();
     }
   });
 }
+
+test("launch retry is cancelled before slow list and never clears an off marker or re-mints inside the lock", { timeout: 5000 }, async t => {
+  // Part A: ensure({ reenable: false }) directly refuses a marked-off placement without retiring or minting.
+  {
+    const f = fixture(t);
+    const placement = request(f.initial);
+    assert.ok("dir" in await f.ensure());
+    f.state.revoke = "offline";
+    assert.deepEqual(await f.service.disable(placement), { code: "revoke_pending" });
+    const off = join(f.dir(), ".desktop-seat-off.json");
+    assert.ok(existsSync(off));
+    const mintsBefore = f.state.mints;
+    const revokesBefore = f.revokes.length;
+    assert.deepEqual(await f.service.ensure({ ...placement, reenable: false }), { code: "not_enabled" });
+    assert.ok(existsSync(off), "reenable:false must preserve the off marker");
+    assert.equal(f.state.mints, mintsBefore, "reenable:false must not re-mint");
+    assert.equal(f.revokes.length, revokesBefore, "reenable:false must not retire the off marker");
+  }
+
+  // Part B: slow toggle list() cancels the armed retry before awaiting, and a retry already in pre-lock
+  // prune() when disable() writes the off marker cannot clear it or re-mint once it enters withFileLock.
+  const f = fixture(t);
+  const stateDir = join(f.data, "host");
+  const paths = ensureHostStateDir(stateDir);
+  const device = generateHostDeviceIdentity({ deviceGeneration: 1 });
+  f.identity.deviceId = f.status.device_id = device.deviceId;
+  f.status.bindings = [];
+  f.status.active_binding_ids = [];
+  const now = new Date().toISOString();
+  writeHostIdentityFile(paths, device);
+  writeHostEnrollmentFile(paths, { version: 1, owner_user_id: owner, device_id: device.deviceId, device_generation: 1,
+    label: "Local", cloud_url: target.url, relay_url: null, engine_version: null, enrolled_at: now, updated_at: now });
+  const frame = { url: DESKTOP_APP_ORIGIN + "/", top: null as unknown };
+  frame.top = frame;
+  const principalId = randomUUID();
+  let nextPrincipalId = principalId;
+  let holdPruneStatus = false;
+  const pruneEntered = Promise.withResolvers<void>();
+  const releasePrune = Promise.withResolvers<void>();
+  const desktop = new DesktopHost({
+    config: { apiUrl: target.url, anonKey: "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig" },
+    dataDir: f.data, platform: "darwin", getMainFrame: () => frame as never,
+    openExternal: () => {}, confirmLocalHostAction: async () => true, autoStartEmbeddedHost: false,
+    safeStorage: { isEncryptionAvailable: () => true, encryptString: s => Buffer.from(s), decryptString: b => b.toString() },
+    embeddedHost: { ...f.host, stateDir, stop: async () => {} } as never,
+    onboardingBrokerIpc: {
+      ...f.broker,
+      getStatus: async (socket) => {
+        if (holdPruneStatus) {
+          holdPruneStatus = false;
+          pruneEntered.resolve();
+          await releasePrune.promise;
+        }
+        return f.broker.getStatus(socket);
+      },
+      approveControlKey: async () => assert.fail(),
+      addOrUpdateBinding: async (_socket, _token, row) => {
+        f.status.bindings.push(row);
+        f.status.active_binding_ids.push(row.binding_id);
+        return row;
+      },
+    },
+    transport: {
+      command: async (...args: Parameters<typeof f.command>) => {
+        const cmd = args[1].command;
+        if (cmd.kind === "create_and_bind_agent_thread") return {
+          status: "accepted", principal: { principal_id: nextPrincipalId },
+          binding: { binding_id: cmd.binding_id, binding_epoch: 2 },
+        };
+        return f.command(...args);
+      },
+      read: async () => ({}), disconnect: async () => {},
+    } as never,
+  });
+  try {
+    await desktop.accounts.commitSignedInSession({
+      accessToken: "owner-session", refreshToken: "refresh", expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      user: { id: owner, email: "owner@example.com", label: "Owner" },
+    });
+    desktop.accounts.setActiveWorkspace(workspace);
+    const { activeAccount, viewGeneration } = desktop.getAuthStateSnapshot();
+    const ctx = { loginId: activeAccount!.loginId, viewGeneration, workspaceId: workspace };
+
+    // Scenario 1: slow access.list() during HOST_SET_SEAT_TOOLS(false) cancels armed retry before any await.
+    const setupSpy = t.mock.method(DesktopSeatAccess.prototype, "ensure");
+    setupSpy.mock.mockImplementationOnce(async () => ({ code: "setup_failed" }));
+    const listEntered = Promise.withResolvers<void>();
+    const releaseList = Promise.withResolvers<void>();
+    const realList = DesktopSeatAccess.prototype.list;
+    const listSpy = t.mock.method(DesktopSeatAccess.prototype, "list", async function (this: DesktopSeatAccess) {
+      listEntered.resolve();
+      await releaseList.promise;
+      return realList.call(this);
+    });
+    const res1 = await desktop.handleIpc(DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT, { senderFrame: frame } as never, {
+      context: ctx, workspaceId: workspace, name: "Builder", provider: "codex", cwd: stateDir, operationId: randomUUID(),
+    });
+    assert.equal(res1.ok, true);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await new Promise(resolve => setImmediate(resolve));
+    await setupSpy.mock.calls[0]!.result;
+    assert.equal(setupSpy.mock.callCount(), 1);
+    const disablePending = desktop.handleIpc(DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS, { senderFrame: frame } as never, {
+      context: ctx, principalId, enabled: false,
+    });
+    await listEntered.promise;
+    t.mock.timers.tick(400);
+    assert.equal(setupSpy.mock.callCount(), 1, "retry timer must be cancelled before awaiting list()");
+    releaseList.resolve();
+    assert.deepEqual(await disablePending, { ok: true, data: { enabled: false } });
+    assert.equal(f.state.mints, 0);
+    listSpy.mock.restore();
+    setupSpy.mock.restore();
+
+    // Scenario 2: retry timer fires and pauses inside pre-lock prune() before disable() writes offMarker;
+    // when the retry resumes into withFileLock, it must keep offMarker intact and never re-mint.
+    t.mock.timers.reset();
+    nextPrincipalId = randomUUID();
+    const setupSpy2 = t.mock.method(DesktopSeatAccess.prototype, "ensure");
+    setupSpy2.mock.mockImplementationOnce(async () => ({ code: "setup_failed" }));
+    const res2 = await desktop.handleIpc(DESKTOP_IPC_CHANNELS.HOST_LAUNCH_NATIVE_AGENT, { senderFrame: frame } as never, {
+      context: ctx, workspaceId: workspace, name: "Builder2", provider: "codex", cwd: stateDir, operationId: randomUUID(),
+    });
+    assert.equal(res2.ok, true, JSON.stringify(res2));
+    const seat2 = f.status.bindings[f.status.bindings.length - 1]!;
+    const dir2 = f.dir(seat2);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await new Promise(resolve => setImmediate(resolve));
+    await setupSpy2.mock.calls[0]!.result;
+    // Seed an owned seat directory + credential for seat2 so disable() writes offMarker.
+    assert.ok("dir" in await (desktop as unknown as { seatAccess: DesktopSeatAccess }).seatAccess.ensure({
+      bindingId: seat2.binding_id, bindingEpoch: seat2.binding_epoch, principalId: seat2.principal_id,
+    }));
+    const mintsBeforeDisable = f.state.mints;
+    holdPruneStatus = true;
+    t.mock.timers.tick(400);
+    await pruneEntered.promise;
+    // Owner disables seat2 while the retry is paused before the lock; keep revoke offline so offMarker stays.
+    f.state.revoke = "offline";
+    const disable2 = await desktop.handleIpc(DESKTOP_IPC_CHANNELS.HOST_SET_SEAT_TOOLS, { senderFrame: frame } as never, {
+      context: ctx, principalId: seat2.principal_id, enabled: false,
+    });
+    assert.equal(disable2.ok, false);
+    const off2 = join(dir2, ".desktop-seat-off.json");
+    assert.ok(existsSync(off2), "disable() must write offMarker before releasing lock");
+    releasePrune.resolve();
+    await setupSpy2.mock.calls[setupSpy2.mock.callCount() - 1]!.result;
+    assert.ok(existsSync(off2), "paused launch retry must leave offMarker intact");
+    assert.equal(f.state.mints, mintsBeforeDisable, "paused launch retry must not re-mint after disable");
+  } finally {
+    await desktop.destroy();
+  }
+});
 
 test("seat tools list shows only live owner-only native placements and their stored key state", async t => {
   const { initial, service, status, ensure, dir } = fixture(t);

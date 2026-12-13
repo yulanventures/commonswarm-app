@@ -6,8 +6,7 @@
  *   `MobileSecureCredentialStore` (`AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`), failing
  *   closed if keystore is unavailable (zero plaintext AsyncStorage/SQLite fallback).
  * - OAuth uses `ASWebAuthenticationSession` (iOS) / Custom Tabs (Android) via
- *   `MobileWebBrowserPort` (never embedded WebView), preferring claimed HTTPS
- *   Universal Links / App Links (`https://commonswarm.com/auth/callback`) over
+ *   `MobileWebBrowserPort` (never embedded WebView), defaulting to
  *   `commonswarm://auth/callback`, bound to a single outstanding expiring S256 PKCE attempt.
  * - Deep links strictly allowlist `/auth/callback`, `/invite`, and `/app`, rejecting
  *   untrusted origins, disallowed schemes, traversal, and secret query/fragment parameters.
@@ -315,7 +314,7 @@ export class MobileHost {
     this.config = validatePublicShellConfig(options.config, options.configOptions);
     this.allowLocalhostHttp = Boolean(options.configOptions?.allowLoopbackHttp);
     this.webBrowser = options.webBrowser;
-    this.supportsClaimedHttpsLinks = options.supportsClaimedHttpsLinks ?? true;
+    this.supportsClaimedHttpsLinks = options.supportsClaimedHttpsLinks ?? false;
     this.claimedHttpsCallbackUrl = options.claimedHttpsCallbackUrl ?? MOBILE_CLAIMED_HTTPS_CALLBACK_URL;
     this.universalLinkOrigin = options.universalLinkOrigin ?? MOBILE_UNIVERSAL_LINK_ORIGIN;
     this.customScheme = options.customScheme ?? MOBILE_CUSTOM_SCHEME;
@@ -482,7 +481,8 @@ export class MobileHost {
 
   /**
    * Launch system-browser S256 PKCE OAuth (`ASWebAuthenticationSession` / Custom Tabs).
-   * Prefers claimed HTTPS Universal Links / App Links over `commonswarm://auth/callback`.
+   * Defaults to the custom scheme `commonswarm://auth/callback`. On iOS, claimed
+   * HTTPS requires Associated Domains and a live apple-app-site-association file.
    */
   async signInWithOAuth(input: {
     readonly provider: ShellAuthProvider;
@@ -507,6 +507,7 @@ export class MobileHost {
     let safeAuthorizeUrl: string;
     try {
       safeAuthorizeUrl = validateMobileAuthorizeUrl(authorizeUrl, this.config, {
+        expected: { callbackUrl: resolved.callbackUrl, state: attempt.state },
         allowLocalhostHttp: this.allowLocalhostHttp,
       });
     } catch (error) {

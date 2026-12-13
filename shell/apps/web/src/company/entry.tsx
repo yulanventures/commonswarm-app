@@ -330,13 +330,19 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
     refreshVersion: number;
     snapshot: OwnerHostDirectorySnapshot;
   } | null>(null);
+  // Stopping the subscription also releases its live relays. Wake it in place for a
+  // same-scope refresh, and tag each read with the version it actually started for.
+  const requestedVersion = useRef(refreshVersion);
+  const wake = useRef<(() => void) | null>(null);
   useEffect(() => {
+    requestedVersion.current = refreshVersion;
     if (!scopeKey) {
       setDirectory(null);
       return;
     }
     let snapshot = EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
-    const publish = () => setDirectory({ scopeKey, refreshVersion, snapshot });
+    let readVersion = refreshVersion;
+    const publish = () => setDirectory({ scopeKey, refreshVersion: readVersion, snapshot });
     const pinned = runtime.accounts.pinContext?.();
     if (
       !loginId || !workspaceId || !runtime.connection || !pinned ||
@@ -344,8 +350,12 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
       pinned.workspaceId !== workspaceId ||
       formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration) !== scopeKey
     ) {
+      wake.current = () => {
+        readVersion = requestedVersion.current;
+        publish();
+      };
       publish();
-      return;
+      return () => { wake.current = null; };
     }
     const pairing = runtime.stockRelayPairing;
     const stockPairing = runtime.stockPairing;
@@ -373,130 +383,151 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
       if (!disposed) publish();
     };
     const stop = subscribeStockDirectory(pinned, async (signal) => {
-      if (
-        !retriedPendingRevocations &&
-        runtime.retryPendingControlKeyRevocations &&
-        (runtime.listPendingControlKeyRevocations?.(pinned.userId).length ?? 0) > 0
-      ) {
-        retriedPendingRevocations = true;
-        void runtime.retryPendingControlKeyRevocations(pinned, { signal }).catch(() => {
-          retriedPendingRevocations = false;
-        });
+      const explicitRefresh = readVersion !== requestedVersion.current;
+      if (explicitRefresh) {
+        readVersion = requestedVersion.current;
+        // Preserve the fresh pairing and revocation attempts of a new subscription.
+        autoCoordinatorPromise = null;
+        retriedPendingRevocations = false;
       }
-      const [result, local] = await Promise.all([
-        fetchOwnerHostDirectoryResult({
-          apiUrl: runtime.config.apiUrl,
-          anonKey: runtime.config.anonKey,
-          pinned,
-          signal,
-          getAccessToken: (context, abort) => runtime.accounts.getValidAccessToken(context, { signal: abort }),
-          readOwnerDirectoryRpc: (resource, context, abort) =>
-            runtime.connection.read<Record<string, unknown>>(context, { resource }, abort),
-        }),
-        desktop
-          ?.getLocalHostStatus({
-            context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId!, viewGeneration: pinned.viewGeneration },
-          })
-          .catch(() => undefined),
-      ]);
-      if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
-        clear();
-        return [];
-      }
-      if (result.kind !== "ok") {
-        if (result.kind === "transient_error") return undefined;
-        clear();
-        return [];
-      }
-      const localId = local?.ok ? local.data.deviceId : undefined;
-      const localRunning = Boolean(local?.ok && local.data.state === "running");
-      let pairedConfigsByDeviceId = new Map<string, RelayE2eeV2ClientConfig>();
-      let pairingStatesByDeviceId = new Map<string, StockRelayPairingKind>();
-      const trustSourcesByDeviceId = new Map<string, "account" | "sas">();
-      let keyStatusKind: OwnerControlKeyStatusKind = null;
-      if (useAutoPairing && stockPairing) {
-        const hasRemoteDevices = result.directory.devices.some((host) => host.deviceId !== localId);
-        if (hasRemoteDevices || autoCoordinatorPromise !== null) {
-          const autoCoordinator = await getAutoCoordinator();
-          if (autoCoordinator) {
-            const synced = await autoCoordinator.sync(result.directory.devices, pinned, {
-              localDeviceId: localId ?? null,
-              signal,
-            });
-            pairedConfigsByDeviceId = new Map(synced.pairedConfigsByDeviceId);
-            pairingStatesByDeviceId = new Map(synced.pairingStatesByDeviceId);
-            keyStatusKind = synced.keyStatus?.kind ?? null;
-            for (const [deviceId, resolved] of synced.resolvedByDeviceId) {
-              if (resolved.kind === "ready") {
-                trustSourcesByDeviceId.set(deviceId, resolved.trustSource);
+      try {
+        if (
+          !retriedPendingRevocations &&
+          runtime.retryPendingControlKeyRevocations &&
+          (runtime.listPendingControlKeyRevocations?.(pinned.userId).length ?? 0) > 0
+        ) {
+          retriedPendingRevocations = true;
+          void runtime.retryPendingControlKeyRevocations(pinned, { signal }).catch(() => {
+            retriedPendingRevocations = false;
+          });
+        }
+        const [result, local] = await Promise.all([
+          fetchOwnerHostDirectoryResult({
+            apiUrl: runtime.config.apiUrl,
+            anonKey: runtime.config.anonKey,
+            pinned,
+            signal,
+            getAccessToken: (context, abort) => runtime.accounts.getValidAccessToken(context, { signal: abort }),
+            readOwnerDirectoryRpc: (resource, context, abort) =>
+              runtime.connection.read<Record<string, unknown>>(context, { resource }, abort),
+          }),
+          desktop
+            ?.getLocalHostStatus({
+              context: { loginId: pinned.loginId, workspaceId: pinned.workspaceId!, viewGeneration: pinned.viewGeneration },
+            })
+            .catch(() => undefined),
+        ]);
+        if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
+          clear();
+          return [];
+        }
+        if (result.kind !== "ok") {
+          if (result.kind === "transient_error" && !explicitRefresh) return undefined;
+          snapshot = EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
+          return [];
+        }
+        const localId = local?.ok ? local.data.deviceId : undefined;
+        const localRunning = Boolean(local?.ok && local.data.state === "running");
+        let pairedConfigsByDeviceId = new Map<string, RelayE2eeV2ClientConfig>();
+        let pairingStatesByDeviceId = new Map<string, StockRelayPairingKind>();
+        const trustSourcesByDeviceId = new Map<string, "account" | "sas">();
+        let keyStatusKind: OwnerControlKeyStatusKind = null;
+        if (useAutoPairing && stockPairing) {
+          const hasRemoteDevices = result.directory.devices.some((host) => host.deviceId !== localId);
+          if (hasRemoteDevices || autoCoordinatorPromise !== null) {
+            const autoCoordinator = await getAutoCoordinator();
+            if (autoCoordinator) {
+              const synced = await autoCoordinator.sync(result.directory.devices, pinned, {
+                localDeviceId: localId ?? null,
+                signal,
+              });
+              pairedConfigsByDeviceId = new Map(synced.pairedConfigsByDeviceId);
+              pairingStatesByDeviceId = new Map(synced.pairingStatesByDeviceId);
+              keyStatusKind = synced.keyStatus?.kind ?? null;
+              for (const [deviceId, resolved] of synced.resolvedByDeviceId) {
+                if (resolved.kind === "ready") {
+                  trustSourcesByDeviceId.set(deviceId, resolved.trustSource);
+                }
               }
             }
           }
-        }
-      } else if (pairing) {
-        const resolvedEntries = await Promise.all(
-          result.directory.devices.map(async (host) => {
-            if (host.deviceId === localId) return null;
-            const raw = await pairing(host, pinned).catch(() => null);
-            return [host.deviceId, normalizeStockRelayPairingResult(raw)] as const;
-          }),
-        );
-        for (const entry of resolvedEntries) {
-          if (!entry) continue;
-          pairingStatesByDeviceId.set(entry[0], entry[1].kind);
-          if (entry[1].kind === "ready") {
-            pairedConfigsByDeviceId.set(entry[0], entry[1].config);
-            trustSourcesByDeviceId.set(entry[0], entry[1].trustSource);
+        } else if (pairing) {
+          const resolvedEntries = await Promise.all(
+            result.directory.devices.map(async (host) => {
+              if (host.deviceId === localId) return null;
+              const raw = await pairing(host, pinned).catch(() => null);
+              return [host.deviceId, normalizeStockRelayPairingResult(raw)] as const;
+            }),
+          );
+          for (const entry of resolvedEntries) {
+            if (!entry) continue;
+            pairingStatesByDeviceId.set(entry[0], entry[1].kind);
+            if (entry[1].kind === "ready") {
+              pairedConfigsByDeviceId.set(entry[0], entry[1].config);
+              trustSourcesByDeviceId.set(entry[0], entry[1].trustSource);
+            }
           }
         }
-      }
-      if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
-        clear();
-        return [];
-      }
-      const built = buildOwnerHostDirectory({
-        scopeKey,
-        ownerUserId: pinned.userId,
-        workspaceId,
-        devices: result.directory.devices,
-        bindings: result.directory.bindings,
-        localDeviceId: localId,
-        localDeviceRunning: localRunning,
-        pairedConfigsByDeviceId,
-        pairingStatesByDeviceId,
-        trustSourcesByDeviceId,
-        keyStatusKind,
-      });
-      // Publish the snapshot only after the registry has applied the corresponding targets.
-      snapshot = built.snapshot;
-      return built.pairedTargets.map(({ host, binding, config }) => ({
-        host,
-        binding,
-        options: {
-          apiUrl: runtime.config.apiUrl,
-          anonKey: runtime.config.anonKey,
-          relayE2eeV2: config,
-          getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
-          ...(runtime.sessionWebSocketFactory
-            ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory }
+        if (disposed || signal.aborted || !pinned.isCurrent(workspaceId)) {
+          clear();
+          return [];
+        }
+        const built = buildOwnerHostDirectory({
+          scopeKey,
+          ownerUserId: pinned.userId,
+          workspaceId,
+          devices: result.directory.devices,
+          bindings: result.directory.bindings,
+          localDeviceId: localId,
+          localDeviceRunning: localRunning,
+          pairedConfigsByDeviceId,
+          pairingStatesByDeviceId,
+          trustSourcesByDeviceId,
+          keyStatusKind,
+        });
+        // Publish the snapshot only after the registry has applied the corresponding targets.
+        snapshot = built.snapshot;
+        return built.pairedTargets.map(({ host, binding, config }) => ({
+          host,
+          binding,
+          options: {
+            apiUrl: runtime.config.apiUrl,
+            anonKey: runtime.config.anonKey,
+            relayE2eeV2: config,
+            getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
+            ...(runtime.sessionWebSocketFactory
+              ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory }
+              : {}),
+          },
+          ...(stockPairing
+            ? {
+                sendHostUpdate: (targetVersion: string) =>
+                  stockPairing.sendHostUpdate({
+                    pinned,
+                    host,
+                    targetVersion,
+                    getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
+                    ...(runtime.sessionWebSocketFactory
+                      ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory }
+                      : {}),
+                  }),
+              }
             : {}),
-        },
-        ...(stockPairing
-          ? {
-              sendHostUpdate: (targetVersion: string) =>
-                stockPairing.sendHostUpdate({
-                  pinned,
-                  host,
-                  targetVersion,
-                  getAccessToken: (context: typeof pinned) => runtime.accounts.getValidAccessToken(context),
-                  ...(runtime.sessionWebSocketFactory
-                    ? { mainProcessAuth: true, webSocketFactory: runtime.sessionWebSocketFactory }
-                    : {}),
-                }),
-            }
-          : {}),
-      }));
-    }, { onRefreshSettled: publish });
+        }));
+      } catch (error) {
+        if (explicitRefresh) {
+          snapshot = EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
+          return [];
+        }
+        throw error;
+      }
+    }, {
+      onRefreshSettled: publish,
+      onWake(trigger) {
+        wake.current = trigger;
+        return () => { wake.current = null; };
+      },
+    });
     const unwatch = runtime.accounts.onChange(() => {
       if (!pinned.isCurrent(pinned.workspaceId)) {
         clear();
@@ -508,11 +539,16 @@ export function useStockRemoteDirectory(refreshVersion = 0): {
       unwatch();
       stop();
     };
-  }, [runtime, loginId, workspaceId, scopeKey, refreshVersion]);
-  const current = directory?.scopeKey === scopeKey && directory.refreshVersion === refreshVersion;
+  }, [runtime, loginId, workspaceId, scopeKey]);
+  useEffect(() => {
+    if (requestedVersion.current === refreshVersion) return;
+    requestedVersion.current = refreshVersion;
+    wake.current?.();
+  }, [refreshVersion]);
+  const sameScope = directory?.scopeKey === scopeKey;
   return {
-    pending: Boolean(scopeKey && !current),
-    snapshot: current && directory.snapshot.workspaceId === workspaceId
+    pending: Boolean(scopeKey && (!sameScope || directory.refreshVersion !== refreshVersion)),
+    snapshot: sameScope && directory.snapshot.workspaceId === workspaceId
       ? directory.snapshot
       : EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
   };

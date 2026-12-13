@@ -1,11 +1,7 @@
 /**
- * Mobile S256 PKCE OAuth session strategy (`expo-auth-session` / `ASWebAuthenticationSession`
- * on iOS and Custom Tabs on Android; NEVER embedded WebView) — Milestone A3, security review Criterion #3.
- *
- * Callback preference order:
- *   1. Claimed HTTPS Universal Link / App Link (`https://commonswarm.com/auth/callback`)
- *   2. Custom URI scheme fallback (`commonswarm://auth/callback`) ONLY when claimed HTTPS
- *      links are unsupported on the target environment.
+ * Mobile OAuth uses the system browser with S256 PKCE and defaults to
+ * commonswarm://auth/callback. On iOS, opting into claimed HTTPS requires
+ * Associated Domains and a live apple-app-site-association file.
  */
 import type { PublicShellConfig } from "../../../packages/contracts/src/index.ts";
 import {
@@ -88,7 +84,10 @@ export function resolveMobileCallbackUrl(options: {
 export function validateMobileAuthorizeUrl(
   rawUrl: string,
   config: PublicShellConfig,
-  options: { readonly allowLocalhostHttp?: boolean } = {},
+  options: {
+    readonly allowLocalhostHttp?: boolean;
+    readonly expected?: { readonly callbackUrl: string; readonly state: string };
+  } = {},
 ): string {
   let parsed: URL;
   try {
@@ -110,12 +109,39 @@ export function validateMobileAuthorizeUrl(
       "Mobile OAuth authorize URL must target the configured apiUrl /auth/v1/authorize endpoint.",
     );
   }
+  const methods = parsed.searchParams.getAll("code_challenge_method");
+  const challenges = parsed.searchParams.getAll("code_challenge");
   if (
-    parsed.searchParams.get("code_challenge_method") !== "S256" ||
-    !parsed.searchParams.get("code_challenge") ||
-    !parsed.searchParams.get("state")
+    methods.length !== 1 || methods[0]?.toLowerCase() !== "s256" ||
+    challenges.length !== 1 || !/^[A-Za-z0-9_-]{43,128}$/.test(challenges[0] ?? "")
   ) {
-    throw new MobileAuthSecurityError("missing_pkce_params", "Mobile OAuth authorize URL must include S256 PKCE challenge and state.");
+    throw new MobileAuthSecurityError("missing_pkce_params", "Mobile OAuth requires a valid S256 PKCE challenge.");
+  }
+
+  // GoTrue returns the client state inside redirect_to alongside the authorization code.
+  const targets = parsed.searchParams.getAll("redirect_to");
+  let redirect: URL;
+  try {
+    redirect = new URL(targets[0] ?? "");
+  } catch {
+    throw new MobileAuthSecurityError("invalid_redirect_to", "Mobile OAuth requires a valid redirect_to URL.");
+  }
+  const states = redirect.searchParams.getAll("state");
+  if (targets.length !== 1 || states.length !== 1 || !states[0] || redirect.username || redirect.password) {
+    throw new MobileAuthSecurityError("invalid_redirect_to", "Mobile OAuth requires one callback with a non-empty state and no credentials.");
+  }
+  if (options.expected) {
+    const callbackUrl = redirect.protocol === "https:" || redirect.protocol === "http:"
+      ? `${redirect.origin}${redirect.pathname}`
+      : `${redirect.protocol}//${redirect.host.toLowerCase()}${redirect.pathname}`;
+    if (
+      callbackUrl !== options.expected.callbackUrl ||
+      states[0] !== options.expected.state ||
+      Array.from(redirect.searchParams.keys()).some((key) => key !== "state") ||
+      redirect.href.includes("#")
+    ) {
+      throw new MobileAuthSecurityError("invalid_redirect_to", "Mobile OAuth redirect_to does not match the sign-in attempt.");
+    }
   }
   return parsed.toString();
 }

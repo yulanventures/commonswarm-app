@@ -17,6 +17,7 @@
  *    expo-module.config.json), production adapter wiring, zero `node:*` / `Buffer` / `AsyncStorage`
  *    in `shell/apps/mobile/src/` and `shell/apps/mobile/modules/`, and trademark hygiene.
  */
+import { testAuthorizeBuilder, testOAuthRedirect } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign as nodeCryptoSign } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -198,15 +199,7 @@ function createPersistentKeychainNativeModuleDouble(options: { readonly backedBy
 function createMinimalGoTrue(): GoTrueAuthPort {
   let seq = 0;
   return {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const u = new URL("/auth/v1/authorize", API_URL);
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode() {
       seq += 1;
       const tokens: ShellSessionTokens = {
@@ -263,7 +256,7 @@ function createMinimalTransport(): EnvironmentTransportPort {
 function createAutoOAuthWebBrowser(): ExpoWebBrowserModuleLike {
   return {
     async openAuthSessionAsync(url, redirectUrl) {
-      const state = new URL(url).searchParams.get("state")!;
+      const state = testOAuthRedirect(url).searchParams.get("state")!;
       return {
         type: "success",
         url: `${redirectUrl}?code=owner-native-code&state=${encodeURIComponent(state)}`,

@@ -154,6 +154,12 @@ test("thread search output keeps only the seat's own or admitted family threads 
     { matches: [match(threadA, projectA, `${"s".repeat(235)}${token}`)] }, seat, cleanFor(seat),
   );
   assert.deepEqual(straddling, { matches: [] }, "a secret cut by the 240 limit is still caught");
+  const messageId = "message:thread%3Aproject%3A".padEnd(160, "x");
+  const encoded = scopedThreadSearchResult({ matches: [
+    match(threadA, projectA, "Visible", { messageId }),
+    match(threadA, projectA, "Hidden", { messageId: messageId + token + "%3Aend" }),
+  ] }, seat, cleanFor(seat));
+  assert.deepEqual((encoded?.matches as Array<{ messageId: string }>).map(row => row.messageId), [messageId]);
   const secretMessageId = scopedThreadSearchResult(
     {
       matches: [

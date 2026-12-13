@@ -1,5 +1,5 @@
 import inventory from "./stock-protocol-inventory.js";
-import { MAX_TOOL_OVERRIDES, safeThreadGroup, safeThreadTag, STOCK_THREAD_ID, TOOL_OVERRIDE_NAME } from "./stock-commands.js";
+import { isOpaqueEngineId, MAX_TOOL_OVERRIDES, safeThreadGroup, safeThreadTag, STOCK_THREAD_ID, TOOL_OVERRIDE_NAME } from "./stock-commands.js";
 
 export { STOCK_THREAD_ID };
 export { STOCK_DEVICE_HUB_PREFIX } from "./stock-device-hub.js";
@@ -537,7 +537,6 @@ const MAX_MCP_APP_CONTENT = 64;
 const MAX_MCP_APP_JSON_BYTES = 64 * 1024;
 const MAX_MCP_APP_DEPTH = 8;
 const MAX_ACP_CURSOR = 65_536;
-const MCP_APP_ITEM_ID = /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,255}$/;
 const MCP_TOOL_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}$/;
 const MCP_APP_DOCUMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -547,8 +546,8 @@ function exactStockKeys(input: StockRecord, required: readonly string[], optiona
     Object.keys(input).every((key) => required.includes(key) || optional.includes(key));
 }
 
-function safeMcpAppItemId(raw: unknown): string | null {
-  return typeof raw === "string" && MCP_APP_ITEM_ID.test(raw) ? raw : null;
+function safeEngineId(raw: unknown): string | null {
+  return isOpaqueEngineId(raw) ? raw : null;
 }
 
 function safeMcpToolName(raw: unknown): string | null {
@@ -1265,7 +1264,7 @@ function scopedDevicePeerInput(method: string, input: StockRecord, scope: StockB
       return onlyKeys(input, ["environmentId"]) && environmentId ? { environmentId } : null;
     }
     case "peerLinks.answerRequest": {
-      const turnItemId = safeItemId(input.turnItemId);
+      const turnItemId = safeEngineId(input.turnItemId);
       const answer = stockRecord(input.answer);
       if (!onlyKeys(input, ["threadId", "turnItemId", "answer"]) || !boundThread(input.threadId) || !turnItemId ||
           !answer) return null;
@@ -1310,7 +1309,7 @@ function scopedDevicePeerInput(method: string, input: StockRecord, scope: StockB
         out.projectId = projectId;
       }
       if (input.turnItemId !== undefined) {
-        const turnItemId = safeItemId(input.turnItemId);
+        const turnItemId = safeEngineId(input.turnItemId);
         if (!turnItemId) return null;
         out.turnItemId = turnItemId;
       }
@@ -1320,7 +1319,7 @@ function scopedDevicePeerInput(method: string, input: StockRecord, scope: StockB
       if (!onlyKeys(input, ["threadId", "turnItemId", "handoffId"]) || !boundThread(input.threadId)) return null;
       const out: StockRecord = { threadId: scope.threadId };
       if (input.turnItemId !== undefined) {
-        const turnItemId = safeItemId(input.turnItemId);
+        const turnItemId = safeEngineId(input.turnItemId);
         if (!turnItemId) return null;
         out.turnItemId = turnItemId;
       }
@@ -1626,7 +1625,7 @@ export function scopedRpcInput(
       return input.threadId === scope.threadId ? { threadId: scope.threadId } : null;
     case "orchestration.forceStopThread": {
       if (input.threadId !== scope.threadId) return null;
-      if (input.runId !== undefined && !safeItemId(input.runId)) return null;
+      if (input.runId !== undefined && !safeEngineId(input.runId)) return null;
       return { threadId: scope.threadId, ...(typeof input.runId === "string" ? { runId: input.runId } : {}) };
     }
     case "orchestration.getFullThreadDiff": {
@@ -1652,14 +1651,14 @@ export function scopedRpcInput(
       };
     }
     case "orchestration.getTurnItem": {
-      const itemId = safeItemId(input.itemId);
+      const itemId = safeEngineId(input.itemId);
       if (input.threadId !== scope.threadId || !itemId) return null;
       const revision = typeof input.revision === "string" && input.revision.length <= 128 && !/[\x00-\x1f\x7f]/.test(input.revision)
         ? input.revision : undefined;
       return { threadId: scope.threadId, itemId, ...(revision !== undefined ? { revision } : {}) };
     }
     case "orchestration.subscribeCommandOutput": {
-      const itemId = safeItemId(input.itemId);
+      const itemId = safeEngineId(input.itemId);
       return input.threadId === scope.threadId && itemId ? { threadId: scope.threadId, itemId } : null;
     }
     case "orchestration.searchThread":
@@ -1708,7 +1707,7 @@ export function scopedRpcInput(
     }
     case "orchestration.stopWorkflow": {
       const threadId = familyThread(input.threadId);
-      const subagentId = safeItemId(input.subagentId);
+      const subagentId = safeEngineId(input.subagentId);
       return threadId && subagentId ? { threadId, subagentId } : null;
     }
     case "workflows.subscribe":
@@ -1720,7 +1719,7 @@ export function scopedRpcInput(
     case "workflows.get":
     case "workflows.resume": {
       if (!isAdmittedHostScopedStockBinding(scope)) return null;
-      const runId = safeItemId(input.runId);
+      const runId = safeEngineId(input.runId);
       return runId ? { runId } : null;
     }
     case "workflows.about": {
@@ -1731,7 +1730,7 @@ export function scopedRpcInput(
     }
     case "workflows.answer": {
       if (!isAdmittedHostScopedStockBinding(scope)) return null;
-      const runId = safeItemId(input.runId);
+      const runId = safeEngineId(input.runId);
       const name = workflowText(input.name, 255);
       const choice = workflowText(input.choice, 4096);
       if (!runId || !name || !choice) return null;
@@ -1741,14 +1740,14 @@ export function scopedRpcInput(
     }
     case "workflows.cancel": {
       if (!isAdmittedHostScopedStockBinding(scope)) return null;
-      const runId = safeItemId(input.runId);
+      const runId = safeEngineId(input.runId);
       if (!runId) return null;
       if (input.reason === undefined) return { runId };
       const reason = workflowText(input.reason, 64_000, true);
       return reason !== null ? { runId, reason } : null;
     }
     case "agentFeedback.answerRequest": {
-      const turnItemId = safeItemId(input.turnItemId);
+      const turnItemId = safeEngineId(input.turnItemId);
       if (input.threadId !== scope.threadId || !turnItemId ||
           (input.answer !== "send" && input.answer !== "decline")) return null;
       return {
@@ -1757,7 +1756,7 @@ export function scopedRpcInput(
       };
     }
     case "secrets.answerRequest": {
-      const turnItemId = safeItemId(input.turnItemId);
+      const turnItemId = safeEngineId(input.turnItemId);
       const answer = stockRecord(input.answer);
       if (input.threadId !== scope.threadId || !turnItemId || !answer) return null;
       if (answer.type === "decline") {
@@ -2183,7 +2182,7 @@ export function scopedRpcInput(
     case "mcpApps.updateModelContext": {
       // An app runs on the bound thread's own session: only its local owner may drive it.
       if (!isLocalOwnerStockScope(scope) || isHostScopedStockBinding(scope)) return null;
-      const target = { threadId: scope.threadId, itemId: safeMcpAppItemId(input.itemId) };
+      const target = { threadId: scope.threadId, itemId: safeEngineId(input.itemId) };
       if (input.threadId !== scope.threadId || !target.itemId) return null;
       if (method === "mcpApps.callTool") {
         if (!exactStockKeys(input, ["threadId", "itemId", "name", "arguments"])) return null;
@@ -3281,7 +3280,6 @@ function cleanedIdentity(raw: unknown, valid: (value: string) => boolean, clean:
 }
 
 const validEnvironmentId = (value: string) => /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/.test(value);
-const validOpaqueId = (value: string) => /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,255}$/.test(value);
 
 /**
  * The bound thread's move to a linked environment, rebuilt per state. Peer identities (the
@@ -3291,7 +3289,7 @@ const validOpaqueId = (value: string) => /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,255}$/
 export function scopedThreadHandoffState(raw: unknown, clean: StockClean): StockRecord | null {
   const row = stockRecord(raw);
   if (!row || typeof row.state !== "string") return null;
-  const handoffId = cleanedIdentity(row.handoffId, validOpaqueId, clean);
+  const handoffId = cleanedIdentity(row.handoffId, isOpaqueEngineId, clean);
   const environmentId = cleanedIdentity(row.environmentId, validEnvironmentId, clean);
   const label = cleanedText(row.label, clean, 256, true);
   if (!handoffId || !environmentId || label === null) return null;
@@ -3548,7 +3546,7 @@ export function scopedThreadSearchResult(
     if (rawCreatedAt !== null && messageCreatedAt !== rawCreatedAt) continue;
     const hits = safeBoundInt(match.hits, 0, Number.MAX_SAFE_INTEGER);
     if (typeof match.messageId === "string" && clean(match.messageId) !== match.messageId) continue;
-    const validMessageId = safeItemId(match.messageId);
+    const validMessageId = safeEngineId(match.messageId);
     const messageId = validMessageId !== null && clean(validMessageId) === validMessageId ? validMessageId : null;
     matches.push({
       threadId, projectId, source, snippet, messageCreatedAt,

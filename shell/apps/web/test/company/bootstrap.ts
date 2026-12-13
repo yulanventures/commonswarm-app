@@ -1,5 +1,9 @@
+import { createElement, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import type { CompanyRuntime } from "../../src/company/workspace.tsx";
 import { StockRelayConnection } from "../../../../packages/session-client/src/stock-relay.ts";
+import { remoteStockEnvironments } from "../../../../packages/session-client/src/stock-remote-registry.ts";
 import { SEED_STATE, SEED_DM_SIGNALS } from "../../src/capture/seed.ts";
 import { captureInvitations } from "../../src/capture/invitations.ts";
 import {
@@ -93,6 +97,7 @@ function switchFixtureAccountSameWorkspace(options?: { readonly holdDirectory?: 
     ],
   };
 
+  // Render the new login before account listeners can clear the old directory.
   flushSync(() => {
     patch({
       activeAccount: state.activeAccount
@@ -100,8 +105,8 @@ function switchFixtureAccountSameWorkspace(options?: { readonly holdDirectory?: 
         : null,
       activeWorkspaceId: sharedWorkspaceId,
     });
-    for (const notify of accountListeners) notify();
   });
+  for (const notify of accountListeners) notify();
 }
 
 function bumpFixtureViewGeneration(options?: { readonly holdDirectory?: boolean }) {
@@ -431,16 +436,36 @@ export async function bootstrapWebShell() {
   const empty = params.has("empty");
   const cold = params.get("cold");
   let holdPin = cold === "remote";
+  let failRefresh = false;
+  let throwRefresh = false;
   let localSync: Promise<void> | undefined;
   if (cold === "signed-out") patch({ activeAccount: null, accounts: [] });
-  if (cold === "remote" || cold === "held") {
+  if (cold === "remote" || cold === "held" || cold === "unbound") {
     setFixtureHostDirectory("mixed");
-    if (directoryFixture) directoryFixture = { ...directoryFixture, bindings: directoryFixture.bindings.slice(0, 1) };
+    const initial = directoryFixture!;
+    const builder = initial.bindings[0]!;
+    const scout = initial.bindings[2]!;
+    directoryFixture = { ...initial, bindings: cold === "unbound" ? [scout] : [builder] };
     holdFixtureDirectoryReads();
     Object.assign(window, {
+      holdRefresh(outcome: "keep" | "revoke" | "error" | "throw" = "keep") {
+        holdFixtureDirectoryReads();
+        failRefresh = outcome === "error";
+        throwRefresh = outcome === "throw";
+        directoryFixture = {
+          ...initial,
+          devices: initial.devices.map((host) =>
+            host.device_id === builder.device_id ? { ...host, label: "Studio" } : host),
+          bindings: [outcome === "revoke" ? { ...builder, revoked_at: new Date().toISOString() } : builder, scout],
+        };
+        Object.assign(window, { refreshStarted: false });
+      },
       releasePin() {
         holdPin = false;
         for (const notify of accountListeners) notify();
+      },
+      hasBuilderRelay() {
+        return remoteStockEnvironments().some((entry) => entry.threadId === "thr-mac-mini-builder");
       },
     });
     // The platform opens the relay automatically. Hold the first registration until the test releases it.
@@ -475,8 +500,33 @@ export async function bootstrapWebShell() {
       conversations: [], activeFeed: null, signals: [],
     });
   }
-  return {
-    status: "ready",
+  const resolveFixturePairing = async (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => {
+    relayPairingChecks.push(host.deviceId);
+    if (directoryFixture?.pendingDeviceIds?.has(host.deviceId)) {
+      return { kind: "pending" as const };
+    }
+    if (!directoryFixture?.pairedDeviceIds.has(host.deviceId)) return null;
+    return {
+      workspaceId: pinned.workspaceId!,
+      deviceKeyId: host.deviceId,
+      expectedHostFingerprintSha384: "fixture-fp",
+      pinnedHostPublicKey: {
+        suite: "ed25519+ml-dsa-65" as const,
+        classicalPublicKey: new Uint8Array(),
+        mlDsa65PublicKey: new Uint8Array(),
+      },
+      ownerSigner: {
+        suite: "ecdsa-p256+ml-dsa-65" as const,
+        clientKeyId: "fixture-client-key",
+        signClassical: () => {
+          throw new Error("Fixture must not sign relay frames.");
+        },
+        mlDsa65SecretKey: new Uint8Array(),
+      },
+    };
+  };
+  const result = {
+    status: "ready" as const,
     runtime: {
       ...(localSync ? { desktopAuth: { waitForPendingSync: () => localSync } } : {}),
       invitations: empty ? captureInvitations("none") : undefined,
@@ -512,8 +562,11 @@ export async function bootstrapWebShell() {
           throw new Error("Unexpected direct command in the Company fixture.");
         },
         read: async (_pinned: PinnedAccountContext, request: { readonly resource: string }) => {
-          if (directoryReadGate) await directoryReadGate;
-          if (cold === "error") throw new Error("Directory unavailable");
+          if (directoryReadGate) {
+            if (request.resource === "my_host_devices") Object.assign(window, { refreshStarted: true });
+            await directoryReadGate;
+          }
+          if (cold === "error" || failRefresh) throw new Error("Directory unavailable");
           if (request.resource === "my_owner_control_keys") {
             return { keys: [] };
           }
@@ -525,30 +578,9 @@ export async function bootstrapWebShell() {
           return {};
         },
       },
-      stockRelayPairing: async (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => {
-        relayPairingChecks.push(host.deviceId);
-        if (directoryFixture?.pendingDeviceIds?.has(host.deviceId)) {
-          return { kind: "pending" as const };
-        }
-        if (!directoryFixture?.pairedDeviceIds.has(host.deviceId)) return null;
-        return {
-          workspaceId: pinned.workspaceId!,
-          deviceKeyId: host.deviceId,
-          expectedHostFingerprintSha384: "fixture-fp",
-          pinnedHostPublicKey: {
-            suite: "ed25519+ml-dsa-65" as const,
-            classicalPublicKey: new Uint8Array(),
-            mlDsa65PublicKey: new Uint8Array(),
-          },
-          ownerSigner: {
-            suite: "ecdsa-p256+ml-dsa-65" as const,
-            clientKeyId: "fixture-client-key",
-            signClassical: () => {
-              throw new Error("Fixture must not sign relay frames.");
-            },
-            mlDsa65SecretKey: new Uint8Array(),
-          },
-        };
+      stockRelayPairing: (host: HostDeviceDescriptor, pinned: PinnedAccountContext) => {
+        if (throwRefresh) throw new Error("Pairing unavailable");
+        return resolveFixturePairing(host, pinned);
       },
       sessionWebSocketFactory: (url: string) => {
         relaySocketAttempts.push(url);
@@ -647,8 +679,10 @@ export async function bootstrapWebShell() {
         refreshPeople: async () => {},
         inviteMember: async () => {},
         beginAgentAdd: () => ({
-          list: async () => [],
-          add: async () => ({ status: "refused" as const, reason: "Fixture add refused." }),
+          list: async () => cold === "held" || cold === "unbound"
+            ? [{ id: "a-helper", name: "Helper", transport: "hosted_mcp", model: null, revokedAt: null, workspaces: [] }]
+            : [],
+          add: async () => {},
         }),
         beginAgentConnect: () => ({
           open: async () => ({ status: "refused" as const, reason: "Fixture connect refused." }),
@@ -726,4 +760,26 @@ export async function bootstrapWebShell() {
       },
     },
   };
+  if (cold === "unbound") {
+    Object.assign(window, {
+      async observeFixtureDirectory() {
+        // Keep one hook mounted across logins. The shell remounts its workspace and
+        // Settings independently filters snapshots, masking a stale hook result.
+        const { CompanyWorkspace } = await import("../../src/company/workspace.tsx");
+        const { useStockRemoteDirectory } = await import("../../src/company/entry.tsx");
+        const runtime = result.runtime as unknown as CompanyRuntime;
+        const container = document.createElement("div");
+        function DirectoryCount() {
+          return String(useStockRemoteDirectory().snapshot.hosts.length);
+        }
+        function Observer() {
+          const state = useSyncExternalStore(runtime.controller.subscribe, runtime.controller.getState);
+          return createElement(CompanyWorkspace, { runtime, state, children: createElement(DirectoryCount) });
+        }
+        createRoot(container).render(createElement(Observer));
+        Object.assign(window, { fixtureHostCount: () => Number.parseInt(container.textContent, 10) });
+      },
+    });
+  }
+  return result;
 }

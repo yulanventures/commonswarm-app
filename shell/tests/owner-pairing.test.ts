@@ -4,6 +4,7 @@
  * SAS verification, two-way SAS host Ed25519 attestation & pinning, OwnerSessionRegistry live
  * reactivity, MobileHost Secure Enclave pairing, and Web/Mobile UI wiring + hygiene.
  */
+import { testAuthorizeBuilder } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign as nodeCryptoSign } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -575,15 +576,7 @@ test("MobileHost enrollClientControlKey uses hardware NativeKeyHandleProvider an
   const hostFp = await computeKeyFingerprints(decodeBase64Url(hostId.identityPubEd25519)!);
 
   const goTrue: GoTrueAuthPort = {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const url = new URL(`${API_URL}/auth/v1/authorize`);
-      url.searchParams.set("provider", provider);
-      url.searchParams.set("redirect_to", redirectTo);
-      url.searchParams.set("code_challenge", codeChallenge);
-      url.searchParams.set("code_challenge_method", "S256");
-      url.searchParams.set("state", state);
-      return url.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode() {
       const tokens: ShellSessionTokens = {
         accessToken: "mobile-access-jwt",
@@ -702,8 +695,6 @@ test("MobileHost enrollClientControlKey uses hardware NativeKeyHandleProvider an
         const parsed = new URL(authorizeUrl);
         const redirectTo = new URL(parsed.searchParams.get("redirect_to") ?? "https://commonswarm.com/auth/callback");
         redirectTo.searchParams.set("code", "auth-code-1");
-        const state = parsed.searchParams.get("state");
-        if (state) redirectTo.searchParams.set("state", state);
         return { type: "success", url: redirectTo.toString() };
       },
     },

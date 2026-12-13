@@ -1,3 +1,4 @@
+import { testAuthorizeBuilder, testOAuthRedirect } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
@@ -181,15 +182,7 @@ function createSignedInMobileHost(opts: {
     },
   };
   const goTrue: GoTrueAuthPort = {
-    buildPkceAuthorizeUrl: ({ provider, redirectTo, codeChallenge, state }) => {
-      const u = new URL("/auth/v1/authorize", "https://api.commonswarm.com");
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder("https://api.commonswarm.com"),
     exchangePkceCode: async () => tokens,
     verifyUser: async () => tokens.user,
     refreshSession: async () => tokens,
@@ -261,7 +254,7 @@ function createSignedInMobileHost(opts: {
     secureStore,
     webBrowser: {
       openAuthSessionAsync: async (authUrl, redirectUrl) => {
-        const state = new URL(authUrl).searchParams.get("state") ?? "";
+        const state = testOAuthRedirect(authUrl).searchParams.get("state") ?? "";
         return {
           type: "success",
           url: `${redirectUrl}?code=test-auth-code&state=${encodeURIComponent(state)}`,

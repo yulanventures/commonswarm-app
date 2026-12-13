@@ -1,3 +1,4 @@
+import { testAuthorizeBuilder } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -641,8 +642,7 @@ test("WorkspaceController handles v2 encrypted file upload (upload_mode: encrypt
     locks: createInProcessLockPort(),
     registeredCallbackUrls: ["https://app.commonswarm.com/auth/callback"],
     goTrue: {
-      buildPkceAuthorizeUrl: ({ provider, state }) =>
-        `https://api.commonswarm.com/auth/v1/authorize?provider=${provider}&state=${state}`,
+      buildPkceAuthorizeUrl: testAuthorizeBuilder("https://api.commonswarm.com"),
       exchangePkceCode: async () => ({
         accessToken: fakeJwt,
         refreshToken: "ref-token",

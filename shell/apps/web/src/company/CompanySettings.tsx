@@ -372,8 +372,8 @@ function HostsAndDevicesSettings() {
 
   const refreshAll = useCallback(() => {
     setLocalRefreshTick((n) => n + 1);
-    directoryCtx?.refresh();
-    requestStockDirectoryRefresh();
+    if (directoryCtx) directoryCtx.refresh();
+    else requestStockDirectoryRefresh();
   }, [directoryCtx]);
 
   const currentUserId = state.activeAccount?.userId ?? null;
@@ -1201,8 +1201,8 @@ function DebugSettings() {
 
   const handleRefresh = () => {
     setRefreshTick((n) => n + 1);
-    directoryCtx?.refresh();
-    requestStockDirectoryRefresh();
+    if (directoryCtx) directoryCtx.refresh();
+    else requestStockDirectoryRefresh();
   };
 
   const handleCopyDiagnostics = async () => {

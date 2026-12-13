@@ -15,6 +15,7 @@
  * - `PinnedAccountContext` fencing across workspace switch, account switch, and sign-out
  * - Static audit: zero `node:*` / `Buffer` / `AsyncStorage` / `localStorage` usage in `shell/apps/mobile/src/`
  */
+import { testAuthorizeBuilder, testOAuthRedirect } from "./gotrue-fixture.ts";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -148,15 +149,7 @@ function createMockExpoSecureStore() {
 function createTestGoTrue(): GoTrueAuthPort {
   let seq = 0;
   return {
-    buildPkceAuthorizeUrl({ provider, redirectTo, codeChallenge, state }) {
-      const u = new URL("/auth/v1/authorize", API_URL);
-      u.searchParams.set("provider", provider);
-      u.searchParams.set("redirect_to", redirectTo);
-      u.searchParams.set("code_challenge", codeChallenge);
-      u.searchParams.set("code_challenge_method", "S256");
-      u.searchParams.set("state", state);
-      return u.toString();
-    },
+    buildPkceAuthorizeUrl: testAuthorizeBuilder(API_URL),
     async exchangePkceCode({ code }) {
       seq += 1;
       const isBob = code.startsWith("bob");
@@ -608,7 +601,7 @@ test("Mobile DM routing separates live_owner / offline_bound / async_fallback an
 
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=alice-route&state=${encodeURIComponent(state)}` };
     },
   };
@@ -694,7 +687,7 @@ test("Live owner Mobile Agent DM supports streaming, approvals, ask_question, E2
 
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=alice-live&state=${encodeURIComponent(state)}` };
     },
   };
@@ -1161,7 +1154,7 @@ test("Account switch, workspace switch, and sign-out immediately close relay Web
 
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=${nextCode}&state=${encodeURIComponent(state)}` };
     },
   };
@@ -1443,7 +1436,7 @@ test("PR-P3-B (P1-3): Mobile new_thread_placement populates hostShellStore with 
   };
   const webBrowser: MobileWebBrowserPort = {
     async openAuthSessionAsync(authorizeUrl, redirectUrl) {
-      const state = new URL(authorizeUrl).searchParams.get("state")!;
+      const state = testOAuthRedirect(authorizeUrl).searchParams.get("state")!;
       return { type: "success", url: `${redirectUrl}?code=alice-nt&state=${encodeURIComponent(state)}` };
     },
   };
