@@ -686,6 +686,7 @@ export type LocalHostConfirmationRequest =
       readonly clientKind: PairableClientKind;
       readonly clientKindAuthoritative: boolean;
     }
+  | { readonly kind: "channel_exposure_notice" }
   | { readonly kind: "enable_channel_wake"; readonly workspaceId: string; readonly principalId: string; readonly provider: string }
   | {
       readonly kind: "launch_native_agent";
@@ -795,6 +796,13 @@ export function formatLocalHostConfirmationDialog(
         confirmButtonLabel: "Approve on this Mac",
       });
     }
+    case "channel_exposure_notice":
+      return {
+        title: "Agent added to a channel",
+        message: "This agent will read teammates' messages, so it now asks before running commands in this thread.",
+        detail: "",
+        confirmButtonLabel: "OK",
+      };
     case "enable_channel_wake":
       return {
         title: "Allow your channel mentions on this Mac?",

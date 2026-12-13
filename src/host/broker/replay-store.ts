@@ -27,6 +27,10 @@ import { isRuntimeMode, type RuntimeMode } from "../engine-adapter/types.js";
 import { constantTimeEqualHex } from "./crypto.js";
 import { ensureBrokerStateDir } from "./policy.js";
 
+export function normalizeEngineThreadId(threadId: string): string {
+  return threadId.trim();
+}
+
 export const IDEMPOTENCY_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const MAX_PENDING_LAUNCH_AUTHORIZATIONS = 256;
 
@@ -218,6 +222,9 @@ export class BrokerReplayStore {
         accepted_at_ms INTEGER NOT NULL,
         ack_json TEXT NOT NULL,
         PRIMARY KEY (key_id, device_generation, command_id)
+      );
+      CREATE TABLE IF NOT EXISTS channel_exposed_threads (
+        thread_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL, exposed_at_ms INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS channel_wake_threads (
         thread_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL, binding_epoch INTEGER NOT NULL,
@@ -851,7 +858,17 @@ export class BrokerReplayStore {
     return { kind: "reserved" };
   }
 
-  recordChannelWakeThread(job: StoredChannelWakeJob): void {
+  // Older brokers recorded isolated channel jobs separately from their seat inboxes.
+  channelWakeThreadsMissingExposure(): Array<Pick<StoredChannelWakeJob, "thread_id" | "binding_id">> {
+    return this.db.prepare(`
+      SELECT thread_id, binding_id FROM channel_wake_threads AS job
+      WHERE NOT EXISTS (SELECT 1 FROM channel_exposed_threads WHERE thread_id = job.thread_id)
+    `).all() as Array<Pick<StoredChannelWakeJob, "thread_id" | "binding_id">>;
+  }
+
+  recordChannelWakeThread(job: StoredChannelWakeJob, nowMs = Date.now()): void {
+    // An isolated channel job has its own engine thread, separate from the seat inbox.
+    this.recordChannelExposedThread(job.thread_id, job.binding_id, nowMs);
     this.db.prepare(`INSERT INTO channel_wake_threads
       (thread_id, binding_id, binding_epoch, device_generation, principal_id, workspace_id, signal_id, channel_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -1038,6 +1055,18 @@ export class BrokerReplayStore {
           WHERE thread_id = ?`,
       )
       .run(nowMs, threadId);
+  }
+
+  // Exposure belongs to the engine thread for its lifetime, even after its first binding is gone.
+  recordChannelExposedThread(threadId: string, bindingId: string, nowMs: number): void {
+    this.db.prepare(
+      `INSERT OR IGNORE INTO channel_exposed_threads (thread_id, binding_id, exposed_at_ms) VALUES (?, ?, ?)`,
+    ).run(normalizeEngineThreadId(threadId), bindingId, nowMs);
+  }
+
+  isChannelExposedThread(threadId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM channel_exposed_threads WHERE thread_id = ?")
+      .get(normalizeEngineThreadId(threadId));
   }
 
   /**

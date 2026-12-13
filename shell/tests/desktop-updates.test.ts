@@ -21,6 +21,7 @@ import {
   CANCEL_UPDATE_WAIT,
   DESKTOP_APP_ORIGIN,
   DESKTOP_IPC_CHANNELS,
+  DESKTOP_EVENT_CHANNELS,
 } from "../apps/desktop/src/constants.ts";
 import {
   buildDesktopApplicationMenuTemplate,
@@ -1069,18 +1070,48 @@ function desktopRuntime(t: TestContext, platform: NodeJS.Platform) {
   const userDataDir = mkdtempSync(join(tmpdir(), "cs-main-"));
   t.after(() => rmSync(userDataDir, { recursive: true, force: true }));
   const appEvents = new EventEmitter();
-  const windowEvents = new EventEmitter();
-  const webEvents = new EventEmitter();
+  let menu: readonly DesktopMenuItemTemplate[] = [];
   const actions: string[] = [];
-  const handlers = new Map<string, (event: { senderFrame: IpcFrameLike }, payload?: unknown) => Promise<unknown>>();
+  const handlers = new Map<string, Parameters<ElectronAppRuntimeLike["ipcMain"]["handle"]>[1]>();
   const sentEvents: Array<{ channel: string; data: unknown }> = [];
-  const mainFrame: IpcFrameLike = { url: `${DESKTOP_APP_ORIGIN}/index.html` };
-  const shellContents = {
-    mainFrame,
-    on: webEvents.on.bind(webEvents),
-    setWindowOpenHandler: () => {},
-    send: (channel: string, data: unknown) => sentEvents.push({ channel, data }),
-  };
+  let latest: ReturnType<typeof createWindow>;
+  const current = () => latest;
+  function createWindow() {
+    const events = new EventEmitter();
+    const web = new EventEmitter();
+    const urls: string[] = [];
+    const win = {
+      events, web, urls,
+      destroyed: false,
+      minimized: false,
+      fullScreen: false,
+      webContents: {
+        mainFrame: { url: `${DESKTOP_APP_ORIGIN}/index.html` },
+        on: web.on.bind(web),
+        setWindowOpenHandler: () => {},
+        send: (channel: string, data: unknown) => {
+          assert.ok(!win.destroyed, "send after destruction");
+          sentEvents.push({ channel, data });
+        },
+      },
+      loadURL: async (url: string) => {
+        urls.push(url);
+        web.emit("did-start-navigation", {}, { isMainFrame: true, isSameDocument: false });
+      },
+      on: events.on.bind(events),
+      isDestroyed: () => win.destroyed,
+      isMinimized: () => win.minimized,
+      restore: () => { win.minimized = false; actions.push("restore"); },
+      isFullScreen: () => win.fullScreen,
+      setFullScreen: (value: boolean) => { actions.push(`fullscreen:${value}`); },
+      hide: () => { actions.push("hide"); },
+      show: () => { actions.push("show"); },
+      focus: () => { actions.push("focus"); },
+    };
+    actions.push("create");
+    latest = win;
+    return win;
+  }
   const electronRuntime: ElectronAppRuntimeLike = {
     app: {
       getName: () => "CommonSwarm",
@@ -1091,13 +1122,15 @@ function desktopRuntime(t: TestContext, platform: NodeJS.Platform) {
       requestSingleInstanceLock: () => true,
       getPath: () => userDataDir,
       quit: () => { actions.push("quit"); },
+      relaunch: () => { actions.push("relaunch"); },
+      exit: code => { actions.push(`exit:${code}`); },
       on: appEvents.on.bind(appEvents),
     },
     platform,
     arch: "arm64",
     ipcMain: {
       handle: (channel, listener) => {
-        handlers.set(channel, listener as any);
+        handlers.set(channel, listener);
       },
     },
     shell: { openExternal: async () => {} },
@@ -1109,23 +1142,23 @@ function desktopRuntime(t: TestContext, platform: NodeJS.Platform) {
       clearCache: async () => {},
       on: () => {},
     },
-    createBrowserWindow: () => {
-      actions.push("create");
-      return {
-        webContents: shellContents,
-        loadURL: async () => {},
-        on: windowEvents.on.bind(windowEvents),
-        hide: () => { actions.push("hide"); },
-        show: () => { actions.push("show"); },
-        focus: () => { actions.push("focus"); },
-      };
+    menu: {
+      buildFromTemplate: template => { menu = template; return template; },
+      setApplicationMenu: () => {},
     },
+    createBrowserWindow: createWindow,
   };
 
+  const clickMenu = (label: string) => {
+    const item = menu[0]?.submenu?.find(item => item.label === label);
+    assert.ok(item?.click);
+    return item.click();
+  };
   const invoke = async (name: string, ...args: unknown[]) => {
     const fn = handlers.get(name);
     assert.ok(fn, `missing handler for ${name}`);
-    return await fn({ sender: shellContents, senderFrame: mainFrame }, ...args) as any;
+    const sender = current().webContents;
+    return await fn({ sender, senderFrame: sender.mainFrame }, ...args) as any;
   };
 
   function prevented(emitter: EventEmitter, event: string) {
@@ -1134,9 +1167,9 @@ function desktopRuntime(t: TestContext, platform: NodeJS.Platform) {
     return cancelled;
   }
   return {
-    electronRuntime, appEvents, actions, userDataDir, invoke, sentEvents,
+    electronRuntime, appEvents, actions, userDataDir, invoke, sentEvents, current, clickMenu,
     beforeQuit: () => prevented(appEvents, "before-quit"),
-    close: () => prevented(windowEvents, "close"),
+    close: () => prevented(current().events, "close"),
   };
 }
 
@@ -1150,6 +1183,8 @@ async function startWindow(t: TestContext, platform: NodeJS.Platform = "darwin")
     preloadPath: "/tmp/preload-entry.cjs",
     disableAutoUpdate: true,
   });
+  runtime.appEvents.emit("activate");
+  assert.deepEqual(runtime.actions, [], "activation before initialization must wait for startup");
   const initialize = t.mock.method(main.host, "initialize");
   const destroy = t.mock.method(main.host, "destroy");
   await main.start();
@@ -1173,6 +1208,182 @@ test("Mac Close hides without teardown and Dock activation reuses the window and
   assert.equal(destroy.mock.callCount(), 0);
   assert.equal(teardown.mock.callCount(), 0);
   assert.equal(clear.mock.callCount(), 0);
+});
+
+test("Mac fullscreen close waits for leave-full-screen and hides just once", async t => {
+  const { current, close, actions } = await startWindow(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const win = current();
+  win.fullScreen = true;
+  assert.equal(close(), true);
+  assert.equal(close(), true);
+  assert.deepEqual(actions, ["create", "fullscreen:false"]);
+  win.fullScreen = false;
+  win.events.emit("leave-full-screen");
+  assert.deepEqual(actions, ["create", "fullscreen:false", "hide"]);
+  t.mock.timers.tick(1000);
+  assert.equal(actions.length, 3);
+});
+
+test("Mac fullscreen close falls back after one second and ignores a late leave", async t => {
+  const { current, close, actions } = await startWindow(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  current().fullScreen = true;
+  close();
+  t.mock.timers.tick(999);
+  assert.deepEqual(actions, ["create", "fullscreen:false"]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(actions, ["create", "fullscreen:false", "hide"]);
+  current().events.emit("leave-full-screen");
+  assert.equal(actions.length, 3);
+});
+
+test("Mac Dock during a fullscreen close keeps the window shown", async t => {
+  const { current, close, actions, appEvents } = await startWindow(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const win = current();
+  win.fullScreen = true;
+  close();
+  appEvents.emit("activate");
+  win.fullScreen = false;
+  win.events.emit("leave-full-screen");
+  t.mock.timers.tick(1000);
+  assert.deepEqual(actions, ["create", "fullscreen:false", "show", "focus"]);
+  assert.equal(close(), true);
+  assert.equal(actions.at(-1), "hide");
+});
+
+test("Mac quit during fullscreen exit allows close and suppresses hide, reload and reveal", async t => {
+  const { current, close, actions, fixture, beforeQuit, appEvents, clickMenu, sentEvents } = await startWindow(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  current().fullScreen = true;
+  close();
+  fixture.finish();
+  assert.equal(beforeQuit(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(close(), false);
+  current().web.emit("render-process-gone");
+  appEvents.emit("activate");
+  t.mock.timers.tick(1000);
+  assert.deepEqual(actions, ["create", "fullscreen:false", "quit"]);
+  assert.equal(current().urls.length, 1);
+  sentEvents.length = 0;
+  await clickMenu("Local Host Runtime Limit…");
+  assert.deepEqual(sentEvents, []);
+});
+
+test("Mac Dock restores a minimized window before showing and focusing it", async t => {
+  const { current, appEvents, actions } = await startWindow(t);
+  current().minimized = true;
+  appEvents.emit("activate");
+  assert.deepEqual(actions, ["create", "restore", "show", "focus"]);
+});
+
+test("Renderer loss reloads the shell in place with normal navigation teardown", async t => {
+  const { main, current, actions, destroy } = await startWindow(t);
+  const teardown = t.mock.method(main.host, "teardownRealtimeSubscriptions");
+  const clear = t.mock.method(main.stockBridge, "clearAll");
+  current().web.emit("render-process-gone");
+  assert.deepEqual(current().urls, Array(2).fill(`${DESKTOP_APP_ORIGIN}/index.html`));
+  assert.deepEqual(actions, ["create"]);
+  assert.equal(teardown.mock.callCount(), 1);
+  assert.equal(clear.mock.callCount(), 1);
+  assert.equal(destroy.mock.callCount(), 0);
+});
+
+test("Renderer loss stops reloading after three crashes in one minute", async t => {
+  const { current, actions } = await startWindow(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  for (let i = 0; i < 4; i++) current().web.emit("render-process-gone");
+  assert.equal(current().urls.length, 4);
+  t.mock.timers.tick(60_000);
+  current().web.emit("render-process-gone");
+  assert.equal(current().urls.length, 5);
+  assert.deepEqual(actions, ["create"]);
+});
+
+function pushDesktopEvents(host: DesktopHost) {
+  host["onStateChanged"]!({
+    ...host.getAuthStateSnapshot(),
+    activeAccount: {
+      userId: "test", loginId: "new-login", label: "test", email: null, addedAt: "", lastUsedAt: "",
+    },
+  });
+  host.sessionTransport["onSessionEvent"]!({ sessionId: "test", kind: "message", data: "hello" });
+  host["onLocalHostStatusChanged"]!(host.getLocalHostStatus());
+}
+
+test("Mac Dock replaces destroyed contents once and ignores late events from the old window", async t => {
+  const { main, appEvents, current, close, actions, initialize, sentEvents, invoke } = await startWindow(t);
+  const old = current();
+  old.web.emit("destroyed");
+  appEvents.emit("activate");
+  appEvents.emit("activate");
+  assert.deepEqual(actions, ["create", "create", "show", "focus", "show", "focus"]);
+  assert.equal(initialize.mock.callCount(), 1);
+  assert.deepEqual(current().urls, [`${DESKTOP_APP_ORIGIN}/index.html`]);
+  assert.equal(current().web.listenerCount("will-navigate"), 1);
+  assert.equal(close(), true);
+  assert.equal(actions.at(-1), "hide");
+  const clear = t.mock.method(main.stockBridge, "clearAll");
+  old.web.emit("destroyed");
+  old.web.emit("did-start-navigation", {}, { isMainFrame: true });
+  old.web.emit("render-process-gone");
+  assert.equal(clear.mock.callCount(), 0);
+  assert.equal(old.urls.length, 1);
+  await invoke(channel.UPDATE_GET_STATE_CHANNEL);
+  sentEvents.length = 0;
+  pushDesktopEvents(main.host);
+  assert.deepEqual(sentEvents.slice(-3).map(event => event.channel), [
+    DESKTOP_EVENT_CHANNELS.STATE_CHANGED, DESKTOP_EVENT_CHANNELS.SESSION_EVENT, DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED,
+  ]);
+  assert.equal(actions.at(-1), "focus");
+});
+
+test("Destroyed window skips pushes and is replaced before the destroyed event", async t => {
+  const { main, current, sentEvents, appEvents, actions, close } = await startWindow(t);
+  const old = current();
+  old.fullScreen = true;
+  close();
+  old.destroyed = true;
+  const send = t.mock.method(old.webContents, "send");
+  pushDesktopEvents(main.host);
+  old.web.emit("render-process-gone");
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(old.urls.length, 1);
+  assert.deepEqual(actions, ["create", "fullscreen:false"]);
+  appEvents.emit("second-instance", {}, []);
+  old.events.emit("leave-full-screen");
+  old.web.emit("destroyed");
+  assert.deepEqual(actions, ["create", "fullscreen:false", "create", "show", "focus"]);
+  sentEvents.length = 0;
+  pushDesktopEvents(main.host);
+  assert.equal(sentEvents.at(-1)?.channel, DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED);
+});
+
+test("Mac update and local host menus reveal replacement windows and deliver setup after load", async t => {
+  const { current, actions, clickMenu, sentEvents } = await startWindow(t);
+  current().web.emit("destroyed");
+  clickMenu("Check for Updates…");
+  current().minimized = true;
+  await clickMenu("Local Host Runtime Limit…");
+  assert.deepEqual(actions, ["create", "create", "show", "focus", "restore", "show", "focus"]);
+  current().web.emit("destroyed");
+  await clickMenu("Local Host Runtime Limit…");
+  assert.deepEqual(actions.slice(-3), ["create", "show", "focus"]);
+  assert.equal(sentEvents.at(-1)?.channel, DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED);
+});
+
+test("Local host setup ignores a window lost while its shell loads", async t => {
+  const { current, clickMenu, appEvents, sentEvents } = await startWindow(t);
+  const setup = clickMenu("Local Host Runtime Limit…");
+  current().web.emit("destroyed");
+  appEvents.emit("activate");
+  await setup;
+  const retry = clickMenu("Local Host Runtime Limit…");
+  current().destroyed = true;
+  await retry;
+  assert.ok(!sentEvents.some(event => event.channel === DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED));
 });
 
 test("Mac second launch reveals the same window with or without a deep link", async t => {
@@ -1250,24 +1461,17 @@ for (const platform of ["linux", "win32"] as const) {
 test("Stock bridge downloads and installs verified updates and unblocks before-quit", t => installVerifiedUpdate(t, false));
 test("Cmd+Q → Quit now while finishing a turn installs the verified update", t => installVerifiedUpdate(t, true));
 
-async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
-  const { electronRuntime, userDataDir, beforeQuit, close, invoke, sentEvents } =
-    desktopRuntime(t, "darwin");
+async function downloadVerifiedUpdate(t: TestContext) {
+  const runtime = desktopRuntime(t, "darwin");
+  const { electronRuntime, invoke, sentEvents } = runtime;
   const zipBytes = Buffer.from("PK\x03\x04main-ipc-zip", "utf8");
   const zipSha = createHash("sha256").update(zipBytes).digest("hex");
   const zipAssetName = "CommonSwarm-0.3.13-arm64-mac.zip";
   const zipDownloadUrl = `https://github.com/yulanventures/commonswarm-app/releases/download/desktop-v0.3.13/${zipAssetName}`;
 
-  let closePrevented: boolean | undefined;
-  let beforeQuitPrevented: boolean | undefined;
   const squirrel = createFakeSquirrelAutoUpdater({
     onCheck: (_feedUrl, emitter) => {
       queueMicrotask(() => emitter.emit("update-downloaded"));
-    },
-    onQuitAndInstall: () => {
-      // Squirrel closes the window before Electron sends before-quit.
-      closePrevented = close();
-      beforeQuitPrevented = beforeQuit();
     },
   });
   electronRuntime.autoUpdater = squirrel;
@@ -1309,6 +1513,82 @@ async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
   assert.equal(downloaded.completed, true);
   assert.equal(downloaded.state.status, "downloaded");
   assert.ok(sentEvents.some((event) => event.channel === channel.UPDATE_STATE_CHANNEL));
+
+  return { ...runtime, host, squirrel, fixture };
+}
+
+for (const failure of ["destroy", "quitAndInstall", "late error", "error and throw"] as const) {
+  test(`Update install failure after teardown restarts once: ${failure}`, async t => {
+    const { host, fixture, squirrel, beforeQuit, electronRuntime, invoke, actions } = await downloadVerifiedUpdate(t);
+    fixture.finish();
+    const prompts: unknown[] = [];
+    let restart!: () => void;
+    const prompt = new Promise<void>(resolve => { restart = resolve; });
+    electronRuntime.dialog.showMessageBox = async options => {
+      prompts.push(options);
+      await prompt;
+      return { response: 0 };
+    };
+    const error = new Error("Failed\nhttps://example.com/private Bearer secret");
+    if (failure === "destroy") {
+      const destroy = host.destroy.bind(host);
+      t.mock.method(host, "destroy", async (options: Parameters<typeof destroy>[0]) => {
+        await destroy(options);
+        throw error;
+      }, { times: 1 });
+    } else if (failure !== "late error") {
+      squirrel.quitAndInstall = () => {
+        if (failure === "error and throw") squirrel.emitter.emit("error", error);
+        throw error;
+      };
+    }
+    const result = await invoke(channel.UPDATE_INSTALL_CHANNEL, "0.3.13");
+    assert.equal(result.completed, failure === "late error");
+    assert.ok(fixture.calls.includes("stop"));
+    if (failure === "late error") {
+      host.updater["onStateChanged"]!(host.getUpdateState());
+      assert.deepEqual(prompts, []);
+      squirrel.emitter.emit("error", new Error("Code signature at URL file:///tmp/app did not pass validation"));
+    }
+    const state = host.getUpdateState();
+    assert.equal(state.errorContext, "install");
+    assert.equal(state.message, failure === "late error" ? DESKTOP_SIGNING_REQUIRED_MESSAGE : "Failed [url] [redacted]");
+    assert.deepEqual(prompts, [{
+      type: "error", message: "Couldn't install the update.", detail: state.message, buttons: ["Restart CommonSwarm"],
+    }]);
+    assert.deepEqual(actions, ["create"]);
+    assert.equal(beforeQuit(), false);
+    restart();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(actions, ["create", "relaunch", "exit:0"]);
+  });
+}
+
+test("Update install failure before teardown stays in the running UI", async t => {
+  const { fixture, host, invoke, close, electronRuntime, actions } = await downloadVerifiedUpdate(t);
+  const dialog = t.mock.fn(async () => ({ response: 0 }));
+  electronRuntime.dialog.showMessageBox = dialog;
+  fixture.refuse("ipc_method_forbidden");
+  const result = await invoke(channel.UPDATE_INSTALL_CHANNEL, "0.3.13");
+  assert.equal(result.completed, false);
+  assert.equal(host.getUpdateState().errorContext, "install");
+  assert.equal(dialog.mock.callCount(), 0);
+  assert.equal(fixture.calls.includes("stop"), false);
+  assert.equal(close(), true);
+  assert.deepEqual(actions, ["create", "hide"]);
+});
+
+async function installVerifiedUpdate(t: TestContext, quitNow: boolean) {
+  const { electronRuntime, userDataDir, beforeQuit, close, invoke, host, squirrel, fixture } = await downloadVerifiedUpdate(t);
+  let closePrevented: boolean | undefined;
+  let beforeQuitPrevented: boolean | undefined;
+  const install = squirrel.quitAndInstall.bind(squirrel);
+  squirrel.quitAndInstall = () => {
+    install();
+    // Squirrel closes the window before Electron sends before-quit.
+    closePrevented = close();
+    beforeQuitPrevented = beforeQuit();
+  };
 
   const prompts: unknown[] = [];
   const question = { type: "question", message: "An agent is still working.", defaultId: 0, cancelId: 0, noLink: true };

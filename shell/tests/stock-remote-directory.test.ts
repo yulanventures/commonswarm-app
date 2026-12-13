@@ -10,6 +10,7 @@ import {
   hasLiveRemoteConnection,
   isRemoteStockCurrent,
   nextStockDirectoryPollDelayMs,
+  observeRemoteStock,
   openRemoteStock,
   releaseRemoteStock,
   remoteStockEnvironments,
@@ -348,6 +349,29 @@ test("buildOwnerHostDirectory exposes all bindings per host, keeps unpaired host
       ["Mac mini", bindings[1]!.principalId, "thr-2"],
     ],
   );
+});
+
+test("directory settlement follows registry publication even for empty results and reports failed reads", async (t) => {
+  const pinned: PinnedAccountContext = {
+    loginId: "login", userId: "owner", workspaceId: "workspace", viewGeneration: 1, isCurrent: () => true,
+  };
+  const events: string[] = [];
+  t.after(observeRemoteStock(() => events.push("published")));
+  for (const result of ["empty", "transient", "throw"]) {
+    events.length = 0;
+    const stop = subscribeStockDirectory(pinned, async () => {
+      if (result === "throw") throw new Error("Directory unavailable");
+      return result === "empty" ? [] : undefined;
+    }, { onRefreshSettled: () => events.push("settled") });
+    try {
+      assert.deepEqual(events, []);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(events.at(-1), "settled", result);
+      assert.equal(events.includes("published"), result === "empty", result);
+    } finally {
+      stop();
+    }
+  }
 });
 
 test("stock directory polling uses calm steady-state, hidden-tab, and failure-backoff cadences with immediate manual wake", async (t) => {

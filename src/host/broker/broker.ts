@@ -260,6 +260,7 @@ import {
 } from "./policy.js";
 import {
   BrokerReplayStore,
+  normalizeEngineThreadId,
   MAX_PENDING_LAUNCH_AUTHORIZATIONS,
   type OwnerThreadHost,
   type OwnerThreadProject,
@@ -1267,6 +1268,7 @@ export class HostBroker {
   private pqAuthorityRootPinsRevision = 1;
   private readonly pqProvider: PqCryptoProvider;
   private readonly replayStore: BrokerReplayStore;
+  private readonly failedExposureBackfills = new Set<string>();
   private readonly pendingInitialTurns = new Map<string, { host: OwnerThreadHost; project: OwnerThreadProject }>();
   private readonly verifiedUntrustedProviders: ReadonlySet<string>;
   private readonly nowMs: () => number;
@@ -2905,11 +2907,18 @@ export class HostBroker {
       allowRemoteProviderManage: this.policy.allow_remote_provider_manage,
     });
 
+    for (const job of this.replayStore.channelWakeThreadsMissingExposure()) {
+      this.backfillChannelExposure(job.thread_id, job.binding_id);
+    }
     const bindingsPath = join(this.stateDir, "bindings.json");
     const unfinalizedReservedIds = this.replayStore.listUnfinalizedReservedBindingIds();
     const persistedBindings = readPrivateBrokerJsonSync<LocalBindingRecord[]>(bindingsPath);
     if (Array.isArray(persistedBindings)) {
       for (const b of persistedBindings) {
+        // Preserve exposure even if validation rejects this pre-upgrade row and aborts startup.
+        if (typeof b?.engine_thread_id === "string" && (b.channel_exposed || b.channel_wake_only)) {
+          this.backfillChannelExposure(b.engine_thread_id, b.binding_id);
+        }
         const normalized = validateLocalBindingRecord(b);
         if (unfinalizedReservedIds.has(normalized.binding_id.toLowerCase())) {
           // Quarantine unfinalized staged binding out of live maps until exact-command recovery.
@@ -3476,7 +3485,7 @@ export class HostBroker {
     return this.resolveStockBinding(threadId, access);
   }
 
-  resolveStockBinding(threadId: string, access: "remote" | "local-owner" = "remote") {
+  resolveStockBinding(threadId: string, access: "remote" | "local-owner" = "remote", targetThreadId = threadId) {
     const resolved = this.resolveCommittedLiveThreadBinding(threadId);
     if (!resolved.binding || resolved.error_code) return null;
     const { local } = this.assertDualAuthorizedBinding(resolved.binding.binding_id, resolved.binding.binding_epoch);
@@ -3492,7 +3501,7 @@ export class HostBroker {
       this.replayStore.isUntrustedTurnActiveByThread(threadId);
     const baseCeiling = local.channel_wake_only || untrustedActive
       ? "approval-required"
-      : minRuntimeMode(this.ownerRuntimeCeiling(local), local.owner_launch_runtime_mode ?? "auto");
+      : minRuntimeMode(this.ownerRuntimeCeiling(local, targetThreadId), local.owner_launch_runtime_mode ?? "auto");
     const runtimeCeiling = access === "local-owner"
       ? baseCeiling
       : minRuntimeMode(baseCeiling, "auto");
@@ -3508,18 +3517,18 @@ export class HostBroker {
       allowed_providers: [...this.policy.allowed_providers],
       can_write: canWrite,
       allow_terminal: access === "local-owner" ? canWrite : (canWrite && this.policy.allow_remote_terminal === true),
-      allow_accept_always: !local.channel_wake_only && !untrustedActive && this.policy.allow_accept_always === true,
+      allow_accept_always: !untrustedActive && this.allowAcceptAlways(local, targetThreadId),
       local_owner: access === "local-owner" && !untrustedActive,
       runtime_ceiling: runtimeCeiling,
     };
   }
 
   private stockBindingAccess(params: Record<string, unknown>, signal: AbortSignal, write: boolean,
-    access: "remote" | "local-owner" = "remote") {
+    access: "remote" | "local-owner" = "remote", targetThreadId?: string) {
     const threadId = typeof params.thread_id === "string" ? params.thread_id : "";
     const keyId = typeof params.key_id === "string" ? params.key_id : "";
     signal.throwIfAborted();
-    const binding = this.resolveStockBinding(threadId, access);
+    const binding = this.resolveStockBinding(threadId, access, targetThreadId);
     if (!binding || (write && !binding.can_write) || binding.binding_id !== params.binding_id ||
         binding.binding_epoch !== params.binding_epoch || binding.workspace_id !== params.workspace_id ||
         !this.ownerUserId || binding.owner_user_id !== this.ownerUserId || !keyId) {
@@ -4557,7 +4566,7 @@ export class HostBroker {
       const threadId = sideChatId ?? boundThreadId;
       const authorize = () => {
         verifyScope?.();
-        return this.stockBindingAccess(params, signal, true, access);
+        return this.stockBindingAccess(params, signal, true, access, threadId);
       };
       const admitted = authorize();
       const localOwner = access === "local-owner" && admitted.binding.local_owner === true;
@@ -6044,21 +6053,40 @@ export class HostBroker {
     });
   }
 
+  private requireChannelPlacement(params: Record<string, unknown>): LocalBindingRecord {
+    const local = typeof params.binding_id === "string" ? this.localBindings.get(params.binding_id) : undefined;
+    if (!local || this.stagedUnfinalizedBindings.has(local.binding_id) ||
+        this.runtimeStates.get(local.binding_id)?.fenced !== false ||
+        this.replayStore.isBindingFenced(local.binding_id) ||
+        local.binding_epoch !== params.binding_epoch || local.principal_id !== params.principal_id ||
+        local.workspace_id !== params.workspace_id || local.provider !== params.provider ||
+        local.engine_thread_id !== params.engine_thread_id || local.engine_project_id !== params.engine_project_id ||
+        local.engine_env_id !== params.engine_env_id ||
+        this.identity.deviceGeneration !== params.device_generation || this.identity.deviceId !== params.device_id ||
+        this.ownerUserId !== params.owner_user_id) {
+      throw new HostBrokerError("binding_changed", "The channel wake placement changed.", 409);
+    }
+    return local;
+  }
+
+  async markChannelExposed(params: Record<string, unknown>): Promise<LocalBindingRecord> {
+    return this.runSerializedBindingOp(async () => {
+      const local = this.requireChannelPlacement(params);
+      if (local.channel_exposed) return local;
+      // Tightening an existing thread does not require a new launch authorization.
+      const exposed = { ...local, channel_exposed: true };
+      this.writeBindingsListOrThrow(this.buildPersistedBindingsList(exposed));
+      this.localBindings.set(local.binding_id, exposed);
+      this.refreshStockBindingAuthority();
+      await this.reconcileStockEnabledSchedules();
+      return exposed;
+    });
+  }
+
   /** Commit the narrow owner-approved update without overwriting concurrent policy edits. */
   async commitChannelWakePolicy(params: Record<string, unknown>): Promise<LocalBindingRecord> {
     return this.runSerializedBindingOp(async () => {
-      const local = this.localBindings.get(String(params.binding_id));
-      if (!local || this.stagedUnfinalizedBindings.has(local.binding_id) ||
-          this.runtimeStates.get(local.binding_id)?.fenced !== false ||
-          this.replayStore.isBindingFenced(local.binding_id) ||
-          local.binding_epoch !== params.binding_epoch || local.principal_id !== params.principal_id ||
-          local.workspace_id !== params.workspace_id || local.provider !== params.provider ||
-          local.engine_thread_id !== params.engine_thread_id || local.engine_project_id !== params.engine_project_id ||
-          local.engine_env_id !== params.engine_env_id ||
-          this.identity.deviceGeneration !== params.device_generation || this.identity.deviceId !== params.device_id ||
-          this.ownerUserId !== params.owner_user_id) {
-        throw new HostBrokerError("binding_changed", "The channel wake placement changed.", 409);
-      }
+      const local = this.requireChannelPlacement(params);
       const policy = params.inbound_policy;
       if (params.verify_only === true) {
         if (!local.channel_wake_only || local.inbound_policy !== policy ||
@@ -6752,7 +6780,7 @@ export class HostBroker {
     if (!binding.binding_id || binding.binding_epoch < 1 || !binding.engine_env_id || !binding.engine_project_id) {
       throw new HostBrokerError("invalid_binding", "Local binding record is missing required fields.", 400);
     }
-    const normalized = validateLocalBindingRecord(binding);
+    let normalized = validateLocalBindingRecord(binding);
     const assertNativeOwnerLaunchCeiling = () => {
       if (normalized.owner_launch_runtime_mode === undefined) return;
       const seatMax = this.policy.seat_policies[normalized.principal_id]?.max_runtime_mode;
@@ -6773,6 +6801,14 @@ export class HostBroker {
     assertNativeOwnerLaunchCeiling();
 
     const existing = this.localBindings.get(normalized.binding_id);
+    // Both owner adds and delegated binding_create pass here before any write.
+    if (!existing && normalized.engine_thread_id) {
+      const bound = this.findLocalBindingsByEngineThreadId(normalized.engine_thread_id)
+        .some(row => !this.runtimeStates.get(row.binding_id)?.fenced && !this.replayStore.isBindingFenced(row.binding_id));
+      if (bound) {
+        throw new HostBrokerError("thread_already_bound", "Engine thread already has a live binding.", 409);
+      }
+    }
     const needsReset =
       !existing ||
       existing.engine_thread_id !== normalized.engine_thread_id ||
@@ -6797,6 +6833,7 @@ export class HostBroker {
     // Persist bindings.json FIRST before mutating any in-memory maps so a disk/permission write
     // failure NEVER publishes an unpersisted binding in memory, while preserving any quarantined
     // staged bindings across unrelated writes.
+    normalized = this.keepThreadChannelFlags(normalized);
     this.writeBindingsListOrThrow(this.buildPersistedBindingsList(normalized));
     if (normalized.engine_thread_id) this.replayStore.retirePrivateThread(normalized.engine_thread_id);
 
@@ -7136,8 +7173,26 @@ export class HostBroker {
     return receipt.removed;
   }
 
+  // Read the live row after any awaited work, including a provider switch.
+  private keepThreadChannelFlags(binding: LocalBindingRecord): LocalBindingRecord {
+    const current = this.localBindings.get(binding.binding_id);
+    const previous = current?.engine_thread_id === binding.engine_thread_id ? current : undefined;
+    const exposed = previous?.channel_exposed ||
+      (binding.engine_thread_id && this.isThreadChannelExposed(binding.engine_thread_id));
+    return {
+      ...binding,
+      ...(previous?.channel_wake_only ? { channel_wake_only: true } : {}),
+      ...(exposed ? { channel_exposed: true } : {}),
+    };
+  }
+
   private writeBindingsListOrThrow(bindings: readonly LocalBindingRecord[]): void {
     try {
+      for (const row of bindings) {
+        if (row.engine_thread_id && (row.channel_exposed || row.channel_wake_only)) {
+          this.replayStore.recordChannelExposedThread(row.engine_thread_id, row.binding_id, this.nowMs());
+        }
+      }
       this.persistBindingsFileFn(join(this.stateDir, "bindings.json"), bindings);
     } catch (err) {
       if (err instanceof HostBrokerError) {
@@ -8136,6 +8191,9 @@ export class HostBroker {
       out.threadMode = rawTask.threadMode;
     } else if (typeof rawTask.freshSession === "boolean") {
       out.threadMode = rawTask.freshSession ? "fresh_session" : threadId ? "continue" : "new_thread";
+    }
+    if (threadId && out.threadMode !== "new_thread" && this.isThreadChannelExposed(threadId)) {
+      out.runtimeMode = "approval-required";
     }
     return out;
   }
@@ -10296,7 +10354,36 @@ export class HostBroker {
     }
   }
 
-  private ownerRuntimeCeiling(binding: LocalBindingRecord): RuntimeMode {
+  private backfillChannelExposure(rawThreadId: string, bindingId: string): void {
+    const threadId = normalizeEngineThreadId(rawThreadId);
+    try {
+      this.replayStore.recordChannelExposedThread(threadId, bindingId, this.nowMs());
+    } catch (err) {
+      this.failedExposureBackfills.add(threadId);
+      console.warn("Failed to backfill channel exposure. Keeping the thread capped in memory.", err);
+    }
+  }
+
+  private isThreadChannelExposed(threadId: string): boolean {
+    const recorded = (id: string) => this.failedExposureBackfills.has(normalizeEngineThreadId(id)) ||
+      this.replayStore.isChannelExposedThread(id);
+    if (recorded(threadId)) return true;
+    const sideChat = this.replayStore.stockSideChat(normalizeEngineThreadId(threadId));
+    return sideChat !== null && recorded(sideChat.sourceThreadId);
+  }
+
+  private channelCapped(binding: LocalBindingRecord | null, threadId: string): boolean {
+    if (binding?.channel_exposed || binding?.channel_wake_only || this.isThreadChannelExposed(threadId)) return true;
+    const source = binding?.engine_thread_id;
+    return !!source && source !== threadId && this.isThreadChannelExposed(source);
+  }
+
+  private allowAcceptAlways(binding: LocalBindingRecord | null, threadId: string): boolean {
+    return this.policy.allow_accept_always === true && !this.channelCapped(binding, threadId);
+  }
+
+  private ownerRuntimeCeiling(binding: LocalBindingRecord, threadId: string): RuntimeMode {
+    if (this.channelCapped(binding, threadId)) return "approval-required";
     const seatMode = this.policy.seat_policies[binding.principal_id]?.max_runtime_mode
       ?? binding.owner_launch_runtime_mode ?? "approval-required";
     return minRuntimeMode(seatMode, this.policy.max_runtime_mode);
@@ -10339,17 +10426,13 @@ export class HostBroker {
         engineThreadId: boundThreadId,
         state: bindingContext.state,
         local: bindingContext.local,
-        maxRuntimeMode: this.ownerRuntimeCeiling(bindingContext.local),
+        maxRuntimeMode: this.ownerRuntimeCeiling(bindingContext.local, boundThreadId),
       };
     }
 
-    const threadId =
-      explicitThreadId ??
-      (typeof payload.thread_id === "string"
-        ? payload.thread_id.trim()
-        : typeof payload.threadId === "string"
-          ? payload.threadId.trim()
-          : "");
+    const threadId = normalizeEngineThreadId(explicitThreadId ??
+      (typeof payload.thread_id === "string" ? payload.thread_id :
+        typeof payload.threadId === "string" ? payload.threadId : ""));
     if (!threadId) {
       throw new HostBrokerError("missing_thread_id", "Device-scoped thread command requires thread_id.", 400);
     }
@@ -10358,7 +10441,8 @@ export class HostBroker {
       engineThreadId: threadId,
       state: this.getOrCreateDeviceThreadState(threadId),
       local: matchedLocal,
-      maxRuntimeMode: matchedLocal ? this.ownerRuntimeCeiling(matchedLocal) : this.policy.max_runtime_mode,
+      maxRuntimeMode: matchedLocal ? this.ownerRuntimeCeiling(matchedLocal, threadId)
+        : this.isThreadChannelExposed(threadId) ? "approval-required" : this.policy.max_runtime_mode,
     };
   }
 
@@ -10489,7 +10573,8 @@ export class HostBroker {
       const requestedMode: RuntimeMode = isRuntimeMode(sanitized.runtimeMode)
         ? sanitized.runtimeMode
         : "approval-required";
-      const effectiveMode = minRuntimeMode(requestedMode, this.policy.max_runtime_mode);
+      const effectiveMode = typeof sanitized.threadId === "string" && this.isThreadChannelExposed(sanitized.threadId)
+        ? "approval-required" : minRuntimeMode(requestedMode, this.policy.max_runtime_mode);
       sanitized.runtimeMode = effectiveMode;
       if (typeof sanitized.worktreePath === "string" && sanitized.worktreePath.length > 0) {
         sanitized.worktreePath = this.resolveWorkspacePathOrThrow(sanitized.worktreePath);
@@ -10504,6 +10589,18 @@ export class HostBroker {
         engine: this.hostRedactor.redactOrchestrationValue(engineResult),
       };
     }
+
+    // Queue, prepared-run and merge commands can start work in the engine's current mode
+    // without passing through the message.dispatch mode setter.
+    const dispatchNative = async (threadId: string) => {
+      if (startsRun(sanitized) && cmdType !== "thread.fork" && this.isThreadChannelExposed(threadId)) {
+        await this.engineAdapter.dispatchCommand({
+          type: "thread.runtime-mode.set", commandId: `${envelope.command_id}:runtime-mode`,
+          threadId, runtimeMode: "approval-required",
+        }, recheck);
+      }
+      return this.engineAdapter.dispatchCommand(sanitized, recheck);
+    };
 
     if (cmdType === "thread.fork" || cmdType === "thread.merge_back") {
       this.assertDeviceScopedEnvelope(envelope, bindingContext, cmdType);
@@ -10548,8 +10645,13 @@ export class HostBroker {
           );
         }
       }
+      // Both commands copy the source's content into the target, so the target inherits its exposure.
+      if (this.isThreadChannelExposed(sanitized.sourceThreadId)) {
+        this.replayStore.recordChannelExposedThread(
+          sanitized.targetThreadId, bindingContext?.local.binding_id ?? "", this.nowMs());
+      }
       noteDispatchThread(sanitized.targetThreadId);
-      const engineResult = await this.engineAdapter.dispatchCommand(sanitized);
+      const engineResult = await dispatchNative(sanitized.targetThreadId);
       return {
         ok: true,
         command_id: envelope.command_id,
@@ -10611,7 +10713,7 @@ export class HostBroker {
       }
       const engineResult = await this.engineAdapter.dispatchCommand(sanitized);
       if (target.local) {
-        this.localBindings.set(target.local.binding_id, { ...target.local, provider });
+        this.localBindings.set(target.local.binding_id, this.keepThreadChannelFlags({ ...target.local, provider }));
         this.persistLocalBindings();
         const seatState = this.runtimeStates.get(target.local.binding_id);
         if (seatState) seatState.sessionStateUnknown = true;
@@ -10641,7 +10743,7 @@ export class HostBroker {
         decision === "accept_always" || decision === "acceptAlways" || decision === "approve_always";
       const isAcceptForSession = decision === "accept_for_session" || decision === "acceptForSession";
       if (
-        (isAcceptAlways && (!this.policy.allow_accept_always || untrustedActive || provenanceUnknown)) ||
+        (isAcceptAlways && (!this.allowAcceptAlways(target.local, target.engineThreadId) || untrustedActive || provenanceUnknown)) ||
         (isAcceptForSession && (untrustedActive || provenanceUnknown))
       ) {
         throw new HostBrokerError(
@@ -10697,6 +10799,9 @@ export class HostBroker {
       let effectiveMode: RuntimeMode | undefined;
       if (requestedMode !== undefined) {
         effectiveMode = minRuntimeMode(requestedMode, target.maxRuntimeMode);
+      } else if (!target.local && this.isThreadChannelExposed(target.engineThreadId)) {
+        // An unbound send has no binding projection fence to check the engine's current mode.
+        effectiveMode = "approval-required";
       }
       let verifiedThreadMode: RuntimeMode | undefined;
       const resolveLiveMaxRuntimeMode = (
@@ -10791,7 +10896,7 @@ export class HostBroker {
       };
     }
 
-    const engineResult = await this.engineAdapter.dispatchCommand(sanitized);
+    const engineResult = await dispatchNative(target.engineThreadId);
     return {
       ok: true,
       command_id: envelope.command_id,
@@ -11183,7 +11288,7 @@ export class HostBroker {
           ...(payload.fresh_context === true ? { freshContext: true } : {}),
           ...(attachments !== undefined ? { attachments } : {}),
           runtimeMode: effectiveMode,
-          allowAcceptAlways: this.policy.allow_accept_always,
+          allowAcceptAlways: this.allowAcceptAlways(target.local, target.engineThreadId),
           provenance: "owner",
           approvalRecipientUserId: this.ownerUserId,
         }, ownerTurnFence?.verifyBeforeSend, ownerTurnFence
@@ -11248,7 +11353,7 @@ export class HostBroker {
           decision === "accept_always" || decision === "acceptAlways" || decision === "approve_always";
         const isAcceptForSession = decision === "accept_for_session" || decision === "acceptForSession";
         if (
-          (isAcceptAlways && (!this.policy.allow_accept_always || untrustedActive || provenanceUnknown)) ||
+          (isAcceptAlways && (!this.allowAcceptAlways(target.local, target.engineThreadId) || untrustedActive || provenanceUnknown)) ||
           (isAcceptForSession && (untrustedActive || provenanceUnknown))
         ) {
           throw new HostBrokerError(
@@ -11786,7 +11891,7 @@ export class HostBroker {
             : {}),
         });
         if (target.local) {
-          this.localBindings.set(target.local.binding_id, { ...target.local, provider });
+          this.localBindings.set(target.local.binding_id, this.keepThreadChannelFlags({ ...target.local, provider }));
           this.persistLocalBindings();
           const seatState = this.runtimeStates.get(target.local.binding_id);
           if (seatState) seatState.sessionStateUnknown = true;
@@ -12409,7 +12514,7 @@ export class HostBroker {
         // `"inbox"` IS the exact fixed-thread mode pinning a seat to one non-null `engine_thread_id`
         // verified via 5-field Producer Ticket `engine_thread_id_sha256`, whereas `"new_thread"`
         // requires `engine_thread_id = null` and spawns a new thread per wake.
-        const candidateBinding = validateLocalBindingRecord({
+        const candidateBinding = this.keepThreadChannelFlags(validateLocalBindingRecord({
           binding_id: bindingId,
           binding_epoch: bindingEpoch,
           workspace_id: workspaceId,
@@ -12422,7 +12527,7 @@ export class HostBroker {
           provider: authoritativeProvider,
           ...(preAuth.ownerRuntimeMode && { owner_launch_runtime_mode: preAuth.ownerRuntimeMode }),
           inbound_policy: "owner_only",
-        });
+        }));
 
         const existingLiveById = this.localBindings.get(bindingId);
         const existingStagedById = this.stagedUnfinalizedBindings.get(bindingId);
@@ -12944,6 +13049,9 @@ export class HostBroker {
           }
           if (typeof payload.worktreePath === "string" && payload.worktreePath.length > 0) {
             sanitized.worktreePath = this.resolveWorkspacePathOrThrow(payload.worktreePath);
+          }
+          if (targetThreadId && sanitized.threadMode !== "new_thread" && this.isThreadChannelExposed(targetThreadId)) {
+            sanitized.runtimeMode = "approval-required";
           }
           noteDispatchThread(sanitized.threadMode === "new_thread" ? undefined : sanitized.threadId);
           const engineResult = await this.engineAdapter.upsertSchedule(sanitized);
@@ -13745,7 +13853,7 @@ export class HostBroker {
         );
       }
 
-      const ownerCeiling = this.ownerRuntimeCeiling(local);
+      const ownerCeiling = this.ownerRuntimeCeiling(local, boundThreadId);
       const effectiveMode =
         local.owner_launch_runtime_mode !== undefined
           ? minRuntimeMode(ownerCeiling, local.owner_launch_runtime_mode)
@@ -13787,8 +13895,8 @@ export class HostBroker {
           throw new HostBrokerError("binding_not_authorized", "Same-owner wake binding authority changed.", 403);
         }
         const liveCeiling = live.local.owner_launch_runtime_mode !== undefined
-          ? minRuntimeMode(this.ownerRuntimeCeiling(live.local), live.local.owner_launch_runtime_mode)
-          : this.ownerRuntimeCeiling(live.local);
+          ? minRuntimeMode(this.ownerRuntimeCeiling(live.local, boundThreadId), live.local.owner_launch_runtime_mode)
+          : this.ownerRuntimeCeiling(live.local, boundThreadId);
         if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[liveCeiling]) {
           throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
         }
@@ -13810,7 +13918,7 @@ export class HostBroker {
           kind: "turn.start",
           text: brokerPrompt,
           runtimeMode: effectiveMode,
-          allowAcceptAlways: this.policy.allow_accept_always === true,
+          allowAcceptAlways: this.allowAcceptAlways(local, boundThreadId),
           provenance: "owner",
           approvalRecipientUserId: this.ownerUserId,
           senderPrincipalId: claims.sender_principal_id,
@@ -14289,7 +14397,7 @@ export class HostBroker {
             thread_id: chosenThreadId, binding_id: bindingId, binding_epoch: local.binding_epoch,
             device_generation: this.identity.deviceGeneration, principal_id: local.principal_id,
             workspace_id: local.workspace_id, signal_id: req.signal_id!, channel_id: req.channel_id!,
-          });
+          }, this.nowMs());
           noteDispatchThread(chosenThreadId);
           this.resolveChannelWakeThread(chosenThreadId);
           await this.engineAdapter.dispatchTurn({
@@ -16537,13 +16645,17 @@ export class HostBroker {
         if (rawText.trim().length === 0 || rawText.includes("\x00")) {
           throw new HostBrokerError("invalid_turn_text", "Non-empty clean text is required for thread_send.", 400);
         }
-        const effectiveMode = clampDelegatedRuntimeMode({
-          requestedMode: payload.runtime_mode,
-          devicePolicy: this.policy,
-          localKey,
-          liveGrant,
-          seatPolicy: getEffectiveSeatPolicy(this.policy, target.principal_id),
-        });
+        const sendCeiling = (binding: LocalBindingRecord) => minRuntimeMode(
+          clampDelegatedRuntimeMode({
+            requestedMode: payload.runtime_mode,
+            devicePolicy: this.policy,
+            localKey,
+            liveGrant,
+            seatPolicy: getEffectiveSeatPolicy(this.policy, binding.principal_id),
+          }),
+          this.ownerRuntimeCeiling(binding, target.engine_thread_id!),
+        );
+        const effectiveMode = sendCeiling(target);
         const turnLabel = formatDelegatedTurnLabel({
           grant_id: liveGrant.grant_id,
           grant_epoch: liveGrant.grant_epoch,
@@ -16567,13 +16679,7 @@ export class HostBroker {
           ) {
             throw new HostBrokerError("binding_changed", "Delegated target binding changed.", 403);
           }
-          const liveCeiling = clampDelegatedRuntimeMode({
-            requestedMode: payload.runtime_mode,
-            devicePolicy: this.policy,
-            localKey,
-            liveGrant,
-            seatPolicy: getEffectiveSeatPolicy(this.policy, liveTarget.principal_id),
-          });
+          const liveCeiling = sendCeiling(liveTarget);
           if (RUNTIME_MODE_RANK[effectiveMode] > RUNTIME_MODE_RANK[liveCeiling]) {
             throw new HostBrokerError("runtime_mode_exceeds_policy", "The runtime limit changed.", 403);
           }
@@ -16674,10 +16780,11 @@ export class HostBroker {
           payload.updates && typeof payload.updates === "object" && !Array.isArray(payload.updates)
             ? (payload.updates as Record<string, unknown>)
             : {};
-        if (rawUpdates.inbound_policy !== undefined && rawUpdates.inbound_policy !== existing.inbound_policy) {
+        if ("channel_wake_only" in rawUpdates || "channel_exposed" in rawUpdates ||
+            (rawUpdates.inbound_policy !== undefined && rawUpdates.inbound_policy !== existing.inbound_policy)) {
           throw new HostBrokerError(
             "delegated_policy_change_forbidden",
-            "Delegated binding_move cannot change inbound_policy; policy changes stay on the host owner lane.",
+            "Delegated binding_move cannot change inbound_policy or channel flags; policy changes stay on the host owner lane.",
             403,
           );
         }

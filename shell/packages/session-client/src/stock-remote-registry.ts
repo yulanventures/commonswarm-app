@@ -117,6 +117,8 @@ export interface RemoteConnection {
 }
 
 export interface SubscribeStockDirectoryOptions {
+  /** Runs after publishing this scope's rows, including an empty list, or a failed read. */
+  readonly onRefreshSettled?: () => void;
   readonly isHidden?: () => boolean;
   readonly nowMs?: () => number;
   readonly onWake?: (trigger: () => void) => () => void;
@@ -530,6 +532,7 @@ export function createStockRemoteRegistry() {
       if (!stop.signal.aborted && pinned.isCurrent(pinned.workspaceId)) {
         consecutiveFailures = succeeded ? 0 : consecutiveFailures + 1;
         if (lastAvailable) updateRemoteStock(pinned, lastAvailable);
+        options?.onRefreshSettled?.();
         if (pendingWake) {
           pendingWake = false;
           void tick();

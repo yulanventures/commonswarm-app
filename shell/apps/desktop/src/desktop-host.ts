@@ -1165,7 +1165,10 @@ export class DesktopHost {
       const writer = new WakeSeatsFile(this.embeddedHost);
       if (this.seatAccess) this.ownerWake = new DesktopOwnerWake(this.embeddedHost, this.seatAccess, writer);
       this.channelWake = new DesktopChannelWake(this.embeddedHost, this.accounts, this.connection,
-        cloudTarget(this.config.apiUrl, this.config.anonKey), this.confirmLocalHostAction, undefined, writer);
+        cloudTarget(this.config.apiUrl, this.config.anonKey), this.confirmLocalHostAction, {
+          toolsEnabled: async binding => (await this.seatAccess!.list()).some(row =>
+            row.bindingId === binding.binding_id && row.bindingEpoch === binding.binding_epoch && row.enabled),
+        }, writer);
       this.channelWakeMcp = new ChannelWakeMcp(this.channelWake, this.embeddedHost,
         owner => this.accounts.getAccounts().find(row => row.userId === owner)?.loginId);
     }
@@ -4761,6 +4764,13 @@ export class DesktopHost {
           if (isStorageGrantCommand) {
             assertPinnedContextCurrent(pinned, req.workspaceId);
           }
+          if (commandKind === "channel_member_add") {
+            try {
+              this.channelWake?.refreshInBackground();
+            } catch {
+              // The cloud command already succeeded. The periodic refresh can retry.
+            }
+          }
           if (commandKind === "revoke_owner_control_key" && typeof req.command.key_id === "string") {
             this.installationKeys.forgetRevokedKey(pinned.userId, req.command.key_id);
           }
@@ -5645,8 +5655,14 @@ export class DesktopHost {
             const { bindingId, bindingEpoch, principalId } = row;
             const placement = { bindingId, bindingEpoch, principalId };
             try {
-              if (wakeChange) {
-                if (!this.ownerWake || (change.enabled && wakeFor(row) === null)) throw new SeatAccessRefused("binding_unavailable");
+              if (wakeChange && (!this.ownerWake || (change.enabled && wakeFor(row) === null))) {
+                throw new SeatAccessRefused("binding_unavailable");
+              }
+              if (change.enabled) {
+                await this.channelWake?.inspectOwnerSwitch(placement);
+                assertPinnedContextCurrent(pinned);
+              }
+              if (wakeChange && this.ownerWake) {
                 if (change.enabled && !row.enabled) {
                   const tools = await access.ensure(placement);
                   assertPinnedContextCurrent(pinned);
@@ -5657,13 +5673,16 @@ export class DesktopHost {
                 if ("code" in wake) throw new SeatAccessRefused(wake.code);
                 return { ok: true, data: { enabled: change.enabled } };
               }
-              if (!change.enabled) {
-                await this.ownerWake?.set({ ...placement, enabled: false }).catch(() => {});
+              let revokePending = false;
+              if (!change.enabled && this.ownerWake) {
+                const wake = await this.ownerWake.set({ ...placement, enabled: false }).catch(() => ({ code: "setup_failed" }));
+                revokePending = "code" in wake;
                 assertPinnedContextCurrent(pinned);
               }
               const result = change.enabled ? await access.ensure(placement) : await access.disable(placement);
               assertPinnedContextCurrent(pinned);
               if ("code" in result) throw new SeatAccessRefused(result.code);
+              if (revokePending) throw new SeatAccessRefused("revoke_pending");
               return { ok: true, data: { enabled: change.enabled } };
             } finally {
               this.seatTools.releaseBinding(bindingId);

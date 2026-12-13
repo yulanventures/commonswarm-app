@@ -72,6 +72,8 @@ export interface ElectronAppRuntimeLike {
     readonly isPackaged?: boolean;
     readonly runningUnderARM64Translation?: boolean;
     quit(): void;
+    relaunch?(): void;
+    exit?(code: number): void;
     on(event: "open-url", listener: (event: { preventDefault(): void }, url: string) => void): void;
     on(event: "second-instance", listener: (_event: unknown, argv: string[]) => void): void;
     on(event: "activate" | "window-all-closed", listener: () => void): void;
@@ -138,7 +140,10 @@ export interface ElectronAppRuntimeLike {
     hide?(): void;
     focus(): void;
     isDestroyed?(): boolean;
+    isMinimized?(): boolean;
+    restore?(): void;
     isFullScreen?(): boolean;
+    setFullScreen?(fullScreen: boolean): void;
     setWindowButtonPosition?(position: { readonly x: number; readonly y: number }): void;
     on?(event: "enter-full-screen" | "leave-full-screen", listener: () => void): void;
     on?(event: "close", listener: (event: { preventDefault(): void }) => void): void;
@@ -201,8 +206,9 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   const appOrigin = new URL(appUrl).protocol === "app:" ? DESKTOP_APP_ORIGIN : new URL(appUrl).origin;
   const navOptions = { appPathPrefix: deriveHttpAppPathPrefix(appUrl) };
   let stockWindow: StockWindow | null = null;
-  /** The window a context menu opens on, and how to read its zoom. */
-  let menuWindow: { readonly window: unknown; zoomFactor(): number } | null = null;
+  let mainWindow: ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]> | null = null;
+  // Undefined until startup creates the first window. Menus can wait for a replacement to load.
+  let windowLoad: Promise<void> | undefined;
   let downloadWindow: ReturnType<ElectronAppRuntimeLike["createBrowserWindow"]>["webContents"] | null = null;
   let stockView = "";
   let pushStateToRenderer: ((data: unknown) => void) | null = null;
@@ -214,11 +220,11 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   let pushHostStatusToRenderer: ((data: DesktopLocalHostStatus) => void) | null = null;
   let pushUpdateStateToRenderer: ((state: DesktopUpdateState) => void) | null = null;
   let requestCopyDebugLogInRenderer: (() => void) | null = null;
-  let requestSetupLocalHostInRenderer: (() => void) | null = null;
   let refreshDesktopApplicationMenu: (() => void) | null = null;
   const resolvedPlatform = electron.platform ?? process.platform;
-  let windowFullScreen = false;
-  let revealWindow = () => {};
+  let restartOnInstallFailure = false;
+  // Cancels a hide still waiting for the main window to leave fullscreen.
+  let cancelPendingHide: (() => void) | null = null;
   let shutdownStarted = false;
   let shutdownCompleted = false;
 
@@ -284,6 +290,21 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     }
   }
 
+  async function restartAfterInstallFailure(detail: string) {
+    try {
+      await electron.dialog.showMessageBox?.({
+        type: "error",
+        message: "Couldn't install the update.",
+        detail,
+        buttons: ["Restart CommonSwarm"],
+      });
+    } catch {
+      // Even if the native dialog fails, the torn-down host needs a fresh process.
+    }
+    electron.app.relaunch?.();
+    electron.app.exit?.(0);
+  }
+
   const vaultV2Enabled = options.vaultV2?.enabled === true;
   const host = new DesktopHost({
     config: options.config,
@@ -299,17 +320,20 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     disableAutoUpdate: options.disableAutoUpdate === true,
     autoUpdater: electron.autoUpdater ?? null,
     prepareForUpdateInstall: async () => {
-      if (!shutdownStarted) {
-        shutdownStarted = true;
-        electron.powerMonitor?.removeListener?.("resume", onPowerResume);
-        host.teardownRealtimeSubscriptions();
-        host.invalidateStockBindingAuthorityCache();
-        stockBridge.clearAll();
-        await host.destroy({ forUpdateInstall: true });
+      if (shutdownStarted) return;
+      shutdownStarted = true;
+      restartOnInstallFailure = true;
+      try {
+        await teardownHost({ forUpdateInstall: true });
+      } finally {
+        shutdownCompleted = true;
       }
-      shutdownCompleted = true;
     },
     onUpdateStateChanged: (state) => {
+      if (restartOnInstallFailure && state.errorContext === "install") {
+        restartOnInstallFailure = false;
+        void restartAfterInstallFailure(state.message ?? "Could not install update.");
+      }
       pushUpdateStateToRenderer?.(state);
     },
     ...(resolvedAppVersion ? { appVersion: resolvedAppVersion } : {}),
@@ -324,12 +348,13 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         return false;
       }
       const formatted = formatLocalHostConfirmationDialog(request);
+      const notice = request.kind === "channel_exposure_notice";
       const outcome = await electron.dialog.showMessageBox({
-        type: "question",
+        type: notice ? "info" : "question",
         title: formatted.title,
         message: formatted.message,
         detail: formatted.detail,
-        buttons: ["Cancel", formatted.confirmButtonLabel],
+        buttons: notice ? [formatted.confirmButtonLabel] : ["Cancel", formatted.confirmButtonLabel],
         defaultId: 0,
         cancelId: 0,
         noLink: true,
@@ -369,7 +394,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
         host.invalidateStockBindingAuthorityCache();
         stockBridge.clearAll();
         downloads.clear();
-        if (stockWindow) {
+        if (stockWindow && !mainWindow?.isDestroyed?.()) {
           try {
             const frame = stockWindow.mainFrame;
             assertTrustedIpcSender({ senderFrame: frame }, frame, host.trustedOrigins);
@@ -499,13 +524,13 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     updater: host,
     cancelUpdate: () => host.drain.cancelUpdate(),
     cliCommand,
-    revealWindow: () => revealWindow(),
+    revealWindow,
     pickFolder,
     showContextMenu: async (request) => {
-      const target = menuWindow;
+      const target = mainWindow;
       const menu = electron.menu;
       if (!target || !menu) return null;
-      return showDesktopContextMenu(menu, request, { window: target.window, zoomFactor: target.zoomFactor() });
+      return showDesktopContextMenu(menu, request, { window: target, zoomFactor: target.webContents.getZoomFactor?.() ?? 1 });
     },
   });
 
@@ -547,7 +572,7 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
   });
 
   if (resolvedPlatform === "darwin") {
-    electron.app.on("activate", () => revealWindow());
+    electron.app.on("activate", revealWindow);
   }
   electron.app.on("window-all-closed", () => {
     if (resolvedPlatform !== "darwin") electron.app.quit();
@@ -557,6 +582,15 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
     host.handleSystemResume();
   };
   electron.powerMonitor?.on("resume", onPowerResume);
+
+  async function teardownHost(options?: { forUpdateInstall: true }) {
+    electron.powerMonitor?.removeListener?.("resume", onPowerResume);
+    host.teardownRealtimeSubscriptions();
+    host.invalidateStockBindingAuthorityCache();
+    stockBridge.clearAll();
+    stopWatchingStockHost?.();
+    await host.destroy(options);
+  }
 
   electron.app.on("before-quit", (event) => {
     if (shutdownCompleted) return;
@@ -576,13 +610,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       return choice?.response === 1;
     }, async () => {
       shutdownStarted = true;
-      electron.powerMonitor?.removeListener?.("resume", onPowerResume);
-      host.teardownRealtimeSubscriptions();
-      host.invalidateStockBindingAuthorityCache();
-      stockBridge.clearAll();
-      stopWatchingStockHost?.();
       try {
-        await host.destroy();
+        await teardownHost();
       } finally {
         shutdownCompleted = true;
         if (event?.preventDefault) electron.app.quit();
@@ -591,6 +620,262 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       if (!shutdownStarted) console.warn("Could not confirm host idle. Keeping Desktop open.");
     });
   });
+
+  function revealWindow() {
+    // Ignore activation before host initialization and after a committed quit.
+    if (!windowLoad || shutdownStarted) return;
+    if (mainWindow?.isDestroyed?.()) clearWindow();
+    const win = mainWindow ?? createWindow();
+    cancelPendingHide?.();
+    if (win.isMinimized?.()) win.restore?.();
+    win.show?.();
+    win.focus();
+  }
+
+  async function requestSetupLocalHostInRenderer() {
+    revealWindow();
+    const win = mainWindow;
+    try {
+      await windowLoad;
+    } catch {
+      // Navigation was interrupted before the renderer could receive the request.
+      return;
+    }
+    if (!win || win !== mainWindow || win.isDestroyed?.() || shutdownStarted) return;
+    win.webContents.send(DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED, {
+      source: "menu",
+      requestedAt: new Date().toISOString(),
+    });
+  }
+
+  function clearWindow() {
+    mainWindow = null;
+    cancelPendingHide = null;
+    stockWindow = null;
+    downloadWindow = null;
+    pushStateToRenderer = null;
+    pushProjectProviders = null;
+    pushLocalProviderAuth = null;
+    pushLocalProviderInstall = null;
+    pushRealtimeEventToRenderer = null;
+    pushSessionEventToRenderer = null;
+    pushHostStatusToRenderer = null;
+    pushUpdateStateToRenderer = null;
+    requestCopyDebugLogInRenderer = null;
+    host.teardownRealtimeSubscriptions();
+    shellGeneration += 1;
+    downloads.clear();
+    stockBridge.clearAll();
+    void host.previewPanel.teardownAll("shell_destroyed");
+  }
+
+  function createWindow() {
+    const savedPrefs = host.prefs.read();
+    const win = electron.createBrowserWindow({
+      width: savedPrefs.windowBounds?.width ?? 1280,
+      height: savedPrefs.windowBounds?.height ?? 840,
+      ...desktopWindowOptions(resolvedPlatform),
+      webPreferences: createHardenedWebPreferences(options.preloadPath),
+    });
+    mainWindow = win;
+    stockWindow = win.webContents;
+    const isLive = () => win === mainWindow && !win.isDestroyed?.();
+    let hideTimer: ReturnType<typeof setTimeout> | undefined;
+    cancelPendingHide = () => {
+      clearTimeout(hideTimer);
+      hideTimer = undefined;
+    };
+    const finishHide = () => {
+      if (!hideTimer) return;
+      clearTimeout(hideTimer);
+      hideTimer = undefined;
+      if (!shutdownStarted && isLive()) win.hide?.();
+    };
+    if (resolvedPlatform === "darwin") {
+      win.on?.("close", (event) => {
+        // A close during a drain still belongs to the owner. Only a committed quit may close.
+        if (shutdownStarted) return;
+        event.preventDefault();
+        if (hideTimer) return;
+        if (win.isFullScreen?.()) {
+          // Hiding a native fullscreen window would leave an empty Space behind.
+          hideTimer = setTimeout(finishHide, 1000);
+          win.setFullScreen?.(false);
+        } else {
+          win.hide?.();
+        }
+      });
+    }
+    downloadWindow = win.webContents;
+    const onWindowEvent = win.webContents.on as ((event: string, listener: (...args: unknown[]) => void) => void) | undefined;
+    onWindowEvent?.call(win.webContents, "did-start-navigation", (_event, details, inPlace, isMainFrame) => {
+      if (win !== mainWindow) return;
+      const navigation = typeof details === "object" && details !== null ?
+        details as { isMainFrame?: boolean; isSameDocument?: boolean } : null;
+      if (navigation?.isMainFrame === true && navigation.isSameDocument !== true ||
+          isMainFrame === true && inPlace !== true) {
+        host.teardownRealtimeSubscriptions();
+        stockBridge.clearAll();
+        shellGeneration += 1;
+        downloads.clear();
+        void host.previewPanel.teardownAll("shell_navigation");
+      }
+    });
+    onWindowEvent?.call(win.webContents, "destroyed", () => {
+      if (win === mainWindow) clearWindow();
+    });
+    // A renderer that dies on every load is left alone after three reloads in a minute.
+    const reloads: number[] = [];
+    onWindowEvent?.call(win.webContents, "render-process-gone", () => {
+      if (shutdownStarted || !isLive()) return;
+      const now = Date.now();
+      while (reloads.length && now - reloads[0]! >= 60_000) reloads.shift();
+      if (reloads.length >= 3) return;
+      reloads.push(now);
+      loadShell();
+    });
+    let windowFullScreen = win.isFullScreen?.() === true;
+    const syncTrafficLights = () => {
+      if (resolvedPlatform !== "darwin" || !isLive() || windowFullScreen) return;
+      const zoom = typeof win.webContents.getZoomFactor === "function" ? win.webContents.getZoomFactor() : 1;
+      win.setWindowButtonPosition?.(resolveTrafficLightPosition(zoom));
+    };
+    const pushWindowChrome = () => {
+      if (!isLive()) return;
+      win.webContents.send(STOCK_FULLSCREEN_EVENT, windowFullScreen);
+    };
+    win.on?.("enter-full-screen", () => {
+      windowFullScreen = true;
+      pushWindowChrome();
+    });
+    win.on?.("leave-full-screen", () => {
+      windowFullScreen = false;
+      finishHide();
+      syncTrafficLights();
+      pushWindowChrome();
+    });
+    win.webContents.on?.("zoom-changed", () => {
+      syncTrafficLights();
+    });
+    let lastActiveLoginId = host.getAuthStateSnapshot().activeAccount?.loginId ?? null;
+    pushStateToRenderer = (data) => {
+      if (!isLive()) return;
+      win.webContents.send(DESKTOP_EVENT_CHANNELS.STATE_CHANGED, data);
+      const nextLoginId =
+        (data as { activeAccount?: { loginId?: string | null } | null } | null)?.activeAccount?.loginId ?? null;
+      if (nextLoginId && nextLoginId !== lastActiveLoginId) {
+        win.focus();
+      }
+      lastActiveLoginId = nextLoginId;
+    };
+    pushProjectProviders = (data) => {
+      if (isLive()) win.webContents.send(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, data);
+    };
+    pushLocalProviderAuth = (data) => {
+      if (isLive()) win.webContents.send(DESKTOP_EVENT_CHANNELS.LOCAL_PROVIDER_AUTH, data);
+    };
+    pushLocalProviderInstall = (data) => {
+      if (isLive()) win.webContents.send(DESKTOP_EVENT_CHANNELS.LOCAL_PROVIDER_INSTALL, data);
+    };
+    pushRealtimeEventToRenderer = (data) => {
+      if (!isLive()) return;
+      try {
+        assertTrustedIpcSender({ senderFrame: win.webContents.mainFrame }, win.webContents.mainFrame, host.trustedOrigins);
+        win.webContents.send(DESKTOP_EVENT_CHANNELS.REALTIME_EVENT, data);
+      } catch {
+        // The window navigated to an untrusted origin or closed.
+      }
+    };
+    pushSessionEventToRenderer = (data) => {
+      if (isLive()) win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
+    };
+    pushHostStatusToRenderer = (data) => {
+      if (isLive()) win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
+    };
+    pushUpdateStateToRenderer = (state) => {
+      if (isLive()) {
+        win.webContents.send(STOCK_UPDATE_EVENT, stockUpdateState(state));
+      }
+    };
+    requestCopyDebugLogInRenderer = () => {
+      // Immediately copy the sanitized main-process log as a baseline even if renderer is busy,
+      // and notify the active window so it can overwrite with the merged main + renderer log.
+      try {
+        electron.clipboard?.writeText(host.formatDebugLogText());
+      } catch {
+        // Best-effort clipboard copy if system clipboard is unavailable.
+      }
+      if (!isLive()) return;
+      win.webContents.send(DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED, {
+        source: "menu",
+        requestedAt: new Date().toISOString(),
+      });
+    };
+
+    let menuHasRuntimeLimit: boolean | null = null;
+    refreshDesktopApplicationMenu = () => {
+      const hasRuntimeLimit = embeddedHost?.getStatus().mode === "embedded";
+      if (menuHasRuntimeLimit !== null && menuHasRuntimeLimit === hasRuntimeLimit) {
+        return;
+      }
+      menuHasRuntimeLimit = hasRuntimeLimit;
+      installDesktopApplicationMenu(electron.menu, {
+        platform: resolvedPlatform,
+        ...(hasRuntimeLimit
+          ? {
+              onConfigureHostRuntimeLimit: async () => {
+                const status = embeddedHost?.getStatus();
+                const readyForPolicy =
+                  status?.mode === "embedded" &&
+                  status.state === "running" &&
+                  Boolean(embeddedHost?.getVerifiedOwnerSocketPath()) &&
+                  Boolean(embeddedHost?.getOwnerAuthToken());
+                if (!readyForPolicy) {
+                  await requestSetupLocalHostInRenderer();
+                  return;
+                }
+                if (!electron.dialog.showMessageBox) return;
+                try {
+                  await host.configureLocalHostRuntimeLimit();
+                } catch (error) {
+                  const code =
+                    error && typeof error === "object" && "code" in error
+                      ? (error as { readonly code?: unknown }).code
+                      : null;
+                  if (code === "local_host_unavailable") {
+                    await requestSetupLocalHostInRenderer();
+                    return;
+                  }
+                  await electron.dialog.showMessageBox({
+                    type: "error",
+                    title: "This Mac Runtime Limit",
+                    message: error instanceof Error ? error.message : "Could not update the local host limit.",
+                    buttons: ["OK"],
+                  });
+                }
+              },
+            }
+          : {}),
+        onCheckForUpdates: () => {
+          revealWindow();
+          void checkForUpdatesFromMenu().catch(() => {});
+        },
+        onCopyDebugLog: () => {
+          requestCopyDebugLogInRenderer?.();
+        },
+      });
+    };
+    refreshDesktopApplicationMenu();
+
+    installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
+    function loadShell() {
+      windowLoad = win.loadURL(appUrl).then(pushWindowChrome);
+      // Recovery loads can be interrupted by another navigation with no caller awaiting them.
+      void windowLoad.catch(() => {});
+    }
+    loadShell();
+    return win;
+  }
 
   return {
     host,
@@ -602,194 +887,8 @@ export function createDesktopMain(options: DesktopApplicationOptions): DesktopMa
       }
       await host.initialize();
 
-      const savedPrefs = host.prefs.read();
-      const win = electron.createBrowserWindow({
-        width: savedPrefs.windowBounds?.width ?? 1280,
-        height: savedPrefs.windowBounds?.height ?? 840,
-        ...desktopWindowOptions(resolvedPlatform),
-        webPreferences: createHardenedWebPreferences(options.preloadPath),
-      });
-      stockWindow = win.webContents;
-      menuWindow = { window: win, zoomFactor: () => win.webContents.getZoomFactor?.() ?? 1 };
-      revealWindow = () => {
-        win.show?.();
-        win.focus();
-      };
-      if (resolvedPlatform === "darwin") {
-        win.on?.("close", (event) => {
-          // Electron closes windows only once a quit is no longer prevented: a committed quit or
-          // prepareForUpdateInstall, both of which set shutdownStarted. A close during a drain hides.
-          if (shutdownStarted) return;
-          event.preventDefault();
-          win.hide?.();
-        });
-      }
-      downloadWindow = win.webContents;
-      const onWindowEvent = win.webContents.on as ((event: string, listener: (...args: unknown[]) => void) => void) | undefined;
-      onWindowEvent?.call(win.webContents, "did-start-navigation", (_event, details, inPlace, isMainFrame) => {
-        const navigation = typeof details === "object" && details !== null ?
-          details as { isMainFrame?: boolean; isSameDocument?: boolean } : null;
-        if (navigation?.isMainFrame === true && navigation.isSameDocument !== true ||
-            isMainFrame === true && inPlace !== true) {
-          host.teardownRealtimeSubscriptions();
-          stockBridge.clearAll();
-          shellGeneration += 1;
-          downloads.clear();
-          void host.previewPanel.teardownAll("shell_navigation");
-        }
-      });
-      onWindowEvent?.call(win.webContents, "destroyed", () => {
-        host.teardownRealtimeSubscriptions();
-        pushRealtimeEventToRenderer = null;
-        stockWindow = null;
-        menuWindow = null;
-        revealWindow = () => {};
-        downloadWindow = null;
-        shellGeneration += 1;
-        downloads.clear();
-        stopWatchingStockHost?.();
-        stockBridge.clearAll();
-        void host.previewPanel.teardownAll("shell_destroyed");
-      });
-      windowFullScreen = win.isFullScreen?.() === true;
-      const syncTrafficLights = () => {
-        if (resolvedPlatform !== "darwin" || win.isDestroyed?.() || windowFullScreen) return;
-        const zoom = typeof win.webContents.getZoomFactor === "function" ? win.webContents.getZoomFactor() : 1;
-        win.setWindowButtonPosition?.(resolveTrafficLightPosition(zoom));
-      };
-      const pushWindowChrome = () => {
-        if (win.isDestroyed?.()) return;
-        win.webContents.send(STOCK_FULLSCREEN_EVENT, windowFullScreen);
-      };
-      win.on?.("enter-full-screen", () => {
-        windowFullScreen = true;
-        pushWindowChrome();
-      });
-      win.on?.("leave-full-screen", () => {
-        windowFullScreen = false;
-        syncTrafficLights();
-        pushWindowChrome();
-      });
-      win.webContents.on?.("zoom-changed", () => {
-        syncTrafficLights();
-      });
-      let lastActiveLoginId = host.getAuthStateSnapshot().activeAccount?.loginId ?? null;
-      pushStateToRenderer = (data) => {
-        win.webContents.send(DESKTOP_EVENT_CHANNELS.STATE_CHANGED, data);
-        const nextLoginId =
-          (data as { activeAccount?: { loginId?: string | null } | null } | null)?.activeAccount?.loginId ?? null;
-        if (nextLoginId && nextLoginId !== lastActiveLoginId) {
-          win.focus();
-        }
-        lastActiveLoginId = nextLoginId;
-      };
-      pushProjectProviders = (data) => {
-        if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.PROJECT_PROVIDERS, data);
-      };
-      pushLocalProviderAuth = (data) => {
-        if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.LOCAL_PROVIDER_AUTH, data);
-      };
-      pushLocalProviderInstall = (data) => {
-        if (!win.isDestroyed?.()) win.webContents.send(DESKTOP_EVENT_CHANNELS.LOCAL_PROVIDER_INSTALL, data);
-      };
-      pushRealtimeEventToRenderer = (data) => {
-        if (win.isDestroyed?.()) return;
-        try {
-          assertTrustedIpcSender({ senderFrame: win.webContents.mainFrame }, win.webContents.mainFrame, host.trustedOrigins);
-          win.webContents.send(DESKTOP_EVENT_CHANNELS.REALTIME_EVENT, data);
-        } catch {
-          // The window navigated to an untrusted origin or closed.
-        }
-      };
-      pushSessionEventToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.SESSION_EVENT, data);
-      pushHostStatusToRenderer = (data) => win.webContents.send(DESKTOP_EVENT_CHANNELS.HOST_STATUS_CHANGED, data);
-      pushUpdateStateToRenderer = (state) => {
-        if (!win.isDestroyed?.()) {
-          win.webContents.send(STOCK_UPDATE_EVENT, stockUpdateState(state));
-        }
-      };
-      requestCopyDebugLogInRenderer = () => {
-        // Immediately copy the sanitized main-process log as a baseline even if renderer is busy,
-        // and notify the active window so it can overwrite with the merged main + renderer log.
-        try {
-          electron.clipboard?.writeText(host.formatDebugLogText());
-        } catch {
-          // Best-effort clipboard copy if system clipboard is unavailable.
-        }
-        if (win.isDestroyed?.()) return;
-        win.webContents.send(DESKTOP_EVENT_CHANNELS.COPY_DEBUG_LOG_REQUESTED, {
-          source: "menu",
-          requestedAt: new Date().toISOString(),
-        });
-      };
-      requestSetupLocalHostInRenderer = () => {
-        if (win.isDestroyed?.()) return;
-        win.show?.();
-        win.focus();
-        win.webContents.send(DESKTOP_EVENT_CHANNELS.SETUP_LOCAL_HOST_REQUESTED, {
-          source: "menu",
-          requestedAt: new Date().toISOString(),
-        });
-      };
-
-      let menuHasRuntimeLimit: boolean | null = null;
-      refreshDesktopApplicationMenu = () => {
-        const hasRuntimeLimit = embeddedHost?.getStatus().mode === "embedded";
-        if (menuHasRuntimeLimit !== null && menuHasRuntimeLimit === hasRuntimeLimit) {
-          return;
-        }
-        menuHasRuntimeLimit = hasRuntimeLimit;
-        installDesktopApplicationMenu(electron.menu, {
-          platform: resolvedPlatform,
-          ...(hasRuntimeLimit
-            ? {
-                onConfigureHostRuntimeLimit: async () => {
-                  const status = embeddedHost?.getStatus();
-                  const readyForPolicy =
-                    status?.mode === "embedded" &&
-                    status.state === "running" &&
-                    Boolean(embeddedHost?.getVerifiedOwnerSocketPath()) &&
-                    Boolean(embeddedHost?.getOwnerAuthToken());
-                  if (!readyForPolicy) {
-                    requestSetupLocalHostInRenderer?.();
-                    return;
-                  }
-                  if (!electron.dialog.showMessageBox) return;
-                  try {
-                    await host.configureLocalHostRuntimeLimit();
-                  } catch (error) {
-                    const code =
-                      error && typeof error === "object" && "code" in error
-                        ? (error as { readonly code?: unknown }).code
-                        : null;
-                    if (code === "local_host_unavailable") {
-                      requestSetupLocalHostInRenderer?.();
-                      return;
-                    }
-                    await electron.dialog.showMessageBox({
-                      type: "error",
-                      title: "This Mac Runtime Limit",
-                      message: error instanceof Error ? error.message : "Could not update the local host limit.",
-                      buttons: ["OK"],
-                    });
-                  }
-                },
-              }
-            : {}),
-          onCheckForUpdates: () => {
-            revealWindow();
-            void checkForUpdatesFromMenu().catch(() => {});
-          },
-          onCopyDebugLog: () => {
-            requestCopyDebugLogInRenderer?.();
-          },
-        });
-      };
-      refreshDesktopApplicationMenu();
-
-      installNavigationGuards(win.webContents, host.trustedOrigins, navOptions);
-      await win.loadURL(appUrl);
-      pushWindowChrome();
+      createWindow();
+      await windowLoad;
       host.startAutoUpdater();
 
       return { host };

@@ -131,10 +131,11 @@ export {
   type OwnerHostTrustSource,
 } from "./host-directory-view.ts";
 
-export function CompanyLayout({ children, desktopNavigation, desktopLayout, updateControl }: {
+export function CompanyLayout({ children, desktopNavigation, desktopLayout, updateControl, onScopeUnavailable }: {
   readonly children: ReactNode;
   readonly desktopNavigation?: ReactNode;
   readonly desktopLayout?: boolean;
+  readonly onScopeUnavailable?: (() => void) | undefined;
   readonly updateControl?: ReactNode;
 }): ReactElement {
   const [runtime, setRuntime] = useState<WebShellRuntime | null>(null);
@@ -163,6 +164,7 @@ export function CompanyLayout({ children, desktopNavigation, desktopLayout, upda
   return runtime ? (
     <ConnectedWorkspace
       runtime={runtime}
+      onScopeUnavailable={onScopeUnavailable}
       desktopLayout={Boolean(desktopLayout || desktopNavigation)}
       desktopNavigation={desktopNavigation}
       updateControl={updateControl}
@@ -176,10 +178,11 @@ export function CompanyLayout({ children, desktopNavigation, desktopLayout, upda
   );
 }
 
-function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigation, updateControl }: {
+function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigation, updateControl, onScopeUnavailable }: {
   runtime: WebShellRuntime;
   children: ReactNode;
   desktopLayout: boolean;
+  onScopeUnavailable: (() => void) | undefined;
   desktopNavigation?: ReactNode;
   updateControl?: ReactNode;
 }) {
@@ -219,6 +222,12 @@ function ConnectedWorkspace({ runtime, children, desktopLayout, desktopNavigatio
   const initialSelection = useRef<string | null>(null);
   const loginId = state?.activeAccount?.loginId;
   const workspaceId = state?.activeWorkspaceId ?? state?.workspaces[0]?.workspaceId;
+  // The shell frame never mounts on the sign-in, onboarding or workspace error screens.
+  const scopeUnavailable = !state?.activeAccount || state.authRecoveryRequired ||
+    (!state.loading && (!workspaceId || (!state.listsLoaded && Boolean(state.error))));
+  useEffect(() => {
+    if (scopeUnavailable) onScopeUnavailable?.();
+  }, [onScopeUnavailable, scopeUnavailable]);
   useEffect(() => {
     const current = runtime.controller.getState();
     if (
@@ -308,22 +317,34 @@ export function useCompanyScopeKey(environmentId: string | undefined): string {
   return JSON.stringify([state.activeAccount?.loginId ?? null, state.activeWorkspaceId, environmentId ?? null]);
 }
 
-export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectorySnapshot {
+export function useStockRemoteDirectory(refreshVersion = 0): {
+  readonly pending: boolean;
+  readonly snapshot: OwnerHostDirectorySnapshot;
+} {
   const { runtime, state } = useCompanyWorkspace();
   const loginId = state.activeAccount?.loginId ?? null;
   const workspaceId = state.activeWorkspaceId ?? null;
   const scopeKey = useCompanyContextScopeKey();
-  const [snapshot, setSnapshot] = useState<OwnerHostDirectorySnapshot>(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT);
+  const [directory, setDirectory] = useState<{
+    scopeKey: string;
+    refreshVersion: number;
+    snapshot: OwnerHostDirectorySnapshot;
+  } | null>(null);
   useEffect(() => {
-    setSnapshot(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT);
-    if (!loginId || !workspaceId || !scopeKey || !runtime.accounts.pinContext || !runtime.connection) return;
-    const pinned = runtime.accounts.pinContext();
+    if (!scopeKey) {
+      setDirectory(null);
+      return;
+    }
+    let snapshot = EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
+    const publish = () => setDirectory({ scopeKey, refreshVersion, snapshot });
+    const pinned = runtime.accounts.pinContext?.();
     if (
-      !pinned ||
+      !loginId || !workspaceId || !runtime.connection || !pinned ||
       pinned.loginId !== loginId ||
       pinned.workspaceId !== workspaceId ||
       formatOwnerDirectoryScopeKey(pinned.loginId, pinned.workspaceId, pinned.viewGeneration) !== scopeKey
     ) {
+      publish();
       return;
     }
     const pairing = runtime.stockRelayPairing;
@@ -348,7 +369,8 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
     let disposed = false;
     let retriedPendingRevocations = false;
     const clear = () => {
-      if (!disposed) setSnapshot(EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT);
+      snapshot = EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
+      if (!disposed) publish();
     };
     const stop = subscribeStockDirectory(pinned, async (signal) => {
       if (
@@ -445,7 +467,8 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
         trustSourcesByDeviceId,
         keyStatusKind,
       });
-      setSnapshot(built.snapshot);
+      // Publish the snapshot only after the registry has applied the corresponding targets.
+      snapshot = built.snapshot;
       return built.pairedTargets.map(({ host, binding, config }) => ({
         host,
         binding,
@@ -473,7 +496,7 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
             }
           : {}),
       }));
-    });
+    }, { onRefreshSettled: publish });
     const unwatch = runtime.accounts.onChange(() => {
       if (!pinned.isCurrent(pinned.workspaceId)) {
         clear();
@@ -486,12 +509,19 @@ export function useStockRemoteDirectory(refreshVersion = 0): OwnerHostDirectoryS
       stop();
     };
   }, [runtime, loginId, workspaceId, scopeKey, refreshVersion]);
-  return scopeKey && snapshot.scopeKey === scopeKey && snapshot.workspaceId === workspaceId
-    ? snapshot
-    : EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT;
+  const current = directory?.scopeKey === scopeKey && directory.refreshVersion === refreshVersion;
+  return {
+    pending: Boolean(scopeKey && !current),
+    snapshot: current && directory.snapshot.workspaceId === workspaceId
+      ? directory.snapshot
+      : EMPTY_OWNER_HOST_DIRECTORY_SNAPSHOT,
+  };
 }
 
-export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThread[] {
+export function useLocalSeatThreads(refreshVersion = 0): {
+  readonly seats: readonly LocalSeatThread[];
+  readonly loaded: boolean;
+} {
   const { runtime, state } = useCompanyWorkspace();
   const loginId = state.activeAccount?.loginId ?? null;
   const activeWorkspaceId = state.activeWorkspaceId ?? null;
@@ -499,7 +529,7 @@ export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThrea
   const [scopedBindings, setScopedBindings] = useState<{
     readonly scopeKey: string;
     readonly bindings: readonly Omit<LocalSeatThread, "label">[];
-  }>({ scopeKey, bindings: [] });
+  }>({ scopeKey: "", bindings: [] });
   useEffect(() => {
     if (!scopeKey || !loginId || !activeWorkspaceId) {
       setScopedBindings({ scopeKey: "", bindings: [] });
@@ -560,8 +590,9 @@ export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThrea
     const unsubscribe = bridge.onLocalHostStatusChanged(() => void refresh());
     return () => { stop.abort(); unsubscribe(); };
   }, [runtime, loginId, activeWorkspaceId, scopeKey, refreshVersion]);
-  const bindings = scopeKey && scopedBindings.scopeKey === scopeKey ? scopedBindings.bindings : [];
-  return useMemo(() => {
+  const loaded = scopedBindings.scopeKey === scopeKey;
+  const bindings = scopeKey && loaded ? scopedBindings.bindings : [];
+  const seats = useMemo(() => {
     if (bindings.length === 0 || state.roster.length === 0) return [];
     const rosterById = new Map(state.roster.map((row) => [row.principalId, row.name]));
     return bindings.flatMap((binding) => {
@@ -569,6 +600,7 @@ export function useLocalSeatThreads(refreshVersion = 0): readonly LocalSeatThrea
       return label ? [{ ...binding, label }] : [];
     });
   }, [bindings, state.roster]);
+  return { seats, loaded };
 }
 
 export function CompanyPage({

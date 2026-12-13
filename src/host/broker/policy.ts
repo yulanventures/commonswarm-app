@@ -217,6 +217,7 @@ export type LocalBindingWakeThreadMode = "inbox" | "new_thread";
 
 export interface LocalBindingRecord {
   readonly channel_wake_only?: boolean;
+  readonly channel_exposed?: boolean;
   readonly binding_id: string;
   readonly binding_epoch: number;
   readonly workspace_id: string;
@@ -272,8 +273,16 @@ export function validateLocalBindingRecord(binding: LocalBindingRecord): LocalBi
       400,
     );
   }
+  const { channel_wake_only, channel_exposed, ...rest } = binding;
+  for (const flag of [channel_wake_only, channel_exposed]) {
+    if (flag !== undefined && typeof flag !== "boolean") {
+      throw new BrokerPolicyError("invalid_binding_channel_flag", "Channel flags must be boolean.", 400);
+    }
+  }
   return {
-    ...binding,
+    ...rest,
+    ...(channel_wake_only ? { channel_wake_only } : {}),
+    ...(channel_exposed ? { channel_exposed } : {}),
     wake_thread_mode: wakeMode,
     engine_thread_id: wakeMode === "inbox" ? binding.engine_thread_id!.trim() : null,
   };

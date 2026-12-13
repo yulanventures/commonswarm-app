@@ -21,7 +21,7 @@ import { writeSecureJsonFile } from "../../src/cloud/storage.js";
 import { provisionBridgeWakeSeat, wakeSeatDir } from "../../src/host/bridge/seat-provisioning.js";
 import { HostBroker } from "../../src/host/broker/broker.js";
 import { generateRelayTicketSigningKey, signRelayTicketJwt, signWakeAttestationJwt } from "../../src/host/broker/crypto.js";
-import { BrokerIpcServer } from "../../src/host/broker/ipc.js";
+import { BrokerIpcClient, BrokerIpcServer } from "../../src/host/broker/ipc.js";
 import { computeLocalBindingThreadSha256, createDefaultHostPolicy, type LocalBindingRecord } from "../../src/host/broker/policy.js";
 import { EngineAdapter } from "../../src/host/engine-adapter/client.js";
 import { CloudTransportError } from "../packages/cloud-transport/src/index.ts";
@@ -37,6 +37,109 @@ test("Desktop offers only the owner's own channel mentions", () => {
     kind: "enable_channel_wake", provider: "codex", workspaceId: randomUUID(), principalId: randomUUID(),
   });
   assert.match(dialog.message, /only your own channel mentions/i);
+});
+
+for (const mode of ["tools", "owner wake", "tools during consent", "wake during consent",
+  "changed placement", "changed owner", "already channel only", "not admitted", "both off"] as const) {
+  test(`channel admission with ${mode} respects the current placement and owner switches`, async t => {
+    const root = mkdtempSync(join(tmpdir(), "cs-channel-"));
+    const owner = randomUUID(), boot = randomUUID();
+    let binding: LocalBindingRecord = {
+      binding_id: randomUUID(), binding_epoch: 1, principal_id: randomUUID(), workspace_id: randomUUID(),
+      engine_env_id: "local", engine_project_id: "project", engine_thread_id: "thread",
+      provider: "codex", inbound_policy: "owner_only",
+    };
+    if (mode === "already channel only") binding = { ...binding, channel_wake_only: true };
+    let brokerOwner = owner;
+    const host = {
+      getWakeStateDir: () => root, getOwnerAuthToken: () => boot,
+      getVerifiedOwnerSocketPath: () => join(root, "owner.sock"),
+      getStatus: () => ({ ownerUserId: owner }), reloadWakeSeats: () => {},
+    } as unknown as EmbeddedHostSupervisor;
+    const accounts = {
+      getAccounts: () => [{ userId: owner, loginId: "login" }], getViewGeneration: () => 1,
+    } as unknown as ShellAccountManager;
+    let tools = mode === "tools" || mode === "already channel only" || mode === "not admitted";
+    let ownerWake = mode === "owner wake", admitted = mode !== "not admitted";
+    const events: string[] = [];
+    const connection = {
+      async command(_account: unknown, { command }: { command: Record<string, unknown> }) {
+        events.push(String(command.action));
+        return { admitted, inbound_policy: command.inbound_policy ?? "owner_only" };
+      },
+    } as unknown as ShellConnectionManager;
+    t.mock.method(BrokerIpcClient.prototype, "connect", async () => {});
+    t.mock.method(BrokerIpcClient.prototype, "call", async (method: string, params: Record<string, unknown>) => {
+      if (method === "status") return {
+        bindings: [binding], active_binding_ids: [binding.binding_id], verified_channel_wake_providers: ["codex"],
+        owner_user_id: brokerOwner, device_id: "device", device_generation: 1,
+        policy: { ...createDefaultHostPolicy(), seat_policies: { [binding.principal_id]: { owner_wake: ownerWake } } },
+      };
+      if (method === "mark_channel_exposed") await new Promise<void>(resolve => setImmediate(resolve));
+      events.push(method);
+      if (method === "mark_channel_exposed") {
+        assert.equal(params.binding_epoch, binding.binding_epoch);
+        binding = { ...binding, channel_exposed: true };
+        return binding;
+      }
+      if (method === "commit_channel_wake_policy") {
+        assert.equal(params.inbound_policy, "workspace_untrusted");
+        binding = { ...binding, channel_wake_only: true };
+        throw new Error("Stop before provisioning");
+      }
+      return {};
+    });
+    const wake = new DesktopChannelWake(host, accounts, connection, cloudTarget("https://api.commonswarm.com", "anonymous"),
+      async request => {
+        events.push(request.kind);
+        if (request.kind === "channel_exposure_notice") {
+          assert.equal(binding.channel_exposed, true);
+          return false;
+        }
+        if (mode === "changed placement") binding = { ...binding, engine_thread_id: "new" };
+        if (mode === "changed owner") brokerOwner = randomUUID();
+        if (mode === "tools during consent") tools = true;
+        if (mode === "wake during consent") ownerWake = true;
+        return true;
+      }, { toolsEnabled: async () => tools });
+    t.after(() => { wake.stop(); rmSync(root, { recursive: true, force: true }); });
+    await wake.refresh();
+    if (mode === "not admitted") {
+      assert.deepEqual(events, ["inspect"]);
+      return;
+    }
+    if (mode === "changed placement" || mode === "changed owner") {
+      assert.deepEqual(events, ["inspect", "enable_channel_wake"]);
+      return;
+    }
+    if (mode === "both off" || mode === "already channel only") {
+      assert.deepEqual(events, ["inspect", "enable_channel_wake", "commit", "commit_channel_wake_policy", "set_channel_wake_ready"]);
+      return;
+    }
+    assert.deepEqual(events, ["inspect", ...(mode.includes("consent") ? ["enable_channel_wake"] : []),
+      "mark_channel_exposed", "channel_exposure_notice"]);
+    assert.equal(binding.inbound_policy, "owner_only");
+    assert.equal(binding.channel_wake_only, undefined);
+    events.length = 0;
+    await wake.refresh();
+    admitted = false;
+    await wake.refresh();
+    admitted = true;
+    await wake.refresh();
+    assert.deepEqual(events, ["inspect", "inspect", "inspect"]);
+    // An already exposed thread (a later epoch, or the same flag read after a restart) shows no notice again.
+    binding = { ...binding, binding_epoch: 2 };
+    await wake.refresh();
+    assert.deepEqual(events.slice(3), ["inspect"]);
+  });
+}
+
+test("channel exposure notice explains the thread limit", () => {
+  assert.deepEqual(formatLocalHostConfirmationDialog({ kind: "channel_exposure_notice" }), {
+    title: "Agent added to a channel",
+    message: "This agent will read teammates' messages, so it now asks before running commands in this thread.",
+    detail: "", confirmButtonLabel: "OK",
+  });
 });
 
 test("a channel tool cannot read another post or a non-owner trigger from an older wake thread", async () => {

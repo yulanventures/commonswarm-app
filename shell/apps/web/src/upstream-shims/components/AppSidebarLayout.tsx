@@ -116,7 +116,7 @@ import {
 } from "../lib/stock-ipc";
 import { setStockDraftScope } from "../lib/stock-drafts";
 import { STOCK_NAV_PARTS, showStockMenu } from "../lib/stock-nav";
-import { observeRemoteStock, openRemoteStock, remoteStockEnvironments } from "../lib/stock-remote";
+import { observeRemoteStock, openRemoteStock, remoteStockEnvironments, STEADY_POLL_DELAY } from "../lib/stock-remote";
 import {
   registerCommonSwarmNewAgentHandler,
   registerCommonSwarmThreadMenuHandler,
@@ -207,7 +207,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
       }
     >(),
   );
-  const fetchedSeats = useLocalSeatThreads(directoryRefreshVersion);
+  const { seats: fetchedSeats, loaded: localSeatsLoaded } = useLocalSeatThreads(directoryRefreshVersion);
   const contextScopeKey = useCompanyContextScopeKey();
   const navigate = useNavigate();
   const stockRegistration = useSyncExternalStore(subscribeStockEnvironment, readStockRegistration);
@@ -272,7 +272,7 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     () => decodeThreadRoutePathname(pathname),
     [pathname],
   );
-  const rawHostDirectory = useStockRemoteDirectory(directoryRefreshVersion);
+  const { snapshot: rawHostDirectory, pending: directoryPending } = useStockRemoteDirectory(directoryRefreshVersion);
   const hostDirectory =
     contextScopeKey && rawHostDirectory.scopeKey === contextScopeKey && rawHostDirectory.directoryLoaded
       ? rawHostDirectory
@@ -569,12 +569,23 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     () => JSON.stringify(backgroundPoolSeats.map((seat) => [seat.seatId, seat.threadId, seat.label])),
     [backgroundPoolSeats],
   );
+  const [settledPool, setSettledPool] = useState<{
+    readonly scopeKey: string;
+    readonly seats: readonly LocalSeatThread[];
+  } | null>(null);
   useEffect(() => {
     if (!contextScopeKey) {
       releaseAllLocalStockSeats();
       return;
     }
-    void syncLocalStockSeats(backgroundPoolSeats, contextScopeKey);
+    let current = true;
+    const settled = () => {
+      if (current && backgroundPoolSeats.length) {
+        setSettledPool({ scopeKey: contextScopeKey, seats: backgroundPoolSeats });
+      }
+    };
+    void syncLocalStockSeats(backgroundPoolSeats, contextScopeKey).then(settled, settled);
+    return () => { current = false; };
   }, [backgroundPoolKey, backgroundPoolSeats, contextScopeKey]);
   // Promoting a pooled local seat opened directly through the upstream sidebar keeps foreground semantics.
   useEffect(() => {
@@ -654,9 +665,22 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
     setStockDraftScope(draftScope);
     return () => setStockDraftScope(undefined);
   }, [draftScope, remoteMatch?.marker]);
+  // A published remote row still needs its first relay registration. A local one needs
+  // the binding read and the pool for that exact set of seats. Neither admits a route.
+  const localPending = desktopBridge && (!localSeatsLoaded ||
+    ((settledPool?.scopeKey !== contextScopeKey || settledPool.seats !== backgroundPoolSeats) &&
+      backgroundPoolSeats.some((seat) => seat.threadId === routeThread)));
+  const threadPending = Boolean(routeEnvironment && routeThread &&
+    (!contextScopeKey || directoryPending || rawRemoteMatch?.presence === "connecting" || localPending));
   useEffect(() => {
-    if (!showPage) void navigate({ to: "/company/channels", replace: true });
-  }, [navigate, showPage]);
+    if (showPage) return;
+    const redirect = () => void navigate({ to: "/company/channels", replace: true });
+    if (!threadPending) return redirect();
+    // A mismatched account pin or stalled Desktop IPC has no terminal notification.
+    // Allow a full directory poll interval before abandoning an unresolved link.
+    const timer = window.setTimeout(redirect, STEADY_POLL_DELAY);
+    return () => window.clearTimeout(timer);
+  }, [navigate, pathname, showPage, threadPending]);
 
   const clearStockSeatSelection = useCallback(() => {
     setPendingRemoteSelection(null);
@@ -2088,9 +2112,17 @@ function CompanyShellFrame(props: ComponentProps<typeof StockLayout>) {
 }
 
 export function AppSidebarLayout(props: ComponentProps<typeof StockLayout>) {
+  const navigate = useNavigate();
+  const threadRoute = useLocation({
+    select: (location) => Boolean(decodeThreadRoutePathname(location.pathname).threadId),
+  });
+  const redirect = useCallback(() => {
+    void navigate({ to: "/company/channels", replace: true });
+  }, [navigate]);
   return (
     <CompanyLayout
       desktopLayout
+      onScopeUnavailable={threadRoute ? redirect : undefined}
       updateControl={<DesktopUpdateControl />}
     >
       <CompanyShellFrame {...props} />

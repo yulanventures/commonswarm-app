@@ -183,6 +183,16 @@ export function addOrUpdateBindingViaBroker(
   );
 }
 
+export function markChannelExposedViaBroker(
+  ownerSocketPath: string,
+  placement: Pick<LocalBindingRecord, "binding_id" | "binding_epoch" | "principal_id" | "workspace_id" |
+    "provider" | "engine_env_id" | "engine_project_id" | "engine_thread_id"> &
+    Required<Pick<BrokerOwnerStatusResult, "owner_user_id" | "device_id" | "device_generation">>,
+  timeoutMs = 5_000,
+): Promise<LocalBindingRecord> {
+  return callBrokerOwnerSocket<LocalBindingRecord>(ownerSocketPath, "mark_channel_exposed", placement, timeoutMs);
+}
+
 export function removeBindingViaBroker(
   ownerSocketPath: string,
   bindingId: string,

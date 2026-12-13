@@ -128,6 +128,94 @@ test("generated stock router renders company pages and discards view state on wo
     }
   });
 
+  const builderPath = "/stock-d1111111-1111-4111-8111-111111111111-1-1/thr-mac-mini-builder";
+  type ColdWindow = Window & {
+    releasePin(): void;
+    releaseFixtureDirectoryReads(): void;
+    failRelay(): void;
+    connectBuilder(): void;
+    releaseBindings(): void;
+    registering: boolean;
+    releasePool(): void;
+    replacements: number;
+  };
+  await page.addInitScript(() => {
+    if (!location.search.includes("cold=")) return;
+    const w = window as ColdWindow;
+    w.replacements = 0;
+    const replace = history.replaceState.bind(history);
+    history.replaceState = (state, title, url) => {
+      if (url && new URL(url, location.href).pathname === "/company/channels") w.replacements++;
+      replace(state, title, url);
+    };
+  });
+  const replacements = () => page.evaluate(() => (window as ColdWindow).replacements);
+  const activeBuilder = page.locator('[data-entity-kind="agent"][aria-current="page"]').filter({ hasText: "Builder" });
+  await t.test("cold remote thread waits for scope, directory publication and relay registration", async () => {
+    await page.goto("https://company.test" + builderPath + "?cold=remote");
+    await page.locator('[data-slot="nav-column"]').waitFor();
+    assert.equal(await replacements(), 0);
+    await page.evaluate(() => (window as ColdWindow).releasePin());
+    await page.evaluate(() => (window as ColdWindow).releaseFixtureDirectoryReads());
+    await page.waitForFunction(() => typeof (window as ColdWindow).connectBuilder === "function");
+    assert.equal(await replacements(), 0);
+    assert.equal(await activeBuilder.count(), 0);
+    await page.evaluate(() => (window as ColdWindow).connectBuilder());
+    await activeBuilder.waitFor();
+    assert.equal(new URL(page.url()).pathname, builderPath);
+    assert.equal(await replacements(), 0);
+  });
+
+  await t.test("cold thread redirects when relay registration fails", async () => {
+    await page.goto("https://company.test" + builderPath + "?cold=held");
+    await page.locator('[data-slot="nav-column"]').waitFor();
+    assert.equal(await replacements(), 0);
+    await page.evaluate(() => (window as ColdWindow).releaseFixtureDirectoryReads());
+    await page.waitForFunction(() => typeof (window as ColdWindow).failRelay === "function");
+    await page.evaluate(() => (window as ColdWindow).failRelay());
+    await page.waitForURL("**/company/channels");
+    assert.equal(await replacements(), 1);
+  });
+
+  await t.test("cold missing thread redirects once after an empty registry is published", async () => {
+    await page.goto("https://company.test/env-missing/thr-missing?cold=missing");
+    await page.waitForURL("**/company/channels");
+    assert.equal(await replacements(), 1);
+  });
+
+  await t.test("cold thread directory error, missing workspace and sign-out each redirect once", async () => {
+    for (const query of ["cold=error", "cold=missing&empty=1", "cold=signed-out"]) {
+      await page.goto("https://company.test" + builderPath + "?" + query);
+      await page.waitForURL("**/company/channels");
+      assert.equal(await replacements(), 1, query);
+      if (query.includes("empty")) await page.getByRole("button", { name: "Create workspace", exact: true }).waitFor();
+      if (query.includes("signed-out")) await page.getByRole("heading", { name: "Sign in", exact: true }).waitFor();
+    }
+  });
+
+  await t.test("company and non-thread routes do not wait for the directory", async () => {
+    await page.goto("https://company.test/company/roster?cold=held");
+    await page.getByRole("button", { name: "Add agent", exact: true }).first().waitFor();
+    assert.equal(new URL(page.url()).pathname, "/company/roster");
+    await page.goto("https://company.test/issues?cold=held");
+    await page.waitForURL("**/company/channels");
+    assert.equal(await replacements(), 1);
+  });
+
+  await t.test("cold Desktop thread waits for local bindings and the matching pool registration", async () => {
+    const path = "/env-builder/thr-mac-mini-builder";
+    await page.goto("https://company.test" + path + "?cold=local");
+    await page.locator('[data-entity-kind="agent"]', { hasText: "Builder" }).locator('[data-slot="sidebar-agent-host"]').waitFor();
+    assert.equal(await replacements(), 0);
+    await page.evaluate(() => (window as ColdWindow).releaseBindings());
+    await page.waitForFunction(() => (window as ColdWindow).registering);
+    assert.equal(await replacements(), 0);
+    await page.evaluate(() => (window as ColdWindow).releasePool());
+    await activeBuilder.waitFor();
+    assert.equal(new URL(page.url()).pathname, path);
+    assert.equal(await replacements(), 0);
+  });
+
   await t.test("empty workspace offers creation and invitations, then opens #general", async () => {
     await page.goto("https://company.test/company/files?empty=1");
     const create = page.getByRole("button", { name: "Create workspace", exact: true });
@@ -1349,7 +1437,7 @@ test("generated stock router renders company pages and discards view state on wo
               state: "running",
               engineBundled: true,
               bundledEngineSha256: "abc123",
-              appVersion: "0.3.33",
+              appVersion: "0.3.34",
               deviceId: macMiniId,
               deviceGeneration: 1,
               ownerUserId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1610,7 +1698,7 @@ test("generated stock router renders company pages and discards view state on wo
             state: "running",
             engineBundled: true,
             bundledEngineSha256: "abc123",
-            appVersion: "0.3.33",
+            appVersion: "0.3.34",
             deviceId: "11111111-1111-4111-8111-111111111111",
             deviceGeneration: 7,
             ownerUserId,
@@ -1674,5 +1762,14 @@ test("generated stock router renders company pages and discards view state on wo
     (window as Window & { inspectStockStores: () => number[] }).inspectStockStores().every(count => count === 0));
   assert.deepEqual(await counts(), [0, 0, 0, 0, 0, 0]);
   assert.equal(await page.evaluate(() => Object.values(window.localStorage).some(value => value.includes("scope-canary"))), false);
+  await t.test("cold thread with a permanently mismatched account pin has a bounded wait", async () => {
+    await page.clock.install();
+    await page.goto("https://company.test" + builderPath + "?cold=remote");
+    await page.locator('[data-slot="nav-column"]').waitFor();
+    assert.equal(await replacements(), 0);
+    await page.clock.fastForward(30_001);
+    await page.waitForURL("**/company/channels");
+    assert.equal(await replacements(), 1);
+  });
   assert.deepEqual(errors, []);
 });

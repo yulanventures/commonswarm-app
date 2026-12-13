@@ -6,7 +6,7 @@ import { agentCredentialStore, credentialLineageKey } from "../../../../src/clou
 import type { CloudTarget } from "../../../../src/cloud/config.js";
 import { CONNECT_PROFILE_FILES } from "../../../../src/cloud/connect-profile-files.js";
 import {
-  ensureSecureStateDirectory, readSecureJsonFileIfPresent, withFileLock, writeSecureJsonFile,
+  deleteSecureJsonFile, ensureSecureStateDirectory, readSecureJsonFileIfPresent, withFileLock, writeSecureJsonFile,
 } from "../../../../src/cloud/storage.js";
 import {
   isNativeSeatProvider, provisionSeatAccess, SeatNotEnabled, wakeSeatDir, type SeatAccess,
@@ -46,6 +46,7 @@ type Revoke = (workspaceId: string, tokenId: string) => Promise<boolean>;
 const placementName = /^[a-f0-9-]{36}\.[1-9]\d*$/i;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const offMarker = ".desktop-seat-off.json";
+const wakeMarker = ".desktop-owner-wake.json";
 const marker = ".desktop-seat.json";
 const ownership = (name: string, workspaceId: string) => JSON.stringify({ version: 1, seat: name, workspace_id: workspaceId });
 // The server's answer when the key can no longer be used: already revoked, or unknown to it.
@@ -259,6 +260,29 @@ export class DesktopSeatAccess {
     } catch (error) {
       return { code: error instanceof SeatAccessRefused ? error.code : "setup_failed" };
     }
+  }
+
+  async ownerWakeConsent({ bindingId, bindingEpoch, principalId }: {
+    bindingId: string; bindingEpoch: number; principalId: string;
+  }, action: "read" | "write" | "remove"): Promise<boolean> {
+    const { root } = this.options;
+    const dir = wakeSeatDir(root, bindingId, bindingEpoch);
+    const name = basename(dir);
+    const file = join(dir, wakeMarker);
+    const consent = JSON.stringify({ version: 1, seat: name, principal_id: principalId });
+    return withFileLock(root, name, async () => {
+      if (action === "read") return await readSecureJsonFileIfPresent(file, 256) === consent;
+      if (action === "remove") {
+        // The secure delete helper would otherwise recreate a retired directory.
+        if (await readSecureJsonFileIfPresent(file, 256) !== null) await deleteSecureJsonFile(file);
+        return false;
+      }
+      if (!ownedWorkspace(await readSecureJsonFileIfPresent(join(dir, marker), 256), name) || await markedOff(dir)) {
+        throw new SeatAccessRefused("not_enabled");
+      }
+      await writeSecureJsonFile(file, consent);
+      return true;
+    });
   }
 
   // A cached client must stop even while a slow revoke still holds the placement lock.

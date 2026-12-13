@@ -14,7 +14,7 @@ import { provisionBridgeWakeSeat } from "../../../../src/host/bridge/seat-provis
 import { WakeSeatsFile } from "./wake-seats.js";
 import type { BridgeWakeSeatConfig } from "../../../../src/host/bridge/wake-journal.js";
 import type { StoredChannelWakeJob } from "../../../../src/host/broker/replay-store.js";
-import type { LocalBindingRecord } from "../../../../src/host/broker/policy.js";
+import { getEffectiveSeatPolicy, type LocalBindingRecord } from "../../../../src/host/broker/policy.js";
 import type { BrokerOwnerStatusResult } from "../../../../src/host/cli/owner-ipc.js";
 import type { ShellAccountManager, PinnedAccountContext } from "../../../packages/runtime/src/account-manager.ts";
 import type { ShellConnectionManager } from "../../../packages/runtime/src/connection-manager.ts";
@@ -30,6 +30,7 @@ export interface ChannelWakeJob extends StoredChannelWakeJob {
 }
 
 export interface DesktopChannelWakeOptions {
+  readonly toolsEnabled?: (binding: LocalBindingRecord) => Promise<boolean>;
   readonly nowMs?: () => number;
   readonly timerMs?: number;
   readonly readyInspectIntervalMs?: number;
@@ -133,10 +134,12 @@ export class DesktopChannelWake {
   private loginId: string | null = null;
   private readonly seats = new Map<string, BridgeWakeSeatConfig>();
   private readonly pending = new Map<string, Promise<void>>();
+  private readonly exposureNotices = new Set<string>();
   private readonly declined = new Set<string>();
   private readonly quarantined = new Map<string, string>();
   private readonly transientBackoff = new Map<string, { attempts: number; until: number }>();
   private readonly converged = new Map<string, ConvergedSeatState>();
+  private readonly toolsEnabled: DesktopChannelWakeOptions["toolsEnabled"];
   private readonly nowMs: () => number;
   private readonly readyInspectIntervalMs: number;
   private readonly provisionRefreshIntervalMs: number;
@@ -150,6 +153,7 @@ export class DesktopChannelWake {
     private readonly connection: ShellConnectionManager, readonly target: CloudTarget,
     private readonly confirm: ConfirmLocalHostActionFn, options?: DesktopChannelWakeOptions,
     private readonly writer = new WakeSeatsFile(host)) {
+    this.toolsEnabled = options?.toolsEnabled;
     this.nowMs = options?.nowMs ?? (() => Date.now());
     this.readyInspectIntervalMs = options?.readyInspectIntervalMs ?? DEFAULT_READY_INSPECT_INTERVAL_MS;
     this.provisionRefreshIntervalMs = options?.provisionRefreshIntervalMs ?? DEFAULT_PROVISION_REFRESH_INTERVAL_MS;
@@ -346,6 +350,45 @@ export class DesktopChannelWake {
     );
   }
 
+  private async expose(socket: string, boot: string, owner: string, status: BrokerOwnerStatusResult,
+    binding: LocalBindingRecord, assertCurrent: () => void): Promise<void> {
+    // The flag persists across restarts, so the notice shows only when this call first marks the thread.
+    if (binding.channel_exposed) return;
+    await callAuthenticatedOwnerSocket(socket, boot, "mark_channel_exposed", {
+      ...this.scopeOf(status, binding), owner_user_id: owner, provider: binding.provider,
+    });
+    assertCurrent();
+    const key = JSON.stringify([binding.binding_id, binding.binding_epoch]);
+    if (this.exposureNotices.has(key)) return;
+    this.exposureNotices.add(key);
+    void this.confirm({ kind: "channel_exposure_notice" }).catch(() => {});
+  }
+
+  // A switch must not wait for a pending channel consent dialog or the next timer tick.
+  async inspectOwnerSwitch(placement: { bindingId: string; bindingEpoch: number; principalId: string }): Promise<void> {
+    const socket = this.host.getVerifiedOwnerSocketPath();
+    const boot = this.host.getOwnerAuthToken();
+    const owner = this.host.getStatus().ownerUserId;
+    if (!socket || !boot || !owner) return;
+    const status = await callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(socket, boot, "status", {}).catch(() => null);
+    if (status?.owner_user_id !== owner || boot !== this.host.getOwnerAuthToken()) return;
+    const binding = status.bindings.find(b => b.binding_id === placement.bindingId &&
+      b.binding_epoch === placement.bindingEpoch && b.principal_id === placement.principalId);
+    if (!binding || binding.channel_wake_only) return;
+    const pinned = this.account(owner, binding.workspace_id);
+    if (!pinned) return;
+    const inspection = await this.connection.command(pinned, {
+      scope: "account", workspaceId: "account", commandId: randomUUID(),
+      command: { kind: "reconcile_channel_wake_policy", action: "inspect", ...this.scopeOf(status, binding) },
+    }).catch(() => null);
+    if (inspection?.admitted !== true) return;
+    const assertCurrent = () => {
+      if (!pinned.isCurrent() || boot !== this.host.getOwnerAuthToken()) throw new Error("Channel wake authorization changed.");
+    };
+    assertCurrent();
+    await this.expose(socket, boot, owner, status, binding, assertCurrent);
+  }
+
   private async reconcile(dir: string, boot: string, socket: string, owner: string, status: BrokerOwnerStatusResult,
     binding: LocalBindingRecord, tupleKey: string, bridgeRunning: boolean): Promise<void> {
     const pinned = this.account(owner, binding.workspace_id);
@@ -377,13 +420,35 @@ export class DesktopChannelWake {
       this.transientBackoff.delete(tupleKey);
       return;
     }
+    const keepOwnerMode = async (current: BrokerOwnerStatusResult, row: LocalBindingRecord) => {
+      if (row.channel_wake_only) return false;
+      const enabled = getEffectiveSeatPolicy(current.policy, row.principal_id).owner_wake === true ||
+        await this.toolsEnabled?.(row);
+      assertCurrent();
+      if (!enabled) return false;
+      await this.expose(socket, boot, owner, current, row, assertCurrent);
+      this.transientBackoff.delete(tupleKey);
+      return true;
+    };
+    if (await keepOwnerMode(status, binding)) return;
     const localPolicyReady =
       binding.channel_wake_only === true &&
       binding.inbound_policy === "workspace_untrusted" &&
       status.policy.seat_policies[binding.principal_id]?.inbound_policy === "workspace_untrusted";
     if (!localPolicyReady) {
-      if (this.declined.has(consent) || !await this.confirm({ kind: "enable_channel_wake", principalId: binding.principal_id,
-        workspaceId: binding.workspace_id, provider: binding.provider })) {
+      const declined = this.declined.has(consent);
+      const allowed = !declined && await this.confirm({ kind: "enable_channel_wake", principalId: binding.principal_id,
+        workspaceId: binding.workspace_id, provider: binding.provider });
+      if (!declined && !binding.channel_wake_only) {
+        // Either switch may have changed while the owner was answering the dialog.
+        assertCurrent();
+        const current = await callAuthenticatedOwnerSocket<BrokerOwnerStatusResult>(socket, boot, "status", {});
+        assertCurrent();
+        const row = current.bindings.find(b => this.tupleKey(current, b) === tupleKey);
+        if (!row || current.owner_user_id !== owner) return;
+        if (await keepOwnerMode(current, row)) return;
+      }
+      if (!allowed) {
         this.declined.add(consent);
         this.converged.delete(binding.binding_id);
         await callAuthenticatedOwnerSocket(socket, boot, "set_channel_wake_ready", { ...scope, ready: false, problem: "declined" });

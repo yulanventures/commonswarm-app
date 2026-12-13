@@ -1,4 +1,5 @@
 import { flushSync } from "react-dom";
+import { StockRelayConnection } from "../../../../packages/session-client/src/stock-relay.ts";
 import { SEED_STATE, SEED_DM_SIGNALS } from "../../src/capture/seed.ts";
 import { captureInvitations } from "../../src/capture/invitations.ts";
 import {
@@ -426,7 +427,48 @@ Object.assign(window, {
 export const resolveWebOAuthCallbackUrl = () => location.href;
 
 export async function bootstrapWebShell() {
-  const empty = new URLSearchParams(location.search).has("empty");
+  const params = new URLSearchParams(location.search);
+  const empty = params.has("empty");
+  const cold = params.get("cold");
+  let holdPin = cold === "remote";
+  let localSync: Promise<void> | undefined;
+  if (cold === "signed-out") patch({ activeAccount: null, accounts: [] });
+  if (cold === "remote" || cold === "held") {
+    setFixtureHostDirectory("mixed");
+    if (directoryFixture) directoryFixture = { ...directoryFixture, bindings: directoryFixture.bindings.slice(0, 1) };
+    holdFixtureDirectoryReads();
+    Object.assign(window, {
+      releasePin() {
+        holdPin = false;
+        for (const notify of accountListeners) notify();
+      },
+    });
+    // The platform opens the relay automatically. Hold the first registration until the test releases it.
+    StockRelayConnection.prototype.connect = () => new Promise((resolve, reject) => {
+      Object.assign(window, {
+        connectBuilder: () => resolve({ reference: "fixture", environmentId: location.pathname.split("/")[1]! }),
+        failRelay: () => reject(new Error("Relay unavailable")),
+      });
+    });
+  }
+  if (cold === "local") {
+    setChannelToolsFixture("native");
+    localSync = new Promise<void>((releaseBindings) => Object.assign(window, { releaseBindings }));
+    const registration = new Promise<void>((releasePool) => Object.assign(window, { releasePool }));
+    const unused = async () => ({ ok: false });
+    Object.assign(window, {
+      commonswarmStock: {
+        onEvent: () => () => {},
+        http: unused, open: unused, close: unused, release: unused, cancel: unused, send: unused,
+        async register({ threadId, foreground }: { threadId: string; foreground?: boolean }) {
+          if (threadId !== "thr-mac-mini-builder") return { ok: false };
+          Object.assign(window, { registering: true });
+          await registration;
+          return { ok: true, data: { reference: foreground === false ? "pool" : "live", environmentId: "env-builder" } };
+        },
+      },
+    });
+  }
   if (empty) {
     patch({
       workspaces: [], activeWorkspaceId: null, listsLoaded: false, channels: [],
@@ -436,6 +478,7 @@ export async function bootstrapWebShell() {
   return {
     status: "ready",
     runtime: {
+      ...(localSync ? { desktopAuth: { waitForPendingSync: () => localSync } } : {}),
       invitations: empty ? captureInvitations("none") : undefined,
       config: { apiUrl: "https://company.test", anonKey: "fixture-anon", mcpOrigin: "https://mcp.company.test" },
       accounts: {
@@ -452,7 +495,7 @@ export async function bootstrapWebShell() {
           if (!account || !workspaceId) return null;
           const pinnedGen = viewGeneration;
           return {
-            loginId: account.loginId,
+            loginId: holdPin ? "previous-login" : account.loginId,
             userId: account.userId,
             workspaceId,
             viewGeneration: pinnedGen,
@@ -470,6 +513,7 @@ export async function bootstrapWebShell() {
         },
         read: async (_pinned: PinnedAccountContext, request: { readonly resource: string }) => {
           if (directoryReadGate) await directoryReadGate;
+          if (cold === "error") throw new Error("Directory unavailable");
           if (request.resource === "my_owner_control_keys") {
             return { keys: [] };
           }

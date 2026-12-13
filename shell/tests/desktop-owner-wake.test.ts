@@ -30,6 +30,7 @@ function fixture(t: TestContext) {
   const events: string[] = [];
   const calls: unknown[] = [];
   const state = { boot: "boot", loginId: "login", live: true, fail: false, refuse: false, now: 0, dir,
+    beforeGrant: async (_enabled: boolean) => {},
     ensure: async (): Promise<SeatAccessResult> => ({ dir: seat, profilePath: "", hostSessionId: b.binding_id }) };
   const seats = () => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).seats : [];
   const host = { getOwnerAuthToken: () => state.boot, getWakeStateDir: () => state.dir,
@@ -45,10 +46,18 @@ function fixture(t: TestContext) {
     calls.push(params);
     if (state.fail) throw new Error("private broker error");
     if (state.refuse) return { enabled: !params.enabled };
+    await state.beforeGrant(params.enabled);
     grant(params.enabled);
     return { enabled: params.enabled };
   });
+  const consent = new Set<string>();
   const access = {
+    ownerWakeConsent: async (placement: typeof p, action: "read" | "write" | "remove") => {
+      const key = JSON.stringify(placement);
+      if (action === "write") consent.add(key);
+      if (action === "remove") consent.delete(key);
+      return consent.has(key);
+    },
     ownerContext: () => {
       const { boot, loginId } = state;
       if (!loginId) throw new Error("signed_out");
@@ -72,7 +81,8 @@ function fixture(t: TestContext) {
     await wake.refresh();
     return result;
   };
-  return { wake, state, status, writer, dir, b, p, expected, grant, seats, calls, events, set };
+  const granted = () => getEffectiveSeatPolicy(status.policy, p.principalId).owner_wake === true;
+  return { wake, access, granted, state, status, writer, dir, b, p, expected, grant, seats, calls, events, set };
 }
 
 test("On grants before refreshing existing access and publishes only the inbox seat", async t => {
@@ -162,6 +172,7 @@ for (const code of ["setup_failed", "binding_unavailable", "revoke_pending", "ho
 test("refresh restores grants, renews every five minutes and backs off transient failures", async t => {
   const f = fixture(t);
   f.grant(true);
+  await f.access.ownerWakeConsent(f.p, "write");
   await f.wake.refresh();
   f.state.now = 299_999;
   await f.wake.refresh();
@@ -180,6 +191,158 @@ test("refresh restores grants, renews every five minutes and backs off transient
   assert.deepEqual(f.calls, []);
 });
 
+test("a grant without placement consent is withdrawn before renewal", async t => {
+  const f = fixture(t);
+  f.grant(true);
+  await f.wake.refresh();
+  assert.deepEqual(f.events, ["set_owner_wake false"]);
+  assert.equal(f.granted(), false);
+  assert.deepEqual(f.seats(), []);
+});
+
+test("a failed consent write rolls back the grant without installing", async t => {
+  const f = fixture(t);
+  t.mock.method(f.access, "ownerWakeConsent", async () => { throw new Error("unavailable"); });
+  assert.deepEqual(await f.set(true), { code: "setup_failed" });
+  assert.equal(f.granted(), false);
+  assert.deepEqual(f.events, ["set_owner_wake true", "ensure", "set_owner_wake false"]);
+  assert.deepEqual(f.seats(), []);
+});
+
+test("Off removes consent even when the broker refuses withdrawal", async t => {
+  const f = fixture(t);
+  await f.set(true);
+  assert.equal(await f.access.ownerWakeConsent(f.p, "read"), true);
+  f.state.fail = true;
+  await f.set(false);
+  assert.equal(await f.access.ownerWakeConsent(f.p, "read"), false);
+  assert.equal(f.granted(), true);
+  assert.deepEqual(f.seats(), []);
+});
+
+for (const last of [false, true]) {
+  test(`ordered switches ending in ${last ? "On" : "Off"} keep that state after scanning`, async t => {
+    const f = fixture(t);
+    assert.deepEqual(await f.set(!last), { enabled: !last });
+    assert.deepEqual(await f.set(last), { enabled: last });
+    await f.wake.refresh();
+    assert.equal(f.granted(), last);
+    assert.deepEqual(f.seats(), last ? [f.expected] : []);
+  });
+}
+
+for (const first of ["On", "Off", "scan withdrawal"] as const) {
+  test(`a held ${first} cannot land after the next switch`, async t => {
+    const f = fixture(t);
+    const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    const last = first !== "On";
+    if (last) f.grant(true);
+    const applied: boolean[] = [];
+    f.state.beforeGrant = async enabled => {
+      if (enabled !== last) {
+        started.resolve();
+        await finish.promise;
+      }
+      applied.push(enabled);
+    };
+    const pending = first === "scan withdrawal" ? f.wake.refresh() : f.wake.set({ ...f.p, enabled: !last });
+    await started.promise;
+    const next = f.wake.set({ ...f.p, enabled: last });
+    // The broker applies any overlapping second write immediately, ahead of the held first one.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    finish.resolve();
+    await Promise.all([pending, next]);
+    assert.deepEqual(applied, [!last, last]);
+    if (!last) assert.deepEqual(f.events, ["set_owner_wake true", "set_owner_wake false"]);
+    assert.equal(f.granted(), last);
+    assert.deepEqual(f.seats(), last ? [f.expected] : []);
+    await f.wake.refresh();
+    assert.equal(f.granted(), last);
+    assert.deepEqual(f.seats(), last ? [f.expected] : []);
+  });
+}
+
+test("a queued scan cannot drop the seat after a newer switch", async t => {
+  const f = fixture(t);
+  await f.set(true);
+  f.grant(false);
+  f.events.length = 0;
+  const scan = f.wake.refresh();
+  await Promise.resolve(); // The scan has its snapshot and has queued the write.
+  await Promise.all([scan, f.set(true)]);
+  assert.ok(!f.events.includes("publish 0"));
+  assert.deepEqual(f.seats(), [f.expected]);
+});
+
+test("a queued Off cannot remove another login's consent", async t => {
+  const f = fixture(t);
+  await f.set(true);
+  const off = f.wake.set({ ...f.p, enabled: false });
+  f.state.loginId = "new";
+  assert.deepEqual(await off, { code: "setup_failed" });
+  await f.wake.refresh();
+  assert.equal(await f.access.ownerWakeConsent(f.p, "read"), true);
+  assert.equal(f.granted(), true);
+});
+
+test("a superseding On that fails validation cannot inherit an in-flight grant", async t => {
+  const f = fixture(t);
+  // A previous Off may have withdrawn successfully but failed to remove its marker.
+  await f.access.ownerWakeConsent(f.p, "write");
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  f.state.beforeGrant = async enabled => {
+    if (enabled) { started.resolve(); await finish.promise; }
+  };
+  const first = f.wake.set({ ...f.p, enabled: true });
+  await started.promise;
+  const next = f.wake.set({ ...f.p, bindingEpoch: 2, enabled: true });
+  finish.resolve();
+  assert.deepEqual(await Promise.all([first, next]), [{ code: "setup_failed" }, { code: "setup_failed" }]);
+  await f.wake.refresh();
+  assert.deepEqual(f.events, ["set_owner_wake true", "set_owner_wake false"]);
+  assert.equal(f.granted(), false);
+  assert.deepEqual(f.seats(), []);
+});
+
+test("Off requested as renewal resolves prevents writing consent", async t => {
+  const f = fixture(t);
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<SeatAccessResult>();
+  t.mock.method(f.access, "ensure", () => { started.resolve(); return finish.promise; });
+  const consent = t.mock.method(f.access, "ownerWakeConsent");
+  const on = f.wake.set({ ...f.p, enabled: true });
+  await started.promise;
+  finish.resolve(await f.state.ensure());
+  const off = f.wake.set({ ...f.p, enabled: false });
+  assert.deepEqual(await Promise.all([on, off]), [{ code: "setup_failed" }, { enabled: false }]);
+  assert.deepEqual(consent.mock.calls.map(call => call.arguments[1]), ["remove"]);
+});
+
+test("Off during a consent write prevents publication and clears the marker", async t => {
+  const f = fixture(t);
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const consent = f.access.ownerWakeConsent;
+  t.mock.method(f.access, "ownerWakeConsent", async (...args: Parameters<typeof consent>) => {
+    if (args[1] === "write") { started.resolve(); await finish.promise; }
+    return consent(...args);
+  });
+  const on = f.wake.set({ ...f.p, enabled: true });
+  await started.promise;
+  const off = f.wake.set({ ...f.p, enabled: false });
+  finish.resolve();
+  assert.deepEqual(await Promise.all([on, off]), [{ code: "setup_failed" }, { enabled: false }]);
+  assert.equal(await consent(f.p, "read"), false);
+  assert.deepEqual(f.events, ["set_owner_wake true", "ensure", "set_owner_wake false"]);
+});
+
+test("unreadable consent withdraws an installed seat even before renewal is due", async t => {
+  const f = fixture(t);
+  await f.set(true);
+  t.mock.method(f.access, "ownerWakeConsent", async () => { throw new Error("unreadable"); });
+  await f.wake.refresh();
+  assert.equal(f.granted(), false);
+  assert.deepEqual(f.seats(), []);
+});
+
 test("an in-flight renewal cannot republish after Off", async t => {
   const f = fixture(t);
   await f.set(true);
@@ -189,7 +352,10 @@ test("an in-flight renewal cannot republish after Off", async t => {
   f.state.ensure = async () => { started.resolve(); await finish.promise; return ensure(); };
   const pending = f.wake.refresh();
   await started.promise;
-  await f.wake.set({ ...f.p, enabled: false });
+  const off = f.wake.set({ ...f.p, enabled: false });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(f.granted(), false);
+  await off;
   finish.resolve();
   await pending;
   assert.deepEqual(f.seats(), []);

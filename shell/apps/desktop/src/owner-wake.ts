@@ -38,7 +38,9 @@ function eligible(b: LocalBindingRecord, policy: HostPolicy): boolean {
 
 export class DesktopOwnerWake {
   private readonly entries = new Map<string, Entry>();
-  private readonly changing = new Map<string, symbol>();
+  private readonly changing = new Map<string, { enabled: boolean }>();
+  private readonly writes = new Map<string, Promise<void>>();
+  private readonly renewals = new Map<string, () => void>();
   private readonly timer: ReturnType<typeof setInterval>;
   private boot: string | null = null;
   private loginId: string | null = null;
@@ -48,7 +50,7 @@ export class DesktopOwnerWake {
   private scanning: Promise<void> | null = null;
 
   constructor(private readonly host: Pick<EmbeddedHostSupervisor, "getWakeStateDir" | "getOwnerAuthToken" | "reloadWakeSeats">,
-    private readonly access: Pick<DesktopSeatAccess, "ownerContext" | "list" | "isLive" | "ensure">,
+    private readonly access: Pick<DesktopSeatAccess, "ownerContext" | "list" | "isLive" | "ensure" | "ownerWakeConsent">,
     private readonly writer = new WakeSeatsFile(host), private readonly nowMs = () => Date.now()) {
     this.timer = setInterval(() => this.refreshInBackground(), 20_000);
     this.timer.unref();
@@ -108,6 +110,27 @@ export class DesktopOwnerWake {
     });
   }
 
+  private async serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const result = (this.writes.get(id) ?? Promise.resolve()).then(work);
+    const done = result.then(() => {}, () => {});
+    this.writes.set(id, done);
+    try {
+      return await result;
+    } finally {
+      if (this.writes.get(id) === done) this.writes.delete(id);
+    }
+  }
+
+  // A later switch can stop waiting for a network renewal, but never overtake a broker or file write.
+  private async renew(p: Placement) {
+    const cancelled = new Promise<void>(resolve => this.renewals.set(p.principalId, resolve));
+    try {
+      return await Promise.race([this.access.ensure({ ...p, issue: false }), cancelled]);
+    } finally {
+      this.renewals.delete(p.principalId);
+    }
+  }
+
   private async grant(ctx: Context, p: Placement, enabled: boolean): Promise<void> {
     this.assertCurrent(ctx);
     const result = await callAuthenticatedOwnerSocket<{ enabled: boolean }>(ctx.socket, ctx.boot, "set_owner_wake", {
@@ -132,6 +155,7 @@ export class DesktopOwnerWake {
       else delete entry.seat;
       if (previous?.seat) this.publish(ctx.dir);
     }
+    await this.access.ownerWakeConsent(p, "remove").catch(() => {});
     return withdrawn;
   }
 
@@ -153,30 +177,39 @@ export class DesktopOwnerWake {
     const ctx = this.context();
     if (!ctx) return failed;
     const p = { bindingId, bindingEpoch, principalId };
-    const action = Symbol();
+    const action = { enabled };
     this.changing.set(principalId, action);
     this.revision++;
-    let granted = false;
+    this.renewals.get(principalId)?.();
     try {
-      if (!enabled) return await this.withdraw(ctx, p) ? { enabled } : failed;
-      const status = await ctx.ownerStatus();
-      const b = status.bindings.find(row => matches(row, p));
-      if (!b || !status.active_binding_ids?.includes(bindingId) || !eligible(b, status.policy) ||
-          !await this.access.isLive(bindingId, bindingEpoch) || this.changing.get(principalId) !== action) return failed;
-      await this.grant(ctx, placement(b), true);
-      granted = true;
-      this.assertCurrent(ctx);
-      const access = await this.access.ensure({ ...p, issue: false });
-      this.assertCurrent(ctx);
-      if (this.changing.get(principalId) !== action) return failed;
-      if ("code" in access) {
-        await this.withdraw(ctx, p);
-        return failed;
-      }
-      this.install(ctx, b, access.dir);
-      return { enabled };
+      return await this.serialize(principalId, async () => {
+        this.assertCurrent(ctx);
+        if (!enabled) return await this.withdraw(ctx, p) ? { enabled } : failed;
+        const status = await ctx.ownerStatus();
+        const b = status.bindings.find(row => matches(row, p));
+        if (!b || !status.active_binding_ids?.includes(bindingId) || !eligible(b, status.policy) ||
+            !await this.access.isLive(bindingId, bindingEpoch) || this.changing.get(principalId) !== action) return failed;
+        const current = () => {
+          this.assertCurrent(ctx);
+          return this.changing.get(principalId) === action;
+        };
+        await this.grant(ctx, p, true);
+        let installed = false;
+        try {
+          if (!current()) return failed;
+          const access = await this.renew(p);
+          if (!access || "code" in access || !current()) return failed;
+          await this.access.ownerWakeConsent(p, "write");
+          if (!current()) return failed;
+          this.install(ctx, b, access.dir);
+          installed = true;
+          return { enabled };
+        } finally {
+          // A queued Off already owns the withdrawal. Another On can itself fail before granting.
+          if (!installed && this.changing.get(principalId)?.enabled) await this.withdraw(ctx, p);
+        }
+      });
     } catch {
-      if (granted && this.changing.get(principalId) === action) await this.withdraw(ctx, p);
       return failed;
     } finally {
       if (this.changing.get(principalId) === action) this.changing.delete(principalId);
@@ -202,7 +235,8 @@ export class DesktopOwnerWake {
     const active = status.bindings.filter(b => status.active_binding_ids?.includes(b.binding_id));
     const granted = (id: string) => getEffectiveSeatPolicy(status.policy, id).owner_wake === true;
     const principals = new Set([...this.entries.keys(), ...active.filter(b => granted(b.principal_id)).map(b => b.principal_id)]);
-    await Promise.all([...principals].map(async id => {
+    await Promise.all([...principals].map(id => this.serialize(id, async () => {
+      if (revision !== this.revision) return;
       const entry = this.entries.get(id);
       if (!granted(id)) {
         this.entries.delete(id);
@@ -220,17 +254,18 @@ export class DesktopOwnerWake {
         await this.withdraw(ctx, p);
         return;
       }
-      const live = await this.access.isLive(p.bindingId, p.bindingEpoch);
+      const consented = await this.access.isLive(p.bindingId, p.bindingEpoch) &&
+        await this.access.ownerWakeConsent(p, "read").catch(() => false);
       this.assertCurrent(ctx);
       if (revision !== this.revision) return;
-      if (!live) {
+      if (!consented) {
         await this.withdraw(ctx, p);
         return;
       }
       if (entry && this.nowMs() < entry.retryAt) return;
-      const result = await this.access.ensure({ ...p, issue: false });
+      const result = await this.renew(p);
       this.assertCurrent(ctx);
-      if (revision !== this.revision) return;
+      if (!result || revision !== this.revision) return;
       if ("dir" in result) {
         this.install(ctx, b, result.dir);
       } else if (result.code === "not_enabled" || result.code === "not_found") {
@@ -243,7 +278,7 @@ export class DesktopOwnerWake {
         const delay = Math.min(300_000, 30_000 * 2 ** (failures - 1));
         this.entries.set(id, { ...entry, placement: p, failures, retryAt: this.nowMs() + delay, withdrawing: false });
       }
-    }));
+    })));
   }
 
   stop(): void {

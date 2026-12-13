@@ -111,6 +111,7 @@ export const OWNER_ALLOWED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "dispatch_stock_schedule",
     "get_local_owner_engine_lease",
     "commit_channel_wake_policy",
+    "mark_channel_exposed",
     "set_owner_wake",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -153,6 +154,7 @@ export const OWNER_PRIVILEGED_IPC_METHODS: ReadonlySet<string> = Object.freeze(
     "dispatch_stock_schedule",
     "get_local_owner_engine_lease",
     "commit_channel_wake_policy",
+    "mark_channel_exposed",
     "set_owner_wake",
     "set_channel_wake_ready",
     "resolve_channel_wake_thread",
@@ -1098,6 +1100,9 @@ export class BrokerIpcServer {
           }
           case "resolve_channel_wake_thread":
             result = { job: this.broker.resolveChannelWakeThread(String(params.thread_id ?? "")) };
+            break;
+          case "mark_channel_exposed":
+            result = await this.broker.markChannelExposed(params);
             break;
           case "commit_channel_wake_policy":
             result = await this.broker.commitChannelWakePolicy(params);
